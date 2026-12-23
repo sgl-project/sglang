@@ -592,9 +592,26 @@ class CommonKVManager(BaseKVManager):
         # Decode always pulls from CP rank 0, alone or with the other CP ranks.
         return attn_tp if attn_cp_rank == 0 else None
 
-    def _is_aux_writer(self, *, dst_tp_rank: int, dst_attn_tp_size: int) -> bool:
+    def _is_aux_writer(
+        self,
+        *,
+        dst_tp_rank: int,
+        dst_attn_tp_size: int,
+        dst_kv_layer_ids: Optional[List[int]] = None,
+    ) -> bool:
         """Whether this prefill rank writes a request's aux row into the slot of
         decode TP rank ``dst_tp_rank``; the other ranks it pulls from send none."""
+        if (
+            dst_kv_layer_ids
+            and getattr(self.kv_args, "m31_ring_enabled", False)
+            and self.pp_rank + 1 < self.pp_size
+            and max(dst_kv_layer_ids) > max(self.kv_args.kv_layer_ids)
+        ):
+            # MiniMax ring peers validate global layer IDs during registration.
+            # Decode either runs matching PP or pulls every stage. Only in the
+            # latter case does it own later layers and receive the final stage's
+            # aux (including its optional checksum). Always send KV and status.
+            return False
         if self.kv_shard_state_peer_only:
             # The aux travels with the per-request state, which has one sender.
             return self._is_request_peer(dst_tp_rank)

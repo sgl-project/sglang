@@ -1430,16 +1430,23 @@ class TestKvShardedCpTpPrefillPairing(unittest.TestCase):
         *,
         dst_attn_tp_size=None,
         cp_tp_group_sharing=True,
+        pp_size=1,
+        pp_rank=0,
+        dst_kv_layer_ids=None,
+        aux_tcp=False,
     ):
         """One last chunk with state through ``transfer_worker`` to the given
         decode attention-TP ranks; returns the engine write mock, which
         sees the aux writes (the state send is mocked)."""
         if dst_attn_tp_size is None:
             dst_attn_tp_size = prefill.state_tp_size
+        # A fully cached MiniMax prefix has no remaining main or index pages,
+        # while the request still sends its per-request state and aux.
+        m31 = getattr(prefill.kv_args, "m31_ring_enabled", False)
         prefill.kv_args.kv_data_ptrs = []
         prefill.kv_args.aux_data_ptrs = [0x5000]
         prefill.kv_args.aux_item_lens = [8]
-        prefill.pp_size, prefill.pp_rank = 1, 0
+        prefill.pp_size, prefill.pp_rank = pp_size, pp_rank
         prefill.enable_deferred_decode_kv_release = False
         prefill.enable_trace = prefill.enable_staging = False
         prefill.enable_custom_mem_pool = False
@@ -1454,6 +1461,7 @@ class TestKvShardedCpTpPrefillPairing(unittest.TestCase):
         prefill.state_strides_validated = set()
         prefill.failure_records = {}
         prefill._deferred_ack_targets = {}
+        prefill._deferred_ack_poisoned_rooms = set()
         prefill._staging_outstanding = defaultdict(int)
         prefill.request_status = {42: KVPoll.Transferring}
         prefill.req_to_decode_prefix_len = {42: 0}
@@ -1468,7 +1476,7 @@ class TestKvShardedCpTpPrefillPairing(unittest.TestCase):
                 mooncake_session_id=session,
                 dst_kv_indices=np.array([], dtype=np.int32),
                 dst_aux_index=5,
-                dst_state_indices=[[5]],
+                dst_state_indices=[[], [5]] if m31 else [[5]],
                 required_dst_info_num=required_dst_info_num,
                 is_dummy=False,
             )
@@ -1478,9 +1486,12 @@ class TestKvShardedCpTpPrefillPairing(unittest.TestCase):
                 dst_attn_tp_size=dst_attn_tp_size,
                 dst_aux_ptrs=[0x6000],
                 dst_aux_item_lens=None,
+                dst_kv_layer_ids=dst_kv_layer_ids,
+                dst_kv_item_lens=[],
             )
             # What the bootstrap thread does with each TransferInfo.
-            prefill._reject_decode_without_fan_in(session, required_dst_info_num)
+            if prefill.kv_shard_state_peer_only:
+                prefill._reject_decode_without_fan_in(session, required_dst_info_num)
         queue = FastQueue()
         queue.put(
             TransferKVChunk(
@@ -1489,7 +1500,7 @@ class TestKvShardedCpTpPrefillPairing(unittest.TestCase):
                 index_slice=slice(0, 0),
                 is_last_chunk=True,
                 prefill_aux_index=2,
-                state_indices=[[2]],
+                state_indices=[[], [2]] if m31 else [[2]],
             )
         )
         queue.put(None)
@@ -1508,7 +1519,9 @@ class TestKvShardedCpTpPrefillPairing(unittest.TestCase):
                 enable_cp_tp_group_sharing=cp_tp_group_sharing,
                 enable_unified_memory=False,
             ),
-            patch.object(envs.SGLANG_MOONCAKE_SEND_AUX_TCP, "get", return_value=False),
+            patch.object(
+                envs.SGLANG_MOONCAKE_SEND_AUX_TCP, "get", return_value=aux_tcp
+            ),
         ):
             prefill.transfer_worker(queue, executor=None)
         return writes
@@ -1674,6 +1687,54 @@ class TestAuxRowSingleWriter(unittest.TestCase):
                             )
                         ]
                     self.assertEqual(writers, [writer])
+
+    def test_minimax_pp4_single_writer_and_all_stage_acks(self):
+        edges = (0, 16, 32, 48, 60)
+        for matched_pp in (False, True):
+            for tcp in (False, True):
+                for rank in range(4):
+                    with self.subTest(matched_pp=matched_pp, tcp=tcp, rank=rank):
+                        stage = list(range(edges[rank], edges[rank + 1]))
+                        prefill = object.__new__(MooncakeKVManager)
+                        prefill.attn_tp_size = prefill.attn_cp_size = 1
+                        prefill.attn_tp_rank = prefill.attn_cp_rank = 0
+                        prefill.state_tp_size = 1
+                        prefill.customized_info_enabled = False
+                        prefill.exchange_aux_item_lens = False
+                        prefill.is_mla_backend = prefill.is_hybrid_mla_backend = False
+                        prefill.kv_args = SimpleNamespace(
+                            engine_rank=0,
+                            m31_ring_enabled=True,
+                            kv_layer_ids=stage,
+                            state_types=[
+                                StateType.MINIMAX_INDEX_K,
+                                StateType.REQUEST_ROW,
+                            ],
+                        )
+                        prefill.send_aux_tcp = Mock(return_value=0)
+                        writes = TestKvShardedCpTpPrefillPairing._run_room(
+                            prefill,
+                            dst_ranks=range(4),
+                            required_dst_info_num=4,
+                            dst_attn_tp_size=4,
+                            cp_tp_group_sharing=False,
+                            pp_size=4,
+                            pp_rank=rank,
+                            dst_kv_layer_ids=stage if matched_pp else list(range(60)),
+                            aux_tcp=tcp,
+                        )
+                        self.assertEqual(
+                            prefill.request_status[42],
+                            KVPoll.Success,
+                            prefill.failure_records,
+                        )
+                        self.assertEqual(prefill._send_multipart_locked.call_count, 4)
+                        self.assertEqual(prefill.maybe_send_extra.call_count, 4)
+                        aux_count = 4 if matched_pp or rank == 3 else 0
+                        self.assertEqual(writes.call_count, 0 if tcp else aux_count)
+                        self.assertEqual(
+                            prefill.send_aux_tcp.call_count, aux_count if tcp else 0
+                        )
 
     def test_mooncake_tp2_prefill_writes_a_tp1_decode_aux_row_from_rank_0(self):
         """A non-MLA TP-1 decode pulls KV heads from both ranks of a TP-2

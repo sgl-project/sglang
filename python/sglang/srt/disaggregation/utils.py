@@ -2234,6 +2234,13 @@ def setup_state_kv_args(
                 or kv_args.num_draft_entries
             ):
                 raise ValueError("M3.1 PD requires a separate 33-page DSpark ring")
+            # Ring registration advertises token strides only. A vectorized
+            # pool can have the same byte count and an incompatible order.
+            if draft_kv_ring.pool.kv_cache_layout != "nhd":
+                raise ValueError("M3.1 PD requires NHD draft KV on both peers")
+            # An identical row width does not establish FP8 encoding.
+            if draft_kv_ring.pool.dtype != torch.float8_e4m3fn:
+                raise ValueError("M3.1 PD requires FP8 E4M3FN draft KV on both peers")
             kv_args.m31_ring_heads = draft_kv_ring.pool.head_num
             kv_args.draft_window_pages = PAGES_PER_SLOT
     if draft_kv_ring is not None:

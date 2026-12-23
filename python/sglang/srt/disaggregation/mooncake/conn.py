@@ -110,6 +110,9 @@ from sglang.srt.disaggregation.utils import (
     should_send_replicated_state,
     slice_dsa_tail_dst_ptrs_for_pp,
 )
+from sglang.srt.distributed.device_communicators.kv_transfer_engine import (
+    TransferIntent,
+)
 from sglang.srt.distributed.device_communicators.mooncake_transfer_engine import (
     MatchedRailTransferEngine,
 )
@@ -540,6 +543,15 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             self._zmq_ctx.destroy(linger=0)
         except Exception:
             logger.exception("Failed to destroy mooncake zmq context during teardown")
+
+        # The lazy packer registers its own staging buffers outside the transport.
+        if hasattr(self, "_draft_head_packer_lock"):
+            with self._draft_head_packer_lock:
+                if self._draft_head_packer is not None:
+                    try:
+                        self._draft_head_packer.close()
+                    except Exception:
+                        logger.exception("Failed to deregister draft staging buffers")
 
         # Deregister memory from the transfer engine, staging buffers included.
         try:
@@ -1175,8 +1187,30 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         lands at the wrong offset and the last pages run past the peer's buffer.
 
         Checked for MLA pools, pools that publish KV layer ids, and plain MHA
-        pools at the same attn TP size; not for TP-sliced MHA.
+        pools at the same attn TP size. For sliced MiniMax NVFP4, validate the
+        per-head plan instead of comparing unequal full-page widths.
         """
+        if (
+            getattr(self.kv_args, "main_kv_page_row", False)
+            and self.attn_tp_size != info.dst_attn_tp_size
+        ):
+            try:
+                self._plan_head_sliced_entries(
+                    dst_kv_ptrs=info.dst_kv_ptrs,
+                    dst_tp_rank=info.dst_tp_rank,
+                    dst_attn_tp_size=info.dst_attn_tp_size,
+                    dst_kv_item_lens=info.dst_kv_item_lens,
+                    dst_layer_ids=info.dst_kv_layer_ids,
+                )
+            except (
+                ValueError,
+                RuntimeError,
+                ArithmeticError,
+                IndexError,
+                TypeError,
+            ) as exc:
+                return f"MiniMax head-sliced KV layout mismatch: {exc}"
+            return None
         if (
             not self.kv_args.kv_item_lens
             or not info.dst_kv_item_lens
@@ -1317,6 +1351,16 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     f"decode={registration_info.dst_attn_tp_size}"
                 )
         state_types = getattr(self.kv_args, "state_types", [])
+        m31_ring = getattr(self.kv_args, "m31_ring_enabled", False)
+        if m31_ring and any(
+            state_types.count(st) != 1
+            for st in (
+                StateType.MINIMAX_INDEX_K,
+                StateType.DRAFT_RING,
+                StateType.REQUEST_ROW,
+            )
+        ):
+            return False, "M3.1 needs exactly one index, draft ring and floor"
         sliced_ring = (
             getattr(self.kv_args, "m31_ring_heads", 0)
             and self.attn_tp_size == 1
@@ -1345,9 +1389,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 )
         fully_checked = True
         for i, st in enumerate(state_types):
-            check_m31_index = st == StateType.MINIMAX_INDEX_K and getattr(
-                self.kv_args, "m31_ring_enabled", False
-            )
+            check_m31_index = st == StateType.MINIMAX_INDEX_K and m31_ring
             if check_m31_index:
                 # Decode stores each PP stage's index rows at the same
                 # global layer IDs as its main KV. Never truncate a shard.
@@ -1362,6 +1404,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     != len(registration_info.dst_kv_layer_ids)
                     or len(registration_info.dst_state_item_lens[i])
                     != len(registration_info.dst_kv_layer_ids)
+                    or any(ptr <= 0 for ptr in registration_info.dst_state_data_ptrs[i])
+                    or any(n <= 0 for n in registration_info.dst_state_item_lens[i])
+                    or len(self.kv_args.state_item_lens[i])
+                    != len(self.kv_args.kv_layer_ids)
+                    or any(n <= 0 for n in self.kv_args.state_item_lens[i])
                 ):
                     return False, "M3.1 decode index and main layer mappings differ"
             elif not self._is_generic_kvcache_state_type(st):
@@ -1377,6 +1424,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 if i < len(registration_info.dst_state_item_lens)
                 else []
             )
+            if st == StateType.REQUEST_ROW and sliced_ring:
+                if (
+                    len(dst_data_ptrs) != 1
+                    or dst_data_ptrs[0] <= 0
+                    or list(dst_item_lens) != [4]
+                    or list(self.kv_args.state_item_lens[i]) != [4]
+                ):
+                    return False, "M3.1 needs one int32 ring floor per request"
             if st == StateType.DRAFT_RING and sliced_ring:
                 # The generic path writes a full source row. Here each
                 # destination has only the heads of its own attention rank.
@@ -2482,13 +2537,43 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 dst_page_indices=dst_pages,
                 jobs=jobs,
                 transfer=lambda src, dst, lengths: self.engine.batch_transfer_sync(
-                    registration.mooncake_session_id, src, dst, lengths
+                    registration.mooncake_session_id,
+                    src,
+                    dst,
+                    lengths,
+                    TransferIntent.FOREGROUND,
                 ),
                 contiguous_slot=True,
             )
         except (IndexError, TypeError, ValueError, RuntimeError) as exc:
             logger.error("DSpark ring transfer failed: %s", exc)
             return -1
+
+    def _m31_page_count_mismatch(
+        self, chunk: TransferKVChunk, req: TransferInfo, dst_pages: np.ndarray
+    ) -> Optional[str]:
+        """Check the request before the legacy page truncation or any DMA.
+
+        Main KV arrives in chunks. Index K is the entire uncached suffix,
+        published only on the final chunk, including for a full prefix hit.
+        """
+        if len(chunk.prefill_kv_indices) != len(dst_pages):
+            return "M3.1 prefill and decode KV chunk page counts differ"
+        if not chunk.is_last_chunk:
+            return None
+        index = self.kv_args.state_types.index(StateType.MINIMAX_INDEX_K)
+        src = chunk.state_indices or ()
+        dst = req.dst_state_indices or ()
+        if (
+            index >= len(src)
+            or src[index] is None
+            or index >= len(dst)
+            or dst[index] is None
+            or len(src[index]) != len(dst[index])
+            or len(dst[index]) != len(req.dst_kv_indices)
+        ):
+            return "M3.1 index and KV suffix page counts differ"
+        return None
 
     def _get_draft_head_packer(self):
         # Built on the first heterogeneous-TP send, so same-TP serving holds no staging.
@@ -2497,12 +2582,15 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         )
 
         with self._draft_head_packer_lock:
+            if self._stopped:
+                raise RuntimeError("Draft transfer requested after Mooncake teardown")
             if self._draft_head_packer is None:
                 self._draft_head_packer = DraftHeadPacker(
                     tensors=self.draft_kv_tensors,
                     page_size=self.kv_args.page_size,
                     window_pages=self.kv_args.draft_window_pages,
                     register=self.engine.batch_register,
+                    deregister=self.engine.batch_deregister,
                 )
             return self._draft_head_packer
 
@@ -2549,7 +2637,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             if not src:
                 return 0
             return self.engine.batch_transfer_sync(
-                mooncake_session_id, src, dst, lengths
+                mooncake_session_id, src, dst, lengths, TransferIntent.FOREGROUND
             )
 
         def transfer_segments(job, src_pages, dst_pages) -> int:
@@ -2614,6 +2702,34 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         src_item_lens = self.kv_args.kv_item_lens
         num_target_entries = len(src_ptrs) - self.kv_args.num_draft_entries
         page_size = self.kv_args.page_size
+        if (
+            dst_tp_rank < 0
+            or dst_attn_tp_size <= 0
+            or not 0 < num_target_entries <= len(src_ptrs)
+            or len(src_item_lens) != len(src_ptrs)
+            or len(dst_kv_item_lens) != len(dst_kv_ptrs)
+            or any(p <= 0 for p in src_ptrs)
+            or any(p <= 0 for p in dst_kv_ptrs)
+        ):
+            raise ValueError("invalid MiniMax KV rank, pointer or item length count")
+        if getattr(self.kv_args, "m31_ring_enabled", False):
+            # This wire has one target row per layer, no appended draft. Decode
+            # either runs matching PP or receives every stage (PP=1).
+            start = self.kv_args.prefill_start_layer
+            end = self.kv_args.prefill_end_layer
+            total = self.kv_args.hidden_kv_layers
+            local = list(range(start, end))
+            if (
+                self.kv_args.num_draft_entries
+                or not 0 <= start < end <= total
+                or sorted(self.kv_args.kv_layer_ids) != local
+                or sorted(dst_layer_ids) not in (local, list(range(total)))
+            ):
+                raise ValueError("invalid M3.1 stage or decode layer coverage")
+        if self.kv_args.num_draft_entries and (
+            self.kv_args.draft_kv_head_num <= 0 or page_size <= 0
+        ):
+            raise ValueError("invalid MiniMax draft page or head count")
         draft_total_heads = self.kv_args.draft_kv_head_num * self.attn_tp_size
         tp_args = dict(
             src_attn_tp_size=self.attn_tp_size,
@@ -2654,10 +2770,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     dst_tp_rank,
                     draft_total_heads,
                 )
-                head_bytes = (
-                    src_item_lens[i] // page_size // self.kv_args.draft_kv_head_num
+                head_bytes, remainder = divmod(
+                    src_item_lens[i], page_size * self.kv_args.draft_kv_head_num
                 )
-                if dst_kv_item_lens[j] != page_size * num_heads * head_bytes:
+                if (
+                    remainder
+                    or head_bytes <= 0
+                    or dst_kv_item_lens[j] != page_size * num_heads * head_bytes
+                ):
                     raise ValueError(
                         f"draft entry {i}: peer page {dst_kv_item_lens[j]} is not "
                         f"{num_heads} heads of {head_bytes} bytes"
@@ -3656,6 +3776,20 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             chunked_dst_kv_indice = req.dst_kv_indices[
                                 kv_chunk.index_slice
                             ]
+                            if (
+                                self.attn_tp_size
+                                != target_rank_registration_info.dst_attn_tp_size
+                                and getattr(self.kv_args, "m31_ring_enabled", False)
+                            ):
+                                mismatch = self._m31_page_count_mismatch(
+                                    kv_chunk, req, chunked_dst_kv_indice
+                                )
+                                if mismatch is not None:
+                                    self.conclude_failure(
+                                        bootstrap_room=kv_chunk.room,
+                                        failure_reason=mismatch,
+                                    )
+                                    break
                             if req.dst_device_kv_indices is not None:
                                 chunked_dst_device_kv_indice = (
                                     req.dst_device_kv_indices[kv_chunk.index_slice]
@@ -3684,14 +3818,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         skip_kv, skip_state = self._get_dsa_cache_transfer_skip_flags(
                             target_rank_registration_info
                         )
-                        dst_pr_bytes = sum(
-                            target_rank_registration_info.dst_kv_item_lens or ()
-                        )
-                        dst_pr_entries = len(
-                            target_rank_registration_info.dst_kv_item_lens or ()
-                        )
+                        page_row_staging = self.is_page_row_staging_enabled()
+                        if page_row_staging:
+                            # Unstaged peers can have only state or aux left.
+                            lengths = target_rank_registration_info.dst_kv_item_lens
+                            dst_pr_bytes = sum(lengths or ())
+                            dst_pr_entries = len(lengths or ())
                         if (
-                            self.is_page_row_staging_enabled()
+                            page_row_staging
                             and self.kv_buffer_tensors.get("has_index_k", False)
                             and StateType.MINIMAX_INDEX_K in self.kv_args.state_types
                         ):
@@ -3709,7 +3843,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 dst_pr_bytes += sum(_dst_idx_lens)
                                 dst_pr_entries += len(_dst_idx_lens)
                         page_row_staged_peer = (
-                            self.is_page_row_staging_enabled()
+                            page_row_staging
                             and staging_strategy is not None
                             and not is_dcp_transfer
                             and self.attn_tp_size
@@ -3965,6 +4099,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 and self._is_aux_writer(
                                     dst_tp_rank=target_rank_registration_info.dst_tp_rank,
                                     dst_attn_tp_size=target_rank_registration_info.dst_attn_tp_size,
+                                    dst_kv_layer_ids=getattr(
+                                        target_rank_registration_info,
+                                        "dst_kv_layer_ids",
+                                        None,
+                                    ),
                                 )
                                 else 0
                             )
