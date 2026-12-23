@@ -760,7 +760,11 @@ class CustomAllReduceV2:
             or input.is_conj()
             or input.is_neg()
         ):
-            inp_run = input.resolve_conj().resolve_neg().contiguous().clone()
+            inp_run = (
+                input.resolve_conj()
+                .resolve_neg()
+                .clone(memory_format=torch.contiguous_format)
+            )
         else:
             inp_run = input
         needs_out_stage = (
@@ -815,6 +819,8 @@ class CustomAllReduceV2:
 
     def hier_ring_all_gather(self, output: torch.Tensor, input: torch.Tensor) -> bool:
         if self.disabled or self._hier_ring is None:
+            return False
+        if output.dtype != input.dtype:
             return False
         if input.device != self.device or output.device != self.device:
             raise ValueError(

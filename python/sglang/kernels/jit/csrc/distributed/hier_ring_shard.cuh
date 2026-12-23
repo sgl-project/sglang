@@ -511,6 +511,53 @@ __global__ __launch_bounds__(kRingSimpleThreads, 1) __attribute__((
 
 }  // namespace ring_simple
 
+namespace host::distributed {
+
+inline ring_simple::HierShardParams make_hier_shard_params(
+    const HierRingPlaneObj& ring,
+    const tvm::ffi::TensorView& in,
+    const tvm::ffi::TensorView& out,
+    int64_t in_bytes,
+    int64_t out_bytes,
+    int64_t shard_bytes,
+    const std::vector<int64_t>& pair_ranks) {
+  CHECK_HOST(pair_ranks.size() == ring.world_size) << pair_ranks.size();
+  CHECK_HOST(in.device().device_id == ring.device_id && out.device().device_id == ring.device_id)
+      << "tensor device mismatch with hier ring plane: " << in.device().device_id << ", " << out.device().device_id
+      << " vs " << ring.device_id;
+  const uintptr_t in_addr = reinterpret_cast<uintptr_t>(in.data_ptr());
+  const uintptr_t out_addr = reinterpret_cast<uintptr_t>(out.data_ptr());
+  CHECK_HOST(in_addr % 16 == 0 && out_addr % 16 == 0);
+  CHECK_HOST(
+      in_addr + static_cast<uintptr_t>(in_bytes) <= out_addr || out_addr + static_cast<uintptr_t>(out_bytes) <= in_addr)
+      << "input and output buffers must not overlap";
+  CHECK_HOST(shard_bytes % 16 == 0);
+  const uint32_t shard_vecs = static_cast<uint32_t>(shard_bytes / 16);
+  CHECK_HOST(int64_t{shard_vecs} * 16 == shard_bytes) << shard_bytes;
+
+  ring_simple::HierShardParams params{
+      .input = in.data_ptr(),
+      .output = out.data_ptr(),
+      .shard_vecs = shard_vecs,
+      .half = ring.half,
+      .accel = ring.accel,
+      .pair_ranks = {},
+      .ws = ring.get_workspace(),
+  };
+  uint64_t seen_ranks = 0;
+  for (uint32_t i = 0; i < ring.world_size; ++i) {
+    const int64_t r = pair_ranks[i];
+    CHECK_HOST(r >= 0 && r < static_cast<int64_t>(ring.world_size));
+    const uint64_t bit = uint64_t{1} << r;
+    CHECK_HOST((seen_ranks & bit) == 0) << "duplicate rank in pair_ranks: " << r;
+    seen_ranks |= bit;
+    params.pair_ranks[i] = static_cast<uint8_t>(r);
+  }
+  return params;
+}
+
+}  // namespace host::distributed
+
 template <typename T, uint32_t kCrossSize, bool kUsePDL>
 struct HierRingReduceScatterKernel {
   using TensorView = tvm::ffi::TensorView;
@@ -523,45 +570,14 @@ struct HierRingReduceScatterKernel {
     using namespace host;
     const auto& ring = *ring_ref.get();
     CHECK_HOST(ring.num_accels == kCrossSize) << ring.num_accels;
-    CHECK_HOST(pair_ranks.size() == ring.world_size) << pair_ranks.size();
     CHECK_HOST(in.IsContiguous() && is_type<T>(in.dtype()) && in.device().device_type == kDLGPU);
     CHECK_HOST(out.IsContiguous() && is_type<T>(out.dtype()) && out.device().device_type == kDLGPU);
-    CHECK_HOST(in.device().device_id == ring.device_id && out.device().device_id == ring.device_id)
-        << "tensor device mismatch with hier ring plane: " << in.device().device_id << ", " << out.device().device_id
-        << " vs " << ring.device_id;
     const int64_t out_bytes = static_cast<int64_t>(out.numel() * sizeof(T));
     const int64_t in_bytes = static_cast<int64_t>(in.numel() * sizeof(T));
     CHECK_HOST(out_bytes > 0 && in_bytes == out_bytes * static_cast<int64_t>(ring.world_size))
         << in_bytes << " vs " << out_bytes;
-    const uintptr_t in_addr = reinterpret_cast<uintptr_t>(in.data_ptr());
-    const uintptr_t out_addr = reinterpret_cast<uintptr_t>(out.data_ptr());
-    CHECK_HOST(in_addr % 16 == 0 && out_addr % 16 == 0);
-    CHECK_HOST(
-        in_addr + static_cast<uintptr_t>(in_bytes) <= out_addr ||
-        out_addr + static_cast<uintptr_t>(out_bytes) <= in_addr)
-        << "input and output buffers must not overlap";
-    CHECK_HOST(out_bytes % 16 == 0);
-    const uint32_t shard_vecs = static_cast<uint32_t>(out_bytes / 16);
-    CHECK_HOST(int64_t{shard_vecs} * 16 == out_bytes) << out_bytes;
-
-    ring_simple::HierShardParams params{
-        .input = in.data_ptr(),
-        .output = out.data_ptr(),
-        .shard_vecs = shard_vecs,
-        .half = ring.half,
-        .accel = ring.accel,
-        .pair_ranks = {},
-        .ws = ring.get_workspace(),
-    };
-    uint64_t seen_ranks = 0;
-    for (uint32_t i = 0; i < ring.world_size; ++i) {
-      const int64_t r = pair_ranks[i];
-      CHECK_HOST(r >= 0 && r < static_cast<int64_t>(ring.world_size));
-      const uint64_t bit = uint64_t{1} << r;
-      CHECK_HOST((seen_ranks & bit) == 0) << "duplicate rank in pair_ranks: " << r;
-      seen_ranks |= bit;
-      params.pair_ranks[i] = static_cast<uint8_t>(r);
-    }
+    const auto params =
+        host::distributed::make_hier_shard_params(ring, in, out, in_bytes, out_bytes, out_bytes, pair_ranks);
     const auto stream = LaunchKernel::resolve_device(in.device());
     LaunchKernel(ring.num_rings, ring_simple::kRingSimpleThreads, stream)
         .enable_pdl(kUsePDL)(ring_simple::reduce_scatter_hier_ring_kernel<T, kCrossSize, kUsePDL>, params);
@@ -580,47 +596,16 @@ struct HierRingAllGatherKernel {
     using namespace host;
     const auto& ring = *ring_ref.get();
     CHECK_HOST(ring.num_accels == kCrossSize) << ring.num_accels;
-    CHECK_HOST(pair_ranks.size() == ring.world_size) << pair_ranks.size();
     CHECK_HOST(in.IsContiguous() && in.device().device_type == kDLGPU);
     CHECK_HOST(out.IsContiguous() && out.device().device_type == kDLGPU);
-    CHECK_HOST(in.device().device_id == ring.device_id && out.device().device_id == ring.device_id)
-        << "tensor device mismatch with hier ring plane: " << in.device().device_id << ", " << out.device().device_id
-        << " vs " << ring.device_id;
     const int64_t elem_bytes = (in.dtype().bits * in.dtype().lanes) / 8;
     const int64_t out_elem_bytes = (out.dtype().bits * out.dtype().lanes) / 8;
     const int64_t in_bytes = in.numel() * elem_bytes;
     const int64_t out_bytes = out.numel() * out_elem_bytes;
     CHECK_HOST(in_bytes > 0 && out_bytes == in_bytes * static_cast<int64_t>(ring.world_size))
         << out_bytes << " vs " << in_bytes;
-    const uintptr_t in_addr = reinterpret_cast<uintptr_t>(in.data_ptr());
-    const uintptr_t out_addr = reinterpret_cast<uintptr_t>(out.data_ptr());
-    CHECK_HOST(in_addr % 16 == 0 && out_addr % 16 == 0);
-    CHECK_HOST(
-        in_addr + static_cast<uintptr_t>(in_bytes) <= out_addr ||
-        out_addr + static_cast<uintptr_t>(out_bytes) <= in_addr)
-        << "input and output buffers must not overlap";
-    CHECK_HOST(in_bytes % 16 == 0);
-    const uint32_t shard_vecs = static_cast<uint32_t>(in_bytes / 16);
-    CHECK_HOST(int64_t{shard_vecs} * 16 == in_bytes) << in_bytes;
-
-    ring_simple::HierShardParams params{
-        .input = in.data_ptr(),
-        .output = out.data_ptr(),
-        .shard_vecs = shard_vecs,
-        .half = ring.half,
-        .accel = ring.accel,
-        .pair_ranks = {},
-        .ws = ring.get_workspace(),
-    };
-    uint64_t seen_ranks = 0;
-    for (uint32_t i = 0; i < ring.world_size; ++i) {
-      const int64_t r = pair_ranks[i];
-      CHECK_HOST(r >= 0 && r < static_cast<int64_t>(ring.world_size));
-      const uint64_t bit = uint64_t{1} << r;
-      CHECK_HOST((seen_ranks & bit) == 0) << "duplicate rank in pair_ranks: " << r;
-      seen_ranks |= bit;
-      params.pair_ranks[i] = static_cast<uint8_t>(r);
-    }
+    const auto params =
+        host::distributed::make_hier_shard_params(ring, in, out, in_bytes, out_bytes, in_bytes, pair_ranks);
     const auto stream = LaunchKernel::resolve_device(in.device());
     LaunchKernel(ring.num_rings, ring_simple::kRingSimpleThreads, stream)
         .enable_pdl(kUsePDL)(ring_simple::all_gather_hier_ring_kernel<kCrossSize, kUsePDL>, params);

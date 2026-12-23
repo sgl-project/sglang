@@ -246,8 +246,7 @@ class TestGfx1250HierRingShardGuards(CustomTestCase):
         )
         resolved.resolve_conj = lambda: resolved
         resolved.resolve_neg = lambda: resolved
-        resolved.contiguous = lambda: resolved
-        resolved.clone = lambda: resolved
+        resolved.clone = lambda *, memory_format: resolved
         return SimpleNamespace(
             dtype=dtype,
             device=device,
@@ -259,8 +258,6 @@ class TestGfx1250HierRingShardGuards(CustomTestCase):
             data_ptr=lambda: ptr,
             resolve_conj=lambda: resolved,
             resolve_neg=lambda: resolved,
-            contiguous=lambda: resolved,
-            clone=lambda: resolved,
             copy_=lambda src: copied.append(src),
             _copied=copied,
         )
@@ -270,7 +267,8 @@ class TestGfx1250HierRingShardGuards(CustomTestCase):
         world_size=8, *, disabled=False, has_ring=True, device=torch.device("cuda:0")
     ):
         calls = []
-        comm = object.__new__(_StubCarV2)
+        with patch.object(car_v2, "can_use_custom_all_reduce_v2", return_value=False):
+            comm = _StubCarV2(group=None, device=device)
         comm.disabled = disabled
         comm.world_size = world_size
         comm.device = device
@@ -372,6 +370,11 @@ class TestGfx1250HierRingShardGuards(CustomTestCase):
         self.assertFalse(
             comm.hier_ring_all_gather(
                 self._fake_tensor(256, dtype=torch.int32, ptr=0x20000), inp
+            )
+        )
+        self.assertFalse(
+            comm.hier_ring_all_gather(
+                self._fake_tensor(512, dtype=torch.float32, ptr=0x20000), inp
             )
         )
         self.assertFalse(
