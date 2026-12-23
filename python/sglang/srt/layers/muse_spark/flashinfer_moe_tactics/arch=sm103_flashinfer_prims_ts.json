@@ -2,8 +2,8 @@
   "('flashinfer::prims_ts_bf16_moe', 'PrimsTsBf16MoERunner', ((1, 0), (0,), (1, 8), (0,), (1, 4096), (0,), (0,), (0,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 32), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 1052672), ('dtype_weights', 1052672), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', False), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', False), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 0), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsBf16MoERunner",
     [
-      32,
-      1
+      8,
+      54
     ],
     [
       "cuda_graph_profile_replays",
@@ -15,8 +15,8 @@
   "('flashinfer::prims_ts_bf16_moe', 'PrimsTsBf16MoERunner', ((1, 0), (0,), (1, 8), (0,), (1, 4096), (0,), (0,), (0,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 64), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 1052672), ('dtype_weights', 1052672), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', False), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', False), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 0), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsBf16MoERunner",
     [
-      32,
-      29
+      8,
+      0
     ],
     [
       "cuda_graph_profile_replays",
@@ -28,8 +28,8 @@
   "('flashinfer::prims_ts_bf16_moe', 'PrimsTsBf16MoERunner', ((1024, 0), (0,), (1024, 8), (0,), (1024, 4096), (0,), (0,), (0,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 32), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 1052672), ('dtype_weights', 1052672), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', False), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', False), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 0), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsBf16MoERunner",
     [
-      64,
-      0
+      128,
+      3
     ],
     [
       "cuda_graph_profile_replays",
@@ -68,7 +68,7 @@
     "PrimsTsBf16MoERunner",
     [
       32,
-      31
+      35
     ],
     [
       "cuda_graph_profile_replays",
@@ -80,8 +80,8 @@
   "('flashinfer::prims_ts_bf16_moe', 'PrimsTsBf16MoERunner', ((1280, 0), (0,), (1280, 8), (0,), (1280, 4096), (0,), (0,), (0,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 32), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 1052672), ('dtype_weights', 1052672), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', False), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', False), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 0), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsBf16MoERunner",
     [
-      64,
-      1
+      128,
+      3
     ],
     [
       "cuda_graph_profile_replays",
@@ -94,7 +94,7 @@
     "PrimsTsBf16MoERunner",
     [
       64,
-      1
+      3
     ],
     [
       "cuda_graph_profile_replays",
@@ -107,7 +107,7 @@
     "PrimsTsBf16MoERunner",
     [
       128,
-      1
+      3
     ],
     [
       "cuda_graph_profile_replays",
@@ -119,8 +119,8 @@
   "('flashinfer::prims_ts_bf16_moe', 'PrimsTsBf16MoERunner', ((1536, 0), (0,), (1536, 8), (0,), (1536, 4096), (0,), (0,), (0,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 64), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 1052672), ('dtype_weights', 1052672), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', False), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', False), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 0), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsBf16MoERunner",
     [
-      64,
-      0
+      128,
+      3
     ],
     [
       "cuda_graph_profile_replays",
@@ -132,8 +132,8 @@
   "('flashinfer::prims_ts_bf16_moe', 'PrimsTsBf16MoERunner', ((16, 0), (0,), (16, 8), (0,), (16, 4096), (0,), (0,), (0,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 32), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 1052672), ('dtype_weights', 1052672), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', False), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', False), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 0), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsBf16MoERunner",
     [
-      32,
-      32
+      8,
+      60
     ],
     [
       "cuda_graph_profile_replays",
@@ -145,8 +145,8 @@
   "('flashinfer::prims_ts_bf16_moe', 'PrimsTsBf16MoERunner', ((16, 0), (0,), (16, 8), (0,), (16, 4096), (0,), (0,), (0,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 64), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 1052672), ('dtype_weights', 1052672), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', False), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', False), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 0), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsBf16MoERunner",
     [
-      32,
-      20
+      16,
+      60
     ],
     [
       "cuda_graph_profile_replays",
@@ -159,7 +159,7 @@
     "PrimsTsBf16MoERunner",
     [
       128,
-      2
+      3
     ],
     [
       "cuda_graph_profile_replays",
@@ -172,7 +172,7 @@
     "PrimsTsBf16MoERunner",
     [
       128,
-      1
+      3
     ],
     [
       "cuda_graph_profile_replays",
@@ -184,8 +184,8 @@
   "('flashinfer::prims_ts_bf16_moe', 'PrimsTsBf16MoERunner', ((2, 0), (0,), (2, 8), (0,), (2, 4096), (0,), (0,), (0,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 32), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 1052672), ('dtype_weights', 1052672), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', False), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', False), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 0), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsBf16MoERunner",
     [
-      32,
-      11
+      8,
+      54
     ],
     [
       "cuda_graph_profile_replays",
@@ -197,8 +197,8 @@
   "('flashinfer::prims_ts_bf16_moe', 'PrimsTsBf16MoERunner', ((2, 0), (0,), (2, 8), (0,), (2, 4096), (0,), (0,), (0,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 64), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 1052672), ('dtype_weights', 1052672), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', False), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', False), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 0), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsBf16MoERunner",
     [
-      32,
-      18
+      8,
+      0
     ],
     [
       "cuda_graph_profile_replays",
@@ -211,7 +211,7 @@
     "PrimsTsBf16MoERunner",
     [
       128,
-      2
+      3
     ],
     [
       "cuda_graph_profile_replays",
@@ -237,7 +237,7 @@
     "PrimsTsBf16MoERunner",
     [
       32,
-      35
+      28
     ],
     [
       "cuda_graph_profile_replays",
@@ -314,8 +314,8 @@
   "('flashinfer::prims_ts_bf16_moe', 'PrimsTsBf16MoERunner', ((32, 0), (0,), (32, 8), (0,), (32, 4096), (0,), (0,), (0,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 32), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 1052672), ('dtype_weights', 1052672), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', False), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', False), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 0), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsBf16MoERunner",
     [
-      32,
-      7
+      8,
+      60
     ],
     [
       "cuda_graph_profile_replays",
@@ -327,8 +327,8 @@
   "('flashinfer::prims_ts_bf16_moe', 'PrimsTsBf16MoERunner', ((32, 0), (0,), (32, 8), (0,), (32, 4096), (0,), (0,), (0,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 64), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 1052672), ('dtype_weights', 1052672), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', False), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', False), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 0), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsBf16MoERunner",
     [
-      32,
-      35
+      16,
+      60
     ],
     [
       "cuda_graph_profile_replays",
@@ -354,7 +354,7 @@
     "PrimsTsBf16MoERunner",
     [
       192,
-      2
+      3
     ],
     [
       "cuda_graph_profile_replays",
@@ -366,8 +366,8 @@
   "('flashinfer::prims_ts_bf16_moe', 'PrimsTsBf16MoERunner', ((4, 0), (0,), (4, 8), (0,), (4, 4096), (0,), (0,), (0,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 32), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 1052672), ('dtype_weights', 1052672), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', False), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', False), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 0), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsBf16MoERunner",
     [
-      32,
-      35
+      8,
+      60
     ],
     [
       "cuda_graph_profile_replays",
@@ -379,8 +379,8 @@
   "('flashinfer::prims_ts_bf16_moe', 'PrimsTsBf16MoERunner', ((4, 0), (0,), (4, 8), (0,), (4, 4096), (0,), (0,), (0,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 64), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 1052672), ('dtype_weights', 1052672), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', False), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', False), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 0), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsBf16MoERunner",
     [
-      32,
-      1
+      8,
+      61
     ],
     [
       "cuda_graph_profile_replays",
@@ -406,7 +406,7 @@
     "PrimsTsBf16MoERunner",
     [
       192,
-      0
+      3
     ],
     [
       "cuda_graph_profile_replays",
@@ -419,7 +419,7 @@
     "PrimsTsBf16MoERunner",
     [
       64,
-      2
+      3
     ],
     [
       "cuda_graph_profile_replays",
@@ -432,7 +432,7 @@
     "PrimsTsBf16MoERunner",
     [
       32,
-      23
+      28
     ],
     [
       "cuda_graph_profile_replays",
@@ -444,8 +444,8 @@
   "('flashinfer::prims_ts_bf16_moe', 'PrimsTsBf16MoERunner', ((64, 0), (0,), (64, 8), (0,), (64, 4096), (0,), (0,), (0,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 32), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 1052672), ('dtype_weights', 1052672), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', False), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', False), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 0), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsBf16MoERunner",
     [
-      32,
-      29
+      8,
+      60
     ],
     [
       "cuda_graph_profile_replays",
@@ -457,8 +457,8 @@
   "('flashinfer::prims_ts_bf16_moe', 'PrimsTsBf16MoERunner', ((64, 0), (0,), (64, 8), (0,), (64, 4096), (0,), (0,), (0,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 64), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 1052672), ('dtype_weights', 1052672), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', False), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', False), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 0), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsBf16MoERunner",
     [
-      32,
-      27
+      16,
+      54
     ],
     [
       "cuda_graph_profile_replays",
@@ -470,8 +470,8 @@
   "('flashinfer::prims_ts_bf16_moe', 'PrimsTsBf16MoERunner', ((768, 0), (0,), (768, 8), (0,), (768, 4096), (0,), (0,), (0,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 32), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 1052672), ('dtype_weights', 1052672), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', False), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', False), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 0), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsBf16MoERunner",
     [
-      128,
-      2
+      64,
+      3
     ],
     [
       "cuda_graph_profile_replays",
@@ -484,7 +484,7 @@
     "PrimsTsBf16MoERunner",
     [
       64,
-      1
+      3
     ],
     [
       "cuda_graph_profile_replays",
@@ -496,8 +496,8 @@
   "('flashinfer::prims_ts_bf16_moe', 'PrimsTsBf16MoERunner', ((8, 0), (0,), (8, 8), (0,), (8, 4096), (0,), (0,), (0,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 32), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 1052672), ('dtype_weights', 1052672), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', False), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', False), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 0), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsBf16MoERunner",
     [
-      32,
-      7
+      8,
+      60
     ],
     [
       "cuda_graph_profile_replays",
@@ -509,8 +509,8 @@
   "('flashinfer::prims_ts_bf16_moe', 'PrimsTsBf16MoERunner', ((8, 0), (0,), (8, 8), (0,), (8, 4096), (0,), (0,), (0,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 64), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 1052672), ('dtype_weights', 1052672), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', False), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', False), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 0), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsBf16MoERunner",
     [
-      32,
-      26
+      8,
+      60
     ],
     [
       "cuda_graph_profile_replays",
@@ -523,7 +523,7 @@
     "PrimsTsBf16MoERunner",
     [
       192,
-      2
+      3
     ],
     [
       "cuda_graph_profile_replays",
@@ -548,8 +548,8 @@
   "('flashinfer::prims_ts_fp4_block_scale_moe', 'PrimsTsNvfp4MoERunner', ((1, 0), (0,), (1, 8), (0,), (1, 2048), (1, 256), (0,), (0,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 32), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 17826818), ('dtype_weights', 17826818), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', False), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', False), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 1), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsNvfp4MoERunner",
     [
-      16,
-      28
+      8,
+      0
     ],
     [
       "cuda_graph_profile_replays",
@@ -562,7 +562,7 @@
     "PrimsTsNvfp4MoERunner",
     [
       8,
-      56
+      63
     ],
     [
       "cuda_graph_profile_replays",
@@ -575,7 +575,7 @@
     "PrimsTsNvfp4MoERunner",
     [
       8,
-      73
+      54
     ],
     [
       "cuda_graph_profile_replays",
@@ -587,8 +587,8 @@
   "('flashinfer::prims_ts_fp4_block_scale_moe', 'PrimsTsNvfp4MoERunner', ((1, 0), (0,), (1, 8), (0,), (1, 2048), (1, 256), (0,), (1,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 64), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 17826818), ('dtype_weights', 17826818), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', True), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', True), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 1), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsNvfp4MoERunner",
     [
-      16,
-      50
+      8,
+      54
     ],
     [
       "cuda_graph_profile_replays",
@@ -600,8 +600,8 @@
   "('flashinfer::prims_ts_fp4_block_scale_moe', 'PrimsTsNvfp4MoERunner', ((1024, 0), (0,), (1024, 8), (0,), (1024, 2048), (1024, 256), (0,), (0,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 32), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 17826818), ('dtype_weights', 17826818), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', False), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', False), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 1), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsNvfp4MoERunner",
     [
-      128,
-      3
+      64,
+      12
     ],
     [
       "cuda_graph_profile_replays",
@@ -613,8 +613,8 @@
   "('flashinfer::prims_ts_fp4_block_scale_moe', 'PrimsTsNvfp4MoERunner', ((1024, 0), (0,), (1024, 8), (0,), (1024, 2048), (1024, 256), (0,), (0,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 64), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 17826818), ('dtype_weights', 17826818), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', False), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', False), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 1), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsNvfp4MoERunner",
     [
-      128,
-      6
+      64,
+      12
     ],
     [
       "cuda_graph_profile_replays",
@@ -626,8 +626,8 @@
   "('flashinfer::prims_ts_fp4_block_scale_moe', 'PrimsTsNvfp4MoERunner', ((1024, 0), (0,), (1024, 8), (0,), (1024, 2048), (1024, 256), (0,), (1024,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 32), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 17826818), ('dtype_weights', 17826818), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', True), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', True), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 1), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsNvfp4MoERunner",
     [
-      128,
-      1
+      64,
+      14
     ],
     [
       "cuda_graph_profile_replays",
@@ -639,8 +639,8 @@
   "('flashinfer::prims_ts_fp4_block_scale_moe', 'PrimsTsNvfp4MoERunner', ((1024, 0), (0,), (1024, 8), (0,), (1024, 2048), (1024, 256), (0,), (1024,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 64), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 17826818), ('dtype_weights', 17826818), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', True), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', True), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 1), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsNvfp4MoERunner",
     [
-      128,
-      2
+      64,
+      12
     ],
     [
       "cuda_graph_profile_replays",
@@ -653,7 +653,7 @@
     "PrimsTsNvfp4MoERunner",
     [
       16,
-      26
+      60
     ],
     [
       "cuda_graph_profile_replays",
@@ -665,8 +665,8 @@
   "('flashinfer::prims_ts_fp4_block_scale_moe', 'PrimsTsNvfp4MoERunner', ((128, 0), (0,), (128, 8), (0,), (128, 2048), (128, 256), (0,), (0,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 64), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 17826818), ('dtype_weights', 17826818), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', False), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', False), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 1), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsNvfp4MoERunner",
     [
-      16,
-      37
+      32,
+      111
     ],
     [
       "cuda_graph_profile_replays",
@@ -679,7 +679,7 @@
     "PrimsTsNvfp4MoERunner",
     [
       16,
-      28
+      60
     ],
     [
       "cuda_graph_profile_replays",
@@ -691,8 +691,8 @@
   "('flashinfer::prims_ts_fp4_block_scale_moe', 'PrimsTsNvfp4MoERunner', ((128, 0), (0,), (128, 8), (0,), (128, 2048), (128, 256), (0,), (128,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 64), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 17826818), ('dtype_weights', 17826818), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', True), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', True), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 1), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsNvfp4MoERunner",
     [
-      8,
-      24
+      32,
+      93
     ],
     [
       "cuda_graph_profile_replays",
@@ -704,8 +704,8 @@
   "('flashinfer::prims_ts_fp4_block_scale_moe', 'PrimsTsNvfp4MoERunner', ((1280, 0), (0,), (1280, 8), (0,), (1280, 2048), (1280, 256), (0,), (0,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 32), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 17826818), ('dtype_weights', 17826818), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', False), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', False), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 1), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsNvfp4MoERunner",
     [
-      128,
-      3
+      64,
+      14
     ],
     [
       "cuda_graph_profile_replays",
@@ -718,7 +718,7 @@
     "PrimsTsNvfp4MoERunner",
     [
       128,
-      3
+      1
     ],
     [
       "cuda_graph_profile_replays",
@@ -730,8 +730,8 @@
   "('flashinfer::prims_ts_fp4_block_scale_moe', 'PrimsTsNvfp4MoERunner', ((1280, 0), (0,), (1280, 8), (0,), (1280, 2048), (1280, 256), (0,), (1280,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 32), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 17826818), ('dtype_weights', 17826818), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', True), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', True), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 1), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsNvfp4MoERunner",
     [
-      128,
-      1
+      64,
+      14
     ],
     [
       "cuda_graph_profile_replays",
@@ -744,7 +744,7 @@
     "PrimsTsNvfp4MoERunner",
     [
       64,
-      18
+      12
     ],
     [
       "cuda_graph_profile_replays",
@@ -782,8 +782,8 @@
   "('flashinfer::prims_ts_fp4_block_scale_moe', 'PrimsTsNvfp4MoERunner', ((1536, 0), (0,), (1536, 8), (0,), (1536, 2048), (1536, 256), (0,), (1536,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 32), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 17826818), ('dtype_weights', 17826818), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', True), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', True), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 1), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsNvfp4MoERunner",
     [
-      128,
-      3
+      64,
+      12
     ],
     [
       "cuda_graph_profile_replays",
@@ -796,7 +796,7 @@
     "PrimsTsNvfp4MoERunner",
     [
       64,
-      11
+      12
     ],
     [
       "cuda_graph_profile_replays",
@@ -809,7 +809,7 @@
     "PrimsTsNvfp4MoERunner",
     [
       16,
-      9
+      61
     ],
     [
       "cuda_graph_profile_replays",
@@ -821,8 +821,8 @@
   "('flashinfer::prims_ts_fp4_block_scale_moe', 'PrimsTsNvfp4MoERunner', ((16, 0), (0,), (16, 8), (0,), (16, 2048), (16, 256), (0,), (0,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 64), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 17826818), ('dtype_weights', 17826818), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', False), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', False), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 1), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsNvfp4MoERunner",
     [
-      16,
-      38
+      8,
+      42
     ],
     [
       "cuda_graph_profile_replays",
@@ -834,8 +834,8 @@
   "('flashinfer::prims_ts_fp4_block_scale_moe', 'PrimsTsNvfp4MoERunner', ((16, 0), (0,), (16, 8), (0,), (16, 2048), (16, 256), (0,), (16,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 32), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 17826818), ('dtype_weights', 17826818), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', True), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', True), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 1), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsNvfp4MoERunner",
     [
-      16,
-      77
+      8,
+      60
     ],
     [
       "cuda_graph_profile_replays",
@@ -847,8 +847,8 @@
   "('flashinfer::prims_ts_fp4_block_scale_moe', 'PrimsTsNvfp4MoERunner', ((16, 0), (0,), (16, 8), (0,), (16, 2048), (16, 256), (0,), (16,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 64), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 17826818), ('dtype_weights', 17826818), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', True), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', True), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 1), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsNvfp4MoERunner",
     [
-      16,
-      34
+      8,
+      69
     ],
     [
       "cuda_graph_profile_replays",
@@ -861,7 +861,7 @@
     "PrimsTsNvfp4MoERunner",
     [
       128,
-      6
+      7
     ],
     [
       "cuda_graph_profile_replays",
@@ -874,7 +874,7 @@
     "PrimsTsNvfp4MoERunner",
     [
       128,
-      1
+      6
     ],
     [
       "cuda_graph_profile_replays",
@@ -886,8 +886,8 @@
   "('flashinfer::prims_ts_fp4_block_scale_moe', 'PrimsTsNvfp4MoERunner', ((1792, 0), (0,), (1792, 8), (0,), (1792, 2048), (1792, 256), (0,), (1792,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 32), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 17826818), ('dtype_weights', 17826818), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', True), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', True), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 1), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsNvfp4MoERunner",
     [
-      128,
-      1
+      64,
+      12
     ],
     [
       "cuda_graph_profile_replays",
@@ -900,7 +900,7 @@
     "PrimsTsNvfp4MoERunner",
     [
       64,
-      0
+      12
     ],
     [
       "cuda_graph_profile_replays",
@@ -912,8 +912,8 @@
   "('flashinfer::prims_ts_fp4_block_scale_moe', 'PrimsTsNvfp4MoERunner', ((2, 0), (0,), (2, 8), (0,), (2, 2048), (2, 256), (0,), (0,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 32), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 17826818), ('dtype_weights', 17826818), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', False), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', False), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 1), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsNvfp4MoERunner",
     [
-      16,
-      4
+      8,
+      72
     ],
     [
       "cuda_graph_profile_replays",
@@ -925,8 +925,8 @@
   "('flashinfer::prims_ts_fp4_block_scale_moe', 'PrimsTsNvfp4MoERunner', ((2, 0), (0,), (2, 8), (0,), (2, 2048), (2, 256), (0,), (0,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 64), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 17826818), ('dtype_weights', 17826818), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', False), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', False), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 1), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsNvfp4MoERunner",
     [
-      16,
-      35
+      8,
+      42
     ],
     [
       "cuda_graph_profile_replays",
@@ -939,7 +939,7 @@
     "PrimsTsNvfp4MoERunner",
     [
       8,
-      79
+      54
     ],
     [
       "cuda_graph_profile_replays",
@@ -952,7 +952,7 @@
     "PrimsTsNvfp4MoERunner",
     [
       8,
-      26
+      60
     ],
     [
       "cuda_graph_profile_replays",
@@ -965,7 +965,7 @@
     "PrimsTsNvfp4MoERunner",
     [
       128,
-      1
+      3
     ],
     [
       "cuda_graph_profile_replays",
@@ -990,8 +990,8 @@
   "('flashinfer::prims_ts_fp4_block_scale_moe', 'PrimsTsNvfp4MoERunner', ((2048, 0), (0,), (2048, 8), (0,), (2048, 2048), (2048, 256), (0,), (2048,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 32), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 17826818), ('dtype_weights', 17826818), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', True), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', True), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 1), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsNvfp4MoERunner",
     [
-      128,
-      2
+      64,
+      12
     ],
     [
       "cuda_graph_profile_replays",
@@ -1003,8 +1003,8 @@
   "('flashinfer::prims_ts_fp4_block_scale_moe', 'PrimsTsNvfp4MoERunner', ((2048, 0), (0,), (2048, 8), (0,), (2048, 2048), (2048, 256), (0,), (2048,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 64), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 17826818), ('dtype_weights', 17826818), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', True), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', True), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 1), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsNvfp4MoERunner",
     [
-      128,
-      3
+      64,
+      12
     ],
     [
       "cuda_graph_profile_replays",
@@ -1016,8 +1016,8 @@
   "('flashinfer::prims_ts_fp4_block_scale_moe', 'PrimsTsNvfp4MoERunner', ((256, 0), (0,), (256, 8), (0,), (256, 2048), (256, 256), (0,), (0,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 32), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 17826818), ('dtype_weights', 17826818), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', False), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', False), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 1), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsNvfp4MoERunner",
     [
-      16,
-      49
+      32,
+      108
     ],
     [
       "cuda_graph_profile_replays",
@@ -1029,8 +1029,8 @@
   "('flashinfer::prims_ts_fp4_block_scale_moe', 'PrimsTsNvfp4MoERunner', ((256, 0), (0,), (256, 8), (0,), (256, 2048), (256, 256), (0,), (0,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 64), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 17826818), ('dtype_weights', 17826818), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', False), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', False), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 1), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsNvfp4MoERunner",
     [
-      16,
-      54
+      32,
+      73
     ],
     [
       "cuda_graph_profile_replays",
@@ -1042,8 +1042,8 @@
   "('flashinfer::prims_ts_fp4_block_scale_moe', 'PrimsTsNvfp4MoERunner', ((256, 0), (0,), (256, 8), (0,), (256, 2048), (256, 256), (0,), (256,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 32), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 17826818), ('dtype_weights', 17826818), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', True), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', True), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 1), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsNvfp4MoERunner",
     [
-      16,
-      77
+      32,
+      97
     ],
     [
       "cuda_graph_profile_replays",
@@ -1055,8 +1055,8 @@
   "('flashinfer::prims_ts_fp4_block_scale_moe', 'PrimsTsNvfp4MoERunner', ((256, 0), (0,), (256, 8), (0,), (256, 2048), (256, 256), (0,), (256,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 64), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 17826818), ('dtype_weights', 17826818), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', True), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', True), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 1), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsNvfp4MoERunner",
     [
-      16,
-      79
+      32,
+      92
     ],
     [
       "cuda_graph_profile_replays",
@@ -1068,8 +1068,8 @@
   "('flashinfer::prims_ts_fp4_block_scale_moe', 'PrimsTsNvfp4MoERunner', ((2560, 0), (0,), (2560, 8), (0,), (2560, 2048), (2560, 256), (0,), (0,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 32), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 17826818), ('dtype_weights', 17826818), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', False), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', False), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 1), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsNvfp4MoERunner",
     [
-      64,
-      5
+      128,
+      3
     ],
     [
       "cuda_graph_profile_replays",
@@ -1094,8 +1094,8 @@
   "('flashinfer::prims_ts_fp4_block_scale_moe', 'PrimsTsNvfp4MoERunner', ((2560, 0), (0,), (2560, 8), (0,), (2560, 2048), (2560, 256), (0,), (2560,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 32), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 17826818), ('dtype_weights', 17826818), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', True), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', True), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 1), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsNvfp4MoERunner",
     [
-      128,
-      1
+      64,
+      12
     ],
     [
       "cuda_graph_profile_replays",
@@ -1107,8 +1107,8 @@
   "('flashinfer::prims_ts_fp4_block_scale_moe', 'PrimsTsNvfp4MoERunner', ((2560, 0), (0,), (2560, 8), (0,), (2560, 2048), (2560, 256), (0,), (2560,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 64), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 17826818), ('dtype_weights', 17826818), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', True), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', True), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 1), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsNvfp4MoERunner",
     [
-      128,
-      3
+      64,
+      12
     ],
     [
       "cuda_graph_profile_replays",
@@ -1121,7 +1121,7 @@
     "PrimsTsNvfp4MoERunner",
     [
       128,
-      1
+      3
     ],
     [
       "cuda_graph_profile_replays",
@@ -1134,7 +1134,7 @@
     "PrimsTsNvfp4MoERunner",
     [
       128,
-      6
+      3
     ],
     [
       "cuda_graph_profile_replays",
@@ -1146,8 +1146,8 @@
   "('flashinfer::prims_ts_fp4_block_scale_moe', 'PrimsTsNvfp4MoERunner', ((3072, 0), (0,), (3072, 8), (0,), (3072, 2048), (3072, 256), (0,), (3072,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 32), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 17826818), ('dtype_weights', 17826818), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', True), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', True), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 1), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsNvfp4MoERunner",
     [
-      128,
-      0
+      64,
+      17
     ],
     [
       "cuda_graph_profile_replays",
@@ -1159,8 +1159,8 @@
   "('flashinfer::prims_ts_fp4_block_scale_moe', 'PrimsTsNvfp4MoERunner', ((3072, 0), (0,), (3072, 8), (0,), (3072, 2048), (3072, 256), (0,), (3072,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 64), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 17826818), ('dtype_weights', 17826818), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', True), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', True), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 1), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsNvfp4MoERunner",
     [
-      128,
-      0
+      64,
+      17
     ],
     [
       "cuda_graph_profile_replays",
@@ -1172,8 +1172,8 @@
   "('flashinfer::prims_ts_fp4_block_scale_moe', 'PrimsTsNvfp4MoERunner', ((32, 0), (0,), (32, 8), (0,), (32, 2048), (32, 256), (0,), (0,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 32), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 17826818), ('dtype_weights', 17826818), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', False), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', False), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 1), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsNvfp4MoERunner",
     [
-      16,
-      24
+      8,
+      69
     ],
     [
       "cuda_graph_profile_replays",
@@ -1186,7 +1186,7 @@
     "PrimsTsNvfp4MoERunner",
     [
       16,
-      29
+      60
     ],
     [
       "cuda_graph_profile_replays",
@@ -1198,8 +1198,8 @@
   "('flashinfer::prims_ts_fp4_block_scale_moe', 'PrimsTsNvfp4MoERunner', ((32, 0), (0,), (32, 8), (0,), (32, 2048), (32, 256), (0,), (32,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 32), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 17826818), ('dtype_weights', 17826818), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', True), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', True), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 1), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsNvfp4MoERunner",
     [
-      16,
-      28
+      8,
+      69
     ],
     [
       "cuda_graph_profile_replays",
@@ -1211,8 +1211,8 @@
   "('flashinfer::prims_ts_fp4_block_scale_moe', 'PrimsTsNvfp4MoERunner', ((32, 0), (0,), (32, 8), (0,), (32, 2048), (32, 256), (0,), (32,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 64), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 17826818), ('dtype_weights', 17826818), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', True), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', True), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 1), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsNvfp4MoERunner",
     [
-      8,
-      48
+      16,
+      60
     ],
     [
       "cuda_graph_profile_replays",
@@ -1225,7 +1225,7 @@
     "PrimsTsNvfp4MoERunner",
     [
       128,
-      7
+      1
     ],
     [
       "cuda_graph_profile_replays",
@@ -1238,7 +1238,7 @@
     "PrimsTsNvfp4MoERunner",
     [
       128,
-      7
+      1
     ],
     [
       "cuda_graph_profile_replays",
@@ -1250,8 +1250,8 @@
   "('flashinfer::prims_ts_fp4_block_scale_moe', 'PrimsTsNvfp4MoERunner', ((3584, 0), (0,), (3584, 8), (0,), (3584, 2048), (3584, 256), (0,), (3584,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 32), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 17826818), ('dtype_weights', 17826818), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', True), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', True), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 1), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsNvfp4MoERunner",
     [
-      128,
-      0
+      64,
+      17
     ],
     [
       "cuda_graph_profile_replays",
@@ -1263,8 +1263,8 @@
   "('flashinfer::prims_ts_fp4_block_scale_moe', 'PrimsTsNvfp4MoERunner', ((3584, 0), (0,), (3584, 8), (0,), (3584, 2048), (3584, 256), (0,), (3584,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 64), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 17826818), ('dtype_weights', 17826818), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', True), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', True), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 1), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsNvfp4MoERunner",
     [
-      128,
-      1
+      64,
+      17
     ],
     [
       "cuda_graph_profile_replays",
@@ -1276,8 +1276,8 @@
   "('flashinfer::prims_ts_fp4_block_scale_moe', 'PrimsTsNvfp4MoERunner', ((4, 0), (0,), (4, 8), (0,), (4, 2048), (4, 256), (0,), (0,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 32), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 17826818), ('dtype_weights', 17826818), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', False), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', False), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 1), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsNvfp4MoERunner",
     [
-      16,
-      29
+      8,
+      42
     ],
     [
       "cuda_graph_profile_replays",
@@ -1290,7 +1290,7 @@
     "PrimsTsNvfp4MoERunner",
     [
       16,
-      77
+      60
     ],
     [
       "cuda_graph_profile_replays",
@@ -1303,7 +1303,7 @@
     "PrimsTsNvfp4MoERunner",
     [
       8,
-      28
+      60
     ],
     [
       "cuda_graph_profile_replays",
@@ -1316,7 +1316,7 @@
     "PrimsTsNvfp4MoERunner",
     [
       8,
-      74
+      60
     ],
     [
       "cuda_graph_profile_replays",
@@ -1329,7 +1329,7 @@
     "PrimsTsNvfp4MoERunner",
     [
       128,
-      7
+      1
     ],
     [
       "cuda_graph_profile_replays",
@@ -1342,7 +1342,7 @@
     "PrimsTsNvfp4MoERunner",
     [
       128,
-      3
+      1
     ],
     [
       "cuda_graph_profile_replays",
@@ -1354,8 +1354,8 @@
   "('flashinfer::prims_ts_fp4_block_scale_moe', 'PrimsTsNvfp4MoERunner', ((4096, 0), (0,), (4096, 8), (0,), (4096, 2048), (4096, 256), (0,), (4096,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 32), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 17826818), ('dtype_weights', 17826818), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', True), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', True), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 1), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsNvfp4MoERunner",
     [
-      256,
-      1
+      64,
+      17
     ],
     [
       "cuda_graph_profile_replays",
@@ -1367,8 +1367,8 @@
   "('flashinfer::prims_ts_fp4_block_scale_moe', 'PrimsTsNvfp4MoERunner', ((4096, 0), (0,), (4096, 8), (0,), (4096, 2048), (4096, 256), (0,), (4096,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 64), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 17826818), ('dtype_weights', 17826818), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', True), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', True), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 1), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsNvfp4MoERunner",
     [
-      128,
-      3
+      64,
+      17
     ],
     [
       "cuda_graph_profile_replays",
@@ -1381,7 +1381,7 @@
     "PrimsTsNvfp4MoERunner",
     [
       64,
-      1
+      14
     ],
     [
       "cuda_graph_profile_replays",
@@ -1394,7 +1394,7 @@
     "PrimsTsNvfp4MoERunner",
     [
       64,
-      8
+      14
     ],
     [
       "cuda_graph_profile_replays",
@@ -1407,7 +1407,7 @@
     "PrimsTsNvfp4MoERunner",
     [
       64,
-      3
+      14
     ],
     [
       "cuda_graph_profile_replays",
@@ -1420,7 +1420,7 @@
     "PrimsTsNvfp4MoERunner",
     [
       64,
-      9
+      14
     ],
     [
       "cuda_graph_profile_replays",
@@ -1432,8 +1432,8 @@
   "('flashinfer::prims_ts_fp4_block_scale_moe', 'PrimsTsNvfp4MoERunner', ((64, 0), (0,), (64, 8), (0,), (64, 2048), (64, 256), (0,), (0,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 32), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 17826818), ('dtype_weights', 17826818), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', False), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', False), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 1), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsNvfp4MoERunner",
     [
-      8,
-      57
+      16,
+      60
     ],
     [
       "cuda_graph_profile_replays",
@@ -1445,8 +1445,8 @@
   "('flashinfer::prims_ts_fp4_block_scale_moe', 'PrimsTsNvfp4MoERunner', ((64, 0), (0,), (64, 8), (0,), (64, 2048), (64, 256), (0,), (0,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 64), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 17826818), ('dtype_weights', 17826818), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', False), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', False), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 1), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsNvfp4MoERunner",
     [
-      16,
-      29
+      8,
+      42
     ],
     [
       "cuda_graph_profile_replays",
@@ -1458,8 +1458,8 @@
   "('flashinfer::prims_ts_fp4_block_scale_moe', 'PrimsTsNvfp4MoERunner', ((64, 0), (0,), (64, 8), (0,), (64, 2048), (64, 256), (0,), (64,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 32), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 17826818), ('dtype_weights', 17826818), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', True), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', True), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 1), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsNvfp4MoERunner",
     [
-      8,
-      32
+      16,
+      60
     ],
     [
       "cuda_graph_profile_replays",
@@ -1472,7 +1472,7 @@
     "PrimsTsNvfp4MoERunner",
     [
       8,
-      29
+      69
     ],
     [
       "cuda_graph_profile_replays",
@@ -1485,7 +1485,7 @@
     "PrimsTsNvfp4MoERunner",
     [
       64,
-      3
+      12
     ],
     [
       "cuda_graph_profile_replays",
@@ -1497,8 +1497,8 @@
   "('flashinfer::prims_ts_fp4_block_scale_moe', 'PrimsTsNvfp4MoERunner', ((768, 0), (0,), (768, 8), (0,), (768, 2048), (768, 256), (0,), (0,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 64), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 17826818), ('dtype_weights', 17826818), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', False), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', False), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 1), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsNvfp4MoERunner",
     [
-      128,
-      3
+      64,
+      12
     ],
     [
       "cuda_graph_profile_replays",
@@ -1510,8 +1510,8 @@
   "('flashinfer::prims_ts_fp4_block_scale_moe', 'PrimsTsNvfp4MoERunner', ((768, 0), (0,), (768, 8), (0,), (768, 2048), (768, 256), (0,), (768,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 32), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 17826818), ('dtype_weights', 17826818), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', True), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', True), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 1), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsNvfp4MoERunner",
     [
-      128,
-      2
+      64,
+      12
     ],
     [
       "cuda_graph_profile_replays",
@@ -1524,7 +1524,7 @@
     "PrimsTsNvfp4MoERunner",
     [
       64,
-      6
+      12
     ],
     [
       "cuda_graph_profile_replays",
@@ -1536,8 +1536,8 @@
   "('flashinfer::prims_ts_fp4_block_scale_moe', 'PrimsTsNvfp4MoERunner', ((8, 0), (0,), (8, 8), (0,), (8, 2048), (8, 256), (0,), (0,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 32), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 17826818), ('dtype_weights', 17826818), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', False), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', False), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 1), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsNvfp4MoERunner",
     [
-      16,
-      28
+      8,
+      69
     ],
     [
       "cuda_graph_profile_replays",
@@ -1549,8 +1549,8 @@
   "('flashinfer::prims_ts_fp4_block_scale_moe', 'PrimsTsNvfp4MoERunner', ((8, 0), (0,), (8, 8), (0,), (8, 2048), (8, 256), (0,), (0,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 64), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 17826818), ('dtype_weights', 17826818), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', False), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', False), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 1), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsNvfp4MoERunner",
     [
-      16,
-      27
+      8,
+      42
     ],
     [
       "cuda_graph_profile_replays",
@@ -1563,7 +1563,7 @@
     "PrimsTsNvfp4MoERunner",
     [
       8,
-      31
+      69
     ],
     [
       "cuda_graph_profile_replays",
@@ -1575,8 +1575,8 @@
   "('flashinfer::prims_ts_fp4_block_scale_moe', 'PrimsTsNvfp4MoERunner', ((8, 0), (0,), (8, 8), (0,), (8, 2048), (8, 256), (0,), (8,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 64), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 17826818), ('dtype_weights', 17826818), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', True), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', True), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 1), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsNvfp4MoERunner",
     [
-      16,
-      54
+      8,
+      69
     ],
     [
       "cuda_graph_profile_replays",
@@ -1588,8 +1588,8 @@
   "('flashinfer::prims_ts_fp4_block_scale_moe', 'PrimsTsNvfp4MoERunner', ((8192, 0), (0,), (8192, 8), (0,), (8192, 2048), (8192, 256), (0,), (0,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 32), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 17826818), ('dtype_weights', 17826818), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', False), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', False), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 1), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsNvfp4MoERunner",
     [
-      256,
-      3
+      128,
+      1
     ],
     [
       "cuda_graph_profile_replays",
@@ -1601,8 +1601,8 @@
   "('flashinfer::prims_ts_fp4_block_scale_moe', 'PrimsTsNvfp4MoERunner', ((8192, 0), (0,), (8192, 8), (0,), (8192, 2048), (8192, 256), (0,), (0,)), (('prims_ts_moe_config_version', 11), ('top_k', 8), ('num_local_experts', 64), ('num_experts', 256), ('hidden_size', 4096), ('intermediate_size', 4096), ('dtype_act', 17826818), ('dtype_weights', 17826818), ('fp8_quantization_type', 0), ('activation_type', 3), ('weight_layout', 0), ('use_per_token_scaling', False), ('partition_strategy', ''), ('partition_topology', ()), ('partition_fc1_layout', None), ('partition_fc2_layout', None), ('per_token_scale', False), ('gemm1_lora_delta', False), ('routing_logits', False), ('expert_weights', True), ('enable_pdl', True), ('gemm1_bias', False), ('gemm2_bias', False), ('gemm1_alpha', False), ('gemm1_beta', False), ('gemm1_clamp_limit', False), ('num_fused_shared_experts', 0), ('routing_input_mode', 1), ('use_routing_scales_on_input', False), ('fc1_per_channel_weight_scale', False), ('fc2_per_channel_weight_scale', False), ('per_token_sf_dtype', 1)))": [
     "PrimsTsNvfp4MoERunner",
     [
-      256,
-      3
+      128,
+      1
     ],
     [
       "cuda_graph_profile_replays",
@@ -1615,7 +1615,7 @@
     "PrimsTsNvfp4MoERunner",
     [
       256,
-      2
+      3
     ],
     [
       "cuda_graph_profile_replays",
@@ -1628,7 +1628,7 @@
     "PrimsTsNvfp4MoERunner",
     [
       256,
-      1
+      2
     ],
     [
       "cuda_graph_profile_replays",
