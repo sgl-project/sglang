@@ -53,6 +53,8 @@ class LogprobResult:
     token_ids_logprobs_val: Optional[List] = None
     token_ids_logprobs_idx: Optional[List] = None
     input_copy_done: Optional[torch.cuda.Event] = None
+    # Per sequence, additional columns over the same prompt positions as the top-k.
+    input_logprob_columns: Optional[List[dict[str, List[torch.Tensor]]]] = None
 
     def write_input_to(self, logits_output: LogitsProcessorOutput) -> None:
         if self.token_logprobs is not None:
@@ -61,6 +63,7 @@ class LogprobResult:
             logits_output.input_top_logprobs_val = self.top_logprobs_val
             logits_output.input_top_logprobs_idx = self.top_logprobs_idx
             logits_output.input_top_logprobs_weights = self.top_logprobs_weights
+            logits_output.input_logprob_columns = self.input_logprob_columns
         if self.token_ids_logprobs_val is not None:
             logits_output.input_token_ids_logprobs_val = self.token_ids_logprobs_val
             logits_output.input_token_ids_logprobs_idx = self.token_ids_logprobs_idx
@@ -622,11 +625,17 @@ class InputLogprobProcessor:
 
         borrow_logprob_memory = False
         if pruned_states.is_cuda:
-            borrow_logprob_memory = self._can_borrow_logprob_memory(
-                chunk_size=chunk_size,
-                borrow_logits=not skip_chunking_for_dp_attn,
-                lm_head_scratch_bytes=lm_head_scratch_bytes,
-            )
+            selectors = logits_metadata.input_candidate_selectors
+            if selectors and any(self.keeps_input_topk(s) for s in selectors):
+                # Supplemental kernels own additional workspace outside the stock fit
+                # estimate. A zero local capacity keeps all peers on the ordinary pool.
+                borrow_logprob_memory = self._logprob_chunk_fits(0, chunk_size)
+            else:
+                borrow_logprob_memory = self._can_borrow_logprob_memory(
+                    chunk_size=chunk_size,
+                    borrow_logits=not skip_chunking_for_dp_attn,
+                    lm_head_scratch_bytes=lm_head_scratch_bytes,
+                )
 
         return self._forward_by_chunk(
             pruned_states,
@@ -677,6 +686,9 @@ class InputLogprobProcessor:
             max(0, free_run - _GRAPH_POOL_BORROW_SLACK_BYTES - scratch_bytes)
             // bytes_per_row
         )
+        return self._logprob_chunk_fits(fit_rows, chunk_size)
+
+    def _logprob_chunk_fits(self, fit_rows: int, chunk_size: int) -> bool:
         if self.chunking_group is not None:
             capacity = torch.tensor(fit_rows, dtype=torch.int64, device="cpu")
             torch.distributed.all_reduce(
@@ -721,6 +733,15 @@ class InputLogprobProcessor:
             f"got {selector!r}"
         )
 
+    def keeps_input_topk(self, selector: Any) -> bool:
+        """Whether a selector requests extra columns alongside the ordinary exact head."""
+        return False
+
+    def input_candidate_columns(
+        self, selector, logits, head_ids, first_position, log_normalizer
+    ) -> dict[str, torch.Tensor]:
+        raise NotImplementedError(f"Unsupported input logprob columns: {selector!r}")
+
     def _select_chunk_candidates(
         self,
         logprobs: torch.Tensor,
@@ -732,6 +753,7 @@ class InputLogprobProcessor:
         precomputed_topk: Optional[Tuple[torch.Tensor, torch.Tensor]],
         weight_spans: List[List[torch.Tensor]],
         copy_to_pinned_cpu: bool,
+        column_spans: Optional[List[dict[str, List[torch.Tensor]]]] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """The (values, token ids) of a chunk's rows, as wide as the largest
         top_logprobs_num of the requests of ``chunk_slice``: the
@@ -769,6 +791,19 @@ class InputLogprobProcessor:
                 + done
                 + 1
             )
+            if self.keeps_input_topk(selectors[n]):
+                assert column_spans is not None
+                columns = self.input_candidate_columns(
+                    selectors[n],
+                    logprobs[lo:hi],
+                    indices[lo:hi, :k],
+                    first_position,
+                    row_normalizer,
+                )
+                for name, tensor in columns.items():
+                    span = async_d2h(tensor) if copy_to_pinned_cpu else tensor.cpu()
+                    column_spans[n].setdefault(name, []).append(span)
+                continue
             row_values, row_indices, row_weights = self.select_input_candidates(
                 selectors[n],
                 logprobs[lo:hi],
@@ -823,11 +858,15 @@ class InputLogprobProcessor:
         selectors = logits_metadata.input_candidate_selectors
         plain_top_k_nums = logits_metadata.top_logprobs_nums
         top_logprobs_weights = None
+        column_spans = None
         if selectors is not None:
             plain_top_k_nums = [
-                0 if s is not None else k for k, s in zip(plain_top_k_nums, selectors)
+                k if s is None or self.keeps_input_topk(s) else 0
+                for k, s in zip(plain_top_k_nums, selectors)
             ]
             top_logprobs_weights = [[] for _ in selectors]
+            if any(self.keeps_input_topk(s) for s in selectors):
+                column_spans = [{} for _ in selectors]
 
         # If a single sequence is split into multiple chunks, we need to keep track
         # of the pruned length of the sequences in the previous chunks.
@@ -966,6 +1005,7 @@ class InputLogprobProcessor:
                             chunk_precomputed_topk,
                             top_logprobs_weights,
                             copy_to_pinned_cpu=borrow_logprob_memory,
+                            column_spans=column_spans,
                         )
                     split_len_topk = get_top_logprobs_chunk(
                         chunk_logprobs,
@@ -1038,6 +1078,7 @@ class InputLogprobProcessor:
                 top_logprobs_val=top_logprobs_val,
                 top_logprobs_idx=top_logprobs_idx,
                 top_logprobs_weights=top_logprobs_weights,
+                input_logprob_columns=column_spans,
                 token_ids_logprobs_val=token_ids_logprobs_val,
                 token_ids_logprobs_idx=token_ids_logprobs_idx,
                 input_copy_done=input_copy_done,
