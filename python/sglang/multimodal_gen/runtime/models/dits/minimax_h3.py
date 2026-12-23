@@ -263,6 +263,10 @@ def _dwd_varlen_attention_available() -> bool:
 
 _BF16_DTYPE = torch.bfloat16
 _FP32_DTYPE = torch.float32
+# TODO(xpu): workaround, xpu fused_inplace_qknorm_rope kernel must round the
+# norm result after rope instead of before; remove once the xpu kernel matches
+# cuda/rocm behavior.
+_ROUND_NORM_BEFORE_ROPE = not current_platform.is_xpu()
 _MPS_MLP_TOKEN_CHUNK_SIZE = 128
 # keep MPS activation chunks below the allocator high-watermark; CUDA keeps
 # its fused full-sequence projection
@@ -1358,7 +1362,8 @@ def _minimax_h3_qknorm_rope_pipelined_attention(
     # under graph capture the forward keeps the in-place norm, and the pipeline
     # runs from the attention core's eager break point instead
     if (
-        envs.SGLANG_DIFFUSION_FLASHINFER_ULYSSES
+        not q.is_cuda  # pipelining is CUDA-only; torch.cuda calls fail on XPU
+        or envs.SGLANG_DIFFUSION_FLASHINFER_ULYSSES
         or envs.SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS in (0, 1)
         or torch.cuda.is_current_stream_capturing()
     ):
@@ -1391,7 +1396,7 @@ def _minimax_h3_qknorm_rope_pipelined_attention(
             eps=attention.q_norm.eps,
             head_dim=head_dim,
             rope_dim=cos_sin_cache.shape[-1],
-            round_norm_before_rope=True,
+            round_norm_before_rope=_ROUND_NORM_BEFORE_ROPE,
         )
         return _minimax_h3_sequential_attention(
             attention, q_normed, k_normed, v, **pipeline_kwargs
@@ -1414,7 +1419,7 @@ def _minimax_h3_qknorm_rope_pipelined_attention(
             eps=attention.q_norm.eps,
             head_dim=head_dim,
             rope_dim=cos_sin_cache.shape[-1],
-            round_norm_before_rope=True,
+            round_norm_before_rope=_ROUND_NORM_BEFORE_ROPE,
         )
 
     return _minimax_h3_pipelined_attention(
@@ -1735,13 +1740,14 @@ class MiniMaxH3Attention(nn.Module):
         # are torch nn.RMSNorm, so the fused kernel is called directly.
         self._use_fused_qknorm_rope = (
             current_platform.is_cuda() or current_platform.is_rocm()
+            or current_platform.is_xpu()
         ) and can_use_fused_inplace_qknorm_rope(
             arch.attention_head_dim,
             rope_dim,
             True,
             _BF16_DTYPE,
             cache_dtype=_BF16_DTYPE,
-            round_norm_before_rope=True,
+            round_norm_before_rope=_ROUND_NORM_BEFORE_ROPE,
         )
         self.out_proj = RowParallelLinear(
             self.inner_dim,
@@ -2264,7 +2270,7 @@ class MiniMaxH3Attention(nn.Module):
                     eps=self.q_norm.eps,
                     head_dim=self.head_dim,
                     rope_dim=cos_sin_cache.shape[-1],
-                    round_norm_before_rope=True,
+                    round_norm_before_rope=_ROUND_NORM_BEFORE_ROPE,
                 )
             else:
                 q, k = _apply_qk_norm_rope(
