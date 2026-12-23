@@ -1083,7 +1083,7 @@ class TestDecodePreallocReclaim(CustomTestCase):
                 queue = _deferring_queue([])
                 queue.token_to_kv_pool_allocator = allocator
                 queue.scheduler.enable_hisparse = True
-                queue.preallocator.hisparse = True
+                queue.preallocator.hisparse = SimpleNamespace()
                 queue.preallocator.allocator = allocator
                 budget = queue._admission_budget(credit=None)
                 demand = KVDemand(full_tokens=32)

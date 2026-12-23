@@ -1330,10 +1330,7 @@ class TestScalaPD(CustomTestCase):
             )
         )
 
-        class PreallocHarness(SimpleNamespace):
-            _alloc_for_decode_prealloc = DecodePreallocQueue._alloc_for_decode_prealloc
-
-        queue = PreallocHarness(
+        queue = SimpleNamespace(
             preallocator=DecodePreallocator(
                 table,
                 allocator,
@@ -1342,10 +1339,6 @@ class TestScalaPD(CustomTestCase):
                 bind_window_tails=binds_window_tails(pool, allocator),
             ),
             tree_cache=cache,
-            token_to_kv_pool=pool,
-            token_to_kv_pool_allocator=allocator,
-            req_to_token_pool=table,
-            scheduler=SimpleNamespace(enable_hisparse=False),
         )
         req = Req(
             rid="decode",
