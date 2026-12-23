@@ -8,6 +8,7 @@ from typing import Any, Iterable, Optional
 
 from sglang.srt.arg_groups.model_override_base import (
     attention_backends_of,
+    ep_offset_joiner_of,
     model_config_of,
     resolved_view,
     resolving_view,
@@ -17,13 +18,23 @@ from sglang.srt.arg_groups.overrides import declare_resolution, resolution_resul
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.configs.inkling2 import INKLING2_ARCHS
 from sglang.srt.environ import envs
-from sglang.srt.mem_cache.kv_cache_dtype import mxfp8_kv_via_bf16
+from sglang.srt.mem_cache.kv_cache_dtype import (
+    KV_CACHE_DTYPE_SKIP_SLIDING_WINDOW,
+    check_fp4_hybrid_swa_supported,
+    mxfp8_kv_via_bf16,
+    swa_shares_full_kv_geometry,
+)
 from sglang.srt.mem_cache.platform_kv_cache_dtype import (
     registered_kv_cache_storage_dtype,
 )
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
+from sglang.srt.utils.device import (
+    get_device_sm,
+    local_worker_gpu_id,
+    local_worker_rank_ranges,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -47,16 +58,7 @@ def handle_nvfp4_prefill_kv_dequant_dtype(server_args: Any) -> None:
                 "--prefill-kv-cache-dequant-dtype applies only with "
                 "--kv-cache-dtype=nvfp4."
             )
-        if cfg.swa_kv_cache_dtype != "auto":
-            raise ValueError(
-                "--swa-kv-cache-dtype applies only with --kv-cache-dtype=nvfp4."
-            )
         return
-
-    if cfg.swa_kv_cache_dtype != "auto" and cfg.enable_unified_memory:
-        raise ValueError(
-            "--swa-kv-cache-dtype does not support --enable-unified-memory."
-        )
 
     # NVFP4 decode runs only on trtllm_mha, which is not batch-invariant. This
     # runs after the deterministic backend check, so reject the combination here
@@ -88,11 +90,6 @@ def handle_nvfp4_prefill_kv_dequant_dtype(server_args: Any) -> None:
         )
 
     target_prefill_backend = _NVFP4_PREFILL_BACKEND[requested_dtype]
-    if cfg.swa_kv_cache_dtype != "auto" and target_prefill_backend != "trtllm_mha":
-        raise ValueError(
-            "--swa-kv-cache-dtype requires the trtllm_mha attention backend "
-            "for both prefill and decode (native NVFP4 prefill)."
-        )
     explicit_prefill_backend = cfg.prefill_attention_backend
     if (
         explicit_prefill_backend is not None
@@ -247,6 +244,19 @@ def handle_kv4_compatibility(server_args: Any) -> None:
 
     cfg = resolving_view(server_args)
 
+    if "fp4_e4m3_block16" in (
+        cfg.kv_cache_dtype,
+        cfg.speculative_draft_kv_cache_dtype,
+    ):
+        from sglang.srt.layers.attention.qsa.config import is_qwen_qsa
+
+        if not is_qwen_qsa(model_config_of(server_args).hf_config):
+            raise ValueError(
+                "--kv-cache-dtype=fp4_e4m3_block16 is only read by the compressed "
+                "QSA backend (Qwen4-Exp)."
+            )
+        return
+
     if cfg.kv_cache_dtype not in ("nvfp4", "fp4_mx_block16"):
         return
 
@@ -268,6 +278,22 @@ def handle_kv4_compatibility(server_args: Any) -> None:
                 "the unified MHA pool does not allocate FP4 block scales or "
                 "the prefill dequant workspace."
             )
+
+        if cfg.dcp_size > 1:
+            raise ValueError("FP4 KV cache does not support --dcp-size > 1.")
+        if envs.SGLANG_USE_HND_KVCACHE.get():
+            raise ValueError("FP4 KV cache does not support SGLANG_USE_HND_KVCACHE.")
+        if not uses_mla:
+            model_config = model_config_of(server_args)
+            if model_config.is_hybrid_swa:
+                check_fp4_hybrid_swa_supported(
+                    model_config,
+                    native=(
+                        cfg.kv_cache_dtype == "nvfp4"
+                        and get_platform().is_sm100
+                        and prefill_backend == decode_backend == "trtllm_mha"
+                    ),
+                )
 
         # SM100 trtllm_mha owns physical, kernel-native NVFP4 scales. The
         # transfer and host-tier pools do not preserve that layout yet. Keep
@@ -520,8 +546,133 @@ def handle_prefill_only_disable_kv_cache(server_args: Any) -> None:
         )
 
 
+# Backends that select the KV dtype per layer.
+SWA_KV_DTYPE_BACKENDS: frozenset = frozenset({"trtllm_mha"})
+
+
+def _validate_swa_kv_dtype(server_args: Any) -> None:
+    cfg = resolving_view(server_args)
+    skip_layers = cfg.kv_cache_dtype_skip_layers
+    if cfg.swa_kv_cache_dtype != "auto":
+        flag = "--swa-kv-cache-dtype"
+        required_dtype = "nvfp4"
+        if skip_layers:
+            raise ValueError(
+                f"{flag} cannot be combined with --kv-cache-dtype-skip-layers."
+            )
+    elif skip_layers:
+        flag = "--kv-cache-dtype-skip-layers"
+        required_dtype = "fp8_e4m3"
+    else:
+        return
+
+    layer_ids = set()
+    for entry in skip_layers or ():
+        if entry == KV_CACHE_DTYPE_SKIP_SLIDING_WINDOW:
+            continue
+        if str(entry).isdecimal():
+            layer_ids.add(int(entry))
+        else:
+            raise ValueError(
+                f"{flag} accepts '{KV_CACHE_DTYPE_SKIP_SLIDING_WINDOW}' or "
+                f"0-based layer indices, got {entry!r}."
+            )
+
+    if cfg.kv_cache_dtype != required_dtype:
+        raise ValueError(
+            f"{flag} requires --kv-cache-dtype {required_dtype}, got {cfg.kv_cache_dtype!r}."
+        )
+    if cfg.disable_hybrid_swa_memory:
+        raise ValueError(
+            f"{flag} needs the sliding-window KV pool and does not support "
+            "--disable-hybrid-swa-memory."
+        )
+    if cfg.enable_unified_memory:
+        raise ValueError(f"{flag} does not support --enable-unified-memory.")
+    if cfg.enable_hierarchical_cache:
+        raise ValueError(f"{flag} does not support --enable-hierarchical-cache.")
+    if cfg.disaggregation_mode != "null":
+        raise ValueError(
+            f"{flag} does not support PD disaggregation: prefill and decode "
+            "servers agree on a single KV cache dtype."
+        )
+
+    model_config = model_config_of(server_args)
+    swa_layer_ids = set(model_config.swa_attention_layer_ids or ())
+    if (
+        not model_config.is_hybrid_swa
+        or not swa_layer_ids
+        or use_mla_backend(server_args)
+        or mambaish_config(model_config) is not None
+        or model_config.is_hybrid_swa_compress
+        or not swa_shares_full_kv_geometry(model_config)
+    ):
+        raise ValueError(
+            f"{flag} supports only hybrid sliding-window models with "
+            "multi-head attention, whose sliding-window layers share the "
+            "full-attention layers' head geometry."
+        )
+    if layer_ids and layer_ids != swa_layer_ids:
+        raise ValueError(
+            f"{flag} layer indices must be exactly the model's sliding-window "
+            f"layers {sorted(swa_layer_ids)}, got {sorted(layer_ids)}. Pass "
+            f"'{KV_CACHE_DTYPE_SKIP_SLIDING_WINDOW}' to select them."
+        )
+
+    backends = set(attention_backends_of(resolved_view(server_args)))
+    unsupported = sorted(str(backend) for backend in backends - SWA_KV_DTYPE_BACKENDS)
+    if unsupported:
+        raise ValueError(
+            f"{flag} is not supported by attention backend(s) "
+            f"{', '.join(unsupported)}; supported: "
+            f"{sorted(SWA_KV_DTYPE_BACKENDS)}."
+        )
+    # trtllm_mha picks its kernels from the platform probe and runs XQA /
+    # FMHA-v2 off SM100, which this flag has not been validated on. The GPUs
+    # the workers are placed on must be SM100 as well.
+    if not get_platform().is_sm100 or any(
+        sm // 10 != 10 for sm in _local_worker_gpu_sms(cfg)
+    ):
+        raise ValueError(f"{flag} with trtllm_mha requires Blackwell SM100.")
+
+
+def _local_worker_gpu_sms(cfg: Any) -> list[int]:
+    """Compute capability (SM) of each local GPU the launcher places a worker
+    on: every local PP stage and TP rank, per DP replica (attention DP is one
+    TP group). Ray places its workers itself, so there is nothing to probe here."""
+    if cfg.use_ray:
+        return []
+    pp_rank_range, tp_rank_range, pp_per_node, tp_per_node = local_worker_rank_ranges(
+        nnodes=cfg.nnodes,
+        node_rank=cfg.node_rank,
+        pp_size=cfg.pp_size,
+        tp_size=cfg.tp_size,
+    )
+    if ep_offset_joiner_of(cfg):
+        # Offset joiners enumerate their full local TP span.
+        tp_rank_range, tp_per_node = range(cfg.tp_size), cfg.tp_size
+    num_dp_groups = 1 if attn_dp_enabled_of(cfg) else cfg.dp_size
+    dp_stride = cfg.tp_size * cfg.pp_size * cfg.gpu_id_step
+    gpu_ids = {
+        local_worker_gpu_id(
+            cfg.base_gpu_id,
+            cfg.gpu_id_step,
+            tp_per_node,
+            tp_rank,
+            pp_rank,
+            pp_per_node,
+            dp_gpu_offset=dp_rank * dp_stride,
+        )
+        for dp_rank in range(num_dp_groups)
+        for pp_rank in pp_rank_range
+        for tp_rank in tp_rank_range
+    }
+    return [get_device_sm(gpu_id) for gpu_id in sorted(gpu_ids)]
+
+
 def handle_cache_compatibility(server_args: Any) -> None:
     cfg = resolving_view(server_args)
+    _validate_swa_kv_dtype(server_args)
     if (
         cfg.disaggregation_decode_retraction_backup == "host_pool"
         and cfg.disaggregation_mode != "decode"
@@ -1094,8 +1245,8 @@ def handle_page_major_kv_layout(server_args: Any):
     # runner is configured (`draft_rows_refusal`), not here.
     # The Mamba/KDA state is stored in envelope-strided views; only
     # stride-audited kernels may read it (Stage 4 audit, per slot):
-    # - decode: triton; flashinfer (recurrent_kda compiles the state slot
-    #   stride as a free int64); helion (specializes KDA state strides 0-3
+    # - decode: triton; flashinfer (KDA's recurrent_kda uses 32-bit slot
+    #   offsets, so KDAAttnBackend rejects a pool past 2**31 elements); helion (specializes KDA state strides 0-3
     #   and rejects a non-unit innermost stride); cutedsl (KDA fused sigmoid-
     #   gating update is stride-safe) on KDA-hybrid models only.
     # - prefill: triton; flashinfer (GDN gathers/scatters contiguous state);
@@ -1149,10 +1300,10 @@ def validate_prefill_only_disable_kv_cache_args(server_args: Any):
             "Other prefill-only workloads may be supported in a future change once "
             "their attention paths stop reading or writing the paged KV cache."
         )
-    if cfg.kv_cache_dtype in ("nvfp4", "fp4_mx_block16"):
+    if cfg.kv_cache_dtype in ("nvfp4", "fp4_mx_block16", "fp4_e4m3_block16"):
         raise ValueError(
             "--prefill-only-disable-kv-cache does not currently support "
-            "--kv-cache-dtype=nvfp4 or --kv-cache-dtype=fp4_mx_block16 because "
+            f"--kv-cache-dtype={cfg.kv_cache_dtype} because "
             "the FP4 pool uses a separate allocation path."
         )
     if cfg.kv_cache_dtype == "mxfp8":

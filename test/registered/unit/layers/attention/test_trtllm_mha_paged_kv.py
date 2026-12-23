@@ -22,7 +22,7 @@ import contextlib
 import math
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -32,6 +32,9 @@ from sglang.srt.layers.attention.trtllm_mha_backend import (
     TRTLLMMHAMetadata,
 )
 from sglang.srt.layers.radix_attention import AttentionType
+from sglang.srt.mem_cache.kv.layout.mha import MHAView
+from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -67,12 +70,31 @@ def _fake_runner(*, req_to_token_row_width, kv_cache_dtype=torch.bfloat16, model
         ),
         device="cpu",
         is_draft_worker=False,
+        runner_ids=SimpleNamespace(is_translating=False, is_fused_draft=False),
         max_running_requests=4,
         model=torch.nn.Identity() if model is None else model,
     )
 
 
-def _construct_backend(runner, *, configured=0, xqa=False, native_fp4=False):
+def _draft_pool(*, hnd=False):
+    # 256-token pages, which a draft runner's backend reads as 64-token pages.
+    return MHATokenToKVPool(
+        size=512,
+        page_size=256,
+        dtype=torch.bfloat16,
+        head_num=2,
+        head_dim=8,
+        layer_num=1,
+        device="cpu",
+        enable_memory_saver=False,
+        enable_alt_stream=False,
+        kv_cache_layout="hnd" if hnd else None,
+    )
+
+
+def _construct_backend(
+    runner, *, configured=0, xqa=False, native_fp4=False, window_pool=None
+):
     """Build a TRTLLMHAAttnBackend on CPU; returns it and the mocked
     ``_init_full_attn_kv_splits``."""
     access = (
@@ -90,7 +112,7 @@ def _construct_backend(runner, *, configured=0, xqa=False, native_fp4=False):
         backend.kv_cache_quant_method = SimpleNamespace(
             resolve_attention_access=lambda *args: access
         )
-        backend.runner_ids = SimpleNamespace(is_translating=False, is_fused_draft=False)
+        backend.runner_ids = model_runner.runner_ids
 
     with contextlib.ExitStack() as stack:
         stack.enter_context(
@@ -128,7 +150,7 @@ def _construct_backend(runner, *, configured=0, xqa=False, native_fp4=False):
         )
         stack.enter_context(
             patch.object(
-                trtllm_mha_backend, "resolve_window_kv_pool", return_value=None
+                trtllm_mha_backend, "resolve_window_kv_pool", return_value=window_pool
             )
         )
         stack.enter_context(
@@ -183,10 +205,108 @@ def _construct_backend(runner, *, configured=0, xqa=False, native_fp4=False):
         initialize = stack.enter_context(
             patch.object(TRTLLMHAAttnBackend, "_init_full_attn_kv_splits")
         )
-        return TRTLLMHAAttnBackend(runner), initialize
+        return TRTLLMHAAttnBackend(
+            runner, skip_prefill=window_pool is not None
+        ), initialize
 
 
-class TestTRTLLMHAPagedKV(unittest.TestCase):
+class TestTRTLLMHAPagedKV(CustomTestCase):
+    def test_window_dtype_controls_fused_writes_and_bmm_scales(self):
+        fp4, fp8 = torch.float4_e2m1fn_x2, torch.float8_e4m3fn
+        for full, window, draft in (
+            (fp4, fp8, False),
+            (fp4, fp8, True),
+            (fp8, torch.bfloat16, False),
+        ):
+            with self.subTest(full=full, window=window, draft=draft):
+                runner = _fake_runner(req_to_token_row_width=64, kv_cache_dtype=full)
+                runner.is_draft_worker = draft
+                pool = SWAKVPool(
+                    size=64,
+                    size_swa=32,
+                    page_size=16,
+                    dtype=full,
+                    swa_dtype=window,
+                    head_num=2,
+                    head_dim=64,
+                    swa_attention_layer_ids=[0],
+                    full_attention_layer_ids=[1],
+                    device="cpu",
+                )
+                pool.register_mapping(torch.arange(64))
+                runner.token_to_kv_pool = pool
+                backend, _ = _construct_backend(
+                    runner, native_fp4=full == fp4, window_pool=pool
+                )
+                layer = SimpleNamespace(
+                    layer_id=0, scaling=0.5, k_scale_float=0.25, v_scale_float=0.75
+                )
+                self.assertEqual(backend._layer_kv_dtype(layer), window)
+                self.assertEqual(
+                    backend._should_use_fused_fp8_path(
+                        True, torch.ones(1), None, layer
+                    ),
+                    window == fp8,
+                )
+                self.assertEqual(
+                    backend._get_bmm_scales(layer),
+                    (0.125, 0.75) if window == fp8 else (0.5, 1.0),
+                )
+                layer.layer_id = 1
+                self.assertEqual(backend._layer_kv_dtype(layer), full)
+
+    def test_draft_splits_logical_pages_without_moving_slots(self):
+        runner = _fake_runner(req_to_token_row_width=512)
+        runner.page_size = 256
+        runner.is_draft_worker = True
+        runner.token_to_kv_pool = _draft_pool()
+        backend, _ = _construct_backend(runner, xqa=True)
+        layer = SimpleNamespace(tp_k_head_num=2, tp_v_head_num=2)
+        keys = _strided_rows(512, (2, 8), 32)
+        key_pages, _ = backend._reshape_paged_kv_cache(keys, keys, layer, head_dim=8)
+        self.assertEqual(runner.page_size, 256)
+        self.assertEqual(backend.max_num_pages, 8)
+        self.assertEqual(key_pages.shape, (8, 2, 64, 8))
+        torch.testing.assert_close(key_pages.permute(0, 2, 1, 3).flatten(0, 1), keys)
+        # A ring indexes the original 256-token pages, so it cannot use the
+        # 64-token kernel view without translating its page IDs.
+        ring = SimpleNamespace(paged=True, sink_rows=256, pages_per_req=2)
+        with self.assertRaisesRegex(ValueError, "same page size"):
+            backend.set_draft_kv_ring(ring)
+
+    def test_draft_rejects_splitting_unsupported_pools(self):
+        runner = _fake_runner(req_to_token_row_width=512)
+        runner.page_size = 256
+        runner.is_draft_worker = True
+        for unsupported_pool in (
+            Mock(spec=SWAKVPool),
+            Mock(spec=MHAView),
+            SimpleNamespace(),
+        ):
+            with self.subTest(pool_type=unsupported_pool.__class__.__name__):
+                runner.token_to_kv_pool = unsupported_pool
+                with self.assertRaisesRegex(
+                    ValueError, "plain, non-NVFP4 MHA KV cache"
+                ):
+                    _construct_backend(runner, xqa=True)
+
+    def test_draft_rejects_splitting_hnd_pages(self):
+        runner = _fake_runner(req_to_token_row_width=512)
+        runner.page_size = 256
+        runner.is_draft_worker = True
+        runner.token_to_kv_pool = _draft_pool(hnd=True)
+        with self.assertRaisesRegex(ValueError, "needs the NHD KV layout"):
+            _construct_backend(runner, xqa=True)
+
+    def test_draft_rejects_splitting_translated_pages(self):
+        runner = _fake_runner(req_to_token_row_width=512)
+        runner.page_size = 256
+        runner.is_draft_worker = True
+        runner.runner_ids.is_translating = True
+        runner.token_to_kv_pool = _draft_pool()
+        with self.assertRaisesRegex(ValueError, "Drop --enable-unified-memory"):
+            _construct_backend(runner, xqa=True)
+
     def test_graph_variants_keep_decode_prefix_sums_and_verify_row_map_alive(self):
         backend = TRTLLMHAAttnBackend.__new__(TRTLLMHAAttnBackend)
         backend.device = "cpu"
@@ -712,6 +832,89 @@ class TestTRTLLMHAEncoderOnlyVerifyFold(CustomTestCase):
                 torch.testing.assert_close(
                     folded_out, expanded_out, atol=1e-6, rtol=1e-6
                 )
+
+
+class TestPrefillSwaCacheLocBuffer(CustomTestCase):
+    """Breakable prefill CUDA graphs read the static SWA cache-loc buffer up to
+    the captured bucket width; replay must zero the tail after live tokens."""
+
+    def _make_backend(self, capacity: int = 16) -> TRTLLMHAAttnBackend:
+        runner = _fake_runner(req_to_token_row_width=64)
+        runner.runner_ids = SimpleNamespace(
+            is_translating=False,
+            is_fused_draft=False,
+            read_table=lambda iteration_ids, rows, kind=None: SimpleNamespace(
+                is_translated=True, ids=torch.zeros((rows, 1), dtype=torch.int32)
+            ),
+            space=lambda kind: None,
+            write_ids=lambda fb, kind: fb._swa_ids,
+        )
+        backend, _ = _construct_backend(runner)
+        backend.use_sliding_window_kv_pool = True
+        backend.prefill_cuda_graph_swa_out_cache_loc = torch.zeros(
+            capacity, dtype=torch.int64
+        )
+        return backend
+
+    @staticmethod
+    def _make_batch(mode: ForwardMode, swa_ids: torch.Tensor) -> SimpleNamespace:
+        n = swa_ids.shape[0]
+        return SimpleNamespace(
+            forward_mode=mode,
+            batch_size=1,
+            seq_lens=torch.tensor([n], dtype=torch.int32),
+            req_pool_indices=torch.tensor([0], dtype=torch.int32),
+            extend_seq_lens=torch.tensor([n], dtype=torch.int32),
+            extend_seq_lens_cpu=[n],
+            extend_prefix_lens_cpu=None,
+            spec_info=None,
+            iteration_ids=None,
+            out_cache_loc=torch.arange(1, n + 1, dtype=torch.int64),
+            _swa_ids=swa_ids,
+        )
+
+    def test_smaller_extend_zeroes_padding_tail(self):
+        backend = self._make_backend(capacity=16)
+        buf = backend.prefill_cuda_graph_swa_out_cache_loc
+
+        large_ids = torch.arange(101, 111, dtype=torch.int64)
+        backend.init_forward_metadata(self._make_batch(ForwardMode.EXTEND, large_ids))
+        self.assertEqual(
+            backend.forward_metadata.swa_out_cache_loc.data_ptr(), buf.data_ptr()
+        )
+        torch.testing.assert_close(buf[:10], large_ids)
+        torch.testing.assert_close(buf[10:], torch.zeros(6, dtype=torch.int64))
+
+        # A smaller extend replay must zero buf[4:] so captured padded rows hit
+        # slot 0 instead of stale SWA slots from the previous batch.
+        small_ids = torch.arange(201, 205, dtype=torch.int64)
+        backend.init_forward_metadata(self._make_batch(ForwardMode.EXTEND, small_ids))
+        self.assertEqual(
+            backend.forward_metadata.swa_out_cache_loc.data_ptr(), buf.data_ptr()
+        )
+        torch.testing.assert_close(buf[:4], small_ids)
+        torch.testing.assert_close(buf[4:], torch.zeros(12, dtype=torch.int64))
+
+        # Eager decode leaves the prefill SWA buffer untouched.
+        decode_ids = torch.tensor([301, 302], dtype=torch.int64)
+        backend.init_forward_metadata(self._make_batch(ForwardMode.DECODE, decode_ids))
+        self.assertEqual(
+            backend.forward_metadata.swa_out_cache_loc.data_ptr(),
+            decode_ids.data_ptr(),
+        )
+        torch.testing.assert_close(buf[:4], small_ids)
+        torch.testing.assert_close(buf[4:], torch.zeros(12, dtype=torch.int64))
+
+        # Eager extend larger than the prefill graph ceiling skips the buffer.
+        oversize_ids = torch.arange(401, 421, dtype=torch.int64)
+        backend.init_forward_metadata(
+            self._make_batch(ForwardMode.EXTEND, oversize_ids)
+        )
+        self.assertEqual(
+            backend.forward_metadata.swa_out_cache_loc.data_ptr(),
+            oversize_ids.data_ptr(),
+        )
+        torch.testing.assert_close(buf[:4], small_ids)
 
 
 if __name__ == "__main__":

@@ -2,6 +2,7 @@
 
 import math
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -94,6 +95,42 @@ def test_nvfp4_native_layout_matches_flashinfer_reference():
     torch.testing.assert_close(got_vs.float(), ref_vs.float(), rtol=0, atol=0)
 
 
+def _native_kv_cache(k, v, pages, page_size, global_scale):
+    seq_len, kv_heads, head_dim = k.shape
+    method = NVFP4KVCacheMethod(num_layers=1, device="cuda", page_size=page_size)
+    method.configure_attention_backends("trtllm_mha", "trtllm_mha")
+    buffers = method.create_buffers(
+        pages * page_size, kv_heads, head_dim, layer_num=1, device="cuda"
+    )
+    method.quantize_and_store(
+        buffers["k_buffer"][0],
+        buffers["v_buffer"][0],
+        None,
+        None,
+        torch.arange(seq_len, device="cuda"),
+        k,
+        v,
+        k_scale=global_scale,
+        v_scale=global_scale,
+        native_k_scale_buffer=buffers["native_k_scale_buffer"][0],
+        native_v_scale_buffer=buffers["native_v_scale_buffer"][0],
+    )
+
+    kv_cache = (
+        buffers["k_buffer"][0]
+        .view(pages, page_size, kv_heads, head_dim // 2)
+        .permute(0, 2, 1, 3),
+        buffers["v_buffer"][0]
+        .view(pages, page_size, kv_heads, head_dim // 2)
+        .permute(0, 2, 1, 3),
+    )
+    block_scales = (
+        buffers["native_k_scale_buffer"][0].view(torch.float8_e4m3fn),
+        buffers["native_v_scale_buffer"][0].view(torch.float8_e4m3fn),
+    )
+    return kv_cache, block_scales
+
+
 @pytest.mark.parametrize(
     "total_tokens,max_kv_len,page_table_width",
     [
@@ -124,44 +161,12 @@ def test_nvfp4_native_prefill_attention_matches_bf16_reference(
     )
     v = torch.randn_like(k)
 
-    method = NVFP4KVCacheMethod(num_layers=1, device="cuda", page_size=page_size)
-    method.configure_attention_backends("trtllm_mha", "trtllm_mha")
-    buffers = method.create_buffers(
-        pages * page_size, kv_heads, head_dim, layer_num=1, device="cuda"
-    )
-    method.quantize_and_store(
-        buffers["k_buffer"][0],
-        buffers["v_buffer"][0],
-        None,
-        None,
-        torch.arange(total_tokens, device="cuda"),
-        k,
-        v,
-        k_scale=global_scale,
-        v_scale=global_scale,
-        native_k_scale_buffer=buffers["native_k_scale_buffer"][0],
-        native_v_scale_buffer=buffers["native_v_scale_buffer"][0],
-    )
-
-    k_cache = (
-        buffers["k_buffer"][0]
-        .view(pages, page_size, kv_heads, head_dim // 2)
-        .permute(0, 2, 1, 3)
-    )
-    v_cache = (
-        buffers["v_buffer"][0]
-        .view(pages, page_size, kv_heads, head_dim // 2)
-        .permute(0, 2, 1, 3)
-    )
-    block_scales = (
-        buffers["native_k_scale_buffer"][0].view(torch.float8_e4m3fn),
-        buffers["native_v_scale_buffer"][0].view(torch.float8_e4m3fn),
-    )
+    kv_cache, block_scales = _native_kv_cache(k, v, pages, page_size, global_scale)
     q_fp8 = q.to(torch.float8_e4m3fn)
     out = torch.empty_like(q_fp8)
     flashinfer.prefill.trtllm_batch_context_with_kv_cache(
         query=q_fp8,
-        kv_cache=(k_cache, v_cache),
+        kv_cache=kv_cache,
         workspace_buffer=torch.zeros(
             256 * 1024 * 1024, dtype=torch.uint8, device="cuda"
         ),
@@ -220,37 +225,7 @@ def test_nvfp4_native_target_verify_matches_bf16_reference():
     k = torch.randn(seq_len, kv_heads, head_dim, dtype=torch.bfloat16, device="cuda")
     v = torch.randn_like(k)
 
-    method = NVFP4KVCacheMethod(num_layers=1, device="cuda", page_size=page_size)
-    method.configure_attention_backends("trtllm_mha", "trtllm_mha")
-    buffers = method.create_buffers(
-        pages * page_size, kv_heads, head_dim, layer_num=1, device="cuda"
-    )
-    method.quantize_and_store(
-        buffers["k_buffer"][0],
-        buffers["v_buffer"][0],
-        None,
-        None,
-        torch.arange(seq_len, device="cuda"),
-        k,
-        v,
-        k_scale=global_scale,
-        v_scale=global_scale,
-        native_k_scale_buffer=buffers["native_k_scale_buffer"][0],
-        native_v_scale_buffer=buffers["native_v_scale_buffer"][0],
-    )
-
-    kv_cache = (
-        buffers["k_buffer"][0]
-        .view(pages, page_size, kv_heads, head_dim // 2)
-        .permute(0, 2, 1, 3),
-        buffers["v_buffer"][0]
-        .view(pages, page_size, kv_heads, head_dim // 2)
-        .permute(0, 2, 1, 3),
-    )
-    block_scales = (
-        buffers["native_k_scale_buffer"][0].view(torch.float8_e4m3fn),
-        buffers["native_v_scale_buffer"][0].view(torch.float8_e4m3fn),
-    )
+    kv_cache, block_scales = _native_kv_cache(k, v, pages, page_size, global_scale)
     q_fp8 = q.to(torch.float8_e4m3fn)
     out = torch.empty_like(q_fp8)
     flashinfer.decode.trtllm_batch_decode_with_kv_cache(
@@ -352,6 +327,76 @@ def test_nvfp4_native_scale_move_preserves_logical_rows():
                 page, head, sw_t, sw_s
             ]
     torch.testing.assert_close(got_v, expected_v, rtol=0, atol=0)
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize("swa_dtype", [None, torch.float8_e4m3fn])
+def test_hybrid_swa_pool_stores_native_fp4_per_sub_pool(swa_dtype):
+    """Only native rows own block scales. Global layer ids select KV scales."""
+    from sglang.srt.layers.attention.trtllm_mha_backend import (
+        _trtllm_native_nvfp4_kv_buffer,
+    )
+    from sglang.srt.mem_cache.memory_pool import KVWriteLoc
+    from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+
+    page_size, heads, head_dim, size = 16, 2, 128, 64
+    full_ids, swa_ids = [1, 3], [0, 2]
+    method = NVFP4KVCacheMethod(num_layers=4, device="cuda", page_size=page_size)
+    method.configure_attention_backends("trtllm_mha", "trtllm_mha")
+    method.k_scales_gpu[3] = 4.0  # global layer 3 = full sub-pool layer 1
+    pool = SWAKVPool(
+        size=size,
+        size_swa=size,
+        page_size=page_size,
+        dtype=torch.float4_e2m1fn_x2,
+        swa_dtype=swa_dtype,
+        head_num=heads,
+        head_dim=head_dim,
+        swa_attention_layer_ids=swa_ids,
+        full_attention_layer_ids=full_ids,
+        device="cuda",
+        quant_method=method,
+    )
+
+    torch.manual_seed(2)
+    k = torch.randn(8, heads, head_dim, dtype=torch.bfloat16, device="cuda")
+    v = torch.randn_like(k)
+    loc = torch.arange(page_size, page_size + 8, device="cuda")
+    swa_loc = loc + page_size
+    write_loc = KVWriteLoc(
+        loc, window_locs={SWAKVPool.WINDOW_SUB_POOL: swa_loc}, physical=True
+    )
+    # Full layers go through SWAKVPool.set_kv_buffer, which drops the layer and
+    # leaves the sub-pool to map its index back through model_layer_ids.
+    # Sliding-window layers go through the router, which keeps the layer.
+    # Omitted scales must pick up the calibrated global scales.
+    for layer_id in full_ids:
+        pool.set_kv_buffer(SimpleNamespace(layer_id=layer_id), write_loc, k, v)
+    for layer_id in swa_ids:
+        pool.layer_router.layer(layer_id).store(
+            SimpleNamespace(layer_id=layer_id), write_loc, k, v, None, None
+        )
+
+    native_ids = full_ids + swa_ids if swa_dtype is None else full_ids
+    if swa_dtype is not None:
+        for i in swa_ids:
+            k_cache, v_cache = pool.layer_router.read(i).kv()
+            for cache, rows in ((k_cache, k), (v_cache, v)):
+                assert cache.dtype == swa_dtype
+                torch.testing.assert_close(
+                    cache.view(torch.uint8)[swa_loc],
+                    rows.to(swa_dtype).view(torch.uint8),
+                )
+    native = {i: _trtllm_native_nvfp4_kv_buffer(pool, i) for i in native_ids}
+    for layer_id, (k_fp4, _, k_scale, _) in native.items():
+        assert k_fp4[swa_loc if layer_id in swa_ids else loc].any(), layer_id
+        assert k_scale.view(torch.uint8).any(), layer_id
+    # Same input, global scale 4x larger: every block scale is ~4x smaller.
+    k_scale_1 = native[1][2].float()
+    k_scale_3 = native[3][2].float()
+    nonzero = k_scale_1 > 0
+    ratio = (k_scale_1[nonzero] / k_scale_3[nonzero]).median()
+    assert 3.5 < float(ratio) < 4.5
 
 
 if __name__ == "__main__":
