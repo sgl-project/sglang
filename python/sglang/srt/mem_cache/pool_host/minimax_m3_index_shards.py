@@ -43,6 +43,12 @@ class TP4IndexHost(MiniMaxM3Nvfp4IndexKPoolHost):
         self._packed_indices = torch.arange(
             self.pages_per_chunk, device=self.device_slab.device, dtype=torch.long
         )
+        # Initialize the dedicated communicator before serving a cache hit.
+        sentinel = self._packed_indices[:1] + self.shard_rank
+        verify = sentinel.new_empty(4)
+        dist.all_gather_into_tensor(verify, sentinel, group=group)
+        if verify.tolist() != list(range(4)):
+            raise RuntimeError("MiniMax index rank order mismatch")
         self.m31_index_suffix = f"m31_nvfp4_layers_v1_tp4_r{self.shard_rank}"
         logger.info("MiniMax index storage enabled: %s", self.m31_index_suffix)
 
@@ -75,14 +81,15 @@ class TP4IndexHost(MiniMaxM3Nvfp4IndexKPoolHost):
             end = pos + self.pages_per_chunk
             src, dst = host_indices[pos:end], device_indices[pos:end]
             local = self._pack_shard(src)
-            packed = local.new_empty((4 * len(src), self.layers_per_rank, self.row_bytes))
+            packed = local.new_empty(
+                (4 * len(src), self.layers_per_rank, self.row_bytes)
+            )
             dist.all_gather_into_tensor(packed, local, group=self.shard_group)
             # Device page IDs are rank-local. The common layout is
             # [rank, logical page, layer within shard, bytes].
             rows = self.device_slab.view(4, self.layers_per_rank, -1, self.row_bytes)
-            rows.index_copy_(
-                2, dst.long(), packed.view(4, len(src), self.layers_per_rank, -1).transpose(1, 2)
-            )
+            blocks = packed.view(4, len(src), self.layers_per_rank, -1)
+            rows.index_copy_(2, dst.long(), blocks.transpose(1, 2))
 
     def _pack_shard(self, pages):
         first = self.shard_rank * self.layers_per_rank
@@ -90,7 +97,9 @@ class TP4IndexHost(MiniMaxM3Nvfp4IndexKPoolHost):
             return self.kv_buffer[pages, first : first + self.layers_per_rank, 0]
         from sglang.kernels.ops.kvcache.nvfp4_hicache import transfer_page_rows
 
-        local = self.device_slab.new_empty((len(pages), self.layers_per_rank, self.row_bytes))
+        local = self.device_slab.new_empty(
+            (len(pages), self.layers_per_rank, self.row_bytes)
+        )
         # page_first contiguous rows allow one wide row copy per page.
         size = self.layers_per_rank * self.row_bytes
         ptr = torch.full((1,), local.data_ptr(), dtype=torch.uint64, device=local.device)

@@ -3,7 +3,11 @@
 import argparse
 import datetime
 import os
+import socket
 import statistics
+import subprocess
+import time
+from types import SimpleNamespace
 
 import torch
 import torch.distributed as dist
@@ -51,7 +55,85 @@ def check_keys(pool, rank):
     ]
 
 
-def run(cpu):
+def check_store(pool, hp, rank):
+    """One process-local TCP master per rank. Exercise real host buffer offsets."""
+    from mooncake.store import MooncakeDistributedStore
+
+    with socket.socket() as a, socket.socket() as b:
+        a.bind(("127.0.0.1", 0))
+        b.bind(("127.0.0.1", 0))
+        port, metrics = a.getsockname()[1], b.getsockname()[1]
+    server = subprocess.Popen(
+        [
+            "mooncake_master",
+            "--rpc_address=127.0.0.1",
+            f"--rpc_port={port}",
+            "--metrics_host=127.0.0.1",
+            f"--metrics_port={metrics}",
+            "--rpc_thread_num=2",
+            "--memory_allocator=offset",
+            "--default_kv_lease_ttl=500",
+        ],
+        stdout=subprocess.DEVNULL,
+    )
+    native = MooncakeDistributedStore()
+    try:
+        for _ in range(100):
+            if server.poll() is not None:
+                raise RuntimeError("Mooncake master exited")
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                    break
+            except OSError:
+                time.sleep(0.1)
+        else:
+            raise TimeoutError("master readiness")
+        rc = native.setup(
+            "127.0.0.1", "P2PHANDSHAKE", 128 << 20, 32 << 20,
+            "tcp", "", f"127.0.0.1:{port}"
+        )
+        assert rc == 0
+        s = MooncakeStore.__new__(MooncakeStore)
+        s.registered_pools = {PoolName.INDEXER: pool}
+        s.unified_suffixes, s.mla_suffix = None, ""
+        s.store, s.config_prefix = native, "tp4-test"
+        s._use_group_semantics = False
+        s.use_probe_key = False
+        # Isolate the index by assuming every main KV page was available.
+        s.mem_pool_host = SimpleNamespace(kv_buffer=None)
+        s.register_buffer(pool.kv_buffer)
+        try:
+            keys = [f"page-{i}" for i in range(len(hp))]
+            slots = (hp[:, None] * 128 + torch.arange(128)).flatten()
+            tr = PoolTransfer(PoolName.INDEXER, keys=keys, host_indices=slots)
+            assert all(s._batch_io_v2([tr], is_set=True)[PoolName.INDEXER])
+            trial = list(keys)
+            if rank == 2:
+                trial[17] = "missing"
+            local = s.batch_exists_v2(trial, [tr], probe=False).kv_hit_pages
+            assert local == (17 if rank == 2 else len(hp))
+            agreed = torch.tensor(local, device=pool.device_slab.device)
+            dist.all_reduce(agreed, op=dist.ReduceOp.MIN)
+            assert agreed.item() == 17
+            pool.kv_buffer.fill_(211)
+            assert all(s._batch_io_v2([tr], is_set=False)[PoolName.INDEXER])
+            if rank == 0:
+                print("STORE_PASS missing_rank=2 prefix=17", flush=True)
+        finally:
+            native.unregister_buffer(pool.kv_buffer.data_ptr())
+    finally:
+        try:
+            native.close()
+        finally:
+            server.terminate()
+            try:
+                server.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                server.wait()
+
+
+def run(cpu, native):
     rank = int(os.environ["LOCAL_RANK"])
     device = torch.device("cpu" if cpu else f"cuda:{rank}")
     if not cpu:
@@ -73,6 +155,8 @@ def run(cpu):
     part.kv_buffer.fill_(211)
     layers = slice(15 * rank, 15 * (rank + 1))
     part.kv_buffer[hp, layers, 0] = reference[:, layers]
+    if native:
+        check_store(part, hp, rank)
     hp, dp = hp.to(device), dp.to(device)
 
     def restore(pool, n):
@@ -92,6 +176,10 @@ def run(cpu):
             if n < 256:
                 assert (slab[:, dp[n]] == 77).all()
             pool.pages_per_chunk = 256
+            slab.fill_(77)
+            restore(pool, n)
+            rows = slab.index_select(1, dp[:n]).transpose(0, 1).cpu()
+            assert torch.equal(rows, reference[:n]), (rank, n, type(pool), "timed")
         if rank == 0:
             print(f"SHARD_PASS pages={n} layers=60 bytes_per_page=552960", flush=True)
         if cpu:
@@ -99,7 +187,7 @@ def run(cpu):
         for pool in (full, part):
             restore(pool, n)
             torch.cuda.synchronize()
-            dist.barrier()
+            dist.barrier(device_ids=[rank])
             samples = []
             for _ in range(9):
                 start = torch.cuda.Event(enable_timing=True)
@@ -124,4 +212,6 @@ def run(cpu):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cpu", action="store_true")
-    run(parser.parse_args().cpu)
+    parser.add_argument("--native", action="store_true")
+    args = parser.parse_args()
+    run(args.cpu, args.native)
