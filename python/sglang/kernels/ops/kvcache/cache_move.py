@@ -195,8 +195,7 @@ def _store_cache_fp8_kernel(
     K_SCALE_IS_TENSOR: tl.constexpr,
     V_SCALE_IS_TENSOR: tl.constexpr,
 ):
-    """``HEADS`` heads of one token per program. One head per program is up to 4x
-    slower on long prefills, and slower than the eager path without a scale."""
+    """``HEADS`` heads of one token per program (see store_cache_fp8)."""
     # int64 row offsets: in int32, a long prompt's K/V rows (views into a wide qkv
     # row) and slots past 2 GiB of the per-layer pool overflow.
     t = tl.program_id(0).to(tl.int64)
@@ -276,8 +275,9 @@ def store_cache_fp8(
     if n == 0:
         return
     # The largest power of two that divides the head count, in blocks of at most
-    # 4096 elements.
-    heads = min(h & -h, max(1, 4096 // max(dk, dv)))
+    # 1024 elements: larger ones slow down small decode batches (few programs, each
+    # with more to do), smaller ones long prefills (launch overhead).
+    heads = min(h & -h, max(1, 1024 // max(dk, dv)))
     # Typed here, not by the caller: given a dtype view as the mutated argument,
     # torch.compile clones the cache again.
     k_cache = k_cache.view(torch.float8_e4m3fn)
