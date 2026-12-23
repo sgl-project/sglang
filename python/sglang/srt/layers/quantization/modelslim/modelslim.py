@@ -283,9 +283,9 @@ class ModelSlimConfig(QuantizationConfig):
         a quantized routed weight and a shared weight are compatible.
         """
         pattern = re.compile(
-            r"^(?P<block>.*?)(?:^|\\.)(?P<kind>shared_experts|experts)"
-            r"(?:\\.\\d+)?\\.(?P<proj>gate_proj|up_proj|down_proj|"
-            r"gate_up_proj|w1|w2|w3|w13)\\.weight$"
+            r"^(?P<block>.*?)(?:^|\.)(?P<kind>shared_experts|experts)"
+            r"(?:\.\d+)?\.(?P<proj>gate_proj|up_proj|down_proj|"
+            r"gate_up_proj|w1|w2|w3|w13)\.weight$"
         )
         projections = {
             "gate_proj": ("gate",),

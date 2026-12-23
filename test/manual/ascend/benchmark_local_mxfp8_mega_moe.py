@@ -17,9 +17,9 @@ import time
 import torch
 import torch.distributed as dist
 import torch_npu  # noqa: F401 - registers the NPU backend
-
 from sgl_kernel_npu.operators import quant as npu_quant_ops
 from sgl_kernel_npu.operators.moe import get_symm_buffer_for_mega_moe, mega_moe
+
 from sglang.srt.hardware_backend.npu.moe.shared_expert import try_swiglu_mxfp8
 from sglang.srt.hardware_backend.npu.quantization.dtype_utils import (
     _get_float4_e2m1fn_x2_dtype,
@@ -163,8 +163,11 @@ def main():
             q, scale = quantized
             del gate_up
             return _npu_w8a8_mxfp8_quant_matmul(
-                q, w2.transpose(0, 1), s2.transpose(0, 1),
-                scale.reshape(args.tokens, i // 64, 2), torch.bfloat16
+                q,
+                w2.transpose(0, 1),
+                s2.transpose(0, 1),
+                scale.reshape(args.tokens, i // 64, 2),
+                torch.bfloat16,
             )
 
         reference = dense()
@@ -224,12 +227,17 @@ def main():
                     "tokens": args.tokens,
                     "capacity": args.capacity,
                     "relative_rmse": error,
-                    "provider_ccl_buffer_bytes": getattr(buffer, "ccl_buffer_size", None),
-                    "device_free_delta_at_buffer_creation_bytes": free_before - free_after,
+                    "provider_ccl_buffer_bytes": getattr(
+                        buffer, "ccl_buffer_size", None
+                    ),
+                    "device_free_delta_at_buffer_creation_bytes": free_before
+                    - free_after,
                     "dense": dense_stats,
                     "fused_dense": fused_dense_stats,
                     "routed_buffer_present": routed_buffer is not None,
-                    "routed_ccl_buffer_bytes": getattr(routed_buffer, "ccl_buffer_size", None),
+                    "routed_ccl_buffer_bytes": getattr(
+                        routed_buffer, "ccl_buffer_size", None
+                    ),
                     "native": native_stats,
                 },
                 default=str,

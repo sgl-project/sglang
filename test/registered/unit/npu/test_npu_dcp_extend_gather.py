@@ -1,5 +1,6 @@
 """Unit tests for sglang.srt.hardware_backend.npu.dcp_extend_gather."""
 
+import os
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -89,7 +90,6 @@ class TestGatherBuffer(CustomTestCase):
         self.assertEqual(bigger.shape, (5, 4))
         self.assertNotEqual(bigger.data_ptr(), buf.data_ptr())
 
-
     def test_aligned_capacity_reuses_across_one_row_growth(self):
         ref = torch.empty(1, 4)
         buf = g.dcp_extend_gather_buffer("aligned", ref, 5, capacity_alignment=8)
@@ -100,9 +100,7 @@ class TestGatherBuffer(CustomTestCase):
             )
             self.assertEqual(view.shape[0], rows)
             self.assertEqual(view.data_ptr(), buf.data_ptr())
-        bigger = g.dcp_extend_gather_buffer(
-            "aligned", ref, 9, capacity_alignment=8
-        )
+        bigger = g.dcp_extend_gather_buffer("aligned", ref, 9, capacity_alignment=8)
         self.assertNotEqual(bigger.data_ptr(), buf.data_ptr())
         self.assertEqual(next(iter(g._dcp_extend_gather_buffers.values())).shape[0], 16)
 
@@ -132,15 +130,17 @@ class TestPackedPrefetchSchedule(CustomTestCase):
         m = SimpleNamespace(layer_id=0)
         metadata = SimpleNamespace(packed_pending=None, packed_started=False)
         plan = object()
-        prefetcher = object.__new__(mla._DcpGatherPrefetcher)
-        prefetcher.single_buffer = True
-        prefetcher.reuse_send = True
-        prefetcher.prefetch = True
+        self.enterContext(patch.object(mla.torch, "npu", create=True))
+        with (
+            patch.object(mla, "is_tbo_enabled", return_value=False),
+            patch.dict(os.environ, TORCH_HCCL_BLOCKING_WAIT="0"),
+            mla.envs.SGLANG_NPU_DCP_SINGLE_GATHER_BUFFER.override(True),
+            mla.envs.SGLANG_NPU_DCP_GATHER_PREFETCH.override(True),
+        ):
+            prefetcher = mla._DcpGatherPrefetcher()
         prefetcher._supports_direct_send = Mock(return_value=True)
         prefetcher._gather_prefix = Mock(
-            side_effect=lambda m, metadata, plan, layer: (
-                layer, Mock(), Mock(), Mock()
-            )
+            side_effect=lambda m, metadata, plan, layer: (layer, Mock(), Mock(), Mock())
         )
         with (
             patch.object(mla, "get_token_to_kv_pool", return_value=pool),

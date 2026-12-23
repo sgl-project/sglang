@@ -786,9 +786,7 @@ class _DcpGatherPrefetcher:
             and len(k_buffer) == pool.layer_num
             and next_layer < pool.start_layer + pool.layer_num
         ):
-            metadata.packed_pending = self._gather_prefix(
-                m, metadata, plan, next_layer
-            )
+            metadata.packed_pending = self._gather_prefix(m, metadata, plan, next_layer)
 
     def finish(self, m, metadata, plan) -> None:
         """Enqueue the next gather after the last attention read of this slot.

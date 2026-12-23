@@ -51,9 +51,7 @@ class TestTiledSharedExpert(unittest.TestCase):
                 return_value=output,
             ) as tiled,
         ):
-            actual, stream = launch_tiled_shared_expert(
-                None, x, 4, overlap_stream=side
-            )
+            actual, stream = launch_tiled_shared_expert(None, x, 4, overlap_stream=side)
         self.assertIs(actual, output)
         self.assertIs(stream, side)
         side.wait_stream.assert_called_once_with(compute)
