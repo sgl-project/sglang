@@ -442,7 +442,7 @@ class TestCosmos3AsyncTP(CustomTestCase):
                 return cosmos3video._plan_async_tp(layers, hidden, controller)
 
         def check_bands(push, controller=None):
-            with mock.patch.object(cosmos3_async_tp.ASYNC_TP, "copy_stream", None):
+            with mock.patch.object(cosmos3_async_tp.ASYNC_TP.comm, "copy_stream", None):
                 pull = plan("lossless", controller)
             for plans, split in (
                 (push, AsyncTpPlan(6, (1, 2, 3, 4, 5))),
@@ -469,7 +469,7 @@ class TestCosmos3AsyncTP(CustomTestCase):
             ),
             mock.patch.object(torch.distributed, "all_reduce") as vote,
             mock.patch.object(cosmos3_async_tp.ASYNC_TP, "ready", return_value=True),
-            mock.patch.object(cosmos3_async_tp.ASYNC_TP, "copy_stream", object()),
+            mock.patch.object(cosmos3_async_tp.ASYNC_TP.comm, "copy_stream", object()),
         ):
             self.assertIsNone(cosmos3video._plan_async_tp(layers, hidden, None))
             self.assertIsNone(plan("exact"))
@@ -593,10 +593,11 @@ class TestCosmos3AsyncTP(CustomTestCase):
         x = torch.arange(22, dtype=torch.bfloat16).view(1, 11, 2)
         # Loop back the two IPC slots to simulate an identical peer.
         state = AsyncTp()
-        state.memops, state.copy_stream = mock.Mock(), mock.Mock()
+        comm = state.comm
+        comm.memops, comm.copy_stream = mock.Mock(), mock.Mock()
         recv = x.new_zeros((2, x.numel()))
-        state.buffers[x.dtype] = recv, recv, torch.zeros_like(recv)
-        group = SimpleNamespace(device_group=state.group, world_size=2, rank_in_group=0)
+        comm.buffers[x.dtype] = recv, recv, torch.zeros_like(recv)
+        group = SimpleNamespace(device_group=comm.group, world_size=2, rank_in_group=0)
         config = ModelOptFp8Config() if precision == "w8a8" else None
         down = RowParallelLinear(
             4, 2, bias=False, params_dtype=x.dtype, quant_config=config, tp_group=group

@@ -564,7 +564,7 @@ def test_async_tp_interrupted_submission_cannot_be_retried(failure):
         failed.side_effect = RuntimeError("interrupted")
         with pytest.raises(RuntimeError, match="interrupted"):
             state.submit(layer, x, x, plan=plan, write_rows=writer)
-        assert state.pending is plan and state.signal == 0
+        assert state.pending is plan and state.comm.signal == 0
         with pytest.raises(RuntimeError, match="before another projection"):
             state.submit(layer, x, x, plan=plan, write_rows=writer)
         slot.assert_called_once()
@@ -574,6 +574,7 @@ def test_async_tp_interrupted_submission_cannot_be_retried(failure):
 @pytest.mark.parametrize("push", [False, True])
 def test_async_tp_keeps_slots_and_signals_separate_from_legacy_tp(push):
     legacy, state = TpPeerPartials(), AsyncTp()
+    comm = state.comm
     stream, other = MagicMock(), MagicMock()
     x = torch.arange(44, dtype=torch.bfloat16).view(11, 4)
     plan = AsyncTpPlan(4, (1, 2))
@@ -588,7 +589,7 @@ def test_async_tp_keeps_slots_and_signals_separate_from_legacy_tp(push):
         supports_partial_into=lambda _: True,
         partial_into=write,
     )
-    for instance in (state, legacy):
+    for instance in (comm, legacy):
         instance.memops = MagicMock()
         instance.buffers[x.dtype] = (
             torch.ones(2, x.numel(), dtype=x.dtype),
@@ -609,13 +610,13 @@ def test_async_tp_keeps_slots_and_signals_separate_from_legacy_tp(push):
                 state.submit(
                     layer, x, x, plan=AsyncTpPlan(4, invalid), write_rows=write
                 )
-        assert state.calls == state.signal == 0
+        assert comm.calls == comm.signal == 0
 
         pending = state.submit(layer, x, x, plan=plan, write_rows=write)
         assert pending.can_chain is push
-        sender = state.copy_stream if push else stream
-        assert state.memops.mock_calls == [
-            call.write(sender, state.peer_flag, i) for i in (1, 2, 3)
+        sender = comm.copy_stream if push else stream
+        assert comm.memops.mock_calls == [
+            call.write(sender, comm.peer_flag, i) for i in (1, 2, 3)
         ]
         with pytest.raises(RuntimeError, match="before another projection"):
             state.submit(layer, x, x, plan=plan, write_rows=write)
@@ -625,16 +626,14 @@ def test_async_tp_keeps_slots_and_signals_separate_from_legacy_tp(push):
         staged_partials(layer, -x, x)
         current.return_value = stream
         staged_partials(layer, -x, x)
-        assert legacy.calls == 2 and state.calls == 1
+        assert legacy.calls == 2 and comm.calls == 1
         assert state.pending is pending
 
         seen = []
 
         def check_band(rows, parts):
             seen.append(rows)
-            assert state.memops.mock_calls[-1] == call.wait(
-                stream, state.flag, len(seen)
-            )
+            assert comm.memops.mock_calls[-1] == call.wait(stream, comm.flag, len(seen))
             assert torch.equal(parts.reduce(), x[rows] + 1)
 
         pending.consume(check_band)
@@ -649,9 +648,9 @@ def test_async_tp_keeps_slots_and_signals_separate_from_legacy_tp(push):
             layer, activation, x, write_rows=write, plan=AsyncTpPlan(4)
         )
         other.wait_stream.assert_called_once_with(stream)
-        assert state.calls == 2 and state.signal == 4 and state.pending is None
+        assert comm.calls == 2 and comm.signal == 4 and state.pending is None
         assert torch.equal(whole.reduce(), activation.bfloat16() + 1)
-        state.memops.wait.assert_called_with(other, state.flag, 4)
+        comm.memops.wait.assert_called_with(other, comm.flag, 4)
 
         pending = state.submit(layer, activation, x, write_rows=write, plan=plan)
         with pytest.raises(ValueError, match="consumer"):
@@ -661,20 +660,22 @@ def test_async_tp_keeps_slots_and_signals_separate_from_legacy_tp(push):
         with pytest.raises(RuntimeError, match="before another projection"):
             state.submit(layer, activation, x, write_rows=write, plan=plan)
         state.reset()
-        assert state.pending is None and not state.buffers and legacy.calls == 2
+        assert state.pending is None and state.compute_stream is None
+        assert not comm.buffers and comm.signal == 0 and legacy.calls == 2
 
 
 @pytest.fixture
 def async_tp_projection():
     state = AsyncTp()
-    state.copy_stream, state.memops = MagicMock(), MagicMock()
+    comm = state.comm
+    comm.copy_stream, comm.memops = MagicMock(), MagicMock()
     group = SimpleNamespace(device_group=object())
     layer = SimpleNamespace(tp_size=2, reduce_results=True, tp_group=group)
-    state.group = group.device_group
+    comm.group = group.device_group
     x = torch.arange(44, dtype=torch.float32).view(11, 4)
     # Loop each push back into the receive slot to simulate an identical peer.
     recv = x.new_zeros((2, x.numel()))
-    state.buffers[x.dtype] = recv, recv, torch.zeros_like(recv)
+    comm.buffers[x.dtype] = recv, recv, torch.zeros_like(recv)
     plan = AsyncTpPlan(4, (1, 2, 3))
     with (
         patch.object(TpPeerPartials, "ready", return_value=True),
@@ -691,15 +692,22 @@ def async_tp_projection():
 def test_async_tp_consume_into_order(async_tp_projection, publish_after):
     state, layer, x, pending = async_tp_projection
     signals = []
+    comm = state.comm
 
     def project(rows, parts, dst):
-        signals.append(state.memops.write.call_args.args[-1])
-        assert state.memops.mock_calls[-1] == call.wait(
-            state.compute_stream, state.flag, len(signals)
+        signals.append(comm.memops.write.call_args.args[-1])
+        assert comm.memops.mock_calls[-1] == call.wait(
+            state.compute_stream, comm.flag, len(signals)
         )
         dst.copy_(parts.reduce() + x[rows])
 
+    # A different group of the same size must not consume the live slot.
+    other = SimpleNamespace(
+        tp_size=2, reduce_results=True, tp_group=SimpleNamespace(device_group=object())
+    )
     plan = AsyncTpPlan(4, publish_after)
+    with pytest.raises(ValueError, match="same TP group"):
+        pending.consume_into(other, x, plan=plan, write_rows=project)
     result = pending.consume_into(layer, x.unsqueeze(0), plan=plan, write_rows=project)
     if publish_after:
         assert signals == [4, 5, 6, 6]
@@ -714,9 +722,9 @@ def test_async_tp_consume_into_order(async_tp_projection, publish_after):
         assert signals == [4] * 4
         actual = result.reduce()
     assert torch.equal(actual, 2 * (2 * x + x))
-    assert state.calls == 2 and state.pending is None
-    state.memops.wait.assert_called_with(
-        state.compute_stream, state.flag, 5 + len(publish_after)
+    assert comm.calls == 2 and state.pending is None
+    comm.memops.wait.assert_called_with(
+        state.compute_stream, comm.flag, 5 + len(publish_after)
     )
 
 
@@ -733,7 +741,7 @@ def test_async_tp_consume_into_failure_cannot_replay_rows(async_tp_projection):
     plan = AsyncTpPlan(4, (1, 2))
     with pytest.raises(RuntimeError, match="interrupted"):
         pending.consume_into(layer, x, plan=plan, write_rows=project)
-    assert state.signal == 5
+    assert state.comm.signal == 5
     with pytest.raises(RuntimeError, match="already consumed"):
         pending.consume(MagicMock())
     with pytest.raises(RuntimeError, match="before another projection"):
