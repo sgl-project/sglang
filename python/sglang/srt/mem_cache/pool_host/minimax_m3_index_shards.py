@@ -26,6 +26,8 @@ class TP4IndexHost(MiniMaxM3Nvfp4IndexKPoolHost):
 
     layers_per_rank = 15
     pages_per_chunk = 256
+    pipeline_layers = True
+    wide_scatter = True
 
     def enable_sharding(self, group):
         if (
@@ -41,7 +43,9 @@ class TP4IndexHost(MiniMaxM3Nvfp4IndexKPoolHost):
         self.shard_group = group
         self.shard_rank = dist.get_rank(group)
         self._packed_indices = torch.arange(
-            self.pages_per_chunk, device=self.device_slab.device, dtype=torch.long
+            self.pages_per_chunk * self.layers_per_rank,
+            device=self.device_slab.device,
+            dtype=torch.long,
         )
         # Initialize the dedicated communicator before serving a cache hit.
         sentinel = self._packed_indices[:1] + self.shard_rank
@@ -60,6 +64,18 @@ class TP4IndexHost(MiniMaxM3Nvfp4IndexKPoolHost):
         offset = self.shard_rank * size
         return [ptr + offset for ptr in ptrs], [size] * len(ptrs)
 
+    def _layers_per_wave(self, pages):
+        # A full chunk holds 256 * 15 rows per rank. For large restores, spend
+        # the same staging budget on more pages and fewer layers. Keep small
+        # restores on a single collective. All ranks use the common page count.
+        if not self.pipeline_layers or pages <= self.pages_per_chunk:
+            return 15
+        if pages <= 3 * self.pages_per_chunk:
+            return 5
+        if pages <= 10 * self.pages_per_chunk:
+            return 3
+        return 1
+
     def load_to_device_per_layer_physical(
         self,
         device_pool,
@@ -72,36 +88,40 @@ class TP4IndexHost(MiniMaxM3Nvfp4IndexKPoolHost):
     ):
         if is_draft or not 0 <= layer_id < self.layer_num:
             raise ValueError("Expected a target index layer")
-        if layer_id or not device_indices.numel():
+        if layer_id >= self.layers_per_rank or not device_indices.numel():
             return
-        # Restore all 60 layers before the first readiness event. Each rank
-        # packs its own contiguous slice in logical order. Never reuse a
-        # staging allocation from a different stream or a different request.
-        for pos in range(0, device_indices.numel(), self.pages_per_chunk):
-            end = pos + self.pages_per_chunk
+        width = self._layers_per_wave(device_indices.numel())
+        if layer_id % width:
+            return
+        # For width=1, wave i restores layers i, i+15, i+30 and i+45.
+        # Every layer is in place before its own readiness event. Preserve
+        # rank-local page order, storage keys and the existing transfer stream.
+        limit = self.pages_per_chunk * self.layers_per_rank // width
+        rows = self.device_slab.view(4, self.layers_per_rank, -1, self.row_bytes)
+        rows = rows[:, layer_id : layer_id + width]
+        for pos in range(0, device_indices.numel(), limit):
+            end = pos + limit
             src, dst = host_indices[pos:end], device_indices[pos:end]
-            local = self._pack_shard(src)
-            packed = local.new_empty(
-                (4 * len(src), self.layers_per_rank, self.row_bytes)
-            )
+            local = self._pack_shard(src, layer_id, width)
+            packed = local.new_empty((4 * len(src), width, self.row_bytes))
             dist.all_gather_into_tensor(packed, local, group=self.shard_group)
-            # Device page IDs are rank-local. The common layout is
-            # [rank, logical page, layer within shard, bytes].
-            rows = self.device_slab.view(4, self.layers_per_rank, -1, self.row_bytes)
-            blocks = packed.view(4, len(src), self.layers_per_rank, -1)
-            rows.index_copy_(2, dst.long(), blocks.transpose(1, 2))
+            blocks = packed.view(4, len(src), width, self.row_bytes)
+            # The aligned 9216-byte rows are opaque. Copy eight bytes per
+            # element without casting the quantized payload or its scales.
+            dtype = torch.int64 if self.wide_scatter else torch.uint8
+            rows.view(dtype).index_copy_(
+                2, dst.long(), blocks.view(dtype).transpose(1, 2)
+            )
 
-    def _pack_shard(self, pages):
-        first = self.shard_rank * self.layers_per_rank
+    def _pack_shard(self, pages, offset, width):
+        first = self.shard_rank * self.layers_per_rank + offset
         if not self.device_slab.is_cuda:
-            return self.kv_buffer[pages, first : first + self.layers_per_rank, 0]
+            return self.kv_buffer[pages, first : first + width, 0]
         from sglang.kernels.ops.kvcache.nvfp4_hicache import transfer_page_rows
 
-        local = self.device_slab.new_empty(
-            (len(pages), self.layers_per_rank, self.row_bytes)
-        )
+        local = self.device_slab.new_empty((len(pages), width, self.row_bytes))
         # page_first contiguous rows allow one wide row copy per page.
-        size = self.layers_per_rank * self.row_bytes
+        size = width * self.row_bytes
         ptr = torch.full((1,), local.data_ptr(), dtype=torch.uint64, device=local.device)
         transfer_page_rows(
             self._page_row_tables[0][first : first + 1],

@@ -133,7 +133,59 @@ def check_store(pool, hp, rank):
                 server.wait()
 
 
-def run(cpu, native):
+def bench_pipeline(group, rank, device):
+    # The live large-restore median was about 1.29M tokens. Time just the
+    # index transfer in isolation, with different physical slots per rank.
+    count = 10080
+    slab = torch.empty((60, count, 9216), device=device, dtype=torch.uint8)
+    pool = build(TP4IndexHost, slab, group)
+    rng = torch.Generator().manual_seed(411 + rank)
+    hp = torch.randperm(count, generator=rng).to(device)
+    dp = torch.randperm(count, generator=rng).to(device)
+    # Distinct byte patterns identify the source layer and logical page.
+    host = pool.kv_buffer[:, 15 * rank : 15 * (rank + 1), 0]
+    hp_cpu = hp.cpu()
+    for i in range(15):
+        host[hp_cpu, i] = (
+            torch.arange(count)[:, None] + 37 * (15 * rank + i)
+        ).to(torch.uint8)
+    for n in (1024, count):
+        for piped, wide in ((False, False), (False, True), (True, False), (True, True)):
+            pool.pipeline_layers, pool.wide_scatter = piped, wide
+            samples = []
+            slab.fill_(77)
+            for rep in range(8):
+                start, first, end = [torch.cuda.Event(enable_timing=True) for _ in range(3)]
+                torch.cuda.synchronize()
+                dist.barrier(device_ids=[rank])
+                start.record()
+                for layer in range(60):
+                    pool.load_to_device_per_layer_physical(
+                        None, hp[:n], dp[:n], layer, "kernel"
+                    )
+                    if layer == 0:
+                        first.record()
+                    if rep == 0:
+                        # Read at this layer's publication boundary. A final
+                        # slab check alone would miss late writes.
+                        expected = (torch.arange(n, device=device) + 37 * layer).byte()
+                        assert torch.equal(slab[layer, dp[:n], 0], expected)
+                        assert torch.equal(slab[layer, dp[:n], -1], expected)
+                end.record()
+                end.synchronize()
+                if rep:
+                    samples.append((start.elapsed_time(first), start.elapsed_time(end)))
+            times = torch.tensor(samples, device=device)
+            dist.all_reduce(times, op=dist.ReduceOp.MAX)
+            first_ms, total_ms = times.median(dim=0).values.tolist()
+            if rank == 0:
+                print(
+                    f"INDEX_WAVE_PASS pages={n} pipeline={int(piped)} wide={int(wide)} "
+                    f"first_ms={first_ms:.3f} total_ms={total_ms:.3f}", flush=True
+                )
+
+
+def run(cpu, native, pipeline=False):
     rank = int(os.environ["LOCAL_RANK"])
     device = torch.device("cpu" if cpu else f"cuda:{rank}")
     if not cpu:
@@ -168,9 +220,13 @@ def run(cpu, native):
     for n in (1, 33, 256):
         for pool in (full, part):
             # Exercise chunk boundaries and non-contiguous local allocations.
-            pool.pages_per_chunk = 32
+            pool.pages_per_chunk = 16
             slab.fill_(77)
-            restore(pool, n)
+            for layer in range(60):
+                pool.load_to_device_per_layer_physical(
+                    None, hp[:n], dp[:n], layer, "kernel"
+                )
+                assert torch.equal(slab[layer, dp[:n]].cpu(), reference[:n, layer])
             rows = slab.index_select(1, dp[:n]).transpose(0, 1).cpu()
             assert torch.equal(rows, reference[:n]), (rank, n, type(pool))
             if n < 256:
@@ -205,6 +261,8 @@ def run(cpu, native):
                     f"RESTORE pages={n} pool={type(pool).__name__} median_ms={median:.3f}",
                     flush=True,
                 )
+    if pipeline and not cpu:
+        bench_pipeline(group, rank, device)
     dist.destroy_process_group(group)
     dist.destroy_process_group()
 
@@ -213,5 +271,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cpu", action="store_true")
     parser.add_argument("--native", action="store_true")
+    parser.add_argument("--pipeline", action="store_true")
     args = parser.parse_args()
-    run(args.cpu, args.native)
+    run(args.cpu, args.native, args.pipeline)
