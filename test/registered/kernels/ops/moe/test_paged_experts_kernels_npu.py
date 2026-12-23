@@ -55,6 +55,8 @@ class TestAscendFormat(CustomTestCase):
 
         method = ModelSlimFusedMoEMethod(None)
         layer = SimpleNamespace(w13_scheme=ModelSlimW8A8Int8MoE({}, "w13"))
+        # A single scheme cannot substitute for a missing W2 projection.
+        layer.scheme = layer.w13_scheme
         self.assertIsNone(format_for(layer, method))
         for scheme in (ModelSlimW8A8Int8MoE, ModelSlimW4A4Int4MoE):
             with self.subTest(scheme=scheme):

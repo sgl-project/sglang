@@ -17,7 +17,8 @@ from sglang.srt.hardware_backend.npu.moe.expert_pool import ExpertPool, layout_k
 from sglang.srt.hardware_backend.npu.moe.expert_store import NpuPostLoad
 from sglang.srt.layers.moe.paged_experts.formats import (
     ExpertFormat,
-    register_expert_format,
+    UnquantizedFormat,
+    register_expert_formats,
 )
 from sglang.srt.layers.moe.paged_experts.runners import (
     CombiningContract,
@@ -30,32 +31,21 @@ from sglang.srt.layers.moe.utils import MoeRunnerBackend
 class NpuMoEFormat(ExpertFormat):
     """Layer methods and per-projection schemes that run through the Ascend MoE runner."""
 
-    label = "Ascend NPU MoE"
+    label = "Ascend ModelSlim MoE"
 
     @staticmethod
     def scheme_for(layer):
-        scheme = getattr(layer, "scheme", None)
-        if scheme is not None:
-            return scheme
         return (getattr(layer, "w13_scheme", None), getattr(layer, "w2_scheme", None))
 
     @classmethod
     def supports(cls, base_method, scheme) -> bool:
-        from sglang.srt.utils import is_npu
-
-        if not is_npu():
-            return False
-
         from sglang.srt.layers.quantization.modelslim.modelslim import (
             ModelSlimFusedMoEMethod,
         )
         from sglang.srt.layers.quantization.modelslim.schemes import ModelSlimMoEScheme
 
-        schemes = scheme if isinstance(scheme, tuple) else (scheme,)
-        return (
-            isinstance(base_method, ModelSlimFusedMoEMethod)
-            and bool(schemes)
-            and all(isinstance(s, ModelSlimMoEScheme) for s in schemes)
+        return isinstance(base_method, ModelSlimFusedMoEMethod) and all(
+            isinstance(s, ModelSlimMoEScheme) for s in scheme
         )
 
 
@@ -124,5 +114,5 @@ class AscendRunnerContract(CombiningContract):
         )
 
 
-register_expert_format(NpuMoEFormat)
+register_expert_formats("npu", (UnquantizedFormat, NpuMoEFormat))
 register_runner_contract(MoeRunnerBackend.ASCEND.value, AscendRunnerContract())

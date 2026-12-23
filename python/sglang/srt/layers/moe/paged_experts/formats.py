@@ -27,6 +27,7 @@ import torch
 from sglang.srt.layers.moe.paged_experts.store import (
     ExpertLoads,
     HostExpertStore,
+    accelerator_type,
     rows_like,
     same_bytes,
 )
@@ -489,14 +490,20 @@ FORMATS = [
 ]
 
 
-def register_expert_format(fmt):
-    """Register a hardware-specific format before the first layer is matched."""
-    if fmt not in FORMATS:
-        FORMATS.append(fmt)
+_DEVICE_FORMATS = {}
+
+
+def register_expert_formats(device_type: str, formats: Sequence[type[ExpertFormat]]):
+    """Replace the default format list for one accelerator."""
+    _DEVICE_FORMATS[device_type] = tuple(formats)
+
+
+def supported_formats() -> Sequence[type[ExpertFormat]]:
+    return _DEVICE_FORMATS.get(accelerator_type(), FORMATS)
 
 
 def format_for(layer, base_method) -> Optional[ExpertFormat]:
-    for fmt in FORMATS:
+    for fmt in supported_formats():
         if fmt.supports(base_method, fmt.scheme_for(layer)):
             return fmt()
     return None

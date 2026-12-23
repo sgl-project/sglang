@@ -29,8 +29,6 @@ from typing import Dict
 import torch
 import torch.nn.functional as F
 
-from sglang.srt.model_executor.cuda_graph_config import Backend
-
 #: The most routed entries one compacted runner call computes: it bounds the call's working
 #: memory (``RunnerContract.prefill_bytes``) whatever a wave routes, e.g. a long prompt whose
 #: tokens all go to the experts one wave holds.
@@ -69,8 +67,6 @@ class RunnerContract:
     #: Whether the runner sums the top-k outputs itself: a wave's output is then the
     #: ``[tokens, hidden]`` sum over the wave's entries, and the executor adds the waves.
     combines: bool = False
-    #: Decode CUDA-graph backends this runner supports when paged.
-    supported_decode_graph_backends = (Backend.FULL, Backend.DISABLED)
 
     def runner_config(self, moe_runner_config, num_slots: int):
         """The config to build the base runner with for ``num_slots`` slots, when it is not
@@ -85,15 +81,6 @@ class RunnerContract:
         """Raise, before the checkpoint loads, on a server configuration (``get_exec()``) this
         contract cannot serve (beyond the shared checks), e.g. CUDA graphs on a backend
         without them."""
-        graph = config.graph.cuda_graph_config
-        if (
-            graph is None
-            or graph.decode.backend not in self.supported_decode_graph_backends
-        ):
-            raise RuntimeError(
-                "Paged experts: decode graph backend must be one of "
-                + ", ".join(self.supported_decode_graph_backends)
-            )
 
     def make_post_load(self, layer, base_method, loads, unpaged):
         """Build the ``PostLoad`` step for ``layer``."""
@@ -172,7 +159,6 @@ class CombiningContract(RunnerContract):
     def validate(self, config) -> None:
         """A multi-wave step sums each token's experts in groups that depend on which experts
         the previous steps left resident, so the same request can round differently."""
-        super().validate(config)
         if config.deterministic.enable_deterministic_inference:
             raise RuntimeError(
                 "Paged experts: --enable-deterministic-inference needs a MoE runner that "

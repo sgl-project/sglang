@@ -327,13 +327,27 @@ class TestAscendContract(CustomTestCase):
         self.assertFalse(config.no_combine)
 
     def test_decode_graph_backends(self):
-        with envs.SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT.override(True):
-            for backend in (Backend.FULL, Backend.DISABLED):
-                with self.subTest(backend=backend), _paged_config(backend):
-                    AscendRunnerContract().validate(get_exec())
-            with _paged_config(Backend.BREAKABLE):
-                with self.assertRaisesRegex(RuntimeError, "decode graph backend"):
-                    AscendRunnerContract().validate(get_exec())
+        layer = SimpleNamespace(top_k=TOP_K, num_fused_shared_experts=0)
+        for backend in (Backend.FULL, Backend.DISABLED):
+            with self.subTest(backend=backend), _paged_config(backend):
+                check_paged_experts_compat(layer, UnquantizedFormat())
+        with _paged_config(Backend.BREAKABLE):
+            with self.assertRaisesRegex(RuntimeError, "decode CUDA graphs"):
+                check_paged_experts_compat(layer, UnquantizedFormat())
+
+    def test_unsupported_format_lists_only_ascend_formats(self):
+        layer = SimpleNamespace(
+            top_k=TOP_K, num_fused_shared_experts=0, quant_method=object()
+        )
+        with (
+            _paged_config(),
+            patch.object(formats, "accelerator_type", return_value="npu"),
+            self.assertRaisesRegex(RuntimeError, "Ascend ModelSlim MoE") as error,
+        ):
+            check_paged_experts_compat(layer, None)
+        self.assertIn(UnquantizedFormat.label, str(error.exception))
+        self.assertIn(formats.Fp8BlockFormat.label, str(error.exception))
+        self.assertNotRegex(str(error.exception), "GPTQ|AWQ|NVFP4")
 
     def test_rejects_disk_cache(self):
         with (

@@ -11,55 +11,17 @@ Replaces the CUDA JIT kernels in ``paged_experts.cuh`` on Ascend:
 from __future__ import annotations
 
 from functools import partial
-from typing import Optional
 
 import torch
 
 
-def _query_dva(ptr: int, pinned: Optional[torch.Tensor] = None) -> int:
-    """Resolve the device-visible address (DVA) for a registered host pointer."""
-    # Query the registration table without handing foreign pointers to a pool.
-    if pinned is not None:
-        try:
-            from sgl_kernel_npu.operators.mem_cache.memfabric.host_memory import (
-                lookup_host_dva,
-            )
-
-            dva = lookup_host_dva(pinned)
-            if dva:
-                return int(dva)
-        except ImportError:
-            pass
-
-    # Try ACL runtime DVA lookup (valid for aclrtHostRegister-mapped memory).
-    try:
-        import acl
-
-        ret = acl.rt.host_get_device_pointer(ptr, 0)
-        if isinstance(ret, tuple):
-            dev_ptr, rc = ret[0], ret[1]
-            if rc == 0 and dev_ptr:
-                return int(dev_ptr)
-        elif ret:
-            return int(ret)
-    except Exception:
-        pass
-
-    return 0
-
-
 def npu_host_device_pointer(pinned: torch.Tensor) -> int:
-    """Return the device-visible address (DVA) of a pinned host tensor on NPU."""
-    ptr = pinned.data_ptr()
-    dva = _query_dva(ptr, pinned)
-    if not dva:
-        # Both MTE and gather_rows dereference this address on the NPU.
-        from sgl_kernel_npu.operators.mem_cache.memfabric.host_memory import (
-            register_acl_host_memory,
-        )
+    """Resolve a host block already registered by the NPU memory backend."""
+    from sgl_kernel_npu.operators.mem_cache.memfabric.host_memory import (
+        resolve_host_dva,
+    )
 
-        dva = int(register_acl_host_memory(pinned).device_ptr)
-    return dva
+    return resolve_host_dva(pinned)
 
 
 def npu_paged_experts_decide(

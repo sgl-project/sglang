@@ -20,10 +20,10 @@ from sglang.srt.layers.moe.paged_experts.disk_tier import (
 from sglang.srt.layers.moe.paged_experts.executor import DeviceExecutor, EagerExecutor
 from sglang.srt.layers.moe.paged_experts.expert_cache import ExpertCache, fill_store
 from sglang.srt.layers.moe.paged_experts.formats import (
-    FORMATS,
     ExpertFormat,
     expert_params,
     format_for,
+    supported_formats,
 )
 from sglang.srt.layers.moe.paged_experts.residency import DeviceResidency, LRUPolicy
 from sglang.srt.layers.moe.paged_experts.runners import (
@@ -735,6 +735,11 @@ def check_paged_experts_compat(layer, expert_format) -> None:
         problems.append(
             "prefill CUDA graphs must use the breakable backend or be disabled"
         )
+    if not (
+        check_cuda_graph_backend(Phase.DECODE, Backend.FULL)
+        or check_cuda_graph_backend(Phase.DECODE, Backend.DISABLED)
+    ):
+        problems.append("decode CUDA graphs must use the full backend or be disabled")
     load_format = _load_format()
     if load_format not in _LOAD_FORMATS:
         problems.append(
@@ -759,7 +764,7 @@ def check_paged_experts_compat(layer, expert_format) -> None:
     if expert_format is None:
         problems.append(
             f"{type(layer.quant_method).__name__} experts are not supported; supported are "
-            + ", ".join(fmt.label for fmt in FORMATS)
+            + ", ".join(fmt.label for fmt in supported_formats())
         )
     if get_exec().moe.enable_fused_moe_sum_all_reduce:
         problems.append(
