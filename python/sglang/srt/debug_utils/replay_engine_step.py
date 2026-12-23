@@ -6,7 +6,6 @@ import argparse
 import os
 import sys
 from array import array
-from dataclasses import dataclass
 
 import msgspec
 
@@ -69,8 +68,7 @@ def _reproducible(params):
     return params["top_k"] == 1 or params["sampling_seed"] is not None
 
 
-@dataclass
-class ReplayStep:
+class ReplayStep(msgspec.Struct):
     step: int
     mode: str
     rids: list[str]
@@ -124,7 +122,10 @@ def _load_batch(row, requests, pending=None):
                 or prefix != available
                 or (rid, prefix) not in zip(pending["rids"], pending["seq_lens"])
             ):
-                raise ValueError(f"Step {row['step']}: missing input token for {rid}")
+                raise ValueError(
+                    f"Step {row['step']}: missing input token for {rid} "
+                    f"(seq_len={length}, history={available})"
+                )
             if not _reproducible(req["sampling_params"]):
                 raise ValueError(
                     f"Step {row['step']}: missing unseeded sample for {rid}"
@@ -134,13 +135,16 @@ def _load_batch(row, requests, pending=None):
             req["recover_at"] = prefix
         if not 0 <= prefix < length:
             raise ValueError(f"Invalid prefix length for {rid}: {prefix} of {length}")
-        # Only an intermediate prefill chunk leaves part of the prompt unconsumed.
+        # Overlap can run an extra decode for a finished request without
+        # committing a token. Its input history must still be complete.
         middle = row["mode"] == "EXTEND" and length < req["prompt_len"]
-        if (tokens is not None and (token is None) != middle) or (
-            not middle and length < available
+        if (not middle and length < available) or (
+            row["mode"] == "EXTEND" and tokens is not None and (token is None) != middle
         ):
             raise ValueError(
-                f"Missing committed token or inconsistent history for {rid}"
+                f"Step {row['step']}: inconsistent token history for {rid} "
+                f"(seq_len={length}, history={available}). Check for a missing "
+                "token or chunked prefill after retraction."
             )
         params = req["sampling_params"]
         if req["return_logprob"] or (params["beam_width"] or 1) > 1:
@@ -262,34 +266,6 @@ def _load_scheduler(config):
     return Scheduler(args, ports)
 
 
-def _prefill_batch(scheduler, reqs, chunked_req=None):
-    from sglang.srt.managers.schedule_batch import ScheduleBatch
-
-    # Resume Scheduler._get_new_batch_prefill_raw after request selection.
-    batch = ScheduleBatch.init_new(
-        reqs,
-        scheduler.req_to_token_pool,
-        scheduler.token_to_kv_pool_allocator,
-        scheduler.tree_cache,
-        scheduler.model_config,
-        scheduler.spec_algorithm,
-        chunked_req=chunked_req,
-    )
-    batch.contains_last_prefill_chunk = len(reqs) != int(chunked_req is not None)
-    batch.hisparse_coordinator = scheduler.hisparse_coordinator
-    if (
-        scheduler.enable_hierarchical_cache
-        or scheduler.enable_unified_cache_external_linker
-    ):
-        batch.hicache_consumer_index = scheduler.tree_cache.ready_to_load_host_cache()
-    batch.prepare_for_extend()
-    scheduler.sampling_params_pool.admit(batch.reqs)
-    if scheduler.tp_worker.model_runner.prefill_aware_swa:
-        for req in reqs:
-            req.kv.shield_window_prefill(req.extend_end)
-    return batch
-
-
 def _forward_batch(scheduler, batch):
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
@@ -329,7 +305,7 @@ def _prepare_batch(scheduler, step, batch):
 
         warm = [req for req in reqs if req.extend_end]
         if warm:
-            batch = _prefill_batch(scheduler, warm)
+            batch = scheduler._build_prefill_batch(warm)
             scheduler.tp_worker.model_runner.forward(_forward_batch(scheduler, batch))
 
         if step.mode == "EXTEND":
@@ -338,7 +314,7 @@ def _prepare_batch(scheduler, step, batch):
                 req.prefix_len = req.extend_end
                 req.extend_end = end
             chunked_req = next((r for r in reqs if not r.extend_is_final), None)
-            return _prefill_batch(scheduler, reqs, chunked_req)
+            return scheduler._build_prefill_batch(reqs, chunked_req)
 
     # Use the recorded token unless an interrupted step had to regenerate it.
     batch.input_ids = torch.tensor(
@@ -373,6 +349,7 @@ def _run_target(worker, step, fb):
     actual = result.graph_size
     tokens = result.next_token_ids.reshape(-1).tolist()
     checked = 0
+    uncommitted = 0
     if step.tokens is None:
         # A missing result also means the server's graph bucket is unknown.
         status = "NO_REFERENCE"
@@ -388,11 +365,11 @@ def _run_target(worker, step, fb):
             )
         mismatched = False
         for i, (req, token) in enumerate(zip(step.requests, step.tokens)):
-            if (
-                fb.is_prefill_only
-                or token is None
-                or not _reproducible(req["sampling_params"])
-            ):
+            if token is None:
+                if step.mode == "DECODE":
+                    uncommitted += 1
+                continue
+            if fb.is_prefill_only or not _reproducible(req["sampling_params"]):
                 continue
             checked += 1
             if tokens[i] != token:
@@ -408,7 +385,7 @@ def _run_target(worker, step, fb):
             status = "TOKEN_MISMATCH"
     print(
         f"{status} step={step.step} mode={step.mode} batch={len(step.rids)} "
-        f"graph_size={actual} checked={checked}",
+        f"graph_size={actual} checked={checked} uncommitted={uncommitted}",
         flush=True,
     )
     return status
@@ -494,6 +471,13 @@ def _main(*, bootstrap=True):
     if bootstrap:
         env = _replay_env(config)
         if env != os.environ:
+            for name in sorted(os.environ.keys() - env.keys()):
+                print(f"Replay environment removed {name}", file=sys.stderr)
+            for name in sorted(config["launch_env"]):
+                if os.environ.get(name) != env[name]:
+                    action = "changed" if name in os.environ else "added"
+                    print(f"Replay environment {action} {name}", file=sys.stderr)
+            sys.stderr.flush()
             # Keep the same PID under cuda-gdb. Restart only once, before
             # loading any steps, so import-time options take effect.
             entry = "from sglang.srt.debug_utils.replay_engine_step import _main; _main(bootstrap=False)"

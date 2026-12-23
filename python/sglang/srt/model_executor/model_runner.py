@@ -2504,14 +2504,17 @@ class ModelRunner:
 
             # Replay cuda graph if applicable
             if can_run_graph:
-                ret = self.decode_cuda_graph_runner.execute(
+                decode = self.decode_cuda_graph_runner
+                ret = decode.execute(
                     forward_batch,
                     pp_proxy_tensors=pp_proxy_tensors,
                 )
                 return ModelRunnerOutput(
                     logits_output=ret,
                     can_run_graph=True,
-                    graph_size=getattr(self.decode_cuda_graph_runner, "bs", None),
+                    graph_size=decode.bs
+                    if isinstance(decode, DecodeCudaGraphRunner)
+                    else None,
                 )
 
             # DP / MLP-sync padding + attn-tp normalization. Only the decode
@@ -2552,13 +2555,14 @@ class ModelRunner:
                 # TODO: the timing here is too broad -- it also includes
                 # load_batch time. Move it into the prefill cuda graph runner
                 # to capture only the model.forward part.
+                prefill = self.prefill_cuda_graph_runner
                 with device_timer_ctx(self.device_timer, category):
-                    ret = self.prefill_cuda_graph_runner.execute(
-                        forward_batch, **kwargs
-                    )
+                    ret = prefill.execute(forward_batch, **kwargs)
                 can_run_graph = True
-                graph_size = getattr(
-                    self.prefill_cuda_graph_runner, "padded_num_tokens", None
+                graph_size = (
+                    prefill.padded_num_tokens
+                    if isinstance(prefill, PrefillCudaGraphRunner)
+                    else None
                 )
             else:
                 # Eager: decode / extend / idle dispatched inside the runner.

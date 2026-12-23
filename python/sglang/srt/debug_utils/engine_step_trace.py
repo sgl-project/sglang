@@ -99,11 +99,18 @@ def resolved_settings(args, gpu_id=None):
 
 
 def runtime_settings(scheduler):
+    from sglang.srt.model_executor.runner import (
+        DecodeCudaGraphRunner,
+        PrefillCudaGraphRunner,
+    )
     from sglang.srt.runtime_context import get_context
 
     runner = scheduler.tp_worker.model_runner
     prefill = runner.prefill_cuda_graph_runner
     decode = runner.decode_cuda_graph_runner
+    # A disabled graph can leave the eager runner in its place.
+    has_prefill = isinstance(prefill, PrefillCudaGraphRunner)
+    has_decode = isinstance(decode, DecodeCudaGraphRunner)
     return {
         # Capture overrides made while loading the model and building its pools.
         **execution_env(),
@@ -116,10 +123,10 @@ def runtime_settings(scheduler):
         "decode_attention_backend": runner.decode_attention_backend_str,
         "attention": type(runner.attn_backend).__name__,
         "sampler": type(runner.sampler).__name__,
-        "prefill_graph": type(getattr(prefill, "backend", None)).__name__,
-        "decode_graph": type(getattr(decode, "backend", None)).__name__,
-        "prefill_buckets": list(getattr(prefill, "capture_num_tokens", []) or []),
-        "decode_buckets": list(getattr(decode, "capture_bs", []) or []),
+        "prefill_graph": type(prefill.backend if has_prefill else None).__name__,
+        "decode_graph": type(decode.backend if has_decode else None).__name__,
+        "prefill_buckets": list(prefill.capture_num_tokens) if has_prefill else [],
+        "decode_buckets": list(decode.capture_bs) if has_decode else [],
     }
 
 

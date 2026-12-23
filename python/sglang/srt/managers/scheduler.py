@@ -928,6 +928,12 @@ class Scheduler(
         if path := get_observability().engine_step_trace:
             from sglang.srt.debug_utils.engine_step_trace import StepTrace, trace_config
 
+            if self.disaggregation_mode != DisaggregationMode.NULL:
+                raise ValueError(
+                    "Step tracing does not support disaggregated prefill/decode"
+                )
+            if self.dllm_config is not None:
+                raise ValueError("Step tracing does not support diffusion LLMs (dLLM)")
             parallel = get_parallel()
             if (
                 parallel.max_world_size != 1
@@ -5931,34 +5937,7 @@ class Scheduler(
         batch_chunked_req = (
             self.chunked_req if self.chunked_req in can_run_set else None
         )
-        # Create a new batch
-        new_batch = ScheduleBatch.init_new(
-            can_run_list,
-            self.req_to_token_pool,
-            self.token_to_kv_pool_allocator,
-            self.tree_cache,
-            self.model_config,
-            self.spec_algorithm,
-            chunked_req=batch_chunked_req,
-        )
-
-        new_batch.contains_last_prefill_chunk = len(can_run_list) != int(
-            batch_chunked_req is not None
-        )
-        new_batch.hisparse_coordinator = self.hisparse_coordinator
-
-        if self.enable_hierarchical_cache or self.enable_unified_cache_external_linker:
-            # todo (zhiqiang): disable cuda graph execution if hicache loading triggered
-            new_batch.hicache_consumer_index = (
-                self.tree_cache.ready_to_load_host_cache()
-            )
-
-        new_batch.prepare_for_extend()
-        self.sampling_params_pool.admit(new_batch.reqs)
-
-        if self.tp_worker.model_runner.prefill_aware_swa:
-            for req in can_run_list:
-                req.kv.shield_window_prefill(req.extend_end)
+        new_batch = self._build_prefill_batch(can_run_list, batch_chunked_req)
 
         # Record prefill stats for logging after forward.
         new_batch.prefill_stats = PrefillStats.from_adder(
@@ -6015,6 +5994,39 @@ class Scheduler(
             new_batch.decoding_reqs = None
 
         return new_batch, running_batch
+
+    def _build_prefill_batch(
+        self, can_run_list: List[Req], batch_chunked_req: Optional[Req] = None
+    ) -> ScheduleBatch:
+        # Create a new batch
+        new_batch = ScheduleBatch.init_new(
+            can_run_list,
+            self.req_to_token_pool,
+            self.token_to_kv_pool_allocator,
+            self.tree_cache,
+            self.model_config,
+            self.spec_algorithm,
+            chunked_req=batch_chunked_req,
+        )
+
+        new_batch.contains_last_prefill_chunk = len(can_run_list) != int(
+            batch_chunked_req is not None
+        )
+        new_batch.hisparse_coordinator = self.hisparse_coordinator
+
+        if self.enable_hierarchical_cache or self.enable_unified_cache_external_linker:
+            # todo (zhiqiang): disable cuda graph execution if hicache loading triggered
+            new_batch.hicache_consumer_index = (
+                self.tree_cache.ready_to_load_host_cache()
+            )
+
+        new_batch.prepare_for_extend()
+        self.sampling_params_pool.admit(new_batch.reqs)
+
+        if self.tp_worker.model_runner.prefill_aware_swa:
+            for req in can_run_list:
+                req.kv.shield_window_prefill(req.extend_end)
+        return new_batch
 
     def can_schedule_lora_req(
         self, req: Req, running_loras: set[Optional[str]]

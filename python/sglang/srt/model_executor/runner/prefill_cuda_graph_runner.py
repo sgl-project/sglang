@@ -917,6 +917,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         self.capture()
 
         self.raw_num_tokens = 0
+        self.padded_num_tokens: Optional[int] = None
         self.raw_bs = 0
 
     def _is_mamba_track_enabled(self) -> bool:

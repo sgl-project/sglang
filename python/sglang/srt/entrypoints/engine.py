@@ -1220,7 +1220,7 @@ class Engine(EngineScoreMixin, EngineBase):
         """
         startup_tic = time.perf_counter()
 
-        # Configure global environment
+        # Keep this setup in sync with debug_utils.replay_engine_step._load_scheduler.
         configure_logger(server_args)
         server_args.resolve_once()
 
