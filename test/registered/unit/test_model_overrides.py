@@ -18,6 +18,7 @@ from unittest.mock import patch
 from transformers import PretrainedConfig
 
 from sglang.srt.arg_groups import model_override_base as base_module
+from sglang.srt.arg_groups import overrides as overrides_module
 from sglang.srt.arg_groups.arg_utils import A, Arg, resolvable_fields
 from sglang.srt.arg_groups.model_override_base import register_model_override
 from sglang.srt.arg_groups.model_overrides import beam as beam_module
@@ -30,6 +31,7 @@ from sglang.srt.arg_groups.overrides import (
 from sglang.srt.configs.minicpm import MiniCPMHybridConfig
 from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.environ import envs
+from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.runtime_context import (
     get_context,
     get_server_args,
@@ -325,6 +327,65 @@ class TestNemotronLabsDiffusionDefaults(CustomTestCase):
                 "NemotronLabsDiffusionModel", args, None
             )
         self.assertEqual(declarations, [])
+
+
+class TestDllmAttentionBackend(CustomTestCase):
+    def test_musa_uses_fa3_with_or_without_decode_graph(self):
+        algorithm_cls = SimpleNamespace(
+            supported_attention_backends=(),
+            required_attention_backend=None,
+        )
+        platform = SimpleNamespace(is_hip=False, is_npu=False, is_musa=True)
+
+        for graph_backend in (Backend.DISABLED, Backend.FULL):
+            view = SimpleNamespace(
+                dllm_algorithm="TestAlgorithm",
+                attention_backend="triton",
+                prefill_attention_backend=None,
+                decode_attention_backend=None,
+                cuda_graph_config=SimpleNamespace(
+                    decode=SimpleNamespace(backend=graph_backend)
+                ),
+            )
+            with (
+                self.subTest(graph_backend=graph_backend),
+                patch.object(overrides_module, "get_platform", return_value=platform),
+                patch(
+                    "sglang.srt.dllm.algorithm.get_algorithm_cls",
+                    return_value=algorithm_cls,
+                ),
+            ):
+                self.assertEqual(
+                    overrides_module._dllm_attention_backend(view),
+                    {"attention_backend": "fa3"},
+                )
+
+    def test_non_musa_decode_graph_keeps_flashinfer_fallback(self):
+        algorithm_cls = SimpleNamespace(
+            supported_attention_backends=(),
+            required_attention_backend=None,
+        )
+        view = SimpleNamespace(
+            dllm_algorithm="TestAlgorithm",
+            attention_backend="fa3",
+            prefill_attention_backend=None,
+            decode_attention_backend=None,
+            cuda_graph_config=SimpleNamespace(
+                decode=SimpleNamespace(backend=Backend.FULL)
+            ),
+        )
+        platform = SimpleNamespace(is_hip=False, is_npu=False, is_musa=False)
+        with (
+            patch.object(overrides_module, "get_platform", return_value=platform),
+            patch(
+                "sglang.srt.dllm.algorithm.get_algorithm_cls",
+                return_value=algorithm_cls,
+            ),
+        ):
+            self.assertEqual(
+                overrides_module._dllm_attention_backend(view),
+                {"attention_backend": "flashinfer"},
+            )
 
 
 class TestModelOverrideRegistry(_IsolatedRegistry):
