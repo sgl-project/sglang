@@ -2874,6 +2874,7 @@ class UnifiedRadixCache(BasePrefixCache):
         """Allocate host slots and queue a single-node or batched D->H backup."""
         kv_tokens = len(device_value)
         anchor_entry = self.cache_controller.mem_pool_host.anchor_entry
+        reclaim = None
         if (
             anchor_entry.host_pool.shared_allocation_domain is None
             or anchor_entry.host_evict_fn is None
@@ -2883,12 +2884,17 @@ class UnifiedRadixCache(BasePrefixCache):
                 needed = kv_tokens - host_avail
                 if self.evict_host(needed) < needed:
                     return None
+            # available_size() counts logical slots only; an external host
+            # allocator can still refuse them, so evict and retry once.
+            reclaim = self.evict_host
         aux_xfers = [x for xfers in comp_xfers.values() for x in xfers]
         aux_xfers.extend(sidecar_xfers)
         if node_ids is None:
             start_owner = self.tree_core.rotation_phase_of(node_id)
         # Preserve the ordinary controller API for unsharded single-node backups.
         optional_kwargs = {}
+        if reclaim is not None:
+            optional_kwargs["reclaim"] = reclaim
         if node_ids is not None:
             optional_kwargs["node_ids"] = node_ids
         if start_owner is not None:

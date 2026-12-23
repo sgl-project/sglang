@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import logging
 import os
 import threading
@@ -45,6 +44,7 @@ from sglang.srt.mem_cache.l2_transfer import L2Transfer
 from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
 from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
 from sglang.srt.mem_cache.pool_host.base import uses_shared_host_layout
+from sglang.srt.mem_cache.pool_host.common import load_storage_backend_extra_config
 from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
 from sglang.srt.mem_cache.pool_host.page_interleave import PageInterleaveHostPool
 from sglang.srt.mem_cache.pool_host.unified import UnifiedPageEnvelopeHostPool
@@ -620,28 +620,7 @@ class HybridCacheController(BaseHiCacheController):
     def parse_storage_backend_extra_config(
         storage_backend_extra_config: Optional[str],
     ) -> tuple[dict, int, float, float, bool]:
-        extra_config = {}
-        if storage_backend_extra_config:
-            if storage_backend_extra_config.startswith("@"):
-                path = storage_backend_extra_config[1:]
-                ext = os.path.splitext(path)[1].lower()
-                with open(path, "rb" if ext == ".toml" else "r") as f:
-                    if ext == ".json":
-                        extra_config = json.load(f)
-                    elif ext == ".toml":
-                        import tomllib
-
-                        extra_config = tomllib.load(f)
-                    elif ext in (".yaml", ".yml"):
-                        import yaml
-
-                        extra_config = yaml.safe_load(f)
-                    else:
-                        raise ValueError(
-                            f"Unsupported config file {path} (config format: {ext})"
-                        )
-            else:
-                extra_config = json.loads(storage_backend_extra_config)
+        extra_config = load_storage_backend_extra_config(storage_backend_extra_config)
 
         prefetch_threshold = extra_config.pop("prefetch_threshold", 256)
         prefetch_timeout_base = extra_config.pop("prefetch_timeout_base", 1)
@@ -814,11 +793,13 @@ class HybridCacheController(BaseHiCacheController):
         flush: bool = True,
         start_owner: Optional[int] = None,
         node_ids: Optional[list[int]] = None,
+        reclaim: Optional[Callable[[int], Any]] = None,
     ) -> Optional[torch.Tensor]:
         """Queue a D2H backup; flush=False defers the start_writing() submit.
-        node_ids, when given, replaces node_id as the op's ack list."""
+        node_ids, when given, replaces node_id as the op's ack list. reclaim,
+        when given, evicts host entries once if the host allocation fails."""
         allocation = self.allocate_host_transfers(
-            device_indices, extra_pools, start_owner=start_owner
+            device_indices, extra_pools, reclaim=reclaim, start_owner=start_owner
         )
         if allocation is None:
             return None

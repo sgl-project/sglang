@@ -438,6 +438,16 @@ class HiCacheStorage(ABC):
         """
         return False
 
+    def translates_host_indices(self) -> bool:
+        """Whether this backend maps host token indices through the host pool
+        allocator's ``translate_host_indices`` before touching host memory.
+
+        Host page accessors (``get_data_page``, ``set_from_flat_data_page``,
+        ``get_page_buffer_meta``) use logical indices. A backend that relies
+        on them cannot be paired with an allocator that remaps indices.
+        """
+        return False
+
     # A backend that keys objects by its own rank (not by the shared object)
     # must back up on every rank, even where is_storage_writer elects one
     # writer for rank-replicated KV such as MLA.
@@ -774,6 +784,9 @@ class HiCacheStorageFailureInjector(HiCacheStorage):
 
     def consumes_kv_hints(self) -> bool:
         return self._backend.consumes_kv_hints()
+
+    def translates_host_indices(self) -> bool:
+        return self._backend.translates_host_indices()
 
     @property
     def requires_rank_local_backup(self) -> bool:

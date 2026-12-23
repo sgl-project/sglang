@@ -1,15 +1,23 @@
 import json
+import os
 import sys
+import tempfile
 import types
 import unittest
 import unittest.mock
+from types import SimpleNamespace
 
 import torch
 
+from sglang.srt.managers.cache_controller import HiCacheController
+from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
+    HybridCacheController,
+)
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
-from sglang.srt.mem_cache.pool_host import base, common
+from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry, base, common
 from sglang.srt.mem_cache.pool_host.common import HostTensorAllocator
 from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
+from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -30,12 +38,15 @@ class RecordingAllocator(HostTensorAllocator):
         self.config = config
         self.calls = []
         self.accept = True
+        self.fail_release = False
 
     def reserve_host_indices(self, pool, indices):
         self.calls.append(("reserve", indices.tolist()))
         return self.accept
 
     def release_host_indices(self, pool, indices):
+        if self.fail_release:
+            raise RuntimeError("release failed")
         self.calls.append(("release", indices.tolist()))
 
     def reset_host_indices(self, pool):
@@ -45,9 +56,43 @@ class RecordingAllocator(HostTensorAllocator):
         return host_indices + 1000
 
 
+class ArenaAllocator(HostTensorAllocator):
+    """Backing with room for fewer tokens than the pool's logical slots."""
+
+    def __init__(self, capacity_tokens):
+        super().__init__()
+        self.capacity = capacity_tokens
+        self.used = 0
+
+    def reserve_host_indices(self, pool, indices):
+        if self.used + len(indices) > self.capacity:
+            return False
+        self.used += len(indices)
+        return True
+
+    def release_host_indices(self, pool, indices):
+        self.used -= len(indices)
+
+    def reset_host_indices(self, pool):
+        self.used = 0
+
+
+class TranslateOnlyAllocator(HostTensorAllocator):
+    def translate_host_indices(self, pool, host_indices):
+        return host_indices
+
+
 class NotAnAllocator:
     def __init__(self, config):
         pass
+
+
+class _Backend:
+    def __init__(self, translates):
+        self._translates = translates
+
+    def translates_host_indices(self):
+        return self._translates
 
 
 class TestExternalHostAllocator(CustomTestCase):
@@ -62,12 +107,14 @@ class TestExternalHostAllocator(CustomTestCase):
 
     @staticmethod
     def _published(extra_config):
+        if not isinstance(extra_config, str):
+            extra_config = json.dumps(extra_config)
         return get_context().override_server_args(
             hicache_storage_backend="dynamic",
-            hicache_storage_backend_extra_config=json.dumps(extra_config),
+            hicache_storage_backend_extra_config=extra_config,
         )
 
-    def _host_pool(self, extra_config=None):
+    def _host_pool(self, extra_config=None, host_to_device_ratio=2.0):
         if extra_config is None:
             extra_config = {"allocator": "external", "allocator_module": _MODULE}
         device = MHATokenToKVPool(
@@ -83,7 +130,7 @@ class TestExternalHostAllocator(CustomTestCase):
         with self._published(extra_config):
             host = MHATokenToKVPoolHost(
                 buffer_info=device.get_device_pool_infos()[0].buffer_info,
-                host_to_device_ratio=2.0,
+                host_to_device_ratio=host_to_device_ratio,
                 host_size=0,
                 page_size=self.PAGE,
                 layout="layer_first",
@@ -96,6 +143,8 @@ class TestExternalHostAllocator(CustomTestCase):
             )
         self.addCleanup(host.destroy)
         return host
+
+    # Loader and extra config.
 
     def test_allocator_type_is_read_from_extra_config(self):
         with self._published({"allocator": "external", "allocator_module": _MODULE}):
@@ -121,10 +170,72 @@ class TestExternalHostAllocator(CustomTestCase):
             with self.assertRaises(TypeError):
                 common.get_allocator_from_storage("external")
 
+    def test_extra_config_from_file_selects_external_allocator(self):
+        config = {"allocator": "external", "allocator_module": _MODULE}
+        for ext, text in (
+            (".json", json.dumps(config)),
+            (".yaml", f"allocator: external\nallocator_module: {_MODULE}\n"),
+            (".toml", f'allocator = "external"\nallocator_module = "{_MODULE}"\n'),
+        ):
+            with self.subTest(ext=ext):
+                with tempfile.NamedTemporaryFile("w", suffix=ext, delete=False) as f:
+                    f.write(text)
+                self.addCleanup(os.unlink, f.name)
+                with self._published("@" + f.name):
+                    self.assertEqual(common.get_allocator_type(), "external")
+                    allocator = common.get_allocator_from_storage("external")
+                self.assertIsInstance(allocator, RecordingAllocator)
+
+    def test_invalid_extra_config_raises_instead_of_falling_back(self):
+        with self._published("{not json"):
+            with self.assertRaises(ValueError):
+                common.get_allocator_type()
+
+    def test_hybrid_parser_uses_the_same_loader(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            json.dump({"prefetch_threshold": 64, "allocator": "external"}, f)
+        self.addCleanup(os.unlink, f.name)
+        extra, threshold, *_ = HybridCacheController.parse_storage_backend_extra_config(
+            "@" + f.name
+        )
+        self.assertEqual(threshold, 64)
+        self.assertEqual(extra["allocator"], "external")
+
+    # Base-class defaults.
+
+    def test_default_allocator_hooks_keep_ordinary_behavior(self):
+        allocator = HostTensorAllocator()
+        self.assertFalse(allocator.external_backing)
+        self.assertFalse(allocator.registers_host_memory)
+        self.assertFalse(allocator.uses_host_index_hooks)
+        self.assertFalse(allocator.remaps_host_indices)
+        self.assertFalse(allocator.reserves_host_indices)
+        indices = torch.arange(4)
+        self.assertTrue(allocator.reserve_host_indices(None, indices))
+        self.assertIs(allocator.translate_host_indices(None, indices), indices)
+        self.assertIsNone(allocator.release_host_indices(None, indices))
+        self.assertIsNone(allocator.reset_host_indices(None))
+
     def test_external_backing_skips_host_memory_budget(self):
         allocator = RecordingAllocator({})
         preflight = base.host_memory_preflight([1 << 50], allocator, "cuda")
         self.assertEqual(tuple(preflight), (1 << 50, 1 << 50))
+
+    def test_allocator_registered_memory_is_not_host_registered_again(self):
+        with unittest.mock.patch.object(common, "_cuda_host_register") as register:
+            buffer = common.alloc_with_host_register(
+                (4, 8),
+                dtype=torch.float16,
+                device="cpu",
+                pin_memory=True,
+                allocator=RecordingAllocator({}),
+            )
+        register.assert_not_called()
+        self.assertEqual(
+            getattr(buffer, common._CUDA_HOST_REGISTERED_RANGES_ATTR, None), []
+        )
+
+    # Pool hooks.
 
     def test_pool_calls_reserve_release_reset_and_translate(self):
         host = self._host_pool()
@@ -160,19 +271,98 @@ class TestExternalHostAllocator(CustomTestCase):
         host.allocator.accept = True
         self.assertIsNotNone(host.alloc(self.PAGE))
 
-    def test_allocator_registered_memory_is_not_host_registered_again(self):
-        with unittest.mock.patch.object(common, "_cuda_host_register") as register:
-            buffer = common.alloc_with_host_register(
-                (4, 8),
-                dtype=torch.float16,
-                device="cpu",
-                pin_memory=True,
-                allocator=RecordingAllocator({}),
-            )
-        register.assert_not_called()
-        self.assertEqual(
-            getattr(buffer, common._CUDA_HOST_REGISTERED_RANGES_ATTR, None), []
+    def test_failed_release_leaves_pool_unchanged_and_free_can_be_retried(self):
+        host = self._host_pool()
+        indices = host.alloc(self.PAGE)
+        available = host.available_size()
+        host.allocator.fail_release = True
+        with self.assertRaises(RuntimeError):
+            host.free(indices)
+        self.assertTrue(host.slot_used[indices].all())
+        self.assertEqual(host.available_size(), available)
+        host.allocator.fail_release = False
+        self.assertEqual(host.free(indices), self.PAGE)
+        self.assertEqual(host.available_size(), available + self.PAGE)
+
+    # KV backup when the allocator refuses.
+
+    def test_kv_backup_evicts_and_retries_when_allocator_refuses(self):
+        backups, total = 10, 2
+        host = self._host_pool(host_to_device_ratio=8.0)
+        self.assertGreater(host.available_size(), backups * total)
+        host.allocator = ArenaAllocator(capacity_tokens=8)
+        host.clear()
+
+        controller = HybridCacheController.__new__(HybridCacheController)
+        controller.mem_pool_host = HostPoolGroup(
+            [PoolEntry("kv", host, None, lambda layer: layer, True)]
         )
+        controller.write_queue = []
+        controller.start_writing = lambda: None
+
+        held = []
+
+        def evict_host(num_tokens):
+            freed = 0
+            while held and freed < num_tokens:
+                freed += host.free(held.pop(0))
+            return freed
+
+        evict_host = unittest.mock.Mock(side_effect=evict_host)
+        cache = SimpleNamespace(
+            cache_controller=controller,
+            evict_host=evict_host,
+            tree_core=SimpleNamespace(rotation_phase_of=lambda node_id: None),
+        )
+        succeeded = 0
+        for node_id in range(backups):
+            indices = UnifiedRadixCache._execute_kv_backup(
+                cache, node_id, torch.arange(total), {}, []
+            )
+            if indices is not None:
+                succeeded += 1
+                held.append(indices)
+        self.assertEqual(succeeded, backups)
+        self.assertGreater(evict_host.call_count, 0)
+
+    # Unsupported combinations are rejected at startup.
+
+    def test_pool_that_overrides_index_methods_rejects_hooked_allocator(self):
+        host = self._host_pool()
+        host.__class__ = type(
+            "OverridingPool", (MHATokenToKVPoolHost,), {"alloc": lambda self, n: None}
+        )
+        with self.assertRaisesRegex(ValueError, "overrides alloc"):
+            base.validate_host_allocator(host, shares_host_tree=lambda: False)
+
+    def test_default_allocator_is_accepted_by_any_pool(self):
+        host = self._host_pool()
+        host.allocator = HostTensorAllocator()
+        host.__class__ = type(
+            "OverridingPool", (MHATokenToKVPoolHost,), {"alloc": lambda self, n: None}
+        )
+        base.validate_host_allocator(host, shares_host_tree=lambda: True)
+
+    def test_reserving_allocator_rejected_when_ranks_share_the_host_tree(self):
+        host = self._host_pool()
+        base.validate_host_allocator(host, shares_host_tree=lambda: False)
+        with self.assertRaisesRegex(ValueError, "diverge"):
+            base.validate_host_allocator(host, shares_host_tree=lambda: True)
+        host.allocator = TranslateOnlyAllocator()
+        base.validate_host_allocator(host, shares_host_tree=lambda: True)
+
+    def test_storage_backend_must_translate_for_remapping_allocator(self):
+        host = self._host_pool()
+        controller = HiCacheController.__new__(HiCacheController)
+        controller.mem_pool_host = host
+        controller.storage_backend = _Backend(translates=False)
+        with self.assertRaisesRegex(ValueError, "remaps host indices"):
+            controller._check_storage_translates_host_indices("file")
+        controller.storage_backend = _Backend(translates=True)
+        controller._check_storage_translates_host_indices("dynamic")
+        host.allocator = ArenaAllocator(capacity_tokens=8)
+        controller.storage_backend = _Backend(translates=False)
+        controller._check_storage_translates_host_indices("file")
 
 
 if __name__ == "__main__":

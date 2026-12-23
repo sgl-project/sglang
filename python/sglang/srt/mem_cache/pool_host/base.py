@@ -7,7 +7,7 @@ from collections.abc import Iterable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import wraps
-from typing import NamedTuple, Optional, Protocol, TypeGuard, Union
+from typing import Callable, NamedTuple, Optional, Protocol, TypeGuard, Union
 
 import torch
 
@@ -289,17 +289,6 @@ class HostMemoryPreflight(NamedTuple):
     available_bytes: int
 
 
-def _allocator_hook(pool, name: str):
-    """Optional hook ``name`` of the pool's allocator, bound, or None.
-
-    Looked up on the allocator's class so only hooks an allocator defines
-    count (a mock's auto-created attributes do not).
-    """
-    allocator = getattr(pool, "allocator", None)
-    hook = getattr(type(allocator), name, None)
-    return None if hook is None else hook.__get__(allocator)
-
-
 def host_memory_preflight(
     mapping_lengths: Iterable[int] = (),
     allocator: Optional[Union[HostTensorAllocator, type[HostTensorAllocator]]] = None,
@@ -322,7 +311,7 @@ def host_memory_preflight(
     aggregate stack-level checks whose constituent pools bill themselves at
     construction.
     """
-    if getattr(allocator, "external_backing", False) is True:
+    if allocator is not None and allocator.external_backing:
         # The allocator brings its own backing (e.g. a node-shared arena): the
         # host size is a logical cap on pages held, not RAM this rank allocates.
         total = sum(int(length) for length in mapping_lengths)
@@ -471,6 +460,9 @@ class HostKVCache(abc.ABC):
     storage_page_align = 1
     # Whether a retraction backup into this pool needs the host to wait for its copy.
     backup_needs_host_wait = False
+    # Replaced per instance in __init__; pools built without it get the
+    # default allocator's no-op index hooks.
+    allocator: HostTensorAllocator = HostTensorAllocator()
 
     def __init__(
         self,
@@ -812,9 +804,7 @@ class HostKVCache(abc.ABC):
         engine holds a layout lease. Pools on an external allocator with
         ``translate_host_indices`` map their indices to the backing rows here.
         """
-        translate = _allocator_hook(self, "translate_host_indices")
-        if translate is not None:
-            host_indices = translate(self, host_indices)
+        host_indices = self.allocator.translate_host_indices(self, host_indices)
         return host_indices, device_indices
 
     def peer_write_indices(self, indices: torch.Tensor) -> torch.Tensor:
@@ -905,9 +895,7 @@ class HostKVCache(abc.ABC):
         # Per-slot flag used to detect double-free.
         # slot_used[k] is true if slot k is allocated.
         self.slot_used = torch.zeros(self.logical_size, dtype=torch.bool)
-        reset = _allocator_hook(self, "reset_host_indices")
-        if reset is not None:
-            reset(self)
+        self.allocator.reset_host_indices(self)
 
     def available_size(self):
         return len(self.free_slots) + self.num_release_slots
@@ -960,8 +948,7 @@ class HostKVCache(abc.ABC):
             self._merge_release_slots()
 
         select_index = self.free_slots[:need_size]
-        reserve = _allocator_hook(self, "reserve_host_indices")
-        if reserve is not None and not reserve(self, select_index):
+        if not self.allocator.reserve_host_indices(self, select_index):
             # The allocator's backing is full; the caller evicts and retries.
             return None
         self.free_slots = self.free_slots[need_size:]
@@ -984,10 +971,41 @@ class HostKVCache(abc.ABC):
             f"Double-free detected: slots not currently allocated: "
             f"{indices_cpu[~self.slot_used[indices_cpu]].tolist()}."
         )
+        # Before the slots are marked free: if the allocator raises, the pool is
+        # unchanged and the caller can free again.
+        self.allocator.release_host_indices(self, indices_cpu)
         self.slot_used[indices_cpu] = False
-        release = _allocator_hook(self, "release_host_indices")
-        if release is not None:
-            release(self, indices_cpu)
         self.release_slots.append(indices_cpu)
         self.num_release_slots += len(indices_cpu)
         return len(indices)
+
+
+_POOL_INDEX_METHODS = ("alloc", "free", "clear", "prepare_transfer_indices")
+
+
+def validate_host_allocator(pool, *, shares_host_tree: Callable[[], bool]) -> None:
+    """Reject host pools whose allocator index hooks would not run, or could
+    diverge across the ranks that share one host radix tree."""
+    if not isinstance(pool, HostKVCache):
+        return
+    allocator = pool.allocator
+    if not allocator.uses_host_index_hooks:
+        return
+    overridden = [
+        name
+        for name in _POOL_INDEX_METHODS
+        if getattr(type(pool), name) is not getattr(HostKVCache, name)
+    ]
+    if overridden:
+        raise ValueError(
+            f"{type(pool).__name__} overrides {', '.join(overridden)}, so the "
+            f"host index hooks of {type(allocator).__name__} would not run. "
+            "This host pool does not support that allocator."
+        )
+    if allocator.reserves_host_indices and shares_host_tree():
+        raise ValueError(
+            f"{type(allocator).__name__}.reserve_host_indices can fail on one "
+            "attention TP/CP or PP rank and succeed on another, which would make "
+            "their host radix trees diverge. Use it with attention TP, CP and PP "
+            "size 1 (e.g. with DP attention)."
+        )
