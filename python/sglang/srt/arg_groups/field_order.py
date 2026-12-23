@@ -625,5 +625,6 @@ POSITIONAL_FIELD_ORDER = (
     "mscclpp_mode",
     "mscclpp_ep_layout",
     "enable_gdn_fp32_snapshots",
+    "disable_flash_rebalance",
 )
 # fmt: on
