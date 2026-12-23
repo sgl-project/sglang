@@ -10,17 +10,9 @@ from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(
     est_time=60,
-    nightly=False,
-    disabled=None,
     stage="base-b-kernel-unit",
     runner_config="4-gpu-b200",
-)
-register_cuda_ci(
-    est_time=120,
-    nightly=True,
-    disabled=None,
-    stage="nightly",
-    runner_config="4-gpu-b200",
+    disabled="needs HPC-Ops with hpc.gemm.gated_mla_gemm; not installed in CI",
 )
 
 # Guards attention-TP shards from silently reverting to the global N=16384 shape.
@@ -60,15 +52,8 @@ def _make_attention(weight):
     return attention
 
 
-@pytest.mark.skipif(
-    not _hpc_gated_mla_available(),
-    reason="requires HPC-Ops gated MLA on SM100 or SM103",
-)
-@pytest.mark.parametrize("local_gate_width", LOCAL_GATE_WIDTHS)
-def test_hy4_gated_mla_attention_tp_eager_graph_parity(local_gate_width):
-    torch.manual_seed(local_gate_width)
+def _make_case(batch_size, local_gate_width):
     hidden_size = 6144
-    batch_size = 7
     weight = torch.randn(
         local_gate_width, hidden_size, dtype=torch.bfloat16, device="cuda"
     )
@@ -84,10 +69,13 @@ def test_hy4_gated_mla_attention_tp_eager_graph_parity(local_gate_width):
         gate = attention.prepare_attention_output_gate(hidden_states)
         return attention.apply_attention_output_gate(attn_out, gate)
 
-    expected = attn_out * torch.sigmoid(nn.functional.linear(hidden_states, weight))
-    eager = run()
-    torch.testing.assert_close(eager, expected, rtol=0.08, atol=0.01)
+    def reference():
+        return attn_out * torch.sigmoid(nn.functional.linear(hidden_states, weight))
 
+    return run, reference
+
+
+def _check_replay(run, eager):
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
@@ -99,6 +87,20 @@ def test_hy4_gated_mla_attention_tp_eager_graph_parity(local_gate_width):
 
     graph.replay()
     torch.testing.assert_close(graph_out, eager, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    not _hpc_gated_mla_available(),
+    reason="requires HPC-Ops gated MLA on SM100 or SM103",
+)
+@pytest.mark.parametrize("local_gate_width", LOCAL_GATE_WIDTHS)
+def test_hy4_gated_mla_attention_tp_eager_graph_parity(local_gate_width):
+    torch.manual_seed(local_gate_width)
+    run, reference = _make_case(batch_size=7, local_gate_width=local_gate_width)
+    expected = reference()
+    eager = run()
+    torch.testing.assert_close(eager, expected, rtol=0.08, atol=0.01)
+    _check_replay(run, eager)
 
 
 @pytest.mark.skipif(
@@ -108,37 +110,11 @@ def test_hy4_gated_mla_attention_tp_eager_graph_parity(local_gate_width):
 @pytest.mark.parametrize("batch_size", [128, 129])
 def test_hy4_gated_mla_dispatch_boundary_graph_parity(batch_size):
     torch.manual_seed(batch_size)
-    hidden_size = 6144
-    local_gate_width = 256
-    weight = torch.randn(
-        local_gate_width, hidden_size, dtype=torch.bfloat16, device="cuda"
-    )
-    hidden_states = torch.randn(
-        batch_size, hidden_size, dtype=torch.bfloat16, device="cuda"
-    )
-    attn_out = torch.randn(
-        batch_size, local_gate_width, dtype=torch.bfloat16, device="cuda"
-    )
-    attention = _make_attention(weight)
-
-    def run():
-        gate = attention.prepare_attention_output_gate(hidden_states)
-        return attention.apply_attention_output_gate(attn_out, gate)
-
+    run, reference = _make_case(batch_size=batch_size, local_gate_width=256)
     eager = run()
-    expected = attn_out * torch.sigmoid(nn.functional.linear(hidden_states, weight))
+    expected = reference()
     torch.testing.assert_close(eager, expected, rtol=0.08, atol=0.01)
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        run()
-    torch.cuda.current_stream().wait_stream(stream)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        graph_out = run()
-
-    graph.replay()
-    torch.testing.assert_close(graph_out, eager, rtol=0, atol=0)
+    _check_replay(run, eager)
 
 
 if __name__ == "__main__":

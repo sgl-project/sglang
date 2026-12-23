@@ -18,6 +18,7 @@ from typing import Callable, Optional
 
 import torch
 
+from sglang.srt.layers.layer_boundary.facts import ReadFacts, UpdateFacts
 from sglang.srt.layers.layer_boundary.residual import LayerResidualOps
 from sglang.srt.runtime_context import get_parallel
 
@@ -97,11 +98,24 @@ class IHCState:
             ffn_update=_FfnUpdate(self),
         )
 
+    @staticmethod
+    def facts() -> LayerResidualOps:
+        """What residual_ops() declares (see facts_of), for a layer that is not
+        built: its reads and updates carry only class constants."""
+        return LayerResidualOps(
+            attn_readout=ReadFacts.of(_AttnReadout),
+            attn_update=UpdateFacts.of(_AttnUpdate),
+            ffn_readout=ReadFacts.of(_FfnReadout),
+            ffn_update=UpdateFacts.of(_FfnUpdate),
+        )
+
 
 class _AttnReadout:
     """The gated mix of the streams and the input norm, from streams that
     already hold the previous layer's output: an iHC layer takes its input
     written back. A ``post_residual_addition`` is not applied."""
+
+    bind = None
 
     is_plain_norm = False
     completing_fusions = ()
@@ -129,6 +143,9 @@ class _AttnUpdate:
     It is not a plain add, so it runs only once the sum it writes in is
     complete."""
 
+    bind = None
+    replay_update = None
+
     is_plain_add = False
     applied_at_exit = False
     outlives_layer = False
@@ -151,6 +168,8 @@ class _AttnUpdate:
 class _FfnReadout:
     """The attention output's write-back and the FFN input's gated mix and
     norm, fused in post_pre when the layer provides it."""
+
+    bind = None
 
     is_plain_norm = False
     completing_fusions = ()
@@ -180,6 +199,9 @@ class _FfnUpdate:
     which this layer runs itself. The streams stay widened: unlike mhc.py the
     layer stack's terminal read is a learned head rather than a contraction,
     so it belongs to the final norm."""
+
+    bind = None
+    replay_update = None
 
     is_plain_add = False
     applied_at_exit = True

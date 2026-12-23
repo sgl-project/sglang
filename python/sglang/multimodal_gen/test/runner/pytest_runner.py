@@ -3,12 +3,18 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import threading
 import time
 import xml.etree.ElementTree as ET
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Sequence
 
 import tabulate
+
+_MAX_JOB_RETRIES = 3
+_RETRY_LOCK = threading.Lock()
+_LOG_LOCK = threading.Lock()
 
 
 def collect_test_items(
@@ -99,20 +105,43 @@ def parse_junit_xml_for_case_results(xml_path: str) -> dict[str, str]:
     return case_results
 
 
-def _run_pytest_attempt(cmd: list[str]) -> tuple[int, str]:
+def _server_log_chunks(lines: Iterable[bytes]) -> Iterator[bytes]:
+    # CI associates measurements with the most recent Performance Log header.
+    # Keep one request together while streaming other server output immediately.
+    block = bytearray()
+    for line in lines:
+        if block or line.startswith(b"--- Performance Log: "):
+            block.extend(line)
+            if line.startswith(b"--- End Performance Log: "):
+                yield bytes(block)
+                block.clear()
+        else:
+            yield line
+    if block:
+        yield bytes(block)
+
+
+def _run_pytest_attempt(
+    cmd: list[str], env: dict[str, str] | None = None
+) -> tuple[int, str]:
+    sys.stdout.flush()
     process = subprocess.Popen(
         cmd,
+        env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
-        bufsize=0,
+        bufsize=-1 if env else 0,
     )
     output_bytes = bytearray()
-    while True:
-        chunk = process.stdout.read(4096)
-        if not chunk:
-            break
-        sys.stdout.buffer.write(chunk)
-        sys.stdout.buffer.flush()
+    chunks = (
+        _server_log_chunks(process.stdout)
+        if env
+        else iter(lambda: process.stdout.read(4096), b"")
+    )
+    for chunk in chunks:
+        with _LOG_LOCK:
+            sys.stdout.buffer.write(chunk)
+            sys.stdout.buffer.flush()
         output_bytes.extend(chunk)
 
     process.wait()
@@ -168,6 +197,19 @@ def _extract_failure_tail(full_output: str, max_lines: int = 20) -> list[str]:
     return lines[-max_lines:]
 
 
+def _read_failure_reasons(xml_path: str | None) -> list[str]:
+    if xml_path is None or not Path(xml_path).exists():
+        return []
+
+    reasons = []
+    for testcase in ET.parse(xml_path).getroot().iter("testcase"):
+        for failure in (*testcase.findall("failure"), *testcase.findall("error")):
+            name = f"{testcase.get('classname', '')}::{testcase.get('name', '')}"
+            message = failure.get("message") or failure.text or ""
+            reasons.append(f"{name}\n{message}".rstrip())
+    return reasons
+
+
 def _summary_has_retryable_failure(summary_lines: list[str]) -> bool:
     for line in summary_lines:
         lowered = line.lower()
@@ -183,15 +225,16 @@ def _summary_has_retryable_failure(summary_lines: list[str]) -> bool:
 
 
 def _is_consistency_failure(full_output: str) -> bool:
-    summary_lines = _extract_short_test_summary(full_output)
-    for line in summary_lines:
-        if "Consistency check failed for" in line or "GT not found for" in line:
-            return True
-
-    return (
-        "Consistency check failed for " in full_output
-        or "GT not found for " in full_output
-        or "--- MISSING GROUND TRUTH DETECTED ---" in full_output
+    output = full_output.lower()
+    return any(
+        marker in output
+        for marker in (
+            "[consistency]",
+            "[audio consistency]",
+            "consistency check failed for ",
+            "gt not found for ",
+            "--- missing ground truth detected ---",
+        )
     )
 
 
@@ -262,11 +305,29 @@ def _print_attempt_tail_summary(
     print("=" * 84, flush=True)
 
 
+def _retry_budget_file() -> Path | None:
+    # docker exec uses the job container's private temp directory
+    retry_dir = os.environ.get("DIFFUSION_RETRY_DIR")
+    if not retry_dir and os.environ.get("GITHUB_ACTIONS") == "true":
+        retry_dir = os.environ.get("RUNNER_TEMP")
+    if retry_dir:
+        return Path(retry_dir) / "diffusion-retries-left"
+    return None
+
+
+def _remaining_retries(path: Path | None) -> int:
+    if path is None or not path.exists():
+        return _MAX_JOB_RETRIES
+    return max(0, int(path.read_text().strip()))
+
+
 def run_pytest(
     files: Sequence[str],
     filter_expr: str | None = None,
     junit_xml_path: str | None = None,
     exitfirst: bool = False,
+    failure_summary: list[str] | None = None,
+    env: dict[str, str] | None = None,
 ) -> tuple[int, list[str], dict[str, str]]:
     if not files:
         print("No files to run.")
@@ -291,7 +352,11 @@ def run_pytest(
     if filter_expr:
         base_cmd.extend(["-k", filter_expr])
 
-    max_retries = 6
+    # separate docker exec calls share the job's budget on disk
+    # concurrent B200 workers reserve retries under the same process lock
+    retry_file = _retry_budget_file()
+    with _RETRY_LOCK:
+        max_retries = _remaining_retries(retry_file)
     retry_deadline = os.environ.get("SGLANG_DIFFUSION_RETRY_DEADLINE")
     retry_deadline = float(retry_deadline) if retry_deadline else None
     attempt_reports = []
@@ -299,6 +364,14 @@ def run_pytest(
         is_retry = i > 0
         cmd = list(base_cmd)
         if is_retry:
+            if retry_file is not None:
+                with _RETRY_LOCK:
+                    remaining = _remaining_retries(retry_file)
+                    if not remaining:
+                        print("Job retry limit reached by another worker.")
+                        break
+                    retry_file.parent.mkdir(parents=True, exist_ok=True)
+                    retry_file.write_text(str(remaining - 1))
             cmd.append("--last-failed")
         cmd.extend(files)
 
@@ -309,7 +382,7 @@ def run_pytest(
         )
 
         attempt_start = time.monotonic()
-        returncode, full_output = _run_pytest_attempt(cmd)
+        returncode, full_output = _run_pytest_attempt(cmd, env)
         attempt_time = time.monotonic() - attempt_start
         retryable = returncode not in (0, 5) and _is_retryable_failure(full_output)
         attempt_reports.append(
@@ -336,24 +409,20 @@ def run_pytest(
         if returncode == 0:
             if is_retry:
                 print(f"Recovered retryable failures on attempt {i + 1}.")
-            _print_attempt_tail_summary(attempt_reports, len(files))
-            return (0, list(all_executed_cases), all_case_results)
+            break
         if returncode == 5:
             print(
                 "No tests collected (exit code 5). This is expected when filters "
                 "deselect all tests in a partition. Treating as success."
             )
-            _print_attempt_tail_summary(attempt_reports, len(files))
-            return (0, list(all_executed_cases), all_case_results)
+            break
 
         if not retryable:
-            _print_attempt_tail_summary(attempt_reports, len(files))
-            return (returncode, list(all_executed_cases), all_case_results)
+            break
 
         if i == max_retries:
-            print(f"Max retry exceeded ({max_retries})")
-            _print_attempt_tail_summary(attempt_reports, len(files))
-            return (returncode, list(all_executed_cases), all_case_results)
+            print(f"Job retry limit reached ({_MAX_JOB_RETRIES} retries)")
+            break
 
         if retry_deadline is not None:
             remaining = retry_deadline - time.time()
@@ -367,8 +436,7 @@ def run_pytest(
                     "Preserving the failing result instead of starting another attempt.",
                     flush=True,
                 )
-                _print_attempt_tail_summary(attempt_reports, len(files))
-                return (returncode, list(all_executed_cases), all_case_results)
+                break
 
         print(
             f"Retryable failure detected on attempt {i + 1}. "
@@ -376,8 +444,12 @@ def run_pytest(
         )
 
     _print_attempt_tail_summary(attempt_reports, len(files))
+    if failure_summary is not None and returncode not in (0, 5):
+        failure_summary.extend(
+            _read_failure_reasons(junit_xml_path) or attempt_reports[-1]["failure_tail"]
+        )
     return (
-        attempt_reports[-1]["returncode"],
+        0 if returncode == 5 else returncode,
         list(all_executed_cases),
         all_case_results,
     )

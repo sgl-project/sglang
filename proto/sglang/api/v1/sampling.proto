@@ -1,5 +1,5 @@
 // The API face of SamplingParams — the ground truth for
-// rust/sglang-server/src/message/sampling.rs's 25 API fields (its 5
+// rust/sglang-server/src/message/sampling.rs's 27 API fields (its 6
 // normalize-internal fields and the msgpack scheduler encoding are IPC, not
 // API, and stay hand-written there). Unknown JSON keys are DENIED: parity with
 // Python's `SamplingParams(**kwargs)` TypeError.
@@ -22,7 +22,7 @@ message SamplingParams {
 
   // JSON: absent = 128, explicit null = no limit (Python `Optional[int] =
   // 128`). Protobuf has no null: unset = 128 (apply_absent_defaults at the
-  // gRPC entry); no limit needs an explicit large value.
+  // gRPC entry), and no limit is `use_remaining_context`.
   optional int64 max_new_tokens = 1 [
     (sglang.json.v1.field_json).null_policy = NULL_POLICY_IS_NONE,
     (sglang.json.v1.field_json).default_i64 = 128
@@ -97,4 +97,32 @@ message SamplingParams {
   // beam_width > 1 turns the request into a beam search request; `n` is then
   // the number of returned sequences (n <= beam_width).
   optional int64 beam_width = 26;
+  WatermarkRequestConfig watermark = 27;
+  // Literal alternatives. The server lowers these to an escaped regex before
+  // grammar compilation, matching the legacy native gRPC contract.
+  repeated string choice = 28;
+  // Protobuf's `"max_new_tokens": null`: no limit when max_new_tokens is unset,
+  // so generation runs to a stop condition or the context limit. An explicit
+  // max_new_tokens wins.
+  optional bool use_remaining_context = 29;
+  // Exempt reasoning tokens from string/regex stop matching; stops only apply
+  // once reasoning closes (default false for OpenAI parity; enabled on Anthropic
+  // /v1/messages when thinking is active).
+  optional bool ignore_stop_in_reasoning = 30 [
+    (sglang.json.v1.field_json).null_policy = NULL_POLICY_RESETS_DEFAULT,
+    (sglang.json.v1.field_json).default_bool = false
+  ];
+  // Stop only on stop_token_ids, ignoring model/tokenizer EOS token IDs.
+  optional bool stop_token_ids_only = 31 [
+    (sglang.json.v1.field_json).null_policy = NULL_POLICY_RESETS_DEFAULT,
+    (sglang.json.v1.field_json).default_bool = false
+  ];
+}
+
+message WatermarkRequestConfig {
+  option (sglang.json.v1.message_json).unknown_fields = UNKNOWN_FIELDS_DENY;
+
+  optional bool enabled = 1;
+  optional string key = 2;
+  optional int64 context_window = 3;
 }

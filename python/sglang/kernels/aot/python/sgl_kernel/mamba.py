@@ -76,18 +76,37 @@ def causal_conv1d_fn_cpu(
 
 
 def causal_conv1d_update_cpu(
-    mixed_qkv, conv_states, conv_weights, bias, activation, conv_state_indices
+    mixed_qkv,
+    conv_states,
+    conv_weights,
+    bias,
+    activation,
+    conv_state_indices,
+    intermediate_conv_window=None,
+    intermediate_state_indices=None,
+    retrieve_next_token=None,
+    retrieve_next_sibling=None,
+    retrieve_parent_token=None,
+    pad_slot_id=-1,
 ):
+    silu_activation = (
+        activation if isinstance(activation, bool) else activation in ("silu", "swish")
+    )
     return torch.ops.sgl_kernel.causal_conv1d_update_cpu(
         mixed_qkv,
         conv_states,
         conv_weights,
         bias,
-        activation == "silu",
+        silu_activation,
         None,
         conv_state_indices,
-        -1,
+        pad_slot_id,
         True,
+        intermediate_conv_window,
+        intermediate_state_indices,
+        retrieve_next_token,
+        retrieve_next_sibling,
+        retrieve_parent_token,
     )
 
 
@@ -103,20 +122,19 @@ def chunk_gated_delta_rule_cpu(
     use_qk_l2norm_in_kernel,
     initial_state_indices,
 ):
-    core_attn_out, last_recurrent_state = (
-        torch.ops.sgl_kernel.chunk_gated_delta_rule_cpu(
-            q,
-            k,
-            v,
-            g,
-            beta,
-            initial_state,
-            True,  # output_final_state
-            cu_seqlens,
-            head_first,
-            use_qk_l2norm_in_kernel,
-            initial_state_indices,
-        )
+    core_attn_out = torch.ops.sgl_kernel.chunk_gated_delta_rule_cpu(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        initial_state,
+        True,  # output_final_state
+        cu_seqlens,
+        head_first,
+        use_qk_l2norm_in_kernel,
+        initial_state_indices,
     )
+    last_recurrent_state = initial_state
     h = None  # Todo: add return h support
     return core_attn_out, last_recurrent_state, h

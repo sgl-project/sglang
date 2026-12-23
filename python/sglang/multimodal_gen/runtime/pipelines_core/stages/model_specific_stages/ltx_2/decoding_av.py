@@ -3,6 +3,7 @@ from collections.abc import Callable
 import torch
 from diffusers.video_processor import VideoProcessor
 
+from sglang.multimodal_gen import envs as diffusion_envs
 from sglang.multimodal_gen.runtime.distributed import (
     get_local_torch_device,
     get_replica_group,
@@ -76,6 +77,10 @@ class LTX2AVDecodingStage(DecodingStage):
         )
         return uses
 
+    @property
+    def supports_light_decoder(self) -> bool:
+        return True
+
     @staticmethod
     def _ltx2_should_externally_denorm_video_latents(server_args: ServerArgs) -> bool:
         arch_config = server_args.pipeline_config.vae_config.arch_config
@@ -108,6 +113,44 @@ class LTX2AVDecodingStage(DecodingStage):
         return server_args.pipeline_config.preprocess_decoding(
             latents, server_args, vae=module
         )
+
+    def _postprocess_video(self, video: torch.Tensor):
+        if not video.is_cuda:
+            return self.video_processor.postprocess_video(video, output_type="np")
+        batch_size, channels, num_frames, height, width = video.shape
+        try:
+            host = torch.empty(
+                (batch_size, num_frames, height, width, channels),
+                dtype=torch.float32,
+                device="cpu",
+                pin_memory=True,
+            )
+        except RuntimeError:
+            return self.video_processor.postprocess_video(video.cpu(), output_type="np")
+
+        # Bound each FP32 conversion to 64 MiB (or one frame), independently
+        # of clip length and batch size. Normalize in the source dtype first.
+        chunk_frames = max(1, (64 * 1024 * 1024) // (channels * height * width * 4))
+        stream = torch.cuda.current_stream(video.device)
+        try:
+            for batch_idx in range(batch_size):
+                for start in range(0, num_frames, chunk_frames):
+                    end = min(start + chunk_frames, num_frames)
+                    frames = self.video_processor.postprocess_video(
+                        video[batch_idx : batch_idx + 1, :, start:end], output_type="pt"
+                    )
+                    frames = (
+                        frames[0]
+                        .permute(0, 2, 3, 1)
+                        .to(dtype=torch.float32, memory_format=torch.contiguous_format)
+                    )
+                    host[batch_idx, start:end].copy_(frames, non_blocking=True)
+        except torch.cuda.OutOfMemoryError:
+            stream.synchronize()
+            host = None
+            return self.video_processor.postprocess_video(video.cpu(), output_type="np")
+        stream.synchronize()
+        return host.numpy()
 
     def forward(self, batch: Req, server_args: ServerArgs) -> OutputBatch:
         self.load_model()
@@ -146,6 +189,7 @@ class LTX2AVDecodingStage(DecodingStage):
                 finish_frames=lambda frames: (frames / 2 + 0.5).clamp(0, 1).float(),
                 audio=output_batch.audio,
                 audio_sample_rate=output_batch.audio_sample_rate,
+                use_nvenc=diffusion_envs.SGLANG_USE_NVENC,
             )
         try:
             video = self._decode_video(batch, server_args, on_frames=stream)
@@ -161,9 +205,7 @@ class LTX2AVDecodingStage(DecodingStage):
             or not model_parallel_is_initialized()
             or get_replica_group().rank_in_group == 0
         ):
-            output_batch.output = self.video_processor.postprocess_video(
-                video, output_type="np"
-            )
+            output_batch.output = self._postprocess_video(video)
         if not audio_first:
             self._decode_audio(batch, server_args, output_batch)
         return output_batch
@@ -174,6 +216,18 @@ class LTX2AVDecodingStage(DecodingStage):
         server_args: ServerArgs,
         on_frames: Callable[[torch.Tensor], None] | None = None,
     ) -> torch.Tensor:
+        light = self._requested_light_decoder(batch, server_args)
+        if light is not None:
+            if batch.use_diffusion_decoder:
+                raise ValueError(
+                    'vae_decoder="light" and use_diffusion_decoder are exclusive'
+                )
+            # the light decoder reads the normalized latents and returns [0, 1]
+            video = light.decode(batch.latents) * 2 - 1
+            if on_frames is not None:
+                on_frames(video)
+            return video
+
         vae_dtype = resolve_decode_precision(server_args, "vae")
         vae_autocast_enabled = autocast_enabled(vae_dtype, server_args.disable_autocast)
 

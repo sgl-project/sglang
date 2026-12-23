@@ -13,6 +13,7 @@ import torch
 import torch.distributed as dist
 
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
+    get_classifier_free_guidance_world_size,
     get_ring_parallel_world_size,
     get_tp_world_size,
     get_ulysses_parallel_world_size,
@@ -58,18 +59,43 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import get_dit_gro
 _original_similarity = None
 
 
+def _mount_cache_adapter(
+    *,
+    transformer: torch.nn.Module,
+    adapter: BlockAdapter,
+    cache_config: Optional[DBCacheConfig] = None,
+    calibrator_config=None,
+) -> None:
+    # cache-dit <= 1.5.1 marks the pipe's class as cached, blocking later mounts
+    # drop once the pinned cache-dit marks the pipe instance instead
+    pipe_cls = type(adapter.pipe)
+    adapter.pipe.__class__ = type(pipe_cls.__name__, (pipe_cls,), {})
+    mounted = cache_dit.enable_cache(
+        adapter,
+        cache_config=cache_config,
+        calibrator_config=calibrator_config,
+        parallelism_config=None,
+    )
+    transformer._sglang_cache_dit_adapter = adapter if mounted is None else mounted
+
+
 def disable_cache_on_transformer(transformer: torch.nn.Module) -> torch.nn.Module:
     """Remove Cache-DiT hooks so subsequent requests use the native forward."""
 
     logger.info("Disabling cache-dit on %s", type(transformer).__name__)
+    # Only the primary records a dual mount; its adapter releases both transformers
     target = getattr(transformer, "_sglang_cache_dit_adapter", transformer)
     cache_dit.disable_cache(target)
     if target is not transformer:
         del transformer._sglang_cache_dit_adapter
-    for name in ("_is_parallelized", "_parallelism_config"):
-        if hasattr(transformer, name):
-            delattr(transformer, name)
     return transformer
+
+
+def _release_existing_mounts(*transformers: torch.nn.Module) -> None:
+    # Remounting in place keeps the old hooks and silently drops the new config
+    for module in transformers:
+        if hasattr(module, "_sglang_cache_dit_adapter"):
+            disable_cache_on_transformer(module)
 
 
 def _patch_cache_dit_similarity():
@@ -170,7 +196,7 @@ def _build_parallelism_config(
     )
 
 
-def _mark_transformer_parallelized(transformer, config, sp_group, tp_group):
+def _mark_transformer_parallelized(transformer, config):
     if config is None:
         return
 
@@ -426,6 +452,16 @@ _CUSTOM_BLOCK_ADAPTER_SPECS: dict[str, CustomBlockAdapterSpec] = {
         blocks_attr="blocks",
         forward_pattern=ForwardPattern.Pattern_3,
     ),
+    # The joint single-stream trunk; the per-modality mode blocks before it run
+    # depth-major over a ModuleDict, which a BlockAdapter cannot express.
+    "Flux3ImageDiT": CustomBlockAdapterSpec(
+        blocks_attr="single_blocks",
+        forward_pattern=ForwardPattern.Pattern_3,
+    ),
+    "LingBotVideoTransformer3DModel": CustomBlockAdapterSpec(
+        blocks_attr="blocks",
+        forward_pattern=ForwardPattern.Pattern_3,
+    ),
 }
 
 
@@ -529,6 +565,7 @@ def enable_cache_on_transformer(
     sp_group: Optional[torch.distributed.ProcessGroup] = None,
     tp_group: Optional[torch.distributed.ProcessGroup] = None,
     has_separate_cfg: bool = False,
+    joint_cfg_decision: bool = False,
 ) -> torch.nn.Module:
     """Enable cache-dit on a transformer module, by wrapping the module with cache-dit
 
@@ -542,6 +579,9 @@ def enable_cache_on_transformer(
         has_separate_cfg: Whether the run issues separate conditional/unconditional
             passes per step (CFG). Used by custom adapters (ERNIE, Krea-2); a
             mismatch only disables caching, never corrupts output.
+        joint_cfg_decision: The model batches its CFG pair into one forward, so
+            one cache decision covers both; CFG-parallel ranks then decide
+            together instead of independently.
 
     """
     if not config.enabled:
@@ -572,6 +612,7 @@ def enable_cache_on_transformer(
 
     # Build cache config (including SCM fields if provided)
     cache_config = DBCacheConfig(
+        enable_separate_cfg=has_separate_cfg,
         num_inference_steps=config.num_inference_steps,
         Fn_compute_blocks=config.Fn_compute_blocks,
         Bn_compute_blocks=config.Bn_compute_blocks,
@@ -634,26 +675,24 @@ def enable_cache_on_transformer(
     ):
         _patch_cache_dit_similarity()
 
-    _mark_transformer_parallelized(transformer, parallelism_config, sp_group, tp_group)
+    _release_existing_mounts(transformer)
 
-    # Custom path: pass a pre-built BlockAdapter, bypassing the registry.
-    # Standard path: let enable_cache discover the registered adapter.
-    target = transformer
     if custom_adapter is not None:
-        target = custom_adapter
+        adapter = custom_adapter
         logger.info(
             "Enabling cache-dit on %s via custom BlockAdapter (%s).",
             model_name,
             custom_adapter.forward_pattern,
         )
-    cache_dit.enable_cache(
-        target,
+    else:
+        adapter = BlockAdapterRegister.get_adapter(transformer)
+    _mount_cache_adapter(
+        transformer=transformer,
+        adapter=adapter,
         cache_config=cache_config,
         calibrator_config=calibrator_config,
-        parallelism_config=None,
     )
-    if custom_adapter is not None:
-        transformer._sglang_cache_dit_adapter = custom_adapter
+    _mark_transformer_parallelized(transformer, parallelism_config)
 
     if parallelism_config is not None:
         context_manager = getattr(transformer, "_context_manager", None)
@@ -669,6 +708,12 @@ def enable_cache_on_transformer(
 
             context_manager._sglang_tp_sp_group = tp_sp_group
 
+    if joint_cfg_decision and get_classifier_free_guidance_world_size() > 1:
+        context_manager = getattr(transformer, "_context_manager", None)
+        if context_manager is not None:
+            # The DiT group spans the CFG ranks (and any TP ranks within them).
+            context_manager._sglang_tp_sp_group = get_dit_group()
+
     return transformer
 
 
@@ -680,6 +725,7 @@ def enable_cache_on_dual_transformer(
     model_name: str = "wan2.2",
     sp_group: Optional[torch.distributed.ProcessGroup] = None,
     tp_group: Optional[torch.distributed.ProcessGroup] = None,
+    has_separate_cfg: bool = True,
 ) -> tuple[torch.nn.Module, torch.nn.Module]:
     """Enable cache-dit on dual transformers using BlockAdapter.
 
@@ -835,11 +881,6 @@ def enable_cache_on_dual_transformer(
     if parallelism_config is not None:
         _patch_cache_dit_similarity()
 
-    _mark_transformer_parallelized(transformer, parallelism_config, sp_group, tp_group)
-    _mark_transformer_parallelized(
-        transformer_2, parallelism_config, sp_group, tp_group
-    )
-
     transformer_blocks_attr, transformer_2_blocks_attr = adapter_spec.blocks_attr
     transformer_blocks = getattr(transformer, transformer_blocks_attr, None)
     transformer_2_blocks = getattr(transformer_2, transformer_2_blocks_attr, None)
@@ -852,8 +893,10 @@ def enable_cache_on_dual_transformer(
             f"{transformer_2_blocks_attr}: {transformer_2_blocks is not None}"
         )
 
-    cache_dit.enable_cache(
-        BlockAdapter(
+    _release_existing_mounts(transformer, transformer_2)
+    _mount_cache_adapter(
+        transformer=transformer,
+        adapter=BlockAdapter(
             transformer=[transformer, transformer_2],
             blocks=[transformer_blocks, transformer_2_blocks],
             blocks_name=adapter_spec.blocks_name,
@@ -861,10 +904,11 @@ def enable_cache_on_dual_transformer(
             params_modifiers=[primary_modifier, secondary_modifier],
             check_forward_pattern=adapter_spec.check_forward_pattern,
             check_num_outputs=adapter_spec.check_num_outputs,
-            has_separate_cfg=adapter_spec.has_separate_cfg,
+            has_separate_cfg=adapter_spec.has_separate_cfg and has_separate_cfg,
         ),
-        parallelism_config=None,
     )
+    _mark_transformer_parallelized(transformer, parallelism_config)
+    _mark_transformer_parallelized(transformer_2, parallelism_config)
 
     if parallelism_config is not None:
         for t in [transformer, transformer_2]:

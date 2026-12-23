@@ -4,7 +4,7 @@ Post-capture KV sizing reserves the KV pool as CUDA VMM virtual memory, captures
 CUDA graphs, then sizes and physically backs the pool from measured free memory.
 This test launches a server with the feature enabled and asserts that:
   1. the post-capture sizing path actually ran (log line present, not a silent
-     no-op skip via post_capture_kv_sizing_planned),
+     no-op skip via decide_auto_kv_sizing),
   2. the pool was backed to a positive KV size, and
   3. gsm8k accuracy is unchanged vs. the default sizing path.
 """
@@ -12,6 +12,7 @@ This test launches a server with the feature enabled and asserts that:
 import os
 import re
 import unittest
+from types import SimpleNamespace
 
 import requests
 
@@ -23,12 +24,11 @@ from sglang.test.test_utils import (
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
     DEFAULT_URL_FOR_TEST,
     CustomTestCase,
-    SimpleNamespace,
     popen_launch_server,
 )
 
 # CI Registration
-register_cuda_ci(est_time=75, stage="base-b", runner_config="1-gpu-large")
+register_cuda_ci(est_time=115, stage="base-b", runner_config="1-gpu-large")
 
 STDOUT_FILENAME = "post_capture_kv_sizing_stdout.log"
 STDERR_FILENAME = "post_capture_kv_sizing_stderr.log"

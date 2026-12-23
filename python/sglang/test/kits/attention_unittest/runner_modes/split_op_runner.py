@@ -1,8 +1,12 @@
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, replace
 from typing import Any, Callable
+from unittest.mock import patch
 
 import torch
 
+from sglang.srt.layers.radix_attention import RadixAttention
+from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
     enable_breakable_cuda_graph,
@@ -13,6 +17,8 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph.cont
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph.context_manager import (
     set_tc_piecewise_forward_context as piecewise_forward_context,
 )
+from sglang.srt.model_executor.runner_utils.forward_batch import set_forward_batch
+from sglang.srt.model_executor.runner_utils.prefill_graph import prefill_graph_scope
 
 from ..attention_methods.dense_attention import DEFAULT_DEVICE as DENSE_DEFAULT_DEVICE
 from ..attention_methods.dense_attention import DEFAULT_DTYPE as DENSE_DEFAULT_DTYPE
@@ -29,9 +35,7 @@ from ..attention_methods.dense_attention import (
     DenseAttentionCase,
     build_dense_attention_fixture,
     dense_attention_layers,
-    dense_fixture_inputs,
     expected_dense_output_from_inputs,
-    make_dense_token_padded_inputs,
     prepare_dense_runner_inputs,
     run_dense_fixture_eager,
     run_dense_forward,
@@ -59,6 +63,10 @@ from ..attention_methods.gdn_attention import (
     prepare_gdn_runner_inputs,
     run_gdn_fixture_eager,
     run_gdn_forward,
+)
+from ..attention_methods.hidden_inputs import (
+    hidden_fixture_inputs,
+    make_token_padded_hidden_inputs,
 )
 from ..attention_methods.kda_attention import DEFAULT_DEVICE as KDA_DEFAULT_DEVICE
 from ..attention_methods.kda_attention import DEFAULT_DTYPE as KDA_DEFAULT_DTYPE
@@ -151,9 +159,7 @@ from ..attention_methods.mla_attention import (
     MLAAttentionCase,
     build_mla_attention_fixture,
     expected_mla_output_from_inputs,
-    make_mla_token_padded_inputs,
     mla_attention_layers,
-    mla_fixture_inputs,
     prepare_mla_runner_inputs,
     run_mla_fixture_eager,
     run_mla_forward,
@@ -244,13 +250,13 @@ def _run_split_op_extend_case(
     case,
     *,
     adapter: SplitOpAdapter,
-    build_kwargs: dict[str, Any],
-    max_context_len: int,
-    dtype: torch.dtype,
-    device: str,
     breakable: bool,
     static_num_tokens: int | None,
+    **build_kwargs,
 ):
+    max_context_len = build_kwargs["max_context_len"]
+    dtype = build_kwargs["dtype"]
+    device = build_kwargs["device"]
     _check_extend_split_op_case(case)
 
     eager_fixture = adapter.build_fixture(testcase, case, **build_kwargs)
@@ -304,20 +310,49 @@ def _run_split_op_extend_case(
         max_context_len=max_context_len,
     )
 
+    layers = adapter.attention_layers(split_fixture)
     with (
+        ExitStack() as stack,
         torch.no_grad(),
+        set_forward_batch(static_batch) if breakable else nullcontext(),
+        prefill_graph_scope(full_graph=False, raw_num_tokens=raw_num_tokens)
+        if breakable
+        else nullcontext(),
         _split_op_context(breakable=breakable),
         forward_context(ForwardContext(attn_backend=split_fixture.backend)),
         piecewise_forward_context(
             static_batch,
-            adapter.attention_layers(split_fixture),
+            layers,
             None,
             [],
             [],
         ),
     ):
+        eager_calls = []
+        if breakable:
+            for layer in layers:
+                if isinstance(layer, RadixAttention):
+                    eager_calls.append(
+                        stack.enter_context(
+                            patch.object(
+                                layer, "_eager_attention", wraps=layer._eager_attention
+                            )
+                        )
+                    )
+                elif isinstance(layer, RadixLinearAttention):
+                    eager_calls.append(
+                        stack.enter_context(
+                            patch.object(
+                                layer,
+                                "_eager_linear_attention",
+                                wraps=layer._eager_linear_attention,
+                            )
+                        )
+                    )
         split_fixture.backend.init_forward_metadata(raw_batch)
         actual = adapter.run_forward(split_fixture, static_batch, static_inputs)
+        for eager_call in eager_calls:
+            eager_call.assert_called()
 
     actual = _slice_live_tokens(actual, raw_num_tokens)
     torch.testing.assert_close(actual, expected, atol=adapter.atol, rtol=adapter.rtol)
@@ -344,8 +379,8 @@ def run_dense_split_op_extend_case(
 ):
     adapter = SplitOpAdapter(
         build_fixture=build_dense_attention_fixture,
-        fixture_inputs=dense_fixture_inputs,
-        make_token_padded_inputs=make_dense_token_padded_inputs,
+        fixture_inputs=hidden_fixture_inputs,
+        make_token_padded_inputs=make_token_padded_hidden_inputs,
         prepare_inputs=prepare_dense_runner_inputs,
         run_eager=run_dense_fixture_eager,
         run_forward=run_dense_forward,
@@ -358,13 +393,8 @@ def run_dense_split_op_extend_case(
         testcase,
         case,
         adapter=adapter,
-        build_kwargs=dict(
-            head_dim=head_dim,
-            hidden_size=hidden_size,
-            max_context_len=max_context_len,
-            dtype=dtype,
-            device=device,
-        ),
+        head_dim=head_dim,
+        hidden_size=hidden_size,
         max_context_len=max_context_len,
         dtype=dtype,
         device=device,
@@ -388,8 +418,8 @@ def run_mla_split_op_extend_case(
 ):
     adapter = SplitOpAdapter(
         build_fixture=build_mla_attention_fixture,
-        fixture_inputs=mla_fixture_inputs,
-        make_token_padded_inputs=make_mla_token_padded_inputs,
+        fixture_inputs=hidden_fixture_inputs,
+        make_token_padded_inputs=make_token_padded_hidden_inputs,
         prepare_inputs=prepare_mla_runner_inputs,
         run_eager=run_mla_fixture_eager,
         run_forward=run_mla_forward,
@@ -402,14 +432,9 @@ def run_mla_split_op_extend_case(
         testcase,
         case,
         adapter=adapter,
-        build_kwargs=dict(
-            kv_lora_rank=kv_lora_rank,
-            qk_rope_head_dim=qk_rope_head_dim,
-            hidden_size=hidden_size,
-            max_context_len=max_context_len,
-            dtype=dtype,
-            device=device,
-        ),
+        kv_lora_rank=kv_lora_rank,
+        qk_rope_head_dim=qk_rope_head_dim,
+        hidden_size=hidden_size,
         max_context_len=max_context_len,
         dtype=dtype,
         device=device,
@@ -448,13 +473,8 @@ def run_gdn_split_op_extend_case(
         testcase,
         case,
         adapter=adapter,
-        build_kwargs=dict(
-            head_k_dim=head_k_dim,
-            head_v_dim=head_v_dim,
-            max_context_len=max_context_len,
-            dtype=dtype,
-            device=device,
-        ),
+        head_k_dim=head_k_dim,
+        head_v_dim=head_v_dim,
         max_context_len=max_context_len,
         dtype=dtype,
         device=device,
@@ -495,13 +515,8 @@ def run_kda_split_op_extend_case(
         testcase,
         case,
         adapter=adapter,
-        build_kwargs=dict(
-            head_k_dim=head_k_dim,
-            head_v_dim=head_v_dim,
-            max_context_len=max_context_len,
-            dtype=dtype,
-            device=device,
-        ),
+        head_k_dim=head_k_dim,
+        head_v_dim=head_v_dim,
         max_context_len=max_context_len,
         dtype=dtype,
         device=device,
@@ -540,12 +555,7 @@ def run_lightning_split_op_extend_case(
         testcase,
         case,
         adapter=adapter,
-        build_kwargs=dict(
-            head_dim=head_dim,
-            max_context_len=max_context_len,
-            dtype=dtype,
-            device=device,
-        ),
+        head_dim=head_dim,
         max_context_len=max_context_len,
         dtype=dtype,
         device=device,
@@ -586,11 +596,6 @@ def run_mamba2_split_op_extend_case(
         testcase,
         case,
         adapter=adapter,
-        build_kwargs=dict(
-            max_context_len=max_context_len,
-            dtype=dtype,
-            device=device,
-        ),
         max_context_len=max_context_len,
         dtype=dtype,
         device=device,

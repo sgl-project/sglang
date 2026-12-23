@@ -3,12 +3,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # Adapted from vllm: https://github.com/vllm-project/vllm/blob/v0.7.3/vllm/attention/selector.py
 
+import importlib.util
 from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import cache
 from pkgutil import resolve_name
-from typing import NamedTuple, cast
+from typing import Any, NamedTuple, cast
 
 import torch
 
@@ -265,6 +266,7 @@ def get_attn_backend(
     attention_requirements: AttentionRequirements | None = None,
     default_attention_backend: AttentionBackendEnum | None = None,
     is_cross_attention: bool = False,
+    quant_config: Any = None,
 ) -> type[AttentionBackend]:
     """Resolve an attention backend for one layer.
 
@@ -316,6 +318,16 @@ def get_attn_backend(
 
     if selected_backend is None:
         selected_backend = default_attention_backend
+
+    if selected_backend is None and quant_config is not None and not is_cross_attention:
+        # Reuse the backend's opt-in and capability checks without overriding
+        # an explicit backend or a layer's declared default.
+        from sglang.multimodal_gen.runtime.layers.attention.backends.ascend_fa import (
+            resolve_mx_fa_scheme,
+        )
+
+        if resolve_mx_fa_scheme(quant_config) is not None:
+            selected_backend = AttentionBackendEnum.FA
 
     allowed_fallback_reason = None
     if selected_backend is None:
@@ -416,6 +428,15 @@ def get_attn_backend(
         )
 
     backend_name = attention_backend_cls.get_enum().name.lower()
+    if (
+        selected_from_global_cli
+        and fallback_reason is None
+        and selected_backend == AttentionBackendEnum.FA
+        and attention_backend_cls.get_enum() == AttentionBackendEnum.TORCH_SDPA
+    ):
+        # Only the global CLI request reports this: automatic candidates, autotune
+        # probes and per-request overrides reach the same cached platform result.
+        _warn_rocm_explicit_fa_on_sdpa()
     reason = fallback_reason
     if selected_from_role_override and fallback_reason is not None:
         # An explicit role request that could not be used is allowed to fall
@@ -436,6 +457,23 @@ def get_attn_backend(
         reason_suffix = f" ({reason})" if reason else ""
         logger.info_once(f"Using {backend_name} attention backend{reason_suffix}")
     return attention_backend_cls
+
+
+def _warn_rocm_explicit_fa_on_sdpa() -> None:
+    from sglang.multimodal_gen.runtime.platforms import current_platform
+
+    if not current_platform.is_rocm():
+        return
+    # Same device rule as the ROCm default in ServerArgs: no AITER on gfx1151.
+    if current_platform.is_gfx1151() or importlib.util.find_spec("aiter") is None:
+        hint = "Select torch_sdpa to make the choice explicit."
+    else:
+        hint = "Select aiter for the ROCm AITER attention kernels."
+    logger.warning_once(
+        "Attention backend 'fa' was requested but cannot be used on ROCm; "
+        "using torch_sdpa. %s",
+        hint,
+    )
 
 
 @cache

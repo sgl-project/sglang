@@ -4,7 +4,13 @@
 
 mod models;
 
+#[cfg(feature = "openai")]
+use serde_json::{Map, Value};
+
 pub(crate) use self::models::think_config;
+use self::models::{BeamThinkDetector, KimiK3Detector};
+use crate::beam_format;
+use crate::kimi_k3_format;
 
 /// The request settings Python passes its reasoning parser. Dynamo-backed
 /// names only honour `force_reasoning`; `None` keeps the parser's default.
@@ -28,18 +34,182 @@ impl Default for ReasoningOptions {
     }
 }
 
+/// The detector one `--reasoning-parser` name selects.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ThinkConfig {
+    /// `BaseReasoningFormatDetector` over these tokens.
+    Tags(TagConfig),
+    /// `KimiK3Detector`, which overrides the base splitting.
+    KimiK3,
+    Beam,
+}
+
+impl ThinkConfig {
+    /// The detector's `reasoning_default`.
+    #[cfg(feature = "openai")]
+    pub(crate) fn reasoning_default(&self) -> ReasoningDefault {
+        match self {
+            ThinkConfig::Tags(tags) => tags.reasoning_default,
+            ThinkConfig::KimiK3 => ReasoningDefault::on_unless("thinking"),
+            ThinkConfig::Beam => ReasoningDefault::always(),
+        }
+    }
+
+    /// The detector's `think_start_token` and `think_end_token`.
+    pub(crate) fn think_tokens(&self) -> [&'static str; 2] {
+        match self {
+            ThinkConfig::Tags(tags) => [tags.start, tags.end],
+            ThinkConfig::KimiK3 => [kimi_k3_format::THINK_OPEN, kimi_k3_format::THINK_CLOSE],
+            ThinkConfig::Beam => [beam_format::THINK_OPEN, beam_format::THINK_END],
+        }
+    }
+
+    /// Whether a continued assistant prefix leaves generation inside reasoning.
+    pub(crate) fn continuation_in_reasoning(
+        &self,
+        previous_content: &str,
+        default_in_reasoning: bool,
+    ) -> bool {
+        let [start, end] = self.think_tokens();
+        markers_leave_reasoning_open(start, end, previous_content, default_in_reasoning)
+    }
+}
+
+/// Whether `previous_content` leaves generation inside reasoning for `reasoning_parser`.
+pub fn continuation_in_reasoning(
+    reasoning_parser: &str,
+    previous_content: &str,
+    default_in_reasoning: bool,
+) -> bool {
+    let Some(config) = think_config(reasoning_parser) else {
+        return default_in_reasoning;
+    };
+    config.continuation_in_reasoning(previous_content, default_in_reasoning)
+}
+
+pub(crate) fn markers_leave_reasoning_open(
+    start: &str,
+    end: &str,
+    previous_content: &str,
+    default_in_reasoning: bool,
+) -> bool {
+    let last_start = (!start.is_empty())
+        .then(|| previous_content.rfind(start))
+        .flatten();
+    let last_end = (!end.is_empty())
+        .then(|| previous_content.rfind(end))
+        .flatten();
+    match (last_start, last_end) {
+        (Some(s), Some(e)) => s > e,
+        (Some(_), None) => true,
+        (None, Some(_)) => false,
+        (None, None) => default_in_reasoning,
+    }
+}
+
+/// Streaming and one-shot reasoning splitting for one choice.
+#[derive(Debug, Clone)]
+pub(crate) enum ThinkDetector {
+    Tags(TagDetector),
+    KimiK3(KimiK3Detector),
+    Beam(BeamThinkDetector),
+}
+
+impl ThinkDetector {
+    pub(crate) fn new(config: ThinkConfig, options: &ReasoningOptions) -> Self {
+        match config {
+            ThinkConfig::Tags(tags) => Self::Tags(TagDetector::new(tags, options)),
+            ThinkConfig::KimiK3 => Self::KimiK3(KimiK3Detector::new(options)),
+            ThinkConfig::Beam => Self::Beam(BeamThinkDetector::new(options)),
+        }
+    }
+
+    /// `detect_and_parse`: `(reasoning_text, normal_text)` of a whole output.
+    pub(crate) fn parse(&mut self, text: &str) -> (String, String) {
+        match self {
+            Self::Tags(detector) => detector.parse(text),
+            Self::KimiK3(detector) => detector.parse(text),
+            Self::Beam(detector) => detector.parse(text),
+        }
+    }
+
+    /// `parse_streaming_increment`: the `(reasoning, normal)` delta of one chunk.
+    pub(crate) fn push(&mut self, text: &str) -> (String, String) {
+        match self {
+            Self::Tags(detector) => detector.push(text),
+            Self::KimiK3(detector) => detector.push(text),
+            Self::Beam(detector) => detector.push(text),
+        }
+    }
+
+    /// `finish`: flush what the stream still holds when it ends.
+    pub(crate) fn finish(&mut self) -> (String, String) {
+        match self {
+            Self::Tags(detector) => detector.finish(),
+            Self::KimiK3(detector) => detector.finish(),
+            Self::Beam(detector) => detector.finish(),
+        }
+    }
+}
+
 /// The tokens one `--reasoning-parser` configures the base detector with.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct ThinkConfig {
+pub(crate) struct TagConfig {
     pub start: &'static str,
     pub end: &'static str,
     pub tool_start: Option<&'static str>,
     pub tool_start_at_line_start: bool,
+    // Read only by the OpenAI layer.
+    #[cfg_attr(not(feature = "openai"), allow(dead_code))]
+    pub reasoning_default: ReasoningDefault,
+}
+
+/// A detector's `reasoning_default`: default `on`, toggled by `kwarg` when set,
+/// or unconditional when `kwarg` is `None`.
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(not(feature = "openai"), allow(dead_code))]
+pub(crate) struct ReasoningDefault {
+    pub kwarg: Option<&'static str>,
+    pub on: bool,
+}
+
+impl ReasoningDefault {
+    pub(crate) const fn on_unless(kwarg: &'static str) -> Self {
+        Self {
+            kwarg: Some(kwarg),
+            on: true,
+        }
+    }
+
+    #[cfg(feature = "openai")]
+    pub(crate) const fn off_unless(kwarg: &'static str) -> Self {
+        Self {
+            kwarg: Some(kwarg),
+            on: false,
+        }
+    }
+
+    #[cfg(feature = "openai")]
+    pub(crate) const fn always() -> Self {
+        Self {
+            kwarg: None,
+            on: true,
+        }
+    }
+
+    /// `_get_reasoning_from_request` for a template without a reasoning config.
+    #[cfg(feature = "openai")]
+    pub(crate) fn enabled(&self, kwargs: &Map<String, Value>) -> bool {
+        match self.kwarg.and_then(|kwarg| kwargs.get(kwarg)) {
+            Some(Value::Bool(enabled)) => *enabled,
+            _ => self.on,
+        }
+    }
 }
 
 /// Streaming and one-shot `<think>` splitting, as SGLang's base detector does it.
 #[derive(Debug, Clone)]
-pub(crate) struct ThinkDetector {
+pub(crate) struct TagDetector {
     start: &'static str,
     end: &'static str,
     tool_start: Option<&'static str>,
@@ -54,16 +224,15 @@ pub(crate) struct ThinkDetector {
     accumulated_reasoning: String,
 }
 
-impl ThinkDetector {
-    pub(crate) fn new(config: ThinkConfig, options: &ReasoningOptions) -> Self {
+impl TagDetector {
+    pub(crate) fn new(config: TagConfig, options: &ReasoningOptions) -> Self {
         let previous_content = options.previous_content.clone().unwrap_or_default();
-        let mut in_reasoning = options.force_reasoning.unwrap_or(false);
-        if previous_content.contains(config.start) {
-            in_reasoning = true;
-        }
-        if previous_content.contains(config.end) {
-            in_reasoning = false;
-        }
+        let in_reasoning = markers_leave_reasoning_open(
+            config.start,
+            config.end,
+            &previous_content,
+            options.force_reasoning.unwrap_or(false),
+        );
         Self {
             start: config.start,
             end: config.end,
@@ -95,7 +264,9 @@ impl ThinkDetector {
         while let Some(rest) = processed.strip_prefix(self.start) {
             processed = rest;
         }
-        if !processed.contains(self.end) && !self.previous_content.contains(self.end) {
+        if !processed.contains(self.end)
+            && (self.in_reasoning || !self.previous_content.contains(self.end))
+        {
             if let Some(idx) = self.find_tool_start(processed, "") {
                 return (processed[..idx].to_owned(), processed[idx..].to_owned());
             }

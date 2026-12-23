@@ -206,7 +206,7 @@ def _snapshot_ipc_model(args: argparse.Namespace):
     from sglang.srt.configs.load_config import LoadFormat
     from sglang.srt.platforms import current_platform
 
-    from .ipc_loader import IpcModelLoader
+    from .ipc_loader import WeightCacheModelLoader
 
     setup = _build_daemon(args)
     model_config, load_config = setup._prepare_load()
@@ -214,7 +214,7 @@ def _snapshot_ipc_model(args: argparse.Namespace):
 
     # weight_cache_mode="daemon" forbids the disk fallback: a fallback here
     # would diff a disk load against a disk load and vacuously pass.
-    loader = IpcModelLoader(
+    loader = WeightCacheModelLoader(
         load_config=load_config,
         weight_cache_mode="daemon",
     )
@@ -570,7 +570,7 @@ def _wait_daemons_ready(
 
 
 def _stop_daemons(args: argparse.Namespace, launcher: subprocess.Popen) -> None:
-    from .protocol import _is_pid_alive, _read_ready_pid
+    from .utils import _read_ready_pid, daemon_alive
 
     if launcher.poll() is None:
         # SIGINT, not SIGTERM: the launcher only runs its child-terminating
@@ -585,7 +585,7 @@ def _stop_daemons(args: argparse.Namespace, launcher: subprocess.Popen) -> None:
     # SIGTERM each daemon directly (its handler unlinks socket/ready).
     for pp_rank, tp_rank in _rank_pairs(args):
         pid = _read_ready_pid(_rank_ready_path(args, pp_rank, tp_rank))
-        if pid is not None and _is_pid_alive(pid):
+        if pid is not None and daemon_alive(pid):
             try:
                 os.kill(pid, signal.SIGTERM)
             except ProcessLookupError:
