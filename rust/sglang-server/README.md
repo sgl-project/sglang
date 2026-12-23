@@ -33,9 +33,12 @@ URI SANs without their query); an embedding package installs its own with
 certificate that chains to `--ssl-ca-certs` and skips the extractor, with a
 warning at startup: use it only with a private CA that signs nothing but your
 serving fleet, since with a company-wide CA it admits any holder of a
-certificate. `--enable-ssl-refresh` re-reads the certificate and key on the
-next handshake after either file changes, keeping the last good pair when the
-new one does not load. ALPN offers `h2` only with `--enable-http2`. Requests
+certificate. With `--enable-ssl-refresh`, a background task reads the
+certificate and key every 10 s and swaps in the new pair when their content
+changed (whatever their mtimes), the key matches the leaf certificate and the
+leaf is valid now; otherwise the loaded pair keeps serving, and the failure is
+logged once per content. Handshakes never read the files. ALPN offers `h2`
+only with `--enable-http2`. Requests
 carry an `AcceptedOn` extension naming the listener. `tls_client_config` is the
 same certificate's client side, for an embedding package's calls to a peer
 engine's TLS listener: it presents the certificate (reloaded as the listener

@@ -11,8 +11,8 @@ use super::generate_body_hook::GenerateBodyHook;
 use super::generate_hook::GenerateHook;
 use super::{
     anthropic, auth, connections, corpus, hicache, info, listener_routes, loads, metrics,
-    native_api, ollama, openai, parsers, pre_generate, request_decompression, responses, weights,
-    wrappers,
+    native_api, ollama, openai, parsers, pre_generate, request_decompression, responses, tls,
+    weights, wrappers,
 };
 use crate::HttpLayer;
 use crate::api_server::core::{DrainEnd, FLUSH_INTERVAL};
@@ -236,6 +236,11 @@ pub async fn serve(
                 let _ = tokio::task::spawn_blocking(move || frontend.flush_or_warn()).await;
             }
         });
+    }
+    // `--enable-ssl-refresh`: the TLS certificate reloads loaded before this
+    // runtime existed run on it from now on; they stop with the runtime.
+    if server_args.tls.as_ref().is_some_and(|tls| tls.refresh) {
+        tls::start_pending_reloads();
     }
 
     // No body limit, matching the Python server.

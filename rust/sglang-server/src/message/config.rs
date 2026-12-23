@@ -881,8 +881,9 @@ pub struct TlsConfig {
     /// `--ssl-client-auth required`: the client certificate every connection
     /// must present. `None` (`--ssl-client-auth none`) requests none.
     pub client_auth: Option<TlsClientAuth>,
-    /// `--enable-ssl-refresh`: re-read `certfile` and `keyfile` on the next
-    /// handshake after either file changes.
+    /// `--enable-ssl-refresh`: read `certfile` and `keyfile` every 10 s in
+    /// the background, and serve their pair once their content changed and
+    /// it validates.
     pub refresh: bool,
 }
 

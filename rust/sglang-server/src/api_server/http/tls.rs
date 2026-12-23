@@ -3,9 +3,11 @@
 //! certificate. With `required`, a client must present a certificate that
 //! chains to `--ssl-ca-certs` and carries one of
 //! `--ssl-allowed-client-identities`, as a [`ClientIdentityExtractor`] reads
-//! them; anything else fails the handshake. With `--enable-ssl-refresh`, the
-//! server re-reads its certificate and key on the next handshake after either
-//! file changes, so certificates rotated in place keep serving.
+//! them; anything else fails the handshake. With `--enable-ssl-refresh`, a
+//! background task reads the certificate and key files every 10 s and swaps
+//! in their pair when their content changed, the key matches the leaf and the
+//! leaf is valid now, so certificates rotated in place keep serving; a pair
+//! that fails leaves the loaded one serving (see [`OwnCert`]).
 //!
 //! The single entry `*` accepts any certificate that chains to
 //! `--ssl-ca-certs` without reading its identities, and startup warns that the
@@ -16,9 +18,13 @@
 //! [`client_config`] is the same certificate's client side, for an embedding
 //! package's calls to peer engines' TLS listeners.
 
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::SystemTime;
+use std::future::Future;
+use std::path::Path;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::time::Duration;
+
+use arc_swap::ArcSwap;
 
 use rustls::client::danger::HandshakeSignatureValid;
 use rustls::client::{ResolvesClientCert, Resumption};
@@ -32,6 +38,8 @@ use rustls::{
     CertificateError, ClientConfig, DigitallySignedStruct, DistinguishedName, RootCertStore,
     ServerConfig, SignatureScheme,
 };
+use sha2::{Digest as _, Sha256};
+use x509_parser::certificate::Validity;
 use x509_parser::extensions::GeneralName;
 
 use crate::message::config::{ANY_CLIENT_IDENTITY, TlsClientAuth, TlsConfig};
@@ -83,7 +91,7 @@ pub(crate) fn server_config(
     extractor: Arc<dyn ClientIdentityExtractor>,
 ) -> Result<Arc<ServerConfig>, String> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let cert = Arc::new(OwnCert::load(tls, provider.clone())?);
+    let cert = OwnCert::load(tls, provider.clone())?;
     let builder = ServerConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| format!("TLS 1.3: {e}"))?;
@@ -135,8 +143,8 @@ fn client_verifier(
 }
 
 /// A TLS 1.3 client configuration that presents this server's certificate
-/// (`--ssl-certfile` and `--ssl-keyfile`, re-read as the listener re-reads them
-/// under `--enable-ssl-refresh`) and accepts a server whose certificate chains
+/// (`--ssl-certfile` and `--ssl-keyfile`, reloaded as the listener reloads
+/// them under `--enable-ssl-refresh`) and accepts a server whose certificate chains
 /// to `--ssl-ca-certs` alone and names the host it dials (for an IP address,
 /// an IP SAN). It checks no identity of the server, offers ALPN `http/1.1`,
 /// and resumes no session, so every connection presents the current
@@ -148,7 +156,7 @@ pub fn client_config(tls: &TlsConfig) -> Result<ClientConfig, String> {
          --ssl-client-auth required sets",
     )?;
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let cert = Arc::new(OwnCert::load(tls, provider.clone())?);
+    let cert = OwnCert::load(tls, provider.clone())?;
     let roots = load_roots(Path::new(&auth.ca_certs))?;
     let mut config = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -257,78 +265,157 @@ impl ClientCertVerifier for IdentityVerifier {
     }
 }
 
-type Mtimes = (SystemTime, SystemTime);
+/// How often, with `--enable-ssl-refresh`, the certificate and key files are
+/// read for a new pair. A renewed certificate is written well before the old
+/// one expires, so 10 s of delay costs nothing, and two small reads every
+/// 10 s cost nothing either; a pair caught mid-write (a new certificate with
+/// the old key) is read again one interval later.
+const RELOAD_INTERVAL: Duration = Duration::from_secs(10);
 
-/// The server's certificate and key, which it serves and, as a client
-/// ([`client_config`]), presents: re-read (with `refresh`) on the first
-/// handshake after either file's mtime changes.
-#[derive(Debug)]
-struct OwnCert {
-    certfile: PathBuf,
-    keyfile: PathBuf,
-    refresh: bool,
-    provider: Arc<CryptoProvider>,
-    state: Mutex<CertState>,
+/// The SHA-256 of the certificate file's and the key file's bytes.
+type Digest = [[u8; 32]; 2];
+
+/// Reloads of pairs loaded outside a tokio runtime: the listener's, which
+/// `runtime::start` loads before the api runtime exists, and
+/// [`client_config`]'s, which an embedding package builds at startup.
+/// [`start_pending_reloads`] starts them once the api runtime serves.
+type PendingReload = Pin<Box<dyn Future<Output = ()> + Send>>;
+static PENDING_RELOADS: Mutex<Vec<PendingReload>> = Mutex::new(Vec::new());
+
+/// Start the reloads loaded outside a tokio runtime on this one, the api
+/// runtime as it starts serving, which cancels them on shutdown or at the
+/// drain's end, as it does the metrics flusher.
+pub(crate) fn start_pending_reloads() {
+    let pending = std::mem::take(
+        &mut *PENDING_RELOADS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner),
+    );
+    for reload in pending {
+        tokio::spawn(reload);
+    }
 }
 
+/// The server's certificate and key, which it serves and, as a client
+/// ([`client_config`]), presents. A handshake only clones the loaded pair.
+/// With `refresh`, a task ([`reload_every_interval`]) reads both files every
+/// [`RELOAD_INTERVAL`] and swaps in their pair when their content changed
+/// and holds a valid pair: a renewal written in place, and a fix that changes
+/// no byte (a `chmod`) or keeps the mtime, are both picked up. It starts with
+/// the load when that runs on a tokio runtime, else when the api runtime
+/// starts serving ([`start_pending_reloads`]), and also ends once this is
+/// dropped.
 #[derive(Debug)]
-struct CertState {
-    key: Arc<CertifiedKey>,
-    loaded: Mtimes,
-    /// The mtimes of the last files that failed to load, so a broken file is
-    /// reported once rather than on every handshake.
-    failed: Option<Mtimes>,
+struct OwnCert {
+    certfile: String,
+    keyfile: String,
+    provider: Arc<CryptoProvider>,
+    key: ArcSwap<CertifiedKey>,
 }
 
 impl OwnCert {
-    fn load(tls: &TlsConfig, provider: Arc<CryptoProvider>) -> Result<Self, String> {
-        let certfile = PathBuf::from(&tls.certfile);
-        let keyfile = PathBuf::from(&tls.keyfile);
-        let (key, loaded) = load_key(&certfile, &keyfile, &provider)?;
-        Ok(Self {
-            certfile,
-            keyfile,
-            refresh: tls.refresh,
+    fn load(tls: &TlsConfig, provider: Arc<CryptoProvider>) -> Result<Arc<Self>, String> {
+        let (certfile, keyfile) = (Path::new(&tls.certfile), Path::new(&tls.keyfile));
+        let files = PairFiles::read(certfile, keyfile)?;
+        let pair = load_pair(&files, certfile, keyfile, &provider)?;
+        let cert = Arc::new(Self {
+            certfile: tls.certfile.clone(),
+            keyfile: tls.keyfile.clone(),
             provider,
-            state: Mutex::new(CertState {
-                key,
-                loaded,
-                failed: None,
-            }),
-        })
+            key: ArcSwap::new(pair.key.clone()),
+        });
+        if tls.refresh {
+            let reload = Box::pin(reload_every_interval(Arc::downgrade(&cert), files.digest()));
+            match tokio::runtime::Handle::try_current() {
+                Ok(runtime) => drop(runtime.spawn(reload)),
+                Err(_) => PENDING_RELOADS
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(reload),
+            }
+        }
+        Ok(cert)
     }
 
+    /// What the next handshake serves or presents.
     fn current(&self) -> Arc<CertifiedKey> {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if !self.refresh {
-            return state.key.clone();
-        }
-        let mtimes = match mtimes(&self.certfile, &self.keyfile) {
-            Ok(mtimes) => mtimes,
-            Err(error) => {
-                tracing::error!("TLS certificate refresh: {error}; serving the loaded one");
-                return state.key.clone();
+        self.key.load_full()
+    }
+
+    /// One reload: read both files and swap in their pair when their content
+    /// is not `loaded` and holds a pair valid now. A failure is logged only
+    /// when it is not `failed`, the one before; the same bad
+    /// content is still checked again, as a certificate not valid yet becomes
+    /// valid without a change.
+    fn reload(&self, loaded: &mut Digest, failed: &mut Option<Failure>) {
+        let (certfile, keyfile) = (Path::new(&self.certfile), Path::new(&self.keyfile));
+        let (failure, error) = match PairFiles::read(certfile, keyfile) {
+            Err(error) => (Failure::Read(error.clone()), error),
+            Ok(files) => {
+                let digest = files.digest();
+                if digest == *loaded {
+                    *failed = None;
+                    return;
+                }
+                let pair = load_pair(&files, certfile, keyfile, &self.provider)
+                    .and_then(|pair| pair.valid_now().map(|()| pair));
+                match pair {
+                    Ok(pair) => {
+                        self.key.store(pair.key.clone());
+                        tracing::info!(certfile = self.certfile, "TLS certificate reloaded");
+                        *loaded = digest;
+                        *failed = None;
+                        return;
+                    }
+                    Err(error) => (Failure::Invalid(digest), error),
+                }
             }
         };
-        if mtimes == state.loaded || Some(mtimes) == state.failed {
-            return state.key.clone();
+        if failed.as_ref() != Some(&failure) {
+            tracing::error!("TLS certificate refresh: {error}; serving the loaded one");
         }
-        match load_key(&self.certfile, &self.keyfile, &self.provider) {
-            Ok((key, loaded)) => {
-                tracing::info!(certfile = %self.certfile.display(), "TLS certificate reloaded");
-                *state = CertState {
-                    key,
-                    loaded,
-                    failed: None,
-                };
-            }
-            Err(error) => {
-                tracing::error!("TLS certificate refresh: {error}; serving the loaded one");
-                state.failed = Some(mtimes);
-            }
-        }
-        state.key.clone()
+        *failed = Some(failure);
     }
+}
+
+/// Reload `cert` every [`RELOAD_INTERVAL`] from the content `loaded` until
+/// it is dropped. Each reload runs on the blocking pool, as file reads
+/// block: a stalled filesystem holds no api worker.
+async fn reload_every_interval(cert: Weak<OwnCert>, mut loaded: Digest) {
+    let start = tokio::time::Instant::now() + RELOAD_INTERVAL;
+    let mut ticks = tokio::time::interval_at(start, RELOAD_INTERVAL);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut failed = None;
+    loop {
+        ticks.tick().await;
+        let Some(cert) = cert.upgrade() else {
+            return;
+        };
+        let reloaded = tokio::task::spawn_blocking(move || {
+            cert.reload(&mut loaded, &mut failed);
+            (loaded, failed)
+        })
+        .await;
+        match reloaded {
+            Ok(state) => (loaded, failed) = state,
+            // Cancelled with the runtime, or a panic the hook has reported.
+            Err(error) => {
+                if error.is_panic() {
+                    tracing::error!("TLS certificate refresh stopped: {error}");
+                }
+                return;
+            }
+        }
+    }
+}
+
+/// A failed reload, as far as telling it from the next one goes.
+#[derive(Debug, PartialEq)]
+enum Failure {
+    /// A file did not read, with this error.
+    Read(String),
+    /// The files, with this content, held no valid pair.
+    Invalid(Digest),
 }
 
 impl ResolvesServerCert for OwnCert {
@@ -351,42 +438,89 @@ impl ResolvesClientCert for OwnCert {
     }
 }
 
-fn mtimes(certfile: &Path, keyfile: &Path) -> Result<Mtimes, String> {
-    let mtime = |path: &Path| {
-        std::fs::metadata(path)
-            .and_then(|meta| meta.modified())
-            .map_err(|e| format!("{}: {e}", path.display()))
-    };
-    Ok((mtime(certfile)?, mtime(keyfile)?))
+/// The certificate file's and the key file's bytes, as one read found them.
+struct PairFiles {
+    cert: Vec<u8>,
+    key: Vec<u8>,
 }
 
-/// The key and the mtimes read before the files were, so a write racing the
-/// read leaves a newer mtime and the next handshake reads again.
-fn load_key(
+impl PairFiles {
+    fn read(certfile: &Path, keyfile: &Path) -> Result<Self, String> {
+        let read = |what: &str, path: &Path| {
+            std::fs::read(path).map_err(|e| format!("TLS {what} {}: {e}", path.display()))
+        };
+        Ok(Self {
+            cert: read("certificate", certfile)?,
+            key: read("key", keyfile)?,
+        })
+    }
+
+    fn digest(&self) -> Digest {
+        [&self.cert, &self.key].map(|bytes| Sha256::digest(bytes).into())
+    }
+}
+
+/// A loaded pair and its leaf certificate's validity.
+struct Pair {
+    key: Arc<CertifiedKey>,
+    validity: Validity,
+}
+
+impl Pair {
+    /// Fails unless the leaf certificate is valid now.
+    fn valid_now(&self) -> Result<(), String> {
+        if self.validity.is_valid() {
+            return Ok(());
+        }
+        Err(format!(
+            "the certificate is valid from {} to {}, not now",
+            self.validity.not_before, self.validity.not_after
+        ))
+    }
+}
+
+/// The pair in `files`: a certificate chain (leaf first) and the key that
+/// matches the leaf. Startup refuses a pair this fails; a reload also
+/// refuses one not valid now ([`Pair::valid_now`]).
+fn load_pair(
+    files: &PairFiles,
     certfile: &Path,
     keyfile: &Path,
     provider: &CryptoProvider,
-) -> Result<(Arc<CertifiedKey>, Mtimes), String> {
-    let loaded = mtimes(certfile, keyfile)?;
-    let chain = CertificateDer::pem_file_iter(certfile)
-        .and_then(|certs| certs.collect::<Result<Vec<_>, _>>())
+) -> Result<Pair, String> {
+    let chain = CertificateDer::pem_slice_iter(&files.cert)
+        .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("TLS certificate {}: {}", certfile.display(), pem_error(&e)))?;
-    if chain.is_empty() {
+    let Some(leaf) = chain.first() else {
         return Err(format!(
             "TLS certificate {}: no certificate",
             certfile.display()
         ));
-    }
-    let key = PrivateKeyDer::from_pem_file(keyfile)
+    };
+    let validity = x509_parser::parse_x509_certificate(leaf)
+        .map_err(|e| format!("TLS certificate {}: {e}", certfile.display()))?
+        .1
+        .validity()
+        .clone();
+    let key = PrivateKeyDer::from_pem_slice(&files.key)
         .map_err(|e| format!("TLS key {}: {}", keyfile.display(), pem_error(&e)))?;
-    let key = CertifiedKey::from_der(chain, key, provider).map_err(|e| {
+    let pair_error = |e: rustls::Error| {
         format!(
             "TLS certificate {} and key {}: {e}",
             certfile.display(),
             keyfile.display()
         )
-    })?;
-    Ok((Arc::new(key), loaded))
+    };
+    let key = provider
+        .key_provider
+        .load_private_key(key)
+        .map_err(pair_error)?;
+    let key = CertifiedKey::new(chain, key);
+    key.keys_match().map_err(pair_error)?;
+    Ok(Pair {
+        key: Arc::new(key),
+        validity,
+    })
 }
 
 /// A PEM error as text: `rustls-pki-types` prints the label or line it could
@@ -408,7 +542,8 @@ fn pem_error(error: &rustls::pki_types::pem::Error) -> String {
 #[cfg(test)]
 mod tests {
     use std::net::{Ipv4Addr, SocketAddr};
-    use std::time::Duration;
+    use std::path::PathBuf;
+    use std::time::{Duration, SystemTime};
 
     use axum::routing::get;
     use axum::{Extension, Router};
@@ -464,7 +599,28 @@ mod tests {
             } else {
                 (&[], ExtendedKeyUsagePurpose::ClientAuth)
             };
-            self.issue(cn, uris, ips, vec![purpose])
+            self.issue(cn, uris, ips, vec![purpose], |_| {})
+        }
+
+        /// A server leaf with subject CN `cn`, valid from `not_before` to
+        /// `not_after` (years, on January 1st): its DER and its combined PEM.
+        fn server_leaf_valid(
+            &self,
+            cn: &str,
+            not_before: i32,
+            not_after: i32,
+        ) -> (CertificateDer<'static>, String) {
+            let (chain, _, pem) = self.issue(
+                cn,
+                &[],
+                &[Ipv4Addr::LOCALHOST],
+                vec![ExtendedKeyUsagePurpose::ServerAuth],
+                |params| {
+                    params.not_before = rcgen::date_time_ymd(not_before, 1, 1);
+                    params.not_after = rcgen::date_time_ymd(not_after, 1, 1);
+                },
+            );
+            (chain[0].clone(), pem)
         }
 
         /// An engine's certificate and key as one PEM: URI SANs `uris`, the
@@ -475,18 +631,20 @@ mod tests {
                 ExtendedKeyUsagePurpose::ServerAuth,
                 ExtendedKeyUsagePurpose::ClientAuth,
             ];
-            self.issue(cn, uris, &[ip], purposes).2
+            self.issue(cn, uris, &[ip], purposes, |_| {}).2
         }
 
         /// A leaf with subject CN `cn`, URI SANs `uris`, IP SANs `ips` and
-        /// the extended key usages `purposes`: its chain and key, and the two
-        /// as one combined PEM file.
+        /// the extended key usages `purposes`, its other parameters as
+        /// `customize` leaves them: its chain and key, and the two as one
+        /// combined PEM file.
         fn issue(
             &self,
             cn: &str,
             uris: &[&str],
             ips: &[Ipv4Addr],
             purposes: Vec<ExtendedKeyUsagePurpose>,
+            customize: impl FnOnce(&mut CertificateParams),
         ) -> (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>, String) {
             let key = KeyPair::generate().unwrap();
             let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
@@ -497,6 +655,7 @@ mod tests {
                 .chain(ips.iter().map(|ip| SanType::IpAddress((*ip).into())))
                 .collect();
             params.extended_key_usages = purposes;
+            customize(&mut params);
             let cert = params.signed_by(&key, &self.ca).unwrap();
             let file = format!("{}{}", cert.pem(), key.serialize_pem());
             let key = PrivateKeyDer::try_from(key.serialize_der()).unwrap();
@@ -507,16 +666,16 @@ mod tests {
             self.dir.join(name).to_str().unwrap().to_owned()
         }
 
-        /// Write the server's PEM, with an mtime `age` past now so a rewrite
-        /// within the filesystem's timestamp granularity still reads as new.
-        fn write_server_pem(&self, contents: &str, age: Duration) {
+        /// Write the server's PEM, always with the same mtime, so a reload
+        /// can tell a new one only by its content.
+        fn write_server_pem(&self, contents: &str) {
             let path = self.dir.join("server.pem");
             std::fs::write(&path, contents).unwrap();
             std::fs::File::options()
                 .write(true)
                 .open(&path)
                 .unwrap()
-                .set_modified(SystemTime::now() + age)
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1 << 30))
                 .unwrap();
         }
 
@@ -612,7 +771,7 @@ mod tests {
     async fn only_allowed_identities_from_the_ca_are_served() {
         let pki = Pki::new("test ca");
         let (_, _, server) = pki.leaf("server", &[], true);
-        pki.write_server_pem(&server, Duration::ZERO);
+        pki.write_server_pem(&server);
         let config = server_config(
             &pki.tls_config(&[ROUTER], false),
             false,
@@ -671,7 +830,7 @@ mod tests {
     async fn an_installed_extractor_names_the_identities() {
         let pki = Pki::new("test ca");
         let (_, _, server) = pki.leaf("server", &[], true);
-        pki.write_server_pem(&server, Duration::ZERO);
+        pki.write_server_pem(&server);
         let config = server_config(
             &pki.tls_config(&["cn:router"], false),
             false,
@@ -693,7 +852,7 @@ mod tests {
     async fn a_wildcard_serves_any_certificate_from_the_ca() {
         let pki = Pki::new("test ca");
         let (_, _, server) = pki.leaf("server", &[], true);
-        pki.write_server_pem(&server, Duration::ZERO);
+        pki.write_server_pem(&server);
         let config = server_config(
             &pki.tls_config(&[ANY_CLIENT_IDENTITY], false),
             false,
@@ -723,7 +882,7 @@ mod tests {
     async fn without_client_auth_a_client_needs_no_certificate() {
         let pki = Pki::new("test ca");
         let (_, _, server) = pki.leaf("server", &[], true);
-        pki.write_server_pem(&server, Duration::ZERO);
+        pki.write_server_pem(&server);
         let tls = TlsConfig {
             client_auth: None,
             ..pki.tls_config(&[], false)
@@ -738,7 +897,7 @@ mod tests {
     async fn alpn_offers_h2_only_with_http2() {
         let pki = Pki::new("test ca");
         let (_, _, server) = pki.leaf("server", &[], true);
-        pki.write_server_pem(&server, Duration::ZERO);
+        pki.write_server_pem(&server);
         let router = pki.leaf("router", &[ROUTER], false);
         let tls = pki.tls_config(&[ROUTER], false);
         for (http2, expected) in [(true, b"h2".as_slice()), (false, b"http/1.1".as_slice())] {
@@ -758,14 +917,25 @@ mod tests {
         }
     }
 
-    /// With refresh, a rotated certificate is served from the next handshake
-    /// on, and a file that no longer loads leaves the last good one serving.
+    /// Past the reloader's next tick, on a clock paused meanwhile: it ticks
+    /// every [`RELOAD_INTERVAL`] from its start, so the paused clock runs that
+    /// tick first, and no time passes. The clock runs between ticks, as a
+    /// paused clock jumping ahead mid-handshake would time the handshake out.
+    async fn after_a_tick() {
+        tokio::time::pause();
+        tokio::time::sleep(RELOAD_INTERVAL + Duration::from_millis(1)).await;
+        tokio::time::resume();
+    }
+
+    /// With refresh, a rotated certificate is served over real handshakes
+    /// once the reloader ran a tick; a file that no longer loads leaves the
+    /// last good one serving.
     #[tokio::test]
     async fn refresh_serves_a_rotated_certificate() {
         let pki = Pki::new("test ca");
         let (first, _, first_pem) = pki.leaf("first", &[], true);
         let (second, _, second_pem) = pki.leaf("second", &[], true);
-        pki.write_server_pem(&first_pem, Duration::ZERO);
+        pki.write_server_pem(&first_pem);
         let config = server_config(
             &pki.tls_config(&[ROUTER], true),
             false,
@@ -780,10 +950,123 @@ mod tests {
         };
 
         assert_eq!(served().await, first[0].to_vec());
-        pki.write_server_pem(&second_pem, Duration::from_secs(10));
+        pki.write_server_pem(&second_pem);
+        after_a_tick().await;
         assert_eq!(served().await, second[0].to_vec());
-        pki.write_server_pem("not a certificate", Duration::from_secs(20));
+        pki.write_server_pem("not a certificate");
+        after_a_tick().await;
         assert_eq!(served().await, second[0].to_vec());
+    }
+
+    /// With refresh, new content is served after one tick although the file
+    /// keeps its mtime. Without refresh, the first pair serves on.
+    #[tokio::test]
+    async fn refresh_reloads_new_content_with_the_same_mtime() {
+        let pki = Pki::new("test ca");
+        let (first, first_pem) = pki.server_leaf_valid("first", 2000, 2100);
+        let (second, second_pem) = pki.server_leaf_valid("second", 2000, 2101);
+        pki.write_server_pem(&first_pem);
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let load =
+            |refresh| OwnCert::load(&pki.tls_config(&[ROUTER], refresh), provider.clone()).unwrap();
+        let (refreshed, fixed) = (load(true), load(false));
+        assert_eq!(refreshed.current().cert[0], first);
+        assert_eq!(fixed.current().cert[0], first);
+
+        pki.write_server_pem(&second_pem);
+        after_a_tick().await;
+        assert_eq!(refreshed.current().cert[0], second);
+        assert_eq!(fixed.current().cert[0], first);
+    }
+
+    /// A pair loaded outside a tokio runtime, as the listener's and
+    /// `client_config`'s are at startup, reloads only once the api runtime
+    /// starts serving and starts the pending reloads.
+    #[test]
+    fn a_pair_loaded_outside_a_runtime_reloads_once_serving_starts() {
+        let pki = Pki::new("test ca");
+        let (first, first_pem) = pki.server_leaf_valid("first", 2000, 2100);
+        let (second, second_pem) = pki.server_leaf_valid("second", 2000, 2100);
+        pki.write_server_pem(&first_pem);
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let cert = OwnCert::load(&pki.tls_config(&[ROUTER], true), provider).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            pki.write_server_pem(&second_pem);
+            after_a_tick().await;
+            assert_eq!(cert.current().cert[0], first);
+            start_pending_reloads();
+            after_a_tick().await;
+            assert_eq!(cert.current().cert[0], second);
+        });
+    }
+
+    /// A file that does not load leaves the loaded pair serving, and is
+    /// reported once however many reloads find it: the reloader keeps that
+    /// failure, and logs only one that differs from it. The fixed file is
+    /// served on the next reload, which clears the failure.
+    #[test]
+    fn a_bad_file_is_reported_once_and_the_fix_is_served() {
+        let pki = Pki::new("test ca");
+        let (first, first_pem) = pki.server_leaf_valid("first", 2000, 2100);
+        let (second, second_pem) = pki.server_leaf_valid("second", 2000, 2100);
+        pki.write_server_pem(&first_pem);
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        // Without refresh no reloader runs, so the test drives the reloads.
+        let cert = OwnCert::load(&pki.tls_config(&[ROUTER], false), provider).unwrap();
+        let digest = || {
+            PairFiles::read(Path::new(&cert.certfile), Path::new(&cert.keyfile))
+                .unwrap()
+                .digest()
+        };
+        let (mut loaded, mut failed) = (digest(), None);
+
+        pki.write_server_pem("not a certificate");
+        let bad = Failure::Invalid(digest());
+        for _ in 0..3 {
+            cert.reload(&mut loaded, &mut failed);
+            assert_eq!(failed.as_ref(), Some(&bad));
+            assert_eq!(cert.current().cert[0], first);
+        }
+
+        pki.write_server_pem(&second_pem);
+        cert.reload(&mut loaded, &mut failed);
+        assert_eq!(failed, None);
+        assert_eq!(loaded, digest());
+        assert_eq!(cert.current().cert[0], second);
+    }
+
+    /// A reload refuses a certificate with another leaf's key, and a leaf
+    /// that expired, and keeps the loaded pair.
+    #[tokio::test]
+    async fn a_reload_refuses_a_mismatched_or_expired_pair() {
+        let pki = Pki::new("test ca");
+        let (first, first_pem) = pki.server_leaf_valid("first", 2000, 2100);
+        pki.write_server_pem(&first_pem);
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let cert = OwnCert::load(&pki.tls_config(&[ROUTER], true), provider).unwrap();
+        assert_eq!(cert.current().cert[0], first);
+        let key_at = |pem: &str| {
+            pem.find(concat!("-----BEGIN ", "PRIVATE KEY-----"))
+                .unwrap()
+        };
+
+        let (_, second_pem) = pki.server_leaf_valid("second", 2000, 2100);
+        let (_, third_pem) = pki.server_leaf_valid("third", 2000, 2100);
+        let mismatched = format!(
+            "{}{}",
+            &second_pem[..key_at(&second_pem)],
+            &third_pem[key_at(&third_pem)..]
+        );
+        let (_, expired) = pki.server_leaf_valid("expired", 2000, 2001);
+        for pem in [mismatched, expired] {
+            pki.write_server_pem(&pem);
+            after_a_tick().await;
+            assert_eq!(cert.current().cert[0], first);
+        }
     }
 
     /// A [`client_config`] client presents the server's own certificate, which
@@ -794,7 +1077,7 @@ mod tests {
         const ENGINE: &str = "spiffe://example.org/ns/serving/sa/engine";
         let pki = Pki::new("test ca");
         let own = pki.engine_pem("engine", &[ENGINE], Ipv4Addr::LOCALHOST);
-        pki.write_server_pem(&own, Duration::ZERO);
+        pki.write_server_pem(&own);
         let tls = pki.tls_config(&[ENGINE], false);
         let client = Arc::new(client_config(&tls).unwrap());
         // Without client auth there is no CA to verify a peer with.
@@ -845,7 +1128,7 @@ mod tests {
     async fn a_drain_ends_an_unfinished_handshake() {
         let pki = Pki::new("test ca");
         let (_, _, server) = pki.leaf("server", &[], true);
-        pki.write_server_pem(&server, Duration::ZERO);
+        pki.write_server_pem(&server);
         let config = server_config(
             &pki.tls_config(&[ROUTER], false),
             false,
@@ -884,10 +1167,11 @@ mod tests {
         let pki = Pki::new("test ca");
         let (_, _, pem) = pki.leaf("server", &[], true);
         let cut = &pem[..pem.find("-----END CERTIFICATE-----").unwrap()];
-        pki.write_server_pem(cut, Duration::ZERO);
+        pki.write_server_pem(cut);
         let path = PathBuf::from(pki.path("server.pem"));
         let provider = rustls::crypto::ring::default_provider();
-        let error = load_key(&path, &path, &provider).unwrap_err();
+        let files = PairFiles::read(&path, &path).unwrap();
+        let error = load_pair(&files, &path, &path, &provider).err().unwrap();
         assert!(
             error.ends_with(": missing its -----END CERTIFICATE----- line"),
             "{error}"
