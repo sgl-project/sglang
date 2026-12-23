@@ -50,6 +50,59 @@ def branch_checkpoint(
     return None
 
 
+def aligned_prefix_checkpoint_len(
+    prefix_checkpoint_len: Optional[int], checkpoint_grid: int
+) -> Optional[int]:
+    """Floor a caller prefix checkpoint hint onto ``checkpoint_grid``."""
+    if prefix_checkpoint_len is None or prefix_checkpoint_len <= 0:
+        return None
+    aligned = prefix_checkpoint_len // checkpoint_grid * checkpoint_grid
+    return aligned if aligned > 0 else None
+
+
+def targeted_checkpoint(
+    prefix_len: int,
+    prefix_checkpoint_len: Optional[int],
+    track_seqlen: int,
+    checkpoint_grid: int,
+    cache_chunk_size: int,
+) -> Optional[int]:
+    """Select a grid-aligned caller prefix boundary when it lies inside this extend."""
+    aligned = aligned_prefix_checkpoint_len(prefix_checkpoint_len, checkpoint_grid)
+    if aligned is None:
+        return None
+    return branch_checkpoint(prefix_len, aligned, track_seqlen, cache_chunk_size)
+
+
+def should_skip_tail_checkpoint(
+    req: Req,
+    *,
+    checkpoint_grid: int,
+    allow_tail_skip: bool = True,
+    prefix_len: Optional[int] = None,
+) -> bool:
+    """Under checkpoint level < 3 (without SWA or streaming history), once a
+    targeted prefix checkpoint is published or matched on entry, skip later
+    volatile-tail checkpoints."""
+    prefix_checkpoint_len = getattr(req, "prefix_checkpoint_len", None)
+    if prefix_checkpoint_len is None:
+        return False
+    if (
+        not allow_tail_skip
+        or get_exec().mamba.hybrid_cache_checkpoints_level >= 3
+        or getattr(req, "shares_history", False)
+        or getattr(req, "mamba_branching_seqlen", None) is not None
+    ):
+        return False
+    target = aligned_prefix_checkpoint_len(prefix_checkpoint_len, checkpoint_grid)
+    if target is None:
+        return False
+    if getattr(req, "prefix_checkpoint_published", False):
+        return True
+    effective_prefix = req.prefix_len if prefix_len is None else prefix_len
+    return effective_prefix >= target
+
+
 CheckpointOrigin = Literal["extend", "branch", "streaming"]
 
 
@@ -62,7 +115,11 @@ class PrefillCheckpoint(msgspec.Struct, frozen=True):
 
 
 def _select_checkpoint(
-    req: Req, *, tree_page: int, snapshots: SnapshotGrid
+    req: Req,
+    *,
+    tree_page: int,
+    snapshots: SnapshotGrid,
+    allow_tail_skip: bool = True,
 ) -> PrefillCheckpoint:
     prefix = req.prefix_len
     end = req.extend_end
@@ -76,6 +133,14 @@ def _select_checkpoint(
         if depth - prefix < snapshots.chunk_size:
             return PrefillCheckpoint(position)
         return PrefillCheckpoint(position, depth, "streaming")
+
+    if should_skip_tail_checkpoint(
+        req,
+        checkpoint_grid=grid,
+        allow_tail_skip=allow_tail_skip,
+        prefix_len=prefix,
+    ):
+        return PrefillCheckpoint(position)
 
     limit = min(end, req.bidir_prefix_len) if req.bidir_prefix_len >= 0 else end
     chunk = mamba_cache_chunk_size()
@@ -92,17 +157,29 @@ def _select_checkpoint(
 
     # Preserve the tail if no later extend can supply another checkpoint.
     origin: CheckpointOrigin = "extend"
-    if (
-        req.mamba_branching_seqlen is not None
-        and len(req.full_untruncated_fill_ids) - end >= grid
-    ):
-        branch = branch_checkpoint(prefix, req.mamba_branching_seqlen, end, chunk)
-        # A page or bidirectional cap before the last complete state also
-        # limits the branch. Otherwise a fork may lie anywhere in the extend.
-        if branch is not None and (
-            branch <= depth or snapshots.is_last_complete(depth, prefix=prefix, end=end)
+    if req.mamba_branching_seqlen is not None:
+        if len(req.full_untruncated_fill_ids) - end >= grid:
+            branch = branch_checkpoint(prefix, req.mamba_branching_seqlen, end, chunk)
+            # A page or bidirectional cap before the last complete state also
+            # limits the branch. Otherwise a fork may lie anywhere in the extend.
+            if branch is not None and (
+                branch <= depth
+                or snapshots.is_last_complete(depth, prefix=prefix, end=end)
+            ):
+                depth = branch
+                origin = "branch"
+    else:
+        target = targeted_checkpoint(
+            prefix,
+            getattr(req, "prefix_checkpoint_len", None),
+            limit,
+            grid,
+            chunk,
+        )
+        if target is not None and (
+            target <= depth or snapshots.is_last_complete(depth, prefix=prefix, end=end)
         ):
-            depth = branch
+            depth = target
             origin = "branch"
 
     assert (depth - prefix) % chunk == 0, (depth, prefix, chunk)
@@ -116,8 +193,14 @@ def prepare_checkpoint(
     snapshots: SnapshotGrid,
     pool: ReqToTokenPool,
     allocator: BaseTokenToKVPoolAllocator,
+    allow_tail_skip: bool = True,
 ) -> PrefillCheckpoint:
-    row = _select_checkpoint(req, tree_page=tree_page, snapshots=snapshots)
+    row = _select_checkpoint(
+        req,
+        tree_page=tree_page,
+        snapshots=snapshots,
+        allow_tail_skip=allow_tail_skip,
+    )
     if row.depth is not None:
         kv_storage_of(pool, allocator).advance(
             req,
@@ -151,6 +234,7 @@ def prepare_prefill_checkpoints(
     if not get_exec().mamba.enable_mamba_extra_buffer:
         return None
     snapshots = SnapshotGrid.for_model(model_config)
+    allow_tail_skip = not getattr(tree_cache, "is_swa_enabled", False)
     rows = [
         prepare_checkpoint(
             req,
@@ -158,6 +242,7 @@ def prepare_prefill_checkpoints(
             snapshots=snapshots,
             pool=pool,
             allocator=allocator,
+            allow_tail_skip=allow_tail_skip,
         )
         for req in reqs
     ]

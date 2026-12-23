@@ -25,6 +25,7 @@ from sglang.srt.mem_cache.hicache_storage import (
 )
 from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.srt.mem_cache.kv.plan import TREE_STATE
+from sglang.srt.mem_cache.prefill_checkpoint import aligned_prefix_checkpoint_len
 from sglang.srt.mem_cache.unified_cache.cache_action import (
     FreeComponentDeviceSlot,
     FreeComponentHostSlot,
@@ -992,14 +993,42 @@ class MambaComponent(TreeComponent):
             return None
         return previous_cache_len, pool.get_mamba_ping_pong_other_idx(keep_idx)
 
+    def _aligned_prefix_checkpoint_len(self, req: Req) -> Optional[int]:
+        hint = getattr(req, "prefix_checkpoint_len", None)
+        if hint is None:
+            return None
+        return aligned_prefix_checkpoint_len(hint, self.mamba_checkpoint_grid)
+
+    def _skips_finished_volatile_tail(self, req: Req, checkpoint_len: int) -> bool:
+        """Under level < 3 (without SWA or streaming history), once a targeted
+        prefix checkpoint is already published or matched, skip inserting a
+        deeper volatile-tail state at request finish."""
+        if getattr(req, "prefix_checkpoint_len", None) is None:
+            return False
+        if (
+            self.checkpoints_level >= 3
+            or self.cache.is_swa_enabled
+            or getattr(req, "shares_history", False)
+            or getattr(req, "mamba_branching_seqlen", None) is not None
+        ):
+            return False
+        target_seqlen = self._aligned_prefix_checkpoint_len(req)
+        if target_seqlen is None or checkpoint_len <= target_seqlen:
+            return False
+        return (
+            getattr(req, "prefix_checkpoint_published", False)
+            or req.kv.cache_protected_len >= target_seqlen
+        )
+
     def _defers_checkpoint(
         self, req: Req, token_ids_len: int, checkpoint_len: int
     ) -> bool:
         """Below checkpoint level 3 a running request publishes a state only at
-        its branching point or, on a PD prefill worker, once its prompt is complete.
-        A sliding-window tree keeps every chunk: prefill frees window rows only
-        behind a checkpoint the tree takes. A streaming turn that publishes its
-        KV keeps every checkpoint: its finish inserts nothing."""
+        its branching point, a caller-targeted prefix boundary, or, on a PD
+        prefill worker, once its prompt is complete. A sliding-window tree
+        keeps every chunk: prefill frees window rows only behind a checkpoint
+        the tree takes. A streaming turn that publishes its KV keeps every
+        checkpoint: its finish inserts nothing."""
         if (
             self.checkpoints_level >= 3
             or self.cache.is_swa_enabled
@@ -1011,6 +1040,13 @@ class MambaComponent(TreeComponent):
         # so deferred prompts currently remain private to their session.
         branching_seqlen = req.mamba_branching_seqlen
         if branching_seqlen is not None and checkpoint_len == branching_seqlen:
+            return False
+        target_seqlen = self._aligned_prefix_checkpoint_len(req)
+        if (
+            branching_seqlen is None
+            and target_seqlen is not None
+            and checkpoint_len == target_seqlen
+        ):
             return False
         completed_len = req.extend_end if req.bidir_prefix_len >= 0 else token_ids_len
         return not (
@@ -1089,12 +1125,16 @@ class MambaComponent(TreeComponent):
                 if checkpoint is None:
                     return 0
                 cache_len, keep_idx = checkpoint
+                if self._skips_finished_volatile_tail(req, cache_len):
+                    return 0
                 if not self._mamba_host_only_checkpoint():
                     insert_params.mamba_keep_idx = keep_idx
                 active_value = (
                     req.kv.mamba_ping_pong_track_buffer[keep_idx].unsqueeze(-1).clone()
                 )
             else:
+                if self._skips_finished_volatile_tail(req, cache_len):
+                    return 0
                 active_value = req.kv.mamba_pool_idx.unsqueeze(-1).clone()
             if self._mamba_host_only_checkpoint():
                 self._stash_host_checkpoint_source(insert_params, active_value)
@@ -1223,6 +1263,16 @@ class MambaComponent(TreeComponent):
         else:
             if insert_params.mamba_checkpoint_deferred:
                 return
+            if insert_result is not None and not insert_params.mamba_checkpoint_dropped:
+                target_seqlen = self._aligned_prefix_checkpoint_len(req)
+                if target_seqlen is not None:
+                    published_len = (
+                        req.kv.mamba_last_track_seqlen
+                        if self.cache.enable_mamba_extra_buffer
+                        else req.kv.cache_protected_len
+                    )
+                    if published_len == target_seqlen:
+                        req.prefix_checkpoint_published = True
             if insert_params.mamba_value is not None and (
                 insert_result is None or insert_result.mamba_exist
             ):

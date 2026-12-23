@@ -418,6 +418,9 @@ class CompletionRequest(PDRoutingFields):
     extra_key: Optional[Union[List[str], str]] = None
     # Cache salt for request caching
     cache_salt: Optional[Union[List[str], str]] = None
+    # Optional token offset(s) of a reusable prefix boundary for hybrid-cache
+    # recurrent-state checkpointing (e.g., Mamba / GDN / KDA).
+    prefix_checkpoint_len: Optional[Union[List[Optional[int]], int]] = None
     # Priority for the request
     priority: Optional[int] = None
 
@@ -429,6 +432,24 @@ class CompletionRequest(PDRoutingFields):
     def validate_max_tokens_positive(cls, v):
         if v is not None and v <= 0:
             raise ValueError("max_tokens must be positive")
+        return v
+
+    @field_validator("prefix_checkpoint_len", mode="before")
+    @classmethod
+    def validate_prefix_checkpoint_len(cls, v):
+        if v is None:
+            return None
+        if isinstance(v, list):
+            for entry in v:
+                if entry is None:
+                    continue
+                if isinstance(entry, bool) or not isinstance(entry, int) or entry < 0:
+                    raise ValueError(
+                        "prefix_checkpoint_len entries must be non-negative integers or None"
+                    )
+            return v
+        if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+            raise ValueError("prefix_checkpoint_len must be a non-negative integer")
         return v
 
 
@@ -1192,6 +1213,12 @@ class ChatCompletionRequest(PDRoutingFields):
     extra_key: Optional[Union[List[str], str]] = None
     # Cache salt for request caching
     cache_salt: Optional[Union[List[str], str]] = None
+    # Optional token offset of a reusable prefix boundary for hybrid-cache
+    # recurrent-state checkpointing (e.g., Mamba / GDN / KDA).
+    prefix_checkpoint_len: Optional[int] = None
+    # Optional message boundary index (supports Python negative indexing, e.g. -1)
+    # resolved to prefix_checkpoint_len by comparing rendered prefix token IDs.
+    cache_checkpoint_message_index: Optional[int] = None
     # Priority for the request
     priority: Optional[int] = None
 
@@ -1245,6 +1272,35 @@ class ChatCompletionRequest(PDRoutingFields):
         if isinstance(value, bool):
             raise ValueError(f"{info.field_name} must not be a boolean")
         return value
+
+    @field_validator("prefix_checkpoint_len", mode="before")
+    @classmethod
+    def validate_prefix_checkpoint_len(cls, value):
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError("prefix_checkpoint_len must be a non-negative integer")
+        return value
+
+    @field_validator("cache_checkpoint_message_index", mode="before")
+    @classmethod
+    def validate_cache_checkpoint_message_index(cls, value):
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError("cache_checkpoint_message_index must be an integer")
+        return value
+
+    @model_validator(mode="after")
+    def validate_checkpoint_hint_exclusivity(self):
+        if (
+            self.prefix_checkpoint_len is not None
+            and self.cache_checkpoint_message_index is not None
+        ):
+            raise ValueError(
+                "prefix_checkpoint_len and cache_checkpoint_message_index are mutually exclusive"
+            )
+        return self
 
     @model_validator(mode="wrap")
     @classmethod
