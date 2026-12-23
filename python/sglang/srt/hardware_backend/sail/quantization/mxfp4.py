@@ -127,6 +127,17 @@ def mixed_fp4_scale_kwargs(method) -> dict:
     return {}
 
 
+def prepare_mixed_fp4_shard(
+    method, target: torch.Tensor, shard: torch.Tensor
+) -> torch.Tensor:
+    """Encode scales after shared-expert requantization, before a lossy copy."""
+    # Mixed experts store the packed weights as int8 and only the scales as
+    # uint8. A numeric copy of a sub-unit multiplier into uint8 yields zero.
+    if target.dtype == torch.uint8 and getattr(method, "is_fp4_expert", False):
+        return _raw_mxfp4_scales(shard)
+    return shard
+
+
 def process_mixed_mega_moe_weights(method, layer) -> bool:
     """Claim packed FP4 experts before the shared FP8 post-load processors."""
     if not is_mixed_mega_moe(method):
@@ -163,7 +174,9 @@ def _raw_mxfp4_scales(scales: torch.Tensor) -> torch.Tensor:
         raise ValueError("SAIL MegaMoE requires raw E8M0 or FP32 MXFP4 scales.")
     exponents = scales.contiguous().view(torch.int32).bitwise_right_shift(23)
     restored = torch.ldexp(torch.ones_like(scales), exponents - 127)
-    if not torch.equal(scales, restored) or not bool((exponents < 255).all()):
+    if not torch.equal(scales, restored) or not bool(
+        ((exponents >= 0) & (exponents < 255)).all()
+    ):
         raise ValueError("SAIL MegaMoE MXFP4 scales must be finite E8M0 powers of two.")
     return exponents.to(torch.uint8)
 

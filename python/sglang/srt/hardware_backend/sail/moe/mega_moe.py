@@ -9,8 +9,8 @@ from __future__ import annotations
 
 import functools
 import logging
-from contextlib import contextmanager
-from typing import TYPE_CHECKING, Optional
+from contextlib import contextmanager, nullcontext
+from typing import TYPE_CHECKING, NamedTuple, Optional
 
 import torch
 
@@ -23,8 +23,14 @@ from sglang.srt.utils import get_device_sm
 if TYPE_CHECKING:
     from deep_gemm import SymmBuffer
 
+
+class _WorkspaceKey(NamedTuple):
+    layout: tuple
+    stream: torch.cuda.Stream | None
+
+
 _device_sm = get_device_sm()
-_MEGA_MOE_SYMM_BUFFER: dict = {}
+_MEGA_MOE_SYMM_BUFFER: dict[_WorkspaceKey, SymmBuffer] = {}
 _MEGA_HIT_LOGGER = logging.getLogger("mega_moe")
 
 # Require only the entry points for the selected precision.
@@ -136,7 +142,7 @@ def _get_mega_moe_symm_buffer(
         activation = "swiglu_oai"
     quantization = "channelwise" if mma_type == "fp8xfp8" else None
     with _configure_mega_moe_deep_gemm_num_sms(deep_gemm):
-        key = (
+        layout = (
             id(group),
             num_max_tokens_per_rank,
             num_experts,
@@ -148,7 +154,9 @@ def _get_mega_moe_symm_buffer(
             num_shared_experts,
             None if _device_sm == 80 else deep_gemm.get_num_sms(),
             quantization,
-            torch.cuda.current_stream() if quantization else None,
+        )
+        key = _WorkspaceKey(
+            layout, torch.cuda.current_stream() if quantization else None
         )
         buf = _MEGA_MOE_SYMM_BUFFER.get(key)
         if buf is None:
@@ -176,9 +184,18 @@ def mega_moe_allocation_stream(forward_stream):
         return
     current_stream = torch.cuda.current_stream()
     forward_stream.wait_stream(current_stream)
-    with torch.cuda.stream(forward_stream):
-        yield
-    current_stream.wait_stream(forward_stream)
+    try:
+        with torch.cuda.stream(forward_stream):
+            yield
+    finally:
+        current_stream.wait_stream(forward_stream)
+
+
+def pp_warmup_stream(forward_stream):
+    """Reuse channelwise FP8 workspaces already charged to the pre-KV budget."""
+    if any(key.stream == forward_stream for key in _MEGA_MOE_SYMM_BUFFER):
+        return mega_moe_allocation_stream(forward_stream)
+    return nullcontext()
 
 
 def is_mega_moe_experts_ready(experts) -> bool:

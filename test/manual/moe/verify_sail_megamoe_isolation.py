@@ -348,6 +348,13 @@ class MigrationProjection(CudaProjection):
     def visit_With(self, node):
         node = self.generic_visit(node)
         if (
+            len(node.items) == 2
+            and ast.unparse(node.items[0].context_expr) == "torch.inference_mode()"
+            and ast.unparse(node.items[1].context_expr) == "nullcontext()"
+            and node.items[1].optional_vars is None
+        ):
+            node.items.pop()
+        if (
             len(node.items) == 1
             and node.items[0].optional_vars is None
             and ast.unparse(node.items[0].context_expr) == "nullcontext()"
@@ -783,6 +790,8 @@ def check_migration(base):
         "arg_groups/mega_moe_hook.py",
         "arg_groups/model_overrides/step5.py",
         "configs/model_config.py",
+        "layers/deep_gemm_wrapper/compile_utils.py",
+        "layers/moe/fused_moe_triton/layer.py",
         "layers/moe/mega_moe.py",
         "layers/moe/mega_gate.py",
         "layers/quantization/fp8.py",

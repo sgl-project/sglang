@@ -491,6 +491,67 @@ class TestSailMegaMoEQuantization(CustomTestCase):
         forward_stream.wait_stream.assert_called_once_with(default_stream)
         default_stream.wait_stream.assert_called_once_with(forward_stream)
 
+    def test_pp_warmup_reuses_preallocated_fp8_workspace(self):
+        """PP dummy forwards must not allocate a second GLM workspace after KV sizing."""
+        from sglang.srt.layers.deep_gemm_wrapper import compile_utils
+
+        init, forward = Mock(), Mock()
+        block = torch.nn.Module()
+        block.experts = self.experts()
+        block.config = NS(
+            hidden_size=256, moe_intermediate_size=128, num_experts_per_tok=2
+        )
+        block.num_fused_shared_experts = 0
+        block.mega_shared_l1_weights = None
+        block.mega_moe_buffer = lambda: mega_moe._mega_moe_buffer(block)
+        runner = Mock(
+            model_runner=NS(device="cuda", forward_stream=forward, is_generation=True)
+        )
+        warmed = []
+        runner._dummy_run.side_effect = lambda **kw: warmed.append(
+            block.mega_moe_buffer()
+        )
+
+        def stream_scope(stream):
+            return patch("torch.cuda.current_stream", return_value=stream)
+
+        with (
+            stream_scope(init),
+            patch("torch.cuda.stream", side_effect=stream_scope),
+            patch(
+                "torch.cuda.get_device_properties",
+                return_value=NS(multi_processor_count=80),
+            ),
+            patch(
+                "sglang.srt.layers.cp.padding.get_cp_padding_align_size", return_value=1
+            ),
+            patch(
+                "sglang.srt.layers.dp_attention.require_mlp_sync", return_value=False
+            ),
+            patch.object(compile_utils, "_is_sail", True),
+            patch.object(
+                compile_utils, "get_disagg", return_value=NS(disaggregation_mode="null")
+            ),
+            patch.object(
+                compile_utils,
+                "get_parallel",
+                return_value=NS(pp_size=2, pp_rank=0, tp_rank=0, attn_tp_size=1),
+            ),
+        ):
+            mega_moe.allocate_mega_moe_buffers(block, forward_stream=forward)
+            (preallocated,) = sail._MEGA_MOE_SYMM_BUFFER.values()
+            compile_utils.pp_parallel_deep_gemm_warmup(runner)
+            self.assertIs(torch.cuda.current_stream(), init)
+            with stream_scope(forward):
+                self.assertIs(block.mega_moe_buffer(), preallocated)
+
+        self.assertTrue(warmed)
+        self.assertEqual(forward.wait_stream.call_count, 2)
+        self.assertEqual(init.wait_stream.call_count, 2)
+        self.assertTrue(all(buf is preallocated for buf in warmed))
+        self.assertEqual(len(sail._MEGA_MOE_SYMM_BUFFER), 1)
+        self.dg.get_symm_buffer_for_mega_moe.assert_called_once()
+
     def test_fp8_readiness_capture_and_no_fallback(self):
         experts = self.experts()
         for sm in (80, 89, 90, 100):
@@ -1973,16 +2034,18 @@ def _probe_spawned_reservation(writer):
         writer.send((sail.reserved_num_sms(), field.get(), field.is_set()))
 
 
-class TestSailInt8ModelLoading(CustomTestCase):
+class _SailExpertLoading(CustomTestCase):
+    device_sm: int
+
     def setUp(self):
         super().setUp()
         from sglang.srt.layers.moe.fused_moe_triton import layer as layer_module
         from sglang.srt.runtime_context import get_context, get_parallel
 
-        stack = ExitStack()
+        self.stack = stack = ExitStack()
         self.addCleanup(stack.close)
         stack.enter_context(get_context().override_server_args(model_path="dummy"))
-        stack.enter_context(override_platform(is_sail=True, device_sm=80))
+        stack.enter_context(override_platform(is_sail=True, device_sm=self.device_sm))
         stack.enter_context(
             get_flags().moe.override(
                 runner_backend=MoeRunnerBackend.AUTO,
@@ -1999,9 +2062,7 @@ class TestSailInt8ModelLoading(CustomTestCase):
                 tp_rank=0,
             )
         )
-        stack.enter_context(
-            patch("sglang.srt.layers.quantization.w8a8_int8._is_sail", True)
-        )
+        stack.enter_context(patch.object(layer_module, "_is_sail", True))
         stack.enter_context(
             patch.object(
                 layer_module,
@@ -2009,10 +2070,104 @@ class TestSailInt8ModelLoading(CustomTestCase):
                 return_value=NS(quant_config={}, set_quant_config=Mock()),
             )
         )
-        self.quant = W8A8Int8Config({})
         self.dg = ModuleType("deep_gemm")
         self.dg.transform_weights_for_mega_moe = Mock(side_effect=lambda a, b: (a, b))
         stack.enter_context(patch.dict(sys.modules, {"deep_gemm": self.dg}))
+
+
+class TestSailMixedMegaMoELoading(_SailExpertLoading):
+    device_sm = 89
+
+    def setUp(self):
+        super().setUp()
+        from sglang.srt.layers.quantization import fp8 as shared_fp8
+
+        self.stack.enter_context(patch.object(shared_fp8, "_is_sail", True))
+        self.stack.enter_context(
+            patch.object(mxfp4, "mega_moe_precision", return_value="mxf4xmxf4")
+        )
+        self.quant = shared_fp8.Fp8Config(
+            is_checkpoint_fp8_serialized=True,
+            weight_block_size=[128, 128],
+            is_fp4_experts=True,
+        )
+
+    def _experts(self, fused_shared=0):
+        return FusedMoE(
+            num_experts=2,
+            num_fused_shared_experts=fused_shared,
+            hidden_size=128,
+            intermediate_size=128,
+            layer_id=0,
+            top_k=1,
+            params_dtype=torch.bfloat16,
+            quant_config=self.quant,
+        )
+
+    def test_mixed_scale_shards_reach_packer_as_e8m0_bytes(self):
+        """Sub-unit scales must keep their exponents across the expert shard copy."""
+        layer = self._experts()
+        gate_up = layer.w13_weight_scale_inv
+        down = layer.w2_weight_scale_inv
+        for i in range(2):
+            codes = torch.full((128, 4), 114 + i, dtype=torch.uint8)
+            gate_up.weight_loader(
+                gate_up,
+                torch.full((128, 4), 2.0 ** (-15 + i)),
+                "w13_weight_scale_inv",
+                shard_id="w1",
+                expert_id=i,
+            )
+            gate_up.weight_loader(gate_up, codes, "w13_weight_scale_inv", "w3", i)
+            down.weight_loader(
+                down, codes.view(torch.float8_e8m0fnu), "w2_weight_scale_inv", "w2", i
+            )
+        layer.quant_method.process_weights_after_loading_block_quant(layer)
+        l1, l2 = self.dg.transform_weights_for_mega_moe.call_args.args
+        for i in range(2):
+            self.assertTrue(torch.all(l1[1][i, :128] == 112 + i))
+            self.assertTrue(torch.all(l1[1][i, 128:] == 114 + i))
+            self.assertTrue(torch.all(l2[1][i] == 114 + i))
+
+    def test_invalid_fp32_scale_does_not_mutate_the_bank(self):
+        """Invalid FP32 scales must be rejected before a uint8 copy hides them."""
+        param = self._experts().w2_weight_scale_inv
+        before = param.detach().clone()
+        for value in (3.0, -0.0):
+            with (
+                self.subTest(value=value),
+                self.assertRaisesRegex(ValueError, "powers of two"),
+            ):
+                param.weight_loader(
+                    param, torch.full((128, 4), value), "w2_weight_scale_inv", "w2", 0
+                )
+            torch.testing.assert_close(param, before)
+
+    def test_fused_shared_expert_encodes_after_fp8_requantization(self):
+        """The source FP8 block scale and the final MXFP4 scale use different grids."""
+        layer = self._experts(fused_shared=1)
+        weight, scale = layer.w2_weight, layer.w2_weight_scale_inv
+        scale.weight_loader(scale, torch.ones(1, 1), "w2_weight_scale_inv", "w2", 1)
+        # A group maximum of 3 maps to MXFP4 scale 0.5 (E8M0 byte 126).
+        weight.weight_loader(
+            weight,
+            torch.full((128, 128), 3.0).to(torch.float8_e4m3fn),
+            "w2_weight",
+            "w2",
+            1,
+        )
+        self.assertTrue(torch.all(scale[1] == 126))
+
+
+class TestSailInt8ModelLoading(_SailExpertLoading):
+    device_sm = 80
+
+    def setUp(self):
+        super().setUp()
+        self.stack.enter_context(
+            patch("sglang.srt.layers.quantization.w8a8_int8._is_sail", True)
+        )
+        self.quant = W8A8Int8Config({})
 
     def _model(self, nextn=False):
         from sglang.srt.models import glm4_moe
