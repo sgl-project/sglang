@@ -188,6 +188,9 @@ class SchedulerOutputStreamer:
             image_tokens=image_tokens,
             audio_tokens=audio_tokens,
             video_tokens=video_tokens,
+            spec_target_only_ct=(
+                0 if self.spec_algorithm.is_none() else req.spec_target_only_ct
+            ),
             # Embedding outputs carry no time stats. Generation time stats
             # are recorded for every request, so the finished row reports
             # them whether or not Prometheus metrics are enabled. With
@@ -222,6 +225,7 @@ class SchedulerOutputStreamer:
                 num_draft_tokens=get_spec().speculative_num_draft_tokens,
                 completion_tokens=completion_tokens,
                 verify_ct=req.spec_verify_ct,
+                target_only_ct=req.spec_target_only_ct,
                 num_correct_drafts=req.spec_num_correct_drafts,
                 num_cap_tokens=req.spec_num_cap_tokens,
                 num_block_accept_tokens=req.spec_num_block_accept_tokens,
@@ -516,6 +520,7 @@ class _GenerationStreamAccumulator:
     has_input_top_logprobs_flat: bool = False
     input_top_logprobs_weights: Optional[list] = None
     has_input_top_logprobs_weights: bool = False
+    input_logprob_columns: Optional[list] = None
     output_top_logprobs_val: Optional[list] = None
     output_top_logprobs_idx: Optional[list] = None
     input_token_ids_logprobs_val: Optional[list] = None
@@ -756,6 +761,15 @@ class _GenerationStreamAccumulator:
                 self.input_top_logprobs_weights.append(
                     req.logprob.input_top_logprobs_weights
                 )
+                if (
+                    req.logprob.input_logprob_columns is not None
+                    and self.input_logprob_columns is None
+                ):
+                    self.input_logprob_columns = [None] * (
+                        len(self.input_top_logprobs_weights) - 1
+                    )
+                if self.input_logprob_columns is not None:
+                    self.input_logprob_columns.append(req.logprob.input_logprob_columns)
                 if req.logprob.input_top_logprobs_weights is not None:
                     self.has_input_top_logprobs_weights = True
                 self.input_token_ids_logprobs_val.append(
@@ -774,6 +788,8 @@ class _GenerationStreamAccumulator:
                 self.input_top_logprobs_idx_flat.append(None)
                 self.input_top_logprobs_flat_null_prefix.append(None)
                 self.input_top_logprobs_weights.append(None)
+                if self.input_logprob_columns is not None:
+                    self.input_logprob_columns.append(None)
                 self.input_token_ids_logprobs_val.append([])
                 self.input_token_ids_logprobs_idx.append([])
 
@@ -952,6 +968,7 @@ class _GenerationStreamAccumulator:
                 if self.has_input_top_logprobs_weights
                 else None
             ),
+            input_logprob_columns=self.input_logprob_columns,
             output_top_logprobs_val=self.output_top_logprobs_val,
             output_top_logprobs_idx=self.output_top_logprobs_idx,
             input_token_ids_logprobs_val=self.input_token_ids_logprobs_val,
