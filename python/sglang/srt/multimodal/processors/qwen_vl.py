@@ -54,6 +54,7 @@ from sglang.srt.multimodal.processors.base_processor import (
     MultimodalSpecialTokens,
 )
 from sglang.srt.multimodal.qwen_vl_media_processing import (
+    FPS,
     IMAGE_FACTOR,
     MAX_PIXELS,
     MIN_PIXELS,
@@ -1232,6 +1233,23 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             ):
                 processor_kwargs.update(
                     video_metadata=video_metadata,
+                    do_sample_frames=False,
+                )
+            elif self.model_type == "qwen2_5_vl" and video_metadata:
+                # The temporal positions follow the sampled frame rate, which the HF
+                # processor takes from the metadata, falling back to 24 fps. Frames
+                # sent without a video get the configured rate, as in qwen-vl-utils.
+                processor_kwargs.update(
+                    video_metadata=[
+                        metadata
+                        or {
+                            "fps": self.video_config.get("fps", FPS),
+                            "total_num_frames": len(video),
+                            "frames_indices": list(range(len(video))),
+                        }
+                        for video, metadata in zip(base_output.videos, video_metadata)
+                        if not isinstance(video, dict)
+                    ],
                     do_sample_frames=False,
                 )
 
