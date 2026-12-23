@@ -801,20 +801,41 @@ class TestPackedWrites(CustomTestCase):
 
 class TestRadixNormRopeWrite(CustomTestCase):
     def test_fused_norm_rope_then_store(self):
-        buf = torch.zeros(3, 4, 1, 576)
-        pool = _make_pool(
-            swa_kv_pool=SimpleNamespace(kv_buffer=[buf], layout=NPUDSV4KVLayout.V4_BF16)
-        )
-        kv = torch.zeros(2, 576)
+        for storage, sink in (("paged", None), ("draft_ring", 8), ("workspace", 11)):
+            with self.subTest(storage=storage):
+                buf = torch.full((3, 4, 1, 576), 7, dtype=torch.bfloat16)
+                rows = buf.view(12, 576)
+                pool = _make_pool(
+                    swa_kv_pool=SimpleNamespace(
+                        kv_buffer=[buf], size=8, layout=NPUDSV4KVLayout.V4_BF16
+                    ),
+                    swa_req_ring_size=4 if storage == "draft_ring" else None,
+                    request_window=None,
+                )
+                if storage == "workspace":
+                    pool.swa_kv_pool = None
+                    pool.request_window = SimpleNamespace(
+                        buffer=MagicMock(return_value=rows)
+                    )
+                    pool._window_kv_layout = lambda: NPUDSV4KVLayout.V41_BF16
+
+                self._store(pool)
+                expected = torch.full_like(rows, 7)
+                expected[3] = 9
+                if sink is None:
+                    expected[0] = 3
+                else:
+                    expected[sink] = 0
+                torch.testing.assert_close(rows, expected)
+
+    def _store(self, pool):
+        kv = torch.zeros(2, 576, dtype=torch.bfloat16)
+        normalized = torch.tensor([[3] * 576, [9] * 576], dtype=kv.dtype)
         cos = torch.ones(1, 2, 1, 32)
         sin = torch.zeros(1, 2, 1, 32)
         builder = SimpleNamespace(get_cos_sin=MagicMock(return_value=(cos, sin)))
         with (
-            patch.object(
-                pool_mod,
-                "rms_norm",
-                return_value=(torch.full((2, 576), 2.0), None),
-            ) as norm,
+            patch.object(pool_mod, "rms_norm", return_value=(normalized, None)) as norm,
             patch.object(
                 dsv4_rope.Dsv4NpuRoPE, "for_freqs", MagicMock(return_value=builder)
             ),
@@ -834,10 +855,6 @@ class TestRadixNormRopeWrite(CustomTestCase):
             )
         norm.assert_called_once()
         rope.assert_called_once()
-        # Negative locations are clamped to 0 and stored into the real SWA buffer.
-        flat = buf.flatten(0, 1)
-        for idx, val in ((0, 2.0), (1, 0.0), (2, 0.0), (3, 2.0)):
-            self.assertTrue(torch.all(flat[idx] == val))
 
 
 class TestSetCompressBuffer(CustomTestCase):
