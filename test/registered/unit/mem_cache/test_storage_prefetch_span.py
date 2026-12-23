@@ -30,6 +30,7 @@ def _req(n):
 
 class TestStoragePrefetchEnd(unittest.TestCase):
     def test_private_miss_restores_the_shared_limit(self):
+        """A private miss must leave the replay tail out of shared hits and prefetch."""
         req = _req(40)
         cache = SimpleNamespace(decoder_swa_bounded_replay=True)
         cache._match_tree = lambda params: len(params.key)
