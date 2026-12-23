@@ -6,7 +6,7 @@ target. Guards: ragged M and small N still match a dequantized reference,
 ``gfx1250_fp8_scaled_mm_supported`` rejects the shapes the K loop cannot cover,
 an all-zero activation row quantizes to exact zeros, and ``Fp8LinearMethod``
 both reaches the tile for an online-quantized checkpoint, lays its weights out
-row-major, and stays off the tile when the kill switch is set.
+row-major, and leaves serialized FP8 weights on the checkpoint path.
 """
 
 import unittest

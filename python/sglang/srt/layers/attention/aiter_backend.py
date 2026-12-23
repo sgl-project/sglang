@@ -5511,11 +5511,9 @@ class AiterAttnBackend(AttentionBackend):
                 )
                 return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
 
-            # draft_extend (EAGLE-v2 KV catch-up): short Q, long paged KV. Route
-            # it to the #30105 unified_attention path. Gating on
-            # _use_unified_draft_extend (not _use_unified_verify) lets the
-            # default aiter backend take it; topk>1 and the kill switch fall
-            # through to the padded CK path below.
+            # EAGLE-v2 draft extend has short Q and long paged KV. The
+            # unified path handles top-k 1 even on the default AITER backend.
+            # Larger top-k values use the padded CK path below.
             if (
                 forward_batch.forward_mode.is_draft_extend_v2()
                 and self._use_unified_draft_extend
