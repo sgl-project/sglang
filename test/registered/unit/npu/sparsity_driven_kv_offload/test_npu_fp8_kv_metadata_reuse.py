@@ -192,5 +192,37 @@ def test_fp8_prefill_resets_only_the_current_layer_resident_extent():
         assert pack.call_args.kwargs["dtype"] == torch.float8_e4m3fn
 
 
+def test_fp8_kv_manager_scopes_stub_mocks_per_fixture():
+    package = "sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload"
+    stub_module_name = "sgl_kernel_npu.sparsity_driven_kv_offload"
+    manager_modules = (
+        f"{package}.fp8_kv_manager",
+        f"{package}.fused_manager",
+    )
+    seen = []
+    for _ in range(2):
+        with fp8_kv_manager():
+            stub_mock = sys.modules[stub_module_name].unidex_copy_inplace
+            for module_name in manager_modules:
+                assert sys.modules[module_name].unidex_copy_inplace is stub_mock
+            seen.append(stub_mock)
+
+    assert seen[0] is not seen[1]
+    for module_name in manager_modules:
+        bound = sys.modules[module_name].unidex_copy_inplace
+        assert all(bound is not mock for mock in seen)
+
+
+def test_patch_sys_modules_restores_blocked_module():
+    name = "sglang.test.ascend.fp8_kv_fixtures_blocked_module"
+    sys.modules[name] = None
+    try:
+        with patch_sys_modules({name: object()}):
+            assert sys.modules[name] is not None
+        assert sys.modules[name] is None
+    finally:
+        sys.modules.pop(name, None)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

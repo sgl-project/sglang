@@ -14,6 +14,8 @@ from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fused_budget imp
 
 PACKED_ROW_BYTES = 656
 
+_MISSING = object()
+
 
 @contextmanager
 def patch_sys_modules(modules):
@@ -24,16 +26,22 @@ def patch_sys_modules(modules):
     modules can re-run one-time native registrations (e.g. torch's
     ``_inductor_test`` TORCH_LIBRARY) and fail with duplicate registration.
     """
-    previous = {name: sys.modules.get(name) for name in modules}
+    previous = {name: sys.modules.get(name, _MISSING) for name in modules}
     sys.modules.update(modules)
     try:
         yield
     finally:
         for name, module in previous.items():
-            if module is None:
+            if module is _MISSING:
                 sys.modules.pop(name, None)
             else:
                 sys.modules[name] = module
+
+
+def _unavailable_unidex_copy_inplace(*args, **kwargs):
+    raise RuntimeError(
+        "sgl_kernel_npu is unavailable outside the fp8_kv_manager fixture"
+    )
 
 
 @contextmanager
@@ -93,10 +101,24 @@ def fp8_kv_manager(*, page_size=4, resident_rows=4, query_heads=1):
             fused_prepare_lim_metadata=Mock()
         ),
     }
+    real_unidex_copy_inplace = getattr(
+        sys.modules.get("sgl_kernel_npu.sparsity_driven_kv_offload"),
+        "unidex_copy_inplace",
+        None,
+    )
     with patch_sys_modules(kernels):
         package = "sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload"
         fp8 = import_module(f"{package}.fp8_kv_manager")
         fused_manager = import_module(f"{package}.fused_manager")
+        # Both modules bind unidex_copy_inplace at import time. Park them on the
+        # real kernel (or a raising placeholder) so the cached module never keeps
+        # a mock after exit, then bind this call's stub for the fixture lifetime.
+        fallback = real_unidex_copy_inplace or _unavailable_unidex_copy_inplace
+        fp8.unidex_copy_inplace = fallback
+        fused_manager.unidex_copy_inplace = fallback
+        unidex_copy_inplace = kernels[
+            "sgl_kernel_npu.sparsity_driven_kv_offload"
+        ].unidex_copy_inplace
         with (
             patch.object(
                 fused_manager,
@@ -115,4 +137,8 @@ def fp8_kv_manager(*, page_size=4, resident_rows=4, query_heads=1):
             manager = fp8.FP8SparseKVCacheManager(
                 request_pool, budget.top_k, index_k_pool=index_pool
             )
-        yield manager
+        with (
+            patch.object(fp8, "unidex_copy_inplace", unidex_copy_inplace),
+            patch.object(fused_manager, "unidex_copy_inplace", unidex_copy_inplace),
+        ):
+            yield manager
