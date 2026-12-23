@@ -191,8 +191,9 @@ class EaglePostVerifyGraphs:
             max_requests=max([slot.num_requests, *graph_sizes]),
             tokens_per_request=slot.tokens_per_request,
             vocab=slot.sampled_vocab,
-            # target_probs and draft_probs; a sharded body that sampled the vocabulary
-            # also keeps the fp32 logits it gathered into the pool
+            # target_probs plus either the temperature-scaled logits it is computed from
+            # or the multi-CTA sampler's draft_probs; a sharded body that sampled the
+            # vocabulary also keeps the fp32 logits it gathered into the pool
             num_buffers=(
                 3
                 if slot.logits_layout is not None and slot.logits_layout.kind == "vocab"

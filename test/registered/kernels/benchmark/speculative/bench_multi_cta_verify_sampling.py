@@ -51,7 +51,6 @@ def _inputs(batch_size: int, vocab_size: int) -> dict:
             batch_size, device="cuda", generator=g
         ),
         target_probs=target_probs,
-        draft_probs=torch.zeros_like(target_probs),
         predicts=torch.empty(batch_size * TOKENS, dtype=torch.int32, device="cuda"),
         accept_index=torch.empty(batch_size, TOKENS, dtype=torch.int32, device="cuda"),
         accept_token_num=torch.empty(batch_size, dtype=torch.int32, device="cuda"),
@@ -67,6 +66,8 @@ def benchmark(vocab_size: int, batch_size: int, impl: str):
         if not mcta.applies(kwargs["target_probs"]):
             marker.skip("the multi-CTA kernels are checked on SM 10.x only")
         fn = mcta.tree_speculative_sampling_target_only
+        # Passed in so the gated line times the kernels, not the zeroing.
+        kwargs["draft_probs"] = torch.zeros_like(kwargs["target_probs"])
     else:
         fn = stock_tree
     return marker.do_bench(fn, input_kwargs=kwargs, graph_clone_kwargs=_READS)

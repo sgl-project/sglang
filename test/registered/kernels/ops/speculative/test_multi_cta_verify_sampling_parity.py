@@ -110,8 +110,6 @@ def _run_tree(fn, cand, idx, nxt, sib, coins, fcoins, tp, spec, ts=1.0, ta=1.0):
         predicts=torch.full((bs * n,), -7, dtype=torch.int32, device="cuda"),
         accept_index=torch.full((bs, spec), -7, dtype=torch.int32, device="cuda"),
         accept_token_num=torch.full((bs,), -7, dtype=torch.int32, device="cuda"),
-        # read as relu(q - p), served as zeros; its writes are still compared
-        draft_probs=torch.zeros_like(tp),
     )
     fn(
         candidates=cand,

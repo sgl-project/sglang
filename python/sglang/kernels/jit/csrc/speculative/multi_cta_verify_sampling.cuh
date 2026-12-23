@@ -272,9 +272,10 @@ __global__ void __launch_bounds__(kTreeThreads) pv_tree_final_kernel(
 }  // namespace multi_cta_verify_sampling
 
 // -------------------------------------------------------------------------------------------------- host
-/// \brief tree_speculative_sampling_target_only with the same arguments, outputs and side effects, bitwise,
-/// in three multi-CTA passes. meta [batch, 3] int64, chunk_sums [2, batch, nchunks] fp32 and chunk_max_valid
-/// [batch, nchunks] int32 are scratch (nchunks = ceil(vocab / (1024 * VecSize))).
+/// \brief tree_speculative_sampling_target_only with the same outputs, bitwise, in three multi-CTA passes. It also
+/// takes a zeroed draft_probs [batch, draft, vocab] that it writes the rejected tokens' q into. meta [batch, 3]
+/// int64, chunk_sums [2, batch, nchunks] fp32 and chunk_max_valid [batch, nchunks] int32 are scratch
+/// (nchunks = ceil(vocab / (1024 * VecSize))).
 template <uint32_t VecSize, bool Deterministic>
 struct MultiCtaVerifyTree {
   static void

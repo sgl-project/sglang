@@ -73,6 +73,21 @@ class TestApplies(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "past the scratch"):
             mcta.tree_speculative_sampling_target_only(*([None] * 9), probs, probs)
 
+    def test_draft_probs_are_zeroed_here_unless_passed(self):
+        probs = torch.full((2, 4, 8), 0.5)
+        own = torch.zeros_like(probs)
+        kernels = SimpleNamespace(tree=mock.Mock())
+        with (
+            mock.patch.dict(mcta._scratch, clear=True),
+            mock.patch.object(mcta, "_jit_module", return_value=kernels),
+        ):
+            mcta.tree_speculative_sampling_target_only(*([None] * 9), probs)
+            mcta.tree_speculative_sampling_target_only(*([None] * 9), probs, own)
+        allocated, passed = (c.args[10] for c in kernels.tree.call_args_list)
+        self.assertEqual(allocated.shape, probs.shape)
+        self.assertFalse(allocated.any())
+        self.assertIs(passed, own)
+
 
 if __name__ == "__main__":
     unittest.main()
