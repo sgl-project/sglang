@@ -32,6 +32,7 @@ from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     MambaAttnBackendBase,
 )
 from sglang.srt.layers.attention.linear.gdn_prefill_graph import (
+    GDN_CHUNK_SIZE,
     GDNPrefillGraphMetadata,
     buckets_keep_chunk_o_block_size,
 )
@@ -1580,9 +1581,14 @@ class GDNAttnBackend(MambaAttnBackendBase):
             block_table=meta.conv_block_table,
         ).transpose(0, 1)
         if extend_kernel.supports_cutedsl_prefill_graph:
-            # causal_conv1d_fn_triton leaves padded tail rows unwritten; zero
-            # them so CuTeDSL's K/V TMA loads never propagate stale NaNs.
-            gdn_zero_padding_tail(mixed_qkv, meta.num_logical_tokens)
+            # causal_conv1d_fn_triton leaves padded tail rows unwritten; clear
+            # only the <= GDN_CHUNK_SIZE - 1 rows the last live 64-row TMA tile
+            # can reach (and skip idle ranks where no chunks run).
+            gdn_zero_padding_tail(
+                mixed_qkv,
+                meta.num_logical_tokens,
+                max_rows=GDN_CHUNK_SIZE - 1,
+            )
         query, key, value = self._split_prefill_qkv(layer, mixed_qkv)
         g, beta = self._prefill_gates(layer, a, b)
         # As in eager forward_extend: a snapshot-capable kernel writes each tracked

@@ -493,6 +493,7 @@ def test_gdn_backend_cutedsl_prefill_graph_nan_padding_and_idle_rank(
         GDNKernelDispatcher,
     )
     from sglang.srt.layers.attention.linear.gdn_prefill_graph import (
+        GDN_CHUNK_SIZE,
         GDNPrefillGraphMetadata,
     )
     from sglang.srt.layers.attention.linear.utils import LinearAttnKernelBackend
@@ -502,7 +503,7 @@ def test_gdn_backend_cutedsl_prefill_graph_nan_padding_and_idle_rank(
     from sglang.srt.model_executor.forward_mode import ForwardMode
 
     torch.manual_seed(31)
-    bucket = 128
+    bucket = 256
     max_seqs = 16
     num_k_heads, num_v_heads, head_dim, conv_w = 4, 8, 128, 4
     dim = (2 * num_k_heads + num_v_heads) * head_dim
@@ -619,10 +620,13 @@ def test_gdn_backend_cutedsl_prefill_graph_nan_padding_and_idle_rank(
     snapshot = (conv_pool.clone(), ssm_pool.clone())
 
     real_empty_like = conv_mod.torch.empty_like
+    captured_conv_out = []
 
     def _nan_empty_like(t, *args, **kw):
         out = real_empty_like(t, *args, **kw)
         out.fill_(float("nan"))
+        if out.shape == (dim, bucket):
+            captured_conv_out.append(out)
         return out
 
     with patch.object(conv_mod.torch, "empty_like", side_effect=_nan_empty_like):
@@ -634,51 +638,64 @@ def test_gdn_backend_cutedsl_prefill_graph_nan_padding_and_idle_rank(
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             g_out = backend.forward_extend(layer, cap_batch, mixed, a, b)
+    conv_out_buf = captured_conv_out[-1]
     conv_pool.copy_(snapshot[0])
     ssm_pool.copy_(snapshot[1])
 
-    # 1) Replay 112 tokens in a 128-token bucket with NaN-poisoned input & conv tail.
-    lens = [25, 70, 17]
-    prefixes = [0, 64, 0]
-    total = sum(lens)
-    mixed.fill_(float("nan"))
-    a.fill_(float("nan"))
-    b.fill_(float("nan"))
-    mixed[:total].copy_(
-        (torch.randn(total, dim, device="cuda") * 0.2).to(torch.bfloat16)
-    )
-    a[:total].copy_(
-        (torch.randn(total, num_v_heads, device="cuda") * 0.2).to(torch.bfloat16)
-    )
-    b[:total].copy_(
-        (torch.randn(total, num_v_heads, device="cuda") * 0.2).to(torch.bfloat16)
-    )
+    # 1) Replay 112 tokens, [65, 63] (total 128), and [127, 1] (last 1-token
+    # seq loads all 63 padded rows) in a 256-token bucket with NaN-poisoned
+    # input & conv tail. The bounded clear zeroes only [total : total + 63]
+    # and leaves rows past total + 63 as NaN.
+    for lens, prefixes in (
+        ([25, 70, 17], [0, 64, 0]),
+        ([65, 63], [0, 64]),
+        ([127, 1], [0, 0]),
+    ):
+        total = sum(lens)
+        mixed.fill_(float("nan"))
+        a.fill_(float("nan"))
+        b.fill_(float("nan"))
+        mixed[:total].copy_(
+            (torch.randn(total, dim, device="cuda") * 0.2).to(torch.bfloat16)
+        )
+        a[:total].copy_(
+            (torch.randn(total, num_v_heads, device="cuda") * 0.2).to(torch.bfloat16)
+        )
+        b[:total].copy_(
+            (torch.randn(total, num_v_heads, device="cuda") * 0.2).to(torch.bfloat16)
+        )
+        ref_conv, ref_ssm = conv_pool.clone(), ssm_pool.clone()
+        ref_backend = _make_backend(ref_conv, ref_ssm)
+        ref_batch = _make_batch(lens, prefixes)
+        ref_backend.init_forward_metadata(ref_batch)
+        ref_out = ref_backend.forward_extend(
+            layer, ref_batch, mixed[:total], a[:total], b[:total]
+        )
 
-    ref_conv, ref_ssm = conv_pool.clone(), ssm_pool.clone()
-    ref_backend = _make_backend(ref_conv, ref_ssm)
-    ref_batch = _make_batch(lens, prefixes)
-    ref_backend.init_forward_metadata(ref_batch)
-    ref_out = ref_backend.forward_extend(
-        layer, ref_batch, mixed[:total], a[:total], b[:total]
-    )
+        replay_batch = _make_batch(lens, prefixes)
+        backend._fill_prefill_graph_metadata(
+            meta=meta,
+            forward_batch=replay_batch,
+            cache_indices=backend._prefill_graph_cache_indices(replay_batch),
+        )
+        graph.replay()
+        torch.cuda.synchronize()
 
-    replay_batch = _make_batch(lens, prefixes)
-    backend._fill_prefill_graph_metadata(
-        meta=meta,
-        forward_batch=replay_batch,
-        cache_indices=backend._prefill_graph_cache_indices(replay_batch),
-    )
-    graph.replay()
-    torch.cuda.synchronize()
+        assert not torch.isnan(g_out).any(), "NaN leaked from padding tail into output"
+        assert not torch.isnan(ssm_pool).any(), (
+            "NaN leaked from padding tail into SSM pool"
+        )
+        assert torch.equal(g_out[:, :total], ref_out[:, :total])
+        assert torch.count_nonzero(g_out[:, total:]).item() == 0
+        assert torch.equal(conv_pool, ref_conv)
+        assert torch.equal(ssm_pool, ref_ssm)
+        clear_end = min(bucket, total + GDN_CHUNK_SIZE - 1)
+        conv_out_rows = conv_out_buf.transpose(0, 1)
+        assert torch.count_nonzero(conv_out_rows[total:clear_end]).item() == 0
+        assert torch.isnan(conv_out_rows[clear_end:]).all()
 
-    assert not torch.isnan(g_out).any(), "NaN leaked from padding tail into output"
-    assert not torch.isnan(ssm_pool).any(), "NaN leaked from padding tail into SSM pool"
-    assert torch.equal(g_out[:, :total], ref_out[:, :total])
-    assert torch.count_nonzero(g_out[:, total:]).item() == 0
-    assert torch.equal(conv_pool, ref_conv)
-    assert torch.equal(ssm_pool, ref_ssm)
-
-    # 2) Replay an idle DP rank (full-bucket dummy sequence with slot -1).
+    # 2) Replay an idle DP rank (full-bucket dummy sequence with slot -1):
+    # bounded post-conv clear skips all rows while output stays zero.
     idle_conv_before, idle_ssm_before = conv_pool.clone(), ssm_pool.clone()
     idle_batch = _make_batch([bucket], [0], idle=True)
     backend._fill_prefill_graph_metadata(
@@ -692,6 +709,7 @@ def test_gdn_backend_cutedsl_prefill_graph_nan_padding_and_idle_rank(
 
     assert not torch.isnan(g_out).any()
     assert torch.count_nonzero(g_out).item() == 0
+    assert torch.isnan(conv_out_buf).all()
     assert torch.equal(conv_pool, idle_conv_before)
     assert torch.equal(ssm_pool, idle_ssm_before)
 

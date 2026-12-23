@@ -329,9 +329,13 @@ class TestLinearStatePoolPadding(CustomTestCase):
             mamba_track_mask=None,
         )
         cache_indices = GDNAttnBackend._prefill_graph_cache_indices(backend, idle_batch)
-        GDNAttnBackend._fill_prefill_graph_metadata(
-            backend, meta=meta, forward_batch=idle_batch, cache_indices=cache_indices
-        )
+        with patch.object(torch.Tensor, "pin_memory", lambda tensor: tensor):
+            GDNAttnBackend._fill_prefill_graph_metadata(
+                backend,
+                meta=meta,
+                forward_batch=idle_batch,
+                cache_indices=cache_indices,
+            )
         self.assertEqual(meta.chunk_offsets[-1].item(), 0)
         self.assertEqual(meta.cu_seqlens[-1].item(), 0)
         self.assertEqual(meta.num_logical_tokens[0].item(), 0)
@@ -352,14 +356,45 @@ class TestLinearStatePoolPadding(CustomTestCase):
         cache_indices = GDNAttnBackend._prefill_graph_cache_indices(
             backend, padded_batch
         )
-        GDNAttnBackend._fill_prefill_graph_metadata(
-            backend, meta=meta, forward_batch=padded_batch, cache_indices=cache_indices
-        )
+        with patch.object(torch.Tensor, "pin_memory", lambda tensor: tensor):
+            GDNAttnBackend._fill_prefill_graph_metadata(
+                backend,
+                meta=meta,
+                forward_batch=padded_batch,
+                cache_indices=cache_indices,
+            )
         self.assertEqual(meta.chunk_offsets[-1].item(), 1)
         self.assertEqual(meta.cu_seqlens[-1].item(), 32)
         self.assertEqual(meta.num_logical_tokens[0].item(), 32)
         self.assertEqual(meta.cache_indices[0].item(), 3)
         self.assertTrue(bool((meta.cache_indices[1:] == -1).all()))
+
+    def test_gdn_zero_padding_tail_bounded_window_and_idle(self):
+        """Bounded post-conv clear touches at most max_rows past num_logical and
+        leaves idle ranks and unreachable tail rows untouched."""
+        from sglang.kernels.ops.mamba.gdn_prefill_track import gdn_zero_padding_tail
+        from sglang.srt.layers.attention.linear.gdn_prefill_graph import GDN_CHUNK_SIZE
+
+        max_rows = GDN_CHUNK_SIZE - 1
+        x = torch.full((256, 8), 3.0, dtype=torch.bfloat16)
+        gdn_zero_padding_tail(
+            x, torch.tensor([129], dtype=torch.int32), max_rows=max_rows
+        )
+        self.assertTrue(bool((x[:129] == 3.0).all()))
+        self.assertEqual(torch.count_nonzero(x[129 : 129 + max_rows]).item(), 0)
+        self.assertTrue(bool((x[129 + max_rows :] == 3.0).all()))
+
+        idle_x = torch.full((256, 8), 5.0, dtype=torch.bfloat16)
+        gdn_zero_padding_tail(
+            idle_x, torch.tensor([0], dtype=torch.int32), max_rows=max_rows
+        )
+        self.assertTrue(bool((idle_x == 5.0).all()))
+
+        full_x = torch.full((256, 8), 7.0, dtype=torch.bfloat16)
+        gdn_zero_padding_tail(
+            full_x, torch.tensor([256], dtype=torch.int32), max_rows=max_rows
+        )
+        self.assertTrue(bool((full_x == 7.0).all()))
 
     def test_gdn_backend_lazy_cutedsl_import_and_hicache_event_capture(self):
         """gdn_backend keeps gdn_cutedsl lazy and hooks into HiCache graph events."""
