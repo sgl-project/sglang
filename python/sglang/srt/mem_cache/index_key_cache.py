@@ -24,7 +24,9 @@ class IndexKeyCache:
         num_pages = self._num_pages(index_buf_size)
         self._fixed_fabric_owner = None
         if pool.fixed_fabric_pool:
-            from sglang.srt.mem_cache.fixed_fabric_pool import FixedFabricBufferOwner
+            from sglang.srt.mem_cache.storage.supernode.fixed_fabric_pool import (
+                FixedFabricBufferOwner,
+            )
 
             self._fixed_fabric_owner = FixedFabricBufferOwner(
                 device=pool.device,

@@ -9,13 +9,13 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.environ import envs
-from sglang.srt.mem_cache import fixed_fabric_pool as ffp
 from sglang.srt.mem_cache import kv_cache_configurator as kcc
 from sglang.srt.mem_cache.memory_pool import (
     DSATokenToKVPool,
     MHATokenToKVPool,
     MLATokenToKVPool,
 )
+from sglang.srt.mem_cache.storage.supernode import fixed_fabric_pool as ffp
 from sglang.srt.runtime_context import get_context, get_memory
 from sglang.srt.utils import cuda_vmm_utils
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
@@ -428,6 +428,7 @@ class MhaPoolStartupTests(CustomTestCase):
                 self._pool_kwargs(quant_method=object()),
                 "quantized KV cache",
             ),
+            ("hnd", self._pool_kwargs(kv_cache_layout="hnd"), "hnd layout"),
             ("subclass", self._pool_kwargs(), "MHATokenToKVPool"),
         ]
         for name, kwargs, message in cases:
@@ -550,79 +551,82 @@ class ConfiguratorTests(CustomTestCase):
 
     def test_fixed_pool_launch_validation(self):
         def validate(
-            kvc_overrides=None,
-            server_overrides=None,
+            speculative_enabled=False,
+            kv_sharded=False,
             post_capture=False,
+            server_overrides=None,
             use_hnd=False,
         ):
-            kvc = NS(
-                model_config=NS(
-                    hf_config=NS(
-                        architectures=["GlmMoeDsaForCausalLM"],
-                        index_topk=2048,
-                    )
-                ),
-                use_mla_backend=False,
-                mambaish_config=None,
-                spec_algorithm=kcc.SpeculativeAlgorithm.NONE,
-                is_draft_worker=False,
-                is_hybrid_swa=False,
-                kv_shard_rank=None,
-                kv_cache_dtype_str="auto",
-                post_capture_kv_active=post_capture,
-            )
-            for key, value in (kvc_overrides or {}).items():
-                setattr(kvc, key, value)
             with (
                 get_context().override_server_args(**(server_overrides or {})),
                 envs.SGLANG_USE_HND_KVCACHE.override(use_hnd),
             ):
-                kcc.KVCacheConfigurator._validate_fixed_fabric_launch(kvc)
+                ffp.validate_fixed_fabric_launch(
+                    speculative_enabled=speculative_enabled,
+                    kv_sharded=kv_sharded,
+                    post_capture_active=post_capture,
+                )
 
-        # Plain MHA and DSA models are both accepted.
         validate()
-        validate(kvc_overrides={"use_mla_backend": True})
 
         for name, kwargs in (
-            (
-                "non-DSA MLA pools",
-                {
-                    "kvc_overrides": {
-                        "use_mla_backend": True,
-                        "model_config": NS(
-                            hf_config=NS(architectures=["DeepseekV3ForCausalLM"])
-                        ),
-                    }
-                },
-            ),
-            ("hybrid linear/Mamba pools", {"kvc_overrides": {"mambaish_config": NS()}}),
+            ("speculative decoding", {"speculative_enabled": True}),
             ("context parallelism", {"server_overrides": {"attn_cp_size": 2}}),
-            ("KV cache sharding", {"kvc_overrides": {"kv_shard_rank": 0}}),
-            ("hybrid SWA", {"kvc_overrides": {"is_hybrid_swa": True}}),
+            ("pipeline parallelism", {"server_overrides": {"pp_size": 2}}),
+            ("KV cache sharding", {"kv_sharded": True}),
             ("the HND KV layout", {"use_hnd": True}),
             ("memory saver", {"server_overrides": {"enable_memory_saver": True}}),
             ("post-capture KV sizing", {"post_capture": True}),
             (
-                "quantized MXFP8 KV cache",
-                {"kvc_overrides": {"kv_cache_dtype_str": "mxfp8"}},
-            ),
-            (
                 "CUDA graph persistence",
                 {"server_overrides": {"cuda_graph_persistence": "load"}},
-            ),
-            (
-                "MiniMax sparse KV pools",
-                {
-                    "kvc_overrides": {
-                        "model_config": NS(
-                            hf_config=NS(architectures=["MiniMaxM3SparseForCausalLM"])
-                        )
-                    }
-                },
             ),
         ):
             with self.subTest(case=name), self.assertRaisesRegex(ValueError, name):
                 validate(**kwargs)
+
+    def test_fixed_pool_whitelist_validation(self):
+        class CpuOwner:
+            def __init__(self, device, dtype, shapes):
+                self.tensors = [torch.empty(shape, dtype=dtype) for shape in shapes]
+
+        mha_kwargs = {
+            "size": 16,
+            "page_size": 16,
+            "dtype": torch.bfloat16,
+            "head_num": 1,
+            "head_dim": 8,
+            "layer_num": 1,
+            "device": "cpu",
+            "enable_memory_saver": False,
+            "enable_alt_stream": False,
+        }
+        mla_kwargs = {
+            k: v
+            for k, v in DSA_POOL.items()
+            if k
+            not in (
+                "index_head_dim",
+                "index_buf_size",
+                "kv_cache_dim",
+                "fixed_fabric_pool",
+            )
+        }
+        with patch.object(ffp, "FixedFabricBufferOwner", CpuOwner):
+            dsa = DSATokenToKVPool(**DSA_POOL)
+            mha = MHATokenToKVPool(**(mha_kwargs | {"fixed_fabric_pool": True}))
+        ffp.validate_fixed_fabric_pool(dsa)
+        ffp.validate_fixed_fabric_pool(mha)
+
+        non_fabric_mha = MHATokenToKVPool(**mha_kwargs)
+        mla = MLATokenToKVPool(**mla_kwargs)
+        sub_mha = type("SubMHAPool", (MHATokenToKVPool,), {})(**mha_kwargs)
+        sub_mha.fixed_fabric_pool = True
+        for pool in (non_fabric_mha, mla, sub_mha, NS(fixed_fabric_pool=True)):
+            with self.assertRaisesRegex(
+                ValueError, "built-in DSA and plain NHD MHA pools"
+            ):
+                ffp.validate_fixed_fabric_pool(pool)
 
 
 if __name__ == "__main__":

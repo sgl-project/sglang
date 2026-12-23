@@ -176,9 +176,16 @@ def _should_elide_dsa_index_k(
     if _is_npu and memory_config.enable_hierarchical_cache:
         return False
     return (
-        # HiSparse target shared-topk layers never read index-K. Keep the
-        # speculative path dense until its cache lifecycle is validated too.
-        (not memory_config.enable_hisparse or get_spec().speculative_algorithm is None)
+        # Keep target index-K dense when speculative decoding is active under
+        # HiSparse or an external linker, since packed draft index-K expects
+        # dense target layers 0..n-1.
+        (
+            not (
+                memory_config.enable_hisparse
+                or memory_config.enable_unified_cache_external_linker
+            )
+            or get_spec().speculative_algorithm is None
+        )
         and not is_draft_worker
     )
 
@@ -665,10 +672,19 @@ class KVCacheConfigurator:
 
     def configure(self, *, pre_model_load_memory: int) -> KVCacheConfigResult:
         """Apply a resolved MemoryPoolConfig and initialize pools."""
-        from sglang.srt.mem_cache.fixed_fabric_pool import needs_fixed_fabric_pool
+        from sglang.srt.mem_cache.storage.supernode.fixed_fabric_pool import (
+            needs_fixed_fabric_pool,
+            validate_fixed_fabric_launch,
+        )
 
         if needs_fixed_fabric_pool(get_memory()):
-            self._validate_fixed_fabric_launch()
+            validate_fixed_fabric_launch(
+                speculative_enabled=(
+                    not self.spec_algorithm.is_none() or self.is_draft_worker
+                ),
+                kv_sharded=self.kv_shard_rank is not None,
+                post_capture_active=self.post_capture_kv_active,
+            )
         if current_platform.is_cpu() and self.kv_cache_dtype == torch.float8_e4m3fn:
             if self.use_mla_backend:
                 raise ValueError("CPU FP8 KV cache is only supported for MHA.")
@@ -1052,6 +1068,13 @@ class KVCacheConfigurator:
                 "Post-capture KV sizing is planned, but the "
                 f"{type(token_to_kv_pool).__name__} pool allocates eagerly."
             )
+        from sglang.srt.mem_cache.storage.supernode.fixed_fabric_pool import (
+            needs_fixed_fabric_pool,
+            validate_fixed_fabric_pool,
+        )
+
+        if needs_fixed_fabric_pool(get_memory()):
+            validate_fixed_fabric_pool(token_to_kv_pool)
 
         budget = self.sparse_kv_budget_plan
         if budget is not None and not self.is_draft_worker:
@@ -2882,51 +2905,6 @@ class KVCacheConfigurator:
         )
         return token_to_kv_pool
 
-    def _validate_fixed_fabric_launch(self):
-        # Each entry would build another pool class or layout, resize the pool,
-        # or route its allocation through a hook (memory saver, Foundry).
-        parallel, memory, exec_config = get_parallel(), get_memory(), get_exec()
-        unsupported = {
-            "non-DSA MLA pools": (
-                self.use_mla_backend
-                and not self.is_hybrid_swa
-                and not self.mambaish_config
-                and not selects_dsa_kv_pool(self)
-            ),
-            "hybrid linear/Mamba pools": self.mambaish_config is not None,
-            "speculative decoding": (
-                not self.spec_algorithm.is_none() or self.is_draft_worker
-            ),
-            "context parallelism": (
-                parallel.attn_cp_size != 1 or parallel.attn_dcp_size != 1
-            ),
-            "pipeline parallelism": parallel.pp_size != 1,
-            "KV cache sharding": self.kv_shard_rank is not None,
-            "hybrid SWA": self.is_hybrid_swa,
-            "unified memory": memory.enable_unified_memory,
-            "the page-major KV layout": memory.enable_page_major_kv_layout,
-            "the HND KV layout": envs.SGLANG_USE_HND_KVCACHE.get(),
-            "HiSparse": memory.enable_hisparse,
-            "the memory saver": exec_config.features.enable_memory_saver,
-            "CUDA graph persistence": (
-                exec_config.graph.cuda_graph_persistence is not None
-            ),
-            "post-capture KV sizing": self.post_capture_kv_active,
-            "quantized MXFP8 KV cache": self.kv_cache_dtype_str == "mxfp8",
-            "compressed KV pools": uses_compressed_kv_attention(
-                self.model_config.hf_config
-            ),
-            "MiniMax sparse KV pools": is_minimax_sparse(self.model_config.hf_config),
-            "Unlimited-OCR v2 KV pools": is_unlimited_ocr_v2(
-                self.model_config.hf_config
-            ),
-        }
-        found = [name for name, hit in unsupported.items() if hit]
-        if found:
-            raise ValueError(
-                "Fixed FABRIC KV pool does not support " + ", ".join(found)
-            )
-
     def _build_dsa_kv_pool(
         self,
         *,
@@ -2973,7 +2951,9 @@ class KVCacheConfigurator:
             pool_kwargs["layer_shard_size"] = dsa_cp_layer_shard_size
         else:
             PoolCls = dsa_pool_class
-        from sglang.srt.mem_cache.fixed_fabric_pool import needs_fixed_fabric_pool
+        from sglang.srt.mem_cache.storage.supernode.fixed_fabric_pool import (
+            needs_fixed_fabric_pool,
+        )
 
         if needs_fixed_fabric_pool(get_memory()):
             pool_kwargs["fixed_fabric_pool"] = True
@@ -3608,7 +3588,9 @@ class KVCacheConfigurator:
             pool_kwargs["quant_method"] = quant_method
         else:
             pool_kwargs["post_capture_active"] = self.post_capture_kv_active
-        from sglang.srt.mem_cache.fixed_fabric_pool import needs_fixed_fabric_pool
+        from sglang.srt.mem_cache.storage.supernode.fixed_fabric_pool import (
+            needs_fixed_fabric_pool,
+        )
 
         if needs_fixed_fabric_pool(get_memory()):
             if pool_cls is not MHATokenToKVPool:

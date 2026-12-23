@@ -2766,7 +2766,10 @@ class MHATokenToKVPool(KVCache, MHAKVView):
                 (self.is_quantized_kv_cache, "quantized KV cache"),
                 (enable_memory_saver, "memory saver"),
                 (self.enable_custom_mem_pool, "custom memory pool"),
-                (self.kv_cache_layout == "vectorized_5d", "vectorized_5d layout"),
+                (
+                    self.use_hnd or self.kv_cache_layout != "nhd",
+                    f"{self.kv_cache_layout} layout",
+                ),
             )
             reasons = [desc for bad, desc in unsupported if bad]
             if reasons:
@@ -3170,7 +3173,9 @@ class MHATokenToKVPool(KVCache, MHAKVView):
                         self.v_buffer = [_zeros(v_shape) for _ in range(self.layer_num)]
 
     def _alloc_fixed_fabric_buffers(self, shapes):
-        from sglang.srt.mem_cache.fixed_fabric_pool import FixedFabricBufferOwner
+        from sglang.srt.mem_cache.storage.supernode.fixed_fabric_pool import (
+            FixedFabricBufferOwner,
+        )
 
         self._fixed_fabric_owner = FixedFabricBufferOwner(
             device=self.device,
@@ -5599,7 +5604,9 @@ class MLATokenToKVPool(KVCache, MLAKVView):
 
     def _create_buffers(self):
         if self.fixed_fabric_pool:
-            from sglang.srt.mem_cache.fixed_fabric_pool import FixedFabricBufferOwner
+            from sglang.srt.mem_cache.storage.supernode.fixed_fabric_pool import (
+                FixedFabricBufferOwner,
+            )
 
             if self.custom_mem_pool is not None:
                 raise ValueError("fixed FABRIC backing cannot use a custom memory pool")
@@ -6246,7 +6253,7 @@ class DSATokenToKVPool(MLATokenToKVPool):
         fixed_fabric_pool: bool = False,
     ):
         if fixed_fabric_pool:
-            from sglang.srt.mem_cache.fixed_fabric_pool import (
+            from sglang.srt.mem_cache.storage.supernode.fixed_fabric_pool import (
                 validate_dsa_fabric_layout,
             )
 
