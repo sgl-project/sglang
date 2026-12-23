@@ -99,10 +99,12 @@ def _require_intel_amx_attention_for_cpu(
         return
 
     prefill, decode = attention_backends_of(resolved_view(server_args))
-    if prefill != "intel_amx" or decode != "intel_amx":
+    draft = cfg.speculative_draft_attention_backend or prefill
+    if {prefill, decode, draft} != {"intel_amx"}:
         raise ValueError(
             f"{algorithm} speculative decoding on CPU requires the intel_amx "
-            f"attention backend, got prefill={prefill!r}, decode={decode!r}."
+            f"attention backend, got prefill={prefill!r}, decode={decode!r}, "
+            f"draft={draft!r}."
         )
 
 
@@ -1290,8 +1292,6 @@ def _resolve_dflash_draft_attention_backend(server_args: ServerArgs) -> None:
                     "get_default_speculative_draft_attention_backend()."
                 )
             return fallback_backend
-        if cfg.device == "cpu":
-            return "intel_amx"
         # FlashInfer is CUDA-only; fall back to triton on XPU and ROCm.
         return (
             "triton"

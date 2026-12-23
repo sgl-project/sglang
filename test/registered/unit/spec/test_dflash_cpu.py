@@ -40,18 +40,11 @@ class TestDFlashCPUAdmission(CustomTestCase):
             "intel_amx",
         )
 
-    def test_unsupported_draft_backend_falls_back_to_intel_amx(self):
-        args = self._args(speculative_draft_attention_backend="flashmla")
-        _handle_dflash(args)
-        self.assertEqual(
-            resolution_result(args, "speculative_draft_attention_backend"),
-            "intel_amx",
-        )
-
     def test_other_cpu_attention_backends_fail_at_startup(self):
         for fields in (
             {"attention_backend": "torch_native"},
             {"decode_attention_backend": "torch_native"},
+            {"speculative_draft_attention_backend": "triton"},
         ):
             with (
                 self.subTest(fields=fields),
@@ -71,11 +64,13 @@ class TestDFlashCPUAdmission(CustomTestCase):
 
 class TestDFlashCPUVerifyMetadata(CustomTestCase):
     def test_block_extends_every_request_as_a_chain(self):
+        spec_info = make_draft_block_spec_info(draft_token_num=4, device="cpu")
+        spec_info.custom_mask = torch.ones(1, dtype=torch.bool)
         forward_batch = SimpleNamespace(
             batch_size=2,
             seq_lens=torch.tensor([5, 9]),
             forward_mode=ForwardMode.TARGET_VERIFY,
-            spec_info=make_draft_block_spec_info(draft_token_num=4, device="cpu"),
+            spec_info=spec_info,
         )
 
         seq_lens, extend_seq_lens, extend_start_loc, tree_mask = (
