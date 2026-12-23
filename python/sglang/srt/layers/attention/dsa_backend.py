@@ -2318,18 +2318,24 @@ class DeepseekSparseAttnBackend(
         to avoid memory allocations.
         """
         # Whether we can skip the wide [max_num_tokens, max_kv_len] page_size=1
-        # page table in the decode CUDA graph. It is dead weight there only when the
-        # decode top-k routes to the fused v2 kernel: attention reads topk_indices
+        # page table in the decode CUDA graph. It is dead weight there whenever
+        # the decode top-k consumes `real_page_table` directly (sgl-kernel v2 or
+        # FlashInfer with power-of-two `page_size`): attention reads topk_indices
         # and the indexer reads the compact real_page_table, so nothing reads the
         # page_size=1 table. This MUST match the exact condition under which
-        # `DSATopKBackend.topk_transform` dispatches decode PAGED to
-        # `_topk_transform_v2_paged` -- otherwise the legacy transform would read a
-        # dropped (None) table. Hence: SGL top-k backend AND fused top-k AND v2
-        # enabled AND index_topk in the kernel's supported range, on CUDA with
-        # page_size>1. Excludes HIP (its indexer reads page_table_1) and hisparse
-        # (needs page_size=1 loc translation). Under spec decoding the target-verify
-        # and draft-extend graphs, which dispatch the same way, drop it too.
+        # `DSATopKBackend.topk_transform` dispatches decode PAGED without reading
+        # `page_table_1` -- otherwise the transform would read a dropped (None)
+        # table. Excludes HIP (its indexer reads page_table_1), hisparse (needs
+        # page_size=1 loc translation), kpool (reads page_table_1), and sharded
+        # DCP for FlashInfer (real_page_span > physical_page_size). Under spec
+        # decoding the target-verify and draft-extend graphs, which dispatch the
+        # same way, drop it too.
         # Computed once from stable config; the graph is captured once per process.
+        supports_compact_paged_topk = self.dsa_topk_backend.should_use_topk_v2() or (
+            self.dsa_topk_backend.is_flashinfer()
+            and not self.dsa_shards_index_k
+            and (self.physical_page_size & (self.physical_page_size - 1)) == 0
+        )
         self.dsa_drop_wide_page_table = (
             is_cuda()
             and not _is_hip
@@ -2338,7 +2344,7 @@ class DeepseekSparseAttnBackend(
             # kpool's PAGED fused-topk mapping still reads page_table_1.
             and self.dsa_index_kpool <= 1
             and self.use_fused_topk
-            and self.dsa_topk_backend.should_use_topk_v2()
+            and supports_compact_paged_topk
             and self.dsa_index_topk is not None
             and 0 < self.dsa_index_topk <= 2048
         )
