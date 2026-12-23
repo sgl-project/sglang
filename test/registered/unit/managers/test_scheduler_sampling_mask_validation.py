@@ -262,6 +262,20 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
         self.assertTrue(req.is_prefill_only)
         self.assertFalse(req.return_sampling_mask)
 
+    def test_input_length_abort_disables_capture(self):
+        """An over-long prompt must keep its length error, not a sampling-mask error."""
+        req = Req(
+            rid="over-long-prompt",
+            origin_input_text="",
+            origin_input_ids=array("q", [1] * 200),
+            sampling_params=SamplingParams(max_new_tokens=1, top_p=0.7),
+            return_sampling_mask=True,
+        )
+        _, queue, _ = _handle_request(DisaggregationMode.NULL, req)
+        queue.assert_called_once()
+        self.assertIn("Input length", req.to_finish.message)
+        self.assertFalse(req.return_sampling_mask)
+
     def test_dflash_family_sampling_mask_requires_finite_top_k(self):
         """Ordinary top-p-only admission must not admit finite-k verifiers."""
         for algorithm in (SpeculativeAlgorithm.DFLASH, SpeculativeAlgorithm.DSPARK):
