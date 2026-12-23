@@ -148,6 +148,7 @@ def _register(server, *, pp_rank, pp_size, wire, tp_rank=0, tp_size=1):
                     "attn_tp_size": tp_size,
                     "attn_tp_rank": tp_rank,
                     "attn_cp_size": 1,
+                    "attn_dcp_size": 1,
                     "attn_cp_rank": 0,
                     "attn_dp_size": 1,
                     "attn_dp_rank": 0,

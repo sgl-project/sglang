@@ -238,9 +238,12 @@ class TestDisaggregationWire(unittest.TestCase):
                                 dst_state_data_ptrs=[[0x2000], [0x4000]],
                                 dst_state_item_lens=[
                                     [
-                                        64
-                                        if room == 42 and outcome != "transport_failure"
-                                        else 32
+                                        (
+                                            64
+                                            if room == 42
+                                            and outcome != "transport_failure"
+                                            else 32
+                                        )
                                     ],
                                     [16],
                                 ],
@@ -944,6 +947,7 @@ class TestDisaggregationWire(unittest.TestCase):
                 "attn_tp_size": 2,
                 "attn_tp_rank": tp_rank,
                 "attn_cp_size": 1,
+                "attn_dcp_size": 1,
                 "attn_cp_rank": 0,
                 "attn_dp_size": 1,
                 "attn_dp_rank": 0,
@@ -1031,6 +1035,7 @@ class TestDisaggregationWire(unittest.TestCase):
                 "prefill:8998": PrefillServerInfo(
                     attn_tp_size=1,
                     attn_cp_size=1,
+                    attn_dcp_size=1,
                     dp_size=1,
                     pp_size=1,
                     page_size=4,
@@ -1331,6 +1336,7 @@ class TestKvShardedCpTpPrefillPairing(unittest.TestCase):
         info = SimpleNamespace(
             attn_tp_size=prefill_tp,
             attn_cp_size=1,
+            attn_dcp_size=1,
             pp_size=1,
             enable_kv_cache_sharding=True,
         )
@@ -1545,6 +1551,7 @@ class TestAuxRowSingleWriter(unittest.TestCase):
         info = SimpleNamespace(
             attn_tp_size=prefill_tp,
             attn_cp_size=prefill_cp,
+            attn_dcp_size=1,
             pp_size=1,
             enable_kv_cache_sharding=sharded,
             enable_dsa_cache_layer_split=False,
@@ -1997,28 +2004,28 @@ class TestQwen4StateWire(unittest.TestCase):
 
     def test_mooncake_dcp_skips_elided_shared_kv_layers(self):
         manager = SimpleNamespace(
+            dcp_size=1,
             kv_args=SimpleNamespace(
                 page_size=64,
+                draft_rows_dcp_collapsed=False,
                 kv_item_lens=[64 * 16, 0, 64 * 16, 64 * 32],
                 num_draft_entries=1,
-            )
+            ),
         )
         token_lens = MooncakeKVManager.prepare_dcp_token_item_lens(
             manager, [64 * 16, 64 * 16, 0, 64 * 32 * 2], dst_dcp_size=2
         )
         self.assertEqual(token_lens, [16, 0, 0, 32])
-        plan = SimpleNamespace(
-            target_src_token_indices=np.array([0, 1], dtype=np.int64),
-            target_dst_token_indices=np.array([2, 3], dtype=np.int64),
-        )
-        copies = MooncakeKVManager._dcp_target_copies(
+        (copies,) = MooncakeKVManager._dcp_kv_copies(
             manager,
-            plan=plan,
+            src=np.array([0, 1], dtype=np.int64),
+            dst=[np.array([2, 3], dtype=np.int64)],
+            index_ks=[None],
             pack_buffer=None,
             src_ptrs=[0x1000, 0x2000, 0x3000],
             token_bytes=token_lens[:3],
             src_keys=["s0", "s1", "s2"],
-            dst_keys=["d0", "d1", "d2"],
+            dst_keys=[["d0", "d1", "d2"]],
         )
         self.assertEqual(len(copies), 1)
         self.assertEqual(
@@ -2484,6 +2491,7 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
         info = SimpleNamespace(
             attn_tp_size=prefill_tp,
             attn_cp_size=1,
+            attn_dcp_size=1,
             pp_size=1,
             enable_kv_cache_sharding=False,
         )

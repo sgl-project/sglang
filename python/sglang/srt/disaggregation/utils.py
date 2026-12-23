@@ -487,7 +487,7 @@ def _apply_metadata_gate(polls, decode_reqs, metadata_buffers) -> None:
                 polls[i] = int(KVPoll.Transferring)
 
 
-def kv_layout_signature(kv_args: KVArgs) -> int:
+def kv_layout_signature(kv_args: KVArgs, dcp_size: int, dcp_rank: int) -> int:
     """Identify the KV layout a checksum digests.
 
     Two sides can compare digests only if they cover the same bytes. A prefill
@@ -500,6 +500,8 @@ def kv_layout_signature(kv_args: KVArgs) -> int:
     marks "no digest" in the metadata row.
     """
     layout = (
+        dcp_size,
+        dcp_rank,
         kv_args.page_size,
         kv_args.kv_cache_dtype_str,
         kv_args.kv_layout,
@@ -1542,6 +1544,14 @@ def compute_mamba_state_slice_byte_blocks(
     replicated across attention TP and copies the whole item from an elected
     source rank.
     """
+    from sglang.srt.disaggregation.common.dcp.topology import tp_head_owners
+
+    # A DCP peer sending target KV may own no head slice for this rank.
+    if local_tp_rank_in_group not in tp_head_owners(
+        src_attn_tp_size, dst_attn_tp_size, dst_tp_rank_in_group
+    ):
+        return []
+
     if (src_dim == 0) != (dst_dim == 0):
         raise ValueError(
             "Mamba state replication metadata differs between prefill and decode"

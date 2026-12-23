@@ -158,15 +158,13 @@ Draft steps use the same backend against the replicated draft cache, so they ski
 
 ### DCP × PD disaggregation
 
-A dense prefill page cannot be copied directly into striped decode storage. The PD sender uses the decode rank's DCP metadata to select and pack the right rows. See [PD disaggregation](/docs/advanced_features/pd_disaggregation) for the transfer engines.
+For MLA and hybrid MLA, prefill and decode can use different DCP sizes when one divides the other. The two attention TP sizes must also divide evenly in one direction. See [PD disaggregation](/docs/advanced_features/pd_disaggregation) for the transfer engines.
 
-- Equal DCP sizes require matching DCP ranks and use the existing page path.
-- DCP1 prefill to DCP decode uses token relayout for MLA and hybrid-MLA pools.
-- All other DCP-size transitions are rejected.
+A token at position `t` moves from rank `t % prefill_dcp` to rank `t % decode_dcp`. For example, with DCP2 prefill and DCP4 decode, prefill rank 0 sends even positions to decode ranks 0 and 2. In the reverse direction, ranks 0 and 2 each supply half the even positions. KDA state follows attention heads, so a decode rank can receive KV and state from different senders.
 
-The plan includes the exact token count, so stale rows do not leak out of a partial final page. Mooncake and NIXL use the same plan. KDA state keeps its attention-TP mapping and bypasses DCP filtering.
+Matching KV shards use whole pages. For different layouts, Mooncake and NIXL select rows up to the exact token count of the final page. Mooncake can pack multiple destinations together when they share a source layout.
 
-This composition requires Mooncake or NIXL, matching physical page size and KV dtype, and prefill attention CP `1`. Decode radix cache and HiCache are not supported here.
+Use matching physical page sizes and KV dtypes with prefill attention CP `1`. If prefill uses DCP, changing attention TP or DCP size requires Mooncake or NIXL. NIXL transfers whole MHA draft rows. If attention TP sizes differ, both must be multiples of the draft KV head count. Disable decode radix caching for fan-in. HiCache is unsupported here.
 
 ### DCP × HiCache L2
 

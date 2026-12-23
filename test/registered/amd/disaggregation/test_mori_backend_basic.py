@@ -119,7 +119,11 @@ class TestMoriDCP(unittest.TestCase):
         manager.is_hybrid_mla_backend = False
         manager.exchange_aux_item_lens = False
         manager.kv_args = SimpleNamespace(
-            page_size=64, kv_item_lens=[4096], num_draft_entries=0, aux_data_ptrs=[]
+            page_size=64,
+            kv_item_lens=[4096],
+            num_draft_entries=0,
+            draft_rows_dcp_collapsed=False,
+            aux_data_ptrs=[],
         )
         manager.decode_kv_args_table = {}
         manager.transport = Mock()

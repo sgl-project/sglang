@@ -138,6 +138,8 @@ class TestNpuIndependentIndexerState(CustomTestCase):
                     mooncake_session_id="decode",
                     dst_dcp_size=2,
                     dst_dcp_rank=0,
+                    dst_attn_tp_size=2,
+                    dst_tp_rank=0,
                     dst_kv_layer_ids=[0, 1, 2, 3] * 2 + [7, 7] if layer_ids else [],
                     dst_kv_item_len=32,
                     dst_kv_item_lens=[32] * 4 + [16] * 4 + [64, 32],

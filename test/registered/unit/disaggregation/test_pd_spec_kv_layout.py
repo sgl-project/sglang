@@ -62,6 +62,7 @@ def prefill_info(spec_kv_layout, **extra):
     info = PrefillServerInfo(
         attn_tp_size=1,
         attn_cp_size=1,
+        attn_dcp_size=1,
         dp_size=1,
         pp_size=1,
         page_size=PAGE,
@@ -178,6 +179,7 @@ class TestSpecKVLayoutBootstrap(CustomTestCase):
             attn_tp_size=1,
             attn_tp_rank=0,
             attn_cp_size=1,
+            attn_dcp_size=1,
             attn_cp_rank=0,
             attn_dp_size=1,
             attn_dp_rank=0,

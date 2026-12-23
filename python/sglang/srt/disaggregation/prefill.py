@@ -328,7 +328,7 @@ def _send_state_indices(scheduler: Scheduler, req: Req, host_indices: bool):
     of the request's last send."""
     page_size = scheduler.token_to_kv_pool_allocator.page_size
 
-    def state_page_indices(kv_indices: torch.Tensor):
+    def state_page_indices(kv_indices: torch.Tensor, page_size=page_size):
         if not host_indices:
             return kv_to_page_indices(kv_indices, page_size)
         # Copied to the host for the send below, behind the device ids.
@@ -396,6 +396,8 @@ def _send_state_indices(scheduler: Scheduler, req: Req, host_indices: bool):
         )
 
     def _dsa_pages_payload():
+        from sglang.srt.layers.dcp.layout import dsa_index_k_page_tokens
+
         # Decode already holds the indexer rows of the prefix it cached
         # (decode_prefix_len, page-aligned), and its rows for a prefix
         # still being restored point at no page yet: send only the
@@ -403,7 +405,10 @@ def _send_state_indices(scheduler: Scheduler, req: Req, host_indices: bool):
         return state_page_indices(
             scheduler.req_to_token_pool.req_to_token[
                 req.kv.req_pool_idx, req.disagg_decode_prefix_len : seq_len
-            ]
+            ],
+            dsa_index_k_page_tokens(
+                scheduler.token_to_kv_pool_allocator.get_kvcache().page_size
+            ),
         )
 
     def _dsa_tail_payload():
@@ -724,7 +729,9 @@ class PrefillBootstrapQueue:
         self.kv_checksum_signature = 0
         if get_disagg().disaggregation_enable_kv_checksum:
             kv_args = self.kv_manager.kv_args
-            self.kv_checksum_signature = kv_layout_signature(kv_args)
+            self.kv_checksum_signature = kv_layout_signature(
+                kv_args, get_parallel().attn_dcp_size, get_parallel().attn_dcp_rank
+            )
             self.scheduler.kv_checksum_computer = KvChecksumComputer.for_kv_args(
                 kv_args, torch.device(f"cuda:{get_device().gpu_id}")
             )
@@ -815,6 +822,9 @@ class PrefillBootstrapQueue:
         kv_args.kv_data_lens = kv_data_lens
         kv_args.kv_item_lens = kv_item_lens
         kv_args.num_draft_entries = num_draft_entries
+        kv_args.draft_rows_dcp_collapsed = (
+            draft_kv_pool is not None and draft_kv_pool.rows_are_dcp_collapsed
+        )
         kv_args.kv_layer_ids = build_kv_layer_ids(
             token_to_kv_pool=self.token_to_kv_pool,
             draft_token_to_kv_pool=draft_kv_pool,

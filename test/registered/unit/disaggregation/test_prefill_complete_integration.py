@@ -203,6 +203,7 @@ class TestAllocationIntegration(CustomTestCase):
             receiver.bootstrap_addr: PrefillServerInfo(
                 attn_tp_size=1,
                 attn_cp_size=1,
+                attn_dcp_size=1,
                 dp_size=1,
                 pp_size=len(stages),
                 page_size=1,
@@ -332,6 +333,7 @@ class TestAllocationIntegration(CustomTestCase):
             receiver.bootstrap_addr: PrefillServerInfo(
                 attn_tp_size=1,
                 attn_cp_size=1,
+                attn_dcp_size=1,
                 dp_size=1,
                 pp_size=1,
                 page_size=1,
