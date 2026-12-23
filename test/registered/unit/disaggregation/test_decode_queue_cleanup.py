@@ -28,6 +28,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
     ListKind,
     move,
 )
+from sglang.srt.mem_cache.decode_prealloc import DecodePreallocator
 from sglang.srt.runtime_context import get_disagg, publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -449,7 +450,6 @@ def _deferring_queue(decode_reqs):
     queue._publish_stream = MagicMock()
     queue._resolve_pending_reqs = MagicMock()
     queue._update_handshake_waiters = MagicMock()
-    queue._uses_swa_tail_prealloc = MagicMock(return_value=False)
     queue.req_to_token_pool = MagicMock()
     queue.req_to_token_pool.available_size.return_value = 4
     queue.req_to_token_pool.holds_state_slots = False
@@ -490,6 +490,12 @@ def _deferring_queue(decode_reqs):
         enable_decode_hicache=False,
     )
     queue.scheduler.running_batch.reqs = []
+    queue.preallocator = DecodePreallocator(
+        queue.req_to_token_pool,
+        queue.token_to_kv_pool_allocator,
+        0,
+        bind_window_tails=False,
+    )
     return queue
 
 
@@ -530,6 +536,12 @@ class TestDeferredDestinationPublish(CustomTestCase):
         queue = _deferring_queue([item])
         allocator = build_swa_pool()
         queue.token_to_kv_pool_allocator = allocator
+        queue.preallocator = DecodePreallocator(
+            queue.req_to_token_pool,
+            queue.token_to_kv_pool_allocator,
+            -2,
+            bind_window_tails=False,
+        )
         queue.num_reserved_decode_tokens = -2
         queue.scheduler.last_batch = SimpleNamespace(
             reqs=[object()], forward_mode=SimpleNamespace(is_prebuilt=lambda: True)
@@ -564,6 +576,12 @@ class TestDeferredDestinationPublish(CustomTestCase):
         queue.num_reserved_decode_tokens = 2
         queue.token_to_kv_pool_allocator = TokenToKVPoolAllocator(
             12, torch.bfloat16, "cpu", None, False
+        )
+        queue.preallocator = DecodePreallocator(
+            queue.req_to_token_pool,
+            queue.token_to_kv_pool_allocator,
+            2,
+            bind_window_tails=False,
         )
         queue.tree_cache.evictable_size.return_value = 0
         queue._match_prefix_and_lock = MagicMock(
@@ -950,7 +968,6 @@ class TestDecodePreallocReclaim(CustomTestCase):
         """A separate-pool budget credits evictable radix pages; resume must
         free them before _pre_alloc, and keep the request queued if it cannot."""
         from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
-        from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 
         for pages_freed_by_eviction, resumes in ((1, True), (0, False)):
             with self.subTest(pages_freed_by_eviction=pages_freed_by_eviction):
@@ -998,10 +1015,11 @@ class TestDecodePreallocReclaim(CustomTestCase):
                 )
                 queue.num_reserved_decode_tokens = 0
                 tree_cache.evictable_size.return_value = 48
-                queue._prealloc_required = MagicMock(return_value=(32, {}))
-                queue._pending_state_slots = MagicMock(return_value=0)
-                queue._prealloc_demand = MagicMock(
-                    side_effect=lambda _req, tokens, **_: KVDemand(full_tokens=tokens)
+                queue.preallocator = DecodePreallocator(
+                    queue.req_to_token_pool,
+                    queue.token_to_kv_pool_allocator,
+                    0,
+                    bind_window_tails=False,
                 )
                 queue._pre_alloc = MagicMock(
                     side_effect=lambda _req: self.assertGreaterEqual(
@@ -1097,13 +1115,6 @@ class TestPublishedDestinationHandoff(CustomTestCase):
 
 
 class TestPreallocRequired(CustomTestCase):
-    def _queue(self):
-        queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
-        queue.token_to_kv_pool_allocator = SimpleNamespace(page_size=4)
-        queue.num_reserved_decode_tokens = 8
-        queue._window_tails = lambda fill_len: {"window_16": min(fill_len, 16)}
-        return queue
-
     def test_owner_fill_and_window_tails_in_whole_pages(self):
         """BUG REGRESSION. A PD decode preallocation sizes the owner's fill and
         each window's tail in whole pages, plus the decode reservation."""
@@ -1119,7 +1130,11 @@ class TestPreallocRequired(CustomTestCase):
                 )
                 override.install()
                 try:
-                    full, windows = self._queue()._prealloc_required(req)
+                    memory = DecodePreallocator(
+                        None, SimpleNamespace(page_size=4), 8, bind_window_tails=True
+                    )
+                    memory.window_tails = lambda length: {"window_16": min(length, 16)}
+                    full, windows = memory.required(req)
                 finally:
                     override.restore()
                 self.assertEqual(full, 12 + 8)
