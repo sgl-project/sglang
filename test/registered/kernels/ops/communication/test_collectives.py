@@ -161,6 +161,47 @@ def test_inkling2_fp32_oneshot_matches_multimem():
 
 
 @torch.inference_mode()
+def test_inkling2_non_multicast_all_reduce_fallback(monkeypatch):
+    _init_world()
+    world_group = get_parallel().world_group
+    rank = dist.get_rank()
+    tag = "test_no_mc_fallback"
+    group_name = world_group.device_group.group_name
+    monkeypatch.setattr(inkling2_comm, "supports_multicast", lambda *a, **kw: False)
+    inkling2_comm._ONESHOT.pop((group_name, _HIDDEN_SIZE, tag), None)
+    try:
+        assert (
+            inkling2_comm.oneshot_all_reduce_input(
+                world_group, 2, _HIDDEN_SIZE, torch.bfloat16, tag=tag
+            )
+            is None
+        )
+        no_comm_group = SimpleNamespace(
+            world_size=world_group.world_size,
+            cpu_group=world_group.cpu_group,
+            device_group=world_group.device_group,
+            device=world_group.device,
+            torch_symm_mem_comm=None,
+            all_reduce=world_group.all_reduce,
+            all_gather=world_group.all_gather,
+        )
+        for dtype in (torch.bfloat16, torch.float32):
+            for rows in (1, 128):
+                x = torch.full(
+                    (rows, _HIDDEN_SIZE),
+                    float(rank + 1),
+                    dtype=dtype,
+                    device=_device(),
+                )
+                expected = x.clone()
+                dist.all_reduce(expected, group=world_group.device_group)
+                out = inkling2_comm.all_reduce(x, no_comm_group, multicast=True)
+                torch.testing.assert_close(out, expected, rtol=0, atol=0)
+    finally:
+        inkling2_comm._ONESHOT.pop((group_name, _HIDDEN_SIZE, tag), None)
+
+
+@torch.inference_mode()
 def test_all_reduce_push():
     _require_sm100()
     comm = _init_comm()
