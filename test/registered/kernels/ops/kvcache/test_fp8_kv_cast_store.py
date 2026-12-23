@@ -94,7 +94,7 @@ def _randn(n, heads, head_dim, dtype):
 
 
 @pytest.mark.parametrize("src_dtype", SRC_DTYPES)
-@pytest.mark.parametrize("heads,head_dim", [(4, 256), (1, 512), (8, 128)])
+@pytest.mark.parametrize("heads,head_dim", [(4, 256), (1, 512), (8, 128), (6, 128)])
 @pytest.mark.parametrize(
     "scale_kind", ["none", "float", "cpu0d", "cuda0d", "cuda0d_src"]
 )

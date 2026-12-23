@@ -187,6 +187,7 @@ def _store_cache_fp8_kernel(
     k_cache_stride,
     v_cache_stride,
     size_limit,
+    HEADS: tl.constexpr,
     DK: tl.constexpr,
     DV: tl.constexpr,
     K_IS_SCALED: tl.constexpr,
@@ -194,11 +195,11 @@ def _store_cache_fp8_kernel(
     K_SCALE_IS_TENSOR: tl.constexpr,
     V_SCALE_IS_TENSOR: tl.constexpr,
 ):
-    """One (token, head) per program."""
+    """``HEADS`` heads of one token per program. One head per program is up to 4x
+    slower on long prefills, and slower than the eager path without a scale."""
     # int64 row offsets: in int32, a long prompt's K/V rows (views into a wide qkv
     # row) and slots past 2 GiB of the per-layer pool overflow.
     t = tl.program_id(0).to(tl.int64)
-    h = tl.program_id(1)
     loc = tl.load(loc_ptr + t).to(tl.int64)
     tl.device_assert(
         loc >= 0 and loc < size_limit, "store_cache_fp8: slot out of range"
@@ -211,7 +212,8 @@ def _store_cache_fp8_kernel(
         v_scale = tl.load(v_scale)
 
     # No clamp before the casts: Triton's e4m3 cast saturates on CUDA, as eager's.
-    dk = tl.arange(0, DK)
+    h = (tl.program_id(1) * HEADS + tl.arange(0, HEADS))[:, None]
+    dk = tl.arange(0, DK)[None, :]
     k = tl.load(k_ptr + t * k_stride_t + h * k_stride_h + dk)
     if K_IS_SCALED:
         k = _div_kv_scale(k, k_scale, K_SCALE_IS_TENSOR, k_ptr.dtype.element_ty)
@@ -219,7 +221,7 @@ def _store_cache_fp8_kernel(
         k_cache_ptr + loc * k_cache_stride + h * DK + dk,
         k.to(k_cache_ptr.dtype.element_ty),
     )
-    dv = tl.arange(0, DV)
+    dv = tl.arange(0, DV)[None, :]
     v = tl.load(v_ptr + t * v_stride_t + h * v_stride_h + dv)
     if V_IS_SCALED:
         v = _div_kv_scale(v, v_scale, V_SCALE_IS_TENSOR, v_ptr.dtype.element_ty)
@@ -270,13 +272,17 @@ def store_cache_fp8(
             outside [0, size_limit) fails a device assert.
     """
     n, h, dk = k.shape
+    dv = v.shape[-1]
     if n == 0:
         return
+    # The largest power of two that divides the head count, in blocks of at most
+    # 4096 elements.
+    heads = min(h & -h, max(1, 4096 // max(dk, dv)))
     # Typed here, not by the caller: given a dtype view as the mutated argument,
     # torch.compile clones the cache again.
     k_cache = k_cache.view(torch.float8_e4m3fn)
     v_cache = v_cache.view(torch.float8_e4m3fn)
-    _store_cache_fp8_kernel[(n, h)](
+    _store_cache_fp8_kernel[(n, h // heads)](
         k,
         v,
         k_cache,
@@ -291,8 +297,9 @@ def store_cache_fp8(
         k_cache.stride(0),
         v_cache.stride(0),
         size_limit or k_cache.shape[0],
+        HEADS=heads,
         DK=dk,
-        DV=v.shape[-1],
+        DV=dv,
         K_IS_SCALED=k_scale is not None or k_scale_host != 1.0,
         V_IS_SCALED=v_scale is not None or v_scale_host != 1.0,
         K_SCALE_IS_TENSOR=k_scale is not None,
