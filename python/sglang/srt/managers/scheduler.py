@@ -398,7 +398,11 @@ from sglang.srt.managers.utils import (
 )
 from sglang.srt.mem_cache import kv_cache_builder
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
-from sglang.srt.mem_cache.common import checkpoint_kv_cache, storage_prefetch_end
+from sglang.srt.mem_cache.common import (
+    checkpoint_kv_cache,
+    decode_retraction_strategy,
+    storage_prefetch_end,
+)
 from sglang.srt.mem_cache.decode_tracking import decode_tracking_needs_sync
 from sglang.srt.mem_cache.events import KvEventLoraNames
 from sglang.srt.mem_cache.kv.alloc.demand import window_retirement
@@ -6376,6 +6380,34 @@ class Scheduler(
     def _resolve_decode_pressure(
         self, pressure: DecodePressure, *, result_processed: bool
     ) -> ScheduleBatch:
+        if (
+            not result_processed
+            and self.inflight_steps
+            and self.disaggregation_mode == DisaggregationMode.DECODE
+            and self.disagg_decode_prebuilt_queue is not None
+        ):
+            # A decode server that prefills locally reaches here through the
+            # aggregated path, which cannot settle at its call site; snapshot
+            # retraction must capture recurrent state and token history at the
+            # same step, like the non-delegated overlap path in
+            # get_next_disagg_decode_batch_to_run. An in-flight step only
+            # exists under overlap, so this stays off the non-overlap loop.
+            strategy = decode_retraction_strategy(
+                allocator=self.token_to_kv_pool_allocator,
+                backend=get_disagg().disaggregation_decode_retraction_backup,
+            )
+            if strategy == "snapshot":
+                offload = self.decode_offload_manager
+                with (
+                    offload.defer_incremental_offloads(self.running_reqs)
+                    if offload is not None
+                    else nullcontext()
+                ):
+                    assert len(self.inflight_steps) == 1
+                    self._process_previous_decode_step()
+                    return self._resolve_decode_pressure(
+                        pressure, result_processed=True
+                    )
         batch = pressure.batch
         if result_processed:
             batch.filter_batch()

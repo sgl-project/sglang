@@ -17,6 +17,7 @@ from sglang.srt.disaggregation.decode import (
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.io_struct import AbortReq
 from sglang.srt.managers.req import Req
+from sglang.srt.managers.schedule_batch import DecodePressure
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.inflight_steps import InflightSteps
 from sglang.srt.managers.scheduler_components.load_inquirer import (
@@ -376,6 +377,43 @@ class TestDecodeLocalPrefillScheduler(CustomTestCase):
         self.assertTrue(
             scheduler.is_fully_idle(for_health_check=True, ignore_waiting=True)
         )
+
+    def test_pressure_settles_inflight_step_before_snapshot_retraction(self):
+        """The aggregated path a local-prefill decode server delegates to must
+        settle the in-flight overlap step before a snapshot retraction, like
+        the non-delegated PD decode path does, so the backup captures recurrent
+        state and token history at the same step."""
+        for strategy, want in (
+            ("snapshot", ["settle", "filter", "finish"]),
+            ("abort", ["finish"]),
+        ):
+            with self.subTest(strategy=strategy):
+                scheduler = self._scheduler()
+                scheduler.token_to_kv_pool_allocator = MagicMock()
+                scheduler.inflight_steps = InflightSteps()
+                scheduler.inflight_steps.push(MagicMock())
+                calls = []
+
+                def settle(calls=calls, scheduler=scheduler):
+                    calls.append("settle")
+                    scheduler.inflight_steps.popleft()
+
+                scheduler._process_previous_decode_step = settle
+                batch = MagicMock()
+                batch.filter_batch.side_effect = lambda: calls.append("filter")
+                batch.is_empty.return_value = False
+                scheduler._finish_running_batch = lambda *a, **k: (
+                    calls.append("finish") or batch
+                )
+                pressure = DecodePressure(
+                    batch=batch, initial_bs=2, kv_full=True, forced=False
+                )
+                with patch(
+                    "sglang.srt.managers.scheduler.decode_retraction_strategy",
+                    return_value=strategy,
+                ):
+                    scheduler._resolve_decode_pressure(pressure, result_processed=False)
+                self.assertEqual(calls, want)
 
 
 class TestDecodeLocalPrefillMemory(CustomTestCase):
