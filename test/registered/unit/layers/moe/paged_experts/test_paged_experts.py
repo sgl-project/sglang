@@ -346,7 +346,7 @@ class TestAscendContract(CustomTestCase):
         ):
             check_paged_experts_compat(layer, None)
         self.assertIn(UnquantizedFormat.label, str(error.exception))
-        self.assertIn(formats.Fp8BlockFormat.label, str(error.exception))
+        self.assertNotIn(formats.Fp8BlockFormat.label, str(error.exception))
         self.assertNotRegex(str(error.exception), "GPTQ|AWQ|NVFP4")
 
     def test_rejects_disk_cache(self):

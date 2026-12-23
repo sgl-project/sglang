@@ -68,7 +68,7 @@ some requests select the same experts. Larger batches run eagerly.
 
 | Setting | Ascend behavior |
 | --- | --- |
-| Expert format | Unquantized BF16/FP16, block-quantized FP8, or ModelSlim MoE with schemes for both the gate/up and down projections. The checkpoint must also work with the Ascend runner. |
+| Expert format | Unquantized BF16/FP16 or ModelSlim MoE with schemes for both the gate/up and down projections. The checkpoint must also work with the Ascend runner. |
 | MX kernels | MXFP8, W4A4 MXFP4 and W4A8 MXFP4 use transposed views. Set an explicit K and disable both prefill and decode graphs. |
 | Graph layout | Device-side page-in requires contiguous expert rows with an even number of bytes. MemFabric graph copies require each row to be smaller than 4 GiB. |
 | Parallelism | Set TP, EP, PP and DP to 1. Disable expert load balancing, shared expert fusion and fused MoE sum all-reduce. |
