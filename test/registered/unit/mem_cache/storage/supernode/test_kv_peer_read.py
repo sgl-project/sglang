@@ -11,8 +11,8 @@ import numpy as np
 import torch
 from cuda.bindings import driver as drv
 
-from sglang.srt.mem_cache import kv_peer_read
-from sglang.srt.mem_cache.kv_peer_read import (
+from sglang.srt.mem_cache.storage.supernode import kv_peer_read
+from sglang.srt.mem_cache.storage.supernode.kv_peer_read import (
     KvPeerReader,
     PeerBuffer,
     PeerReadBusy,
