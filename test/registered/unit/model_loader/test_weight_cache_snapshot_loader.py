@@ -38,8 +38,8 @@ from sglang.srt.weight_cache.schema import (
     StorageMeta,
 )
 from sglang.srt.weight_cache.snapshot_loader import (
-    LoadResult,
-    LookupResult,
+    LoadStatus,
+    LookupStatus,
     PreLoadAgree,
     PublishPlan,
     SelectedVersion,
@@ -181,7 +181,6 @@ class _MemoryBackend:
 
 class _MemorySource(snapshot_loader.SnapshotSource, snapshot_loader.SnapshotPublisher):
     backend_id = "peer"
-    agreement_key = b""
 
     def __init__(
         self,
@@ -221,7 +220,7 @@ class _MemorySource(snapshot_loader.SnapshotSource, snapshot_loader.SnapshotPubl
         )
         if found is None or isinstance(found, snapshot_loader.Pending):
             return found
-        return SnapshotLookupResult(*found, self.agreement_key)
+        return SnapshotLookupResult(*found)
 
     def stage(self, *, tag, manifest):
         self.staged[tag, manifest.version] = (manifest, self.publish_transport)
@@ -766,7 +765,7 @@ class TestSnapshotLoader(CustomTestCase):
         store = _MemoryStore((_manifest(version="disk"), disk))
         loader = snapshot_loader.SnapshotLoader(_load_config(), sources=[peer, store])
         sync = _sync_failing_at(
-            peer_payload=msgspec.msgpack.encode(LookupResult(found=False)),
+            peer_payload=msgspec.msgpack.encode(LookupStatus(found=False)),
             peer_payload_at=2,
         )
 
@@ -1189,7 +1188,7 @@ class TestSnapshotLoader(CustomTestCase):
         self.loader = _loader(_load_config(), found=(manifest, self.transport))
         self.sync = _sync_failing_at(
             failing_sync,
-            msgspec.msgpack.encode(LoadResult(maps_shared=True)) if peer_maps else None,
+            msgspec.msgpack.encode(LoadStatus(maps_shared=True)) if peer_maps else None,
             peer_payload_at=4,  # the load result sync
         )
         model_config = _model_config()
@@ -1466,14 +1465,14 @@ class TestSnapshotLoader(CustomTestCase):
         ):
             with self.subTest(bad=bad), self.assertRaises(msgspec.ValidationError):
                 decode_payloads(
-                    [RankMessage(payload=msgspec.msgpack.encode(bad))], LoadResult
+                    [RankMessage(payload=msgspec.msgpack.encode(bad))], LoadStatus
                 )
         good = RankMessage(
-            payload=msgspec.msgpack.encode(LoadResult(maps_shared=False))
+            payload=msgspec.msgpack.encode(LoadStatus(maps_shared=False))
         )
         self.assertEqual(
-            decode_payloads([good], LoadResult),
-            [LoadResult(maps_shared=False)],
+            decode_payloads([good], LoadStatus),
+            [LoadStatus(maps_shared=False)],
         )
 
     def test_a_publish_plan_needs_a_full_hash_and_the_leaders_nonce(self):
@@ -1729,10 +1728,7 @@ class TestSnapshotLoader(CustomTestCase):
         ].get_committed_version.assert_not_called()  # only the leader reads it
         self.assertEqual(len(calls), 4)  # version, lookup, skeleton, load
         self.assertEqual(calls[1].agree, b"v1")
-        self.assertEqual(
-            decode_payloads(calls[1:2], LookupResult),
-            [LookupResult(found=True, agreement_key=b"")],
-        )
+        self.assertEqual(msgspec.msgpack.decode(calls[1].payload), {"found": True})
 
     def test_a_version_gone_before_every_rank_found_it_loads_raw(self):
         tag = _spec_digest(tp_rank=1)
@@ -1742,7 +1738,7 @@ class TestSnapshotLoader(CustomTestCase):
             (
                 "a peer misses",
                 None,
-                msgspec.msgpack.encode(LookupResult(found=False)),
+                msgspec.msgpack.encode(LookupStatus(found=False)),
             ),
         ):
             with self.subTest(name):
@@ -1758,34 +1754,13 @@ class TestSnapshotLoader(CustomTestCase):
                 self.assertEqual(len(calls), 4)
                 self.assertEqual(transport.closed, bool(staged))
 
-    def test_ranks_that_find_the_version_through_different_sources_stop(self):
-        tag = _spec_digest(tp_rank=1)
+    def test_malformed_lookup_status_closes_local_reader_before_fetch(self):
         transport = _MemoryTransport()
-        loader = _loader(_load_config())
-        loader.sources[0].staged[tag, "v1"] = (_manifest(tp_rank=1), transport)
-        loader.sources[0].agreement_key = b"vmm_fd"
-        peer = msgspec.msgpack.encode(
-            LookupResult(found=True, agreement_key=b"torch_ipc")
-        )
-        with self.assertRaisesRegex(RuntimeError, "different source details") as raised:
-            self._load_as_rank_1(loader, peer_lookup=peer)
-        self.assertIn("[rank 4] b'torch_ipc'", str(raised.exception))
-        self.assertIn("[rank 5] b'vmm_fd'", str(raised.exception))
-        self.assertTrue(transport.closed)
-
-    def test_invalid_agreement_key_still_votes_and_closes_the_reader(self):
-        transport = _MemoryTransport()
-        loader = _loader(_load_config(), found=(_manifest(), transport))
-        loader.sources[0].agreement_key = object()
-        sync = _sync_failing_at()
-        with (
-            self._owner_parts(sync_ranks=sync),
-            _topology(),
-            self.assertRaisesRegex(RuntimeError, "agreement_key"),
-        ):
-            loader.load_model(model_config=_model_config(), device_config=_CPU)
-        self.assertEqual(len(sync.calls), 2)
-        self.assertIn("agreement_key", sync.calls[-1].error)
+        loader = _loader(_load_config(), found=(_manifest(tp_rank=1), transport))
+        with self.assertRaises(msgspec.ValidationError):
+            self._load_as_rank_1(
+                loader, peer_lookup=msgspec.msgpack.encode({"found": "yes"})
+            )
         self.assertTrue(transport.closed)
         self.assertEqual(transport.fetches, 0)
 

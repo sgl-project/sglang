@@ -86,11 +86,10 @@ _RETAINED_PUBLISHED_TRANSPORTS: list[WeightTransport] = []
 
 
 class SnapshotLookupResult(NamedTuple):
-    """A rank-local hit and the canonical bytes to compare in addition to version."""
+    """One rank's manifest and reader transport for the selected snapshot."""
 
     manifest: SnapshotManifest
     transport: WeightTransport
-    agreement_key: bytes = b""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -129,17 +128,16 @@ class SelectedVersion(
     version: Optional[str] = None
 
 
-class LookupResult(
+class LookupStatus(
     msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=True
 ):
-    """Payload of the lookup sync: whether this rank found the leader's version."""
+    """Whether this rank found its shard of the leader's version."""
 
     found: bool
-    agreement_key: bytes = b""
 
 
-class LoadResult(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=True):
-    """Payload of the load result sync: whether this rank maps shared weights."""
+class LoadStatus(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=True):
+    """Whether this rank maps shared weights after loading."""
 
     maps_shared: bool
 
@@ -270,8 +268,7 @@ class SnapshotSource(_SnapshotBackend):
         """Look up exactly this rank's shard of the leader's version, without fetching.
 
         Return None on a clean miss, Pending to retry, or raise to stop all
-        ranks. Include only group-wide details such as the transfer protocol
-        in agreement_key. Endpoints and storage descriptors stay rank-local.
+        ranks. The manifest and reader transport stay local to this rank.
         """
 
     def validate_fallback(self, *, spec: LoadSpec, device_config: DeviceConfig) -> None:
@@ -503,7 +500,7 @@ class SnapshotLoader(BaseModelLoader):
         group: Optional[GroupCoordinator],
     ) -> Optional[SnapshotManifest]:
         """Agree on a hit before any rank enters model construction or fetch."""
-        manifest, error, agreement_key = None, None, b""
+        manifest, error = None, None
         try:
             tag = spec.digest()
             found = self._retry_while_pending(
@@ -512,7 +509,7 @@ class SnapshotLoader(BaseModelLoader):
                 )
             )
             if found is not None:
-                manifest, self._transport, agreement_key = found
+                manifest, self._transport = found
                 if manifest.version != version:
                     raise RuntimeError(
                         f"The source returned snapshot version {manifest.version}, "
@@ -523,32 +520,18 @@ class SnapshotLoader(BaseModelLoader):
                 # unknown/corrupt format stops every rank together before any rank
                 # enters _build_skeleton() (which may run constructor collectives).
                 validator.check_format(attestation=manifest.attestation)
-                if type(agreement_key) is not bytes:
-                    raise TypeError("Snapshot agreement_key must be canonical bytes")
         except Exception as e:
             logger.exception("Snapshot lookup failed")
             error = repr(e)
-        _, results = self._sync_payload(
+        _, statuses = self._sync_payload(
             group=group,
-            payload_type=LookupResult,
+            payload_type=LookupStatus,
             error=error,
             agree=version.encode(),
-            payload=LookupResult(
-                found=manifest is not None, agreement_key=agreement_key
-            ),
+            payload=LookupStatus(found=manifest is not None),
         )
-        if not all(r.found for r in results):
+        if not all(status.found for status in statuses):
             return None  # The collective fallback check releases any local hit.
-        if len({r.agreement_key for r in results}) > 1:
-            self.close()
-            assert group is not None
-            details = "\n".join(
-                f"[rank {rank}] {result.agreement_key!r}"
-                for rank, result in zip(group.ranks, results)
-            )
-            raise RuntimeError(
-                f"Ranks found the snapshot with different source details:\n{details}"
-            )
         return manifest
 
     def _reset_load_state(self) -> None:
@@ -737,17 +720,17 @@ class SnapshotLoader(BaseModelLoader):
                 logger.exception("Snapshot load failed")
                 error = repr(e)
 
-        _, results = self._sync_payload(
+        _, statuses = self._sync_payload(
             group=group,
-            payload_type=LoadResult,
+            payload_type=LoadStatus,
             error=error,
-            payload=LoadResult(maps_shared=maps),
+            payload=LoadStatus(maps_shared=maps),
         )
         assert model is not None
         assert origin is not None
         self.origin = origin
         # Writers run on every rank, so one rank's mapping makes the load's shared.
-        self.has_shared_weights = any(r.maps_shared for r in results)
+        self.has_shared_weights = any(status.maps_shared for status in statuses)
         self.preloaded_weights_bytes = preloaded_bytes
         if self.publisher is not None:
             if exported is not None:

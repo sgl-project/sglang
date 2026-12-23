@@ -28,10 +28,10 @@ Use distinct, rank-independent `backend_id` values for multiple instances of
 the same backend.
 
 1. The leader calls `get_committed_version()` on the current source. Each
-   rank calls `lookup()` for its shard at that exact version. A
-   `SnapshotLookupResult` includes a manifest, a reader transport and an
-   optional `agreement_key` for group-wide requirements such as transfer
-   mode. Rank-local addresses and handles stay out of that key.
+   rank calls `lookup()` for its shard at that exact version. The manifest
+   and reader transport in `SnapshotLookupResult` stay local to the rank.
+   Ranks verify the version and exchange `LookupStatus(found=...)` before
+   any rank builds the model or fetches weights.
 2. A clean miss on any rank releases all partial hits. The rejected source's
    `validate_fallback()` can veto the next source or raw checkpoint load.
    `max_pending_wait` budgets retries on `Pending` separately for each marker
@@ -40,6 +40,8 @@ the same backend.
 3. After a collective hit, ranks prepare the skeleton, fetch, install and
    validate. If all sources miss, the configured raw checkpoint loader runs
    its normal weight processing. A publisher with no sources starts there.
+   After either path, ranks exchange `LoadStatus(maps_shared=...)` so every
+   rank knows whether any rank has shared mappings.
 4. A hit from the publisher object itself needs no new publication. On a
    hit elsewhere, `publish_snapshot()` reuses the validated bytes, load-diff
    and attestation. The destination supplies its own transport metadata and
