@@ -1,3 +1,5 @@
+from contextlib import nullcontext
+
 import torch
 from torch import nn
 from torch.nn import Parameter
@@ -26,6 +28,7 @@ class NgramEmbedding(torch.nn.Module):
         over_embedding_k: int,
         over_embedding_n: int,
         eos_token_id: int,
+        shared_host_oe: bool = False,
     ):
         super().__init__()
         assert over_embedding_n > 1, (
@@ -39,6 +42,19 @@ class NgramEmbedding(torch.nn.Module):
         self.eos_token_id = eos_token_id
 
         use_attn_tp_group = is_dp_attention_enabled()
+        self.oe_host_group = None
+        if shared_host_oe:
+            from sglang.srt.runtime_context import get_parallel
+
+            parallel = get_parallel()
+            if not (
+                _is_npu
+                and parallel.attn_dp_size == parallel.tp_size
+                and parallel.attn_tp_size == parallel.attn_cp_size == 1
+                and parallel.nnodes == 1
+            ):
+                raise ValueError("Shared host OE requires single-node NPU attention DP")
+            self.oe_host_group = parallel.tp_group
         self.word_embeder = VocabParallelEmbedding(
             num_embeddings,
             embedding_dim,
@@ -56,11 +72,22 @@ class NgramEmbedding(torch.nn.Module):
                 self.exclusive_oe_embedder_size_sums[i]
                 + int(over_embedding_m + i * 2 + 1)
             )
-        self.oe_embeder = VocabParallelEmbedding(
-            num_embeddings=int(self.exclusive_oe_embedder_size_sums[-1]),
-            embedding_dim=oe_hidden_dim,
-            use_attn_tp_group=use_attn_tp_group,
-        )
+        with torch.device("meta") if shared_host_oe else nullcontext():
+            self.oe_embeder = VocabParallelEmbedding(
+                num_embeddings=int(self.exclusive_oe_embedder_size_sums[-1]),
+                embedding_dim=oe_hidden_dim,
+                use_attn_tp_group=use_attn_tp_group,
+            )
+        self.oe_host_weight = None
+        if self.oe_host_group is not None:
+            from sglang.srt.hardware_backend.npu.host_mapped_weight import (
+                create_shared_host_weight,
+            )
+
+            self._loaded_shared_oe_branches = set()
+            self.oe_host_weight, self.oe_host_backing = create_shared_host_weight(
+                self.oe_embeder.weight, self.oe_host_group
+            )
 
         self.oe_projection = nn.Parameter(
             torch.empty(
@@ -87,6 +114,33 @@ class NgramEmbedding(torch.nn.Module):
                 for delta in range(self.over_embedding_n):
                     self.oe_weights[n - 2][k][delta] = pow(num_embeddings, delta, mod)
 
+    def _register_host_weight(self, backing=None) -> None:
+        from sglang.srt.hardware_backend.npu.host_mapped_weight import (
+            allocate_host_mapped_weight,
+        )
+
+        template = self.oe_embeder.weight
+        device = torch.device("npu", torch.npu.current_device())
+        self.oe_host_weight, mapped_weight, self.oe_host_storage = (
+            allocate_host_mapped_weight(template, device, backing)
+        )
+        self.oe_embeder.weight = Parameter(mapped_weight, requires_grad=False)
+        self.oe_embeder.weight.weight_loader = template.weight_loader
+
+    def finalize_shared_host_oe(self) -> None:
+        if self.oe_host_group is not None:
+            count = torch.tensor(
+                len(self._loaded_shared_oe_branches), dtype=torch.int64, device="cpu"
+            )
+            torch.distributed.all_reduce(count, group=self.oe_host_group.cpu_group)
+            loaded = count.item()
+            if loaded != self.n_grams:
+                raise RuntimeError(
+                    f"Shared host OE loaded {loaded} of {self.n_grams} branches"
+                )
+            if not hasattr(self, "oe_host_storage"):
+                self._register_host_weight(self.oe_host_backing)
+
     def init_buffers(
         self, max_running_requests: int, chunked_prefill_size: int, device: str
     ):
@@ -111,6 +165,9 @@ class NgramEmbedding(torch.nn.Module):
                     ".weight", ""
                 )
             )
+            group = self.oe_host_group
+            if group is not None and index % group.world_size != group.rank_in_group:
+                return
             oe_weight_start = self.exclusive_oe_embedder_size_sums[index]
             oe_weight_end = self.exclusive_oe_embedder_size_sums[index + 1]
             assert oe_weight_end - oe_weight_start == loaded_weight.shape[0], (
@@ -125,9 +182,14 @@ class NgramEmbedding(torch.nn.Module):
                 src_end = to_load_end - oe_weight_start
                 dest_start = to_load_start - tp_start
                 dest_end = to_load_end - tp_start
-                self.oe_embeder.weight.data[dest_start:dest_end] = loaded_weight[
-                    src_start:src_end
-                ]
+                dest = (
+                    self.oe_embeder.weight.data
+                    if group is None
+                    else self.oe_host_weight
+                )
+                dest[dest_start:dest_end].copy_(loaded_weight[src_start:src_end])
+                if group is not None:
+                    self._loaded_shared_oe_branches.add(index)
             else:
                 return
         elif "model.ngram_embeddings.post_projs." in weight_name:

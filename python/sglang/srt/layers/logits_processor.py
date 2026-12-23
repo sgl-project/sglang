@@ -1918,7 +1918,23 @@ class LogitsProcessor(nn.Module):
                 logits = tgemm.mm(hidden_states, lm_head.weight)
             else:
                 lhs = hidden_states.to(lm_head.weight.dtype)
-                if out is not None and out.dtype == lm_head.weight.dtype:
+                if (
+                    _is_npu
+                    and envs.SGLANG_NPU_LONGCAT_DECODE.get()
+                    and getattr(self.config, "model_type", None) == "longcat_flash"
+                    and lhs.dtype == torch.bfloat16
+                    and lhs.shape in ((4, 8192), (16, 8192))
+                    and lm_head.weight.shape == (163840, 8192)
+                    and lm_head.weight.is_contiguous()
+                ):
+                    from sglang.srt.hardware_backend.npu.modules.longcat_decode import (
+                        grouped_lm_head,
+                    )
+
+                    logits = grouped_lm_head(lhs, lm_head.weight)
+                    if out is not None and out.dtype == logits.dtype:
+                        logits = out.copy_(logits)
+                elif out is not None and out.dtype == lm_head.weight.dtype:
                     logits = torch.matmul(lhs, lm_head.weight.T, out=out)
                 else:
                     logits = torch.matmul(lhs, lm_head.weight.T)

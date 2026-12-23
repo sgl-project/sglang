@@ -33,6 +33,7 @@
 import concurrent.futures
 import logging
 import re
+from contextlib import nullcontext
 from typing import Iterable, List, Optional, Tuple
 
 import torch
@@ -108,6 +109,7 @@ from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 from sglang.srt.models.utils import configure_eagle3_capture
 from sglang.srt.runtime_context import (
     get_exec,
+    get_forward,
     get_parallel,
     get_stream,
 )
@@ -170,11 +172,21 @@ class LongcatFlashMLP(nn.Module):
         prefix: str = "",
     ) -> None:
         super().__init__()
+        # The local FFN boundary consumes only this rank's tokens. Both matrices
+        # must cover the complete intermediate dimension, including NextN.
+        group = (
+            "replicated"
+            if _is_npu
+            and envs.SGLANG_NPU_LONGCAT_DECODE.get()
+            and get_parallel().moe_dense_tp_size == 1
+            else None
+        )
         self.gate_up_proj = MergedColumnParallelLinear(
             hidden_size,
             [intermediate_size] * 2,
             bias=False,
             quant_config=quant_config,
+            parallel_group=group,
             prefix=add_prefix("gate_up_proj", prefix),
         )
         self.down_proj = RowParallelLinear(
@@ -183,6 +195,7 @@ class LongcatFlashMLP(nn.Module):
             bias=False,
             quant_config=quant_config,
             reduce_results=reduce_results,
+            parallel_group=group,
             prefix=add_prefix("down_proj", prefix),
         )
         if hidden_act != "silu":
@@ -332,14 +345,15 @@ class LongcatFlashMoE(nn.Module):
             self.experts.dispatcher.copy_expert_num = self.zero_expert_num
 
     def forward(
-        self, hidden_states: torch.Tensor
+        self, hidden_states: torch.Tensor, *, router_logits=None, shared=None
     ) -> torch.Tensor | Tuple[torch.Tensor, Optional[torch.Tensor]]:
         num_tokens, hidden_dim = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_dim)
         zero_expert_result = None
 
         # router_logits: (num_tokens, n_experts)
-        router_logits = self.router(hidden_states)
+        if router_logits is None:
+            router_logits = self.router(hidden_states)
         topk_weights, topk_idx, _ = self.topk(
             hidden_states,
             router_logits,
@@ -372,7 +386,16 @@ class LongcatFlashMoE(nn.Module):
             )
         topk_output = StandardTopKOutput(topk_weights, topk_idx, _)
 
-        final_hidden_states = self.experts(hidden_states, topk_output)
+        if shared is None:
+            final_hidden_states = self.experts(hidden_states, topk_output)
+        else:
+            from sglang.srt.hardware_backend.npu.modules.longcat_decode import (
+                all_experts,
+            )
+
+            final_hidden_states = all_experts(
+                self.experts, shared, topk_weights, topk_idx
+            )
 
         if _is_npu:
             return final_hidden_states.view(num_tokens, hidden_dim), zero_expert_result
@@ -465,6 +488,7 @@ class LongcatFlashDecoderLayer(nn.Module):
             ]
         )
 
+        self.longcat_shortcut = None
         self.mlp = LongcatFlashMoE(
             layer_id=self.layer_id,
             config=config,
@@ -528,7 +552,28 @@ class LongcatFlashDecoderLayer(nn.Module):
         # moe
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
         hidden_states = self.moe_boundary.prepare(hidden_states, forward_batch)
-        moe_hidden_states = self.mlp(hidden_states.clone())
+        overlap = (
+            self.longcat_shortcut is not None
+            and not get_is_extend_in_batch()
+            and forward_batch.forward_mode.is_target_verify()
+            and forward_batch.batch_size == 4
+            and hidden_states.shape == (16, 8192)
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.is_contiguous()
+        )
+        if overlap:
+            moe_hidden_states, hidden_states, prev_topk_indices = (
+                self.longcat_shortcut.run(
+                    self,
+                    hidden_states,
+                    positions,
+                    forward_batch,
+                    zero_allocator,
+                    prev_topk_indices,
+                )
+            )
+        else:
+            moe_hidden_states = self.mlp(hidden_states.clone())
         if _is_npu:
             moe_hidden_states, zero_expert_result = moe_hidden_states
         moe_hidden_states = self.moe_boundary.branch_output(
@@ -539,13 +584,14 @@ class LongcatFlashDecoderLayer(nn.Module):
             rows, _, to = self.moe_boundary.plan.branch_rows(forward_batch)
             moe_hidden_states += move_rows(zero_expert_result, rows, to, forward_batch)
 
-        hidden_states, prev_topk_indices = self.forward_mlp(
-            hidden_states,
-            positions,
-            forward_batch,
-            zero_allocator,
-            prev_topk_indices,
-        )
+        if not overlap:
+            hidden_states, prev_topk_indices = self.forward_mlp(
+                hidden_states,
+                positions,
+                forward_batch,
+                zero_allocator,
+                prev_topk_indices,
+            )
 
         hidden_states = self.moe_boundary.merge_branch(
             moe_hidden_states,
@@ -562,12 +608,17 @@ class LongcatFlashDecoderLayer(nn.Module):
         forward_batch,
         zero_allocator,
         prev_topk_indices,
+        gate_up=None,
     ):
         # first_mlp, on the input the MoE's boundary read
         hidden_states = self.first_ffn_boundary.branch_input(
             self.moe_boundary, hidden_states, forward_batch
         )
-        hidden_states = self.mlps[0](hidden_states)
+        if gate_up is None:
+            hidden_states = self.mlps[0](hidden_states)
+        else:
+            mlp = self.mlps[0]
+            hidden_states = mlp.down_proj(mlp.act_fn(gate_up))[0]
         hidden_states = self.first_ffn_boundary.finish(hidden_states, forward_batch)
 
         # second_attn_boundary
@@ -615,6 +666,11 @@ class LongcatFlashModel(nn.Module):
                 over_embedding_k=config.ngram_embedding_k,
                 over_embedding_n=config.ngram_embedding_n,
                 eos_token_id=config.eos_token_id,
+                shared_host_oe=(
+                    _is_npu
+                    and envs.SGLANG_NPU_LONGCAT_DECODE.get()
+                    and getattr(config, "shared_host_oe", False)
+                ),
             )
         else:
             self.use_ngram_embedding = False
@@ -674,20 +730,33 @@ class LongcatFlashModel(nn.Module):
 
         aux_hidden_states = []
         topk_indices = None
-        for i in range(total_num_layers):
-            if i in self.layers_to_capture:
-                aux_hidden_states.append(
-                    residual_batch.snapshot(hidden_states, forward_batch)
-                )
-            with get_global_expert_distribution_recorder().with_current_layer(i):
-                layer = self.layers[i]
-                hidden_states, topk_indices = layer(
-                    positions,
-                    hidden_states,
-                    forward_batch,
-                    zero_allocator,
-                    topk_indices,
-                )
+        cache_scope = nullcontext()
+        if (
+            _is_npu
+            and hasattr(self, "longcat_exact")
+            and (
+                forward_batch.forward_mode.is_target_verify()
+                or forward_batch.forward_mode.is_decode()
+            )
+        ):
+            cache_scope = get_forward().scoped(
+                npu_longcat_inputs={"exact": self.longcat_exact}
+            )
+        with cache_scope:
+            for i in range(total_num_layers):
+                if i in self.layers_to_capture:
+                    aux_hidden_states.append(
+                        residual_batch.snapshot(hidden_states, forward_batch)
+                    )
+                with get_global_expert_distribution_recorder().with_current_layer(i):
+                    layer = self.layers[i]
+                    hidden_states, topk_indices = layer(
+                        positions,
+                        hidden_states,
+                        forward_batch,
+                        zero_allocator,
+                        topk_indices,
+                    )
 
         hidden_states = residual_batch.final_norm(
             hidden_states, forward_batch, self.norm, skip_empty=True
@@ -760,13 +829,29 @@ class LongcatFlashForCausalLM(nn.Module):
         )
 
     def post_load_weights(self, weight_names=None):
-        if _is_npu and envs.SGLANG_NPU_LONGCAT_MLA_DECODE.get():
+        if _is_npu and (
+            envs.SGLANG_NPU_LONGCAT_MLA_DECODE.get()
+            or envs.SGLANG_NPU_LONGCAT_DECODE.get()
+        ):
             from sglang.srt.hardware_backend.npu.modules.longcat_mla import (
                 prepare_longcat_weights,
             )
 
+            if envs.SGLANG_NPU_LONGCAT_DECODE.get():
+                from sglang.srt.hardware_backend.npu.modules.longcat_decode import (
+                    prepare_retrieval,
+                )
+
+                self.model.longcat_exact = prepare_retrieval()
             # Partial updates may include WK or QKV_A without KV_B.
             for block in self.model.layers:
+                if envs.SGLANG_NPU_LONGCAT_DECODE.get():
+                    from sglang.srt.hardware_backend.npu.modules.longcat_decode import (
+                        prepare_shortcut,
+                    )
+
+                    if block.longcat_shortcut is None:
+                        block.longcat_shortcut = prepare_shortcut(block)
                 for attn in block.self_attn:
                     prepare_longcat_weights(attn)
 
@@ -1180,6 +1265,8 @@ class LongcatFlashForCausalLM(nn.Module):
             for future in concurrent.futures.as_completed(futures):
                 future.result()
 
+        if self.use_ngram_embedding:
+            self.model.embed_tokens.finalize_shared_host_oe()
         self.post_load_weights(weight_names=weight_names)
 
     def get_embed_and_head(self):

@@ -794,6 +794,7 @@ class ForwardFlags:
         # One-shot NPU router contract: TopK emits valid, distinct expert ids on
         # every row (including zero-weight padded rows). Consumed by ascend_ops.
         "npu_moe_valid_topk_ids": False,
+        "npu_longcat_inputs": None,
         # The batch of the current model forward, published by ModelRunner so
         # the EP dispatcher can derive an Ascend allgather row layout lazily.
         "forward_batch": None,

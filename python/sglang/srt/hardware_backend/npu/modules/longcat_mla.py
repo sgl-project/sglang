@@ -7,10 +7,21 @@ from sgl_kernel_npu.operators.norm import fused_split_qk_norm
 from sgl_kernel_npu.operators.rope import interleave_rope
 
 from sglang.kernels.ops.gemm import npu_w8a8_block_fp8_linear
+from sglang.srt.environ import envs
+from sglang.srt.hardware_backend.npu.modules.longcat_decode import has_28_cores
 from sglang.srt.layers.rotary_embedding.rope_variant import (
     DeepseekScalingRotaryEmbedding,
 )
-from sglang.srt.runtime_context import get_stream
+from sglang.srt.runtime_context import get_forward, get_stream
+
+
+def _rope(table, positions, dtype, cache):
+    if cache is None:
+        return table.get_cos_sin_cache(positions, dtype)
+    key = ("rope", table.cos_cached_total, table.sin_cached_total, positions, dtype)
+    if key not in cache:
+        cache[key] = table.get_cos_sin_cache(positions, dtype)
+    return cache[key]
 
 
 def _supports_joined_projection(proj, rows):
@@ -62,6 +73,11 @@ def prepare_longcat_weights(m):
 class LongcatMLADecode:
     def __init__(self):
         self.cache_stream = get_stream("longcat_mla_cache")
+        self.key_stream = None
+        if envs.SGLANG_NPU_LONGCAT_DECODE.get():
+            self.key_stream = get_stream("longcat_index_k")
+            if has_28_cores(self.cache_stream):
+                torch.npu.set_stream_limit(self.cache_stream, 8, 16)
         self.weight = None
         self.scale = None
 
@@ -117,11 +133,49 @@ class LongcatMLADecode:
         ):
             return None
 
+        cache = (
+            get_forward().npu_longcat_inputs if self.key_stream is not None else None
+        )
+        main = torch.npu.current_stream()
+        early = (
+            cache is not None
+            and not m.skip_topk
+            and x.shape == (16, 8192)
+            and batch.forward_mode.is_target_verify()
+            and isinstance(m.indexer.rotary_emb, DeepseekScalingRotaryEmbedding)
+            and not m.indexer.rotary_emb.is_neox_style
+            and (m.indexer.n_heads, m.indexer.head_dim, m.indexer.rope_head_dim)
+            == (32, 128, 64)
+            and not getattr(pool, "shard_index_k", False)
+            and pool.index_k_scale_buffer is None
+            and pool.index_k_store_dtype == pool.store_dtype == torch.bfloat16
+        )
+        if early:
+            ik = m.indexer
+            icos, isin = _rope(ik.rotary_emb, positions, x.dtype, cache)
+            if loc not in cache:
+                cache[loc] = loc.long()
+            stream = self.key_stream
+            stream.wait_stream(main)
+            with torch.npu.stream(stream):
+                weights = ik.weights_proj(x.to(ik.weights_proj.weight.dtype))[0]
+                weights.record_stream(m.alt_stream)
         if m.skip_topk:
             qkv = m.fused_qkv_a_proj_with_mqa(x)[0]
         else:
             joined = npu_w8a8_block_fp8_linear(x, self.weight, self.scale)
             indexer_k, qkv = joined.split((128, 2112), dim=-1)
+        if early:
+            stream.wait_stream(main)
+            with torch.npu.stream(stream):
+                norm = ik.k_norm(indexer_k)
+                kr = interleave_rope(norm[:, :64].view(16, 1, 1, 64), icos, isin)
+                key = torch.cat((kr.view(16, 64), norm[:, 64:]), dim=-1)
+                pool.get_index_k_buffer(m.layer_id).view(-1, 128).index_copy_(
+                    0, cache[loc], key
+                )
+                key.record_stream(m.alt_stream)
+            cache["indexer", m.layer_id] = (weights, key, icos, isin, stream)
         q_lora, kv, k_pe = fused_split_qk_norm(
             qkv,
             m.q_a_layernorm,
@@ -131,15 +185,14 @@ class LongcatMLADecode:
             64,
             eps=m.q_a_layernorm.variance_epsilon,
         )
-        main = torch.npu.current_stream()
-        cos, sin = m.rotary_emb.get_cos_sin_cache(positions, x.dtype)
+        cos, sin = _rope(m.rotary_emb, positions, x.dtype, cache)
         self.cache_stream.wait_stream(main)
         with torch.npu.stream(self.cache_stream):
             rotated_k = interleave_rope(k_pe.unsqueeze(2), cos, sin).squeeze(2)
             reshape_and_cache(kv, rotated_k, latent, rope, loc, impl="triton")
 
-        # The indexer only needs the normalized low-rank Q. Keep its score
-        # weights and K normalization on the same stream as its Q projection.
+        # Indexer Q starts as soon as low-rank Q is ready. On full verify
+        # batches it joins the early K/weights stream just before scoring.
         topk = previous
         if not m.skip_topk:
             m.alt_stream.wait_stream(main)

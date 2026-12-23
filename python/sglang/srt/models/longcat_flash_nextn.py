@@ -32,6 +32,7 @@
 
 import concurrent.futures
 import logging
+from contextlib import nullcontext
 from typing import Iterable, Optional, Tuple
 
 import torch
@@ -78,7 +79,7 @@ from sglang.srt.model_loader.utils import should_deepgemm_weight_requant_ue8m0
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 from sglang.srt.models.longcat_flash import LongcatFlashForCausalLM, LongcatFlashMLP
-from sglang.srt.runtime_context import get_parallel, get_stream
+from sglang.srt.runtime_context import get_forward, get_parallel, get_stream
 from sglang.srt.utils import (
     BumpAllocator,
     cpu_has_amx_support,
@@ -284,14 +285,24 @@ class LongcatFlashModelNextN(nn.Module):
 
         residual_batch.start(forward_batch)
         index_topk_share = IndexTopKShareState.from_mtp_carry(forward_batch)
-        with get_global_expert_distribution_recorder().disable_this_region():
-            hidden_states, topk_indices = self.decoder(
-                positions,
-                hidden_states,
-                forward_batch,
-                zero_allocator,
-                prev_topk_indices=index_topk_share.topk_indices,
+        cache_scope = nullcontext()
+        if (
+            _is_npu
+            and hasattr(self, "longcat_exact")
+            and (forward_batch.forward_mode.is_draft_extend_v2())
+        ):
+            cache_scope = get_forward().scoped(
+                npu_longcat_inputs={"exact": self.longcat_exact}
             )
+        with cache_scope:
+            with get_global_expert_distribution_recorder().disable_this_region():
+                hidden_states, topk_indices = self.decoder(
+                    positions,
+                    hidden_states,
+                    forward_batch,
+                    zero_allocator,
+                    prev_topk_indices=index_topk_share.topk_indices,
+                )
 
         hidden_states = residual_batch.complete_output(hidden_states, forward_batch)
 
@@ -342,6 +353,12 @@ class LongcatFlashForCausalLMNextN(LongcatFlashForCausalLM):
         )
 
     def post_load_weights(self):
+        if _is_npu and envs.SGLANG_NPU_LONGCAT_DECODE.get():
+            from sglang.srt.hardware_backend.npu.modules.longcat_decode import (
+                prepare_retrieval,
+            )
+
+            self.model.longcat_exact = prepare_retrieval()
         self_attn = self.model.decoder.self_attn
         if hasattr(self_attn.kv_b_proj, "qweight"):
             # AWQ compatible
