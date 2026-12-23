@@ -21,6 +21,8 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
+import torch
+
 from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_mlx_ci
@@ -326,6 +328,22 @@ class TestMlxHybridInitializeAllocation(CustomTestCase):
             stub.initialize()
         self.assertEqual(stub.max_running_requests, 2)
         self.assertEqual(stub.req_to_token_pool.auxiliary_state_pool.size, 2 * RATIO)
+
+
+@unittest.skipUnless(_HAS_MLX, _SKIP_REASON)
+class TestMlxBatchDevice(CustomTestCase):
+    def test_runner_device_indexes_the_host_tables(self):
+        """The scheduler builds a batch's slot indices on the runner's device;
+        on mps they cannot index the host tables, and the first prefill raised."""
+        stub = _hybrid_stub_for_initialize(
+            max_running_requests=2, max_mamba_cache_size=None
+        )
+        stub.device = "mps"  # what ModelRunner.__init__ sets on macOS
+        with _arch(hybrid=False), _published(stub):
+            stub.initialize()
+            slots = torch.tensor([1], device=stub.device)
+            stub.sampling_params_pool.gather(slots, slots.cpu())
+        self.assertEqual(stub.req_to_token_pool.req_to_token[slots].shape[0], 1)
 
 
 if __name__ == "__main__":

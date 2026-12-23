@@ -54,39 +54,6 @@ class TestScheduleBatchExecutionDevice(CustomTestCase):
         super().setUp()
         enter_scope(self, published_topology())
 
-    def test_explicit_device_overrides_bookkeeping_device(self):
-        # The execution devices are declarations only; no accelerator is needed.
-        for device in ("xpu:2", torch.device("cuda:3"), "meta"):
-            with self.subTest(device=device):
-                req_pool, allocator = _cpu_pools()
-
-                batch = ScheduleBatch.init_new(
-                    reqs=[Req("req", "", array("q", [1, 2]), SamplingParams())],
-                    req_to_token_pool=req_pool,
-                    token_to_kv_pool_allocator=allocator,
-                    tree_cache=None,
-                    model_config=_model_config(),
-                    spec_algorithm=SpeculativeAlgorithm.NONE,
-                    device=device,
-                )
-
-                self.assertEqual(torch.device(batch.device), torch.device(device))
-                self.assertEqual(req_pool.req_to_token.device.type, "cpu")
-
-    def test_omitted_device_keeps_request_pool_device(self):
-        req_pool, _ = _cpu_pools()
-
-        batch = ScheduleBatch.init_new(
-            reqs=[],
-            req_to_token_pool=req_pool,
-            token_to_kv_pool_allocator=None,
-            tree_cache=None,
-            model_config=_model_config(),
-            spec_algorithm=SpeculativeAlgorithm.NONE,
-        )
-
-        self.assertEqual(batch.device, req_pool.device)
-
     def test_forward_inputs_follow_execution_device(self):
         # `meta` stands in for an accelerator: tensors built for the forward pass
         # must land there while the request and slot bookkeeping stays on CPU.

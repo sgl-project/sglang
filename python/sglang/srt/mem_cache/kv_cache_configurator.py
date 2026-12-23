@@ -714,7 +714,7 @@ class KVCacheConfigurator:
             sampling_params_pool = SamplingParamsPool(
                 num_rows=pools.req_to_token_pool.req_to_token.shape[0],
                 vocab_size=self.model_config.vocab_size,
-                device=pools.req_to_token_pool.device,
+                device=self.device,
             )
 
         return KVCacheConfigResult(
