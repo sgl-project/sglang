@@ -235,17 +235,51 @@ class DenseBlocksBackend:
         data = get_deep_gemm_prefill_data(inputs)
         if data is None:
             return None
-        selected, blocks = _publish_prefill_blocks(
-            data=data,
-            kv=self.token_to_kv_pool.get_low_ratio_index_k_fp4(
+        # Fast ragged size-8 block amax selection applies to both DeepGEMM
+        # consume paths (SM100+/SM120 dense_blocks and SM90 compact prefill).
+        use_fast = bool(self.use_deep_gemm_consume or self.use_sm90_deep_gemm_consume)
+        shard = inputs.row_shard
+        topk = inputs.indexer.index_topk
+        local_slice = slice(None) if shard is None else shard.local_rows(data.num_rows)
+        local_data = data if shard is None else data.narrow(local_slice)
+
+        sel_sub: Optional[torch.Tensor] = None
+        blk_sub: Optional[torch.Tensor] = None
+        if local_data.num_rows > 0:
+            kv = self.token_to_kv_pool.get_low_ratio_index_k_fp4(
                 inputs.layer_id, data.k_slots
-            ),
-            topk=inputs.indexer.index_topk,
-            topk_blocks=self.topk_blocks,
-            block_size=self.block_size,
-            selector=self.selector,
-            fast_block_topk=self.use_sm90_deep_gemm_consume,
-        )
+            )
+            sel_sub, blk_sub = _publish_prefill_blocks(
+                data=local_data,
+                kv=kv,
+                topk=topk,
+                topk_blocks=self.topk_blocks,
+                block_size=self.block_size,
+                selector=self.selector,
+                fast_block_topk=use_fast,
+            )
+
+        if shard is None:
+            assert sel_sub is not None and blk_sub is not None
+            selected, blocks = sel_sub, blk_sub
+        else:
+            per = shard.rows_per_rank(data.num_rows)
+            width = min(
+                self.topk_blocks,
+                -(-max(data.lens_per_request, default=0) // self.block_size),
+            )
+            local_pack = data.request_starts.new_full(
+                (per, topk + width), -1, dtype=torch.int32
+            )
+            if sel_sub is not None and blk_sub is not None:
+                n_loc = local_data.num_rows
+                local_pack[:n_loc, :topk].copy_(sel_sub)
+                if width > 0:
+                    local_pack[:n_loc, topk:].copy_(blk_sub)
+            gathered = shard.gather(local_pack, data.num_rows)
+            selected = gathered[:, :topk]
+            blocks = gathered[:, topk:].contiguous()
+
         data.write_selection(selected, inputs)
         return BlockIds(blocks=blocks, rows_per_request=data.rows_per_request)
 
@@ -259,16 +293,35 @@ class DenseBlocksBackend:
         if data is None:
             return
         assert published is not None
-        selected = _consume_prefill_blocks(
-            data=data,
-            kv=self.token_to_kv_pool.get_low_ratio_index_k_fp4(
+        shard = inputs.row_shard
+        topk = inputs.indexer.index_topk
+        local_slice = slice(None) if shard is None else shard.local_rows(data.num_rows)
+        local_data = data if shard is None else data.narrow(local_slice)
+
+        sel_sub: Optional[torch.Tensor] = None
+        if local_data.num_rows > 0:
+            kv = self.token_to_kv_pool.get_low_ratio_index_k_fp4(
                 inputs.layer_id, data.k_slots
-            ),
-            topk=inputs.indexer.index_topk,
-            blocks=published.blocks,
-            block_size=self.block_size,
-            topk_op=self.selector.dense,
-        )
+            )
+            sel_sub = _consume_prefill_blocks(
+                data=local_data,
+                kv=kv,
+                topk=topk,
+                blocks=published.blocks[local_slice],
+                block_size=self.block_size,
+                topk_op=self.selector.dense,
+            )
+
+        if shard is None:
+            assert sel_sub is not None
+            selected = sel_sub
+        else:
+            per = shard.rows_per_rank(data.num_rows)
+            local_sel = data.request_starts.new_full((per, topk), -1, dtype=torch.int32)
+            if sel_sub is not None:
+                local_sel[: local_data.num_rows].copy_(sel_sub)
+            selected = shard.gather(local_sel, data.num_rows)
+
         data.write_selection(selected, inputs)
 
     def _sm90_consume_prefill(
