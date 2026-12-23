@@ -171,6 +171,22 @@ histogram_quantile(
 
 Mean TPOT is `rate(..._sum[5m]) / rate(..._count[5m])`. Per-request decode tokens/s is its reciprocal, so p5 TPS is `1 / p95 TPOT`; the reciprocal of mean TPOT is not mean TPS.
 
+## Tokenizer router metrics
+
+With multiple tokenizer workers and `--enable-metrics`, the histogram
+`sglang:tokenizer_router_processing_seconds` measures how long the router spends
+handling each IPC message after receipt, including time spent sending it.
+
+- `forward` measures messages from tokenizer workers, including registrations and requests to the scheduler.
+- `backward` measures replies the router dispatches to workers, such as scheduler control replies and aborts. With `--skip-tokenizer-init`, it also includes generation outputs.
+
+During normal detokenization, detokenizers send decoded results directly to
+tokenizer workers. These results bypass the router and contribute neither to
+the `backward` message count nor to its processing time.
+
+Use `sglang:tokenizer_router_processing_seconds_count` to count messages by direction.
+A batch counts as one message even when the router sends results to several workers.
+
 ## Rust frontend metrics
 
 The Rust frontend (`sglang-server`) exports the frontend metrics above under the same names, plus these families of its own. They carry the same labels as the request metrics (`model_name`, `engine_type`, ...), plus the one listed.
