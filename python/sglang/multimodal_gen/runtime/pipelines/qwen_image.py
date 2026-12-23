@@ -6,12 +6,21 @@ from diffusers.image_processor import VaeImageProcessor
 from sglang.multimodal_gen.configs.pipeline_configs.qwen_image import (
     QwenImageEditPlusPipelineConfig,
     QwenImagePipelineConfig,
+    QwenImageTatamiPipelineConfig,
+)
+from sglang.multimodal_gen.configs.sample.lora import (
+    LoRAAdapterRequest,
+    parse_lora_paths,
 )
 from sglang.multimodal_gen.configs.sample.qwenimage import (
     QwenImageEditPlusSamplingParams,
     QwenImageSamplingParams,
+    QwenImageTatamiSamplingParams,
 )
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
+from sglang.multimodal_gen.runtime.models.schedulers.scheduling_image_to_image_velocity import (
+    ImageToImageVelocityScheduler,
+)
 from sglang.multimodal_gen.runtime.pipelines_core import LoRAPipeline
 from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
     ComposedPipelineBase,
@@ -20,14 +29,29 @@ from sglang.multimodal_gen.runtime.pipelines_core.diffusion_scheduler_utils impo
     calculate_linear_shift,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
+from sglang.multimodal_gen.runtime.pipelines_core.stages.image_encoding import (
+    ImageVAEEncodingStage,
+)
+from sglang.multimodal_gen.runtime.pipelines_core.stages.input_validation import (
+    InputValidationStage,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.qwen_image_layered import (
     QwenImageLayeredBeforeDenoisingStage,
+)
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.qwen_image_tatami import (
+    CleanImageLatentPreparationStage,
+    PrecomputedPromptEmbedsStage,
+    RoutedDecoderDecodingStage,
+    load_decoder_vaes,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.progressive_resolution.qwen_image import (
     QwenImageProgressiveDenoisingStage,
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.precision_types import PRECISION_TO_TYPE
+
+logger = init_logger(__name__)
 
 
 def prepare_mu(batch: Req, server_args: ServerArgs):
@@ -113,6 +137,94 @@ class QwenImageEditPlusPipeline(QwenImageEditPipeline):
     sampling_params_cls = QwenImageEditPlusSamplingParams
 
 
+class QwenImageTatamiPipeline(LoRAPipeline, ComposedPipelineBase):
+    """Texture image to PBR map in one step, for the Comfy Tatami LoRAs.
+
+    Reference: ComfyUI's image_tatami_i2mat workflow,
+    https://github.com/Comfy-Org/workflow_templates/blob/e52633be89a8079ed74e1bfe9b5226accfa2e00f/templates/image_tatami_i2mat.json
+    """
+
+    pipeline_name = "QwenImageTatamiPipeline"
+    pipeline_config_cls = QwenImageTatamiPipelineConfig
+    sampling_params_cls = QwenImageTatamiSamplingParams
+
+    # The prompt embedding is precomputed, so no text encoder is loaded.
+    _required_config_modules = ["transformer", "vae"]
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        if self.server_args.pipeline_config.preload_preset_loras:
+            self._preload_preset_loras()
+
+    def _preload_preset_loras(self) -> None:
+        names = list(self.server_args.pipeline_config.presets)
+        capacity = self.server_args.max_device_loras
+        if len(names) > capacity:
+            # preloading more would only evict the first ones again
+            logger.warning(
+                "%d presets and --max-device-loras is %d: preloading %s; the "
+                "others load on their first request",
+                len(names),
+                capacity,
+                names[:capacity],
+            )
+        for name in names[:capacity]:
+            self.apply_request_lora((LoRAAdapterRequest(name=name),))
+        self.apply_request_lora(None)
+
+    def initialize_pipeline(self, server_args: ServerArgs):
+        self.modules["scheduler"] = ImageToImageVelocityScheduler()
+
+    def create_pipeline_stages(self, server_args: ServerArgs):
+        config = server_args.pipeline_config
+        presets = config.all_presets()
+        if not presets:
+            raise ValueError(
+                f"{self.pipeline_name} needs prompt_embeds_path or presets in the "
+                "pipeline config (--pipeline-config-path)"
+            )
+        unregistered = sorted(
+            set(config.presets) - set(parse_lora_paths(server_args.lora_paths))
+        )
+        if unregistered:
+            raise ValueError(
+                f"Presets {unregistered} have no LoRA: register each with "
+                "--lora-paths NAME=PATH"
+            )
+        self.add_stage(InputValidationStage())
+        self.add_stage(
+            PrecomputedPromptEmbedsStage(
+                prompt_embeds_paths=[preset.prompt_embeds_path for preset in presets],
+                dtype=PRECISION_TO_TYPE[config.dit_precision],
+            )
+        )
+        self.add_stage(ImageVAEEncodingStage(vae=self.get_module("vae")))
+        self.add_stage(
+            CleanImageLatentPreparationStage(
+                scheduler=self.get_module("scheduler"),
+                transformer=self.get_module("transformer"),
+            )
+        )
+        self.add_standard_timestep_preparation_stage()
+        self.add_standard_denoising_stage()
+        vae_weights_paths = [
+            preset.vae_weights_path
+            for preset in presets
+            if preset.vae_weights_path is not None
+        ]
+        if vae_weights_paths:
+            self.add_standard_decoding_stage(
+                stage_cls=RoutedDecoderDecodingStage,
+                stage_kwargs={
+                    "vaes": load_decoder_vaes(
+                        self.get_module("vae"), server_args, vae_weights_paths
+                    )
+                },
+            )
+        else:
+            self.add_standard_decoding_stage()
+
+
 def prepare_mu_layered(batch: Req, server_args: ServerArgs):
     base_seqlen = 256 * 256 / 16 / 16
     mu = (batch.image_latent.shape[1] / base_seqlen) ** 0.5
@@ -164,5 +276,6 @@ EntryClass = [
     QwenImagePipeline,
     QwenImageEditPipeline,
     QwenImageEditPlusPipeline,
+    QwenImageTatamiPipeline,
     QwenImageLayeredPipeline,
 ]

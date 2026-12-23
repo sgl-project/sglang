@@ -1021,17 +1021,20 @@ class ComposedPipelineBase(ABC):
         self,
         vae_key: str = "vae",
         stage_name: str = "decoding_stage",
+        stage_cls: type[DecodingStage] = DecodingStage,
+        stage_kwargs: dict[str, Any] | None = None,
     ) -> "ComposedPipelineBase":
 
         # a deployment may place postprocessing apart from the decoder
         separate = self.deployment_plan is not None
 
         def create_stage() -> PipelineStage:
-            return DecodingStage(
+            return stage_cls(
                 vae=self.get_module(vae_key),
                 pipeline=self,
                 component_name=vae_key,
                 separate_postprocess=separate,
+                **(stage_kwargs or {}),
             )
 
         self.add_stage_factory(

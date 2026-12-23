@@ -4,6 +4,7 @@ import math
 from dataclasses import dataclass, field
 from typing import Callable
 
+import msgspec
 import torch
 import torch.nn.functional as F
 
@@ -33,6 +34,13 @@ from sglang.multimodal_gen.configs.post_training.pipeline_configs import (
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
 from sglang.multimodal_gen.runtime.distributed.cfg_policy import CFGPolicy
+from sglang.multimodal_gen.runtime.postprocess.map_output import (
+    MARIGOLD_PREDICTIONS,
+    OUTPUT_BIT_DEPTHS,
+    OUTPUT_CHANNELS,
+    format_map_pixels,
+    marigold_postprocess,
+)
 from sglang.multimodal_gen.runtime.utils.condition_expansion import (
     PromptToSampleBatchExpander,
 )
@@ -834,6 +842,141 @@ class QwenImageEditPlusPipelineConfig(QwenImageEditPipelineConfig):
 @dataclass
 class QwenImageEditPlus_2511_PipelineConfig(QwenImageEditPlusPipelineConfig):
     dit_config: DiTConfig = field(default_factory=QwenImageEditPlus_2511_DitConfig)
+
+
+class TatamiPreset(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    """What one Tatami LoRA needs besides its own weights."""
+
+    # ComfyUI conditioning file holding the prompt embedding.
+    prompt_embeds_path: str
+    # Qwen-Image VAE checkpoint whose decoder renders the map; None is the server's VAE.
+    vae_weights_path: str | None = None
+    marigold_prediction: str = "albedo"
+    output_channels: str = "rgb"
+    output_bit_depth: int = 8
+
+    def __post_init__(self):
+        for name, value, supported in (
+            ("marigold_prediction", self.marigold_prediction, MARIGOLD_PREDICTIONS),
+            ("output_channels", self.output_channels, OUTPUT_CHANNELS),
+            ("output_bit_depth", self.output_bit_depth, OUTPUT_BIT_DEPTHS),
+        ):
+            if value not in supported:
+                raise ValueError(
+                    f"Unsupported {name} {value!r}; supported: {supported}"
+                )
+
+
+@dataclass
+class QwenImageTatamiPipelineConfig(QwenImageEditPlusPipelineConfig):
+    """Single-step image-to-map LoRAs for Qwen-Image-Edit (Comfy Tatami).
+
+    The input image latent is the sample itself: no noise, no reference tokens,
+    no text encoder and no CFG.
+    """
+
+    # One map per server: these fields are its preset.
+    prompt_embeds_path: str | None = None
+    marigold_prediction: str = "albedo"
+    output_channels: str = "rgb"
+    output_bit_depth: int = 8
+    # Several maps per server: presets keyed by the --lora-paths name of their
+    # LoRA; a request selects one with its lora field.
+    presets: dict[str, TatamiPreset] = field(default_factory=dict)
+    # Load every preset's LoRA at startup; otherwise a map's first request loads it.
+    preload_preset_loras: bool = True
+
+    def __post_init__(self):
+        if self.presets and self.prompt_embeds_path is not None:
+            raise ValueError("Set either presets or prompt_embeds_path, not both")
+        self.presets = {
+            name: msgspec.convert(preset, TatamiPreset)
+            for name, preset in self.presets.items()
+        }
+        # built even without a path, so a bad single-map setting fails at startup
+        single = TatamiPreset(
+            prompt_embeds_path=self.prompt_embeds_path or "",
+            marigold_prediction=self.marigold_prediction,
+            output_channels=self.output_channels,
+            output_bit_depth=self.output_bit_depth,
+        )
+        self._single_preset = single if self.prompt_embeds_path is not None else None
+
+    def all_presets(self) -> tuple[TatamiPreset, ...]:
+        if self.presets:
+            return tuple(self.presets.values())
+        return () if self._single_preset is None else (self._single_preset,)
+
+    def preset_for(self, adapters) -> TatamiPreset:
+        """The preset of the map a request's LoRA adapters select."""
+        if not self.presets:
+            return self._single_preset
+        names = [adapter.name for adapter in adapters or ()]
+        if len(names) != 1 or names[0] not in self.presets:
+            raise ValueError(
+                "Select one map with the request's lora field, e.g. "
+                f'lora={{"name": "{next(iter(self.presets))}"}}; got '
+                f"{names or 'no adapter'}, available: {sorted(self.presets)}"
+            )
+        return self.presets[names[0]]
+
+    def resolve_preset(self, batch) -> TatamiPreset:
+        adapters = batch.sampling_params.lora
+        if self.presets and not adapters and batch.is_warmup:
+            # the server's warmup request names no map
+            return next(iter(self.presets.values()))
+        return self.preset_for(adapters)
+
+    def supports_dynamic_batching_for_request(self, batch) -> bool:
+        # the stages run one image and one preset per forward
+        return False
+
+    def calculate_condition_image_size(self, image, width, height) -> None:
+        # only the text encoder reads the resized condition image
+        return None
+
+    def calculate_vae_image_size(self, image, width, height) -> tuple[int, int]:
+        multiple_of = self.get_vae_scale_factor() * 2
+        return width // multiple_of * multiple_of, height // multiple_of * multiple_of
+
+    def preprocess_vae_image(self, batch, vae_image_processor):
+        images = batch.condition_image
+        if len(images) != 1:
+            raise ValueError(f"Expected one input image, got {len(images)}")
+        image = images[0]
+        # The output has the input's size unless the request asks for another one.
+        explicit_fields = set(batch.extra.get("explicit_fields", []))
+        size = self.calculate_vae_image_size(
+            image,
+            batch.width if "width" in explicit_fields else image.width,
+            batch.height if "height" in explicit_fields else image.height,
+        )
+        batch.vae_image = [
+            preprocess_image(image, device=get_local_torch_device(), size=size)
+        ]
+        batch.vae_image_sizes = [size]
+        return batch
+
+    def prepare_sigmas(self, sigmas, num_inference_steps):
+        # The LoRAs are trained for one step at this fixed timestep.
+        return [0.5] if sigmas is None else sigmas
+
+    def prepare_pos_cond_kwargs(self, batch, device, rotary_emb, dtype):
+        return self._prepare_cond_kwargs(
+            batch, batch.prompt_embeds, rotary_emb, device, dtype, negative=False
+        )
+
+    def prepare_decoded_frames(self, frames):
+        # The VAE decodes in bf16, whose 8-bit mantissa bands a 16-bit map
+        # once the output is shifted from [-1, 1] to [0, 1].
+        return frames.float()
+
+    def postprocess_decoded_batch(self, frames, batch, server_args):
+        preset = self.resolve_preset(batch)
+        frames = marigold_postprocess(frames, preset.marigold_prediction)
+        return format_map_pixels(
+            frames, channels=preset.output_channels, bit_depth=preset.output_bit_depth
+        )
 
 
 @dataclass
