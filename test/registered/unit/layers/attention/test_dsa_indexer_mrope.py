@@ -43,6 +43,17 @@ def _storage_alias(owner: torch.Tensor) -> torch.Tensor:
 
 
 class TestDSAIndexerMRoPE(unittest.TestCase):
+    def test_mrope_positions_stay_on_the_fused_path(self):
+        """A rotary that builds rows for [3, tokens] positions keeps the fused indexer."""
+        mrope, _ = _make_indexer()
+        text_only = SimpleNamespace(rotary_emb=SimpleNamespace())
+        flat, sections = torch.arange(4), torch.arange(4).repeat(3, 1)
+
+        self.assertTrue(Indexer._fuses_rope_at(mrope, flat))
+        self.assertTrue(Indexer._fuses_rope_at(mrope, sections))
+        self.assertTrue(Indexer._fuses_rope_at(text_only, flat))
+        self.assertFalse(Indexer._fuses_rope_at(text_only, sections))
+
     def test_graph_replay_refreshes_rows_without_caching_on_alias(self):
         expected = torch.arange(8192, 8196).repeat(3, 1).t().float()
 

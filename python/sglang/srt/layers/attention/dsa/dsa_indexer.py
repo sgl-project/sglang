@@ -878,6 +878,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
     def _indexer_cos_sin_cache(self) -> torch.Tensor:
         return self.rotary_emb.cos_sin_cache
 
+    def _fuses_rope_at(self, positions: torch.Tensor) -> bool:
+        """The fused kernels take 1-D positions. ``_fused_rope_args`` turns MRoPE
+        ``[3, tokens]`` positions into that form if the rotary can build its rows."""
+        return positions.ndim == 1 or hasattr(self.rotary_emb, "cos_sin_rows")
+
     def _fused_rope_args(
         self, positions: torch.Tensor
     ) -> Tuple[Optional[torch.Tensor], torch.Tensor]:
@@ -3272,7 +3277,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             _is_cuda
             and self.use_dsa_indexer_fusion
             and not cp_active
-            and positions.ndim == 1
+            and self._fuses_rope_at(positions)
         ):
             key_raw, _ = self._fused_k_weights(x)
             cos_sin_cache, positions = self._fused_rope_args(positions)
@@ -3634,8 +3639,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             and self.use_dsa_indexer_fusion
             and not in_piecewise_or_breakable_cuda_graph
             and forward_batch.attn_cp_metadata is None
-            # The fused rope kernels index the cache with 1-D positions only.
-            and positions.ndim == 1
+            and self._fuses_rope_at(positions)
         ) or (
             self._wk_gate_weight is not None
             and (
