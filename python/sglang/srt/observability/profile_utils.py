@@ -26,10 +26,12 @@ from sglang.srt.observability.profiling_session import (
     get_torch_profiler_activities,
     resolve_torch_activities,
 )
+from sglang.srt.observability.roctx_profiler import gather_group_error
 from sglang.srt.runtime_context import get_device, get_parallel
 from sglang.srt.utils.profile_merger import ProfileMerger
 
 if TYPE_CHECKING:
+    from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
 logger = logging.getLogger(__name__)
@@ -46,6 +48,8 @@ class ProfileManager:
         self.pending_stages: set[str] = set()
         self.active_stage: str | None = None
         self.stage_steps = 0
+        self._dp_decode_hold: tuple[int, bool] | None = None
+        self._dp_decode_stop_step: int | None = None
 
     def handle_request(self, request: ProfileReq) -> ProfileReqOutput:
         if request.req_type == ProfileReqType.STOP_PROFILE:
@@ -95,18 +99,91 @@ class ProfileManager:
                 return self._start(session)
         return ProfileReqOutput(success=True, message="Succeeded")
 
-    def step(self, forward_mode: ForwardMode, batch_size: Callable[[], int]):
+    def dp_decode_hold_callbacks(self) -> dict:
+        return dict(
+            get_profiler_decode_hold=self._holds_dp_decode_start,
+            on_profiler_decode_hold=self._on_dp_decode_hold,
+        )
+
+    def _holds_dp_decode_start(self, batch: ScheduleBatch | None) -> bool:
+        if (
+            self.request is None
+            or not self.request.profile_by_stage
+            or not self.request.num_steps
+            or "decode" not in self.pending_stages
+            or self.get_forward_ct() + 1 < self.start_step
+        ):
+            return True
+        minimum = envs.SGLANG_PROFILE_BY_STAGE_DECODE_MIN_BS.get()
+        if batch is None or batch.forward_mode.is_idle():
+            return minimum > 0
+        return not (batch.forward_mode.is_decode() and batch.batch_size() >= minimum)
+
+    def _on_dp_decode_hold(self, step_id: int, any_hold: bool) -> None:
+        self._dp_decode_hold = (step_id, any_hold)
+
+    def _step_dp_decode_window(self, step_id: int):
+        if self._dp_decode_stop_step is not None:
+            if step_id >= self._dp_decode_stop_step:
+                self._stop()
+            return
+        if "decode" not in self.pending_stages:
+            return
+        if self._dp_decode_hold is None or self._dp_decode_hold[0] != step_id:
+            raise RuntimeError(f"No profiler hold gathered for DP step {step_id}")
+        if self._dp_decode_hold[1]:
+            return
+
+        if self.profiler is not None:
+            self._stop()
+        stop_step = step_id + self.request.num_steps
+        self.pending_stages.remove("decode")
+        result = self._start(self._create_session(self.request, "decode"))
+        # Wait for every rank to start before any rank launches the captured step.
+        error = gather_group_error(
+            None if result.success else result.message,
+            get_parallel().tp_group.cpu_group,
+        )
+        if error is not None:
+            logger.error("Could not start attention-DP profiling: %s", error)
+            if self.profiler is not None:
+                try:
+                    self.profiler.stop(export=False)
+                finally:
+                    self._clear_capture()
+            return
+        self.active_stage = "decode"
+        self._dp_decode_stop_step = stop_step
+
+    def step(
+        self,
+        forward_mode: ForwardMode,
+        batch_size: Callable[[], int],
+        *,
+        dp_step_id: int | None = None,
+    ):
         request = self.request
         if request is None or self.get_forward_ct() < self.start_step:
             return
         if request.profile_by_stage:
-            self._step_by_stage(forward_mode, batch_size)
+            sync_decode = dp_step_id is not None and bool(request.num_steps)
+            if sync_decode:
+                self._step_dp_decode_window(dp_step_id)
+            if self.request is None or self._dp_decode_stop_step is not None:
+                return
+            self._step_by_stage(forward_mode, batch_size, sync_decode=sync_decode)
         elif self.profiler is None:
             self._start_on_step()
         elif self.stop_step is not None and self.get_forward_ct() >= self.stop_step:
             self._stop()
 
-    def _step_by_stage(self, forward_mode: ForwardMode, batch_size: Callable[[], int]):
+    def _step_by_stage(
+        self,
+        forward_mode: ForwardMode,
+        batch_size: Callable[[], int],
+        *,
+        sync_decode: bool,
+    ):
         if forward_mode.is_idle() or forward_mode.is_prebuilt():
             return
         if forward_mode.is_prefill():
@@ -127,7 +204,7 @@ class ProfileManager:
                 return
             self._stop()
 
-        if stage not in self.pending_stages:
+        if stage not in self.pending_stages or (stage == "decode" and sync_decode):
             return
         if stage == "decode":
             minimum = envs.SGLANG_PROFILE_BY_STAGE_DECODE_MIN_BS.get()
@@ -203,6 +280,7 @@ class ProfileManager:
     def _clear_capture(self):
         self.profiler = None
         self.active_stage = None
+        self._dp_decode_stop_step = None
         set_detailed_annotations_enabled(False)
         if not self.pending_stages:
             self.request = None

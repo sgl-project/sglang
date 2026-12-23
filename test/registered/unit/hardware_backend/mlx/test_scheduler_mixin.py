@@ -62,7 +62,7 @@ class TestMlxLaunchBookkeeping(unittest.TestCase):
         self.assertEqual(batch.forward_iter, 1)
         self.assertIsInstance(batch.launch_ts, float)
         scheduler.profiler_manager.step.assert_called_once_with(
-            batch.forward_mode, batch.batch_size
+            batch.forward_mode, batch.batch_size, dp_step_id=batch.dp_step_id
         )
 
     def test_forward_ct_advances_once_per_launch(self):
@@ -145,7 +145,7 @@ class TestOverlapLoopStampsLaunchTs(unittest.TestCase):
 
         batch = MagicMock()
         events = []
-        scheduler.profiler_manager.step.side_effect = lambda _mode, _batch_size: (
+        scheduler.profiler_manager.step.side_effect = lambda _mode, _batch_size, **_: (
             events.append("profile")
         )
         launch_ts_at_copy_time = []

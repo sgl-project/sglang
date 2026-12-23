@@ -1038,6 +1038,7 @@ class TestCachedPrefixEarlySend(CustomTestCase):
                 batch_size=lambda: 1,
                 add_inflight_step=Mock(),
                 hicache_consumer_index=consumer_index,
+                dp_step_id=None,
                 pp_linker_load=False,
                 extend_num_tokens=32,
                 forward_mode=SimpleNamespace(
