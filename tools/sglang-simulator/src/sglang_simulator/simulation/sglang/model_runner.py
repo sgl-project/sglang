@@ -157,9 +157,9 @@ class C_ModelRunnerHook(BaseHook):
             from sglang.srt.runtime_context import get_parallel
 
             with (
+                getattr(self, "model_context", nullcontext)(),
                 model_parallel_layout(self.server_args),
                 _deployment_dcp(self.server_args),
-                getattr(self, "model_context", nullcontext)(),
                 _cpu_meta_quant_compat(self.device),
             ):
                 self.model = build_meta_model(self.model_config, self.device)

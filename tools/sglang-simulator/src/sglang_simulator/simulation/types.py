@@ -23,6 +23,75 @@ def _parallel_field(name, default=None):
     return property(getter)
 
 
+@dataclass(frozen=True)
+class TargetExecutionConfig:
+    """Native SGLang execution flags preserved before CPU/simulator overrides."""
+
+    attention_backend: Optional[str] = None
+    prefill_attention_backend: Optional[str] = None
+    decode_attention_backend: Optional[str] = None
+    sampling_backend: Optional[str] = None
+    moe_a2a_backend: Optional[str] = None
+    moe_runner_backend: Optional[str] = None
+    deepep_mode: Optional[str] = None
+    enable_waterfill: bool = False
+    quantization: Optional[str] = None
+    kv_cache_dtype: Optional[str] = None
+    enable_eplb: bool = False
+    ep_num_redundant_experts: int = 0
+    ep_dispatch_algorithm: Optional[str] = None
+    dcp_comm_backend: Optional[str] = None
+    dcp_replicate_q_proj: Optional[bool] = None
+    disable_cuda_graph: bool = False
+    disable_prefill_cuda_graph: bool = False
+    disable_decode_cuda_graph: bool = False
+    cuda_graph_backend_prefill: Optional[str] = None
+    cuda_graph_backend_decode: Optional[str] = None
+    cuda_graph_config_prefill_backend: Optional[str] = None
+    cuda_graph_config_decode_backend: Optional[str] = None
+
+
+def _phase_cuda_graph_enabled(
+    execution: Optional[TargetExecutionConfig], phase: str, *, pp_size: int = 1
+) -> bool:
+    """Resolve target CUDA graph capture state for ``phase`` ('prefill'/'decode').
+
+    Aligns with SGLang's CUDA defaults (decode=full, prefill=breakable unless
+    PP > 1), DeepEP normal-mode disable, and precedence: --cuda-graph-config >
+    --cuda-graph-backend-* > --disable-*-cuda-graph > --disable-cuda-graph.
+    """
+    if execution is None:
+        return not (phase == "prefill" and pp_size > 1)
+    if execution.moe_a2a_backend == "deepep" and execution.deepep_mode == "normal":
+        return False
+    cfg_backend = getattr(execution, f"cuda_graph_config_{phase}_backend")
+    if cfg_backend is not None:
+        return str(cfg_backend).lower() != "disabled"
+    flag_backend = getattr(execution, f"cuda_graph_backend_{phase}")
+    if flag_backend is not None:
+        return str(flag_backend).lower() != "disabled"
+    if execution.disable_cuda_graph or getattr(
+        execution, f"disable_{phase}_cuda_graph"
+    ):
+        return False
+    if phase == "prefill" and pp_size > 1:
+        return False
+    return True
+
+
+def _execution_field(name: str, default=None):
+    def getter(config):
+        args = config.server_info
+        if args is None:
+            return default
+        execution = getattr(args, "_simulator_execution", None)
+        if execution is not None:
+            return getattr(execution, name, default)
+        return resolved_server_arg(args, name, default)
+
+    return property(getter)
+
+
 @dataclass
 class SchedulerConfig:
     """Predictor overrides and a read-only view of deployment parallelism."""
@@ -48,9 +117,52 @@ class SchedulerConfig:
     cp_size = _parallel_field("attn_cp_size", 1)
     dcp_size = _parallel_field("dcp_size", 1)
 
+    native_attention_backend = _execution_field("attention_backend")
+    native_prefill_attention_backend = _execution_field("prefill_attention_backend")
+    native_decode_attention_backend = _execution_field("decode_attention_backend")
+    native_sampling_backend = _execution_field("sampling_backend")
+    native_moe_a2a_backend = _execution_field("moe_a2a_backend")
+    native_moe_runner_backend = _execution_field("moe_runner_backend")
+    native_enable_waterfill = _execution_field("enable_waterfill", False)
+    native_enable_eplb = _execution_field("enable_eplb", False)
+    native_ep_num_redundant_experts = _execution_field("ep_num_redundant_experts", 0)
+    native_ep_dispatch_algorithm = _execution_field("ep_dispatch_algorithm")
+    native_dcp_comm_backend = _execution_field("dcp_comm_backend")
+    native_dcp_replicate_q_proj = _execution_field("dcp_replicate_q_proj")
+
     # framework backend
     backend_name: str = "sglang"
     backend_version: Optional[str] = None
+
+    @property
+    def native_quantization(self) -> Optional[str]:
+        args = self.server_info
+        if args is not None:
+            execution = getattr(args, "_simulator_execution", None)
+            if execution is not None and execution.quantization is not None:
+                return execution.quantization
+            val = resolved_server_arg(args, "quantization", None)
+            if val is not None:
+                return val
+        return None
+
+    @property
+    def target_execution(self) -> Optional[TargetExecutionConfig]:
+        if self.server_info is None:
+            return None
+        return getattr(self.server_info, "_simulator_execution", None)
+
+    @property
+    def prefill_cuda_graph_enabled(self) -> bool:
+        return _phase_cuda_graph_enabled(
+            self.target_execution, "prefill", pp_size=self.pp_size
+        )
+
+    @property
+    def decode_cuda_graph_enabled(self) -> bool:
+        return _phase_cuda_graph_enabled(
+            self.target_execution, "decode", pp_size=self.pp_size
+        )
 
     @property
     def num_proposed_drafts(self) -> int:
