@@ -9,6 +9,7 @@ or is projected into the wrong namespace therefore fails on observed state.
 
 import copy
 import json
+import logging
 import os
 import shutil
 import tempfile
@@ -83,6 +84,20 @@ def _stash_overlay(server_args):
     return overlay
 
 
+def _resolve_mini_config(test_case, extra):
+    """A fully-resolved config: a real config.json, so the pipeline runs past
+    its dummy-model early return."""
+    path = tempfile.mkdtemp(prefix="declarations_")
+    test_case.addCleanup(shutil.rmtree, path, ignore_errors=True)
+    with open(os.path.join(path, "config.json"), "w") as handle:
+        json.dump(_MINI_CONFIG, handle)
+    fields = {"random_seed": 42}
+    fields.update(extra)
+    server_args = ServerArgs(model_path=path, device="cuda", **fields)
+    server_args.resolve_once()
+    return server_args
+
+
 def _live_topology_leaves():
     """Return runtime-only parallel fields, identified by declarations without ``fn``."""
     from sglang.srt.runtime_context import _derived_widths
@@ -104,17 +119,7 @@ class TestResolutionDeclarations(CustomTestCase):
         self.addCleanup(restore)
 
     def _resolve(self, extra):
-        """A fully-resolved config: a real config.json, so the pipeline runs
-        past its dummy-model early return."""
-        path = tempfile.mkdtemp(prefix="declarations_")
-        self.addCleanup(shutil.rmtree, path, ignore_errors=True)
-        with open(os.path.join(path, "config.json"), "w") as handle:
-            json.dump(_MINI_CONFIG, handle)
-        fields = {"random_seed": 42}
-        fields.update(extra)
-        server_args = ServerArgs(model_path=path, device="cuda", **fields)
-        server_args.resolve_once()
-        return server_args
+        return _resolve_mini_config(self, extra)
 
     def test_the_stash_accounts_for_every_change_resolution_made(self):
         """The other direction: a field resolution moved is in the stash.
@@ -629,6 +634,209 @@ class TestDeclaredValuesAreNotEditedLater(CustomTestCase):
                     "these entries changed after they were declared, so the log "
                     f"credits the wrong handler for the end state: {drifted}",
                 )
+
+
+class _ReplacementWarnings(logging.Handler):
+    """Collect the warnings about a platform replacing an explicit input."""
+
+    def __init__(self):
+        super().__init__(logging.WARNING)
+        self.messages = []
+
+    def emit(self, record):
+        message = record.getMessage()
+        if "replacing the explicitly set" in message:
+            self.messages.append(message)
+
+
+class TestPlatformModelServerArgs(CustomTestCase):
+    """A platform's values for the served model beat the model's own, and its
+    final check sees what resolution finally decided.
+
+    Each case resolves the real pipeline with a stand-in platform and a model
+    override registered for the mini config's architecture.
+    """
+
+    def setUp(self):
+        super().setUp()
+        environment = dict(os.environ)
+
+        def restore():
+            os.environ.clear()
+            os.environ.update(environment)
+
+        self.addCleanup(restore)
+
+    def _resolve(self, inputs, *, model=None, platform=None, validate=None):
+        """Resolve ``inputs`` with ``model`` declared by a model override,
+        ``platform`` assigned by the platform's model hook, and ``validate``
+        as its final check; return the record and the replacement warnings."""
+        from sglang.srt import platforms as platforms_module
+        from sglang.srt.arg_groups import model_override_base, platform_hook
+        from sglang.srt.platforms import current_platform
+
+        def _override(server_args, hf_config):
+            return dict(model or {})
+
+        class _Plugin(type(current_platform)):
+            device_name = "oot"
+
+            def apply_model_server_args_defaults(self, server_args, model_config):
+                # Keyed on the architecture, so a hook handed the wrong model
+                # config assigns nothing and the case fails.
+                if model_config.hf_config.architectures == ["LlamaForCausalLM"]:
+                    for name, value in (platform or {}).items():
+                        setattr(server_args, name, value)
+
+            def validate_model_server_args(self, server_args, model_config):
+                if validate is not None:
+                    validate(server_args)
+
+        replaced = _ReplacementWarnings()
+        platform_hook.logger.addHandler(replaced)
+        try:
+            with (
+                unittest.mock.patch.object(
+                    platforms_module, "current_platform", _Plugin()
+                ),
+                unittest.mock.patch.dict(
+                    model_override_base._MODEL_OVERRIDE_FNS,
+                    {"LlamaForCausalLM": [_override]},
+                ),
+            ):
+                server_args = _resolve_mini_config(self, inputs)
+        finally:
+            platform_hook.logger.removeHandler(replaced)
+        return server_args, replaced.messages
+
+    def test_the_platform_value_replaces_the_model_value(self):
+        server_args, replaced = self._resolve(
+            {}, model={"page_size": 64}, platform={"page_size": 128}
+        )
+        self.assertEqual(
+            resolution_result(server_args, "page_size"),
+            128,
+            "the model's value won, so the platform step no longer runs after "
+            "the model overrides",
+        )
+        self.assertEqual(
+            replaced, [], "replacing a model-derived value is not a conflict"
+        )
+
+    def test_replacing_an_explicit_input_warns_and_keeps_the_platform_value(self):
+        for label, inputs, model, platform, named in (
+            (
+                "input the model also replaced",
+                {"page_size": 256},
+                {"page_size": 64},
+                {"page_size": 128},
+                ("256", "64"),
+            ),
+            (
+                "chunk above the platform limit",
+                {"chunked_prefill_size": 16384},
+                {},
+                {"chunked_prefill_size": 8192},
+                ("16384",),
+            ),
+        ):
+            with self.subTest(label):
+                server_args, replaced = self._resolve(
+                    inputs, model=model, platform=platform
+                )
+                ((name, value),) = platform.items()
+                self.assertEqual(resolution_result(server_args, name), value)
+                self.assertEqual(len(replaced), 1, replaced)
+                for text in named:
+                    self.assertIn(text, replaced[0])
+
+    def test_a_platform_value_matching_the_input_does_not_warn(self):
+        """The platform's value agrees with the operator when it matches either
+        the resolved value or the input. Comparing with only the input warns
+        about a normalized alias; comparing with only the resolved value warns
+        about an input that a model override replaced and the platform restores.
+        """
+        for label, inputs, model, platform in (
+            (
+                "normalized alias",
+                {"kv_cache_dtype": "bf16"},
+                {"kv_cache_dtype": "bfloat16"},
+                {"kv_cache_dtype": "bfloat16"},
+            ),
+            (
+                "input a model override replaced",
+                {"page_size": 128},
+                {"page_size": 64},
+                {"page_size": 128},
+            ),
+        ):
+            with self.subTest(label):
+                server_args, replaced = self._resolve(
+                    inputs, model=model, platform=platform
+                )
+                ((name, value),) = platform.items()
+                self.assertEqual(resolution_result(server_args, name), value)
+                self.assertEqual(replaced, [])
+
+    def test_the_validator_sees_the_final_prefill_budget(self):
+        """The prefill budget is raised to the chunk size at the very end of
+        resolution; a check placed before that approves the stale 16384."""
+        seen = {}
+
+        def _record(view):
+            seen.update(
+                chunked_prefill_size=view.chunked_prefill_size,
+                max_prefill_tokens=view.max_prefill_tokens,
+            )
+
+        server_args, _ = self._resolve(
+            {"chunked_prefill_size": 32768}, validate=_record
+        )
+        self.assertEqual(
+            seen,
+            {
+                "chunked_prefill_size": 32768,
+                "max_prefill_tokens": resolution_result(
+                    server_args, "max_prefill_tokens"
+                ),
+            },
+        )
+        self.assertEqual(seen["max_prefill_tokens"], 32768)
+
+    def test_the_validator_cannot_write(self):
+        def _write(view):
+            view.page_size = 1
+
+        with self.assertRaises(AttributeError):
+            self._resolve({}, validate=_write)
+
+    def test_an_instance_connector_skips_both_steps(self):
+        """An instance connector has no HF config, so building a model config
+        for the platform fails resolution."""
+        from sglang.srt import platforms as platforms_module
+        from sglang.srt.arg_groups.platform_hook import (
+            handle_platform_model_defaults,
+            validate_platform_model_server_args,
+        )
+        from sglang.srt.platforms import current_platform
+
+        class _Refusing(type(current_platform)):
+            def apply_model_server_args_defaults(self, server_args, model_config):
+                raise AssertionError("called without a model config to pass")
+
+            def validate_model_server_args(self, server_args, model_config):
+                raise AssertionError("called without a model config to pass")
+
+        server_args = ServerArgs(model_path="instance://worker/model", device="cuda")
+        with unittest.mock.patch.object(
+            platforms_module, "current_platform", _Refusing()
+        ):
+            for step in (
+                handle_platform_model_defaults,
+                validate_platform_model_server_args,
+            ):
+                with self.subTest(step.__name__):
+                    step(server_args)
 
 
 if __name__ == "__main__":
