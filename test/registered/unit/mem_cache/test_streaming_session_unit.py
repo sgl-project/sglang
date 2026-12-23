@@ -508,6 +508,32 @@ def test_npu_checks_turn_history_before_page_rewind(monkeypatch, eviction):
     assert turn.kv.kv_committed_len == turn.kv.kv_allocated_len == 4
 
 
+@pytest.mark.parametrize("key_len", [3, 7])
+def test_selecting_a_checkpoint_leaves_the_parked_row_intact(monkeypatch, key_len):
+    cache = _single_row_cache()
+    session = cache.session
+    slot = _finished_turn(cache, _FakeReq("s", 0, 7, 7))
+    slot.kv.mamba_last_track_seqlen = 7
+    slot.kv.set_evicted_seqlen("swa", 4)
+    parked = slot.parked
+    turn = _FakeReq("s", None, 0, 0)
+    monkeypatch.setattr(session, "_resumes_from_checkpoint", lambda kv: True)
+
+    point = session.resume_point(slot.kv, turn, key_len)
+    assert session.resume_point(slot.kv, turn, key_len) == point
+    if key_len == 7:
+        assert point.prefix_len == point.checkpoint_depth == 7
+    else:
+        assert point is None
+    assert session.find_parked_slot(turn) is slot
+    assert slot.parked is parked
+    assert slot.kv.kv_allocated_len == slot.kv.kv_committed_len == 7
+    assert slot.kv.max_evicted_seqlen == 4
+    assert slot.kv.mamba_cow_src_index is None
+    assert not turn.kv.holds_kv
+    assert not cache.token_to_kv_pool_allocator.freed
+
+
 def test_preabort_preserves_the_slot_until_retirement():
     """Matching a pending abort cannot settle the turn or consume the slot."""
     req_to_token = torch.arange(256, dtype=torch.int32).reshape(2, 128)
