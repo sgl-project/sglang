@@ -9,8 +9,11 @@ on the batch, the device or the library.
   log and a fixed pairwise tree over the vocabulary; rounded once to fp32.
 - int_exact_sample: temperature by true division, a stable descending sort, weights
   exp(x - max) as integers (floor(e * 2^32), int64), top-k / top-p / min-p on those
-  integers, and inverse-CDF sampling with exact int64 prefix sums and a counter-based
-  uniform keyed by (seed, position): SplitMix64, 24 random bits.
+  integers (top-p against the whole distribution, as the default sampler), and
+  inverse-CDF sampling with exact int64 prefix sums and a counter-based
+  uniform keyed by (seed, position): SplitMix64, 24 random bits. A row with top_k = 1, or
+  with nothing left to draw from (every logit -inf or NaN), takes int_exact_argmax of its
+  unscaled logits, so its token does not depend on the other rows of the batch.
 - int_exact_argmax: the lowest index among the maxima (greedy).
 """
 
@@ -116,6 +119,11 @@ def _uniform24(seeds, positions):
     return _srl(k, 40)
 
 
+def greedy_rows(top_ks):
+    """[B] bool: the rows that int_exact_sample answers with int_exact_argmax."""
+    return top_ks.to(torch.int64) == 1
+
+
 def int_exact_sample(logits, temperatures, top_ks, top_ps, min_ps, seeds, positions):
     """[B, V] fp32 logits and per-row settings -> [B] int64 token ids."""
     B, V = logits.shape
@@ -130,14 +138,17 @@ def int_exact_sample(logits, temperatures, top_ks, top_ps, min_ps, seeds, positi
     )  # e <= 1: weights <= 2^32, sums < 2^50
     w = torch.where(torch.isfinite(d), w, torch.zeros_like(w))
     j = torch.arange(V, device=dev).unsqueeze(0)
+    # top-p against the whole distribution, as the default sampler: a token is kept while
+    # the mass before it is at most top_p (top-k drops only the tail, so the prefix sums
+    # of the kept tokens do not change).
+    total = w.sum(-1, keepdim=True)
     keep = j < top_ks.to(torch.int64).reshape(-1, 1)
     w = torch.where(keep, w, torch.zeros_like(w))
-    total = w.sum(-1, keepdim=True)
     wprev = torch.cumsum(w, -1) - w
     thr = torch.floor(
         top_ps.to(torch.float32).to(F64).reshape(-1, 1) * total.to(F64)
     ).to(torch.int64)
-    keep = (wprev < thr) | (j == 0)
+    keep = (wprev <= thr) | (j == 0)
     mp = min_ps.to(torch.float32).to(F64).reshape(-1, 1)
     keep = keep & ((mp <= 0) | (w.to(F64) >= torch.ceil(mp * w[:, :1].to(F64))))
     w = torch.where(keep, w, torch.zeros_like(w))
@@ -146,5 +157,8 @@ def int_exact_sample(logits, temperatures, top_ks, top_ps, min_ps, seeds, positi
     r = u * (total >> 24) + (
         (u * (total & 0xFFFFFF)) >> 24
     )  # floor(u * total / 2^24), exact in int64
-    pick = (torch.cumsum(w, -1) <= r).sum(-1, keepdim=True)
-    return torch.gather(idx, -1, pick)[:, 0]
+    # A row without support would pick column V; it takes the greedy answer instead.
+    pick = torch.clamp((torch.cumsum(w, -1) <= r).sum(-1, keepdim=True), max=V - 1)
+    sampled = torch.gather(idx, -1, pick)[:, 0]
+    argmax = greedy_rows(top_ks) | (total[:, 0] == 0)
+    return torch.where(argmax, int_exact_argmax(logits), sampled)
