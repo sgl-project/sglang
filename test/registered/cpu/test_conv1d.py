@@ -126,6 +126,20 @@ class TestConv1d(CustomTestCase):
                 with self.assertRaisesRegex(RuntimeError, message):
                     conv1d_cpu(x, weight, None, stride, padding, False)
 
+    def test_conv1d_empty_channels_or_kernel(self):
+        """Empty input channels or kernel width must raise for both weight layouts."""
+        for channels, width, message in [
+            (0, 3, "input channels must be positive"),
+            (8, 0, "kernel size must be positive"),
+        ]:
+            x = torch.empty(1, channels, 16, dtype=torch.bfloat16)
+            weight = torch.empty(64, channels, width, dtype=torch.bfloat16)
+            for packed in (False, True):
+                with self.subTest(channels=channels, width=width, packed=packed):
+                    w = weight.flatten(1) if packed else weight
+                    with self.assertRaisesRegex(RuntimeError, message):
+                        conv1d_cpu(x, w, None, 1, 1, packed)
+
     def test_conv1d_no_bias(self):
         """Test without bias."""
         for N in [1, 2]:
