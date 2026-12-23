@@ -746,13 +746,6 @@ class Envs:
     # gather stays an NCCL allgather.
     SGLANG_ENABLE_KV_SHARD_ZERO_SM_GATHER = EnvBool(True)
 
-    # Attention (aiter, ROCm): route NEXTN/EAGLE draft_extend through aiter
-    # unified_attention instead of mha_batch_prefill. On by default for non-MLA
-    # topk<=1 even when prefill/target verify keep their default kernels; set 0
-    # for the CK fallback. Target verify still requires SGLANG_USE_AITER_UNIFIED_ATTN.
-    SGLANG_AITER_UNIFIED_DRAFT_EXTEND = EnvBool(True)
-    # Use ASM prefill for gfx950 HD128 FP8 KV, including cached prefixes.
-    SGLANG_AITER_ASM_PREFILL_HD128 = EnvBool(True)
     # Attention (aiter, ROCm): hand chunked prefill the page-level KV view so
     # gfx950 fp8 hd256 takes aiter's paged-varlen asm kernel. That kernel is
     # compiled for 4D LINEAR [N, 64, H, D], so it serves --page-size 64 and
@@ -2748,50 +2741,12 @@ class Envs:
     SGLANG_MUSE_SPARK_HOPPER_KERNELS = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
-    # Muse Spark on MI355X (gfx950): AgentX fast paths, all on by default. Each
-    # variable is the off-switch of one optimization; the paths are shape-gated, so
-    # they only engage on the Muse Spark shapes they were measured on.
-    # aiter attention backend (head_dim 64, GQA 8, page 16, SWA KV pool):
-    # extend reuses the page tables / query offsets init_forward_metadata built.
-    SGLANG_ROCM_MUSE_REUSE_EXTEND_METADATA = EnvBool(True)
-    # target-verify KV lengths once per batch / per graph replay, not per layer.
-    SGLANG_ROCM_MUSE_REUSE_VERIFY_LENGTHS = EnvBool(True)
     # FP8 Q (per-tensor dynamic scale) for full-layer extend of >= 256 tokens.
     SGLANG_ROCM_MUSE_EXTEND_FP8_Q = EnvBool(True)
-    # That FP8 extend on the gfx950 Gluon kernel (P kept in registers between the two MFMAs) instead of aiter's
-    # unified 2D kernel.
-    SGLANG_ROCM_MUSE_EXTEND_GLUON = EnvBool(True)
-    # Sliding layers on that Gluon kernel too (its 2047-token window variant, FP8 Q), 1.6x the aiter 2D kernel.
-    SGLANG_ROCM_MUSE_EXTEND_SWA_GLUON = EnvBool(True)
-    # Full-layer FP8 extend on the FlyDSL kernel; =0 keeps the Gluon kernel there.
-    SGLANG_ROCM_MUSE_EXTEND_FLYDSL = EnvBool(True)
-    # gfx1250: FP8 extend (full and sliding layers) on the Triton port of the Gluon kernel; =0 keeps aiter's
-    # unified 2D kernel.
-    SGLANG_ROCM_MUSE_GFX1250_EXTEND = EnvBool(True)
-    # gfx1250: prefix-free FP8 extends (full and sliding layers) on the FlyDSL m32x8 kernel over this step's K/V
-    # gathered from the cache; =0 keeps the Triton kernel.
-    SGLANG_ROCM_MUSE_GFX1250_EXTEND_FLY = EnvBool(True)
-    # Spec-v2 decode without the per-step seq_lens_cpu D2H (the aiter Muse verify path reads GPU lengths only).
-    SGLANG_ROCM_MUSE_SYNC_FREE_VERIFY = EnvBool(True)
     # Target verify: merge the split-KV attention partials inside the output norm-gate kernel (one launch for both).
     SGLANG_ROCM_MUSE_VERIFY_REDUCE_NORM_GATE = EnvBool(True)
     # Target verify full layers on FP8 Q / K MFMA and FP8 P (the prefill FP8 path's numerics); =0 keeps exact BF16.
     SGLANG_ROCM_MUSE_VERIFY_FP8 = EnvBool(True)
-    # Target verify full layers on the FlyDSL kernel (exact BF16, 4.75 TB/s at TP4 n8) when flydsl is importable;
-    # =0 keeps the Triton pair kernel (SGLANG_ROCM_MUSE_VERIFY_FULL_V2 / _FP8).
-    SGLANG_ROCM_MUSE_VERIFY_FLYDSL = EnvBool(True)
-    # That FlyDSL full-layer verify with a length-balanced split-KV work list (equal KV chunks per program instead of
-    # equal splits per request), from 4 requests at 4 KV heads per rank and 8 at 2.
-    SGLANG_ROCM_MUSE_VERIFY_BALANCED = EnvBool(True)
-    # Sliding-layer verify on the FlyDSL kernel (fixed splits over the window), from 16 requests at 4 KV heads per
-    # rank and 48 at 2; Triton below.
-    SGLANG_ROCM_MUSE_VERIFY_SWA_FLYDSL = EnvBool(True)
-    # Verify kernels: sliding layers split-KV (<= 8 requests) / GQA-folded
-    # (> 8); full layers two-KV-head kernel, else GQA-folded from 8 requests.
-    SGLANG_ROCM_MUSE_VERIFY_SWA_SPLITKV = EnvBool(True)
-    SGLANG_ROCM_MUSE_VERIFY_SWA_GQA = EnvBool(True)
-    SGLANG_ROCM_MUSE_VERIFY_FULL_V2 = EnvBool(True)
-    SGLANG_ROCM_MUSE_VERIFY_FULL_GQA = EnvBool(True)
     # DFlash draft grouped conv: kernel projection on the row-major split-K GEMM with its partials summed inside
     # the input conv kernel; the output conv runs inside the next residual add + RMSNorm.
     SGLANG_ROCM_MUSE_DFLASH_FUSED_CONV = EnvBool(True)

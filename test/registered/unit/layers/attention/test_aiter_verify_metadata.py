@@ -45,7 +45,6 @@ def _dcp_verify_backend(asm_cprr):
     backend._use_unified_verify = False
     backend.use_sliding_window_kv_pool = False
     backend.use_muse_attention_paths = False
-    backend.muse_reuse_verify_lengths = False
     backend.decode_uses_page_table = False
     backend.skip_prefill = True
     backend.page_size = 1
@@ -73,6 +72,76 @@ def _dcp_verify_backend(asm_cprr):
         max_bs=_BATCH_SIZE, max_num_tokens=_BATCH_SIZE * _DRAFT_TOKENS
     )
     return backend
+
+
+class TestUnifiedAttentionPaths(CustomTestCase):
+    def _backend(
+        self, *, arch="gfx950", model="muse_spark_text", draft_topk=1, **attrs
+    ):
+        backend = aiter_backend.AiterAttnBackend.__new__(aiter_backend.AiterAttnBackend)
+        backend.use_mla = False
+        backend.use_triton_unified_attention = True
+        backend.use_sliding_window_kv_pool = True
+        backend.kv_cache_is_vectorized_5d = False
+        backend.topk = 1
+        backend.head_dim = 64
+        backend.num_head = 16
+        backend.num_kv_head = 2
+        backend.page_size = 16
+        backend.needs_cpu_seq_lens = True
+        for name, value in attrs.items():
+            setattr(backend, name, value)
+        runner = SimpleNamespace(
+            model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type=model))
+        )
+        with (
+            patch.object(
+                aiter_backend,
+                "get_spec",
+                return_value=SimpleNamespace(speculative_eagle_topk=draft_topk),
+            ),
+            patch.object(
+                aiter_backend, "is_gfx95_supported", return_value=arch == "gfx950"
+            ),
+            patch.object(
+                aiter_backend, "is_gfx1250_supported", return_value=arch == "gfx1250"
+            ),
+        ):
+            backend._init_unified_attention_paths(runner)
+        return backend
+
+    def test_draft_uses_configured_topk(self):
+        for topk in (None, 1, 2):
+            backend = self._backend(draft_topk=topk)
+            self.assertEqual(backend._use_unified_draft_extend, topk != 2)
+            self.assertTrue(backend._use_unified_verify)
+        self.assertFalse(self._backend(use_mla=True)._use_unified_draft_extend)
+        self.assertFalse(
+            self._backend(kv_cache_is_vectorized_5d=True)._use_unified_draft_extend
+        )
+
+    def test_muse_metadata(self):
+        for arch in ("gfx950", "gfx1250"):
+            backend = self._backend(arch=arch)
+            self.assertTrue(backend._muse_ck_block_prefill)
+            self.assertTrue(backend.use_muse_verify)
+            self.assertFalse(backend.needs_cpu_seq_lens)
+        self.assertFalse(self._backend(page_size=1)._muse_ck_block_prefill)
+        for kwargs in (
+            dict(arch="gfx942"),
+            dict(model="gpt_oss"),
+            dict(topk=2),
+            dict(use_mla=True),
+            dict(kv_cache_is_vectorized_5d=True),
+            dict(head_dim=128),
+            dict(num_head=8),
+            dict(use_sliding_window_kv_pool=False),
+            dict(use_triton_unified_attention=False),
+        ):
+            with self.subTest(**kwargs):
+                backend = self._backend(**kwargs)
+                self.assertFalse(backend.use_muse_verify)
+                self.assertTrue(backend.needs_cpu_seq_lens)
 
 
 class TestAiterDcpVerifyGraphReplay(CustomTestCase):
