@@ -20,7 +20,7 @@ from sglang.multimodal_gen.configs.pipeline_configs.model_deployment_config impo
     ModelDeploymentConfig,
 )
 from sglang.multimodal_gen.configs.task_type import DataType, ModelTaskType
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
     RESIDENT,
 )
 from sglang.multimodal_gen.runtime.platforms import (
@@ -28,9 +28,6 @@ from sglang.multimodal_gen.runtime.platforms import (
     current_platform,
 )
 
-# The assembled image VAE (CNN encoder + 2D ViT decoder) is one standard
-# diffusers component weight file, unlike the video VAE's source/ layout.
-IMAGE_VAE_WEIGHTS_NAME = "diffusion_pytorch_model.safetensors"
 # model_index.json ``_minimax_h3.tasks`` names -> the task types the HTTP layer resolves.
 _IMAGE_TASK_TYPES = {"t2i": ModelTaskType.T2I, "edit": ModelTaskType.I2I}
 
@@ -88,13 +85,6 @@ class MiniMaxH3ImagePipelineConfig(MiniMaxH3PipelineConfig):
     # not set the field.
     min_generation_area: int | None = 2048 * 2048
 
-    def accepts_audio_input(self) -> bool:
-        return False
-
-    @property
-    def requires_audio_output(self) -> bool:
-        return False
-
     def get_model_deployment_config(self) -> ModelDeploymentConfig:
         # Automatic layerwise offload, FSDP and compile policies stay separate
         # from the larger video workload. One positive branch per step leaves
@@ -139,11 +129,11 @@ class MiniMaxH3ImagePipelineConfig(MiniMaxH3PipelineConfig):
         cached = self.__dict__.get("_release_metadata_cache")
         if cached is not None and cached[0] == self.model_path:
             return cached[1]
+        from sglang.multimodal_gen.runtime.loader.weights.hub import (
+            maybe_download_model_index,
+        )
         from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.release_metadata import (
             MiniMaxH3ReleaseMetadata,
-        )
-        from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
-            maybe_download_model_index,
         )
 
         metadata = MiniMaxH3ReleaseMetadata.from_model_index(
@@ -170,11 +160,11 @@ class MiniMaxH3ImagePipelineConfig(MiniMaxH3PipelineConfig):
         if cached is not None and cached[0] == self.model_path:
             return cached[1]
         from sglang.multimodal_gen import envs
+        from sglang.multimodal_gen.runtime.loader.weights.hub import (
+            maybe_download_model,
+        )
         from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.time_request import (
             minimax_h3_image_pdd_grid,
-        )
-        from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
-            maybe_download_model,
         )
 
         if envs.SGLANG_DIFFUSION_MINIMAX_H3_PDD_HEADS:
@@ -240,15 +230,18 @@ class MiniMaxH3ImagePipelineConfig(MiniMaxH3PipelineConfig):
         supported_backends = (None, dense_backend)
         if dense_backend is AttentionBackendEnum.FA:
             supported_backends += (AttentionBackendEnum.FP8_FA_SM120,)
+        if current_platform.is_npu():
+            supported_backends += (AttentionBackendEnum.LASER_ATTN,)
         if selected_backend not in supported_backends:
             raise ValueError(
                 "MiniMax H3 image requires dense FlashAttention "
-                f"(--attention-backend {dense_backend.name.lower()} on this platform); "
-                "CUDA also supports explicit fp8_fa_sm120 attention"
+                f"(--attention-backend {dense_backend.name.lower()} on this platform)"
+                + (" or laser_attn on NPU" if current_platform.is_npu() else "")
+                + "; CUDA also supports explicit fp8_fa_sm120 attention"
             )
-        if (
-            server_args.ring_degree > 1
-            and selected_backend is AttentionBackendEnum.FP8_FA_SM120
+        if server_args.ring_degree > 1 and selected_backend in (
+            AttentionBackendEnum.FP8_FA_SM120,
+            AttentionBackendEnum.LASER_ATTN,
         ):
             raise ValueError(
                 "MiniMax H3 image Ring parallelism requires FlashAttention"
@@ -438,7 +431,7 @@ class MiniMaxH3ImagePipelineConfig(MiniMaxH3PipelineConfig):
         raise ValueError("MiniMax H3 image does not support Cache-DiT")
 
 
-__all__ = ["IMAGE_VAE_WEIGHTS_NAME", "MiniMaxH3ImagePipelineConfig"]
+__all__ = ["MiniMaxH3ImagePipelineConfig"]
 
 
 def register():

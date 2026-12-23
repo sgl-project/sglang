@@ -529,8 +529,6 @@ def test_gap_sgld_pads_seq_len_to_64():
 
 # --- adapter ---
 
-import torch
-
 from sglang.multimodal_gen.apps.ComfyUI_SGLDiffusion.executors.adapter import (
     get_adapter_class,
 )
@@ -667,9 +665,6 @@ def test_h3_audio_scale_is_undone_on_pack_and_restored_on_unpack() -> None:
 
 # --- step kwargs ---
 
-import pytest
-import torch
-
 from sglang.multimodal_gen.runtime.models.dits.minimax_h3 import (
     _FORWARD_SUPPORTED_KWARGS,
 )
@@ -679,7 +674,6 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
     pack_audio,
     pack_comfy_output,
     patchify_video,
-    serialize_comfyui_layout,
     unpack_audio,
     unpatchify_video,
 )
@@ -1130,8 +1124,6 @@ def test_comfyui_transformer_load_uses_gguf_override(monkeypatch):
 
 from types import SimpleNamespace
 
-import torch
-
 from sglang.multimodal_gen.configs.models.dits.minimax_h3 import MiniMaxH3DiTArchConfig
 from sglang.multimodal_gen.runtime.loader.comfyui_checkpoints import (
     get_comfyui_checkpoint_spec,
@@ -1172,6 +1164,64 @@ def test_comfyui_h3_spec_disables_grouped_qkv_reorder() -> None:
 
 
 @pytest.mark.usefixtures("single_process_model_parallel")
+def test_single_file_transformer_override_disables_grouped_qkv_reorder(
+    tmp_path,
+) -> None:
+    from sglang.multimodal_gen.runtime.loader.comfyui_checkpoints.minimax_h3 import (
+        use_comfyui_qkv_layout_for_override,
+    )
+
+    shards = []
+    for i in (1, 2):
+        shard = tmp_path / f"diffusion_pytorch_model-0000{i}-of-00002.safetensors"
+        shard.write_bytes(b"")
+        shards.append(str(shard))
+    arch = MiniMaxH3DiTArchConfig()
+    use_comfyui_qkv_layout_for_override(arch, shards)
+    assert arch.qkv_checkpoint_grouped is True
+
+    single_file = tmp_path / "minimax_h3_fl2va_pruned_bf16.safetensors"
+    single_file.write_bytes(b"")
+    use_comfyui_qkv_layout_for_override(arch, [str(single_file)])
+    assert arch.qkv_checkpoint_grouped is False
+
+
+@pytest.mark.usefixtures("single_process_model_parallel")
+def test_hub_single_file_override_disables_grouped_qkv_reorder(
+    tmp_path, monkeypatch
+) -> None:
+    from sglang.multimodal_gen.runtime.loader import transformer_load_utils
+    from sglang.multimodal_gen.runtime.loader.comfyui_checkpoints.minimax_h3 import (
+        use_comfyui_qkv_layout_for_override,
+    )
+
+    # The raw override is a Hub reference that is never a local file; the
+    # check must see the file it downloads to.
+    hub_ref = (
+        "Comfy-Org/MiniMax-H3/diffusion_models/minimax_h3_fl2va_pruned_bf16.safetensors"
+    )
+    downloaded = tmp_path / "minimax_h3_fl2va_pruned_bf16.safetensors"
+    downloaded.write_bytes(b"")
+    monkeypatch.setattr(
+        transformer_load_utils, "resolve_safetensors_weight_set", lambda path, **_: path
+    )
+    monkeypatch.setattr(
+        transformer_load_utils,
+        "materialize_weight_set",
+        lambda resolved: [str(downloaded)] if resolved == hub_ref else [],
+    )
+    monkeypatch.setattr(
+        transformer_load_utils, "materialize_weight_set_config", lambda _: None
+    )
+    server_args = SimpleNamespace(transformer_weights_path=hub_ref, revision=None)
+    files = transformer_load_utils.resolve_transformer_checkpoint_files(
+        server_args, str(tmp_path / "unused")
+    )
+    arch = MiniMaxH3DiTArchConfig()
+    use_comfyui_qkv_layout_for_override(arch, files.safetensors)
+    assert arch.qkv_checkpoint_grouped is False
+
+
 def test_concat_qkv_attention_skips_grouped_weight_loader() -> None:
     concat_arch = MiniMaxH3DiTArchConfig(
         hidden_size=32,

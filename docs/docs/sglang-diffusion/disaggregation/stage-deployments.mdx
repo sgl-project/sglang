@@ -43,8 +43,15 @@ currently supports consecutive groups, not automatic parallel-branch merging.
   Cross-machine GPU transfers also need a working RDMA fabric.
 - The same SGLang version, model package/revision, and compatible numerical
   settings on every process. Authenticate for gated models on each host.
-- A trusted private network. Internal RPC uses Python serialization and must
-  not be exposed to untrusted clients.
+- Use concrete loopback or private addresses for stage endpoints. Workers and
+  the coordinator reject wildcard listeners. Keep RPC ports on a trusted network.
+  Set `SGLANG_ZMQ_ALLOWED_PEERS` to the IPs of allowed callers, including local
+  clients. Use `SGLANG_ZMQ_SOURCE_IP` to select a source address on multihomed hosts.
+
+Stage RPC checks requests, replies and nested request state separately. Custom
+Python objects require explicit support in the receiving contract. If a pipeline
+needs unsupported scheduler state, use explicit field contracts for that boundary.
+Restricted decoding and IP filtering do not encrypt traffic or verify peer identity.
 
 The examples below use `Wan-AI/Wan2.1-T2V-1.3B-Diffusers`. The three-group
 split and mixed TP/SP execution have been validated on H200. Other models need

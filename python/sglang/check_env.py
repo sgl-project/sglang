@@ -33,8 +33,8 @@ PACKAGE_LIST = [
     "fastapi",
     "huggingface_hub",
     "interegular",
+    "meteorjson",
     "modelscope",
-    "orjson",
     "outlines",
     "packaging",
     "psutil",
@@ -51,6 +51,43 @@ PACKAGE_LIST = [
     "litellm",
     "torchcodec",
 ]
+
+
+def _device_info(backend, label, *, with_capability=False):
+    devices = defaultdict(list)
+    capabilities = defaultdict(list)
+    for k in range(backend.device_count()):
+        devices[backend.get_device_name(k)].append(str(k))
+        if with_capability:
+            major, minor = backend.get_device_capability(k)
+            capabilities[f"{major}.{minor}"].append(str(k))
+
+    info = {f"{label} {','.join(ids)}": name for name, ids in devices.items()}
+    for cap, ids in capabilities.items():
+        info[f"{label} {','.join(ids)} Compute Capability"] = cap
+    return info
+
+
+def _topology(vendor: str, command: list[str]) -> dict:
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, check=True)
+        return {f"{vendor} Topology": "\n" + result.stdout}
+    except (subprocess.SubprocessError, OSError):
+        return {}
+
+
+def _compiler_version(home, binary, flag, start, end):
+    path = os.path.join(home, "bin", binary)
+    try:
+        output = (
+            subprocess.check_output(f'"{path}" {flag}', shell=True)
+            .decode("utf-8")
+            .strip()
+        )
+        version = output[output.rfind(start) : output.rfind(end)].strip()
+    except subprocess.SubprocessError:
+        version = "Not Available"
+    return {binary.upper(): version}
 
 
 class BaseEnv:
@@ -85,30 +122,14 @@ class BaseEnv:
         return versions
 
     def get_device_info(self):
-        """
-        Get information about available GPU devices.
-        """
-        devices = defaultdict(list)
-        capabilities = defaultdict(list)
-        for k in range(torch.cuda.device_count()):
-            devices[torch.cuda.get_device_name(k)].append(str(k))
-            capability = torch.cuda.get_device_capability(k)
-            capabilities[f"{capability[0]}.{capability[1]}"].append(str(k))
+        return _device_info(torch.cuda, "GPU", with_capability=True)
 
-        gpu_info = {}
-        for name, device_ids in devices.items():
-            gpu_info[f"GPU {','.join(device_ids)}"] = name
-
-        if len(capabilities) == 1:
-            # All GPUs have the same compute capability
-            cap, gpu_ids = list(capabilities.items())[0]
-            gpu_info[f"GPU {','.join(gpu_ids)} Compute Capability"] = cap
-        else:
-            # GPUs have different compute capabilities
-            for cap, gpu_ids in capabilities.items():
-                gpu_info[f"GPU {','.join(gpu_ids)} Compute Capability"] = cap
-
-        return gpu_info
+    def _accelerator_info(self, label, available, version_info):
+        info = {f"{label} available": available}
+        if available:
+            info.update(self.get_device_info())
+            info.update(version_info())
+        return info
 
     def get_hypervisor_vendor(self) -> dict:
         try:
@@ -158,13 +179,9 @@ class GPUEnv(BaseEnv):
     """Environment checker for Nvidia GPU"""
 
     def get_info(self):
-        cuda_info = {"CUDA available": torch.cuda.is_available()}
-
-        if cuda_info["CUDA available"]:
-            cuda_info.update(self.get_device_info())
-            cuda_info.update(self._get_cuda_version_info())
-
-        return cuda_info
+        return self._accelerator_info(
+            "CUDA", torch.cuda.is_available(), self._get_cuda_version_info
+        )
 
     def _get_cuda_version_info(self):
         """
@@ -181,27 +198,11 @@ class GPUEnv(BaseEnv):
         return cuda_info
 
     def _get_nvcc_info(self):
-        """
-        Get NVCC version information.
-        """
         from torch.utils.cpp_extension import CUDA_HOME
 
-        try:
-            nvcc = os.path.join(CUDA_HOME, "bin/nvcc")
-            nvcc_output = (
-                subprocess.check_output(f'"{nvcc}" -V', shell=True)
-                .decode("utf-8")
-                .strip()
-            )
-            return {
-                "NVCC": nvcc_output[
-                    nvcc_output.rfind("Cuda compilation tools") : nvcc_output.rfind(
-                        "Build"
-                    )
-                ].strip()
-            }
-        except subprocess.SubprocessError:
-            return {"NVCC": "Not Available"}
+        return _compiler_version(
+            CUDA_HOME, "nvcc", "-V", "Cuda compilation tools", "Build"
+        )
 
     def _get_cuda_driver_version(self):
         """
@@ -215,36 +216,19 @@ class GPUEnv(BaseEnv):
         return {"CUDA Driver Version": ver}
 
     def get_topology(self):
-        """
-        Get GPU topology information.
-        """
-        try:
-            result = subprocess.run(
-                ["nvidia-smi", "topo", "-m"],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                check=True,
-            )
-            return {"NVIDIA Topology": "\n" + result.stdout}
-        except (subprocess.SubprocessError, OSError):
-            return {}
+        return _topology("NVIDIA", ["nvidia-smi", "topo", "-m"])
 
 
 class HIPEnv(BaseEnv):
     """Environment checker for ROCm/HIP"""
 
     def get_info(self):
-        cuda_info = {"ROCM available": torch.cuda.is_available()}
-
-        if cuda_info["ROCM available"]:
-            cuda_info.update(self.get_device_info())
-            cuda_info.update(self._get_cuda_version_info())
-
-        return cuda_info
+        return self._accelerator_info(
+            "ROCM", torch.cuda.is_available(), self._get_cuda_version_info
+        )
 
     def _get_cuda_version_info(self):
-        from torch.utils.cpp_extension import ROCM_HOME as ROCM_HOME
+        from torch.utils.cpp_extension import ROCM_HOME
 
         cuda_info = {"ROCM_HOME": ROCM_HOME}
 
@@ -257,20 +241,9 @@ class HIPEnv(BaseEnv):
     def _get_hipcc_info(self):
         from torch.utils.cpp_extension import ROCM_HOME
 
-        try:
-            hipcc = os.path.join(ROCM_HOME, "bin/hipcc")
-            hipcc_output = (
-                subprocess.check_output(f'"{hipcc}" --version', shell=True)
-                .decode("utf-8")
-                .strip()
-            )
-            return {
-                "HIPCC": hipcc_output[
-                    hipcc_output.rfind("HIP version") : hipcc_output.rfind("AMD clang")
-                ].strip()
-            }
-        except subprocess.SubprocessError:
-            return {"HIPCC": "Not Available"}
+        return _compiler_version(
+            ROCM_HOME, "hipcc", "--version", "HIP version", "AMD clang"
+        )
 
     def _get_rocm_driver_version(self):
         try:
@@ -291,17 +264,7 @@ class HIPEnv(BaseEnv):
             return {"ROCM Driver Version": "Not Available"}
 
     def get_topology(self):
-        try:
-            result = subprocess.run(
-                ["rocm-smi", "--showtopotype"],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                check=True,
-            )
-            return {"AMD Topology": "\n" + result.stdout}
-        except (subprocess.SubprocessError, OSError):
-            return {}
+        return _topology("AMD", ["rocm-smi", "--showtopotype"])
 
 
 class XPUEnv(BaseEnv):
@@ -317,13 +280,7 @@ class XPUEnv(BaseEnv):
         return xpu_info
 
     def get_device_info(self):
-        devices = defaultdict(list)
-        for k in range(torch.xpu.device_count()):
-            devices[torch.xpu.get_device_name(k)].append(str(k))
-
-        return {
-            f"XPU {','.join(device_ids)}": name for name, device_ids in devices.items()
-        }
+        return _device_info(torch.xpu, "XPU")
 
     def get_topology(self):
         return {}
@@ -343,27 +300,12 @@ class NPUEnv(BaseEnv):
         self.package_list.extend(NPUEnv.EXTRA_PACKAGE_LIST)
 
     def get_info(self):
-        cuda_info = {"NPU available": torch.npu.is_available()}
-        if cuda_info["NPU available"]:
-            cuda_info.update(self.get_device_info())
-            cuda_info.update(self._get_cann_version_info())
-
-        return cuda_info
+        return self._accelerator_info(
+            "NPU", torch.npu.is_available(), self._get_cann_version_info
+        )
 
     def get_device_info(self):
-        """
-        Get information about available NPUs.
-        Need to override due to torch_npu interface differences.
-        """
-        devices = defaultdict(list)
-        for k in range(torch.npu.device_count()):
-            devices[torch.npu.get_device_name(k)].append(str(k))
-
-        npu_info = {}
-        for name, device_ids in devices.items():
-            npu_info[f"NPU {','.join(device_ids)}"] = name
-
-        return npu_info
+        return _device_info(torch.npu, "NPU")
 
     def _get_cann_version_info(self):
         cann_envs = ["ASCEND_TOOLKIT_HOME", "ASCEND_INSTALL_PATH"]
@@ -430,30 +372,16 @@ class NPUEnv(BaseEnv):
             return {"Ascend Driver Version": "Not Available"}
 
     def get_topology(self):
-        try:
-            result = subprocess.run(
-                ["npu-smi", "info", "-t", "topo"],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                check=True,
-            )
-            return {"Ascend Topology": "\n" + result.stdout}
-        except (subprocess.SubprocessError, OSError):
-            return {}
+        return _topology("Ascend", ["npu-smi", "info", "-t", "topo"])
 
 
 class MUSAEnv(BaseEnv):
     """Environment checker for MThreads GPU"""
 
     def get_info(self):
-        musa_info = {"MUSA available": torch.musa.is_available()}
-
-        if musa_info["MUSA available"]:
-            musa_info.update(self.get_device_info())
-            musa_info.update(self._get_musa_version_info())
-
-        return musa_info
+        return self._accelerator_info(
+            "MUSA", torch.musa.is_available(), self._get_musa_version_info
+        )
 
     def _get_musa_version_info(self):
         """
@@ -470,25 +398,9 @@ class MUSAEnv(BaseEnv):
         return musa_info
 
     def _get_mcc_info(self):
-        """
-        Get MCC version information.
-        """
         from torch_musa.utils.musa_extension import MUSA_HOME
 
-        try:
-            mcc = os.path.join(MUSA_HOME, "bin/mcc")
-            mcc_output = (
-                subprocess.check_output(f'"{mcc}" --version', shell=True)
-                .decode("utf-8")
-                .strip()
-            )
-            return {
-                "MCC": mcc_output[
-                    mcc_output.rfind("mcc version") : mcc_output.rfind("Target")
-                ].strip()
-            }
-        except subprocess.SubprocessError:
-            return {"MCC": "Not Available"}
+        return _compiler_version(MUSA_HOME, "mcc", "--version", "mcc version", "Target")
 
     def _get_musa_driver_version(self):
         """
@@ -513,20 +425,7 @@ class MUSAEnv(BaseEnv):
             return {"MUSA Driver Version": "Not Available"}
 
     def get_topology(self):
-        """
-        Get GPU topology information.
-        """
-        try:
-            result = subprocess.run(
-                ["mthreads-gmi", "topo", "-m"],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                check=True,
-            )
-            return {"MTHREADS Topology": "\n" + result.stdout}
-        except (subprocess.SubprocessError, OSError):
-            return {}
+        return _topology("MTHREADS", ["mthreads-gmi", "topo", "-m"])
 
 
 class MPSEnv(BaseEnv):
