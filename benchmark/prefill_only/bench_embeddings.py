@@ -18,6 +18,7 @@ Usage:
 
 import asyncio
 import logging
+from functools import partial
 from typing import Optional
 
 from transformers import AutoTokenizer
@@ -97,14 +98,22 @@ def build_embeddings_request(index: int, item_count: int) -> tuple:
         return (index, None)
 
 
-def validate_embeddings_response(response_data: dict) -> bool:
-    """Validate embeddings API response."""
-    return (
-        "data" in response_data
-        and len(response_data["data"][0]["embedding"]) == MATRYOSHKA_DIMENSIONS
-        if MATRYOSHKA_DIMENSIONS
-        else True
-    )
+def validate_embeddings_response(response_data: object, item_count: int) -> bool:
+    """Check that each input received a nonempty, correctly sized embedding."""
+    data = response_data.get("data") if isinstance(response_data, dict) else None
+    if not isinstance(data, list) or not data or len(data) != item_count:
+        return False
+
+    dimensions = MATRYOSHKA_DIMENSIONS
+    for item in data:
+        embedding = item.get("embedding") if isinstance(item, dict) else None
+        if not isinstance(embedding, list) or not embedding:
+            return False
+        if dimensions is None:
+            dimensions = len(embedding)
+        if len(embedding) != dimensions:
+            return False
+    return True
 
 
 def build_warmup_embeddings_request() -> dict:
@@ -128,7 +137,7 @@ async def run_benchmark(rps, duration_secs, item_count):
         config=config,
         http_url=HTTP_URL,
         build_request_func=build_embeddings_request,
-        response_validator=validate_embeddings_response,
+        response_validator=partial(validate_embeddings_response, item_count=item_count),
         api_name="EMBEDDINGS",
         request_description="embeddings requests",
     )
