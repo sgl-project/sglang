@@ -284,6 +284,9 @@ class DSparkVerifyPlanner:
             batch.spec_verify_tier_num_tokens = (
                 batch.batch_size() * self.verify_num_draft_tokens
             )
+            self._maybe_gather_dp_verify_tier(
+                batch=batch, local_tier_num_tokens=batch.spec_verify_tier_num_tokens
+            )
             return
         resolved = future_map.resolve_confidence_cpu(batch)
         draft_input.verify_token_budget = self._budget_from_resolved(
@@ -321,9 +324,15 @@ class DSparkVerifyPlanner:
 
     def plans_verify_budget(self, *, num_reqs: int) -> bool:
         """Whether a verify budget can shrink a decode step of ``num_reqs``
-        requests. It cannot when even the shortest plan replays the compact
-        graph of the full block, as for a single request: the step then
-        verifies every draft and prices no budget."""
+        requests. Without a profiled SPS curve or a forced budget, verify all
+        drafts without pricing a budget. Compact also skips pricing when the
+        shortest plan replays the same graph as a full block."""
+        planner = self._budget_planner
+        if planner is None or (
+            planner.forced_budget_frac is None
+            and is_uninitialized_sps_table(planner.sps_table)
+        ):
+            return False
         if (
             self._ragged_verify_mode is not RaggedVerifyMode.COMPACT
             or not self._dynamic_graph_tier
