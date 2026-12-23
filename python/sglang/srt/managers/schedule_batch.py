@@ -87,7 +87,11 @@ from sglang.srt.mem_cache.kv.track_slots import (
 )
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.prefill_checkpoint import prepare_prefill_checkpoints
-from sglang.srt.mem_cache.prefill_match import PendingStateInit, take_pending_state_init
+from sglang.srt.mem_cache.prefill_match import (
+    PendingStateInit,
+    reused_cow_rows,
+    take_pending_state_init,
+)
 from sglang.srt.mem_cache.window_retirement import retire_batch_windows
 from sglang.srt.model_executor.encoder_swa_replay import prepare_prefill_replay_resets
 from sglang.srt.model_executor.forward_batch_info import direct_load_back_ints_to_device
@@ -204,12 +208,13 @@ def retract_all(
         if not request_retirer.retract(
             req, evict_for_req_count=len(reqs) - idx, offload_kv=False
         ):
-            req.request_finish(
-                FINISH_ABORT(
-                    unresumable_abort_message(is_bidir=req.bidir_prefix_len >= 0),
-                    status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+            if not isinstance(req.to_finish, FINISH_ABORT):
+                req.request_finish(
+                    FINISH_ABORT(
+                        unresumable_abort_message(is_bidir=req.bidir_prefix_len >= 0),
+                        status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+                    )
                 )
-            )
             reqs_to_abort.append(req)
     return reqs_to_abort
 
@@ -238,6 +243,8 @@ def retract_victim(
         req, evict_for_req_count=evict_for_req_count, offload_kv=True
     ):
         return True
+    if isinstance(req.to_finish, FINISH_ABORT):
+        return False
     # No backup or rebuild exists and the device KV is already freed.
     if get_disagg().disaggregation_mode != "decode":
         message = unresumable_abort_message()
@@ -901,6 +908,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
         if (resets := prepare_prefill_replay_resets(reqs)) is not None:
             self.encoder_swa_reset = resets
+        cow_rows = reused_cow_rows(reqs)
         # Allocate memory
         out_cache_loc, req_pool_indices_tensor, req_pool_indices_cpu = alloc_for_extend(
             self
@@ -1098,7 +1106,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
         self._prepare_prefill_tracking()
         self.pending_state_init = take_pending_state_init(
-            reqs, previous=self.pending_state_init
+            reqs, previous=self.pending_state_init, cow_rows=cow_rows
         )
 
         if self.model_config.is_encoder_decoder:
