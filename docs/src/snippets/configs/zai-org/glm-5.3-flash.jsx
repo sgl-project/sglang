@@ -748,8 +748,9 @@ sgl-eval run gsm8k \\
         "--port {{PORT}}",
       ],
     },
-    // Four MI355X VFs, TP4/EP1. The Low Latency cells match the measured AgentX
-    // base (ReplaySSM / HiCache / monokernel overlays live in the mdx section).
+    // Four MI355X VFs, TP4/EP1. Low Latency cells are the measured AgentX c1–8
+    // monokernel base (FP8 KV + MTP 3/1/4). ReplaySSM c16–64 and HiCache c64
+    // live in the mdx section. Keep TileLang DSA; Triton needs #41615.
     {
       match: { hw: "mi355x", strategy: "low-latency", quant: "fp8" },
       nnodes: 1,
@@ -766,8 +767,8 @@ sgl-eval run gsm8k \\
         "--trust-remote-code",
         "--quantization fp8",
         "--tp-size 4", "--ep-size 1",
-        "--mem-fraction-static 0.85", "--max-running-requests 32",
-        "--cuda-graph-max-bs-decode 32",
+        "--mem-fraction-static 0.85", "--max-running-requests 8",
+        "--cuda-graph-max-bs-decode 8",
         "--chunked-prefill-size 16384",
         "--dsa-prefill-backend tilelang", "--dsa-decode-backend tilelang",
         "--kv-cache-dtype fp8_e4m3",
@@ -778,9 +779,9 @@ sgl-eval run gsm8k \\
         "--hybrid-cache-checkpoints-level 3",
         "--cuda-graph-backend-prefill breakable",
         "--cuda-graph-max-bs-prefill 2560",
-        "--speculative-algorithm EAGLE", "--speculative-num-steps 5",
-        "--speculative-eagle-topk 1", "--speculative-num-draft-tokens 6",
-        "--enable-linear-replayssm-spec",
+        "--speculative-algorithm EAGLE", "--speculative-num-steps 3",
+        "--speculative-eagle-topk 1", "--speculative-num-draft-tokens 4",
+        "--enable-amd-monokernel",
         "--reasoning-parser glm45",
         "--tool-call-parser glm47", "--watchdog-timeout 1800",
         "--host {{HOST_IP}}", "--port {{PORT}}",
@@ -805,7 +806,7 @@ sgl-eval run gsm8k \\
         "--cuda-graph-max-bs-decode 8",
         "--chunked-prefill-size 16384",
         "--dsa-prefill-backend tilelang", "--dsa-decode-backend tilelang",
-        "--kv-cache-dtype bfloat16",
+        "--kv-cache-dtype fp8_e4m3",
         "--moe-runner-backend aiter",
         "--mamba-ssm-dtype bfloat16",
         "--mamba-radix-cache-strategy extra_buffer",
