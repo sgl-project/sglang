@@ -405,7 +405,8 @@ class SchedulerOutputStreamer:
                     tensor_embeddings.append(req.embedding)
                     has_tensor_embeddings = True
                 else:
-                    embeddings.append(req.embedding)
+                    # A request whose output was discarded has no embedding.
+                    embeddings.append([] if req.embedding is None else req.embedding)
                     tensor_embeddings.append(None)
                 request_stats.append(self.build_request_stats(req))
 
