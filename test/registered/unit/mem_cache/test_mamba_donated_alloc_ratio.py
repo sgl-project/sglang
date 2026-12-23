@@ -12,6 +12,7 @@ eviction -- which is why the peak, not the decode steady state, sets the floor.
 
 import unittest
 from array import array
+from contextlib import nullcontext
 from types import MethodType, SimpleNamespace
 from unittest.mock import PropertyMock, patch
 
@@ -597,6 +598,9 @@ class TestExtraMambaCacheSizing(CustomTestCase):
         tuple_bytes_per_req=None,
         pp_spec=False,
         gdn=False,
+        ring_bytes=0,
+        pre_alloc=3,
+        dense=False,
         total_mib=120,
         post_capture=False,
         **schedule,
@@ -610,20 +614,27 @@ class TestExtraMambaCacheSizing(CustomTestCase):
                 mamba2_cache_params=SimpleNamespace(
                     layers=[0, 1, 2, 3],
                     mamba_cache_per_req=4 << 20,
-                    replayssm_ring_bytes_per_req=lambda record_len: 0,
+                    replayssm_ring_bytes_per_req=lambda record_len: ring_bytes,
+                    is_kda=False,
+                    shape=SimpleNamespace(
+                        conv=[(32768, 3)], disable_conv_window_dedup=dense
+                    ),
+                    dtype=SimpleNamespace(conv=torch.bfloat16),
                     is_mamba2_ssd=False,
                 )
             ),
             extra_mamba_cache_bytes_per_req=extra_bytes,
             extra_mamba_cache_bytes_per_request_row=row_bytes,
-            _req_pool_pre_alloc_size=lambda: 3,
+            _req_pool_pre_alloc_size=lambda: pre_alloc,
             allocate_intermediate_ssm=True,
             fused_entry_bytes=lambda name: None,
             spec_algorithm=SimpleNamespace(is_none=lambda: draft_tokens is None),
             attn_dp_size=dp_size,
             pp_size=pp_size,
             model_config=SimpleNamespace(num_hidden_layers=4),
-            _calculate_mamba_ratio=lambda: 2,
+            _calculate_mamba_ratio=lambda: (
+                1 if schedule.get("disable_radix_cache") else 2
+            ),
             _linear_lossless_verify_enabled=lambda: tuple_bytes_per_req is not None,
             hybrid_gdn_config=object() if gdn else None,
             hybrid_kda_config=None,
@@ -646,9 +657,13 @@ class TestExtraMambaCacheSizing(CustomTestCase):
         # The tuple verify's per-request scratch, as memory_pool prices it.
         with (
             rc.get_context().override_server_args(**args),
-            patch(
-                "sglang.srt.mem_cache.kv_cache_configurator.spec_intermediate_bytes_per_req",
-                return_value=tuple_bytes_per_req,
+            (
+                patch(
+                    "sglang.srt.mem_cache.kv_cache_configurator.spec_intermediate_bytes_per_req",
+                    return_value=tuple_bytes_per_req,
+                )
+                if tuple_bytes_per_req is not None
+                else nullcontext()
             ),
             patch(
                 "sglang.srt.mem_cache.kv_cache_configurator.pp_spec_stable_rows_enabled",
@@ -845,14 +860,110 @@ class TestExtraMambaCacheSizing(CustomTestCase):
             rows = (min(slots // 2, 256) + (3 if slots == on_slots else 0) + 1) * mib
             self.assertLessEqual((slots + 1) * 4 * mib + rows, 240 * mib)
 
-    def test_replayssm_conjunction_skips_scratch_reserve(self):
-        # The guard mirrors the pool's ReplaySSM conjunction, and replayssm
-        # also drops the intermediate reserve entirely (the pool keeps no
-        # per-step scratch), so K and KV match a non-speculative server.
+    def _gdn_size(self, *, draft=2, requests=4, pre_alloc=0, **kwargs):
+        # Simulate the CUDA layout. A D=2 row holds 2 MiB of ring and
+        # 4 layers * 32768 channels * 4 columns * 2 bytes = 1 MiB of conv.
+        with (
+            patch("sglang.srt.mem_cache.memory_pool._is_cpu", False),
+            patch("sglang.srt.mem_cache.memory_pool._is_npu", False),
+        ):
+            return self._size(
+                0,
+                gdn=True,
+                ring_bytes=2 << 20,
+                pre_alloc=pre_alloc,
+                draft_tokens=draft,
+                speculative_eagle_topk=1,
+                enable_linear_replayssm_spec=True,
+                max_running_requests=requests,
+                **kwargs,
+            )
+
+    def test_gdn_replay_conv_and_request_cap(self):
+        mib = 1 << 20
+        # K=8 caps both request limits to four. Only the physical conv
+        # window grows with D, and disabling dedup uses all D * 3 columns.
+        for requests in (4, 16):
+            for draft, dense, columns in ((2, False, 4), (4, False, 6), (4, True, 12)):
+                slots, left = self._gdn_size(
+                    draft=draft,
+                    dense=dense,
+                    requests=requests,
+                    max_mamba_cache_size=8,
+                )
+                self.assertEqual(slots, 8)
+                row = 2 * mib + columns * (mib // 4)
+                self.assertEqual(left, (120 - 9 * 4) * mib - 5 * row)
+
+        # DP halves the limits. PP halves the bytes per slot and per row.
         self.assertEqual(
-            self._size(0, draft_tokens=2, gdn=True, enable_linear_replayssm_spec=True),
-            (9, 80 << 20),
+            self._gdn_size(requests=16, dp_size=2, pp_size=2, max_mamba_cache_size=16),
+            (8, 120 * mib - 9 * 2 * mib - 5 * 3 * mib // 2),
         )
+
+    def test_gdn_replay_auto_capacity(self):
+        # At 18 MiB exactly one request fits (3*4 + 2*3). Charging all
+        # five ring rows up front would give K=1 and no usable request.
+        mib = 1 << 20
+        with self.assertRaisesRegex(RuntimeError, "Not enough GPU memory"):
+            self._gdn_size(total_mib=54 - 3 / mib)
+        for budget in range(18, 65):
+            costs = {
+                k: (k + 1) * 4 + (min(4, k // 2) + 1) * 3
+                for k in range(2, budget // 4 + 1)
+            }
+            best = max(k for k, cost in costs.items() if cost <= budget)
+            total = 3 * budget
+            self.assertEqual(
+                self._gdn_size(total_mib=total), (best, (total - costs[best]) * mib)
+            )
+
+    def test_gdn_replay_request_sized_pool(self):
+        # With radix disabled, one state slot backs each request. Both pools
+        # have a padding row, even when the configured limit spans DP workers.
+        self.assertEqual(
+            self._gdn_size(requests=8, dp_size=2, disable_radix_cache=True),
+            (4, (120 - 5 * (4 + 3)) << 20),
+        )
+
+    def test_gdn_replay_post_capture(self):
+        # State slots are only VA reservations. The ring and conv windows
+        # already occupy 3 MiB per request row, including the padding row.
+        mib = 1 << 20
+        for requests, dp, slots, rows in (
+            (4, 1, 25, 5),
+            (8, 2, 25, 5),
+            (48, 1, 20, 11),  # State capacity limits the request count.
+        ):
+            with self.subTest(requests=requests, dp=dp):
+                self.assertEqual(
+                    self._gdn_size(post_capture=True, requests=requests, dp_size=dp),
+                    (slots, (120 - rows * 3) * mib),
+                )
+        # Other request-indexed state still uses its own fixed charge.
+        self.assertEqual(
+            self._gdn_size(post_capture=True, row_bytes=mib), (24, 100 * mib)
+        )
+
+    def test_gdn_replay_post_capture_first_request(self):
+        # One request needs three state slots and two replay rows with padding.
+        mib = 1 << 20
+        self.assertEqual(self._gdn_size(post_capture=True, total_mib=18), (2, 12 * mib))
+        with self.assertRaisesRegex(RuntimeError, "Not enough GPU memory"):
+            self._gdn_size(post_capture=True, total_mib=18 - 1 / mib)
+
+    def test_gdn_replay_pd_keeps_preallocated_ring_rows(self):
+        # The decode pool retains its own pre-allocation policy.
+        for mode in (
+            dict(disaggregation_mode="decode"),
+            dict(enable_pd_role_switch=True),
+        ):
+            self.assertEqual(
+                self._gdn_size(
+                    requests=1, pre_alloc=3, max_mamba_cache_size=16, **mode
+                ),
+                (16, (120 - 17 * 4 - (1 + 3 + 1) * 2) << 20),
+            )
 
     def test_main_slot_raise_ignores_scratch_guard(self):
         # #44015 left the decode pool's MAIN raise unconditional, so the
