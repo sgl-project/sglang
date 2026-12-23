@@ -3,9 +3,10 @@
 # SPDX-License-Identifier: Apache-2.0
 import functools
 import os
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import nullcontext
-from typing import Type
+from typing import Any, Literal, Type
+from weakref import WeakKeyDictionary
 
 import torch
 import torch.nn as nn
@@ -43,6 +44,9 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_ulysses_parallel_rank,
     get_ulysses_parallel_world_size,
 )
+
+# a module import: it imports this package back, so its names resolve at call time
+from sglang.multimodal_gen.runtime.layers.attention import ulysses_fp8_exchange
 from sglang.multimodal_gen.runtime.layers.attention.autotune import (
     install as install_attention_backend_autotune,
 )
@@ -107,13 +111,131 @@ _VARLEN_FA_ENABLED = os.environ.get("SGLANG_VARLEN_FA", "1") != "0"
 # and run dense attention on the padded layout.
 _SP_PAD_MASK_DISABLED = envs.SGLANG_DIFFUSION_DISABLE_SP_PAD_MASK
 
-# Dense backends the head-group pipeline runs against: each computes a head
-# independently, so a head group comes out as those heads do in the full call
-# (FlashAttention on Hopper, cuDNN SDPA on Blackwell).
+# Backends the head-group pipeline runs against: each computes a head
+# independently, so a head group comes out as those heads do in the full call.
+# Supported backends: FlashAttention (Hopper), cuDNN SDPA (Blackwell),
+# and SubBlock sparse attention.
 PIPELINED_ATTENTION_BACKENDS = (
     AttentionBackendEnum.FA,
     AttentionBackendEnum.DYNAMIC_CUDNN_SDPA,
+    AttentionBackendEnum.SUBBLOCK_SPARSE_ATTN,
+    AttentionBackendEnum.FLASHINFER_CUTE_DSL,
 )
+
+
+def supports_pipelined_attention(
+    backend: AttentionBackendEnum, impl: AttentionImpl, device: torch.device
+) -> bool:
+    if backend not in PIPELINED_ATTENTION_BACKENDS:
+        return False
+    if backend is AttentionBackendEnum.SUBBLOCK_SPARSE_ATTN:
+        # Prepared Sage opt-in quantizes before A2A in _minimax_h3_attention_core_impl.
+        if getattr(impl.schedule, "quantize_before_a2a", False):
+            return False
+        # SpargeAttention's SM90 Sage kernels launch on the default CUDA stream.
+        if (
+            impl.schedule.compute_mode == "sage_fp8"
+            and torch.cuda.get_device_capability(device) == (9, 0)
+        ):
+            return False
+    return True
+
+
+_MAX_TRANSIENT_VERIFY_RETRIES = 3
+_TRANSIENT_VERIFY_RETRIES: WeakKeyDictionary[Any, tuple[int, dict[Any, int]]] = (
+    WeakKeyDictionary()
+)
+
+
+def get_pipeline_routing_decision(
+    impl: AttentionImpl,
+    *,
+    batch: int,
+    sq: int,
+    skv: int,
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    value_head_dim: int,
+    dtype: torch.dtype,
+    device: torch.device,
+) -> str | None:
+    """Return the rank-consistent effective kernel route for Ulysses pipelining.
+
+    Scopes pipeline verification and decline caches to the sequential call's
+    active kernel choice (for example exact vs lossless) without consulting
+    rank-local fallback state.
+    """
+    resolver = getattr(impl, "pipeline_routing_decision", None)
+    if resolver is None:
+        return None
+    return resolver(
+        batch=batch,
+        sq=sq,
+        skv=skv,
+        num_heads=num_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        value_head_dim=value_head_dim,
+        dtype=dtype,
+        device=device,
+    )
+
+
+def reconcile_transient_verification_mismatch(
+    ipc_state: Any,
+    newly_mismatched: set[Any],
+    *,
+    had_transient_fallback: bool,
+) -> bool:
+    """Keep a pipeline verifiable when first-sight mismatch stemmed from a transient fallback.
+
+    Called only when ``_first_sight`` just added ``newly_mismatched`` on every
+    rank identically (zero cost on steady-state or passing verification calls).
+    All ranks agree on whether any rank hit a transient fallback so every rank
+    either retries verification together or keeps the mismatch together.
+    """
+    if not newly_mismatched:
+        return False
+    group = getattr(ipc_state, "group", None)
+    if (
+        group is not None
+        and torch.distributed.is_available()
+        and torch.distributed.is_initialized()
+    ):
+        device = (
+            torch.cuda.current_device()
+            if torch.cuda.is_available()
+            else torch.device("cpu")
+        )
+        flag = torch.tensor(
+            [int(had_transient_fallback)], dtype=torch.int32, device=device
+        )
+        torch.distributed.all_reduce(
+            flag, op=torch.distributed.ReduceOp.MAX, group=group
+        )
+        any_fallback = bool(flag.item())
+    else:
+        any_fallback = had_transient_fallback
+    if not any_fallback:
+        return False
+
+    mismatched_id = id(ipc_state.mismatched)
+    stored = _TRANSIENT_VERIFY_RETRIES.get(ipc_state)
+    if stored is None or stored[0] != mismatched_id:
+        counts: dict[Any, int] = {}
+        _TRANSIENT_VERIFY_RETRIES[ipc_state] = (mismatched_id, counts)
+    else:
+        counts = stored[1]
+
+    cleared = False
+    for item in newly_mismatched:
+        attempt = counts.get(item, 0) + 1
+        counts[item] = attempt
+        if attempt <= _MAX_TRANSIENT_VERIFY_RETRIES:
+            ipc_state.mismatched.discard(item)
+            cleared = True
+    return cleared
 
 
 def _resolve_sp_attention_mode(
@@ -139,6 +261,10 @@ def _resolve_sp_attention_mode(
             "K/V-gather SP does not support sparse attention backends."
         )
     return "kv_gather", args.sp_split_auto
+
+
+def _is_npu_tensor(tensor: torch.Tensor) -> bool:
+    return tensor.device.type == "npu"
 
 
 def _kv_gather_unsupported_reason(
@@ -876,7 +1002,7 @@ class USPAttention(nn.Module):
         skip_sequence_parallel: bool = False,
         enable_packed_qkv_input_a2a: bool = False,
         is_cross_attention: bool = False,
-        capture_dense_attention: bool = False,
+        capture_dense_attention: bool | Literal["cudnn"] = False,
         global_num_heads: int | None = None,
         **extra_impl_args,
     ) -> None:
@@ -972,6 +1098,68 @@ class USPAttention(nn.Module):
         if USPAttention._usp_a2a_stream is None:
             USPAttention._usp_a2a_stream = torch.get_device_module().Stream()
         return USPAttention._usp_a2a_stream
+
+    def _forward_npu_masked_fa(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        attn_mask_meta: dict,
+        ctx_attn_metadata,
+        *,
+        q_prefix: torch.Tensor | None = None,
+        k_prefix: torch.Tensor | None = None,
+        v_prefix: torch.Tensor | None = None,
+    ) -> torch.Tensor | None:
+        """Pack unmasked tokens on Ascend NPU and dispatch to Ascend FA."""
+        segmented_prefix = q_prefix is not None
+        bs = q.shape[0]
+        seq = q.shape[1] + (q_prefix.shape[1] if segmented_prefix else 0)
+        indices = attn_mask_meta["indices"]
+        inv_indices = attn_mask_meta["inv_indices"]
+        assert inv_indices.shape[0] == bs * seq, (
+            "attn_mask_meta shape does not match attn_mask"
+        )
+        if indices.shape[0] == 0:
+            return None
+        if bs > 1 and "max_seqlen" not in attn_mask_meta:
+            return None
+
+        if segmented_prefix:
+            q_full = torch.cat([q_prefix, q], dim=1)
+            k_full = torch.cat([k_prefix, k], dim=1)
+            v_full = torch.cat([v_prefix, v], dim=1)
+        else:
+            q_full, k_full, v_full = q, k, v
+
+        if indices.shape[0] == bs * seq:
+            return self.attn_impl.forward(q_full, k_full, v_full, ctx_attn_metadata)
+
+        idx = indices.to(dtype=torch.long)
+        q_unpad = q_full.reshape(-1, *q_full.shape[-2:]).index_select(0, idx)
+        k_unpad = k_full.reshape(-1, *k_full.shape[-2:]).index_select(0, idx)
+        v_unpad = v_full.reshape(-1, *v_full.shape[-2:]).index_select(0, idx)
+        if bs == 1:
+            dense_seq = indices.shape[0]
+            out_dense = self.attn_impl.forward(
+                q_unpad.reshape(1, dense_seq, *q_unpad.shape[-2:]),
+                k_unpad.reshape(1, dense_seq, *k_unpad.shape[-2:]),
+                v_unpad.reshape(1, dense_seq, *v_unpad.shape[-2:]),
+                ctx_attn_metadata,
+            )
+            out_unpad = out_dense.flatten(0, 1)
+        else:
+            out_unpad = self.attn_impl.forward_varlen(
+                q_unpad,
+                k_unpad,
+                v_unpad,
+                cu_seqlens=attn_mask_meta["cu_seqlens"],
+                max_seqlen=attn_mask_meta["max_seqlen"],
+                attn_metadata=ctx_attn_metadata,
+            )
+        out_padded = out_unpad.new_zeros((bs * seq, *out_unpad.shape[-2:]))
+        out_padded.index_copy_(0, idx, out_unpad)
+        return out_padded.view(bs, seq, *out_unpad.shape[-2:])
 
     def forward(
         self,
@@ -1208,14 +1396,17 @@ class USPAttention(nn.Module):
                 # to cutlassF. Meta-gated to opt in callers that drop masked
                 # query rows downstream (zero-filled on output, differs from
                 # SDPA semantics). Without meta, fall through to SDPA.
-                if (
+                varlen_fa_eligible = (
                     _VARLEN_FA_ENABLED
+                    and attn_mask is not None
                     and attn_mask_meta is not None
+                    and "indices" in attn_mask_meta
+                    and "cu_seqlens" in attn_mask_meta
+                    and "inv_indices" in attn_mask_meta
                     and self.backend == AttentionBackendEnum.FA
                     and attn_mask.dim() == 2
                     and attn_mask.dtype
                     in (torch.bool, torch.uint8, torch.int32, torch.int64)
-                    and q.device.type == "cuda"
                     and attn_mask.device == q.device
                     and q.dtype in (torch.float16, torch.bfloat16)
                     and (
@@ -1229,7 +1420,8 @@ class USPAttention(nn.Module):
                         not segmented_prefix
                         or q_prefix.shape == k_prefix.shape == v_prefix.shape
                     )
-                ):
+                )
+                if varlen_fa_eligible and q.device.type == "cuda":
                     bs = q.shape[0]
                     seq = q.shape[1] + (q_prefix.shape[1] if segmented_prefix else 0)
                     indices = attn_mask_meta["indices"]
@@ -1299,6 +1491,19 @@ class USPAttention(nn.Module):
                             ver=_fa_backend.fa_ver,
                         )
                         return fused_scatter_to_padded(out_unpad, inv_indices, bs, seq)
+                elif varlen_fa_eligible and _is_npu_tensor(q) and not self.causal:
+                    out = self._forward_npu_masked_fa(
+                        q,
+                        k,
+                        v,
+                        attn_mask_meta,
+                        ctx_attn_metadata,
+                        q_prefix=q_prefix,
+                        k_prefix=k_prefix,
+                        v_prefix=v_prefix,
+                    )
+                    if out is not None:
+                        return out
 
                 if segmented_prefix:
                     q = torch.cat([q_prefix, q], dim=1)
@@ -1603,6 +1808,7 @@ class USPAttention(nn.Module):
                 attend,
                 sequential,
                 layout="dense",
+                uses_dense_impl=True,
                 attend_into=lambda q_group, k_group, v_group, out: (
                     self.attn_impl.forward_into(
                         q_group, k_group, v_group, out, ctx_attn_metadata
@@ -1665,19 +1871,32 @@ class USPAttention(nn.Module):
         """Dense Ulysses attention exchanged in the backend's own Q/K/V format.
 
         The same bytes as the BF16 exchange (UlyssesQKVFormat's contract) with
-        fewer of them on the wire; None when the backend offers no format.
+        fewer of them on the wire. A request that opted into FP8 exchanges
+        (``ulysses_comm_quantization="fp8"``) gets them for a 16-bit backend.
+        None when neither applies.
         """
         if (
-            not envs.SGLANG_DIFFUSION_ULYSSES_QKV_FORMAT
-            or torch.compiler.is_compiling()
+            torch.compiler.is_compiling()
             or get_request_skip_softmax_params() is not None
         ):
             return None
+        qkv_format = None
         # duck-typed impls that are not AttentionImpl subclasses offer no format
         offer = getattr(self.attn_impl, "ulysses_qkv_format", None)
-        if offer is None:
-            return None
-        qkv_format = offer(q, k, v, get_sp_group().ulysses_group)
+        if envs.SGLANG_DIFFUSION_ULYSSES_QKV_FORMAT and offer is not None:
+            qkv_format = offer(q, k, v, get_sp_group().ulysses_group)
+        world = get_ulysses_parallel_world_size()
+        if (
+            qkv_format is None
+            and ulysses_fp8_exchange.request_wants_fp8_exchange()
+            and ulysses_fp8_exchange.Fp8ExchangeFormat.supports(q, k, v, world)
+        ):
+            metadata = get_forward_context().attn_metadata
+            qkv_format = ulysses_fp8_exchange.Fp8ExchangeFormat(
+                lambda q, k, v: self.attn_impl.forward(q, k, v, metadata),
+                world,
+                q.shape[-1],
+            )
         if qkv_format is None:
             return None
         return ulysses_attention_in_format(qkv_format, q, k, v)
@@ -1723,6 +1942,7 @@ class USPAttention(nn.Module):
         replicated_first: bool = True,
         attend_into=None,
         fill_all=None,
+        uses_dense_impl: bool = False,
     ) -> torch.Tensor | None:
         """Ulysses attention with the exchange pipelined over head groups.
 
@@ -1741,11 +1961,33 @@ class USPAttention(nn.Module):
             envs.SGLANG_DIFFUSION_FLASHINFER_ULYSSES
             or not q.is_cuda
             or groups in (0, 1)
-            or self.backend not in PIPELINED_ATTENTION_BACKENDS
+            or not supports_pipelined_attention(self.backend, self.attn_impl, q.device)
             or torch.compiler.is_compiling()
             or torch.cuda.is_current_stream_capturing()
         ):
             return None
+        route: str | None = None
+        h_local = 0
+        h_kv_local = 0
+        if uses_dense_impl and hasattr(self.attn_impl, "pipeline_routing_decision"):
+            world = get_ulysses_parallel_world_size()
+            if world > 0 and q.shape[2] % world == 0 and k.shape[2] % world == 0:
+                h_local = q.shape[2] // world
+                h_kv_local = k.shape[2] // world
+                rep_q = 0 if replicated[0] is None else replicated[0].shape[1]
+                rep_k = 0 if replicated[1] is None else replicated[1].shape[1]
+                route = get_pipeline_routing_decision(
+                    self.attn_impl,
+                    batch=q.shape[0],
+                    sq=world * q.shape[1] + rep_q,
+                    skv=world * k.shape[1] + rep_k,
+                    num_heads=h_local,
+                    num_kv_heads=h_kv_local,
+                    head_dim=q.shape[3],
+                    value_head_dim=v.shape[3],
+                    dtype=q.dtype,
+                    device=q.device,
+                )
         # shapes the transport already turned down stay down (too short to
         # split, buffers that do not fit, a backend that failed the first-sight
         # check); skip straight to the sequential path for them
@@ -1762,6 +2004,8 @@ class USPAttention(nn.Module):
             tuple(None if t is None else (t.shape, t.stride()) for t in replicated),
             replicated_first,
         )
+        if route is not None:
+            key = (*key, route)
         if key in self._pipeline_declined:
             return None
         if (
@@ -1769,33 +2013,71 @@ class USPAttention(nn.Module):
             or get_request_skip_softmax_params() is not None
         ):
             return None
-        from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a_multi import (
-            ulysses_pipelined_attention,
+        from sglang.multimodal_gen.runtime.distributed.device_communicators import (
+            ipc_a2a_multi,
         )
+
+        if route == "flashinfer_cute_dsl":
+            from sglang.multimodal_gen.runtime.layers.attention.backends.flashinfer_cute_dsl import (
+                pipeline_head_group_routing,
+                track_transient_fallback,
+            )
+
+            base_attend = attend
+
+            def attend(q_group, k_group, v_group):
+                with pipeline_head_group_routing(h_local, h_kv_local):
+                    return base_attend(q_group, k_group, v_group)
+
+            if attend_into is not None:
+                base_attend_into = attend_into
+
+                def attend_into(q_group, k_group, v_group, out):
+                    with pipeline_head_group_routing(h_local, h_kv_local):
+                        return base_attend_into(q_group, k_group, v_group, out)
 
         def reference():
             # once per shape: leave no staging behind that later calls never use
             with uncached_a2a_staging():
                 return sequential()
 
-        out = ulysses_pipelined_attention(
-            q,
-            k,
-            v,
-            attend,
-            groups,
-            sequential=None if sequential is None else reference,
-            signature=(
-                type(self.attn_impl).__name__,
-                self.causal,
-                self.softmax_scale,
-                layout,
-            ),
-            replicated=replicated,
-            replicated_first=replicated_first,
-            attend_into=attend_into,
-            fill_all=fill_all,
+        signature: tuple[Any, ...] = (
+            type(self.attn_impl).__name__,
+            self.causal,
+            self.softmax_scale,
+            layout,
         )
+        if route is not None:
+            signature = (*signature, route)
+
+        track_fallback = sequential is not None and route == "flashinfer_cute_dsl"
+        ipc_state = ipc_a2a_multi.IPC_A2A_MULTI if track_fallback else None
+        prev_mismatched = (
+            frozenset(ipc_state.mismatched) if ipc_state is not None else None
+        )
+        fallback_ctx = track_transient_fallback() if track_fallback else nullcontext()
+        with fallback_ctx as fallback_flag:
+            out = ipc_a2a_multi.ulysses_pipelined_attention(
+                q,
+                k,
+                v,
+                attend,
+                groups,
+                sequential=None if sequential is None else reference,
+                signature=signature,
+                replicated=replicated,
+                replicated_first=replicated_first,
+                attend_into=attend_into,
+                fill_all=fill_all,
+            )
+        if ipc_state is not None and prev_mismatched is not None:
+            newly_mismatched = ipc_state.mismatched - prev_mismatched
+            if newly_mismatched:
+                reconcile_transient_verification_mismatch(
+                    ipc_state,
+                    newly_mismatched,
+                    had_transient_fallback=bool(fallback_flag and fallback_flag[0]),
+                )
         if out is None:
             self._pipeline_declined.add(key)
         return out
@@ -1816,7 +2098,7 @@ class USPAttention(nn.Module):
         """
         if (
             not (self.skip_sequence_parallel or get_sequence_parallel_world_size() == 1)
-            or self.capture_dense_attention
+            or self.capture_dense_attention is True
             or get_request_skip_softmax_params() is not None
         ):
             return False
@@ -1855,6 +2137,7 @@ class USPAttention(nn.Module):
             # exactly as inside the full call (PIPELINED_ATTENTION_BACKENDS)
             None,
             layout="dense-filled",
+            uses_dense_impl=True,
             attend_into=lambda q_group, k_group, v_group, out: (
                 self.attn_impl.forward_into(
                     q_group, k_group, v_group, out, ctx_attn_metadata
@@ -2197,6 +2480,7 @@ class USPAttention(nn.Module):
                     v_group,
                     joint_mask,
                     attn_mask_meta=joint_mask_meta,
+                    attn_metadata=ctx_attn_metadata,
                 )
             return self.attn_impl.forward(q_group, k_group, v_group, ctx_attn_metadata)
 
@@ -2249,6 +2533,7 @@ class USPAttention(nn.Module):
             sequential,
             layout="replicated-prefix" + ("-masked" if joint_mask is not None else ""),
             replicated=(q_rep, k_rep, v_rep),
+            uses_dense_impl=joint_mask is None,
         )
         return out if out is not None else sequential()
 
@@ -2299,7 +2584,12 @@ class USPAttention(nn.Module):
         if attn_mask is not None:
             assert rep_first, "the joint key mask is built in [rep, shard] order"
             return self._masked_local_attention(
-                q, k, v, attn_mask, attn_mask_meta=attn_mask_meta
+                q,
+                k,
+                v,
+                attn_mask,
+                attn_mask_meta=attn_mask_meta,
+                attn_metadata=ctx_attn_metadata,
             )
         return self.attn_impl.forward(q, k, v, ctx_attn_metadata)
 
@@ -2310,6 +2600,7 @@ class USPAttention(nn.Module):
         v: torch.Tensor,
         attn_mask: torch.Tensor,
         attn_mask_meta: dict | None = None,
+        attn_metadata=None,
     ) -> torch.Tensor:
         """Rank-local attention with a [B, S] key mask over full-sequence
         q/k/v (heads may already be sharded). Mirrors the single-rank masked
@@ -2317,16 +2608,19 @@ class USPAttention(nn.Module):
         dropped-query-row semantics (masked rows zero-filled on output), SDPA
         with an additive mask otherwise.
         """
-        if (
+        varlen_fa_eligible = (
             _VARLEN_FA_ENABLED
             and attn_mask_meta is not None
+            and "indices" in attn_mask_meta
+            and "cu_seqlens" in attn_mask_meta
+            and "inv_indices" in attn_mask_meta
             and self.backend == AttentionBackendEnum.FA
             and attn_mask.dtype in (torch.bool, torch.uint8, torch.int32, torch.int64)
-            and q.device.type == "cuda"
             and attn_mask.device == q.device
             and q.dtype in (torch.float16, torch.bfloat16)
             and q.shape[:2] == attn_mask.shape == k.shape[:2] == v.shape[:2]
-        ):
+        )
+        if varlen_fa_eligible and q.device.type == "cuda":
             bs, seq = q.shape[0], q.shape[1]
             meta = attn_mask_meta
             indices = meta["indices"]
@@ -2345,6 +2639,10 @@ class USPAttention(nn.Module):
                     ver=_fa_backend.fa_ver,
                 )
                 return fused_scatter_to_padded(out_unpad, meta["inv_indices"], bs, seq)
+        elif varlen_fa_eligible and _is_npu_tensor(q) and not self.causal:
+            out = self._forward_npu_masked_fa(q, k, v, attn_mask_meta, attn_metadata)
+            if out is not None:
+                return out
 
         q_ = q.transpose(1, 2)
         k_ = k.transpose(1, 2)
@@ -2365,6 +2663,48 @@ class USPAttention(nn.Module):
                 is_causal=False,
                 scale=self.softmax_scale,
             ).transpose(1, 2)
+
+    def forward_ulysses_kv_prefix(
+        self,
+        q: torch.Tensor,
+        k_prefix: torch.Tensor,
+        v_prefix: torch.Tensor,
+        project_k: Callable[[], torch.Tensor],
+        project_v: Callable[[], torch.Tensor],
+        ctx_attn_metadata,
+    ) -> torch.Tensor:
+        """Overlap target projections and Ulysses exchanges for one cached sample."""
+        group = get_sp_group().ulysses_group
+        size = get_ulysses_parallel_world_size()
+        _, seq, heads, dim = q.shape
+        local_heads = heads // size
+        pending = []
+
+        def exchange(x, offset=0):
+            send = x.view(seq, size, local_heads, dim).transpose(0, 1).contiguous()
+            # For batch one, source rank order is already global sequence order.
+            # Receive the target rows directly after the replicated prefix.
+            out = x.new_empty((1, offset + size * seq, local_heads, dim))
+            work = torch.distributed.all_to_all_single(
+                out[:, offset:].view_as(send), send, group=group, async_op=True
+            )
+            # Keep each packed input live until the consumer stream has joined.
+            pending.append((work, send))
+            return out
+
+        prefix = k_prefix.shape[1]
+        q = exchange(q)
+        k = exchange(project_k(), prefix)
+        v = exchange(project_v(), prefix)
+
+        # Only write the disjoint prefix rows while the exchanges are in flight.
+        start = get_ulysses_parallel_rank() * local_heads
+        k[:, :prefix].copy_(k_prefix.narrow(2, start, local_heads))
+        v[:, :prefix].copy_(v_prefix.narrow(2, start, local_heads))
+        for work, _ in pending:
+            work.wait()
+        out = self.attn_impl.forward(q, k, v, ctx_attn_metadata)
+        return _usp_output_all_to_all(out, head_dim=2)
 
     def forward_with_replicated_kv_prefix(
         self,
@@ -2490,6 +2830,7 @@ class USPAttention(nn.Module):
             sequential,
             layout="replicated-kv-prefix",
             replicated=(None, k_rep, v_rep),
+            uses_dense_impl=True,
         )
         return out if out is not None else sequential()
 
@@ -2567,12 +2908,129 @@ class USPAttention(nn.Module):
             layout="replicated-suffix",
             replicated=(q_rep, k_rep, v_rep),
             replicated_first=False,
+            uses_dense_impl=True,
         )
         return out if out is not None else sequential()
 
 
 def _new_attention_output(q: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
     return q.new_empty((*q.shape[:-1], v.shape[-1]))
+
+
+def _safe_sequence_parallel_world_size() -> int:
+    try:
+        return get_sequence_parallel_world_size()
+    except AssertionError:
+        return 1
+
+
+def _captures_cudnn_attention(
+    layer, q, k, v, attn_mask=None, num_replicated_prefix=0, *other_args, **options
+):
+    # FLUX.2 passes the text prefix length even on one rank. Additional USP
+    # layouts (including positional mask metadata) retain their eager break.
+    if (
+        attn_mask is not None
+        or other_args
+        or any(value is not None for value in options.values())
+        or q.dtype != torch.bfloat16
+        or get_request_skip_softmax_params() is not None
+    ):
+        return False
+    context = get_forward_context()
+    if context.quality != "lossless" or context.attn_metadata is not None:
+        return False
+    if layer.backend == AttentionBackendEnum.TORCH_CUDNN_SDPA:
+        return True
+    # Dynamic cuDNN can choose FA4 for sub-tile shapes during graph warmup,
+    # and must only capture when cuDNN SDPA is actually the active route.
+    return (
+        layer.backend == AttentionBackendEnum.DYNAMIC_CUDNN_SDPA
+        and layer.attn_impl._use_cudnn_sdpa(q, k, v)
+        and not (
+            hasattr(layer.attn_impl, "_use_flashinfer_cute_dsl")
+            and layer.attn_impl._use_flashinfer_cute_dsl(q, k, v)
+        )
+    )
+
+
+def _can_capture_dense_attention(attn_layer, args: tuple, kwargs: dict) -> bool:
+    """Whether an attention call can execute directly inside the captured graph."""
+    # Opt-in for model paths with fixed-shape dense attention. SP,
+    # varlen and other backends retain the normal eager break points.
+    mode = getattr(attn_layer, "capture_dense_attention", False)
+    if (
+        mode == "local"
+        and kwargs.get("seq_lens") is None
+        and kwargs.get("attn_mask_meta") is None
+    ):
+        # "local": a LocalAttention call with fixed shapes has no
+        # collectives, so it stays inside the captured segment on any
+        # backend and sequence-parallel size.
+        return True
+    if (
+        mode
+        and _safe_sequence_parallel_world_size() == 1
+        and kwargs.get("seq_lens") is None
+        and kwargs.get("attn_mask_meta") is None
+        and attn_layer.backend
+        in (
+            AttentionBackendEnum.TORCH_SDPA,
+            AttentionBackendEnum.TORCH_CUDNN_SDPA,
+            AttentionBackendEnum.DYNAMIC_CUDNN_SDPA,
+        )
+        and (mode is True or _captures_cudnn_attention(attn_layer, *args, **kwargs))
+    ):
+        return True
+
+    # On Ascend NPU, torch_npu's SDPA spawns an internal sub-stream that does
+    # not join back to the capture stream (CANN error 107025), so TORCH_SDPA
+    # keeps the eager graph break while native AscendFAImpl captures in-graph.
+    if (
+        current_platform.is_npu()
+        and attn_layer.backend == AttentionBackendEnum.FA
+        and not isinstance(attn_layer, UlyssesAttention_VSA)
+    ):
+        supports_capture = getattr(
+            getattr(attn_layer, "attn_impl", None), "supports_graph_capture", None
+        )
+        if not (callable(supports_capture) and supports_capture()):
+            return False
+
+        effective_skip_sp = bool(
+            getattr(attn_layer, "skip_sequence_parallel", False)
+            or kwargs.get("skip_sequence_parallel_override", False)
+        )
+        has_extra_pos_args = len(args) > 3 and any(a is not None for a in args[3:])
+        has_dynamic_or_masked_kwargs = any(
+            kwargs.get(key) is not None
+            for key in (
+                "attn_mask",
+                "attn_mask_meta",
+                "seq_lens",
+                "replicated_q",
+                "replicated_k",
+                "replicated_v",
+                "q_prefix",
+                "k_prefix",
+                "v_prefix",
+            )
+        ) or any(
+            bool(kwargs.get(key))
+            for key in (
+                "num_replicated_prefix",
+                "num_replicated_suffix",
+                "num_replicated_kv_prefix",
+                "qkv_pre_all_to_all",
+            )
+        )
+        if (
+            (_safe_sequence_parallel_world_size() == 1 or effective_skip_sp)
+            and not has_extra_pos_args
+            and not has_dynamic_or_masked_kwargs
+        ):
+            return True
+    return False
 
 
 def _make_breakable_attention_forward(forward_method):
@@ -2598,21 +3056,7 @@ def _make_breakable_attention_forward(forward_method):
     @functools.wraps(forward_method)
     def forward(self, *args, **kwargs):
         if is_in_breakable_cuda_graph():
-            # Opt-in for model paths with fixed-shape dense attention. SP,
-            # varlen and other backends retain the normal eager break points.
-            capture_dense = (
-                getattr(self, "capture_dense_attention", False)
-                and get_sequence_parallel_world_size() == 1
-                and kwargs.get("seq_lens") is None
-                and kwargs.get("attn_mask_meta") is None
-                and self.backend
-                in (
-                    AttentionBackendEnum.TORCH_SDPA,
-                    AttentionBackendEnum.TORCH_CUDNN_SDPA,
-                    AttentionBackendEnum.DYNAMIC_CUDNN_SDPA,
-                )
-            )
-            if not capture_dense:
+            if not _can_capture_dense_attention(self, args, kwargs):
                 return bcg_forward(self, *args, **kwargs)
         return forward_method(self, *args, **kwargs)
 
