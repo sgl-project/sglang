@@ -282,11 +282,38 @@ def test_batch_delay_never_holds_past_robot_buffer_slack() -> None:
     assert dec_relaxed.selected_indices == ()
 
 
+def test_buffer_aware_feasible_robot_preempts_doomed_robot() -> None:
+    """A doomed robot (slack < 0) must not block a salvageable robot (slack >= 0)."""
+    pred = GpuTimePredictor(initial_ms=50.0)
+    pred.observe(1, 2, 15.0)
+    pred.observe(1, 10, 80.0)
+
+    cands = [
+        FleetCandidate(
+            0,
+            arrival_s=10.0,
+            sequence=0,
+            num_inference_steps=10,
+            buffer_remaining_ms=30.0,
+        ),
+        FleetCandidate(
+            1,
+            arrival_s=10.0,
+            sequence=1,
+            num_inference_steps=2,
+            buffer_remaining_ms=35.0,
+        ),
+    ]
+    dec = select_fleet_batch(cands, now_s=10.0, policy="buffer_aware", predictor=pred)
+    assert dec.selected_indices == (1,)
+    assert dec.head_slack_ms == pytest.approx(20.0)
+
+
 def test_mixin_control_barrier_and_prelaunch_expiry() -> None:
     expired = FakeActionReq("expired", steps=10, buffer_remaining_ms=50.0)
     urgent = FakeActionReq("urgent", steps=10, buffer_remaining_ms=100.0)
     control = SimpleNamespace(request_id="update_weights")
-    after_ctrl = FakeActionReq("after_ctrl", steps=10, buffer_remaining_ms=10.0)
+    after_ctrl = FakeActionReq("after_ctrl", steps=10, buffer_remaining_ms=120.0)
 
     sched = FakeFleetScheduler(
         [
@@ -325,11 +352,11 @@ def test_mixin_tp_broadcast_and_queue_mismatch(monkeypatch: pytest.MonkeyPatch) 
 
     r0_a, r0_b = (
         FakeActionReq("a", buffer_remaining_ms=300.0),
-        FakeActionReq("b", buffer_remaining_ms=100.0),
+        FakeActionReq("b", buffer_remaining_ms=180.0),
     )
     r1_a, r1_b = (
         FakeActionReq("a", buffer_remaining_ms=300.0),
-        FakeActionReq("b", buffer_remaining_ms=100.0),
+        FakeActionReq("b", buffer_remaining_ms=180.0),
     )
     s0 = FakeFleetScheduler(
         [(r0_a, 9.9), (r0_b, 9.9)], rank=0, tp_size=2, max_batch_size=1

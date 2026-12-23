@@ -90,18 +90,25 @@ def _priority_key(
     policy: ActionFleetSchedulingPolicy,
     now_s: float,
     predictor: GpuTimePredictor,
-) -> tuple[float, float, int]:
+) -> tuple[int, float, float, int]:
     if policy == "fifo":
-        return (0.0, cand.arrival_s, cand.sequence)
+        return (0, 0.0, cand.arrival_s, cand.sequence)
     if policy == "edf":
-        return (cand.effective_deadline_s(), cand.arrival_s, cand.sequence)
-    # buffer_aware: least slack first = remaining buffer - predicted GPU time.
+        return (0, cand.effective_deadline_s(), cand.arrival_s, cand.sequence)
+    # buffer_aware: feasibility-partitioned least slack first.
+    # Partition feasible requests (slack >= 0, can still finish before buffer
+    # underrun) ahead of already-unfeasible ones (slack < 0) so a doomed heavy
+    # request never causes a domino underrun cascade for salvageable robots.
     rem_ms = cand.remaining_budget_ms(now_s)
     if not math.isfinite(rem_ms):
-        return (math.inf, cand.arrival_s, cand.sequence)
+        return (1, math.inf, cand.arrival_s, cand.sequence)
     pred_ms = predictor.predict_ms(1, cand.num_inference_steps)
     slack_ms = rem_ms - pred_ms
-    return (slack_ms, cand.arrival_s, cand.sequence)
+    if slack_ms >= 0.0:
+        return (0, slack_ms, cand.arrival_s, cand.sequence)
+    # Already-unfeasible robots run after salvageable ones, ordered by least
+    # tardiness (largest slack / smallest overshoot) to minimize recovery delay.
+    return (2, -slack_ms, cand.arrival_s, cand.sequence)
 
 
 def select_fleet_batch(
@@ -136,10 +143,17 @@ def select_fleet_batch(
     expired: list[int] = []
     live: list[FleetCandidate] = []
     for cand in candidates:
-        if drop_expired and cand.remaining_budget_ms(now_s) <= 0.0:
-            expired.append(cand.queue_index)
-        else:
-            live.append(cand)
+        rem_ms = cand.remaining_budget_ms(now_s)
+        if drop_expired and math.isfinite(rem_ms):
+            if policy == "buffer_aware":
+                min_gpu_ms = predictor.predict_ms(1, cand.num_inference_steps)
+                is_dead = rem_ms < min_gpu_ms
+            else:
+                is_dead = rem_ms <= 0.0
+            if is_dead:
+                expired.append(cand.queue_index)
+                continue
+        live.append(cand)
 
     if not live:
         return FleetDispatchDecision((), tuple(expired), False)
