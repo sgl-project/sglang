@@ -1454,6 +1454,67 @@ def draft_kv_ring_row_pairs(
     return [a for a, _ in pairs], [b for _, b in pairs]
 
 
+def classify_paged_draft_ring_peer(
+    *,
+    src_whole_heads: bool,
+    num_dst_ptrs: int,
+    dst_dims: Sequence[int],
+    src_item_lens: Sequence[int],
+    dst_item_lens: Sequence[int],
+) -> Tuple[bool, Optional[str]]:
+    """Classify a peer's paged DRAFT_RING replication metadata.
+
+    Decode advertises its paged DRAFT_RING layout on ``state_dim_per_tensor``:
+    all ``0`` when each rank holds every KV head (``draft_kv_ring_whole_heads``),
+    all positive local head counts when head-sharded, or an empty list for a
+    legacy peer.
+
+    Returns ``(both_whole_heads, mismatch_reason)``. Explicit contradictions
+    between whole-head and head-sharded peers (or malformed metadata) return an
+    error even at equal attention TP, while still allowing TP-up head-sliced
+    gather when a TP=1 whole-head GQA prefill sends strictly wider rows to a
+    head-sharded decode.
+    """
+    if num_dst_ptrs <= 0:
+        return False, None
+    if not dst_dims:
+        # Legacy peer without DRAFT_RING replication metadata: never relax
+        # heterogeneous attention TP, while keeping equal-TP rolling upgrades.
+        return False, None
+    if len(dst_dims) != num_dst_ptrs:
+        return False, (
+            f"DRAFT_RING replication metadata mismatch: decode advertised "
+            f"{len(dst_dims)} slice dims for {num_dst_ptrs} buffers"
+        )
+    dst_all_zero = all(dim == 0 for dim in dst_dims)
+    dst_all_positive = all(dim > 0 for dim in dst_dims)
+    if not (dst_all_zero or (dst_all_positive and len(set(dst_dims)) == 1)):
+        return False, (
+            f"DRAFT_RING replication metadata mismatch: decode advertised "
+            f"inconsistent slice dims {list(dst_dims)}"
+        )
+    if src_whole_heads and dst_all_zero:
+        return True, None
+    if not src_whole_heads and dst_all_positive:
+        return False, None
+    if (
+        src_whole_heads
+        and dst_all_positive
+        and len(src_item_lens) == len(dst_item_lens)
+        and bool(src_item_lens)
+        and all(src > dst > 0 for src, dst in zip(src_item_lens, dst_item_lens))
+    ):
+        # A TP=1 GQA/MHA prefill holds all heads locally and can feed a wider
+        # head-sharded decode via TP-up head-slice gather.
+        return False, None
+    return False, (
+        "DRAFT_RING replication mismatch: prefill "
+        f"{'holds whole KV heads' if src_whole_heads else 'is head-sharded'}, "
+        "decode "
+        f"{'holds whole KV heads' if dst_all_zero else 'is head-sharded'}"
+    )
+
+
 def compute_mamba_state_slice_blocks(
     src_dim: int,
     dst_dim: int,
@@ -2195,8 +2256,23 @@ def setup_state_kv_args(
             kv_args.draft_kv_ring_whole_heads = getattr(
                 draft_kv_ring, "whole_heads", False
             )
+        ring_ptrs, ring_lens, ring_item_lens = draft_kv_ring.ring_buf_infos()
+        # Advertise slice dim 0 (= every rank holds all KV heads) or positive
+        # local head count (= head-sharded) on state_dim_per_tensor so peers
+        # verify mutual replication before relaxing heterogeneous attention TP.
+        if kv_args.draft_kv_ring_whole_heads:
+            ring_dims = [0] * len(ring_ptrs)
+        elif kv_args.draft_kv_ring_paged and kv_args.draft_kv_ring_head_num > 0:
+            ring_dims = [kv_args.draft_kv_ring_head_num] * len(ring_ptrs)
+        else:
+            ring_dims = None
         append_state_component(
-            kv_args, StateType.DRAFT_RING, *draft_kv_ring.ring_buf_infos()
+            kv_args,
+            StateType.DRAFT_RING,
+            ring_ptrs,
+            ring_lens,
+            ring_item_lens,
+            dim_per_tensor=ring_dims,
         )
         append_state_component(
             kv_args, StateType.REQUEST_ROW, *draft_kv_ring.floor_buf_infos()

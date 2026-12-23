@@ -40,6 +40,7 @@ from sglang.srt.speculative.base_spec_worker import BaseSpecWorker, HiCacheDraft
 from sglang.srt.speculative.dflash_draft_ring import (
     DFlashDraftKVRing,
     build_draft_kv_ring,
+    draft_kv_ring_holds_whole_heads,
 )
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.dflash_utils import dspark_split_accept_group
@@ -770,14 +771,17 @@ class DSparkWorkerV2(BaseSpecWorker):
             sampling_params_pool=sampling_params_pool,
         )
         if get_spec().speculative_dflash_draft_kv_ring:
+            pool = self.draft_model_runner.token_to_kv_pool
+            draft_model_config = self.draft_model_runner.model_config
             self.draft_kv_ring = build_draft_kv_ring(
-                pool=self.draft_model_runner.token_to_kv_pool,
-                draft_hf_config=self.draft_model_runner.model_config.hf_config,
+                pool=pool,
+                draft_hf_config=draft_model_config.hf_config,
                 req_to_token_rows=(
                     self.model_runner.req_to_token_pool.req_to_token.shape[0]
                 ),
                 block_size=self.verify_num_draft_tokens,
                 device=self.device,
+                whole_heads=draft_kv_ring_holds_whole_heads(pool, draft_model_config),
             )
             self._kv_injector.draft_kv_ring = self.draft_kv_ring
         if self._static_epilogue_needs_draft_fold and not draft_folds_static_commit(

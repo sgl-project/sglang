@@ -442,6 +442,7 @@ def build_draft_kv_ring(
     req_to_token_rows: int,
     block_size: int,
     device: torch.device,
+    whole_heads: bool = False,
 ) -> DFlashDraftKVRing:
     """The ring over a draft runner's ``pool``, its block locs warmed for every
     batch size; ``block_size`` is the draft block the worker writes per step."""
@@ -459,6 +460,7 @@ def build_draft_kv_ring(
         dcp_rank=parallel.attn_dcp_rank,
         pool=pool,
         page_size=pool.page_size if draft_kv_ring_is_paged(draft_hf_config) else None,
+        whole_heads=whole_heads,
     )
     ring.warm_block_locs(req_to_token_rows, block_size)
     if parallel.tp_rank == 0:

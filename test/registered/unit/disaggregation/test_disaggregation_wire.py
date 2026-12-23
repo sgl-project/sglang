@@ -537,30 +537,258 @@ class TestDisaggregationWire(unittest.TestCase):
         self.assertIsNone(reason)
 
     def test_mooncake_draft_ring_peer_layout(self):
-        # A full replica can cross TP sizes without a gather. A shard still
-        # needs a matching rank or the TP-up gather.
-        for paged, dst_tp, ring_heads, dst_items, gathers, whole, reason in (
-            (True, 1, 1, [256, 256], False, True, None),
-            (True, 4, 1, [256, 256], False, True, None),
-            (True, 4, 1, [128, 128], False, True, "same attention TP size"),
-            (True, 1, 1, [256], False, True, "same attention TP size"),
-            (True, 2, 1, [256, 256], True, False, None),
-            (True, 1, 1, [256, 256], True, False, "same attention TP size"),
-            (True, 4, 1, [256, 256], True, False, None),
-            (True, 4, 1, [512, 512], True, False, "do not split"),
-            (True, 4, 0, [256, 256], True, False, "does not publish"),
+        # A whole-head replica can cross divisible TP sizes without a gather
+        # when BOTH peers advertise dim 0 and strides match. A head-sharded
+        # ring (or TP=1 whole-head GQA feeding a wider sharded decode) still
+        # needs a matching rank or TP-up GPU gather.
+        for (
+            src_tp,
+            paged,
+            whole,
+            dst_tp,
+            ring_heads,
+            src_items,
+            dst_items,
+            dst_dims,
+            gathers,
+            reason,
+        ) in (
+            # Both peers advertise whole-head replication ([0, 0]): TP-down and
+            # TP-up pass without GPU gather when strides match.
+            (2, True, True, 1, 1, [256, 256], [256, 256], [[0, 0], []], False, None),
+            (2, True, True, 4, 1, [256, 256], [256, 256], [[0, 0], []], False, None),
+            (2, True, True, 4, 1, [256, 256], [256, 256], [[0, 0], []], True, None),
+            # Both advertise whole-head replication, but strides / buffer counts
+            # or TP divisibility fail.
+            (
+                2,
+                True,
+                True,
+                4,
+                1,
+                [256, 256],
+                [128, 128],
+                [[0, 0], []],
+                False,
+                "item length mismatch",
+            ),
+            (
+                2,
+                True,
+                True,
+                1,
+                1,
+                [256, 256],
+                [256],
+                [[0], []],
+                False,
+                "buffer count mismatch",
+            ),
+            (
+                1,
+                True,
+                True,
+                2,
+                1,
+                [256, 256],
+                [256, 256, 256, 256],
+                [[0, 0, 0, 0], []],
+                True,
+                "buffer count mismatch",
+            ),
+            (
+                3,
+                True,
+                True,
+                2,
+                1,
+                [256, 256],
+                [256, 256],
+                [[0, 0], []],
+                True,
+                "divisible attention TP",
+            ),
+            # Non-divisible TP-up sharded GQA (TP3 -> TP4) must not enter gather.
+            (
+                3,
+                True,
+                False,
+                4,
+                4,
+                [1024, 1024],
+                [768, 768],
+                [[3, 3], []],
+                True,
+                "same attention TP size",
+            ),
+            # Inconsistent positive slice dims across buffers reject up front.
+            (
+                2,
+                True,
+                False,
+                2,
+                1,
+                [256, 256],
+                [256, 256],
+                [[1, 2], []],
+                True,
+                "inconsistent slice dims",
+            ),
+            # TP=1 whole-head GQA (2 heads, stride 512) feeding TP=2 head-sharded
+            # GQA (1 head/rank, stride 256, dims [1, 1]) still uses TP-up gather.
+            (1, True, True, 2, 2, [512, 512], [256, 256], [[1, 1], []], True, None),
+            # Legacy decode (empty dims) cannot relax hetero TP for whole-head
+            # prefill, preventing silent corruption against an older GQA peer.
+            (
+                1,
+                True,
+                True,
+                2,
+                1,
+                [256, 256],
+                [256, 256],
+                [[], []],
+                True,
+                "same attention TP size",
+            ),
+            # Equal-TP & hetero-TP contradictions with matching strides reject.
+            (
+                1,
+                True,
+                True,
+                2,
+                1,
+                [256, 256],
+                [256, 256],
+                [[1, 1], []],
+                True,
+                "replication mismatch",
+            ),
+            (
+                2,
+                True,
+                True,
+                2,
+                1,
+                [256, 256],
+                [256, 256],
+                [[1, 1], []],
+                True,
+                "replication mismatch",
+            ),
+            (
+                2,
+                True,
+                False,
+                2,
+                1,
+                [256, 256],
+                [256, 256],
+                [[0, 0], []],
+                True,
+                "replication mismatch",
+            ),
+            # Reverse GQA -> MQA mismatch: head-sharded prefill must not slice
+            # heads into a decode advertising whole-head replication ([0, 0]).
+            (
+                2,
+                True,
+                False,
+                4,
+                2,
+                [512, 512],
+                [256, 256],
+                [[0, 0], []],
+                True,
+                "replication mismatch",
+            ),
+            # Head-sharded cases (matching dims or legacy empty dims).
+            (2, True, False, 2, 1, [256, 256], [256, 256], [[], []], True, None),
+            (
+                2,
+                True,
+                False,
+                1,
+                1,
+                [256, 256],
+                [256, 256],
+                [[], []],
+                True,
+                "same attention TP size",
+            ),
+            (2, True, False, 4, 1, [256, 256], [256, 256], [[], []], True, None),
+            (
+                2,
+                True,
+                False,
+                4,
+                1,
+                [256, 256],
+                [512, 512],
+                [[], []],
+                True,
+                "do not split",
+            ),
+            (
+                2,
+                True,
+                False,
+                4,
+                0,
+                [256, 256],
+                [256, 256],
+                [[], []],
+                True,
+                "does not publish",
+            ),
             # Without the GPU gather (no CUDA, PP, CP-TP group sharing).
-            (True, 4, 1, [256, 256], False, False, "same attention TP size"),
+            (
+                2,
+                True,
+                False,
+                4,
+                1,
+                [256, 256],
+                [256, 256],
+                [[], []],
+                False,
+                "same attention TP size",
+            ),
             # The gather needs paired entries of one width.
-            (True, 4, 1, [128, 256], True, False, "same attention TP size"),
-            (True, 4, 1, [128], True, False, "same attention TP size"),
+            (
+                2,
+                True,
+                False,
+                4,
+                1,
+                [256, 256],
+                [128, 256],
+                [[], []],
+                True,
+                "same attention TP size",
+            ),
+            (
+                2,
+                True,
+                False,
+                4,
+                1,
+                [256, 256],
+                [128],
+                [[], []],
+                True,
+                "same attention TP size",
+            ),
             # An unpaged ring holds replicated rows; it is never head-sliced.
-            (False, 4, 0, [256, 256], True, False, None),
+            (2, False, False, 4, 0, [256, 256], [256, 256], [[], []], True, None),
         ):
             with self.subTest(
+                src_tp=src_tp,
                 paged=paged,
                 dst_tp=dst_tp,
+                src_items=src_items,
                 dst_items=dst_items,
+                dst_dims=dst_dims,
                 gathers=gathers,
                 whole=whole,
             ):
@@ -568,7 +796,7 @@ class TestDisaggregationWire(unittest.TestCase):
                 manager.kv_args = SimpleNamespace(
                     state_types=[StateType.DRAFT_RING, StateType.REQUEST_ROW],
                     state_data_ptrs=[[1000, 1100], [1200]],
-                    state_item_lens=[[256, 256], [4]],
+                    state_item_lens=[src_items, [4]],
                     state_layer_ids=[[], []],
                     num_draft_entries=0,
                     kv_layer_ids=[],
@@ -581,8 +809,8 @@ class TestDisaggregationWire(unittest.TestCase):
                 manager.is_hybrid_mla_backend = False
                 manager.pp_size = 1
                 manager._gathers_tp_up_state = gathers
-                manager.state_tp_size = 2
-                manager.attn_tp_size = 2
+                manager.state_tp_size = src_tp
+                manager.attn_tp_size = src_tp
                 manager.attn_tp_rank = 0
                 manager.attn_cp_size = 1
                 manager.attn_cp_rank = 0
@@ -592,8 +820,12 @@ class TestDisaggregationWire(unittest.TestCase):
                     dst_draft_rows_dcp_collapsed=False,
                     dst_kv_layer_ids=[],
                     dst_kv_item_lens=[],
-                    dst_state_data_ptrs=[[2000, 2100][: len(dst_items)], [3000]],
+                    dst_state_data_ptrs=[
+                        [2000 + 100 * k for k in range(len(dst_items))],
+                        [3000],
+                    ],
                     dst_state_item_lens=[dst_items, [4]],
+                    dst_state_dim_per_tensor=dst_dims,
                     dst_state_layer_ids=[[], []],
                     dst_dcp_size=1,
                     requires_dcp_relayout=False,
@@ -607,6 +839,143 @@ class TestDisaggregationWire(unittest.TestCase):
                 else:
                     self.assertTrue(fully_checked)
                     self.assertIsNone(got)
+
+    def test_decode_head_sharded_draft_ring_rejects_mismatched_tp_without_raising(self):
+        """A mismatched prefill must fail only its own bootstrap address on
+        decode instead of raising and crashing healthy prefills in a pool."""
+
+        def _make_decode(
+            *,
+            cls=CommonKVManager,
+            whole_heads: bool,
+            is_mla: bool = False,
+            pp_size: int = 1,
+        ) -> CommonKVManager:
+            manager = _construct_common_kv_manager(
+                self,
+                manager_cls=cls,
+                page_size=64,
+            )
+            manager.kv_args.engine_rank = 0
+            manager.kv_args.state_types = [StateType.DRAFT_RING, StateType.REQUEST_ROW]
+            manager.kv_args.draft_kv_ring_paged = True
+            manager.kv_args.draft_kv_ring_whole_heads = whole_heads
+            manager.attn_tp_size = 2
+            manager.pp_size = pp_size
+            manager.is_mla_backend = is_mla
+            manager.is_hybrid_mla_backend = False
+            return manager
+
+        def _prefill_response(
+            attn_tp_size: int,
+            *,
+            pp_size: int = 1,
+            cp_sharing: bool = False,
+        ) -> Mock:
+            info = PrefillServerInfo(
+                attn_tp_size=attn_tp_size,
+                attn_cp_size=1,
+                dp_size=1,
+                pp_size=pp_size,
+                page_size=64,
+                kv_cache_dtype="bfloat16",
+                follow_bootstrap_room=True,
+                enable_cp_tp_group_sharing=cp_sharing,
+            )
+            resp = Mock(status_code=200)
+            resp.json.return_value = dataclasses.asdict(info)
+            return resp
+
+        # Head-sharded TP2 decode on non-Mooncake backends rejects TP1 prefill
+        # by returning False, while continuing to accept a healthy TP2 prefill.
+        head_sharded_decode = _make_decode(whole_heads=False)
+        with patch(
+            "sglang.srt.disaggregation.common.conn.requests.get",
+            side_effect=lambda url, timeout=5: _prefill_response(
+                1 if "tp1-prefill" in url else 2
+            ),
+        ):
+            self.assertFalse(
+                head_sharded_decode.try_ensure_parallel_info("tp1-prefill:8998")
+            )
+            self.assertNotIn("tp1-prefill:8998", head_sharded_decode.prefill_info_table)
+            self.assertTrue(
+                head_sharded_decode.try_ensure_parallel_info("tp2-prefill:8998")
+            )
+            self.assertIn("tp2-prefill:8998", head_sharded_decode.prefill_info_table)
+
+        # Head-sharded TP2 Mooncake decode (non-MLA, PP=1) allows TP-up (TP1)
+        # for GPU head-slice gather, while rejecting TP-down (TP4) and
+        # ineligible layouts (MLA, PP>1) per peer without raising.
+        mooncake_decode = _make_decode(cls=MooncakeKVManager, whole_heads=False)
+        with patch(
+            "sglang.srt.disaggregation.common.conn.requests.get",
+            side_effect=lambda url, timeout=5: _prefill_response(
+                1 if "tp1-prefill" in url else 4
+            ),
+        ):
+            self.assertTrue(
+                mooncake_decode.try_ensure_parallel_info("tp1-prefill:8998")
+            )
+            self.assertIn("tp1-prefill:8998", mooncake_decode.prefill_info_table)
+            self.assertFalse(
+                mooncake_decode.try_ensure_parallel_info("tp4-prefill:8998")
+            )
+            self.assertNotIn("tp4-prefill:8998", mooncake_decode.prefill_info_table)
+
+        for kwargs, prefill_tp, prefill_pp, cp_sharing in (
+            ({"is_mla": True}, 1, 1, False),
+            ({"pp_size": 2}, 1, 1, False),
+            ({"pp_size": 1}, 1, 2, False),
+            ({}, 1, 1, True),
+        ):
+            with self.subTest(
+                kwargs=kwargs,
+                prefill_tp=prefill_tp,
+                prefill_pp=prefill_pp,
+                cp_sharing=cp_sharing,
+            ):
+                decode = _make_decode(
+                    cls=MooncakeKVManager, whole_heads=False, **kwargs
+                )
+                with patch(
+                    "sglang.srt.disaggregation.common.conn.requests.get",
+                    return_value=_prefill_response(
+                        prefill_tp, pp_size=prefill_pp, cp_sharing=cp_sharing
+                    ),
+                ):
+                    self.assertFalse(
+                        decode.try_ensure_parallel_info("tp1-prefill:8998")
+                    )
+
+        # Non-divisible TP-up sharded GQA (TP3 -> TP4) rejects per peer.
+        sharded_tp4 = _make_decode(cls=MooncakeKVManager, whole_heads=False)
+        sharded_tp4.attn_tp_size = 4
+        with patch(
+            "sglang.srt.disaggregation.common.conn.requests.get",
+            return_value=_prefill_response(3),
+        ):
+            self.assertFalse(sharded_tp4.try_ensure_parallel_info("tp3-prefill:8998"))
+
+        # Whole-head TP2 decode accepts divisible TP-up (TP1) and TP-down (TP4),
+        # while rejecting non-divisible TP3 per peer without raising.
+        replicated_decode = _make_decode(whole_heads=True)
+        with patch(
+            "sglang.srt.disaggregation.common.conn.requests.get",
+            side_effect=lambda url, timeout=5: _prefill_response(
+                1 if "tp1-prefill" in url else (3 if "tp3-prefill" in url else 4)
+            ),
+        ):
+            self.assertTrue(
+                replicated_decode.try_ensure_parallel_info("tp1-prefill:8998")
+            )
+            self.assertFalse(
+                replicated_decode.try_ensure_parallel_info("tp3-prefill:8998")
+            )
+            self.assertNotIn("tp3-prefill:8998", replicated_decode.prefill_info_table)
+            self.assertTrue(
+                replicated_decode.try_ensure_parallel_info("tp4-prefill:8998")
+            )
 
     def _publish_decode_registration(self, manager, dst_lens, layer_ids, dst_tp):
         manager.session_lock = threading.Lock()
@@ -2126,6 +2495,7 @@ class TestQwen4StateWire(unittest.TestCase):
             manager = self._qsa_compressed_manager(src_item_len=576)
             manager.aux_writer_tp = (manager.attn_tp_size, engine_rank)
             decode_info.dst_tp_rank = 0
+            decode_info.dst_state_dim_per_tensor = [[], [], [0] if paged else [], []]
             manager.kv_args = SimpleNamespace(
                 engine_rank=engine_rank,
                 state_types=state_types,
@@ -2133,7 +2503,7 @@ class TestQwen4StateWire(unittest.TestCase):
                 draft_kv_ring_whole_heads=paged,
                 state_data_ptrs=[[900], [950], [1000], [1100]],
                 state_item_lens=[[512], [4], [576], [4]],
-                state_dim_per_tensor=[[], [], [], []],
+                state_dim_per_tensor=[[], [], [0] if paged else [], []],
                 state_layer_ids=[[], [], [], []],
             )
             attach_mooncake_transport(
@@ -2152,6 +2522,452 @@ class TestQwen4StateWire(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual([kw["state_type"] for kw in manager.sent], expected)
             self.assertTrue(all(kw["force_flat"] for kw in manager.sent))
+
+    def test_replicated_paged_draft_ring_elects_one_writer_under_mixed_tp(self):
+        state_types = [StateType.DRAFT_RING, StateType.REQUEST_ROW]
+        req = SimpleNamespace(
+            room=42,
+            mooncake_session_id="session",
+            dst_state_indices=[[5, 6], [3]],
+        )
+        # CP4 / TP4 prefill -> TP2 decode: ranks 0 and 2 write BOTH the ring
+        # and the REQUEST_ROW floor; ranks 1 and 3 skip. Under CP-TP sharing,
+        # flipping enable_cp_tp_group_sharing=False simulates a concurrent
+        # draft_tp_context on the main thread: CP rank 2 must neither skip CP
+        # state nor drop decode rank 1's ring/floor.
+        decode_info = SimpleNamespace(
+            dst_attn_tp_size=2,
+            dst_tp_rank=0,
+            dst_state_data_ptrs=[[2000, 2100], [3000]],
+            dst_state_item_lens=[[256, 256], [4]],
+            dst_state_dim_per_tensor=[[0, 0], []],
+            dst_state_layer_ids=[[], []],
+        )
+        for cp_sharing in (False, True):
+            for rank, expected in (
+                (0, state_types),
+                (1, []),
+                (2, state_types),
+                (3, []),
+            ):
+                with self.subTest(cp_sharing=cp_sharing, rank=rank):
+                    manager = _construct_common_kv_manager(
+                        self,
+                        manager_cls=MooncakeKVManager,
+                        mode=DisaggregationMode.PREFILL,
+                        attn_tp_size=1 if cp_sharing else 4,
+                        attn_tp_rank=0 if cp_sharing else rank,
+                        attn_cp_size=4 if cp_sharing else 1,
+                        attn_cp_rank=rank if cp_sharing else 0,
+                        enable_cp_tp_group_sharing=cp_sharing,
+                    )
+                    manager.request_status = {42: KVPoll.Transferring}
+                    manager.sent = []
+                    manager._send_kvcache_generic = lambda **kw: (
+                        manager.sent.append(kw) or 0
+                    )
+                    manager.kv_args = SimpleNamespace(
+                        engine_rank=rank,
+                        state_types=state_types,
+                        state_data_ptrs=[[1000, 1100], [1200]],
+                        state_item_lens=[[256, 256], [4]],
+                        state_dim_per_tensor=[[0, 0], []],
+                        state_layer_ids=[[], []],
+                        draft_kv_ring_paged=True,
+                        draft_kv_ring_whole_heads=True,
+                    )
+                    attach_mooncake_transport(
+                        manager,
+                        engine_writes(Mock(return_value=0)),
+                        state=manager.kv_args.state_data_ptrs,
+                        peer_state=decode_info.dst_state_data_ptrs,
+                    )
+                    # Simulate a concurrent draft_tp_context clearing the flag.
+                    with get_context().override_server_args(
+                        enable_cp_tp_group_sharing=False,
+                    ):
+                        self.assertFalse(
+                            manager._should_skip_cp_replicated_state_transfer()
+                        )
+                        rc = MooncakeKVManager.maybe_send_extra(
+                            manager,
+                            req,
+                            [[1, 2], [7]],
+                            None,
+                            target_rank_registration_info=decode_info,
+                        )
+                    self.assertEqual(rc, 0)
+                    self.assertEqual(
+                        [kw["state_type"] for kw in manager.sent], expected
+                    )
+                    self.assertTrue(all(kw["force_flat"] for kw in manager.sent))
+
+        # CP-TP sharing + DSA cache layer split preserves real CP dims and
+        # per-rank aux_writer_tp even under a concurrent draft_tp_context.
+        layer_split_mgr = _construct_common_kv_manager(
+            self,
+            manager_cls=MooncakeKVManager,
+            mode=DisaggregationMode.PREFILL,
+            attn_tp_size=1,
+            attn_tp_rank=0,
+            attn_cp_size=4,
+            attn_cp_rank=2,
+            enable_cp_tp_group_sharing=True,
+            enable_dsa_cache_layer_split=True,
+        )
+        with get_context().override_server_args(
+            enable_cp_tp_group_sharing=False, enable_dsa_cache_layer_split=False
+        ):
+            self.assertEqual(layer_split_mgr._registered_attn_tp_cp(), ((4, 2), (4, 2)))
+            self.assertEqual(layer_split_mgr._resolve_aux_writer_tp(), (4, 2))
+            self.assertFalse(
+                layer_split_mgr._should_skip_cp_replicated_state_transfer()
+            )
+
+        # TP-up (TP2 prefill -> TP4 decode) with a replicated whole-head paged
+        # ring sends whole rows directly via zero-copy RDMA and must NOT trigger
+        # GPU head-slice gather even when _gathers_tp_up_state is True.
+        tp_up_decode_info = SimpleNamespace(
+            dst_attn_tp_size=4,
+            dst_tp_rank=0,
+            dst_state_data_ptrs=[[2000, 2100], [3000]],
+            dst_state_item_lens=[[256, 256], [4]],
+            dst_state_dim_per_tensor=[[0, 0], []],
+            dst_state_layer_ids=[[], []],
+        )
+        tp_up_manager = self._qsa_compressed_manager(src_item_len=256)
+        tp_up_manager._gathers_tp_up_state = True
+        tp_up_manager._send_state_head_slices = Mock(
+            side_effect=AssertionError("replicated whole-head ring must not gather")
+        )
+        tp_up_manager.attn_tp_size = 2
+        tp_up_manager.attn_tp_rank = 0
+        tp_up_manager.attn_cp_size = 1
+        tp_up_manager.attn_cp_rank = 0
+        tp_up_manager.kv_args = SimpleNamespace(
+            engine_rank=0,
+            state_types=state_types,
+            state_data_ptrs=[[1000, 1100], [1200]],
+            state_item_lens=[[256, 256], [4]],
+            state_dim_per_tensor=[[0, 0], []],
+            state_layer_ids=[[], []],
+            draft_kv_ring_paged=True,
+            draft_kv_ring_head_num=1,
+            draft_kv_ring_whole_heads=True,
+        )
+        attach_mooncake_transport(
+            tp_up_manager,
+            engine_writes(Mock(return_value=0)),
+            state=tp_up_manager.kv_args.state_data_ptrs,
+            peer_state=tp_up_decode_info.dst_state_data_ptrs,
+        )
+        with get_context().override_server_args(enable_cp_tp_group_sharing=False):
+            rc = MooncakeKVManager.maybe_send_extra(
+                tp_up_manager,
+                req,
+                [[1, 2], [7]],
+                None,
+                target_rank_registration_info=tp_up_decode_info,
+            )
+        self.assertEqual(rc, 0)
+        tp_up_manager._send_state_head_slices.assert_not_called()
+        self.assertEqual([kw["state_type"] for kw in tp_up_manager.sent], state_types)
+        self.assertTrue(all(kw["force_flat"] for kw in tp_up_manager.sent))
+
+        # Equal-TP whole-head <-> head-sharded contradictions must raise before
+        # any write.
+        for src_whole, dst_dims in ((True, [[1, 1], []]), (False, [[0, 0], []])):
+            with self.subTest(equal_tp_mismatch=src_whole):
+                mgr = self._qsa_compressed_manager(src_item_len=256)
+                mgr.attn_tp_size = 2
+                mgr.attn_tp_rank = 0
+                mgr.kv_args = SimpleNamespace(
+                    engine_rank=0,
+                    state_types=state_types,
+                    state_data_ptrs=[[1000, 1100], [1200]],
+                    state_item_lens=[[256, 256], [4]],
+                    state_dim_per_tensor=[[0, 0] if src_whole else [1, 1], []],
+                    state_layer_ids=[[], []],
+                    draft_kv_ring_paged=True,
+                    draft_kv_ring_whole_heads=src_whole,
+                )
+                mismatch_decode = SimpleNamespace(
+                    dst_attn_tp_size=2,
+                    dst_state_data_ptrs=[[2000, 2100], [3000]],
+                    dst_state_item_lens=[[256, 256], [4]],
+                    dst_state_dim_per_tensor=dst_dims,
+                    dst_state_layer_ids=[[], []],
+                )
+                attach_mooncake_transport(
+                    mgr,
+                    engine_writes(Mock(return_value=0)),
+                    state=mgr.kv_args.state_data_ptrs,
+                    peer_state=mismatch_decode.dst_state_data_ptrs,
+                )
+                with self.assertRaisesRegex(RuntimeError, "replication mismatch"):
+                    MooncakeKVManager.maybe_send_extra(
+                        mgr,
+                        req,
+                        [[1, 2], [7]],
+                        None,
+                        target_rank_registration_info=mismatch_decode,
+                    )
+                self.assertEqual(mgr.sent, [])
+
+        # Direct TP-up whole-head GQA (2 heads, stride 512) -> MQA decode
+        # (1 head, stride 256, dims [0, 0]) and head-sharded GQA -> MQA decode
+        # must both reject before GPU gather.
+        for src_whole, src_len, expected_err in (
+            (True, 512, "buffer layout mismatch"),
+            (False, 256, "replication mismatch"),
+        ):
+            with self.subTest(direct_tp_up_src_whole=src_whole):
+                gqa_tp_up = self._qsa_compressed_manager(src_item_len=src_len)
+                gqa_tp_up._gathers_tp_up_state = True
+                gqa_tp_up._send_state_head_slices = Mock(
+                    side_effect=AssertionError(
+                        "mismatched peer must not use GPU gather"
+                    )
+                )
+                gqa_tp_up.attn_tp_size = 1
+                gqa_tp_up.attn_tp_rank = 0
+                gqa_tp_up.kv_args = SimpleNamespace(
+                    engine_rank=0,
+                    state_types=state_types,
+                    state_data_ptrs=[[1000, 1100], [1200]],
+                    state_item_lens=[[src_len, src_len], [4]],
+                    state_dim_per_tensor=[[0, 0] if src_whole else [2, 2], []],
+                    state_layer_ids=[[], []],
+                    draft_kv_ring_paged=True,
+                    draft_kv_ring_head_num=2,
+                    draft_kv_ring_whole_heads=src_whole,
+                )
+                attach_mooncake_transport(
+                    gqa_tp_up,
+                    engine_writes(Mock(return_value=0)),
+                    state=gqa_tp_up.kv_args.state_data_ptrs,
+                    peer_state=decode_info.dst_state_data_ptrs,
+                )
+                with self.assertRaisesRegex(RuntimeError, expected_err):
+                    MooncakeKVManager.maybe_send_extra(
+                        gqa_tp_up,
+                        req,
+                        [[1, 2], [7]],
+                        None,
+                        target_rank_registration_info=decode_info,
+                    )
+                gqa_tp_up._send_state_head_slices.assert_not_called()
+                self.assertEqual(gqa_tp_up.sent, [])
+
+        # Direct hetero-TP send against a legacy decode (empty dims) rejects.
+        legacy_decode = SimpleNamespace(
+            dst_attn_tp_size=4,
+            dst_tp_rank=0,
+            dst_state_data_ptrs=[[2000, 2100], [3000]],
+            dst_state_item_lens=[[256, 256], [4]],
+            dst_state_dim_per_tensor=[[], []],
+            dst_state_layer_ids=[[], []],
+        )
+        legacy_mgr = self._qsa_compressed_manager(src_item_len=256)
+        legacy_mgr.attn_tp_size = 2
+        legacy_mgr.attn_tp_rank = 0
+        legacy_mgr.kv_args = SimpleNamespace(
+            engine_rank=0,
+            state_types=state_types,
+            state_data_ptrs=[[1000, 1100], [1200]],
+            state_item_lens=[[256, 256], [4]],
+            state_dim_per_tensor=[[0, 0], []],
+            state_layer_ids=[[], []],
+            draft_kv_ring_paged=True,
+            draft_kv_ring_whole_heads=True,
+        )
+        attach_mooncake_transport(
+            legacy_mgr,
+            engine_writes(Mock(return_value=0)),
+            state=legacy_mgr.kv_args.state_data_ptrs,
+            peer_state=legacy_decode.dst_state_data_ptrs,
+        )
+        with self.assertRaisesRegex(RuntimeError, "same attention TP size"):
+            MooncakeKVManager.maybe_send_extra(
+                legacy_mgr,
+                req,
+                [[1, 2], [7]],
+                None,
+                target_rank_registration_info=legacy_decode,
+            )
+        self.assertEqual(legacy_mgr.sent, [])
+
+        # Ring-window index-length mismatch returns REQUEST_LOCAL across
+        # replicated, equal-TP sharded, and unpaged rings without raising.
+        for case_name, paged, whole, src_tp, dst_tp, dst_dims in (
+            ("sharded_equal_tp", True, False, 2, 2, [[1, 1], []]),
+            ("unpaged_mla", False, False, 2, 2, [[], []]),
+        ):
+            with self.subTest(index_mismatch_case=case_name):
+                idx_mgr = self._qsa_compressed_manager(src_item_len=256)
+                idx_mgr.attn_tp_size = src_tp
+                idx_mgr.attn_tp_rank = 0
+                idx_mgr.kv_args = SimpleNamespace(
+                    engine_rank=0,
+                    state_types=state_types,
+                    state_data_ptrs=[[1000, 1100], [1200]],
+                    state_item_lens=[[256, 256], [4]],
+                    state_dim_per_tensor=[[], []],
+                    state_layer_ids=[[], []],
+                    draft_kv_ring_paged=paged,
+                    draft_kv_ring_whole_heads=whole,
+                )
+                idx_peer = SimpleNamespace(
+                    dst_attn_tp_size=dst_tp,
+                    dst_tp_rank=0,
+                    dst_state_data_ptrs=[[2000, 2100], [3000]],
+                    dst_state_item_lens=[[256, 256], [4]],
+                    dst_state_dim_per_tensor=dst_dims,
+                    dst_state_layer_ids=[[], []],
+                )
+                attach_mooncake_transport(
+                    idx_mgr,
+                    engine_writes(Mock(return_value=0)),
+                    state=idx_mgr.kv_args.state_data_ptrs,
+                    peer_state=idx_peer.dst_state_data_ptrs,
+                )
+                rc = MooncakeKVManager.maybe_send_extra(
+                    idx_mgr,
+                    req,
+                    [[1], [7]],
+                    None,
+                    target_rank_registration_info=idx_peer,
+                )
+                self.assertIs(rc, tp_up_gather.StateSendFailure.REQUEST_LOCAL)
+                self.assertEqual(idx_mgr.sent, [])
+
+        # Non-elected rank fails a ring-window row mismatch as REQUEST_LOCAL
+        # without killing its transfer worker or blacklisting the session.
+        non_elected = _construct_common_kv_manager(
+            self,
+            manager_cls=MooncakeKVManager,
+            mode=DisaggregationMode.PREFILL,
+            exchange_aux_item_lens=False,
+            attn_tp_size=4,
+            attn_tp_rank=1,
+        )
+        non_elected.request_status = {41: KVPoll.Transferring, 42: KVPoll.Transferring}
+        non_elected.sent = []
+        non_elected._send_kvcache_generic = lambda **kw: (
+            non_elected.sent.append(kw) or 0
+        )
+        non_elected.kv_args = SimpleNamespace(
+            engine_rank=1,
+            kv_data_ptrs=[],
+            aux_data_ptrs=[0x5000],
+            aux_item_lens=[8],
+            state_types=state_types,
+            state_data_ptrs=[[1000, 1100], [1200]],
+            state_item_lens=[[256, 256], [4]],
+            state_dim_per_tensor=[[0, 0], []],
+            state_layer_ids=[[], []],
+            draft_kv_ring_paged=True,
+            draft_kv_ring_whole_heads=True,
+        )
+        attach_mooncake_transport(
+            non_elected,
+            engine_writes(Mock(return_value=0)),
+            state=non_elected.kv_args.state_data_ptrs,
+            peer_state=decode_info.dst_state_data_ptrs,
+            sessions=("session",),
+        )
+        rc = MooncakeKVManager.maybe_send_extra(
+            non_elected,
+            req,
+            [[1], [7]],
+            None,
+            target_rank_registration_info=decode_info,
+        )
+        self.assertIs(rc, tp_up_gather.StateSendFailure.REQUEST_LOCAL)
+        self.assertEqual(non_elected.sent, [])
+
+        # Drive two rooms through transfer_worker on the non-elected rank:
+        # room 41 has a mismatched ring window and fails locally; room 42 still
+        # succeeds on the same live worker and session.
+        non_elected.enable_trace = False
+        non_elected.enable_staging = False
+        non_elected.enable_deferred_decode_kv_release = False
+        non_elected.session_lock = threading.Lock()
+        non_elected.session_failures = defaultdict(int)
+        non_elected.failed_sessions = set()
+        non_elected.failed_session_probes = {}
+        non_elected.state_layout_rejections = {}
+        non_elected.state_strides_validated = set()
+        non_elected._deferred_ack_poisoned_rooms = set()
+        non_elected._deferred_ack_targets = {}
+        non_elected.req_to_decode_prefix_len = {41: 0, 42: 0}
+        non_elected.transfer_infos = {
+            room: {
+                "session": TransferInfo(
+                    room=room,
+                    endpoint="127.0.0.1",
+                    dst_port=1000,
+                    mooncake_session_id="session",
+                    dst_kv_indices=np.array([], dtype=np.int32),
+                    dst_aux_index=5,
+                    dst_state_indices=[[5, 6], [3]],
+                    required_dst_info_num=1,
+                    is_dummy=False,
+                )
+            }
+            for room in (41, 42)
+        }
+        non_elected.decode_kv_args_table = {
+            "session": SimpleNamespace(
+                requires_dcp_relayout=False,
+                dst_tp_rank=0,
+                dst_attn_tp_size=2,
+                dst_aux_ptrs=[0x6000],
+                dst_aux_item_lens=None,
+                dst_state_data_ptrs=decode_info.dst_state_data_ptrs,
+                dst_state_item_lens=decode_info.dst_state_item_lens,
+                dst_state_dim_per_tensor=decode_info.dst_state_dim_per_tensor,
+                dst_state_layer_ids=decode_info.dst_state_layer_ids,
+            )
+        }
+        non_elected._send_multipart_locked = Mock()
+        queue = FastQueue()
+        for room, ring_indices in ((41, [1]), (42, [1, 2])):
+            queue.put(
+                TransferKVChunk(
+                    room=room,
+                    prefill_kv_indices=np.array([], dtype=np.int32),
+                    index_slice=slice(0, 0),
+                    is_last_chunk=True,
+                    prefill_aux_index=2,
+                    state_indices=[ring_indices, [7]],
+                )
+            )
+        queue.put(None)
+        with get_context().override_server_args(enable_unified_memory=False):
+            non_elected.transfer_worker(queue, executor=None)
+        self.assertEqual(non_elected.request_status[41], KVPoll.Failed)
+        self.assertEqual(non_elected.request_status[42], KVPoll.Success)
+        self.assertEqual(non_elected.failed_sessions, set())
+        self.assertEqual(non_elected.sent, [])
+
+        # Plain CP4 (no CP-TP sharing) skips CP-replicated state for CP rank > 0
+        # and sends for CP rank 0, using the flags captured at initialization.
+        for cp_rank, expected_skip in ((0, False), (2, True)):
+            with self.subTest(plain_cp_rank=cp_rank):
+                manager = _construct_common_kv_manager(
+                    self,
+                    manager_cls=MooncakeKVManager,
+                    mode=DisaggregationMode.PREFILL,
+                    attn_tp_size=1,
+                    attn_tp_rank=0,
+                    attn_cp_size=4,
+                    attn_cp_rank=cp_rank,
+                    enable_cp_tp_group_sharing=False,
+                )
+                self.assertIs(
+                    manager._should_skip_cp_replicated_state_transfer(), expected_skip
+                )
 
     def test_replicated_state_tp_policy(self):
         for src_tp, dst_tp, rank, expected in (
@@ -2399,6 +3215,85 @@ class TestMooncakeDSAReplicatedStateTransfer(unittest.TestCase):
                 )
                 self.assertEqual(calls, expected_pp if rank == 0 else [])
 
+        # Under CP-TP group sharing (attn_tp=1, attn_cp=4 -> decode TP=2),
+        # both DSA and DSA_TAIL elect the same CP writers {0, 2}.
+        expected_shared = [
+            call("decode", [(0x1040, 0x50C0, 64)]),
+            call("decode", [(0x3040, 0x7080, 16)]),
+        ]
+        for cp_rank in range(4):
+            with self.subTest(case="cp_tp_sharing", cp_rank=cp_rank):
+                mgr = _construct_common_kv_manager(
+                    self,
+                    manager_cls=MooncakeKVManager,
+                    mode=DisaggregationMode.PREFILL,
+                    attn_tp_size=1,
+                    attn_tp_rank=0,
+                    attn_cp_size=4,
+                    attn_cp_rank=cp_rank,
+                    enable_cp_tp_group_sharing=True,
+                )
+                mgr.is_mla_backend = False
+                mgr.is_hybrid_mla_backend = True
+                mgr.enable_custom_mem_pool = False
+                mgr.max_transfer_batch_indices = 0
+                mgr.state_strides_validated = set()
+                mgr.request_status = {42: KVPoll.Transferring}
+                mgr.kv_args = SimpleNamespace(
+                    engine_rank=cp_rank,
+                    state_types=[StateType.DSA, StateType.DSA_TAIL],
+                    state_data_ptrs=[[0x1000], [0x3000]],
+                    state_item_lens=[[64], [64]],
+                    state_dim_per_tensor=[[], []],
+                    state_layer_ids=[[], []],
+                    prefill_start_layer=0,
+                    prefill_end_layer=None,
+                )
+                writes = Mock(return_value=0)
+                attach_mooncake_transport(
+                    mgr,
+                    engine_writes(writes),
+                    state=[[0x1000], [0x3000]],
+                    peer_state=[[0x5000], [0x7000]],
+                    sessions=("decode",),
+                )
+                peer = SimpleNamespace(
+                    dst_tp_rank=0,
+                    dst_attn_tp_size=2,
+                    dst_state_data_ptrs=[[0x5000], [0x7000]],
+                    dst_state_item_lens=[[64], [64]],
+                    dst_state_dim_per_tensor=[[], []],
+                    dst_state_layer_ids=[[], []],
+                    requires_dcp_relayout=False,
+                )
+                req = SimpleNamespace(
+                    room=42,
+                    mooncake_session_id="decode",
+                    dst_state_indices=[[3], [2, 0, 1, 0, 0, 4]],
+                )
+                with (
+                    patch(
+                        "sglang.srt.disaggregation.mooncake.conn.get_parallel",
+                        return_value=SimpleNamespace(enable_kv_cache_sharding=False),
+                    ),
+                    patch(
+                        "sglang.srt.disaggregation.mooncake.conn.get_memory",
+                        return_value=SimpleNamespace(enable_unified_memory=False),
+                    ),
+                ):
+                    rc = MooncakeKVManager.maybe_send_extra(
+                        mgr,
+                        req,
+                        [[1], [1, 0, 1, 0, 0, 4]],
+                        None,
+                        target_rank_registration_info=peer,
+                    )
+                self.assertEqual(rc, 0)
+                self.assertEqual(
+                    writes.call_args_list,
+                    expected_shared if cp_rank in {0, 2} else [],
+                )
+
         for rank in range(4):
             with self.subTest(case="swa", rank=rank):
                 swa_slice = Mock(return_value=0)
@@ -2602,6 +3497,7 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
             prefill.kv_args.total_kv_head_num = 2 * total_heads
             prefill.kv_args.draft_kv_ring_paged = True
             prefill.kv_args.draft_kv_ring_head_num = total_heads // prefill_tp
+            prefill.kv_args.draft_kv_ring_whole_heads = prefill_tp == 1
         prefill._gathers_tp_up_state = True
         prefill._tp_up_scratch = None
         return prefill
@@ -5470,6 +6366,12 @@ def _construct_common_kv_manager(
     page_size=4,
     exchange_aux_item_lens=None,
     transfer_backend="mooncake",
+    attn_tp_size=1,
+    attn_tp_rank=0,
+    attn_cp_size=1,
+    attn_cp_rank=0,
+    enable_cp_tp_group_sharing=False,
+    enable_dsa_cache_layer_split=False,
 ):
     kv_args = SimpleNamespace(
         kv_cache_dtype_str="bfloat16",
@@ -5489,6 +6391,8 @@ def _construct_common_kv_manager(
         def __init__(self, args, disaggregation_mode, server_args):
             CommonKVManager.__init__(self, args, disaggregation_mode, server_args)
 
+    tp_size = attn_tp_size * attn_cp_size
+    tp_rank = attn_cp_rank * attn_tp_size + attn_tp_rank
     with (
         get_context().override_server_args(
             host="127.0.0.1",
@@ -5499,20 +6403,28 @@ def _construct_common_kv_manager(
             enable_kv_cache_sharding=False,
         ),
         get_parallel().override(
-            attn_tp_size=1,
-            attn_tp_rank=0,
-            attn_cp_size=1,
-            attn_cp_rank=0,
+            tp_size=tp_size,
+            tp_rank=tp_rank,
+            attn_tp_size=attn_tp_size,
+            attn_tp_rank=attn_tp_rank,
+            attn_cp_size=attn_cp_size,
+            attn_cp_rank=attn_cp_rank,
             attn_dcp_size=1,
             attn_dcp_rank=0,
             attn_dp_size=1,
             attn_dp_rank=0,
+            moe_ep_size=1,
+            moe_ep_rank=0,
+            moe_dp_size=1,
+            moe_tp_size=tp_size,
+            moe_tp_rank=tp_rank,
             dp_size=1,
             pp_size=1,
             pp_group=None,
             dist_init_addr=None,
             enable_kv_cache_sharding=False,
-            enable_cp_tp_group_sharing=False,
+            enable_cp_tp_group_sharing=enable_cp_tp_group_sharing,
+            enable_dsa_cache_layer_split=enable_dsa_cache_layer_split,
         ),
         patch(
             "sglang.srt.disaggregation.common.conn.get_local_ip_auto",
