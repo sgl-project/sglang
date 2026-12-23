@@ -1457,6 +1457,18 @@ void fused_qk_norm_rope_cpu(
     } else {
       pos_ptr = position_ids.data_ptr<int64_t>();
     }
+    const int64_t cache_rows = cos_sin_cache.size(0);
+    for (int64_t i = 0; i < num_tokens; ++i) {
+      TORCH_CHECK(
+          pos_ptr[i] >= 0 && pos_ptr[i] < cache_rows,
+          "position_ids[",
+          i,
+          "] = ",
+          pos_ptr[i],
+          " is out of range for cos_sin_cache with ",
+          cache_rows,
+          " rows");
+    }
     fused_qk_norm_rope_kernel_impl<scalar_t>(
         q.data_ptr<scalar_t>(),
         k.data_ptr<scalar_t>(),

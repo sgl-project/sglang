@@ -821,6 +821,36 @@ class TestFusedQKNorm:
         torch.testing.assert_close(q, ref_q, atol=atol, rtol=rtol)
         torch.testing.assert_close(k, ref_k, atol=atol, rtol=rtol)
 
+    @pytest.mark.parametrize(
+        "position_ids,num_cache_rows",
+        [([16, 0], 16), ([-1, 0], 16), ([0, 1], 0)],
+        ids=["past_end", "negative", "empty_cache"],
+    )
+    def test_fused_qk_norm_rope_rejects_out_of_range_position_ids(
+        self, position_ids, num_cache_rows
+    ):
+        batch_size = 2
+        num_head, num_head_kv, head_dim, rotary_dim = 4, 1, 16, 8
+        dtype = torch.bfloat16
+        q = torch.randn([batch_size, num_head * head_dim], dtype=dtype)
+        k = torch.randn([batch_size, num_head_kv * head_dim], dtype=dtype)
+        q_weight = torch.randn(head_dim, dtype=dtype)
+        k_weight = torch.randn(head_dim, dtype=dtype)
+        cos_sin_cache = torch.randn([num_cache_rows, rotary_dim], dtype=dtype)
+
+        with pytest.raises(RuntimeError, match="out of range"):
+            torch.ops.sgl_kernel.fused_qk_norm_rope_cpu(
+                q,
+                k,
+                q_weight,
+                k_weight,
+                eps,
+                False,
+                torch.tensor(position_ids, dtype=torch.int32),
+                cos_sin_cache,
+                rotary_dim,
+            )
+
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
