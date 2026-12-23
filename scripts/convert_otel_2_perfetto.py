@@ -261,7 +261,8 @@ def generate_perfetto_span_layout(engine_root_spans, slot_meta_data):
         )
 
     engine_root_spans = sorted(
-        engine_root_spans, key=lambda x: int(x["spans"][0]["startTimeUnixNano"])
+        (root for root in engine_root_spans if root["spans"]),
+        key=lambda x: int(x["spans"][0]["startTimeUnixNano"]),
     )
     graph = {}
     for root_span in engine_root_spans:
@@ -287,7 +288,7 @@ def __convert_to_perfetto_events(span):
         for event in span["events"]:
             attributes_dict = {
                 attr.get("key"): next(iter(attr.get("value", {}).values()), None)
-                for attr in event["attributes"]
+                for attr in (event.get("attributes") or ())
             }
             perfetto_event = {
                 "ph": "i",
