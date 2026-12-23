@@ -23,7 +23,7 @@ register_npu_ci(
 KIMI_K3_W4A8_32P_ENVS = {
     "SGLANG_SET_CPU_AFFINITY": "1",
     "SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS": "1",
-    "TRITON_CACHE_DIR": "/root/.cache/sglang/triton",
+    "TRITON_CACHE_DIR": "/tmp/triton_cache",
     "SGLANG_ENABLE_OVERLAP_PLAN_STREAM": "1",
     "SGLANG_ENABLE_SPEC_V2": "1",
     "SGLANG_RAGGED_VERIFY_MODE": "static",
