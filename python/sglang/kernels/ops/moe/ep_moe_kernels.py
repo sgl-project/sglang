@@ -562,9 +562,9 @@ def _silu_and_mul_post_quant_kernel_sail(
             inv_s = tl.reshape(1.0 / output_s, (N_GROUPS, 1))
             output_q_2d = tl.clamp(gate_up_2d * inv_s, fp8_min, fp8_max)
             if output_ptr.dtype.element_ty == tl.int8:
-                # float->int8 casts truncate; round to nearest first, as
-                # _per_token_quant_int8 does, to avoid a full biased step.
-                output_q_2d = libdevice.round(output_q_2d)
+                # float->int8 casts truncate; round to nearest even first to
+                # avoid a systematic half-step quantization bias.
+                output_q_2d = libdevice.rint(output_q_2d)
             output_q = tl.reshape(output_q_2d, (BLOCK_N,)).to(
                 output_ptr.dtype.element_ty
             )
@@ -658,10 +658,9 @@ def _silu_and_mul_post_quant_kernel_sail(
                     output_s = tl.exp2(tl.ceil(tl.log2(tl.abs(output_s))))
                 output_q = tl.clamp(gate_up / output_s, fp8_min, fp8_max)
                 if output_ptr.dtype.element_ty == tl.int8:
-                    # float->int8 casts truncate; round to nearest first, as
-                    # _per_token_quant_int8 does, to keep the error at half a
-                    # quantization step instead of a full biased step.
-                    output_q = libdevice.round(output_q)
+                    # float->int8 casts truncate; round to nearest even first to
+                    # keep the error unbiased within half a quantization step.
+                    output_q = libdevice.rint(output_q)
                 output_q = output_q.to(output_ptr.dtype.element_ty)
                 tl.store(
                     output_ptr_offs + token_index * stride_output_1,
@@ -2868,33 +2867,22 @@ def moe_ep_deepgemm_preprocess(
             group_size=block_k,
         )
         gateup_input_scale = gateup_input_scale.transpose(1, 2)
-    elif is_fp8:
-        hidden_states, scale = per_token_group_quant_fp8(hidden_states, block_k)
-        gateup_input_scale = torch.empty(
-            (gateup_input.size(0), gateup_input.size(1), scale.size(1)),
-            device=hidden_states.device,
-            dtype=scale.dtype,
-        )
-        fill_gateup_input_triton_kernel[(hidden_states.shape[0],)](
-            hidden_states,
-            scale,
-            gateup_input,
-            gateup_input_scale,
-            src2dst,
-            topk_ids,
-            top_k,
-            hidden_states.size(1),
-            scale.size(1),
-            m_max,
-            scale.stride(0),
-            scale.stride(1),
-            BLOCK_SIZE=1024,
-            IS_FP8=True,
-            SCALE_MN_MAJOR=False,
-        )
     else:
-        scale = None
-        gateup_input_scale = None
+        if is_fp8:
+            hidden_states, scale = per_token_group_quant_fp8(hidden_states, block_k)
+            scale_dim = scale.size(1)
+            gateup_input_scale = torch.empty(
+                (gateup_input.size(0), gateup_input.size(1), scale_dim),
+                device=hidden_states.device,
+                dtype=scale.dtype,
+            )
+            scale_strides = scale.stride()
+        else:
+            scale = None
+            gateup_input_scale = None
+            scale_dim = 0
+            scale_strides = (0, 0)
+
         fill_gateup_input_triton_kernel[(hidden_states.shape[0],)](
             hidden_states,
             scale,
@@ -2904,12 +2892,12 @@ def moe_ep_deepgemm_preprocess(
             topk_ids,
             top_k,
             hidden_states.size(1),
-            0,
+            scale_dim,
             m_max,
-            0,
-            0,
+            scale_strides[0],
+            scale_strides[1],
             BLOCK_SIZE=1024,
-            IS_FP8=False,
+            IS_FP8=is_fp8,
             SCALE_MN_MAJOR=False,
         )
 
