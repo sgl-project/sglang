@@ -16,6 +16,27 @@ PACKED_ROW_BYTES = 656
 
 
 @contextmanager
+def patch_sys_modules(modules):
+    """Install fake modules in ``sys.modules`` and restore only those keys.
+
+    ``mock.patch.dict(sys.modules, ...)`` clears and refills the whole dict on
+    exit, dropping every module imported inside the block. Re-importing those
+    modules can re-run one-time native registrations (e.g. torch's
+    ``_inductor_test`` TORCH_LIBRARY) and fail with duplicate registration.
+    """
+    previous = {name: sys.modules.get(name) for name in modules}
+    sys.modules.update(modules)
+    try:
+        yield
+    finally:
+        for name, module in previous.items():
+            if module is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = module
+
+
+@contextmanager
 def fp8_kv_manager(*, page_size=4, resident_rows=4, query_heads=1):
     """Construct the production buffers on CPU with local host storage and mock kernels."""
     budget = BudgetPlan(
@@ -72,7 +93,7 @@ def fp8_kv_manager(*, page_size=4, resident_rows=4, query_heads=1):
             fused_prepare_lim_metadata=Mock()
         ),
     }
-    with patch.dict(sys.modules, kernels):
+    with patch_sys_modules(kernels):
         package = "sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload"
         fp8 = import_module(f"{package}.fp8_kv_manager")
         fused_manager = import_module(f"{package}.fused_manager")

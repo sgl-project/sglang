@@ -2,12 +2,16 @@
 
 import sys
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 import pytest
 import torch
 
-from sglang.test.ascend.fp8_kv_fixtures import PACKED_ROW_BYTES, fp8_kv_manager
+from sglang.test.ascend.fp8_kv_fixtures import (
+    PACKED_ROW_BYTES,
+    fp8_kv_manager,
+    patch_sys_modules,
+)
 from sglang.test.ci.ci_register import register_npu_ci
 
 register_npu_ci(est_time=1, suite="extra-a-test-npu")
@@ -34,7 +38,7 @@ def test_fp8_lim_reuses_base_metadata_but_consumes_per_layer_scales():
             prepare_copy_sfa_metadata=prepare_metadata
         )
     }
-    with fp8_kv_manager(resident_rows=2) as manager, patch.dict(sys.modules, kernels):
+    with fp8_kv_manager(resident_rows=2) as manager, patch_sys_modules(kernels):
         batch, width, capacity = 2, 4, manager.budget.cache_tokens
         rows = batch * width
         adapter = manager.lim_adapter
@@ -169,7 +173,7 @@ def test_fp8_prefill_resets_only_the_current_layer_resident_extent():
             torch.arange(2),
             torch.ones(2, dtype=torch.bool),
         )
-        with patch.dict(sys.modules, modules):
+        with patch_sys_modules(modules):
             manager.offload_v2(
                 torch.zeros((2, 1, 512)),
                 torch.zeros((2, 1, 64)),
