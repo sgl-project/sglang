@@ -8,9 +8,7 @@
 // tightest board at 140 GiB and needs the cap on both cells plus a lower memory
 // fraction; the B200 / B300 / GB300 High-Throughput cells start without either.
 //
-// DP-Attention, DeepEP and MegaMoE are absent by design. DeepEP and MegaMoE have
-// never been enabled on this model; DP-Attention runs in the MI355X agentic recipe
-// (cookbook §3.6). EP is set equal to TP on every shape except MI355X.
+// Ascend Flash-1214 uses DP attention and DeepEP on a single node.
 
 export const config = {
   modelName: "DeepSeek-V4.1",
@@ -32,6 +30,7 @@ export const config = {
   quantizations: [
     { id: "fp4", label: "FP4" },
     { id: "w8a8", label: "W8A8" },
+    { id: "w4a8", label: "W4A8" },
   ],
   strategies: [
     { id: "low-latency", label: "Low-Latency" },
@@ -46,6 +45,7 @@ export const config = {
     "flash|fp4": "deepseek-ai/DeepSeek-V4.1-Flash",
     "flash-1017|fp4": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
     "flash-1214|fp4": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+    "flash-1214|w4a8": "Eco-Tech/DeepSeek-V4.1-Flash-1214-w4a8",
     "flash-1017|w8a8": "Eco-Tech/DeepSeek-V4.1-Flash-1017-w8a8",
   },
 
@@ -53,19 +53,26 @@ export const config = {
     HOST_IP:   { target: "command", label: "Bind host",         default: "0.0.0.0"         },
     PORT:      { target: "command", label: "Bind port",         default: "30000"           },
     HF_TOKEN:  { target: "command", label: "HF token (Docker)", default: "<your-hf-token>" },
-    A3_MODEL_PATH: { target: "command", label: "A3 model path", default: "/path/to/DeepSeek-V4.1-Flash-1017-w8a8", showWhen: (s) => s.hw === "a3" },
-    MODEL_PATH: { target: "command", label: "A5 model path", default: "/path/to/dsv4.1-1017", showWhen: (s) => s.hw === "a5" },
-    NODE0_IP: { target: "command", label: "A5 node IP", default: "127.0.0.1", showWhen: (s) => s.hw === "a5" },
-    NODE_RANK: { target: "command", label: "A5 node rank", default: "0", showWhen: (s) => s.hw === "a5" },
+    A3_MODEL_PATH: { target: "command", label: "A3 model path", default: "/path/to/DeepSeek-V4.1-Flash-1017-w8a8", showWhen: (s) => s.hw === "a3" && s.variant === "flash-1017" },
+    MODEL_PATH: { target: "command", label: "A5 model path", default: "/path/to/dsv4.1-1017", showWhen: (s) => s.hw === "a5" && s.variant === "flash-1017" },
+    A3_1214_MODEL_PATH: { target: "command", label: "A3 ModelSlim path", default: "/path/to/DeepSeek-V4.1-Flash-1214-w4a8", showWhen: (s) => s.hw === "a3" && s.variant === "flash-1214" },
+    A5_1214_MODEL_PATH: { target: "command", label: "A5 model path", default: "/path/to/DeepSeek-V4.1-Flash-1214", showWhen: (s) => s.hw === "a5" && s.variant === "flash-1214" },
+    NODE0_IP: { target: "command", label: "A5 node IP", default: "127.0.0.1", showWhen: (s) => s.hw === "a5" && s.variant === "flash-1017" },
+    NODE_RANK: { target: "command", label: "A5 node rank", default: "0", showWhen: (s) => s.hw === "a5" && s.variant === "flash-1017" },
     HCCL_INTERFACE: { target: "command", label: "A5 HCCL interface", default: "lo", showWhen: (s) => s.hw === "a5" },
     GLOO_INTERFACE: { target: "command", label: "A5 GLOO interface", default: "lo", showWhen: (s) => s.hw === "a5" },
     CURL_HOST: { target: "curl",    label: "Server host",       default: "localhost"       },
     CURL_PORT: { target: "curl",    label: "Server port",       default: "30000"           },
   },
 
-  curl: (sel) => `curl http://{{CURL_HOST}}:${sel.hw === "a3" ? "8001" : "{{CURL_PORT}}"}/v1/chat/completions \\
+  curl: (sel) => {
+    const ascend1214 = (sel.hw === "a3" || sel.hw === "a5") && sel.variant === "flash-1214";
+    const port = ascend1214 || sel.hw === "a3" ? "8001" : "{{CURL_PORT}}";
+    const model = ascend1214 || sel.hw === "a5" ? "dsv41" : sel.hw === "a3" ? "{{A3_MODEL_PATH}}" : "{{MODEL_NAME}}";
+    return `curl http://{{CURL_HOST}}:${port}/v1/chat/completions \\
 -H 'Content-Type: application/json' \\
--d '{ "model": "${sel.hw === "a5" ? "dsv41" : sel.hw === "a3" ? "{{A3_MODEL_PATH}}" : "{{MODEL_NAME}}"}", "messages": [{"role":"user","content":"Hello"}] }'`,
+-d '{ "model": "${model}", "messages": [{"role":"user","content":"Hello"}] }'`;
+  },
 
   dockerImages: {
     h200:  "lmsysorg/sglang:latest",
@@ -80,8 +87,7 @@ export const config = {
 
   dockerHostNetworkWhen: (sel) => sel.hw === "vera-rubin",
 
-  // Initialize the Ascend environment before launching on A5.
-  pythonSetupCommand: (sel) => sel.hw === "a5"
+  pythonSetupCommand: (sel) => sel.hw === "a5" || (sel.hw === "a3" && sel.variant === "flash-1214")
     ? `source /usr/local/Ascend/ascend-toolkit/latest/set_env.sh &&
 source /usr/local/Ascend/nnal/atb/set_env.sh &&
 if [[ -f /usr/local/memfabric_hybrid/set_env.sh ]]; then source /usr/local/memfabric_hybrid/set_env.sh; fi`
@@ -1081,6 +1087,158 @@ if [[ -f /usr/local/memfabric_hybrid/set_env.sh ]]; then source /usr/local/memfa
         "--deepep-mode auto",
         "--enable-metrics",
         "--cuda-graph-bs-decode 1 2 4 8 16 25",
+      ],
+    },
+    // ---------- Ascend A3: Flash-1214, single node, TP16 + attention DP16. ----------
+    {
+      match: { hw: "a3", variant: "flash-1214", quant: "w4a8", strategy: "balanced", nodes: "single" },
+      nnodes: 1,
+      verified: true,
+      verificationStatus: "verified",
+      env: [
+        "CANN_OP_BUILDER_NO_FPRINT_CACHE=1",
+        "PYTORCH_NPU_ALLOC_CONF=expandable_segments:True",
+        "STREAMS_PER_DEVICE=32",
+        "SGLANG_SET_CPU_AFFINITY=1",
+        "TASK_QUEUE_ENABLE=1",
+        "INF_NAN_MODE_FORCE_DISABLE=1",
+        "HCCL_BUFFSIZE=128",
+        "DEEPEP_HCCL_BUFFSIZE=2048",
+        "HCCL_IF_BASE_PORT=49000",
+        "HCCL_SOCKET_IFNAME=lo",
+        "GLOO_SOCKET_IFNAME=lo",
+        "DEEPEP_NORMAL_COMBINE_ENABLE_LONG_SEQ=1",
+        "DEEPEP_NORMAL_LONG_SEQ_ROUND=16",
+        "DEEPEP_NORMAL_LONG_SEQ_PER_ROUND_TOKENS=2048",
+        "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=100",
+        "SGLANG_OPT_USE_OVERLAP_STORE_CACHE=False",
+        "SGLANG_DSV4_FP4_EXPERTS=True",
+        "SGLANG_OPT_FUSE_WQA_WKV=0",
+        "SGLANG_OPT_BF16_FP32_GEMM_ALGO=torch",
+        "SGLANG_OPT_USE_FUSED_HASH_TOPK=False",
+        "SGLANG_OPT_USE_TILELANG_MHC_PRE=False",
+        "SGLANG_OPT_DEEPGEMM_HC_PRENORM=False",
+        "SGLANG_OPT_USE_TILELANG_MHC_POST=False",
+        "SGLANG_OPT_FP8_WO_A_GEMM=False",
+        "SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1",
+        "SGLANG_DSV4_GRAPH_MAX_SEQ=131072",
+        "SGLANG_DEFAULT_THINKING=1",
+        "SGLANG_DSV4_REASONING_EFFORT=max",
+        "SGLANG_DSV4_NATIVE_ATTN=0",
+        "SGLANG_SHALLOW_FUSED_ROPE_FQ4=0",
+        "SGLANG_COMPRESSOR_PREFILL_USE_TRITON=1",
+        "SGLANG_COMPRESSOR_DECODE_USE_TRITON=1",
+        "SGLANG_RAGGED_VERIFY_MODE=static",
+        "SGLANG_DSPARK_NVLINK_VOCAB_GATHER=0",
+      ],
+      flags: [
+        "--model-path {{A3_1214_MODEL_PATH}}",
+        "--served-model-name dsv41",
+        "--page-size 128",
+        "--tp-size 16",
+        "--trust-remote-code",
+        "--attention-backend dsv4",
+        "--device npu",
+        "--watchdog-timeout 9000",
+        "--host 127.0.0.1",
+        "--port 8001",
+        "--mem-fraction-static 0.84",
+        "--max-running-requests 128",
+        "--chunked-prefill-size 16384",
+        "--max-prefill-tokens 16384",
+        "--kv-cache-dtype auto",
+        "--enable-dp-lm-head",
+        "--cuda-graph-bs-decode 1 2 3 4 5 6 7 8",
+        "--attn-dp-size 16",
+        "--moe-a2a-backend deepep",
+        "--deepep-mode auto",
+        "--reasoning-parser deepseek-v4",
+        "--language-model-only",
+        `--json-model-override-args '{"architectures": ["DeepseekV4ForCausalLM"], "quantization_config": null}'`,
+        "--speculative-algorithm DSPARK",
+        "--speculative-draft-model-path {{A3_1214_MODEL_PATH}}",
+        "--speculative-draft-model-quantization modelslim",
+        "--speculative-draft-attention-backend ascend",
+        "--speculative-num-draft-tokens 6",
+        "--speculative-dspark-block-size 5",
+      ],
+    },
+    // ---------- Ascend A5: Flash-1214, single node, TP8 + attention DP8. ----------
+    {
+      match: { hw: "a5", variant: "flash-1214", quant: "fp4", strategy: "balanced", nodes: "single" },
+      nnodes: 1,
+      verified: true,
+      verificationStatus: "verified",
+      env: [
+        "HCCL_CONNECT_TIMEOUT=300",
+        "HCCL_EXEC_TIMEOUT=68",
+        "HCCL_OP_EXPANSION_MODE=AIV",
+        "ACL_DEVICE_SYNC_TIMEOUT=60",
+        "PYTORCH_NPU_ALLOC_CONF=expandable_segments:True",
+        "STREAMS_PER_DEVICE=32",
+        "HCCL_SOCKET_IFNAME={{HCCL_INTERFACE}}",
+        "GLOO_SOCKET_IFNAME={{GLOO_INTERFACE}}",
+        "SGLANG_SET_CPU_AFFINITY=1",
+        "TASK_QUEUE_ENABLE=1",
+        "INF_NAN_MODE_FORCE_DISABLE=1",
+        "SGLANG_DEFAULT_THINKING=1",
+        "HCCL_BUFFSIZE=400",
+        "DEEPEP_HCCL_BUFFSIZE=1800",
+        "SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1",
+        "SGLANG_ENABLE_SPEC_V2=1",
+        "SGLANG_RAGGED_VERIFY_MODE=static",
+        "SGLANG_DSPARK_FAST_KERNEL=0",
+        "DEEPEP_NORMAL_COMBINE_ENABLE_LONG_SEQ=1",
+        "DEEPEP_NORMAL_LONG_SEQ_ROUND=16",
+        "DEEPEP_NORMAL_LONG_SEQ_PER_ROUND_TOKENS=2048",
+        "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=150",
+        "SGLANG_OPT_USE_OVERLAP_STORE_CACHE=False",
+        "FORCE_DRAFT_MODEL_NON_QUANT=1",
+        "SGLANG_DSV4_FP4_EXPERTS=True",
+        "SGLANG_OPT_FUSE_WQA_WKV=0",
+        "SGLANG_OPT_BF16_FP32_GEMM_ALGO=torch",
+        "SGLANG_OPT_USE_FUSED_HASH_TOPK=False",
+        "SGLANG_OPT_USE_TILELANG_MHC_PRE=False",
+        "SGLANG_OPT_DEEPGEMM_HC_PRENORM=False",
+        "SGLANG_OPT_USE_TILELANG_MHC_POST=False",
+        "SGLANG_OPT_FP8_WO_A_GEMM=False",
+        "SGLANG_DSV4_NATIVE_ATTN=0",
+        "SGLANG_SHALLOW_FUSED_ROPE_FQ4=0",
+        "SGLANG_COMPRESSOR_PREFILL_USE_TRITON=1",
+        "SGLANG_COMPRESSOR_DECODE_USE_TRITON=1",
+        "SGLANG_OPT_USE_HC_TRITON=0",
+        "SGLANG_OPT_USE_HC_TILELANG=0",
+        "SGLANG_DSV4_GRAPH_MAX_SEQ=131072",
+      ],
+      flags: [
+        "--model-path {{A5_1214_MODEL_PATH}}",
+        "--served-model-name dsv41",
+        "--host 127.0.0.1",
+        "--port 8001",
+        "--tp-size 8",
+        "--page-size 128",
+        "--trust-remote-code",
+        "--device npu",
+        "--attention-backend dsv4",
+        "--attn-dp-size 8",
+        "--enable-dp-lm-head",
+        "--watchdog-timeout 9000",
+        "--max-running-requests 64",
+        "--mem-fraction-static 0.82",
+        "--max-prefill-tokens 131072",
+        "--chunked-prefill-size 65536",
+        "--kv-cache-dtype auto",
+        `--json-model-override-args '{"architectures": ["DeepseekV4ForCausalLM"]}'`,
+        "--reasoning-parser deepseek-v4",
+        "--language-model-only",
+        "--moe-a2a-backend deepep",
+        "--deepep-mode auto",
+        "--enable-metrics",
+        "--speculative-algorithm DSPARK",
+        "--speculative-draft-attention-backend ascend",
+        "--speculative-num-draft-tokens 6",
+        "--speculative-dspark-block-size 5",
+        "--cuda-graph-bs-decode 1 2 4 8 10 16 24",
       ],
     },
   ],

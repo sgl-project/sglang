@@ -136,26 +136,24 @@ def test_pool_cpu_backup_keeps_partial_page():
     torch.testing.assert_close(dst, src, rtol=0, atol=0)
 
 
-def _page_table_ref(req_to_token, req_pool_indices, seq_lens, dcp_world=1, dcp_rank=0):
-    span = PAGE * dcp_world
+def _page_table_ref(req_to_token, req_pool_indices, seq_lens):
     indptr, indices, last = [0], [], []
     for rp, seq in zip(req_pool_indices.tolist(), seq_lens.tolist()):
-        seq = max((max(seq, 0) + dcp_world - 1 - dcp_rank) // dcp_world, 1)
+        seq = max(seq, 1)
         n = -(-seq // PAGE)
-        indices += (req_to_token[rp, torch.arange(n) * span] // span).tolist()
+        indices += (req_to_token[rp, torch.arange(n) * PAGE] // PAGE).tolist()
         indptr.append(indptr[-1] + n)
         last.append(seq - (n - 1) * PAGE)
     return indptr, indices, last
 
 
-def _make_req_to_token(num_reqs, max_tokens, span=PAGE):
-    """Each request's ids fill whole pages of ``span`` ids (PAGE * DCP world)."""
+def _make_req_to_token(num_reqs, max_tokens):
     req_to_token = torch.zeros((num_reqs, max_tokens), dtype=torch.int32)
-    pages = torch.randperm(NUM_PAGES * 8 - 1)[: num_reqs * (max_tokens // span)] + 1
+    pages = torch.randperm(NUM_PAGES * 8 - 1)[: num_reqs * (max_tokens // PAGE)] + 1
     pages = pages.view(num_reqs, -1)
-    slots = torch.arange(span, dtype=torch.int32)
+    slots = torch.arange(PAGE, dtype=torch.int32)
     for r in range(num_reqs):
-        req_to_token[r] = (pages[r, :, None] * span + slots).reshape(-1).int()
+        req_to_token[r] = (pages[r, :, None] * PAGE + slots).reshape(-1).int()
     return req_to_token.to(DEVICE)
 
 
@@ -224,55 +222,6 @@ def test_page_table_cuda_graph_replay():
     assert last_page_len[:bs].tolist() == last
 
 
-@pytest.mark.parametrize("dcp_rank", [0, 1])
-@pytest.mark.parametrize("seq_lens", [[1], [2, 128, 129], [0, 1, 257, 2047, 2048]])
-def test_page_table_dcp_covers_rank_shard(seq_lens, dcp_rank):
-    dcp_world = 2
-    num_reqs, max_tokens = 8, 2048
-    req_to_token = _make_req_to_token(num_reqs, max_tokens, span=PAGE * dcp_world)
-    bs = len(seq_lens)
-    req_pool_indices = torch.randperm(num_reqs)[:bs].to(DEVICE)
-    seq = torch.tensor(seq_lens, dtype=torch.int64, device=DEVICE)
-    kv_indptr, kv_indices, last_page_len = _page_table_buffers(num_reqs, max_tokens)
-
-    build_mla_page_table(
-        req_to_token,
-        req_pool_indices,
-        seq,
-        PAGE,
-        kv_indptr,
-        kv_indices,
-        last_page_len,
-        dcp_world_size=dcp_world,
-        dcp_rank=dcp_rank,
-    )
-
-    indptr, indices, last = _page_table_ref(
-        req_to_token.cpu(), req_pool_indices, seq, dcp_world, dcp_rank
-    )
-    assert kv_indptr[: bs + 1].tolist() == indptr
-    assert kv_indices[: indptr[-1]].tolist() == indices
-    assert last_page_len[:bs].tolist() == last
-
-
-@pytest.mark.parametrize("dcp_rank", [0, 1])
-def test_seg_write_dcp_keeps_owned_rows(dcp_rank):
-    """Widened ids: a rank stores only the ids it owns, at id // DCP world."""
-    dcp_world = 2
-    locs = [0, 4, 5, 70, 191, 640, 1000, 2047, 3000, 4095]
-    loc = torch.tensor(locs, dtype=torch.int64, device=DEVICE)
-    nope, rope = _rows(len(locs))
-    out, ref = _empty_pool(), _empty_pool()
-
-    seg_set_mla_kv_buffer(
-        out, loc, nope, rope, PAGE, dcp_world_size=dcp_world, dcp_rank=dcp_rank
-    )
-    owned = (loc != 0) & (loc % dcp_world == dcp_rank)
-    _seg_ref_write(ref, loc[owned] // dcp_world, nope[owned], rope[owned])
-
-    torch.testing.assert_close(out, ref, rtol=0, atol=0)
-
-
 @pytest.mark.parametrize("tokens,heads", [(1, 16), (5, 128), (0, 64)])
 def test_quant_pad_q_static_scale(tokens, heads):
     q = torch.randn((tokens, heads, DIM), dtype=torch.bfloat16, device=DEVICE) * 4
@@ -329,17 +278,15 @@ def _startup_guard(
         mock.patch.object(memory_pool, "get_disagg", lambda: disagg),
         mock.patch.object(memory_pool, "get_parallel", lambda: parallel),
     ):
-        pool = memory_pool.MLATokenToKVPool(
-            size=PAGE,
-            page_size=PAGE,
+        return memory_pool.want_mla_seg_page_layout(
+            memory_pool.MLATokenToKVPool,
             dtype=torch.float8_e4m3fn,
+            page_size=PAGE,
             kv_lora_rank=NOPE,
             qk_rope_head_dim=ROPE,
-            layer_num=1,
-            device="cpu",
-            enable_memory_saver=False,
+            use_dsa=False,
+            kv_cache_dim=DIM,
         )
-        return pool.mla_seg_page_layout
 
 
 def test_startup_guard_accepts_aiter():
@@ -351,8 +298,8 @@ def test_other_decode_backends_keep_token_rows(decode_backend):
     assert _startup_guard(decode_backend=decode_backend) is False
 
 
-def test_dcp_asm_uses_seg_pages():
-    assert _startup_guard(dcp=True) is True
+def test_dcp_asm_keeps_token_rows():
+    assert _startup_guard(dcp=True) is False
 
 
 @pytest.mark.parametrize(

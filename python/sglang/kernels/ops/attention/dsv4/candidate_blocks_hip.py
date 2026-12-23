@@ -140,7 +140,7 @@ def topk_transform_paged_hip(
     page_size: int,
     raw_indices: Optional[torch.Tensor],
 ) -> None:
-    """topk_transform_paged (rows unordered) on the top-k v2 kernel, or from MIN_ROWS rows on
+    """topk_transform_paged_v2 (rows unordered) on the top-k v2 kernel, or from MIN_ROWS rows on
     aiter's stable one-block radix top-k (SGLANG_HIP_DSV41_RADIX_TOPK): the same index set a
     row (both keep the smallest indices among ties), in another order."""
     assert scores.stride(0) % 4 == 0, "top-k v2 needs 16-byte aligned score rows"
@@ -172,7 +172,7 @@ def topk_transform_paged_sorted(
     page_size: int,
     raw_indices: Optional[torch.Tensor],
 ) -> None:
-    """topk_transform_paged with every row sorted ascending by position in the AOT
+    """topk_transform_paged_aot with every row sorted ascending by position in the AOT
     kernel's epilogue, -1 padding last."""
     torch.ops.sgl_kernel.deepseek_v4_topk_transform_512(
         scores, seq_lens, page_table, page_indices, page_size, raw_indices, True
