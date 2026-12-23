@@ -10,14 +10,14 @@ from unittest.mock import patch
 import torch
 from msgspec.structs import replace
 
-from sglang.kernels.plugin_kernels.nvidia import spec as registry
+from sglang.kernels.plugin_kernels.megakernel import spec as registry
 from sglang.srt.kernel_plugins.nvidia import (
     binding,
     dspark_runtime_binding,
     kimi_k31_dflash_binding,
 )
 from sglang.srt.kernel_plugins.nvidia.binding import MegakernelBinding
-from sglang.srt.runtime_context import get_parallel, publish, reset_context
+from sglang.srt.runtime_context import SpawnRanks, get_parallel, publish, reset_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -57,7 +57,7 @@ def install(
     lm, hooks = Lm(), [] if hooks is None else hooks
     gpu = SimpleNamespace(multi_processor_count=160)
     with (
-        patch.object(binding, "device_isa", return_value=ISA),
+        patch.object(binding, "get_device_target", return_value=ISA),
         patch.object(binding, "deadline_s", return_value=30.0),
         patch.object(
             binding,
@@ -98,7 +98,9 @@ class TestMegakernelRuntime(CustomTestCase):
         self.addCleanup(finish_patch.stop)
 
     def _install_spec(self, spec, **kw):
-        with patch.object(binding, "find_spec", return_value=(spec, "")):
+        with patch.object(
+            binding, "find_spec_with_path", return_value=(spec, "_fakes:SPEC", "")
+        ):
             return install(**kw)
 
     def test_covered_steps_run_the_megakernel_and_others_the_forward(self):
@@ -179,6 +181,20 @@ class TestMegakernelRuntime(CustomTestCase):
         small_gpu = replace(SPEC, requires=replace(SPEC.requires, resident_blocks=161))
         with self.assertRaisesRegex(ValueError, "persistent grids need 161"):
             self._install_spec(small_gpu)
+
+    def test_worker_residency_checks_the_assigned_gpu(self):
+        publish(
+            server_args(enable_nvidia_megakernel=True),
+            role="test",
+            ranks=SpawnRanks(world_rank=0, gpu_id=3),
+        )
+        spec = replace(SPEC, requires=replace(SPEC.requires, resident_blocks=161))
+        gpu = SimpleNamespace(multi_processor_count=160)
+        with patch.object(
+            torch.cuda, "get_device_properties", return_value=gpu
+        ) as props:
+            self.assertIn("160 SMs", binding._residency_reasons(spec)[0])
+        props.assert_called_once_with(3)
 
     def test_each_architecture_gets_its_registered_binding(self):
         with patch.dict(binding._BINDINGS, {ARCH: OtherBinding}):

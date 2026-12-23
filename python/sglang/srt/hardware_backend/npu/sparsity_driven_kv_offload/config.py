@@ -8,6 +8,7 @@ import torch
 
 from sglang.srt.configs.model_config import (
     dsa_layer_skips_topk,
+    get_dsa_config,
     get_dsa_index_head_dim,
     get_dsa_index_topk,
     is_deepseek_dsa,
@@ -105,6 +106,13 @@ def is_fused_sparse_kv_offload_enabled(
         # Prefill publishes full KV pages to the decode worker.
         _require_sparse_kv_request_limit()
         return False
+    dsa_config = get_dsa_config(model_config.hf_config)
+    if getattr(dsa_config, "index_init_tokens", 0) or getattr(
+        dsa_config, "index_local_tokens", 0
+    ):
+        raise ValueError(
+            "Fused sparse KV offload does not support index_init_tokens or index_local_tokens."
+        )
     if disagg.enable_pd_role_switch:
         raise ValueError("Fused sparse KV offload does not support PD role switching.")
     parallel = get_parallel()
@@ -189,34 +197,57 @@ def get_sparsity_driven_kv_offload_cell_size(
     use_mla_backend: bool,
     num_layers: int,
     element_size: int,
+    kv_cache_dtype: torch.dtype | None = None,
     start_layer: int = 0,
     is_draft_worker: bool = False,
 ) -> Optional[int]:
-    if (
-        get_sparse_kv_offload_mode(
-            model_config=model_config,
-            use_mla_backend=use_mla_backend,
-            is_draft_worker=is_draft_worker,
-        )
-        is None
-    ):
+    mode = get_sparse_kv_offload_mode(
+        model_config=model_config,
+        use_mla_backend=use_mla_backend,
+        is_draft_worker=is_draft_worker,
+    )
+    if mode is None:
         return None
 
     index_head_dim = get_sparsity_driven_kv_offload_index_head_dim(
         model_config=model_config
     )
+    num_indexer_layers = get_sparsity_driven_kv_offload_indexer_layer_count(
+        model_config=model_config,
+        num_layers=num_layers,
+        start_layer=start_layer,
+        is_draft_worker=is_draft_worker,
+        kv_cache_dtype=kv_cache_dtype,
+    )
+    indexer_row_bytes = index_head_dim * element_size
+    if mode == "fused" and kv_cache_dtype == torch.float8_e4m3fn:
+        indexer_row_bytes += torch.float32.itemsize
+    return indexer_row_bytes * num_indexer_layers
+
+
+def get_sparsity_driven_kv_offload_indexer_layer_count(
+    *,
+    model_config: ModelConfig,
+    num_layers: int,
+    start_layer: int = 0,
+    is_draft_worker: bool = False,
+    kv_cache_dtype: torch.dtype | None = None,
+) -> int:
+    """Return the physical Indexer-K owner count for sparse pool sizing."""
     from sglang.srt.mem_cache.kv_cache_configurator import (
         _should_elide_dsa_index_k,
     )
 
-    if _should_elide_dsa_index_k(is_draft_worker=is_draft_worker):
+    if _should_elide_dsa_index_k(
+        is_draft_worker=is_draft_worker, kv_cache_dtype=kv_cache_dtype
+    ):
         num_indexer_layers = sum(
             not dsa_layer_skips_topk(model_config.hf_config, layer_id)
             for layer_id in range(start_layer, start_layer + num_layers)
         )
     else:
         num_indexer_layers = num_layers
-    return index_head_dim * num_indexer_layers * element_size
+    return num_indexer_layers
 
 
 def build_sparse_kv_budget_options(
@@ -227,6 +258,25 @@ def build_sparse_kv_budget_options(
     attn_dp_size: int,
 ) -> dict[str, Any]:
     """Resolve the initial sparse budget inputs for this worker."""
+    if kv_dtype == torch.float8_e4m3fn:
+        if get_parallel().attn_cp_size > 1:
+            raise ValueError(
+                "Fused FP8 sparse KV offload does not support prefill context parallelism."
+            )
+        from sglang.kernels.ops.quantization.dsa_quant_k_cache import (
+            fp8_ds_mla_row_width,
+        )
+
+        kv_bytes_per_token = fp8_ds_mla_row_width(
+            model_config.kv_lora_rank, model_config.qk_rope_head_dim
+        )
+    else:
+        kv_bytes_per_token = (
+            MLA_KV_HEAD_NUM
+            * (model_config.kv_lora_rank + model_config.qk_rope_head_dim)
+            * kv_dtype.itemsize
+        )
+
     return dict(
         model_config=model_config,
         attn_dp_size=attn_dp_size,
@@ -234,9 +284,7 @@ def build_sparse_kv_budget_options(
         top_k=get_sparsity_driven_kv_offload_sparse_context_len(
             model_config=model_config
         ),
-        kv_bytes_per_token=MLA_KV_HEAD_NUM
-        * (model_config.kv_lora_rank + model_config.qk_rope_head_dim)
-        * torch._utils._element_size(kv_dtype),
+        kv_bytes_per_token=kv_bytes_per_token,
         num_layers=num_layers,
         kv_dtype=kv_dtype,
     )
@@ -286,8 +334,12 @@ def get_sparse_kv_budget(
         prefill_rows = schedule.prefill_max_requests or 1
 
     query_heads = model_config.num_attention_heads // get_parallel().attn_tp_size
-    # Native SFA accepts 1..64 or 128 query heads per KV head.
-    copy_sfa_query_heads = 128 if 64 < query_heads < 128 else query_heads
+    if kv_dtype == torch.float8_e4m3fn:
+        # FP8 CopySFA accepts powers of two from 8 to 128.
+        copy_sfa_query_heads = max(8, 1 << (query_heads - 1).bit_length())
+    else:
+        # BF16 CopySFA accepts 1..64 or 128 query heads per KV head.
+        copy_sfa_query_heads = 128 if 64 < query_heads < 128 else query_heads
     return resolve_sparse_kv_budget(
         model_config=model_config,
         page_size=page_size,

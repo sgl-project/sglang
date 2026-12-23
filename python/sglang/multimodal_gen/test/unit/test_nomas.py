@@ -32,11 +32,7 @@ from sglang.multimodal_gen.runtime.layers.quantization.fp8 import (
     Fp8Config,
     _quantize_block_fp8_activation,
 )
-from sglang.multimodal_gen.runtime.loader.component_loaders.transformer_loader import (
-    TransformerLoader,
-)
-from sglang.multimodal_gen.runtime.loader.component_loaders.vae_loader import VAELoader
-from sglang.multimodal_gen.runtime.loader.nomas_weights import (
+from sglang.multimodal_gen.runtime.loader.checkpoints.nomas import (
     FP8_CHECKPOINT_FORMAT,
     Fp8Linear,
     NomasInt8Config,
@@ -45,6 +41,10 @@ from sglang.multimodal_gen.runtime.loader.nomas_weights import (
     inspect_nomas_fp8_checkpoint,
     inspect_nomas_int8_checkpoint,
 )
+from sglang.multimodal_gen.runtime.loader.component_loaders.transformer_loader import (
+    TransformerLoader,
+)
+from sglang.multimodal_gen.runtime.loader.component_loaders.vae_loader import VAELoader
 from sglang.multimodal_gen.runtime.loader.transformer_load_utils import (
     resolve_transformer_quant_load_spec,
 )
@@ -1582,7 +1582,7 @@ def checkpoint(tmp_path):
             patch.object(loader, "target_device", return_value=torch.device("cpu")),
             # These tests materialize on CPU while emulating the execution GPU.
             patch(
-                "sglang.multimodal_gen.runtime.loader.nomas_weights.get_local_torch_device",
+                "sglang.multimodal_gen.runtime.loader.checkpoints.nomas.get_local_torch_device",
                 return_value=torch.device(runtime_device),
             ),
             patch("torch.cuda.is_available", return_value=True),

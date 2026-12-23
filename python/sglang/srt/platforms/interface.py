@@ -63,6 +63,9 @@ class PlatformCapabilities(msgspec.Struct, frozen=True, kw_only=True):
     ``graph_capture``: the decode graph runner (``get_graph_runner_cls``)
     runs. ``piecewise_graph``: the prefill piecewise compilation backend
     runs.
+    ``uses_unaligned_decode_graph_buckets``: the decode graph runner owns
+    batch alignment and compilation. Core passes the configured positive
+    sizes that fit the request pool and supplies no torch.compile buckets.
     ``hicache_device_kernels``: the sgl_kernel HiCache transfer / write-back
     kernels are available; otherwise the host pools skip their staging
     buffers.
@@ -80,6 +83,7 @@ class PlatformCapabilities(msgspec.Struct, frozen=True, kw_only=True):
     supports_triton: bool = False
     graph_capture: bool = False
     piecewise_graph: bool = False
+    uses_unaligned_decode_graph_buckets: bool = False
     hicache_device_kernels: bool = False
     supports_pynccl: bool = False
     supports_flashinfer: bool = False
@@ -135,13 +139,9 @@ class SRTPlatform(DeviceMixin):
         """Return the default draft attention backend for an algorithm."""
         raise NotImplementedError
 
-    def uses_unaligned_decode_graph_buckets(self, server_args: Any) -> bool:
-        """Whether the platform runner owns decode alignment and compilation.
-
-        An opting-in runner gets the configured positive batch sizes that fit
-        the request pool. SGLang does not add padding or torch.compile buckets.
-        """
-        return False
+    def get_dsv4_model_ops(self):
+        """Optional DeepSeek V4 model operations; None keeps the native model path."""
+        return None
 
     def get_graph_runner_cls(self) -> Optional[type]:
         """Return the graph runner class, or None for the in-tree default.
@@ -189,6 +189,14 @@ class SRTPlatform(DeviceMixin):
         caller that supplies ``MoeExpertExecutorContext``.
         """
         return None
+
+    def get_default_kda_prefill_backend(self) -> Optional[str]:
+        """A supported platform KDA prefill default, or None for shared policy."""
+        return None
+
+    def supports_linear_attn_extra_buffer(self, backend: str, hf_config: Any) -> bool:
+        """Whether this backend writes the model's tracked recurrent states."""
+        return backend == "triton"
 
     def get_weight_update_handlers(self) -> dict[str, Callable[..., Any]]:
         """Weight transports this platform serves through /plugin_weight_update, by name.

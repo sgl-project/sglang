@@ -82,8 +82,9 @@ def get_batch_sizes_to_capture(
 ) -> Tuple[List[int], List[int]]:
     """Build the (capture_bs, compile_bs) lists for the decode runner.
 
-    Filters cuda_graph_config[decode].bs by attention-tp/cp alignment
-    constraints and clamps to req_to_token_pool.size.
+    Applies attention TP/CP alignment by default. Platforms that own
+    alignment and compilation get only configured sizes within the request
+    limit, with an empty compile list.
     """
 
     capture_bs = list(get_exec().graph.cuda_graph_config.decode.bs)
@@ -92,9 +93,7 @@ def get_batch_sizes_to_capture(
     if dllm_config is not None and dllm_config.requires_separate_context_encoding:
         num_max_requests = min(num_max_requests, dllm_config.max_running_requests)
 
-    if platforms.current_platform.uses_unaligned_decode_graph_buckets(
-        model_runner.server_args
-    ):
+    if platforms.current_platform.capabilities.uses_unaligned_decode_graph_buckets:
         capture_bs = sorted({bs for bs in capture_bs if 0 < bs <= num_max_requests})
         assert capture_bs, "No configured decode graph batch size fits the request pool"
         return capture_bs, []
