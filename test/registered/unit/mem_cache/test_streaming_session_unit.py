@@ -1,5 +1,4 @@
 from types import SimpleNamespace
-from unittest.mock import Mock
 
 import pytest
 import torch
@@ -8,14 +7,24 @@ from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_LENGTH
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
-from sglang.srt.mem_cache.base_prefix_cache import (
-    BasePrefixCache,
-    MatchResult,
-)
+from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache, MatchPrefixParams
 from sglang.srt.mem_cache.common import drop_inflight_sampled_tail
+from sglang.srt.mem_cache.kv.state_storage import ResumePoint, StateStorage
+from sglang.srt.mem_cache.prefill_budget import PrefillBudget
+from sglang.srt.mem_cache.prefill_match import (
+    PendingStateInit,
+    PrefillScan,
+    PrefixMatchMode,
+    take_pending_state_init,
+)
+from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.runtime_context import get_context, publish, reset_context
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.session.streaming_session import SessionSlot, StreamingSession
+from sglang.srt.session.streaming_session import (
+    ParkedPrefix,
+    SessionSlot,
+    StreamingSession,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
@@ -47,6 +56,8 @@ class _FakeAllocator(BaseTokenToKVPoolAllocator):
 
 
 class _FakeReqToTokenPool:
+    enable_mamba_extra_buffer_lazy = False
+
     def __init__(self, req_to_token):
         self.req_to_token = req_to_token
         self.free_slots = []
@@ -57,17 +68,21 @@ class _FakeReqToTokenPool:
 
 
 class _FakeInnerCache:
-    """Stands in for UnifiedRadixCache: owns the session and tries it first."""
+    """Cache with a real streaming session and no shared prefix tree."""
+
+    session_windows_cover = UnifiedRadixCache.session_windows_cover
+
+    def window_slots(self):
+        return ()
 
     free_kv_row = BasePrefixCache.free_kv_row
-    window_sub_pools = BasePrefixCache.window_sub_pools
+    is_session_owned = BasePrefixCache.is_session_owned
 
     def __init__(
         self,
         req_to_token_pool,
         allocator,
         page_size,
-        match_results=None,
         mamba=False,
         fences_loads=True,
     ):
@@ -77,26 +92,28 @@ class _FakeInnerCache:
         self.token_to_kv_pool_allocator = allocator
         self.logical_page_size = allocator.page_size
         self.page_size = page_size
-        self.disable = False
-        self.match_results = list(match_results or [])
         self.session = StreamingSession(self)
 
     def checkpoint(self, req, *, up_to):
         pass
+
+    def claim_kv_row(self, req):
+        return self.session.try_cache_finished_req(req)
+
+    def on_release(self, req, *, checkpointed):
+        pass
+
+    def finish(self, handle, outcome):
+        pass
+
+    def supports_prefix_sharing(self):
+        return False
 
     def supports_mamba(self):
         return self.mamba
 
     def maybe_hand_to_session(self, req):
         self.session.take(req)
-
-    def match_prefix(self, params):
-        result = self.session.try_match_prefix(params)
-        if result is not None:
-            return result
-        if not self.match_results:
-            raise AssertionError("Unexpected match_prefix call")
-        return self.match_results.pop(0)
 
     def unlock(self, lock):
         pass
@@ -106,7 +123,6 @@ class _FakeReq:
     dllm_config = None
     prefix_match_alignment = Req.prefix_match_alignment
     is_dllm = Req.is_dllm
-    finished = Req.finished
     release_mm_inputs_on_abort = Req.release_mm_inputs_on_abort
 
     def __init__(
@@ -118,7 +134,7 @@ class _FakeReq:
             streaming=True,
             finish_req=lambda req: None,
             abort_req=lambda req=None: None,
-            _inflight=False,
+            history_namespace=None,
         )
         self.eviction_request = None
         self.kv = ReqKvInfo(
@@ -127,7 +143,6 @@ class _FakeReq:
             kv_allocated_len=allocated,
             cache_protected_len=0,
         )
-        self.prefix_len = 0
         self.origin_input_ids = list(range(committed))
         self.output_ids = []
         self.extra_key = None
@@ -156,12 +171,205 @@ def _single_row_cache():
     )
 
 
+def _scan(cache, req, limit):
+    def prepare(tree, *, match_mode, match_scope):
+        hit = tree.session.try_match_prefix(
+            MatchPrefixParams(
+                req=req, key=range(limit), match_scope=match_scope, cow_mamba=True
+            )
+        )
+        if hit is None:
+            req.last_node, req.prefix_len = None, 0
+        else:
+            req.last_node, req.prefix_len = hit.last_device_node, hit.device_prefix_len
+
+    req.init_next_round_input = prepare
+    return PrefillScan(
+        cache=cache,
+        mode=PrefixMatchMode.PREFILL,
+        track_state=cache.mamba,
+        budget=PrefillBudget(cache.token_to_kv_pool_allocator, cache),
+    ).match(req)
+
+
+def _admit(cache, req, limit):
+    with _scan(cache, req, limit) as match:
+        match.keep()
+
+
 def _finished_turn(tree_cache, req):
     """The session took the record at allocation; the turn then finished."""
     tree_cache.maybe_hand_to_session(req)
     req.finished_reason = FINISH_LENGTH(length=0)
     assert tree_cache.session.try_cache_finished_req(req)
-    return tree_cache.session.slots[req.session.session_id]
+    return tree_cache.session.slots.get(req.session.session_id)
+
+
+@pytest.mark.parametrize(
+    "outcome", ["retry", "abort", "cancel", "pause", "before_take", "empty_before_take"]
+)
+def test_retraction_keeps_the_append_private(outcome):
+    """A yielded turn cannot be appended to or forked until it succeeds."""
+    from array import array
+
+    from sglang.srt.managers.io_struct import SessionParams, TokenizedGenerateReqInput
+    from sglang.srt.managers.schedule_batch import retract_all, retract_victim
+    from sglang.srt.runtime_context import get_parallel
+    from sglang.srt.sampling.sampling_params import SamplingParams
+    from sglang.srt.session.session_controller import Session, SessionController
+    from sglang.test.scheduler_test_utils import release_only_retirer
+
+    session = Session(128, "s", streaming=True, share_history_supported=True)
+    cache = _single_row_cache()
+    retirer = release_only_retirer(cache)
+
+    def append(rid, ids, parent=None):
+        packet = TokenizedGenerateReqInput(
+            rid=rid,
+            input_text="",
+            input_ids=array("q", ids),
+            input_embeds=None,
+            mm_inputs=None,
+            token_type_ids=None,
+            sampling_params=SamplingParams(max_new_tokens=8),
+            return_logprob=False,
+            logprob_start_len=-1,
+            top_logprobs_num=0,
+            token_ids_logprob=None,
+            stream=False,
+            session_params=SessionParams(
+                id="s", rid=parent, offset=-1 if parent else None
+            ),
+        )
+        return session.create_req(packet, None, 128, set())
+
+    def run(req, tokens):
+        req.refresh_fill_ids()
+        if not req.kv.holds_kv:
+            req.kv = ReqKvInfo(req_pool_idx=0)
+        cache.session.take(req)
+        req.output_ids.extend(tokens)
+        req.refresh_fill_ids()
+        req.kv.set_row_len(len(req.full_untruncated_fill_ids) - 1)
+
+    def finish(req):
+        req.finish_outside_step(FINISH_LENGTH(length=len(req.output_ids)))
+        retirer.release(req, checkpoint=False)
+
+    reset_context()
+    publish(ServerArgs(model_path="dummy"), role="scheduler")
+    try:
+        with get_parallel().override(tp_rank=0):
+            a = append("A", [1, 2])
+            run(a, [3])
+            finish(a)
+            b = append("B", [4, 5])
+            _admit(
+                cache,
+                b,
+                0 if outcome == "empty_before_take" else len(b.origin_input_ids),
+            )
+            if outcome in ("before_take", "empty_before_take"):
+                b.finish_outside_step(FINISH_ABORT("cancelled before allocation"))
+                retirer.release(b, checkpoint=False)
+                assert cache.req_to_token_pool.free_slots == [0]
+                assert torch.cat(cache.token_to_kv_pool_allocator.freed).tolist() == [
+                    0,
+                    1,
+                ]
+                assert not cache.session.slots and session._inflight_req is None
+                assert list(append("C", [7]).origin_input_ids) == [1, 2, 3, 7]
+                return
+            run(b, [6, 8])
+            if outcome in ("cancel", "pause"):
+                reason = FINISH_ABORT("client cancelled")
+                b.request_finish(reason)
+                if outcome == "pause":
+                    assert retract_all(reqs=[b], request_retirer=retirer) == [b]
+                else:
+                    assert not retract_victim(
+                        b, request_retirer=retirer, evict_for_req_count=1
+                    )
+                assert b.to_finish is reason
+                retirer.send_abort_output = lambda *args: None
+                retirer.abort_retracted(b, reason=b.to_finish)
+                assert not cache.session.slots and session._inflight_req is None
+                assert list(append("C", [7]).origin_input_ids) == [1, 2, 3, 7]
+                return
+            retry = outcome == "retry"
+            assert retirer.retract(b, evict_for_req_count=0, offload_kv=False)
+            assert SessionController._has_live_readers(session)
+            assert append("blocked", [7]).to_finish is not None
+            assert list(append("fork-a", [7], "A").origin_input_ids) == [1, 2, 7]
+            assert append("fork-b", [7], "B").to_finish is not None
+            assert cache.req_to_token_pool.free_slots == [0]
+            assert not cache.session.slots
+            if retry:
+                run(b, [9])
+                assert not cache.session.checkpoints_into_tree(b)
+                finish(b)
+                assert b.session is session
+                expected = [1, 2, 3, 4, 5, 6, 8, 9, 7]
+            else:
+                b.finish_outside_step(FINISH_ABORT("cancelled"))
+                retirer.release(b, checkpoint=False)
+                expected = [1, 2, 3, 7]
+            assert not SessionController._has_live_readers(session)
+            c = append("C", [7])
+            assert list(c.origin_input_ids) == expected
+            session.finish_req(b)
+            assert session._inflight_req is c
+            assert list(session.turns) == ["B" if retry else "A"]
+            if not retry:
+                # A new row cannot publish under a different namespace.
+                c.cache_salt = "other"
+                c.shares_history = True
+                run(c, [])
+                assert not cache.session.checkpoints_into_tree(c)
+                c.finish_outside_step(FINISH_ABORT("cancelled"))
+                cache.checkpoint = lambda *a, **kw: pytest.fail("published private KV")
+                retirer.release(c, checkpoint=True)
+                assert session._inflight_req is None
+    finally:
+        reset_context()
+
+
+def test_only_a_completed_turn_has_a_parked_prefix():
+    cache = _single_row_cache()
+    session = cache.session
+    first = _FakeReq("s", 0, 4, 4)
+    session.take(first)
+    slot = session.borrowed_slot(first)
+    assert slot is not None
+    assert session.find_parked_slot(first) is None
+
+    first.finished_reason = FINISH_LENGTH(length=0)
+    assert session.try_cache_finished_req(first)
+    second = _FakeReq("s", None, 0, 0)
+    second.origin_input_ids = list(range(4))
+    assert session.find_parked_slot(second) is slot
+    parked = slot.parked
+    params = MatchPrefixParams(req=second, key=second.origin_input_ids, is_probe=True)
+    assert session.try_match_prefix(params).device_prefix_len == 4
+    assert slot.parked is parked
+    _admit(cache, second, 4)
+    assert slot.parked is None
+    session.take(second)
+    assert session.find_parked_slot(second) is None
+    assert session.borrowed_slot(second) is slot
+
+    # Another chunk of the same turn keeps the loan.
+    session.take(second)
+    assert slot.parked is None
+    second.finished_reason = FINISH_LENGTH(length=0)
+    assert session.try_cache_finished_req(second)
+    assert session.find_parked_slot(second) is slot
+    assert slot.parked is not parked
+    assert slot.kv.kv_committed_len == 4
+
+    session.release_session("s")
+    assert slot.parked is None
+    assert cache.req_to_token_pool.free_slots == [0]
 
 
 def test_finished_turn_leaves_its_record_in_the_slot():
@@ -291,15 +499,13 @@ def test_drop_inflight_sampled_tail_guards(
 def test_a_turn_shares_only_under_its_sessions_tree_namespace():
     """Inserting a turn's KV under another key namespace than its session's
     (new media, another cache salt) would own it twice."""
-    tree_cache = _single_row_cache()
-    _finished_turn(
-        tree_cache, _FakeReq("session-a", req_pool_idx=0, committed=4, allocated=4)
-    )
     for salt, publishes in ((None, True), ("sglang-mm-v1:other", False)):
-        turn = _FakeReq("session-a", req_pool_idx=0, committed=4, allocated=4)
+        tree_cache = _single_row_cache()
+        _finished_turn(tree_cache, _FakeReq("session-a", 0, 4, 4))
+        turn = _FakeReq("session-a", None, 0, 0)
         turn.shares_history = True
         turn.cache_salt = salt
-        tree_cache.match_prefix(SimpleNamespace(req=turn, key=list(range(5))))
+        _admit(tree_cache, turn, 5)
         assert turn.shares_history is publishes, salt
         assert tree_cache.session.checkpoints_into_tree(turn) is publishes, salt
 
@@ -314,8 +520,11 @@ def test_session_only_reuses_complete_denoising_blocks(committed, key_len, reusa
     turn = _FakeReq("session-a", None, 0, 0)
     turn.dllm_config = DllmConfig("LowConfidence", {}, 4, 15, 8)
     result = cache.session.try_match_prefix(
-        SimpleNamespace(req=turn, key=list(range(key_len)))
+        MatchPrefixParams(req=turn, key=list(range(key_len)), is_probe=True)
     )
+    assert cache.session.find_parked_slot(turn) is slot
+    assert slot.kv.kv_committed_len == committed
+    _admit(cache, turn, key_len)
     if not reusable:
         assert result is None
         assert not cache.session.slots
@@ -326,76 +535,415 @@ def test_session_only_reuses_complete_denoising_blocks(committed, key_len, reusa
         assert slot.kv.kv_allocated_len == reusable
 
 
-@pytest.mark.parametrize("eviction", [False, True])
-def test_npu_checks_turn_history_before_page_rewind(monkeypatch, eviction):
+def _recurrent_cache(page_size=4):
     cache = _FakeInnerCache(
-        _FakeReqToTokenPool(torch.arange(8).reshape(1, 8)),
-        _FakeAllocator(page_size=4),
-        page_size=4,
+        _FakeReqToTokenPool(torch.arange(4 * page_size).reshape(1, -1)),
+        _FakeAllocator(page_size=page_size),
+        page_size=page_size,
+        mamba=True,
     )
-    slot = _finished_turn(cache, _FakeReq("session-a", 0, 7, 8))
+    cache.token_to_kv_pool_allocator.state = StateStorage.empty("mamba")
+    cache.req_to_token_pool.get_mamba_ping_pong_other_idx = lambda pos: 1 - pos
+    return cache
+
+
+def _tracked_turn(depth=15, latest=12, previous=8):
+    req = _FakeReq("session-a", 0, depth, depth)
+    kv = req.kv
+    kv.mamba_pool_idx = torch.tensor(1)
+    kv.mamba_ping_pong_track_buffer = torch.tensor([2, 3])
+    kv.mamba_ping_pong_empty = [False, False]
+    kv.mamba_last_track_idx = 1
+    kv.mamba_next_track_idx = 0
+    kv.mamba_last_track_seqlen = latest
+    kv.mamba_prev_track_seqlen = previous
+    return req
+
+
+def _recurrent_slot(req=None, *, page_size=4):
+    cache = _recurrent_cache(page_size)
+    if req is None:
+        req = _tracked_turn()
+    slot = SessionSlot(kv=req.kv, parked=ParkedPrefix(req.kv.kv_committed_len))
+    cache.session.slots["session-a"] = slot
+    return cache, slot, _FakeReq("session-a", None, 0, 0)
+
+
+def test_only_exact_recurrent_sources_are_usable():
+    cache, slot, turn = _recurrent_slot()
+    select = cache.session.resume_point
+    assert select(slot, turn, 15) == ResumePoint(15)
+    slot.parked = ParkedPrefix(12)
+    assert select(slot, turn, 12) == ResumePoint(12)
+    slot.parked = ParkedPrefix(16)  # a trim cannot rewind a state past the stop
+    assert select(slot, turn, 15) == ResumePoint(12, 1)
+    assert select(slot, turn, 11) == ResumePoint(8, 0)
+    slot.kv.mamba_ping_pong_empty[0] = True
+    assert select(slot, turn, 11) is None
+    slot.kv.mamba_ping_pong_empty[0] = False
+    slot.kv.mamba_prev_track_seqlen = None  # another writer claimed it
+    assert select(slot, turn, 11) is None
+    slot.kv.restore_done_event = object()
+    assert select(slot, turn, 15) is None
+    slot.kv.restore_done_event = None
+    cache.token_to_kv_pool_allocator.state.ckpt_pool = object()
+    assert select(slot, turn, 15) is None
+
+
+@pytest.mark.parametrize("decode_steps", [0, 1])
+def test_replay_ring_needs_a_complete_working_state(decode_steps):
+    cache = _recurrent_cache()
     turn = _FakeReq("session-a", None, 0, 0)
+    previous = _FakeReq("session-a", 0, 5, 5)
+    previous.decode_batch_idx = decode_steps
+    previous.kv.protect_prefix(4)
+    previous.lock = lock = object()
+    unlocked = []
+    cache.unlock = unlocked.append
+    previous.kv.mamba_pool_idx = torch.tensor(1)
+    state = cache.token_to_kv_pool_allocator.state
+    state.pool = SimpleNamespace(
+        replayssm_write_pos=object(), replayssm_spec_write_pos=None
+    )
+    assert not state.can_resume_after_decode
+    reset_context()
+    publish(ServerArgs(model_path="dummy"), role="scheduler")
+    try:
+        parked = _finished_turn(cache, previous)
+        if decode_steps:
+            assert parked is None
+            assert unlocked == [lock]
+            assert cache.req_to_token_pool.free_slots == [0]
+            assert cache.token_to_kv_pool_allocator.freed[0].tolist() == [4]
+        else:
+            assert cache.session.resume_point(parked, turn, 5) == ResumePoint(5)
+            assert not unlocked
+    finally:
+        reset_context()
+
+
+def test_verify_park_returns_pages_after_last_readable_checkpoint(monkeypatch):
+    cache = _recurrent_cache()
+    turn = _FakeReq("session-a", None, 0, 0)
+    previous = _tracked_turn()
+    previous.kv.kv_allocated_len = 16
+    monkeypatch.setattr(
+        "sglang.srt.session.streaming_session.get_spec",
+        lambda: SimpleNamespace(speculative_algorithm="EAGLE"),
+    )
+    parked = _finished_turn(cache, previous)
+    assert parked.kv.kv_allocated_len == parked.kv.kv_committed_len == 12
+    assert cache.token_to_kv_pool_allocator.freed[0].tolist() == [12, 13, 14]
+    assert cache.session.resume_point(parked, turn, 9) == ResumePoint(8, 0)
+
+
+def test_parking_returns_the_lazy_lookahead_before_another_turn(monkeypatch):
+    from sglang.srt.mem_cache.kv.requests import RequestTable
+
+    cache = _recurrent_cache()
+    turn = _FakeReq("session-a", None, 0, 0)
+    previous = _tracked_turn()
+    previous.decode_batch_idx = 1
+    cache.token_to_kv_pool_allocator.state.pool = SimpleNamespace(
+        replayssm_write_pos=None
+    )
+    previous.kv.mamba_prev_track_seqlen = None
+    table = cache.req_to_token_pool
+    table.enable_mamba_extra_buffer_lazy = True
+    table.req_index_to_mamba_ping_pong_track_buffer_mapping = torch.tensor([[2, 3]])
+    table.set_mamba_ping_pong_slot = RequestTable.set_mamba_ping_pong_slot.__get__(
+        table
+    )
+    released = []
+    cache.token_to_kv_pool_allocator.state.slots = SimpleNamespace(
+        free=lambda slots: released.append(slots.clone())
+    )
+    monkeypatch.setattr(
+        "sglang.srt.session.streaming_session.get_spec",
+        lambda: SimpleNamespace(speculative_algorithm=None),
+    )
+    parked = _finished_turn(cache, previous)
+    assert [slots.tolist() for slots in released] == [[2]]
+    assert parked.kv.mamba_ping_pong_empty == [True, False]
+    assert parked.kv.mamba_next_track_idx == parked.kv.mamba_last_track_idx == 1
+    assert cache.session.resume_point(parked, turn, 12) == ResumePoint(12, 1)
+    _admit(cache, turn, 12)
+    assert len(released) == 1
+
+
+def test_eviction_requires_readable_state_even_with_an_empty_tail():
+    cache, slot, turn = _recurrent_slot()
+    slot.kv.truncate(0)
+    turn.eviction_request = SimpleNamespace(previous_committed_len=0)
+    turn.session.eviction_state = SimpleNamespace(physical_tokens=15)
+    turn.origin_input_ids = [5]
+    assert cache.session.resume_point(slot, turn, 0) == ResumePoint(0)
+    slot.kv.mamba_needs_clear = True
+    with pytest.raises(ValueError, match="recurrent state at depth 0"):
+        cache.session.validate_eviction_resume(turn)
+    cache.session.slots.clear()
+    with pytest.raises(ValueError, match="retained state at depth 0"):
+        cache.session.validate_eviction_resume(turn)
+
+
+def test_window_holes_and_released_locks_exclude_a_checkpoint():
+    cache, slot, turn = _recurrent_slot()
+    cache.window_slots = lambda: ("short", "long")
+    cache.window_sub_pool_of_slot = lambda window: window
+    cache.components = {
+        "short": SimpleNamespace(sliding_window_size=2),
+        "long": SimpleNamespace(sliding_window_size=6),
+    }
+    slot.kv.protect_prefix(4)
+    receipt = SimpleNamespace(
+        component_lock_uuids={"short": 1, "long": None}, skipped_lock_components=()
+    )
+    slot.lock = SimpleNamespace(receipt=receipt, swa_released=False)
+    select = cache.session.resume_point
+    assert select(slot, turn, 8) == ResumePoint(8, 0)
+    receipt.skipped_lock_components = ("long",)
+    assert select(slot, turn, 8) is None
+    assert select(slot, turn, 12) == ResumePoint(12, 1)
+    slot.kv.set_evicted_seqlen("long", 8)
+    assert select(slot, turn, 12) is None
+    assert select(slot, turn, 15) == ResumePoint(15)
+    assert slot.kv.max_evicted_seqlen == 8
+
+
+def test_eviction_rejects_a_page_rewind_before_releasing_state(monkeypatch):
+    cache, slot, turn = _recurrent_slot()
     monkeypatch.setattr("sglang.srt.session.streaming_session.is_npu", lambda: True)
-    if eviction:
-        turn.eviction_request = object()
-    else:
-        slot.kv.mamba_last_track_seqlen = 7
-        monkeypatch.setattr(
-            StreamingSession, "_resumes_from_checkpoint", lambda self, kv: True
+    turn.eviction_request = SimpleNamespace(previous_committed_len=15)
+    with pytest.raises(ValueError, match="cannot rewind"):
+        cache.session.try_match_prefix(MatchPrefixParams(req=turn, key=range(15)))
+    assert cache.session.find_parked_slot(turn) is slot
+    assert slot.kv.kv_allocated_len == 15
+    assert not cache.token_to_kv_pool_allocator.freed
+
+
+def test_npu_rewind_requires_state_at_the_aligned_depth(monkeypatch):
+    previous = _tracked_turn(depth=300, latest=300, previous=None)
+    cache, slot, turn = _recurrent_slot(previous, page_size=128)
+    kv = slot.kv
+    monkeypatch.setattr("sglang.srt.session.streaming_session.is_npu", lambda: True)
+    params = MatchPrefixParams(req=turn, key=range(300), is_probe=True)
+    assert cache.session.try_match_prefix(params) is None
+    assert slot.kv is kv and kv.kv_allocated_len == 300
+
+    kv.mamba_prev_track_seqlen = 256
+    _admit(cache, turn, 300)
+    assert turn.prefix_len == turn.kv.mamba_last_track_seqlen == 256
+    assert turn.kv.mamba_cow_src_index.tolist() == [2]
+
+
+@pytest.mark.parametrize(
+    "consumed, latest, previous, block, expected, source",
+    [
+        (128, None, None, None, 128, None),  # Aligned working state.
+        (129, None, None, None, None, None),  # Cannot replay from state 129.
+        (129, 128, None, None, 128, 3),
+        (200, 128, None, None, 128, 3),
+        (384, 256, None, None, 384, None),
+        (385, 256, None, None, 256, 3),  # Deepest readable page.
+        (385, 384, None, 256, None, None),  # Page but not block aligned.
+        (385, 384, 256, 256, 256, 2),
+    ],
+)
+def test_npu_mamba_checkpoint_on_page_rewind(
+    monkeypatch, consumed, latest, previous, block, expected, source
+):
+    """Parking can trim KV without rewinding the live Mamba state."""
+    from sglang.srt.session import streaming_session
+
+    monkeypatch.setattr(streaming_session, "is_npu", lambda: True)
+    monkeypatch.setattr(
+        streaming_session,
+        "get_spec",
+        lambda: SimpleNamespace(speculative_algorithm=None),
+    )
+    cache = _recurrent_cache(page_size=128)
+    first = _tracked_turn(consumed, latest, previous)
+    first.decode_batch_idx = 0
+    turn = _FakeReq("session-a", None, 0, 0)
+    if block is not None:
+        first.dllm_config = turn.dllm_config = DllmConfig(
+            "LowConfidence", {}, block, 15, 8
         )
-    result = cache.session.try_match_prefix(
-        SimpleNamespace(req=turn, key=list(range(7)), cow_mamba=False)
-    )
-    assert result.device_prefix_len == 4
+    slot = _finished_turn(cache, first)
+    if expected is None:
+        assert slot is None
+        assert cache.req_to_token_pool.free_slots == [0]
+        return
+
+    assert slot.kv.kv_committed_len == expected
+    assert slot.parked.working_depth == consumed
+    probe = MatchPrefixParams(req=turn, key=range(consumed), is_probe=True)
+    assert cache.session.try_match_prefix(probe).device_prefix_len == expected
+    assert slot.kv.mamba_cow_src_index is None
+
+    _admit(cache, turn, consumed)
+    assert turn.prefix_len == expected
+    if source is None:
+        assert turn.kv.mamba_cow_src_index is None
+    else:
+        assert turn.kv.mamba_last_track_seqlen == expected
+        assert turn.kv.mamba_cow_src_index.tolist() == [source]
+
+
+def test_non_npu_session_keeps_exact_recurrent_prefix(monkeypatch):
+    monkeypatch.setattr("sglang.srt.session.streaming_session.is_npu", lambda: False)
+    previous = _tracked_turn(depth=129, latest=128, previous=None)
+    cache, slot, turn = _recurrent_slot(previous, page_size=128)
+    _admit(cache, turn, 129)
+    assert turn.prefix_len == 129
     assert turn.kv is slot.kv
-    assert turn.kv.kv_committed_len == turn.kv.kv_allocated_len == 4
+    assert turn.kv.mamba_cow_src_index is None
 
 
-def test_preabort_detaches_session_and_preserves_slot():
-    """A request aborted before its match is detached from the session; the
-    slot stays intact."""
-    req_to_token = torch.arange(256, dtype=torch.int32).reshape(2, 128)
-    req_to_token_pool = _FakeReqToTokenPool(req_to_token)
-    allocator = _FakeAllocator(page_size=16)
-    inner = _FakeInnerCache(
-        req_to_token_pool,
-        allocator,
+@pytest.mark.parametrize("retained", [0, 8])
+def test_attention_eviction_keeps_live_state_on_admission(retained):
+    cache, slot, turn = _recurrent_slot(page_size=1)
+    slot.kv.truncate(retained)
+    turn.eviction_request = SimpleNamespace(previous_committed_len=retained)
+    _admit(cache, turn, retained)
+    assert turn.prefix_len == retained
+    assert turn.kv is slot.kv
+    assert turn.kv.mamba_pool_idx.item() == 1
+    assert turn.kv.mamba_cow_src_index is None
+
+
+def test_short_matches_cannot_consume_the_next_turn():
+    cache = _single_row_cache()
+    slot = _finished_turn(cache, _FakeReq("s", 0, 12, 12))
+    turn = _FakeReq("s", None, 0, 0)
+    previous, original, parked = turn.kv, slot.kv, slot.parked
+
+    def assert_rolled_back():
+        assert turn.kv is previous
+        assert slot.parked is parked and slot.kv is original
+        assert original.kv_allocated_len == 12
+        assert not cache.token_to_kv_pool_allocator.freed
+
+    with _scan(cache, turn, 4):
+        assert turn.kv.kv_allocated_len == 4
+    assert_rolled_back()
+    with pytest.raises(InterruptedError), _scan(cache, turn, 4):
+        assert turn.kv.kv_allocated_len == 4
+        raise InterruptedError
+    assert_rolled_back()
+
+    _admit(cache, turn, 12)
+    assert turn.prefix_len == 12 and turn.kv is slot.kv
+    assert slot.parked is None
+    assert not cache.token_to_kv_pool_allocator.freed
+
+
+def test_private_credit_excludes_partial_pages_and_dead_window_rows():
+    cache = _single_row_cache()
+    slot = _finished_turn(cache, _FakeReq("s", 0, 15, 15))
+    slot.kv.set_evicted_seqlen("swa", 12)
+    turn = _FakeReq("s", None, 0, 0)
+    with _scan(cache, turn, 5) as match:
+        assert match.session_match.returned_tokens(4) == 8
+        assert match.session_match.returned_tokens(4, "swa") == 4
+
+
+def test_stale_match_cannot_release_a_reparked_row():
+    cache = _single_row_cache()
+    slot = _finished_turn(cache, _FakeReq("s", 0, 12, 12))
+    turn = _FakeReq("s", None, 0, 0)
+    with _scan(cache, turn, 4) as match:
+        slot.parked = ParkedPrefix()
+        with pytest.raises(RuntimeError, match="changed"):
+            match.keep()
+    assert not turn.kv.holds_kv
+    assert slot.kv.kv_allocated_len == 12
+    assert not cache.token_to_kv_pool_allocator.freed
+
+
+def test_direct_rematch_keeps_the_pending_checkpoint_copy():
+    cache, slot, turn = _recurrent_slot()
+    params = MatchPrefixParams(req=turn, key=range(9), cow_mamba=True)
+    for _ in range(2):
+        hit = cache.session.try_match_prefix(params)
+        assert hit.device_prefix_len == 8
+        assert turn.kv is slot.kv and turn.kv.mamba_cow_src_index.tolist() == [2]
+        assert cache.session.find_parked_slot(turn) is None
+    cache.session.take(turn)
+
+
+def test_decode_preallocation_can_repeat_a_match_until_take():
+    cache = _single_row_cache()
+    slot = _finished_turn(cache, _FakeReq("s", 0, 12, 12))
+    turn = _FakeReq("s", None, 0, 0)
+    for _ in range(2):
+        hit = cache.session.try_match_prefix(MatchPrefixParams(req=turn, key=range(12)))
+        turn.last_node, turn.prefix_len = hit.last_device_node, hit.device_prefix_len
+        assert turn.kv is slot.kv and turn.prefix_len == 12
+    cache.session.take(turn)
+    assert cache.session.find_parked_slot(turn) is None
+    # Decode with radix disabled rematches after the transfer. An unrelated
+    # reader and a ranking probe have no right to that live destination.
+    other = _FakeReq("s", None, 0, 0)
+    assert (
+        cache.session.try_match_prefix(MatchPrefixParams(req=other, key=range(12)))
+        is None
+    )
+    assert (
+        cache.session.try_match_prefix(
+            MatchPrefixParams(req=turn, key=range(8), is_probe=True)
+        )
+        is None
+    )
+    hit = cache.session.try_match_prefix(MatchPrefixParams(req=turn, key=range(12)))
+    assert hit.device_prefix_len == 12 and turn.kv is slot.kv
+    assert not cache.token_to_kv_pool_allocator.freed
+
+
+def test_checkpoint_copy_is_staged_once_for_the_admitted_turn():
+    cache, slot, turn = _recurrent_slot()
+    original = slot.parked
+    for _ in range(2):
+        with _scan(cache, turn, 9):
+            assert turn.kv.mamba_cow_src_index.tolist() == [2]
+            assert slot.kv.mamba_cow_src_index is None
+        assert turn.kv.mamba_cow_src_index is None
+        assert slot.parked is original and slot.kv.kv_allocated_len == 15
+        assert cache.session.resume_point(slot, turn, 12) == ResumePoint(12, 1)
+    _admit(cache, turn, 9)
+    assert turn.prefix_len == 8
+    assert turn.kv.mamba_last_track_seqlen == 8
+    cache.session.take(turn)
+    copy = take_pending_state_init([turn], previous=PendingStateInit())
+    assert copy.cow_sources.tolist() == [2]
+    cache.session.take(turn)
+    assert take_pending_state_init([turn], previous=copy) == PendingStateInit()
+
+
+def test_preabort_preserves_the_slot_until_retirement():
+    """Matching a pending abort cannot settle the turn or consume the slot."""
+    cache = _FakeInnerCache(
+        _FakeReqToTokenPool(torch.arange(256, dtype=torch.int32).reshape(2, 128)),
+        _FakeAllocator(page_size=16),
         page_size=16,
-        match_results=[
-            MatchResult(
-                device_prefix_len=0,
-                last_device_node=None,
-                last_host_node=None,
-                best_match_node=None,
-            )
-        ],
     )
-    tree_cache = inner
-    tree_cache.session.slots["session-a"] = SessionSlot(
-        kv=ReqKvInfo(
-            req_pool_idx=0,
-            kv_committed_len=48,
-            kv_allocated_len=48,
-            cache_protected_len=16,
-        ),
-    )
-
-    req = _FakeReq("session-a", req_pool_idx=1, committed=1, allocated=1)
+    previous = _FakeReq("s", 0, 48, 48)
+    previous.kv.protect_prefix(16)
+    previous.lock = object()
+    slot = _finished_turn(cache, previous)
+    parked = slot.parked
+    req = _FakeReq("s", req_pool_idx=1, committed=1, allocated=1)
     req.to_finish = FINISH_ABORT("too long")
 
-    result = tree_cache.match_prefix(
-        SimpleNamespace(
-            req=req,
-            key=SimpleNamespace(token_ids=list(range(64))),
-        )
-    )
-
-    assert req.session is None
-    slot = tree_cache.session.slots["session-a"]
+    params = MatchPrefixParams(req=req, key=range(64))
+    assert cache.session.try_match_prefix(params) is None
+    assert req.session is not None
+    cache.session.take(req)
+    assert cache.session.slots["s"] is slot and slot.parked is parked
     assert slot.kv.req_pool_idx == 0
-    assert slot.kv.kv_committed_len == 48
-    assert slot.kv.kv_allocated_len == 48
-    assert result.device_prefix_len == 0
+    assert slot.kv.kv_committed_len == slot.kv.kv_allocated_len == 48
+    assert slot.kv.cache_protected_len == 16
+    assert not cache.token_to_kv_pool_allocator.freed
 
 
 def test_trim_overshoot_postcondition():
@@ -463,10 +1011,12 @@ def test_session_rewind_keeps_component_cursors_page_aligned(operation, componen
         tree_cache.session._trim_overshoot(req, finished_len=12)
         assert len(req.output_ids) == 12
     else:
-        tree_cache.session.slots["session-a"] = SessionSlot(kv=req.detach_kv())
-        req = _FakeReq("session-a", req_pool_idx=0, committed=0, allocated=0)
-        result = tree_cache.match_prefix(SimpleNamespace(req=req, key=list(range(38))))
-        assert result.device_prefix_len == 32
+        tree_cache.session.slots["session-a"] = SessionSlot(
+            kv=req.detach_kv(), parked=ParkedPrefix()
+        )
+        req = _FakeReq("session-a", None, 0, 0)
+        _admit(tree_cache, req, 38)
+        assert req.prefix_len == 32
 
     # Rewound to floor_align(38) = 32; every cursor lands page-aligned.
     assert req.kv.kv_allocated_len == 32
@@ -479,182 +1029,6 @@ def test_session_rewind_keeps_component_cursors_page_aligned(operation, componen
         if component == "swa"
         else [list(range(32, 64))]
     )
-
-
-@pytest.mark.parametrize("page_size", [1, 128])
-def test_non_npu_session_keeps_exact_prefix(monkeypatch, page_size):
-    from sglang.srt.session import streaming_session
-
-    monkeypatch.setattr(streaming_session, "is_npu", lambda: False)
-    cache = _FakeInnerCache(
-        _FakeReqToTokenPool(torch.arange(256).reshape(1, 256)),
-        _FakeAllocator(page_size=page_size),
-        page_size=page_size,
-    )
-    slot = _finished_turn(cache, _FakeReq("session-a", 0, 129, 129))
-    req = _FakeReq("session-a", None, 130, 0)
-    result = cache.session.try_match_prefix(
-        SimpleNamespace(req=req, key=req.origin_input_ids[:-1])
-    )
-    assert result.device_prefix_len == 129
-    assert req.kv is slot.kv
-
-
-@pytest.mark.parametrize("retained", [0, 8])
-def test_attention_eviction_keeps_live_state_under_dflash(monkeypatch, retained):
-    from sglang.srt.session import streaming_session
-
-    monkeypatch.setattr(streaming_session, "is_npu", lambda: False)
-    monkeypatch.setattr(
-        streaming_session,
-        "get_spec",
-        lambda: SimpleNamespace(speculative_algorithm="DFLASH"),
-    )
-    cache = _single_row_cache()
-    previous = _FakeReq("session-a", 0, retained, retained)
-    previous.eviction_request = object()
-    previous.kv.mamba_pool_idx = torch.tensor(1)
-    cache.session.take(previous)
-    req = _FakeReq("session-a", None, retained + 1, 0)
-    req.eviction_request = object()
-    params = SimpleNamespace(req=req, key=req.origin_input_ids[:-1], cow_mamba=True)
-
-    result = cache.session.try_match_prefix(params)
-
-    assert result.device_prefix_len == retained
-    assert req.kv is previous.kv
-    assert req.kv.mamba_cow_src_index is None
-
-
-@pytest.mark.parametrize("already_borrowed", [False, True])
-def test_paged_npu_mamba_rewind_drops_state_before_prefix_rematch(
-    monkeypatch, already_borrowed
-):
-    """Replaying a KV tail must not start from the state after that tail."""
-    from sglang.srt.session import streaming_session
-
-    monkeypatch.setattr(streaming_session, "is_npu", lambda: True)
-    pool = _FakeReqToTokenPool(torch.arange(256).reshape(1, 256))
-    allocator = _FakeAllocator(page_size=128)
-    allocator.state = SimpleNamespace(slots=Mock())
-    cache = _FakeInnerCache(pool, allocator, page_size=128)
-    previous = _FakeReq("session-a", 0, 129, 129)
-    previous.kv.mamba_pool_idx = torch.tensor(1)
-    cache.session.take(previous)
-    slot = cache.session.slots["session-a"]
-    req = _FakeReq("session-a", None, 130, 0)
-    if already_borrowed:
-        req.kv = slot.kv
-
-    result = cache.session.try_match_prefix(
-        SimpleNamespace(req=req, key=list(range(129)))
-    )
-
-    assert result is None  # Let the cache rematch a compatible KV + Mamba checkpoint.
-    assert not req.kv.holds_kv and not req.kv.holds_mamba
-    assert not cache.session.slots
-    assert pool.free_slots == [0]
-    allocator.state_slots.free.assert_called_once()
-
-
-@pytest.mark.parametrize("cursor,miss", [(65, False), (66, True)])
-def test_rewind_checks_each_windows_required_history(monkeypatch, cursor, miss):
-    from sglang.srt.session import streaming_session
-
-    monkeypatch.setattr(streaming_session, "is_npu", lambda: True)
-    pool = _FakeReqToTokenPool(torch.arange(256).reshape(1, 256))
-    cache = _FakeInnerCache(pool, _FakeAllocator(page_size=128), page_size=128)
-    cache.window_sub_pools = lambda: (("wide", 63), ("narrow", 16))
-    previous = _FakeReq("session-a", 0, 193, 193)
-    cache.session.take(previous)
-    slot = cache.session.slots["session-a"]
-    slot.kv.set_evicted_seqlen("wide", cursor)
-    slot.kv.set_evicted_seqlen("narrow", 112)
-    req = _FakeReq("session-a", 0, 194, 0)
-    result = cache.session.try_match_prefix(
-        SimpleNamespace(req=req, key=list(range(193)))
-    )
-    if miss:
-        assert result is None
-        assert not cache.session.slots
-        assert cache.req_to_token_pool.free_slots == [0]
-    else:
-        assert result.device_prefix_len == 128
-        assert req.kv is slot.kv
-        assert cache.req_to_token_pool.free_slots == []
-
-
-@pytest.mark.parametrize("probe_first", [False, True])
-@pytest.mark.parametrize(
-    "consumed, depth, empty, quantized, block, expected",
-    [
-        (128, None, False, False, None, 128),  # No rewind, no checkpoint needed.
-        (384, 256, False, False, None, 384),  # Never discard a newer aligned state.
-        (129, 128, False, False, None, 128),
-        (200, 128, False, False, None, 128),
-        (200, 128, True, False, None, None),
-        (200, 128, False, True, None, None),
-        (200, 256, False, False, None, None),
-        (385, 256, False, False, None, None),
-        # A 256-token denoising block takes precedence over a 128-token page.
-        (385, 256, False, False, 256, 256),
-        (385, 384, False, False, 256, None),
-    ],
-)
-def test_npu_mamba_checkpoint_on_page_rewind(
-    monkeypatch, probe_first, consumed, depth, empty, quantized, block, expected
-):
-    from sglang.srt.session import streaming_session
-
-    monkeypatch.setattr(streaming_session, "is_npu", lambda: True)
-    monkeypatch.setattr(
-        streaming_session,
-        "get_spec",
-        lambda: SimpleNamespace(speculative_algorithm=None),
-    )
-    pool = _FakeReqToTokenPool(torch.arange(512).reshape(1, 512))
-    pool.get_mamba_ping_pong_keep_idx = lambda req: req.kv.mamba_last_track_idx
-    allocator = _FakeAllocator(page_size=128)
-    allocator.state = SimpleNamespace(
-        slots=Mock(), ckpt_pool=Mock() if quantized else None
-    )
-    cache = _FakeInnerCache(pool, allocator, page_size=128)
-    previous = _FakeReq("session-a", 0, consumed, consumed)
-    previous.kv.mamba_pool_idx = torch.tensor(1)
-    previous.kv.mamba_ping_pong_track_buffer = torch.tensor([-1 if empty else 7])
-    previous.kv.mamba_ping_pong_empty = [empty]
-    previous.kv.mamba_last_track_seqlen = depth
-    previous.kv.mamba_last_track_idx = 0 if depth else None
-    cache.session.take(previous)
-    req = _FakeReq("session-a", None, consumed + 1, 0)
-    if block is not None:
-        req.dllm_config = DllmConfig("LowConfidence", {}, block, 15, 8)
-    params = SimpleNamespace(
-        req=req, key=list(range(consumed)), cow_mamba=not probe_first
-    )
-    if expected is None:
-        result = cache.session.try_match_prefix(params)
-        assert result is None and not req.kv.holds_mamba
-    else:
-        if probe_first:
-            # A probe trims the row without staging the checkpoint copy.
-            result = cache.session.try_match_prefix(params)
-            assert result.device_prefix_len == req.kv.kv_committed_len == expected
-            assert req.kv.mamba_cow_src_index is None
-            params.cow_mamba = True
-
-        # Retry admission with the borrowed record and its pending copy intact.
-        for _ in range(2):
-            result = cache.session.try_match_prefix(params)
-            assert req.kv is previous.kv
-            assert result.device_prefix_len == req.kv.kv_committed_len == expected
-            if expected < consumed:
-                assert req.kv.mamba_cow_src_index.tolist() == [7]
-            else:
-                assert req.kv.mamba_cow_src_index is None
-        cache.session.release_session("session-a")
-    assert not cache.session.slots
-    assert allocator.state_slots.free.call_count == (1 if empty else 2)
 
 
 if __name__ == "__main__":
