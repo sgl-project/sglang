@@ -110,6 +110,9 @@ from sglang.srt.disaggregation.utils import (
     should_send_replicated_state,
     slice_dsa_tail_dst_ptrs_for_pp,
 )
+from sglang.srt.distributed.device_communicators.mooncake_transfer_engine import (
+    MatchedRailTransferEngine,
+)
 from sglang.srt.distributed.parallel_state import get_mooncake_transfer_engine
 from sglang.srt.environ import envs
 from sglang.srt.observability.mooncake_trace import (
@@ -1102,6 +1105,19 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             self._unblacklist_session(mooncake_session_id)
             self.state_layout_rejections.pop(mooncake_session_id, None)
             self.state_strides_validated.discard(mooncake_session_id)
+            # Both legacy and v1 registrations carry the logical decode TP
+            # rank. Publish the route before making this session usable.
+            if mismatch is None and isinstance(
+                getattr(self, "engine", None), MatchedRailTransferEngine
+            ):
+                try:
+                    self.engine.bind_peer(
+                        mooncake_session_id,
+                        decode_kv_args.dst_tp_rank,
+                        decode_kv_args.dst_attn_tp_size,
+                    )
+                except ValueError as exc:
+                    mismatch = str(exc)
             if mismatch is not None:
                 self.state_layout_rejections[mooncake_session_id] = mismatch
             elif fully_checked:

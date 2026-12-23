@@ -14,6 +14,7 @@ from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
     get_memory,
+    get_parallel,
 )
 from sglang.srt.utils.common import run_with_deadline
 from sglang.srt.utils.device import get_device_module, is_npu
@@ -321,6 +322,95 @@ class MooncakeTransferEngine(KVTransferEngine):
         return self.ib_device
 
 
+class MatchedRailTransferEngine(KVTransferEngine):
+    """PP4 prefill sends to each TP4 peer on its own isolated RDMA subnet.
+
+    A multi-HCA engine may select a source HCA that cannot reach the peer.
+    Both decode replicas use the same HCA for a given logical TP rank, but
+    publish distinct sessions. Never change a process-wide current engine
+    while transfers from different queues are in flight.
+    """
+
+    def __init__(self, hostname: str, gpu_id: int, ib_device: str):
+        devices = [d.strip() for d in (ib_device or "").split(",")]
+        if len(devices) != 4 or not all(devices) or len(set(devices)) != 4:
+            raise ValueError("Expected four distinct RDMA devices in decode rank order")
+        if (
+            envs.MOONCAKE_PROTOCOL.get() != "rdma"
+            or os.environ.get("MC_FORCE_TCP") == "1"
+            or envs.ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE.get()
+        ):
+            raise ValueError("Matched PP rails require classic RDMA")
+        self.ib_device = ib_device
+        self._rails = tuple(
+            MooncakeTransferEngine(hostname=hostname, gpu_id=gpu_id, ib_device=device)
+            for device in devices
+        )
+        self.session_id = self._rails[0].get_session_id()
+        self._peer_ranks: Dict[str, int] = {}
+        logger.info("PP matched rails on GPU %s in TP rank order: %s", gpu_id, devices)
+
+    def bind_peer(self, session_id: str, dst_tp_rank: int, dst_attn_tp_size: int):
+        if (
+            not session_id
+            or dst_attn_tp_size != len(self._rails)
+            or not isinstance(dst_tp_rank, int)
+            or not 0 <= dst_tp_rank < len(self._rails)
+        ):
+            raise ValueError(
+                f"Expected TP4 decode peer, got rank {dst_tp_rank}/{dst_attn_tp_size}"
+            )
+        # The manager serializes registration before publishing peer metadata.
+        previous = self._peer_ranks.setdefault(session_id, dst_tp_rank)
+        if previous != dst_tp_rank:
+            raise ValueError(f"Decode session {session_id} changed TP rank")
+        logger.info(
+            "PP matched decode session %s TP%s on %s",
+            session_id,
+            dst_tp_rank,
+            self._rails[dst_tp_rank].get_ib_device(),
+        )
+
+    def _rail(self, session_id):
+        try:
+            return self._rails[self._peer_ranks[session_id]]
+        except KeyError as exc:
+            raise RuntimeError(f"Unregistered decode session {session_id}") from exc
+
+    def register(self, ptr, length):
+        self.batch_register([ptr], [length])
+
+    def deregister(self, ptr):
+        if self.batch_deregister([ptr]) != 0:
+            raise RuntimeError("Mooncake deregistration failed on a matched rail")
+
+    def batch_register(self, ptrs, lengths):
+        # The lazy draft packer also registers its scratch buffers here.
+        registered = []
+        try:
+            for rail in self._rails:
+                rail.batch_register(ptrs, lengths)
+                registered.append(rail)
+        except Exception:
+            for rail in reversed(registered):
+                rail.batch_deregister(ptrs)
+            raise
+
+    def batch_deregister(self, ptrs):
+        results = [rail.batch_deregister(ptrs) for rail in self._rails]
+        return next((result for result in results if result != 0), 0)
+
+    def batch_transfer_sync(
+        self, session_id, buffers, peer_buffer_addresses, lengths, intent=None
+    ):
+        return self._rail(session_id).batch_transfer_sync(
+            session_id, buffers, peer_buffer_addresses, lengths, intent
+        )
+
+    def send_probe(self, peer_session_id):
+        return self._rail(peer_session_id).send_probe(peer_session_id)
+
+
 def init_mooncake_transfer_engine(
     hostname: str,
     gpu_id: Optional[int] = None,
@@ -336,7 +426,23 @@ def init_mooncake_transfer_engine(
     if _mooncake_transfer_engine is not None:
         return _mooncake_transfer_engine
     backend = envs.SGLANG_MOONCAKE_TRANSFER_ENGINE.get()
-    if backend == "te":
+    if (
+        envs.SGLANG_M31_PP_MATCHED_RAILS.get()
+        and get_disagg().disaggregation_mode == "prefill"
+    ):
+        if (
+            backend != "te"
+            or get_disagg().disaggregation_transfer_backend != "mooncake"
+            or get_parallel().pp_size != 4
+            or get_parallel().tp_size != 1
+            or get_exec().moe.elastic_ep_backend is not None
+            or get_exec().moe.enable_elastic_expert_backup
+        ):
+            raise ValueError("Matched rails require PP4/TP1 Mooncake TE prefill")
+        _mooncake_transfer_engine = MatchedRailTransferEngine(
+            hostname=hostname, gpu_id=gpu_id, ib_device=ib_device
+        )
+    elif backend == "te":
         _mooncake_transfer_engine = MooncakeTransferEngine(
             hostname=hostname, gpu_id=gpu_id, ib_device=ib_device
         )
