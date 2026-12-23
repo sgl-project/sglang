@@ -137,6 +137,17 @@ def _init_process_global_configs() -> None:
     initialize_fp4_gemm_config()
 
 
+def _should_profile_rank(profile: bool, profile_activities, tp_rank: int) -> bool:
+    """Return True if this TP rank should run start_profile/stop_profile."""
+    if not profile:
+        return False
+    if tp_rank == 0:
+        return True
+    from sglang.srt.observability.roctx_profiler import uses_roctx_profiler
+
+    return uses_roctx_profiler(profile_activities)
+
+
 def start_profile(
     profile_activities,
     profile_record_shapes=False,
@@ -156,13 +167,29 @@ def start_profile(
             rank_print(f"MLX Metal capture started directly to {mlx_trace_filename}")
         return "mlx"
 
-    if "CUDA_PROFILER" in profile_activities:
+    if "ROCPROF" in profile_activities:
+        from sglang.srt.observability.roctx_profiler import roctx_profiler_resume
+
         try:
-            torch.cuda.cudart().cudaProfilerStart()
-            rank_print("CUDA Profiler started (nsys will begin capturing)")
+            roctx_profiler_resume(0)
+            rank_print(
+                "ROCPROF started (rocprofv3 --selected-regions will begin capturing)"
+            )
+            return "rocprof"
         except Exception as e:
-            rank_print(f"Failed to start CUDA profiler: {e}")
-        return None
+            logging.error(f"Failed to start ROCPROF: {e}")
+            return None
+
+    if "CUDA_PROFILER" in profile_activities:
+        from sglang.srt.observability.roctx_profiler import start_native_profiler
+
+        try:
+            start_native_profiler(first_rank_in_node=True)
+            rank_print("CUDA Profiler started (nsys/rocprofv3 will begin capturing)")
+            return "cuda_profiler"
+        except Exception as e:
+            logging.error(f"Failed to start CUDA profiler: {e}")
+            return None
     else:
         activities = []
         if "CPU" in profile_activities:
@@ -187,49 +214,56 @@ def start_profile(
 def stop_profile(
     profiler,
     profile_activities,
+    *,
+    trace_filename,
+    stage,
     rank_print=print,
-    save_trace=False,
-    trace_filename=None,
-    stage=None,
 ):
     """
     Abstracted function to stop profiling based on profile_activities.
-    Optionally saves trace results and prints completion messages.
+    Saves trace results and prints completion messages.
     """
     if profiler == "mlx":
         import mlx.core as mx
 
         mx.metal.stop_capture()
 
-        if save_trace and trace_filename:
-            # Change SGLang's default torch extension to Apple's .gputrace extension
-            mlx_trace_filename = trace_filename.replace(".trace.json.gz", ".gputrace")
-
-            stage_desc = f"for {stage}" if stage else ""
-            rank_print(f"MLX Metal gputrace {stage_desc} saved to {mlx_trace_filename}")
+        # Change SGLang's default torch extension to Apple's .gputrace extension
+        mlx_trace_filename = trace_filename.replace(".trace.json.gz", ".gputrace")
+        rank_print(f"MLX Metal gputrace for {stage} saved to {mlx_trace_filename}")
         return
 
-    if "CUDA_PROFILER" in profile_activities:
+    native_stopped = False
+    if profiler == "rocprof":
+        from sglang.srt.observability.roctx_profiler import roctx_profiler_pause
+
         try:
-            torch.cuda.cudart().cudaProfilerStop()
-            rank_print("CUDA Profiler stopped (nsys should dump traces)")
+            roctx_profiler_pause(0)
+            native_stopped = True
+            rank_print("ROCPROF stopped (rocprofv3 --selected-regions paused)")
         except Exception as e:
-            rank_print(f"Failed to stop CUDA profiler: {e}")
+            logging.error(f"Failed to stop ROCPROF: {e}")
+    elif profiler == "cuda_profiler":
+        from sglang.srt.observability.roctx_profiler import stop_native_profiler
+
+        try:
+            stop_native_profiler(first_rank_in_node=True)
+            native_stopped = True
+            rank_print("CUDA Profiler stopped (nsys/rocprofv3 should dump traces)")
+        except Exception as e:
+            logging.error(f"Failed to stop CUDA profiler: {e}")
     elif profiler is not None:
         profiler.stop()
 
-    if save_trace:
-        if profiler is not None:
-            if trace_filename:
-                _save_profile_trace_results(
-                    profiler, profile_activities, trace_filename
-                )
-                stage_desc = f"for {stage}" if stage else ""
-                rank_print(
-                    f"torch profiler chrome trace {stage_desc} saved to {trace_filename}"
-                )
-        if "CUDA_PROFILER" in profile_activities:
+    if profiler == "rocprof":
+        if native_stopped:
+            rank_print(f"ROCPROF trace for {stage} completed")
+    elif profiler == "cuda_profiler":
+        if native_stopped:
             rank_print(f"CUDA profiler trace for {stage} completed")
+    elif profiler is not None:
+        _save_profile_trace_results(profiler, profile_activities, trace_filename)
+        rank_print(f"torch profiler chrome trace for {stage} saved to {trace_filename}")
 
 
 @dataclasses.dataclass
@@ -271,7 +305,7 @@ class ModelBatchArgs(BatchRunArgs):
             nargs="+",
             default=list(cls.profile_activities),
             choices=list(PROFILE_ACTIVITIES),
-            help="Profiler activities: CPU, GPU, XPU, MLU, CUDA_PROFILER. If CPU/GPU/XPU/MLU, use torch profiler. If CUDA_PROFILER, use CUDA profiler.",
+            help="Profiler activities: CPU, GPU, XPU, MLU, CUDA_PROFILER, ROCPROF. If CPU/GPU/XPU/MLU, use torch profiler. If CUDA_PROFILER/ROCPROF, use native profiler (nsys/rocprofv3).",
         )
         parser.add_argument(
             "--profile-stage",
@@ -300,20 +334,6 @@ class ModelBatchArgs(BatchRunArgs):
             default=None,
             help="Number of decode steps to profile starting from profile-start-step. If not specified, profiles only one step.",
         )
-
-    @classmethod
-    def from_cli_args(cls, args: argparse.Namespace):
-        # use the default value's type to cast the args into correct types.
-        attrs = [(attr.name, type(attr.default)) for attr in dataclasses.fields(cls)]
-        result = {}
-        for attr, attr_type in attrs:
-            value = getattr(args, attr)
-            # Handle None values - don't try to cast them
-            if value is None or attr_type == type(None):
-                result[attr] = value
-            else:
-                result[attr] = attr_type(value)
-        return cls(**result)
 
 
 # The old name, kept for callers outside the repo for one release.
@@ -667,14 +687,10 @@ def _read_prompts_from_file(prompt_file, rank_print):
         return pf.readlines()
 
 
-def _get_torch_profiler_output_dir():
-    return envs.SGLANG_TORCH_PROFILER_DIR.get()
-
-
 def _create_torch_profiler_filename(
     profile_prefix, batch_size, input_len, output_len, stage
 ):
-    output_dir = _get_torch_profiler_output_dir()
+    output_dir = envs.SGLANG_TORCH_PROFILER_DIR.get()
     filename = f"{profile_prefix}_batch{batch_size}_input{input_len}_output{output_len}_{stage}.trace.json.gz"
     return os.path.join(output_dir, filename)
 
@@ -694,13 +710,10 @@ def _save_profile_trace_results(profiler, profile_activities, filename):
     print(profiler.key_averages(group_by_input_shape=True).table(sort_by=sort_by))
 
 
-def correctness_test(
-    server_args,
-    port_args,
-    bench_args,
-    gpu_id,
-    tp_rank,
-):
+def _load_rank_model(server_args, port_args, gpu_id, tp_rank, set_cpu_affinity):
+    """This rank's model runner, tokenizer and printer, its process set up."""
+    # `main` runs a test inline for tp_size == 1 and spawns it per rank otherwise;
+    # a spawned child arrives with nothing published.
     publish(
         server_args,
         role="scheduler",
@@ -711,12 +724,28 @@ def correctness_test(
     )
     _init_process_global_configs()
 
+    if set_cpu_affinity:
+        set_gpu_proc_affinity(tp_rank)
+
     # Configure the logger
     configure_logger(server_args, prefix=f" TP{tp_rank}")
     rank_print = print if tp_rank == 0 else lambda *args, **kwargs: None
 
     # Load the model
     model_runner, tokenizer = load_model(server_args, port_args, gpu_id, tp_rank)
+    return model_runner, tokenizer, rank_print
+
+
+def correctness_test(
+    server_args,
+    port_args,
+    bench_args,
+    gpu_id,
+    tp_rank,
+):
+    model_runner, tokenizer, rank_print = _load_rank_model(
+        server_args, port_args, gpu_id, tp_rank, set_cpu_affinity=False
+    )
 
     # Prepare inputs
     custom_prompts = _read_prompts_from_file(bench_args.prompt_filename, rank_print)
@@ -766,22 +795,14 @@ def synchronize(device):
 
 
 def latency_test_run_once(
-    run_name,
+    bench_args,
     model_runner,
     rank_print,
     reqs,
     batch_size,
     input_len,
     output_len,
-    log_decode_step,
     profile,
-    profile_record_shapes,
-    profile_activities,
-    profile_prefix,
-    profile_stage,
-    tp_rank,
-    profile_start_step=None,
-    profile_steps=None,
 ):
     max_batch_size = model_runner.max_batch_size(input_len, output_len)
     if batch_size > max_batch_size:
@@ -793,7 +814,7 @@ def latency_test_run_once(
     model_runner.clear()
 
     measurement_results = {
-        "run_name": run_name,
+        "run_name": bench_args.run_name,
         "batch_size": batch_size,
         "input_len": input_len,
         "output_len": output_len,
@@ -802,15 +823,15 @@ def latency_test_run_once(
     tot_latency = 0
 
     profiler = None
-    enable_profile_prefill = profile and profile_stage in ["all", "prefill"]
+    enable_profile_prefill = profile and bench_args.profile_stage in ["all", "prefill"]
     trace_filename_prefill = None
     if enable_profile_prefill:
         trace_filename_prefill = _create_torch_profiler_filename(
-            profile_prefix, batch_size, input_len, output_len, "prefill"
+            bench_args.profile_prefix, batch_size, input_len, output_len, "prefill"
         )
         profiler = start_profile(
-            profile_activities,
-            profile_record_shapes=profile_record_shapes,
+            bench_args.profile_activities,
+            profile_record_shapes=bench_args.profile_record_shapes,
             rank_print=rank_print,
             trace_filename=trace_filename_prefill,  # pass it in here for the MLX path only
         )
@@ -824,9 +845,8 @@ def latency_test_run_once(
     if enable_profile_prefill:
         stop_profile(
             profiler,
-            profile_activities,
+            bench_args.profile_activities,
             rank_print=rank_print,
-            save_trace=True,
             trace_filename=trace_filename_prefill,
             stage="prefill",
         )
@@ -842,10 +862,14 @@ def latency_test_run_once(
     decode_latencies = []
     # Determine profiling start step and end step
     profile_start = (
-        profile_start_step if profile_start_step is not None else (output_len // 2)
+        bench_args.profile_start_step
+        if bench_args.profile_start_step is not None
+        else (output_len // 2)
     )
-    profile_end = profile_start + (profile_steps if profile_steps is not None else 1)
-    enable_profile_decode = profile and profile_stage in ["all", "decode"]
+    profile_end = profile_start + (
+        bench_args.profile_steps if bench_args.profile_steps is not None else 1
+    )
+    enable_profile_decode = profile and bench_args.profile_stage in ["all", "decode"]
     trace_filename_decode = None
     profiler = None
     for i in range(output_len - 1):
@@ -853,11 +877,11 @@ def latency_test_run_once(
         # Start profiler at the specified step
         if enable_profile_decode and i == profile_start:
             trace_filename_decode = _create_torch_profiler_filename(
-                profile_prefix, batch_size, input_len, output_len, "decode"
+                bench_args.profile_prefix, batch_size, input_len, output_len, "decode"
             )
             profiler = start_profile(
-                profile_activities,
-                profile_record_shapes=profile_record_shapes,
+                bench_args.profile_activities,
+                profile_record_shapes=bench_args.profile_record_shapes,
                 rank_print=rank_print,
                 trace_filename=trace_filename_decode,
             )
@@ -871,9 +895,8 @@ def latency_test_run_once(
         if enable_profile_decode and profiler is not None and i >= profile_end - 1:
             stop_profile(
                 profiler,
-                profile_activities,
+                bench_args.profile_activities,
                 rank_print=rank_print,
-                save_trace=True,
                 trace_filename=trace_filename_decode,
                 stage="decode",
             )
@@ -882,10 +905,22 @@ def latency_test_run_once(
         tot_latency += latency
         throughput = batch_size / latency
         decode_latencies.append(latency)
-        if i < 5 or (log_decode_step > 0 and i % log_decode_step == 0):
+        if i < 5 or (
+            bench_args.log_decode_step > 0 and i % bench_args.log_decode_step == 0
+        ):
             rank_print(
                 f"Decode {i}. Batch size: {batch_size}, latency: {latency:6.5f} s, throughput: {throughput:9.2f} token/s"
             )
+
+    if enable_profile_decode and profiler is not None:
+        stop_profile(
+            profiler,
+            bench_args.profile_activities,
+            rank_print=rank_print,
+            trace_filename=trace_filename_decode,
+            stage="decode",
+        )
+        profiler = None
 
     # Record decode timing from 2nd output
     if output_len > 1:
@@ -916,27 +951,13 @@ def latency_test(
     tp_rank,
 ):
     cfg = resolving_view(server_args)
-    # `main` runs this inline for tp_size == 1 and spawns it per rank otherwise;
-    # a spawned child arrives with nothing published.
-    publish(
+    model_runner, tokenizer, rank_print = _load_rank_model(
         server_args,
-        role="scheduler",
-        ranks=SpawnRanks(
-            world_rank=spawn_world_rank(server_args, tp_rank=tp_rank, pp_rank=0),
-            gpu_id=gpu_id,
-        ),
+        port_args,
+        gpu_id,
+        tp_rank,
+        set_cpu_affinity=get_bool_env_var("SGLANG_SET_CPU_AFFINITY"),
     )
-    _init_process_global_configs()
-
-    if get_bool_env_var("SGLANG_SET_CPU_AFFINITY"):
-        set_gpu_proc_affinity(tp_rank)
-
-    # Configure the logger
-    configure_logger(server_args, prefix=f" TP{tp_rank}")
-    rank_print = print if tp_rank == 0 else lambda *args, **kwargs: None
-
-    # Load the model
-    model_runner, tokenizer = load_model(server_args, port_args, gpu_id, tp_rank)
 
     # Prepare inputs for warm up
     # Shorter decoding to speed up the warmup.
@@ -950,22 +971,14 @@ def latency_test(
     # Warm up
     rank_print("Warmup ...")
     latency_test_run_once(
-        bench_args.run_name,
+        dataclasses.replace(bench_args, log_decode_step=0),
         model_runner,
         rank_print,
         reqs,
         bench_args.batch_size[0],
         bench_args.input_len[0],
         warmup_output_len,
-        log_decode_step=0,
         profile=False,
-        profile_record_shapes=False,
-        profile_activities=("CPU", "GPU"),
-        profile_prefix="",
-        profile_stage="all",
-        tp_rank=tp_rank,
-        profile_start_step=None,
-        profile_steps=None,
     )
 
     rank_print("Benchmark ...")
@@ -1003,22 +1016,16 @@ def latency_test(
             bs, il, bs_aligned_inputs, output_len=ol
         )
         ret = latency_test_run_once(
-            bench_args.run_name,
+            bench_args,
             model_runner,
             rank_print,
             reqs,
             bs,
             il,
             ol,
-            bench_args.log_decode_step,
-            bench_args.profile if tp_rank == 0 else None,
-            bench_args.profile_record_shapes if tp_rank == 0 else None,
-            bench_args.profile_activities,
-            bench_args.profile_prefix,
-            bench_args.profile_stage,
-            tp_rank,
-            bench_args.profile_start_step,
-            bench_args.profile_steps,
+            profile=_should_profile_rank(
+                bench_args.profile, bench_args.profile_activities, tp_rank
+            ),
         )
         if ret is not None:
             result_list.append(ret)
@@ -1038,45 +1045,33 @@ def main(server_args, bench_args):
     # The decode phase has to capture the batch sizes this run benchmarks, and
     # the per-phase convenience knob loses to an explicit --cuda-graph-config
     # JSON (resolution applies that last), so the size is merged into that JSON.
-    if getattr(server_args, "_resolution_finished", False):
+    resolved = getattr(server_args, "_resolution_finished", False)
+    explicit = (
+        resolution_result(server_args, "cuda_graph_config")
+        if resolved
+        else server_args.cuda_graph_config
+    )
+    if isinstance(explicit, CudaGraphConfig):
+        explicit = explicit.to_dict()
+    graph_config = dict(explicit or {})
+    decode = dict(graph_config.get(Phase.DECODE) or {})
+    decode["max_bs"] = max(bench_args.batch_size)
+    graph_config[Phase.DECODE] = decode
+    if resolved:
         # A record the caller already resolved: nothing will parse a raw dict
         # again, so the declaration has to be the finished typed config.
-        merged = resolution_result(server_args, "cuda_graph_config")
-        merged = (
-            merged.to_dict()
-            if isinstance(merged, CudaGraphConfig)
-            else dict(merged or {})
-        )
-        decode = dict(merged.get(Phase.DECODE) or {})
-        decode["max_bs"] = max(bench_args.batch_size)
-        merged[Phase.DECODE] = decode
-        graph_config = CudaGraphConfig.from_dict(merged)
-    else:
-        explicit = server_args.cuda_graph_config
-        if isinstance(explicit, CudaGraphConfig):
-            explicit = explicit.to_dict()
-        graph_config = dict(explicit or {})
-        decode = dict(graph_config.get(Phase.DECODE) or {})
-        decode["max_bs"] = max(bench_args.batch_size)
-        graph_config[Phase.DECODE] = decode
+        graph_config = CudaGraphConfig.from_dict(graph_config)
     declare_resolution(
         server_args, "benchmark.model_batch", cuda_graph_config=graph_config
     )
     server_args.resolve_once()
-    cfg = resolving_view(server_args)
 
     _set_envs_and_config(server_args)
 
-    if cfg.model_path:
-        if bench_args.correctness_test:
-            work_func = correctness_test
-        else:
-            work_func = latency_test
+    if bench_args.correctness_test:
+        work_func = correctness_test
     else:
-        raise ValueError(
-            "Provide --model-path for running the tests or "
-            "provide --result-filename for plotting the results"
-        )
+        work_func = latency_test
 
     port_args = PortArgs.init_new(server_args)
 
@@ -1106,6 +1101,11 @@ def main(server_args, bench_args):
 
         for proc in workers:
             proc.join()
+        for tp_rank, proc in enumerate(workers, start=local_rank_start):
+            if proc.exitcode != 0:
+                raise RuntimeError(
+                    f"Model batch worker on TP rank {tp_rank} exited with code {proc.exitcode}"
+                )
 
 
 def cli_main():

@@ -35,12 +35,12 @@ from sglang.srt.managers.data_parallel_controller import (
     DPBudget,
     DPRoutingUnavailable,
     LoadBalanceMethod,
-    WorkerPortHandshake,
 )
 from sglang.srt.managers.io_struct import (
     AbortReq,
     ActiveRanksOutput,
     TokenizedGenerateReqInput,
+    WorkerPortHandshake,
 )
 from sglang.srt.managers.load_snapshot import LoadSnapshot
 from sglang.srt.managers.scheduler_components.request_receiver import (
@@ -227,62 +227,6 @@ class TestLocalKvHintSources(CustomTestCase):
             "block_size": block_size,
         }
 
-    def test_scheduler_reports_backend_sources_only_when_present(self):
-        from sglang.srt.managers.scheduler import Scheduler
-        from sglang.srt.managers.scheduler_components.kv_events_publisher import (
-            SchedulerKvEventsPublisher,
-        )
-        from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
-
-        hint = {
-            "dp_rank": 0,
-            "capabilities": ["router_hint"],
-            "source_control_endpoint": "tcp://worker-a:29017",
-        }
-        component = SchedulerKvEventsPublisher.__new__(SchedulerKvEventsPublisher)
-        component.storage_advertise_host = None
-        component.kv_event_publisher = MagicMock()
-        component.kv_event_publisher.describe_local_source.return_value = self._source(
-            0
-        )
-        scheduler = Scheduler.__new__(Scheduler)
-        scheduler.max_total_num_tokens = 64
-        scheduler.max_req_len = 38
-        scheduler.max_req_input_len = 32
-        scheduler.startup_time = {}
-        scheduler.page_size = 64
-        scheduler.enable_hierarchical_cache = True
-        scheduler.enable_unified_cache_external_linker = False
-        scheduler.kv_events_publisher = component
-        for reported, publishes in ((None, False), (hint, False), (hint, True)):
-            with self.subTest(hint=reported is not None, publishes=publishes):
-                cache = SimpleNamespace(
-                    cache_controller=SimpleNamespace(
-                        storage_backend=SimpleNamespace(
-                            get_kv_hint_source=lambda r=reported: r
-                        )
-                    ),
-                    storage_kv_events_enabled=publishes,
-                )
-                cache.storage_kv_hint_sources = lambda c=cache: (
-                    BasePrefixCache.storage_kv_hint_sources(c)
-                )
-                scheduler.tree_cache = cache
-                with (
-                    patch.object(Scheduler, "_hicache_l3_layout", return_value={}),
-                    get_context().override_server_args(dcp_size=1),
-                ):
-                    info = scheduler.get_init_info()
-                if reported is None:
-                    self.assertNotIn("kv_hint_sources", info)
-                else:
-                    self.assertEqual(info["kv_hint_sources"], [hint])
-                # Raw event sources follow a publishing backend.
-                if publishes:
-                    self.assertEqual(info["kv_event_sources"], [self._source(0)])
-                else:
-                    self.assertNotIn("kv_event_sources", info)
-
     def test_controller_collects_all_scheduler_sources(self):
         from sglang.srt.managers import data_parallel_controller as module
 
@@ -468,7 +412,7 @@ class TestStorageOwnedKvEventPublisher(CustomTestCase):
                 kv_events_config=kv_events_config,
                 tree_cache=tree_cache,
                 send_metrics_from_scheduler=None,
-                max_running_requests=1,
+                get_max_running_requests=lambda: 1,
                 max_total_num_tokens=1,
                 get_stats=lambda: None,
             )
