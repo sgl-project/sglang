@@ -179,6 +179,15 @@ class Equivalence(CustomTestCase):
         for capacity in (8191, 8192):
             self.check(rs, capacity)
 
+    def test_shared_tail_is_not_a_prefix_match(self):
+        # All eight requests share the sampled tokens. Only equal full prefixes
+        # in the same namespace count, even across intervening collisions.
+        a = [1] * (PREFIX_TOKENS - 8) + [7] * 8
+        b = [2] * (PREFIX_TOKENS - 8) + [7] * 8
+        rs = [req(a), req(b), req(a, salt="other"), req(a, split=4092)] * 2
+        for capacity in (4096, 8192, 12287, 12288, 28672):
+            self.check(rs, capacity)
+
     def test_namespaces_outputs_and_duplicates(self):
         self.check(
             [
