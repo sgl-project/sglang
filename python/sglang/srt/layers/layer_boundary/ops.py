@@ -255,7 +255,10 @@ def dp_gather(
 ) -> torch.Tensor:
     global_hidden_states = get_global_dp_buffer(get_parallel().tp_group)
     dp_gather_replicate(
-        global_hidden_states, hidden_states, forward_batch, cp_shard_counts,
+        global_hidden_states,
+        hidden_states,
+        forward_batch,
+        cp_shard_counts,
         attn_tp_replicated=attn_tp_replicated,
     )
     return global_hidden_states
@@ -291,7 +294,9 @@ def move_rows(
         # The preceding attention-TP all-gather populated identical rows on
         # every rank. A DP-only move inherits no such guarantee.
         hidden_states = dp_gather(
-            hidden_states, forward_batch, attn_tp_replicated=TokenAxis.ATTN_TP in gathered
+            hidden_states,
+            forward_batch,
+            attn_tp_replicated=TokenAxis.ATTN_TP in gathered,
         )
     if TokenAxis.ATTN_DP in cut:
         hidden_states = to_dp_local(_dp_scatter_step, forward_batch, hidden_states)

@@ -1210,7 +1210,10 @@ def _dp_gather(
         and forward_batch.dp_padding_mode.is_max_len()
     ):
         _dp_gather_via_all_gather(
-            global_tokens, local_tokens, forward_batch, is_partial,
+            global_tokens,
+            local_tokens,
+            forward_batch,
+            is_partial,
             attn_tp_replicated=attn_tp_replicated,
         )
     else:

@@ -77,10 +77,16 @@ class TestDpLaneGather(unittest.TestCase):
     def test_gather_and_graph_replay(self):
         subprocess.run(
             [
-                sys.executable, "-m", "torch.distributed.run",
-                "--nnodes=1", f"--nproc-per-node={WORLD}",
-                "--rdzv-backend=c10d", "--rdzv-endpoint=127.0.0.1:0",
-                "--local-addr=127.0.0.1", __file__, "--worker",
+                sys.executable,
+                "-m",
+                "torch.distributed.run",
+                "--nnodes=1",
+                f"--nproc-per-node={WORLD}",
+                "--rdzv-backend=c10d",
+                "--rdzv-endpoint=127.0.0.1:0",
+                "--local-addr=127.0.0.1",
+                __file__,
+                "--worker",
             ],
             env={**os.environ, "SGLANG_ENABLE_DP_LANE": "1"},
             check=True,
