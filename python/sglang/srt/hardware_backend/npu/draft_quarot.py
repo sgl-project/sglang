@@ -112,12 +112,12 @@ class DraftQuaRotAdapter(ABC):
     ) -> Optional[DraftQuaRotAdapter]:
         """Return None for unrelated exports. Reject invalid matching checkpoints."""
 
-    @abstractmethod
     def prepare_weights(self, weights: Weights, vocab_size: int) -> Weights:
         """Adapt checkpoint keys and vocabulary, leaving FC in its original basis.
 
         The loader calls rotation.fold_fc once on the full FC or its TP rows.
         """
+        return weights
 
     def validate_draft(self, hidden_size, quant_config) -> None:
         if hidden_size != self.rotation.hidden_size:

@@ -688,7 +688,6 @@ class DSparkDraftMixin:
                 prefix=f"{prefix}.lm_head" if prefix else "lm_head",
             )
             self.uses_own_vocab_modules = True
-            self._dspark_quarot_weights_loaded = False
         # Expose the draft's own layer count so the draft ModelRunner sizes the
         # draft KV pool correctly. Some DSpark draft checkpoints inherit the
         # target's ``num_nextn_predict_layers`` (>0) on the config; without this
@@ -808,7 +807,8 @@ class DSparkDraftMixin:
                     weight_loader(param, loaded_weight)
                     quarot_loaded.add(normalized_name)
                     continue
-                if name == "fc.weight":
+                if normalized_name in ("fc.weight", "encoder.fc.weight"):
+                    name = "fc.weight"
                     # Fold the fresh full FC before the backbone loader runs.
                     loaded_weight = quarot_config.rotation.fold_fc(loaded_weight)
                     quarot_loaded.add(name)
@@ -829,7 +829,9 @@ class DSparkDraftMixin:
             else:
                 backbone_weights.append((name, loaded_weight))
 
-        if quarot_config is not None and not self._dspark_quarot_weights_loaded:
+        if quarot_config is not None and not getattr(
+            self, "_dspark_quarot_weights_loaded", False
+        ):
             missing = {
                 "embed_tokens.weight",
                 "lm_head.weight",

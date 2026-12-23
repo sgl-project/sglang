@@ -122,21 +122,39 @@ def test_glm_quarot_selection(tmp_path):
         plan.validate_draft(8, None)
 
 
-def test_glm_draft_preserves_original_vocab_and_normalizes_fc(tmp_path):
-    args = _quarot_args(tmp_path)
-    args["target_model_config"].hf_text_config.architectures = ["GlmMoeDsaForCausalLM"]
-    args["target_model"].quant_config.quant_description["is_rot_used"] = True
-    with envs.SGLANG_NPU_GLM_DSPARK_APPLY_QUAROT_TO_DRAFT.override(True):
-        plan = dspark_quarot.build_dspark_quarot_config(**args)
+def test_glm_draft_loads_vocab_and_folds_fc_aliases_on_reload(tmp_path):
+    class Backbone(nn.Module):
+        def load_weights(self, weights):
+            self.loaded = dict(weights)
+
+    class Draft(DSparkDraftMixin, Backbone):
+        def __init__(self, plan):
+            nn.Module.__init__(self)
+            self._dspark_quarot_config = plan
+            self.config = SimpleNamespace(vocab_size=8)
+            self.embed_tokens = nn.Embedding(8, 4)
+            self.lm_head = nn.Linear(4, 8, bias=False)
+            self.confidence_head = None
+
+    q = torch.eye(4).roll(1, 0)
+    path = tmp_path / "q.safetensors"
+    save_file({"global_rotation": q}, path)
+    rotation = draft_quarot.ModelSlimRotation(str(path), 4)
+    model = Draft(dspark_quarot.GlmDSparkQuaRotAdapter(rotation))
     fc = torch.arange(48, dtype=torch.bfloat16).reshape(4, 12)
     embed = torch.ones(8, 4)
     head = torch.zeros(8, 4)
     weights = {"model.embed_tokens.weight": embed, "lm_head.weight": head}
-    for alias in ("model.encoder.fc.weight", "fc.weight"):
-        loaded = dict(plan.prepare_weights([*weights.items(), (alias, fc)], 8))
-        assert loaded["model.embed_tokens.weight"] is embed
-        assert loaded["lm_head.weight"] is head
-        assert loaded["fc.weight"] is fc
+    with pytest.raises(ValueError, match="fc.weight"):
+        model.load_weights(weights.items())
+    model.load_weights([*weights.items(), ("model.encoder.fc.weight", fc)])
+    torch.testing.assert_close(model.embed_tokens.weight, embed)
+    torch.testing.assert_close(model.lm_head.weight, head)
+    expected = (fc.float().reshape(4, 3, 4) @ q).reshape_as(fc).to(fc.dtype)
+    torch.testing.assert_close(model.loaded["fc.weight"], expected)
+    for alias in ("fc.weight", "model.fc.weight", "encoder.fc.weight"):
+        model.load_weights([(alias, fc)])
+        torch.testing.assert_close(model.loaded["fc.weight"], expected)
 
 
 def test_new_draft_adapter_is_opt_in(tmp_path, monkeypatch):
@@ -287,6 +305,7 @@ def test_minimax_draft_checkpoint_vocabulary(tmp_path, local):
     assert dspark_quarot.get_dspark_quarot_config() is None
     assert model.use_draft_embedding_for_anchor is local
     assert getattr(model, "uses_own_vocab_modules", False) is local
+    assert not hasattr(model, "_dspark_quarot_weights_loaded")
     if not local:
         assert model.embed_tokens is None and model.lm_head is None
         return

@@ -35,13 +35,6 @@ class GlmDSparkQuaRotAdapter(DraftQuaRotAdapter):
             )
         return cls(ModelSlimRotation.from_target(target_model_config, description))
 
-    def prepare_weights(self, weights: Weights, vocab_size: int) -> Weights:
-        # Both original vocabulary tables are already part of the draft.
-        for name, weight in weights:
-            if name.removeprefix("model.") in ("fc.weight", "encoder.fc.weight"):
-                name = "fc.weight"
-            yield name, weight
-
 
 @dataclass(frozen=True)
 class MiniMaxDSparkQuaRotAdapter(DraftQuaRotAdapter):
@@ -50,30 +43,39 @@ class MiniMaxDSparkQuaRotAdapter(DraftQuaRotAdapter):
 
     @classmethod
     def try_create(cls, target_model_config, description, draft_model_config):
+        if not cls._matches_export(description, draft_model_config):
+            return None
+        original = cls._resolve_original_model_path(draft_model_config)
+        return cls(
+            ModelSlimRotation.from_target(target_model_config, description), original
+        )
+
+    @classmethod
+    def _matches_export(cls, description: dict, draft_model_config) -> bool:
         draft = getattr(draft_model_config, "hf_config", None)
         quant = getattr(draft_model_config, "hf_quant_config", None) or {}
         if (
             getattr(draft, "architectures", None) != ["DSparkMiniMaxDraftModel"]
             or quant.get("quant_method") != cls.draft_quantization
         ):
-            return None
-        # The MiniMax export has a rotation map but no is_rot_used flag.
-        if not description.get(
-            "is_rot_used", "quarot" in (description.get("optional") or {})
-        ):
-            return None
+            return False
+        # MiniMax can export a rotation map without an is_rot_used flag.
+        if "is_rot_used" in description:
+            return bool(description["is_rot_used"])
+        return "quarot" in (description.get("optional") or {})
+
+    @staticmethod
+    def _resolve_original_model_path(draft_model_config) -> Path:
         original = Path(draft_model_config.model_path).resolve(strict=True).parent
         if (
-            getattr(draft, "dspark_use_local_vocab", False)
+            getattr(draft_model_config.hf_config, "dspark_use_local_vocab", False)
             or not (original / "model.safetensors.index.json").is_file()
         ):
             raise ValueError(
                 "MiniMax QuaRot requires the original model's unmodified dspark/ "
                 "directory with model.safetensors.index.json in its parent."
             )
-        return cls(
-            ModelSlimRotation.from_target(target_model_config, description), original
-        )
+        return original
 
     def prepare_weights(self, weights: Weights, vocab_size: int) -> Weights:
         return chain(weights, self._original_vocab(vocab_size))
