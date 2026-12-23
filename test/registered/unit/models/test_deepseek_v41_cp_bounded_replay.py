@@ -1604,6 +1604,7 @@ class TestTailGraphStartup(CustomTestCase):
             is_draft_worker=False,
             attn_backend=backend,
             runner_ids=SimpleNamespace(bind_runner_slots=mock.Mock()),
+            prefill_cuda_graph_runner=None,
             _prepare_eager_forward_batch=lambda batch: None,
         )
         device = SimpleNamespace(
@@ -2180,10 +2181,18 @@ class TestTailGraphStartup(CustomTestCase):
                 prefill_backend_name=Backend.BREAKABLE,
                 enable_cp_bcg_capture=True,
                 capture_num_tokens=[2048, 16384],
-                can_run_graph=lambda batch: True,
+                can_run_graph=lambda batch: batch.can_run_dp_prefill_cuda_graph,
                 execute=execute,
             )
+
+            def prepare(batch):
+                # prepare_mlp_sync_batch withdraws the vote without a runner.
+                if f.runner.prefill_cuda_graph_runner is None:
+                    batch.can_run_dp_prefill_cuda_graph = False
+
+            f.runner._prepare_eager_forward_batch = prepare
             f.owner.capture_at_startup(f.runner, f.eager, bcg)
+            self.assertIsNone(f.runner.prefill_cuda_graph_runner)
             expected = list(range(512, 0, -32))
             self.assertEqual(executions, expected)
             self.assertEqual(
@@ -2241,8 +2250,17 @@ class TestTailGraphStartup(CustomTestCase):
                     return original(batch)
 
                 f.eager.execute = execute
+                previous_runner = object()
+                f.runner.prefill_cuda_graph_runner = previous_runner
+                bcg = mock.Mock(
+                    spec=prefill_cuda_graph_runner.PrefillCudaGraphRunner,
+                    prefill_backend_name=Backend.BREAKABLE,
+                    enable_cp_bcg_capture=True,
+                    capture_num_tokens=[16384],
+                )
                 with self.assertRaisesRegex(RuntimeError, "startup failed"):
-                    f.owner.capture_at_startup(f.runner, f.eager)
+                    f.owner.capture_at_startup(f.runner, f.eager, bcg)
+                self.assertIs(f.runner.prefill_cuda_graph_runner, previous_runner)
                 self.assertEqual(len(f.pool.free_slots), 16)
                 self.assertTrue(torch.all(f.pool.req_to_token == -77))
                 self.assertEqual(len(f.allocations), len(f.frees))

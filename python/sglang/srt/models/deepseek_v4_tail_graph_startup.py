@@ -239,7 +239,13 @@ def capture_decoder_tail_graphs(
         rows,
         tail.runner.row_step,
     )
+    # ModelRunner publishes the captured runners only after this hook returns.
+    # MLP sync already needs the real runner to check padding compatibility,
+    # otherwise it clears the BCG vote for every startup batch.
+    previous_runner = model_runner.prefill_cuda_graph_runner
     try:
+        if bcg_runner is not None:
+            model_runner.prefill_cuda_graph_runner = bcg_runner
         with (
             torch.no_grad(),
             backend.preserve_tail_graph_state(),
@@ -297,6 +303,7 @@ def capture_decoder_tail_graphs(
                                     bucket,
                                 )
     finally:
+        model_runner.prefill_cuda_graph_runner = previous_runner
         tail._startup_capture = False
         tail._startup_warming = False
     device_module.synchronize()
