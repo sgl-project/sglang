@@ -20,15 +20,18 @@ from sglang.srt.entrypoints.openai.protocol import (
     ToolChoice,
 )
 from sglang.srt.function_call.core_types import ToolCallItem
+from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.parser.inkling_output import (
     InklingOutputDelta,
     InklingOutputParser,
     InklingToolCall,
 )
 from sglang.srt.parser.inkling_renderer import (
+    InklingToolPrefill,
     check_served_tokenizer,
     check_tool_call_author_name_mode,
     load_tml_renderers,
+    parse_inkling_tool_prefill,
     render_inkling_assistant_prefix,
     render_inkling_messages,
 )
@@ -96,6 +99,12 @@ class InklingChatEncodingAdapter:
         return self if self._token_output else None
 
     def validate_request(self, request: ChatCompletionRequest) -> Optional[str]:
+        if request.input_ids is not None:
+            # Precomputed prompts bypass encode_messages.
+            try:
+                self._validated_tool_prefill(request)
+            except ValueError as exc:
+                return str(exc)
         return None
 
     def encode_messages(
@@ -126,10 +135,53 @@ class InklingChatEncodingAdapter:
             tool_call_author_name_mode=self._tool_call_author_name_mode,
         )
         if assistant_prefix is not None:
-            prompt_ids += render_inkling_assistant_prefix(
-                assistant_prefix, spec=self._spec
-            )
+            prefill = self._validated_tool_prefill(request)
+            if prefill is None:
+                prompt_ids += render_inkling_assistant_prefix(
+                    assistant_prefix, spec=self._spec
+                )
+            else:
+                prompt_ids += prefill.ids
         return prompt_ids
+
+    def _validated_tool_prefill(
+        self, request: ChatCompletionRequest
+    ) -> InklingToolPrefill | None:
+        prefill = self._tool_prefill(request)
+        if prefill is None:
+            return None
+        parser = FunctionCallParser(request.tools, self._spec)
+        parser.validate_tool_call_prefill(request)
+        if not request.parallel_tool_calls:
+            end = load_tml_renderers(self._spec).tokenizer.encode_special("end_message")
+            stops = request.stop_token_ids or []
+            if end not in stops:
+                request.stop_token_ids = [*stops, end]
+        return prefill
+
+    def _tool_prefill(
+        self, request: ChatCompletionRequest
+    ) -> InklingToolPrefill | None:
+        if not (
+            request.continue_final_message
+            and request.messages
+            and request.tools
+            and request.tool_choice == "auto"
+            and self._token_output
+            and self._hooks.tool_call_parsing_active(request)
+        ):
+            return None
+        message = request.messages[-1].model_dump()
+        if not _is_continuable_message(message):
+            return None
+        names = {tool.function.name for tool in request.tools}
+        return parse_inkling_tool_prefill(
+            message["content"],
+            names,
+            spec=self._spec,
+            tool_call_author_name_mode=self._tool_call_author_name_mode,
+            assistant_name=message.get("name"),
+        )
 
     def parse_chat_response(
         self,
@@ -247,6 +299,8 @@ class InklingChatEncodingAdapter:
             separate_reasoning=self._separate_reasoning and request.separate_reasoning,
             parse_tool_calls=self._hooks.tool_call_parsing_active(request),
             stream_reasoning=request.stream_reasoning,
+            tool_prefill=self._tool_prefill(request),
+            stream_prefill=request.stream,
             continues_text_block=bool(
                 request.continue_final_message
                 and request.messages
@@ -258,6 +312,10 @@ class InklingChatEncodingAdapter:
     def _tool_call(
         self, call: InklingToolCall, history_tool_calls_cnt: int
     ) -> ToolCall:
+        if call.name is None:
+            return ToolCall(
+                index=call.index, function=FunctionResponse(arguments=call.arguments)
+            )
         call_item = ToolCallItem(
             tool_index=call.index, name=call.name, parameters=call.arguments
         )
