@@ -5908,6 +5908,7 @@ class Scheduler(
                     processed_tokens=self.processed_tokens_counter,
                 )
                 if _M31_V17_ZERO_HOL_CHUNK:
+                    hol_original_tokens = chunk_tokens
                     chunk_tokens, hol_fast_lane_rids = (
                         self._plan_zero_hol_chunk_fast_lane(
                             resumed_req=resumed_req,
@@ -6171,6 +6172,27 @@ class Scheduler(
         # Every other request of the batch comes from the waiting queue.
         admitted = [req for req in can_run_list if req is not resumed_req]
         self.invariant_checker.check_admitted(admitted)
+        # Diagnostic branch only. A reservation can be rejected during
+        # admission. Report the first actual mixed batch on each TP rank.
+        if (
+            hol_fast_lane_rids
+            and resumed_req in can_run_set
+            and admitted
+            and not getattr(self, "_m31_hol_logged", False)
+        ):
+            selected = [r for r in admitted if r.rid in hol_fast_lane_rids]
+            if selected:
+                logger.info(
+                    "M31_HOL_ADMITTED rank=%d original=%d limit=%d resumed=%d "
+                    "short_count=%d short_tokens=%d",
+                    get_parallel().tp_rank,
+                    hol_original_tokens,
+                    chunk_tokens,
+                    resumed_req.extend_len,
+                    len(selected),
+                    sum(r.extend_len for r in selected),
+                )
+                self._m31_hol_logged = True
         new_chunked_req = adder.new_chunked_req
         if new_chunked_req is not None:
             # Update chunked prefill
