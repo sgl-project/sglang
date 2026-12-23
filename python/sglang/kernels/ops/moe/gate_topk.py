@@ -141,6 +141,13 @@ def gate_topk(
         # For larger topk, we need to reevaluate the kernel strategy
         raise NotImplementedError(f"topk kernels only support k <= 32: {k=}")
 
+    if x.device.type == "npu":
+        topk_vals, topk_idx = torch.topk(x, k, dim=-1, largest=True, sorted=True)
+        topk_idx = topk_idx.to(torch.int32)
+        if return_values:
+            return topk_vals, topk_idx
+        return topk_idx
+
     if _impl == "streaming":
         BLOCK_SIZE_N = 32
         BLOCK_SIZE_M = 32

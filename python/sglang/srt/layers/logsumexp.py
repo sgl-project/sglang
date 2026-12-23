@@ -102,6 +102,24 @@ def _row_logsumexp_kernel(
     tl.store(out_log_sum_ptr + row, tl.log(l_i))
 
 
+def _row_logsumexp_torch(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """FP32 PyTorch fallback for Ascend NPU (avoids 16384-wide Triton UB overflow)."""
+    x_f32 = x.float()
+    out_max = x_f32.amax(dim=-1)
+    is_inf = torch.isinf(out_max)
+    safe_max = torch.where(is_inf, torch.zeros_like(out_max), out_max)
+    out_log_sum = torch.log(torch.exp(x_f32 - safe_max.unsqueeze(-1)).sum(dim=-1))
+    has_nan = torch.isnan(x_f32).any(dim=-1)
+    nan_val = torch.full_like(out_max, float("nan"))
+    out_max = torch.where(has_nan, nan_val, out_max)
+    out_log_sum = torch.where(
+        has_nan,
+        nan_val,
+        torch.where(is_inf, torch.zeros_like(out_log_sum), out_log_sum),
+    )
+    return out_max, out_log_sum
+
+
 def row_logsumexp(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Per-row ``(max, logsumexp - max)`` of a 2D tensor, as fp32."""
     assert x.ndim == 2
@@ -114,6 +132,9 @@ def row_logsumexp(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         return out_max, out_log_sum
     if num_cols == 0:
         return out_max.fill_(float("-inf")), out_log_sum.zero_()
+
+    if x.device.type == "npu":
+        return _row_logsumexp_torch(x)
 
     BLOCK_N = triton.next_power_of_2(min(num_cols, 16384))
     _row_logsumexp_kernel[(num_rows,)](
@@ -429,6 +450,11 @@ def row_logsumexp_topk(
     top_vals = torch.empty((num_rows, k), device=x.device, dtype=torch.float32)
     top_idx = torch.empty((num_rows, k), device=x.device, dtype=torch.int64)
     if num_rows == 0:
+        return out_max, out_log_sum, top_vals, top_idx
+
+    if x.device.type == "npu":
+        out_max, out_log_sum = _row_logsumexp_torch(x)
+        top_vals, top_idx = torch.topk(x.float(), k, dim=-1, largest=True, sorted=True)
         return out_max, out_log_sum, top_vals, top_idx
 
     if k <= 2:

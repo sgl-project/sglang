@@ -8,7 +8,11 @@ from typing import List, Optional, Union
 
 import numpy as np
 import torch
-from numba import njit
+
+try:
+    from numba import njit as _numba_njit
+except ImportError:
+    _numba_njit = None
 from transformers.image_processing_utils import BaseImageProcessor, BatchFeature
 from transformers.image_utils import ImageInput
 
@@ -104,38 +108,65 @@ def _load_image_bytes(image) -> bytes:
     return buf.getvalue()
 
 
-@njit(cache=True)
-def _fill_patches_numba(
-    arr: np.ndarray,
-    patch_size: int,
-    patches: np.ndarray,
-    mean: np.ndarray,
-    std: np.ndarray,
-    pad_norm: np.ndarray,
-) -> None:
-    h = arr.shape[0]
-    w = arr.shape[1]
-    nph = (h + patch_size - 1) // patch_size
-    npw = w // patch_size + 1
-    inv255 = np.float32(1.0 / 255.0)
+if _numba_njit is not None:
 
-    for k in range(nph * npw):
-        i = k // npw
-        j = k - i * npw
-        y_base = i * patch_size
-        x_base = j * patch_size
+    @_numba_njit(cache=True)
+    def _fill_patches_numba(
+        arr: np.ndarray,
+        patch_size: int,
+        patches: np.ndarray,
+        mean: np.ndarray,
+        std: np.ndarray,
+        pad_norm: np.ndarray,
+    ) -> None:
+        h = arr.shape[0]
+        w = arr.shape[1]
+        nph = (h + patch_size - 1) // patch_size
+        npw = w // patch_size + 1
+        inv255 = np.float32(1.0 / 255.0)
 
-        for y in range(patch_size):
-            iy = y_base + y
-            for x in range(patch_size):
-                ix = x_base + x
-                if iy < h and ix < w:
-                    for c in range(3):
-                        raw = np.float32(arr[iy, ix, c]) * inv255
-                        patches[k, y, x, c] = (raw - mean[c]) / std[c]
-                else:
-                    for c in range(3):
-                        patches[k, y, x, c] = pad_norm[c]
+        for k in range(nph * npw):
+            i = k // npw
+            j = k - i * npw
+            y_base = i * patch_size
+            x_base = j * patch_size
+
+            for y in range(patch_size):
+                iy = y_base + y
+                for x in range(patch_size):
+                    ix = x_base + x
+                    if iy < h and ix < w:
+                        for c in range(3):
+                            raw = np.float32(arr[iy, ix, c]) * inv255
+                            patches[k, y, x, c] = (raw - mean[c]) / std[c]
+                    else:
+                        for c in range(3):
+                            patches[k, y, x, c] = pad_norm[c]
+
+
+else:
+
+    def _fill_patches_numba(
+        arr: np.ndarray,
+        patch_size: int,
+        patches: np.ndarray,
+        mean: np.ndarray,
+        std: np.ndarray,
+        pad_norm: np.ndarray,
+    ) -> None:
+        h, w = arr.shape[0], arr.shape[1]
+        nph = (h + patch_size - 1) // patch_size
+        npw = w // patch_size + 1
+        canvas = np.empty((nph * patch_size, npw * patch_size, 3), dtype=np.float32)
+        canvas[:] = pad_norm
+        canvas[:h, :w, :] = (
+            arr.astype(np.float32) * np.float32(1.0 / 255.0) - mean
+        ) / std
+        patches[...] = (
+            canvas.reshape(nph, patch_size, npw, patch_size, 3)
+            .transpose(0, 2, 1, 3, 4)
+            .reshape(nph * npw, patch_size, patch_size, 3)
+        )
 
 
 def _encode_image_bytes(
