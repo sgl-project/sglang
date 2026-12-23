@@ -83,10 +83,11 @@ K_INDEXER_KERNEL void fused_k_indexer_norm_rope(const __grid_constant__ FusedKIn
   if (work_id >= params.batch_size) return;
 
   const auto input_ptr = static_cast<const DType*>(params.k_input) + work_id * params.k_input_stride_batch;
+
+  // `positions` may come from the immediately preceding grid (e.g. the DCP `index_select`), so read it after the wait.
+  PDLWaitPrimary<kUsePDL>();
   const auto position = static_cast<int32_t>(static_cast<const PosT*>(params.positions)[work_id]);
   const auto cos_sin_cache = params.cos_sin_cache + position * kRopeDim;
-
-  PDLWaitPrimary<kUsePDL>();
   Float4 data, freq, freq_sin, gamma, beta;
 
   // part 1: LayerNorm
@@ -241,11 +242,20 @@ struct FusedKIndexerNormRopeStoreParams {
   const void* __restrict__ positions;       // (B,) PosT
   // Row stride for `k_input` (caller passes the non-contiguous wk slice directly).
   int64_t k_input_stride_batch;
+  // Bytes between consecutive pages of `cache`.
+  int64_t cache_page_stride;
   uint32_t batch_size;
   float eps;
 };
 
-template <typename DType, typename PosT, bool kUsePDL, int32_t kPageBits, bool kHadamard, bool kNeoxStyle>
+template <
+    typename DType,
+    typename PosT,
+    bool kUsePDL,
+    int32_t kPageBits,
+    bool kHadamard,
+    bool kNeoxStyle,
+    bool kSkipRope = false>
 K_INDEXER_KERNEL void fused_k_indexer_norm_rope_store(const __grid_constant__ FusedKIndexerNormRopeStoreParams params) {
   using namespace device;
 
@@ -253,7 +263,6 @@ K_INDEXER_KERNEL void fused_k_indexer_norm_rope_store(const __grid_constant__ Fu
   constexpr int64_t kRopeDim = 64;
   constexpr int64_t kVecSize = 4;
   constexpr uint32_t kRopeSize = kRopeDim / kVecSize;  // = 16
-  constexpr int64_t kPageBytes = 132ll << kPageBits;
   static_assert(kHeadDim == kWarpThreads * kVecSize);
   static_assert(kRopeDim == kWarpThreads * 2);
   static_assert(kRopeSize <= kWarpThreads);
@@ -265,16 +274,16 @@ K_INDEXER_KERNEL void fused_k_indexer_norm_rope_store(const __grid_constant__ Fu
   const auto warp_id = threadIdx.x / kWarpThreads;
   const auto lane_id = threadIdx.x % kWarpThreads;
   const auto work_id = blockIdx.x * kFusedKIndexerNumWarps + warp_id;
-  const bool is_rope_lane = lane_id < kRopeSize;
+  [[maybe_unused]] const bool is_rope_lane = lane_id < kRopeSize;
 
   if (work_id >= params.batch_size) return;
 
   const auto input_ptr = static_cast<const DType*>(params.k_input) + work_id * params.k_input_stride_batch;
-  const auto position = static_cast<int32_t>(static_cast<const PosT*>(params.positions)[work_id]);
-  const auto cos_sin_cache = params.cos_sin_cache + position * kRopeDim;
 
+  // `positions` may come from the immediately preceding grid (e.g. the DCP `index_select`), so read it after the wait.
   PDLWaitPrimary<kUsePDL>();
-  Float4 data, freq, freq_sin, gamma, beta;
+  Float4 data, gamma, beta;
+  [[maybe_unused]] Float4 freq, freq_sin;
 
   // part 1: LayerNorm
   {
@@ -282,11 +291,15 @@ K_INDEXER_KERNEL void fused_k_indexer_norm_rope_store(const __grid_constant__ Fu
     input_vec.load(input_ptr, lane_id);
     gamma.load(params.weight, lane_id);
     beta.load(params.bias, lane_id);
-    if (is_rope_lane) {
-      if constexpr (kNeoxStyle) {
-        dsa_indexer::load_neox_cos_sin<kRopeDim>(cos_sin_cache, lane_id, freq, freq_sin);
-      } else {
-        freq = load_rope_first_cos_sin<kRopeDim>(cos_sin_cache, lane_id);
+    if constexpr (!kSkipRope) {
+      const auto position = static_cast<int32_t>(static_cast<const PosT*>(params.positions)[work_id]);
+      const auto cos_sin_cache = params.cos_sin_cache + position * kRopeDim;
+      if (is_rope_lane) {
+        if constexpr (kNeoxStyle) {
+          dsa_indexer::load_neox_cos_sin<kRopeDim>(cos_sin_cache, lane_id, freq, freq_sin);
+        } else {
+          freq = load_rope_first_cos_sin<kRopeDim>(cos_sin_cache, lane_id);
+        }
       }
     }
 
@@ -313,21 +326,23 @@ K_INDEXER_KERNEL void fused_k_indexer_norm_rope_store(const __grid_constant__ Fu
   }
 
   // part 2: rope
-  if constexpr (kNeoxStyle) {
-    dsa_indexer::apply_neox_rope<kRopeSize>(data, freq, freq_sin, lane_id, is_rope_lane);
-  } else if (is_rope_lane) {
-    const auto x_real = data[0];
-    const auto x_imag = data[1];
-    const auto y_real = data[2];
-    const auto y_imag = data[3];
-    const auto fxr = freq[0];
-    const auto fxi = freq[1];
-    const auto fyr = freq[2];
-    const auto fyi = freq[3];
-    data[0] = x_real * fxr - x_imag * fxi;
-    data[1] = x_real * fxi + x_imag * fxr;
-    data[2] = y_real * fyr - y_imag * fyi;
-    data[3] = y_real * fyi + y_imag * fyr;
+  if constexpr (!kSkipRope) {
+    if constexpr (kNeoxStyle) {
+      dsa_indexer::apply_neox_rope<kRopeSize>(data, freq, freq_sin, lane_id, is_rope_lane);
+    } else if (is_rope_lane) {
+      const auto x_real = data[0];
+      const auto x_imag = data[1];
+      const auto y_real = data[2];
+      const auto y_imag = data[3];
+      const auto fxr = freq[0];
+      const auto fxi = freq[1];
+      const auto fyr = freq[2];
+      const auto fyi = freq[3];
+      data[0] = x_real * fxr - x_imag * fxi;
+      data[1] = x_real * fxi + x_imag * fxr;
+      data[2] = y_real * fyr - y_imag * fyi;
+      data[3] = y_real * fyi + y_imag * fyr;
+    }
   }
 
   PDLTriggerSecondary<kUsePDL>();
@@ -350,7 +365,7 @@ K_INDEXER_KERNEL void fused_k_indexer_norm_rope_store(const __grid_constant__ Fu
   const auto index = static_cast<const int64_t*>(params.indices)[work_id];
   const int32_t page = static_cast<int32_t>(index >> kPageBits);
   const int32_t offset = static_cast<int32_t>(index & ((1 << kPageBits) - 1));
-  const auto page_ptr = static_cast<uint8_t*>(params.cache) + page * kPageBytes;
+  const auto page_ptr = static_cast<uint8_t*>(params.cache) + page * params.cache_page_stride;
   const auto value_ptr = page_ptr + offset * kHeadDim;
   const auto scale_ptr = page_ptr + (kHeadDim << kPageBits) + offset * 4;
 
@@ -361,7 +376,13 @@ K_INDEXER_KERNEL void fused_k_indexer_norm_rope_store(const __grid_constant__ Fu
   if (lane_id == 0) *reinterpret_cast<float*>(scale_ptr) = scale;
 }
 
-template <typename DType, bool kUsePDL, uint32_t kPageSize, bool kHadamard = false, bool kNeoxStyle = false>
+template <
+    typename DType,
+    bool kUsePDL,
+    uint32_t kPageSize,
+    bool kHadamard = false,
+    bool kNeoxStyle = false,
+    bool kSkipRope = false>
 struct FusedKIndexerNormRopeStoreKernel {
   static constexpr int32_t kPageBits = std::countr_zero(kPageSize);
   static constexpr int64_t kPageBytes = 132ll * kPageSize;
@@ -369,32 +390,30 @@ struct FusedKIndexerNormRopeStoreKernel {
 
   template <typename PosT>
   static constexpr auto kernel =
-      fused_k_indexer_norm_rope_store<DType, PosT, kUsePDL, kPageBits, kHadamard, kNeoxStyle>;
+      fused_k_indexer_norm_rope_store<DType, PosT, kUsePDL, kPageBits, kHadamard, kNeoxStyle, kSkipRope>;
 
-  static void forward(
+  // Verifies the inputs both entry points share; the RoPE inputs stay null.
+  static FusedKIndexerNormRopeStoreParams make_params(
       const tvm::ffi::TensorView k_input,
       const tvm::ffi::TensorView cache,
       const tvm::ffi::TensorView indices,
       const tvm::ffi::TensorView weight,
       const tvm::ffi::TensorView bias,
-      const tvm::ffi::TensorView cos_sin_cache,
-      const tvm::ffi::TensorView positions,
-      double eps) {
+      double eps,
+      host::SymbolicSize& B,
+      host::SymbolicDevice& device_) {
     using namespace host;
     constexpr int64_t kHeadDim = 128;
-    constexpr int64_t kRopeDim = 64;
-
-    auto B = SymbolicSize{"batch_size"};
-    auto device_ = SymbolicDevice{};
-    device_.set_options<kDLGPU>();
 
     TensorMatcher({B, kHeadDim})  //
         .with_strides({-1, 1})
         .with_dtype<DType>()
         .with_device(device_)
         .verify(k_input);
-    TensorMatcher({-1, -1})  //
-        .with_strides({kPageBytes, 1})
+    auto num_pages = SymbolicSize{"num_pages"};
+    auto page_stride = SymbolicSize{"page_stride"};
+    TensorMatcher({num_pages, kPageBytes})  // one row per page, rows may be strided
+        .with_strides({page_stride, 1})
         .with_dtype<uint8_t>()
         .with_device(device_)
         .verify(cache);
@@ -410,6 +429,67 @@ struct FusedKIndexerNormRopeStoreKernel {
         .with_dtype<float>()
         .with_device(device_)
         .verify(bias);
+
+    // A single-page view may report any row stride (DLPack normalizes it).
+    const int64_t cache_page_stride = num_pages.unwrap() > 1 ? page_stride.unwrap() : kPageBytes;
+    // the fp32 scales need 4-byte alignment in every page
+    RuntimeCheck(
+        cache_page_stride >= kPageBytes && cache_page_stride % 4 == 0,
+        "invalid index-K page stride: ",
+        cache_page_stride);
+
+    return FusedKIndexerNormRopeStoreParams{
+        .k_input = k_input.data_ptr(),
+        .cache = cache.data_ptr(),
+        .indices = indices.data_ptr(),
+        .weight = static_cast<const float*>(weight.data_ptr()),
+        .bias = static_cast<const float*>(bias.data_ptr()),
+        .cos_sin_cache = nullptr,
+        .positions = nullptr,
+        .k_input_stride_batch = k_input.stride(0),
+        .cache_page_stride = cache_page_stride,
+        .batch_size = static_cast<uint32_t>(B.unwrap()),
+        .eps = static_cast<float>(eps),
+    };
+  }
+
+  static void forward_nope(
+      const tvm::ffi::TensorView k_input,
+      const tvm::ffi::TensorView cache,
+      const tvm::ffi::TensorView indices,
+      const tvm::ffi::TensorView weight,
+      const tvm::ffi::TensorView bias,
+      double eps) {
+    using namespace host;
+
+    auto B = SymbolicSize{"batch_size"};
+    auto device_ = SymbolicDevice{};
+    device_.set_options<kDLGPU>();
+    const auto params = make_params(k_input, cache, indices, weight, bias, eps, B, device_);
+    if (params.batch_size == 0) return;
+
+    const auto num_blocks = div_ceil(params.batch_size, kFusedKIndexerNumWarps);
+    // kSkipRope never reads positions, so PosT = int32_t is an arbitrary instantiation.
+    LaunchKernel(num_blocks, kFusedKIndexerBlockSize, device_.unwrap())  //
+        .enable_pdl(kUsePDL)(kernel<int32_t>, params);
+  }
+
+  static void forward(
+      const tvm::ffi::TensorView k_input,
+      const tvm::ffi::TensorView cache,
+      const tvm::ffi::TensorView indices,
+      const tvm::ffi::TensorView weight,
+      const tvm::ffi::TensorView bias,
+      const tvm::ffi::TensorView cos_sin_cache,
+      const tvm::ffi::TensorView positions,
+      double eps) {
+    using namespace host;
+    constexpr int64_t kRopeDim = 64;
+
+    auto B = SymbolicSize{"batch_size"};
+    auto device_ = SymbolicDevice{};
+    device_.set_options<kDLGPU>();
+    auto params = make_params(k_input, cache, indices, weight, bias, eps, B, device_);
     TensorMatcher({-1, kRopeDim})  //
         .with_dtype<float>()
         .with_device(device_)
@@ -419,23 +499,11 @@ struct FusedKIndexerNormRopeStoreKernel {
         .with_dtype<int32_t, int64_t>(pos_dtype)
         .with_device(device_)
         .verify(positions);
+    if (params.batch_size == 0) return;
 
-    const auto batch_size = static_cast<uint32_t>(B.unwrap());
-    if (batch_size == 0) return;
-
-    const auto params = FusedKIndexerNormRopeStoreParams{
-        .k_input = k_input.data_ptr(),
-        .cache = cache.data_ptr(),
-        .indices = indices.data_ptr(),
-        .weight = static_cast<const float*>(weight.data_ptr()),
-        .bias = static_cast<const float*>(bias.data_ptr()),
-        .cos_sin_cache = static_cast<const float*>(cos_sin_cache.data_ptr()),
-        .positions = positions.data_ptr(),
-        .k_input_stride_batch = k_input.stride(0),
-        .batch_size = batch_size,
-        .eps = static_cast<float>(eps),
-    };
-    const auto num_blocks = div_ceil(batch_size, kFusedKIndexerNumWarps);
+    params.cos_sin_cache = static_cast<const float*>(cos_sin_cache.data_ptr());
+    params.positions = positions.data_ptr();
+    const auto num_blocks = div_ceil(params.batch_size, kFusedKIndexerNumWarps);
     const auto k_int32 = kernel<int32_t>;
     const auto k_int64 = kernel<int64_t>;
     const auto k = pos_dtype.is_type<int32_t>() ? k_int32 : k_int64;

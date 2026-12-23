@@ -2,6 +2,7 @@
 # MiniMax H3 visual VAE: 3D causal CNN encoder + ViT3D decoder (inference-only bundle).
 from __future__ import annotations
 
+import functools
 import math
 from typing import List, Union
 
@@ -17,6 +18,7 @@ from PIL import Image
 
 from sglang.kernels.ops.diffusion import (
     can_use_minimax_h3_vae_temporal_blend_write,
+    h3_vae_assemble_tiles,
     minimax_h3_vae_temporal_blend_write,
 )
 from sglang.kernels.ops.diffusion.sites.bitexact_gate import BitExactFusionGate
@@ -29,6 +31,7 @@ from sglang.multimodal_gen.runtime.distributed import (
     model_parallel_is_initialized,
 )
 from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import VaeFastPathGate
+from sglang.multimodal_gen.runtime.platforms import current_platform
 
 from .batching import decode_windows, forward_many
 from .processor import (
@@ -37,7 +40,7 @@ from .processor import (
     get_normalize_transform,
 )
 from .vae_cnn import EncoderFCN3D
-from .vae_vit import ViT3DDecoder
+from .vae_vit import ViT2DDecoder, ViT3DDecoder
 
 logger = logging.get_logger(__name__)  # pylint: disable=invalid-name
 
@@ -49,6 +52,73 @@ logger = logging.get_logger(__name__)  # pylint: disable=invalid-name
 _TEMPORAL_BLEND_FUSION = BitExactFusionGate(
     "MiniMax-H3 VAE temporal blend write", per_signature=True
 )
+
+# A window's tiles are blended, cropped and placed by about eight launches a
+# tile; one kernel runs the same FP32 arithmetic per canvas pixel. Verified on
+# first sight per layout, like the temporal blend write.
+_TILE_ASSEMBLE_FUSION = BitExactFusionGate(
+    "MiniMax-H3 VAE tile assembly", per_signature=True
+)
+
+
+class _TileStackOOMError(Exception):
+    """Temporary OOM while materializing a fallback tile stack on one call."""
+
+
+def _shared_tiles_view(
+    tiles: list[torch.Tensor],
+) -> tuple[torch.Tensor, tuple[int, ...] | None] | None:
+    """Return a zero-copy ``(backing_tiles, tile_order)`` view when every tile
+    is a contiguous slice of one shared backing buffer, or ``None`` otherwise.
+
+    Callers validate that all ``tiles`` share the same shape, dtype and device.
+    Covers both 1-GPU batched decode (consecutive row-major slices,
+    ``tile_order=None``) and multi-GPU ``all_gather`` decode (owner-interleaved
+    slices of ``gathered``, including padded ranks, with a ``tile_order`` slot
+    map), avoiding a full-window FP32 ``torch.stack`` allocation.
+    """
+    if not tiles:
+        return None
+    first = tiles[0]
+    tile_numel = first.numel()
+    tile_bytes = tile_numel * first.element_size()
+    if tile_bytes <= 0:
+        return None
+    storage = first.untyped_storage()
+    storage_ptr = storage.data_ptr()
+    ptrs: list[int] = []
+    for tile in tiles:
+        if not tile.is_contiguous() or tile.untyped_storage().data_ptr() != storage_ptr:
+            return None
+        ptrs.append(tile.data_ptr())
+    min_ptr = min(ptrs)
+    slots: list[int] = []
+    min_index = 0
+    max_slot = 0
+    is_identity = True
+    for idx, ptr in enumerate(ptrs):
+        offset = ptr - min_ptr
+        if offset % tile_bytes != 0:
+            return None
+        slot = offset // tile_bytes
+        if slot == 0:
+            min_index = idx
+        if slot > max_slot:
+            max_slot = slot
+        if slot != idx:
+            is_identity = False
+        slots.append(slot)
+    n_slots = max_slot + 1
+    min_tile = tiles[min_index]
+    end_bytes = min_tile.storage_offset() * first.element_size() + n_slots * tile_bytes
+    if end_bytes > storage.nbytes():
+        return None
+    backing = min_tile.as_strided(
+        (n_slots, *first.shape),
+        (tile_numel, *first.stride()),
+        storage_offset=min_tile.storage_offset(),
+    )
+    return backing, None if is_identity else tuple(slots)
 
 
 def _output_kernel_candidate(
@@ -68,6 +138,24 @@ def get_tile_parallel_state():
     return get_decode_parallel_rank(), get_decode_parallel_world_size()
 
 
+def tile_owners(
+    num_tiles: int, world: int, light_rank: int | None = None, keep: int = 1
+) -> list[int]:
+    """Decode rank of every tile: round-robin, except that ``light_rank`` hands
+    its last tiles to the other ranks, at most one each, keeping ``keep``."""
+    owners = [index % world for index in range(num_tiles)]
+    if light_rank is None or not 0 <= light_rank < world:
+        return owners
+    mine = [index for index, owner in enumerate(owners) if owner == light_rank]
+    takers = sorted(
+        (rank for rank in range(world) if rank != light_rank),
+        key=lambda rank: (owners.count(rank), rank),
+    )
+    for index, rank in zip(reversed(mine[keep:]), takers):
+        owners[index] = rank
+    return owners
+
+
 class DiagonalGaussianDistribution(object):
     def __init__(self, parameters, upcast_fp32=True):
         if upcast_fp32:
@@ -80,7 +168,14 @@ class DiagonalGaussianDistribution(object):
 
     @torch.compiler.disable
     def sample(self, generator=None):
-        noise = torch.randn(self.mean.shape, generator=generator)
+        # No generator: the process-global CPU RNG (video keyframe encoding
+        # samples under a scoped, seeded fork of it). With one, draw on the
+        # generator's device.
+        noise = torch.randn(
+            self.mean.shape,
+            generator=generator,
+            device=None if generator is None else generator.device,
+        )
         noise = noise.to(device=self.parameters.device)
         return noise.mul_(self.std).add_(self.mean)
 
@@ -143,6 +238,12 @@ class AutoencoderKL(ModelMixin, ConfigMixin, FromOriginalModelMixin):
     # decode stage from the quality tier; None keeps one tile and one window
     # per decoder forward.
     _sgl_gate: VaeFastPathGate | None = None
+    # Decode rank still busy with other work (the audio decode) when the tiled
+    # decodes start, how many of its tiles they still hand to the others, and
+    # how many each tiled decode leaves it until that budget is spent.
+    light_tile_rank: int | None = None
+    light_tile_budget: int = 0
+    light_tile_keep: int = 1
 
     def setup_forward(self, **kwargs):
         self.clip_length = kwargs.get("clip_length", 17)
@@ -171,6 +272,8 @@ class AutoencoderKL(ModelMixin, ConfigMixin, FromOriginalModelMixin):
             "decoder_tile_overlap_min", self.tile_overlap_min
         )
         self._blend_weight_cache = {}
+        # (latent tile shape, dtype, autocast dtype) -> decoded tile (shape, dtype)
+        self._decoded_tile_specs = {}
         self.latent_patch_size = kwargs.get("latent_patch_size", 1)
         self.crop_mode = kwargs.get("crop_mode", "top_left")
         self.pixel_norm_type = kwargs.get("pixel_norm_type", "imagenet")
@@ -286,6 +389,77 @@ class AutoencoderKL(ModelMixin, ConfigMixin, FromOriginalModelMixin):
         return 1, 1
 
     def _assemble_tiles(self, rows, y_overlap, x_overlap):
+        if _TILE_ASSEMBLE_FUSION.disabled:
+            return self._assemble_tiles_eager(rows, y_overlap, x_overlap)
+        flat = [tile for row in rows for tile in row]
+        first = flat[0]
+        if not (
+            first.is_cuda
+            and first.dtype == torch.float32
+            and not torch.is_grad_enabled()
+            and all(
+                tile.shape == first.shape
+                and tile.dtype == first.dtype
+                and tile.device == first.device
+                for tile in flat[1:]
+            )
+        ):
+            return self._assemble_tiles_eager(rows, y_overlap, x_overlap)
+        shared = _shared_tiles_view(flat)
+        if shared is None:
+            # Distinct tile allocations (e.g. single-GPU memory mode or exact
+            # quality with decoder_tile_batch=1) would require a full-window
+            # FP32 torch.stack (~588 MiB at 1344x768). Keep CUDA on eager; only
+            # ROCm materializes the stack, and only after the gate accepts.
+            if not current_platform.is_rocm():
+                return self._assemble_tiles_eager(rows, y_overlap, x_overlap)
+            tiles, tile_order = None, None
+        else:
+            tiles, tile_order = shared
+        base_sig = (
+            tuple(first.shape),
+            len(rows),
+            len(rows[0]),
+            tuple(y_overlap),
+            tuple(x_overlap),
+        )
+        sig = (*base_sig, tile_order is not None)
+        if not _output_kernel_candidate(first, _TILE_ASSEMBLE_FUSION, sig):
+            return self._assemble_tiles_eager(rows, y_overlap, x_overlap)
+
+        def run_fused():
+            if tiles is not None:
+                backing = tiles
+            else:
+                try:
+                    backing = torch.stack(flat)
+                except (torch.OutOfMemoryError, MemoryError) as exc:
+                    raise _TileStackOOMError from exc
+                except RuntimeError as exc:
+                    if "out of memory" in str(exc).lower():
+                        raise _TileStackOOMError from exc
+                    raise
+            return h3_vae_assemble_tiles(
+                backing,
+                len(rows),
+                len(rows[0]),
+                base_sig[3],
+                base_sig[4],
+                tile_order=tile_order,
+            )
+
+        try:
+            return _TILE_ASSEMBLE_FUSION.run(
+                run_fused,
+                lambda: self._assemble_tiles_eager(rows, y_overlap, x_overlap),
+                sig=sig,
+                logger=logger,
+                reraise=(_TileStackOOMError,),
+            )
+        except _TileStackOOMError:
+            return self._assemble_tiles_eager(rows, y_overlap, x_overlap)
+
+    def _assemble_tiles_eager(self, rows, y_overlap, x_overlap):
         output_height = sum(
             row[0].shape[-2] - (y_overlap[i] if i < len(rows) - 1 else 0)
             for i, row in enumerate(rows)
@@ -325,50 +499,79 @@ class AutoencoderKL(ModelMixin, ConfigMixin, FromOriginalModelMixin):
 
         return output
 
-    def _all_gather_tiled_results(self, tasks, num_tiles):
+    def _decoded_tile_like(self, tile):
+        """An empty decoded ``tile``, for a rank that decodes no tile of a tiled
+        decode but still joins its all-gather; the first one of each latent
+        tile shape decodes the tile to learn the output's."""
+        key = (
+            tuple(tile.shape),
+            tile.dtype,
+            torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda"),
+        )
+        spec = self._decoded_tile_specs.get(key)
+        if spec is None:
+            decoded = self.decode(tile)
+            spec = self._decoded_tile_specs[key] = (tuple(decoded.shape), decoded.dtype)
+        return tile.new_empty(spec[0], dtype=spec[1])
+
+    def _all_gather_tiled_results(self, tasks, owners, like=None):
+        """Every tile's decode, gathered from its owner. ``like()`` gives an
+        empty decoded tile for a rank that owns none (``_decoded_tile_like``)."""
         tile_rank, tile_world_size = get_tile_parallel_state()
 
-        if not tasks:
+        if not tasks and like is None:
             raise ValueError(f"Found empty tasks on tile rank {tile_rank}")
 
-        expected_tasks = (
-            num_tiles - tile_rank + tile_world_size - 1
-        ) // tile_world_size
-        if len(tasks) != expected_tasks:
+        counts = [owners.count(rank) for rank in range(tile_world_size)]
+        if len(tasks) != counts[tile_rank]:
             raise ValueError(
-                f"Expected {expected_tasks} tiled tasks on rank {tile_rank}, "
-                f"got {len(tasks)} for num_tiles={num_tiles}, "
+                f"Expected {counts[tile_rank]} tiled tasks on rank {tile_rank}, "
+                f"got {len(tasks)} for num_tiles={len(owners)}, "
                 f"world_size={tile_world_size}"
             )
 
-        max_tasks = (num_tiles + tile_world_size - 1) // tile_world_size
-        if len(tasks) == max_tasks:
+        max_tasks = max(counts)
+        if not tasks:
+            template = like()
+            stacked = template.new_zeros((max_tasks, *template.shape))
+        elif len(tasks) == max_tasks:
             stacked = torch.stack(tasks, dim=0)
         else:
             stacked = tasks[0].new_empty((max_tasks, *tasks[0].shape))
             torch.stack(tasks, dim=0, out=stacked[: len(tasks)])
             stacked[len(tasks) :].zero_()
 
-        # Round-robin tile ownership makes every rank's task count known from
-        # num_tiles and world size. Pad only the leading task dimension and use a
-        # single equal-shape all-gather; the previous path paid for a barrier,
-        # a shape all-gather, and then a padded data all-gather per temporal
-        # clip.
+        # Every rank derives the same ownership, so every rank's task count is
+        # known. Pad only the leading task dimension and use a single
+        # equal-shape all-gather; the previous path paid for a barrier, a shape
+        # all-gather, and then a padded data all-gather per temporal clip.
         gathered = get_decode_parallel_group_coordinator().all_gather(
             stacked, separate_tensors=True
         )
 
-        results = [None] * num_tiles
-        for rank, rank_tensors in enumerate(gathered):
-            num_rank_tasks = (num_tiles - rank + tile_world_size - 1) // tile_world_size
-            for k in range(num_rank_tasks):
-                global_idx = k * tile_world_size + rank
-                results[global_idx] = rank_tensors[k]
-
+        taken = [0] * tile_world_size
+        results = []
+        for owner in owners:
+            results.append(gathered[owner][taken[owner]])
+            taken[owner] += 1
         return results
 
-    def _local_tile_indices(self, num_tiles, tile_rank, tile_world_size):
-        return list(range(tile_rank, num_tiles, tile_world_size))
+    def _local_tile_indices(self, owners, tile_rank):
+        return [index for index, owner in enumerate(owners) if owner == tile_rank]
+
+    def _decode_tile_owners(self, num_tiles, tile_world_size):
+        """Tile owners of a tiled decode; while ``light_tile_budget`` lasts it
+        lightens ``light_tile_rank`` and spends the tiles handed off (at least one)."""
+        if self.light_tile_budget <= 0:
+            return tile_owners(num_tiles, tile_world_size)
+        owners = tile_owners(
+            num_tiles, tile_world_size, self.light_tile_rank, self.light_tile_keep
+        )
+        handed = tile_owners(num_tiles, tile_world_size).count(
+            self.light_tile_rank
+        ) - owners.count(self.light_tile_rank)
+        self.light_tile_budget -= max(1, handed)
+        return owners
 
     def _run_tile_tasks(
         self, tiles, tile_indices, forward_fn, cls_agg=None, *, tile_batch: int = 1
@@ -407,18 +610,16 @@ class AutoencoderKL(ModelMixin, ConfigMixin, FromOriginalModelMixin):
                 x_tiles.append(tile)
 
         with ClsTokenAggregator(self) as agg:
-            local_tile_indices = self._local_tile_indices(
-                num_tiles, tile_rank, tile_world_size
-            )
+            owners = tile_owners(num_tiles, tile_world_size)
             encoded_tasks = self._run_tile_tasks(
-                x_tiles, local_tile_indices, self.encode, agg
+                x_tiles, self._local_tile_indices(owners, tile_rank), self.encode, agg
             )
 
             if tile_world_size > 1:
-                all_encoded = self._all_gather_tiled_results(encoded_tasks, num_tiles)
+                all_encoded = self._all_gather_tiled_results(encoded_tasks, owners)
                 if agg.cls_tokens:
                     agg.cls_tokens = self._all_gather_tiled_results(
-                        agg.cls_tokens, num_tiles
+                        agg.cls_tokens, owners
                     )
             else:
                 all_encoded = encoded_tasks
@@ -470,18 +671,23 @@ class AutoencoderKL(ModelMixin, ConfigMixin, FromOriginalModelMixin):
                 tile = z[..., i_pos : i_pos + i_len, j_pos : j_pos + j_len]
                 z_tiles.append(tile)
 
-        local_tile_indices = self._local_tile_indices(
-            num_tiles, tile_rank, tile_world_size
-        )
+        owners = self._decode_tile_owners(num_tiles, tile_world_size)
         tile_batch, _ = self._batch_caps()
         if self.training and self.decoder.mask_enabled:
             tile_batch = 1
         decoded_tasks = self._run_tile_tasks(
-            z_tiles, local_tile_indices, self.decode, tile_batch=tile_batch
+            z_tiles,
+            self._local_tile_indices(owners, tile_rank),
+            self.decode,
+            tile_batch=tile_batch,
         )
 
         if tile_world_size > 1:
-            all_decoded = self._all_gather_tiled_results(decoded_tasks, num_tiles)
+            all_decoded = self._all_gather_tiled_results(
+                decoded_tasks,
+                owners,
+                functools.partial(self._decoded_tile_like, z_tiles[0]),
+            )
         else:
             all_decoded = decoded_tasks
 
@@ -936,6 +1142,7 @@ class AutoencoderKL(ModelMixin, ConfigMixin, FromOriginalModelMixin):
         transform_input: bool = False,
         use_fp16_latent: bool = False,
         verbose: bool = False,
+        generator: Union[torch.Generator, None] = None,
     ) -> List[torch.Tensor]:
         """encode images into latents
 
@@ -951,6 +1158,8 @@ class AutoencoderKL(ModelMixin, ConfigMixin, FromOriginalModelMixin):
                 Whether to use fp16 latent. Defaults to False.
             verbose (bool, optional):
                 Whether to print debug information. Defaults to False.
+            generator (torch.Generator, optional):
+                RNG for the posterior sample. Defaults to the global CPU RNG.
 
         Returns:
             List[torch.Tensor]:
@@ -994,7 +1203,7 @@ class AutoencoderKL(ModelMixin, ConfigMixin, FromOriginalModelMixin):
             stacked = torch.cat(prepared, dim=0)
             if verbose:
                 logger.info(f"batch encode input shape {tuple(stacked.shape)}")
-            all_latents = self.encode_base(stacked, True)
+            all_latents = self.encode_base(stacked, True, generator=generator)
             image_latents = [
                 all_latents[i].contiguous() for i in range(all_latents.shape[0])
             ]
@@ -1003,7 +1212,7 @@ class AutoencoderKL(ModelMixin, ConfigMixin, FromOriginalModelMixin):
             for image_tensor in prepared:
                 if verbose:
                     logger.info(f"input shape {tuple(image_tensor.shape)}")
-                image_latent = self.encode_base(image_tensor, True)
+                image_latent = self.encode_base(image_tensor, True, generator=generator)
                 image_latents.append(image_latent.squeeze(0).contiguous())
 
         if use_fp16_latent:
@@ -1228,6 +1437,8 @@ class AutoencoderKLLegacy(AutoencoderKL):
         causal_decoder=True,
         use_vit_decoder=False,
         vit_decoder_kwargs=None,
+        # 2D image ViT decoder (Conv2d post_quant_conv) over one latent frame
+        vit_decoder_2d=False,
         # stats
         shift_factor=0.0,
         scaling_factor=1.0,
@@ -1282,9 +1493,11 @@ class AutoencoderKLLegacy(AutoencoderKL):
 
         # init pointwise quant/post_quant conv
         self.quant_conv = nn.Conv3d(z_channels * 2, 2 * embed_dim, 1)
-        self.post_quant_conv = nn.Conv3d(embed_dim, z_channels, 1)
+        post_quant_conv_cls = nn.Conv2d if vit_decoder_2d else nn.Conv3d
+        self.post_quant_conv = post_quant_conv_cls(embed_dim, z_channels, 1)
 
         self.use_vit_decoder = use_vit_decoder
+        self.vit_decoder_2d = vit_decoder_2d
 
         # init decoder
         vit_kwargs = {
@@ -1293,9 +1506,12 @@ class AutoencoderKLLegacy(AutoencoderKL):
             "out_channels": out_ch,
             **(vit_decoder_kwargs or {}),
         }
-        vit_kwargs.setdefault("patch_size_t", self.vae_ratio_t)
-        vit_kwargs.setdefault("t_causal", causal_decoder)
-        self.decoder = ViT3DDecoder(**vit_kwargs)
+        if vit_decoder_2d:
+            self.decoder = ViT2DDecoder(patch_size_t=1, t_causal=False, **vit_kwargs)
+        else:
+            vit_kwargs.setdefault("patch_size_t", self.vae_ratio_t)
+            vit_kwargs.setdefault("t_causal", causal_decoder)
+            self.decoder = ViT3DDecoder(**vit_kwargs)
 
     @torch.no_grad()
     @cached_vae_encode
@@ -1304,12 +1520,15 @@ class AutoencoderKLLegacy(AutoencoderKL):
 
     @torch.no_grad()
     def decode(self, z):
+        if self.vit_decoder_2d:
+            # Tiling stays BC1HW; the image decoder consumes the single frame.
+            return self.decoder(self.post_quant_conv(z.squeeze(2))).unsqueeze(2)
         z2 = self.post_quant_conv(z)
         if self.use_vit_decoder:
             return self.decoder(z2)
         return self.decoder(z2, z)
 
-    def encode_base(self, input, process_image=False):
+    def encode_base(self, input, process_image=False, generator=None):
         if self.use_3d_conv and input.ndim == 4:
             input = input.unsqueeze(2)
 
@@ -1318,7 +1537,7 @@ class AutoencoderKLLegacy(AutoencoderKL):
         else:
             moments = self.encode_temporal(input)
 
-        z = DiagonalGaussianDistribution(moments).sample()
+        z = DiagonalGaussianDistribution(moments).sample(generator=generator)
 
         if process_image and self.use_3d_conv:
             z = self.trim_code(z, 1)

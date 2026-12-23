@@ -11,6 +11,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+import numpy as np
 import torch
 
 from sglang.srt.multimodal.modality import Modality
@@ -54,6 +55,7 @@ logger = logging.getLogger(__name__)
 
 _CONTROL_ALIGNMENT = 256
 _CONTROL_WORD_BYTES = 4
+_VMM_DMA_RECYCLE_MAX_CHUNKS = 32
 
 
 class _PosixFdBroker:
@@ -199,8 +201,26 @@ def get_vmm_feature_consumer_count() -> int:
     return get_mm_feature_consumer_count()
 
 
+@dataclass(frozen=True)
+class CudaVmmPoolRegion:
+    """A whole pool handed to an external publisher (see
+    ``CudaVmmMemoryPool.hand_over``): its device, the address of its first byte
+    in this process, its size, and the chunk layout. Every chunk starts and
+    ends on ``alignment`` and opens with ``control_size`` bytes of
+    acknowledgement words, one 32-bit word per consumer."""
+
+    device_index: int
+    base: int
+    size: int
+    control_size: int
+    alignment: int
+    consumer_count: int
+
+
 class CudaVmmMemoryPool:
     """Bounded CUDA VMM pool shared through FABRIC or a local POSIX FD."""
+
+    _ack_host_buf: torch.Tensor | None = None
 
     def __init__(
         self,
@@ -274,6 +294,11 @@ class CudaVmmMemoryPool:
             self.occupied_chunks = []
             self._publish_stream = torch.cuda.Stream(device=self.device_index)
             self._recycle_stream = torch.cuda.Stream(device=self.device_index)
+            self._ack_host_buf = torch.empty(
+                (_VMM_DMA_RECYCLE_MAX_CHUNKS, self.consumer_count),
+                dtype=torch.int32,
+                pin_memory=True,
+            )
             self._recycle_thread = threading.Thread(
                 target=self._recycle_loop,
                 name="CudaVmmMemoryPoolRecycler",
@@ -503,6 +528,99 @@ class CudaVmmMemoryPool:
         finally:
             self._finish_publish()
 
+    def hand_over(self) -> CudaVmmPoolRegion:
+        """Give the whole unused pool to a publisher outside this object, such
+        as a native frontend's media workers, and stop recycling it. From then
+        on ``wrap_tensor`` and ``wrap_tensors`` find no room. The external
+        publisher lays chunks out as they do, zeroes a chunk's control words
+        before publishing it, frees a chunk only once every consumer
+        acknowledged it, and stops writing before ``shutdown``;
+        ``external_proxies`` builds the proxies of what it published."""
+        with self._publisher_condition:
+            self._raise_if_failed()
+            if self._closing or self._closed:
+                raise RuntimeError("CUDA VMM multimodal pool is closing")
+            unused = [_CudaVmmMemoryChunk(0, self.allocation_size)]
+            if self.occupied_chunks or self.available_chunks != unused:
+                raise RuntimeError("only an unused CUDA VMM pool can be handed over")
+            self.available_chunks = []
+        self._stop_recycler.set()
+        return CudaVmmPoolRegion(
+            device_index=self.device_index,
+            base=self.memory_pool.data_ptr(),
+            size=self.allocation_size,
+            control_size=self.control_size,
+            alignment=_CONTROL_ALIGNMENT,
+            consumer_count=self.consumer_count,
+        )
+
+    def external_proxies(
+        self,
+        control_offset: int,
+        tensors: Sequence[tuple[int, Sequence[int], torch.dtype]],
+    ) -> list[CudaVmmTensorTransportProxy]:
+        """The proxies of the tensors an external publisher copied into the
+        chunk at ``control_offset`` (see ``hand_over``), each given as its
+        ``(offset from the chunk's data, shape, dtype)``. A lone tensor at the
+        start of the data gets the proxy ``wrap_tensor`` builds; several share
+        one owner, as ``wrap_tensors`` packs them, so one copy and one
+        acknowledgement cover the chunk. Raises once the pool or its POSIX FD
+        broker failed, as ``wrap_tensor`` does."""
+        self._raise_if_failed()
+        if not tensors:
+            raise ValueError("a published chunk holds at least one tensor")
+        layouts = []
+        for relative_offset, shape, dtype in tensors:
+            shape = torch.Size(shape)
+            layouts.append(
+                _CudaVmmPackedTensorLayout(
+                    relative_offset=relative_offset,
+                    data_nbytes=shape.numel() * dtype.itemsize,
+                    shape=shape,
+                    dtype=dtype,
+                )
+            )
+        data_offset = control_offset + self.control_size
+        data_nbytes = max(
+            layout.relative_offset + layout.data_nbytes for layout in layouts
+        )
+        if (
+            control_offset % _CONTROL_ALIGNMENT
+            or min(layout.relative_offset for layout in layouts) < 0
+            or data_offset + data_nbytes > self.allocation_size
+        ):
+            raise ValueError(
+                f"a published chunk at {control_offset} with {data_nbytes} data "
+                f"bytes is not a chunk of this {self.allocation_size}-byte pool"
+            )
+        transport = dict(
+            fabric_handle=self.fabric_handle,
+            posix_socket_path=self.posix_socket_path,
+            allocation_size=self.allocation_size,
+            control_offset=control_offset,
+            consumer_count=self.consumer_count,
+        )
+        if len(layouts) == 1:
+            (layout,) = layouts
+            if layout.relative_offset != 0:
+                raise ValueError("a tensor alone in its chunk starts the chunk's data")
+            return [
+                CudaVmmTensorTransportProxy(
+                    data_offset=data_offset,
+                    data_nbytes=layout.data_nbytes,
+                    shape=layout.shape,
+                    dtype=layout.dtype,
+                    **transport,
+                )
+            ]
+        owner = _CudaVmmPackedTransportOwner(
+            data_offset=data_offset, data_nbytes=data_nbytes, **transport
+        )
+        return [
+            CudaVmmPackedTensorTransportProxy(owner=owner, layout=layout)
+            for layout in layouts
+        ]
+
     def _copy_into_chunk(
         self,
         control_offset: int,
@@ -620,22 +738,45 @@ class CudaVmmMemoryPool:
             return
 
         # CUDA polling must not hold the allocator lock needed by publishers
-        with (
-            torch.cuda.device(self.device_index),
-            torch.cuda.stream(self._recycle_stream),
+        ack_bytes = self.consumer_count * _CONTROL_WORD_BYTES
+        if (
+            self.memory_pool.is_cuda
+            and self._ack_host_buf is not None
+            and len(chunks) <= len(self._ack_host_buf)
         ):
-            acknowledgement_words = torch.stack(
-                [
-                    self.memory_pool[
-                        chunk.start : chunk.start
-                        + self.consumer_count * _CONTROL_WORD_BYTES
-                    ].view(torch.int32)
-                    for chunk in chunks
-                ]
-            )
-            acknowledgement_counts = (
-                torch.count_nonzero(acknowledgement_words, dim=1).cpu().tolist()
-            )
+            # small active chunk sets use copy-engine DMA to avoid launching GPU kernels
+            host_view = self._ack_host_buf[: len(chunks)]
+            with (
+                torch.cuda.device(self.device_index),
+                torch.cuda.stream(self._recycle_stream),
+            ):
+                for index, chunk in enumerate(chunks):
+                    host_view[index].copy_(
+                        self.memory_pool[chunk.start : chunk.start + ack_bytes].view(
+                            torch.int32
+                        ),
+                        non_blocking=True,
+                    )
+                self._recycle_stream.synchronize()
+            acknowledgement_counts = np.count_nonzero(
+                host_view.numpy(), axis=1
+            ).tolist()
+        else:
+            with (
+                torch.cuda.device(self.device_index),
+                torch.cuda.stream(self._recycle_stream),
+            ):
+                acknowledgement_words = torch.stack(
+                    [
+                        self.memory_pool[chunk.start : chunk.start + ack_bytes].view(
+                            torch.int32
+                        )
+                        for chunk in chunks
+                    ]
+                )
+                acknowledgement_counts = (
+                    torch.count_nonzero(acknowledgement_words, dim=1).cpu().tolist()
+                )
 
         with self._lock:
             live = {chunk.start: chunk for chunk in self.occupied_chunks}
@@ -864,10 +1005,13 @@ class CudaVmmTensorTransportProxy(CudaIpcTensorTransportProxy):
             self._acknowledge_consumption(device_index, consumer_count)
 
     def reconstruct_on_target_device(
-        self, rebuild_device_idx, consumer_count: int | None = None
+        self, rebuild_device_idx, consumer_count: int | None = None, *, to_host=False
     ):
+        # to_host copies into pinned memory on the current stream; sync before reading.
         consumer_count = self._resolve_consumer_count(consumer_count)
-        rebuild_device = torch.device(f"cuda:{rebuild_device_idx}")
+        rebuild_device = torch.device(
+            "cpu" if to_host else f"cuda:{rebuild_device_idx}"
+        )
         if (
             isinstance(self.reconstruct_tensor, torch.Tensor)
             and self.reconstruct_tensor.device == rebuild_device
@@ -878,12 +1022,15 @@ class CudaVmmTensorTransportProxy(CudaIpcTensorTransportProxy):
 
         pool = self._pool(rebuild_device_idx)
         try:
-            with torch.cuda.device(rebuild_device):
+            with torch.cuda.device(rebuild_device_idx):
                 source = pool.memory[
                     self.data_offset : self.data_offset + self.data_nbytes
                 ]
                 reconstructed = torch.empty(
-                    self.shape, dtype=self.dtype, device=rebuild_device
+                    self.shape,
+                    dtype=self.dtype,
+                    device=rebuild_device,
+                    pin_memory=to_host,
                 ).contiguous()
                 reconstructed.reshape(-1).view(torch.uint8).copy_(
                     source, non_blocking=True
@@ -891,7 +1038,7 @@ class CudaVmmTensorTransportProxy(CudaIpcTensorTransportProxy):
                 self._acknowledge_consumption(rebuild_device_idx, consumer_count)
         except BaseException as error:
             try:
-                with torch.cuda.device(rebuild_device):
+                with torch.cuda.device(rebuild_device_idx):
                     self._acknowledge_consumption(rebuild_device_idx, consumer_count)
             except BaseException as cleanup_error:
                 error.add_note(
@@ -903,6 +1050,14 @@ class CudaVmmTensorTransportProxy(CudaIpcTensorTransportProxy):
 
         self.reconstruct_tensor = reconstructed
         return reconstructed
+
+    def mapped_view(self, device_index: int) -> torch.Tensor:
+        """This tensor in the producer's pool, readable until the slice is released."""
+        if self._consumer_acknowledged:
+            raise RuntimeError("CUDA VMM tensor has already released its pool slice")
+        memory = self._pool(device_index).memory
+        tensor_bytes = memory[self.data_offset : self.data_offset + self.data_nbytes]
+        return tensor_bytes.view(self.dtype).reshape(self.shape)
 
 
 class _CudaVmmPackedTransportOwner(CudaVmmTensorTransportProxy):
@@ -973,9 +1128,11 @@ class CudaVmmPackedTensorTransportProxy(CudaVmmTensorTransportProxy):
         self._consumer_acknowledged = True
 
     def reconstruct_on_target_device(
-        self, rebuild_device_idx, consumer_count: int | None = None
+        self, rebuild_device_idx, consumer_count: int | None = None, *, to_host=False
     ):
-        rebuild_device = torch.device(f"cuda:{rebuild_device_idx}")
+        rebuild_device = torch.device(
+            "cpu" if to_host else f"cuda:{rebuild_device_idx}"
+        )
         if (
             isinstance(self.reconstruct_tensor, torch.Tensor)
             and self.reconstruct_tensor.device == rebuild_device
@@ -985,7 +1142,7 @@ class CudaVmmPackedTensorTransportProxy(CudaVmmTensorTransportProxy):
             raise RuntimeError("CUDA VMM tensor has already released its pool slice")
 
         packed_buffer = self._packed_owner.reconstruct_on_target_device(
-            rebuild_device_idx, consumer_count=consumer_count
+            rebuild_device_idx, consumer_count=consumer_count, to_host=to_host
         )
         tensor_bytes = packed_buffer[
             self._packed_relative_offset : self._packed_relative_offset
@@ -995,6 +1152,11 @@ class CudaVmmPackedTensorTransportProxy(CudaVmmTensorTransportProxy):
         self.reconstruct_tensor = reconstructed
         self._consumer_acknowledged = True
         return reconstructed
+
+    def mapped_view(self, device_index: int) -> torch.Tensor:
+        if self._packed_owner._consumer_acknowledged:
+            raise RuntimeError("CUDA VMM tensor has already released its pool slice")
+        return super().mapped_view(device_index)
 
 
 class CudaVmmFeatureTransport:

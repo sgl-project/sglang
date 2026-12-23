@@ -6,17 +6,29 @@ submission and one wait per batch, no device page a copy reads freed before
 that wait, host room made per victim, and the load-back chain check.
 """
 
+import atexit
 import unittest
+from array import array
+from functools import partial
 from types import SimpleNamespace
 from unittest import mock
 
 from sglang.srt.disaggregation.kv_events import BlockRemoved, BlockStored, StorageMedium
-from sglang.srt.mem_cache.base_prefix_cache import EvictParams
+from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.mem_cache.base_prefix_cache import EvictParams, InsertParams
+from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+from sglang.srt.mem_cache.hybrid_cache import hybrid_pool_assembler
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
 )
+from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
+from sglang.srt.mem_cache.pool_host.unified import UnifiedPageEnvelopeHostPool
+from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.cache_action import BackupKV
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+from sglang.srt.runtime_context import get_context, publish, reset_context
+from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.hicache_write_back_fixtures import (
     BATCH_TOKENS,
@@ -32,8 +44,15 @@ from sglang.test.hicache_write_back_fixtures import (
     write_back_cache,
 )
 from sglang.test.test_utils import CustomTestCase
+from sglang.test.tree_slots import storage_tree_slots
+from sglang.test.unified_allocator_fixtures import (
+    UnifiedGeometry,
+    build_swa_pool,
+    build_unified_bundle,
+    setup_allocator_context,
+)
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=12, suite="base-a-test-cpu")
 
 
 class _FencedController(InstantWriteBackController):
@@ -52,8 +71,11 @@ class _FencedController(InstantWriteBackController):
         super().__init__(controller.mem_pool_host, controller.mem_pool_device_allocator)
         self.log = []
         self.submitted = []
+        self.copies_done = True
         self._pool_names = pool_names
-        forward = SimpleNamespace()
+        forward = SimpleNamespace(
+            wait_event=lambda event: self.log.append(("wait", "forward", event.n))
+        )
         self.write_fence_stream = forward
 
         def wait_stream(stream):
@@ -83,7 +105,9 @@ class _FencedController(InstantWriteBackController):
         self.submitted.append(pages)
         self.log.append(("submit", n))
         finish = SimpleNamespace(
-            synchronize=lambda: self.log.append(("sync", n)), query=lambda: True
+            n=n,
+            synchronize=lambda: self.log.append(("sync", n)),
+            query=lambda: self.copies_done,
         )
         return SimpleNamespace(
             start_event=None, finish_event=finish, timing_enabled=False
@@ -96,7 +120,7 @@ class _FencedController(InstantWriteBackController):
             if pool == "kv":
                 pages.update((op.device_indices // PAGE).tolist())
             for transfer in op.pool_transfers or ():
-                if transfer.name.value == pool:
+                if transfer.name == pool:
                     pages.update((transfer.device_indices // PAGE).tolist())
         return pages
 
@@ -129,6 +153,23 @@ class _FencedController(InstantWriteBackController):
                 for n, read in enumerate(self.submitted):
                     if pages & read.get(pool, set()):
                         test.assertIn(n, synced, f"freed {pool} pages copy {n} reads")
+
+
+class _SharedHostController(InstantWriteBackController):
+    """Stands in for init_hicache's controller, with HybridCacheController's shared host allocation and reclaim."""
+
+    allocate_shared_host_transfers = (
+        HybridCacheController.allocate_shared_host_transfers
+    )
+    _alloc_shared_host_requests_with_reclaim = (
+        HybridCacheController._alloc_shared_host_requests_with_reclaim
+    )
+    storage_backend = None
+    layer_done_counter = None
+
+    def __init__(self, params, host_pool_group, transfer_layer_id_max, **_):
+        super().__init__(host_pool_group, params.token_to_kv_pool_allocator)
+        self.transfer_layer_id_max = transfer_layer_id_max
 
 
 class _WriteBackBatchingSuite:
@@ -202,70 +243,196 @@ class _WriteBackBatchingSuite:
             self.assertEqual(match.host_hit_length, SEQ_TOKENS)
         cache.sanity_check()
 
-    def test_batch_copies_go_behind_the_write_fence_in_one_submission(self):
-        """The batch's copies are submitted together, behind the forward
-        stream's write fence, and its victims' device pages are freed only
-        after that submission is waited on."""
+    def test_idle_waits_for_the_stream_fenced_copies(self):
+        """The scheduler must not report idle while write-back copies fenced on a stream are unfinished."""
+        setup_allocator_context()
         cache, allocator, host_pool = self._fill_host_with_one_batch()
         for seq in batch_seqs(1):
             insert_seq(cache, allocator, seq)
-        victim_pages = {
-            page
-            for seq in batch_seqs(1)
-            for page in (
-                cache.path_device_indices(match_seq(cache, seq).last_device_node)
-                // PAGE
-            ).tolist()
-        }
+        cc = _FencedController(cache.cache_controller, {id(host_pool): "kv"})
+        cc.load_fence_stream = cc.write_fence_stream
+        cc.forward_on_fence_stream = True
+        cc.copies_done = False
+        cache.cache_controller = cc
+        cache.evict(EvictParams(num_tokens=BATCH_TOKENS))
+        self.assertEqual(cache.ongoing_write_through, {})
+
+        scheduler = Scheduler.__new__(Scheduler)
+        scheduler.running_batch = SimpleNamespace(is_empty=lambda: False)
+        scheduler.last_batch = None
+        self.enterContext(
+            get_context().override_server_args(disable_overlap_schedule=True)
+        )
+        scheduler._pp_microbatches_drained = lambda: True
+        scheduler.pause_state = SimpleNamespace(paused=False)
+        scheduler.request_receiver = SimpleNamespace(has_pending=lambda: False)
+        scheduler.uocr_runtime = None
+        scheduler.decode_offload_manager = None
+        scheduler.enable_hierarchical_cache = True
+        scheduler.enable_lmcache = False
+        scheduler.enable_unified_cache_external_linker = False
+        scheduler.tree_cache = cache
+        with mock.patch.object(Scheduler, "request_lists", return_value={}):
+            self.assertFalse(scheduler.is_fully_idle())
+            self.assertNotIn(("sync", 0), cc.log)
+            scheduler.running_batch = SimpleNamespace(is_empty=lambda: True)
+            self.assertTrue(scheduler.is_fully_idle())
+        self.assertIn(("sync", 0), cc.log)
+        self.assertEqual(len(cache._fenced_write_acks), 0)
+        cache.sanity_check()
+
+    def test_allocation_reclaim_on_a_token_chain_batches_its_copies(self):
+        """Regression: on a token-only chain, an allocation reclaim's write-back
+        victims share one copy submission and one wait."""
+        setup_allocator_context()
+        bundle = build_unified_bundle(
+            UnifiedGeometry(
+                chain="full",
+                full_layer_ids=(0,),
+                page_size=PAGE,
+                full_tokens=2 * BATCH_TOKENS,
+                context_len=2 * BATCH_TOKENS,
+            )
+        )
+        cache, allocator, host_pool = write_back_cache(
+            self.tree_core_backend,
+            device_tokens=2 * BATCH_TOKENS,
+            host_tokens=BATCH_TOKENS,
+            allocator=bundle.token_to_kv_pool_allocator,
+        )
+        for seq in batch_seqs(1):
+            insert_seq(cache, allocator, seq)
+        # Rows outside the tree hold the rest of the device.
+        while allocator.alloc(PAGE) is not None:
+            pass
         cc = _FencedController(cache.cache_controller, {id(host_pool): "kv"})
         cache.cache_controller = cc
 
-        with cc.record_frees("kv", allocator):
-            result = cache.evict(EvictParams(num_tokens=BATCH_TOKENS))
+        result = cache.evict_for_alloc(KVDemand(full_tokens=BATCH_TOKENS))
 
         self.assertEqual(result.num_tokens_evicted, BATCH_TOKENS)
-        self.assertEqual(cc.submitted, [{"kv": victim_pages}])
-        self.assertTrue(any(event[0] == "free" for event in cc.log))
-        cc.assert_copies_behind_the_fence(self)
+        self.assertIsNotNone(allocator.alloc(BATCH_TOKENS))
+        self.assertEqual(len(cc.submitted), 1)
+        self.assertEqual(sum(event[0] == "sync" for event in cc.log), 1)
+        for seq in batch_seqs(1):
+            self.assertEqual(match_seq(cache, seq).host_hit_length, SEQ_TOKENS)
         cache.sanity_check()
 
-    def test_swa_window_copies_go_behind_the_write_fence(self):
-        """A chain's SWA window copy also reads its parent's SWA slots: the
-        batch, parents included, goes behind the fence in one submission, and
-        no Full or SWA page a copy reads is freed before that is waited on."""
-        cache, allocator, kv_host, swa_host = hybrid_write_back_cache(
+    def test_allocation_reclaim_with_state_stops_once_the_demand_fits(self):
+        """Regression: on a FULL+Mamba chain, a token reclaim stops at the first
+        victim after which the demand fits, counting freed state checkpoints."""
+        setup_allocator_context()
+        bundle = build_unified_bundle(
+            UnifiedGeometry(
+                chain="mamba",
+                full_layer_ids=(0,),
+                state_layer_ids=(1,),
+                page_size=1,
+                full_tokens=64,
+                state_slots=16,
+                context_len=64,
+            )
+        )
+        allocator = bundle.token_to_kv_pool_allocator
+        cache, _, _ = write_back_cache(
             self.tree_core_backend,
-            device_tokens=4 * BATCH_TOKENS,
-            swa_device_tokens=4 * BATCH_TOKENS,
-            host_tokens=4 * BATCH_TOKENS,
-            swa_host_tokens=4 * BATCH_TOKENS,
-            sliding_window=3 * PAGE,
+            device_tokens=0,
+            host_tokens=256,
+            allocator=allocator,
+            req_to_token_pool=bundle.req_to_token_pool,
+            components=(ComponentType.FULL, ComponentType.MAMBA),
+            page_size=1,
         )
-        chains = batch_seqs(0)[:2]
-        for seq in chains:
-            insert_hybrid_seq(cache, allocator, seq[:PAGE])
-            insert_hybrid_seq(cache, allocator, seq)
-        cc = _FencedController(
-            cache.cache_controller, {id(kv_host): "kv", id(swa_host): "swa"}
-        )
-        cache.cache_controller = cc
+        leaves, leaf_tokens = 8, 4
+        for i in range(leaves):
+            seq = [1000 * i + t for t in range(leaf_tokens)]
+            cache.insert(
+                InsertParams(
+                    key=RadixKey(array("q", seq)),
+                    value=allocator.alloc(leaf_tokens),
+                    mamba_value=allocator.alloc_state_slots(1).reshape(1),
+                )
+            )
+            node = match_seq(cache, seq).last_device_node
+            self.assertTrue(cache.backup_node_for_write_back(node))
+        # Rows outside the tree hold the rest of the device.
+        while allocator.alloc(1) is not None:
+            pass
+        self.assertEqual(cache.full_evictable_size(), leaves * leaf_tokens)
 
+        result = cache.evict_for_alloc(KVDemand(full_tokens=16))
+
+        # Two victims' tokens and checkpoints make room for the 16 tokens.
+        self.assertEqual(
+            (result.num_tokens_evicted, result.mamba_num_evicted),
+            (2 * leaf_tokens, 2),
+        )
+        self.assertEqual(cache.full_evictable_size(), (leaves - 2) * leaf_tokens)
+        self.assertIsNotNone(allocator.alloc(16))
+        cache.sanity_check()
+
+    def test_a_capped_reclaim_with_state_batches_its_copies(self):
+        """Regression: under the FULL live-token cap (pipeline parallelism), a
+        reclaim with a state pool batches its victims into one copy and one wait."""
+        setup_allocator_context()
+        bundle = build_unified_bundle(
+            UnifiedGeometry(
+                chain="mamba",
+                full_layer_ids=(0,),
+                state_layer_ids=(1,),
+                page_size=1,
+                full_tokens=256,
+                state_slots=16,
+                context_len=64,
+            )
+        )
+        allocator = bundle.token_to_kv_pool_allocator
+        cache, _, _ = write_back_cache(
+            self.tree_core_backend,
+            device_tokens=0,
+            host_tokens=256,
+            allocator=allocator,
+            req_to_token_pool=bundle.req_to_token_pool,
+            components=(ComponentType.FULL, ComponentType.MAMBA),
+            page_size=1,
+        )
+        allocator.full_attn_allocator.max_live_tokens = 64
+        leaves, leaf_tokens = 8, 4
+        seqs = [[1000 * i + t for t in range(leaf_tokens)] for i in range(leaves)]
+        for seq in seqs:
+            cache.insert(
+                InsertParams(
+                    key=RadixKey(array("q", seq)),
+                    value=allocator.alloc(leaf_tokens),
+                    mamba_value=allocator.alloc_state_slots(1).reshape(1),
+                )
+            )
+        # Rows outside the tree hold the rest of the FULL cap.
+        while allocator.alloc(1) is not None:
+            pass
+        self.assertEqual(allocator.full_attn_allocator.allocated_count(), 64)
+        submitted = []
+        controller = cache.cache_controller
+        start_writing = controller.start_writing
+
+        def record_submission():
+            tokens = sum(len(op.host_indices) for op in controller.write_queue)
+            if tokens:
+                submitted.append(tokens)
+            return start_writing()
+
+        waits, count_waits = self._count_waits(cache)
         with (
-            cc.record_frees("kv", allocator.full_attn_allocator),
-            cc.record_frees("swa", allocator.swa_attn_allocator),
+            count_waits,
+            mock.patch.object(controller, "start_writing", record_submission),
         ):
-            result = cache.evict(EvictParams(num_tokens=2 * SEQ_TOKENS))
+            result = cache.evict_for_alloc(KVDemand(full_tokens=16))
 
-        self.assertEqual(result.num_tokens_evicted, 2 * SEQ_TOKENS)
-        self.assertEqual(len(cc.submitted), 1)
-        self.assertEqual(len(cc.submitted[0]["kv"]), 2 * SEQ_TOKENS // PAGE)
-        self.assertTrue(cc.submitted[0]["swa"])
-        self.assertTrue(
-            any(event[1] == "swa" for event in cc.log if event[0] == "free")
-        )
-        cc.assert_copies_behind_the_fence(self)
-        for seq in chains:
-            self.assertEqual(match_seq(cache, seq).host_hit_length, SEQ_TOKENS)
+        self.assertEqual((result.num_tokens_evicted, result.mamba_num_evicted), (16, 4))
+        # One submission of the four victims' 16 tokens, behind one wait.
+        self.assertEqual(submitted, [16])
+        self.assertEqual(waits, [4])
+        self.assertIsNotNone(allocator.alloc(16))
         cache.sanity_check()
 
     def test_swa_backup_ack_does_not_republish_reclaimed_full_host_copy(self):
@@ -328,8 +495,87 @@ class _WriteBackBatchingSuite:
         cache.tree_core.evict_device_end(ComponentType.FULL)
         cache.sanity_check()
 
+    def _shared_host_window_cache(self):
+        """A FULL+SWA write-back cache with a one-token window whose host pools share one arena, built by init_hicache."""
+        reset_context()
+        self.addCleanup(reset_context)
+        args = ServerArgs(
+            model_path="dummy",
+            device="cpu",
+            page_size=1,
+            hicache_ratio=1,
+            hicache_write_policy="write_back",
+            hicache_host_memory_mode="cache",
+            hicache_mem_layout="layer_first",
+            enable_unified_memory=True,
+        )
+        publish(args, role="tokenizer")
+        allocator = build_swa_pool(page_size=1, total_bytes=4096)
+        params = CacheInitParams(
+            req_to_token_pool=None,
+            token_to_kv_pool_allocator=allocator,
+            page_size=1,
+            disable=False,
+            sliding_window_size=1,
+            tree_slots=storage_tree_slots(allocator.storage, window=1),
+            tree_core_backend=self.tree_core_backend,
+            eviction_policy="lru",
+        )
+        cache = UnifiedRadixCache(params)
+        build_pair = partial(
+            UnifiedPageEnvelopeHostPool.build_hybrid_swa_pool_pair, pin_memory=False
+        )
+        with (
+            mock.patch.object(
+                hybrid_pool_assembler, "_build_cache_controller", _SharedHostController
+            ),
+            mock.patch.object(
+                UnifiedPageEnvelopeHostPool, "build_hybrid_swa_pool_pair", build_pair
+            ),
+        ):
+            cache.init_hicache(args, params)
+        atexit.unregister(cache.shutdown)
+        self.addCleanup(cache.host_pool_group.destroy)
+        return cache, allocator
+
+    def test_window_copy_keeps_its_leafs_full_host_kv(self):
+        """Regression: on a shared host pool, room for a leaf's window copy never comes from its own Full host KV."""
+        cache, allocator = self._shared_host_window_cache()
+        self.assertEqual(cache._tree_core_backend, self.tree_core_backend)
+        core = cache.tree_core
+        window = cache.window_slots()[0]
+        full_host = cache.host_pool_group.anchor_entry.host_pool
+        window_host = cache.components[window]._swa_kv_pool_host
+        self.assertIsNotNone(full_host.shared_allocation_domain)
+        self.assertIs(
+            full_host.shared_allocation_domain, window_host.shared_allocation_domain
+        )
+        # Cache two tokens after the request trimmed the first from its one-token window.
+        key = RadixKey(array("q", [41, 42]))
+        value = allocator.alloc(2)
+        allocator.storage.free_units(cache.window_sub_pool_of_slot(window), value[:1])
+        first = InsertParams(key=key, value=value)
+        first.set_evicted_seqlen(window, 1)
+        cache.insert(first)
+        self.assertEqual(cache.evict(EvictParams(num_tokens=2)).num_tokens_evicted, 2)
+        # Window host eviction drops the suffix and keeps the first token's Full host KV.
+        self.assertEqual(cache.evict_host(1, window), 1)
+        # A new request recomputes the first token's window.
+        leaf = cache.insert(
+            InsertParams(key=key[:1], value=allocator.alloc(1))
+        ).last_device_node
+        self.assertTrue(core.is_backuped(leaf))
+        self.assertTrue(core.needs_incremental_component_backup(leaf))
+        # Allocations outside the tree take all free host room; only the leaf's Full host KV is reclaimable.
+        full_host.alloc(full_host.available_size())
+        window_host.alloc(window_host.available_size())
+        self.assertIsNone(window_host.alloc(1))
+        # The window copy finds no room, so its row drops and the leaf keeps its Full host KV.
+        self.assertEqual(cache.evict(EvictParams(num_tokens=1)).num_tokens_evicted, 1)
+        self.assertTrue(core.is_backuped(leaf))
+
     def _evict_until_reclaimed(self, *, batched):
-        """evict_for_alloc with an allocator's reclaim predicate, met three
+        """evict_until with an allocator's reclaim predicate, met three
         victims into a quota of a whole batch; returns the tokens evicted and
         which sequences stay on device."""
         cache, allocator, _ = self._fill_host_with_one_batch()
@@ -338,9 +584,9 @@ class _WriteBackBatchingSuite:
         if not batched:
             cache._write_back_batch_tokens = lambda *args: 0
         target = allocator.available_size() + 3 * SEQ_TOKENS
-        result = cache.evict_for_alloc(
+        result = cache.evict_until(
             EvictParams(num_tokens=BATCH_TOKENS),
-            allocation_reclaim_satisfied=lambda: allocator.available_size() >= target,
+            satisfied=lambda: allocator.available_size() >= target,
         )
         cache.sanity_check()
         on_device = [

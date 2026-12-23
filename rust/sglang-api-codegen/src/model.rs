@@ -179,6 +179,8 @@ pub enum MessageKind {
     TaggedUnion {
         oneof_mod: String,
         oneof_ident: String,
+        /// The prost struct field holding the oneof (its snake_case name).
+        oneof_field: String,
         tag: String,
         variants: Vec<VariantModel>,
         passthrough: Option<VariantModel>,
@@ -218,6 +220,18 @@ pub fn build_models(pool: &DescriptorPool, package: &str) -> Vec<MessageModel> {
 
 fn message_model(msg: &MessageDescriptor, ext: &Extensions) -> MessageModel {
     let rust_name = msg.name().to_string();
+    // A file that imports no `sglang.json.v1` options declares no HTTP JSON
+    // contract (e.g. kv_events.proto): its messages are gRPC-only.
+    if !msg
+        .parent_file()
+        .dependencies()
+        .any(|file| file.name() == "sglang/json/v1/options.proto")
+    {
+        return MessageModel {
+            rust_name,
+            kind: MessageKind::Skip,
+        };
+    }
     let options = msg.options();
     let mopts = options.get_extension(&ext.message_json);
     let mopts = mopts.as_message();
@@ -295,6 +309,7 @@ fn message_model(msg: &MessageDescriptor, ext: &Extensions) -> MessageModel {
             .unwrap_or(false);
         let oneof_mod = snake(&rust_name);
         let oneof_ident = pascal(oneof.name());
+        let oneof_field = snake(oneof.name());
 
         let mut variants: Vec<VariantModel> = oneof
             .fields()
@@ -344,6 +359,7 @@ fn message_model(msg: &MessageDescriptor, ext: &Extensions) -> MessageModel {
                 kind: MessageKind::TaggedUnion {
                     oneof_mod,
                     oneof_ident,
+                    oneof_field,
                     tag,
                     variants,
                     passthrough,
@@ -368,6 +384,12 @@ fn message_model(msg: &MessageDescriptor, ext: &Extensions) -> MessageModel {
         };
     }
 
+    // A struct carries only `plain_fields`: a oneof here would vanish from JSON.
+    assert!(
+        oneofs.is_empty(),
+        "{}: a oneof next to other fields has no JSON shape",
+        msg.full_name()
+    );
     MessageModel {
         rust_name,
         kind: MessageKind::Struct {
