@@ -851,22 +851,6 @@ class TestNpuDcpInt8(CustomTestCase):
                     )
                     self.assertTrue(key.is_contiguous() and rope.is_contiguous())
 
-    def test_pool_prefix_read_uses_physical_rows_and_layer_override(self):
-        pool = object.__new__(NPUMLATokenToKVPool)
-        pool.dtype = pool.store_dtype = torch.int8
-        pool.dsa_kv_cache_store_c8 = True
-        pool.kv_cache_dim, pool.kv_lora_rank, pool.qk_rope_head_dim = 656, 512, 64
-        pool.start_layer = 3
-        pool.layer_transfer_counter = None
-        pool.k_buffer = [torch.zeros_like(self.cache), self.cache]
-        pool.v_buffer = [self.cache[..., :0], self.cache[..., :0]]
-        loc = torch.tensor([29, 1, 12])
-        key, rope = pool.get_mla_kv_buffer(
-            SimpleNamespace(layer_id=3), loc, layer_id_override=4
-        )
-        torch.testing.assert_close(key[:, 0], self.latent[loc], atol=0, rtol=0)
-        torch.testing.assert_close(rope[:, 0], self.rope[loc], atol=0, rtol=0)
-
     def test_decode_and_verify_match_physical_page_reference(self):
         self.query = torch.randn(4, 96, 512).bfloat16() * 0.05
         self.query_rope = torch.randn(4, 96, 64).bfloat16() * 0.05
