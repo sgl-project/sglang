@@ -466,6 +466,20 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> qkv_proj_with_rope(
   CHECK_EQ(q_a_layernorm_weight.numel(), q_lora_rank);
   CHECK_EQ(kv_a_layernorm_weight.numel(), kv_lora_rank);
 
+  const int64_t cache_rows = cos_sin_cache.size(0);
+  const int64_t* position_data = positions.data_ptr<int64_t>();
+  for (int64_t i = 0; i < num_seqs; ++i) {
+    TORCH_CHECK(
+        position_data[i] >= 0 && position_data[i] < cache_rows,
+        "positions[",
+        i,
+        "] = ",
+        position_data[i],
+        " is out of range for cos_sin_cache with ",
+        cache_rows,
+        " rows");
+  }
+
   // check the packed dimension
   CHECK_EQ(q_a_proj_weight.size(1), get_row_size(hidden_size, use_int8_w8a8));
   CHECK_EQ(q_b_proj_weight.size(1), get_row_size(q_lora_rank, use_int8_w8a8));

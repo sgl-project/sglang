@@ -439,6 +439,50 @@ class TestQKVProjWithROPE(CustomTestCase):
         torch.testing.assert_close(fused_k_out, k_out)
         torch.testing.assert_close(fused_v_out, v_out)
 
+    def test_qkv_proj_with_rope_rejects_out_of_range_positions(self):
+        dtype = torch.bfloat16
+        hidden_states = torch.randn(B, hidden_size, dtype=dtype) / hidden_size
+        q_a_proj_weight = torch.randn(q_lora_rank, hidden_size, dtype=dtype) * 0.1
+        norm_weight1 = torch.randn(q_lora_rank, dtype=dtype)
+        q_b_proj_weight = (
+            torch.randn(num_heads * qk_head_dim, q_lora_rank, dtype=dtype) * 0.1
+        )
+        w_kc = torch.randn(num_heads, kv_lora_rank, qk_nope_head_dim, dtype=dtype) * 0.1
+        kv_a_proj_weight = (
+            torch.randn(kv_lora_rank + qk_rope_head_dim, hidden_size, dtype=dtype) * 0.1
+        )
+        fused_weight = torch.cat([q_a_proj_weight, kv_a_proj_weight], dim=0)
+        norm_weight2 = torch.randn(kv_lora_rank, dtype=dtype)
+        fused_weight_packed = convert_weight_packed(fused_weight)
+        qb_packed = convert_weight_packed(q_b_proj_weight)
+        wkc_packed = convert_weight_packed(w_kc)
+
+        for position, num_cache_rows in (([0], 0), ([-1], 16), ([16], 16)):
+            pos = torch.tensor(position, dtype=torch.long)
+            cos_sin_cache = torch.randn(num_cache_rows, rotary_dim, dtype=dtype)
+            with self.assertRaisesRegex(RuntimeError, "out of range"):
+                qkv_proj_with_rope_fused_weight(
+                    hidden_states,
+                    fused_weight_packed,
+                    qb_packed,
+                    wkc_packed,
+                    norm_weight1,
+                    norm_weight2,
+                    pos,
+                    cos_sin_cache,
+                    eps,
+                    False,
+                    False,
+                    None,
+                    None,
+                    None,
+                    True,
+                    None,
+                    q_lora_rank,
+                    kv_lora_rank,
+                    qk_rope_head_dim,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
