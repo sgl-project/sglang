@@ -8,7 +8,7 @@ import hashlib
 import json
 import math
 import random
-from typing import Optional
+from bisect import bisect_right
 
 
 def load_network_profiles(source) -> dict:
@@ -30,7 +30,7 @@ def load_network_profiles(source) -> dict:
     return profiles
 
 
-def _resolve(config: dict) -> dict:
+def resolve_transfer_config(config: dict) -> dict:
     network = config.get("network")
     if network is None:
         return config
@@ -132,11 +132,56 @@ class _ExcursionModel:
         return magnitude
 
 
+class HandoffProfile:
+    """Minimum post-Prefill delay by largest KV send, in tokens and seconds."""
+
+    def __init__(self, points):
+        self.tokens = []
+        self.seconds = []
+        if not isinstance(points, (list, tuple)):
+            raise TypeError("handoff_by_tokens must be a list of pairs")
+        for point in points:
+            if not isinstance(point, (list, tuple)) or len(point) != 2:
+                raise ValueError("Expected a [tokens, seconds] handoff point")
+            tokens, seconds = point
+            if (
+                type(tokens) not in (float, int)
+                or type(seconds) not in (float, int)
+                or not math.isfinite(tokens)
+                or not math.isfinite(seconds)
+                or tokens < 0
+                or seconds < 0
+                or (self.tokens and tokens <= self.tokens[-1])
+                or (self.seconds and seconds < self.seconds[-1])
+            ):
+                raise ValueError(
+                    "handoff_by_tokens requires finite, increasing token counts "
+                    "and nondecreasing nonnegative seconds"
+                )
+            self.tokens.append(tokens)
+            self.seconds.append(seconds)
+        if len(self.tokens) < 2 or self.tokens[0] != 0 or self.seconds[0] != 0:
+            raise ValueError(
+                "handoff_by_tokens needs at least two points starting at [0, 0]"
+            )
+
+    def delay(self, tokens: int) -> float:
+        i = bisect_right(self.tokens, tokens)
+        if i == len(self.tokens):
+            return self.seconds[-1]
+        if not i:
+            return 0.0
+        fraction = (tokens - self.tokens[i - 1]) / (self.tokens[i] - self.tokens[i - 1])
+        return self.seconds[i - 1] + fraction * (self.seconds[i] - self.seconds[i - 1])
+
+
 class KVTransferEstimator:
     """Per-wave service time ``alpha + bytes / bandwidth`` and excursion."""
 
-    def __init__(self, config: dict, accelerator_bandwidth: Optional[float] = None):
-        config = _resolve(config)
+    def __init__(self, config: dict, accelerator_bandwidth: float | None = None):
+        config = resolve_transfer_config(config)
+        points = config.get("handoff_by_tokens")
+        self.handoff = HandoffProfile(points) if points is not None else None
         self.network = config.get("network")
         self.alpha = float(config.get("alpha_us", 0.0)) * 1e-6
         if not math.isfinite(self.alpha) or self.alpha < 0:

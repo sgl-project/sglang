@@ -486,10 +486,15 @@ Environment variables in paths use `${NAME}` syntax.
 ## Collect baselines and train an ML predictor
 
 Use [collect_baseline](src/sglang_simulator/tools/collect_baseline/README.md) to capture request traces
-and synchronized batch steps from a real SGLang server. Then use
+and per-batch forward timings from a real SGLang server. Then use
 [train_ml_time_predictor](src/sglang_simulator/tools/train_ml_time_predictor/README.md) to train a
 batch or grouped-step latency model. Installing the package provides `sglang-simulator-collect`
 and `sglang-simulator-train`, including a small collected training example.
+For disaggregated serving, use
+[`sglang-simulator-calibrate`](src/sglang_simulator/tools/train_ml_time_predictor/README.md#independent-prefill-and-decode-calibration)
+with `--phase prefill` or `--phase decode` to export independent models,
+evaluation summaries and simulator configuration fragments.
+
 For [attention DP](src/sglang_simulator/tools/train_ml_time_predictor/README.md#attention-dp),
 collect both balanced and uneven rank loads. The trainer writes `latency_model_dp.pkl`.
 
@@ -540,6 +545,22 @@ incoming bandwidth. Each transfer runs at the smaller of its two shares, updated
 as transfers start or finish. The fixed per-send latency consumes no bandwidth.
 Transfers with disjoint endpoints proceed independently. With an empty transfer
 config, BLOCKING still waits for Prefill to finish.
+
+For a measured minimum handoff delay in BLOCKING mode, optionally set
+`kv_transfer_config.handoff_by_tokens` to a list of
+`[largest_send_tokens, delay_seconds]` pairs. Start at `[0, 0]` and use
+increasing token counts and nondecreasing delays. The sender uses the largest
+single page-rounded KV send for the request, interpolates linearly, and caps
+the delay at the last point. The delay starts when Prefill polls for final
+completion. Decode waits for both this delay and normal link completion.
+Omit the field to keep the bandwidth-only timing with configured excursions.
+
+Measure the gap between the final Prefill forward and the first Decode
+forward under light load. Remove the baseline scheduling gap, group by
+send size and validate on a separate run with the same KV layout, parallelism
+and transport. A cache hit count only approximates send size when a prefix
+is sent together. Avoid fitting queueing delays from saturated traffic.
+OFFLINE replay does not apply this BLOCKING handoff profile.
 
 ### OFFLINE two-pass benchmark
 
@@ -709,6 +730,7 @@ A send costs `alpha + bytes / bandwidth` plus a sampled excursion.
 | `network_profiles` | Path to a JSON file of profiles by name, or the mapping itself. A relative path is tried from the working directory, then from the configuration file's directory and its parents. Required with `network`. |
 | `alpha_us` | Per-send fixed cost. Default `0`. |
 | `bandwidth_gbps` | Effective bandwidth of one rank's share of a send. Default: the accelerator's nominal inter-node bandwidth. |
+| `bandwidth_scope` | BLOCKING only. With `instance` (default), all attention DP ranks share the same ingress and egress budgets. Use `attention_rank` on both endpoints when each attention DP rank has independent bandwidth. Transfers on the same rank still contend across requests and remote workers. |
 | `bootstrap_alpha_s` | Time after arrival at which the decode bootstrap completes. Nothing is sent before it: earlier chunks are merged into the next send, and a prefill that finishes first waits for it. Default `0`, for a bootstrap that completes before a request's first batch. |
 | `excursion` | Delays above the alpha-beta line, in the profile format below. |
 | `max_inflight_waves` | Sends of different requests that may overlap in one transfer queue. Default `1`, as a Mooncake queue sends one chunk at a time. |
