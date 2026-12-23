@@ -461,7 +461,7 @@ jobs:
         if: always()
         run: |
           cd ${ASCEND_E2E_TEST_CONFIG_PATH}
-          kubectl get pods -n $NAMESPACE | grep $KUBE_JOB_NAME
+          kubectl get pods -n "$NAMESPACE" | grep "$KUBE_JOB_NAME" || true
           kubectl delete -f ./k8s_multi_pd_*.yaml --ignore-not-found=true || true
 
           pod_name_prefix="${KUBE_JOB_NAME}-"
