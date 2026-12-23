@@ -601,6 +601,11 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
         b_o = tl.sum(b_h * b_q[:, None], 0)
         tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=mask_v)
 
+        # Share one BF16 writeback between the GDN snapshot and the next
+        # step. Rounding them separately can diverge on Triton 3.7.
+        if ROUND_STATE_TO_BF16 and not IS_KDA:
+            b_h = b_h.to(tl.bfloat16).to(tl.float32)
+
         # Cache intermediate states if enabled
         if CACHE_INTERMEDIATE_STATES:
             if cache_idx >= 0:
@@ -650,7 +655,7 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
         # Multi-token verification must make that precision boundary visible to
         # the next recurrence step instead of retaining the FP32 accumulator for
         # the whole candidate chain. FP32 state pools must retain the accumulator.
-        if ROUND_STATE_TO_BF16:
+        if ROUND_STATE_TO_BF16 and IS_KDA:
             b_h = b_h.to(tl.bfloat16).to(tl.float32)
 
         step_idx += 1
