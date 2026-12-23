@@ -430,11 +430,11 @@ class Mxfp4Config(QuantizationConfig):
 
 
 class Mxfp4MoEMethod(FusedMoEMethodBase):
-    # SAIL-only W4A16 modes. Class defaults keep instances built without
-    # __init__ (e.g. via __new__ in tests) on the upstream paths.
+    # Keep optional backends off for tests that construct methods via __new__.
     use_deepgemm_mxfp4_w4a16_valu = False
     use_deepgemm_mxfp4_w4a16_mma = False
     use_prims_ts: bool = False
+    use_hpc_ops: bool = False
 
     def __init__(
         self,
