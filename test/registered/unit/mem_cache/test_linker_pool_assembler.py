@@ -394,9 +394,8 @@ class TestHybridDevicePoolAssembler(CustomTestCase):
                 pool.kv_buffer[0].data_ptr(): kv_bytes,
                 pool.index_k_with_scale_buffer[0].data_ptr(): index_bytes,
             }
-            pool._post_capture_owners = [
-                SimpleNamespace(get_final_buffer_spans=pool_spans.copy)
-            ]
+            owner = SimpleNamespace(get_final_buffer_spans=pool_spans.copy)
+            pool._post_capture_owners = [(owner, lambda tokens: tokens)]
             spans.update(pool_spans)
         group = _build_dsa_device_pool_group(target, 2, (draft,))
         self.assertEqual(self._register_mooncake_buffers(group), spans)
