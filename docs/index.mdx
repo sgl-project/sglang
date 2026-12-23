@@ -95,11 +95,68 @@ For image, video, audio, and action generation, start with
   <div
     style={{
       display: "grid",
-      gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 300px), 1fr))",
+      gridTemplateColumns: "repeat(auto-fit, minmax(300px, 1fr))",
       gap: "1rem",
       alignItems: "stretch",
     }}
   >
+    <a
+      href="https://lmsys.org/blog/2026-12-16-glm53-mxfp4-h200/"
+      target="_blank"
+      rel="noopener noreferrer"
+      style={{
+        display: "flex",
+        flexDirection: "column",
+        border: "1px solid rgba(128, 128, 128, 0.3)",
+        borderRadius: "0.75rem",
+        overflow: "hidden",
+        textDecoration: "none",
+        color: "inherit",
+        height: "100%",
+      }}
+    >
+      <div
+        style={{
+          aspectRatio: "16 / 9",
+          overflow: "hidden",
+          background: "rgba(128, 128, 128, 0.15)",
+        }}
+      >
+        <img
+          src="https://lmsys.org/images/blog/glm53-mxfp4-h200/cover.png"
+          alt="Efficient GLM-5.3-Flash-MXFP4 Serving on H200: Turning Memory Savings into Throughput"
+          style={{
+            width: "100%",
+            height: "100%",
+            objectFit: "cover",
+            objectPosition: "center",
+            display: "block",
+          }}
+        />
+      </div>
+      <div style={{ flex: "1 1 auto", display: "flex", flexDirection: "column", padding: "0.9rem 1rem 1rem" }}>
+        <p
+          style={{
+            margin: 0,
+            fontWeight: 600,
+            lineHeight: 1.35,
+            fontSize: "0.98rem",
+          }}
+        >
+          {"Efficient GLM-5.3-Flash-MXFP4 Serving on H200: Turning Memory Savings into Throughput"}
+        </p>
+        <p
+          style={{
+            margin: "auto 0 0",
+            paddingTop: "0.55rem",
+            fontSize: "0.85rem",
+            opacity: 0.75,
+          }}
+        >
+          {"December 16, 2026"}
+        </p>
+      </div>
+    </a>
     <a
       href="https://lmsys.org/blog/2026-12-11-sglang-generative-retrieval/"
       target="_blank"
@@ -123,7 +180,6 @@ For image, video, audio, and action generation, start with
         }}
       >
         <img
-          noZoom
           src="https://lmsys.org/images/blog/sglang-generative-retrieval/fig1-gr-overview.png"
           alt="Generative Retrieval in SGLang: Production-Scale Constrained Beam Search"
           style={{
@@ -151,7 +207,7 @@ For image, video, audio, and action generation, start with
             margin: "auto 0 0",
             paddingTop: "0.55rem",
             fontSize: "0.85rem",
-            opacity: 0.86,
+            opacity: 0.75,
           }}
         >
           {"December 11, 2026"}
@@ -181,7 +237,6 @@ For image, video, audio, and action generation, start with
         }}
       >
         <img
-          noZoom
           src="https://lmsys.org/images/blog/qwen38-flash-next-mi355x/inferencex_qwen3.8_flash_next.png"
           alt="Qwen3.8-Flash-Next on AMD Instinct\u2122 MI355X: Fast Serving and Optimization with SGLang"
           style={{
@@ -209,7 +264,7 @@ For image, video, audio, and action generation, start with
             margin: "auto 0 0",
             paddingTop: "0.55rem",
             fontSize: "0.85rem",
-            opacity: 0.86,
+            opacity: 0.75,
           }}
         >
           {"December 8, 2026"}
@@ -239,7 +294,6 @@ For image, video, audio, and action generation, start with
         }}
       >
         <img
-          noZoom
           src="https://lmsys.org/images/blog/sglang-v1/cover.png"
           alt="Announcing SGLang v1.0"
           style={{
@@ -267,7 +321,7 @@ For image, video, audio, and action generation, start with
             margin: "auto 0 0",
             paddingTop: "0.55rem",
             fontSize: "0.85rem",
-            opacity: 0.86,
+            opacity: 0.75,
           }}
         >
           {"December 4, 2026"}
@@ -297,7 +351,6 @@ For image, video, audio, and action generation, start with
         }}
       >
         <img
-          noZoom
           src="https://lmsys.org/images/blog/sglang-paged-experts/cover.png"
           alt="Paged Experts: Serving MoE Models Larger Than Your GPU in SGLang"
           style={{
@@ -325,7 +378,7 @@ For image, video, audio, and action generation, start with
             margin: "auto 0 0",
             paddingTop: "0.55rem",
             fontSize: "0.85rem",
-            opacity: 0.86,
+            opacity: 0.75,
           }}
         >
           {"December 2, 2026"}
@@ -355,7 +408,6 @@ For image, video, audio, and action generation, start with
         }}
       >
         <img
-          noZoom
           src="https://lmsys.org/images/blog/amazon-ergo/cover.png"
           alt="SGLang and Miles Add Day-0 Support for Amazon Ergo"
           style={{
@@ -383,68 +435,10 @@ For image, video, audio, and action generation, start with
             margin: "auto 0 0",
             paddingTop: "0.55rem",
             fontSize: "0.85rem",
-            opacity: 0.86,
+            opacity: 0.75,
           }}
         >
           {"December 1, 2026"}
-        </p>
-      </div>
-    </a>
-    <a
-      href="https://lmsys.org/blog/2026-11-30-project-iris/"
-      target="_blank"
-      rel="noopener noreferrer"
-      style={{
-        display: "flex",
-        flexDirection: "column",
-        border: "1px solid rgba(128, 128, 128, 0.3)",
-        borderRadius: "0.75rem",
-        overflow: "hidden",
-        textDecoration: "none",
-        color: "inherit",
-        height: "100%",
-      }}
-    >
-      <div
-        style={{
-          aspectRatio: "16 / 9",
-          overflow: "hidden",
-          background: "rgba(128, 128, 128, 0.15)",
-        }}
-      >
-        <img
-          noZoom
-          src="https://lmsys.org/images/blog/sglang-project-iris/preview.png"
-          alt="Safety monitoring in SGLang: Reflection's AI safety tools add activation monitors and per-token content classification"
-          style={{
-            width: "100%",
-            height: "100%",
-            objectFit: "cover",
-            objectPosition: "center",
-            display: "block",
-          }}
-        />
-      </div>
-      <div style={{ flex: "1 1 auto", display: "flex", flexDirection: "column", padding: "0.9rem 1rem 1rem" }}>
-        <p
-          style={{
-            margin: 0,
-            fontWeight: 600,
-            lineHeight: 1.35,
-            fontSize: "0.98rem",
-          }}
-        >
-          {"Safety monitoring in SGLang: Reflection's AI safety tools add activation monitors and per-token content classification"}
-        </p>
-        <p
-          style={{
-            margin: "auto 0 0",
-            paddingTop: "0.55rem",
-            fontSize: "0.85rem",
-            opacity: 0.86,
-          }}
-        >
-          {"November 30, 2026"}
         </p>
       </div>
     </a>
