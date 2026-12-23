@@ -106,10 +106,13 @@ def applies(
     moe_tp_size: int,
     ep_size: int,
     num_local: int,
+    gate_cap: float,
+    up_cap: float,
 ) -> bool:
     """fmt "nvfp4" / "mxfp8" experts on gfx950 with AITER, pure EP (expert_mask covers whole experts), 256-aligned
-    widths; not under deterministic inference, since AITER's stage 2 accumulates atomically. Only the measured
-    layout, EP8 with at most MAX_LOCAL_EXPERTS local experts (Inkling-2-Small: 48), with the fused front's AITER;
+    widths, positive softcaps (SGLang's kernels read 0 as no cap, AITER's SiTUv2 rejects it); not under deterministic
+    inference, since AITER's stage 2 accumulates atomically. Only the measured layout, EP8 with at most
+    MAX_LOCAL_EXPERTS local experts (Inkling-2-Small: 48), with the fused front's AITER;
     SGLANG_OPT_USE_INKLING2_AITER_MOE=0 keeps every layout on SGLang's own kernels."""
     from sglang.kernels.ops.moe.inkling2_aiter_front import MAX_LOCAL_EXPERTS
 
@@ -124,6 +127,8 @@ def applies(
         and moe_tp_size == 1
         and hidden % 256 == 0
         and intermediate % 256 == 0
+        and gate_cap > 0
+        and up_cap > 0
         and not get_exec().deterministic.enable_deterministic_inference
         and _aiter_moe_available()
         and _front_available()
