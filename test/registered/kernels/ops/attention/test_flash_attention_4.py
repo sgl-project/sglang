@@ -1576,6 +1576,23 @@ def test_flash_attn_hd256_noncontiguous_inputs(strided_input):
     assert torch.equal(lse, lse_dense)
 
 
+def test_flash_attn_hd256_2cta_tmem_alloc_after_cluster_sync():
+    """2-CTA TMEM allocation must run after cluster init sync."""
+    import inspect
+
+    from sglang.kernels.ops.attention.flash_attn.cute import (
+        sm100_hd256_2cta_fmha_forward as hd256_fwd,
+    )
+
+    src = inspect.getsource(hd256_fwd.BlackwellFusedMultiHeadAttentionForward.kernel)
+    tmem_init_pos = src.index("tmem = utils.TmemAllocator(")
+    arrive_pos = src.index("pipeline.pipeline_init_arrive(")
+    wait_pos = src.index("pipeline.pipeline_init_wait(")
+    alloc_pos = src.index("tmem.allocate(self.tmem_alloc_cols)")
+    assert tmem_init_pos < arrive_pos < wait_pos < alloc_pos
+    assert "cluster_shape_mn=cluster_layout_vmnk, is_relaxed=False" in src
+
+
 def _gemma4_fp8_kv_inputs(lengths, q_len, page_size, seed, dim=512):
     """Gemma-4 shapes on an fp8 cache: 32 q heads with 4 kv heads at hd 512
     (full attention) or 16 kv heads at hd 256 (sliding window)."""
