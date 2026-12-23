@@ -895,8 +895,7 @@ class TestDeclaredParts(CustomTestCase):
         self.assertEqual(reclaim[request.name], 0)
 
     def test_every_released_request_unit_frees_room(self):
-        """Preempted requests give their request units back, also those beyond
-        the one the incoming request takes, and that room serves tokens."""
+        """Each released request unit frees room, also those beyond the first."""
         storage, plan, _ = _build(state=True, gamma=3, replay=_GDN_SPEC_REPLAY)
         allocator = storage.allocator
         victims = [SimpleNamespace(rid=f"r{i}", kv=ReqKvInfo()) for i in range(2)]
