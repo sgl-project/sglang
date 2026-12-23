@@ -2488,6 +2488,22 @@ class TestHiSparseDsaBackendPolicy(CustomTestCase):
         self.assertEqual(resolved["dsa_decode_backend"], "tilelang")
 
     @override_platform(is_hip=True)
+    def test_rocm_default_takes_kpool_tails(self):
+        """The Triton DSA backend raises at the first prefill with index_kpool > 1."""
+        from types import SimpleNamespace
+
+        for index_kpool, expected in ((1, "triton"), (4, "tilelang")):
+            hf_config = SimpleNamespace(
+                architectures=["Glm5NextForConditionalGeneration"],
+                index_kpool=index_kpool,
+            )
+            with self.subTest(index_kpool=index_kpool):
+                resolved = self._resolve(
+                    "bfloat16", hf_config=hf_config, enable_hisparse=False
+                )
+                self.assertEqual(set(resolved.values()), {expected})
+
+    @override_platform(is_hip=True)
     def test_hisparse_preserves_rocm_user_backend_and_defaults_missing_side(self):
         resolved = self._resolve("bfloat16", dsa_prefill_backend="tilelang")
 
