@@ -124,6 +124,10 @@ class HermesDetector(BaseFormatDetector):
         buffered = self._normal_text_buffer + self._buffer
         self._normal_text_buffer = ""
         self._buffer = ""
+        if self.current_tool_name_sent and self.bot_token in buffered:
+            # A call was announced and its partial arguments were streamed;
+            # repeating the truncated markup as content would duplicate it.
+            return StreamingParseResult()
         normal_text = self._clean_normal_text(buffered)
         # A trailing partial </tool_call> can no longer complete at EOF.
         normal_text += self._normal_text_buffer
