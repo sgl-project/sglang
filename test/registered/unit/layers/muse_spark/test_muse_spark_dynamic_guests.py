@@ -12,7 +12,7 @@ from sglang.srt.layers.muse_spark import muse_spark_dynamic_guests as guests
 from sglang.srt.layers.muse_spark import muse_spark_sp_experts as sp
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_cpu_ci(est_time=0, suite="base-a-test-cpu")
 
 
 class _Group:

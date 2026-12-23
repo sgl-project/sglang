@@ -17,7 +17,7 @@ from sglang.srt.model_executor.pool_configurator import DefaultPoolConfigurator
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
 # GLM-5.2: three initial producers, then one producer every four layers.
 PRODUCERS = {0, 1, *range(2, 78, 4)}

@@ -7,7 +7,7 @@ from sglang.srt.entrypoints.openai.protocol import Function, Tool
 from sglang.srt.function_call.minicpm5_detector import MiniCPM5Detector
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(2, "base-a-test-cpu")
+register_cpu_ci(3, "base-a-test-cpu")
 
 
 def _tool(name: str, properties: dict, required: list[str] | None = None) -> Tool:

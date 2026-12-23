@@ -23,7 +23,7 @@ def _reset_global_state():
     K.clear_fused_op_trace()
 
 
-register_cpu_ci(est_time=1, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 class _ToyAdd(BaseFusedOp):

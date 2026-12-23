@@ -20,7 +20,7 @@ ADMIN_KEY = "sglang-test-admin-key"
 PAGE_SIZE = 256
 EXTRA_CONFIG = json.dumps({"enable_group_semantics": True})
 
-register_cuda_ci(est_time=300, stage="extra-b", runner_config="4-gpu-h100")
+register_cuda_ci(est_time=106, stage="extra-b", runner_config="4-gpu-h100")
 
 
 class TestUnifiedCacheLinkerRuntimeAttach(CustomTestCase):

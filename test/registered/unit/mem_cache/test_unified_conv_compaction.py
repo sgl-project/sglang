@@ -14,7 +14,7 @@ from sglang.test.unified_allocator_fixtures import (
     setup_allocator_context,
 )
 
-register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 register_cuda_ci(est_time=15, stage="extra-a", runner_config="1-gpu-small")
 
 

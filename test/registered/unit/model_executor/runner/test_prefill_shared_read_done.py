@@ -24,7 +24,7 @@ def _published_server_args():
         yield
 
 
-register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 
 class _Event:
