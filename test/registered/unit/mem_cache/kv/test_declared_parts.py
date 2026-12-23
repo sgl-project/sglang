@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import msgspec
 import torch
 
+from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.mem_cache.capacity import (
     check_decode_capacity,
     create_prefill_budget,
@@ -66,29 +67,6 @@ TARGET_WINDOW = ComponentType.of("WINDOW_16")
 _GDN_SPEC_REPLAY = StateReplay(
     decode=False, speculative=True, is_kda=False, cache_len=16, key_heads=1
 )
-
-
-class _RequestKV:
-    def __init__(self):
-        self.req_pool_idx = None
-        self.kv_allocated_len = 1
-
-    @property
-    def holds_kv(self):
-        return self.req_pool_idx is not None
-
-
-class _StateRequestKV(_RequestKV):
-    def __init__(self):
-        super().__init__()
-        self.mamba_pool_idx = None
-        self.mamba_needs_clear = False
-        self.mamba_cow_src_index = None
-        self.mamba_ping_pong_track_buffer = None
-
-    @property
-    def holds_mamba(self):
-        return self.mamba_pool_idx is not None
 
 
 def _mha_geometry(head_dim=8, *, v_head_dim=None):
@@ -346,7 +324,6 @@ class TestDeclaredParts(CustomTestCase):
         from unittest.mock import patch
 
         from sglang.srt.environ import envs
-        from sglang.srt.managers.req import ReqKvInfo
         from sglang.srt.mem_cache.base_prefix_cache import (
             EvictParams,
             InsertParams,
@@ -434,7 +411,6 @@ class TestDeclaredParts(CustomTestCase):
 
     def test_decode_retires_each_declared_window(self):
         from sglang.srt.environ import envs
-        from sglang.srt.managers.req import ReqKvInfo
         from sglang.srt.mem_cache.unified_draft_pool import routed_draft_pool
         from sglang.srt.speculative.multi_layer_eagle_worker_v2 import (
             MultiLayerEagleWorkerV2,
@@ -506,7 +482,6 @@ class TestDeclaredParts(CustomTestCase):
         window is due, and the prefill shield holds every window's rows below
         it, not only the first window's."""
         from sglang.srt.environ import envs
-        from sglang.srt.managers.req import ReqKvInfo
 
         for floor in (0, 32):
             with (
@@ -845,7 +820,7 @@ class TestDeclaredParts(CustomTestCase):
         band = allocator.request_allocators[request.name]
         ids = allocator.request_id_spaces()[request.name]
         cursor = storage.view("mamba").replayssm_spec_write_pos
-        req = SimpleNamespace(rid="r0", kv=_StateRequestKV())
+        req = SimpleNamespace(rid="r0", kv=ReqKvInfo())
         row = storage.acquire([req])[0]
         unit = int(ids.ids(torch.tensor([row]))[0])
         self.assertGreater(unit, 0)
@@ -853,12 +828,13 @@ class TestDeclaredParts(CustomTestCase):
         self.assertEqual(int(cursor[unit]), 0)
         cursor[unit] = 19
         # A later chunk keeps its row, and with it its unit.
+        req.kv.set_row_len(1)
         self.assertEqual(storage.acquire([req]), [row])
         self.assertEqual(int(ids.ids(torch.tensor([row]))[0]), unit)
         self.assertEqual(int(cursor[unit]), 19)
         storage.release_row(req)
         self.assertEqual(band.allocated_count(), 0)
-        other = SimpleNamespace(rid="r1", kv=_StateRequestKV())
+        other = SimpleNamespace(rid="r1", kv=ReqKvInfo())
         row = storage.acquire([other])[0]
         unit = int(ids.ids(torch.tensor([row]))[0])
         self.assertEqual(int(cursor[unit]), 0)
@@ -893,7 +869,7 @@ class TestDeclaredParts(CustomTestCase):
         rows = storage.requests.available_size()
         self.assertGreater(rows, 0)
         self.assertEqual(request_usage(), (rows, rows))
-        req = SimpleNamespace(rid="r0", kv=_StateRequestKV())
+        req = SimpleNamespace(rid="r0", kv=ReqKvInfo())
         storage.acquire([req])
         self.assertEqual(request_usage(), (rows, rows - 1))
         storage.release_row(req)
@@ -1425,7 +1401,7 @@ class TestDeclaredParts(CustomTestCase):
 
     def test_window_resume_keeps_the_handoff_boundary(self):
         storage, _, _ = _build()
-        req = SimpleNamespace(kv=_RequestKV())
+        req = SimpleNamespace(kv=ReqKvInfo())
         row = storage.acquire([req])[0]
         tokens = storage.allocator.alloc(24)
         storage.requests.req_to_token[row, :24] = tokens.to(torch.int32)
@@ -1663,8 +1639,6 @@ class TestDeclaredParts(CustomTestCase):
                             a.free_full(ids[:16])
                             a.free(ids[16:])
                         else:
-                            from sglang.srt.managers.req import ReqKvInfo
-
                             storage.requests.req_to_token[0, :32] = ids
                             kv = ReqKvInfo(req_pool_idx=0)
                             kv.set_evicted_seqlen("window_16", 16)

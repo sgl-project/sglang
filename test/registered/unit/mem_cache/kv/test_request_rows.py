@@ -140,6 +140,20 @@ class TestRowStates(CustomTestCase):
         self.assertIs(storage.requests.state_of(row), RowState.PARKED)
         session.release_session("s")
 
+    def test_empty_attention_tail_requires_initialized_state(self):
+        storage = _storage()
+        slot = _parked(storage)
+        row = slot.kv.req_pool_idx
+        with self.assertRaises(AssertionError):
+            storage.requests.alloc([slot])
+        slot.kv.mamba_pool_idx = torch.tensor(1)
+        slot.kv.mamba_needs_clear = True
+        with self.assertRaises(AssertionError):
+            storage.requests.alloc([slot])
+        slot.kv.mamba_needs_clear = False
+        self.assertEqual(storage.requests.alloc([slot]), [row])
+        self.assertTrue(storage.only_parked_rows_held())
+
     def test_double_release_of_a_parked_row_fails_loudly(self):
         storage = _storage()
         slot = _parked(storage)

@@ -52,6 +52,31 @@ def advance_tracking(storage, req, update: TrackingAdvance) -> None:
         kv.mamba_prev_track_seqlen = None
 
 
+def tracking_at_park(table: ReqToTokenPool, kv) -> Optional[TrackingAdvance]:
+    """Release lazy lookahead, keeping readable eager checkpoints for the next key."""
+    position = kv.mamba_last_track_idx
+    if kv.mamba_ping_pong_track_buffer is None or position is None:
+        return None
+    last = kv.mamba_last_track_seqlen
+    end = kv.kv_committed_len
+    if table.enable_mamba_extra_buffer_lazy:
+        return TrackingAdvance(
+            boundary=(
+                last
+                if last is not None
+                and last <= end
+                and not kv.mamba_ping_pong_empty[position]
+                else None
+            ),
+            next_position=position,
+            forget_previous=True,
+            release_positions=(1 - position,),
+        )
+    if last is not None and last > end:
+        return tracking_up_to(table, kv, end)
+    return None
+
+
 def tracking_up_to(table: ReqToTokenPool, kv, up_to: int) -> TrackingAdvance:
     """The tracking of a record cut at ``up_to`` while a forward may still be in
     flight: its latest checkpoint at or before ``up_to``, or none. That forward

@@ -233,6 +233,13 @@ class ReqKvInfo:
         return self.req_pool_idx is not None
 
     @property
+    def can_reuse_row(self) -> bool:
+        """Attention eviction may leave an empty tail with live recurrent state."""
+        return self.kv_allocated_len > 0 or (
+            self.holds_mamba and not self.mamba_needs_clear
+        )
+
+    @property
     def holds_mamba(self) -> bool:
         return self.mamba_pool_idx is not None
 
