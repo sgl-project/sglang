@@ -5,6 +5,8 @@ Covers:
   - The profiler predicate runs before the async forward is enqueued, matching
     Scheduler.run_batch() so step-bounded profiling stops on the right step.
   - A retract-mode pause processes the in-flight MLX job before retracting.
+  - A chained decode books its KV slot before its forward; a full pool breaks
+    the chain.
 
 Skips on non-Apple-Silicon platforms and when ``mlx`` is missing (importing
 scheduler_mixin requires ``mlx.core``).
@@ -188,7 +190,7 @@ class TestOverlapLoopStampsLaunchTs(unittest.TestCase):
         self.assertEqual(len(launch_ts_at_copy_time), 1)
         self.assertEqual(launch_ts_at_copy_time[0], 1.0)
 
-    def _run_two_decodes(self, *, still_running):
+    def _run_two_decodes(self, *, still_running, pool_fits_next_step=True):
         from sglang.srt.hardware_backend.mlx.scheduler_mixin import (
             SchedulerMlxOverlapMixin,
         )
@@ -204,11 +206,13 @@ class TestOverlapLoopStampsLaunchTs(unittest.TestCase):
         scheduler.running_reqs = [req] if still_running else []
         batch = MagicMock()
         batch.reqs = [req]
+        batch.check_decode_mem.return_value = pool_fits_next_step
+        batch.prepare_for_decode.side_effect = lambda: events.append("book_kv")
         fresh_copy = MagicMock()
-        batch.copy.return_value = fresh_copy
         chained_copy = MagicMock()
         chained_copy.launch_ts = None
-        fresh_copy.copy.return_value = chained_copy
+        copies = iter((fresh_copy, chained_copy))
+        batch.copy.side_effect = lambda: (events.append("copy"), next(copies))[1]
         plan = MagicMock()
         plan.batch_to_run = batch
         scheduler.get_next_batch_to_run.return_value = plan
@@ -268,6 +272,27 @@ class TestOverlapLoopStampsLaunchTs(unittest.TestCase):
     def test_no_chain_after_a_request_left_running(self):
         scheduler, _, _, _ = self._run_two_decodes(still_running=False)
         scheduler.tp_worker.async_chained_decode_mlx.assert_not_called()
+
+    def test_chained_step_books_kv_before_its_forward(self):
+        """A chained step that books no KV slot leaves its token out of
+        req_to_token, so the answer misses the prefix cache next turn (#54545)."""
+        _, events, _, _ = self._run_two_decodes(still_running=True)
+
+        # The fresh launch's KV is booked by the mocked get_next_batch_to_run.
+        chained = events[events.index("copy") + 1 :]
+        self.assertEqual(chained.count("book_kv"), 1)
+        self.assertLess(chained.index("book_kv"), chained.index("copy"))
+        self.assertLess(chained.index("copy"), chained.index("chained_forward"))
+
+    def test_no_chain_when_the_pool_cannot_fit_the_next_step(self):
+        """Chaining on a full pool would allocate past it instead of letting
+        the fresh path retract."""
+        scheduler, events, _, _ = self._run_two_decodes(
+            still_running=True, pool_fits_next_step=False
+        )
+
+        scheduler.tp_worker.async_chained_decode_mlx.assert_not_called()
+        self.assertNotIn("book_kv", events)
 
 
 @unittest.skipUnless(_IS_APPLE_SILICON and _HAS_MLX, _SKIP_REASON)

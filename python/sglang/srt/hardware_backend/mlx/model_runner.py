@@ -869,9 +869,9 @@ class MlxModelRunner:
         self._req_synced_offset[req_id] = current_offset
 
     def release_request_row(self, req_id: str, owned_len: int) -> None:
-        """Sync decode KV only within the first *owned_len* positions (chained
-        decode steps own no slots past it), then forget the row, which the
-        scheduler may reuse once released."""
+        """Sync decode KV only within the first *owned_len* positions (the
+        scheduler frees any slot past it, e.g. a step queued past a stop), then
+        forget the row, which the scheduler may reuse once released."""
         if not self.disable_radix_cache:
             self._sync_decode_kv_to_pool(req_id, end=owned_len)
         self._req_pool_idx.pop(req_id, None)
