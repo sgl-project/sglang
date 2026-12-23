@@ -1002,6 +1002,17 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
                 has_b13=False,
                 has_b2=False,
             )
+            and self._aiter_stage2_runs_deterministic(layer)
+        )
+
+    def _aiter_stage2_runs_deterministic(self, layer: torch.nn.Module) -> bool:
+        """The runtime check also keeps layers with a stage-2 activation scale or a
+        scattered stage-2 output on the default path; read both from the quant info
+        apply_weights builds, so the load-time and runtime rules match."""
+        quant_info = self._aiter_quant_info(layer)
+        return (
+            quant_info.a2_scale is None
+            and (quant_info.fused_moe_kwargs or {}).get("stage2_scatter") is None
         )
 
     def _aiter_intermediate_pad(
@@ -1217,6 +1228,11 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         if _use_triton_w4a16:
             return self._apply_triton_w4a16(layer, dispatch_output)
 
+        return self.runner.run(dispatch_output, self._aiter_quant_info(layer))
+
+    def _aiter_quant_info(self, layer: torch.nn.Module):
+        """The quant info apply_weights passes to the AITER runner; the load-time
+        check in _runs_aiter_deterministic_moe reads the same object."""
         from sglang.srt.layers.moe.moe_runner.aiter import (
             AiterMoeQuantInfo,
             AiterQuantType,
@@ -1272,7 +1288,7 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             ),
             fused_moe_kwargs=_fused_moe_kwargs,
         )
-        return self.runner.run(dispatch_output, quant_info)
+        return quant_info
 
     def _process_weights_triton_w4a16(self, layer: torch.nn.Module) -> None:
         from triton_kernels.matmul import FlexCtx, PrecisionConfig

@@ -1,5 +1,6 @@
 """CPU regression tests for Quark MXFP4 MoE loading and runner plumbing."""
 
+import dataclasses
 import sys
 from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -86,6 +87,8 @@ _PRESHUFFLE_BASE = dict(
     expert_mask=None,
     params_dtype=torch.bfloat16,
     hidden=512,
+    a2_scale=None,
+    stage2_scatter=None,
 )
 
 
@@ -104,6 +107,9 @@ _PRESHUFFLE_BASE = dict(
         ({"ep_size": 2}, False),
         ({"params_dtype": torch.float16}, False),  # AITER's option is bf16-only
         ({"hidden": 2880}, False),  # outside AITER's validated hidden sizes
+        # the runtime check keeps these on the default path, so load must too
+        ({"a2_scale": torch.ones(1)}, False),  # a stage-2 activation scale
+        ({"stage2_scatter": torch.zeros(1)}, False),  # a scattered stage-2 output
     ],
 )
 def test_deterministic_mode_preshuffles_gate_up_interleaved(
@@ -152,6 +158,8 @@ def test_deterministic_mode_preshuffles_gate_up_interleaved(
         else MoeRunnerConfig(activation=activation)
     )
     layer.moe_runner_config.params_dtype = case["params_dtype"]
+    # create_moe_runner sets it before the weights load
+    scheme.moe_runner_config = layer.moe_runner_config
     hidden, inter = case["hidden"], 512
     layer.w13_weight = torch.zeros((1, 2 * inter, hidden // 2), dtype=torch.uint8)
     layer.w2_weight = torch.zeros((1, hidden, inter // 2), dtype=torch.uint8)
@@ -160,6 +168,18 @@ def test_deterministic_mode_preshuffles_gate_up_interleaved(
     layer.w13_weight_scale = torch.zeros((1, 2, 2), dtype=torch.uint8)
     layer.w2_weight_scale = torch.zeros((1, 2, 2), dtype=torch.uint8)
     layer.dispatcher.set_quant_config = lambda config: None
+    quant_info = scheme._aiter_quant_info
+
+    def _quant_info_with_stage2(layer):
+        info = quant_info(layer)
+        kwargs = dict(info.fused_moe_kwargs or {})
+        if case["stage2_scatter"] is not None:
+            kwargs["stage2_scatter"] = case["stage2_scatter"]
+        return dataclasses.replace(
+            info, a2_scale=case["a2_scale"], fused_moe_kwargs=kwargs
+        )
+
+    monkeypatch.setattr(scheme, "_aiter_quant_info", _quant_info_with_stage2)
 
     scheme.process_weights_after_loading(layer)
 
