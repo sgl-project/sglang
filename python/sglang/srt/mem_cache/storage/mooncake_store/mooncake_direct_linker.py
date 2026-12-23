@@ -22,6 +22,7 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolTransfer,
 )
 from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
+    compact_indexer_layout_tag,
     resolve_hybrid_device_pool_group,
 )
 from sglang.srt.mem_cache.unified_cache.linker_mla_dedup import (
@@ -123,6 +124,20 @@ def _storage_sharing(
         )
     }
     return suffixes, offload_pools, tp_shared
+
+
+def _apply_indexer_layout_suffix(
+    pools: dict[PoolName, object],
+    pool_suffixes: dict[PoolName, str],
+    default_suffix: str,
+) -> dict[PoolName, str]:
+    """Tag compact DSA indexer keys so elided and dense layouts do not alias."""
+    indexer = pools.get(PoolName.INDEXER)
+    tag = compact_indexer_layout_tag(indexer) if indexer is not None else None
+    if tag is None:
+        return pool_suffixes
+    base = pool_suffixes.get(PoolName.INDEXER, default_suffix)
+    return {**pool_suffixes, PoolName.INDEXER: f"{base}_{tag}"}
 
 
 def _restorable_prefixes(transfer: PoolTransfer, page_exists: list[bool]) -> list[int]:
@@ -247,6 +262,9 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             offload_owner=self.offload_owner,
             dcp_size=get_parallel().attn_dcp_size,
             dcp_rank=get_parallel().attn_dcp_rank,
+        )
+        self.storage.pool_suffixes = _apply_indexer_layout_suffix(
+            self.pools, self.storage.pool_suffixes, storage_suffix
         )
         logger.info(
             "Mooncake direct linker storage topology: "

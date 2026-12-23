@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import replace
 from functools import partial
@@ -22,6 +23,24 @@ from sglang.srt.mem_cache.hicache_storage import (
 )
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.runtime_context import get_memory, get_parallel
+
+
+def compact_indexer_layout_tag(entry: Any) -> str | None:
+    """Return a deterministic suffix tag when a DSA indexer omits elided layers.
+
+    Non-speculative external linkers elide zero-row shared-topk index-K layers,
+    changing the packed ``PoolName.INDEXER`` object layout relative to dense
+    indexer pools without changing the token-level page hash. Returning ``None``
+    when no layer is elided preserves existing storage keys for dense models.
+    """
+    device_pool = getattr(entry, "device_pool", None)
+    buffers = getattr(device_pool, "index_k_with_scale_buffer", None)
+    if not buffers or not any(buf.numel() == 0 for buf in buffers):
+        return None
+    digest = hashlib.sha256(
+        repr((len(buffers), sorted(entry.layer_mapping.items()))).encode()
+    ).hexdigest()[:8]
+    return f"idxcompact_{digest}"
 
 
 class DevicePoolEntry:
