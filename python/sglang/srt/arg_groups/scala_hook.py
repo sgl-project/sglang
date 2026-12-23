@@ -414,7 +414,7 @@ def _validate_unsupported_features(cfg) -> None:
         raise ValueError("SCALA does not support the unified memory pool")
     if cfg.enable_kv_cache_sharding:
         raise ValueError("SCALA does not support KV cache sharding")
-    if cfg.enable_nvidia_megakernel or cfg.enable_amd_monokernel:
+    if cfg.enable_megakernel or cfg.enable_amd_monokernel:
         # Both replace the model forward, so no layer brackets its state.
         raise ValueError("SCALA does not support megakernel or monokernel forwards")
     if cfg.enable_hisparse:

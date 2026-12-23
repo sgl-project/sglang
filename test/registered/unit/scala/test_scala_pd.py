@@ -2009,7 +2009,7 @@ class TestScalaPD(CustomTestCase):
             enable_unified_cache_external_linker=False,
             enable_unified_memory=False,
             enable_kv_cache_sharding=False,
-            enable_nvidia_megakernel=False,
+            enable_megakernel=False,
             enable_amd_monokernel=False,
             enable_hisparse=False,
             enable_streaming_session=False,
