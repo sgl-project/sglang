@@ -26,6 +26,7 @@ from sglang.srt.managers.scheduler_components.batch_result_processor import (
 )
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.tokenizer.tiktoken_tokenizer import EOS, TiktokenTokenizer
+from sglang.srt.utils import log_utils
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -462,6 +463,94 @@ class TestIncrementalStopRegex(CustomTestCase):
                 req.update_finish_state()
                 self.assertEqual(req.finished_reason.matched, pattern)
                 self.assertEqual(req.finished_len, len(prefix) + 1)
+
+    @patch.object(tiktoken, "Encoding", _CountingEncoding)
+    def test_ignore_stop_in_reasoning_whole_output(self):
+        """With no hidden prefix, misses must not re-decode the growing output."""
+        prefix = b"X " * 128
+        for state, cfg in [
+            (InitialReasoningState.CLOSED, None),
+            (None, None),
+            (None, _make_model_config()),
+        ]:
+            with self.subTest(state=state, cfg=cfg):
+                req = _byte_req(
+                    r"\d+", ignore_stop_in_reasoning=True, initial_reasoning_state=state
+                )
+                for token in prefix:
+                    req.output_ids.append(token)
+                    if cfg is not None:
+                        update_req_reasoning_tokens(req, token, cfg)
+                    req.update_finish_state()
+                self.assertFalse(req.finished())
+                self.assertLessEqual(
+                    req.tokenizer.tokenizer.decoded_tokens, 2 * len(prefix)
+                )
+                req.output_ids.extend(b"7X8")
+                req.update_finish_state(new_accepted_len=3)
+                self.assertEqual(req.finished_len, len(prefix) + 1)
+                self.assertEqual(req.finished_reason.matched_text, "7")
+
+    @patch.object(tiktoken, "Encoding", _CountingEncoding)
+    def test_reasoning_boundary_fallback_logs_once(self):
+        """A pending opener or an empty answer must not consume the fallback log."""
+        log_utils.print_info_once.cache_clear()
+        self.addCleanup(log_utils.print_info_once.cache_clear)
+        cfg = _make_model_config(
+            think_start_ids=list(b"XY"), think_end_ids=[THINK_END_ID]
+        )
+
+        def make_req(pattern=r"\d+"):
+            return _byte_req(
+                pattern,
+                ignore_stop_in_reasoning=True,
+                initial_reasoning_state=InitialReasoningState.SELF_OPENED,
+            )
+
+        def feed(req, tokens):
+            for token in tokens:
+                req.output_ids.append(token)
+                update_req_reasoning_tokens(req, token, cfg)
+                req.update_finish_state()
+
+        with self.assertNoLogs(log_utils.logger, level="INFO"):
+            plain = make_req()
+            feed(plain, b"X")
+            self.assertEqual(plain.tokenizer.tokenizer.decoded_tokens, 0)
+            feed(plain, b"X7")
+            self.assertEqual(plain.finished_reason.matched_text, "7")
+
+            hidden = [*b"XY1", THINK_END_ID]
+            feed(make_req("BEGIN.*END"), [*hidden, ord("X")])
+            first, second = make_req(), make_req()
+            for req in (first, second):
+                feed(req, hidden)
+                self.assertEqual(req.tokenizer.tokenizer.decoded_tokens, 0)
+
+        with self.assertLogs(log_utils.logger, level="INFO") as logs:
+            feed(first, b"X")
+        self.assertEqual(len(logs.records), 1)
+        self.assertIn("reasoning", logs.output[0])
+        self.assertNotIn(r"\d+", logs.output[0])
+        with self.assertNoLogs(log_utils.logger, level="INFO"):
+            for req in (first, second):
+                feed(req, b"X7")
+                self.assertEqual(req.finished_reason.matched_text, "7")
+
+    def test_restart_rechecks_reasoning_boundary(self):
+        """A restarted generation can hide a prefix even after a whole-output check."""
+        req = _byte_req(r"\ufffd+", ignore_stop_in_reasoning=True)
+        req.output_ids.append(ord("X"))
+        req.update_finish_state()
+        req.discard_unsent_output()
+        cfg = _make_model_config(
+            self_opened_think_start_ids=[THINK_START_ID], think_end_ids=[0xD9]
+        )
+        for token in (THINK_START_ID, 0xD9, 0xA3):
+            req.output_ids.append(token)
+            update_req_reasoning_tokens(req, token, cfg)
+            req.update_finish_state()
+        self.assertEqual(req.finished_reason.matched_text, "\ufffd")
 
     @patch.object(tiktoken, "Encoding", _CountingEncoding)
     def test_ignore_stop_in_reasoning_skips_regex_decode(self):

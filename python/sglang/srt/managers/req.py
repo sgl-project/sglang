@@ -92,6 +92,7 @@ from sglang.srt.sampling.sampling_mask import SamplingMaskRows
 from sglang.srt.sampling.sampling_params import MAX_LEN, SamplingParams
 from sglang.srt.sampling.stop_regex import IncrementalStopRegex
 from sglang.srt.utils.common import ceil_align
+from sglang.srt.utils.log_utils import print_info_once
 from sglang.srt.utils.token_sequence_matcher import TokenSequenceMatcher
 from sglang.srt.utils.weight_versions import (
     WeightVersionEvent,
@@ -1537,12 +1538,10 @@ class Req(ReqDllmMixin):
     @cached_property
     def _incremental_stop_regex(self) -> Optional[IncrementalStopRegex]:
         params = self.sampling_params
-        # The incremental decoder assumes the entire output is searchable.
         if (
             not params.stop_strs
             and len(params.stop_regex_strs) == 1
             and params.stop_regex_max_len >= MAX_LEN
-            and not params.ignore_stop_in_reasoning
         ):
             return IncrementalStopRegex.create(
                 params.stop_regex_strs[0], self.tokenizer
@@ -1555,13 +1554,24 @@ class Req(ReqDllmMixin):
             or len(self.sampling_params.stop_regex_strs) > 0
         ):
             matcher = self._incremental_stop_regex
-            if matcher is not None and not matcher.may_match(
-                self.output_ids, new_accepted_len
+            # The matcher reads all output. The boundary can change after a restart.
+            reasoning_fallback = (
+                matcher is not None and self._stop_search_start_idx() != 0
+            )
+            if (
+                matcher is not None
+                and not reasoning_fallback
+                and not matcher.may_match(self.output_ids, new_accepted_len)
             ):
                 return False
             tail_str = self.tail_str(new_accepted_len)
             if not tail_str:
                 return False
+            if reasoning_fallback:
+                print_info_once(
+                    "Falling back from incremental stop_regex matching to "
+                    "answer-only matching at a reasoning boundary."
+                )
 
             # Check stop strings
             if len(self.sampling_params.stop_strs) > 0:
