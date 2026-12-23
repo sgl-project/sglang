@@ -1126,7 +1126,7 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
       "Tensor? cache_seqlens, Tensor? conv_state_indices, int pad_slot_id, bool is_vnni,"
       "Tensor(b!)? intermediate_conv_window=None, Tensor? intermediate_state_indices=None,"
       "Tensor? retrieve_next_token=None, Tensor? retrieve_next_sibling=None,"
-      "Tensor? retrieve_parent_token=None) -> Tensor");
+      "Tensor(c!)? retrieve_parent_token=None) -> Tensor");
   m.impl("causal_conv1d_update_cpu", torch::kCPU, &causal_conv1d_update_cpu);
 #endif
 
