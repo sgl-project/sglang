@@ -2481,7 +2481,47 @@ class ModelOptNvFp4A16LinearMethod(LinearMethodBase):
         if hasattr(layer, "input_scale"):
             del layer.input_scale
 
-        if torch.unique(layer.weight_scale_2).numel() != 1:
+        equal_scales = torch.unique(layer.weight_scale_2).numel() == 1
+        if (
+            envs.SGLANG_NVFP4_W4A16_HUMMING.get()
+            and getattr(self, "_allow_humming_nvfp4_w4a16", False)
+            and equal_scales
+            and not get_exec().deterministic.enable_deterministic_inference
+            and get_parallel().pp_size == 1
+            and self.quant_config.group_size == 16
+            and layer.input_size_per_partition % 128 == 0
+            and layer.params_dtype == torch.bfloat16
+            and layer.weight.is_cuda
+            and getattr(layer, "bias", None) is None
+            and get_platform().is_sm120
+            and get_parallel().tp_size == 1
+        ):
+            from importlib import metadata
+
+            from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+            from sglang.srt.runtime_context import get_lora, get_model
+
+            try:
+                humming_version = metadata.version("humming-kernels")
+            except metadata.PackageNotFoundError:
+                humming_version = None
+
+            model = get_model()
+            if (
+                humming_version in ("0.1.18", "0.1.21.post1")
+                and not is_batch_invariant_mode_enabled()
+                and not (get_lora().enable_lora or get_lora().lora_paths)
+                and model.load_format in ("auto", "safetensors", "pt")
+                and model.startup_weight_load_mode == "serial"
+                and model.weight_cache_mode == "off"
+                and not model.custom_weight_loader
+                and not model.checkpoint_engine_wait_weights_before_ready
+                and not model.remote_instance_weight_loader_start_seed_via_transfer_engine
+                and self._prepare_humming(layer)
+            ):
+                return
+
+        if not equal_scales:
             logger.warning(
                 "In NVFP4A16 linear, weight_scale_2 differs across fused "
                 "parallel layers. Accuracy may be degraded."
@@ -2501,12 +2541,111 @@ class ModelOptNvFp4A16LinearMethod(LinearMethodBase):
         layer.quant_config = self.quant_config
         prepare_nvfp4_layer_for_marlin(layer)
 
+    def _prepare_humming(self, layer: torch.nn.Module) -> bool:
+        import json
+
+        try:
+            from humming.layer import HummingMethod
+            from humming.schema.modelopt import ModeloptNvfp4WeightSchema
+        except ImportError:
+            return False
+
+        schema, tensors = ModeloptNvfp4WeightSchema().convert_humming(
+            {
+                "weight": layer.weight,
+                "weight_scale": layer.weight_scale,
+                "weight_scale_2": layer.weight_scale_2.reshape(-1)[:1],
+            },
+            shape_n_stacks=[layer.output_size_per_partition],
+            shape_k_stacks=[layer.input_size_per_partition],
+            param_dtype=layer.params_dtype,
+        )
+        for name, tensor in tensors.items():
+            setattr(layer, name, Parameter(tensor, requires_grad=False))
+        layer.register_buffer(
+            "locks",
+            torch.zeros(1024, dtype=torch.int32, device=layer.weight.device),
+            persistent=False,
+        )
+        HummingMethod.prepare_layer_meta(
+            layer=layer,
+            shape_n=layer.output_size_per_partition,
+            shape_k=layer.input_size_per_partition,
+            weight_schema=schema,
+            pad_n_to_multiple=256,
+            pad_k_to_multiple=128,
+            torch_dtype=layer.params_dtype,
+        )
+        HummingMethod.transform_humming_layer(layer)
+        defaults = HummingMethod.get_default_tuning_configs(layer, gemm_type="dense")
+        sms = torch.cuda.get_device_properties(
+            layer.weight.device
+        ).multi_processor_count
+        width = layer.humming_metas[""].shape_n
+        tuning = []
+        for low, high, default in defaults:
+            cfg = default.copy()
+            if cfg.get("use_stream_k", False):
+                # Stream-K's non-TMA output path reduces at most three slices
+                # in order. A single wave using at least half the grid has
+                # at most three slices, including a partial first slice.
+                bm, bn, _ = cfg["block_shape"]
+                grid = (cfg.get("num_sms") or sms) * cfg.get("num_ctas_per_sm", 1)
+                tiles = width // bn
+                if high <= bm and grid <= 2 * tiles <= 2 * grid:
+                    cfg["use_tma_c"] = False
+                else:
+                    cfg["use_stream_k"] = False
+            # Keep the same K partitions. For 128 rows, halve the K tile
+            # and double the stage count. Both schedules cover 256 columns.
+            if (
+                cfg.get("use_stream_k", False)
+                and sms == 170
+                and get_platform().device_sm == 120
+                and (width, layer.input_size_per_partition)
+                in ((8704, 6656), (6656, 4096))
+                and (low, high) in ((48, 64), (112, 128))
+                and tuple(cfg["block_shape"]) == (high, 64, 128)
+                and tuple(cfg["warp_shape"]) == (high // 2, 32, 128)
+                and cfg["num_stages"] == 256 // high
+            ):
+                bk = 64 if high == 128 else 128
+                cfg.update(
+                    block_shape=(high, 64, bk),
+                    warp_shape=(high // 4, 32, bk),
+                    num_stages=4,
+                    use_tma=True,
+                    use_warp_spec=True,
+                )
+            tuning.append([low, high, cfg])
+        layer._humming_tuning = json.dumps(tuning)
+        layer._humming = HummingMethod
+        layer._derived_weight_cache_error = (
+            "Reload the model to repack Humming NVFP4 weights after an update."
+        )
+        logger.info_once("Using Humming W4A16 NVFP4 with ordered reductions")
+        return True
+
     def apply(
         self,
         layer: torch.nn.Module,
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        humming = getattr(layer, "_humming", None)
+        if humming is not None:
+            if x.numel() == 0:
+                return x.new_empty((*x.shape[:-1], layer.output_size_per_partition))
+            y = humming.forward_layer(
+                layer,
+                x.reshape(-1, x.size(-1)).contiguous(),
+                compute_config='{"use_f16_accum":false,"gemm_type":"dense"}',
+                tuning_config=layer._humming_tuning,
+            )
+            if y.size(-1) != layer.output_size_per_partition:
+                y = y[..., : layer.output_size_per_partition].contiguous()
+            y = y.view(*x.shape[:-1], layer.output_size_per_partition)
+            return y if bias is None else y + bias
         return apply_fp4_marlin_linear(
             input=x,
             weight=layer.weight,
