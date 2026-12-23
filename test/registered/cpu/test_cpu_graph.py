@@ -29,6 +29,7 @@ from sglang.srt.model_executor.cpu_graph_runner import (
     _make_compile_wrapper,
     _mark_dynamic,
     cpu_graph_patch_boundary_classes,
+    validate_cpu_graph_dp_support,
 )
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
@@ -243,6 +244,35 @@ class TestCPUGraph(CustomTestCase):
         backend.init_forward_metadata_replay_cpu_graph(replay_batch)
         self.assertEqual(backend.swa_out_cache_loc.data_ptr(), buf.data_ptr())
         self.assertTrue(torch.equal(buf[:2], torch.tensor([13, 15])))
+    def test_cpu_graph_plain_dp_support_allows_replica_dp(self):
+        validate_cpu_graph_dp_support(
+            attn_dp_enabled=False,
+            require_mlp_tp_gather=False,
+            require_mlp_sync=False,
+            require_gathered_buffer=False,
+            require_attn_tp_gather=False,
+        )
+
+    def test_cpu_graph_plain_dp_support_rejects_dp_attention_and_gather(self):
+        unsupported_options = (
+            "attn_dp_enabled",
+            "require_mlp_tp_gather",
+            "require_mlp_sync",
+            "require_gathered_buffer",
+            "require_attn_tp_gather",
+        )
+        for option in unsupported_options:
+            with self.subTest(option=option):
+                kwargs = {
+                    "attn_dp_enabled": False,
+                    "require_mlp_tp_gather": False,
+                    "require_mlp_sync": False,
+                    "require_gathered_buffer": False,
+                    "require_attn_tp_gather": False,
+                }
+                kwargs[option] = True
+                with self.assertRaises(AssertionError):
+                    validate_cpu_graph_dp_support(**kwargs)
 
     def test_cpu_graph_boundary_patch_is_reentrant_and_restores(self):
         import msgspec.structs
