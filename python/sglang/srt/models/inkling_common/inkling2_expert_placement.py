@@ -36,18 +36,23 @@ from sglang.srt.runtime_context import get_parallel
 
 logger = logging.getLogger(__name__)
 
+# What a rank contributes to the digest check without a digest; a real one is non-negative.
+_UNREADABLE_DIGEST = -1
+_UNSET_DIGEST = -2
+
 
 def expert_slots_for_layer(
     layer_id: int, num_experts: int, ep_size: int
 ) -> torch.Tensor | None:
     """Logical expert held by each physical slot for this layer, or None for
     contiguous placement (no placement file, or the file omits this layer)."""
-    path = envs.SGLANG_OPT_INKLING2_EXPERT_PLACEMENT_FILE.get()
     # A single rank holds every expert, so placement cannot change its load.
-    if path is None or ep_size == 1:
+    if ep_size == 1:
         return None
+    # Ranks without the variable load too, to join the digest check that the others wait in.
+    path = envs.SGLANG_OPT_INKLING2_EXPERT_PLACEMENT_FILE.get()
     slots = _load_placement(path, num_experts, ep_size).get(layer_id)
-    if slots is None:
+    if slots is None and path is not None:
         _warn_unplaced(path, layer_id)
     return slots
 
@@ -62,24 +67,25 @@ def _warn_unplaced(path: str, layer_id: int) -> None:
 
 @functools.cache
 def _load_placement(
-    path: str, num_experts: int, ep_size: int
+    path: str | None, num_experts: int, ep_size: int
 ) -> dict[int, torch.Tensor]:
     if num_experts % ep_size:
         raise ValueError(
-            f"Expert placement needs {num_experts} experts divisible by EP size {ep_size}"
+            f"The expert count ({num_experts}) must be divisible by expert parallelism ({ep_size})"
         )
-    # A rank that cannot read or parse the file still joins the digest check below (digest -1,
-    # never a real one), so every rank raises instead of the others hanging in the collective.
+    # A rank without a file, or one that cannot read or parse it, still joins the digest check below,
+    # so every rank raises instead of the others hanging in the collective.
     error = None
-    digest = -1
+    digest = _UNSET_DIGEST
     placement: dict[int, torch.Tensor] = {}
-    try:
-        with open(path, "rb") as f:
-            content = f.read()
-        placement = _parse_placement(path, content, num_experts)
-        digest = int.from_bytes(hashlib.sha256(content).digest()[:8], "big") >> 1
-    except Exception as exc:
-        error = exc
+    if path is not None:
+        try:
+            with open(path, "rb") as f:
+                content = f.read()
+            placement = _parse_placement(path, content, num_experts)
+            digest = int.from_bytes(hashlib.sha256(content).digest()[:8], "big") >> 1
+        except Exception as exc:
+            error, digest = exc, _UNREADABLE_DIGEST
     # Every rank reads the file itself; two nodes holding different contents at one path would
     # route tokens to slots that hold other experts, with no error, so the ranks must agree.
     agreed = _ranks_agree(digest, _ep_cpu_group())
@@ -87,9 +93,12 @@ def _load_placement(
         raise error
     if not agreed:
         raise RuntimeError(
-            f"Inkling2 expert placement {path}: ranks read different contents "
-            "(or a rank failed to read it); every rank must see the same file"
+            f"Inkling2 expert placement (this rank: {path}): ranks read different contents, "
+            "or a rank failed to read it or does not set "
+            "SGLANG_OPT_INKLING2_EXPERT_PLACEMENT_FILE; every rank must see the same file"
         )
+    if path is None:
+        return placement
     logger.info(
         f"Inkling2 expert placement: {len(placement)} layers "
         f"({min(placement, default=None)}..{max(placement, default=None)}) from {path}, "
@@ -112,7 +121,8 @@ def _parse_placement(
             raise ValueError(
                 f"{path}: layer {key} is not a permutation of {num_experts} experts"
             )
-        placement[int(key)] = torch.tensor(order, dtype=torch.long)
+        # On CPU even when the model is built under torch.device("meta") (presharded loading).
+        placement[int(key)] = torch.tensor(order, dtype=torch.long, device="cpu")
     return placement
 
 
@@ -129,7 +139,7 @@ def _ranks_agree(digest: int, group) -> bool:
     if group is None:
         return True
     # MAX over (d, -d) yields the largest and the smallest digest; both equal this rank's only if all agree.
-    check = torch.tensor([digest, -digest], dtype=torch.int64)
+    check = torch.tensor([digest, -digest], dtype=torch.int64, device="cpu")
     torch.distributed.all_reduce(check, op=torch.distributed.ReduceOp.MAX, group=group)
     return int(check[0]) == digest and -int(check[1]) == digest
 
