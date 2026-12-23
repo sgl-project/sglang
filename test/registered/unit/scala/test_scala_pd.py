@@ -1282,6 +1282,10 @@ class TestScalaPD(CustomTestCase):
         """A request the native decode queue preallocates must enter the ledger
         there; its first decode step otherwise finds no host membership."""
         from sglang.srt.disaggregation.decode import DecodePreallocQueue
+        from sglang.srt.mem_cache.decode_prealloc import (
+            DecodePreallocator,
+            binds_window_tails,
+        )
 
         page_size, num_pages = 4, 16
         pool = ScalaDenseMHATokenToKVPool(
@@ -1327,13 +1331,16 @@ class TestScalaPD(CustomTestCase):
         )
 
         class PreallocHarness(SimpleNamespace):
-            _required_alloc_tokens = DecodePreallocQueue._required_alloc_tokens
-            _uses_swa_tail_prealloc = DecodePreallocQueue._uses_swa_tail_prealloc
-            _window_tails = DecodePreallocQueue._window_tails
-            _admits_on_prefill_budget = DecodePreallocQueue._admits_on_prefill_budget
             _alloc_for_decode_prealloc = DecodePreallocQueue._alloc_for_decode_prealloc
 
         queue = PreallocHarness(
+            preallocator=DecodePreallocator(
+                table,
+                allocator,
+                reserve=0,
+                tree_cache=cache,
+                bind_window_tails=binds_window_tails(pool, allocator),
+            ),
             tree_cache=cache,
             token_to_kv_pool=pool,
             token_to_kv_pool_allocator=allocator,
