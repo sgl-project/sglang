@@ -408,6 +408,17 @@ fn parse_python_float(s: &str) -> f64 {
 pub fn render(families: &[Family]) -> String {
     let mut out = String::new();
     for family in families {
+        // NaN is a "no data" sentinel some gauges carry (e.g. fwd_occupancy);
+        // JSON-based scrapers reject it, so drop those samples as Python's
+        // exposition helper does. `families` is shared, hence references.
+        let non_nan_samples: Vec<&Sample> = family
+            .samples
+            .iter()
+            .filter(|sample| !sample.value.is_nan())
+            .collect();
+        if non_nan_samples.is_empty() {
+            continue;
+        }
         let (mname, mtype) = match family.kind.as_str() {
             "counter" => (format!("{}_total", family.name), "counter"),
             kind => (family.name.clone(), kind),
@@ -417,7 +428,7 @@ pub fn render(families: &[Family]) -> String {
         let _ = writeln!(out, "# TYPE {} {mtype}", escape_name(&mname, true));
         // OpenMetrics-only samples go into their own gauge after the family.
         let mut om_samples: BTreeMap<&str, Vec<&Sample>> = BTreeMap::new();
-        for sample in &family.samples {
+        for sample in non_nan_samples {
             let suffix = ["_created", "_gsum", "_gcount"].into_iter().find(|suffix| {
                 sample.name.len() == family.name.len() + suffix.len()
                     && sample.name.starts_with(&family.name)
@@ -608,6 +619,46 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// NaN samples (the fwd_occupancy "no data" sentinel) are dropped, and a
+    /// family whose samples are all NaN is omitted entirely.
+    #[test]
+    fn nan_samples_are_dropped() {
+        let families = vec![
+            Family {
+                name: "sglang:fwd_occupancy".into(),
+                help: "Forward pass GPU occupancy percentage.".into(),
+                kind: "gauge".into(),
+                samples: vec![
+                    Sample {
+                        name: "sglang:fwd_occupancy".into(),
+                        labels: vec![("model".into(), "m".into())],
+                        value: 72.5,
+                    },
+                    Sample {
+                        name: "sglang:fwd_occupancy".into(),
+                        labels: vec![("model".into(), "m2".into())],
+                        value: f64::NAN,
+                    },
+                ],
+            },
+            Family {
+                name: "sglang:all_nan_gauge".into(),
+                help: "desc".into(),
+                kind: "gauge".into(),
+                samples: vec![Sample {
+                    name: "sglang:all_nan_gauge".into(),
+                    labels: vec![],
+                    value: f64::NAN,
+                }],
+            },
+        ];
+        let text = render(&families);
+        assert!(!text.contains("NaN"));
+        assert!(text.contains(r#"sglang:fwd_occupancy{model="m"} 72.5"#));
+        assert!(!text.contains("m2"));
+        assert!(!text.contains("all_nan_gauge"));
     }
 
     #[test]
