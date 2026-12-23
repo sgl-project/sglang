@@ -7,7 +7,6 @@ from typing import Any, Dict, List, Optional, Sequence
 
 from sglang.test import simple_eval_common as common
 from sglang.test.simple_eval_common import (
-    ANSWER_PATTERN,
     HTML_JINJA,
     Eval,
     EvalResult,
@@ -79,12 +78,38 @@ def normalize_aime_answer(answer: Optional[str]) -> Optional[str]:
     return None
 
 
+# Line-anchored so a trailing "Answer:" with nothing after the colon is the
+# final answer. A pattern that requires one character after the colon would
+# skip that marker.
+_ANSWER_LINE = re.compile(r"(?i)^[ \t]*Answer[ \t]*:[ \t]*(.*)$")
+
+
 def extract_aime_final_answer(response_text: str) -> Optional[str]:
-    """Take the last `Answer:` line so a later correction wins."""
-    matches = list(re.finditer(ANSWER_PATTERN, response_text or ""))
-    if not matches:
+    """Take the last `Answer:` line so a later correction wins.
+
+    An empty final marker is returned as ``""`` and must not fall back to an
+    earlier answer.
+    """
+    found: Optional[str] = None
+    seen = False
+    for line in (response_text or "").splitlines():
+        match = _ANSWER_LINE.match(line)
+        if match is None:
+            continue
+        seen = True
+        found = match.group(1).strip()
+    if not seen:
         return None
-    return matches[-1].group(1).strip()
+    return found
+
+
+def score_aime_response(response_text: str, gold: str) -> float:
+    """1.0 only when the last Answer line normalizes to the gold integer."""
+    extracted = normalize_aime_answer(extract_aime_final_answer(response_text))
+    correct = normalize_aime_answer(gold)
+    if extracted is None or extracted != correct:
+        return 0.0
+    return 1.0
 
 
 def _row_question_answer(
@@ -162,16 +187,7 @@ class AIMEEval(Eval):
             ]
             response_text = sampler(prompt_messages) or ""
             extracted_answer = extract_aime_final_answer(response_text)
-            normalized_extracted = normalize_aime_answer(extracted_answer)
-            normalized_correct = normalize_aime_answer(row["answer"])
-            score = (
-                1.0
-                if (
-                    normalized_extracted is not None
-                    and normalized_extracted == normalized_correct
-                )
-                else 0.0
-            )
+            score = score_aime_response(response_text, row["answer"])
             html = common.jinja_env.from_string(HTML_JINJA).render(
                 prompt_messages=prompt_messages,
                 next_message=dict(content=response_text, role="assistant"),

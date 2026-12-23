@@ -111,6 +111,22 @@ def validate_accuracy_dataset_path(dataset_name: str, dataset_path: Optional[str
     )
 
 
+def resolve_request_model(args) -> Optional[str]:
+    """Model id sent on the request and stored on AccuracyResult.
+
+    ``--served-model-name`` wins when set. Otherwise fall back to ``--model``,
+    matching the throughput path in server_traffic.
+    """
+    served = getattr(args, "served_model_name", None)
+    if isinstance(served, str) and served.strip():
+        return served.strip()
+    model = getattr(args, "model", None)
+    if model is None:
+        return None
+    model = str(model).strip()
+    return model or None
+
+
 def resolve_eval_name(dataset_name: str) -> str:
     # Prefer explicit aime24/25/26 names; bare 'aime' maps to aime25.
     # gpqa / gpqa_diamond both map to sgl-eval ``gpqa`` (Diamond subset).
@@ -170,7 +186,7 @@ def _build_run_eval_args(args, base_url: str, eval_name: str) -> SimpleNamespace
         base_url=base_url,
         host=args.host,
         port=args.port,
-        model=args.model,
+        model=resolve_request_model(args),
         eval_name=eval_name,
         api=api,
         num_examples=num_examples,
@@ -244,7 +260,7 @@ def run_accuracy_eval(args, base_url: str) -> AccuracyResult:
         dataset=dataset_name,
         accuracy=float(score),
         num_samples=int(num_samples) if num_samples else 0,
-        model=args.model,
+        model=eval_args.model,
         eval_name=eval_name,
         latency=metrics.get("latency"),
         output_throughput=metrics.get("output_throughput"),

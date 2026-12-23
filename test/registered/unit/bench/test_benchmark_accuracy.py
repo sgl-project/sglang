@@ -10,6 +10,7 @@ from sglang.benchmark.accuracy import (
     REQUIRED_ACCURACY_DATASETS,
     cli_accuracy_mode,
     resolve_eval_name,
+    resolve_request_model,
     run_accuracy_eval,
     uses_sgl_eval,
     validate_accuracy_dataset_path,
@@ -20,6 +21,7 @@ from sglang.test.simple_eval_aime import (
     extract_aime_final_answer,
     load_aime_examples,
     normalize_aime_answer,
+    score_aime_response,
 )
 from sglang.test.test_utils import CustomTestCase
 
@@ -156,6 +158,50 @@ class TestAccuracyRouting(CustomTestCase):
             result = run_accuracy_eval(args, base_url="http://127.0.0.1:30000")
         self.assertEqual(result.num_samples, 100)
 
+    def test_served_model_name_shared_by_both_backends(self):
+        fake_metrics = {"score": 0.5, "num_examples": 1}
+        cases = (("gsm8k", False), ("aime25", True))
+        for dataset, expect_sgl in cases:
+            for served, expected in (
+                ("my-qwen", "my-qwen"),
+                ("", "/models/Qwen"),
+                (None, "/models/Qwen"),
+            ):
+                args = SimpleNamespace(
+                    dataset_name=dataset,
+                    dataset_path=None,
+                    max_concurrency=8,
+                    num_prompts=1,
+                    host="127.0.0.1",
+                    port=30000,
+                    model="/models/Qwen",
+                    served_model_name=served,
+                    temperature=0.0,
+                    top_p=1.0,
+                    gsm8k_num_shots=5,
+                    response_answer_regex=None,
+                    hf_endpoint=None,
+                )
+                self.assertEqual(resolve_request_model(args), expected)
+                with (
+                    mock.patch(
+                        "sglang.test.run_eval.run_eval", return_value=fake_metrics
+                    ) as mock_run_eval,
+                    mock.patch(
+                        "sglang.test.sgl_eval_utils.run_sgl_eval",
+                        return_value=fake_metrics,
+                    ) as mock_run_sgl,
+                ):
+                    result = run_accuracy_eval(
+                        args, base_url="http://127.0.0.1:30000"
+                    )
+                called = mock_run_sgl if expect_sgl else mock_run_eval
+                other = mock_run_eval if expect_sgl else mock_run_sgl
+                called.assert_called_once()
+                other.assert_not_called()
+                self.assertEqual(called.call_args.args[0].model, expected)
+                self.assertEqual(result.model, expected)
+
     def test_dataset_path_rejected_for_non_gsm8k_accuracy(self):
         validate_accuracy_dataset_path("gsm8k", "/tmp/x.jsonl")
         with self.assertRaises(ValueError):
@@ -239,6 +285,15 @@ class TestAimeAnswerNormalization(CustomTestCase):
             normalize_aime_answer(extract_aime_final_answer("Answer: 042")),
             normalize_aime_answer("042"),
         )
+        self.assertEqual(score_aime_response(text, "42"), 1.0)
+
+    def test_empty_final_answer_scores_zero(self):
+        # "Answer: 99\nAnswer:" used to skip the empty marker and score 99.
+        text = "Answer: 99\nAnswer:"
+        self.assertEqual(extract_aime_final_answer(text), "")
+        self.assertEqual(score_aime_response(text, "099"), 0.0)
+        self.assertEqual(score_aime_response(text, "99"), 0.0)
+        self.assertEqual(score_aime_response("Answer: 99\nAnswer:   ", "99"), 0.0)
 
 
 class TestAimeLoadFallback(CustomTestCase):
