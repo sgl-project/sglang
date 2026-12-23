@@ -578,6 +578,7 @@ def register_fake_ops(tp_size: int):
         "extend_attention_cpu",
         "gemma_fused_add_rmsnorm_cpu",
         "fused_sigmoid_mul_cpu",
+        "silu_and_mul_clamp_cpu",
         "rotary_embedding_cpu",
         "apply_rotary_pos_emb_cpu",
         "apply_rotary_emb_cpu",
@@ -1068,6 +1069,31 @@ def register_fake_ops(tp_size: int):
         eps=1e-6,
     ):
         output = torch.empty_like(value)
+        assert initial_state is not None
+        return output
+
+    @register_cpu_compile_fake("chunk_kda_cpu")
+    def _(
+        query,
+        key,
+        value,
+        g,
+        beta,
+        scale,
+        initial_state,
+        initial_state_indices,
+        cu_seqlens,
+        use_qk_l2norm_in_kernel=False,
+        A_log=None,
+        dt_bias=None,
+        lower_bound=None,
+        beta_is_raw=False,
+        track_state=None,
+        track_chunk_idx=None,
+        eps=1e-6,
+        out=None,
+    ):
+        output = out if out is not None else torch.empty_like(value)
         assert initial_state is not None
         return output
 
