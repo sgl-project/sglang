@@ -1371,7 +1371,7 @@ def _resolve_dflash_mla_draft_window(server_args: ServerArgs) -> None:
         window_size=window_size,
         dcp_size=cfg.dcp_size,
         page_size=cfg.page_size,
-        megakernel=bool(cfg.enable_nvidia_megakernel),
+        megakernel=cfg.enable_megakernel and current_platform.is_cuda(),
     )
     if kept is None:
         logger.warning(
