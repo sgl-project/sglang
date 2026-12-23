@@ -264,7 +264,9 @@ def _precision_input(case, profile):
         )
         # Large Q is deliberate; small K keeps score changes inside the stated
         # error envelope instead of asserting universal saturation accuracy.
-        backend.k_scale.fill_(0.002)
+        # Scaling K by the format maximum gives e4m3fn (448) and e4m3fnuz (240)
+        # the same score range, so a wrong Q sign stays detectable on both.
+        backend.k_scale.fill_(0.002 * 448.0 / maximum)
     elif profile == "small":
         # Below the round-to-zero threshold for both e4m3fn and e4m3fnuz.
         shaped.uniform_(-0.00025, 0.00025)
