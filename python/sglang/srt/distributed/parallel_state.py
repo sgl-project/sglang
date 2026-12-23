@@ -1362,7 +1362,7 @@ class GroupCoordinator:
         return (
             ca_comm is not None
             and not getattr(ca_comm, "disabled", True)
-            and hasattr(ca_comm, "should_custom_ar")
+            and hasattr(ca_comm, "should_custom_rs")
             and hasattr(ca_comm, "reduce_scatter")
         )
 
@@ -1385,8 +1385,7 @@ class GroupCoordinator:
         ):
             return False
         ca_comm = self.ca_comm
-        # input is the full (pre-reduce) buffer; should_custom_ar bounds its size.
-        if not ca_comm.should_custom_ar(input):
+        if not ca_comm.should_custom_rs(input, dim=0):
             return False
         # Equal-chunk only: input rows must split evenly into world_size chunks
         # matching the per-rank output rows.

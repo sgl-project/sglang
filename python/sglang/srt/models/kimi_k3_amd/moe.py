@@ -368,10 +368,11 @@ class KimiK3MoEHip:
         shared: torch.Tensor,
         num_tokens: int,
         prefix_sum: torch.Tensor,
+        keep_shard: bool = False,
     ) -> torch.Tensor:
         """The latent norm, up-projection and shared + residual add on this
         rank's rows of the complete latent and shared sums, then the all-gather
-        of the stream, or the stream left on this rank's rows."""
+        of the stream, or the stream left on this rank's rows (padded: keep_shard)."""
         from sglang.srt.models.kimi_k3 import _add3
 
         moe = self.moe
@@ -390,6 +391,8 @@ class KimiK3MoEHip:
             )
         out, _ = moe.routed_expert_up_proj(moe._latent_norm(latent))
         stream_rows = _add3(out, shared, prefix)
+        if keep_shard:
+            return stream_rows
         if self.row_stream:
             # the next read takes this rank's rows (attn_bank._bank_rows)
             return stream_rows[: row_shard(num_tokens, moe.tp_size, tp_rank)[1]]
@@ -483,7 +486,9 @@ class KimiK3MoEHip:
         )
         return True
 
-    def forward_row_front(self, prefix_sum: torch.Tensor) -> torch.Tensor:
+    def forward_row_front(
+        self, prefix_sum: torch.Tensor, keep_shard: bool = False
+    ) -> torch.Tensor:
         """The routed experts on what shard_front gathered and the latent
         reduce-scatter (on the side stream in eager batches), then the row-sharded
         tail. The shared experts run TP-sharded on every gathered row first, their
@@ -524,7 +529,9 @@ class KimiK3MoEHip:
         )
         if side_stream is not None:
             torch.cuda.current_stream().wait_stream(side_stream)
-        return self._row_tail(latent, shared, num_tokens, prefix_sum)
+        return self._row_tail(
+            latent, shared, num_tokens, prefix_sum, keep_shard=keep_shard
+        )
 
     def _column_tail_and_next_read(
         self,

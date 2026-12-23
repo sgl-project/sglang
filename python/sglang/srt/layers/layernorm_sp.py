@@ -41,7 +41,7 @@ import torch
 import torch.distributed as dist
 
 from sglang.srt.runtime_context import get_exec, get_flags, get_forward, get_parallel
-from sglang.srt.utils import is_npu
+from sglang.srt.utils import is_hip, is_npu
 from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.device import get_device
 
@@ -370,7 +370,9 @@ def sp_fused_matmul_eligible(linear) -> bool:
         return _HAS_NPU_MC2_FUSED and linear.weight.ndim == 2
     if getattr(linear, "_sp_use_cutlass", False):
         return True
-    return _HAS_TORCH_SYMM_MEM_FUSED
+    # Workaround: on ROCm the Torch fused ops' two-stream GEMMs deadlock hipBLASLt;
+    # drop once we require ROCm 10.2 (ROCm/rocm-libraries#10951, #11691).
+    return _HAS_TORCH_SYMM_MEM_FUSED and not is_hip()
 
 
 def column_parallel_g_matmul(
