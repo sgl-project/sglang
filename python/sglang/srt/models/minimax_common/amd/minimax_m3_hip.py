@@ -11,6 +11,7 @@ import torch
 
 from sglang.kernels.ops.attention.minimax_sparse.common.nvfp4 import Nvfp4Cache
 from sglang.kernels.ops.quantization.aiter_fp8_quant_triton import swiglu_oai_fp8
+from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.layer_boundary.residual.add_norm import (
     NormReadout,

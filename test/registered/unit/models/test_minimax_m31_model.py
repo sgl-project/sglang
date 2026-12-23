@@ -143,6 +143,27 @@ def gfx950():
 
 
 class TestMiniMaxM31Rocm(CustomTestCase):
+    def test_tp1_fused_qkv_loader_padding(self):
+        from sglang.srt.models.minimax_common.amd import minimax_m3_hip as hip
+
+        proj = SimpleNamespace(
+            weight=torch.empty(9856, 6144, dtype=torch.float8_e4m3fn, device="meta"),
+            weight_scale_inv=torch.full((77, 48), 2.0),
+            aiter_bpreshuffled=True,
+        )
+        flag = hip.envs.SGLANG_OPT_MINIMAX_M3_AMD_PAD_QKV_INDEX
+        with flag.override(False):
+            hip.pad_fused_qkv_index_n(proj)
+            self.assertEqual(proj.weight.shape[0], 9856)
+        with flag.override(True), patch.object(hip, "get_parallel") as parallel:
+            parallel.return_value = SimpleNamespace(attn_tp_size=1)
+            hip.pad_fused_qkv_index_n(proj)
+            hip.pad_fused_qkv_index_n(proj)
+        self.assertEqual(tuple(proj.weight.shape), (9984, 6144))
+        self.assertEqual(tuple(proj.weight_scale_inv.shape), (78, 48))
+        self.assertTrue(proj.weight_scale_inv[:-1].eq(2.0).all())
+        self.assertTrue(proj.weight_scale_inv[-1].eq(1.0).all())
+
     def test_ring_verify_preserves_physical_rows_and_commit_lengths(self):
         model = object.__new__(DSparkMiniMaxDraftModel)
         nn.Module.__init__(model)
