@@ -7,7 +7,7 @@ metatags:
 <Note>
 This page focuses on optimal configuration and benchmark results for Qwen3-32B on the Ascend NPU. For environment setup, model weight download, feature configuration, and deployment instructions, etc., see the [Qwen3-32B Model Tutorial](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_32b).
 
-On the A3 Series, each card has 2 dies, so `--tp-size` is twice the card count; see [Ascend NPU Reference](/docs/hardware-platforms/ascend-npus/reference/glossary#hardware) for details.
+On the A3 Series, each card has 2 dies, so `--tp-size` is twice the card count within one deployment instance; on the A2 Series, each card has 1 device, so `--tp-size` equals the card count. See [Cards, dies, and parallelism](/docs/hardware-platforms/ascend-npus/reference/glossary#cards-dies-and-parallelism) for details.
 </Note>
 
 <Warning>
@@ -19,20 +19,20 @@ The optimal configurations on this page are validated with the image `quay.io/as
 
 | Model | Hardware | Cards | Deploy Mode | Dataset | TPOT | Quantization | Configuration |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Qwen3-32B | A3 Series Products | 8 | PD Mixed | 18k+4k | 6ms | BF16 | [Optimal Configuration](#qwen3-32b-bf16-8p-in18k-out4k-6ms) |
+| Qwen3-32B | A3 Series Products | 8 | PD Mixed | 18k+4k | 6ms | BF16 | [Optimal Configuration](#qwen3-32b-bf16-8cards-in18k-out4k-6ms) |
 
 ### High Throughput
 
 | Model | Hardware | Cards | Deploy Mode | Dataset | TPOT | Quantization | Configuration |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Qwen3-32B | A3 Series Products | 2 | PD Mixed | 3.5k+1.5k | 50ms | W8A8 INT8 | [Optimal Configuration](#qwen3-32b-w8a8-2p-in3k5-out1k5-50ms) |
-| Qwen3-32B | A2 Series Products | 2 | PD Mixed | 3.5k+1.5k | 55ms | W8A8 INT8 | [Optimal Configuration](#qwen3-32b-w8a8-2p-in3k5-out1k5-55ms-a2-series) |
+| Qwen3-32B | A3 Series Products | 2 | PD Mixed | 3.5k+1.5k | 50ms | W8A8 INT8 | [Optimal Configuration](#qwen3-32b-w8a8-2cards-in3k5-out1k5-50ms) |
+| Qwen3-32B | A2 Series Products | 4 | PD Mixed | 3.5k+1.5k | 55ms | W8A8 INT8 | [Optimal Configuration](#qwen3-32b-w8a8-4cards-in3k5-out1k5-55ms-a2-series) |
 
 ## Optimal Configuration
 
 <a id="single-node-pd-mixed" title="Referenced by external docs. Verify before removing."></a>
 
-### Qwen3-32B BF16 8P IN18K OUT4K 6ms
+### Qwen3-32B BF16 8Cards IN18K OUT4K 6ms
 
 **Model**: Qwen3-32B
 
@@ -129,7 +129,7 @@ python -m sglang.benchmark.server_traffic \
     --seed 1
 ```
 
-### Qwen3-32B W8A8 2P IN3K5 OUT1K5 50ms
+### Qwen3-32B W8A8 2Cards IN3K5 OUT1K5 50ms
 
 **Model**: Qwen3-32B
 
@@ -228,13 +228,13 @@ python -m sglang.benchmark.server_traffic \
     --seed 1
 ```
 
-### Qwen3-32B W8A8 2P IN3K5 OUT1K5 55ms A2 Series
+### Qwen3-32B W8A8 4Cards IN3K5 OUT1K5 55ms A2 Series
 
 **Model**: Qwen3-32B
 
 **Hardware**: A2 Series Products
 
-**Cards**: 2
+**Cards**: 4
 
 **Deploy Mode**: PD Mixed
 
