@@ -854,7 +854,6 @@ __global__ __launch_bounds__(kBlockSize, 1) void topk_plan_cluster(
 
   const auto tx = threadIdx.x;
   if (tx < kNumCandidates) s_counts[tx] = 0;
-  if (tx == 0) s_count = 0;
   __syncthreads();
 
   if (static_cluster_threshold >= 0) {
@@ -893,17 +892,27 @@ __global__ __launch_bounds__(kBlockSize, 1) void topk_plan_cluster(
   constexpr uint32_t kClusterFloor = 32768;  // a very loose lower bound on threshold
   const auto cluster_threshold = max(s_threshold, kClusterFloor);
 
-  // Compact items with seq_len > threshold into metadata[1..N]: their batch ids
-  // are the work list the persistent cluster pool fetches.
-  for (uint32_t i = tx; i < batch_size; i += kBlockSize) {
-    const uint32_t seq_len = seq_lens[i];
-    assert(static_cast<int32_t>(seq_len) >= 0 && "negative seq_len detected");
-    if (seq_len > cluster_threshold) {
-      const auto pos = atomicAdd(&s_count, 1);
-      metadata[1 + pos] = {i, seq_len};
-    }
+  // Compact items with seq_len > threshold into metadata[1..N] in batch order: their batch ids
+  // are the work list the persistent cluster pool fetches. The order decides which cluster runs
+  // which row, and so which rows share SMs, so it comes from a ballot and a scan of the warp
+  // counts rather than from whichever warp reaches a shared counter first.
+  static_assert(kClusterMaxBatch <= kBlockSize && kBlockSize == device::kWarpThreads * device::kWarpThreads);
+  __shared__ uint32_t s_warp_offset[device::kWarpThreads];
+  const uint32_t lane = tx % device::kWarpThreads, warp = tx / device::kWarpThreads;
+  const uint32_t seq_len = tx < batch_size ? seq_lens[tx] : 0;
+  assert(static_cast<int32_t>(seq_len) >= 0 && "negative seq_len detected");
+  const bool pooled = seq_len > cluster_threshold;
+  const uint32_t ballot = __ballot_sync(device::warp::kFullMask, pooled);
+  if (lane == 0) s_warp_offset[warp] = __popc(ballot);
+  __syncthreads();
+  if (warp == 0) {
+    const uint32_t count = s_warp_offset[lane];
+    const uint32_t inclusive = device::warp::inclusive_sum(count, lane);
+    s_warp_offset[lane] = inclusive - count;
+    if (lane == device::kWarpThreads - 1) s_count = inclusive;
   }
   __syncthreads();
+  if (pooled) metadata[1 + s_warp_offset[warp] + __popc(ballot & ((1u << lane) - 1))] = {tx, seq_len};
   if (tx == 0) {
     auto* g = reinterpret_cast<GlobalMetadata*>(metadata);
     *g = {.cluster_threshold = cluster_threshold, .num_cluster_items = s_count};
