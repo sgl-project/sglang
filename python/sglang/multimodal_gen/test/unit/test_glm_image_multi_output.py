@@ -20,10 +20,11 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.g
     GlmImageAR,
     GlmImageBeforeDenoisingStage,
 )
+from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.test.unit.host_sync_guard import forbid_host_syncs
 
 # the DiT's fused kernels need a GPU on a GPU platform; elsewhere run on the CPU
-_DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+_DEVICE = torch.device(current_platform.device_type)
 
 
 class _DummyVisionLanguageEncoder:

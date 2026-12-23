@@ -33,7 +33,7 @@ from sglang.multimodal_gen.test.unit.host_sync_guard import (
 )
 
 # the models' fused layers need a GPU on a GPU platform; elsewhere run on the CPU
-_DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+_DEVICE = torch.device(current_platform.device_type)
 
 
 class TestWanTembTableSlices(unittest.TestCase):
