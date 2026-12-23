@@ -25,6 +25,7 @@ from sglang.srt.layers.attention import vision  # noqa: E402
 HEADS, HEAD_DIM = 16, 72  # SigLIP-400M, the MiniCPM-V vision tower
 
 BACKENDS = [
+    pytest.param(vision.VisionTorchFlash2Attention, id="fa2"),
     pytest.param(vision.VisionTritonAttention, id="triton_attn"),
     pytest.param(
         vision.VisionFlash3Attention,

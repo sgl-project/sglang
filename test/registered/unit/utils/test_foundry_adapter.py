@@ -5,10 +5,11 @@ import io
 import sys
 import types
 import unittest
-from contextlib import contextmanager, redirect_stderr
+from contextlib import contextmanager, nullcontext, redirect_stderr
 from types import SimpleNamespace
 from unittest import mock
 
+from sglang.srt.environ import envs
 from sglang.srt.utils import foundry_adapter
 from sglang.srt.utils.foundry_adapter import (
     FOUNDRY_INTEGRATION_API_MAJOR,
@@ -64,6 +65,7 @@ def _fake_api(
     ):
         setattr(api, name, record(name))
     api.capture_one = record("capture_one", ("graph", "out"))
+    api.capture_one_breakable = record("capture_one_breakable", ("graph", "out"))
     api.replay_saved_memory_pool_config = record(
         "replay_saved_memory_pool_config", "cfg"
     )
@@ -112,6 +114,11 @@ def _hook_sa(**fields):
         disable_cuda_graph=False,
         disable_decode_cuda_graph=False,
         enable_unified_memory=False,
+        is_embedding=False,
+        enable_hierarchical_cache=False,
+        enable_unified_cache_external_linker=False,
+        debug_cuda_graph=False,
+        enable_decoder_swa_bounded_replay=None,
     )
     return SimpleNamespace(**{**defaults, **fields})
 
@@ -159,6 +166,7 @@ def _drive(adapter, body=lambda: None):
         captured = adapter.capture_one(
             shape_key="key", forward_fn=None, pool="pool", stream="stream"
         )
+        adapter.capture_one_breakable(shape_key="key", capture=None)
     adapter.log_init_summary()
     return replayed, captured
 
@@ -219,6 +227,7 @@ class TestFoundryAdapter(CustomTestCase):
             adapter = activate_foundry(_sa("save"))
             api.calls.clear()
             _drive(adapter)
+            adapter.deactivate(step="step", reason="reason")
         methods = {
             name
             for name, value in vars(FoundryAdapter).items()
@@ -240,11 +249,20 @@ class TestFoundryAdapter(CustomTestCase):
             ("disable_decode_cuda_graph", True),
             ("cuda_graph_backend_decode", "disabled"),
             ("enable_unified_memory", True),
+            ("is_embedding", True),
+            ("enable_hierarchical_cache", True),
+            ("enable_unified_cache_external_linker", True),
+            ("debug_cuda_graph", True),
+            (envs.SGLANG_ENABLE_CUDA_GRAPH_DEDUP, True),
+            (envs.SGLANG_ENABLE_PCIE_IPC_ALLREDUCE, True),
         ):
             with self.subTest(rejected_at_resolution=field):
                 api = _fake_api()
-                server_args = _hook_sa(**{field: value})
-                with _installed(api):
+                if isinstance(field, str):
+                    server_args, env = _hook_sa(**{field: value}), nullcontext()
+                else:
+                    server_args, env = _hook_sa(), field.override(value)
+                with _installed(api), env:
                     handle_cuda_graph_persistence(server_args)
                     validate_cuda_graph_persistence(server_args)
                     # A spawned process activates from the same record.
@@ -255,6 +273,17 @@ class TestFoundryAdapter(CustomTestCase):
         with _installed(api):
             handle_cuda_graph_persistence(_hook_sa())
         self.assertIn("activate", [name for name, *_ in api.calls])
+
+        # Resolved only after Foundry is active: declined at the validation step.
+        api = _fake_api()
+        server_args = _hook_sa(enable_decoder_swa_bounded_replay=True)
+        with _installed(api):
+            handle_cuda_graph_persistence(server_args)
+            validate_cuda_graph_persistence(server_args)
+            self.assertFalse(get_foundry_adapter().enabled)
+        names = [name for name, *_ in api.calls]
+        self.assertIn("deactivate", names)
+        self.assertNotIn("validate_resolved_server_args", names)
 
         before_spawn = ("activate", "pin_server_args", "validate_resolved_server_args")
         in_scope = ("capture_scope", "capture_one")
@@ -287,6 +316,62 @@ class TestFoundryAdapter(CustomTestCase):
                 self.assertEqual(
                     after, ["configure_subprocess"] if step in before_spawn else []
                 )
+
+    def test_save_with_autotune_cache_reuse_off_falls_back_natively(self):
+        """SAVE captures with stored FlashInfer tactics, and with reuse off no earlier
+        start left any: SGLang declines before Foundry's generic empty-store hint,
+        naming the setting that fixes it. LOAD and reuse on are unchanged."""
+        from sglang.srt.model_executor.runner import flashinfer_autotune as autotune
+
+        root = "/cache/flashinfer/autotune/managed/key"
+        for mode, reuse, declined in (
+            ("save", False, True),
+            ("load", False, False),
+            ("save", True, False),
+        ):
+            with self.subTest(mode=mode, reuse=reuse):
+                api = _fake_api()
+                loops = []
+                with (
+                    _installed(api),
+                    autotune.envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.override(reuse),
+                    mock.patch.object(
+                        autotune, "should_run_flashinfer_autotune", return_value=True
+                    ),
+                    mock.patch.object(
+                        autotune, "_process_managed_cache_root", return_value=root
+                    ),
+                ):
+                    adapter = activate_foundry(_sa(mode))
+                    tactics = autotune.flashinfer_tactics_cache_for_persistence(
+                        SimpleNamespace(is_draft_worker=False)
+                    )
+                    with adapter.capture_scope(
+                        phase="decode", model=object(), flashinfer_tactics=tactics
+                    ):
+                        loops.append(1)
+                    # A second runner (the draft's, prefill's) finds persistence off.
+                    again = autotune.flashinfer_tactics_cache_for_persistence(
+                        SimpleNamespace(is_draft_worker=True)
+                    )
+                self.assertEqual(loops, [1])
+                self.assertEqual(adapter.enabled, not declined)
+                names = [name for name, _, _ in api.calls]
+                deactivations = [
+                    kw for name, _, kw in api.calls if name == "deactivate"
+                ]
+                if declined:
+                    self.assertEqual((tactics, again), (None, None))
+                    self.assertNotIn("capture_scope", names)
+                    self.assertEqual(len(deactivations), 1)
+                    self.assertIn(
+                        "SGLANG_FLASHINFER_AUTOTUNE_CACHE=1",
+                        deactivations[0]["reason"],
+                    )
+                else:
+                    self.assertEqual((tactics, again), (root, root))
+                    self.assertIn("capture_scope", names)
+                    self.assertEqual(deactivations, [])
 
     def test_pin_line_per_field_foundry_changed(self):
         """Foundry declares the graph pins without a log line of its own."""
