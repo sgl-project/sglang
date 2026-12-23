@@ -359,7 +359,8 @@ def request_demand(
             # drops it once it has run (`SchedulerBatchResultProcessor`), and a
             # publication with no replacement slot inserts nothing and retires
             # behind the request's frontier (`checkpoint_into_tree`).
-            # (Sub-grid chunks are cut on the grid by `mamba_prefill_chunk_grid`.)
+            # For nonfinal cuts, see `prefill_alignment` at startup and
+            # `PrefillCuts.continuation_length` after pricing a continuation.
             base_retained = retained_window_tokens(window, page_size)
             retained = retained_window_tokens(
                 window,
@@ -644,7 +645,7 @@ def window_retire_interval() -> int:
 def windows_retire_by_forward() -> bool:
     """Whether decode retires window rows every SGLANG_SWA_EVICTION_INTERVAL
     forwards rather than rows, as Aiter MegaMoE on ROCm does
-    (`ScheduleBatch._window_eviction_trigger`)."""
+    (`window_retirement._window_eviction_trigger`)."""
     from sglang.srt.utils import is_hip
 
     if not is_hip():

@@ -2790,7 +2790,6 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             forward_batch.forward_mode.is_extend_without_speculative()
             or forward_batch.forward_mode.is_decode_or_idle()
         )
-        x_meta = x[0] if isinstance(x, tuple) else x
 
         # Fast path: only compute and store k cache, skip all q and weights ops.
         # num_tokens (graph contract) slices to the unpadded count.
@@ -2806,7 +2805,12 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         # fused writer when fusion is on, else the unfused path. ROCm has no
         # k-only fused kernel, so it takes the branch below, where _maybe_rotate
         # skips the Hadamard to match the AITER fused writer.
-        if _is_cuda and self.use_dsa_indexer_fusion and not cp_active:
+        if (
+            _is_cuda
+            and self.use_dsa_indexer_fusion
+            and not cp_active
+            and positions.ndim == 1
+        ):
             key_raw, _ = self._fused_k_weights(x)
             if num_tokens is not None:
                 assert num_tokens <= key_raw.shape[0]
@@ -2842,17 +2846,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         if not return_indices:
             return None
 
-        # MLA: use dummy logits with topk kernel's fast path to generate indices
-        # When length <= 2048, naive_topk_cuda directly generates [0,1,...,length-1,-1,...]
-        seq_lens_expanded = metadata.get_seqlens_expanded()
-        # TODO(dark): replace the stupid transform with 1 kernel launch here
-        dummy_logits = torch.zeros(
-            seq_lens_expanded.shape[0],
-            self.index_topk,
-            dtype=torch.float32,
-            device=x_meta.device,
-        )
-        raw_topk_result = metadata.topk_transform(dummy_logits, self.index_topk)
+        # MLA: every row fits index_topk, so every key is selected.
+        raw_topk_result = metadata.trivial_topk(self.index_topk)
         if topk_result is not None:
             # PCG/BCG: fill the valid prefix of the padded static buffer and
             # leave padded rows at the -1 sentinel.
@@ -3142,6 +3137,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             and self.use_dsa_indexer_fusion
             and not in_piecewise_or_breakable_cuda_graph
             and forward_batch.attn_cp_metadata is None
+            # The fused rope kernels index the cache with 1-D positions only.
+            and positions.ndim == 1
         ) or (
             self._wk_gate_weight is not None
             and (

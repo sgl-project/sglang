@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import copy
 import dataclasses
 import gc
@@ -256,6 +257,7 @@ from sglang.srt.server_args import (
     ServerArgs,
     redact_server_args_secrets,
 )
+from sglang.srt.speculative.dfly_validation import resolve_hy4_dfly_sampling_defaults
 from sglang.srt.speculative.spec_decoding_metrics import (
     populate_spec_info,
 )
@@ -274,6 +276,7 @@ from sglang.srt.utils.cudacore_pyspy_dump_utils import (
     pyspy_dump_schedulers,
     trigger_cuda_user_coredump,
 )
+from sglang.srt.utils.flatten import is_prompt_column_name
 from sglang.srt.utils.network import await_zmq_send, get_zmq_socket
 from sglang.srt.utils.watchdog import Watchdog
 from sglang.srt.utils.weight_versions import (
@@ -456,6 +459,7 @@ class ReqState:
     # sent once at prefill completion, and their cached response fields.
     input_top_logprobs_weights: Optional[np.ndarray] = None
     input_top_logprobs_weights_fields: Optional[Dict[str, Any]] = None
+    input_logprob_columns: Optional[dict[str, list]] = None
 
     # For detokenized logprobs
     input_token_logprobs: List[Any] = dataclasses.field(default_factory=list)
@@ -633,6 +637,21 @@ def _build_top_logprobs_weights_fields(
     return {"input_top_logprobs_weights_flat": weights.reshape(-1).tolist()}
 
 
+def input_logprob_column_fields(columns: dict[str, np.ndarray]) -> dict[str, list]:
+    """Aligned prompt columns: first row -1 for integer columns, null otherwise; log zero is null."""
+    fields = {}
+    for name, array in columns.items():
+        if not is_prompt_column_name(name):
+            continue
+        is_id = np.issubdtype(array.dtype, np.integer)
+        first = -1 if is_id else None
+        if array.ndim == 2:
+            first = [first] * array.shape[1]
+        rows = array if is_id else np.where(np.isneginf(array), None, array)
+        fields[name] = [first, *rows.tolist()]
+    return fields
+
+
 class InputFormat(Enum):
     """Input format types for tokenization handling."""
 
@@ -721,6 +740,12 @@ class HealthCheckRids:
 
     def __len__(self) -> int:
         return len(self._minted)
+
+
+# Writes request dumps in order, off the event loop.
+_DUMP_WRITER = concurrent.futures.ThreadPoolExecutor(
+    1, thread_name_prefix="dump-writer"
+)
 
 
 class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
@@ -2614,6 +2639,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             "max_new_tokens" not in obj.sampling_params
         ):
             sampling_kwargs["max_new_tokens"] = None
+        if get_spec().speculative_algorithm == "DFLY":
+            sampling_kwargs = resolve_hy4_dfly_sampling_defaults(
+                sampling_kwargs,
+                request_sampling=sampling_kwargs,
+                architectures=self.model_config.hf_config.architectures,
+            )
         if isinstance(obj, GenerateReqInput) and obj.watermark is not None:
             if sampling_kwargs.get("watermark") is not None:
                 raise ValueError(
@@ -4333,6 +4364,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
                 self._release_lora_once(state)
 
+            dumpable = (
+                state.finished and state.obj.log_metrics and not state.prompt_released
+            )
+            # Dump before notifying: setting the event hands control to a caller
+            # that may shut the engine down, and the token map record counts only
+            # what dump_request_list already holds.
+            if self.dump_requests_folder and dumpable:
+                self.dump_requests(state, out_dict)
+
             if out_dict is not None:
                 state.out_list.append(out_dict)
                 pending_notify[rid] = state
@@ -4345,11 +4385,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
             if self.enable_metrics and state.obj.log_metrics:
                 self.collect_metrics(state, recv_obj, i, request_stats)
-            dumpable = (
-                state.finished and state.obj.log_metrics and not state.prompt_released
-            )
-            if self.dump_requests_folder and dumpable:
-                self.dump_requests(state, out_dict)
             if self.crash_dump_folder and dumpable:
                 self.record_request_for_crash_dump(state, out_dict)
 
@@ -4515,6 +4550,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         )
                     )
                 meta_info.update(state.input_top_logprobs_weights_fields)
+            if state.input_logprob_columns is not None:
+                for name, values in state.input_logprob_columns.items():
+                    if name not in state.customized_info_accumulated:
+                        meta_info.setdefault(name, values)
             use_flat_output = state.obj.return_flat_raw_output_top_logprobs
             # Built once on the finished response; streaming is rejected and
             # only that response reaches a non-streaming client.
@@ -4638,6 +4677,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     recv_obj.input_top_logprobs_idx_flat[recv_obj_index],
                     recv_obj.input_top_logprobs_flat_null_prefix[recv_obj_index],
                 )
+            if recv_obj.input_logprob_columns is not None:
+                assert len(recv_obj.input_logprob_columns) == len(recv_obj.rids)
+                columns = recv_obj.input_logprob_columns[recv_obj_index]
+                if columns is not None:
+                    state.input_logprob_columns = input_logprob_column_fields(columns)
             # An entry per request of the batch, None without weights.
             assert recv_obj.input_top_logprobs_weights is None or len(
                 recv_obj.input_top_logprobs_weights
@@ -4875,7 +4919,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         if len(self.dump_request_list) >= self.dump_requests_threshold:
             filename = os.path.join(
                 self.dump_requests_folder,
-                datetime.now().strftime("%Y-%m-%d_%H-%M-%S") + ".pkl",
+                datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+                + f"_{os.getpid()}_{time.monotonic_ns()}.pkl",
             )
             self._dump_data_to_file(
                 data_list=self.dump_request_list,
@@ -4922,7 +4967,26 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             self._server_args_for_dump(),
             self._dump_config_snapshot(),
         )
-        asyncio.create_task(asyncio.to_thread(save_request_dump, filename, data))
+        # A future, not an asyncio task, so a shutdown that reads the dumps can
+        # wait for the last write from any thread, inside an event loop or not.
+        future = _DUMP_WRITER.submit(save_request_dump, filename, data)
+        # Keyed by a per-batch number: unlike id(), it is never reused.
+        seq = self.__dict__.get("dump_write_seq", 0)
+        self.dump_write_seq = seq + 1
+        self.__dict__.setdefault("dump_write_futures", {})[seq] = future
+        self.__dict__.setdefault("dump_write_errors", {})
+        future.add_done_callback(lambda f, seq=seq: self._on_dump_written(seq, f))
+
+    def _on_dump_written(self, seq: int, future) -> None:
+        error = future.exception()
+        if error is not None:
+            # Only a short message: the exception's traceback holds the whole batch.
+            message = f"{type(error).__name__}: {error}"
+            logger.error("Failed to write a request dump: %s", message)
+            self.dump_write_errors[seq] = message
+        # Recorded before the future is dropped, so a waiting shutdown always
+        # sees a failed write in one of the two.
+        self.dump_write_futures.pop(seq, None)
 
     def dump_requests_before_crash(
         self, hostname: str = os.getenv("HOSTNAME", socket.gethostname())
@@ -5057,6 +5121,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 await asyncio.sleep(5)
             else:
                 break
+
+        if get_spec().speculative_token_map_record and not forced:
+            await asyncio.to_thread(self.finish_token_map_record)
 
         # Stop the watchdog: child exits are expected during shutdown, not crashes.
         if self._subprocess_watchdog is not None:
@@ -5745,13 +5812,23 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         if not self.enable_trace:
             return span_attrs
 
-        # Token usage attributes
+        span_attrs[SpanAttributes.GEN_AI_PROVIDER_NAME] = "sglang"
+
+        # Token usage attributes, under the current names and the deprecated ones
         if not isinstance(recv_obj, BatchEmbeddingOutput):
+            completion_tokens = recv_obj.completion_tokens[i]
+            span_attrs[SpanAttributes.GEN_AI_USAGE_OUTPUT_TOKENS] = completion_tokens
             span_attrs[SpanAttributes.GEN_AI_USAGE_COMPLETION_TOKENS] = (
-                recv_obj.completion_tokens[i]
+                completion_tokens
             )
+        span_attrs[SpanAttributes.GEN_AI_USAGE_INPUT_TOKENS] = (
+            request_stats.prompt_tokens
+        )
         span_attrs[SpanAttributes.GEN_AI_USAGE_PROMPT_TOKENS] = (
             request_stats.prompt_tokens
+        )
+        span_attrs[SpanAttributes.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS] = (
+            request_stats.cached_tokens
         )
         span_attrs[SpanAttributes.GEN_AI_USAGE_CACHED_TOKENS] = (
             request_stats.cached_tokens
