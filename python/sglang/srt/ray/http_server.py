@@ -95,9 +95,17 @@ def launch_server(
 
     Mirrors http_server.launch_server() but uses RayEngine for scheduler launching.
     """
-    from sglang.srt.entrypoints.http_server import _reserve_http_socket
+    from sglang.srt.entrypoints.http_server import (
+        _execute_server_warmup,
+        _limit_tokenizer_intra_op_threads,
+        _reserve_http_socket,
+    )
+
+    if execute_warmup_func is None:
+        execute_warmup_func = _execute_server_warmup
 
     reserved_socket = _reserve_http_socket(server_args)
+    _limit_tokenizer_intra_op_threads()
     try:
         serve_http(
             launch_engine(

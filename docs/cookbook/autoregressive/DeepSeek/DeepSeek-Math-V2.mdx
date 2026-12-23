@@ -2,7 +2,11 @@
 title: DeepSeek-Math-V2
 metatags:
     description: "Deploy DeepSeek-Math-V2 with SGLang - advanced mathematical reasoning model with gold-level IMO/CMO performance and theorem-proving capabilities."
+modalities: [text]
+capabilities: [moe, reasoning]
 ---
+
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=reasoning">Reasoning</a></div>
 
 import { DeepSeekMathV2Deployment } from '/src/snippets/autoregressive/deepseek-math-v2-deployment.jsx';
 
@@ -419,7 +423,7 @@ Output throughput: 540.162 token/s
 **Benchmark Command:**
 
 ```shell Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --host 127.0.0.1 \
   --port 30000 \
@@ -477,7 +481,7 @@ Max ITL (ms):                            24.93
 **Benchmark Command:**
 
 ```shell Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --host 127.0.0.1 \
   --port 30000 \

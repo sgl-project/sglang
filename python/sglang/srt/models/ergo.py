@@ -31,7 +31,14 @@ from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
 )
 from sglang.srt.layers.logits_processor import LogitsProcessor
+from sglang.srt.layers.moe.ergo_mega_moe import (
+    allocate_ergo_mega_moe_buffer,
+    check_ergo_mega_moe_parallelism,
+    forward_ergo_mega_moe,
+    use_ergo_mega_moe,
+)
 from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
+from sglang.srt.layers.moe.mega_moe import MEGA_MOE_ONLINE_UPDATE_ERROR_DEEPEP_V2
 from sglang.srt.layers.moe.token_dispatcher.base import (
     CombineInput,
     DispatchOutput,
@@ -83,6 +90,8 @@ class ErgoModel(nn.Module):
         )
         self.norm = ErgoRMSNorm(c.hidden_size, c.rms_norm_eps)
         self.aux_capture_layer_ids: tuple[int, ...] = ()
+        if use_ergo_mega_moe() and c.num_experts:
+            self._derived_weight_cache_error = MEGA_MOE_ONLINE_UPDATE_ERROR_DEEPEP_V2
 
     @torch.no_grad()
     def forward(self, input_ids, positions, forward_batch, input_embeds=None):
@@ -338,9 +347,15 @@ class ErgoMoEFeedForward(nn.Module):
                 f"attn_tp_size={p.attn_tp_size}, attn_dp_size={p.attn_dp_size}, "
                 f"ep_size={p.moe_ep_size})."
             )
+        self.use_mega_moe = use_ergo_mega_moe()
+        if self.use_mega_moe:
+            check_ergo_mega_moe_parallelism()
         n_loc = ne // p.moe_ep_size
         self.first_local_expert_id = p.moe_ep_rank * n_loc
         self.end_local_expert_id = self.first_local_expert_id + n_loc
+        # The AITER runner keeps global expert ids and masks the experts of other
+        # ranks, while the per-expert norm indexes this rank's scale table.
+        self.keeps_global_expert_ids = get_moe_runner_backend().is_aiter()
         if get_moe_runner_backend().is_flashinfer_mxfp4():
             raise ValueError(
                 "Ergo non-gated relu2 experts with per-expert RMSNorm are not "
@@ -368,7 +383,7 @@ class ErgoMoEFeedForward(nn.Module):
         ex |= {"activation": "relu2", "is_gated": False, "inplace": False}
         self.experts = FusedMoE(**ex, no_combine=True, no_combine_rows=True)
         self.expert_output_norm = ErgoNormScale((ne, h))
-        sh_tp = p.enable_shared_experts_attn_tp and self.attn_tp_size > 1
+        sh_tp = (p.shared_experts_tp_size or 1) > 1
         self.shard_shared_expert = sh_tp
         si = c.shared_intermediate_size
         s_kw = {"bias": False, "parallel_group": "attn_tp" if sh_tp else "replicated"}
@@ -382,7 +397,7 @@ class ErgoMoEFeedForward(nn.Module):
     def _should_combine_shared(
         self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
     ) -> bool:
-        if not self.shard_shared_expert or self.dp_allreduce_ep:
+        if not self.shard_shared_expert or self.use_mega_moe or self.dp_allreduce_ep:
             return False
         # Preserve prefill reduction order.
         if not (
@@ -407,7 +422,11 @@ class ErgoMoEFeedForward(nn.Module):
             shared, _ = self.shared_down_proj(
                 relu2(shared, fast_math=False), skip_all_reduce=combine_shared
             )
-        if self.dp_allreduce_ep:
+        if self.use_mega_moe:
+            routed = forward_ergo_mega_moe(
+                self, hidden_states, forward_batch=forward_batch
+            )
+        elif self.dp_allreduce_ep:
             routed = self._forward_dp_allreduce_ep(hidden_states, forward_batch)
         elif self.allreduce_ep:
             routed = self._routed_experts(hidden_states)
@@ -431,6 +450,9 @@ class ErgoMoEFeedForward(nn.Module):
             shared, self.shared_expert_output_norm.scale, self.rms_norm_eps
         )
         return (routed.float() + shared_normed.float()).to(hidden_states.dtype)
+
+    def allocate_mega_moe_buffer(self):
+        return allocate_ergo_mega_moe_buffer(self)
 
     def _forward_dp_allreduce_ep(
         self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
@@ -560,6 +582,15 @@ class ErgoMoEFeedForward(nn.Module):
             combine_input=self._finalize_routes(dispatch_output, routes)
         )
 
+    def _local_expert_ids(self, topk_ids: torch.Tensor) -> torch.Tensor:
+        """Expert ids as slots of this rank's experts.
+
+        Ids of other ranks' experts fall outside [0, n_local), which the finalize kernels
+        already treat as "not on this rank".
+        """
+        ids = topk_ids.to(torch.int32)
+        return ids - self.first_local_expert_id if self.keeps_global_expert_ids else ids
+
     def _finalize_routes(
         self, d_out: DispatchOutput, routes: CombineInput
     ) -> CombineInput:
@@ -568,7 +599,7 @@ class ErgoMoEFeedForward(nn.Module):
         ]
         if isinstance(routes, StandardCombineInput):
             local_topk = d_out.topk_output
-            local_ids = local_topk.topk_ids.to(torch.int32)
+            local_ids = self._local_expert_ids(local_topk.topk_ids)
             if routes.route_index is not None:
                 return StandardCombineInput(
                     hidden_states=_ep.expert_rmsnorm_weighted_sum_indexed(

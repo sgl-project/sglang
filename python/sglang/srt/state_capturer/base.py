@@ -155,6 +155,7 @@ class BaseTopkCapturer:
         topk_size: int,
         device: str,
         name: str,
+        no_copy_to_cpu: bool,
         device_topk_size: Optional[int] = None,
         allocate_host_cache: bool = True,
         allocate_device_cache: bool = True,
@@ -165,8 +166,10 @@ class BaseTopkCapturer:
         are dropped before writing to host_cache via [:topk_size] truncation.
         Without a device cache, forwards capture and copy nothing; without a
         host cache, callers must check has_host_cache before get_topk.
+        no_copy_to_cpu leaves each capture on the device for the caller to move.
         host_dtype narrows the host cache; _canonicalize_rows must then emit it.
         """
+        self.no_copy_to_cpu = no_copy_to_cpu
         self.num_layers = num_layers
         self.topk_size = topk_size
         self.device_topk_size = (
@@ -257,7 +260,6 @@ class BaseTopkCapturer:
         forward_batch: ForwardBatch,
         can_run_graph: bool,
         cuda_graph_batch: Optional[int],
-        no_copy_to_cpu: bool = False,
     ) -> Optional[TopkCaptureOutput]:
         """If no_copy_to_cpu is True, return a TopkCaptureOutput holding GPU tensors so
         the overlap thread can do non-blocking D2H + finalize itself. Otherwise sync
@@ -278,7 +280,7 @@ class BaseTopkCapturer:
             slice_gpu = slice_gpu[: out_cache_loc.shape[0]]
         out_cache_loc = out_cache_loc[: slice_gpu.shape[0]]
         rows = self._canonicalize_rows(slice_gpu)
-        if no_copy_to_cpu:
+        if self.no_copy_to_cpu:
             # Clone before the next overlapping forward reuses these buffers; a hook
             # that already returned a fresh tensor needs no second copy.
             return TopkCaptureOutput(

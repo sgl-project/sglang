@@ -81,6 +81,7 @@ class IndexerTopkCapturer(BaseTopkCapturer):
             topk_size=self.index_topk,
             device=device,
             name="indexer_topk",
+            no_copy_to_cpu=get_schedule().launches_before_result,
             # Every attention-TP rank attends rank 0's broadcast top-k; only rank 0's rows
             # reach the client.
             allocate_host_cache=is_scheduler_io_rank(),

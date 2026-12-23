@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -13,8 +14,14 @@ from sglang.multimodal_gen.configs.post_training.rl_rollout import (
     AUDIO_STREAM,
     PRIMARY_STREAM,
 )
-from sglang.multimodal_gen.configs.sample.sampling_params import generate_request_id
-from sglang.multimodal_gen.runtime.entrypoints.openai.utils import build_sampling_params
+from sglang.multimodal_gen.configs.sample.sampling_params import (
+    SamplingParams,
+    generate_request_id,
+)
+from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
+    build_sampling_params,
+    resolve_sampling_params_cls,
+)
 from sglang.multimodal_gen.runtime.entrypoints.post_training.io_struct import (
     RolloutRequest,
     RolloutResponse,
@@ -529,6 +536,81 @@ def _build_response(
     return responses
 
 
+# Fields a remote /rollout/generate client must never override through
+# `extra_sampling_params`. These control where the server reads/writes files,
+# whether generated output is persisted, or identify/route the request
+# itself. Without this filter, an unauthenticated client could inject e.g.
+# `perf_dump_path` and make GPUWorker create directories and overwrite
+# arbitrary files (PerformanceLogger.dump_benchmark_report does os.makedirs
+# + an atomic os.replace at the supplied path), or flip `save_output` back
+# on after this endpoint forced it off. The rejected-vs-ignored choice is
+# deliberate: invalid request params fail loudly with HTTP 400 everywhere
+# else in this codebase (see _reject_remote_model_paths), so silently
+# dropping a field would hide client mistakes instead of surfacing them.
+_EXTRA_SAMPLING_PARAMS_BLOCKED_FIELDS = frozenset(
+    {
+        # file input paths (image_path already has a typed request field)
+        "image_path",
+        "video_path",
+        "prompt_path",
+        # file output paths
+        "output_path",
+        "output_file_name",
+        "perf_dump_path",
+        # model file paths (remote URLs are rejected later, but a client
+        # must not pick server-side files either)
+        "frame_interpolation_model_path",
+        "upscaling_model_path",
+        # output persistence control (this endpoint forces save_output=False)
+        "save_output",
+        # request/server identity and routing (server-derived, not client-set)
+        "request_id",
+        "data_type",
+        "task_type",
+        # internal switch guarding the protected-fields merge mechanism
+        "no_override_protected_fields",
+        # untyped nested dict passed straight to the diffusers scheduler;
+        # not a documented rollout knob and not examinable as a flat field
+        "diffusers_kwargs",
+    }
+)
+
+
+def _allowed_extra_sampling_params() -> frozenset[str]:
+    """Sampling knobs a rollout client may override via extra_sampling_params.
+
+    The active model's SamplingParams subclass when the server is running
+    (so model-specific knobs such as LTX's video_*_scale stay usable),
+    falling back to the base class when server args are not set (unit tests,
+    or before the server starts). Blocked fields can never be overridden,
+    whichever class is active; any other `*_path`/`*_paths` field is blocked
+    too, so a subclass-declared path field is covered as well.
+    """
+    cls: type[SamplingParams] = SamplingParams
+    try:
+        server_args = get_global_server_args()
+    except ValueError:
+        # No global server args (unit tests, or before the server starts):
+        # fall back to the base class.
+        server_args = None
+    if server_args is not None:
+        try:
+            cls = resolve_sampling_params_cls(server_args)
+        except (ValueError, AttributeError, TypeError):
+            logger.debug(
+                "Could not resolve the active SamplingParams subclass; "
+                "falling back to the base-class allowlist.",
+                exc_info=True,
+            )
+    return frozenset(
+        field.name
+        for field in dataclasses.fields(cls)
+        if field.init
+        and field.name not in _EXTRA_SAMPLING_PARAMS_BLOCKED_FIELDS
+        and not field.name.endswith(("_path", "_paths"))
+    )
+
+
 def _engine_error(error: str) -> HTTPException:
     status_code = 400 if error == SKIP_DECODE_UNSUPPORTED_ERROR else 500
     return HTTPException(status_code=status_code, detail=error)
@@ -571,6 +653,27 @@ def _build_sampling_kwargs(request: RolloutRequest) -> dict:
         return_trajectory_decoded=False,
     )
     if request.extra_sampling_params:
+        # The allowlist is about keys, not values: even a null value for a
+        # blocked field is rejected, because a null would otherwise be
+        # stripped by the None filter below and the downstream default
+        # (e.g. save_output=True in build_sampling_params) would silently
+        # re-enable the behaviour this endpoint forces off.
+        rejected = sorted(
+            key
+            for key in request.extra_sampling_params
+            if key not in _allowed_extra_sampling_params()
+        )
+        if rejected:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "extra_sampling_params may only contain SamplingParams "
+                    f"sampling knobs; rejected field(s): {', '.join(rejected)}. "
+                    "Path and output-control fields (e.g. perf_dump_path, "
+                    "output_path, save_output, image_path, video_path) "
+                    "cannot be set by a client."
+                ),
+            )
         # Applied last: clients older than a named field still send it here, so a repeated key
         # replaces the named value without an error (except `rollout`).
         sampling_kwargs.update(request.extra_sampling_params)
@@ -654,6 +757,7 @@ async def rollout_generate(request: RolloutRequest):
             )
     if output_batch.error:
         raise _engine_error(output_batch.error)
+    seed = request.seed if request.seed is not None else sampling_params.seed
 
     def _serialize_response() -> tuple[list[bytes], StoreRef | None]:
         stored = {} if request.rollout_return_outputs_via_store else None
@@ -661,7 +765,7 @@ async def rollout_generate(request: RolloutRequest):
             rollout_responses = _build_response(
                 request_id,
                 request.prompt,
-                request.seed,
+                seed,
                 request.rollout,
                 output_batch,
                 video_dtype=request.rollout_video_dtype,

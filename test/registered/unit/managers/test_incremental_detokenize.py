@@ -26,7 +26,7 @@ from sglang.srt.state_capturer.routed_experts_codec import (
     RoutedExpertsEncoder,
 )
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 SPECIAL = 100
 

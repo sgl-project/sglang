@@ -29,8 +29,10 @@ from sglang.srt.configs.load_config import LoadConfig
 from sglang.srt.hf_transformers import AutoConfig
 from sglang.srt.layers.utils import get_layer_id
 from sglang.srt.lora.backend.base_backend import BaseLoRABackend
-from sglang.srt.lora.lora_config import LoRAConfig
-from sglang.srt.lora.utils import get_normalized_target_modules
+from sglang.srt.lora.lora_config import (
+    LoRAConfig,
+    get_normalized_target_modules,
+)
 from sglang.srt.model_loader.loader import DefaultModelLoader
 
 # Matches both per-expert keys ("...experts.0.<module>...") and shared-outer

@@ -20,8 +20,8 @@ class BaseLoRABackend(LoRABackendLmHeadMixing):
        Each backend has its own implementation of Lora kernels.
 
     Args:
-        max_loras_per_batch: maximum number of different lora weights
-                             that can be applied in a single forward batch.
+        max_device_loras: number of adapter slots in the GPU LoRA pool, the
+                          most distinct adapters one forward batch can apply.
         device: the device where the backend runs.
     """
 
@@ -41,8 +41,8 @@ class BaseLoRABackend(LoRABackendLmHeadMixing):
     # Supporting backends implement grouped_sgemm_batch_infos().
     supports_grouped_lora: bool = False
 
-    def __init__(self, max_loras_per_batch: int, device: torch.device):
-        self.max_loras_per_batch = max_loras_per_batch
+    def __init__(self, max_device_loras: int, device: torch.device):
+        self.max_device_loras = max_device_loras
         self.device = device
         # Set by prepare_lora_batch() before each forward; cleared by
         # reset_batch_state() on DP-attention idle forwards. None means "no

@@ -16,8 +16,7 @@
 from __future__ import annotations
 
 import pickle
-from contextlib import contextmanager
-from typing import Any, List, Optional
+from typing import Any, Optional
 
 import numpy as np
 import torch
@@ -44,7 +43,7 @@ def monkey_patch_p2p_access_check():
 
     setattr(tgt, "gpu_p2p_access_check", lambda *arg, **kwargs: True)
 
-    # Suppress the warnings from this delete function when using sglang.benchmark.one_batch
+    # Suppress the warnings from this delete function when using sglang.benchmark.model_batch
     from sglang.srt.distributed.device_communicators.custom_all_reduce import (
         CustomAllreduce,
     )
@@ -52,8 +51,22 @@ def monkey_patch_p2p_access_check():
     setattr(CustomAllreduce, "__del__", lambda *args, **kwargs: None)
 
 
+# Size codes that stand alone for an empty list or dict: no payload follows and
+# the receiver builds the object. No pickled payload is 0 bytes long, so a code
+# is never a real size. Every other object is pickled and arrives as sent.
+_EMPTY_BY_SIZE = {0: list, -1: dict}
+
+
+def _empty_size_code(data: Any) -> Optional[int]:
+    if len(data) == 0:
+        for size, kind in _EMPTY_BY_SIZE.items():
+            if type(data) is kind:
+                return size
+    return None
+
+
 def broadcast_pyobj(
-    data: List[Any],
+    data: Any,
     rank: int,
     dist_group: Optional[torch.distributed.ProcessGroup] = None,
     src: int = 0,
@@ -72,8 +85,9 @@ def broadcast_pyobj(
     )
 
     if rank == src:
-        if len(data) == 0:
-            tensor_size = torch.tensor([0], dtype=torch.long, device=device)
+        size_code = _empty_size_code(data)
+        if size_code is not None:
+            tensor_size = torch.tensor([size_code], dtype=torch.long, device=device)
             dist.broadcast(tensor_size, src=src, group=dist_group)
         else:
             serialized_data = pickle.dumps(data)
@@ -92,8 +106,8 @@ def broadcast_pyobj(
         dist.broadcast(tensor_size, src=src, group=dist_group)
         size = tensor_size.item()
 
-        if size == 0:
-            return []
+        if size in _EMPTY_BY_SIZE:
+            return _EMPTY_BY_SIZE[size]()
 
         tensor_data = torch.empty(size, dtype=torch.uint8, device=device)
         dist.broadcast(tensor_data, src=src, group=dist_group)
@@ -104,7 +118,7 @@ def broadcast_pyobj(
 
 
 def point_to_point_pyobj(
-    data: List[Any],
+    data: Any,
     rank: int,
     group: Optional[torch.distributed.ProcessGroup] = None,
     src: int = 0,
@@ -113,17 +127,18 @@ def point_to_point_pyobj(
     tag: int = 0,
 ):
     """Send data from src to dst in group."""
-    from sglang.srt.distributed.parallel_state import P2PWork
+    from sglang.srt.distributed.parallel_state import P2PWork, isend_outside_profiler
 
     if async_send:
-        send_func = dist.isend
+        send_func = isend_outside_profiler
     else:
         send_func = dist.send
     if rank == src:
         p2p_works = []
-        if len(data) == 0:
+        size_code = _empty_size_code(data)
+        if size_code is not None:
             tensor_size = torch.tensor(
-                [0],
+                [size_code],
                 dtype=torch.long,
             )
             work = send_func(tensor_size, dst, group=group, tag=tag)
@@ -154,8 +169,8 @@ def point_to_point_pyobj(
         work.wait()
         size = tensor_size.item()
 
-        if size == 0:
-            return []
+        if size in _EMPTY_BY_SIZE:
+            return _EMPTY_BY_SIZE[size]()
 
         tensor_data = torch.empty(
             size,
@@ -170,25 +185,6 @@ def point_to_point_pyobj(
 
     # Other ranks in pp_group do nothing
     return []
-
-
-@contextmanager
-def _no_split_from_default_group():
-    """torch splits every new group from a device-bound default group. A group
-    that spans processes outside the default world must not be split, or each
-    process silently ends up in a group of its own."""
-    from torch.distributed.distributed_c10d import _world
-
-    default_pg = _world.default_pg
-    bound_device_id = None if default_pg is None else default_pg.bound_device_id
-    if bound_device_id is None:
-        yield
-        return
-    default_pg.bound_device_id = None
-    try:
-        yield
-    finally:
-        default_pg.bound_device_id = bound_device_id
 
 
 # Copy from pytorch and OpenRLHF to allow creating multiple main groups.
@@ -248,7 +244,19 @@ def init_custom_process_group(
     pg_options_param_name = (
         "backend_options" if torch_release >= (2, 6) else "pg_options"
     )
-    with _no_split_from_default_group():
+    # Torch splits a new group from the default group when that group is bound to
+    # a device, and a split cannot reach the ranks of another launch. Hide the
+    # binding while creating the group, but keep its device, which NCCL2 would
+    # otherwise guess from the group rank.
+    default_pg = _world.default_pg
+    saved_bound_device_id = (
+        default_pg.bound_device_id if default_pg is not None else None
+    )
+    if saved_bound_device_id is not None:
+        default_pg.bound_device_id = None
+        if device_id is None:
+            device_id = saved_bound_device_id
+    try:
         pg, _ = _new_process_group_helper(
             world_size,
             rank,
@@ -260,6 +268,12 @@ def init_custom_process_group(
             timeout=timeout,
             device_id=device_id,
         )
+    finally:
+        if saved_bound_device_id is not None:
+            default_pg.bound_device_id = saved_bound_device_id
+    assert pg is not dist.GroupMember.NON_GROUP_MEMBER, (
+        f"rank={rank} is not a member of the custom process group {group_name!r}"
+    )
 
     _world.pg_group_ranks[pg] = {i: i for i in range(world_size)}
 

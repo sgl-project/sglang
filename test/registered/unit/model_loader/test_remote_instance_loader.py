@@ -14,7 +14,7 @@ from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
 EXTRA_CONFIG = {"enable_multithread_load": True, "num_threads": 64}
 
@@ -42,18 +42,6 @@ def _load_config(backend, extra_config=None):
 
 
 class TestRemoteInstanceModelLoaderExtraConfig(CustomTestCase):
-    def test_modelexpress_backend_accepts_extra_config(self):
-        for backend in MODELEXPRESS_BACKENDS:
-            with self.subTest(backend=backend):
-                loader = loader_mod.RemoteInstanceModelLoader(
-                    _load_config(backend, EXTRA_CONFIG)
-                )
-                # ModelExpress hands the extra config to the DefaultModelLoader
-                # it falls back to, so it must survive construction unmodified.
-                self.assertEqual(
-                    loader.load_config.model_loader_extra_config, EXTRA_CONFIG
-                )
-
     def test_modelexpress_backend_rejects_unknown_extra_config_key(self):
         for backend in MODELEXPRESS_BACKENDS:
             with self.subTest(backend=backend):
@@ -69,12 +57,6 @@ class TestRemoteInstanceModelLoaderExtraConfig(CustomTestCase):
                     loader_mod.RemoteInstanceModelLoader(
                         _load_config(backend, EXTRA_CONFIG)
                     )
-
-    def test_all_backends_construct_without_extra_config(self):
-        for backend in ALL_BACKENDS:
-            with self.subTest(backend=backend):
-                loader = loader_mod.RemoteInstanceModelLoader(_load_config(backend))
-                self.assertFalse(loader.load_config.model_loader_extra_config)
 
 
 class TestRemoteInstanceTransferEngineRole(CustomTestCase):

@@ -38,7 +38,7 @@ class Qwen4ExpTextConfig(Qwen3NextConfig):
         ple_offload_dir=None,
         ple_embedding_dtype=None,
         index_share_for_mtp_iteration=True,
-        kv_fp4_quant=False,
+        source_model_type=None,
         rope_parameters=None,
         layer_types=None,
         **kwargs,
@@ -82,7 +82,7 @@ class Qwen4ExpTextConfig(Qwen3NextConfig):
         self.ple_embedding_dtype = ple_embedding_dtype
         # Draft decode steps reuse the draft-extend indexer top-k (IndexShare).
         self.index_share_for_mtp_iteration = index_share_for_mtp_iteration
-        self.kv_fp4_quant = kv_fp4_quant
+        self.source_model_type = source_model_type
 
     @property
     def layers_block_type(self):
@@ -216,7 +216,7 @@ def normalize_qwen4_config_dict(config_dict: dict) -> Optional[dict]:
         text_config["model_type"] = Qwen4ExpTextConfig.model_type
     else:
         text_config = normalized
-    text_config.setdefault("kv_fp4_quant", True)
+    text_config["source_model_type"] = model_type
     if model_type == "qwen4" and not text_config.get("num_experts"):
         text_config["num_experts"] = None
     vision_config = normalized.get("vision_config")

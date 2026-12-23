@@ -160,7 +160,11 @@ def test_server_load_clock_excludes_warmup(
         (message % args) + "\n"
     )
 
-    def ready(payload, ranks, name_prefix, on_ready=None):
+    def ready(
+        payload, ranks, name_prefix, ulysses_peer_devices, numa_node=None, on_ready=None
+    ):
+        assert ulysses_peer_devices == {}
+        assert numa_node is None
         restored_args = payload.materialize()
         assert isinstance(restored_args, ServerArgs)
         assert restored_args.num_gpus == workers

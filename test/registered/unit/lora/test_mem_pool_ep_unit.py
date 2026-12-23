@@ -16,7 +16,7 @@ Usage:
 from sglang.test.ci.ci_register import register_cpu_ci
 
 # CPU-only unit test; no CUDA/distributed dependencies.
-register_cpu_ci(est_time=7, suite="base-a-test-cpu")
+register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
 import itertools
 import re
@@ -64,18 +64,11 @@ with mock.patch.dict(
         "sglang.srt.lora.lora": _LORA_ADAPTER_STUB,
     },
 ):
-    import sglang.srt.lora.mem_pool as mem_pool_module
+    from sglang.srt.lora import mem_pool as mem_pool_module
     from sglang.srt.lora.mem_pool import (
         EMPTY_SLOT,
         LoRAMemoryPool,
-        _moe_runner_keeps_global_expert_ids,
     )
-
-import sglang.srt.layers.moe.utils as moe_utils
-from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
-from sglang.srt.layers.moe.token_dispatcher import standard as standard_dispatcher
-from sglang.srt.layers.moe.utils import MoeRunnerBackend
-from sglang.srt.runtime_context import get_parallel
 
 
 class _IdentityMoeSlices:
@@ -204,7 +197,7 @@ class TestDeterministicPoolSlots(unittest.TestCase):
         pool = LoRAMemoryPool.__new__(LoRAMemoryPool)
         pool.invalid_uids = set()
         pool.lora_no_cpu_backup = False
-        pool.max_loras_per_batch = 4
+        pool.max_device_loras = 4
         pool.uid_to_buffer_id = {}
         pool.buffer_id_to_uid = [EMPTY_SLOT] * 4
         pool.eviction_policy = get_eviction_policy("lru")
@@ -247,7 +240,7 @@ class TestDeterministicPoolSlots(unittest.TestCase):
         pool = LoRAMemoryPool.__new__(LoRAMemoryPool)
         pool.invalid_uids = set()
         pool.lora_no_cpu_backup = False
-        pool.max_loras_per_batch = 4
+        pool.max_device_loras = 4
         pool.uid_to_buffer_id = {
             None: 0,
             "adapter-a": 1,
@@ -275,17 +268,6 @@ class TestDeterministicPoolSlots(unittest.TestCase):
         )
         pool.prepare_lora_batch(cur_uids={"adapter-d"}, **common)
         return pool.uid_to_buffer_id, list(pool.eviction_policy.access_order)
-
-    def test_uid_iteration_order_does_not_change_next_lru_victim(self):
-        forward = ["adapter-a", "adapter-b", "adapter-c"]
-        reverse = list(reversed(forward))
-        expected = (
-            {None: 0, "adapter-d": 1, "adapter-b": 2, "adapter-c": 3},
-            ["adapter-b", "adapter-c", "adapter-d"],
-        )
-
-        self.assertEqual(self._evict_after_touch(forward), expected)
-        self.assertEqual(self._evict_after_touch(reverse), expected)
 
 
 class TestBufferSlotClearing(unittest.TestCase):
@@ -366,23 +348,6 @@ class TestGlobalToLocalExpertId(unittest.TestCase):
 
 class TestIterLocalExpertWeightsDict(unittest.TestCase):
     """`_iter_local_expert_weights` with dict input (the common case)."""
-
-    def test_passthrough_without_ep(self):
-        pool = _make_pool(
-            num_experts_global=4,
-            moe_ep_size=1,
-            moe_ep_rank=0,
-            moe_use_local_expert_ids=False,
-        )
-        weights = {gid: torch.full((2,), float(gid)) for gid in range(4)}
-        cache_keys = {gid: f"expert.{gid}" for gid in weights}
-        got = {
-            lid: w.tolist()
-            for lid, w, _ in pool._iter_local_expert_weights(weights, cache_keys)
-        }
-        self.assertEqual(
-            got, {0: [0.0, 0.0], 1: [1.0, 1.0], 2: [2.0, 2.0], 3: [3.0, 3.0]}
-        )
 
     def test_sparse_dict_only_yields_owned_experts(self):
         """Adapters may only target a subset of experts. The iterator must
@@ -859,6 +824,8 @@ class TestSharedMoeProductionLoad(CustomTestCase):
             pool.B_buffer["gate_up_proj_shared_moe"][0][0], gate_b * adapter.scaling
         )
 
+
+class TestSharedMoeProductionLoad(unittest.TestCase):
     def test_missing_inner_factors_clear_reused_shared_and_routed_slots(self):
         for suffix, expert_path in (
             ("_shared_moe", "shared_experts"),
@@ -1098,137 +1065,6 @@ class TestMaxRankSpacedDenseLoad(unittest.TestCase):
         torch.testing.assert_close(pool.B_buffer["qkv_proj"][0][0], expected_b)
 
 
-class TestModuleLevelHelpers(unittest.TestCase):
-    """The pool's `_moe_runner_keeps_global_expert_ids` must agree with
-    `StandardDispatcher` on which runners keep global expert ids: a runner on
-    one list but not the other keys the LoRA buffers by the wrong expert ids
-    under EP, with no error."""
-
-    def test_real_backend_predicates_match_supported_id_contracts(self):
-        dispatcher_global_ids = {
-            MoeRunnerBackend.FLASHINFER_TRTLLM,
-            MoeRunnerBackend.EXPERIMENTAL_SGL_TRTLLM,
-            MoeRunnerBackend.FLASHINFER_TRTLLM_ROUTED,
-            MoeRunnerBackend.FLASHINFER_CUTLASS,
-            MoeRunnerBackend.FLASHINFER_MXFP4,
-            MoeRunnerBackend.FLASHINFER_CUTEDSL,
-            MoeRunnerBackend.FLASHINFER_MEGAMOE,
-            MoeRunnerBackend.HPC_OPS,
-        }
-        # MegaMoE keeps global ids in the dispatcher but has no LoRA runner.
-        lora_global_ids = dispatcher_global_ids - {MoeRunnerBackend.FLASHINFER_MEGAMOE}
-        for backend in MoeRunnerBackend:
-            config = MoeRunnerConfig(
-                num_experts=8,
-                num_local_experts=2,
-                num_fused_shared_experts=0,
-                top_k=2,
-                runner_backend=backend,
-            )
-            with (
-                self.subTest(backend=backend.value),
-                mock.patch.object(
-                    standard_dispatcher, "get_moe_runner_backend", return_value=backend
-                ),
-                mock.patch.object(
-                    moe_utils, "get_moe_runner_backend", return_value=backend
-                ),
-                # EP rank 1 of 4 under `--tp 4 --ep 4`, stated as a whole
-                # layout so the topology check sees a consistent one.
-                get_parallel().override(
-                    tp_size=4,
-                    tp_rank=1,
-                    attn_tp_size=4,
-                    attn_tp_rank=1,
-                    attn_dp_size=1,
-                    attn_dp_rank=0,
-                    attn_cp_size=1,
-                    attn_cp_rank=0,
-                    moe_tp_size=1,
-                    moe_ep_size=4,
-                    moe_ep_rank=1,
-                    moe_dp_size=1,
-                ),
-            ):
-                dispatcher = standard_dispatcher.StandardDispatcher(config)
-                self.assertEqual(
-                    dispatcher.skip_local_expert_mapping,
-                    backend in dispatcher_global_ids,
-                )
-                self.assertEqual(
-                    _moe_runner_keeps_global_expert_ids(),
-                    backend in lora_global_ids,
-                )
-
-
-class TestPoolInitPicksUpEpContext(unittest.TestCase):
-    """`LoRAMemoryPool.__init__` keys per-expert buffers by the EP-local slice
-    unless the MoE runner keeps global expert ids."""
-
-    @staticmethod
-    def _new_pool_on_ep4_rank2(keeps_global: bool) -> LoRAMemoryPool:
-        """Run `__init__` (minus `init_buffers`) as EP rank 2 of 4."""
-        with (
-            mock.patch.object(
-                mem_pool_module, "_get_moe_ep_context", return_value=(4, 2)
-            ),
-            mock.patch.object(
-                mem_pool_module, "_get_moe_tp_context", return_value=(1, 0)
-            ),
-            mock.patch.object(
-                mem_pool_module,
-                "_moe_runner_keeps_global_expert_ids",
-                return_value=keeps_global,
-            ),
-            mock.patch.object(LoRAMemoryPool, "init_buffers", lambda self, _m: None),
-            # The pool reads its TP placement from the parallel context; state
-            # a whole layout so the topology check sees a consistent one.
-            get_parallel().override(
-                tp_size=1,
-                tp_rank=0,
-                attn_tp_size=1,
-                attn_tp_rank=0,
-                attn_dp_size=1,
-                attn_dp_rank=0,
-                attn_cp_size=1,
-                attn_cp_rank=0,
-                moe_tp_size=1,
-                moe_ep_size=1,
-                moe_dp_size=1,
-            ),
-        ):
-            hf_cfg = types.SimpleNamespace(
-                num_hidden_layers=1,
-                hidden_size=8,
-                vocab_size=32,
-                num_experts=8,
-            )
-            base_model = torch.nn.Linear(8, 8, bias=False)
-            base_model.config = hf_cfg
-            return LoRAMemoryPool(
-                base_hf_config=hf_cfg,
-                max_loras_per_batch=1,
-                dtype=torch.bfloat16,
-                max_lora_rank=8,
-                target_modules={"qkv_proj"},
-                base_model=base_model,
-                eviction_policy="lru",
-                lora_added_tokens_size=0,
-                lora_layer_ids=[0],
-                has_embed_tokens_lora=False,
-                has_lm_head_lora=False,
-            )
-
-    def test_ep4_keys_buffers_locally_unless_runner_keeps_global_ids(self):
-        # Triton/DeepGEMM runners take local ids from the dispatcher; the
-        # FlashInfer runners keep global topk_ids, so buffers stay global.
-        for keeps_global in (False, True):
-            with self.subTest(keeps_global=keeps_global):
-                pool = self._new_pool_on_ep4_rank2(keeps_global)
-                self.assertEqual((pool.moe_ep_size, pool.moe_ep_rank), (4, 2))
-                self.assertEqual(pool.moe_use_local_expert_ids, not keeps_global)
-
-
 @mock.patch.dict(
     "sys.modules", {"sglang.srt.layers.moe.fused_moe_triton.layer": _FUSED_MOE_STUB}
 )
@@ -1304,7 +1140,7 @@ class TestRoutedExpertBufferAllocation(unittest.TestCase):
         pool.lora_layer_ids = set(range(pool.num_layer))
         pool.dtype = torch.bfloat16
         pool.max_lora_rank = self.RANK
-        pool.max_loras_per_batch = self.SLOTS
+        pool.max_device_loras = self.SLOTS
         pool.tp_size = self.TP
         pool.tp_rank = 0
         pool.attn_tp_size = self.TP

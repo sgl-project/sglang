@@ -91,7 +91,7 @@ class TestQwen4Config(CustomTestCase):
         self.assertEqual(text_config.num_experts, 256)
         self.assertEqual(text_config.hc_lowrank, 256)
         self.assertEqual(text_config.ple_layer_ids, [2])
-        self.assertTrue(text_config.kv_fp4_quant)
+        self.assertEqual(text_config.source_model_type, "qwen4_moe")
         self.assertEqual(text_config.rope_theta, 10000000)
 
     def test_dense_checkpoint_has_no_experts(self):
@@ -110,17 +110,9 @@ class TestQwen4Config(CustomTestCase):
         self.assertIsNone(text_config.num_experts)
         self.assertEqual(text_config.intermediate_size, 9216)
         self.assertEqual(text_config.short_conv_layer_ids, [])
-        self.assertTrue(text_config.kv_fp4_quant)
+        self.assertEqual(text_config.source_model_type, "qwen4")
 
-    def test_override_disables_kv_fp4_quant(self):
-        config = get_config(
-            self._write(_QWEN4_MOE_CONFIG),
-            trust_remote_code=False,
-            model_override_args={"text_config": {"kv_fp4_quant": False}},
-        )
-        self.assertFalse(config.text_config.kv_fp4_quant)
-
-    def test_qwen4_exp_checkpoint_keeps_bf16_kv(self):
+    def test_qwen4_exp_checkpoint_has_no_source_model_type(self):
         exp = copy.deepcopy(_QWEN4_MOE_CONFIG)
         exp["model_type"] = "qwen4_exp"
         exp["architectures"] = ["Qwen4ExpForConditionalGeneration"]
@@ -128,13 +120,13 @@ class TestQwen4Config(CustomTestCase):
 
         config = get_config(self._write(exp), trust_remote_code=False)
 
-        self.assertFalse(config.text_config.kv_fp4_quant)
+        self.assertIsNone(config.text_config.source_model_type)
 
     def test_auto_config_matches_get_config(self):
         config = AutoConfig.from_pretrained(self._write(_QWEN4_MOE_CONFIG))
         self.assertEqual(config.model_type, "qwen4_exp")
         self.assertEqual(config.architectures, ["Qwen4ExpForConditionalGeneration"])
-        self.assertTrue(config.text_config.kv_fp4_quant)
+        self.assertEqual(config.text_config.source_model_type, "qwen4_moe")
 
 
 if __name__ == "__main__":

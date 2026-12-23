@@ -1,12 +1,16 @@
 import logging
 from dataclasses import dataclass
 from enum import Enum
-from typing import Iterable, List, Optional, Set, Tuple, Union
+from typing import Iterable, List, Optional, Set, Tuple
 
 import torch
 from torch import nn
 
 from sglang.srt.hf_transformers import AutoConfig
+from sglang.srt.lora.lora_config import (
+    PRESERVED_LORA_TARGET_NAMES,
+    get_normalized_target_modules,
+)
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
 logger = logging.getLogger(__name__)
@@ -310,111 +314,10 @@ def get_default_hidden_dim(
         raise NotImplementedError("get_hidden_dim not implemented for " + module_name)
 
 
-# Fused LoRA modules loaded member by member: each adapter projection fills its own slot of
-# the fused buffer, sliced by the wrapper of the fused layer; untrained members stay zero.
-LORA_FUSED_MEMBERS = {
-    "qkv_proj": ("q_proj", "k_proj", "v_proj"),
-    "gate_up_proj": ("gate_proj", "up_proj"),
-    "fused_qkv_a_proj_with_mqa": ("q_a_proj", "kv_a_proj_with_mqa"),
-    "qkvr": ("wq_du", "wk_dv", "wv_dv", "wr_du"),
-}
-LORA_FUSED_MEMBER_SLOTS = {
-    member: (fused, slot)
-    for fused, members in LORA_FUSED_MEMBERS.items()
-    for slot, member in enumerate(members)
-}
-
-
-def get_normalized_target_modules(
-    target_modules: Union[str, Iterable[str]],
-    base_model: Optional[torch.nn.Module] = None,
-) -> set[str]:
-    """
-    Mapping a list of target module name to names of the normalized LoRA weights.
-    Handles both base module names (e.g., "gate_proj") and prefixed module names (e.g., "feed_forward.gate_proj").
-
-    The attention gate must be named "self_attn.gate_proj"; bare "gate_proj"
-    maps only to the MLP/MoE gate_up_proj.
-
-    Also handles PEFT shorthand strings like "all-linear" or "all" by returning
-    {"all"} as a sentinel value.  Callers that need a concrete module set
-    should use :func:`auto_detect_lora_target_modules` to resolve the shorthand
-    against the loaded base model.
-    """
-    # Handle PEFT shorthand strings — return {"all"} as sentinel.
-    # Callers can resolve to concrete names via auto_detect_lora_target_modules().
-    if isinstance(target_modules, str):
-        if target_modules not in ["all", "all-linear"]:
-            raise ValueError(
-                "Only 'all' or 'all-linear' can be used as the string for target module"
-            )
-        return {"all"}
-
-    params_mapping = {
-        **{member: fused for member, (fused, _) in LORA_FUSED_MEMBER_SLOTS.items()},
-        "in_proj_q": "in_proj_qkvz",
-        "in_proj_k": "in_proj_qkvz",
-        "in_proj_v": "in_proj_qkvz",
-        "in_proj_qkv": "in_proj_qkvz",
-        "in_proj_z": "in_proj_qkvz",
-        "in_proj_b": "in_proj_ba",
-        "in_proj_a": "in_proj_ba",
-        "out_proj": "out_proj",
-        "embed_tokens": "embed_tokens",
-        "vocab_emb": "embed_tokens",
-        "embeddings": "embed_tokens",
-        "word_embeddings": "embed_tokens",
-        "lm_head": "lm_head",
-        "output": "lm_head",
-        "unembed_tokens": "lm_head",
-        # DSA indexer projections are qualified with their parent module name
-        # because the bare leaf names collide with unrelated modules in other
-        # models (e.g. DeepSeek-V4 attention `wq_b`, Pixtral vision `wk`).
-        "wq_b": "indexer.wq_b",
-        "wk": "indexer.wk",
-        "weights_proj": "indexer.weights_proj",
-    }
-
-    has_moe = _model_has_moe(base_model)
-    result = set()
-    for name in target_modules:
-        routed = _matches_routed_experts(name)
-        # Models may fuse adapter projections differently from the common HF layout.
-        if base_model is not None and hasattr(
-            base_model, "get_lora_target_module_name"
-        ):
-            name = base_model.get_lora_target_module_name(name)
-        qualified_name = ".".join(name.split(".")[-2:])
-        if qualified_name in PRESERVED_LORA_TARGET_NAMES:
-            result.add(qualified_name)
-            continue
-        parent, _, base_name = name.rpartition(".")
-        # a bare DSA leaf means the indexer's; under another parent it is that
-        # parent's own projection (DeepSeek-V4's attn.wq_b)
-        if (
-            f"indexer.{base_name}" in DSA_INDEXER_LORA_NAMES
-            and parent
-            and not parent.endswith("indexer")
-        ):
-            result.add(base_name)
-            continue
-        normalized_name = params_mapping.get(base_name, base_name)
-        result.add(normalized_name)
-        if normalized_name in ("gate_up_proj_moe", "down_proj_moe"):
-            result.add(normalized_name.removesuffix("_moe"))
-        elif routed and has_moe and normalized_name in ("gate_up_proj", "down_proj"):
-            # Routed experts carry their own target modules,
-            # so shared-expert or dense MLP targets do not wrap them.
-            result.add(f"{normalized_name}_moe")
-    return result
-
-
-def _model_has_moe(base_model: Optional[torch.nn.Module]) -> bool:
-    if base_model is None or not hasattr(base_model, "named_modules"):
-        return True
-    from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
-
-    return any(isinstance(module, FusedMoE) for _, module in base_model.named_modules())
+from sglang.srt.lora.lora_config import (  # noqa: F401
+    LORA_FUSED_MEMBER_SLOTS,
+    LORA_FUSED_MEMBERS,
+)
 
 
 def is_routed_only_fused_moe(module: torch.nn.Module) -> bool:
@@ -425,13 +328,6 @@ def is_routed_only_fused_moe(module: torch.nn.Module) -> bool:
         and not getattr(module, "is_shared_fused_moe", False)
         and not getattr(module, "num_fused_shared_experts", 0)
     )
-
-
-def _matches_routed_experts(name: str) -> bool:
-    parents = [
-        part for part in name.split(".")[:-1] if part != "*" and not part.isdigit()
-    ]
-    return not parents or parents[-1] == "experts"
 
 
 def get_stacked_multiply(
@@ -491,8 +387,6 @@ ROW_PARALLELISM_LINEAR_LORA_NAMES = [
 DSA_INDEXER_LORA_NAMES = frozenset(
     {"indexer.wq_b", "indexer.wk", "indexer.weights_proj"}
 )
-# Preserve the parent because the leaf alone names an MLP projection.
-PRESERVED_LORA_TARGET_NAMES = frozenset({"self_attn.gate_proj"})
 REPLICATED_LINEAR_LORA_NAMES = [
     "fused_qkv_a_proj_with_mqa",
     "fc1_latent_proj",
@@ -711,15 +605,13 @@ def get_lm_head_pruned_lens(
     or None if lm_head pruning is not applicable for this batch.
 
     Pruning rules:
+    - Prefill-only position readouts: one row per selected position
     - Extend without logprobs: 1 token per sequence
     - Extend with logprobs: max(extend_len - logprob_start_len, 1) per sequence
     - Decode / target_verify / draft_extend_v2: no pruning
 
-    IMPORTANT: This must stay in sync with LogitsProcessor._get_pruned_states()
-    in sglang/srt/layers/logits_processor.py, which determines how many tokens
-    per sequence are passed to lm_head. If the pruning conditions or lengths
-    there change, this function must be updated to match, otherwise the
-    lm_head LoRA will operate on incorrectly shaped inputs.
+    Match the per-sequence rows sent to lm_head by LogitsProcessor.forward()
+    and its pruning paths.
     """
     lm_head_pruning = (
         forward_batch.forward_mode.is_extend()
@@ -729,6 +621,14 @@ def get_lm_head_pruned_lens(
 
     if not lm_head_pruning:
         return None
+
+    if forward_batch.is_prefill_only:
+        if forward_batch.token_indices_to_pool is not None:
+            return [len(indices) for indices in forward_batch.token_indices_to_pool]
+        if forward_batch.multi_item_delimiter_indices is not None:
+            return [
+                len(indices) for indices in forward_batch.multi_item_delimiter_indices
+            ]
 
     if forward_batch.return_logprob:
         pruned_lens = []

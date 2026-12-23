@@ -52,6 +52,19 @@ def calculate_gain_center(
     raise ValueError(f"Unknown gain_center_type: {gain_center_type}")
 
 
+def refill_cached(cached: Optional[torch.Tensor], value: torch.Tensor) -> torch.Tensor:
+    """``value``, written into ``cached`` when it fits: captured CUDA graphs keep
+    reading the first tensor a weight reload rebuilds."""
+    if (
+        cached is None
+        or cached.shape != value.shape
+        or cached.dtype != value.dtype
+        or cached.device != value.device
+    ):
+        return value
+    return cached.copy_(value)
+
+
 class MuseSpark1xRMSNorm(nn.Module):
     def __init__(
         self,
@@ -93,18 +106,13 @@ class MuseSpark1xRMSNorm(nn.Module):
     @torch.no_grad()
     def precompute_effective_weight(self) -> None:
         if self.weight is not None and self.zero_centered_gamma:
-            value = (self.weight + self.gain_center).detach()
-            frozen = self._frozen_weight
-            if (
-                frozen is not None
-                and frozen.shape == value.shape
-                and frozen.dtype == value.dtype
-                and frozen.device == value.device
-            ):
-                # In place: fused ops and captured CUDA graphs hold this address.
-                frozen.copy_(value)
-            else:
-                object.__setattr__(self, "_frozen_weight", value)
+            object.__setattr__(
+                self,
+                "_frozen_weight",
+                refill_cached(
+                    self._frozen_weight, (self.weight + self.gain_center).detach()
+                ),
+            )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if x.numel() == 0:
@@ -141,11 +149,6 @@ class MuseSpark1xRMSNormWithInputScale(MuseSpark1xRMSNorm):
         return F.rms_norm(x, (self.hidden_size,), None, self.eps).to(dtype)
 
 
-class MuseSpark1xResidualConnection(nn.Module):
-    def forward(self, stream: torch.Tensor, branch: torch.Tensor) -> torch.Tensor:
-        return stream + branch.to(stream.dtype)
-
-
 class MuseSpark1xNormPreservingResidualConnection(nn.Module):
     """Training-compatible gated residual implemented only with torch ops."""
 
@@ -179,20 +182,11 @@ class MuseSpark1xNormPreservingResidualConnection(nn.Module):
             alpha, beta = self._coefficients(
                 self.gate.view(1, -1).float() / self.temperature
             )
-            if not isinstance(alpha, torch.Tensor):
-                alpha = torch.tensor(alpha, device=beta.device)
-            # In place: captured CUDA graphs hold the addresses of these buffers.
-            for name, value in (("_alpha", alpha), ("_beta", beta)):
-                current = getattr(self, name)
-                if (
-                    current is not None
-                    and current.shape == value.shape
-                    and current.dtype == value.dtype
-                    and current.device == value.device
-                ):
-                    current.copy_(value)
-                else:
-                    setattr(self, name, value)
+            self._alpha = refill_cached(
+                self._alpha,
+                alpha if isinstance(alpha, torch.Tensor) else torch.tensor(alpha),
+            )
+            self._beta = refill_cached(self._beta, beta)
 
     def forward(self, stream: torch.Tensor, branch: torch.Tensor) -> torch.Tensor:
         if stream.numel() == 0:

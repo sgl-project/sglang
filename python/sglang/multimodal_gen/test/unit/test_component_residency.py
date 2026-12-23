@@ -1,4 +1,5 @@
 import sys
+import weakref
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -13,6 +14,10 @@ from sglang.multimodal_gen.configs.pipeline_configs.qwen_image import (
 from sglang.multimodal_gen.runtime.loader.utils import component_residency_bytes
 from sglang.multimodal_gen.runtime.managers.memory_managers import (
     component_residency_strategies as residency_strategies,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers import (
+    host_memory_breakdown,
+    host_memory_budget,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     ComponentResidencyManager,
@@ -30,6 +35,10 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency_
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.memory_occupation_controller import (
     MemoryOccupationController,
+    _release_device_state,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.use_dtype_copies import (
+    use_dtype_copies_dtype,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.weight_snapshot import (
     weight_snapshot,
@@ -75,12 +84,29 @@ def test_component_offload_releases_preferred_component_after_request():
     strategy.finish_use.assert_called_once_with(module, use, state)
 
 
+def _expects_mapped_component_snapshot() -> bool:
+    return (
+        current_platform.is_cuda() and not current_platform.device_shares_host_memory()
+    )
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-@pytest.mark.parametrize("host_storage", ["pageable", "pinned", "mmap"])
+@pytest.mark.parametrize(
+    "host_storage,residency",
+    [
+        ("pageable", "snapshot-offload"),
+        ("pinned", "snapshot-offload"),
+        ("mmap", "snapshot-offload"),
+        ("mmap", "component-offload"),
+    ],
+)
 @pytest.mark.parametrize("prefetch", [False, True])
 def test_snapshot_offload_preserves_host_storage_and_live_buffers(
-    tmp_path, monkeypatch, host_storage, prefetch
+    tmp_path, monkeypatch, host_storage, residency, prefetch
 ):
+    if residency == "component-offload" and not current_platform.is_cuda():
+        pytest.skip("the mapped-weight snapshot in component-offload is CUDA-only")
+    monkeypatch.setattr(host_memory_budget, "host_memory_available_bytes", lambda: 0)
     module = torch.nn.Linear(16, 16, bias=False)
     if host_storage == "pinned":
         module.weight.data = module.weight.detach().pin_memory()
@@ -93,14 +119,17 @@ def test_snapshot_offload_preserves_host_storage_and_live_buffers(
     pointer = original_host.data_ptr()
     x = torch.randn(2, 16, device="cuda")
     expected = torch.nn.functional.linear(x, original_host.to("cuda"))
-    args = SimpleNamespace(residency_mode=lambda _: "snapshot-offload")
+    args = SimpleNamespace(residency_mode=lambda _: residency)
     strategy = build_component_residency_strategy("vae", module, args)
-    assert isinstance(strategy, SnapshotOffloadStrategy)
+    assert isinstance(strategy, ComponentOffloadStrategy)
     use = ComponentUse("decode", "vae")
     state = ResidencyState()
 
     original_to = torch.Tensor.to
     weight_d2h = []
+    expect_snapshot = (
+        residency == "snapshot-offload" or _expects_mapped_component_snapshot()
+    )
 
     def tracked_to(tensor, *args, **kwargs):
         device = kwargs.get("device", args[0] if args else None)
@@ -120,17 +149,142 @@ def test_snapshot_offload_preserves_host_storage_and_live_buffers(
         else:
             strategy.prepare_for_use(module, use, state)
         strategy.wait_for_use(module, use, state)
-        assert weight_snapshot(module)["weight"].data_ptr() == pointer
+        snapshot = weight_snapshot(module)
+        if expect_snapshot:
+            assert snapshot["weight"].data_ptr() == pointer
+        else:
+            assert snapshot is None
         totals = component_residency_bytes(module)
-        assert sum(totals[k] for k in ("host", "host_pinned", "host_mapped")) == 1024
+        host_bytes = sum(totals[k] for k in ("host", "host_pinned", "host_mapped"))
+        assert host_bytes == (1024 if expect_snapshot else 0)
         torch.testing.assert_close(module(x), expected, rtol=0, atol=0)
         module.counter.add_(1)
         strategy.finish_use(module, use, state)
         assert module.weight.device.type == "cpu"
-        assert module.weight.data_ptr() == pointer
+        if expect_snapshot:
+            assert module.weight.data_ptr() == pointer
+        else:
+            # Ordinary offload can return before the device-to-host copy finishes.
+            torch.cuda.synchronize()
+            torch.testing.assert_close(module.weight, original_host, rtol=0, atol=0)
         assert module.counter.item() == iteration + 1
         assert weight_snapshot(module) is None
-    assert not weight_d2h
+    assert weight_d2h == ([] if expect_snapshot else [original_host.numel()] * 3)
+
+
+@pytest.mark.parametrize("free_gib, loads", [(0.5, False), (64, True)])
+def test_component_offload_xpu_prefetch_only_when_it_fits(monkeypatch, free_gib, loads):
+    # A synchronous XPU prefetch loaded the next component beside the kept one
+    # and OOMed LongCat-Image on a 24 GiB card; it must still run when it fits.
+    monkeypatch.setattr(current_platform, "is_xpu", lambda: True)
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: False)
+    monkeypatch.setattr(
+        residency_strategies, "get_local_torch_device", lambda: torch.device("cpu")
+    )
+    monkeypatch.setattr(
+        residency_strategies, "_module_ready_on_local_device", lambda *a, **k: False
+    )
+    monkeypatch.setattr(
+        current_platform,
+        "get_available_gpu_memory",
+        lambda device_id, empty_cache: free_gib,
+    )
+    load = Mock()
+    monkeypatch.setattr(ComponentOffloadStrategy, "_load_component", load)
+    strategy = ComponentOffloadStrategy()
+    use = ComponentUse("denoise", "transformer")
+
+    fetched = strategy.prefetch_for_use(torch.nn.Linear(4, 4), use, ResidencyState())
+
+    assert fetched is loads
+    assert load.called is loads
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize(
+    "storage", ["pageable", "pinned", "mixed", "dtype", "shared", "mmap-room"]
+)
+def test_component_offload_does_not_retain_unbudgeted_host_weights(
+    tmp_path, monkeypatch, storage
+):
+    module = torch.nn.Linear(16, 16)
+    if storage in {"mixed", "dtype", "shared", "mmap-room"}:
+        checkpoint = str(tmp_path / "model.safetensors")
+        save_file(module.state_dict(), checkpoint)
+        module.load_state_dict(load_file(checkpoint), assign=True)
+    if storage == "mixed":
+        module.bias.data = module.bias.detach().clone()
+    elif storage == "pinned":
+        for parameter in module.parameters():
+            parameter.data = parameter.detach().pin_memory()
+    monkeypatch.setattr(
+        host_memory_budget,
+        "host_memory_available_bytes",
+        lambda: 32 * 1024**3 if storage == "mmap-room" else 0,
+    )
+    monkeypatch.setattr(
+        current_platform, "device_shares_host_memory", lambda: storage == "shared"
+    )
+    use = ComponentUse(
+        "decode", "vae", target_dtype=torch.bfloat16 if storage == "dtype" else None
+    )
+    strategy = ComponentOffloadStrategy()
+    expected = {name: p.detach().clone() for name, p in module.named_parameters()}
+    for _ in range(2):
+        strategy.prepare_for_use(module, use, ResidencyState())
+        assert weight_snapshot(module) is None
+        totals = component_residency_bytes(module)
+        assert totals["host"] + totals["host_pinned"] + totals["host_mapped"] == 0
+        strategy.finish_use(module, use, ResidencyState())
+        for name, parameter in module.named_parameters():
+            torch.testing.assert_close(parameter, expected[name].to(parameter.dtype))
+        if storage == "shared":
+            assert not module.weight.is_pinned()
+
+
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and current_platform.is_cuda()),
+    reason="the mapped-weight snapshot in component-offload is CUDA-only",
+)
+def test_mapped_component_reuses_snapshot_mutation_and_sleep_boundaries(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(host_memory_budget, "host_memory_available_bytes", lambda: 0)
+    module = torch.nn.Linear(4, 4, bias=False)
+    checkpoint = str(tmp_path / "model.safetensors")
+    save_file(module.state_dict(), checkpoint)
+    module.load_state_dict(load_file(checkpoint), assign=True)
+    original = module.weight.detach().clone()
+    pointer = module.weight.data_ptr()
+    strategy = ComponentOffloadStrategy()
+    use = ComponentUse("denoise", "transformer")
+    state = ResidencyState()
+    strategy.prefetch_for_use(module, use, state)
+    strategy.wait_for_use(module, use, state)
+    pipeline = SimpleNamespace(modules={"transformer": module})
+    pipeline._lora_module = LoRAPipeline._lora_module.__get__(pipeline)
+    controller = MemoryOccupationController(pipeline, rank=0, use_fsdp_inference=False)
+    expect_snapshot = _expects_mapped_component_snapshot()
+    assert (weight_snapshot(module) is not None) == expect_snapshot
+    controller._move_modules(["transformer"], "cpu")
+    if expect_snapshot:
+        assert module.weight.data_ptr() == pointer
+    torch.testing.assert_close(module.weight, original, rtol=0, atol=0)
+    strategy.prepare_for_use(module, use, state)
+    _load_weights_into_module(module, [("weight", torch.full((4, 4), 2.0))])
+    strategy.prepare_for_use(module, use, state)
+    torch.testing.assert_close(module.weight, torch.full((4, 4), 2.0, device="cuda"))
+    with LoRAPipeline._temporarily_disable_offload(
+        pipeline, target="transformer", use_module_names_only=True
+    ):
+        module.weight = torch.nn.Parameter(torch.full((4, 4), 3.0))
+    strategy.prepare_for_use(module, use, state)
+    assert weight_snapshot(module) is None
+    torch.testing.assert_close(module.weight, torch.full((4, 4), 3.0, device="cuda"))
+    strategy.finish_use(module, use, state)
+    torch.testing.assert_close(
+        load_file(checkpoint)["weight"], original, rtol=0, atol=0
+    )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -479,6 +633,49 @@ def test_request_tail_uses_dynamic_component_instance():
     strategy.finish_request.assert_called_once_with(
         module, use, manager.state, preferred=False
     )
+
+
+def test_host_memory_debug_report_runs_at_the_request_tail(monkeypatch):
+    """With SGLANG_DIFFUSION_DEBUG_HOST_MEMORY set on a device that shares host
+    memory, the request tail reports the pipeline's components; the report must
+    not fail a request whose forward already finished."""
+    pipeline = SimpleNamespace(
+        modules={"encoder": torch.nn.Linear(2, 2)},
+        _stage_name_mapping={},
+        component_residency_strategies={},
+    )
+    manager = ComponentResidencyManager(pipeline, _server_args())
+    # The report walks every live object; a proxy to a collected object is one of them.
+    referent = torch.nn.Identity()
+    dead_proxy = weakref.proxy(referent)
+    del referent
+    reports = []
+    real_report = host_memory_breakdown.log_host_memory_breakdown
+
+    def report(modules, *, label):
+        reports.append((modules, label))
+        real_report(modules, label=label)
+
+    monkeypatch.setenv("SGLANG_DIFFUSION_DEBUG_HOST_MEMORY", "1")
+    monkeypatch.setattr(current_platform, "device_shares_host_memory", lambda: True)
+    monkeypatch.setattr(
+        torch,
+        "get_device_module",
+        lambda: SimpleNamespace(is_available=lambda: True, empty_cache=lambda: None),
+    )
+    monkeypatch.setattr(host_memory_breakdown, "log_host_memory_breakdown", report)
+
+    manager.finish_request()
+    manager.finish_request()
+
+    assert reports == [
+        (pipeline.modules, "after request 1"),
+        (pipeline.modules, "after request 2"),
+    ]
+    # The per-mapping tensor count walks the same objects.
+    count, _ = host_memory_breakdown._tensor_ptrs_inside(0, 1 << 62)
+    assert count >= 1
+    del dead_proxy
 
 
 def test_strategy_cache_replaces_stale_component_instance():
@@ -891,6 +1088,160 @@ def _manager_for_stage(stage, modules):
     manager.refresh_pipeline(pipeline)
     manager.begin_request([stage], SimpleNamespace(is_warmup=False), server_args)
     return manager, server_args
+
+
+def test_declared_use_dtypes_skips_components_whose_uses_disagree():
+    """Only a dtype every use agrees on may be baked into a layerwise host store;
+    an I2V VAE encodes in fp32 and decodes in bf16, so it keeps its load dtype."""
+    stage = _Stage(
+        ComponentUse("decode", "vae", target_dtype=torch.bfloat16),
+        ComponentUse("encode", "i2v_vae", target_dtype=torch.float32),
+        ComponentUse("decode", "i2v_vae", target_dtype=torch.bfloat16),
+        ComponentUse("encode", "text_encoder"),
+    )
+    modules = {
+        name: torch.nn.Linear(2, 2) for name in ("vae", "i2v_vae", "text_encoder")
+    }
+    manager, _ = _manager_for_stage(stage, modules)
+
+    assert manager.declared_use_dtypes() == {"vae": torch.bfloat16}
+
+
+def _dtype_manager(stage, modules, residency="resident"):
+    pipeline = SimpleNamespace(
+        modules=modules,
+        _stage_name_mapping={"stage": stage},
+        component_residency_strategies={},
+    )
+    server_args = SimpleNamespace(
+        enable_layerwise_nvtx_marker=False,
+        residency_mode=lambda _: residency,
+        pin_cpu_memory=False,
+    )
+    manager = ComponentResidencyManager(pipeline, server_args)
+    manager.refresh_pipeline(pipeline)
+    return manager
+
+
+_ENCODE_FP32 = ComponentUse("encode", "vae", target_dtype=torch.float32)
+_DECODE_BF16 = ComponentUse("decode", "vae", target_dtype=torch.bfloat16)
+
+
+def test_only_components_whose_uses_disagree_keep_load_dtype():
+    stage = _Stage(
+        ComponentUse("decode", "t2v_vae", target_dtype=torch.bfloat16),
+        _ENCODE_FP32,
+        _DECODE_BF16,
+        ComponentUse("encode", "text_encoder"),
+        ComponentUse("denoise", "text_encoder", target_dtype=torch.bfloat16),
+    )
+    modules = {
+        name: torch.nn.Linear(2, 2) for name in ("t2v_vae", "vae", "text_encoder")
+    }
+    manager = _dtype_manager(stage, modules)
+
+    assert {
+        name: manager.strategy_for(name, module).keep_load_dtype
+        for name, module in modules.items()
+    } == {"t2v_vae": False, "vae": True, "text_encoder": False}
+    t2v_vae = modules["t2v_vae"]
+    manager.strategy_for("t2v_vae", t2v_vae).prepare_for_use(
+        t2v_vae, stage.uses[0], ResidencyState()
+    )
+    assert t2v_vae.weight.dtype == torch.bfloat16
+    assert use_dtype_copies_dtype(t2v_vae) is None
+
+
+@pytest.mark.parametrize(
+    "residency",
+    [
+        "resident",
+        pytest.param(
+            "component-offload",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available(), reason="requires CUDA"
+            ),
+        ),
+        pytest.param(
+            "snapshot-offload",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available(), reason="requires CUDA"
+            ),
+        ),
+    ],
+)
+def test_mixed_dtype_uses_never_round_the_load_dtype_weights(residency):
+    """An I2V VAE encodes in fp32 and decodes in bf16: no decode may round the
+    fp32 weights a later encode reads, or request 1 differs from request 2."""
+    module = torch.nn.Linear(8, 8)
+    original = {k: v.detach().clone() for k, v in module.state_dict().items()}
+    manager = _dtype_manager(
+        _Stage(_ENCODE_FP32, _DECODE_BF16), {"vae": module}, residency
+    )
+    strategy = manager.strategy_for("vae", module)
+    state = ResidencyState()
+
+    for _ in range(2):
+        for use in (_ENCODE_FP32, _DECODE_BF16):
+            strategy.prepare_for_use(module, use, state)
+            strategy.wait_for_use(module, use, state)
+            for name, tensor in module.state_dict().items():
+                expected = original[name].to(use.target_dtype)
+                assert tensor.dtype == use.target_dtype
+                torch.testing.assert_close(tensor.cpu(), expected, rtol=0, atol=0)
+            strategy.finish_use(module, use, state)
+    if residency != "resident":
+        assert module.weight.device.type == "cpu"
+        assert module.weight.dtype == torch.float32
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_component_offload_decode_holds_only_the_dtype_copies():
+    """A decode that starts while the fp32 VAE is still on the device holds only
+    its bf16 copies there, as the in-place cast did."""
+    module = torch.nn.Linear(256, 256, bias=False)
+    original = module.weight.detach().clone()
+    manager = _dtype_manager(
+        _Stage(_ENCODE_FP32, _DECODE_BF16), {"vae": module}, "component-offload"
+    )
+    strategy = manager.strategy_for("vae", module)
+    state = ResidencyState()
+    strategy.prepare_for_use(module, _ENCODE_FP32, state)
+    torch.cuda.synchronize()
+    baseline = torch.cuda.memory_allocated() - original.numel() * 4
+
+    strategy.prepare_for_use(module, _DECODE_BF16, state)
+    torch.cuda.synchronize()
+
+    assert torch.cuda.memory_allocated() - baseline == original.numel() * 2
+    assert module.weight.dtype == torch.bfloat16
+    torch.testing.assert_close(
+        module.weight.cpu(), original.to(torch.bfloat16), rtol=0, atol=0
+    )
+    strategy.finish_use(module, _DECODE_BF16, state)
+    assert module.weight.device.type == "cpu"
+    assert module.weight.dtype == torch.float32
+    torch.testing.assert_close(module.weight, original, rtol=0, atol=0)
+
+
+def test_weight_update_and_sleep_reach_the_load_dtype_weights():
+    module = torch.nn.Linear(4, 4, bias=False)
+    manager = _dtype_manager(_Stage(_ENCODE_FP32, _DECODE_BF16), {"vae": module})
+    strategy = manager.strategy_for("vae", module)
+    state = ResidencyState()
+    strategy.prepare_for_use(module, _DECODE_BF16, state)
+
+    _release_device_state(module)
+    assert use_dtype_copies_dtype(module) is None
+    assert module.weight.dtype == torch.float32
+    strategy.prepare_for_use(module, _DECODE_BF16, state)
+    # not representable in bf16, so an update written into the copy would round
+    value = 1.0 + 2**-12
+    _load_weights_into_module(module, [("weight", torch.full((4, 4), value))])
+    strategy.prepare_for_use(module, _ENCODE_FP32, state)
+
+    assert module.weight.dtype == torch.float32
+    assert torch.all(module.weight.cpu() == value)
 
 
 def _server_args_with_component_offload(component_name):

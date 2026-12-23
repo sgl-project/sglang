@@ -54,6 +54,7 @@ from sglang.srt.layers.moe.utils import (
     filter_moe_weight_param_global_expert,
     is_deepep_class_backend,
 )
+from sglang.srt.layers.qk_norm import apply_qk_norm
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import MRotaryEmbedding, get_rope
@@ -67,12 +68,7 @@ from sglang.srt.model_loader.weight_utils import (
 )
 from sglang.srt.models.qwen2_moe import Qwen2MoeMLP as Qwen3MoeMLP
 from sglang.srt.models.qwen2_moe import Qwen2MoeModel
-from sglang.srt.models.utils import (
-    apply_qk_norm,
-    create_fused_set_kv_buffer_arg,
-    enable_fused_set_kv_buffer,
-    is_non_idle_and_non_empty,
-)
+from sglang.srt.models.utils import is_non_idle_and_non_empty
 from sglang.srt.runtime_context import get_exec, get_parallel, get_stream
 from sglang.srt.true_on_policy import (
     get_on_policy_rms_norm_kwargs,
@@ -83,7 +79,6 @@ from sglang.srt.utils import (
     LazyValue,
     is_cpu,
     is_cuda,
-    is_flashinfer_available,
     is_npu,
     is_xpu,
 )
@@ -110,14 +105,13 @@ TConfig = TypeVar("TConfig", bound=PretrainedConfig)
 
 Qwen3MoeConfig = None
 
-_is_flashinfer_available = is_flashinfer_available()
 
 logger = logging.getLogger(__name__)
 _is_cuda = is_cuda()
 _is_npu = is_npu()
 
 if _is_npu:
-    from sgl_kernel_npu.norm.split_qkv_rmsnorm_rope import split_qkv_rmsnorm_rope
+    from sgl_kernel_npu.operators.norm import split_qkv_rmsnorm_rope
 
 
 def compute_yarn_parameters(
@@ -248,6 +242,7 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
         prefix: str = "",
     ):
         super().__init__()
+        self.moe_a2a_backend = get_moe_a2a_backend()
         self.tp_size = get_parallel().moe_tp_size
         self.ep_size = get_parallel().moe_ep_size
         self.layer_id = layer_id
@@ -329,9 +324,9 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
         if self._use_mega_moe:
             return self._forward_mega_moe(hidden_states, forward_batch)
         if (
-            not is_deepep_class_backend()
-            and not get_moe_a2a_backend().is_ascend_ops()
-            and not get_moe_a2a_backend().is_ascend_fuseep()
+            not self.moe_a2a_backend.is_deepep_class()
+            and not self.moe_a2a_backend.is_ascend_ops()
+            and not self.moe_a2a_backend.is_ascend_fuseep()
         ):
             return self.forward_normal(hidden_states)
         else:
@@ -576,9 +571,6 @@ class Qwen3MoeAttention(nn.Module):
             base=rope_theta,
             rope_scaling=rope_scaling,
         )
-        self.compatible_with_fused_kv_buffer = (
-            False if isinstance(self.rotary_emb, MRotaryEmbedding) else True
-        ) and not is_true_on_policy_enabled()
         self.compatible_with_fused_qk_norm_rope = not isinstance(
             self.rotary_emb, MRotaryEmbedding
         ) and self.head_dim in (64, 128, 256)
@@ -606,7 +598,6 @@ class Qwen3MoeAttention(nn.Module):
             and self.rotary_emb.rotary_dim % 2 == 0
             and _has_cpu_fused_qk_norm_rope()
         )
-        self._used_fused_qk_norm_rope_last_call = False
 
         self.attn = RadixAttention(
             self.num_heads,
@@ -616,6 +607,7 @@ class Qwen3MoeAttention(nn.Module):
             layer_id=layer_id,
             sliding_window_size=sliding_window_size,
             prefix=add_prefix("attn", prefix),
+            rotary_emb=self.rotary_emb,
         )
         if (
             _is_npu
@@ -664,7 +656,7 @@ class Qwen3MoeAttention(nn.Module):
             k_bias=getattr(self.k_norm, "bias", None),
         )
 
-        inner_state = q, k, v, forward_batch
+        inner_state = q, k, v, forward_batch, None
         return None, forward_batch, inner_state
 
     def forward_prepare_native(
@@ -675,12 +667,13 @@ class Qwen3MoeAttention(nn.Module):
     ):
         qkv, _ = self.qkv_proj(hidden_states)
 
-        q, k, v = self.apply_qk_norm_rope(qkv, positions, forward_batch)
+        q, k, v, rope_positions = self.apply_qk_norm_rope(qkv, positions, forward_batch)
 
-        inner_state = q, k, v, forward_batch
+        inner_state = q, k, v, forward_batch, rope_positions
         return None, forward_batch, inner_state
 
     def apply_qk_norm_rope(self, qkv, positions, forward_batch):
+        """Return q, k, v and the positions RoPE still needs (None once applied)."""
         use_fused = (self.use_fused_qk_norm_rope and qkv.dtype == torch.bfloat16) or (
             self.use_fused_qk_norm_rope_cpu
             and qkv.dtype in (torch.bfloat16, torch.float16)
@@ -742,7 +735,7 @@ class Qwen3MoeAttention(nn.Module):
                     self.rotary_emb.cos_sin_cache,
                     self.rotary_emb.rotary_dim,
                 )
-            self._used_fused_qk_norm_rope_last_call = True
+            rope_positions = None
         else:
             # Fallback to non-fused QK Norm & RoPE implementation
             q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
@@ -754,23 +747,8 @@ class Qwen3MoeAttention(nn.Module):
                 head_dim=self.head_dim,
                 alt_stream=self.alt_stream,
             )
-            q, k = self.rotary_emb(
-                positions,
-                q,
-                k,
-                fused_set_kv_buffer_arg=(
-                    create_fused_set_kv_buffer_arg(
-                        value=v,
-                        layer=self.attn,
-                        forward_batch=forward_batch,
-                    )
-                    if enable_fused_set_kv_buffer(forward_batch)
-                    and self.compatible_with_fused_kv_buffer
-                    else None
-                ),
-            )
-            self._used_fused_qk_norm_rope_last_call = False
-        return q, k, v
+            rope_positions = positions
+        return q, k, v, rope_positions
 
     def forward_prepare(
         self,
@@ -794,24 +772,12 @@ class Qwen3MoeAttention(nn.Module):
             )
 
     def forward_core(self, intermediate_state):
-        hidden_states, forward_batch, inner_state = intermediate_state
+        hidden_states, _, inner_state = intermediate_state
         if inner_state is None:
             return hidden_states
 
-        q, k, v, fb = inner_state
-
-        must_save_kv = self._used_fused_qk_norm_rope_last_call
-        save_kv_cache = must_save_kv or not (
-            enable_fused_set_kv_buffer(forward_batch)
-            and self.compatible_with_fused_kv_buffer
-        )
-        attn_output = self.attn(
-            q,
-            k,
-            v,
-            fb,
-            save_kv_cache=save_kv_cache,
-        )
+        q, k, v, fb, positions = inner_state
+        attn_output = self.attn(q, k, v, fb, positions=positions)
         output, _ = self.o_proj(attn_output)
         return output
 
@@ -1162,6 +1128,13 @@ class Qwen3MoeForCausalLM(nn.Module):
         self.capture_aux_hidden_states = True
         self.model.set_dflash_layers_to_capture([val + 1 for val in layer_ids])
 
+    @staticmethod
+    def _is_unused_checkpoint_weight(name: str, is_mtp: bool) -> bool:
+        return "rotary_emb.inv_freq" in name or (("mtp" in name) != is_mtp)
+
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        return self._is_unused_checkpoint_weight(name, is_mtp=False)
+
     def load_weights(
         self, weights: Iterable[Tuple[str, torch.Tensor]], is_mtp: bool = False
     ):
@@ -1185,10 +1158,9 @@ class Qwen3MoeForCausalLM(nn.Module):
         params_dict = dict(self.named_parameters())
 
         for name, loaded_weight in weights:
+            if self._is_unused_checkpoint_weight(name, is_mtp):
+                continue
             if is_mtp:
-                if "mtp" not in name:
-                    continue
-
                 if name in [
                     "mtp.fc.weight",
                     "mtp.pre_fc_norm_embedding.weight",
@@ -1197,8 +1169,6 @@ class Qwen3MoeForCausalLM(nn.Module):
                     name = name.replace("mtp.", "")
                 else:
                     name = name.replace("mtp", "model")
-            elif "mtp" in name:
-                continue
 
             layer_id = get_layer_id(name)
             if (
@@ -1211,8 +1181,6 @@ class Qwen3MoeForCausalLM(nn.Module):
             ):
                 continue
 
-            if "rotary_emb.inv_freq" in name:
-                continue
             if _is_npu and ".fa_" in name:
                 name = maybe_remap_kv_scale_name(name, params_dict)
                 if name is None:

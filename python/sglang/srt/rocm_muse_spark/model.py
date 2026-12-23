@@ -3,7 +3,8 @@
 
 BF16 checkpoints run a plain ``torch.nn.functional.linear`` expert loop on CUDA
 and a fused grouped GEMM on ROCm (``ops/muse_moe_triton.py``, or
-``ops/muse_moe_flydsl.py`` when ``MUSE_MOE_BACKEND=flydsl``).
+``ops/muse_moe_flydsl.py`` when ``MUSE_MOE_BACKEND=flydsl``, or the vendored
+``tlx.ops.moe`` in ``sglang.kernels.ops.moe.tlx`` when ``MUSE_MOE_BACKEND=tlx``).
 Serialized ModelOpt NVFP4 expert weights stay packed and are executed by the
 public FlashInfer TRT-LLM MoE kernel via the public ModelOpt quant method. Muse
 applies its post-expert norm between GEMM2 and the top-k combine, which that
@@ -39,6 +40,7 @@ from sglang.kernels.ops.gemm.bf16_tiled_small_m_gemm import (
 from sglang.kernels.ops.gemm.fp8_prefill_gemm import (
     fp8_prefill_gemm,
     fp8_prefill_gemm_applies,
+    preshuffle_weight,
     quantize_rows_fp8,
 )
 from sglang.kernels.ops.gemm.fp8w_small_m_gemm import (
@@ -49,12 +51,16 @@ from sglang.kernels.ops.gemm.fp8w_small_m_gemm import (
     quantize_weight as quantize_fp8w_weight,
 )
 from sglang.kernels.ops.gemm.router_gemm_fp32 import (
+    router_gemm_tlx,
+    router_gemm_tlx_supported,
     router_gemm_tuned,
     router_gemv_fp32,
     router_gemv_fp32_supported,
 )
 from sglang.kernels.ops.gemm.unpool_gemm_norm_residual import (
     unpool_gemm_norm_residual,
+    unpool_gemm_norm_residual_tlx,
+    unpool_gemm_norm_residual_tlx_supported,
 )
 from sglang.srt.configs.muse_spark import (
     MuseSparkTextConfig,
@@ -173,9 +179,9 @@ def _is_rocm() -> bool:
 
 def _moe_backend() -> str:
     backend = os.environ.get("MUSE_MOE_BACKEND", "auto").lower()
-    if backend not in {"auto", "native", "triton", "flydsl"}:
+    if backend not in {"auto", "native", "triton", "flydsl", "tlx"}:
         raise ValueError(
-            "MUSE_MOE_BACKEND must be one of auto, native, triton, or flydsl; "
+            "MUSE_MOE_BACKEND must be one of auto, native, triton, flydsl, or tlx; "
             f"got {backend!r}"
         )
     if backend == "auto":
@@ -183,19 +189,56 @@ def _moe_backend() -> str:
     return backend
 
 
-def _want_triton_moe() -> bool:
-    """ROCm defaults to the fused Triton expert path; CUDA stays on the PyTorch loop.
-
-    Explicit ``native``, ``triton``, and ``flydsl`` values select that backend.
-    Triton and FlyDSL are graph-capturable, so they are used for both eager and
-    captured forwards.
-    """
-    return _moe_backend() == "triton"
-
-
 def _want_fused_moe() -> bool:
-    """Grouped GEMM expert path that keeps Triton weight layouts (Triton or FlyDSL)."""
-    return _moe_backend() in {"triton", "flydsl"}
+    """Grouped GEMM expert path that keeps Triton weight layouts (Triton, FlyDSL or TLX)."""
+    return _moe_backend() in {"triton", "flydsl", "tlx"}
+
+
+@functools.cache
+def _warn_tlx_moe_fallback(reason: str) -> None:
+    logger.warning("MUSE_MOE_BACKEND=tlx: %s; using FlyDSL", reason)
+
+
+def _run_tlx_moe(
+    hidden_states: torch.Tensor,
+    topk_scores: torch.Tensor,
+    topk_ids: torch.Tensor,
+    w13: torch.Tensor,
+    w2: torch.Tensor,
+    local_expert_start: int,
+    post_expert_norm: nn.Module | None,
+    quantized: bool,
+) -> torch.Tensor | None:
+    """BF16 experts through the vendored ``tlx.ops.moe``; None (after a one-time warning) when unsupported."""
+    from sglang.kernels.ops.moe.tlx import moe_supported
+
+    weight, gain, has_norm = _post_expert_norm_args(post_expert_norm)
+    if quantized:
+        reason = "MXFP4 experts are not supported"
+    # tlx.ops.moe reads a None weight as "no post-norm", not as an unweighted norm.
+    elif has_norm and weight is None:
+        reason = "post-expert norm without a weight"
+    elif not moe_supported(hidden_states, topk_ids, w13, w2):
+        reason = f"unsupported shapes w13={tuple(w13.shape)} w2={tuple(w2.shape)}"
+    else:
+        from sglang.kernels.jit.utils.tlx_runtime import add_missing_hip_options
+        from sglang.kernels.ops.moe.tlx_moe import moe
+
+        add_missing_hip_options()
+        return moe(
+            x=hidden_states,
+            topk_weights=topk_scores,
+            topk_ids=topk_ids,
+            w13=w13,
+            w2=w2,
+            expert_start=local_expert_start,
+            post_norm_weight=weight,
+            post_norm_eps=float(post_expert_norm.eps) if has_norm else 0.0,
+            post_norm_gain=gain,
+            out=None,
+        )
+    _warn_tlx_moe_fallback(reason)
+    return None
 
 
 def _run_fused_moe(
@@ -209,7 +252,20 @@ def _run_fused_moe(
     w13_scale: torch.Tensor | None = None,
     w2_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    if _moe_backend() == "flydsl":
+    if _moe_backend() == "tlx":
+        out = _run_tlx_moe(
+            hidden_states=hidden_states,
+            topk_scores=topk_scores,
+            topk_ids=topk_ids,
+            w13=w13,
+            w2=w2,
+            local_expert_start=local_expert_start,
+            post_expert_norm=post_expert_norm,
+            quantized=w13_scale is not None or w2_scale is not None,
+        )
+        if out is not None:
+            return out
+    if _moe_backend() in {"flydsl", "tlx"}:
         from sglang.srt.rocm_muse_spark.muse_moe_flydsl import (
             muse_moe_flydsl as fused_moe,
         )
@@ -365,6 +421,9 @@ _FINALIZE_PUSH_MAX_BYTES = 1 << 20
 # weight copies through aiter's CK GEMM from each weight's own minimum width (kernels/ops/gemm/fp8_prefill_gemm);
 # the O projection's copy and the pooler / unpooler copies exist for this path only.
 _PREFILL_DENSE_FP8 = _DENSE_FP8 and envs.SGLANG_ROCM_MUSE_PREFILL_DENSE_FP8.get()
+_PREFILL_FP8_PRESHUFFLE = (
+    _PREFILL_DENSE_FP8 and envs.SGLANG_ROCM_MUSE_PREFILL_FP8_PRESHUFFLE.get()
+)
 # gfx1250 SP prefill: the BF16 dense GEMMs at the shard widths (Ulysses QKV+gate / O, pooler, unpooler) run the
 # hipBLASLt / rocBLAS solutions torch TunableOp picked for them on gfx1250; any GEMM without a row keeps the default
 # heuristic.
@@ -398,6 +457,8 @@ _EXPERT_PLACEMENT = (
     os.environ.get("SGLANG_ROCM_MUSE_EXPERT_PLACEMENT", "1") == "1"
     and envs.SGLANG_ROCM_MUSE_PREFILL_SP.get()
 )
+# gfx950 MXFP4 experts at TP = EP: the same re-placement, from the SP prefill rows and the compact A4 verify blocks.
+_GFX950_EXPERT_PLACEMENT = envs.SGLANG_ROCM_MUSE_GFX950_EXPERT_PLACEMENT.get()
 # Target verify: the attention partials' split-KV merge runs inside the output norm-gate kernel.
 _VERIFY_REDUCE_NORM_GATE = envs.SGLANG_ROCM_MUSE_VERIFY_REDUCE_NORM_GATE.get()
 # Decode-sized fp32 router as one split-K Triton GEMV (+reduce); MUSE_ROUTER_GEMV=0 restores torch.mm.
@@ -427,6 +488,10 @@ _DENSE_TILED = envs.SGLANG_ROCM_MUSE_DENSE_TILED.get()
 _DRAFT_TRITON_A16W16_GEMMS = ((24, 7168, 8192), (24, 8192, 3584))
 # Unpooler GEMM fused with the next FFN boundary's norms at decode / verify widths.
 _FUSED_UNPOOL_BOUNDARY = envs.SGLANG_ROCM_MUSE_FUSED_UNPOOL_BOUNDARY.get()
+# The fused unpooler + FFN boundary on the TLX mm and norm_residual_norm (gfx950).
+_TLX_BOUNDARY_NORM = envs.SGLANG_USE_TLX_BOUNDARY_NORM.get()
+# FP32 router logits on tlx.ops.router_gemm, ahead of the GEMV / tuned / torch paths it beats at every M.
+_TLX_ROUTER_GEMM = envs.SGLANG_USE_TLX_ROUTER_GEMM.get()
 # Device memory left for the KV pool, CUDA graphs and activations beside both MXFP4 expert layouts; below it
 # the experts keep only the a4w4 preshuffled copy. Arbitrary, not tuned.
 _A4W4_RESERVE_BYTES = 64 << 30
@@ -499,6 +564,20 @@ def _prefill_fp8_rows(forward_batch: ForwardBatch, rows: int) -> bool:
         and rows > _FP8_MAX_ROWS
         and forward_batch.forward_mode.is_extend_without_speculative()
     )
+
+
+def _stage_fp8_weight(linear):
+    """``linear.small_m_fp8_weight`` for a prefill GEMM; a pipeline stage keeps the full-width QKV / O copies in
+    the FlyDSL preshuffle layout, converted on first use (the loader makes them after ``post_load_weights``)."""
+    weight = linear.small_m_fp8_weight
+    if (
+        _PREFILL_FP8_PRESHUFFLE
+        and weight is not None
+        and len(weight) == 2
+        and get_parallel().pp_size > 1
+    ):
+        weight = linear.small_m_fp8_weight = preshuffle_weight(weight)
+    return weight
 
 
 def _dense_linear(
@@ -747,7 +826,7 @@ class MuseSpark1xAttention(nn.Module):
             kv_written = True
         else:
             qkv_fp8 = (
-                self.qkv_proj.small_m_fp8_weight
+                _stage_fp8_weight(self.qkv_proj)
                 if x_fp8 is not None or prefill_fp8
                 else None
             )
@@ -797,7 +876,7 @@ class MuseSpark1xAttention(nn.Module):
             )
         else:
             output = self._fused_o_norm_gate.forward(output, o_gate)
-        o_fp8 = self.o_proj.small_m_fp8_weight if prefill_fp8 else None
+        o_fp8 = _stage_fp8_weight(self.o_proj) if prefill_fp8 else None
         if prefill_fp8 and fp8_prefill_gemm_applies(output, o_fp8):
             xq, xs = quantize_rows_fp8(output)
             output = fp8_prefill_gemm(xq, xs, o_fp8)
@@ -1007,7 +1086,7 @@ class MuseSpark1xMxfp4Experts(nn.Module):
             return hidden_states
         if not _want_fused_moe():
             raise RuntimeError(
-                "Quark MXFP4 experts require MUSE_MOE_BACKEND=triton or flydsl"
+                "Quark MXFP4 experts require MUSE_MOE_BACKEND=triton, flydsl, or tlx"
             )
         return _run_fused_moe(
             hidden_states,
@@ -1071,6 +1150,8 @@ class MuseSpark1xMoE(nn.Module):
         # Routed rows per expert in SP prefill / verify-SP, read by expert_placement (set in post_load_weights).
         self.register_buffer("expert_load", None, persistent=False)
         self.register_buffer("expert_load_verify", None, persistent=False)
+        # [num_experts, hidden] contiguous copy of the FP32 router weight for router_gemm_tlx, made after loading.
+        self.register_buffer("router_weight_ek", None, persistent=False)
         self.pre_expert_proj = (
             nn.Linear(self.hidden_size, self.expert_hidden_size, bias=False)
             if self.expert_hidden_size != self.hidden_size
@@ -1280,6 +1361,7 @@ class MuseSpark1xMoE(nn.Module):
                 self.post_expert_norm.eps,
                 gain,
                 quantized=quantized,
+                load=self.expert_load_verify,
             )
             if skip_post_expert_proj:
                 return output
@@ -1316,6 +1398,26 @@ class MuseSpark1xMoE(nn.Module):
             return output
         return self.unpool(output, prefill_fp8=prefill_fp8)
 
+    def _router_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if self.router_weight_ek is not None and router_gemm_tlx_supported(
+            hidden_states, self.router_weight_ek
+        ):
+            return router_gemm_tlx(hidden_states, self.router_weight_ek)
+        if (
+            _USE_ROUTER_GEMV
+            and self.router_in_fp32
+            and router_gemv_fp32_supported(hidden_states, self.router.weight)
+        ):
+            # bf16 -> fp32 conversion happens inside the kernel (exact), IEEE fp32 accumulate
+            return router_gemv_fp32(hidden_states, self.router.weight)
+        if _DENSE_TUNED and self.router_in_fp32:
+            router_logits = router_gemm_tuned(hidden_states, self.router.weight)
+            if router_logits is not None:
+                _log_dense_tuned("router", hidden_states.shape[0])
+                return router_logits
+        router_input = hidden_states.float() if self.router_in_fp32 else hidden_states
+        return self.router(router_input)
+
     def route(
         self,
         hidden_states: torch.Tensor,
@@ -1348,24 +1450,7 @@ class MuseSpark1xMoE(nn.Module):
             return router_pooler.route_with_shared_pooler(
                 self, hidden_states, quant_out=quant_out, x_fp8=x_fp8
             )
-        if (
-            _USE_ROUTER_GEMV
-            and self.router_in_fp32
-            and router_gemv_fp32_supported(hidden_states, self.router.weight)
-        ):
-            # bf16 -> fp32 conversion happens inside the kernel (exact), IEEE fp32 accumulate
-            router_logits = router_gemv_fp32(hidden_states, self.router.weight)
-        else:
-            router_logits = None
-            if _DENSE_TUNED and self.router_in_fp32:
-                router_logits = router_gemm_tuned(hidden_states, self.router.weight)
-                if router_logits is not None:
-                    _log_dense_tuned("router", hidden_states.shape[0])
-            if router_logits is None:
-                router_input = (
-                    hidden_states.float() if self.router_in_fp32 else hidden_states
-                )
-                router_logits = self.router(router_input)
+        router_logits = self._router_logits(hidden_states)
         topk_scores, topk_ids = self._routing_op().forward(
             None, router_logits, self.top_k, True
         )
@@ -1475,6 +1560,7 @@ class MuseSpark1xMoE(nn.Module):
                 self.post_expert_norm.eps,
                 gain,
                 quantized=quantized,
+                load=self.expert_load_verify,
             )
         if self.nvfp4_checkpoint:
             return self.experts(
@@ -1648,6 +1734,22 @@ class MuseSpark1xDecoderLayer(nn.Module):
                 x_fp8=ffn_input_fp8,
             )
             ffn_boundary._ensure_cached_weights(torch.bfloat16)
+            if _TLX_BOUNDARY_NORM and unpool_gemm_norm_residual_tlx_supported(
+                expert_output, self.mlp.post_expert_proj.weight
+            ):
+                next_attn_input, stream = unpool_gemm_norm_residual_tlx(
+                    expert_output,
+                    self.mlp.post_expert_proj.weight,
+                    stream,
+                    ffn_boundary._cc_post_weight,
+                    ffn_boundary._cc_pre_weight,
+                    ffn_boundary._cc_alpha,
+                    ffn_boundary._cc_beta,
+                    ffn_boundary._post_norm.eps,
+                    ffn_boundary._pre_norm.eps,
+                    pre_bf16=pre_norm_dtype is torch.bfloat16,
+                )
+                return stream, next_attn_input, None
             next_attn_input, stream = unpool_gemm_norm_residual(
                 expert_output,
                 self.mlp.post_expert_proj.weight,
@@ -2423,6 +2525,10 @@ class MuseSparkTextForCausalLM(nn.Module):
         if router_pooler.JOINT_ROUTER_POOLER:
             for moe in moe_layers:
                 router_pooler.prepare_joint_router_pooler(moe)
+        if _TLX_ROUTER_GEMM:
+            for moe in moe_layers:
+                if moe.router_in_fp32:
+                    moe.router_weight_ek = moe.router.weight.data.t().contiguous()
         if mxfp4_moe.GFX1250_A8W4:
             for moe in moe_layers:
                 if isinstance(moe.experts, MuseSpark1xMxfp4Experts):
@@ -2451,6 +2557,31 @@ class MuseSparkTextForCausalLM(nn.Module):
             keep_native = bool(experts) and _a4w4_keeps_native(experts)
             for module in experts:
                 mxfp4_moe.prepare_a4w4_weights(module, keep_native=keep_native)
+            if _GFX950_EXPERT_PLACEMENT:
+                placed = [
+                    moe
+                    for moe in moe_layers
+                    if moe.mxfp4_checkpoint
+                    and moe.ep_size > 1
+                    and moe.tp_size == moe.ep_size
+                ]
+                for moe in placed:
+                    moe.expert_load = torch.zeros(
+                        moe.num_experts,
+                        dtype=torch.int32,
+                        device=moe.expert_bias.device,
+                    )
+                    moe.expert_load_verify = torch.zeros_like(moe.expert_load)
+                if placed:
+                    self.expert_placement = ExpertPlacement(
+                        placed,
+                        verify_blocks=True,
+                        min_verify_rows=envs.SGLANG_ROCM_MUSE_GFX950_EXPERT_PLACEMENT_VERIFY_ROWS.get(),
+                    )
+                    logger.info(
+                        "Muse MXFP4 experts: gfx950 expert placement on (%d layers)",
+                        len(placed),
+                    )
         if _DENSE_TILED:
             for moe in moe_layers:
                 for proj in (moe.pre_expert_proj, moe.post_expert_proj):
@@ -2464,6 +2595,13 @@ class MuseSparkTextForCausalLM(nn.Module):
         if _PREFILL_DENSE_FP8:
             for moe in moe_layers:
                 _prepare_prefill_fp8_projections(moe)
+                if get_parallel().pp_size > 1 and _PREFILL_FP8_PRESHUFFLE:
+                    # The pooler's copy can be the joint router / pooler kernel's, which stays as it is.
+                    for proj in (moe.pre_expert_proj, moe.post_expert_proj):
+                        if proj is not None and proj.small_m_fp8_weight is not None:
+                            proj.small_m_fp8_weight = preshuffle_weight(
+                                proj.small_m_fp8_weight
+                            )
         for layer in self.model.layers:
             for residual in (
                 layer.post_attention_residual_gate,

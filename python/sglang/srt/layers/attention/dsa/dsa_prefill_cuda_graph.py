@@ -112,13 +112,13 @@ def pcg_dsa_indexer_prefill_split(
             num_tokens=extend_num_tokens,
         )
         _, raw_topk = indexer._get_topk_ragged(
-            False,
             forward_batch,
             layer_id,
             q_fp8,
             weights,
             metadata,
             topk_result,
+            x=x,
         )
         maybe_capture_indexer_topk(layer_id, raw_topk)
         return
@@ -138,13 +138,13 @@ def pcg_dsa_indexer_prefill_split(
             enable_dual_stream=False,
         )
         _, raw_topk = indexer._get_topk_ragged(
-            False,
             forward_batch,
             layer_id,
             q_fp8,
             weights,
             metadata,
             topk_result,
+            x=x,
         )
         maybe_capture_indexer_topk(layer_id, raw_topk)
         return
@@ -206,13 +206,13 @@ def pcg_dsa_indexer_prefill_split(
     if not return_indices:
         return
     _, raw_topk = indexer._get_topk_ragged(
-        False,
         forward_batch,
         layer_id,
         q_fp8 if in_cp else q_fp8[:extend_num_tokens],
         weights,
         metadata,
         topk_result,
+        x=x,
     )
     maybe_capture_indexer_topk(layer_id, raw_topk)
     if is_interleave_extend(forward_batch):

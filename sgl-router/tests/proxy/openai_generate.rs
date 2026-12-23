@@ -13,7 +13,7 @@ use sgl_router::state::kv_events::HashTree;
 use std::time::Duration;
 use tower::ServiceExt;
 
-use crate::common::cache_aware_fixture::{openai_router, radix_router, MODEL};
+use crate::common::cache_aware_fixture::{openai_router, radix_router, radix_router_with, MODEL};
 use crate::common::mock_worker::MockWorker;
 use crate::common::streaming::{collect_body, parse_sse_data};
 
@@ -129,6 +129,30 @@ async fn completions_go_to_the_engine_route_when_unsupported() {
     let mut sent = engine.captured_json().await;
     sent.as_object_mut().unwrap().remove("rid"); // for abort-on-disconnect, as chat
     assert_eq!(sent, request);
+}
+
+#[tokio::test]
+async fn strict_lowering_returns_before_dispatch_and_still_serves_supported_requests() {
+    let engine = MockWorker::start(vec![]).await;
+    let workers = [(&engine, WorkerMode::Plain)];
+    let request = json!({"model": MODEL, "prompt": "hi"});
+    let starting = radix_router_with(&workers, HashTree::new(), None, true);
+    let (status, body) = complete(&starting, request.clone()).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let error: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(error["error"]["code"], "openai_lowering_failed");
+    assert!(engine.captured.lock().unwrap().last_body.is_none());
+
+    let ready = radix_router_with(&workers, HashTree::new(), Some(Default::default()), true);
+    let unsupported = json!({"model": MODEL, "prompt": "hi", "return_hidden_states": true});
+    let (status, body) = complete(&ready, unsupported).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let error: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(error["error"]["code"], "openai_lowering_failed");
+    assert!(engine.captured.lock().unwrap().last_body.is_none());
+
+    assert_eq!(complete(&ready, request).await.0, StatusCode::OK);
+    assert!(engine.captured_json().await["sampling_params"].is_object());
 }
 
 #[tokio::test]

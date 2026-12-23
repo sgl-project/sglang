@@ -19,8 +19,7 @@ def _lora_wraps_experts(server_args: Any) -> bool:
     """Whether LoRA wraps the routed experts: LoRAManager wraps FusedMoE when its
     targets hold both gate_up_proj and down_proj ("all" holds every module)."""
     from sglang.srt.arg_groups.lora_hook import parse_lora_paths
-    from sglang.srt.lora.lora_config import LoRAConfig
-    from sglang.srt.lora.utils import get_normalized_target_modules
+    from sglang.srt.lora.lora_config import LoRAConfig, get_normalized_target_modules
 
     cfg = resolving_view(server_args)
     if not (cfg.enable_lora or (cfg.enable_lora is None and cfg.lora_paths)):

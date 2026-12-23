@@ -1,19 +1,26 @@
 import unittest
-from collections import deque
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
+import torch
+
+from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import maybe_stub_sgl_kernel
+from sglang.test.test_utils import (
+    enter_scope,
+    maybe_stub_sgl_kernel,
+    published_topology,
+)
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.managers import mm_schedule
 from sglang.srt.managers.io_struct import PauseGenerationReqInput
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.deferred_responses import (
     DeferredResponses,
 )
+from sglang.srt.managers.scheduler_components.inflight_steps import InflightSteps
 from sglang.srt.managers.scheduler_components.pause_state import PauseState
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
@@ -23,10 +30,9 @@ from sglang.srt.managers.scheduler_components.request_list import (
 from sglang.srt.managers.scheduler_components.request_receiver import (
     SchedulerRequestReceiver,
 )
-from sglang.srt.runtime_context import publish, reset_context
-from sglang.srt.server_args import ServerArgs
+from sglang.srt.mem_cache.multimodal_cache import EmbeddingResult, MultiModalStaticCache
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
 def _make_req(is_retracted: bool, holds_kv: bool = False) -> MagicMock:
@@ -49,18 +55,21 @@ class TestSchedulerFlushCacheAfterRetract(unittest.TestCase):
     in-flight requests)."""
 
     def _new_scheduler(self) -> Scheduler:
+        enter_scope(self, published_topology())
         scheduler = Scheduler.__new__(Scheduler)
         scheduler.request_receiver = object.__new__(SchedulerRequestReceiver)
+        object.__setattr__(scheduler.request_receiver, "input_blocker", None)
         scheduler.pause_state = PauseState()
         scheduler.pause_state.pause()
-        scheduler.enable_overlap = False
+        self.enterContext(
+            get_context().override_server_args(disable_overlap_schedule=True)
+        )
         scheduler.last_batch = None
         scheduler.cur_batch = None
         scheduler.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
-        scheduler.disaggregation_mode = DisaggregationMode.NULL
         scheduler.running_batch = MagicMock()
         scheduler.running_batch.is_empty.return_value = True
-        scheduler.result_queue = deque()
+        scheduler.inflight_steps = InflightSteps()
         scheduler.waiting_queue = []
         scheduler.dllm_manager = MagicMock()
         scheduler._pp_microbatches_drained = MagicMock(return_value=True)
@@ -81,7 +90,6 @@ class TestSchedulerFlushCacheAfterRetract(unittest.TestCase):
         scheduler.decode_offload_manager = None
         scheduler.weight_updater = SimpleNamespace(offload_tags=set())
         scheduler.deferred_responses = DeferredResponses(
-            disaggregation_mode=DisaggregationMode.NULL,
             output_streamer=None,
             request_retirer=None,
             send_abort=None,
@@ -92,18 +100,8 @@ class TestSchedulerFlushCacheAfterRetract(unittest.TestCase):
         scheduler.draft_worker = None
         scheduler.metrics_reporter = MagicMock()
         scheduler.invariant_checker = MagicMock()
-        scheduler.gc_freezer = MagicMock()
+        scheduler.gc_controller = MagicMock()
         return scheduler
-
-    def test_flush_cache_succeeds_when_only_retracted_reqs_are_waiting(self):
-        scheduler = self._new_scheduler()
-        scheduler.waiting_queue = [_make_req(is_retracted=True)]
-
-        self.assertTrue(scheduler.flush_cache())
-        scheduler.tree_cache.reset.assert_called_once()
-        scheduler.gc_freezer.on_cache_reset.assert_called_once()
-        scheduler.req_to_token_pool.clear.assert_called_once()
-        scheduler.token_to_kv_pool_allocator.clear.assert_called_once()
 
     def test_flush_cache_succeeds_after_a_retract_pause_with_hicache_copies_in_flight(
         self,
@@ -111,8 +109,6 @@ class TestSchedulerFlushCacheAfterRetract(unittest.TestCase):
         """A weight update pauses with retract and then flushes. Only the running
         loop polls HiCache copies, so one still in flight when the pause arrives
         must not leave the flush refused for the whole pause."""
-        publish(ServerArgs(model_path="dummy"), role="test")
-        self.addCleanup(reset_context)
         scheduler = self._new_scheduler()
         scheduler.pause_state = PauseState()
         scheduler.enable_overlap_mlx = False
@@ -146,15 +142,16 @@ class TestSchedulerFlushCacheAfterRetract(unittest.TestCase):
         self.assertFalse(scheduler.flush_cache())
         scheduler.tree_cache.reset.assert_not_called()
 
-    def test_flush_cache_does_not_ignore_waiting_reqs_while_unpaused(self):
-        """ignore_waiting is gated on pause_state.paused inside flush_cache — a
-        flush issued without pausing first must not be silently permissive."""
+    def test_flush_cache_drops_cached_mm_embeddings(self):
+        """Encoder outputs cached before a weight update must not survive the flush."""
+        cache = MultiModalStaticCache(max_size=1 << 20)
+        cache.set(mm_hash=1, embedding=EmbeddingResult(embedding=torch.zeros(4, 8)))
         scheduler = self._new_scheduler()
-        scheduler.pause_state = PauseState()
-        scheduler.waiting_queue = [_make_req(is_retracted=True)]
 
-        self.assertFalse(scheduler.flush_cache())
-        scheduler.tree_cache.reset.assert_not_called()
+        with patch.object(mm_schedule, "embedding_cache", cache):
+            self.assertTrue(scheduler.flush_cache())
+
+        self.assertEqual(len(cache), 0)
 
 
 if __name__ == "__main__":

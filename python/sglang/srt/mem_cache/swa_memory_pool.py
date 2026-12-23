@@ -183,6 +183,10 @@ class SWAKVPool(BaseSWAKVPool):
             + self.swa_kv_pool.post_capture_backed_bytes
         )
 
+    def ensure_backed_tokens(self, num_tokens: int) -> None:
+        self.full_kv_pool.ensure_backed_tokens(num_tokens)
+        self.swa_kv_pool.ensure_backed_tokens(num_tokens)
+
     def finalize_backing(self, config) -> None:
         """Back both sub-pools to their post-capture final sizes and record them."""
         self.full_kv_pool._finalize_backing_tokens(config.full_max_total_num_tokens)
@@ -244,9 +248,6 @@ class SWAKVPool(BaseSWAKVPool):
     def get_kv_scale_buf_infos(self):
         return self.full_kv_pool.get_kv_scale_buf_infos()
 
-    def get_swa_kv_scale_buf_infos(self):
-        return self.swa_kv_pool.get_kv_scale_buf_infos()
-
     def get_state_buf_infos(self):
         swa_kv_data_ptrs, swa_kv_data_lens, swa_kv_item_lens = (
             self.swa_kv_pool.get_contiguous_buf_infos()
@@ -275,8 +276,10 @@ class SWAKVPool(BaseSWAKVPool):
         # asking a pool for "the" v_head_dim wants the full-attention geometry.
         # A window-only pool (a sliding-window MTP depth) has no full side;
         # its swa side is the only geometry there is.
+        # `start_layer`, not 0, so pipeline parallelism (start_layer > 0) works,
+        # and because layer 0 need not be a full-attention layer.
         lead = self.full_kv_pool if self.full_layer_nums > 0 else self.swa_kv_pool
-        return lead.get_v_head_dim()
+        return lead.get_value_buffer(lead.start_layer).shape[-1]
 
     def get_kv_buffer(self, layer_id: int):
         self._wait_for_layer(layer_id)

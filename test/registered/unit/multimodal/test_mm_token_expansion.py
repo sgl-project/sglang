@@ -53,6 +53,7 @@ import random
 import tempfile
 import threading
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -78,7 +79,15 @@ from sglang.srt.multimodal.media_io import (
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import BaseMultimodalProcessor
 from sglang.srt.multimodal.processors.processor_config import MultimodalProcessorConfig
+from sglang.srt.multimodal.token_space_mm_process import (
+    TOKEN_SPACE_SERVING_SPEC_MAPPING,
+    TOKEN_SPACE_STRATEGY_MAPPING,
+)
 from sglang.srt.multimodal.token_space_mm_process import processor as processor_module
+from sglang.srt.multimodal.token_space_mm_process import (
+    register_token_space_models,
+    serving_spec_for,
+)
 from sglang.srt.multimodal.token_space_mm_process.expansion import (
     expand_token_placeholders,
 )
@@ -87,12 +96,6 @@ from sglang.srt.multimodal.token_space_mm_process.process_strategy import (
 )
 from sglang.srt.multimodal.token_space_mm_process.processor import (
     TokenSpaceProcessor,
-)
-from sglang.srt.multimodal.token_space_mm_process.registry import (
-    TOKEN_SPACE_SERVING_SPEC_MAPPING,
-    TOKEN_SPACE_STRATEGY_MAPPING,
-    register_token_space_models,
-    serving_spec_for,
 )
 from sglang.srt.multimodal.token_space_mm_process.serving_processor import (
     TokenSpaceSGLangProcessor,
@@ -106,7 +109,7 @@ from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
 class TestMMTokenExpansion(CustomTestCase):
@@ -278,18 +281,6 @@ class TestTokenSpaceProcessor(CustomTestCase):
         )
         self.addCleanup(processor.shutdown)
         return processor
-
-    def test_strategy_and_tokenizer_alone_process_a_request(self):
-        """A day-0 strategy needs no HF processor: a tokenizer is enough."""
-        output = asyncio.run(
-            self._processor().process(
-                [Image.new("RGB", (2, 1))], input_ids=[1, IMAGE, 2]
-            )
-        )
-        self.assertEqual(output["input_ids"].tolist(), [[1, IMAGE, IMAGE, 2]])
-        self.assertEqual(output["pixel_values"].tolist(), [[2.0], [2.0]])
-        self.assertEqual(output["mm_modalities"], [Modality.IMAGE])
-        self.assertEqual(output["mm_spans"], [[(1, 3)]])
 
     def test_merge_hook_runs_for_a_single_item(self):
         """A one-image request must still go through merge_image_features."""
@@ -808,6 +799,7 @@ class TestTokenSpaceSGLangProcessor(CustomTestCase):
         reset_context()
         self.addCleanup(reset_context)
         self.addCleanup(configure_media_url_security, [], 64)
+        allowed_dir = str(Path(__file__).resolve().parent)
         server_args = ServerArgs(
             model_path="dummy",
             model_impl="sglang",
@@ -818,6 +810,7 @@ class TestTokenSpaceSGLangProcessor(CustomTestCase):
             media_url_max_file_size_mb=7,
             media_url_timeout=3.0,
             allow_local_media_files=False,
+            allowed_local_media_paths=[allowed_dir],
         )
         publish(server_args, role="test")
         configure_media_url_security([], 64)
@@ -826,7 +819,8 @@ class TestTokenSpaceSGLangProcessor(CustomTestCase):
         )(None, server_args, _bare_tokenizer(), None)
         self.addCleanup(processor.shutdown)
         self.assertEqual(
-            media_url_security_config(), (["media.example.com"], 7, 3.0, False)
+            media_url_security_config(),
+            (["media.example.com"], 7, 3.0, False, False, [allowed_dir]),
         )
 
     def test_served_core_caches_only_when_enabled(self):

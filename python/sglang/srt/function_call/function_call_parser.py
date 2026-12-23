@@ -1,6 +1,6 @@
 import inspect
 import logging
-from typing import Dict, List, Literal, Optional, Set, Tuple, Type, Union
+from typing import Dict, List, Literal, Optional, Sequence, Set, Tuple, Type, Union
 
 from sglang.srt.arg_groups.choices import removed_choice_message
 from sglang.srt.entrypoints.openai.protocol import (
@@ -27,6 +27,7 @@ from sglang.srt.function_call.ergo_detector import ErgoDetector
 from sglang.srt.function_call.ernie55_detector import Ernie5_5Detector
 from sglang.srt.function_call.gemma4_detector import Gemma4Detector
 from sglang.srt.function_call.gigachat3_detector import GigaChat3Detector
+from sglang.srt.function_call.gigachat4_detector import GigaChat4Detector
 from sglang.srt.function_call.gigachat35_detector import GigaChat35Detector
 from sglang.srt.function_call.glm4_moe_detector import (
     Glm4MoeDetector,
@@ -38,6 +39,7 @@ from sglang.srt.function_call.gpt_oss_detector import GptOssDetector
 from sglang.srt.function_call.granite_toolcall_detector import GraniteToolCallDetector
 from sglang.srt.function_call.hermes_detector import HermesDetector
 from sglang.srt.function_call.hunyuan_detector import HunyuanDetector
+from sglang.srt.function_call.inkling2_detector import Inkling2Detector
 from sglang.srt.function_call.inkling_detector import InklingDetector
 from sglang.srt.function_call.internlm_detector import InternlmDetector
 from sglang.srt.function_call.iquest_q1_detector import IQuestQ1Detector
@@ -59,6 +61,7 @@ from sglang.srt.function_call.muse_glimmer_detector import MuseGlimmerDetector
 from sglang.srt.function_call.poolside_v1_detector import PoolsideV1Detector
 from sglang.srt.function_call.pythonic_detector import PythonicDetector
 from sglang.srt.function_call.qwen3_coder_detector import Qwen3CoderDetector
+from sglang.srt.function_call.qwen4_detector import Qwen4Detector
 from sglang.srt.function_call.qwen25_detector import Qwen25Detector
 from sglang.srt.function_call.spark25_detector import Spark25Detector
 from sglang.srt.function_call.step3_detector import Step3Detector
@@ -68,6 +71,7 @@ from sglang.srt.function_call.utils import (
     get_json_schema_constraint,
 )
 from sglang.srt.function_call.xing4_0_detector import Xing4_0Detector
+from sglang.srt.function_call.zyphra_xml_detector import ZyphraXmlDetector
 from sglang.srt.parser.response_template import ResponseTemplateToolDetector
 
 logger = logging.getLogger(__name__)
@@ -114,9 +118,11 @@ class FunctionCallParser:
         "pythonic": PythonicDetector,
         "qwen": Qwen25Detector,
         "qwen3_coder": Qwen3CoderDetector,
+        "qwen4": Qwen4Detector,
         "spark25": Spark25Detector,
         "step3": Step3Detector,
         "step3p5": Qwen3CoderDetector,
+        "step5": Qwen3CoderDetector,
         "xing4_0": Xing4_0Detector,
         "minimax-m2": MinimaxM2Detector,
         "minimax-m3": MinimaxM3Detector,
@@ -127,10 +133,13 @@ class FunctionCallParser:
         "hunyuan": HunyuanDetector,
         "gigachat3": GigaChat3Detector,
         "gigachat35": GigaChat35Detector,
+        "gigachat4": GigaChat4Detector,
         "gemma4": Gemma4Detector,
         "inkling": InklingDetector,
+        "inkling2": Inkling2Detector,
         "iquest_q1": IQuestQ1Detector,
         "response_template": ResponseTemplateToolDetector,
+        "zyphra_xml": ZyphraXmlDetector,
     }
 
     def __init__(
@@ -236,7 +245,12 @@ class FunctionCallParser:
             return full_text, []
 
     def parse_stream_segments(
-        self, chunk_text: str
+        self,
+        chunk_text: str,
+        *,
+        finished: bool = False,
+        finish_reason: Optional[dict] = None,
+        stop_token_ids: Optional[Sequence[int]] = None,
     ) -> list[Tuple[str, list[ToolCallItem]]]:
         """Parse a streamed chunk into (normal_text, calls) segments.
 
@@ -245,10 +259,14 @@ class FunctionCallParser:
         """
         if not self.tools and not self.detector.parses_without_tools():
             return [(chunk_text, [])]
-        return [
-            (result.normal_text, result.calls)
-            for result in self.detector.parse_streaming_segments(chunk_text, self.tools)
-        ]
+        results = self.detector.parse_streaming_segments(chunk_text, self.tools)
+        if finished:
+            results.extend(self.detector.finish_streaming_segments(self.tools))
+            if finish_reason is not None:
+                self.raise_for_unparsed_call(
+                    finish_reason, stop_token_ids=stop_token_ids
+                )
+        return [(result.normal_text, result.calls) for result in results]
 
     def parse_stream_chunk(self, chunk_text: str) -> Tuple[str, list[ToolCallItem]]:
         """
@@ -281,6 +299,32 @@ class FunctionCallParser:
             return "", []
         sp_result = self.detector.finish(self.tools)
         return sp_result.normal_text, sp_result.calls
+
+    def raise_for_unparsed_call(
+        self,
+        finish_reason: Optional[dict],
+        stop_token_ids: Optional[Sequence[int]] = None,
+    ) -> None:
+        """Raise the ToolCallParseError the detector recorded for a call it
+        dropped, when the model ended the turn itself.
+
+        A response cut by the token limit, an abort, a stop string, or a
+        caller stop token id may end inside a call; its finish reason already
+        says so.
+        """
+        error = getattr(self.detector, "parse_error", None)
+        if (
+            error is None
+            or not isinstance(finish_reason, dict)
+            or finish_reason.get("type") != "stop"
+        ):
+            return
+        matched = finish_reason.get("matched")
+        if isinstance(matched, str):
+            return
+        if stop_token_ids and isinstance(matched, int) and matched in stop_token_ids:
+            return
+        raise error
 
     def get_legacy_structural_tag(
         self, at_least_one: bool = False

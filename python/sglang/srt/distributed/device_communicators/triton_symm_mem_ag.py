@@ -19,6 +19,7 @@ import triton.language as tl
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import (
     get_parallel,
+    get_platform,
     get_schedule,
     get_spec,
 )
@@ -355,7 +356,8 @@ def create_state(
 
 def _launch_config(local_numel: int):
     assert local_numel % _NUMEL_PER_THREAD == 0
-    return _MIN_BLOCKS, _BLOCK_THREADS, _BLOCK_THREADS // 32, _NUMEL_PER_THREAD
+    blocks = min(_MAX_BLOCKS, max(_MIN_BLOCKS, local_numel >> 17))
+    return blocks, _BLOCK_THREADS, _BLOCK_THREADS // 32, _NUMEL_PER_THREAD
 
 
 def all_gather_inner(
@@ -470,8 +472,15 @@ class MultimemAllGatherer:
         if envs.SGLANG_DISABLE_MULTIMEM_AG.get():
             enabled = False
         # None => always NCCL; _UNINIT => build on first eager call.
-        # gfx950 has no multicast; the build's symm-mem rendezvous hung MI355X start.
-        self._state = self._UNINIT if enabled and not is_gfx95_supported() else None
+        if not get_platform().is_cuda:
+            # Multimem symmetric-memory all-gather is an NVLink/CUDA feature;
+            # other platforms (e.g. NPU) always take the standard gather path.
+            self._state = None
+        elif is_gfx95_supported():
+            # gfx950 has no multicast; the build's symm-mem rendezvous hung MI355X start.
+            self._state = None
+        else:
+            self._state = self._UNINIT if enabled else None
 
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         state = self._state
@@ -501,6 +510,21 @@ class MultimemAllGatherer:
 
         return tensor_model_parallel_all_gather(x, dim=-1)
 
+    @property
+    def prebuild_pending(self) -> bool:
+        return self._state is self._UNINIT
+
+    def prebuild(self, *, hidden_size: int, dtype: torch.dtype) -> bool:
+        """Build the bf16 state outside graph capture; True when built.
+        Other dtypes disable it, as ``_build`` does."""
+        if self._state is not self._UNINIT:
+            return False
+        if dtype != torch.bfloat16:
+            self._state = None
+            return False
+        self._state = self._create_state(hidden_size=hidden_size)
+        return self._state is not None
+
     @staticmethod
     def _tp_group_spans_nodes(tp_group) -> bool:
         """Whether the TP group spans nodes outside one NVLink clique."""
@@ -529,7 +553,10 @@ class MultimemAllGatherer:
         if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
             # Can't allocate under capture; retry later.
             return self._UNINIT
-        if x.shape[-1] % _NUMEL_PER_THREAD != 0:
+        return self._create_state(hidden_size=x.shape[-1])
+
+    def _create_state(self, *, hidden_size: int):
+        if hidden_size % _NUMEL_PER_THREAD != 0:
             return None
         from sglang.srt.distributed.parallel_state import get_tp_group
 
@@ -547,7 +574,7 @@ class MultimemAllGatherer:
                 group=tp_group.device_group,
                 rank_in_group=tp_group.rank_in_group,
                 max_tokens=self._max_tokens,
-                hidden_size=x.shape[-1] * tp_group.world_size,
+                hidden_size=hidden_size * tp_group.world_size,
             )
             if state.symm_mem_hdl.multicast_ptr == 0:
                 # No multicast for this world size / arch; multimem.st would
