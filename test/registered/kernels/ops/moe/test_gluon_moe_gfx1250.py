@@ -30,6 +30,7 @@ _LIMIT = 7.0
 # block_m follows n_gates // num_experts: 16, 16, 16, 32, 64 and 128.
 _NUM_TOKENS = (1, 5, 33, 130, 250, 600)
 _NUM_PADDED = 3
+_PADDED_INTERMEDIATE = 2944
 
 
 def _gfx1250_ready() -> bool:
@@ -70,7 +71,25 @@ def _weights():
     return w13, w13_scale, b13, w2, w2_scale, b2
 
 
-def _backend(ep_rank: int):
+def _aiter_padded(w13: torch.Tensor, w2: torch.Tensor):
+    # AITER zero-pads w13 rows (2 * 2880 -> 5888) and w2 columns (2880 -> 2944);
+    # float8 has no F.pad, so copy into zeros. The bias keeps its 5760 width.
+    padded_w13 = torch.zeros(
+        w13.shape[0],
+        2 * _PADDED_INTERMEDIATE,
+        w13.shape[2],
+        dtype=w13.dtype,
+        device=w13.device,
+    )
+    padded_w13[:, : w13.shape[1]] = w13
+    padded_w2 = torch.zeros(
+        w2.shape[0], w2.shape[1], _PADDED_INTERMEDIATE, dtype=w2.dtype, device=w2.device
+    )
+    padded_w2[:, :, : w2.shape[2]] = w2
+    return padded_w13, padded_w2
+
+
+def _backend(ep_rank: int, *, padded: bool = False):
     from sglang.srt.layers.moe.fused_moe_triton.aiter_mxfp4_w4a8_moe import (
         _import_aiter_w4a8,
     )
@@ -78,11 +97,14 @@ def _backend(ep_rank: int):
 
     w13, w13_scale, b13, w2, w2_scale, b2 = _weights()
     local = slice(ep_rank * _LOCAL_EXPERTS, (ep_rank + 1) * _LOCAL_EXPERTS)
+    local_w13, local_w2 = w13[local], w2[local]
+    if padded:
+        local_w13, local_w2 = _aiter_padded(local_w13, local_w2)
     backend = GptOssFp8GluonMoeBackend()
     backend.layer = types.SimpleNamespace(layer_id=1)
     backend.experts = types.SimpleNamespace(
-        w13_weight=w13[local],
-        w2_weight=w2[local],
+        w13_weight=local_w13,
+        w2_weight=local_w2,
         w13_weight_scale=w13_scale[local],
         w2_weight_scale=w2_scale[local],
         w13_weight_bias=b13[local],
@@ -158,6 +180,16 @@ class TestGluonMoeGfx1250(CustomTestCase):
                 with self.subTest(ep_rank=ep_rank, num_tokens=num_tokens):
                     self._check(backend, ep_rank, num_tokens)
 
+    def test_aiter_padded_layout_matches_reference(self):
+        """With AITER padding on (w13 rows 5888, w2 columns 2944, bias 5760) the
+        backend must give the same result as the unpadded reference."""
+        for ep_rank in range(_EP_SIZE):
+            backend = _backend(ep_rank, padded=True)
+            self.assertEqual(backend.intermediate_size, _PADDED_INTERMEDIATE)
+            for num_tokens in (5, 250):
+                with self.subTest(ep_rank=ep_rank, num_tokens=num_tokens):
+                    self._check(backend, ep_rank, num_tokens)
+
     def _check(self, backend, ep_rank, num_tokens):
         name = f"ep_rank{ep_rank}_m{num_tokens}"
         num_valid = (
@@ -168,6 +200,8 @@ class TestGluonMoeGfx1250(CustomTestCase):
             torch.bfloat16
         )
         topk_weights, topk_ids = _routing(num_tokens, ep_rank)
+        # TopK writes -1 into the ids of padded rows.
+        topk_ids[num_valid:] = -1
 
         output = backend._run_experts(
             hidden_states=x,

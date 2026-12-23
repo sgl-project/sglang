@@ -28,14 +28,34 @@ def _is_per_tensor_fp8(quant_method) -> bool:
     )
 
 
-def validate_gluon_quant_method(layer, quant_method) -> None:
-    """Accept only the per-tensor FP8 expert ABI consumed by this backend."""
+def _expert_contract_gaps(experts) -> list[str]:
+    runner_config = experts.moe_runner_config
+    checks = {
+        "gated SwiGLU with alpha and clamp limit": runner_config.is_gated
+        and runner_config.gemm1_alpha is not None
+        and runner_config.gemm1_clamp_limit is not None,
+        "interleaved gate/up": runner_config.gate_up_interleaved,
+        "router weight applied after the experts": not runner_config.apply_router_weight_on_input,
+        "expert biases": experts.with_bias,
+    }
+    return [name for name, valid in checks.items() if not valid]
 
+
+def validate_gluon_quant_method(layer, quant_method) -> None:
+    """Accept only the GPT-OSS per-tensor FP8 expert ABI consumed by this backend."""
+
+    gaps = _expert_contract_gaps(layer)
+    if gaps:
+        raise ValueError(
+            "--moe-runner-backend gluon with FP8 experts is implemented only for "
+            "GPT-OSS; this MoE layer does not match its expert contract: "
+            + ", ".join(gaps)
+        )
     if not _is_per_tensor_fp8(quant_method):
         raise ValueError(
             "--moe-runner-backend gluon supports only per-tensor FP8 experts "
             "(--quantization fp8) for GPT-OSS; block, MXFP8 and FP4 experts "
-            "are not supported."
+            f"are not supported (got {type(quant_method).__name__})."
         )
 
 
@@ -111,12 +131,6 @@ class GptOssFp8GluonMoeBackend(GluonMoeBackend):
             # Exact type: DeepEPMoE subclasses FusedMoE with an A2A forward contract.
             "FusedMoE experts": type(experts) is FusedMoE,
             "per-tensor FP8 experts": _is_per_tensor_fp8(experts.quant_method),
-            "gated SwiGLU with alpha and clamp limit": runner_config.is_gated
-            and runner_config.gemm1_alpha is not None
-            and runner_config.gemm1_clamp_limit is not None,
-            "interleaved gate/up": runner_config.gate_up_interleaved,
-            "router weight applied after the experts": not runner_config.apply_router_weight_on_input,
-            "expert biases": experts.with_bias,
             "no A2A MoE": get_moe_a2a_backend().is_none(),
             "MoE TP size 1": experts.moe_tp_size == 1,
             "no EPLB or redundant experts": not get_exec().moe.enable_eplb
@@ -125,7 +139,9 @@ class GptOssFp8GluonMoeBackend(GluonMoeBackend):
             "MoE DP size 1": get_parallel().moe_dp_size == 1,
             "aiter routing available": _import_aiter_w4a8() is not None,
         }
-        unsupported = [name for name, valid in checks.items() if not valid]
+        unsupported = _expert_contract_gaps(experts) + [
+            name for name, valid in checks.items() if not valid
+        ]
         _require(
             not unsupported,
             f"GPT-OSS Gluon MoE layer {layer.layer_id} has unsupported contract: "

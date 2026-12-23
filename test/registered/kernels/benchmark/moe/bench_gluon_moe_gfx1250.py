@@ -55,6 +55,7 @@ def _backend():
     routing = _import_aiter_w4a8()
     if routing is None:
         raise RuntimeError("aiter triton MoE routing is not available")
+    torch.manual_seed(0)
     w13, w13_scale = _quantized_experts(2 * INTERMEDIATE, HIDDEN)
     w2, w2_scale = _quantized_experts(HIDDEN, INTERMEDIATE)
     backend = GptOssFp8GluonMoeBackend()
@@ -81,6 +82,7 @@ def _backend():
 
 
 def _inputs(num_tokens: int):
+    torch.manual_seed(num_tokens)
     x = torch.randn(num_tokens, HIDDEN, device="cuda").to(torch.bfloat16)
     topk_ids = torch.argsort(torch.rand(num_tokens, NUM_EXPERTS, device="cuda"), -1)
     topk_ids = topk_ids[:, :TOP_K].to(torch.int32)

@@ -141,7 +141,8 @@ def _validate_gluon_quant_method(layer, quant_method) -> None:
     if not get_moe_runner_backend().is_gluon():
         return
 
-    if isinstance(quant_method, Fp8MoEMethod):
+    # Biased experts are GPT-OSS; route non-FP8 ones there too for a message that fits.
+    if isinstance(quant_method, Fp8MoEMethod) or layer.with_bias:
         from sglang.srt.layers.moe.gpt_oss_fp8_gluon import (
             validate_gluon_quant_method,
         )
