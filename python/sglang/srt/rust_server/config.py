@@ -180,6 +180,7 @@ def _build_server_args(
         default_chat_template_kwargs=json.dumps(
             get_serving().default_chat_template_kwargs or {}
         ),
+        trust_request_chat_template=get_serving().trust_request_chat_template,
         tool_call_parser=get_serving().tool_call_parser,
         reasoning_parser=get_serving().reasoning_parser,
         stream_response_default_include_usage=get_serving().stream_response_default_include_usage,

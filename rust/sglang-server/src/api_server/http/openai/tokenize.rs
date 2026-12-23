@@ -18,7 +18,7 @@ use serde_json::{Map, Value, json};
 
 use super::super::auth::DeclaredRoute;
 use super::chat::{ChatBody, ChatRequest};
-use super::template::{RenderedChat, render_chat};
+use super::template::{RenderedChat, render_chat_with_trust};
 use super::{AppState, contains_media, lowered};
 use crate::api_server::core::CoreError;
 use crate::message::types::{OneOrMany, TokenIds};
@@ -190,6 +190,16 @@ fn render_chat_prompt(
     if request.messages.is_empty() {
         return Err((BAD_REQUEST, "messages cannot be empty".into()));
     }
+    // Python's `_tokenize_chat_request` runs `_validate_request` (whose
+    // empty-messages check precedes the trust gate) and raises its message
+    // verbatim, so report it unwrapped rather than as a render failure.
+    if let Some(message) = sglang_processor::request_chat_template_error(
+        &body,
+        &state.server_args.default_chat_template_kwargs,
+        state.server_args.trust_request_chat_template,
+    ) {
+        return Err((BAD_REQUEST, message.to_owned()));
+    }
     if serde_json::to_value(&request.messages).is_ok_and(|messages| contains_media(&messages)) {
         return Err((
             BAD_REQUEST,
@@ -199,11 +209,12 @@ fn render_chat_prompt(
     let Some(formatter) = &state.chat_formatter else {
         return Err((BAD_REQUEST, "this model has no usable chat template".into()));
     };
-    render_chat(
+    render_chat_with_trust(
         formatter,
         body,
         &request,
         &state.server_args.default_chat_template_kwargs,
+        state.server_args.trust_request_chat_template,
     )
     .map_err(|error| (BAD_REQUEST, format!("chat template render failed: {error}")))
 }
@@ -374,6 +385,26 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_ne!(body["tokens"][0], 0, "no auto BOS on a rendered template");
         assert_eq!(body["count"], body["tokens"].as_array().unwrap().len());
+    }
+
+    /// The chat-shaped tokenize path applies the same request-template trust
+    /// gate as chat completions.
+    #[tokio::test]
+    async fn untrusted_request_template_is_rejected() {
+        let (status, error) = call(
+            "/v1/tokenize",
+            json!({
+                "messages": [{"role": "user", "content": "hi"}],
+                "chat_template_kwargs": {"chat_template": "custom"}
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(error["type"], "BadRequestError");
+        assert_eq!(
+            error["message"],
+            sglang_processor::REQUEST_CHAT_TEMPLATE_ERROR
+        );
     }
 
     #[tokio::test]

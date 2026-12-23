@@ -1064,6 +1064,16 @@ impl Responses<'_> {
         if !kwargs.is_empty() {
             chat_body["chat_template_kwargs"] = Value::Object(kwargs.clone());
         }
+        if let Some(message) = sglang_processor::request_chat_template_error(
+            &chat_body,
+            &self.server_args.default_chat_template_kwargs,
+            self.server_args.trust_request_chat_template,
+        ) {
+            return Err(ResponsesFailure::with_param(
+                message,
+                "chat_template_kwargs",
+            ));
+        }
         let echo = Echo {
             id,
             created_at: i64::from(unix_seconds_u32()),
@@ -1136,6 +1146,7 @@ impl Responses<'_> {
             body,
             &mut chat_request,
             &self.server_args.default_chat_template_kwargs,
+            self.server_args.trust_request_chat_template,
         )
         .map_err(|message| ResponsesFailure::invalid(format!("{message} None")))?;
 

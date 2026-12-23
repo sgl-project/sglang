@@ -176,6 +176,9 @@ pub struct ServerArgs {
     pub chat_template: Option<String>,
     /// `--default-chat-template-kwargs`, under each request's own.
     pub default_chat_template_kwargs: HashMap<String, serde_json::Value>,
+    /// `--trust-request-chat-template`: allow a request to replace the served
+    /// Jinja template through `chat_template_kwargs.chat_template`.
+    pub trust_request_chat_template: bool,
     /// Parser selected by `--tool-call-parser`.
     pub tool_call_parser: Option<String>,
     /// Reasoning splitter selected by `--reasoning-parser` (e.g. deepseek-r1).
@@ -345,6 +348,7 @@ impl ServerArgs {
         log_level_http,
         chat_template,
         default_chat_template_kwargs,
+        trust_request_chat_template,
         tool_call_parser,
         reasoning_parser,
         stream_response_default_include_usage,
@@ -422,6 +426,7 @@ impl ServerArgs {
         log_level_http: Option<String>,
         chat_template: Option<String>,
         default_chat_template_kwargs: String,
+        trust_request_chat_template: bool,
         tool_call_parser: Option<String>,
         reasoning_parser: Option<String>,
         stream_response_default_include_usage: bool,
@@ -501,6 +506,7 @@ impl ServerArgs {
             chat_template,
             default_chat_template_kwargs: serde_json::from_str(&default_chat_template_kwargs)
                 .expect("default_chat_template_kwargs is a JSON object"),
+            trust_request_chat_template,
             tool_call_parser,
             reasoning_parser,
             stream_response_default_include_usage,
@@ -592,6 +598,7 @@ impl Default for ServerArgs {
             log_level_http: None,
             chat_template: None,
             default_chat_template_kwargs: HashMap::new(),
+            trust_request_chat_template: false,
             tool_call_parser: None,
             reasoning_parser: None,
             stream_response_default_include_usage: false,
