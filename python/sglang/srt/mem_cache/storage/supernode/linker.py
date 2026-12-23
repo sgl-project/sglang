@@ -16,6 +16,7 @@ from __future__ import annotations
 import logging
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import replace
 from functools import partial
 from typing import Any
@@ -30,6 +31,7 @@ from sglang.srt.mem_cache.unified_cache.linker_factory import (
 from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
     PrefetchLookupResult,
     PrefetchSubmitFn,
+    UncertainCopyError,
     UnifiedCacheLinker,
 )
 
@@ -161,6 +163,9 @@ class SupernodeLinker(UnifiedCacheLinker):
         self.supports_peer_hint = self.peer_tier is not None
         self.supernode_domain = (
             self.peer_tier.domain if self.peer_tier is not None else None
+        )
+        self.wants_prefix_touch = bool(
+            self.offload_linker is not None and self.offload_linker.wants_prefix_touch
         )
         primary = (
             self.peer_tier if self.peer_tier is not None else self.fallback_linkers[0]
@@ -303,11 +308,31 @@ class SupernodeLinker(UnifiedCacheLinker):
                             split,
                             fb_idx,
                         )
+        backup_fallback = None
+        if best_peer is not None and best_split > 0:
+            order = (
+                [best_fallback]
+                + [i for i in range(len(self.fallback_linkers)) if i != best_fallback]
+                if best_fallback is not None
+                else list(range(len(self.fallback_linkers)))
+            )
+            for fb_idx in order:
+                if best_split == best_pages:
+                    # Pure peer plan: the backup must cover the whole prefix.
+                    if fallback_suffix_ends[fb_idx][0] >= best_pages:
+                        backup_fallback = fb_idx
+                        break
+                elif all(rows[2 * (num_peers + fb_idx)][1 : best_split + 1]):
+                    # Spliced plan: the backup must cover the peer-owned
+                    # [0..best_split] span it would replace.
+                    backup_fallback = fb_idx
+                    break
         return best_pages, partial(
             self._prefetch,
             peer=best_peer,
             split=best_split,
             fallback=best_fallback,
+            backup_fallback=backup_fallback,
         )
 
     def _prefetch(
@@ -316,6 +341,7 @@ class SupernodeLinker(UnifiedCacheLinker):
         peer: int | None,
         split: int,
         fallback: int | None,
+        backup_fallback: int | None = None,
     ) -> Future[bool] | None:
         pages = len(next(t for t in transfers if t.name == PoolName.KV).keys)
         logger.debug(
@@ -329,7 +355,15 @@ class SupernodeLinker(UnifiedCacheLinker):
         if not split:
             return self.fallback_linkers[fallback].prefetch(transfers)
         if split == pages:
-            return self.peer_tier.prefetch(transfers, peer)
+            peer_future = self.peer_tier.prefetch(transfers, peer)
+            if backup_fallback is not None:
+                peer_future = _cascade_on_failure(
+                    peer_future,
+                    lambda: self.fallback_linkers[backup_fallback].prefetch_direct(
+                        transfers
+                    ),
+                )
+            return peer_future
 
         peer_transfers, fallback_transfers = [], []
         for transfer in transfers:
@@ -353,10 +387,21 @@ class SupernodeLinker(UnifiedCacheLinker):
                     )
                 )
         peer_future = self.peer_tier.prefetch(peer_transfers, peer)
+        if backup_fallback is not None:
+            peer_future = _cascade_on_failure(
+                peer_future,
+                lambda: self.fallback_linkers[backup_fallback].prefetch_direct(
+                    peer_transfers
+                ),
+            )
         try:
             fallback_future = self.fallback_linkers[fallback].prefetch(
                 fallback_transfers
             )
+        except UncertainCopyError as error:
+            failed_future: Future[bool] = Future()
+            failed_future.set_exception(error)
+            fallback_future = failed_future
         except Exception:
             logger.warning(
                 "Supernode fallback prefetch submission failed for %s",
@@ -365,6 +410,23 @@ class SupernodeLinker(UnifiedCacheLinker):
             )
             fallback_future = None
         return _join_transfers(peer_future, fallback_future)
+
+    def publish_generation(self) -> int | None:
+        if self.peer_tier is None:
+            return None
+        return self.peer_tier.guard.current_gen()
+
+    @contextmanager
+    def unpublishing_evicted_keys(self, keys: list[str], max_gen: int | None = None):
+        if self.peer_tier is None:
+            yield
+            return
+        if max_gen is None:
+            with self.peer_tier.guard.unpublishing_keys(keys):
+                yield
+        else:
+            with self.peer_tier.guard.unpublishing_keys(keys, max_gen=max_gen):
+                yield
 
     def publish_inserted_kv(self, transfers: list[PoolTransfer]) -> Future[None] | None:
         if self.peer_tier is None:
@@ -376,6 +438,30 @@ class SupernodeLinker(UnifiedCacheLinker):
             transfers, session_id=session_id
         )
 
+    def offload_sync(self, transfers, *, wait_ready: bool = True) -> bool:
+        return self.offload_linker is not None and self.offload_linker.offload_sync(
+            transfers, wait_ready=wait_ready
+        )
+
+    @property
+    def supports_sync_evict_offload(self) -> bool:
+        return (
+            self.offload_linker is not None
+            and self.offload_linker.supports_sync_evict_offload
+        )
+
+    @property
+    def supports_async_evict_offload(self) -> bool:
+        return (
+            self.offload_linker is not None
+            and self.offload_linker.supports_async_evict_offload
+        )
+
+    def offload_async_evict(self, transfers, *, wait_ready: bool = True):
+        if self.offload_linker is None:
+            return None
+        return self.offload_linker.offload_async_evict(transfers, wait_ready=wait_ready)
+
     def num_completed_offloads(self) -> int:
         return (
             self.offload_linker.num_completed_offloads()
@@ -385,6 +471,10 @@ class SupernodeLinker(UnifiedCacheLinker):
 
     def pop_completed_offload(self) -> bool:
         return self.offload_linker.pop_completed_offload()
+
+    def touch_prefix(self, keys: list[str]) -> None:
+        if self.offload_linker is not None and self.offload_linker.wants_prefix_touch:
+            self.offload_linker.touch_prefix(keys)
 
     def lookup(self, rid, transfers):
         return []
@@ -399,7 +489,19 @@ class SupernodeLinker(UnifiedCacheLinker):
         return True
 
     def cancel_queued_load(self, rid):
-        return False
+        self.release_lookup_lease(rid)
+        cancelled = False
+        for fallback in self.fallback_linkers:
+            cancelled |= bool(fallback.cancel_queued_load(rid))
+        return cancelled
+
+    def release_lookup_lease(self, rid: str) -> None:
+        for fallback in self.fallback_linkers:
+            fallback.release_lookup_lease(rid)
+
+    @property
+    def fail_stopped(self) -> bool:
+        return any(fallback.fail_stopped for fallback in self.fallback_linkers)
 
     def reset(self) -> None:
         self.lookup_workers.shutdown(cancel_futures=True)
@@ -419,6 +521,59 @@ class SupernodeLinker(UnifiedCacheLinker):
             fallback.close()
 
 
+def _cascade_on_failure(
+    primary: Future[bool] | None, fallback_submit
+) -> Future[bool] | None:
+    if primary is None:
+        return fallback_submit()
+    out: Future[bool] = Future()
+    # A running result cannot be cancelled while a child may still write slots.
+    out.set_running_or_notify_cancel()
+
+    def propagate(child: Future[bool]) -> None:
+        if out.done():
+            return
+        try:
+            out.set_result(child.result() is True)
+        except UncertainCopyError as error:
+            out.set_exception(error)
+        except Exception:
+            out.set_result(False)
+
+    def on_primary(done: Future[bool]) -> None:
+        if out.done():
+            return
+        if done.cancelled():
+            out.set_result(False)
+            return
+        try:
+            if done.result() is True:
+                out.set_result(True)
+                return
+        except UncertainCopyError as error:
+            out.set_exception(error)
+            return
+        except Exception:
+            pass
+        if out.done():
+            return
+        try:
+            backup = fallback_submit()
+        except UncertainCopyError as error:
+            out.set_exception(error)
+            return
+        except Exception:
+            logger.warning("Supernode backup prefetch submission failed", exc_info=True)
+            backup = None
+        if backup is None:
+            out.set_result(False)
+        else:
+            backup.add_done_callback(propagate)
+
+    primary.add_done_callback(on_primary)
+    return out
+
+
 def _join_transfers(*transfers: Future[bool] | None) -> Future[bool] | None:
     pending = sum(future is not None for future in transfers)
     if not pending:
@@ -427,19 +582,27 @@ def _join_transfers(*transfers: Future[bool] | None) -> Future[bool] | None:
     # A running result cannot be cancelled while a child may still write slots.
     result.set_running_or_notify_cancel()
     landed = pending == len(transfers)
+    uncertain_error: UncertainCopyError | None = None
     lock = threading.Lock()
 
     def finish(child):
-        nonlocal pending, landed
+        nonlocal pending, landed, uncertain_error
         with lock:
             try:
                 success = child.result() is True
+            except UncertainCopyError as error:
+                success = False
+                if uncertain_error is None:
+                    uncertain_error = error
             except Exception:
                 success = False
             landed &= success
             pending -= 1
             if pending == 0:
-                result.set_result(landed)
+                if uncertain_error is not None:
+                    result.set_exception(uncertain_error)
+                else:
+                    result.set_result(landed)
 
     for child in transfers:
         if child is not None:

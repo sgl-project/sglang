@@ -1,4 +1,5 @@
 import itertools
+import threading
 import unittest
 from collections import deque
 from queue import Queue
@@ -13,6 +14,7 @@ from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
 )
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
     MooncakeDirectLinker,
+    _apply_indexer_layout_suffix,
     _storage_sharing,
 )
 from sglang.srt.mem_cache.unified_cache.linker_mla_dedup import (
@@ -204,6 +206,7 @@ class TestOffloadAcks(CustomTestCase):
         linker = MooncakeDirectLinker.__new__(MooncakeDirectLinker)
         linker.offload_queue, linker.offload_results = Queue(), Queue()
         linker.stats = {"offload": 0}
+        linker._stats_lock = threading.Lock()
         linker.storage = MagicMock()
         linker.storage.batch_set_v2.return_value = {PoolName.KV: [False]}
         ready = SimpleNamespace(synchronize=lambda: None)
@@ -253,6 +256,64 @@ class TestStorageSharing(CustomTestCase):
     def test_non_owner_rank_offloads_nothing(self):
         _, offload, _ = _sharing(tp_rank=3, tp_size=8, offload_owner=False)
         self.assertEqual(offload, set())
+
+    def test_compact_dsa_indexer_gets_distinct_storage_suffix(self):
+        dense_pool = SimpleNamespace(
+            index_k_with_scale_buffer=[
+                torch.empty((4, 8), dtype=torch.uint8) for _ in range(4)
+            ]
+        )
+        compact_pool_a = SimpleNamespace(
+            index_k_with_scale_buffer=[
+                torch.empty((4, 8), dtype=torch.uint8),
+                torch.empty((0, 8), dtype=torch.uint8),
+                torch.empty((4, 8), dtype=torch.uint8),
+                torch.empty((0, 8), dtype=torch.uint8),
+            ]
+        )
+        compact_pool_b = SimpleNamespace(
+            index_k_with_scale_buffer=[
+                torch.empty((4, 8), dtype=torch.uint8),
+                torch.empty((4, 8), dtype=torch.uint8),
+                torch.empty((0, 8), dtype=torch.uint8),
+                torch.empty((0, 8), dtype=torch.uint8),
+            ]
+        )
+        dense_entry = SimpleNamespace(
+            device_pool=dense_pool, layer_mapping={0: 0, 1: 1, 2: 2, 3: 3}
+        )
+        compact_a = SimpleNamespace(
+            device_pool=compact_pool_a, layer_mapping={0: 0, 2: 1}
+        )
+        compact_b = SimpleNamespace(
+            device_pool=compact_pool_b, layer_mapping={0: 0, 1: 1}
+        )
+
+        # Dense DSA models preserve existing storage suffixes unchanged.
+        self.assertEqual(
+            _apply_indexer_layout_suffix({PoolName.INDEXER: dense_entry}, {}, "pp0"),
+            {},
+        )
+        # Compact DSA models append a deterministic layout-specific tag to
+        # both rank-replicated and tp-shared Mooncake suffixes.
+        replicated_a = _apply_indexer_layout_suffix(
+            {PoolName.INDEXER: compact_a}, {}, "pp0"
+        )
+        replicated_b = _apply_indexer_layout_suffix(
+            {PoolName.INDEXER: compact_b}, {}, "pp0"
+        )
+        self.assertTrue(replicated_a[PoolName.INDEXER].startswith("pp0_idxcompact_"))
+        self.assertNotEqual(
+            replicated_a[PoolName.INDEXER], replicated_b[PoolName.INDEXER]
+        )
+        shared_a = _apply_indexer_layout_suffix(
+            {PoolName.INDEXER: compact_a},
+            {PoolName.INDEXER: "tpshared_v1_cp0_pp0"},
+            "tp0_cp0_pp0",
+        )
+        self.assertTrue(
+            shared_a[PoolName.INDEXER].startswith("tpshared_v1_cp0_pp0_idxcompact_")
+        )
 
 
 if __name__ == "__main__":

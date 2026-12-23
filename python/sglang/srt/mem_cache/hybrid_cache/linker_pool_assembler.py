@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import replace
 from functools import partial
@@ -22,6 +23,24 @@ from sglang.srt.mem_cache.hicache_storage import (
 )
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.runtime_context import get_memory, get_parallel
+
+
+def compact_indexer_layout_tag(entry: Any) -> str | None:
+    """Return a deterministic suffix tag when a DSA indexer omits elided layers.
+
+    Non-speculative external linkers elide zero-row shared-topk index-K layers,
+    changing the packed ``PoolName.INDEXER`` object layout relative to dense
+    indexer pools without changing the token-level page hash. Returning ``None``
+    when no layer is elided preserves existing storage keys for dense models.
+    """
+    device_pool = getattr(entry, "device_pool", None)
+    buffers = getattr(device_pool, "index_k_with_scale_buffer", None)
+    if not buffers or not any(buf.numel() == 0 for buf in buffers):
+        return None
+    digest = hashlib.sha256(
+        repr((len(buffers), sorted(entry.layer_mapping.items()))).encode()
+    ).hexdigest()[:8]
+    return f"idxcompact_{digest}"
 
 
 class DevicePoolEntry:
@@ -478,14 +497,41 @@ def _build_kv_device_pool_group(
     page_size: int,
     mtp_draft_device_pools: tuple[Any, ...] = (),
 ) -> DevicePoolGroup:
-    from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
+    from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool, MHATokenToKVPool
 
+    if type(kvcache) is MHATokenToKVPool:
+        return _build_mha_device_pool_group(kvcache, page_size, mtp_draft_device_pools)
     if not isinstance(kvcache, DSATokenToKVPool):
         raise ValueError(
-            "The direct external linker supports only DSA among single KV "
-            f"pools, got {type(kvcache).__name__}."
+            "The direct external linker supports only DSA and plain MHA among "
+            f"single KV pools, got {type(kvcache).__name__}."
         )
     return _build_dsa_device_pool_group(kvcache, page_size, mtp_draft_device_pools)
+
+
+def _build_mha_device_pool_group(
+    kvcache: Any,
+    page_size: int,
+    mtp_draft_device_pools: tuple[Any, ...] = (),
+) -> DevicePoolGroup:
+    if (
+        kvcache.page_size != page_size
+        or get_parallel().attn_dcp_size > 1
+        or mtp_draft_device_pools
+    ):
+        raise ValueError(
+            "The direct external linker supports a plain MHA pool only at the "
+            "tree page size, without DCP or packed draft KV."
+        )
+    if kvcache.use_hnd or kvcache.kv_cache_layout != "nhd":
+        raise ValueError(
+            "The direct external linker supports a plain MHA pool only with "
+            f"NHD layout, got {kvcache.kv_cache_layout!r} (use_hnd={kvcache.use_hnd})."
+        )
+    layer_mapping = {layer: layer for layer in range(len(kvcache.k_buffer))}
+    entry = _mha_device_pool_entry(PoolName.KV, kvcache, layer_mapping, page_size)
+    # Not rank_replicated: MHA heads are TP-sharded.
+    return DevicePoolGroup([entry], len(layer_mapping), page_size)
 
 
 def _build_dsa_device_pool_group(
@@ -516,6 +562,28 @@ def _build_dsa_device_pool_group(
         target_device_layer_num=num_layers,
         draft_layer_num=len(draft_kv_buffers),
     )
+    # Layers that reuse the previous layer's top-k hold a 0-row index-K placeholder
+    # (compact indexer layout), so the indexer entry maps only layers that store keys.
+    indexer_layers = [
+        layer
+        for layer in range(num_layers)
+        if kvcache.index_k_with_scale_buffer[layer].shape[0]
+    ]
+    target_indexer_mapping = {
+        layer: index for index, layer in enumerate(indexer_layers)
+    }
+    if any(
+        depth not in target_indexer_mapping
+        for depth in range(len(draft_indexer_buffers))
+    ):
+        raise ValueError(
+            "DSA MTP index-K packs onto target layers 0..n-1, which must store index-K."
+        )
+    indexer_mapping = _with_packed_draft_mapping(
+        target_indexer_mapping,
+        target_device_layer_num=len(indexer_layers),
+        draft_layer_num=len(draft_indexer_buffers),
+    )
     entries = [
         DevicePoolEntry(
             name=PoolName.KV,
@@ -533,13 +601,21 @@ def _build_dsa_device_pool_group(
             name=PoolName.INDEXER,
             indices_from_pool=PoolName.KV,
             device_pool=kvcache,
-            components=[[*kvcache.index_k_with_scale_buffer, *draft_indexer_buffers]],
+            components=[
+                [
+                    *(
+                        kvcache.index_k_with_scale_buffer[layer]
+                        for layer in indexer_layers
+                    ),
+                    *draft_indexer_buffers,
+                ]
+            ],
             draft_buffer_owners=[
                 pool
                 for pool in mtp_draft_device_pools
                 for _ in pool.index_k_with_scale_buffer
             ],
-            layer_mapping=layer_mapping,
+            layer_mapping=indexer_mapping,
             page_size=page_size,
             rows_are_pages=True,
         ),

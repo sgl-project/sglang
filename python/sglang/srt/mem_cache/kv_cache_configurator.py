@@ -153,7 +153,7 @@ logger = logging.getLogger(__name__)
 def _should_elide_dsa_index_k(
     *, is_draft_worker: bool, kv_cache_dtype: torch.dtype | None = None
 ) -> bool:
-    """Shared-topk layers get a 0-row index-K buffer; HiCache and PD must skip those entries."""
+    """Shared-topk layers get a 0-row index-K buffer; HiCache, PD and the direct linker skip them."""
     memory_config = get_memory()
     # Both PD peers use the same owners even when only decode enables offload.
     if _is_npu and (disagg := get_disagg()).disaggregation_mode != "null":
@@ -176,22 +176,31 @@ def _should_elide_dsa_index_k(
     if _is_npu and memory_config.enable_hierarchical_cache:
         return False
     return (
-        # HiSparse target shared-topk layers never read index-K. Keep the
-        # speculative path dense until its cache lifecycle is validated too.
-        (not memory_config.enable_hisparse or get_spec().speculative_algorithm is None)
+        # Keep target index-K dense when speculative decoding is active under
+        # HiSparse or an external linker, since packed draft index-K expects
+        # dense target layers 0..n-1.
+        (
+            not (
+                memory_config.enable_hisparse
+                or memory_config.enable_unified_cache_external_linker
+            )
+            or get_spec().speculative_algorithm is None
+        )
         and not is_draft_worker
-        and not memory_config.enable_unified_cache_external_linker
     )
 
 
 def _should_elide_dsa_shared_kv(*, is_draft_worker: bool) -> bool:
-    # HiSparse copies every latent layer and unified-key HiCache needs every host layer.
+    # HiSparse, unified-key HiCache, and the direct external linker copy every
+    # latent layer, so they keep the consumers' latent buffers even where index
+    # keys are elided.
     memory_config = get_memory()
     disagg = get_disagg()
     return (
         _should_elide_dsa_index_k(is_draft_worker=is_draft_worker)
         and not memory_config.enable_hisparse
         and memory_config.hicache_storage_key_scheme != "unified"
+        and not memory_config.enable_unified_cache_external_linker
         and (
             disagg.disaggregation_mode == "null"
             or disagg.disaggregation_transfer_backend in ("mooncake", "nixl", "fake")
@@ -663,6 +672,21 @@ class KVCacheConfigurator:
 
     def configure(self, *, pre_model_load_memory: int) -> KVCacheConfigResult:
         """Apply a resolved MemoryPoolConfig and initialize pools."""
+        memory = get_memory()
+        if memory.enable_unified_cache_external_linker:
+            from sglang.srt.mem_cache.storage.supernode.fixed_fabric_pool import (
+                needs_fixed_fabric_pool,
+                validate_fixed_fabric_launch,
+            )
+
+            if needs_fixed_fabric_pool(memory):
+                validate_fixed_fabric_launch(
+                    speculative_enabled=(
+                        not self.spec_algorithm.is_none() or self.is_draft_worker
+                    ),
+                    kv_sharded=self.kv_shard_rank is not None,
+                    post_capture_active=self.post_capture_kv_active,
+                )
         if current_platform.is_cpu() and self.kv_cache_dtype == torch.float8_e4m3fn:
             if self.use_mla_backend:
                 raise ValueError("CPU FP8 KV cache is only supported for MHA.")
@@ -1046,6 +1070,15 @@ class KVCacheConfigurator:
                 "Post-capture KV sizing is planned, but the "
                 f"{type(token_to_kv_pool).__name__} pool allocates eagerly."
             )
+        memory = get_memory()
+        if memory.enable_unified_cache_external_linker:
+            from sglang.srt.mem_cache.storage.supernode.fixed_fabric_pool import (
+                needs_fixed_fabric_pool,
+                validate_fixed_fabric_pool,
+            )
+
+            if needs_fixed_fabric_pool(memory):
+                validate_fixed_fabric_pool(token_to_kv_pool)
 
         budget = self.sparse_kv_budget_plan
         if budget is not None and not self.is_draft_worker:
@@ -2922,6 +2955,14 @@ class KVCacheConfigurator:
             pool_kwargs["layer_shard_size"] = dsa_cp_layer_shard_size
         else:
             PoolCls = dsa_pool_class
+        memory = get_memory()
+        if memory.enable_unified_cache_external_linker:
+            from sglang.srt.mem_cache.storage.supernode.fixed_fabric_pool import (
+                needs_fixed_fabric_pool,
+            )
+
+            if needs_fixed_fabric_pool(memory):
+                pool_kwargs["fixed_fabric_pool"] = True
         if self.loc_space_scale > 1:
             pool_kwargs["dcp_replicated"] = True
         if _should_elide_dsa_index_k(is_draft_worker=self.is_draft_worker):
@@ -3553,6 +3594,19 @@ class KVCacheConfigurator:
             pool_kwargs["quant_method"] = quant_method
         else:
             pool_kwargs["post_capture_active"] = self.post_capture_kv_active
+        memory = get_memory()
+        if memory.enable_unified_cache_external_linker:
+            from sglang.srt.mem_cache.storage.supernode.fixed_fabric_pool import (
+                needs_fixed_fabric_pool,
+            )
+
+            if needs_fixed_fabric_pool(memory):
+                if pool_cls is not MHATokenToKVPool:
+                    raise ValueError(
+                        "Fixed FABRIC KV pool requires the built-in "
+                        f"MHATokenToKVPool, got {pool_cls.__name__}"
+                    )
+                pool_kwargs["fixed_fabric_pool"] = True
         if self.kv_shard_rank is not None:
             # The striped pool subclasses the plain per-layer MHA pool; the
             # mxfp8 / NoOp / page-major variants have incompatible buffer
@@ -3570,6 +3624,10 @@ class KVCacheConfigurator:
             pool_cls = PageInterleaveMHATokenToKVPool
             pool_kwargs["shard_spec"] = self.kv_shard_spec
             pool_kwargs["shard_group"] = self.kv_shard_group
+        if isinstance(pool_cls, type) and issubclass(pool_cls, MHATokenToKVPool):
+            pool_kwargs["total_num_kv_heads"] = (
+                self.model_config.get_total_num_kv_heads()
+            )
         token_to_kv_pool = pool_cls(
             max_total_num_tokens,
             page_size=self.pool_page_size,

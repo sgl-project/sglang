@@ -19,6 +19,7 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolTransfer,
 )
 from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
+    compact_indexer_layout_tag,
     resolve_hybrid_device_pool_group,
 )
 from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
@@ -56,6 +57,15 @@ def _storage_suffix(
         parts.append(f"tp{tp_rank}")
     parts.extend((f"cp{attn_cp_rank}", f"pp{pp_rank}"))
     return "_".join(parts)
+
+
+def _pool_storage_suffixes(
+    pools: dict[PoolName, Any], rank_suffix: str
+) -> dict[PoolName, str]:
+    """Per-pool rank suffixes that isolate compact DSA indexer layouts."""
+    indexer = pools.get(PoolName.INDEXER)
+    tag = compact_indexer_layout_tag(indexer) if indexer is not None else None
+    return {PoolName.INDEXER: f"{rank_suffix}_{tag}"} if tag is not None else {}
 
 
 def _ordered_layers(entry) -> list[int]:
@@ -321,6 +331,7 @@ class UMBPDirectLinker(UnifiedCacheLinker):
             )
             self.storage.kv_rank_suffix = rank_suffix
             self.storage.mha_suffix = rank_suffix
+            self._pool_suffixes = _pool_storage_suffixes(self.pools, rank_suffix)
             self._register_buffers()
             # Report the mode rather than asserting it in the text: the line is
             # what every acceptance check greps to prove the linker attached at
@@ -387,8 +398,13 @@ class UMBPDirectLinker(UnifiedCacheLinker):
     def _object_keys_for_pages(
         self, page_keys: list[str], transfer: PoolTransfer
     ) -> tuple[list[str], int]:
-        component_keys, multiplier = self.storage._get_hybrid_page_component_keys(
-            page_keys, transfer
+        pool_suffix = getattr(self, "_pool_suffixes", {}).get(transfer.name)
+        component_keys, multiplier = (
+            self.storage._get_hybrid_page_component_keys(
+                page_keys, transfer, rank_suffix=pool_suffix
+            )
+            if pool_suffix is not None
+            else self.storage._get_hybrid_page_component_keys(page_keys, transfer)
         )
         entry = self.pools[transfer.name]
         # One key names one stored object.
