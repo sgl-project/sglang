@@ -28,6 +28,7 @@ def _make_sampler(
     s.enable_deterministic = enable_deterministic
     s.use_log_softmax_logprob = rl_on_policy_target is not None
     s.use_ascend_backend = False
+    s.use_mlu_backend = False
     s.sampling_mask_max_tokens = 0
     s.output_logprob_processor = OutputLogprobProcessor()
     return s
