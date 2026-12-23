@@ -28,8 +28,11 @@ def _snake(x, alpha):
     return x
 
 
-# Scripting this brings model speed up 1.4x
-snake = torch.jit.script(_snake)
+# Scripting this brings model speed up 1.4x (torch.jit.script was removed in PyTorch 2.16).
+try:
+    snake = torch.jit.script(_snake)
+except AttributeError:
+    snake = _snake
 
 
 # ROCm HIPRTC can fail to compile the scripted bf16 Snake kernel.

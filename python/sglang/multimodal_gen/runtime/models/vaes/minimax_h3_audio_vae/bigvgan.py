@@ -118,13 +118,19 @@ def get_padding(kernel_size, dilation=1):
 
 
 # Adapted from https://github.com/EdwardDixon/snake under the MIT license.
-@torch.jit.script
-def snakebeta(x, alpha, beta):
+def _snakebeta(x, alpha, beta):
     shape = x.shape
     x = x.reshape(shape[0], shape[1], -1)
     x = x + (beta + 1e-9).reciprocal() * torch.sin(alpha * x).pow(2)
     x = x.reshape(shape)
     return x
+
+
+# torch.jit.script was removed in PyTorch 2.16.
+try:
+    snakebeta = torch.jit.script(_snakebeta)
+except AttributeError:
+    snakebeta = _snakebeta
 
 
 class SnakeBeta(nn.Module):
