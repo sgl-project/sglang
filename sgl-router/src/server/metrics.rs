@@ -295,6 +295,10 @@ impl MediaCounts {
         self.videos = self.videos.saturating_add(other.videos);
         self.audios = self.audios.saturating_add(other.audios);
     }
+
+    pub fn any(&self) -> bool {
+        self.images > 0 || self.videos > 0 || self.audios > 0
+    }
 }
 
 /// Final outcome of a 2xx SSE stream.

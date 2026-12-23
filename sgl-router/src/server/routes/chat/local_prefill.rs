@@ -35,6 +35,11 @@ pub(super) fn pick_decode_worker(
     if request.fans_out || request.input_token_count != request.sequence_token_count {
         return None;
     }
+    // Image tokens are the engine's to count, so the uncached-suffix estimate
+    // cannot see them; media requests keep the regular PD path.
+    if request.media.any() {
+        return None;
+    }
     let block_size = u64::from(ctx.block_size_oracle.get()?);
     let matches: &[PrefixMatch] = match prefix.map(|signal| &signal.outcome) {
         Some(PrefixOutcome::Matched { matches, .. }) => matches,

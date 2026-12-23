@@ -212,13 +212,12 @@ class SchedulePlanner:
         self._forced_skip = ForcedChunkSkip(
             envs.SGLANG_TEST_FORCE_SKIP_CHUNK_PROB.get()
         )
-        self._match_prefix = True
 
-    def _runs_prefill(self) -> bool:
+    def _runs_prefill(self, match_prefix: bool) -> bool:
         """Whether this ranking pass may prefix-match its requests: the server
         runs prefills and the caller did not hand over transferred requests
         whose prefix metadata prealloc owns."""
-        return self._match_prefix and runs_prefill_of(get_disagg())
+        return match_prefix and runs_prefill_of(get_disagg())
 
     def calc_priority(
         self,
@@ -236,7 +235,6 @@ class SchedulePlanner:
         last_node belong to prealloc and retraction, and matching would
         overwrite them even on a server that prefills locally.
         """
-        self._match_prefix = match_prefix
         waiting_queue = list(waiting)
         if (
             self._bounded is not None
@@ -249,17 +247,19 @@ class SchedulePlanner:
             self._bounded.reset_skipped()
             # Non-members keep the FCFS refresh cadence and cap.
             tail = self._bounded.outside_members(waiting_queue)
-            self._prepare_unranked_tail(tail, bootstrap_queue)
+            self._prepare_unranked_tail(tail, bootstrap_queue, match_prefix)
             return self._bounded.order(tail)
 
         if self._lpm_with_priority:
-            return self._sort_lpm_with_priority(waiting_queue, bootstrap_queue)
+            return self._sort_lpm_with_priority(
+                waiting_queue, bootstrap_queue, match_prefix
+            )
 
         ranker = self._active_ranker(waiting_queue)
         if (
             self._priority_fcfs.priority_sign is not None
             and not isinstance(ranker.match_plan, NoMatch)
-            and not self._runs_prefill()
+            and not self._runs_prefill(match_prefix)
         ):
             # Decode preallocation and retraction own the prefix metadata. A
             # decode server with local prefill ranks its waiting prompts itself.
@@ -272,7 +272,7 @@ class SchedulePlanner:
         if isinstance(plan, NoMatch):
             # Cache-agnostic policies sort without matching; match anyway so the load
             # snapshot sees num_matched_prefix_tokens.
-            if self._matches_unranked_waiting():
+            if self._matches_unranked_waiting(match_prefix):
                 for r in waiting_queue:
                     match_kv_cache(r, self.tree_cache)
             ranker.sort(
@@ -298,11 +298,14 @@ class SchedulePlanner:
 
         # A queue match already touched every request while matching.
         if not isinstance(plan, QueueMatch):
-            self._touch_waiting_prefixes(waiting_queue, bootstrap_queue)
+            self._touch_waiting_prefixes(waiting_queue, bootstrap_queue, match_prefix)
         return waiting_queue
 
     def _sort_lpm_with_priority(
-        self, waiting_queue: List[Req], bootstrap_queue: Iterable[Req]
+        self,
+        waiting_queue: List[Req],
+        bootstrap_queue: Iterable[Req],
+        match_prefix: bool,
     ) -> List[Req]:
         """Priority first, then longest cached prefix within a priority.
 
@@ -314,36 +317,41 @@ class SchedulePlanner:
         # NOTE: a decode server's prefix_len and last_node come from prealloc or
         # retraction; matching here would overwrite them. With local prefill the
         # waiting queue holds prompts this server prefills, so matching is wanted.
-        if not self._runs_prefill():
+        if not self._runs_prefill(match_prefix):
             return waiting_queue
         head = waiting_queue[:WAITING_QUEUE_PREFIX_MATCH_MAX]
         tail = waiting_queue[WAITING_QUEUE_PREFIX_MATCH_MAX:]
         if tail:
-            self._prepare_unranked_tail(tail, bootstrap_queue)
+            self._prepare_unranked_tail(tail, bootstrap_queue, match_prefix)
         temporary_deprioritized = self._compute_prefix_matches(
             head, self.ranker.match_plan.leader_key
         )
         self.ranker.sort(head, temporary_deprioritized)
         return head + tail
 
-    def _matches_unranked_waiting(self) -> bool:
+    def _matches_unranked_waiting(self, match_prefix: bool = True) -> bool:
         """Whether waiting requests the ranking does not match get a prefix match
         anyway: cheap on a fast-match cache, and never on a decode server
         without local prefill, which does not prefill."""
-        return self.tree_cache.supports_fast_match_prefix() and self._runs_prefill()
+        return self.tree_cache.supports_fast_match_prefix() and self._runs_prefill(
+            match_prefix
+        )
 
     def _prepare_unranked_tail(
-        self, tail: List[Req], bootstrap_queue: Iterable[Req]
+        self,
+        tail: List[Req],
+        bootstrap_queue: Iterable[Req],
+        match_prefix: bool = True,
     ) -> None:
         """Before the head of the queue is matched: give the tail a prefix length
         on a fast-match cache and touch its prefixes, so the head's prefixes are
         the most recent."""
-        if self._matches_unranked_waiting():
+        if self._matches_unranked_waiting(match_prefix):
             for r in tail:
                 r.init_next_round_input(
                     self.tree_cache, match_mode=PrefixMatchMode.PROBE
                 )
-        self._touch_waiting_prefixes(tail, bootstrap_queue)
+        self._touch_waiting_prefixes(tail, bootstrap_queue, match_prefix)
 
     @property
     def bounded_lpm_active(self) -> bool:
@@ -373,6 +381,7 @@ class SchedulePlanner:
         self,
         waiting_queue: List[Req],
         bootstrap_queue: Iterable[Req] = (),
+        match_prefix: bool = True,
     ) -> None:
         # Head last, so LRU evicts in reverse admission order; other eviction
         # strategies ignore recency.
@@ -380,7 +389,7 @@ class SchedulePlanner:
         if (
             not (waiting_queue or (bootstrap_queue and bootstrap_max > 0))
             or not envs.SGLANG_ENABLE_WAITING_PREFIX_REFRESH.get()
-            or not self._runs_prefill()
+            or not self._runs_prefill(match_prefix)
             or get_memory().radix_eviction_policy.lower()
             not in ("lru", "joint_lru", "state_cost")
             or self.tree_cache.supports_fast_match_prefix()
