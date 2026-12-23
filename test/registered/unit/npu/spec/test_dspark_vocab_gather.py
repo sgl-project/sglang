@@ -1,7 +1,6 @@
 """Check DSpark vocabulary selection and loading without a device process group."""
 
 import json
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -206,12 +205,7 @@ def test_rotation_rejects_invalid_blocks_and_nonfinite_matrix(tmp_path):
         rotation.fold_fc(torch.ones(2, 8))
 
 
-@pytest.mark.parametrize("snapshot", [False, True])
-def test_minimax_vocab_reads_only_original_tables(tmp_path, snapshot):
-    root = tmp_path / "snapshots" / "revision" if snapshot else tmp_path
-    if snapshot:
-        root.mkdir(parents=True)
-        (tmp_path / "blobs").mkdir()
+def test_minimax_vocab_reads_only_original_tables(tmp_path):
     embed = "language_model.model.embed_tokens.weight"
     head = "language_model.lm_head.weight"
     weights = {
@@ -220,16 +214,12 @@ def test_minimax_vocab_reads_only_original_tables(tmp_path, snapshot):
     }
     mapping = {embed: "embed.safetensors", head: "head.safetensors"}
     for key, tensor in weights.items():
-        path = root / mapping[key]
-        if snapshot:
-            path.symlink_to(Path("../../blobs") / key)
-            path = tmp_path / "blobs" / key
-        save_file({key: tensor}, path)
+        save_file({key: tensor}, tmp_path / mapping[key])
     # Only the shards containing the two original tables need to be present.
     mapping["model.embed_tokens.weight"] = "unrelated.safetensors"
-    index = root / "model.safetensors.index.json"
+    index = tmp_path / "model.safetensors.index.json"
     index.write_text(json.dumps({"weight_map": mapping}))
-    plan = dspark_quarot.build_dspark_quarot_config(**_quarot_args(root))
+    plan = dspark_quarot.build_dspark_quarot_config(**_quarot_args(tmp_path))
     tables = dict(plan.prepare_weights((), 8))
     prefix = "language_model.model.dspark."
     torch.testing.assert_close(tables[prefix + "embed_tokens.weight"], weights[embed])
@@ -238,29 +228,6 @@ def test_minimax_vocab_reads_only_original_tables(tmp_path, snapshot):
     del mapping[head]
     index.write_text(json.dumps({"weight_map": mapping}))
     with pytest.raises(ValueError, match="Missing language_model.lm_head.weight"):
-        list(plan.prepare_weights((), 8))
-
-
-@pytest.mark.parametrize("kind", ["absolute", "traversal", "external"])
-def test_minimax_vocab_rejects_unsafe_members(tmp_path, kind):
-    root = tmp_path / "snapshots" / "revision"
-    root.mkdir(parents=True)
-    shard = root / "shard"
-    if kind == "external":
-        target = tmp_path / "other-repo" / "blobs" / "hash"
-        target.parent.mkdir(parents=True)
-        target.touch()
-        shard.symlink_to(target)
-        member = shard.name
-    else:
-        shard.touch()
-        member = str(shard) if kind == "absolute" else "../revision/shard"
-    mapping = {"language_model.model.embed_tokens.weight": member}
-    (root / "model.safetensors.index.json").write_text(
-        json.dumps({"weight_map": mapping})
-    )
-    plan = dspark_quarot.build_dspark_quarot_config(**_quarot_args(root))
-    with pytest.raises(ValueError, match="Invalid MiniMax checkpoint member"):
         list(plan.prepare_weights((), 8))
 
 

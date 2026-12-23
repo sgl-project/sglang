@@ -96,16 +96,8 @@ class MiniMaxDSparkQuaRotAdapter(DraftQuaRotAdapter):
         ):
             if key not in mapping:
                 raise ValueError(f"Missing {key} in {index}")
-            member = Path(mapping[key])
-            if member.is_absolute() or ".." in member.parts:
-                raise ValueError(f"Invalid MiniMax checkpoint member for {key}")
-            path = (root / member).resolve(strict=True)
-            # Hugging Face snapshots link shards to the same repository's blobs.
-            in_repo_blobs = (
-                root.parent.name == "snapshots"
-                and path.parent == root.parent.parent / "blobs"
-            )
-            if not (path.is_relative_to(root) or in_repo_blobs):
+            path = (root / mapping[key]).resolve(strict=True)
+            if not path.is_relative_to(root):
                 raise ValueError(f"Invalid MiniMax checkpoint member for {key}")
             table = read_safetensors_tensor(path, key)
             if (
