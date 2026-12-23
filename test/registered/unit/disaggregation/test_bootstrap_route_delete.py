@@ -394,6 +394,24 @@ class Deregister(Engine):
         request = PdRoleSwitchReqInput(new_role="decode")
         return scheduler, role_switch.handle_pd_role_switch(scheduler, request)
 
+    def test_a_deregistration_that_fails_is_tried_again(self):
+        """BUG REGRESSION. The DELETE was sent once: a 503 or a timeout that would have passed failed the switch,
+        and the instance was to be restarted."""
+        self.become_prefill()
+        replies = [
+            NS(status_code=503, text="Service Unavailable"),
+            requests.Timeout("read timed out"),
+            NS(status_code=200),
+        ]
+        with (
+            mock.patch.object(conn.requests, "delete", side_effect=replies) as delete,
+            mock.patch.object(conn.time, "sleep") as sleep,
+        ):
+            scheduler, out = self.switch_to_decode(self.ranks[0])
+        self.assertTrue(out.success, out.message)
+        self.assertFalse(scheduler._pd_role_switch_unhealthy)
+        self.assertEqual((delete.call_count, sleep.call_count), (3, 2))
+
     def test_a_deregistration_the_server_does_not_confirm_fails_the_role_switch(self):
         """BUG REGRESSION. A DELETE answered 503, or on its way when the client gave up, let the switch go on:
         decode engines kept the old endpoints, and the late DELETE cleared the ranks that registered afterwards."""
@@ -409,8 +427,12 @@ class Deregister(Engine):
         for fault, reason in ((unavailable, "status 503"), (delayed, "timed out")):
             with self.subTest(fault=fault.__name__):
                 self.become_prefill()
-                with mock.patch.object(conn.requests, "delete", fault):
+                with (
+                    mock.patch.object(conn.requests, "delete", fault),
+                    mock.patch.object(conn.time, "sleep") as sleep,
+                ):
                     scheduler, out = self.switch_to_decode(self.ranks[0])
+                self.assertEqual(sleep.call_count, 2)  # every attempt failed
                 self.assertFalse(out.success)
                 self.assertIn(reason, out.message)
                 # no switch back to prefill can race the DELETE: the instance is to be restarted
@@ -421,9 +443,11 @@ class Deregister(Engine):
                 self.assertIn("unhealthy", again.message)
                 self.assertEqual(self.route().status_code, 200)
                 self.ranks[1].deregister_from_bootstrap()  # the other rank's arrives
-        # the delayed DELETE arrives at last, after ranks registered again
+        # the delayed DELETEs arrive at last, after ranks registered again
         self.become_prefill()
-        held.pop()()
+        self.assertEqual(len(held), 3)
+        for late in held:
+            late()
         self.assertEqual(self.route().status_code, 200)
 
     def test_a_prefill_engines_teardown_deregisters_after_the_kv_manager_is_down(self):

@@ -2446,15 +2446,28 @@ class CommonKVManager(BaseKVManager):
         )
         if self.dist_init_addr:
             host = NetworkAddress.parse(self.dist_init_addr).resolved().host
-        response = requests.delete(
-            f"{NetworkAddress(host, self.bootstrap_port).to_url()}/route",
-            headers={PREFILL_GENERATION_HEADER: str(self._registered_generation)},
-            timeout=5,
-        )
-        if response.status_code != 200:
-            raise RuntimeError(
-                "Prefill could not deregister from its bootstrap server: "
-                f"status {response.status_code}: {response.text}"
+        url = f"{NetworkAddress(host, self.bootstrap_port).to_url()}/route"
+        headers = {PREFILL_GENERATION_HEADER: str(self._registered_generation)}
+        # A DELETE that arrives late or twice clears nothing (it names its generation),
+        # so one that fails is sent again, with the backoff of _register_topology_row.
+        max_retries, initial_delay = 3, 1.0
+        for attempt in range(max_retries):
+            try:
+                response = requests.delete(url, headers=headers, timeout=5)
+                if response.status_code == 200:
+                    return
+                raise RuntimeError(
+                    "Prefill could not deregister from its bootstrap server: "
+                    f"status {response.status_code}: {response.text}"
+                )
+            except Exception as e:
+                if attempt == max_retries - 1:
+                    raise
+                logger.warning(
+                    f"Prefill deregister attempt {attempt + 1}/{max_retries} failed: {e}"
+                )
+            time.sleep(
+                initial_delay * (2**attempt) * (0.75 + 0.25 * (time.monotonic() % 1))
             )
 
     def _register_topology_row(self, url: str, payload: Dict) -> None:
