@@ -62,11 +62,11 @@ from sglang.srt.utils import (
     get_device_core_count,
     is_cuda,
     is_gfx95_supported,
+    is_gfx115_supported,
     is_gfx942_supported,
     is_hip,
     is_xpu,
     next_power_of_2,
-    use_gfx115_kernels,
 )
 
 _is_cuda = is_cuda()
@@ -319,7 +319,7 @@ class TritonAttnBackend(AttentionBackend):
         )
         # gfx1151 verify attention reads full-space slot ids straight from req_to_token
         self.use_verify_gfx115 = (
-            use_gfx115_kernels()
+            is_gfx115_supported()
             and self.page_size == 1
             and not self.runner_ids.is_translating
         )

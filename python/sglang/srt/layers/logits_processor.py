@@ -16,7 +16,6 @@
 import dataclasses
 import functools
 import logging
-import os
 from contextlib import contextmanager
 from enum import IntEnum
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple, Union
@@ -164,9 +163,7 @@ def _gfx1250_lmhead_applies(x: torch.Tensor, w: torch.Tensor) -> bool:
     global _GFX1250_LMHEAD
     if _GFX1250_LMHEAD is None:
         try:
-            _GFX1250_LMHEAD = os.environ.get(
-                "SGLANG_ROCM_MUSE_GFX1250_LMHEAD", "1"
-            ) == "1" and (
+            _GFX1250_LMHEAD = (
                 "gfx1250" in torch.cuda.get_device_properties(x.device).gcnArchName
             )
         except Exception:

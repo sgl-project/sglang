@@ -225,18 +225,8 @@ def _check_deterministic_mla_decode(
         )
 
 
-# Use fp8 prefill only on gfx95
 def _muse_gfx95_like() -> bool:
-    """gfx950, or gfx1250 when SGLANG_ROCM_MUSE_GFX1250_TRY_GFX95=1: the Muse attention paths were validated on gfx950
-    only; this lets their Triton kernels be tried on gfx1250 (FlyDSL/Gluon ones stay behind their own flags)."""
-    if is_gfx95_supported():
-        return True
-    if not get_bool_env_var("SGLANG_ROCM_MUSE_GFX1250_TRY_GFX95", "True"):
-        return False
-    try:
-        return "gfx1250" in torch.cuda.get_device_properties(0).gcnArchName
-    except Exception:
-        return False
+    return is_gfx95_supported() or is_gfx1250_supported()
 
 
 _use_fp8_prefill_attn = (

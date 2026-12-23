@@ -1254,9 +1254,6 @@ class Envs:
     # is a diagnostic switch, not a supported off-ramp -- to actually stop
     # serving FP8, drop --quantization fp8.
     SGLANG_DISABLE_GFX1250_FP8_GEMM = EnvBool(False)
-    # Kill-switch for the gfx115x kernels (Quark int4 W4A16 GEMMs and row pad, target-verify
-    # attention, GDN prefill); each also falls back to the generic path where it does not apply.
-    SGLANG_DISABLE_GFX115_KERNELS = EnvBool(False)
     # In-tree rows for aiter's GEMM and fused-MoE tuned tables (utils/aiter_tuned_tables.py)
     # and DeepSeek-V4's in-tree Triton GEMM configs. 0 = use aiter as is.
     SGLANG_AITER_INTREE_GEMM_TUNE = EnvBool(True)
@@ -1722,10 +1719,6 @@ class Envs:
     # decode. Exposed as a knob (e.g. set 2.0) for grid A/B tuning without a rebuild.
     SGLANG_FORCE_LEAN_GRID_CU_MULT = EnvFloat(1.0)
 
-    # Compact extend-attention query-tile grid (parity with flash-attn's
-    # ragged-aware launch). HIP only (ignored elsewhere), and used only when it
-    # launches fewer tiles than the legacy grid; 0 turns it off.
-    SGLANG_TRITON_COMPACT_EXTEND_ATTENTION = EnvBool(True)
     # Raise if Triton loads a kernel after the engine starts serving. This
     # verifies that startup warmup covers every kernel specialization used at
     # serving time.
@@ -2799,8 +2792,6 @@ class Envs:
     SGLANG_ROCM_MUSE_VERIFY_SWA_GQA = EnvBool(True)
     SGLANG_ROCM_MUSE_VERIFY_FULL_V2 = EnvBool(True)
     SGLANG_ROCM_MUSE_VERIFY_FULL_GQA = EnvBool(True)
-    # Triton extend: DFlash draft block (8 x 8 heads, 1 KV head, HD128) split-KV.
-    SGLANG_ROCM_MUSE_DFLASH_SPLITKV = EnvBool(True)
     # DFlash draft grouped conv: kernel projection on the row-major split-K GEMM with its partials summed inside
     # the input conv kernel; the output conv runs inside the next residual add + RMSNorm.
     SGLANG_ROCM_MUSE_DFLASH_FUSED_CONV = EnvBool(True)
