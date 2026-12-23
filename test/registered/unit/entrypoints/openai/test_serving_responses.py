@@ -1263,6 +1263,77 @@ class MultimodalRequestTestCase(CustomTestCase):
                 self.assertEqual(engine_prompts, [[4, 5, 6]])
                 self.assertEqual(request_prompts, [[4, 5, 6]])
 
+    def _text_only_engine_prompts(self, *, prompt_ids, with_image=False):
+        serving = make_serving(is_multimodal=True)
+        serving.chat_encoding_spec = None
+        serving.template_manager.chat_template_name = None
+        # A tokenizer that prepends BOS re-encodes the decoded text with a
+        # second one, so the rendered ids must reach the engine unchanged.
+        serving._tokenizer_auto_adds_specials = True
+        serving._prompt_text_round_trip_is_lossy = False
+        serving._process_messages = Mock(
+            return_value=MessageProcessingResult(
+                prompt="rendered prompt",
+                prompt_ids=prompt_ids,
+                image_data=["img"] if with_image else None,
+                audio_data=None,
+                video_data=None,
+                modalities=[],
+                stop=[],
+            )
+        )
+        request = ResponsesRequest(model="x", input="hi", store=False)
+        _, request_prompts, engine_prompts, _ = asyncio.run(
+            serving._make_request(request, None, serving.tokenizer_manager.tokenizer)
+        )
+        return request_prompts, engine_prompts
+
+    def test_text_only_prompt_ids_keep_the_template_bos(self):
+        """Bug regression: the template wrote BOS, so re-encoding the decoded
+        text would prepend the tokenizer's BOS on top of it."""
+        request_prompts, engine_prompts = self._text_only_engine_prompts(
+            prompt_ids=[1, 22, 33]
+        )
+        self.assertEqual(engine_prompts, [[1, 22, 33]])
+        self.assertEqual(request_prompts, [[1, 22, 33]])
+
+    def test_text_only_prompt_without_template_bos_still_sends_text(self):
+        request_prompts, engine_prompts = self._text_only_engine_prompts(
+            prompt_ids=[11, 22, 33]
+        )
+        self.assertEqual(engine_prompts, ["rendered prompt"])
+        self.assertEqual(request_prompts, ["rendered prompt"])
+
+    def test_text_only_prompt_with_media_still_sends_text(self):
+        _, engine_prompts = self._text_only_engine_prompts(
+            prompt_ids=[1, 22, 33], with_image=True
+        )
+        self.assertEqual(engine_prompts, ["rendered prompt"])
+
+    def test_text_only_prompt_ids_are_reused_without_auto_specials(self):
+        """The Chat fast path also applies when the tokenizer adds no specials."""
+        serving = make_serving(is_multimodal=True)
+        serving.chat_encoding_spec = None
+        serving.template_manager.chat_template_name = None
+        serving._tokenizer_auto_adds_specials = False
+        serving._prompt_text_round_trip_is_lossy = False
+        serving._process_messages = Mock(
+            return_value=MessageProcessingResult(
+                prompt="rendered prompt",
+                prompt_ids=[7, 22, 33],
+                image_data=None,
+                audio_data=None,
+                video_data=None,
+                modalities=[],
+                stop=[],
+            )
+        )
+        request = ResponsesRequest(model="x", input="hi", store=False)
+        _, _, engine_prompts, _ = asyncio.run(
+            serving._make_request(request, None, serving.tokenizer_manager.tokenizer)
+        )
+        self.assertEqual(engine_prompts, [[7, 22, 33]])
+
 
 class OutputItemsTestCase(CustomTestCase):
     def setUp(self):
