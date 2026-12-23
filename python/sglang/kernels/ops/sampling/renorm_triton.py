@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Union
+from typing import Optional, Union
 
 import torch
 import triton
@@ -279,8 +279,14 @@ def top_p_renorm_probs_triton(
     return out
 
 
+# Largest max_top_k whose pivots come from torch.topk instead of a full sort.
+_TOPK_PIVOT_LIMIT = 4096
+
+
 def top_k_renorm_probs_triton(
-    probs: torch.Tensor, top_k: Union[torch.Tensor, int]
+    probs: torch.Tensor,
+    top_k: Union[torch.Tensor, int],
+    max_top_k: Optional[int] = None,
 ) -> torch.Tensor:
     """Apply exact top-k thresholding and renormalize each probability row.
 
@@ -309,8 +315,20 @@ def top_k_renorm_probs_triton(
 
     # Match FlashInfer's threshold semantics: sort descending, keep the k highest
     # probabilities, and retain all ties at the pivot.
-    sorted_probs = torch.sort(probs_fp32, dim=-1, descending=True).values
-    cutoff = (top_ks - 1).clamp_(min=0, max=vocab_size - 1)
+    # A caller that knows an upper bound on every row's top_k (max_top_k) gets the
+    # same pivots from torch.topk(max_top_k), which on a 100K+ vocabulary costs a
+    # fraction of the full sort. A single row keeps the sort: there topk is no
+    # faster (about 0.94x on MI355X with a 248K vocabulary).
+    if (
+        max_top_k is not None
+        and batch_size >= 2
+        and 1 <= max_top_k <= min(_TOPK_PIVOT_LIMIT, vocab_size)
+    ):
+        sorted_probs = torch.topk(probs_fp32, max_top_k, dim=-1, sorted=True).values
+        cutoff = (top_ks - 1).clamp_(min=0, max=max_top_k - 1)
+    else:
+        sorted_probs = torch.sort(probs_fp32, dim=-1, descending=True).values
+        cutoff = (top_ks - 1).clamp_(min=0, max=vocab_size - 1)
     pivots = sorted_probs.gather(1, cutoff.unsqueeze(1)).squeeze(1).contiguous()
 
     return _renorm_from_pivots(probs_fp32, pivots)

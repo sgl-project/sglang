@@ -705,6 +705,7 @@ def _apply_joint_top_k_top_p(
         probs = top_k_renorm_prob(
             probs,
             torch.repeat_interleave(sampling_info.top_ks, draft_token_num, dim=0),
+            max_top_k=sampling_info.facts.max_top_k,
         )
         maybe_detect_nan(probs, "verify: target_probs after top_k_renorm")
     return probs

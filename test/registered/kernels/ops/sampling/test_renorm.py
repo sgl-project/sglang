@@ -230,5 +230,69 @@ def test_top_k_renorm_probs_is_deterministic(batch_size, vocab_size, k):
     torch.testing.assert_close(fast, ref, rtol=1e-5, atol=1e-6)
 
 
+@pytest.mark.parametrize(
+    "batch_size,vocab_size", [(1, 111), (2, 32000), (97, 32000), (480, 248320)]
+)
+@pytest.mark.parametrize("bound_slack", [0, 7])
+@pytest.mark.parametrize("ties", [False, True])
+def test_top_k_renorm_probs_max_top_k_matches_full_sort(
+    batch_size, vocab_size, bound_slack, ties
+):
+    """A max_top_k bound (tight or loose) must give exactly the full-sort result,
+    ties at the pivot included."""
+    from sglang.srt.layers.sampling_renorm import top_k_renorm_prob as renorm
+
+    torch.manual_seed(0)
+    logits = torch.randn(batch_size, vocab_size, device="cuda:0") * 3
+    if ties:
+        logits = (logits * 4).round() / 4
+    probs = torch.softmax(logits, dim=-1)
+    top_ks = torch.randint(
+        1, min(20, vocab_size) + 1, (batch_size,), device="cuda:0", dtype=torch.int32
+    )
+    top_ks[0] = min(20, vocab_size)
+    max_top_k = min(int(top_ks.max()) + bound_slack, vocab_size)
+    ref = renorm(probs, top_ks, deterministic=False)
+    out = renorm(probs, top_ks, deterministic=False, max_top_k=max_top_k)
+    assert torch.equal(out, ref)
+
+
+@pytest.mark.skipif(
+    not is_hip(), reason="the max_top_k bound only changes the Triton path"
+)
+def test_top_k_renorm_probs_triton_max_top_k_past_limit_falls_back():
+    from sglang.kernels.ops.sampling import renorm_triton
+
+    torch.manual_seed(0)
+    probs = torch.softmax(torch.randn(4, 32000, device="cuda:0"), dim=-1)
+    k = renorm_triton._TOPK_PIVOT_LIMIT + 1
+    assert torch.equal(
+        renorm_triton.top_k_renorm_probs_triton(probs, k, max_top_k=k),
+        renorm_triton.top_k_renorm_probs_triton(probs, k),
+    )
+
+
+def test_sampling_renorm_import_does_not_load_lazy_kernel(monkeypatch):
+    """Importing sampling_renorm must not resolve a LazyImport platform kernel.
+
+    On CUDA the top-k kernel is a LazyImport of FlashInfer; a CUDA build without
+    FlashInfer must still import the sampler.
+    """
+    import importlib
+
+    import sglang.srt.layers.sampling_renorm as sampling_renorm
+    from sglang._lazy_import import LazyImport
+    from sglang.kernels.ops.sampling import renorm as platform
+
+    missing = LazyImport("sglang_test_missing_module", "top_k_renorm_probs")
+    monkeypatch.setattr(platform, "top_k_renorm_prob", missing)
+    try:
+        importlib.reload(sampling_renorm)
+        assert missing._module is None
+    finally:
+        monkeypatch.undo()
+        importlib.reload(sampling_renorm)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

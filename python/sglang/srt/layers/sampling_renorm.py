@@ -27,6 +27,7 @@ import torch
 from sglang.kernels.ops.sampling import renorm as _platform
 from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+from sglang.srt.utils import is_hip
 
 try:
     import flashinfer.sampling as _flashinfer_sampling
@@ -104,10 +105,16 @@ def _top_p_renorm_prob(
     return _platform.top_p_renorm_prob(probs, top_p)
 
 
+# Only the ROCm Triton fallback takes a max_top_k bound. Decide by platform:
+# the CUDA entry is a LazyImport, and inspecting it would import FlashInfer here.
+_TOP_K_TAKES_MAX = is_hip()
+
+
 def _top_k_renorm_prob(
     probs: torch.Tensor,
     top_k: Union[torch.Tensor, int],
     deterministic: Optional[bool] = None,
+    max_top_k: Optional[int] = None,
 ) -> torch.Tensor:
     if deterministic is None:
         deterministic = renorm_deterministic()
@@ -115,6 +122,9 @@ def _top_k_renorm_prob(
         return _flashinfer_sampling.top_k_renorm_probs(
             probs, top_k, is_deterministic=True
         )
+    if max_top_k is not None and _TOP_K_TAKES_MAX:
+        # The bound lets the Triton fallback skip its full-vocabulary sort.
+        return _platform.top_k_renorm_prob(probs, top_k, max_top_k=max_top_k)
     return _platform.top_k_renorm_prob(probs, top_k)
 
 
