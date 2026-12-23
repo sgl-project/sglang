@@ -20,6 +20,7 @@ import sglang as sgl
 from sglang.lang.backend import openai as openai_backend
 from sglang.lang.backend.anthropic import Anthropic
 from sglang.lang.backend.runtime_endpoint import Runtime, RuntimeEndpoint
+from sglang.lang.chat_template import get_chat_template_by_model_path
 from sglang.lang.interpreter import StreamExecutor
 from sglang.lang.ir import SglSamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -83,6 +84,55 @@ class TestRuntimeEndpointJoin(_StubServerTestCase):
 
         self.assertIsNone(state.error())
         self.assertEqual(state.text(), "A[0][1]")
+
+
+class TestChatPromptFormat(_StubServerTestCase):
+    def test_generate_prompt_matches_the_published_format(self):
+        """A chat program must send the prompt the model was published with. Each
+        expected string follows the model's own chat template, without the BOS token."""
+        published = {
+            "google/gemma-4-E2B-it": (
+                "<|turn>system\nS.<turn|>\n<|turn>user\nA?<turn|>\n"
+                "<|turn>model\nB.<turn|>\n<|turn>user\nC?<turn|>\n<|turn>model\n"
+            ),
+            "ibm-granite/granite-3.3-8b-instruct": (
+                "<|start_of_role|>system<|end_of_role|>S.<|end_of_text|>\n"
+                "<|start_of_role|>user<|end_of_role|>A?<|end_of_text|>\n"
+                "<|start_of_role|>assistant<|end_of_role|>B.<|end_of_text|>\n"
+                "<|start_of_role|>user<|end_of_role|>C?<|end_of_text|>\n"
+                "<|start_of_role|>assistant<|end_of_role|>"
+            ),
+            "deepseek-ai/Janus-Pro-7B": (
+                "S.\n\n<|User|>: A?\n\n<|Assistant|>: B.<｜end▁of▁sentence｜>"
+                "<|User|>: C?\n\n<|Assistant|>:"
+            ),
+            "deepseek-ai/Janus-1.3B": (
+                "S.\n\nUser: A?\n\nAssistant: B.<｜end▁of▁sentence｜>"
+                "User: C?\n\nAssistant:"
+            ),
+        }
+
+        @sgl.function
+        def program(s, reply):
+            s += sgl.system("S.")
+            s += sgl.user("A?")
+            s += sgl.assistant(reply)
+            s += sgl.user("C?")
+            s += sgl.assistant(sgl.gen("answer"))
+
+        for model_path, expected in published.items():
+            with self.subTest(model_path=model_path):
+                self.server.posts.clear()
+                backend = RuntimeEndpoint(self.base_url)
+                backend.chat_template = get_chat_template_by_model_path(model_path)
+                # A generated Janus reply starts with the space after the colon.
+                reply = " B." if "Janus" in model_path else "B."
+
+                state = program.run(reply, backend=backend)
+
+                self.assertIsNone(state.error())
+                prompts = [b["text"] for path, b in self.server.posts if b["text"]]
+                self.assertEqual(prompts, [expected])
 
 
 class TestRuntimeStartProfile(_StubServerTestCase):

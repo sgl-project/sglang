@@ -247,6 +247,7 @@ register_chat_template(
     )
 )
 
+# Reference: https://github.com/deepseek-ai/Janus/blob/main/janus/utils/conversation.py ("deepseek")
 register_chat_template(
     ChatTemplate(
         name="janus-pro",
@@ -254,14 +255,14 @@ register_chat_template(
         role_prefix_and_suffix={
             "system": (
                 "",
-                "",
+                "\n\n",
             ),
-            "User": (
-                "<｜User｜>",
-                "",
+            "user": (
+                "<|User|>: ",
+                "\n\n",
             ),
             "assistant": (
-                "<｜Assistant｜>",
+                "<|Assistant|>:",
                 "<｜end▁of▁sentence｜>",
             ),
         },
@@ -286,6 +287,7 @@ register_chat_template(
     )
 )
 
+# Reference: https://github.com/deepseek-ai/Janus/blob/main/janus/utils/conversation.py ("deepseek_old")
 register_chat_template(
     ChatTemplate(
         name="janus",
@@ -293,14 +295,14 @@ register_chat_template(
         role_prefix_and_suffix={
             "system": (
                 "",
-                "",
+                "\n\n",
             ),
             "user": (
-                "<｜User｜>",
-                "",
+                "User: ",
+                "\n\n",
             ),
             "assistant": (
-                "<｜Assistant｜>",
+                "Assistant:",
                 "<｜end▁of▁sentence｜>",
             ),
         },
@@ -404,14 +406,15 @@ register_chat_template(
     )
 )
 
+# Reference: https://huggingface.co/google/gemma-4-E2B-it/blob/main/chat_template.jinja
 register_chat_template(
     ChatTemplate(
         name="gemma-4-it",
         default_system_prompt=None,
         role_prefix_and_suffix={
-            "system": ("", ""),
+            "system": ("<|turn>system\n", "<turn|>\n"),
             "user": ("<|turn>user\n", "<turn|>\n"),
-            "assistant": ("<|turn>assistant\n", "<turn|>\n"),
+            "assistant": ("<|turn>model\n", "<turn|>\n"),
         },
         style=ChatTemplateStyle.PLAIN,
     )
@@ -476,6 +479,7 @@ register_chat_template(
     )
 )
 
+# Reference: https://huggingface.co/ibm-granite/granite-3.3-8b-instruct/blob/main/tokenizer_config.json
 register_chat_template(
     ChatTemplate(
         name="granite-3-instruct",
@@ -483,15 +487,15 @@ register_chat_template(
         role_prefix_and_suffix={
             "system": (
                 "<|start_of_role|>system<|end_of_role|>",
-                "<|end_of_text|>",
+                "<|end_of_text|>\n",
             ),
             "user": (
                 "<|start_of_role|>user<|end_of_role|>",
-                "<|end_of_text|>",
+                "<|end_of_text|>\n",
             ),
             "assistant": (
                 "<|start_of_role|>assistant<|end_of_role|>",
-                "<|end_of_text|>",
+                "<|end_of_text|>\n",
             ),
         },
         stop_str=("<|end_of_text|>",),
@@ -552,9 +556,11 @@ def match_orion(model_path: str):
 
 
 @register_chat_template_matching_function
-def match_deepseek_janus_pro(model_path: str):
-    if re.search(r"janus", model_path, re.IGNORECASE):
+def match_deepseek_janus(model_path: str):
+    if re.search(r"janus-pro", model_path, re.IGNORECASE):
         return "janus-pro"
+    if re.search(r"janus", model_path, re.IGNORECASE):
+        return "janus"
 
 
 @register_chat_template_matching_function
