@@ -625,6 +625,7 @@ def enable_cache_on_transformer(
     custom_adapter = _build_custom_block_adapter(
         transformer, has_separate_cfg=has_separate_cfg
     )
+    # TODO: Remove the temporary Adaptive RDT flag once threshold tuning is stable.
     adaptive_rdt = config.enable_taylorseer and envs.SGLANG_CACHE_DIT_ADAPTIVE_RDT.get()
     if adaptive_rdt:
         blocks = getattr(transformer, "blocks", None)
