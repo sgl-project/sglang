@@ -22,25 +22,6 @@ def is_zimage_transformer(current_model: Any, call_kwargs: dict) -> bool:
     )
 
 
-def _first_caption_tensor(encoder_hidden_states: Any) -> torch.Tensor | None:
-    tensor = bcg_utils.first_tensor(encoder_hidden_states)
-    if not torch.is_tensor(tensor):
-        return None
-    if tensor.dim() == 2:
-        return tensor
-    if tensor.dim() == 3:
-        return tensor[0]
-    return None
-
-
-def _caption_seq_len(tensor: torch.Tensor) -> int:
-    if tensor.dim() == 2:
-        return int(tensor.shape[0])
-    if tensor.dim() == 3:
-        return int(tensor.shape[1])
-    raise ValueError("Z-Image caption tensor must have rank 2 or 3")
-
-
 def _pad_caption(obj: Any, *, target: int) -> Any:
     if torch.is_tensor(obj):
         if obj.dim() == 2:
@@ -100,19 +81,20 @@ def _caption_mask(
             mask = mask[:, :seq]
         mask = mask.to(device=caption.device, dtype=torch.bool)
     else:
-        batch = int(caption.shape[0]) if caption.dim() == 3 else 1
-        mask = torch.ones((batch, seq), device=caption.device, dtype=torch.bool)
+        mask = torch.ones((1, seq), device=caption.device, dtype=torch.bool)
     return bcg_utils.pad_tensor_dim(mask, 1, bucket)
 
 
 def pad_zimage_prompt_kwargs(
     call_kwargs: dict, current_model: Any, buckets: tuple[int, ...]
 ) -> dict:
-    caption = _first_caption_tensor(call_kwargs.get("encoder_hidden_states"))
-    if caption is None:
+    caption = bcg_utils.first_tensor(call_kwargs.get("encoder_hidden_states"))
+    if caption is None or caption.ndim not in (2, 3):
         return call_kwargs
+    if caption.ndim == 3:
+        caption = caption[0]
 
-    seq = _caption_seq_len(caption)
+    seq = int(caption.shape[0])
     cap_freq = None
     freqs_cis = call_kwargs.get("freqs_cis")
     if isinstance(freqs_cis, (tuple, list)) and len(freqs_cis) == 2:

@@ -211,3 +211,16 @@ del _op
 for _fn in ("int_exact_sample", "int_exact_log_softmax", "int_exact_argmax"):
     register_op(f"sampling.{_fn}", KernelBackend.TORCH, module="int_exact_sampling")
 del _fn
+
+register_op(
+    "sampling.top_k_renorm_prob_torch",
+    KernelBackend.TORCH,
+    frozenset({CapabilityRequirement.MLU}),
+    target="sglang.srt.hardware_backend.mlu.sampling.renorm:top_k_renorm_prob",
+)
+register_op(
+    "sampling.top_p_renorm_prob",
+    KernelBackend.TRITON,
+    frozenset({CapabilityRequirement.MLU}),
+    target="sglang.srt.hardware_backend.mlu.sampling.renorm:top_p_renorm_prob",
+)
