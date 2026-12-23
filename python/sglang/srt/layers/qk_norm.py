@@ -168,6 +168,8 @@ def can_use_jit_qk_norm_rope(
         and rotary_emb.cos_sin_cache.dtype == torch.float32
         and type(q_norm) is RMSNorm
         and type(k_norm) is RMSNorm
+        # quantization="int_exact" keeps the exact norm and RoPE: no kernel to build.
+        and not q_norm.int_exact
         and q_norm.variance_epsilon == k_norm.variance_epsilon
     ):
         return False
