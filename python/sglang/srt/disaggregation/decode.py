@@ -119,7 +119,6 @@ from sglang.srt.managers.utils import (
     GenerationBatchResult,
     is_war_barrier_enabled,
 )
-from sglang.srt.mem_cache.allocation import ensure_mamba_capacity
 from sglang.srt.mem_cache.allocation_sizing import get_mamba_tracking_slots
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.hisparse import (
@@ -132,8 +131,6 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     window_sub_pool_of,
 )
 from sglang.srt.mem_cache.capacity import (
-    capacity_decision,
-    reclaim_for_prealloc,
     shares_memory,
 )
 from sglang.srt.mem_cache.common import (
@@ -151,6 +148,8 @@ from sglang.srt.mem_cache.common import (
 from sglang.srt.mem_cache.decode_prealloc import (
     DecodeLoad,
     DecodePreallocator,
+    ReceiveStatus,
+    ReclaimShortfall,
     RunningCredit,
     binds_window_tails,
     pre_alloc_fill_len,
@@ -167,7 +166,6 @@ from sglang.srt.mem_cache.memory_pool import (
 )
 from sglang.srt.mem_cache.prefill_match import PrefixMatchMode
 from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage, kv_storage_of
-from sglang.srt.mem_cache.utils import get_num_new_pages
 from sglang.srt.model_executor.step_span_utils import detailed_annotations_enabled
 from sglang.srt.observability.req_time_stats import (
     set_schedule_time_batch,
@@ -229,6 +227,7 @@ class _ReceiveScan:
         )
         self.restore_tokens = queue._hicache_pending_restore_tokens()
         self.device_count = 0
+        self.remaining = float("inf")
         self._budget = None
 
     def budget(self) -> PreallocBudget:
@@ -240,13 +239,30 @@ class _ReceiveScan:
             )
         return self._budget
 
-    def before_match(self, will_match: bool):
+    def prepare(self, req: Req, *, will_match: bool) -> bool:
         if will_match and self.queue.preallocator.price_after_lock:
             self._budget = None
         else:
             self.budget()
 
+        return self.queue.preallocator.prepare_state(req) and self.remaining > 0
+
+    def admit(
+        self, req: Req, fill: int, resident: int
+    ) -> ReceiveStatus | ReclaimShortfall:
+        memory = self.queue.preallocator
+        allocated = memory.prepare_receive(req, fill, resident)
+        return memory.admit_receive(
+            req,
+            allocated=allocated,
+            resident=resident,
+            credit=self.credit,
+            budget=self.budget(),
+            clip=CLIP_MAX_NEW_TOKEN,
+        )
+
     def record_take(self, restore_tokens: int):
+        self.remaining -= 1
         self._budget = None
         self.restore_tokens += restore_tokens
 
@@ -652,7 +668,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         self.bootstrap_port = bootstrap_port
         self.pp_rank = parallel.pp_rank
         self.pp_size = parallel.pp_size
-        self.num_reserved_decode_tokens = num_reserved_decode_tokens
         worker = scheduler.tp_worker
         self.preallocator = DecodePreallocator(
             req_to_token_pool,
@@ -728,52 +743,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             )
         else:
             self.scheduler.kv_checksum_computer = None
-
-    def _required_admission_tokens(
-        self, req: Req, allocated_tokens: int, prefix_len: int, retractable_tokens: int
-    ) -> int:
-        return max(
-            allocated_tokens + self.num_reserved_decode_tokens,
-            pre_alloc_fill_len(req)
-            - prefix_len
-            + min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKEN)
-            - retractable_tokens,
-        )
-
-    @capacity_decision
-    def _prealloc_reservation_fits(
-        self, demand: KVDemand, *, budget: PreallocBudget
-    ) -> bool:
-        return budget.admits(demand)
-
-    @capacity_decision
-    def _admit_preallocation(
-        self,
-        req: Req,
-        admission: KVDemand,
-        *,
-        state_slots: int,
-        budget: PreallocBudget,
-    ) -> bool:
-        if not self._prealloc_reservation_fits(admission, budget=budget):
-            return False
-        allocator = self.token_to_kv_pool_allocator
-        full_len = pre_alloc_fill_len(req)
-        take = self.preallocator.demand(
-            req,
-            ceil_align(full_len, allocator.page_size),
-            reserved=False,
-            state_slots=state_slots,
-        )
-        return reclaim_for_prealloc(self.tree_cache, allocator, take) is None
-
-    def _reclaim_prealloc_capacity(
-        self, demand: KVDemand, req_id: str
-    ) -> Optional[str]:
-        shortfall = reclaim_for_prealloc(
-            self.tree_cache, self.token_to_kv_pool_allocator, demand
-        )
-        return None if shortfall is None else f"{shortfall}, req={req_id}"
 
     def _storage(self):
         return kv_storage_of(self.req_to_token_pool, self.token_to_kv_pool_allocator)
@@ -1286,24 +1255,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             budget = self._admission_budget(
                 credit=None, extra_reserved_reqs=len(resumed_reqs)
             )
-            if not ensure_mamba_capacity(
-                self.req_to_token_pool,
-                self.token_to_kv_pool_allocator.state,
-                [req],
-                self.tree_cache,
-            ):
-                break
-
-            full_required, _ = self.preallocator.required(req)
-            state_slots = self.preallocator.pending_state_slots(req)
-            if not self._admit_preallocation(
-                req,
-                self.preallocator.demand(
-                    req, full_required, reserved=True, state_slots=state_slots
-                ),
-                state_slots=state_slots,
-                budget=budget,
-            ):
+            if not self.preallocator.admit_resume(req, budget):
                 break
 
             resumed_reqs.append(req)
@@ -1585,7 +1537,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         preallocated_reqs = []
         indices_to_remove = set()
         scan = _ReceiveScan(self)
-        uses_swa_tail_prealloc = self.preallocator.bind_window_tails
 
         # Sort by priority before any index-based bookkeeping so that both the
         # abort-scan loop and the preallocation loop operate on the same order.
@@ -1611,23 +1562,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 failed_reqs.append(decode_req)
                 indices_to_remove.add(i)
 
-        # HiSparse physical constraint: max requests by device buffer capacity.
-        # Each admitted req needs a padded buffer plus its speculative scratch.
-        # waiting_queue reqs already have device buffers (allocated in admit_request_direct),
-        # only transfer_queue reqs are pending device buffer allocation.
-        hisparse_req_budget = float("inf")
+        # Waiting requests already have their device buffers.
         if self.scheduler.enable_hisparse:
-            coordinator = self.scheduler.hisparse_coordinator
-            per_req_device_tokens = (
-                coordinator.padded_buffer_size + coordinator.spec_swap.scratch_capacity
-            )
-            hisparse_avail = (
-                self.token_to_kv_pool_allocator.hisparse_attn_allocator.available_size()
-            )
-            hisparse_req_budget = max(
-                0,
-                hisparse_avail // per_req_device_tokens
-                - len(self.transfer_queue.queue),
+            scan.remaining = self.preallocator.device_limit(
+                self.scheduler.hisparse_coordinator, len(self.transfer_queue.queue)
             )
 
         if self.scheduler.enable_lora:
@@ -1687,142 +1625,48 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 get_disagg().disaggregation_decode_enable_radix_cache
                 and not decode_req.is_rebootstrap
             )
-            scan.before_match(use_decode_radix_cache)
-
-            # Reserve enough Mamba capacity for radix COW and tracking buffers
-            # before prefix matching can bind state or lock cached entries.
-            if not ensure_mamba_capacity(
-                self.req_to_token_pool,
-                self.token_to_kv_pool_allocator.state,
-                [decode_req.req],
-                self.tree_cache,
-            ):
+            if not scan.prepare(decode_req.req, will_match=use_decode_radix_cache):
                 break
-
-            if hisparse_req_budget <= 0:
-                break
-
-            # Memory estimation: don't add if the projected memory cannot be met
-            # TODO: add new_token ratio
             fill_len = pre_alloc_fill_len(decode_req.req)
-            prefix_match: Optional[DecodePrefixMatch] = None
-            if use_decode_radix_cache:
-                # Match prefix against decode's radix cache.
-                prefix_match = self._match_prefix_and_lock(decode_req.req)
-                prefix_indices = prefix_match.prefix_indices
-                # prefix_len: tokens already on device (L1 hit).
-                # total_prefix_len: full prefix promised to prefill
-                # (L1 + L2 host hit + L3 storage hit), sent as PD
-                # protocol's `decode_prefix_len`. The [prefix_len, total)
-                # gap is filled by HiCache loadback later.
-                prefix_len = prefix_match.l1_prefix_len
-                total_prefix_len = prefix_match.decode_prefix_len
-
-                # Decode transfers the SWA tail fresh, so retain only the
-                # full-attention prefix lock needed for reuse.
-                if (
-                    uses_swa_tail_prealloc
-                    and prefix_match.l1_prefix_len > 0
-                    and hasattr(self.tree_cache, "release_swa")
-                ):
-                    self.tree_cache.release_swa(decode_req.req.lock)
-
-                required_alloc_tokens = self._required_alloc_tokens(
-                    fill_len=fill_len, prefix_len=prefix_len
-                )
-            else:
-                prefix_indices = None
-                prefix_len = 0
-                total_prefix_len = 0
-                required_alloc_tokens = self._required_alloc_tokens(
-                    fill_len=fill_len, prefix_len=0
-                )
-
-            budget = scan.budget()
-            full_required_for_admission = self._required_admission_tokens(
-                decode_req.req, required_alloc_tokens, prefix_len, scan.credit.full
+            prefix_match = (
+                self._match_prefix_and_lock(decode_req.req)
+                if use_decode_radix_cache
+                else None
             )
-            window_admission_tokens = None
-            if uses_swa_tail_prealloc:
-                _, window_required = self.preallocator.required(decode_req.req)
-                window_lens = self.preallocator.window_tails(
-                    pre_alloc_fill_len(decode_req.req)
-                )
-                max_new_tokens = min(
-                    decode_req.req.sampling_params.max_new_tokens,
-                    CLIP_MAX_NEW_TOKEN,
-                )
-                # Each window grows by the request's decode until it is full,
-                # as the scheduler's window budgets price it.
-                window_admission_tokens = {
-                    name: max(
-                        required,
-                        window_lens[name]
-                        + max_new_tokens
-                        - (scan.credit.windows or {}).get(name, 0),
-                    )
-                    for name, required in window_required.items()
-                }
-
-            state_slots = self.preallocator.pending_state_slots(decode_req.req)
-            if not self._prealloc_reservation_fits(
-                self.preallocator.demand(
-                    decode_req.req,
-                    full_required_for_admission,
-                    reserved=True,
-                    state_slots=state_slots,
-                    window_tokens=window_admission_tokens,
-                ),
-                budget=budget,
-            ):
-                if prefix_match is not None and prefix_match.l1_prefix_len > 0:
+            prefix_indices = (
+                prefix_match.prefix_indices if prefix_match is not None else None
+            )
+            prefix_len = prefix_match.l1_prefix_len if prefix_match is not None else 0
+            result = scan.admit(decode_req.req, fill_len, prefix_len)
+            if result is not ReceiveStatus.READY:
+                if prefix_len > 0:
                     self.tree_cache.unlock(decode_req.req.lock)
                     decode_req.req.lock = None
-                break
-
-            # Admission includes evictable pages; allocation needs them physically
-            # free. A decode radix cache reclaims full-attention pages too.
-            if self.preallocator.prices_windows or (
-                get_disagg().disaggregation_decode_enable_radix_cache
-                and not self.scheduler.enable_hisparse
-            ):
-                reclaim_error = self._reclaim_prealloc_capacity(
-                    self.preallocator.demand(
-                        decode_req.req,
-                        ceil_align(
-                            required_alloc_tokens,
-                            self.token_to_kv_pool_allocator.page_size,
-                        ),
-                        reserved=False,
-                        state_slots=state_slots,
-                    ),
-                    decode_req.req.rid,
+                if result is ReceiveStatus.NO_ROOM:
+                    break
+                logger.error(result.reason)
+                prepare_abort(
+                    decode_req.req,
+                    result.reason,
+                    status_code=HTTPStatus.SERVICE_UNAVAILABLE,
                 )
-                if reclaim_error is not None:
-                    if prefix_match is not None and prefix_match.l1_prefix_len > 0:
-                        self.tree_cache.unlock(decode_req.req.lock)
-                        decode_req.req.lock = None
-                    logger.error(reclaim_error)
-                    prepare_abort(
-                        decode_req.req,
-                        reclaim_error,
-                        status_code=HTTPStatus.SERVICE_UNAVAILABLE,
-                    )
-                    self.scheduler.output_streamer.stream_output(
-                        [decode_req.req], decode_req.req.return_logprob
-                    )
-                    # Tell prefill before dropping the receiver.
-                    decode_req.kv_receiver.abort()
-                    decode_req.kv_receiver.clear()
-                    decode_req.kv_receiver = None
-                    failed_reqs.append(decode_req)
-                    indices_to_remove.add(i)
-                    continue
+                self.scheduler.output_streamer.stream_output(
+                    [decode_req.req], decode_req.req.return_logprob
+                )
+                # Tell prefill before dropping the receiver.
+                decode_req.kv_receiver.abort()
+                decode_req.kv_receiver.clear()
+                decode_req.kv_receiver = None
+                failed_reqs.append(decode_req)
+                indices_to_remove.add(i)
+                continue
+
             if self.scheduler.enable_decode_hicache:
                 # Prefill is promised only the L3 span the prefetch took.
                 self._start_hicache_prefetch(decode_req.req, prefix_match)
-                if prefix_match is not None:
-                    total_prefix_len = prefix_match.decode_prefix_len
+            total_prefix_len = (
+                prefix_match.decode_prefix_len if prefix_match is not None else 0
+            )
             # Prefill is responsible for storing this prefix; no persistence ACK is required.
             prefill_info = getattr(decode_req.kv_receiver, "prefill_info", None)
             decode_req.req.linker_offload_skip_prefix_len = (
@@ -1842,7 +1686,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 # No prefill sends this request's floors.
                 self._reset_window_floors(decode_req.req)
             decode_req.prefix_match = prefix_match
-            hisparse_req_budget -= 1
             scan.record_take(total_prefix_len - prefix_len)
             decode_req.req.kv.protect_prefix(total_prefix_len)
 
@@ -2525,23 +2368,15 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 reserve.append((host_pool.pool_label, reserved))
         return domain.can_fit_many_then(receive, reserve)
 
-    _host_staged_admission_stats: Optional[_HostStagedAdmissionStats] = None
-
-    @contextlib.contextmanager
-    def _use_host_staged_admission_stats(self, stats: _HostStagedAdmissionStats):
-        # Scope the cache to admission calls; all other callers use live queues,
-        # including after an exception or on the next transfer pass.
-        self._host_staged_admission_stats = stats
-        try:
-            yield
-        finally:
-            self._host_staged_admission_stats = None
-
-    def allocate_host_staged(self, decode_req: DecodeRequest) -> bool:
+    def allocate_host_staged(
+        self,
+        decode_req: DecodeRequest,
+        *,
+        stats: Optional[_HostStagedAdmissionStats] = None,
+    ) -> bool:
         if self.req_to_token_pool.available_size() <= 0:
             return False
         req = decode_req.req
-        stats = self._host_staged_admission_stats
         if stats is None or stats.load is None:
             credit = self.preallocator.running_credit(self.scheduler.running_batch.reqs)
             load = self._decode_load(credit=credit)
@@ -2549,26 +2384,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 stats.load = load
         else:
             load = stats.load
-        required_tokens = self._required_admission_tokens(
-            req,
-            self._required_alloc_tokens(
-                fill_len=len(req.origin_input_ids), prefix_len=0
-            ),
-            0,
-            load.credit.full,
-        )
-        budget = self.preallocator.budget(load, clip=CLIP_MAX_NEW_TOKEN)
-        state_slots = self.preallocator.pending_state_slots(req)
-        # The request's state slots are taken before its tokens: admission
-        # reclaims what it credited for both first.
-        if not self._admit_preallocation(
-            req,
-            self.preallocator.demand(
-                req, required_tokens, reserved=True, state_slots=state_slots
-            ),
-            state_slots=state_slots,
-            budget=budget,
-        ):
+        if not self.preallocator.admit_host_restore(req, load, clip=CLIP_MAX_NEW_TOKEN):
             return False
         self._pre_alloc(req)
         decode_req.host_staged = False
@@ -2673,18 +2489,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             return len(last_batch.reqs)
         return 0
 
-    def _required_alloc_tokens(self, *, fill_len: int, prefix_len: int) -> int:
-        page_size = self.token_to_kv_pool_allocator.page_size
-        if page_size == 1:
-            return fill_len - prefix_len
-
-        num_new_pages = get_num_new_pages(
-            seq_lens=torch.tensor([fill_len], dtype=torch.int64),
-            prefix_lens=torch.tensor([prefix_len], dtype=torch.int64),
-            page_size=page_size,
-        )
-        return num_new_pages * page_size
-
     def _alloc_for_decode_prealloc(
         self, allocator: BaseTokenToKVPoolAllocator, **kwargs
     ) -> torch.Tensor:
@@ -2744,7 +2548,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         # awareness, a retracted request should re-match the tree here
         # instead of re-allocating from scratch. See move_resumed.
         delta_len = fill_len - total_prefix_len
-        required_alloc_tokens = self._required_alloc_tokens(
+        required_alloc_tokens = self.preallocator.alloc_tokens(
             fill_len=fill_len, prefix_len=prefix_len
         )
 
@@ -2764,7 +2568,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         if get_disagg().disaggregation_decode_enable_radix_cache:
             if swa_pages_charged or shared:
                 # Reclaims the take's whole demand: the window, then the full side.
-                reclaim_error = self._reclaim_prealloc_capacity(
+                reclaim_error = self.preallocator.reclaim(
                     self.preallocator.demand(
                         req,
                         ceil_align(required_alloc_tokens, allocator.page_size),
@@ -3519,12 +3323,11 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                     prealloc_queue = self.scheduler.disagg_decode_prealloc_queue
                     if admission_stats is None:
                         admission_stats = _HostStagedAdmissionStats()
-                    with prealloc_queue._use_host_staged_admission_stats(
-                        admission_stats
+                    if not prealloc_queue.allocate_host_staged(
+                        decode_req, stats=admission_stats
                     ):
-                        if not prealloc_queue.allocate_host_staged(decode_req):
-                            num_host_staged_landed += 1
-                            continue
+                        num_host_staged_landed += 1
+                        continue
                 self._commit_transfer_to_req(decode_req)
                 # The peer wrote its last byte.
                 end_network_transfer(
