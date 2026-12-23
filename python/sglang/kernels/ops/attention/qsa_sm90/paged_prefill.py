@@ -10,7 +10,7 @@ import tilelang
 import tilelang.language as T
 import torch
 
-from . import PREFILL_HEAD_PROFILES
+from . import MIN_PREFILL_HEADS_PER_KV, is_supported_prefill_head_profile
 from .paged_block_mask import build_block_masks
 from .paged_quad_metadata import compact_quads
 
@@ -211,8 +211,11 @@ def sparse_prefill_blocks(
         raise ValueError("Q must be BF16 [rows, heads, 256]")
     if k.ndim != 3 or v.shape != k.shape or k.shape[-1] != 256:
         raise ValueError("K/V must be [cache_rows, kv_heads, 256]")
-    if (q.shape[1], k.shape[1]) not in PREFILL_HEAD_PROFILES:
-        raise ValueError("unsupported QSA head profile")
+    if not is_supported_prefill_head_profile(q.shape[1], k.shape[1]):
+        raise ValueError(
+            f"unsupported QSA head profile {(q.shape[1], k.shape[1])}: "
+            f"requires q_heads % kv_heads == 0 and heads_per_kv >= {MIN_PREFILL_HEADS_PER_KV}"
+        )
     if k.dtype != q.dtype or v.dtype != q.dtype or k.shape[0] % 64:
         raise ValueError("K/V must be BF16 with a page64-aligned pool")
     if blocks.shape != (q.shape[0], 512) or blocks.dtype != torch.int32:

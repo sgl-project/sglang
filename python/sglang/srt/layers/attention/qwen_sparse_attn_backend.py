@@ -16,7 +16,10 @@ import msgspec
 import torch
 import torch.nn.functional as F
 
-from sglang.kernels.ops.attention.qsa_sm90 import PREFILL_HEAD_PROFILES
+from sglang.kernels.ops.attention.qsa_sm90 import (
+    PREFILL_HEAD_PROFILES,
+    is_supported_prefill_head_profile,
+)
 from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
@@ -510,6 +513,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         # started; that layer's _forward_extend_cp joins it.
         self._cp_kv_pending: Optional[Tuple[int, torch.Tensor, torch.Tensor]] = None
         self._sm90_bf16_prefill = self._supports_sm90_bf16_prefill()
+        self._warned_sm90_head_profiles = set()
 
     @staticmethod
     def _is_speculative_paged_mode(forward_mode) -> bool:
@@ -1849,7 +1853,6 @@ class QwenSparseAttnBackend(AttentionBackend):
             k_cache.ndim != 3
             or k_cache.shape[-1] != 256
             or k_cache.shape != v_cache.shape
-            or (q.shape[1], k_cache.shape[1]) not in PREFILL_HEAD_PROFILES
             or k_cache.shape[0] % 64
             or k_cache.dtype != q.dtype
             or v_cache.dtype != q.dtype
@@ -1869,6 +1872,27 @@ class QwenSparseAttnBackend(AttentionBackend):
             )
         ):
             return None
+        head_profile = (q.shape[1], k_cache.shape[1])
+        if head_profile not in PREFILL_HEAD_PROFILES:
+            if not is_supported_prefill_head_profile(*head_profile):
+                return None
+            if not envs.SGLANG_QSA_SM90_ALLOW_UNVALIDATED_PROFILES.get():
+                if head_profile not in self._warned_sm90_head_profiles:
+                    self._warned_sm90_head_profiles.add(head_profile)
+                    logger.warning(
+                        "SM90 BF16 QSA prefill fast path skipped for unvalidated "
+                        "head profile %s; falling back to Triton. Set "
+                        "SGLANG_QSA_SM90_ALLOW_UNVALIDATED_PROFILES=1 to opt in.",
+                        head_profile,
+                    )
+                return None
+            if head_profile not in self._warned_sm90_head_profiles:
+                self._warned_sm90_head_profiles.add(head_profile)
+                logger.info(
+                    "SM90 BF16 QSA prefill fast path enabled for unvalidated "
+                    "head profile %s via SGLANG_QSA_SM90_ALLOW_UNVALIDATED_PROFILES=1.",
+                    head_profile,
+                )
         from sglang.kernels.ops.attention.qsa_sm90.paged_prefill import (
             sparse_prefill_blocks,
         )
