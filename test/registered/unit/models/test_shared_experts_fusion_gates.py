@@ -335,7 +335,9 @@ class TestGlm5NextGate(_FusionGateCase):
         quant types its fused MoE clamps fuses the block-FP8 shared expert at
         TP2. A build that may clamp without saying so keeps it separate, as an
         older one does."""
-        from sglang.srt.utils.aiter import aiter_moe_advertises_block_fp8_clamp
+        # Import before the stub: on a ROCm GPU, glm5_next needs the real aiter,
+        # and patch.dict drops the modules first imported inside it.
+        import sglang.srt.models.glm5_next as glm5_next
 
         builds = ("pre-7019", "7019", "list without per_1x128", "advertised")
         for build in builds:
@@ -344,7 +346,9 @@ class TestGlm5NextGate(_FusionGateCase):
                 self.subTest(build=build),
                 unittest.mock.patch.dict(sys.modules, self._aiter_modules(build)),
             ):
-                self.assertEqual(aiter_moe_advertises_block_fp8_clamp(), advertised)
+                self.assertEqual(
+                    glm5_next.aiter_moe_advertises_block_fp8_clamp(), advertised
+                )
                 reason = self._reason_on_gfx950(tp_size=2, aiter_clamps=None)
                 if advertised:
                     self.assertIsNone(reason)
