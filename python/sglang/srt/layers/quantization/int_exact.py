@@ -34,6 +34,7 @@ from sglang.kernels.ops.gemm.int_exact_gemm import (
 from sglang.kernels.ops.layernorm.int_exact_rmsnorm import int_exact_rmsnorm
 from sglang.kernels.ops.quantization.int_exact_quant import int_exact_quant8
 from sglang.kernels.ops.sampling.int_exact_sampling import (
+    greedy_rows,
     int_exact_argmax,
     int_exact_log_softmax,
     int_exact_sample,
@@ -198,6 +199,12 @@ class IntExactLinearMethod(LinearMethodBase):
         q, s = quantize_weight(layer.weight.data)
         layer.weight = Parameter(q, requires_grad=False)
         layer.weight_scale = Parameter(s, requires_grad=False)
+        # Online updates would write float weights over the int8 codes; the weight
+        # updater refuses every update path while a module carries this.
+        layer._derived_weight_cache_error = (
+            "Online weight updates are not supported with --quantization int_exact: "
+            "the weights are stored as int8 codes with per-channel scales."
+        )
         self.workspaces.reserve(q.device, q.shape[0])
 
     def apply(
@@ -222,15 +229,43 @@ class IntExactLinearMethod(LinearMethodBase):
         return y.view(*x.shape[:-1], layer.weight.shape[0])
 
 
-def request_problem(return_sampling_mask: Any, sampling_params: Any) -> Optional[str]:
-    """Why int_exact cannot serve a request, or None: options the exact sampler does not
-    implement, which would move the whole batch onto the default sampler."""
-    masks = return_sampling_mask
-    if masks is True or (isinstance(masks, list) and any(masks)):
+def _listed(value: Any) -> List[Any]:
+    """A per-request field as a list (a batch request gives one entry per prompt)."""
+    return value if isinstance(value, list) else [value]
+
+
+def _penalized(params: Dict[str, Any]) -> bool:
+    return (
+        (params.get("frequency_penalty") or 0.0) != 0.0
+        or (params.get("presence_penalty") or 0.0) != 0.0
+        or (params.get("repetition_penalty") or 1.0) != 1.0
+    )
+
+
+def request_problem(
+    return_sampling_mask: Any,
+    sampling_params: Any,
+    *,
+    watermark: Any = None,
+    top_logprobs_num: Any = None,
+    token_ids_logprob: Any = None,
+) -> Optional[str]:
+    """Why int_exact cannot serve a request, or None: options outside the exact sampler and
+    log-softmax, which would run their rows (or the whole batch) in float."""
+    if any(m is True for m in _listed(return_sampling_mask)):
         return "return_sampling_mask"
-    params = sampling_params if isinstance(sampling_params, list) else [sampling_params]
-    if any(isinstance(p, dict) and p.get("watermark") is not None for p in params):
+    params = [p for p in _listed(sampling_params) if isinstance(p, dict)]
+    if watermark is not None or any(p.get("watermark") is not None for p in params):
         return "watermark"
+    if any(_penalized(p) for p in params):
+        return "frequency / presence / repetition penalties"
+    if any((p.get("beam_width") or 1) > 1 for p in params):
+        return "beam search"
+    scored = any((n or 0) > 0 for n in _listed(top_logprobs_num)) or bool(
+        token_ids_logprob
+    )
+    if scored and any(p.get("max_new_tokens") == 0 for p in params):
+        return "top / token-id logprobs with max_new_tokens=0 (the scoring path)"
     return None
 
 
@@ -458,7 +493,14 @@ def sampler_forward(
         logprobs = torch.empty(logits.shape, dtype=torch.float32, device=logits.device)
         for i in range(0, B, _SAMPLER_ROWS):
             rows = slice(i, i + _SAMPLER_ROWS)
-            temperatures = None if greedy else sampling_info.temperatures[rows]
+            temperatures = None
+            if not greedy:  # greedy rows report unscaled logprobs, as an all-greedy batch does
+                t = sampling_info.temperatures[rows]
+                temperatures = torch.where(
+                    greedy_rows(sampling_info.top_ks[rows]).reshape(t.shape),
+                    torch.ones_like(t),
+                    t,
+                )
             logprobs[rows] = int_exact_log_softmax(logits[rows], temperatures)
         sampler.output_logprob_processor.compute_logprobs(
             logprobs, top_logprobs_nums, token_ids_logprobs, ids

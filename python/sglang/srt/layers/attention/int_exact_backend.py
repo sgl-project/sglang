@@ -105,6 +105,8 @@ class IntExactAttnBackend(TritonAttnBackend):
         seq_lens,
         sinks,
     ):
+        if layer.logit_cap:
+            raise NotImplementedError("int_exact attention: logit capping")
         H, KV, D = layer.tp_q_head_num, layer.tp_k_head_num, layer.v_head_dim
         q = q.reshape(-1, H * D)
         o = torch.empty(q.shape[0], H * D, dtype=q.dtype, device=q.device)

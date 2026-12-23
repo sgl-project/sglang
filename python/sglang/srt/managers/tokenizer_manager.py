@@ -2081,7 +2081,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         ):
             from sglang.srt.layers.quantization.int_exact import request_problem
 
-            problem = request_problem(obj.return_sampling_mask, obj.sampling_params)
+            problem = request_problem(
+                obj.return_sampling_mask,
+                obj.sampling_params,
+                watermark=obj.watermark,
+                top_logprobs_num=obj.top_logprobs_num,
+                token_ids_logprob=obj.token_ids_logprob,
+            )
             if problem is not None:
                 raise ValueError(f"--quantization int_exact does not support {problem}")
         if get_exec().features.enable_encoder_swa_bounded_replay:

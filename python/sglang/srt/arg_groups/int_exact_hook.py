@@ -8,56 +8,100 @@ from typing import Any, List
 from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
 from sglang.srt.environ import envs
 
-# Config keys of the expert count in the model families SGLang serves.
-_MOE_EXPERT_KEYS = (
-    "num_experts",
-    "num_local_experts",
-    "n_routed_experts",
-    "moe_num_experts",
-)
+# Architectures whose every layer the exact forwards are verified on; others may call float
+# code directly (a norm's forward_native, a compiled activation, an nn.Linear head).
+_VERIFIED_ARCHITECTURES = ("Qwen3ForCausalLM", "Phi3ForCausalLM")
+
+# Attention sums of int8 x int8 products are int32: 127 * 127 * keys < 2^31 (the GEMM's
+# INT32_SAFE_TERMS, kept here so argument resolution does not import Triton).
+_MAX_KEYS = (2**31 - 1) // (127 * 127)
+
+# One-byte KV caches the int8 codes live in; a two-byte dtype would add an int8 copy
+# outside the pool's memory budget.
+_KV_CACHE_DTYPES = ("auto", "fp8_e4m3")
 
 
-def _int_exact_problems(cfg: Any, hf_text_config: Any) -> List[str]:
-    """What the current settings ask for that int_exact does not cover (empty: none)."""
+def _backend_problems(cfg: Any) -> List[str]:
     problems = []
-    for name in (
-        "attention_backend",
-        "prefill_attention_backend",
-        "decode_attention_backend",
+    for flag, backend in (
+        ("--attention-backend", cfg.attention_backend),
+        ("--prefill-attention-backend", cfg.prefill_attention_backend),
+        ("--decode-attention-backend", cfg.decode_attention_backend),
     ):
-        backend = getattr(cfg, name)
         if backend is not None and backend != "int_exact":
-            problems.append(
-                f"--{name.replace('_', '-')} {backend} (int_exact needs int_exact)"
-            )
+            problems.append(f"{flag} {backend} (int_exact needs int_exact)")
     if cfg.attention_backend is None:
         problems.append("--attention-backend is not set (int_exact needs int_exact)")
     if envs.SGLANG_USE_AITER.get():
         problems.append("SGLANG_USE_AITER=1 (AITER's fused paths bypass the exact ops)")
-    if cfg.enable_torch_compile:
-        problems.append("--enable-torch-compile (replaces the exact forwards)")
     if envs.SGLANG_FORCE_FUSED_OP_BACKEND.get():
         problems.append("SGLANG_FORCE_FUSED_OP_BACKEND (replaces the exact forwards)")
-    if cfg.speculative_algorithm is not None:
-        problems.append("speculative decoding")
-    for name in ("tp_size", "pp_size", "dp_size", "ep_size"):
-        if getattr(cfg, name) > 1:
-            problems.append(
-                f"--{name.replace('_', '-')} {getattr(cfg, name)} (int_exact covers 1)"
-            )
-    if cfg.enable_hierarchical_cache:
+    if cfg.kv_cache_dtype not in _KV_CACHE_DTYPES:
+        problems.append(f"--kv-cache-dtype {cfg.kv_cache_dtype} (int_exact keeps int8)")
+    return problems
+
+
+def _feature_problems(cfg: Any) -> List[str]:
+    """Features that run float code beside the exact path, or move KV state out of it."""
+    flags = (
+        (cfg.enable_torch_compile, "--enable-torch-compile"),
+        (cfg.speculative_algorithm is not None, "speculative decoding"),
+        (cfg.enable_lora or bool(cfg.lora_paths), "LoRA"),
+        (cfg.enable_watermark, "--enable-watermark"),
+        (cfg.enable_custom_logit_processor, "--enable-custom-logit-processor"),
+        (cfg.enable_mis, "--enable-mis"),
+        (cfg.is_embedding, "--is-embedding"),
+        (cfg.dllm_algorithm is not None, "--dllm-algorithm"),
+        (cfg.enable_two_batch_overlap, "--enable-two-batch-overlap"),
+        (cfg.enable_single_batch_overlap, "--enable-single-batch-overlap"),
+        (cfg.enable_amd_monokernel, "--enable-amd-monokernel"),
+        (cfg.enable_nvidia_megakernel, "--enable-nvidia-megakernel"),
+        (cfg.enable_hierarchical_cache, "--enable-hierarchical-cache"),
+        (cfg.enable_lmcache, "--enable-lmcache"),
+        (cfg.enable_flexkv, "--enable-flexkv"),
+        (cfg.enable_hisparse, "--enable-hisparse"),
+        (cfg.disaggregation_mode not in (None, "null"), "PD disaggregation"),
+    )
+    problems = [name for on, name in flags if on]
+    for flag, size in (
+        ("--tp-size", cfg.tp_size),
+        ("--pp-size", cfg.pp_size),
+        ("--dp-size", cfg.dp_size),
+        ("--ep-size", cfg.ep_size),
+    ):
+        if size > 1:
+            problems.append(f"{flag} {size} (int_exact covers 1)")
+    return problems
+
+
+def _model_problems(model_config: Any) -> List[str]:
+    problems = []
+    archs = model_config.hf_config.architectures or []
+    unverified = [a for a in archs if a not in _VERIFIED_ARCHITECTURES]
+    if not archs or unverified:
         problems.append(
-            "--enable-hierarchical-cache (the KV scales live outside the pool)"
+            f"architecture {', '.join(unverified) or 'unknown'} (verified: "
+            f"{', '.join(_VERIFIED_ARCHITECTURES)})"
         )
-    if cfg.disaggregation_mode not in (None, "null"):
-        problems.append("PD disaggregation (the KV scales live outside the pool)")
-    if any((getattr(hf_text_config, key, None) or 0) > 0 for key in _MOE_EXPERT_KEYS):
-        problems.append("a mixture-of-experts model (its experts would run in bf16)")
-    if hf_text_config.tie_word_embeddings:
+    if model_config.context_len > _MAX_KEYS:
+        problems.append(
+            f"context length {model_config.context_len} (attention sums are int32; at most "
+            f"{_MAX_KEYS} keys)"
+        )
+    if model_config.is_hybrid_swa:
+        problems.append("a hybrid sliding-window KV pool")
+    if model_config.hf_text_config.tie_word_embeddings:
         problems.append(
             "tied input / output embeddings (the LM head would run in bf16)"
         )
     return problems
+
+
+def _int_exact_problems(cfg: Any, model_config: Any) -> List[str]:
+    """What the current settings ask for that int_exact does not cover (empty: none)."""
+    return (
+        _backend_problems(cfg) + _feature_problems(cfg) + _model_problems(model_config)
+    )
 
 
 def validate_int_exact(server_args: Any) -> None:
@@ -65,7 +109,7 @@ def validate_int_exact(server_args: Any) -> None:
     cfg = resolving_view(server_args)
     if cfg.quantization != "int_exact":
         return
-    problems = _int_exact_problems(cfg, model_config_of(server_args).hf_text_config)
+    problems = _int_exact_problems(cfg, model_config_of(server_args))
     if problems:
         raise ValueError(
             "--quantization int_exact does not support: " + "; ".join(problems)

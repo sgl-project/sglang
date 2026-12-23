@@ -178,11 +178,16 @@ class Sampler(nn.Module):
                 to get the unique seed for each position.
             logprob_logits: Optional pre-watermark logits for returned log probabilities.
         """
-        if (
-            self.int_exact
-            and logprob_logits is None
-            and sampling_info.sampling_mask_batch_indices is None
-        ):
+        if self.int_exact:
+            if (
+                logprob_logits is not None
+                or sampling_info.sampling_mask_batch_indices is not None
+            ):
+                # Refused at startup and per request; a batch that still reaches here
+                # would run every row on the float sampler.
+                raise NotImplementedError(
+                    "int_exact: watermark logits or sampling masks reached the sampler"
+                )
             from sglang.srt.layers.quantization import int_exact
 
             return int_exact.sampler_forward(
