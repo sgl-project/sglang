@@ -279,6 +279,20 @@ class DeviceMixin:
         """[Active] Return the torch profiler activity."""
         raise NotImplementedError
 
+    def try_get_torch_profiler_activity(self) -> Optional[tuple[str, object]]:
+        """Return this platform's (activity name, ProfilerActivity), or None.
+
+        Platforms whose device activity is spelled "GPU" (CUDA, ROCm, ...) keep
+        the built-in mapping and leave the two methods above unimplemented, so
+        None means "no platform-specific activity to register".
+        """
+        try:
+            return self.get_torch_profiler_activity_str(), (
+                self.get_torch_profiler_activity()
+            )
+        except NotImplementedError:
+            return None
+
     # ------------------------------------------------------------------
     # Dunder helpers
     # ------------------------------------------------------------------

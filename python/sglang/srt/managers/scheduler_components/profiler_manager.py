@@ -215,14 +215,18 @@ class SchedulerProfilerManager:
             "GPU": torch.profiler.ProfilerActivity.CUDA,
         }
 
-        if current_platform.is_out_of_tree():
-            if hasattr(
-                torch.profiler.ProfilerActivity,
-                current_platform.get_torch_profiler_activity_str(),
-            ):
-                activity_map[current_platform.get_torch_profiler_activity_str()] = (
-                    current_platform.get_torch_profiler_activity()
-                )
+        # Platforms with a device activity of their own (NPU) register it here
+        # and answer to the generic "GPU" name too: without the device activity
+        # set, torch_npu drops the experimental config, so AIC metrics and the
+        # device timeline silently disappear from the trace.
+        platform_activity = current_platform.try_get_torch_profiler_activity()
+        if platform_activity is not None:
+            platform_name, platform_activity_enum = platform_activity
+            activity_map[platform_name] = platform_activity_enum
+            if "GPU" in activities and platform_name not in activities:
+                activities = [
+                    platform_name if name == "GPU" else name for name in activities
+                ]
         if hasattr(torch.profiler.ProfilerActivity, "XPU"):
             activity_map["XPU"] = torch.profiler.ProfilerActivity.XPU
         if hasattr(torch.profiler.ProfilerActivity, "MLU"):
