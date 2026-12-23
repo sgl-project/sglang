@@ -114,6 +114,9 @@ from sglang.srt.mem_cache.dsv41_request_window import (
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.models.deepseek_common.decoder_swa_bounded_replay import (
+    rebind_eager_tail_moe_counts,
+)
 from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
@@ -907,6 +910,8 @@ class DeepseekV4HipRadixBackend(
     write_tail_source_kv = DeepseekV4AttnBackend.write_tail_source_kv
     # No two-level candidates on HIP: the ratio-1/2 sources stay one eager break.
     low_ratio_prefill_graph = False
+    # Read by the borrowed forward_low_ratio_sources; HIP has no decode DP under prefill CP.
+    enable_decode_dp_for_prefill_cp: bool = False
     # This attribute is used in python/sglang/srt/model_executor/runner/prefill_cuda_graph_runner.py.
     # PrefillCudaGraphRunner looks this up via getattr; contexts over prefill.max_seq_len run eager.
     can_run_prefill_cuda_graph = DeepseekV4AttnBackend.can_run_prefill_cuda_graph
@@ -2506,6 +2511,8 @@ class DeepseekV4HipRadixBackend(
                 )
                 forward_batch.global_num_token_non_padded = bound
                 forward_batch.num_token_non_padded = bound
+        elif tail.cp_metadata is None:
+            rebind_eager_tail_moe_counts(forward_batch, tail.extend_seq_lens_cpu)
         self.forward_metadata = tail_metadata
         window = self.token_to_kv_pool.request_window
         if window is not None:

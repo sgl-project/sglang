@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Callable, Optional, Tuple, Union
 
 import msgspec
 
-from sglang.srt.mem_cache.kv.alloc.demand import retained_window_tokens
+from sglang.srt.mem_cache.kv.alloc.demand import window_retire_to
 
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
@@ -38,6 +38,10 @@ def advance_tracking(storage, req, update: TrackingAdvance) -> None:
             storage.release_tracking_slot(req, position)
     if update.preserve_previous:
         kv.mamba_prev_track_seqlen = kv.mamba_last_track_seqlen
+    elif update.last_position is not None:
+        # A new checkpoint (including a prefill on a reused row) can
+        # overwrite the position that used to hold the previous depth.
+        kv.mamba_prev_track_seqlen = None
     if update.boundary is not msgspec.UNSET:
         kv.mamba_last_track_seqlen = update.boundary
     if update.last_position is not None:
@@ -48,6 +52,31 @@ def advance_tracking(storage, req, update: TrackingAdvance) -> None:
         kv.mamba_prev_track_seqlen = None
 
 
+def tracking_at_park(table: ReqToTokenPool, kv) -> Optional[TrackingAdvance]:
+    """Release lazy lookahead, keeping readable eager checkpoints for the next key."""
+    position = kv.mamba_last_track_idx
+    if kv.mamba_ping_pong_track_buffer is None or position is None:
+        return None
+    last = kv.mamba_last_track_seqlen
+    end = kv.kv_committed_len
+    if table.enable_mamba_extra_buffer_lazy:
+        return TrackingAdvance(
+            boundary=(
+                last
+                if last is not None
+                and last <= end
+                and not kv.mamba_ping_pong_empty[position]
+                else None
+            ),
+            next_position=position,
+            forget_previous=True,
+            release_positions=(1 - position,),
+        )
+    if last is not None and last > end:
+        return tracking_up_to(table, kv, end)
+    return None
+
+
 def tracking_up_to(table: ReqToTokenPool, kv, up_to: int) -> TrackingAdvance:
     """The tracking of a record cut at ``up_to`` while a forward may still be in
     flight: its latest checkpoint at or before ``up_to``, or none. That forward
@@ -56,7 +85,11 @@ def tracking_up_to(table: ReqToTokenPool, kv, up_to: int) -> TrackingAdvance:
     if kv.mamba_ping_pong_track_buffer is None or position is None:
         return TrackingAdvance()
     last_len = kv.mamba_last_track_seqlen
-    if last_len is None or last_len <= up_to:
+    if (
+        last_len is not None
+        and last_len <= up_to
+        and not kv.mamba_ping_pong_empty[position]
+    ):
         return TrackingAdvance(forget_previous=True)
     other = table.get_mamba_ping_pong_other_idx(position)
     prev_len = kv.mamba_prev_track_seqlen
@@ -130,34 +163,17 @@ def retire_window_rows(
     # (the trailing floor keeps it page-aligned). A prefix-sharing cache keeps
     # whole pages, so the last leaf, below page_floor(seq_len), is never
     # all-tombstone.
-    evict_threshold = pre_len - retained_window_tokens(
-        sliding_window_size,
-        page_size,
-        supports_prefix_sharing=supports_prefix_sharing,
+    new_evicted_seqlen = window_retire_to(
+        evicted_seqlen,
+        pre_len,
+        window=sliding_window_size,
+        page_size=page_size,
+        shares_prefixes=supports_prefix_sharing,
+        reprefill_tail_tokens=reprefill_tail_tokens,
+        replay_page_size=window_page_size,
+        retain_floor=retain_floor,
+        group_size=window_page_size if cp_sharded else 1,
     )
-    if reprefill_tail_tokens and supports_prefix_sharing:
-        # Matching excludes the replay tail before page alignment, so a match
-        # can end a page below the window kept above. Keep the window behind
-        # that boundary too, or the first repeat falls back to an older
-        # checkpoint despite a Full-KV hit.
-        replay_boundary = (
-            (pre_len - reprefill_tail_tokens) // window_page_size * window_page_size
-        )
-        evict_threshold = min(evict_threshold, replay_boundary - sliding_window_size)
-    if retain_floor is not None and supports_prefix_sharing:
-        # The caller owns where the floor is (see BasePrefixCache.swa_retain_floor);
-        # this only promises not to free past it. Without prefix sharing a retained
-        # checkpoint could never be matched, so holding it is pure cost.
-        evict_threshold = min(evict_threshold, retain_floor)
-
-    new_evicted_seqlen = max(evicted_seqlen, evict_threshold)
-
-    if page_size > 1:
-        new_evicted_seqlen = (new_evicted_seqlen // page_size) * page_size
-    if cp_sharded:
-        # Release complete logical groups so every rank frees the same span.
-        group_size = from_cp_sharded(page_size)
-        new_evicted_seqlen = (new_evicted_seqlen // group_size) * group_size
 
     if new_evicted_seqlen > evicted_seqlen:
         free_slots = req_to_token_pool.req_to_token[
