@@ -41,9 +41,10 @@ class _VirtualNode:
 
 @dataclass
 class SessionSlot:
-    """A streaming session's KV record and the tree lock on its prefix. The
-    session owns both from its first turn's row allocation until it closes or
-    a turn aborts; every turn runs on the record as a borrower."""
+    """A session's current KV record and prefix lock.
+
+    Aborting or retracting a borrower releases the slot. The logical
+    session can continue with a new slot."""
 
     virtual_node: _VirtualNode = field(default_factory=_VirtualNode)
 
@@ -52,8 +53,8 @@ class SessionSlot:
 
     # Tree lock on the session's tree-owned prefix.
     lock: Optional[TreeLock] = None
-    # Until the first turn finishes or is retracted, its checkpoints publish
-    # the prompt into the tree and move the lock onto the deepest published node.
+    # Only an eligible first turn may publish its prompt. Reallocating a
+    # row for a later turn must keep the accumulated history private.
     publishes_prompt: bool = False
     tree_namespace: Optional[tuple] = None
 
@@ -77,10 +78,8 @@ def _is_streaming(req: Optional[Req]) -> bool:
 class StreamingSession:
     """Streaming-session KV records, owned by ``UnifiedRadixCache``.
 
-    A session takes its first turn's record and tree lock at row allocation
-    (``take``); every turn then borrows them. The cache calls the ``try_*``
-    entries first; each runs the session body when it applies and tells the
-    cache whether to run its own path.
+    A turn can borrow a retained record or start a new one. The cache
+    calls the ``try_*`` methods before its shared tree operations.
     """
 
     # Set by UnifiedRadixCache.enable_uocr_doc_reuse for Unlimited-OCR v2.
@@ -282,8 +281,7 @@ class StreamingSession:
     # -- Record ownership --
 
     def take(self, req: Req) -> None:
-        """A streaming turn's row allocation: the first turn's record and tree
-        lock move to a new slot it borrows; a later turn unparks its slot's row."""
+        """Unpark a borrowed row or give the session the newly allocated row and lock."""
         if not _is_streaming(req):
             return
         slot = self.borrowed_slot(req)
@@ -422,8 +420,7 @@ class StreamingSession:
             self._free_tail(req.kv, checkpoint_len)
 
     def _free_tail(self, kv: ReqKvInfo, prefix_len: int) -> None:
-        """Free [prefix_len, allocated) before alloc_for_extend overwrites it:
-        spec decoding or a retract retry leaves stale indices there."""
+        """Release the unused tail before the next extend overwrites its indices."""
         self._free_kv_aligned(kv, prefix_len, kv.kv_allocated_len)
         kv.truncate(prefix_len)
 
