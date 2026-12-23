@@ -38,6 +38,9 @@ class TransferKVChunk:
     # The room's send record this chunk was counted in when queued (a
     # `SendRecord`); the worker reports the chunk finished to it only.
     send_record: Optional[object] = None
+    # Mori: how often the room's receiver had given it up when this chunk was
+    # queued; one queued for an earlier receiver is dropped.
+    retarget_epoch: int = 0
 
 
 def bind_thread_to_device(gpu_id: int) -> None:

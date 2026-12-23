@@ -485,6 +485,9 @@ class GenerateReqInput:
     # (disaggregation/migrate.py; needs SGLANG_PD_REQUEST_MIGRATION=1). Generation goes on after them and only
     # later tokens are reported. One request, not a batch.
     pd_migrate_resume_ids: Optional[List[int]] = field(default=None, kw_only=True)
+    # The request comes from another decode engine with its bootstrap room (disaggregation/migrate.py; needs
+    # SGLANG_PD_REQUEST_MIGRATION_PENDING=1): the prefill engine has it, and this engine is its new receiver.
+    pd_migrate_adopt: Optional[bool] = field(default=None, kw_only=True)
 
     def regenerate_rid(self):
         """Generate a new request ID and return it."""
@@ -1432,6 +1435,8 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     initial_reasoning_state: Optional[InitialReasoningStateType] = None
     # See GenerateReqInput.pd_migrate_resume_ids. A defaulted tail field, like the ones above.
     pd_migrate_resume_ids: Optional[List[int]] = None
+    # See GenerateReqInput.pd_migrate_adopt.
+    pd_migrate_adopt: Optional[bool] = None
 
     def wrap_pickle_fields(self):
         self.mm_inputs = encode_object_fields(self.mm_inputs)
@@ -2766,7 +2771,7 @@ class MigrateRequestsReqOutput(BaseReq, kw_only=True):
     # rid -> why the request stays on this engine
     skipped: Dict[str, str] = {}
     # With SGLANG_PD_REQUEST_MIGRATION_PENDING=1: the rids in ``migrated`` that had waited for their KV (no token
-    # yet); the others were decoding.
+    # yet, or only those the request is resumed from); the others were decoding.
     pending_migrated: List[str] = []
 
 

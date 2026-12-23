@@ -7,7 +7,7 @@ import threading
 import time
 import uuid
 from queue import Full, Queue
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 import msgspec
 import numpy as np
@@ -195,7 +195,7 @@ class MoriKVManager(CommonKVManager):
     # is tagged. Mori has always shipped the failure reason with it.
     kv_status_msg_tag = mori_legacy.GUARD
     kv_status_msg_carries_reason = True
-    supported_versions = {0: (0, 0), 1: (1, 1)}
+    supported_versions = {0: (0, 0), 1: (1, 2)}
     wire_bodies = mori_v1.BODIES
 
     def __init__(
@@ -217,6 +217,15 @@ class MoriKVManager(CommonKVManager):
         # Prefill control thread only: the engine key each decode rank (host, port)
         # registered in hv1, whose messages name the rank by that address.
         self._peer_engines: Dict[Tuple[str, int], str] = {}
+        # Prefill only: a decode engine can give a room up with the request kept
+        # for the room's next receiver (ABORT with ``keep``, a hand-over between
+        # decode engines). Per room: how often that happened, which every queued
+        # chunk carries; whether the scheduler has yet to reset the request for
+        # it (rearm_room), until when the room takes no rows; and the rows that
+        # came while it could not take them.
+        self._retarget_epoch: Dict[int, int] = {}
+        self._retarget_unarmed: Set[int] = set()
+        self._parked_infos: Dict[int, Dict[str, TransferInfo]] = {}
         self.transfer_lock = threading.Lock()
         self._submission_local = _SubmissionLocal()
         self._zmq_ctx = zmq.Context()
@@ -338,9 +347,11 @@ class MoriKVManager(CommonKVManager):
                 except Exception:
                     pass
                 try:
-                    self.conclude_failure(
-                        bootstrap_room=kv_chunk.room, failure_reason=failure_reason
-                    )
+                    if not self._is_stale(kv_chunk):
+                        self.conclude_failure(
+                            bootstrap_room=kv_chunk.room,
+                            failure_reason=failure_reason,
+                        )
                 except Exception:
                     try:
                         logger.exception(
@@ -363,9 +374,10 @@ class MoriKVManager(CommonKVManager):
             self._enqueue_transfer_drain(kv_chunk, exc.statuses, failure_reason)
             return
         self._mark_transfer_quiescent(kv_chunk)
-        self.conclude_failure(
-            bootstrap_room=kv_chunk.room, failure_reason=failure_reason
-        )
+        if not self._is_stale(kv_chunk):
+            self.conclude_failure(
+                bootstrap_room=kv_chunk.room, failure_reason=failure_reason
+            )
 
     def _mark_transfer_started(self, kv_chunk: TransferKVChunk) -> None:
         if not self.enable_deferred_decode_kv_release:
@@ -398,18 +410,18 @@ class MoriKVManager(CommonKVManager):
 
     def _process_transfer_chunk(self, kv_chunk: TransferKVChunk) -> bool:
         room = kv_chunk.room
-        if self._should_skip_transfer(room):
+        if self._should_skip_transfer(kv_chunk):
             return True
 
         if kv_chunk.wait_event is not None:
             kv_chunk.wait_event.synchronize()
 
-        if self._should_skip_transfer(room):
+        if self._should_skip_transfer(kv_chunk):
             return True
 
         statuses = self._submit_transfer_chunk(kv_chunk)
 
-        if self._should_skip_transfer(room):
+        if self._should_skip_transfer(kv_chunk):
             if not self.enable_deferred_decode_kv_release:
                 return True
             # Aborted after submit: the writes must still quiesce before the ACK,
@@ -424,18 +436,45 @@ class MoriKVManager(CommonKVManager):
             # The drainer now owns the decrement.
             return False
         self._poison_failed_transfer(room, statuses)
-        if self._should_skip_transfer(room):
+        if self._should_skip_transfer(kv_chunk):
             return True
         if failure_reason is not None:
             self.conclude_failure(bootstrap_room=room, failure_reason=failure_reason)
             return True
 
         if kv_chunk.is_last_chunk:
-            # conclude_transfer downgrades to Failed when a failure was recorded
-            # while this chunk was in flight, and applies the same status locally
-            # and on the wire.
-            self.conclude_transfer(bootstrap_room=room, status=KVPoll.Success)
+            self._conclude_last_chunk(kv_chunk)
         return True
+
+    def _conclude_last_chunk(self, kv_chunk: TransferKVChunk) -> None:
+        """Success for the receiver the last chunk went to, unless that receiver
+        gave the room up first: one step with _release_claim, which then finds
+        the room concluded and leaves it."""
+        room = kv_chunk.room
+        with self.transfer_lock:
+            if self._is_stale(kv_chunk):
+                return
+            targets = self._room_notify_targets(room)
+            # conclude_transfer downgrades to Failed when a failure was recorded
+            # while this chunk was in flight, and applies the same status locally;
+            # the wire follows the lock, as a send can block for its timeout.
+            status = self.conclude_transfer(
+                bootstrap_room=room, status=KVPoll.Success, targets=[]
+            )
+        failure_reason = None
+        if status == KVPoll.Failed:
+            with self.failure_lock:
+                failure_reason = self.failure_records.get(room)
+            if failure_reason is None:
+                # A cancelled deferred bootstrap: its failure tells decode.
+                return
+        if status is not None:
+            self.send_kv_status_message(
+                targets=targets,
+                bootstrap_room=room,
+                status=status,
+                failure_reason=failure_reason,
+            )
 
     def _wait_for_chunk_completion(
         self, kv_chunk: TransferKVChunk, statuses: List[MoriHandle]
@@ -466,6 +505,7 @@ class MoriKVManager(CommonKVManager):
                 aux_index=kv_chunk.prefill_aux_index,
                 state_indices=kv_chunk.state_indices,
                 num_kv_tokens=kv_chunk.num_kv_tokens,
+                retarget_epoch=kv_chunk.retarget_epoch,
             )
 
         self._submission_local.statuses = []
@@ -478,6 +518,7 @@ class MoriKVManager(CommonKVManager):
                 aux_index=kv_chunk.prefill_aux_index,
                 state_indices=kv_chunk.state_indices,
                 num_kv_tokens=kv_chunk.num_kv_tokens,
+                retarget_epoch=kv_chunk.retarget_epoch,
             )
         except Exception as exc:
             raise _MoriTransferSubmissionError(
@@ -495,7 +536,7 @@ class MoriKVManager(CommonKVManager):
     ) -> None:
         # Conclude before the handoff so decode hears now and later chunks skip;
         # only the ACK waits for the drain.
-        if failure_reason is not None:
+        if failure_reason is not None and not self._is_stale(kv_chunk):
             self.conclude_failure(
                 bootstrap_room=kv_chunk.room, failure_reason=failure_reason
             )
@@ -526,12 +567,18 @@ class MoriKVManager(CommonKVManager):
         self._poison_failed_transfer(kv_chunk.room, statuses)
         self._mark_transfer_quiescent(kv_chunk)
 
-    def _should_skip_transfer(self, room: int) -> bool:
+    def _is_stale(self, kv_chunk: TransferKVChunk) -> bool:
+        """Queued for a receiver that has since given the room up."""
+        return self._retarget_epoch.get(kv_chunk.room, 0) != kv_chunk.retarget_epoch
+
+    def _should_skip_transfer(self, kv_chunk: TransferKVChunk) -> bool:
+        room = kv_chunk.room
         # Single read: clear() may pop the room concurrently.
         status = self.request_status.get(room)
-        if status is None or status == KVPoll.Failed:
+        if status is None or status == KVPoll.Failed or self._is_stale(kv_chunk):
             logger.debug(
-                "Skipping chunk for room %s because it has already failed or been aborted",
+                "Skipping chunk for room %s because it has already failed, been "
+                "aborted or been given up by its receiver",
                 room,
             )
             return True
@@ -586,6 +633,9 @@ class MoriKVManager(CommonKVManager):
             )
             return
 
+        # Read before the rows: a receiver that gives the room up in between
+        # leaves this chunk an epoch behind, and it is dropped.
+        retarget_epoch = self._retarget_epoch.get(bootstrap_room, 0)
         if bootstrap_room not in self.transfer_infos:
             return
 
@@ -600,18 +650,31 @@ class MoriKVManager(CommonKVManager):
                 state_indices=state_indices,
                 num_kv_tokens=num_kv_tokens,
                 wait_event=wait_event,
+                retarget_epoch=retarget_epoch,
             )
         )
 
     def _on_transfer(self, transfer_info: TransferInfo) -> None:
         with self.transfer_lock:
             with self._status_lock:
+                current = self.request_status.get(transfer_info.room)
+                if transfer_info.room in self._retarget_unarmed or (
+                    current in (KVPoll.WaitingForInput, KVPoll.Transferring)
+                    and transfer_info.engine_key
+                    not in self.transfer_infos.get(transfer_info.room, ())
+                ):
+                    # The room is another engine's, or was and the scheduler has
+                    # not reset the request yet: kept for when it is given up
+                    # (rearm_room).
+                    self._parked_infos.setdefault(transfer_info.room, {})[
+                        transfer_info.engine_key
+                    ] = transfer_info
+                    return
                 # Accept metadata when room is not yet created (None) or
                 # in Bootstrapping. Reject for active/terminal states where
                 # the worker may already be using transfer_infos.
                 # None is allowed because metadata can arrive from decode
                 # before the prefill scheduler creates the MoriKVSender.
-                current = self.request_status.get(transfer_info.room)
                 if current is not None and current != KVPoll.Bootstrapping:
                     logger.debug(
                         "Ignoring stale transfer info for room %s (status=%s)",
@@ -650,6 +713,10 @@ class MoriKVManager(CommonKVManager):
     def _on_abort_notification(self, notification: AbortNotification) -> None:
         """Handle ABORT and defer its ACK until this rank's writes drain."""
         bootstrap_room = notification.room
+        if getattr(notification, "keep", None):
+            self._release_claim(notification)
+            self._arm_abort_ack(bootstrap_room, notification)
+            return
 
         with self.transfer_lock:
             current = self.request_status.get(bootstrap_room)
@@ -666,6 +733,58 @@ class MoriKVManager(CommonKVManager):
             )
 
         self._arm_abort_ack(bootstrap_room, notification)
+
+    def _release_claim(self, notification: AbortNotification) -> None:
+        """ABORT with ``keep``: the sending decode rank gives the room up and the
+        request stays, for the room's next receiver. Only a room whose rows are
+        the sender's and that has not concluded changes; the ACK that follows
+        says the sender's rows are written no more either way."""
+        room = notification.room
+        engine_key = self._peer_engines.get(
+            (notification.decode_ip, notification.decode_port)
+        )
+        with self.transfer_lock:
+            self._parked_infos.get(room, {}).pop(engine_key, None)
+            infos = self.transfer_infos.get(room, {})
+            if engine_key not in infos:
+                return
+            with self._status_lock:
+                current = self.request_status.get(room)
+                if current in (KVPoll.Success, KVPoll.Failed):
+                    return
+                if current in (KVPoll.WaitingForInput, KVPoll.Transferring):
+                    # update_status only moves a room forward.
+                    self.request_status[room] = KVPoll.Bootstrapping
+            if current in (None, KVPoll.Bootstrapping):
+                # Not every decode rank's rows had come: nothing was started.
+                del infos[engine_key]
+                return
+            del self.transfer_infos[room]
+            self.req_to_decode_prefix_len.pop(room, None)
+            epoch = self._retarget_epoch[room] = self._retarget_epoch.get(room, 0) + 1
+            self._retarget_unarmed.add(room)
+        logger.info(
+            "MoriKV retarget: room=%s given up by %s:%s at status %s, epoch=%s",
+            room,
+            notification.decode_ip,
+            notification.decode_port,
+            current,
+            epoch,
+        )
+
+    def rearm_room(self, room: int) -> bool:
+        """Scheduler thread, as it resets the request of a room whose receiver
+        gave it up: the room takes rows again, first those that came meanwhile.
+        False: the room was not given up."""
+        if room not in self._retarget_unarmed:
+            return False
+        with self.transfer_lock:
+            self._retarget_unarmed.discard(room)
+            parked = self._parked_infos.pop(room, {})
+        logger.info("MoriKV retarget: room=%s rearmed, parked=%s", room, len(parked))
+        for transfer_info in parked.values():
+            self._on_transfer(transfer_info)
+        return True
 
     def _arm_abort_ack(
         self,
@@ -1824,6 +1943,7 @@ class MoriKVManager(CommonKVManager):
         aux_index: Optional[int] = None,
         state_indices: Optional[List[npt.NDArray[np.int32]]] = None,
         num_kv_tokens: Optional[int] = None,
+        retarget_epoch: Optional[int] = None,
     ) -> List[MoriHandle]:
         assert self.disaggregation_mode == DisaggregationMode.PREFILL
 
@@ -1837,6 +1957,12 @@ class MoriKVManager(CommonKVManager):
         with self.transfer_lock:
             current = self.request_status.get(bootstrap_room)
             if current is None or current == KVPoll.Failed:
+                return []
+            # Queued for a receiver that has since given the room up: the rows
+            # now here, if any, are not the ones the chunk was cut for.
+            if retarget_epoch is not None and retarget_epoch != (
+                self._retarget_epoch.get(bootstrap_room, 0)
+            ):
                 return []
 
             transfer_infos = self.transfer_infos.get(bootstrap_room)
@@ -1997,11 +2123,31 @@ class MoriKVManager(CommonKVManager):
 
 class MoriKVSender(CommonKVSender):
     def clear(self) -> None:
+        if self._owns_bootstrap_room:
+            with self.kv_mgr.transfer_lock:
+                self.kv_mgr._retarget_epoch.pop(self.bootstrap_room, None)
+                self.kv_mgr._retarget_unarmed.discard(self.bootstrap_room)
+                self.kv_mgr._parked_infos.pop(self.bootstrap_room, None)
         if self.kv_mgr.enable_deferred_decode_kv_release:
             with self.kv_mgr._abort_ack_lock:
                 super().clear()
         else:
             super().clear()
+
+    def _check_bootstrap_timeout(self) -> Optional[KVPoll]:
+        # The clock of a room its receiver gave up starts again at rearm().
+        if self.bootstrap_room in self.kv_mgr._retarget_unarmed:
+            return None
+        return super()._check_bootstrap_timeout()
+
+    def rearm(self) -> bool:
+        if not self.kv_mgr.rearm_room(self.bootstrap_room):
+            return False
+        self.curr_idx = 0
+        self.init_time = time.time()
+        self._transfer_num_kv_indices = self._transfer_state_bytes = 0
+        self._transfer_start_time = None
+        return True
 
 
 class MoriKVReceiver(CommonKVReceiver):

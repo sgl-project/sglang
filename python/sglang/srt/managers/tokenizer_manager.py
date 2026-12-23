@@ -1338,9 +1338,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
         # Normalize the request
         obj.normalize_batch_and_arguments()
-        if isinstance(obj, GenerateReqInput) and isinstance(
-            obj.pd_migrate_resume_ids, list
-        ):
+        if isinstance(obj, GenerateReqInput) and migrate.handed_over(obj):
             migrate.check_request(obj, self.model_config.token_id_vocab_size)
         self._set_default_priority(obj)
         if (
@@ -2728,6 +2726,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 encoder_urls=obj.encoder_urls,
                 mm_routing_labels=obj.mm_routing_labels_by_modality(),
                 pd_migrate_resume_ids=obj.pd_migrate_resume_ids,
+                pd_migrate_adopt=obj.pd_migrate_adopt,
             )
         elif isinstance(obj, EmbeddingReqInput):
             # Resolve unresolved embed overrides now that input_ids are available
@@ -5201,7 +5200,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         if is_stream and migrate.handed_over(state.obj):
             # For its relay: the count goes on from the tokens that came with the request, as the scheduler's does
             # in every other chunk, and the ids are those no chunk has carried yet, not the last token once more.
-            meta_info["completion_tokens"] += len(state.obj.pd_migrate_resume_ids)
+            meta_info["completion_tokens"] += len(state.obj.pd_migrate_resume_ids or ())
             output_ids = output_ids[state.last_output_offset :]
         elif is_stream and self.incremental_streaming_output:
             output_ids = [output_ids[-1]] if len(output_ids) > 0 else []

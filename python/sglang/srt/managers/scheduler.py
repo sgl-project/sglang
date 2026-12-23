@@ -4060,6 +4060,8 @@ class Scheduler(
                 # Taken where the request is queued (migrate.resume_in). An empty
                 # list too: a request handed over before its first token.
                 req.pd_migrate_resume_ids = recv_req.pd_migrate_resume_ids
+            if recv_req.pd_migrate_adopt:
+                req.pd_migrate_adopt = True
 
             if radix_native_session:
                 req.session_generation = self.tree_cache.ensure_session_generation(

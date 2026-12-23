@@ -18,7 +18,12 @@ import torch
 
 from sglang.srt.disaggregation import migrate
 from sglang.srt.disaggregation.base import KVPoll
-from sglang.srt.disaggregation.decode import DecodeRequest, DecodeTransferQueue
+from sglang.srt.disaggregation.decode import (
+    DecodePreallocQueue,
+    DecodeRequest,
+    DecodeTransferQueue,
+)
+from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
 from sglang.srt.managers.io_struct import MigrateRequestsReqOutput
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.scheduler_components.request_list import (
@@ -46,23 +51,47 @@ class Engine(tm.Engine):
             waiting_timeout=1000,
             enable_deferred_decode_kv_release=True,
             cleared=[],
+            acked=set(),  # the rooms whose release or abort the prefill engine has acknowledged
         )
         mgr = self.s.disagg_decode_prealloc_queue.kv_manager
         mgr.clear_deferred_abort_state = mgr.cleared.append
+        mgr.is_abort_release_safe = lambda room, required: room in mgr.acked
+        # the replies the scheduler sends after the command's handler has returned (Scheduler.send_control_output)
+        self.replies = []
+        self.s.send_control_output = lambda output, recv_req: self.replies.append(
+            output
+        )
 
 
 class Receiver:
-    """common/conn.py CommonKVReceiver as far as a hand-over goes."""
+    """common/conn.py CommonKVReceiver as far as a hand-over goes. ``can_release_claim``: whether the prefill
+    engine keeps a request whose receiver gives its room up; ``sent``: what goes to that engine; ``on_release``:
+    what that engine does when it is told the room is given up."""
+
+    can_release_claim, prefill_dp_rank = True, 5
 
     def __init__(self, mgr, room, status):
-        self.kv_mgr, self.room, self.calls = mgr, room, []
+        self.kv_mgr, self.room, self.calls, self.sent = mgr, room, [], []
         self.abort_notified, self.bootstrap_infos = False, [{}]
+        self.on_release = lambda: mgr.acked.add(room)
         mgr.request_status[room] = status
 
-    def abort(self):  # Failed here, and ABORT to the prefill engine
+    # Failed here, and ABORT to the prefill engine unless it has been told
+    def abort(self):
         self.calls.append("abort")
         self.kv_mgr.request_status[self.room] = KVPoll.Failed
+        if not self.abort_notified:
+            self.sent.append("ABORT")
         self.abort_notified = True
+
+    def release_claim(self):  # ABORT with keep to the prefill engine, nothing here
+        self.calls.append("release")
+        self.sent.append("ABORT keep")
+        self.abort_notified = True
+        self.on_release()
+
+    def end_room(self):  # the plain ABORT, for a room that is no longer this receiver's
+        self.sent.append("ABORT end")
 
     def failure_exception(self):  # the room and its failure record go, and it raises
         self.calls.append("failure")
@@ -150,6 +179,18 @@ def queues(a):
     )
 
 
+def out(a, command):
+    """A's reply to the command: the handler's, or, when it offered waiting requests, the one A sends some turns of
+    its loop later. Of those turns only the look at the answers is run here, so what the relays posted is still to
+    be delivered, as the tests below expect."""
+    reply = migrate.migrate_out(a.s, command)
+    if reply is None:
+        relays = a.s._pd_migrate_relays
+        tm.wait(lambda: migrate._settle(a.s, relays) or a.replies)
+        reply = a.replies.pop()
+    return reply
+
+
 def relay_of(a, rid):
     return next(relay for relay in a.relays if relay.req.rid == rid)
 
@@ -157,6 +198,24 @@ def relay_of(a, rid):
 def finish_all(a):
     for relay in a.relays:
         tm.finish(a, relay)
+
+
+def without_kv(breaks=lambda: False):
+    """``migrate._stream`` to a target that takes the request and has no KV for it yet (test_migrate.py's engine
+    has it, and the first token, as soon as it has the request): it answers and is silent, until its stream
+    ``breaks``."""
+
+    @contextlib.contextmanager
+    def stream(url, payload, headers, idle):
+        def lines():
+            while not breaks():
+                time.sleep(0.001)
+                yield b""
+            raise ConnectionError("reset")
+
+        yield lines()
+
+    return stream
 
 
 class Case(tm.Case):
@@ -171,7 +230,7 @@ class EngineA(Case):
         a, b = Engine(30000, SCRIPT), Engine(30001, SCRIPT)
         kept = [waiting(a, "sent"), waiting(a, "unsent", published=False)]
         a.run(tm.request("run"), until=3)
-        reply = migrate.migrate_out(a.s, tm.command(b))
+        reply = out(a, tm.command(b))
         self.assertEqual(
             (reply.migrated, reply.pending_migrated, reply.skipped), (["run"], [], {})
         )
@@ -187,130 +246,202 @@ class EngineA(Case):
         self,
     ):
         for sp in (dict(max_new_tokens=12), dict(max_new_tokens=40, stop=["w7 w8"])):
-            for published in (True, False):
-                for deferred in (True, False):
-                    with self.subTest(sp=sp, published=published, deferred=deferred):
-                        tm.ENGINES.clear(), tm.POSTS.clear(), tm.IDLE.clear()
-                        want = tm.view(tm.alone(tm.sampling(**sp)))
-                        a, b = Engine(30000, SCRIPT), Engine(30001, SCRIPT)
-                        transfer, mgr = (
-                            a.s.disagg_decode_transfer_queue,
-                            a.s.disagg_decode_prealloc_queue.kv_manager,
-                        )
-                        transfer.enable_deferred_kv_release = deferred
-                        entry = waiting(a, "r", published, sp=sp)
-                        req, kv, receiver = entry.req, entry.req.kv, entry.kv_receiver
-                        reply = migrate.migrate_out(a.s, tm.command(b))
-                        self.assertEqual(
-                            (
-                                reply.success,
-                                reply.migrated,
-                                reply.pending_migrated,
-                                reply.skipped,
-                            ),
-                            (True, ["r"], ["r"], {}),
-                        )
-                        self.assertEqual(queues(a), ([], []))
-                        # the prefill engine is told, and this engine's room goes
-                        self.assertEqual(
-                            (receiver.calls[:2], mgr.request_status),
-                            (["abort", "failure"], {}),
-                        )
-                        relay = relay_of(a, "r")
-                        if published:
-                            # the rows stay with the request and the queue's entry until the prefill engine writes
-                            # them no more; the client's stream goes on as a twin that holds nothing
-                            self.assertEqual(
-                                (
-                                    entry.req is req,
-                                    req.kv is kv,
-                                    req.lock,
-                                    transfer.cleaned,
-                                ),
-                                (True, True, "lock-r", [entry]),
-                            )
-                            self.assertEqual(
-                                (
-                                    relay.req is req,
-                                    relay.req.kv is kv,
-                                    relay.req.kv.holds_kv,
-                                    relay.req.lock,
-                                ),
-                                (False, False, False, None),
-                            )
-                            self.assertEqual(
-                                (transfer.held, req.send_via),
-                                ([entry] * deferred, "migrate_out"),
-                            )
-                            self.assertEqual(
-                                (req.exit_via, transfer.slots),
-                                (None, []) if deferred else ("release", [7]),
-                            )
-                            if (
-                                deferred
-                            ):  # the prefill engine's acknowledgement, or the timeout
-                                self.assertFalse(
-                                    a.s.is_fully_idle()
-                                )  # rows still held: not idle, no role switch
-                                held = next(transfer._deferred_releases.items())
-                                self.assertEqual((held[3], held[4]), (7, 1))
-                                transfer._do_release(entry, held[3])
-                            self.assertEqual(
-                                (
-                                    req.exit_via,
-                                    req.owner_list,
-                                    transfer.slots,
-                                    transfer.held,
-                                ),
-                                ("release", None, [7], []),
-                            )
-                            self.assertEqual(
-                                (mgr.cleared, entry.kv_receiver),
-                                ([req.bootstrap_room], None),
-                            )
-                        else:
-                            # it held no row: it left as a request refused in that queue does, and is the relay's
-                            self.assertEqual(
-                                (relay.req is req, req.exit_via, entry.kv_receiver),
-                                (True, "release", None),
-                            )
-                            self.assertEqual(
-                                (transfer.held, transfer.slots, mgr.cleared),
-                                ([], [], [req.bootstrap_room]),
-                            )
-                        tm.finish(a, relay)
-                        self.assertEqual(
-                            tm.view(a), want
-                        )  # ids, text, finish, usage (cached tokens too), worker
-                        self.assertEqual(
-                            (list(a.clients), a.clients["r"].retractions), (["r"], 0)
-                        )
-                        self.assertEqual(
-                            (relay.req.owner_list, relay.req.send_via), (None, "stream")
-                        )
-                        self.assertTrue(
-                            a.s.is_fully_idle() and not migrate.relaying(a.s)
-                        )
-                        # B got the prompt alone under a room of its own, asked the prefill engine itself, replayed nothing
-                        body = tm.POSTS[0][1]
-                        self.assertEqual(
-                            (
-                                body["rid"],
-                                body["input_ids"],
-                                body["pd_migrate_resume_ids"],
-                            ),
-                            ("m1-r", PROMPT, []),
-                        )
-                        self.assertNotIn(
-                            body["bootstrap_room"], (req.bootstrap_room, None, 0)
-                        )
-                        self.assertEqual(
-                            ([p["input_ids"] for p in b.asked], b.recomputed),
-                            ([PROMPT], [len(PROMPT)]),
-                        )
-                        self.assertEqual(
-                            tm.IDLE, [1060]
-                        )  # it may be silent for as long as a request waits for its KV
+            for deferred in (True, False):
+                with self.subTest(sp=sp, deferred=deferred):
+                    tm.ENGINES.clear(), tm.POSTS.clear(), tm.IDLE.clear()
+                    want = tm.view(tm.alone(tm.sampling(**sp)))
+                    a, b = Engine(30000, SCRIPT), Engine(30001, SCRIPT)
+                    transfer, mgr = (
+                        a.s.disagg_decode_transfer_queue,
+                        a.s.disagg_decode_prealloc_queue.kv_manager,
+                    )
+                    transfer.enable_deferred_kv_release = deferred
+                    entry = waiting(a, "r", sp=sp)
+                    req, kv, receiver = entry.req, entry.req.kv, entry.kv_receiver
+                    reply = out(a, tm.command(b))
+                    self.assertEqual(
+                        (
+                            reply.success,
+                            reply.migrated,
+                            reply.pending_migrated,
+                            reply.skipped,
+                        ),
+                        (True, ["r"], ["r"], {}),
+                    )
+                    self.assertEqual(queues(a), ([], []))
+                    # the prefill engine is told the room is given up and nothing more, and this engine's room goes
+                    self.assertEqual(
+                        (receiver.sent, receiver.calls[:3], mgr.request_status),
+                        (["ABORT keep"], ["release", "abort", "failure"], {}),
+                    )
+                    relay = relay_of(a, "r")
+                    # the rows stay with the request and the queue's entry until the prefill engine writes
+                    # them no more; the client's stream goes on as a twin that holds nothing
+                    self.assertEqual(
+                        (
+                            entry.req is req,
+                            req.kv is kv,
+                            req.lock,
+                            transfer.cleaned,
+                        ),
+                        (True, True, "lock-r", [entry]),
+                    )
+                    self.assertEqual(
+                        (
+                            relay.req is req,
+                            relay.req.kv is kv,
+                            relay.req.kv.holds_kv,
+                            relay.req.lock,
+                        ),
+                        (False, False, False, None),
+                    )
+                    self.assertEqual(
+                        (transfer.held, req.send_via),
+                        ([entry] * deferred, "migrate_out"),
+                    )
+                    self.assertEqual(
+                        (req.exit_via, transfer.slots),
+                        (None, []) if deferred else ("release", [7]),
+                    )
+                    if deferred:  # the prefill engine's acknowledgement, or the timeout
+                        self.assertFalse(
+                            a.s.is_fully_idle()
+                        )  # rows still held: not idle, no role switch
+                        held = next(transfer._deferred_releases.items())
+                        self.assertEqual((held[3], held[4]), (7, 1))
+                        transfer._do_release(entry, held[3])
+                    self.assertEqual(
+                        (
+                            req.exit_via,
+                            req.owner_list,
+                            transfer.slots,
+                            transfer.held,
+                        ),
+                        ("release", None, [7], []),
+                    )
+                    self.assertEqual(
+                        (mgr.cleared, entry.kv_receiver),
+                        ([req.bootstrap_room], None),
+                    )
+                    tm.finish(a, relay)
+                    self.assertEqual(
+                        tm.view(a), want
+                    )  # ids, text, finish, usage (cached tokens too), worker
+                    self.assertEqual(
+                        (list(a.clients), a.clients["r"].retractions), (["r"], 0)
+                    )
+                    self.assertEqual(
+                        (relay.req.owner_list, relay.req.send_via), (None, "stream")
+                    )
+                    self.assertTrue(a.s.is_fully_idle() and not migrate.relaying(a.s))
+                    # B got the prompt alone with the request's room, and asked the prefill engine for nothing
+                    body = tm.POSTS[0][1]
+                    self.assertEqual(
+                        (
+                            body["rid"],
+                            body["input_ids"],
+                            body["pd_migrate_adopt"],
+                            body["bootstrap_room"],
+                            body["disagg_prefill_dp_rank"],
+                        ),
+                        ("m1-r", PROMPT, True, req.bootstrap_room, 5),
+                    )
+                    self.assertNotIn("pd_migrate_resume_ids", body)
+                    self.assertEqual((b.asked, b.recomputed), ([], [len(PROMPT)]))
+                    self.assertEqual(
+                        tm.IDLE, [1060]
+                    )  # it may be silent for as long as a request waits for its KV
+
+    def test_the_loop_turns_while_a_target_answers(self):
+        """The command's handler returns at once and the engine's other requests go on; the reply comes when the
+        target has answered and the prefill engine has acknowledged that the room is given up."""
+        answer = threading.Event()
+
+        @contextlib.contextmanager
+        def slow(url, payload, headers, idle):
+            answer.wait(tm.PATIENCE)
+            with tm.post_stream(url, payload, headers, idle) as lines:
+                yield lines
+
+        enter_scope(self, mock.patch.object(migrate, "_stream", slow))
+        a, b = Engine(30000, SCRIPT), Engine(30001, SCRIPT)
+        entry = waiting(a, "r")
+        receiver, mgr = entry.kv_receiver, a.s.disagg_decode_prealloc_queue.kv_manager
+        receiver.on_release = lambda: None  # the acknowledgement comes below
+        a.admit(tm.request("run"))
+        had, began = len(a.clients["run"].ids), time.monotonic()
+        self.assertIsNone(migrate.migrate_out(a.s, tm.command(b, rids=["r"])))
+        self.assertLess(time.monotonic() - began, 1)
+        for _ in range(
+            3
+        ):  # turns of the loop: the running request gets its tokens, the offered one waits on
+            a.ingest(), a.step()
+        self.assertEqual(
+            (len(a.clients["run"].ids), a.replies, queues(a), entry.kv_receiver.calls),
+            (had + 3, [], (["r"], []), []),
+        )
+        self.assertTrue(migrate.relaying(a.s))  # the loop polls for the answer
+        # a second command meanwhile does not offer the request again
+        again = migrate.migrate_out(a.s, tm.command(b, rids=["r"]))
+        self.assertIn("not answered yet", again.skipped["r"])
+        answer.set()
+        # the target has answered: the room is given up, and the request waits here for the acknowledgement
+        tm.wait(lambda: a.ingest() or receiver.calls)
+        a.ingest()
+        self.assertEqual(
+            (receiver.sent, receiver.calls, a.replies, queues(a)),
+            (["ABORT keep"], ["release"], [], (["r"], [])),
+        )
+        mgr.acked.add(receiver.room)
+        tm.wait(lambda: a.ingest() or a.replies)
+        reply = a.replies.pop()
+        self.assertEqual((reply.migrated, reply.pending_migrated), (["r"], ["r"]))
+        self.assertEqual((queues(a), a.s._pd_migrate_relays.commands), (([], []), []))
+        finish_all(a)
+        self.assertEqual(
+            (a.clients["r"].ids, a.clients["r"].finish["type"]),
+            (SCRIPT[:12], "length"),
+        )
+
+    def test_a_request_whose_kv_arrives_before_the_answer_stays(self):
+        answer = threading.Event()
+
+        @contextlib.contextmanager
+        def slow(url, payload, headers, idle):
+            answer.wait(tm.PATIENCE)
+            with tm.post_stream(url, payload, headers, idle) as lines:
+                yield lines
+
+        enter_scope(self, mock.patch.object(migrate, "_stream", slow))
+        for arrives, text in (
+            ("status", "its KV has arrived"),
+            ("batch", "waits for its KV no more"),
+        ):
+            with self.subTest(arrives=arrives):
+                self.setUp()
+                answer.clear()
+                a, b = Engine(30000, SCRIPT), Engine(30001, SCRIPT)
+                entry = waiting(a, "r")
+                req, mgr = entry.req, a.s.disagg_decode_prealloc_queue.kv_manager
+                receiver = entry.kv_receiver
+                self.assertIsNone(migrate.migrate_out(a.s, tm.command(b)))
+                if arrives == "status":
+                    mgr.request_status[req.bootstrap_room] = KVPoll.Success
+                else:  # the loop has put it in a batch
+                    move([req], a.s.running_reqs)
+                answer.set()
+                tm.wait(lambda: a.ingest() or a.replies)
+                reply = a.replies.pop()
+                self.assertEqual((reply.migrated, reply.pending_migrated), ([], []))
+                self.assertIn(text, reply.skipped["r"])
+                # it is this engine's as before, and B is told to drop its copy
+                self.assertEqual(
+                    (entry.req is req, receiver.calls, migrate.relaying(a.s)),
+                    (True, [], False),
+                )
+                tm.wait(lambda: b.aborted == ["m1-r"])
+                a.ingest()  # what B streamed for it goes nowhere
+                self.assertEqual(a.clients, {})
 
     def test_running_and_waiting_requests_are_told_apart_in_the_reply(self):
         a, targets = (
@@ -319,11 +450,11 @@ class EngineA(Case):
         )  # an engine of the test turns in its one relay's thread
         (
             waiting(a, "w1"),
-            waiting(a, "w2", published=False),
+            waiting(a, "w2"),
             waiting(a, "kept", return_logprob=True),
         )
         a.run(tm.request("run", tm.sampling(min_new_tokens=5)), until=3)
-        reply = migrate.migrate_out(a.s, tm.command(*targets))
+        reply = out(a, tm.command(*targets))
         self.assertEqual(
             (reply.migrated, reply.pending_migrated, list(reply.skipped)),
             (["run", "w1", "w2"], ["w1", "w2"], ["kept"]),
@@ -357,7 +488,6 @@ class EngineA(Case):
             "failed": dict(status=KVPoll.Failed),
             "aborting": dict(to_finish=FINISH_ABORT()),
             "warmup": dict(bootstrap_host="2.2.2.2"),
-            "resumed": dict(entry=dict(is_rebootstrap=True)),
             "whole": dict(stream=False),
             "host": dict(entry=dict(host_staged=True)),
             "unpublished": dict(entry=dict(awaiting_publish=True)),
@@ -369,12 +499,12 @@ class EngineA(Case):
         waiting(a, "mamba", published=False).req.kv.mamba_pool_idx = 3
         waiting(a, "other"), waiting(a, "ok")
         before = queues(a)
-        reply = migrate.migrate_out(a.s, tm.command(b, rids=["ok", "grammar", "gone"]))
+        reply = out(a, tm.command(b, rids=["ok", "grammar", "gone"]))
         self.assertEqual(
             (reply.migrated, reply.pending_migrated, list(reply.skipped)),
             (["ok"], ["ok"], ["grammar"]),
         )
-        reply = migrate.migrate_out(a.s, tm.command(c))
+        reply = out(a, tm.command(c))
         self.assertEqual(
             (reply.pending_migrated, sorted(reply.skipped)),
             (["other"], sorted([*stays, "mamba"])),
@@ -383,7 +513,6 @@ class EngineA(Case):
             ("arrived", "has arrived"),
             ("whole", "not a streaming request"),
             ("early", "handshake"),
-            ("resumed", "resumed here"),
             ("failed", "aborted"),
             ("warmup", "no prefill engine"),
             ("host", "host memory"),
@@ -427,7 +556,7 @@ class EngineA(Case):
                 a, b = Engine(30000, SCRIPT), Engine(30001, SCRIPT)
                 entry = waiting(a, "r")
                 with arrange(a) or contextlib.nullcontext():
-                    reply = migrate.migrate_out(a.s, tm.command(b))
+                    reply = out(a, tm.command(b))
                 self.assertEqual(
                     (
                         reply.migrated,
@@ -445,7 +574,7 @@ class EngineA(Case):
             tm.DOWN.add(b.url)
 
         def says_no(b):  # in the stream, after its HTTP status
-            b.error = "pd_migrate_resume_ids must be a non-empty list of token ids"
+            b.error = f"pd_migrate_adopt needs {PENDING}=1 on this engine and no pd_migrate_resume_ids"
 
         def silent(b):
             @contextlib.contextmanager
@@ -458,94 +587,84 @@ class EngineA(Case):
 
         for breaks, text in (
             (down, "refused the connection"),
-            (says_no, "non-empty list"),
+            (says_no, "pd_migrate_adopt needs"),
             (silent, "no answer"),
         ):
-            for published in (True, False):
-                with (
-                    self.subTest(breaks=breaks.__name__, published=published),
-                    self.assertLogs(migrate.logger, "WARNING") as logged,
-                ):
-                    self.setUp()
-                    a, b = Engine(30000, SCRIPT), Engine(30001, SCRIPT)
-                    entry = waiting(a, "r", published)
-                    req, kv, mgr = (
-                        entry.req,
-                        entry.req.kv,
-                        a.s.disagg_decode_prealloc_queue.kv_manager,
-                    )
-                    breaks(b)
-                    reply = migrate.migrate_out(a.s, tm.command(b))
-                    self.assertEqual(
-                        (reply.success, reply.migrated, reply.pending_migrated),
-                        (True, [], []),
-                    )
-                    self.assertIn(text, reply.skipped["r"])
-                    self.assertIn(b.url, reply.skipped["r"])
-                    self.assertIn("stays", logged.output[0])
-                    # it waits on as it did: in its queue, with its receiver, its rows and its room
-                    self.assertEqual(
-                        queues(a), (["r"] * published, ["r"] * (not published))
-                    )
-                    self.assertEqual(
-                        (entry.req is req, req.kv is kv, entry.kv_receiver.calls),
-                        (True, True, []),
-                    )
-                    self.assertEqual(
-                        (mgr.request_status, req.exit_via, req.send_via),
-                        ({req.bootstrap_room: KVPoll.WaitingForInput}, None, None),
-                    )
-                    transfer = a.s.disagg_decode_transfer_queue
-                    self.assertEqual(
-                        (
-                            transfer.held,
-                            transfer.slots,
-                            migrate.relaying(a.s),
-                            a.clients,
-                        ),
-                        ([], [], False, {}),
-                    )
-                    tm.wait(
-                        lambda: b.aborted == ["m1-r"]
-                    )  # and B is told to drop what it may have of it
-                    a.ingest()  # what the relay that failed posted goes nowhere
-                    self.assertEqual(
-                        (a.clients, queues(a)),
-                        ({}, (["r"] * published, ["r"] * (not published))),
-                    )
-        # two targets, one of them down: what was offered to it stays, and goes with a later command
-        for published in (True, False):
-            with self.subTest(published=published):
+            with (
+                self.subTest(breaks=breaks.__name__),
+                self.assertLogs(migrate.logger, "WARNING") as logged,
+            ):
                 self.setUp()
-                a, b, c, d = (
-                    Engine(30000, SCRIPT),
-                    Engine(30001, SCRIPT),
-                    Engine(30002, SCRIPT),
-                    Engine(30003, SCRIPT),
+                a, b = Engine(30000, SCRIPT), Engine(30001, SCRIPT)
+                entry = waiting(a, "r")
+                req, kv, mgr = (
+                    entry.req,
+                    entry.req.kv,
+                    a.s.disagg_decode_prealloc_queue.kv_manager,
                 )
-                waiting(a, "r1", published), waiting(a, "r2", published)
-                tm.DOWN.add(b.url)
-                with self.assertLogs(migrate.logger, "WARNING"):
-                    reply = migrate.migrate_out(a.s, tm.command(b, c))
+                breaks(b)
+                reply = out(a, tm.command(b))
                 self.assertEqual(
-                    (reply.pending_migrated, list(reply.skipped)), (["r2"], ["r1"])
+                    (reply.success, reply.migrated, reply.pending_migrated),
+                    (True, [], []),
+                )
+                self.assertIn(text, reply.skipped["r"])
+                self.assertIn(b.url, reply.skipped["r"])
+                self.assertIn("stays", logged.output[0])
+                # it waits on as it did: in its queue, with its receiver, its rows and its room, which is still
+                # this engine's to receive: nothing goes to the prefill engine
+                self.assertEqual(queues(a), (["r"], []))
+                receiver = entry.kv_receiver
+                self.assertEqual(
+                    (entry.req is req, req.kv is kv, receiver.calls, receiver.sent),
+                    (True, True, [], []),
                 )
                 self.assertEqual(
-                    queues(a), (["r1"] * published, ["r1"] * (not published))
+                    (mgr.request_status, req.exit_via, req.send_via),
+                    ({req.bootstrap_room: KVPoll.WaitingForInput}, None, None),
                 )
-                # the next command comes before the loop has looked at what the first relay of r1 posted: its
-                # failure is not taken for the second relay's
+                transfer = a.s.disagg_decode_transfer_queue
                 self.assertEqual(
-                    migrate.migrate_out(a.s, tm.command(d, b)).pending_migrated, ["r1"]
+                    (
+                        transfer.held,
+                        transfer.slots,
+                        migrate.relaying(a.s),
+                        a.clients,
+                    ),
+                    ([], [], False, {}),
                 )
-                finish_all(a)
-                self.assertEqual(
-                    [
-                        (a.clients[rid].ids, a.clients[rid].finish["type"])
-                        for rid in ("r1", "r2")
-                    ],
-                    [(SCRIPT[:12], "length")] * 2,
-                )
+                tm.wait(
+                    lambda: b.aborted == ["m1-r"]
+                )  # and B is told to drop what it may have of it
+                a.ingest()  # what the relay that failed posted goes nowhere
+                self.assertEqual((a.clients, queues(a)), ({}, (["r"], [])))
+        # two targets, one of them down: what was offered to it stays, and goes with a later command
+        self.setUp()
+        a, b, c, d = (
+            Engine(30000, SCRIPT),
+            Engine(30001, SCRIPT),
+            Engine(30002, SCRIPT),
+            Engine(30003, SCRIPT),
+        )
+        waiting(a, "r1"), waiting(a, "r2")
+        tm.DOWN.add(b.url)
+        with self.assertLogs(migrate.logger, "WARNING"):
+            reply = out(a, tm.command(b, c))
+        self.assertEqual(
+            (reply.pending_migrated, list(reply.skipped)), (["r2"], ["r1"])
+        )
+        self.assertEqual(queues(a), (["r1"], []))
+        # the next command comes before the loop has looked at what the first relay of r1 posted: its
+        # failure is not taken for the second relay's
+        self.assertEqual(out(a, tm.command(d, b)).pending_migrated, ["r1"])
+        finish_all(a)
+        self.assertEqual(
+            [
+                (a.clients[rid].ids, a.clients[rid].finish["type"])
+                for rid in ("r1", "r2")
+            ],
+            [(SCRIPT[:12], "length")] * 2,
+        )
 
     def test_a_target_that_fails_after_it_took_the_request_ends_it_with_an_error(self):
         a, b = Engine(30000, SCRIPT), Engine(30001, SCRIPT)
@@ -553,9 +672,7 @@ class EngineA(Case):
         b.permits = threading.Semaphore(
             0
         )  # B has the request and is at its first decode step
-        self.assertEqual(
-            migrate.migrate_out(a.s, tm.command(b)).pending_migrated, ["r"]
-        )
+        self.assertEqual(out(a, tm.command(b)).pending_migrated, ["r"])
         tm.wait(lambda: b.parked)
         b.cut_after = 1
         b.open()
@@ -565,57 +682,235 @@ class EngineA(Case):
             (c.finish["type"], c.finish["status_code"], c.ids),
             ("abort", 502, SCRIPT[:2]),
         )
+        # it had left: as any relay that fails. The target had its KV, so the prefill engine is done with the room
+        # and is told nothing more.
         self.assertEqual(
-            (queues(a), entry.kv_receiver.calls[:2]), (([], []), ["abort", "failure"])
-        )  # it had left: as any relay that fails
-
-    def test_a_target_that_fails_before_its_first_token_is_passed_over(self):
-        """The request has left this engine by then (the target had answered for it), so the next target is asked,
-        as for a running request."""
-        want = tm.view(tm.alone(tm.sampling()))
-        a, b, c = Engine(30000, SCRIPT), Engine(30001, SCRIPT), Engine(30002, SCRIPT)
-        waiting(a, "r")
-
-        @contextlib.contextmanager
-        def answers_and_fails(url, payload, headers, idle):
-            target = url[: -len("/generate")]
-            tm.POSTS.append((target, payload))
-            if target != b.url:
-                yield tm.ENGINES[target].generate(payload)
-                return
-
-            def lines():
-                tm.wait(lambda: a.relays)  # the request has left A
-                raise ConnectionError("reset")
-                yield
-
-            yield lines()
-
-        enter_scope(self, mock.patch.object(migrate, "_stream", answers_and_fails))
-        self.assertEqual(
-            migrate.migrate_out(a.s, tm.command(b, c)).pending_migrated, ["r"]
+            (queues(a), entry.kv_receiver.calls, entry.kv_receiver.sent),
+            (([], []), ["release", "abort", "failure"], ["ABORT keep"]),
         )
-        finish_all(a)
-        self.assertEqual([target for target, _ in tm.POSTS], [b.url, c.url])
-        self.assertEqual(tm.view(a), want)
 
-    def test_an_abort_reaches_a_request_that_was_handed_over_while_it_waited(self):
-        for published in (True, False):
-            with self.subTest(published=published):
+    def test_a_request_the_prefill_engine_was_done_with_stays(self):
+        """The prefill engine finished the room for A just before A gave it up: its Success is in ahead of its
+        acknowledgement, and the request stays like any whose KV has arrived."""
+        a, b = Engine(30000, SCRIPT), Engine(30001, SCRIPT)
+        entry = waiting(a, "r")
+        receiver, mgr = entry.kv_receiver, a.s.disagg_decode_prealloc_queue.kv_manager
+
+        def done_first():
+            mgr.request_status[receiver.room] = KVPoll.Success
+            mgr.acked.add(receiver.room)
+
+        receiver.on_release = done_first
+        reply = out(a, tm.command(b))
+        self.assertEqual((reply.migrated, reply.pending_migrated), ([], []))
+        self.assertIn("its KV has arrived", reply.skipped["r"])
+        self.assertEqual(
+            (queues(a), receiver.calls, migrate.relaying(a.s), a.clients),
+            ((["r"], []), ["release"], False, {}),
+        )
+        tm.wait(lambda: b.aborted == ["m1-r"])  # B drops its copy
+
+    def test_a_target_that_fails_with_the_room_leaves_the_next_one_to_ask_anew(self):
+        """The room is the failed target's at the prefill engine, as far as A can tell: the next target gets a
+        room of its own and asks the prefill engine for the KV, whether A has left yet or still waits for the
+        prefill engine's acknowledgement. The request that engine keeps for the old room is ended: no engine
+        comes for it."""
+        want = tm.view(tm.alone(tm.sampling()))
+        enter_scope(self, mock.patch.object(migrate, "RELEASE_TIMEOUT_S", 0.3))
+        for left in (True, False):
+            with self.subTest(left=left):
+                self.setUp()
+                a, b, c = (
+                    Engine(30000, SCRIPT),
+                    Engine(30001, SCRIPT),
+                    Engine(30002, SCRIPT),
+                )
+                entry = waiting(a, "r")
+                room, receiver = entry.req.bootstrap_room, entry.kv_receiver
+                if not left:
+                    receiver.on_release = lambda: None
+
+                @contextlib.contextmanager
+                def answers_and_fails(url, payload, headers, idle):
+                    target = url[: -len("/generate")]
+                    tm.POSTS.append((target, dict(payload)))
+                    if target != b.url:
+                        yield tm.ENGINES[target].generate(payload)
+                        return
+
+                    def lines():
+                        tm.wait(lambda: a.relays if left else receiver.calls)
+                        raise ConnectionError("reset")
+                        yield
+
+                    yield lines()
+
+                with mock.patch.object(migrate, "_stream", answers_and_fails):
+                    self.assertEqual(out(a, tm.command(b, c)).pending_migrated, ["r"])
+                    finish_all(a)
+                (first_target, first), (second_target, second) = tm.POSTS
+                self.assertEqual((first_target, second_target), (b.url, c.url))
+                self.assertEqual(
+                    (first["pd_migrate_adopt"], first["bootstrap_room"]), (True, room)
+                )
+                self.assertEqual(
+                    (second.get("pd_migrate_adopt"), second["pd_migrate_resume_ids"]),
+                    (None, []),
+                )
+                self.assertNotIn(second["bootstrap_room"], (room, None, 0))
+                self.assertEqual(c.recomputed, [len(PROMPT)])
+                self.assertEqual(tm.view(a), want)
+                self.assertEqual(receiver.sent, ["ABORT keep", "ABORT end"])
+
+    def test_a_request_that_fails_after_it_left_with_its_room_is_ended_at_the_prefill_engine(
+        self,
+    ):
+        """B's stream breaks while A gives the room up: the relay has ended, so no other target is asked, and the
+        request, which leaves all the same, fails here. The prefill engine must not keep it for a receiver that
+        never comes."""
+        a, b = Engine(30000, SCRIPT), Engine(30001, SCRIPT)
+        receiver = waiting(a, "r").kv_receiver
+        broke = threading.Event()
+
+        def breaks_first():
+            broke.set()
+            tm.wait(lambda: not a.s._pd_migrate_relays.events.empty())
+            receiver.kv_mgr.acked.add(receiver.room)
+
+        receiver.on_release = breaks_first
+        with mock.patch.object(migrate, "_stream", without_kv(broke.is_set)):
+            self.assertEqual(out(a, tm.command(b)).pending_migrated, ["r"])
+            finish_all(a)
+        finish = a.clients["r"].finish
+        self.assertEqual((finish["type"], finish["status_code"]), ("abort", 502))
+        self.assertEqual(receiver.sent, ["ABORT keep", "ABORT end"])
+
+    def test_a_request_that_ends_here_after_it_gave_its_room_up_is_ended_at_the_prefill_engine(
+        self,
+    ):
+        """While A waits for the prefill engine's acknowledgement the client goes away. A's abort reaches that
+        engine no more (it was told the room is given up) and B's keeps the request there."""
+        enter_scope(self, mock.patch.object(migrate, "RELEASE_TIMEOUT_S", 0.05))
+        enter_scope(self, mock.patch.object(migrate, "_stream", without_kv()))
+        a, b = Engine(30000, SCRIPT), Engine(30001, SCRIPT)
+        receiver = waiting(a, "r").kv_receiver
+        # no acknowledgement, and the request is aborted here
+        receiver.on_release = receiver.abort
+        reply = out(a, tm.command(b))
+        self.assertEqual(
+            (reply.migrated, reply.skipped), ([], {"r": "it is being aborted"})
+        )
+        self.assertEqual(receiver.sent, ["ABORT keep", "ABORT end"])
+        tm.wait(lambda: b.aborted == ["m1-r"])  # B drops its copy
+
+    def test_a_request_that_cannot_leave_with_its_room_stays(self):
+        """The reply says why, and nothing goes to the target or to the prefill engine, where the request is not
+        aborted."""
+        for why, case in (
+            ("the prefill engine has no row of it yet", "row"),
+            ("its target is this engine", "target"),
+            ("its prefill engine is no longer this engine's", "prefill"),
+            ("its room at the prefill engine cannot be handed on", "keeps"),
+        ):
+            with self.subTest(case=case):
                 self.setUp()
                 a, b = Engine(30000, SCRIPT), Engine(30001, SCRIPT)
-                waiting(a, "r", published)
+                entry = waiting(a, "r", published=case != "row")
+                req, receiver = entry.req, entry.kv_receiver
+                if case == "prefill":
+                    a.s.disagg_decode_prealloc_queue.kv_manager.prefill_info_table.clear()
+                receiver.can_release_claim = case != "keeps"
+                before = queues(a)
+                reply = out(a, tm.command(a if case == "target" else b))
+                self.assertEqual(
+                    (reply.success, reply.migrated, reply.pending_migrated),
+                    (True, [], []),
+                )
+                self.assertEqual(reply.skipped, {"r": why})
+                self.assertEqual(
+                    (queues(a), entry.req is req, receiver.calls, receiver.sent),
+                    (before, True, [], []),
+                )
+                self.assertEqual((tm.POSTS, migrate.relaying(a.s)), ([], False))
+
+    def test_a_request_resumed_here_goes_on_with_the_tokens_it_has(self):
+        """One handed to this engine that waits for the KV this engine asked the prefill engine to recompute. The
+        next target asks anew, under a room of its own and with the request's tokens, and this engine's call ends
+        at the prefill engine with a plain abort: no router waits for it."""
+        # resumed from three tokens; handed over before its first
+        for ids in (SCRIPT[:3], []):
+            with self.subTest(ids=ids):
+                self.setUp()
+                b, c = Engine(30001, SCRIPT), Engine(30002, SCRIPT)
+                entry = waiting(
+                    b,
+                    "m1-r",
+                    entry=dict(is_rebootstrap=True),
+                    pd_migrate_resume_ids=list(ids),
+                )
+                req, receiver = entry.req, entry.kv_receiver
+                self.assertTrue(migrate.resume_in(b.s, req))
+                reply = out(b, tm.command(c))
+                self.assertEqual(
+                    (reply.migrated, reply.pending_migrated, reply.skipped),
+                    (["m1-r"], ["m1-r"], {}),
+                )
+                # the room is not given up for the target: this engine's call for it ends at the prefill engine,
+                # and the rows wait for that engine's acknowledgement as an aborted receive's do
+                self.assertEqual(
+                    (receiver.sent, receiver.calls[:2]),
+                    (["ABORT"], ["abort", "failure"]),
+                )
+                transfer = b.s.disagg_decode_transfer_queue
+                self.assertEqual((queues(b), transfer.held), (([], []), [entry]))
+                body = tm.POSTS[0][1]
+                self.assertEqual(
+                    (
+                        body["rid"],
+                        body["pd_migrate_resume_ids"],
+                        "pd_migrate_adopt" in body,
+                    ),
+                    ("m2-r", ids, False),
+                )
+                self.assertNotIn(body["bootstrap_room"], (req.bootstrap_room, None, 0))
+                finish_all(b)
+                # the target had the prefill engine recompute the prompt and all but the last token, and this
+                # engine streams what comes after the tokens the request had
+                self.assertEqual(c.recomputed, [len(PROMPT) + max(len(ids) - 1, 0)])
+                client = b.clients["m1-r"]
+                self.assertEqual(
+                    (client.ids, client.finish["type"]),
+                    (SCRIPT[len(ids) : 12], "length"),
+                )
+                self.assertFalse(migrate.relaying(b.s))
+
+    def test_an_abort_ends_a_request_that_left_with_its_room_at_the_prefill_engine_too(
+        self,
+    ):
+        """B's abort of its copy keeps the request at the prefill engine (B cannot tell whether the room is
+        still A's), so A ends it there; not once B has its KV, when that engine is done with the room."""
+        for has_kv in (False, True):
+            with self.subTest(has_kv=has_kv):
+                self.setUp()
+                a, b = Engine(30000, SCRIPT), Engine(30001, SCRIPT)
+                receiver = waiting(a, "r").kv_receiver
                 b.permits = threading.Semaphore(0)
-                migrate.migrate_out(a.s, tm.command(b))
-                tm.wait(lambda: b.parked)
-                a.s.abort_request(tm.AbortReq(rid="r"))  # the client went away
-                tm.wait(lambda: b.aborted == ["m1-r"])
+                stream = migrate._stream if has_kv else without_kv()
+                with mock.patch.object(migrate, "_stream", stream):
+                    out(a, tm.command(b))
+                    if has_kv:
+                        tm.wait(lambda: relay_of(a, "r").payload is None)
+                    a.s.abort_request(tm.AbortReq(rid="r"))  # the client went away
+                    tm.wait(lambda: b.aborted == ["m1-r"])
                 self.assertEqual(
                     (a.clients["r"].finish["type"], migrate.relaying(a.s)),
                     ("abort", False),
                 )
+                self.assertEqual(
+                    receiver.sent,
+                    ["ABORT keep"] + ["ABORT end"] * (not has_kv),
+                )
                 b.open()
-                finish_all(a)
 
     def test_what_the_target_is_asked(self):
         a, b = Engine(30000, SCRIPT), Engine(30001, SCRIPT)
@@ -629,7 +924,7 @@ class EngineA(Case):
                 logit_bias={"7": 2.0},
             ),
         )
-        migrate.migrate_out(a.s, tm.command(b))
+        out(a, tm.command(b))
         params = tm.POSTS[0][1]["sampling_params"]
         self.assertEqual(
             (
@@ -644,6 +939,39 @@ class EngineA(Case):
 
 
 class EngineB(Case):
+    def test_a_request_that_comes_with_its_room_is_a_new_one_whose_abort_keeps_it(self):
+        b = Engine(30001, SCRIPT)
+        req = tm.request(
+            "m1-r", bootstrap_host=FAKE_BOOTSTRAP_HOST, pd_migrate_adopt=True
+        )
+        self.assertFalse(migrate.resume_in(b.s, req))  # no rebootstrap: the KV comes
+        self.assertEqual((req.to_finish, req.pd_migrate_resumed_len), (None, None))
+        # its receiver, and none after it, keeps the request at the prefill engine when it aborts
+        prealloc = object.__new__(DecodePreallocQueue)
+        prealloc.transfer_backend, prealloc.kv_manager = None, NS()
+        keeps = []
+        for _ in range(2):
+            prealloc.queue = IndexedReqList(
+                ListKind.PD_PREALLOC, req_of=lambda entry: entry.req
+            )
+            receiver = prealloc._create_receiver_and_enqueue(req).kv_receiver
+            keeps.append(getattr(receiver, "keep_on_abort", False))
+        self.assertEqual(keeps, [True, False])
+        # refused like a resumed request where it cannot continue, and by a front end without the switch
+        req = tm.request("m1-r", pd_migrate_adopt=True, return_logprob=True)
+        self.assertFalse(migrate.resume_in(b.s, req))
+        self.assertIn("logprobs", req.to_finish.message)
+        adopt = dict(pd_migrate_resume_ids=None, is_single=True, session_params=None)
+        migrate.check_request(NS(pd_migrate_adopt=True, **adopt), tm.VOCAB)
+        with self.assertRaisesRegex(ValueError, "pd_migrate_adopt"):
+            migrate.check_request(
+                NS(pd_migrate_adopt=True, **{**adopt, "pd_migrate_resume_ids": []}),
+                tm.VOCAB,
+            )
+        del os.environ[PENDING]
+        with self.assertRaisesRegex(ValueError, PENDING):
+            migrate.check_request(NS(pd_migrate_adopt=True, **adopt), tm.VOCAB)
+
     def test_a_request_without_a_token_is_a_rebootstrap_with_nothing_to_replay(self):
         b = Engine(30001, SCRIPT)
         req = tm.request("m1-r", pd_migrate_resume_ids=[])
@@ -749,12 +1077,18 @@ class EngineB(Case):
             commit(tm.request("r"))
 
     def test_the_front_end_takes_no_token_only_with_the_switch(self):
-        empty = NS(pd_migrate_resume_ids=[], is_single=True, session_params=None)
+        empty = NS(
+            pd_migrate_resume_ids=[],
+            pd_migrate_adopt=None,
+            is_single=True,
+            session_params=None,
+        )
         migrate.check_request(empty, tm.VOCAB)
         with self.assertRaises(ValueError):
             migrate.check_request(
                 NS(
                     pd_migrate_resume_ids=[tm.VOCAB],
+                    pd_migrate_adopt=None,
                     is_single=True,
                     session_params=None,
                 ),

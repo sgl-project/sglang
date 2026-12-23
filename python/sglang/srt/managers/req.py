@@ -527,6 +527,9 @@ class Req(ReqDllmMixin):
         # were (0: handed over before its first token). None on any other request.
         self.pd_migrate_resume_ids: Optional[List[int]] = None
         self.pd_migrate_resumed_len: Optional[int] = None
+        # Handed over with its bootstrap room, until its receiver here is made
+        # (DecodePreallocQueue._create_receiver_and_enqueue).
+        self.pd_migrate_adopt = False
         # Owned by Scheduler.defer_response until its completion is retired.
         self.defer_output = False
         # If we want to abort the request in the middle of the event loop,

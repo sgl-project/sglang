@@ -1453,6 +1453,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             bootstrap_addr=_bootstrap_addr(req),
             bootstrap_room=req.bootstrap_room,
         )
+        if migrate.enabled() and req.pd_migrate_adopt:
+            # Handed over with its room (migrate._adopt): the engine it came
+            # from may still hold the room, so this receiver's abort must not
+            # end the request there. Later receivers of it are this engine's own.
+            kv_receiver.keep_on_abort, req.pd_migrate_adopt = True, False
 
         decode_req = DecodeRequest(
             req=req, kv_receiver=kv_receiver, is_rebootstrap=is_rebootstrap

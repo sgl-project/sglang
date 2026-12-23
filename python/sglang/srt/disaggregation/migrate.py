@@ -26,8 +26,14 @@ empty, so they outlive a role switch.
 
 With SGLANG_PD_REQUEST_MIGRATION_PENDING=1 as well, the requests of engine A that still wait for their KV go too
 (``_waiting_out``): behind a prefill engine with a backlog of minutes they would keep A from being idle for minutes.
-A gives up its claim on that KV (the prefill engine is told to abort the transfer) and B asks the prefill engine for
-it anew, so the request queues there again.
+Where the prefill engine can keep a request whose receiver gives its room up (``CommonKVReceiver.can_release_claim``)
+and has A's rows for it, B takes the room as it is and the request keeps its place at the prefill engine, computed
+or not (``_adopt``).
+Otherwise the request stays on A, and the reply says why: to hand it over A would have to abort it at the prefill
+engine, and the router fails a request that is aborted there.
+A request A is itself resuming (handed to it, or retracted here) is the exception: what the prefill engine computes
+for it is A's own call, which no router waits for. A ends that call, and B asks anew with the tokens the request
+has, as for a running request.
 """
 
 from __future__ import annotations
@@ -73,15 +79,18 @@ SELF_ENV = "SGLANG_PD_REQUEST_MIGRATION_ALLOW_SELF"
 # =1: a hand-over also takes the requests that wait for their KV (_waiting_out). On the engine that gives such a
 # request away and on the one that takes it: one without it refuses a request that comes with no token.
 PENDING_ENV = "SGLANG_PD_REQUEST_MIGRATION_PENDING"
-# A waiting request leaves engine A only once B's front end has answered for it, and A's loop waits for those
-# answers: this long for all of a command's together (a target answers at once; the requests of one that has not
-# stay), then a moment more, because a front end that refuses a request says so in the stream, right after its HTTP
-# status. So a command that offers a waiting request holds A's loop, and every stream of A, for the slowest
-# target's answer and at most ANSWER_TIMEOUT_S + REFUSAL_GRACE_S; one that offers none does not wait.
-# TODO: two fixed waits on the loop thread, and an answer that is not yet B's scheduler's (what that one refuses
-# has left A, and goes to the next target); give B an answer of its own to wait for when the waits show as
-# pauses in the streams A relays.
+# A waiting request leaves engine A only once B's front end has answered for it: within this long for all of a
+# command's together (a target answers at once; the requests of one that has not stay), then a moment more, because
+# a front end that refuses a request says so in the stream, right after its HTTP status. A's loop does not wait for
+# the answers: it turns as before, looks for them once a turn (_settle) and answers the command when they are in,
+# so a command that offers a waiting request is answered after the slowest target's answer and at most
+# ANSWER_TIMEOUT_S + REFUSAL_GRACE_S; one that offers none is answered at once.
+# TODO: an answer that is not yet B's scheduler's (what that one refuses has left A, and goes to the next target).
 ANSWER_TIMEOUT_S, REFUSAL_GRACE_S = 5, 0.05
+# A request B takes with its room (_adopt) leaves A once the prefill engine has acknowledged that A's rows are written
+# no more, which also tells A whether that engine was done with the room first (_waiting_leave); it answers within
+# a write's time. Past this the request leaves all the same, and its rows wait for the deferred release's timeout.
+RELEASE_TIMEOUT_S = 2
 CONNECT_TIMEOUT_S = 10
 # B is silent while the request waits for its KV or for a batch slot, and between two stream intervals.
 # TODO: one fixed bound, a request queued on B for longer fails; read B's queue timeout when one is configured.
@@ -180,6 +189,8 @@ class Relays:
             ListKind.RELAYED, abort=self.abort, req_of=lambda relay: relay.req
         )
         self.events: queue.SimpleQueue = queue.SimpleQueue()
+        # Commands whose waiting requests are offered and not answered for yet (migrate_out, _settle).
+        self.commands: List[tuple] = []
         self.started = (
             0  # the round-robin over the targets goes on from one command to the next
         )
@@ -231,14 +242,16 @@ class Relay:
         )  # output tokens of the stream so far (the reader's own count)
         self.cancelled = False
         # For a request that leaves A only if B takes it (_waiting_out, ``offer``): ``answered`` is set when B has
-        # answered the call or the relay has ended, and then ``failure`` says why it ended, if it did. Until the
-        # request has left (``taken``) nothing the relay received is delivered. ``idle``: its own idle bound.
-        self.answered, self.failure, self.taken, self.idle = (
-            threading.Event(),
-            None,
-            not offer,
-            IDLE_TIMEOUT_S,
-        )
+        # answered the call or the relay has ended (``answered_at``), and then ``failure`` says why it ended, if it
+        # did. Until the request has left (``taken``) nothing the relay received is delivered; while the offer is
+        # open (``offered``, until _settle) it is kept. ``idle``: its own idle bound.
+        self.answered, self.answered_at, self.failure = threading.Event(), None, None
+        self.taken, self.offered, self.idle = not offer, offer, IDLE_TIMEOUT_S
+        # B takes the request's room at the prefill engine as it is (_adopt); ``releasing``: A has given the room
+        # up and waits for the prefill engine's acknowledgement (_waiting_leave). ``receiver``: A's receiver of
+        # that room, for as long as the request may have to be ended there through it (end_room).
+        self.adopt, self.releasing = bool(payload.get("pd_migrate_adopt")), False
+        self.receiver = None
         self.thread = threading.Thread(
             target=self.run, name=f"pd-migrate-{req.rid}", daemon=True
         )
@@ -251,7 +264,7 @@ class Relay:
             except Exception as e:
                 failure = f"{type(e).__name__}: {e}"
             self.failure = failure
-            self.answered.set()
+            self._answer()
             if failure is None or self.cancelled:
                 return
             failures.append(f"{self.target} failed: {failure}")
@@ -263,6 +276,10 @@ class Relay:
             self.target = self.others.pop(0)
             # a room of its own again: the target that failed may still hold the old one at the prefill engine
             self.payload["bootstrap_room"] = _room()
+            if self.payload.pop("pd_migrate_adopt", None):
+                # and with it the request as that engine has it, which ends there: this target asks for the KV anew
+                self.payload["pd_migrate_resume_ids"] = []
+                self.end_room()
         self.events.put((self, (), f"migration relay to {'; '.join(failures)}", None))
 
     def _read(self) -> Optional[str]:
@@ -270,7 +287,7 @@ class Relay:
         with _stream(
             f"{self.target}/generate", self.payload, self.keys[0], self.idle
         ) as lines:
-            self.answered.set()
+            self._answer()
             for line in lines:
                 if self.cancelled:
                     return None  # leaving closes the connection: B aborts a request whose client is gone
@@ -294,16 +311,34 @@ class Relay:
                 self.have = done
                 finish = meta.get("finish_reason")
                 if new or finish:
-                    self.payload = None  # B has gone on with it: no other target is asked, the prompt is not kept
+                    # B has gone on with it: no other target is asked, the prompt is not kept, the room is done
+                    self.payload = self.receiver = None
                     self.events.put((self, ids[len(ids) - new :], finish, meta))
                 if finish:
                     return None
         return "its stream ended without a finish reason"
 
+    def _answer(self) -> None:
+        if not self.answered.is_set():
+            self.answered_at = time.monotonic()
+            self.answered.set()
+
     def cancel(self) -> None:
         """The client is gone: stop reading, and stop the generation on B."""
         self.cancelled = True
         self._drop_remote()
+        self.end_room()
+
+    def end_room(self) -> None:
+        """Called where this relay gives up the target that took the request's room (``adopt``), or the request:
+        the room is no engine's to come for, and the prefill engine ends the request it keeps for it. B's own
+        abort does not say so (``keep_on_abort``), and the request would hold its KV there until the bootstrap
+        timeout. Only once the room has left this engine (``taken``): until then it is this engine's to receive.
+        Whichever of B's abort and this reaches the prefill engine first, the request ends there."""
+        # once: the next target asks under a room of its own
+        receiver, self.receiver = self.receiver, None
+        if receiver is not None and self.taken:
+            receiver.end_room()
 
     def _drop_remote(self) -> None:
         """Stop the generation on the target, off the caller's thread."""
@@ -554,6 +589,51 @@ def _payload(
     }
 
 
+def _adopt(
+    scheduler: Scheduler,
+    decode_req,
+    published: bool,
+    target: str,
+    payload: Dict[str, Any],
+) -> Optional[str]:
+    """A waiting request's body (``_payload``) becomes one with which engine B takes the request's room at the
+    prefill engine as it is, where that engine keeps a request whose receiver gives the room up: B is then a new
+    receiver of the request the prefill engine has, in its queue or computed, and gets its KV and first token as
+    it would a new request's. -> why the request cannot go so, or None. Not when B is this engine (two receivers
+    of one room here) or the prefill engine is no longer this engine's (the body names a fallback, which has no
+    such room). A request this engine is itself resuming goes without its room, the body left as it is.
+
+    Only a request whose rows the prefill engine has (``published``): the room is then A's, B's rows wait behind
+    A's, and are dropped if A stays. A room with no row of A's would be B's from its first row, before A has
+    left: if A then stayed (no answer in time, B's stream broken), that engine could send the KV to B and be done
+    with the room, and the rows A publishes later would wait for it until A's waiting timeout."""
+    from sglang.srt.disaggregation.decode import _bootstrap_addr
+
+    req, receiver = decode_req.req, decode_req.kv_receiver
+    if not published:
+        return "the prefill engine has no row of it yet"  # the next command finds it once it has
+    if _is_self(target, scheduler.server_args):
+        return "its target is this engine"
+    if decode_req.is_rebootstrap:
+        # Resumed here: the room is of this engine's own call to the prefill engine, which ends when this engine
+        # aborts it (_waiting_leave), and B would take the token that engine samples for a first one. The body
+        # stays a running request's: the tokens it has, and a room of B's own.
+        return None
+    if _bootstrap_addr(req) not in receiver.kv_mgr.prefill_info_table:
+        return "its prefill engine is no longer this engine's"
+    if not receiver.can_release_claim:
+        # the transport, an older engine on either side, more than one prefill rank a request, no deferred release here
+        return "its room at the prefill engine cannot be handed on"
+    del payload["pd_migrate_resume_ids"]
+    payload.update(
+        pd_migrate_adopt=True,
+        bootstrap_room=req.bootstrap_room,
+        # the rank the request is on: the prefill engine's bootstrap server forgets a room's rank after a while
+        disagg_prefill_dp_rank=receiver.prefill_dp_rank,
+    )
+    return None
+
+
 def _stays(req: Req) -> Optional[str]:
     """Why a running request is not handed over, or None."""
     from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
@@ -588,14 +668,11 @@ def _waiting_stays(decode_req, published: bool) -> Optional[str]:
         # A transfer that has begun and not ended cannot be told from one that has not begun: the prefill engine
         # reports only the end. Such a request goes like the others, and what was written is dropped.
         return "its KV has arrived"
-    if decode_req.is_rebootstrap:
-        # TODO: a request this engine is itself resuming (a retraction's, or one handed to it) waits here for
-        # its KV; hand it on with the tokens it has when engines are drained one right after the other.
-        return "it is being resumed here"
     if not req.stream:
-        # A router that takes the decode engine's reply only once the prefill engine's is in fails the request
-        # when its prefill request is aborted.
-        return "not a streaming request: the router fails it when its prefill request is aborted"
+        # TODO: a rule from when a waiting request was aborted at the prefill engine, which a router that takes
+        # the decode engine's reply only once the prefill engine's is in fails it for. With its room (_adopt) it
+        # is not aborted there: hand these over too once that is tested.
+        return "not a streaming request: only streams are handed over so far"
     if published and decode_req.host_staged:
         return "its KV is received into host memory"
     if published and (
@@ -615,35 +692,35 @@ def _output_side(req: Req) -> Req:
     """The output side of a request whose rows stay behind: the request itself keeps them (the KV storage, the
     prefix tree and the transfer's registries know the rows by that object) until the prefill engine writes them
     no more, and this twin of it, which holds nothing here, is what the client's stream goes on as. Only for a
-    request without a token: nothing of it has been sent, so the twin starts where the request would have."""
+    request that waits for its KV: this engine has sent nothing of it since (it has no token, or the tokens it is
+    resumed from), so the twin starts where the request would have."""
     from sglang.srt.managers.req import ReqKvInfo
     from sglang.srt.managers.scheduler_components.request_list import unlisted_copy
 
     twin = unlisted_copy(req)
     twin.kv, twin.lock = ReqKvInfo(), None
-    twin.output_ids = array("q")
+    # a copy: what B generates is appended to the twin alone
+    twin.output_ids = array("q", req.output_ids)
     return twin
 
 
 def _waiting_out(
     scheduler: Scheduler, recv_req: MigrateRequestsReqInput, wanted, relays, skipped
 ) -> List[str]:
-    """Engine A: the requests that still wait for their KV go to the targets too -> their rids. They have no token
-    yet, so B gets the prompt alone and starts the request as a rebootstrap with nothing to replay.
+    """Engine A: the requests that still wait for their KV are offered to the targets too -> the offers, as
+    (relay, queue entry); _waiting_leave has them leave. They have no token yet, so B gets the prompt alone;
+    one that A is itself resuming goes with the tokens it has.
 
-    The prefill engine cannot be told to send a request's KV elsewhere: it takes one receiver's rows for a room,
-    then ignores what else comes for that room, and without optimistic prefill it computes a request only once it
-    has them. So a request the prefill engine has in its queue is one whose destination is fixed, and handing it
-    over means aborting it there: A's receiver sends the abort a client's disconnect sends, and B asks the prefill
-    engine again under a room of its own. The request loses its place in the prefill engine's queue. Keeping the
-    place needs a message the prefill engine does not have (replace a room's destination before its first chunk
-    is sent).
+    A waiting request goes only with its room at the prefill engine (``_adopt``): B becomes the receiver of the
+    request that engine has. Where that cannot be (``_adopt`` says why) the request stays. Handing it over
+    otherwise means aborting it at the prefill engine, for B to ask again under a room of its own, and that
+    engine then answers the router's call for the request with an error: a router that has sent the client
+    nothing yet fails the request (HTTP 502 from sgl-router, also for a stream). A request A is itself resuming
+    has no such call at the prefill engine, only A's own, so it is handed over that way.
 
     A request leaves only once its target's front end has answered for it (ANSWER_TIMEOUT_S); otherwise it stays
     as it is, place and all. One that a target takes and then fails before its first token (its scheduler refuses
     it, the engine dies) has left: it goes to the next target, as a running request does (``Relay.run``)."""
-    from sglang.srt.managers.scheduler_components.exit_ledger import record_send
-    from sglang.srt.managers.scheduler_components.request_list import move
     from sglang.srt.runtime_context import get_parallel
 
     prealloc, transfer = (
@@ -667,90 +744,188 @@ def _waiting_out(
     # TODO: this engine's waiting timeout stands for B's, which ends the request itself after that long.
     patience = max(IDLE_TIMEOUT_S, kv_manager.waiting_timeout + 60)
     keys, offered = None, []
+    open_offers = (
+        ()
+        if relays is None
+        else {
+            id(entry) for _, _, _, offers, *_ in relays.commands for _, entry in offers
+        }
+    )
     for waiting, published in ((transfer.queue, True), (prealloc.queue, False)):
         for decode_req in list(waiting.items()):
             req = decode_req.req
             if wanted is not None and req.rid not in wanted:
                 continue
             why = nobody or _waiting_stays(decode_req, published)
+            if why is None and id(decode_req) in open_offers:
+                why = "an earlier command's offer of it is not answered yet"
+            if why is not None:
+                skipped[req.rid] = why
+                continue
+            # also for one that stays: with this engine among the targets, the next is asked of another
+            n, relays.started = relays.started, relays.started + 1
+            targets = _in_turn(scheduler, recv_req.targets, n)
+            payload = _payload(scheduler, req, recv_req.prefill, n)
+            why = _adopt(scheduler, decode_req, published, targets[0], payload)
             if why is not None:
                 skipped[req.rid] = why
                 continue
             keys = keys or _keys()
-            n, relays.started = relays.started, relays.started + 1
-            relay = Relay(
-                req,
-                _in_turn(scheduler, recv_req.targets, n),
-                _payload(scheduler, req, recv_req.prefill, n),
-                relays.events,
-                keys,
-                offer=True,
-            )
+            relay = Relay(req, targets, payload, relays.events, keys, offer=True)
             relay.idle = patience
+            if relay.adopt:
+                relay.receiver = decode_req.kv_receiver
             relay.thread.start()
-            offered.append((relay, published, decode_req))
-    if not offered:
-        return []
-    deadline = time.monotonic() + ANSWER_TIMEOUT_S
-    for relay, _, _ in offered:
-        relay.answered.wait(max(0.0, deadline - time.monotonic()))
-    time.sleep(REFUSAL_GRACE_S)
+            offered.append((relay, decode_req))
+    return offered
 
-    gone = []
-    for relay, published, decode_req in offered:
+
+def _waiting_leave(
+    scheduler: Scheduler, relays, offered, targets, skipped
+) -> Tuple[List[str], list]:
+    """Engine A: the offered requests (_waiting_out) whose target answered for them leave -> their rids, and the
+    offers that wait for the prefill engine (below). The loop has turned since the offer, so each is looked at
+    again: one whose KV has arrived meanwhile, or that has ended, stays or is gone, and B drops its copy.
+
+    B takes each with its room (``_adopt``), so it leaves in two steps: A gives the room up
+    (``release_claim``), and leaves when the prefill engine has acknowledged that. That engine
+    may have finished the room for A just before; its last word for the room then came in ahead of the
+    acknowledgement, and the request stays like any whose KV has arrived.
+
+    A request A was itself resuming leaves in one: B asks under a room of its own, and A's room is aborted at
+    the prefill engine like any room this engine gives up on."""
+    from sglang.srt.managers.scheduler_components.exit_ledger import record_send
+    from sglang.srt.managers.scheduler_components.request_list import move
+
+    transfer = scheduler.disagg_decode_transfer_queue
+    gone, releasing, rooms = [], [], 0
+    for relay, decode_req in offered:
         req, receiver = relay.req, decode_req.kv_receiver
-        if relay.failure is not None or not relay.answered.is_set():
+        published = transfer is not None and req in transfer.queue
+        # Not asked of a request whose room is given up: it is the next target's if this one fails (Relay.run).
+        if not relay.releasing and (
+            relay.failure is not None or not relay.answered.is_set()
+        ):
             why = relay.failure or f"no answer in {ANSWER_TIMEOUT_S} s"
             logger.warning(
                 "Request %s stays: %s did not take it (%s)", req.rid, relay.target, why
             )
-            skipped[req.rid] = f"{relay.target} did not take it: {why}"
+            why = f"{relay.target} did not take it: {why}"
+        elif not published:
+            # No longer in the queue it was offered from: in a batch, ended, queued again to be resumed, or the
+            # engine has changed role.
+            why = "it waits for its KV no more"
+        else:
+            why = _waiting_stays(decode_req, published)
+        if why is not None:
+            relay.offered = False
+            skipped[req.rid] = why
             relay.cancel()  # B drops what it may have of a request that stays here
             continue
-        receiver.abort()  # the prefill engine ends its request for the room and writes these rows no more
+        if relay.adopt and not relay.releasing:
+            receiver.release_claim()
+            relay.releasing = relay.taken = True
+            releasing.append((relay, decode_req))
+            continue
+        relay.offered, relay.taken = False, True
+        rooms += relay.adopt
+        # The room ends on this engine. With the room given up the prefill engine hears nothing more: it was told
+        # a look earlier, keeps the request, for B, and writes these rows no more. Without (a request resumed
+        # here), this is the abort that ends this engine's call for the room there.
+        receiver.abort()
         with contextlib.suppress(Exception):
             receiver.failure_exception()  # the room and its failure record go, as when a queue finds a receiver aborted
-        if published:
-            # The rows stay allocated, with the request and the queue's entry, until the prefill engine has
-            # acknowledged that it is done with them (or the deferred release's timeout): a write on its way must
-            # not land in a row with a new owner. That is the transfer queue's release of a failed receive, without
-            # the abort it sends the client: the client's stream goes on as the request's twin, and the request
-            # owes no output any more.
-            relay.req = _output_side(req)
-            record_send(req, "migrate_out")
-            transfer._clean_hicache_prefetch_resources(decode_req)
-            if (
-                transfer.enable_deferred_kv_release
-                and receiver.kv_mgr.enable_deferred_decode_kv_release
-            ):
-                transfer._defer_release(decode_req)
-            else:
-                transfer._do_release(decode_req, decode_req.metadata_buffer_index)
+        # The rows stay allocated, with the request and the queue's entry, until the prefill engine has acknowledged
+        # that it is done with them (or the deferred release's timeout): a write on its way must not land in a row
+        # with a new owner. That is the transfer queue's release of a failed receive, without the abort it sends
+        # the client: the client's stream goes on as the request's twin, and the request owes no output any more.
+        relay.req = _output_side(req)
+        record_send(req, "migrate_out")
+        transfer._clean_hicache_prefetch_resources(decode_req)
+        if (
+            transfer.enable_deferred_kv_release
+            and receiver.kv_mgr.enable_deferred_decode_kv_release
+        ):
+            transfer._defer_release(decode_req)
         else:
-            # It holds no row yet: it leaves the preallocation queue as a request refused there does, and goes on
-            # as the output side of the client's stream.
-            decode_req.kv_receiver = None
-            scheduler.request_retirer.release(req, checkpoint=False)
-            if kv_manager.enable_deferred_decode_kv_release:
-                kv_manager.clear_deferred_abort_state(req.bootstrap_room)
-        relay.taken = True
+            transfer._do_release(decode_req, decode_req.metadata_buffer_index)
         move([relay], relays.held)
         gone.append(req.rid)
     logger.info(
-        "Migrated %d requests that waited for their KV to %s, %d of those offered stay",
+        "Migrated %d requests that waited for their KV to %s (%d of them with their room at the prefill engine), "
+        "%d more wait for that engine's acknowledgement, %d of those offered stay",
         len(gone),
-        recv_req.targets,
-        len(offered) - len(gone),
+        targets,
+        rooms,
+        len(releasing),
+        len(offered) - len(gone) - len(releasing),
     )
-    return gone
+    return gone, releasing
+
+
+def _answered(relay: Relay, decode_req, now: float) -> bool:
+    """Whether an offer waits for nothing more: its target has answered and had REFUSAL_GRACE_S to refuse, or,
+    once the request's room is given up (_waiting_leave), the prefill engine has acknowledged that."""
+    if relay.releasing:
+        receiver = decode_req.kv_receiver
+        return receiver is None or receiver.kv_mgr.is_abort_release_safe(
+            relay.req.bootstrap_room, len(receiver.bootstrap_infos)
+        )
+    return relay.failure is not None or (
+        relay.answered.is_set() and now - relay.answered_at >= REFUSAL_GRACE_S
+    )
+
+
+def _settle(scheduler: Scheduler, relays: Relays) -> None:
+    """Engine A, once a turn of the loop: a command that offered waiting requests (migrate_out) is answered when
+    every target has answered for its request and had REFUSAL_GRACE_S to refuse it, or ANSWER_TIMEOUT_S after the
+    command; then, if requests gave their rooms up, when the prefill engine has acknowledged each, or
+    RELEASE_TIMEOUT_S later."""
+    from sglang.srt.managers.io_struct import MigrateRequestsReqOutput
+
+    now = time.monotonic()
+    for command in list(relays.commands):
+        recv_req, migrated, skipped, offered, deadline, pending = command
+        if now < deadline and not all(
+            _answered(relay, decode_req, now) for relay, decode_req in offered
+        ):
+            continue
+        relays.commands.remove(command)
+        gone, releasing = _waiting_leave(
+            scheduler, relays, offered, recv_req.targets, skipped
+        )
+        pending = pending + gone
+        if releasing:
+            relays.commands.append(
+                (
+                    recv_req,
+                    migrated,
+                    skipped,
+                    releasing,
+                    now + RELEASE_TIMEOUT_S,
+                    pending,
+                )
+            )
+            continue
+        scheduler.send_control_output(
+            MigrateRequestsReqOutput(
+                success=True,
+                message="ok",
+                migrated=migrated + pending,
+                skipped=skipped,
+                pending_migrated=pending,
+            ),
+            recv_req,
+        )
 
 
 def migrate_out(
     scheduler: Scheduler, recv_req: MigrateRequestsReqInput
-) -> MigrateRequestsReqOutput:
+) -> Optional[MigrateRequestsReqOutput]:
     """Engine A: hand the running decode requests of this scheduler to the target engines. Every rank that shares
     the batch runs this and must come to the same batch, so nothing here may depend on what only one rank knows;
-    the relays are started by the rank that holds the output socket."""
+    the relays are started by the rank that holds the output socket. -> the reply, or None when it is sent later
+    (waiting requests were offered: _settle)."""
     from sglang.srt.managers.io_struct import MigrateRequestsReqOutput
     from sglang.srt.managers.scheduler_components.exit_ledger import record_send
     from sglang.srt.managers.scheduler_components.request_list import move
@@ -834,17 +1009,26 @@ def migrate_out(
     logger.info(
         "Migrated %d running requests to %s, kept %d", len(moved), targets, len(skipped)
     )
-    migrated, pending = [req.rid for req in moved], []
+    migrated = [req.rid for req in moved]
     if pending_enabled():
         # ``migrated`` names every request that left, as before (a tool that drains an engine counts it to know
         # whether streams stay open here); ``pending_migrated`` names those of them that had waited for their KV.
-        pending = _waiting_out(scheduler, recv_req, wanted, relays, skipped)
+        offered = _waiting_out(scheduler, recv_req, wanted, relays, skipped)
+        if offered:
+            # The reply waits for the targets' answers, the loop does not: _settle sends it.
+            relays.commands.append(
+                (
+                    recv_req,
+                    migrated,
+                    skipped,
+                    offered,
+                    time.monotonic() + ANSWER_TIMEOUT_S,
+                    [],  # the rids of those that have left (_settle)
+                )
+            )
+            return None
     return MigrateRequestsReqOutput(
-        success=True,
-        message="ok",
-        migrated=migrated + pending,
-        skipped=skipped,
-        pending_migrated=pending,
+        success=True, message="ok", migrated=migrated, skipped=skipped
     )
 
 
@@ -873,14 +1057,20 @@ def pump(scheduler: Scheduler) -> None:
         return
     from sglang.srt.managers.req_types import FINISH_ABORT
 
+    _settle(scheduler, relays)
     # What a relay posted since the last call goes out as one output: a target that streams faster than this loop
     # delivers (many relays, each chunk a send on the output socket) would otherwise keep the loop here.
-    merged = {}
+    kept, merged = [], {}
     while True:
         try:
-            relay, ids, finish, meta = relays.events.get_nowait()
+            event = relays.events.get_nowait()
         except queue.Empty:
             break
+        relay, ids, finish, meta = event
+        if relay.offered:
+            # its offer is open: delivered once the request has left, dropped if it stays (_settle)
+            kept.append(event)
+            continue
         got = merged.setdefault(relay, [[], None, None])
         if got[1] is None:  # nothing a relay posts after its end was ever delivered
             got[0].extend(ids)
@@ -891,6 +1081,7 @@ def pump(scheduler: Scheduler) -> None:
             # stays on this engine
             continue
         if isinstance(finish, str):
+            relay.end_room()  # its last target failed
             finish = FINISH_ABORT(finish, HTTPStatus.BAD_GATEWAY)
         elif finish:
             # B's share of the speculative-decoding counts, which the tokenizer manager divides by at the end.
@@ -902,12 +1093,15 @@ def pump(scheduler: Scheduler) -> None:
                 relay.req.cached_tokens = meta.get("cached_tokens", 0)
             finish = _Finish(finish)
         _deliver(scheduler, relay, ids, finish)
+    for event in kept:
+        relays.events.put(event)
 
 
 def relaying(scheduler: Scheduler) -> bool:
-    """Whether output can arrive from a relay: the loop then polls instead of sleeping on its sockets."""
+    """Whether output or an answer can arrive from a relay: the loop then polls instead of sleeping on its
+    sockets."""
     relays = scheduler._pd_migrate_relays
-    return relays is not None and len(relays.held) > 0
+    return relays is not None and (len(relays.held) > 0 or bool(relays.commands))
 
 
 def merge(results: List[MigrateRequestsReqOutput]) -> Dict[str, Any]:
@@ -929,8 +1123,9 @@ def merge(results: List[MigrateRequestsReqOutput]) -> Dict[str, Any]:
 
 
 def check_request(obj: GenerateReqInput, vocab_size: int) -> None:
-    """The front end's check of a ``/generate`` with ``pd_migrate_resume_ids`` (ValueError: HTTP 400). An engine
-    that ignored the field would generate the request again from its first token."""
+    """The front end's check of a ``/generate`` with ``pd_migrate_resume_ids`` or ``pd_migrate_adopt``
+    (ValueError: HTTP 400). An engine that ignored the first would generate the request again from its first token;
+    one that ignored the second would end the request for the engine it came from when it aborts its own copy."""
     ids = obj.pd_migrate_resume_ids
     if not enabled():
         raise ValueError(f"pd_migrate_resume_ids needs {ENV}=1 on this engine")
@@ -938,6 +1133,13 @@ def check_request(obj: GenerateReqInput, vocab_size: int) -> None:
         raise ValueError(
             "pd_migrate_resume_ids takes one request without session_params"
         )
+    if obj.pd_migrate_adopt:
+        # It comes with its room at the prefill engine: a request without a token, and nothing to resume from.
+        if ids is not None or not pending_enabled():
+            raise ValueError(
+                f"pd_migrate_adopt needs {PENDING_ENV}=1 on this engine and no pd_migrate_resume_ids"
+            )
+        return
     # No token: a request handed over while it waited for its KV, which this engine takes with PENDING_ENV.
     if (not ids and not pending_enabled()) or any(
         type(t) is not int or not 0 <= t < vocab_size for t in ids
@@ -949,7 +1151,10 @@ def handed_over(obj) -> bool:
     """Whether the front end's request is one another decode engine handed over (``check_request`` let it in). Its
     stream is read by that engine's relay, which takes what is new in a chunk, so it is streamed only that: with the
     whole output so far in every chunk, a long output costs both engines its length squared."""
-    return isinstance(getattr(obj, "pd_migrate_resume_ids", None), list)
+    return (
+        isinstance(getattr(obj, "pd_migrate_resume_ids", None), list)
+        or getattr(obj, "pd_migrate_adopt", None) is True
+    )
 
 
 def resume_in(scheduler: Scheduler, req: Req) -> bool:
@@ -960,17 +1165,22 @@ def resume_in(scheduler: Scheduler, req: Req) -> bool:
         req.pd_migrate_resume_ids,
         None,
     )  # once: a retraction queues the request again
-    if ids is None or req.to_finish is not None or req.finished():
+    # ``pd_migrate_adopt`` (taken once too, by the receiver it marks: DecodePreallocQueue): handed over with its
+    # room at the prefill engine. Checked like the others, and then a new request here in all but that mark.
+    adopt = req.pd_migrate_adopt
+    if (ids is None and not adopt) or req.to_finish is not None or req.finished():
         return False
     why = (
         "not a decode engine"
         if scheduler.disaggregation_mode.value != "decode"
         else "it already has max_new_tokens output tokens"
-        if len(ids) >= req.sampling_params.max_new_tokens
+        if len(ids or ()) >= req.sampling_params.max_new_tokens
         else unsupported(req)
     )
     if why is not None:
         req.set_finish_with_abort(f"A migrated request cannot continue here: {why}")
+        return False
+    if ids is None:
         return False
     # No token: handed over before its first one. Then all that follows leaves the request as it is, a rebootstrap
     # with nothing to replay: this engine asks the prefill engine for the prompt's KV, and the token that comes
