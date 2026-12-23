@@ -266,8 +266,9 @@ def gdp_verify_flashinfer(
 
 
 def _gdp_prefill_backend(device: torch.device) -> str:
-    """FlashInfer's GDP prefill engine for this GPU: cuDNN on SM100-family
-    parts, Cake on SM90; the Cake decode kernel covers both."""
+    """Use Ascend Triton on NPU and FlashInfer on supported GPUs."""
+    if device.type == "npu":
+        return "npu"
     major, _ = torch.cuda.get_device_capability(device)
     if major == 10:
         return "cudnn"
@@ -380,10 +381,11 @@ class GDPAttnBackend(MambaAttnBackendBase):
         self.conv_states_shape = self.state_pool.mamba_cache.conv[0].shape
         self.prefill_backend = _gdp_prefill_backend(torch.device(self.device))
         self.fused_gdp = (
-            is_mistral_large_5_text_config(text_config)
+            self.prefill_backend != "npu"
+            and is_mistral_large_5_text_config(text_config)
             and text_config.gdp_conv_kernel == 4
         )
-        if is_mistral_large_5_text_config(text_config):
+        if self.prefill_backend != "npu" and is_mistral_large_5_text_config(text_config):
             backend = get_exec().mamba.linear_attn_prefill_backend
             if backend == "triton":
                 self.prefill_backend = "triton"
@@ -477,7 +479,13 @@ class GDPAttnBackend(MambaAttnBackendBase):
                 conv_state_indices=cache_indices,
             )
             query, key, value = gdp_split_conv_output(mixed, **self._layer_dims(layer))
-        out = gdp_decode_flashinfer(
+        if self.prefill_backend == "npu":
+            from sglang.srt.hardware_backend.npu.attention import gdp_triton
+
+            decode = gdp_triton.gdp_decode_npu
+        else:
+            decode = gdp_decode_flashinfer
+        out = decode(
             layer=layer,
             query=query,
             key=key,
@@ -607,6 +615,22 @@ class GDPAttnBackend(MambaAttnBackendBase):
             )
             mixed = mixed.transpose(1, 2).reshape(mixed_qkv.shape[0], -1)
             query, key, value = gdp_split_conv_output(mixed, **self._layer_dims(layer))
+        if self.prefill_backend == "npu":
+            from sglang.srt.hardware_backend.npu.attention import gdp_triton
+
+            return gdp_triton.gdp_verify_npu(
+                layer=layer,
+                query=query,
+                key=key,
+                value=value,
+                a=a,
+                b=b,
+                ssm_states=layer_cache.temporal,
+                cache_indices=cache_indices,
+                scratch=layer_cache.intermediate_ssm,
+                scratch_rows=scratch_rows,
+                num_draft_tokens=num_draft_tokens,
+            )
         return gdp_verify_flashinfer(
             layer=layer,
             query=query,
@@ -625,6 +649,19 @@ class GDPAttnBackend(MambaAttnBackendBase):
     def _prefill(
         self, query, key, value, alpha, beta, ssm_states, cache_indices, cu_seqlens
     ) -> torch.Tensor:
+        if self.prefill_backend == "npu":
+            from sglang.srt.hardware_backend.npu.attention import gdp_triton
+
+            return gdp_triton.gdp_prefill_npu(
+                query=query,
+                key=key,
+                value=value,
+                alpha=alpha,
+                beta=beta,
+                ssm_states=ssm_states,
+                cache_indices=cache_indices,
+                query_start_loc=cu_seqlens,
+            )
         if self.prefill_backend == "triton":
             return gdp_prefill_fla(
                 query=query,
