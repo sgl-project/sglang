@@ -1948,6 +1948,7 @@ class Scheduler(
         )
         self.disagg_decode_prealloc_queue = None
         self.disagg_decode_transfer_queue = None
+        self.pd_retract_pause = None
 
         self.transfer_backend = TransferBackend(
             get_disagg().disaggregation_transfer_backend
@@ -2057,6 +2058,13 @@ class Scheduler(
                 corrector_context=corrector_context,
                 corrector_on_wire=corrector_on_wire,
             )
+            manager = self.disagg_decode_prealloc_queue.kv_manager
+            if getattr(manager, "pause_protocol_enabled", False):
+                from sglang.srt.disaggregation.mooncake.pause import DecodeRetractPause
+
+                self.pd_retract_pause = DecodeRetractPause(
+                    self.disagg_decode_transfer_queue, manager
+                )
 
         elif self.disaggregation_mode == DisaggregationMode.PREFILL:
             # *2 for the headroom.
@@ -2092,6 +2100,11 @@ class Scheduler(
                 corrector_on_wire=corrector_on_wire,
             )
             self.enable_staging = envs.SGLANG_DISAGG_STAGING_BUFFER.get()
+            bootstrap = self.disagg_prefill_bootstrap_queue
+            if getattr(bootstrap.kv_manager, "pause_protocol_enabled", False):
+                from sglang.srt.disaggregation.mooncake.pause import PrefillRetractPause
+
+                self.pd_retract_pause = PrefillRetractPause(bootstrap)
 
         # Init mm receiver for EPD disaggregation mode
         if get_disagg().language_only and get_disagg().encoder_transfer_backend in [
@@ -2800,6 +2813,8 @@ class Scheduler(
             # Count successful receive/broadcast time as active; empty polls stay idle.
             self.metrics_reporter.record_scheduler_active(recv_start_ns)
         self.process_input_requests(recv_reqs)
+        if (restart := getattr(self, "pd_retract_pause", None)) is not None:
+            restart.process()
         return received_reqs
 
     def _process_input_request(self, recv_req) -> None:
@@ -6224,6 +6239,7 @@ class Scheduler(
         components = (
             self.disagg_decode_prealloc_queue,
             self.disagg_decode_transfer_queue,
+            getattr(self, "pd_retract_pause", None),
             self.hisparse_coordinator,
             self.uocr_runtime,
             self.deferred_responses,
@@ -7428,6 +7444,7 @@ class Scheduler(
                 ListKind.PREFILL_LAUNCHED,
                 # Held across a weight update, whose cache flush needs idle.
                 ListKind.PD_HELD,
+                ListKind.PD_PAUSE_HELD,
                 # Counted by uocr blocks_flush below.
                 ListKind.UOCR_PARKED,
                 ListKind.UOCR_RELEASED,
@@ -7948,12 +7965,14 @@ class Scheduler(
             ):
                 retract_reqs += [r for r in last_batch.reqs if not r.finished()]
 
-        # In disagg-PREFILL, keep a live mid-chunk chunked_req rather than retract it:
-        # freeing its KV under a live disagg KV-sender crashes move_bootstrapped or
-        # sends freed/reused KV to decode. Kept, it resumes prefill after the pause.
-        # TODO(disagg-prefill-retract): tear the sender down (abort + release metadata
-        # buffer + reset pending_bootstrap) before freeing KV, then retract for real.
-        # Until then a weight-update pause leaves stale-weight prefix KV (off-policy).
+        # A PD prefill must retire the old transfer with decode before either
+        # side frees its KV. Peers without the restart protocol keep the chunk.
+        if (
+            self.disaggregation_mode == DisaggregationMode.PREFILL
+            and (req := self.chunked_req) is not None
+            and getattr(self, "pd_retract_pause", None) is not None
+        ):
+            self.pd_retract_pause.start(req)
         if (
             self.chunked_req is not None
             and not self.chunked_req.finished()

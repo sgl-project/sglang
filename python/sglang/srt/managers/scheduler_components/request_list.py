@@ -34,6 +34,8 @@ class ListKind(enum.Enum):
     PD_PREALLOC = enum.auto()
     PD_RETRACTED = enum.auto()
     PD_HELD = enum.auto()
+    PD_PAUSE_DRAINING = enum.auto()
+    PD_PAUSE_HELD = enum.auto()
     PD_RECEIVING = enum.auto()
     PD_RELEASING = enum.auto()
     PD_OFFLOADING = enum.auto()
@@ -53,6 +55,8 @@ PD_KINDS = frozenset(
         ListKind.PD_PREALLOC,
         ListKind.PD_RETRACTED,
         ListKind.PD_HELD,
+        ListKind.PD_PAUSE_DRAINING,
+        ListKind.PD_PAUSE_HELD,
         ListKind.PD_RECEIVING,
         ListKind.PD_RELEASING,
         ListKind.PD_OFFLOADING,
