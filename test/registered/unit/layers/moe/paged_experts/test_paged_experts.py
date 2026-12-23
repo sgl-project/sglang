@@ -641,7 +641,7 @@ class TestNextnCompat(CustomTestCase):
             enable_memory_saver=flags.get("enable_memory_saver", False)
         )
         kernel = SimpleNamespace(
-            enable_nvidia_megakernel=flags.get("enable_nvidia_megakernel", False)
+            enable_megakernel=flags.get("enable_megakernel", False)
         )
         lora = SimpleNamespace(enable_lora=flags.get("enable_lora", False))
         layer = SimpleNamespace(
@@ -919,6 +919,7 @@ class TestSizing(CustomTestCase):
             extra_mamba_cache_bytes_per_request_row=0,
             _req_pool_pre_alloc_size=lambda: 0,
             attn_dp_size=1,
+            post_capture_mamba_active=False,
         )
         exec_ = SimpleNamespace(
             mamba=SimpleNamespace(
@@ -1008,6 +1009,7 @@ class TestSizing(CustomTestCase):
             _mamba2_replayssm_spec=lambda: False,
             _calculate_mamba_ratio=lambda: ratio,
             _linear_lossless_verify_enabled=lambda: False,
+            post_capture_mamba_active=False,
         )
         # Upstream refactored the intermediate charge into this helper; bind the
         # real one so the test pins the production formula, not a mock.

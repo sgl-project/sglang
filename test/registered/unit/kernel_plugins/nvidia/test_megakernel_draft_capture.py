@@ -30,7 +30,15 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _fakes import ARCH, ISA, SPEC, Lm, batch, server_args  # noqa: E402
+from _fakes import (  # noqa: E402
+    ARCH,
+    ISA,
+    SPEC,
+    Lm,
+    batch,
+    server_args,
+    use_cuda_binding,
+)
 
 register_cpu_ci(est_time=2, stage="base-a", runner_config="cpu")
 
@@ -114,11 +122,12 @@ def capture_draft_graphs(spec, capture_bs, steps=2):
 
 class TestMegakernelDraftCapture(CustomTestCase):
     def setUp(self):
+        use_cuda_binding(self)
         registry_patch = patch.dict(registry._REGISTRY, clear=True)
         registry_patch.start()
         self.addCleanup(registry_patch.stop)
         registry.register(architecture=ARCH, path="_fakes:SPEC")
-        publish(server_args(enable_nvidia_megakernel=True), role="test")
+        publish(server_args(enable_megakernel=True), role="test")
         self.addCleanup(reset_context)
         view_patch = patch.object(
             MegakernelBinding, "forward_view", return_value=SimpleNamespace(hybrid=None)

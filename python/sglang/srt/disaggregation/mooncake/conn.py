@@ -24,6 +24,10 @@ from sglang.srt.disaggregation.common.conn import (
     CommonKVReceiver,
     CommonKVSender,
 )
+from sglang.srt.disaggregation.common.dcp.plan import (
+    build_dcp_token_transfer_plan,
+    dcp_pack_windows,
+)
 from sglang.srt.disaggregation.common.head_slice_layout import (
     draft_window_chunk_start,
 )
@@ -63,10 +67,8 @@ from sglang.srt.disaggregation.common.utils import (
     FastQueue,
     TransferKVChunk,
     bind_thread_to_device,
-    build_dcp_token_transfer_plan,
     contiguous_runs,
     contiguous_units,
-    dcp_pack_windows,
     run_on_device,
 )
 from sglang.srt.disaggregation.mode import DisaggregationMode
@@ -154,6 +156,8 @@ _REPLICATED_STATE_TYPES = frozenset(
         StateType.DRAFT_RING,
         StateType.CORRECTOR_RING,
         StateType.REQUEST_ROW,
+        StateType.DSA,
+        StateType.DSA_TAIL,
     }
 )
 
@@ -939,6 +943,15 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     def _gathers_state_to(self, dst_attn_tp_size: int) -> bool:
         return self.attn_tp_size < dst_attn_tp_size and self._gathers_tp_up_state
 
+    def _draft_ring_rows_replicated(self, i: int, peer: KVArgsRegisterInfo) -> bool:
+        """Only copy full-head rows directly when both peers agree on every stride."""
+        if not getattr(self.kv_args, "draft_kv_ring_whole_heads", False):
+            return False
+        if i >= len(peer.dst_state_item_lens):
+            return False
+        src = self.kv_args.state_item_lens[i]
+        return bool(src) and list(src) == list(peer.dst_state_item_lens[i])
+
     def _gathers_head_slices_of(
         self, i: int, st: StateType, peer: KVArgsRegisterInfo
     ) -> bool:
@@ -948,8 +961,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             return False
         if not self._gathers_state_to(peer.dst_attn_tp_size):
             return False
-        # An unpaged ring holds replicated MLA draft rows, sent whole by one rank.
-        if st == StateType.DRAFT_RING and not self.kv_args.draft_kv_ring_paged:
+        # Replicated rows are sent whole by one rank.
+        if st == StateType.DRAFT_RING and (
+            not self.kv_args.draft_kv_ring_paged
+            or self._draft_ring_rows_replicated(i, peer)
+        ):
             return False
         # The gather kernel copies one width for every entry.
         src_lens = self.kv_args.state_item_lens[i]
@@ -1276,7 +1292,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 )
         state_types = getattr(self.kv_args, "state_types", [])
         if StateType.DRAFT_RING in state_types and self.kv_args.draft_kv_ring_paged:
-            # An MHA draft's ring rows hold this rank's head shard, sent unsliced.
+            ring_index = state_types.index(StateType.DRAFT_RING)
             # Under CP-TP group sharing the registered TP is the CP size: decode
             # pairs its TP rank r with CP rank r, whose plain-TP draft holds
             # head shard r.
@@ -1285,10 +1301,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 (registered_attn_tp_size, _), _ = self._registered_attn_tp_cp()
             if (
                 registration_info.dst_attn_tp_size != registered_attn_tp_size
+                and not self._draft_ring_rows_replicated(ring_index, registration_info)
                 and not self._gathers_head_slices_of(
-                    state_types.index(StateType.DRAFT_RING),
-                    StateType.DRAFT_RING,
-                    registration_info,
+                    ring_index, StateType.DRAFT_RING, registration_info
                 )
             ):
                 return False, (
@@ -1783,7 +1798,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             )
             sources = [(key, 0) for key in index_k.src_keys]
             if pack_buffer is not None:
-                from sglang.srt.disaggregation.common.dcp_pack import try_pack_dcp_src
+                from sglang.srt.disaggregation.common.dcp.pack import try_pack_dcp_src
 
                 packed = try_pack_dcp_src(
                     pack_buffer=pack_buffer,
@@ -2057,7 +2072,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             return []
         sources = [(key, 0) for key in src_keys]
         if pack_buffer is not None:
-            from sglang.srt.disaggregation.common.dcp_pack import try_pack_dcp_src
+            from sglang.srt.disaggregation.common.dcp.pack import try_pack_dcp_src
 
             packed = try_pack_dcp_src(
                 pack_buffer=pack_buffer,
@@ -2186,7 +2201,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     ) -> Optional[List[_DcpEntryCopy]]:
         """Gather the draft head slices behind the packed target tokens, or None
         when they do not fit."""
-        from sglang.srt.disaggregation.common.dcp_pack import try_pack_dcp_src
+        from sglang.srt.disaggregation.common.dcp.pack import try_pack_dcp_src
 
         packed = try_pack_dcp_src(
             pack_buffer=pack_buffer,
@@ -2838,6 +2853,19 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         or rc
                     )
             elif st == StateType.DSA_TAIL:
+                if (
+                    target_rank_registration_info is not None
+                    and self.attn_tp_size
+                    != target_rank_registration_info.dst_attn_tp_size
+                    and not should_send_replicated_state(
+                        src_attn_tp_size=self.attn_tp_size,
+                        dst_attn_tp_size=target_rank_registration_info.dst_attn_tp_size,
+                        local_tp_rank_in_group=(
+                            self.kv_args.engine_rank % self.attn_tp_size
+                        ),
+                    )
+                ):
+                    continue
                 rc = (
                     self._send_slot_state(
                         req,
@@ -2866,7 +2894,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 )
                 # Identical on every prefill rank that writes one decode rank: one
                 # region per entry, no head slicing, one elected sender.
-                is_replicated_state = st in _REPLICATED_STATE_TYPES
+                # Page-sharded DSA KV still owns disjoint pages per rank, so never skip it.
+                is_replicated_state = st in _REPLICATED_STATE_TYPES and not (
+                    st == StateType.DSA and get_parallel().enable_kv_cache_sharding
+                )
                 has_heterogeneous_attn_tp = (
                     target_rank_registration_info is not None
                     and self.attn_tp_size
@@ -2911,9 +2942,19 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 if st == StateType.DRAFT_RING and getattr(
                     self.kv_args, "draft_kv_ring_paged", False
                 ):
-                    # An MHA draft's ring is head-sharded: pairing checked equal
-                    # registered TP sizes, so this rank sends its own rows to its
-                    # peer, also under CP-TP group sharing (attn TP 1, CP n).
+                    # A sharded ring has one matching peer per rank. For a full
+                    # replica, elect one writer using the registered TP mapping,
+                    # which also accounts for CP-TP group sharing.
+                    peer = target_rank_registration_info
+                    if (
+                        peer is not None
+                        and self._draft_ring_rows_replicated(i, peer)
+                        and not self._is_aux_writer(
+                            dst_tp_rank=peer.dst_tp_rank,
+                            dst_attn_tp_size=peer.dst_attn_tp_size,
+                        )
+                    ):
+                        continue
                     has_heterogeneous_attn_tp = False
                 slice_kv_heads = (
                     has_heterogeneous_attn_tp
@@ -3822,8 +3863,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             break
 
                         if kv_chunk.is_last_chunk:
+                            state_peer_only = (
+                                self.kv_shard_state_peer_only
+                                or get_parallel().enable_dsa_cache_layer_split
+                            )
                             is_request_peer = (
-                                not self.kv_shard_state_peer_only
+                                not state_peer_only
                                 or self._is_request_peer(
                                     target_rank_registration_info.dst_tp_rank
                                 )
@@ -4166,13 +4211,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             self._reject_decode_without_fan_in(
                 mooncake_session_id, required_dst_info_num
             )
-        if room not in self.transfer_infos:
-            self.transfer_infos[room] = {}
-
-        self.transfer_infos[room][mooncake_session_id] = info
-        # NOTE: after bootstrapping we can mark the req as waiting for input
-        if len(self.transfer_infos[room]) == required_dst_info_num:
-            self._on_transfer_info_ready(room)
+        self._record_transfer_info(
+            room, mooncake_session_id, info, required_dst_info_num
+        )
 
     def _on_prefill_inbound(self, body: PrefillInbound) -> None:
         if isinstance(body, Watermark):
@@ -4247,7 +4288,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     # Set only after every PP stage votes for local results.
     pp_local_result_last_stage_layers: Optional[range] = None
 
-    def _on_transfer_info_ready(self, bootstrap_room: int) -> int:
+    def _on_transfer_info_ready_locked(self, bootstrap_room: int) -> int:
         if self.pp_local_result_last_stage_layers is not None:
             # Replicate before WaitingForInput so admission sees the same choice.
             self.request_status[pp_local_result_key(bootstrap_room)] = int(
@@ -4256,7 +4297,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     bootstrap_room, self.pp_local_result_last_stage_layers
                 )
             )
-        return super()._on_transfer_info_ready(bootstrap_room)
+        return super()._on_transfer_info_ready_locked(bootstrap_room)
 
     def kv_layout_shows_pulled_layers(self, stage_layers: range) -> bool:
         """Whether this stage registers a layout decode_pulls_last_pp_stage can
@@ -4313,6 +4354,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         wait_event: Optional[object] = None,
         indices_event: Optional[object] = None,
         trace_ctx: Optional[Union[TraceReqContext, TraceNullContext]] = None,
+        speculative_zero_prefix: bool = False,
     ):
         assert self.disaggregation_mode == DisaggregationMode.PREFILL
         # Only a non-last PP stage can leave the last chunk's aux to another stage.
@@ -4345,6 +4387,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             trace_ctx=trace_ctx,
             wait_event=wait_event,
             indices_event=indices_event,
+            speculative_zero_prefix=speculative_zero_prefix,
         )
         if self._hold_until_transfer_info(kv_chunk):
             return
