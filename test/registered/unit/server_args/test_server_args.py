@@ -169,7 +169,7 @@ class TestServerArgsPositionalOrder(CustomTestCase):
             (524, "grpc_response_timeout_secs"),
             (525, "enable_paged_experts"),
             (526, "paged_experts_num_resident"),
-            (527, "enable_nvidia_megakernel"),
+            (527, "enable_megakernel"),
             (528, "enable_megamoe_for_layernorm_sp"),
         ):
             with self.subTest(index=index):
@@ -399,8 +399,10 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
                     tempfile.TemporaryDirectory() as folder,
                     patch.dict(os.environ),
                 ):
-                    # Either one set by the caller's shell would change the KV sizing decision.
+                    # The hook only defaults these when unset, and any of them set by
+                    # the caller's shell would turn post-capture sizing off.
                     os.environ.pop("SGLANG_ENABLE_POST_CAPTURE_KV_SIZING", None)
+                    os.environ.pop("SGLANG_CUSTOM_MEM_POOL", None)
                     os.environ.pop("SGLANG_MOONCAKE_CUSTOM_MEM_POOL", None)
                     target, draft = Path(folder) / "target", Path(folder) / "draft"
                     self._write_nvfp4_checkpoint(target, standalone_quant_config)
@@ -602,14 +604,14 @@ class TestPrepareServerArgs(CustomTestCase):
                 self.assertEqual(prepare_server_args(argv).elastic_ep_backend, expected)
 
     def test_monokernel_flags_in_config_and_cli(self):
-        """--enable-amd-monokernel and --enable-nvidia-megakernel parse the same
+        """--enable-amd-monokernel and --enable-megakernel parse the same
         from the command line and from a config file."""
         cases = (
             ("enable-amd-monokernel: true\n", [], (True, False)),
             ("enable-amd-monokernel: false\n", [], (False, False)),
-            ("enable-nvidia-megakernel: true\n", [], (False, True)),
+            ("enable-megakernel: true\n", [], (False, True)),
             (None, ["--enable-amd-monokernel"], (True, False)),
-            (None, ["--enable-nvidia-megakernel"], (False, True)),
+            (None, ["--enable-megakernel"], (False, True)),
         )
         for config, cli, expected in cases:
             with self.subTest(config=config, cli=cli):
@@ -623,7 +625,7 @@ class TestPrepareServerArgs(CustomTestCase):
                     argv += ["--config", f.name]
                 args = prepare_server_args(argv)
                 self.assertEqual(
-                    (args.enable_amd_monokernel, args.enable_nvidia_megakernel),
+                    (args.enable_amd_monokernel, args.enable_megakernel),
                     expected,
                 )
 
@@ -719,6 +721,23 @@ class TestPrepareServerArgs(CustomTestCase):
                     chunked_prefill_size=-1,
                 ).check_server_args()
 
+    def test_gc_freeze_batch_trigger_rejects_invalid_values(self):
+        for kwargs, message in (
+            (dict(gc_freeze_after_batches=-1), "must be >= 0"),
+            (dict(gc_freeze_every_batches=-1), "must be >= 0"),
+            (dict(gc_freeze_every_batches=70), "requires --gc-freeze-after-batches"),
+        ):
+            with (
+                self.subTest(**kwargs),
+                self.assertRaisesRegex(ValueError, message),
+            ):
+                ServerArgs(
+                    model_path="dummy",
+                    served_model_name="dummy",
+                    chunked_prefill_size=-1,
+                    **kwargs,
+                ).check_server_args()
+
     def test_disable_multimodal_rejects_enable_multimodal(self):
         with self.assertRaisesRegex(
             ValueError, "--disable-multimodal cannot be combined"
@@ -748,7 +767,7 @@ class TestPrepareServerArgs(CustomTestCase):
 
     @staticmethod
     def _check_with_custom_mem_pool(device: str, pool: str) -> None:
-        with patch.dict(os.environ, {"SGLANG_MOONCAKE_CUSTOM_MEM_POOL": pool}):
+        with patch.dict(os.environ, {"SGLANG_CUSTOM_MEM_POOL": pool}):
             ServerArgs(
                 model_path="dummy",
                 served_model_name="dummy",
@@ -762,7 +781,7 @@ class TestPrepareServerArgs(CustomTestCase):
             with (
                 self.subTest(pool=pool),
                 self.assertRaisesRegex(
-                    ValueError, "SGLANG_MOONCAKE_CUSTOM_MEM_POOL is not supported"
+                    ValueError, "SGLANG_CUSTOM_MEM_POOL is not supported"
                 ),
             ):
                 self._check_with_custom_mem_pool("xpu", pool)
@@ -1032,6 +1051,22 @@ class TestPrepareServerArgs(CustomTestCase):
                 moe_a2a_backend="megamoe",
                 disaggregation_mode="decode",
             )
+
+        # A Hopper MXFP4 worker can verify 64 requests eagerly even when its
+        # largest graph captures only 32. Each request contributes six rows.
+        with (
+            override_platform(is_hip=False, is_sm90=True),
+            patch(
+                "sglang.srt.arg_groups.mega_moe_hook.resolving_view",
+                return_value=view(8, 8, 512, 32),
+            ),
+            envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.override(256),
+        ):
+            validate_mega_moe_token_budget(None, "DeepseekV4ForCausalLM")
+            with self.assertRaisesRegex(ValueError, "384"):
+                validate_mega_moe_token_budget(
+                    None, "DeepseekV4ForCausalLM", sm90_mxfp4=True
+                )
 
         self.assertEqual(
             mega_moe_decode_tokens_per_rank(view(16, 16, 4096, 4096)), 1536
@@ -1460,6 +1495,25 @@ class TestTokenSpaceProcessorArgs(CustomTestCase):
 
                 with self.assertRaisesRegex(ValueError, "encoder disaggregation"):
                     pd_disaggregation_hook.handle_encoder_disaggregation(server_args)
+
+
+class TestLanguageModelOnlyArchitectures(CustomTestCase):
+    @staticmethod
+    def _handle(architecture):
+        from sglang.srt.arg_groups.model_hook import handle_language_model_only
+
+        server_args = ServerArgs(model_path="dummy", language_model_only=True)
+        server_args._model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=[architecture])
+        )
+        handle_language_model_only(server_args)
+
+    def test_accepts_qwen4_exp(self):
+        self._handle("Qwen4ExpForConditionalGeneration")
+
+    def test_rejects_an_unlisted_architecture(self):
+        with self.assertRaisesRegex(ValueError, "does not support"):
+            self._handle("LlamaForCausalLM")
 
 
 class TestMultimodalFeatureTransport(CustomTestCase):
@@ -2694,6 +2748,16 @@ class TestContextParallelServerArgs(CustomTestCase):
         defaults.update(overrides)
         return ServerArgs(**defaults)
 
+    def test_cp_decode_attn_mode(self):
+        base = ["--model-path", "dummy", "--enable-prefill-cp"]
+        self.assertIsNone(self.parser.parse_args(base).cp_decode_attn_mode)
+        for mode in ("tp", "dp"):
+            with self.subTest(mode=mode):
+                args = self.parser.parse_args([*base, "--cp-decode-attn-mode", mode])
+                self.assertEqual(args.cp_decode_attn_mode, mode)
+        with self.assertRaises(SystemExit):
+            self.parser.parse_args([*base, "--cp-decode-attn-mode", "invalid"])
+
     def test_canonical_prefill_cp_requires_strategy(self):
         args = self.parser.parse_args(["--model", "dummy", "--enable-prefill-cp"])
 
@@ -2742,6 +2806,7 @@ class TestContextParallelServerArgs(CustomTestCase):
 
     def test_generic_v1_cp_options_are_not_public_cli(self):
         removed_options = (
+            ("--enable-cp-decode-attn-tp", []),
             ("--enable-prefill-context-parallel", []),
             ("--enable-nsa-prefill-context-parallel", []),
             ("--nsa-prefill-cp-mode", ["round-robin-split"]),
@@ -6470,7 +6535,7 @@ class TestDcpCommBackendDefault(CustomTestCase):
         with patch(
             "sglang.srt.arg_groups.overrides.is_fi_a2a_supported", return_value=False
         ):
-            self.assertEqual(self._resolved(dcp_size=2), "ag_rs")
+            self.assertEqual(self._resolved(dcp_size=2), "a2a")
 
     @override_platform(is_cuda=True, is_hip=False)
     def test_fi_a2a_where_supported(self):
@@ -6486,7 +6551,7 @@ class TestDcpCommBackendDefault(CustomTestCase):
         ):
             self.assertEqual(self._resolved(dcp_size=4), "a2a")
 
-    @override_platform(is_cuda=False, is_hip=False, is_xpu=False)
+    @override_platform(is_cuda=False, is_hip=False, is_xpu=False, is_npu=False)
     def test_ag_rs_off_cuda(self):
         with patch(
             "sglang.srt.arg_groups.overrides.is_fi_a2a_supported", return_value=False
@@ -6609,6 +6674,7 @@ class TestRustServerUnsupportedArgs(CustomTestCase):
         "checkpoint_prepare_on_startup": ["--checkpoint-prepare-on-startup"],
         "return_input_ids": ["--return-input-ids"],
         "return_output_ids": ["--return-output-ids"],
+        "speculative_token_map_record": ["--speculative-token-map-record"],
     }
 
     @staticmethod
