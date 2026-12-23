@@ -500,6 +500,7 @@ class PrefillAdder:
                 )
                 if is_cp_sharded_padded()
                 else None,
+                # The budget already charges one page for the write.
                 extra_tokens=slot_reserve
                 + self.per_req_token_overhead
                 - self.logical_page_size,

@@ -173,7 +173,7 @@ class DecodeProjection(NamedTuple):
 def _single_window_tokens(
     window_host_hit_lengths: Optional[Mapping[str, int]],
 ) -> int:
-    """Host hit tokens of a pool keeping one window, whatever its name."""
+    """Token count for a single window, independent of the pool name."""
     return max((window_host_hit_lengths or {}).values(), default=0)
 
 
