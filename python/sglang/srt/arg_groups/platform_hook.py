@@ -39,6 +39,13 @@ def handle_hardware_runtime_validation(server_args: Any):
     # flag unset, use_mlx() remains lazy and does not import MLX.
     use_mlx()
 
+    if not envs.SGLANG_OPT_USE_TOPK_V2.get() and get_platform().is_cuda:
+        logger.warning(
+            "SGLANG_OPT_USE_TOPK_V2=0 is ignored on CUDA because top-k v1 "
+            "has been removed. Using top-k v2. You can unset this variable."
+        )
+        envs.SGLANG_OPT_USE_TOPK_V2.set(True)
+
 
 def handle_npu_backends(server_args: Any):
     cfg = resolving_view(server_args)
@@ -326,7 +333,9 @@ def handle_sail_backends(server_args: Any):
     if not get_platform().is_sail:
         return
     from sglang.srt.configs.model_config import is_deepseek_dsa
+    from sglang.srt.hardware_backend.sail.kernels.kda import configure_pla
 
+    configure_pla()
     _disable_sail_unsupported_mhc_paths()
 
     if not envs.SGLANG_SAIL_DEEPGEMM_DENSE.is_set():

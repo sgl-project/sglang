@@ -54,6 +54,7 @@ def make_xqa_backend(monkeypatch):
                 kind=trtllm_mha_backend.KVCacheAttentionAccessKind.PLAIN
             )
         )
+        self.runner_ids = SimpleNamespace(is_fused_draft=False)
 
     monkeypatch.setattr(
         trtllm_mha_backend.FlashInferAttnBackend, "__init__", parent_init
@@ -1093,6 +1094,82 @@ def test_metadata_update_records_inside_cuda_graph():
         rtol=0,
         atol=0,
     )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("window", [False, True])
+def test_decode_graph_rereads_virtual_pages_and_sinks_padding(window):
+    backend = _make_backend_for_hook_test()
+    backend.device = torch.device(DEVICE)
+    backend.page_size = 2
+    backend.max_num_pages = 2
+    backend.req_to_token = torch.tensor(
+        [[0, 0, 0, 0], [2, 3, 4, 5], [6, 7, 8, 9]], dtype=torch.int32, device=DEVICE
+    )
+    full = torch.tensor([0, 9, 7, 5, 3], device=DEVICE)
+    swa = torch.tensor([0, -1, 4, 6, 8], device=DEVICE)
+    ids = backend.runner_ids
+    ids.is_translating = True
+    ids._spaces = {IdSpaceKind.FULL: IdSpace(key="full", read_v2p=full)}
+    if window:
+        backend._swa_kv_pool = object()
+        ids._spaces[IdSpaceKind.SLIDING_WINDOW] = IdSpace(key="swa", read_v2p=swa)
+    backend.init_cuda_graph_state(max_bs=2, max_num_tokens=2)
+    fb = _graph_batch([1, 4], ForwardMode.DECODE, None, 1)
+    fb.req_pool_indices = torch.tensor([1, 2], device=DEVICE)
+    fb.seq_lens = fb.seq_lens.cuda()
+    backend.init_forward_metadata_out_graph(fb, in_capture=True)
+    backend.init_forward_metadata_in_graph(fb)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        backend.init_forward_metadata_in_graph(fb)
+
+    fb.iteration_ids = SimpleNamespace(req_pool_indices=fb.req_pool_indices[:1])
+    fb.seq_lens.copy_(torch.tensor([4, 1], device=DEVICE))
+    backend.init_forward_metadata_out_graph(fb)
+    # Rebind the live pages after replay prep, without changing the map pointers.
+    full[1:3].copy_(torch.tensor([11, 13], device=DEVICE))
+    swa[2] = 17
+    graph.replay()
+    md = backend.forward_metadata
+    assert md.page_table[0].tolist() == [11, 13]
+    assert md.page_table[1, 0].item() == 0
+    assert md.cu_seqlens_k.tolist() == [0, 4, 5]
+    if window:
+        assert md.swa_page_table[0].tolist() == [0, 17]
+        assert md.swa_page_table[1, 0].item() == 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_translated_decode_long_rows_preserve_inactive_columns():
+    # Rows span different numbers of tiles, including a final partial tile.
+    width = 1537
+    table = torch.arange(1, 3 * width + 1, device=DEVICE, dtype=torch.int32).view(
+        3, width
+    )
+    mapping = torch.arange(table.numel() + 1, device=DEVICE) * 3
+    rows = torch.tensor([2, 0, 1], device=DEVICE)
+    lengths = torch.tensor([513, 1, width], device=DEVICE, dtype=torch.int32)
+    pages = torch.full_like(table, -1)
+    cache = torch.empty_like(lengths)
+    cu = torch.zeros(4, device=DEVICE, dtype=torch.int32)
+    update_trtllm_mha_graph_metadata(
+        req_pool_indices=rows,
+        seq_lens=lengths,
+        req_to_token=table,
+        cache_seqlens=cache,
+        cu_seqlens_k=cu,
+        page_table=pages,
+        bs=3,
+        seqlen_offset=0,
+        max_seq_pages=width,
+        page_size=1,
+        full_v2p=mapping,
+    )
+    live = torch.arange(width, device=DEVICE) < lengths[:, None]
+    torch.testing.assert_close(pages, torch.where(live, table[rows] * 3, -1))
+    torch.testing.assert_close(cache, lengths)
+    assert cu.tolist() == [0, 513, 514, 514 + width]
 
 
 def test_graph_read_done_event_fences_slot_mutation():
