@@ -28,7 +28,7 @@ from sglang.srt.disaggregation.encoder.server import (
     await_task_completion_on_cancel,
     launch_encoder,
 )
-from sglang.srt.managers.io_struct import async_sock_send, wrap_as_pickle
+from sglang.srt.disaggregation.encoder.wire import async_sock_send
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import (
     get_disagg,
@@ -90,7 +90,7 @@ class SGLangEncoderServer(SGLangEncoderServicer):
 
     async def _dispatch_encode(self, request_dict: dict):
         for socket in self.send_sockets:
-            await async_sock_send(socket, wrap_as_pickle(request_dict))
+            await async_sock_send(socket, request_dict)
         return await self.encoder.encode_request(request_dict, Modality.IMAGE)
 
     async def Encode(
