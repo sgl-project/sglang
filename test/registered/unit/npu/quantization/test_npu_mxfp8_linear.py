@@ -206,7 +206,7 @@ class TestNPUW8A8BlockFP8Linear(CustomTestCase):
                 create=True,
             ),
             patch(
-                "sglang.srt.hardware_backend.npu.quantization.linear_method_npu._get_float8_e8m0fnu_dtype",
+                "sglang.srt.hardware_backend.npu.quantization.linear_method_npu._require_e8m0_dtype",
                 return_value=e8m0_dtype,
             ),
         ):
@@ -235,7 +235,8 @@ class TestNPUW8A8BlockFP8Linear(CustomTestCase):
         weight_scale = torch.empty(2, 64, 2, dtype=torch.uint8)
         layer = SimpleNamespace(weight=weight, weight_scale_inv=weight_scale)
         matmul_output = torch.randn(4, 64, dtype=torch.bfloat16)
-        e8m0_dtype = getattr(torch, "float8_e8m0fnu", torch.uint8)
+        view_e8m0_dtype = getattr(torch, "float8_e8m0fnu", torch.uint8)
+        op_e8m0_dtype = object()
 
         npu_ops = MagicMock()
         npu_ops.quant_matmul.return_value = matmul_output
@@ -248,7 +249,11 @@ class TestNPUW8A8BlockFP8Linear(CustomTestCase):
             ),
             patch(
                 "sglang.srt.hardware_backend.npu.quantization.linear_method_npu._get_float8_e8m0fnu_dtype",
-                return_value=e8m0_dtype,
+                return_value=view_e8m0_dtype,
+            ),
+            patch(
+                "sglang.srt.hardware_backend.npu.quantization.linear_method_npu._require_e8m0_dtype",
+                return_value=op_e8m0_dtype,
             ),
         ):
             output = NPUMXFP8LinearMethod().apply(layer, (qx, raw_scale))
@@ -259,10 +264,10 @@ class TestNPUW8A8BlockFP8Linear(CustomTestCase):
         self.assertIs(matmul_call.args[0], qx)
         self.assertIs(matmul_call.args[1], weight)
         self.assertIs(matmul_call.kwargs["scale"], weight_scale)
-        self.assertIs(matmul_call.kwargs["scale_dtype"], e8m0_dtype)
+        self.assertIs(matmul_call.kwargs["scale_dtype"], op_e8m0_dtype)
         self.assertEqual(matmul_call.kwargs["pertoken_scale"].shape, (4, 2, 2))
-        self.assertEqual(matmul_call.kwargs["pertoken_scale"].dtype, e8m0_dtype)
-        self.assertIs(matmul_call.kwargs["pertoken_scale_dtype"], e8m0_dtype)
+        self.assertEqual(matmul_call.kwargs["pertoken_scale"].dtype, view_e8m0_dtype)
+        self.assertIs(matmul_call.kwargs["pertoken_scale_dtype"], op_e8m0_dtype)
         self.assertIsNone(matmul_call.kwargs["bias"])
         self.assertEqual(matmul_call.kwargs["output_dtype"], torch.bfloat16)
         self.assertEqual(matmul_call.kwargs["group_sizes"], (1, 1, 32))
