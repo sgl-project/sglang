@@ -1003,6 +1003,28 @@ class TestMLUGraphBackendValidation(CustomTestCase):
                 with self.assertRaisesRegex(ValueError, error):
                     handle_mlu_backends(args)
 
+    def test_xpu_decode_breakable_is_rejected(self):
+        from sglang.srt.arg_groups.platform_hook import handle_xpu_backends
+        from sglang.srt.model_executor.cuda_graph_config import (
+            Backend,
+            CudaGraphConfig,
+            Phase,
+        )
+        from sglang.srt.server_args import ServerArgs
+
+        args = ServerArgs(
+            model_path="unused",
+            device="xpu",
+            cuda_graph_config=CudaGraphConfig.from_dict(
+                {"decode": {"backend": Backend.BREAKABLE}}
+            ),
+        )
+        args._cuda_graph_config_locked = {(Phase.DECODE, "backend")}
+        with self.assertRaisesRegex(
+            ValueError, "XPU decode graph only supports 'full'"
+        ):
+            handle_xpu_backends(args)
+
 
 if __name__ == "__main__":
     import unittest

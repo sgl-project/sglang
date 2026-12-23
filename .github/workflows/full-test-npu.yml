@@ -23,6 +23,16 @@ on:
         required: false
         type: string
         default: 'swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:main-cann9.2.0-a3'
+      image_a5:
+        description: 'The a5 running docker image of the test task. Must be an image with sglang preinstalled (e.g. lmsysorg/sglang:*950*).'
+        required: false
+        type: string
+        default: 'swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:main-cann9.2.0-950'
+      use_image_sglang:
+        description: 'Test the sglang preinstalled in the image (image under test) instead of the sglang source checked out at ref.'
+        required: false
+        type: boolean
+        default: false
 
 concurrency:
   group: full-test-npu-${{ inputs.ref || github.ref }}
@@ -35,8 +45,8 @@ jobs:
       ref: ${{ steps.set-vars.outputs.ref }}
       job_filter: ${{ steps.set-vars.outputs.job_filter }}
       image_a3: ${{ steps.set-vars.outputs.image_a3 }}
+      image_a5: ${{ steps.set-vars.outputs.image_a5 }}
     steps:
-      # When triggered by PR, no inputs parameters are used. The latest community code is tested by default.
       - name: Set image config
         id: set-vars
         env:
@@ -57,6 +67,12 @@ jobs:
             echo "image_a3=${{ inputs.image_a3 }}" >> $GITHUB_OUTPUT
           fi
 
+          if [ -z "${{ inputs.image_a5 }}" ]; then
+            echo "image_a5=swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:main-cann9.2.0-950" >> $GITHUB_OUTPUT
+          else
+            echo "image_a5=${{ inputs.image_a5 }}" >> $GITHUB_OUTPUT
+          fi
+
   nighly-test-npu:
     needs: [set-image-config]
     name: nightly-test-npu
@@ -66,6 +82,8 @@ jobs:
       ref:  ${{ needs.set-image-config.outputs.ref }}
       job_filter: ${{ needs.set-image-config.outputs.job_filter }}
       image_a3: ${{ needs.set-image-config.outputs.image_a3 }}
+      image_a5: ${{ needs.set-image-config.outputs.image_a5 }}
+      use_image_sglang: ${{ inputs.use_image_sglang }}
     secrets: inherit
 
   full-test-1-npu-a3:
@@ -80,6 +98,7 @@ jobs:
       run_timeout_minutes: '240'
       timeout_per_file: '3600'
       ref: ${{ needs.set-image-config.outputs.ref }}
+      use_image_sglang: ${{ inputs.use_image_sglang }}
       is_nightly_pipeline_job: true
       skip_pr_test_health_check: 'true'
     secrets: inherit
@@ -96,6 +115,7 @@ jobs:
       run_timeout_minutes: '240'
       timeout_per_file: '3600'
       ref: ${{ needs.set-image-config.outputs.ref }}
+      use_image_sglang: ${{ inputs.use_image_sglang }}
       is_nightly_pipeline_job: true
       skip_pr_test_health_check: 'true'
     secrets: inherit
@@ -112,6 +132,7 @@ jobs:
       run_timeout_minutes: '240'
       timeout_per_file: '3600'
       ref: ${{ needs.set-image-config.outputs.ref }}
+      use_image_sglang: ${{ inputs.use_image_sglang }}
       is_nightly_pipeline_job: true
       skip_pr_test_health_check: 'true'
     secrets: inherit
@@ -128,6 +149,7 @@ jobs:
       run_timeout_minutes: '240'
       timeout_per_file: '3600'
       ref: ${{ needs.set-image-config.outputs.ref }}
+      use_image_sglang: ${{ inputs.use_image_sglang }}
       is_nightly_pipeline_job: true
       skip_pr_test_health_check: 'true'
     secrets: inherit
@@ -144,6 +166,7 @@ jobs:
       run_timeout_minutes: '240'
       timeout_per_file: '3600'
       ref: ${{ needs.set-image-config.outputs.ref }}
+      use_image_sglang: ${{ inputs.use_image_sglang }}
       is_nightly_pipeline_job: true
       skip_pr_test_health_check: 'true'
     secrets: inherit
@@ -158,8 +181,10 @@ jobs:
       test_type: 'accuracy'
       test_suite: full-acc-test-2-npu-a3
       image: ${{ needs.set-image-config.outputs.image_a3 }}
+      ref: ${{ needs.set-image-config.outputs.ref }}
+      use_image_sglang: ${{ inputs.use_image_sglang }}
       is_nightly_pipeline_job: true
-      install_sglang_deps: true
+      install_sglang_deps: ${{ !inputs.use_image_sglang }}
       device_type_for_deps: 'a3'
       skip_pr_test_health_check: 'true'
     secrets: inherit
@@ -174,8 +199,10 @@ jobs:
       test_type: 'accuracy'
       test_suite: full-acc-test-4-npu-a3
       image: ${{ needs.set-image-config.outputs.image_a3 }}
+      ref: ${{ needs.set-image-config.outputs.ref }}
+      use_image_sglang: ${{ inputs.use_image_sglang }}
       is_nightly_pipeline_job: true
-      install_sglang_deps: true
+      install_sglang_deps: ${{ !inputs.use_image_sglang }}
       device_type_for_deps: 'a3'
       skip_pr_test_health_check: 'true'
     secrets: inherit
@@ -190,8 +217,10 @@ jobs:
       test_type: 'accuracy'
       test_suite: full-acc-test-8-npu-a3
       image: ${{ needs.set-image-config.outputs.image_a3 }}
+      ref: ${{ needs.set-image-config.outputs.ref }}
+      use_image_sglang: ${{ inputs.use_image_sglang }}
       is_nightly_pipeline_job: true
-      install_sglang_deps: true
+      install_sglang_deps: ${{ !inputs.use_image_sglang }}
       device_type_for_deps: 'a3'
       skip_pr_test_health_check: 'true'
     secrets: inherit
@@ -206,8 +235,10 @@ jobs:
       test_type: 'accuracy'
       test_suite: full-acc-test-16-npu-a3
       image: ${{ needs.set-image-config.outputs.image_a3 }}
+      ref: ${{ needs.set-image-config.outputs.ref }}
+      use_image_sglang: ${{ inputs.use_image_sglang }}
       is_nightly_pipeline_job: true
-      install_sglang_deps: true
+      install_sglang_deps: ${{ !inputs.use_image_sglang }}
       device_type_for_deps: 'a3'
       skip_pr_test_health_check: 'true'
     secrets: inherit
@@ -224,6 +255,7 @@ jobs:
       run_timeout_minutes: '240'
       timeout_per_file: '3600'
       ref: ${{ needs.set-image-config.outputs.ref }}
+      use_image_sglang: ${{ inputs.use_image_sglang }}
       is_nightly_pipeline_job: true
       skip_pr_test_health_check: 'true'
     secrets: inherit
@@ -240,6 +272,7 @@ jobs:
       run_timeout_minutes: '240'
       timeout_per_file: '3600'
       ref: ${{ needs.set-image-config.outputs.ref }}
+      use_image_sglang: ${{ inputs.use_image_sglang }}
       is_nightly_pipeline_job: true
       skip_pr_test_health_check: 'true'
     secrets: inherit
@@ -256,6 +289,7 @@ jobs:
       run_timeout_minutes: '240'
       timeout_per_file: '3600'
       ref: ${{ needs.set-image-config.outputs.ref }}
+      use_image_sglang: ${{ inputs.use_image_sglang }}
       is_nightly_pipeline_job: true
       skip_pr_test_health_check: 'true'
     secrets: inherit
@@ -272,6 +306,7 @@ jobs:
       run_timeout_minutes: '240'
       timeout_per_file: '3600'
       ref: ${{ needs.set-image-config.outputs.ref }}
+      use_image_sglang: ${{ inputs.use_image_sglang }}
       is_nightly_pipeline_job: true
       skip_pr_test_health_check: 'true'
     secrets: inherit
@@ -297,6 +332,8 @@ jobs:
             test_type: 'perf'
     uses: ./.github/workflows/nightly-test-npu-e2e-multi-node.yml
     with:
+      ref: ${{ needs.set-image-config.outputs.ref }}
+      use_image_sglang: ${{ inputs.use_image_sglang }}
       runner: linux-amd64-cpu-4
       test_type: ${{ matrix.test_config.test_type || 'perf' }}
       test_config_name: ${{ matrix.test_config.name }}
