@@ -44,6 +44,7 @@ if TYPE_CHECKING:
     from sglang.srt.managers.kv_hints import KvHintsEnvelope
     from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+    from sglang.srt.observability.req_time_stats import SchedulerReqTimeStats
 
 logger = logging.getLogger(__name__)
 
@@ -190,12 +191,13 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
         cache_salt: Optional[str] = None,
         storage_hit_end: Optional[int] = None,
         *,
+        time_stats: Optional[SchedulerReqTimeStats] = None,
         kv_hints: Optional[KvHintsEnvelope] = None,
         media_identity: MediaPrefixIdentity = MediaPrefixIdentity(),
         request_cache_salt: str | None | msgspec.UnsetType = msgspec.UNSET,
     ) -> None:
         assert not media_identity.boundaries
-        del last_hash, prefix_keys, storage_hit_end, kv_hints
+        del last_hash, prefix_keys, storage_hit_end, time_stats, kv_hints
         req_id = request.rid
         if req_id in self._external_flows:
             return

@@ -71,6 +71,7 @@ if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import NodeId
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+    from sglang.srt.observability.req_time_stats import KVFetchTiming
 
 logger = logging.getLogger(__name__)
 device_module = get_device_module()
@@ -446,6 +447,7 @@ class _ExternalCachePrefetch:
     req: Req
     lookup_future: Future[PrefetchLookupResult] | None
     component_transfers: list[tuple[TreeComponent, PoolTransfer]]
+    kv_fetch: KVFetchTiming | None = None
     load_future: Future[bool] | None = None
     timeout_s: float = 0.0
     wait_started: float | None = None
@@ -805,6 +807,7 @@ class UnifiedCacheLinkerWrapper:
             return
         anchor_node_id = req.last_node
         lookup_future = None
+        kv_fetch = None
         pages = 0
         restorable: PrefetchLookupResult = []
         submit: PrefetchSubmitFn | None = None
@@ -841,7 +844,7 @@ class UnifiedCacheLinkerWrapper:
                 if self.metrics is not None:
                     self.metrics.increment_linker_failures("lookup")
                 restorable = []
-            pages, submit = self._select_prefetch_plan(
+            pages, submit, kv_fetch = self._select_prefetch_plan(
                 len(hashes), restorable, req=req, device_hit_len=start
             )
             if not pages:
@@ -856,6 +859,7 @@ class UnifiedCacheLinkerWrapper:
             req=req,
             lookup_future=lookup_future,
             component_transfers=[],
+            kv_fetch=kv_fetch,
             timeout_s=self.cache.prefetch_timeout_base
             + len(hashes) * self.cache.prefetch_timeout_per_page,
         )
@@ -1033,7 +1037,7 @@ class UnifiedCacheLinkerWrapper:
         if state.discard:
             restorable = []
 
-        pages, submit = self._select_prefetch_plan(
+        pages, submit, state.kv_fetch = self._select_prefetch_plan(
             len(state.hashes),
             restorable,
             req=state.req,
@@ -1053,7 +1057,7 @@ class UnifiedCacheLinkerWrapper:
         *,
         req: Req,
         device_hit_len: int,
-    ) -> tuple[int, PrefetchSubmitFn | None]:
+    ) -> tuple[int, PrefetchSubmitFn | None, KVFetchTiming | None]:
         plan = self.cache_linker.select_prefetch_path(
             restorable,
             num_pages,
@@ -1070,12 +1074,15 @@ class UnifiedCacheLinkerWrapper:
             pages, submit = plan
         page_size = self.cache.page_size
         self._record_lookup(num_pages * page_size, pages * page_size)
-        if (
+        if not pages or (
             req.bidir_prefix_len >= 0
             and device_hit_len + pages * page_size < req.bidir_prefix_len
         ):
-            return 0, None
-        return pages, submit
+            return 0, None, None
+        fetch = req.time_stats.new_kv_fetch("linker")
+        if fetch is not None:
+            fetch.matched_at = time.perf_counter()
+        return pages, submit, fetch
 
     def _start_prefetch_load(
         self,
@@ -1085,9 +1092,6 @@ class UnifiedCacheLinkerWrapper:
         restorable: PrefetchLookupResult,
         submit: PrefetchSubmitFn | None = None,
     ) -> None:
-        fetch = state.req.time_stats.new_kv_fetch("linker")
-        if fetch is not None:
-            fetch.matched_at = time.perf_counter()
         submit_fn = self.cache_linker.prefetch if submit is None else submit
         end = state.device_hit_len + pages * self.cache.page_size
         state.key = state.key[:end]
@@ -1107,8 +1111,8 @@ class UnifiedCacheLinkerWrapper:
                         break
                     state.component_transfers.append((component, transfer))
                 if len(state.component_transfers) == len(self._components):
-                    if fetch is not None:
-                        fetch.started_at = time.perf_counter()
+                    if state.kv_fetch is not None:
+                        state.kv_fetch.started_at = time.perf_counter()
                     state.load_future = submit_fn(
                         [transfer for _, transfer in state.component_transfers]
                     )
@@ -1195,8 +1199,8 @@ class UnifiedCacheLinkerWrapper:
                 storage.free_state_slots(sub_pool, mamba.device_indices)
             self.cache.prefetch_loaded_tokens_by_reqid[request] = len(full)
             self.cache.prefetch_loaded_storage_start_by_reqid[request] = start
-            if state.req.time_stats.kv_fetch is not None:
-                state.req.time_stats.kv_fetch.ready_at = time.perf_counter()
+            if state.kv_fetch is not None:
+                state.kv_fetch.ready_at = time.perf_counter()
             # Otherwise the published KV holds no session ref until the request
             # finishes, and session-aware eviction drops it first while queued.
             self.cache.session_refs.register_session_ref(
