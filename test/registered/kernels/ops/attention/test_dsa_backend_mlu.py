@@ -18,6 +18,7 @@ import torch
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.utils._python_dispatch import TorchDispatchMode
 
+from sglang.kernels.ops.attention.topk_page_table_mlu import topk_page_table_transform_
 from sglang.srt.hardware_backend.mlu.attention.dsa_backend import (
     MLUDSAForwardMetadata,
 )
@@ -174,9 +175,26 @@ class TestMLUDSABackend(CustomTestCase):
             torch.tensor([[4, 5, 6], [1, 2, 3]], dtype=torch.int32),
         )
         torch.testing.assert_close(metadata.seq_lens, batch.seq_lens)
-        torch.testing.assert_close(
-            metadata.page_table_row_offsets, torch.tensor([0, 3], dtype=torch.int32)
+
+    def test_prefill_slot_mapping_tile_tails(self):
+        """Both tile tails must preserve request IDs and padding in place."""
+        table = torch.tensor([[7, 2, 0], [4, 9, 0]], dtype=torch.int32)
+        rows = torch.arange(1025) % 2
+        positions = torch.arange(2051, dtype=torch.int32) % 128
+        positions[::3] = -1
+        indices = positions.repeat(rows.numel(), 1).to("mlu")
+
+        slots = topk_page_table_transform_(
+            indices=indices,
+            page_table=table.to("mlu")[:, :2],
+            row_batch=rows.to("mlu"),
+            page_size=64,
         )
+        token_table = (table[:, :2, None] * 64 + torch.arange(64)).flatten(1)
+        expected = token_table[rows[:, None], positions.clamp_min(0).long()]
+        expected[:, positions < 0] = -1
+        self.assertIs(slots, indices)
+        torch.testing.assert_close(slots.cpu(), expected.int(), rtol=0, atol=0)
 
     def test_reads_only_selected_physical_slots(self):
         """Sparse slots address individual tokens; padding and other KV are ignored."""

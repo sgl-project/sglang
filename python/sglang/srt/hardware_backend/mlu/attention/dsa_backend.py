@@ -9,6 +9,7 @@ import msgspec
 import torch
 import torch_mlu_ops
 
+from sglang.kernels.ops.attention.topk_page_table_mlu import topk_page_table_transform_
 from sglang.srt.configs.model_config import get_dsa_index_n_heads
 from sglang.srt.hardware_backend.mlu.attention.metadata import (
     ForwardMetadata,
@@ -69,7 +70,6 @@ class MLUDSAForwardMetadata(ForwardMetadata, kw_only=True):
     query_len_sum: int = 0
     min_prefill_context_len: int = 0
     request_rows: torch.Tensor | None = None
-    page_table_row_offsets: torch.Tensor | None = None
     row_starts: torch.Tensor | None = None
     row_ends: torch.Tensor | None = None
     row_lengths: torch.Tensor | None = None
@@ -193,7 +193,7 @@ class MLUDSAIndexerMetadata(
                 row_starts=meta.row_starts[rows] - key_start,
                 row_ends=meta.row_ends[rows] - key_start,
                 row_lengths=meta.row_lengths[rows],
-                page_table_row_offsets=meta.page_table_row_offsets[rows],
+                request_rows=meta.request_rows[rows],
             )
             groups.append((rows, MLUDSAIndexerMetadata(attn_metadata=group)))
             start, row_start = end, row_end
@@ -312,28 +312,22 @@ class MLUDSAIndexerMetadata(
             indices = torch_mlu_ops.indexer_top_k(
                 logits, topk, seq_lens=lengths, next_n=1
             )
+        # Decode has one query per request. Prefill groups keep global request IDs.
+        table = self.get_page_table_64()
+        rows = self.get_token_to_batch_idx()
+        if rows is None:
+            table = table[row_slice]
+        else:
+            rows = rows[row_slice]
         # TMO only pads rows with fewer than topk visible keys.
         needs_mask = ks is None or self.attn_metadata.min_prefill_context_len < topk
-        invalid = indices < 0 if needs_mask else None
-        # TMO allocates indices here, so reuse their storage for in-page offsets.
-        columns = indices.clamp_min_(0) if needs_mask else indices
-        # Keep the 64-token fast path; other layouts use their actual page size.
-        table = self.get_page_table_64()
-        page_size = self.attn_metadata.page_size
-        if page_size == 64:
-            page_columns = columns >> 6
-            offsets = columns.bitwise_and_(63)
-        else:
-            page_columns = torch.div(columns, page_size, rounding_mode="floor")
-            offsets = columns.remainder_(page_size)
-        if table.shape[0] > 1:
-            row_offsets = self.attn_metadata.page_table_row_offsets[row_slice]
-            page_columns.add_(row_offsets[:, None])
-        pages = (
-            table.reshape(-1).index_select(0, page_columns.reshape(-1)).view_as(indices)
+        return topk_page_table_transform_(
+            indices=indices,
+            page_table=table,
+            row_batch=rows,
+            page_size=self.attn_metadata.page_size,
+            mask_padding=needs_mask,
         )
-        slots = offsets.add_(pages, alpha=page_size)
-        return slots if invalid is None else slots.masked_fill_(invalid, -1)
 
 
 class MLUDSABackend(MLUMLABackend):
@@ -418,15 +412,6 @@ class MLUDSABackend(MLUMLABackend):
             metadata.row_starts = row_starts.to(torch.int32).contiguous()
             metadata.row_lengths = row_lengths.to(torch.int32).contiguous()
             metadata.row_ends = metadata.row_starts + metadata.row_lengths
-        # Reuse compact page-table row offsets across Indexer layers and chunks.
-        rows = (
-            metadata.request_rows.to(torch.int32)
-            if metadata.request_rows is not None
-            else torch.arange(
-                seq_lens.numel(), dtype=torch.int32, device=seq_lens.device
-            )
-        )
-        metadata.page_table_row_offsets = rows * metadata.block_tables.shape[1]
         self.forward_metadata = metadata
 
     def get_indexer_metadata(
@@ -464,11 +449,6 @@ class MLUDSABackend(MLUMLABackend):
             return
 
         metadata.extend_lens_cpu = [1] * bs
-        # Row offsets are fixed for this capture bucket and reused by layers.
-        metadata.page_table_row_offsets = (
-            torch.arange(bs, dtype=torch.int32, device=metadata.block_tables.device)
-            * metadata.block_tables.shape[1]
-        )
         max_context_len = metadata.block_tables.shape[1] * self.page_size
         rows_per_chunk = None
         if mqa_logits_needs_budget_check(num_rows=bs, num_cols=max_context_len):
