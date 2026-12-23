@@ -1,6 +1,6 @@
 from dataclasses import dataclass
 from types import SimpleNamespace
-from unittest.mock import Mock, call
+from unittest.mock import Mock, call, patch
 
 import pytest
 import torch
@@ -146,6 +146,34 @@ def test_auxiliary_host_outputs_are_owned_by_each_generation_result():
     assert first.auxiliary_host_output.values.tolist() == [1.0]
     assert second.auxiliary_host_output.values.tolist() == [2.0]
     assert first_device.copy_count == second_device.copy_count == 1
+
+
+@pytest.mark.parametrize("with_sampling_output", [False, True])
+def test_forward_output_survives_alongside_sampling_output(with_sampling_output):
+    forward_output = DeviceOutput(torch.tensor([1.0]))
+    sampling_output = (
+        DeviceOutput(torch.tensor([2.0])) if with_sampling_output else None
+    )
+    result = GenerationBatchResult(
+        logits_output=LogitsProcessorOutput(
+            next_token_logits=None, auxiliary_device_output=sampling_output
+        ),
+        forward_auxiliary_output=forward_output,
+    )
+    with patch("sglang.srt.managers.utils._async_d2h", side_effect=torch.clone):
+        result.copy_auxiliary_output_to_cpu()
+        result.copy_auxiliary_output_to_cpu()
+
+    host = result.auxiliary_host_output
+    outputs = host.outputs if with_sampling_output else (host,)
+    assert [output.values.item() for output in outputs] == (
+        [1.0, 2.0] if with_sampling_output else [1.0]
+    )
+    assert result.forward_auxiliary_output is None
+    assert result.logits_output.auxiliary_device_output is None
+    assert forward_output.copy_count == 1
+    if with_sampling_output:
+        assert sampling_output.copy_count == 1
 
 
 @pytest.mark.parametrize(
