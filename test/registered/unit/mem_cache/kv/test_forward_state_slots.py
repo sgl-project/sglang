@@ -56,7 +56,10 @@ class _Forward:
     real Mamba backend (eager or graph replay), counted in flight by the pool."""
 
     def __init__(self, *, mode, graph, ple=False):
-        storage, _, _ = _build(state=True, ple=ple, gamma=_DRAFT_TOKENS)
+        # Unified PLE pools support decode, but cannot allocate per-request verify scratch.
+        storage, _, _ = _build(
+            state=True, ple=ple, gamma=None if ple else _DRAFT_TOKENS
+        )
         self.storage = storage
         alloc = self.alloc = storage.allocator
         pool = self.pool = alloc.get_kvcache()
@@ -567,6 +570,9 @@ class TestLateReadsUseTheForwardSlots(CustomTestCase):
             )
             _commit_ple_batch(batch, f.fb)
         # The commit wrote the forward's working and checkpoint rows only.
+        expected = torch.cat((history[:, 1:], f.fb.input_ids[:, None]), dim=1)
+        for rows in (f.working_physical, f.track_physical):
+            torch.testing.assert_close(ngram.get_context(rows), expected)
         written = set(f.working_physical.tolist()) | set(f.track_physical.tolist())
         for row in fresh_physical.tolist():
             self.assertNotIn(row, written)
