@@ -57,6 +57,12 @@ class Olmo3Config(PretrainedConfig):
             kwargs["architectures"].remove("Olmo3ForCausalLM")
             kwargs["architectures"].append("Olmo2ForCausalLM")
 
+        # transformers v5 saves the RoPE settings per layer type.
+        rope_parameters = kwargs.pop("rope_parameters", None)
+        if rope_parameters is not None:
+            rope_scaling = rope_parameters.get("full_attention", rope_parameters)
+            rope_theta = rope_scaling.get("rope_theta", rope_theta)
+
         super().__init__(
             pad_token_id=pad_token_id,
             bos_token_id=bos_token_id,
