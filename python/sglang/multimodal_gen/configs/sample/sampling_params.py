@@ -619,6 +619,8 @@ class SamplingParams:
     return_trajectory_decoded: bool = False  # returns decoded latents for each timestep
     rollout_return_denoising_env: bool = False  # populate ``denoising_env`` (pos/neg branch forward kwargs) for RL replay
     rollout_return_dit_trajectory: bool = False  # per-step noisy latents + final latent + timesteps (RolloutDitTrajectory)
+    # Snapshot generator.get_state() right before each SDE/CPS variance-noise draw so the trainer can replay it exactly.
+    rollout_return_sde_rng_states: bool = False
     # False skips the VAE decode; only the rollout trajectory is returned.
     rollout_return_generated_output: bool = True
     # 0-indexed denoising-loop step filters; None = all steps.

@@ -39,10 +39,23 @@ class RolloutDitTrajectory:
 
 
 @dataclass
+class RolloutSdeRngStates:
+    """Per-step generator state snapshots captured immediately before each SDE noise draw."""
+
+    # [B, K, S] uint8 CPU tensor of generator.get_state() bytes (16B CUDA Philox, 5056B CPU MT19937).
+    states: torch.Tensor
+    # [K] int64 CPU tensor: original denoising step index of each row along dim 1.
+    step_indices: torch.Tensor
+    # Generator device type ("cuda" or "cpu") required to reconstruct a matching torch.Generator.
+    generator_device: str
+
+
+@dataclass
 class RolloutStreamData:
     rollout_log_probs: torch.Tensor | None = None
     rollout_debug_tensors: RolloutDebugTensors | None = None
     dit_trajectory: RolloutDitTrajectory | None = None
+    rollout_sde_rng_states: RolloutSdeRngStates | None = None
     # The SDE kernel the stream was rolled out with, keyed like the request fields.
     rollout_sde_kernel: dict[str, Any] | None = None
 
@@ -63,6 +76,7 @@ def map_per_sample_tensors(
     and step indices are per request and kept."""
     debug_tensors = stream_data.rollout_debug_tensors
     dit_trajectory = stream_data.dit_trajectory
+    sde_rng_states = stream_data.rollout_sde_rng_states
     return RolloutStreamData(
         rollout_log_probs=fn(stream_data.rollout_log_probs),
         rollout_debug_tensors=(
@@ -78,6 +92,11 @@ def map_per_sample_tensors(
         dit_trajectory=(
             replace(dit_trajectory, latents=fn(dit_trajectory.latents))
             if dit_trajectory is not None
+            else None
+        ),
+        rollout_sde_rng_states=(
+            replace(sde_rng_states, states=fn(sde_rng_states.states))
+            if sde_rng_states is not None
             else None
         ),
         rollout_sde_kernel=stream_data.rollout_sde_kernel,
@@ -215,12 +234,36 @@ def _concat_stream_data(per_output: list[RolloutStreamData]) -> RolloutStreamDat
                 [stream_data.dit_trajectory.latents for stream_data in per_output]
             ),
         )
+    sde_rng_states = None
+    if all(stream_data.rollout_sde_rng_states is not None for stream_data in per_output):
+        first_rng = per_output[0].rollout_sde_rng_states
+        for stream_data in per_output[1:]:
+            rng = stream_data.rollout_sde_rng_states
+            if rng.generator_device != first_rng.generator_device:
+                raise ValueError(
+                    "Outputs of one request must share rollout_sde_rng_states.generator_device: "
+                    f"{first_rng.generator_device!r} vs {rng.generator_device!r}"
+                )
+            if not torch.equal(rng.step_indices, first_rng.step_indices):
+                raise ValueError(
+                    "Outputs of one request must share rollout_sde_rng_states.step_indices"
+                )
+        sde_rng_states = replace(
+            first_rng,
+            states=_cat_per_output(
+                [
+                    stream_data.rollout_sde_rng_states.states
+                    for stream_data in per_output
+                ]
+            ),
+        )
     return RolloutStreamData(
         rollout_log_probs=_cat_per_output(
             [stream_data.rollout_log_probs for stream_data in per_output]
         ),
         rollout_debug_tensors=debug_tensors,
         dit_trajectory=dit_trajectory,
+        rollout_sde_rng_states=sde_rng_states,
         rollout_sde_kernel=per_output[0].rollout_sde_kernel,
     )
 

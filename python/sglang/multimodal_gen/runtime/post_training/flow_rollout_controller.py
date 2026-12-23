@@ -11,6 +11,7 @@ import torch
 from sglang.multimodal_gen.runtime.post_training.rl_dataclasses import (
     RolloutDebugTensors,
     RolloutDitTrajectory,
+    RolloutSdeRngStates,
     RolloutStreamData,
 )
 
@@ -55,6 +56,7 @@ class FlowRolloutController:
         timesteps: torch.Tensor,
         latents_shape: tuple,
         ode_transition: Callable[..., torch.Tensor] | None = None,
+        return_sde_rng_states: bool = False,
     ) -> None:
         self.sde_type = sde_type
         self.noise_level = noise_level
@@ -64,6 +66,7 @@ class FlowRolloutController:
         self.generator = generator
         self.return_dit_trajectory = return_dit_trajectory
         self.return_step_indices = return_step_indices
+        self.return_sde_rng_states = return_sde_rng_states
         # Shard a full-shape tensor to this rank / gather [B, T, ...] stacks back. Both
         # read the request's live SP state, so the request is passed in per call.
         self.shard_for_sp = shard_for_sp
@@ -100,6 +103,10 @@ class FlowRolloutController:
         self.step_latents: list[torch.Tensor] = []
         self.step_latent_indices: list[int] = []
         self.step_timesteps: list[torch.Tensor] = []
+
+        self.sde_rng_states: list[torch.Tensor] = []
+        self.sde_rng_step_indices: list[int] = []
+        self.sde_rng_generator_device: str | None = None
 
         # Set by collect_rollout_stream_data at the loop end, read at publish.
         self.stream_data: RolloutStreamData | None = None
@@ -231,6 +238,8 @@ class FlowRolloutController:
         self,
         batch: Any,
         model_output: torch.FloatTensor,
+        *,
+        step_index: int | None = None,
     ) -> torch.FloatTensor:
         """Generate variance noise from this controller's generators; a list gives
         one per batch item."""
@@ -253,9 +262,27 @@ class FlowRolloutController:
         buffer = self._get_or_create_rollout_noise_buffer(
             self.latents_shape, device, dtype
         )
+        step_rng_states: list[torch.Tensor] | None = (
+            [] if self.return_sde_rng_states else None
+        )
+        if step_rng_states is not None and step_index is None:
+            raise ValueError(
+                "step_index is required when return_sde_rng_states is enabled"
+            )
         for i in range(B):
             row = buffer[i : i + 1]
             generator = generators[i]
+            if step_rng_states is not None:
+                gen_device = generator.device.type
+                if self.sde_rng_generator_device is None:
+                    self.sde_rng_generator_device = gen_device
+                elif self.sde_rng_generator_device != gen_device:
+                    raise ValueError(
+                        "All generators in a rollout must share one device type when "
+                        "return_sde_rng_states=True: "
+                        f"expected {self.sde_rng_generator_device!r}, got {gen_device!r}"
+                    )
+                step_rng_states.append(generator.get_state().cpu().clone())
             if generator.device.type == device.type:
                 torch.randn(row.shape, out=row, generator=generator)
             else:
@@ -268,6 +295,10 @@ class FlowRolloutController:
                         generator=generator,
                     )
                 )
+
+        if step_rng_states is not None:
+            self.sde_rng_states.append(torch.stack(step_rng_states, dim=0))
+            self.sde_rng_step_indices.append(int(step_index))
 
         sharded_noise = self.shard_for_sp(batch, buffer)
         if tuple(sharded_noise.shape) != local_shape:
@@ -319,7 +350,9 @@ class FlowRolloutController:
         if effective_sde_type == "sde":
             model_output = model_output.float()
             sample = sample.float()
-            variance_noise = self._rollout_variance_noise(batch, model_output)
+            variance_noise = self._rollout_variance_noise(
+                batch, model_output, step_index=step_index
+            )
             full_variance_noise = self.noise_buffer
             std_dev_t = (
                 torch.sqrt(
@@ -349,7 +382,9 @@ class FlowRolloutController:
         elif effective_sde_type == "cps":
             model_output = model_output.float()
             sample = sample.float()
-            variance_noise = self._rollout_variance_noise(batch, model_output)
+            variance_noise = self._rollout_variance_noise(
+                batch, model_output, step_index=step_index
+            )
             full_variance_noise = self.noise_buffer
             std_dev_t = next_sigma * math.sin(self.noise_level * math.pi / 2)
             noise_std_dev = std_dev_t
@@ -500,6 +535,12 @@ class FlowRolloutController:
         if self.debug_mode:
             stream_data.rollout_debug_tensors = self.collect_rollout_debug_tensors(
                 batch
+            )
+        if self.return_sde_rng_states and self.sde_rng_states:
+            stream_data.rollout_sde_rng_states = RolloutSdeRngStates(
+                states=torch.stack(self.sde_rng_states, dim=1),
+                step_indices=torch.tensor(self.sde_rng_step_indices, dtype=torch.long),
+                generator_device=self.sde_rng_generator_device,
             )
         self.record_trajectory_step(
             latents=final_latents,
