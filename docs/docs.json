@@ -1626,6 +1626,7 @@
                   {
                     "group": "Tencent",
                     "pages": [
+                      "cookbook/autoregressive/Tencent/HunyuanOCR",
                       "cookbook/autoregressive/Tencent/Hy4",
                       "cookbook/autoregressive/Tencent/Hy4-flash",
                       "cookbook/autoregressive/Tencent/Hy4-Preview",

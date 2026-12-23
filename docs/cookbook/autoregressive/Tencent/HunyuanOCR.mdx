@@ -1,0 +1,261 @@
+---
+title: HunyuanOCR
+description: "Deploy Tencent HunyuanOCR with SGLang — a 1B end-to-end OCR vision-language model for document parsing, text spotting, information extraction and image translation, on a single 24 GB GPU."
+tag: NEW
+modalities: [text]
+use_cases: [ocr]
+capabilities: [vlm, mllm, text-recognition, document-parsing]
+---
+
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=vlm">VLM</a><a href="/cookbook/browse/by-modality?tag=mllm">MLLM</a><a href="/cookbook/browse/by-modality?tag=text-recognition">OCR</a><a href="/cookbook/browse/by-modality?tag=document-parsing">Document Parsing</a></div>
+
+## Deployment
+
+<a id="install" />
+
+<Accordion title="Install SGLang">
+
+HunyuanOCR support comes with [PR #59831](https://github.com/sgl-project/sglang/pull/59831) and is not in a tagged SGLang release yet. Until it is, install SGLang from a source build that contains it. For all methods and hardware platforms, see the [official SGLang installation guide](/docs/get-started/install).
+
+<Tabs>
+
+<Tab title="Python (pip / uv)">
+
+```bash Command
+pip install -U uv
+uv venv --python 3.12 && source .venv/bin/activate
+
+git clone https://github.com/sgl-project/sglang.git
+cd sglang
+uv pip install --prerelease=allow -e python
+```
+
+Then run the **Python** output of the command panel below in that environment.
+
+</Tab>
+
+<Tab title="Docker">
+
+```bash Command
+docker pull lmsysorg/sglang:dev
+```
+
+For how to launch the image, see [Install → Method 3: Using Docker](/docs/get-started/install#method-3-using-docker). Substitute the inner `sglang serve ...` with what the command generator below produces.
+
+</Tab>
+
+</Tabs>
+
+</Accordion>
+
+The recipe serves the 1.5 checkpoint on one GPU with the default flags. SGLang turns on image input for this architecture by itself, so no multimodal flag is needed. The recipe was tested on an RTX 4090 (24 GB) with CUDA 13. After start-up the server holds about 18 GB of GPU memory, of which about 13 GB is a KV cache pool of 140k tokens.
+
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config }     from "/src/snippets/configs/tencent/hunyuanocr.jsx";
+
+<Deployment config={config} />
+
+## Playground
+
+The Playground lets you change tensor parallelism on top of the deployment above. The model has 1B parameters, so one GPU is enough; TP2 is untested.
+
+import { Playground } from "/src/snippets/_playground.jsx";
+
+<Playground config={config} />
+
+## 1. Model Introduction
+
+[HunyuanOCR](https://huggingface.co/tencent/HunyuanOCR) is Tencent's end-to-end OCR model. One 1B-parameter vision-language model covers document parsing, text spotting with boxes, information extraction and text-image translation, without a separate layout or detection stage. It pairs a native-resolution vision encoder with a small Hunyuan language model that uses XD-RoPE, a rotary position embedding split across text, image width, image height and image index.
+
+Version 1.5 keeps the 1.0 architecture, accepts images up to 4K and is the default branch of the Hugging Face repository. The 1.0 weights sit in its `v1.0/` folder; this page covers 1.5. The model is released under the Tencent Hunyuan Community License.
+
+**Recommended generation:** greedy decoding (`temperature=0`). The checkpoint's `generation_config.json` sets no temperature, so pass it in each request. Tencent's client also sends `repetition_penalty=1.08`. SGLang counts only generated tokens for this penalty, while transformers and vLLM also count prompt tokens, so outputs with the penalty can differ slightly from theirs.
+
+**Prompts:** HunyuanOCR expects fixed task prompts. Use the strings in [`inference/utils/tasks.py`](https://github.com/Tencent-Hunyuan/HunyuanOCR/blob/main/inference/utils/tasks.py) unchanged; hand-edited prompts lower quality.
+
+**Resources:** [Hugging Face](https://huggingface.co/tencent/HunyuanOCR) · [GitHub](https://github.com/Tencent-Hunyuan/HunyuanOCR) · [Technical report](https://arxiv.org/abs/2607.04884)
+
+## 2. Configuration Tips
+
+- **Request format:** send an empty system message, then one user message with the image followed by the task prompt. This matches Tencent's client.
+- **Large images:** a 4K page becomes several thousand image tokens. Prompts longer than the chunked-prefill size are prefilled in chunks.
+- **Output length:** a dense page can need several thousand output tokens. Set `max_tokens` high enough for full pages; Tencent's client uses 32768.
+- **KV cache size:** keep the KV cache pool larger than the longest prompt plus `max_tokens`. A 4K page is about 16.5k prompt tokens, so with `--max-total-tokens 24000` that page with `max_tokens=8000` is rejected.
+- **Concurrency:** on a 24 GB card the KV cache pool fills with about 16 dense pages, so more concurrent requests add little throughput. See the speed table below.
+
+## 3. Advanced Usage
+
+### 3.1 Document parsing
+
+The `doc_parse` prompt returns the page as Markdown, with tables in HTML and formulas in LaTeX. Headers and footers are left out.
+
+<Accordion title="Document Parsing Example (Python)">
+
+```python Example
+import base64
+import io
+
+from openai import OpenAI
+from PIL import Image, ImageDraw, ImageFont
+
+client = OpenAI(base_url="http://localhost:30000/v1", api_key="EMPTY")
+
+# A small page: a title, a sentence and a table.
+page = Image.new("RGB", (1000, 520), "white")
+draw = ImageDraw.Draw(page)
+body = ImageFont.load_default(size=26)
+draw.text(
+    (60, 50), "Quarterly Report", fill="black", font=ImageFont.load_default(size=48)
+)
+draw.text((60, 140), "Revenue grew 12% over the last quarter.", fill="black", font=body)
+rows = [
+    ("Region", "Revenue", "Growth"),
+    ("North", "1,240", "8%"),
+    ("South", "980", "15%"),
+]
+for r, row in enumerate(rows):
+    for c, cell in enumerate(row):
+        x, y = 60 + c * 220, 220 + r * 60
+        draw.rectangle((x, y, x + 220, y + 60), outline="black", width=2)
+        draw.text((x + 16, y + 14), cell, fill="black", font=body)
+
+buffer = io.BytesIO()
+page.save(buffer, format="PNG")
+image_url = "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode(
+    "ascii"
+)
+
+# The official document-parsing prompt; send it unchanged.
+prompt = (
+    "提取文档图片中正文的所有信息用markdown格式表示，其中页眉、页脚部分忽略，"
+    "表格用html格式表达，文档中公式用latex格式表示，按照阅读顺序组织进行解析。"
+)
+
+response = client.chat.completions.create(
+    model="tencent/HunyuanOCR",
+    messages=[
+        {"role": "system", "content": ""},
+        {
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": image_url}},
+                {"type": "text", "text": prompt},
+            ],
+        },
+    ],
+    temperature=0,
+    max_tokens=4096,
+)
+print(response.choices[0].message.content)
+```
+
+</Accordion>
+
+<Accordion title="Example Output">
+
+```text Output
+# Quarterly Report
+
+Revenue grew 12% over the last quarter.
+
+<table><td><tr><td>Region</td><td>Revenue</td><td>Growth</td></tr><tr><td>North</td><td>1,240</td><td>8%</td></tr><tr><td>South</td><td>980</td><td>15%</td></tr></table>
+```
+
+</Accordion>
+
+### 3.2 Text spotting
+
+The `spotting_json` prompt returns every text line with its box as a JSON array. Box coordinates are normalized to a 0 to 1000 scale.
+
+<Accordion title="Text Spotting Example (Python)">
+
+```python Example
+import base64
+import io
+
+from openai import OpenAI
+from PIL import Image, ImageDraw, ImageFont
+
+client = OpenAI(base_url="http://localhost:30000/v1", api_key="EMPTY")
+
+# A sign with two lines of text.
+sign = Image.new("RGB", (800, 400), "white")
+draw = ImageDraw.Draw(sign)
+draw.text((90, 80), "OPEN 24 HOURS", fill="black", font=ImageFont.load_default(size=64))
+draw.text(
+    (90, 230),
+    "Entrance on Pine Street",
+    fill="black",
+    font=ImageFont.load_default(size=40),
+)
+
+buffer = io.BytesIO()
+sign.save(buffer, format="PNG")
+image_url = "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode(
+    "ascii"
+)
+
+# The official spotting prompt: boxes are [xmin, ymin, xmax, ymax] on a 0-1000 scale.
+prompt = (
+    "检测并识别图中所有的文字行，请按从上到下、从左到右的阅读顺序进行识别。 "
+    "输出格式为 JSON 数组，每个元素必须包含："
+    '"box": [xmin, ymin, xmax, ymax]（坐标需归一化到 [0, 1000] 范围内）；'
+    '"text": "识别出的文字内容"。 '
+    "注意：请直接输出 JSON 数组，不要包含任何多余的描述性文字。"
+)
+
+response = client.chat.completions.create(
+    model="tencent/HunyuanOCR",
+    messages=[
+        {"role": "system", "content": ""},
+        {
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": image_url}},
+                {"type": "text", "text": prompt},
+            ],
+        },
+    ],
+    temperature=0,
+    max_tokens=1024,
+)
+print(response.choices[0].message.content)
+```
+
+</Accordion>
+
+<Accordion title="Example Output">
+
+```text Output
+[{"box": [112, 238, 716, 365], "text": "OPEN 24 HOURS"}, {"box": [114, 598, 640, 678], "text": "Entrance on Pine Street"}]
+```
+
+</Accordion>
+
+## 4. Benchmark
+
+All numbers below come from one RTX 4090 (24 GB) running the recipe above.
+
+### 4.1 Accuracy
+
+[OmniDocBench](https://github.com/opendatalab/OmniDocBench) v1.6, all 1651 pages, sent by Tencent's `batch_infer.py` client: the `doc_parse` prompt, `repetition_penalty=1.08`, `max_tokens=32768` and 64 requests at a time.
+
+| Metric | Score |
+|---|---|
+| Text edit distance, lower is better | 0.037 |
+| Formula edit distance, lower is better | 0.111 |
+| Table TEDS, higher is better | 95.09 |
+| Table TEDS-S, higher is better | 96.45 |
+| Reading order edit distance, lower is better | 0.129 |
+
+Formulas are scored by edit distance, not CDM, so there is no overall score.
+
+### 4.2 Speed
+
+OmniDocBench pages with the setup of Tencent's speed benchmark: greedy decoding, no repetition penalty and `max_tokens=8000`. Each row uses different pages.
+
+| Concurrent requests | Pages per second | Output tokens per second |
+|---|---|---|
+| 1 | 0.23 | 230 |
+| 16 | 0.34 | 361 |
+| 64 | 0.34 | 322 |
