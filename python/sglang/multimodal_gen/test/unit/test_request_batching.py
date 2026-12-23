@@ -8,10 +8,10 @@ import pytest
 from sglang.multimodal_gen.configs.pipeline_configs.flux import FluxPipelineConfig
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.runtime.disaggregation.orchestrator import DiffusionServer
-from sglang.multimodal_gen.runtime.managers.dynamic_batch_admission import (
+from sglang.multimodal_gen.runtime.managers.scheduler import Scheduler
+from sglang.multimodal_gen.runtime.managers.scheduler_components.dynamic_batch_admission import (
     BatchAdmissionController,
 )
-from sglang.multimodal_gen.runtime.managers.scheduler import Scheduler
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 
 

@@ -1,25 +1,37 @@
 import unittest
+from array import array
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from sglang.srt.disaggregation.decode import DecodeRequest
 from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.managers.io_struct import (
+    AbortReq,
+    BatchTokenizedGenerateReqInput,
+    TokenizedGenerateReqInput,
+)
+from sglang.srt.managers.load_snapshot import IntakeCounter
 from sglang.srt.managers.scheduler_components.load_inquirer import (
     SchedulerLoadInquirer,
 )
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     ListKind,
+    move,
+)
+from sglang.srt.managers.scheduler_components.request_receiver import (
+    SchedulerRequestReceiver,
 )
 from sglang.srt.mem_cache.base_prefix_cache import CacheRequestHandle
 from sglang.srt.observability.metrics_collector import SchedulerStats
 from sglang.srt.runtime_context import get_disagg
+from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq, decode_queue
 from sglang.test.test_utils import enter_scope, published_topology
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
 
 class TestSchedulerLoadInquirer(unittest.TestCase):
@@ -45,7 +57,7 @@ class TestSchedulerLoadInquirer(unittest.TestCase):
         )
         return SchedulerLoadInquirer(
             max_total_num_tokens=1000,
-            max_running_requests=10,
+            get_max_running_requests=lambda: 10,
             pool_stats_observer=None,
             tp_worker=None,
             token_to_kv_pool_allocator=None,
@@ -58,6 +70,7 @@ class TestSchedulerLoadInquirer(unittest.TestCase):
             get_stats=None,
             get_request_lists=None,
             get_disagg_decode_prealloc_queue=None,
+            get_disagg_prefill_bootstrap_queue=None,
             get_spec_total_num_accept_tokens=None,
             get_spec_total_num_forward_ct=None,
             get_total_prefill_uncached_tokens=None,
@@ -100,19 +113,17 @@ class TestSchedulerLoadInquirer(unittest.TestCase):
                     CacheRequestHandle("waiting", 0)
                 )
 
-    def decode_loads(self, host_pool_blocked=False, input_arrived=True):
-        ready, pending = FakeReq(seqlen=30), FakeReq(seqlen=70)
-        prealloc = decode_queue(
-            ListKind.PD_PREALLOC,
-            [
-                DecodeRequest(
-                    req=ready, kv_receiver=None, waiting_for_input=input_arrived
-                ),
-                DecodeRequest(req=pending, kv_receiver=None),
-            ],
-        )
+    def get_full_loads(
+        self,
+        prealloc=(),
+        host_pool_blocked=False,
+        disaggregation_mode=DisaggregationMode.DECODE,
+        **overrides,
+    ):
+        """An inquirer's whole snapshot (decode by default), with ``prealloc`` queued."""
+        prealloc = decode_queue(ListKind.PD_PREALLOC, list(prealloc))
         inquirer = replace(
-            self.make_inquirer(disaggregation_mode=DisaggregationMode.DECODE),
+            self.make_inquirer(disaggregation_mode=disaggregation_mode),
             pool_stats_observer=SimpleNamespace(
                 get_pool_stats=lambda: SimpleNamespace(
                     get_kv_token_stats=lambda: (0, 0.0)
@@ -126,15 +137,18 @@ class TestSchedulerLoadInquirer(unittest.TestCase):
                 host_pool_blocked=host_pool_blocked,
                 transfer_queue=SimpleNamespace(num_host_staged_landed=2),
             ),
-            get_request_lists=lambda: {
-                ListKind.WAITING: [],
-                ListKind.PD_PREALLOC: prealloc,
-                ListKind.PD_RECEIVING: decode_queue(ListKind.PD_RECEIVING),
-                ListKind.PD_RETRACTED: IndexedReqList(ListKind.PD_RETRACTED),
+            **{
+                "get_request_lists": lambda: {
+                    ListKind.WAITING: [],
+                    ListKind.PD_PREALLOC: prealloc,
+                    ListKind.PD_RECEIVING: decode_queue(ListKind.PD_RECEIVING),
+                    ListKind.PD_RETRACTED: IndexedReqList(ListKind.PD_RETRACTED),
+                },
+                "get_total_prefill_uncached_tokens": lambda: 0,
+                "get_total_prefill_busy_us": lambda: 0,
+                "get_decode_moment_totals": lambda: (0,),
+                **overrides,
             },
-            get_total_prefill_uncached_tokens=lambda: 0,
-            get_total_prefill_busy_us=lambda: 0,
-            get_decode_moment_totals=lambda: (0,),
         )
         module = "sglang.srt.managers.scheduler_components.load_inquirer"
         with (
@@ -144,6 +158,49 @@ class TestSchedulerLoadInquirer(unittest.TestCase):
             patch(f"{module}.get_parallel", return_value=SimpleNamespace(dp_rank=0)),
         ):
             return inquirer.get_loads()
+
+    def test_prefill_loads_report_reserved_bootstrap_requests(self):
+        """Prefill reports the bootstrap requests decode reserved KV for that
+        wait on a metadata buffer, apart from the whole bootstrap queue."""
+        bootstrap = IndexedReqList(ListKind.PD_BOOTSTRAP)
+        move(
+            [
+                FakeReq(
+                    seqlen=seqlen,
+                    num_matched_prefix_tokens=0,
+                    cache_request_handle=CacheRequestHandle("bootstrap", i),
+                )
+                for i, seqlen in enumerate((10, 20, 30))
+            ],
+            bootstrap,
+        )
+        loads = self.get_full_loads(
+            disaggregation_mode=DisaggregationMode.PREFILL,
+            get_request_lists=lambda: {
+                ListKind.WAITING: [],
+                ListKind.PD_BOOTSTRAP: bootstrap,
+                ListKind.PD_ROOM_WAITERS: [],
+                ListKind.PD_SENDING: [],
+            },
+            get_disagg_prefill_bootstrap_queue=lambda: SimpleNamespace(
+                num_reserved_reqs=2
+            ),
+        )
+        self.assertEqual(loads.disaggregation.mode, "prefill")
+        self.assertEqual(loads.disaggregation.prefill_bootstrap_queue_reqs, 3)
+        self.assertEqual(loads.disaggregation.prefill_bootstrap_reserved_reqs, 2)
+
+    def decode_loads(self, host_pool_blocked=False, input_arrived=True):
+        ready, pending = FakeReq(seqlen=30), FakeReq(seqlen=70)
+        return self.get_full_loads(
+            prealloc=[
+                DecodeRequest(
+                    req=ready, kv_receiver=None, waiting_for_input=input_arrived
+                ),
+                DecodeRequest(req=pending, kv_receiver=None),
+            ],
+            host_pool_blocked=host_pool_blocked,
+        )
 
     def test_decode_loads_count_prealloc_requests_waiting_for_input(self):
         """A preallocated request whose input has arrived is ready, with its tokens."""
@@ -227,6 +284,104 @@ class TestSchedulerLoadInquirer(unittest.TestCase):
                 )
                 self.assertEqual(inquirer.get_num_waiting_uncached_tokens(), 0)
                 inquirer.get_waiting_storage_span.assert_not_called()
+
+    def test_pd_prefill_bootstrap_queue_uncached_token_estimation(self):
+        matched_handle = CacheRequestHandle("boot_matched", 0)
+        storage_handle = CacheRequestHandle("boot_storage", 0)
+        unmatched_handle = CacheRequestHandle("boot_unmatched", 0)
+        bootstrap_reqs = [
+            # Prefetch matched prefix tokens directly.
+            SimpleNamespace(
+                seqlen=200,
+                num_matched_prefix_tokens=150,
+                cache_request_handle=matched_handle,
+            ),
+            # Prefetch confirmed a storage span without L1 match.
+            SimpleNamespace(
+                seqlen=200,
+                num_matched_prefix_tokens=0,
+                cache_request_handle=storage_handle,
+            ),
+            # No storage/linker prefetch: falls back to recent cache miss rate (0.25).
+            SimpleNamespace(
+                seqlen=200,
+                num_matched_prefix_tokens=0,
+                cache_request_handle=unmatched_handle,
+            ),
+        ]
+        spans = {storage_handle: (0, 120)}
+        inquirer = replace(
+            self.make_inquirer(
+                waiting_queue_prefix_matched=True,
+                disaggregation_mode=DisaggregationMode.PREFILL,
+            ),
+            get_waiting_queue=lambda: [],
+            get_chunked_req=lambda: None,
+            get_request_lists=lambda: {ListKind.PD_BOOTSTRAP: bootstrap_reqs},
+            get_waiting_storage_span=lambda handle: spans.get(handle),
+        )
+        # (200 - 150) + (200 - 120) + int(200 * 0.25) = 50 + 80 + 50 = 180.
+        self.assertEqual(inquirer.get_num_waiting_uncached_tokens(), 180)
+
+    def test_loads_report_the_requests_taken_in_from_the_frontend(self):
+        """The snapshot carries the generation requests, and their input tokens
+        (or embedding rows), that a TokenizerManager counts as sent to this
+        rank: behind the DP controller, the ones naming a rank; batches by
+        request; never control messages. A snapshot without a receiver
+        reports none. It also carries the windowed hit rate the frontend
+        scales those tokens by, unrounded, apart from the per-report one."""
+
+        def generation(num_tokens, routed_dp_rank=None, embeds=False):
+            return TokenizedGenerateReqInput(
+                rid=f"r{num_tokens}",
+                input_text="",
+                input_ids=None if embeds else array("q", range(num_tokens)),
+                input_embeds=[[0.5]] * num_tokens if embeds else None,
+                mm_inputs=None,
+                token_type_ids=None,
+                sampling_params=SamplingParams(max_new_tokens=1),
+                return_logprob=False,
+                logprob_start_len=-1,
+                top_logprobs_num=0,
+                token_ids_logprob=None,
+                stream=False,
+                routed_dp_rank=routed_dp_rank,
+            )
+
+        recv_reqs = [
+            generation(3),
+            generation(5, routed_dp_rank=1),
+            BatchTokenizedGenerateReqInput(
+                batch=[generation(7, routed_dp_rank=1), generation(11)]
+            ),
+            generation(13, routed_dp_rank=1, embeds=True),
+            AbortReq(rid="r3"),
+        ]
+        module = "sglang.srt.managers.scheduler_components.request_receiver"
+        for num_dp_ranks, expected in [(2, (3, 25)), (1, (5, 39))]:
+            receiver = SimpleNamespace(received=IntakeCounter())
+            with patch(
+                f"{module}.get_parallel",
+                return_value=SimpleNamespace(num_dp_ranks=num_dp_ranks),
+            ):
+                SchedulerRequestReceiver._count_received(receiver, recv_reqs)
+            loads = self.get_full_loads(get_received=lambda: receiver.received)
+            self.assertEqual(
+                (loads.total_received_reqs, loads.total_received_tokens),
+                expected,
+                f"num_dp_ranks={num_dp_ranks}",
+            )
+            self.assertEqual(
+                (loads.num_unreceived_reqs, loads.num_unreceived_uncached_tokens),
+                (0, 0),
+            )
+        loads = self.get_full_loads(get_recent_cache_hit_rate=lambda: 0.123456)
+        self.assertEqual(
+            (loads.total_received_reqs, loads.total_received_tokens), (0, 0)
+        )
+        self.assertEqual(
+            (loads.cache_hit_rate, loads.recent_cache_hit_rate), (0.0, 0.123456)
+        )
 
 
 if __name__ == "__main__":
