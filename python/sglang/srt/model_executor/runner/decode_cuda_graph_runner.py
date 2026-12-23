@@ -74,6 +74,7 @@ from sglang.srt.layers.logits_processor import (
     LogitsProcessor,
     LogitsProcessorOutput,
 )
+from sglang.srt.layers.moe.utils import is_moe_input_scattered_across_dp_ranks
 from sglang.srt.model_executor.cuda_graph_buffer_registry import (
     CudaGraphBufferRegistry,
     GraphSlot,
@@ -131,7 +132,13 @@ from sglang.srt.model_executor.runner_utils.pool import (
 )
 from sglang.srt.model_executor.runner_utils.shared_read_event import make_external_event
 from sglang.srt.models.unlimited_ocr_v2_support.decode_graph_io import UOCRDecodeGraphIO
-from sglang.srt.runtime_context import get_exec, get_flags, get_parallel, get_spec
+from sglang.srt.runtime_context import (
+    get_exec,
+    get_flags,
+    get_parallel,
+    get_platform,
+    get_spec,
+)
 from sglang.srt.utils import empty_context, get_available_gpu_memory
 from sglang.srt.utils.device_timer import device_timer_ctx
 from sglang.srt.utils.foundry_adapter import get_foundry_adapter
@@ -809,6 +816,33 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         # so padding differs per rank and only the sampling decides there.
         return not is_ragged and not self.require_mlp_tp_gather and bs != raw_bs
 
+    def _capture_pads_rows(self, bs: int) -> bool:
+        # Dropping the count saves the two padded-row fills of the ROCm MoE routing;
+        # measured on MI300X only, so every other target keeps the count.
+        if not get_platform().is_gfx942:
+            return True
+        # Gathered buffers, DP-local MoE shards, TBO halves and ragged verify size
+        # their rows per step; only the replicated layout is decided by the bucket.
+        if (
+            self.ragged_verify_mode
+            or self.require_mlp_sync
+            or self.enable_two_batch_overlap
+            or is_moe_input_scattered_across_dp_ranks()
+        ):
+            return True
+        # _pad_to_bucket rounds raw_bs up, so the bucket after bs - 1 is never padded.
+        return bs > 1 and bs - 1 not in self.capture_bs
+
+    def _capture_num_token_non_padded(
+        self, *, bs: int, count_buffer: Optional[torch.Tensor]
+    ) -> Optional[torch.Tensor]:
+        # Maintained only under expert parallelism; None elsewhere so routing
+        # does not mask every row against a never-filled zero count.
+        if not enable_num_token_non_padded():
+            return None
+        # A bucket no replay pads: masking the padded rows would write nothing.
+        return count_buffer if self._capture_pads_rows(bs) else None
+
     def _capture_graph_size(self, *, bs: int, num_tokens: int) -> int:
         return num_tokens if self.ragged_verify_mode else bs
 
@@ -1280,10 +1314,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             spec_info=spec_info,
             ragged_verify_layout=capture_ragged_verify_layout,
             capture_hidden_mode=self.capture_hidden_mode,
-            # Maintained only under expert parallelism; None elsewhere so routing
-            # does not mask every row against a never-filled zero count.
-            num_token_non_padded=(
-                buffers.num_token_non_padded if enable_num_token_non_padded() else None
+            num_token_non_padded=self._capture_num_token_non_padded(
+                bs=bs, count_buffer=buffers.num_token_non_padded
             ),
             dp_real_rows_gpu=self.dp_real_rows,
             attn_tp_sequence_sharded=attn_tp_sharded,

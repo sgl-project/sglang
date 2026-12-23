@@ -6,6 +6,7 @@ import functools
 import logging
 from typing import Any, Callable, Optional, Tuple
 
+import msgspec
 import torch
 
 from sglang.kernels.ops.attention.dsa import (
@@ -15,11 +16,12 @@ from sglang.kernels.ops.attention.dsa import (
 from sglang.kernels.ops.attention.fla.layernorm_gated import rms_norm_gated
 from sglang.srt.layers.dcp.layout import get_dcp_lens
 from sglang.srt.layers.layernorm import LayerNorm
-from sglang.srt.utils import is_gfx95_supported, print_info_once
+from sglang.srt.utils import is_gfx95_supported, is_gfx942_supported, print_info_once
 
 logger = logging.getLogger(__name__)
 
 _is_gfx95 = is_gfx95_supported()
+_is_gfx942 = is_gfx942_supported()
 
 
 class _PerForwardMemo:
@@ -42,6 +44,15 @@ class _PerForwardMemo:
             self._value = compute()
         self._last_layer_id = layer_id
         return self._value
+
+
+class FlyDSLLogitsInputs(msgspec.Struct, frozen=True, kw_only=True):
+    """Prefill logits inputs: Q [rows, num_heads, head_dim], K [keys, head_dim]."""
+
+    num_heads: int
+    head_dim: int
+    q_dtype: torch.dtype
+    kv_dtype: torch.dtype
 
 
 # Index-K write slots and paged-logits lengths of this DCP rank.
@@ -669,9 +680,9 @@ def fp4_prefill(
 # once per process: a missing FlyDSL warns once, not once per layer
 @functools.cache
 def _prefill_mqa_logits_fn():
-    # gfx950: AITER's FlyDSL fp8_mqa_logits instead of Triton; same fp8 inputs and
-    # fp32 accumulation, only the summation order differs
-    if _is_gfx95:
+    # gfx950 / gfx942: AITER's FlyDSL fp8_mqa_logits instead of Triton;
+    # same fp8 inputs and fp32 accumulation, only the fp32 operation order differs
+    if _is_gfx95 or _is_gfx942:
         try:
             from aiter.ops.flydsl import flydsl_fp8_mqa_logits
 
@@ -709,6 +720,127 @@ def ragged_mqa_logits(
     kv, scale = kv_fp8
     # clean_logits=False: the top-k transform masks invalid positions via ks/ke
     return _prefill_mqa_logits_fn()(q, kv, scale, weights, ks, ke, clean_logits=False)
+
+
+def warmup_flydsl_prefill_logits(
+    *,
+    inputs: FlyDSLLogitsInputs,
+    clean_logits: bool,
+    device: Optional[torch.device] = None,
+) -> bool:
+    """gfx942: False when FlyDSL fp8_mqa_logits cannot score ``inputs``;
+    else it is built now, as each variant JIT-compiles at its first launch."""
+    return _build_flydsl_prefill_logits(inputs, clean_logits, device)
+
+
+# positional: functools.cache keys keyword arguments by the order a call writes them
+@functools.cache
+def _build_flydsl_prefill_logits(
+    inputs: FlyDSLLogitsInputs, clean_logits: bool, device: Optional[torch.device]
+) -> bool:
+    if not _is_gfx942:
+        return False
+    logits_fn = _prefill_mqa_logits_fn()
+    if logits_fn.__name__ != "flydsl_fp8_mqa_logits":
+        return False
+    device = device or torch.device("cuda", torch.cuda.current_device())
+    config = f"{inputs}, clean_logits={clean_logits} on {device}"
+    # the gfx942 kernel's 16x16x32 MFMA tiles 16 heads and 32 dims
+    if inputs.num_heads % 16 or inputs.head_dim % 32:
+        logger.info(
+            "DSA indexer: FlyDSL prefill logits not used for %s: shape not tiled.",
+            config,
+        )
+        return False
+    variant = "none launched"
+    try:
+        from aiter.ops.flydsl.fp8_mqa_logits_kernels import KERNEL_VARIANTS
+
+        # keys: twice AITER's _SplitPolicy.min_seq_len_kv for gfx942 (4096),
+        # so the launch also splits the keys over the CUs and queries the device once
+        rows, keys = 4, 8192
+        q = torch.zeros(
+            (rows, inputs.num_heads, inputs.head_dim), dtype=torch.uint8, device=device
+        )
+        kv = torch.zeros((keys, inputs.head_dim), dtype=torch.uint8, device=device)
+        scale = torch.ones(keys, dtype=torch.float32, device=device)
+        weights = torch.ones(
+            (rows, inputs.num_heads), dtype=torch.float32, device=device
+        )
+        starts = torch.zeros(rows, dtype=torch.int32, device=device)
+        ends = torch.full((rows,), keys, dtype=torch.int32, device=device)
+        # None last: AITER's own choice, which raises when it has no variant to launch
+        for variant in (*KERNEL_VARIANTS, None):
+            logits_fn(
+                q.view(inputs.q_dtype),
+                kv.view(inputs.kv_dtype),
+                scale,
+                weights,
+                starts,
+                ends,
+                clean_logits=clean_logits,
+                variant=variant,
+            )
+    except Exception:
+        # AITER may pick any variant for some shape; Triton scores every shape
+        logger.warning(
+            "DSA indexer: FlyDSL prefill logits warmup failed for %s (variant: %s); "
+            "keeping Triton.",
+            config,
+            variant or "AITER's own choice",
+            exc_info=True,
+        )
+        return False
+    logger.info("DSA indexer: FlyDSL prefill logits on for %s.", config)
+    return True
+
+
+def kpool_flydsl_logits_inputs(
+    *, num_heads: int, head_dim: int
+) -> Optional[FlyDSLLogitsInputs]:
+    """gfx942: the k-pool indexer's prefill logits inputs, built for FlyDSL now;
+    None when the build is refused or fails (the indexer keeps Triton)."""
+    from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype
+
+    # as IndexerKPool._fp8_mqa_logits gets them: act_quant's queries, K viewed as e4m3fn
+    inputs = FlyDSLLogitsInputs(
+        num_heads=num_heads,
+        head_dim=head_dim,
+        q_dtype=fp8_dtype,
+        kv_dtype=torch.float8_e4m3fn,
+    )
+    built = warmup_flydsl_prefill_logits(inputs=inputs, clean_logits=True)
+    return inputs if built else None
+
+
+def flydsl_prefill_logits_fn(
+    *,
+    inputs: FlyDSLLogitsInputs,
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    weights: torch.Tensor,
+    ks: torch.Tensor,
+    ke: torch.Tensor,
+) -> Optional[Callable]:
+    """FlyDSL fp8_mqa_logits, or None for rows other than ``inputs`` built at load;
+    it reads weights and windows by raw pointer: contiguous fp32 and int32, or None."""
+    given = FlyDSLLogitsInputs(
+        num_heads=q.shape[1], head_dim=q.shape[2], q_dtype=q.dtype, kv_dtype=kv.dtype
+    )
+    if (
+        given == inputs
+        and weights.dtype == torch.float32
+        and weights.is_contiguous()
+        and ks.dtype == torch.int32
+        and ke.dtype == torch.int32
+    ):
+        return _prefill_mqa_logits_fn()
+    print_info_once(
+        f"DSA indexer: FlyDSL prefill logits built for {inputs} skipped, keeping "
+        f"Triton: got {given}, weights {weights.dtype} (contiguous: "
+        f"{weights.is_contiguous()}), windows {ks.dtype} / {ke.dtype}"
+    )
+    return None
 
 
 # Prefill extends whose rows see this many keys on average take the filter top-k,

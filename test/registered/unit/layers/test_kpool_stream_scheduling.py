@@ -390,6 +390,7 @@ def _chunk_backend(*, topk, index_topk=4, index_kpool=4):
         _topk_from_kpool_logits=topk,
         _get_index_k_read_buffer=lambda pool, layer_id: None,
         _fp8_mqa_logits=IndexerKPool._fp8_mqa_logits,
+        _flydsl_logits_inputs=None,
     )
     backend._kpool_topk_by_row_chunks = MethodType(
         IndexerKPool._kpool_topk_by_row_chunks, backend

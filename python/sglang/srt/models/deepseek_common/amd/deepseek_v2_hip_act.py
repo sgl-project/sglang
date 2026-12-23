@@ -10,7 +10,12 @@ from sglang.kernels.ops.activation.silu_and_mul_clamp_hip import (
     silu_and_mul_clamp_fp8_grid_supported,
     silu_and_mul_clamp_triton,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+from sglang.srt.utils import is_gfx942_supported
+from sglang.srt.utils.aiter import use_aiter
+
+_use_aiter_gfx942 = use_aiter() and is_gfx942_supported()
 
 
 def resolve_fused_clamp_route(mlp, half_width: int) -> None:
@@ -22,6 +27,14 @@ def resolve_fused_clamp_route(mlp, half_width: int) -> None:
         isinstance(quant_method, Fp8LinearMethod)
         and quant_method.block_quant
         and quant_method.weight_block_size == [128, 128]
+    )
+    # gfx942: a down_proj preshuffled at load runs the CK GEMM, which reads the 1x128 scale
+    # column-major; emitting it that way saves down_proj's relayout copy
+    mlp._fused_clamp_bpreshuffle_gfx942 = bool(
+        _use_aiter_gfx942
+        and mlp._fused_clamp_use_fp8
+        and getattr(mlp.down_proj, "aiter_bpreshuffled", False)
+        and envs.SGLANG_AITER_GFX942_BLOCKSCALE_USE_CK.get()
     )
     # gfx950 32-block native or aiter route: the activation lands on the fp8 grid, so down_proj
     # skips its fake-quant

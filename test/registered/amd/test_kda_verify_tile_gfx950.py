@@ -7,27 +7,44 @@ from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_amd_ci(est_time=60, suite="base-b-test-1-gpu-small-amd-mi35x")
+register_amd_ci(est_time=60, suite="base-b-test-1-gpu-small-amd")
 
-
-@unittest.skipUnless(
-    torch.version.hip
-    and torch.cuda.is_available()
-    and torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx950"),
-    "gfx950 (MI35x) only",
+_ARCH = (
+    torch.cuda.get_device_properties(0).gcnArchName.split(":")[0]
+    if torch.version.hip and torch.cuda.is_available()
+    else None
 )
+# (requests, V tile) at 16 heads per GPU, up to the first n on the BV=32 default.
+_TILES = {
+    "gfx950": ((1, 4), (2, 4), (3, 8), (8, 8), (9, 16), (16, 16), (17, 32)),
+    "gfx942": ((1, 4), (2, 4), (3, 8), (4, 8), (5, 32)),
+}
+
+
+@unittest.skipUnless(_ARCH in _TILES, "gfx950 (MI35x) or gfx942 (MI300X/MI325X) only")
 class TestKDAVerifyTileGfx950(CustomTestCase):
     def test_launch_config_boundaries(self):
-        from sglang.kernels.ops.attention.linear.fused_sigmoid_gating_recurrent import (
-            _select_recurrent_launch_config as cfg,
+        from sglang.kernels.ops.attention.linear import (
+            fused_sigmoid_gating_recurrent as recurrent,
         )
 
-        for n, bv in ((1, 4), (2, 4), (3, 8), (8, 8), (9, 16), (16, 16), (17, 32)):
+        cfg = recurrent._select_recurrent_launch_config
+        for n, bv in _TILES[_ARCH]:
             self.assertEqual(cfg(n, 16, 16, 128, 128, True, True), (bv, 1), f"n={n}")
         self.assertEqual(cfg(1, 8, 8, 128, 128, True, True), (32, 1))
         self.assertEqual(cfg(1, 17, 17, 128, 128, True, True), (32, 1))
         self.assertEqual(cfg(1, 32, 32, 128, 128, True, True), (32, 1))
         self.assertEqual(cfg(1, 16, 16, 128, 128, True, False), (32, 1))
         self.assertEqual(cfg(1, 16, 16, 64, 64, True, True), (32, 1))
+        # K, V, the attention kind and the architecture, each alone.
+        self.assertEqual(cfg(1, 16, 16, 64, 128, True, True), (32, 1))
+        self.assertEqual(cfg(1, 16, 16, 128, 64, True, True), (32, 1))
+        self.assertEqual(cfg(1, 16, 16, 128, 128, False, True), (32, 1))
+        with (
+            mock.patch.object(recurrent, "_is_gfx95", False),
+            mock.patch.object(recurrent, "_is_gfx942", False),
+        ):
+            self.assertEqual(cfg(1, 16, 16, 128, 128, True, True), (32, 1))
 
     def test_narrow_tile_is_bit_exact(self):
         import sglang.kernels.ops.attention.linear.fused_sigmoid_gating_recurrent as R
