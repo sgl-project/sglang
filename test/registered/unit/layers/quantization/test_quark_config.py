@@ -13,6 +13,7 @@ from unittest.mock import MagicMock, patch
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.layers.quantization.moe_wna16 import MoeWNA16Method
 from sglang.srt.layers.quantization.quark import quark as quark_config_mod
 from sglang.srt.layers.quantization.quark.quark import (
     QuarkConfig,
@@ -21,6 +22,9 @@ from sglang.srt.layers.quantization.quark.quark import (
 )
 from sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4_moe import (
     QuarkW4A4MXFp4MoE,
+)
+from sglang.srt.layers.quantization.quark.schemes.quark_w4a16_int4_moe import (
+    QuarkW4A16Int4MoE,
 )
 from sglang.srt.runtime_context import override_platform
 from sglang.test.test_utils import CustomTestCase
@@ -466,6 +470,79 @@ class TestSharedExpertOnlineMxfp4Gate(CustomTestCase):
             )
         self.assertIsInstance(scheme, QuarkW4A4MXFp4MoE)
         self.assertTrue(scheme.quantize_shared_expert_online)
+
+
+_W4A16_INT4_MOE_SPEC = {
+    "weight": {
+        "dtype": "int4",
+        "qscheme": "per_group",
+        "group_size": 128,
+        "symmetric": True,
+        "is_dynamic": False,
+    },
+    "input_tensors": None,
+    "output_tensors": None,
+    "bias": None,
+}
+
+
+class TestQuarkW4A16Int4MoEDispatch(CustomTestCase):
+    """Symmetric int4 W4A16 MoE (weight-only, per-group) dispatches to the
+    QuarkW4A16Int4MoE scheme, which reuses the GPTQ-layout WNA16 Triton kernel."""
+
+    def _config(self, global_spec=None):
+        config = _bare_config()
+        config.quant_config = {
+            "global_quant_config": deepcopy(global_spec or _W4A16_INT4_MOE_SPEC),
+            "layer_quant_config": {},
+            "layer_type_quant_config": {},
+        }
+        config.exclude_layers = []
+        config.packed_modules_mapping = {}
+        config.is_prequantized = True
+        config.dequantization_config = None
+        config.num_hidden_layers = 2
+        config.num_nextn_predict_layers = 0
+        config.model_type = "qwen3_5_moe_text"
+        config._online_quantized_layers = set()
+        return config
+
+    @staticmethod
+    def _moe_layer():
+        from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+
+        return MagicMock(spec=FusedMoE)
+
+    def test_moe_dispatches_to_w4a16_int4_scheme(self):
+        config = self._config()
+        with patch.object(quark_config_mod, "is_hip", return_value=True):
+            scheme = config.get_moe_scheme(
+                self._moe_layer(),
+                "model.layers.0.mlp.experts",
+                quantize_shared_expert_online=False,
+            )
+        self.assertIsInstance(scheme, QuarkW4A16Int4MoE)
+        self.assertIsInstance(scheme._method, MoeWNA16Method)
+        # symmetric int4 -> GPTQ WNA16 kernel without zero points
+        self.assertFalse(scheme._method.quant_config.has_zp)
+        self.assertEqual(scheme._method.quant_config.weight_bits, 4)
+        self.assertEqual(scheme._method.quant_config.group_size, 128)
+
+    def test_unsupported_group_size_raises(self):
+        with self.assertRaises(ValueError):
+            QuarkW4A16Int4MoE({"dtype": "int4", "group_size": 16}, None)
+
+    def test_asymmetric_int4_is_not_routed_to_w4a16_int4(self):
+        asym = deepcopy(_W4A16_INT4_MOE_SPEC)
+        asym["weight"]["symmetric"] = False
+        config = self._config(global_spec=asym)
+        with patch.object(quark_config_mod, "is_hip", return_value=True):
+            with self.assertRaises(RuntimeError):
+                config.get_moe_scheme(
+                    self._moe_layer(),
+                    "model.layers.0.mlp.experts",
+                    quantize_shared_expert_online=False,
+                )
 
 
 if __name__ == "__main__":

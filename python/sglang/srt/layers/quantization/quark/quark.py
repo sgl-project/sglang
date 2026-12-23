@@ -29,6 +29,7 @@ from sglang.srt.layers.quantization.quark.schemes import (
     QuarkW4A4MXFp4MoE,
     QuarkW4A8MXFp4MoE,
     QuarkW4A16Int4,
+    QuarkW4A16Int4MoE,
     QuarkW8A8Fp8,
     QuarkW8A8FP8MoE,
 )
@@ -1122,6 +1123,8 @@ class QuarkConfig(QuantizationConfig):
             return QuarkW4A8MXFp4MoE(weight_config, input_config)
         elif self._is_fp8_w8a8(weight_config, input_config):
             return QuarkW8A8FP8MoE(weight_config, input_config)
+        elif self._is_int4_w4a16(weight_config, input_config):
+            return QuarkW4A16Int4MoE(weight_config, input_config)
         else:
             raise RuntimeError("Unsupported FusedMoe scheme")
 
