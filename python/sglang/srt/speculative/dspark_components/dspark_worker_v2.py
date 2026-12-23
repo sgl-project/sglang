@@ -242,6 +242,10 @@ class DSparkWorkerV2(BaseSpecWorker):
             return
 
         self._draft_is_moe = draft_uses_compressed_kv_attention()
+        if _is_cpu and self._draft_is_moe:
+            raise ValueError(
+                "DSpark on CPU does not support DeepSeek-V4 or ERNIE 5.5 drafts."
+            )
         draft_spec = model_draft_parallel_spec(
             target_worker.model_runner.spec_aux_config.draft_model_config,
             spec_algorithm=target_worker.model_runner.spec_algorithm,

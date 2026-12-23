@@ -857,6 +857,23 @@ python3 -m sglang.launch_server \
   Domino or LiLiCorr head, or MLA attention fail at startup.
 - `--enable-torch-compile` fails at startup.
 
+### DSpark on CPU
+
+DSPARK also runs on x86 CPUs with AMX, through the `intel_amx` attention backend:
+
+```bash Command
+python3 -m sglang.launch_server \
+    --model Qwen/Qwen3-4B \
+    --device cpu \
+    --speculative-algorithm DSPARK \
+    --speculative-draft-model-path deepseek-ai/dspark_qwen3_4b_block7
+```
+
+- Scheduling is synchronous: the overlap scheduler is turned off.
+- MLA, DeepSeek-V4 and ERNIE 5.5 drafts fail at startup, and so does
+  `SGLANG_RAGGED_VERIFY_MODE=compact`.
+- `--enable-torch-compile` fails at startup.
+
 ---
 
 ## DSpine decoding
