@@ -2840,7 +2840,10 @@ class KVCacheConfigurator:
             kv_capability=kv_capability,
             is_draft_worker=self.is_draft_worker,
             indexer_quant_mode=resolve_indexer_quant_mode(
-                self.server_args.indexer_kv_cache_dtype, self.kv_cache_dtype
+                self.server_args.indexer_kv_cache_dtype,
+                self.kv_cache_dtype,
+                kpool_compressed=get_dsa_index_kpool(self.model_config.hf_config) > 1
+                and get_dsa_index_kpool_compress(self.model_config.hf_config),
             ),
             layer_num=self.layer_info.num_effective_layers,
             device=self.device,
@@ -3805,6 +3808,13 @@ class KVCacheConfigurator:
         # sized orders of magnitude too small while GPU memory sits idle.
         gc.collect()
         solo_join = get_exec().moe.is_ep_offset_joiner  # No WORLD peers to poll.
+        if _is_npu and not (self.is_draft_worker or solo_join):
+            from sglang.srt.hardware_backend.npu.moe.mega_moe import (
+                prepare_arch35_workspace,
+            )
+
+            # A resident provider buffer is included in the free-memory probe.
+            prepare_arch35_workspace(self.model, self.device)
         available_gpu_memory = get_available_gpu_memory(
             self.device,
             self.gpu_id,
