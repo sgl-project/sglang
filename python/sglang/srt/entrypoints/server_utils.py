@@ -30,10 +30,7 @@ from starlette.routing import Mount
 
 from sglang.srt.environ import envs
 from sglang.srt.observability.func_timer import enable_func_timer
-from sglang.srt.runtime_context import (
-    describe_kv_events_publisher,
-    num_dp_ranks_of,
-)
+from sglang.srt.runtime_context import describe_kv_events_publisher
 from sglang.srt.server_args import redact_server_args_secrets
 
 logger = logging.getLogger(__name__)
@@ -216,13 +213,7 @@ def build_server_info(server_args, scheduler_info: Dict[str, Any]) -> Dict[str, 
 
     Callers add transport-specific fields and serialize the result.
     """
-    from sglang.srt.arg_groups.model_override_base import resolving_view
-
     result = redact_server_args_secrets(server_args.resolved_dict())
-    # DP-aware routers size their per-rank worker list from this key, which
-    # predates attention DP; like `kv_events.dp_size` it counts DP ranks.
-    # `attn_dp_size` still reports the attention-DP width on its own.
-    result["dp_size"] = num_dp_ranks_of(resolving_view(server_args))
     result["launch_command"] = server_args.launch_command
     result.update(scheduler_info)
     kv_events = describe_kv_events_publisher(server_args)

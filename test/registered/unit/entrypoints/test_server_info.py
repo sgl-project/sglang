@@ -520,16 +520,6 @@ class TestServerInfoExistingFieldsPreserved(CustomTestCase):
                 f"shadow or drop ServerArgs fields",
             )
 
-    def test_dp_size_counts_dp_ranks_under_attention_dp(self):
-        """A DP-aware router sizes its per-rank worker list from `dp_size`;
-        reporting one under attention DP pins every request to rank 0."""
-        args = ServerArgs(model_path="dummy", tp_size=2, attn_dp_size=2)
-
-        info = _call_server_info_with(args)
-
-        self.assertEqual(info["dp_size"], 2)
-        self.assertEqual(info["attn_dp_size"], 2)
-
     def test_lora_refs_are_json_serializable_dicts(self):
         lora_ref = LoRARef(
             lora_id="lora-id",
