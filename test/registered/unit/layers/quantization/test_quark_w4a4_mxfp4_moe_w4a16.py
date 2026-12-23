@@ -402,6 +402,33 @@ class TestQuarkMxfp4MoeW4A16SmallBatchKernel(CustomTestCase):
                         bit_for_bit=True,
                     )
 
+    def test_activations_that_are_not_finite_give_the_gemm_kernels_the_same_bits(self):
+        # Infinities, a NaN, sums that overflow and products under the normal range:
+        # a NaN leaves either path in the same pattern, whatever went in.
+        scheme, layer = self._covered()
+        floor = quark_w4a4_mxfp4_moe._W4A16_EXPERTS_GEMM_GFX942_ROWS[0]
+        batch = self._batch(floor)
+        x = batch["hidden_states"]
+        x[0, 5] = float("inf")
+        x[1, 7] = float("-inf")
+        x[2, 100] = float("nan")
+        x[3] = torch.where(x[3] < 0, -3e38, 3e38)
+        x[4] *= 1e-37
+        x[5, ::2] = -0.0
+
+        with self._gemm_calls() as gemm:
+            from_kernel = _run(scheme, layer, **batch)
+            self.assertEqual(gemm.call_count, 1)
+
+        self.assertFalse(bool(torch.isfinite(from_kernel[:4].float()).all(dim=1).any()))
+        self.assert_matches_triton_kernels(
+            scheme=scheme,
+            layer=layer,
+            batch=batch,
+            from_kernel=from_kernel,
+            bit_for_bit=True,
+        )
+
     def test_the_kernel_reads_the_gate_up_rows_as_the_loader_orders_them(self):
         # The kernel reads w13 in place, as the loader leaves it: gate rows first;
         # a loader that reorders the rows must fail here, in both forms of gate/up.
