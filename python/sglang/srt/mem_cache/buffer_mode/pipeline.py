@@ -2202,7 +2202,7 @@ class BufferModePipeline:
             # Logical-page KV sharding: the loaded prefix keeps its slots' owners.
             shard_kwargs["rotation_base"] = rotation_base
         insert_result = self._insert_loaded_prefix(
-            state, req, plan, prefix_indices=prefix_indices, **shard_kwargs
+            state, plan, prefix_indices=prefix_indices, **shard_kwargs
         )
         self.ongoing_buffer_load_back[load_back_id] = state
         match = cache.match_prefix(MatchPrefixParams(key=key))
@@ -2321,7 +2321,6 @@ class BufferModePipeline:
     def _insert_loaded_prefix(
         self,
         state: _OngoingBufferLoadBack,
-        req: Req,
         plan: StagedPrefetchPlan,
         *,
         prefix_indices: torch.Tensor,
