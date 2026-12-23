@@ -6,6 +6,12 @@ from typing import TYPE_CHECKING
 import torch
 import torch_mlu_ops
 
+from sglang.kernels.ops.attention.kv_indices import (
+    create_flashinfer_kv_indices_triton as create_kv_indices_triton,
+)
+from sglang.kernels.ops.attention.kv_indices import (
+    kv_indices_num_token_blocks,
+)
 from sglang.srt.configs.model_config import is_deepseek_dsa
 from sglang.srt.hardware_backend.mlu.attention.base_backend import MLUAttentionBackend
 from sglang.srt.hardware_backend.mlu.attention.metadata import (
@@ -123,19 +129,25 @@ class MLUMLABackend(MLUAttentionBackend):
         forward_metadata = self.forward_metadata
         if forward_metadata.is_uncached_prefill:
             return
-        num_prefill_reqs = forward_metadata.mixed_prefill_reqs
-        if num_prefill_reqs < 0:
-            num_prefill_reqs = forward_batch.batch_size
-        # Physical slots, in packed request order. Build once, reuse across layers.
-        rows = self.req_to_token[
-            forward_batch.req_pool_indices[:num_prefill_reqs],
-            : forward_metadata.max_seq_len_kv,
-        ]
-        mask = (
-            torch.arange(forward_metadata.max_seq_len_kv, device=self.device)[None, :]
-            < forward_metadata.seq_lens[:num_prefill_reqs, None]
+        num_prefill_reqs = forward_metadata.cu_seqlens_kv.numel() - 1
+        forward_metadata.prefill_kv_indices = torch.empty(
+            forward_metadata.num_prefill_kv_tokens,
+            dtype=torch.int64,
+            device=self.device,
         )
-        forward_metadata.prefill_kv_indices = rows[mask].long()
+        num_blocks = kv_indices_num_token_blocks(
+            forward_metadata.max_seq_len_kv, num_prefill_reqs
+        )
+        create_kv_indices_triton[(num_prefill_reqs, num_blocks)](
+            self.req_to_token,
+            forward_batch.req_pool_indices,
+            forward_metadata.seq_lens,
+            forward_metadata.cu_seqlens_kv,
+            None,
+            forward_metadata.prefill_kv_indices,
+            self.req_to_token.stride(0),
+            TOKEN_BLOCK_PARALLEL=True,
+        )
 
     def forward_decode(
         self,

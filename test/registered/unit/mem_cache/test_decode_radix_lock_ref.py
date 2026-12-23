@@ -137,12 +137,6 @@ class MockReq:
         return self.kv.kv_committed_len
 
 
-def _make_req(
-    fill_ids, req_pool_idx=0, cache_protected_len=0, last_node=None, lock=None
-):
-    return MockReq(fill_ids, req_pool_idx, cache_protected_len, last_node, lock)
-
-
 class TestDecodeLockRefScenarios(CustomTestCase):
     def setUp(self):
         # The decode queue reads its config from the bags.
@@ -194,12 +188,8 @@ class TestDecodeLockRefScenarios(CustomTestCase):
         full_vals = [10, 20, 30, 40, 50]
         req_to_token[0, : len(full_vals)] = torch.tensor(full_vals, dtype=torch.int64)
 
-        req = _make_req(
-            fill_ids=full_ids,
-            req_pool_idx=0,
-            cache_protected_len=prefix_len,
-            last_node=matched_node,
-            lock=lock,
+        req = MockReq(
+            full_ids, cache_protected_len=prefix_len, last_node=matched_node, lock=lock
         )
 
         # Step 2: checkpoint (dec old lock, inc new lock)
@@ -245,13 +235,7 @@ class TestDecodeLockRefScenarios(CustomTestCase):
         full_vals = [100, 200, 300]
         req_to_token[0, : len(full_vals)] = torch.tensor(full_vals, dtype=torch.int64)
 
-        req = _make_req(
-            fill_ids=full_ids,
-            req_pool_idx=0,
-            cache_protected_len=0,
-            last_node=matched_node,
-            lock=lock,
-        )
+        req = MockReq(full_ids, last_node=matched_node, lock=lock)
 
         # Step 2: checkpoint (dec root=no-op, inc new leaf)
         cache.checkpoint(req, up_to=req.extend_end)
@@ -289,12 +273,8 @@ class TestDecodeLockRefScenarios(CustomTestCase):
         full_vals = [10, 20, 30, 40, 50]
         req_to_token[0, : len(full_vals)] = torch.tensor(full_vals, dtype=torch.int64)
 
-        req = _make_req(
-            fill_ids=full_ids,
-            req_pool_idx=0,
-            cache_protected_len=prefix_len,
-            last_node=matched_node,
-            lock=lock,
+        req = MockReq(
+            full_ids, cache_protected_len=prefix_len, last_node=matched_node, lock=lock
         )
         req.output_ids = array("q")
 
@@ -331,12 +311,8 @@ class TestDecodeLockRefScenarios(CustomTestCase):
         row_vals = [10, 20, 30, 40, 50, 60]
         req_to_token[0, : len(row_vals)] = torch.tensor(row_vals, dtype=torch.int64)
 
-        req = _make_req(
-            fill_ids=full_ids,
-            req_pool_idx=0,
-            cache_protected_len=prefix_len,
-            last_node=matched_node,
-            lock=lock,
+        req = MockReq(
+            full_ids, cache_protected_len=prefix_len, last_node=matched_node, lock=lock
         )
         req.kv.kv_committed_len = len(row_vals)
         req.kv.kv_allocated_len = len(row_vals)
@@ -362,7 +338,7 @@ class TestDecodeLockRefScenarios(CustomTestCase):
         full_ids = [1, 2, 3, 4, 5, 6]
         row_vals = [10, 20, 30, 40, 50, 60]
         req_to_token[0, : len(row_vals)] = torch.tensor(row_vals, dtype=torch.int64)
-        req = _make_req(fill_ids=full_ids, req_pool_idx=0)
+        req = MockReq(full_ids)
         req.origin_input_ids = array("q", full_ids[:4])
         req.output_ids = array("q", full_ids[4:])
         req.finished_len = 2
@@ -447,13 +423,7 @@ class TestDecodeLockRefScenarios(CustomTestCase):
         req_to_token[0, : len(full_vals)] = torch.tensor(full_vals, dtype=torch.int64)
 
         # last_node = root (as set by _match_prefix_and_lock)
-        req = _make_req(
-            fill_ids=full_ids,
-            req_pool_idx=0,
-            cache_protected_len=0,
-            last_node=matched_node,
-            lock=lock,
-        )
+        req = MockReq(full_ids, last_node=matched_node, lock=lock)
 
         # Transfer fails -> discard without inserting; dec_lock_ref(root) is a no-op
         release_kv_cache(req, cache, checkpoint=False)
@@ -500,10 +470,8 @@ class TestDecodeLockRefScenarios(CustomTestCase):
         queue._uses_swa_tail_prealloc = MagicMock(return_value=True)
         queue._window_tails = MagicMock(return_value={"swa": 8})
         queue._prealloc_required = MagicMock(return_value=(8, {"swa": 8}))
-        queue._window_aware_allocatable_token_budgets = MagicMock(
-            return_value=(8, {"swa": 8})
-        )
-        queue._window_allocatable_token_budgets = MagicMock(return_value={"swa": 8})
+        queue._storage = MagicMock()
+        queue._storage.return_value.retained_window_lengths.return_value = {"swa": 32}
         queue._match_prefix_and_lock = MagicMock(
             return_value=DecodePrefixMatch(
                 prefix_indices=torch.arange(4, dtype=torch.int64),
@@ -515,7 +483,7 @@ class TestDecodeLockRefScenarios(CustomTestCase):
         queue._pre_alloc = MagicMock(
             side_effect=AssertionError("_pre_alloc should not run")
         )
-        queue.transfer_queue = MagicMock(queue=[], enable_staging=False)
+        queue.transfer_queue.enable_staging = False
         queue.tree_cache = MagicMock()
         queue.req_to_token_pool = MagicMock()
         queue.req_to_token_pool.available_size.return_value = 1
@@ -558,7 +526,14 @@ class TestDecodeLockRefScenarios(CustomTestCase):
 
         # Admission rejection must release the matched-node lock, including
         # when the SWA lock was already released for fresh tail allocation.
-        queue._allocatable_token_budgets = MagicMock(return_value=3)
+        allocator = queue.token_to_kv_pool_allocator
+        allocator.full_available_size.return_value = 3
+        allocator.window_capacity_and_available.return_value = (32, 32)
+        queue.tree_cache.window_evictable_size.return_value = 0
+        scheduler.tp_worker.is_hybrid_swa = True
+        queue.tree_cache.full_evictable_size.side_effect = lambda: (
+            0 if queue._match_prefix_and_lock.called else 32
+        )
 
         preallocated, failed = queue.move_preallocated(queue.transfer_queue.queue)
 
@@ -576,7 +551,7 @@ class TestDecodeLockRefScenarios(CustomTestCase):
         self.assertIsNone(req.lock)
         # Each window's tail is sized from the post-lock fill length.
         queue._window_tails.assert_called_with(8)
-        queue._allocatable_token_budgets.assert_called_once()
+        queue._match_prefix_and_lock.assert_called_once_with(req)
 
     def test_hicache_restore_commit_hands_over_lock(self):
         """The commit releases the prealloc lock and hands the restored lock to

@@ -247,10 +247,10 @@ All four per-request aggregates are appended, prefixed by phase — `c_` for con
 - `sqsk`: sum of query·KV tokens per request (`Σ N_Q·N_KV`)
 - `sk`: total KV tokens (`Σ N_KV`)
 
-A pure prefill (`EXTEND`) or decode (`DECODE`) forward emits a single group; a mixed forward emits both, with `c=`/`g=` request counts. Example labels:
+A pure prefill (`EXTEND`) or decode (`DECODE`) forward emits a single group; a mixed forward emits both, with `c=`/`g=` request counts. An `EXTEND` label also lists each request's new tokens (`ext`) and cached prefix (`prefix`), which a sliding-window cost model needs when one forward holds requests with different prefixes. Example labels:
 
 ```text
-step[EXTEND bs=1 toks=1025 c_sq=1025 c_sqsq=1050625 c_sqsk=1050625 c_sk=1025]
+step[EXTEND bs=1 toks=1025 c_sq=1025 c_sqsq=1050625 c_sqsk=1050625 c_sk=1025 ext=[1025] prefix=[0]]
 step[DECODE bs=64 g_sq=64 g_sqsq=64 g_sqsk=100032 g_sk=100032]
 step[MIXED bs=66 c=2 g=64 c_sq=2048 c_sk=2048 c_sqsq=2097152 c_sqsk=2097152 g_sq=64 g_sk=65600 g_sqsq=64 g_sqsk=65600]
 ```
