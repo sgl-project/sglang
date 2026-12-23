@@ -532,9 +532,7 @@ def convert_to_chat_completion_request(
                     search_text = _text_from_search_result(item)
                     if search_text:
                         tool_text_parts.append(search_text)
-                        tool_content_parts.append(
-                            {"type": "text", "text": search_text}
-                        )
+                        tool_content_parts.append({"type": "text", "text": search_text})
 
             tool_text = "\n".join(tool_text_parts)
             # GLM templates expand references only at the start of a tool
@@ -589,7 +587,10 @@ def convert_to_chat_completion_request(
             return None, None
 
         reasoning_text = "\n".join(thinking_parts)
-        if supports_native_reasoning_history is not None and supports_native_reasoning_history():
+        if (
+            supports_native_reasoning_history is not None
+            and supports_native_reasoning_history()
+        ):
             return reasoning_text, None
 
         if wrap_reasoning_history is None:
@@ -627,9 +628,7 @@ def convert_to_chat_completion_request(
                 system_parts.append(text)
 
     if system_parts:
-        openai_messages.append(
-            {"role": "system", "content": "\n".join(system_parts)}
-        )
+        openai_messages.append({"role": "system", "content": "\n".join(system_parts)})
 
     def _emit_user_message(parts: list[dict]) -> None:
         """Append accumulated parts as a user message, then clear them.
@@ -697,8 +696,8 @@ def convert_to_chat_completion_request(
                 )
 
         if msg.role == "assistant" and not use_join:
-            reasoning_content, reasoning_history = (
-                _convert_assistant_thinking_blocks(msg.content)
+            reasoning_content, reasoning_history = _convert_assistant_thinking_blocks(
+                msg.content
             )
             if reasoning_content is not None:
                 openai_msg["reasoning_content"] = reasoning_content
@@ -757,9 +756,7 @@ def convert_to_chat_completion_request(
                 tool_calls.append(tool_call)
 
             elif block.type == "tool_result":
-                tool_contents, tool_text = _convert_tool_result_content(
-                    block.content
-                )
+                tool_contents, tool_text = _convert_tool_result_content(block.content)
 
                 # Use tool_use_id (per spec) with fallback to id
                 tool_call_id = block.tool_use_id or block.id or ""
@@ -880,9 +877,7 @@ def convert_to_chat_completion_request(
                 },
             )
         if oc.effort is not None:
-            chat_request.reasoning_effort = (
-                "max" if oc.effort == "xhigh" else oc.effort
-            )
+            chat_request.reasoning_effort = "max" if oc.effort == "xhigh" else oc.effort
         if oc.task_budget is not None:
             # Custom params are silently ignored by backends that
             # don't recognise them; logging it makes the propagation
@@ -964,9 +959,7 @@ def convert_to_chat_completion_request(
                 # a dict — access by attribute. A dict ``.get`` would
                 # AttributeError and surface as a 500 instead of the
                 # intended 400 / happy path.
-                if not any(
-                    t.function.name == tool_name for t in chat_request.tools
-                ):
+                if not any(t.function.name == tool_name for t in chat_request.tools):
                     raise ValueError(
                         f"tool_choice references tool {tool_name!r} but it "
                         f"is not in the forwarded tools list "
