@@ -36,6 +36,7 @@ def _make_indexer(*, short_rows: bool):
         use_gfx950_fused_indexer=False,
         use_dsa_indexer_fusion=True,
         _wk_gate_weight=None,
+        _fuses_rope_at=lambda positions: True,
         rocm_nope_prologue=None,
         _aiter_fused_fp8_active=lambda forward_batch: False,
         _should_skip_logits_computation=lambda forward_batch: short_rows,

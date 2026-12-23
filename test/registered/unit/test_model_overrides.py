@@ -42,7 +42,6 @@ from sglang.srt.server_args import ServerArgs
 from sglang.test.test_utils import CustomTestCase
 
 
-@dataclasses.dataclass
 def _hf(quant_method=None, **kw):
     """An hf config that states its own quantization.
 
@@ -56,6 +55,7 @@ def _hf(quant_method=None, **kw):
     return SimpleNamespace(**kw)
 
 
+@dataclasses.dataclass
 class _FakeArgs:
     plain: A[int, "help text only"] = 0
     resolved_by_model: A[str, Arg(help="x", resolvable=True)] = "auto"

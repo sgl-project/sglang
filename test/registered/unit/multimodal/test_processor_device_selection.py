@@ -500,6 +500,7 @@ class TestTokenSpaceDevices(CustomTestCase):
         )
         self.addCleanup(wrapper.shutdown)
         wrapper._image_device = "cpu"
+        self.assertEqual(wrapper._core._video_preprocessing_device, "cpu")
         with patch.object(wrapper._core, "process", AsyncMock()) as process:
             asyncio.run(
                 wrapper.process_mm_data_async(
@@ -507,7 +508,6 @@ class TestTokenSpaceDevices(CustomTestCase):
                 )
             )
         self.assertEqual(process.call_args.kwargs["image_device"], "cpu")
-        self.assertEqual(process.call_args.kwargs["video_device"], "cpu")
         self.assertIs(process.call_args.kwargs["gpu_image_decode"], False)
 
     def test_videos_decode_on_cpu_only_when_their_device_is_cpu(self):

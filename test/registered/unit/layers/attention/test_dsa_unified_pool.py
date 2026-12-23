@@ -147,6 +147,7 @@ def _metadata_backend(req_to_token, runner_ids):
         _is_in_breakable_cuda_graph=lambda: False,
         _is_in_tc_piecewise_cuda_graph=lambda: False,
         _get_device_sm=lambda: 100,
+        device_capability=(10, 0),
         _is_blackwell=lambda: True,
     )
     return backend

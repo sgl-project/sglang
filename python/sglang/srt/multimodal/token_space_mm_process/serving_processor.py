@@ -109,8 +109,6 @@ class TokenSpaceSGLangProcessor:
         self._gpu_image_decode = None
         if self._mm_preprocessing_device == "cpu":
             self._gpu_image_decode = False
-            if self._video_preprocessing_device is None:
-                self._video_preprocessing_device = "cpu"
         processor_config = MultimodalProcessorConfig(
             image_processor_backend=mm.image_processor_backend,
             mm_process_config=mm.mm_process_config,
@@ -172,6 +170,11 @@ class TokenSpaceSGLangProcessor:
             item_feature_cache=item_feature_cache,
             item_feature_cache_check_rate=mm.token_space_preprocess_cache_check_rate,
         )
+        if (
+            self._mm_preprocessing_device == "cpu"
+            and self._core._video_preprocessing_device is None
+        ):
+            self._core._video_preprocessing_device = "cpu"
         # The tokenizer manager sets pad values through it.
         self.hash_executor = MultimodalHashExecutor()
         # Request validation reads the prompt's media markers through it.

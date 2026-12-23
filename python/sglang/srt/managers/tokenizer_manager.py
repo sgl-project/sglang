@@ -5435,7 +5435,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 finished=True,
             )
         if is_generate and state.obj.return_sampling_mask:
-            _add_sampling_mask_to_meta_info(meta_info, state, None, finished=True)
+            _add_sampling_mask_to_meta_info(
+                meta_info, state, None, finished=True, output_ids=()
+            )
 
         output_ids = state.output_ids
         text = state.get_text()

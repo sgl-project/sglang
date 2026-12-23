@@ -349,6 +349,7 @@ def _make_tokenizer_manager(case) -> TokenizerManager:
     tm.enable_metrics = False
     tm.enable_trace = False
     tm.enable_lora = False
+    tm._pending_lora_publications = {}
     tm.incremental_streaming_output = False
     tm.allow_auto_truncate = False
     tm.skip_tokenizer_init = False
@@ -656,7 +657,9 @@ class TestAbortOutputPayload(CustomTestCase):
                     time_stats=APIServerReqTimeStats(),
                 )
                 state.output_ids = [5, 2]
-                _add_sampling_mask_to_meta_info({}, state, chunk, finished=False)
+                _add_sampling_mask_to_meta_info(
+                    {}, state, chunk, finished=False, output_ids=state.output_ids
+                )
                 tm.rid_to_state[obj.rid] = state
 
                 tm._handle_abort_req(_make_abort_req(obj.rid))

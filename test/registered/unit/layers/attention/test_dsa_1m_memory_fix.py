@@ -289,7 +289,7 @@ def test_get_topk_paged_chunked_matches_unchunked_capture_and_eager(
                 side_effect=_fake_plan,
             ),
         ):
-            out = indexer._get_topk_paged(forward_batch, 0, q_fp8, weights, metadata)
+            out, _ = indexer._get_topk_paged(forward_batch, 0, q_fp8, weights, metadata)
         return out, observed_chunk_rows, plan_calls, mock_static, mock_eager, indexer
 
     # Unchunked reference: budget covers everything.
@@ -504,7 +504,7 @@ def test_get_topk_paged_dcp_uses_static_budget_and_slices_dcp_outputs():
             ),
         ),
     ):
-        out = indexer._get_topk_paged(
+        out, _ = indexer._get_topk_paged(
             SimpleNamespace(forward_mode=ForwardMode.DECODE),
             0,
             q_fp8,
