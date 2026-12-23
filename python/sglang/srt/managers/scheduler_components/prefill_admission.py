@@ -413,7 +413,7 @@ class PrefillAdder:
     ) -> tuple[bool, Optional[int]]:
         """Whether ``req`` is admitted, and the chunk limit it is priced at; a
         whole-request budget may admit at a smaller limit than ``chunk_limit``.
-        A request of an exact length (`_exact_length`) on a budget that
+        A non-block request of an exact length on a budget that
         `projects_decodes` runs the exact decodes to their ends, fewest left
         first, instead of charging them all at once."""
 
@@ -438,7 +438,11 @@ class PrefillAdder:
                 ),
             )
 
-        if not (self._exact_length(req) and self.memory_budget.projects_decodes):
+        if (
+            block is not None
+            or not self.memory_budget.projects_decodes
+            or not self.exact_length(req)
+        ):
             return check(None)
         # Charging every decode at once bounds the projection's peak from above:
         # what the bound admits, the projection admits at the same limit.
@@ -902,17 +906,10 @@ class PrefillAdder:
             return []
         return [r for r in self.running_batch.reqs if not r.finished()]
 
-    def _exact_length(self, req: Req) -> bool:
-        return self.projects_exact_length(
-            req, block_mode=self.rem_block_tokens is not None
-        )
-
     @staticmethod
-    def projects_exact_length(req: Req, *, block_mode: bool) -> bool:
-        """Block and beam requests do not grow one token per row per step."""
-        return (
-            not block_mode and req.sampling_params.ignore_eos and req.beam_group is None
-        )
+    def exact_length(req: Req) -> bool:
+        """Whether a non-block request has a known output length. Beam rows finish as a group."""
+        return req.sampling_params.ignore_eos and req.beam_group is None
 
     def _tokens_left(self, req: Req) -> int:
         return req.sampling_params.max_new_tokens - len(req.output_ids)
@@ -923,7 +920,7 @@ class PrefillAdder:
         return sum(
             t + self._decode_reserve + self._extra_reserve(r)
             for r in reqs
-            if self._exact_length(r) and (t := self._tokens_left(r)) > 0
+            if self.exact_length(r) and (t := self._tokens_left(r)) > 0
         )
 
     @cached_property
@@ -952,7 +949,7 @@ class PrefillAdder:
                 else self._admitted_decode_tokens(r)
             )
             for r in reqs
-            if not self._exact_length(r)
+            if not self.exact_length(r)
         )
 
     def _decoding_requests(self, reqs: List[Req]) -> List[DecodingRequest]:
@@ -973,7 +970,7 @@ class PrefillAdder:
                 if shares_prefixes
                 else 0
             )
-            tokens_left = self._tokens_left(r) if self._exact_length(r) else 0
+            tokens_left = self._tokens_left(r) if self.exact_length(r) else 0
             requests.append(
                 DecodingRequest(
                     tokens_left=tokens_left,

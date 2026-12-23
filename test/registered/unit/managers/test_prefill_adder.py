@@ -1003,6 +1003,26 @@ class TestPrefillAdder(CustomTestCase):
             self.assertIn(req, adder.can_run_list)
             lookup.assert_not_called()
 
+    def test_ignore_eos_block_skips_decode_projection(self):
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_token_allocator.available_size.return_value = 4096
+        adder = self.create_adder(block_tokens=16)
+        req = self.create_mock_req("block", priority=0, max_new_tokens=16)
+        req.sampling_params.ignore_eos = True
+        req.origin_input_ids = req.full_untruncated_fill_ids = [0] * 16
+        with patch.object(
+            prefill_admission, "get_decode_ahead", return_value=32
+        ) as lookup:
+            outcome = adder.add_one_req(
+                req,
+                has_chunked_req=False,
+                truncation_align_size=None,
+                block=BlockConstraint(width=16, input_tokens=16, output_tokens=16),
+            )
+        self.assertTrue(outcome.admitted)
+        lookup.assert_not_called()
+
     def test_last_decode_step_and_prefill_only_token_share_a_batch(self):
         self.mock_tree_cache.supports_prefix_sharing.return_value = False
         running = self.create_mock_req(
