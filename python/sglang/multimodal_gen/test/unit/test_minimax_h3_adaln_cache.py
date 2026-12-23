@@ -218,6 +218,79 @@ def test_slab_buffers_stay_out_of_state_dict(tmp_path):
     assert not any("params" in key or "plan" in key for key in cache.state_dict())
 
 
+def test_online_cache_loaded_under_inference_mode_can_rebuild(tmp_path):
+    """A cache loaded while inference mode is active stays rebuildable.
+
+    The warmup/offload path may call load() under an outer torch.inference_mode().
+    Its mutable slabs must still be regular tensors, or the first denoise loop
+    fails in prepare_adaln_plans() with "Inplace update to inference tensor
+    outside InferenceMode is not allowed".
+    """
+    weight_path = tmp_path / "model.safetensors"
+    _write_online_weights(weight_path, scale=1.0)
+    cache = MiniMaxH3AdalnCache(
+        _ARCH,
+        weight_files=[str(weight_path)],
+        max_plans=2,
+        max_plan_width=2,
+        host_cache_bytes=4 * _PAGE_BYTES,
+    )
+    with torch.inference_mode():
+        cache.load(torch.device("cpu"))
+
+    plans = [torch.tensor([1.0]), torch.tensor([2.0, 3.0])]
+    cache.build(plans, embed=_embed)
+    assert not cache.plan_timesteps.is_inference()
+    assert not cache.plan_lengths.is_inference()
+    assert not cache.block_params.is_inference()
+    assert not cache.final_params.is_inference()
+    assert cache.stats.built_plans == 2
+
+    reference = _online_cache(
+        tmp_path,
+        max_plans=2,
+        max_plan_width=2,
+        scale=1.0,
+    )
+    reference.build(plans, embed=_embed)
+    slots = cache.resolve_slots(plans)
+    reference_slots = reference.resolve_slots(plans)
+    for width, slot, reference_slot in zip((1, 2), slots, reference_slots):
+        got = cache.block_all(cache_plan_index=slot, num_timesteps=width)
+        want = reference.block_all(cache_plan_index=reference_slot, num_timesteps=width)
+        for got_layer, want_layer in zip(got, want):
+            for got_part, want_part in zip(got_layer, want_layer):
+                assert torch.equal(got_part, want_part)
+
+
+def test_sidecar_cache_loaded_under_inference_mode_can_invalidate(tmp_path):
+    """Sidecar slabs loaded under inference mode can still be reset later."""
+    cache_path = tmp_path / "adaln.safetensors"
+    plan_timesteps = torch.tensor([[0.0, 0.0], [1.0, 2.0]])
+    plan_lengths = torch.tensor([1, 2], dtype=torch.int64)
+    block_params = torch.zeros(2, 2, 2, _BLOCK_WIDTH, dtype=torch.bfloat16)
+    final_params = torch.zeros(2, 2, _FINAL_WIDTH, dtype=torch.bfloat16)
+    save_file(
+        {
+            "plan_timesteps": plan_timesteps,
+            "plan_lengths": plan_lengths,
+            "block_params": block_params,
+            "final_params": final_params,
+        },
+        cache_path,
+        metadata={"format_version": "2", "model_variant": "fl2va"},
+    )
+    cache = MiniMaxH3AdalnCache(_ARCH, path=str(cache_path), model_variant="fl2va")
+    with torch.inference_mode():
+        cache.load(torch.device("cpu"))
+
+    cache.invalidate()
+
+    assert not cache.plan_timesteps.is_inference()
+    assert not cache.plan_lengths.is_inference()
+    assert cache.plan_lengths.tolist() == [0, 0]
+
+
 def test_host_tier_swap_in_restores_evicted_plans_bit_exactly(tmp_path):
     """A GPU-evicted plan set must return from the host tier byte-identical,
     without another checkpoint pass."""

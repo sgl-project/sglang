@@ -633,6 +633,16 @@ class MiniMaxH3AdalnCache(nn.Module):
         self.rebuilds = 0
 
     def load(self, device: torch.device) -> None:
+        # build(), host-tier swaps and invalidate() mutate these slabs in place,
+        # usually outside inference mode. If load() runs while an outer
+        # inference_mode is active (e.g. the MiniMax-H3 warmup/offload path),
+        # zeros() and to(device) would create inference tensors and the first
+        # rebuild would raise "Inplace update to inference tensor outside
+        # InferenceMode". Materialize the mutable slabs as regular tensors.
+        with torch.inference_mode(False):
+            self._load(device)
+
+    def _load(self, device: torch.device) -> None:
         if self.path is None:
             self._allocate(device)
             if self.host_cache_bytes > 0:
