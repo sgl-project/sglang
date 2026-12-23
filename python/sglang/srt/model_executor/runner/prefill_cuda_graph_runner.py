@@ -170,6 +170,7 @@ from sglang.srt.model_executor.runner_utils.forward_batch import set_forward_bat
 from sglang.srt.model_executor.runner_utils.pool import (
     get_or_create_global_graph_capture_stream,
 )
+from sglang.srt.model_executor.runner_utils.pp_proxy import pack_mm_input_embeds
 from sglang.srt.model_executor.runner_utils.prefill_graph import (
     PrefillAttentionBreaks,
     captured_mha_companion_layers,
@@ -2789,7 +2790,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                     tail_batch,
                     **model_kwargs,
                 )
-                return self._relay_mm_input_embeds(output, tail_batch)
+                return pack_mm_input_embeds(output=output, batch=tail_batch)
         finally:
             self.layer_model.forward = original_layer_forward
 
@@ -2945,5 +2946,5 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                     raw_num_tokens,
                     **kwargs,
                 )
-            output = self._relay_mm_input_embeds(output, static_forward_batch)
+            output = pack_mm_input_embeds(output=output, batch=static_forward_batch)
             return self._finalize_execute_output(output)

@@ -2726,13 +2726,6 @@ class PPProxyTensors:
         # a string, and we will lose the information about the source file.
         self.tensors = tensors
 
-    def unpack_mm_input_embeds(self, batch: ForwardBatch) -> PPProxyTensors:
-        if "mm_input_embeds" not in self.tensors:
-            return self
-        tensors = self.tensors.copy()
-        batch.mm_input_embeds = tensors.pop("mm_input_embeds")
-        return PPProxyTensors(tensors)
-
     def __getitem__(self, key: Union[str, slice]):
         if isinstance(key, str):
             return self.tensors[key]
