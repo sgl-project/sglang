@@ -8,6 +8,7 @@ import os
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Optional, Tuple
 
+import msgspec
 import torch
 
 from sglang.srt.environ import envs
@@ -30,6 +31,12 @@ _BSQ_THRESHOLD_64 = 4096  # max_seqlen_k >= 4K  -> BSQ=64
 _BSQ_THRESHOLD_32 = 1024  # max_seqlen_k >= 1K  -> BSQ=32
 _BSQ_THRESHOLD_16 = 512  # max_seqlen_k >= 512 -> BSQ=16
 # BSQ<=64 is UB-safe for the prefill indexer (Q tile up to 8KB at BSQ=64).
+
+
+class VerifyMetadata(msgspec.Struct, frozen=True):
+    per_query_seq_lens: torch.Tensor
+    per_query_req: torch.Tensor
+    native_bt: Optional[torch.Tensor]
 
 
 def _native_indexer_enabled() -> bool:
@@ -109,7 +116,7 @@ class MiniMaxNPUSparseAttnBackend(MiniMaxSparseBaseBackend):
         self._extend_meta: Optional[SimpleNamespace] = None
         self._extend_meta_key: Optional[int] = None
         self._decode_seq_lens_i32_cg: dict[int, torch.Tensor] = {}
-        self._verify_meta_cg: dict[tuple, SimpleNamespace] = {}
+        self._verify_meta_cg: dict[tuple[int, int], VerifyMetadata] = {}
 
         # Prime the native sparse op probe before cuda-graph capture.
         from sgl_kernel_npu.operators.attention.flash_decode_bnsd_with_gqa_share_sparse import (
@@ -180,13 +187,13 @@ class MiniMaxNPUSparseAttnBackend(MiniMaxSparseBaseBackend):
 
     def _build_verify_metadata(
         self, forward_batch: ForwardBatch, ndt: int
-    ) -> SimpleNamespace:
+    ) -> VerifyMetadata:
         lengths, requests = self._verify_queries(forward_batch, ndt)
         native_bt = None
         if self._native_sparse_ok and _native_attn_enabled():
             max_blocks = (self._max_seqlen_k + self.page_size - 1) // self.page_size
             native_bt = self._build_native_block_table(requests, max_blocks)
-        return SimpleNamespace(
+        return VerifyMetadata(
             per_query_seq_lens=lengths,
             per_query_req=requests,
             native_bt=native_bt,
@@ -570,14 +577,7 @@ class MiniMaxNPUSparseAttnBackend(MiniMaxSparseBaseBackend):
         _native_main_kwargs = None
         if self._native_sparse_ok and _native_attn_enabled():
             try:
-                _bt = (
-                    vmeta.native_bt
-                    if (
-                        vmeta is not None
-                        and getattr(vmeta, "native_bt", None) is not None
-                    )
-                    else None
-                )
+                _bt = vmeta.native_bt if vmeta is not None else None
                 if _bt is None:
                     _bt = self._build_native_block_table(
                         per_query_req.long(), max_blocks
@@ -811,9 +811,7 @@ class MiniMaxNPUSparseAttnBackend(MiniMaxSparseBaseBackend):
 
         disable_index_value = idx_v_cache is None
 
-        from sgl_kernel_npu.operators.indexer import (
-            flash_prefill_bnsd_indexer,
-        )
+        from sgl_kernel_npu.operators.indexer import flash_prefill_bnsd_indexer
         from sgl_kernel_npu.operators.indexer import (
             flash_prefill_bnsd_with_topk_idx as _flash_prefill_score_topk,
         )
