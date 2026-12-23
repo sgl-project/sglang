@@ -1513,6 +1513,11 @@ class Envs:
     # Use FIAS V2 for DSpark MLA target verify and MHA draft paths. Graph
     # replay requires torch_npu's V2 handler to update actual_seq_kvlen.
     SGLANG_NPU_USE_FIAS_V2_BSND = EnvBool(False)
+    # Opt in to unquantized DeepSeek-V4 on Ascend 950, including paged
+    # SWA, compressed KV, and C4 index keys. Keep packed A5 KV by default.
+    SGLANG_ENABLE_DSV4_NPU_BF16 = EnvBoolWithAlias(
+        False, deprecated_name="SGLANG_DSV4_NPU_BF16"
+    )
     # BF16 wo_a: use F.linear for single-local-group decode (Flash TP8),
     # retaining the original weight layout. Opt-in for A/B.
     SGLANG_OPT_NPU_BF16_WO_A_GEMM = EnvBool(False)

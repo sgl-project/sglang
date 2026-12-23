@@ -267,6 +267,34 @@ class TestOutputRankHostCache(CustomTestCase):
             req_pool_idx=0, seqlen=5, req_to_token_pool=pool, start_len=1
         )
 
+    def test_prefill_graph_uses_padded_token_stride_on_second_rank(self):
+        from sglang.srt.layers.dp_attention import DpPaddingMode
+
+        cap = self._capturer(attn_tp_rank=0)
+        buf = cap.device_cache.buffer
+        buf[:4].fill_(9)
+        buf[4:8].fill_(17)
+        batch = SimpleNamespace(
+            global_num_tokens_cpu=[4, 4],
+            global_num_tokens_padded_cpu=[4, 4],
+            is_extend_in_batch=True,
+            can_run_dp_prefill_cuda_graph=True,
+            dp_padding_mode=DpPaddingMode.MAX_LEN,
+        )
+        with (
+            mock.patch.object(re_mod, "is_dp_attention_enabled", return_value=True),
+            mock.patch.object(
+                re_mod, "get_moe_a2a_backend", return_value=MoeA2ABackend("none")
+            ),
+            mock.patch("sglang.srt.layers.dp_attention.dp_slot_in", return_value=1),
+        ):
+            for decode_batch in (None, 1, 2):
+                local = cap._get_local_slice(batch, True, decode_batch)
+                self.assertEqual(local[:, 0, 0].tolist(), [17] * 4)
+            batch.is_extend_in_batch = False
+            batch.global_num_tokens_cpu = [1, 1]
+            self.assertEqual(cap._get_local_slice(batch, True, 2)[0, 0, 0].item(), 9)
+
     def test_only_output_rank_keeps_rows(self):
         """Only the rank that sends outputs to the detokenizer keeps routed
         experts; every other rank kept a device buffer and pinned a host copy

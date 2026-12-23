@@ -206,6 +206,16 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
         # Gathered rows start at buffer offset zero on every DP rank.
         if is_dp_attention_enabled() and not _is_scattered_a2a_backend():
             # GPU->CPU sync would break overlap; operate on CPU directly.
+            # The runner supplies the decode bucket, which may be stale or
+            # absent on a prefill replay. DP prefill MAX_LEN already records
+            # the common captured token width on the batch itself.
+            if (
+                can_run_graph
+                and forward_batch.is_extend_in_batch
+                and forward_batch.can_run_dp_prefill_cuda_graph
+                and forward_batch.dp_padding_mode.is_max_len()
+            ):
+                cuda_graph_batch = forward_batch.global_num_tokens_padded_cpu[0]
             local_start_pos, local_num_tokens = get_dp_local_slice_cpu(
                 forward_batch, can_run_graph, cuda_graph_batch
             )

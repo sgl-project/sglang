@@ -3047,6 +3047,7 @@ class DeepseekV4AscendAttnBackend(
     LowRatioCompressAscendBackendMixin,
 ):
     supports_prefill_cuda_graph_max_context_size = True
+    _uses_v4_kernel_metadata = True
 
     _DSV4_CP_LOCAL_FIELDS = (
         "actual_seq_lengths_q",
@@ -3660,6 +3661,9 @@ class DeepseekV4AscendAttnBackend(
                     device=device,
                 )
 
+        if not self._uses_v4_kernel_metadata:
+            return
+
         # Sizes come from the V4 kernels' ABI rather than from probing synthetic
         # inputs. c1a/c4a/c128a/li_quant serve the V4 kernels; V4.1 sizes its own
         # buffers through the ds41 probes.
@@ -3810,7 +3814,12 @@ class DeepseekV4AscendAttnBackend(
         )
 
         metadata.swa_page_table = self.graph_metadata["swa_page_table"][:bs, :]
-        metadata.swa_loc = torch.zeros(n_tok, dtype=torch.int64, device=device)
+        metadata.swa_loc = torch.full(
+            (n_tok,),
+            0 if self._uses_v4_kernel_metadata else -1,
+            dtype=torch.int64,
+            device=device,
+        )
         metadata.dsv4_max_input_capacity = tokens_per_req
         # C2 addresses a bank per request; C4/C128 use explicit token locations.
         metadata.dsv4_cycle_state_block_table = (
@@ -3879,18 +3888,19 @@ class DeepseekV4AscendAttnBackend(
             metadata.positions_cmp_padding_c128 = torch.zeros(
                 c128_pad, dtype=torch.int64, device=device
             )
-            # c1a/c4a/c128a/li_quant are the V4 kernels' metadata buffers only.
-            metadata.kernel_metadata.update(
-                {
-                    "c1a_metadata": self.graph_metadata["kernel_metadata_c1a"],
-                    "c4a_metadata": self.graph_metadata["kernel_metadata_c4a"],
-                    "c128a_metadata": self.graph_metadata["kernel_metadata_c128a"],
-                    "li_quant_metadata": self.graph_metadata[
-                        "kernel_metadata_li_quant"
-                    ],
-                }
-            )
-            metadata.c4_topk_indices = self.graph_metadata["c4_topk_indices"][:T, :]
+            if self._uses_v4_kernel_metadata:
+                # c1a/c4a/c128a/li_quant are the V4 kernels' metadata buffers only.
+                metadata.kernel_metadata.update(
+                    {
+                        "c1a_metadata": self.graph_metadata["kernel_metadata_c1a"],
+                        "c4a_metadata": self.graph_metadata["kernel_metadata_c4a"],
+                        "c128a_metadata": self.graph_metadata["kernel_metadata_c128a"],
+                        "li_quant_metadata": self.graph_metadata[
+                            "kernel_metadata_li_quant"
+                        ],
+                    }
+                )
+                metadata.c4_topk_indices = self.graph_metadata["c4_topk_indices"][:T, :]
         elif self.is_draft_worker:
             # Draft worker decode graphs run the SWA kernels only; c1a is the
             # one dispatch table they read. Replay refreshes it in place via
@@ -5693,3 +5703,15 @@ class DeepseekV4AscendMultiStepDraftBackend:
                 forward_batch.out_cache_loc_dsv4 = old_bundle
 
         self.common_template(forward_batch, call_fn)
+
+
+def create_npu_dsv4_backend(runner):
+    from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import uses_full_bf16
+
+    if not uses_full_bf16(runner.model_config.hf_config):
+        return DeepseekV4AscendAttnBackend(runner)
+    from sglang.srt.hardware_backend.npu.attention.dsv4_bf16_backend import (
+        BF16AscendAttnBackend,
+    )
+
+    return BF16AscendAttnBackend(runner)

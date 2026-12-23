@@ -5159,6 +5159,7 @@ class DeepseekV4ForCausalLM(
         "image_end",
         "image_newline",
     )
+    _npu_weight_filter = None
 
     @classmethod
     def get_hf_to_sglang_mapper(cls, config) -> Optional[WeightsMapper]:
@@ -5175,6 +5176,12 @@ class DeepseekV4ForCausalLM(
         prefix: str = "",
     ) -> None:
         super().__init__()
+        if _is_npu:
+            from sglang.srt.hardware_backend.npu.dsv4.bf16_weights import (
+                init_npu_weight_filter,
+            )
+
+            self._npu_weight_filter = init_npu_weight_filter(self, config)
         # DeepseekV4 enables, by default, the CK w8a8-block GEMM (MLA proj) and the
         # batched/contiguous-load rope kernels (faster on gfx95; .
         # Module-level toggles default OFF; flipped True here for DSV4
@@ -5807,12 +5814,16 @@ class DeepseekV4ForCausalLM(
         # Must mirror MQALayer.__init__'s `quantize_wo_a`: dequantizing wo_a here
         # while the layer allocated an FP8 parameter (or vice versa) fails the
         # weight loader's dtype check.
-        if not (self.wo_a_fp8 or self.use_npu_arch35_mxfp8_wo_a):
+        if self._npu_weight_filter is None and not (
+            self.wo_a_fp8 or self.use_npu_arch35_mxfp8_wo_a
+        ):
             weights = _prepare_deepseek_v4_weights(
                 weights,
                 self.quant_config,
                 mxfp_checkpoint=_is_mxfp_checkpoint(self.config),
             )
+        elif self._npu_weight_filter is not None:
+            weights = self._npu_weight_filter(weights, is_nextn=is_nextn)
 
         stacked_params_mapping = DEEPSEEK_V4_STACKED_PARAMS_MAPPING
 

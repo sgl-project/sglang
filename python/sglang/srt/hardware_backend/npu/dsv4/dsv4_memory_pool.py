@@ -560,7 +560,8 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             kernel_page_size = self.c128_page_size
         else:
             kernel_page_size = global_page_size
-        return NPUDeepSeekV4SingleKVPool(
+        pool_cls = getattr(type(self), "_v4_kv_pool_cls", NPUDeepSeekV4SingleKVPool)
+        return pool_cls(
             *pool_args,
             layout=kv_layout,
             kernel_page_size=kernel_page_size,
@@ -673,7 +674,8 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             pool.index_k_rne = pool.use_fp4_indexer
             return pool
         # Indexer shares C4 addresses and therefore uses the same native page.
-        return NPUDeepSeekV4IndexerPool(
+        pool_cls = getattr(type(self), "_v4_indexer_pool_cls", NPUDeepSeekV4IndexerPool)
+        return pool_cls(
             size,
             page_size,
             dtype,
@@ -1152,3 +1154,12 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         item = self.layer_mapping[layer_id]
         indexer_pool = self._indexer_pool(item.compress_ratio)
         return indexer_pool.get_index_scale(item.compress_layer_id)
+
+
+def get_dsv4_pool_cls(model_config):
+    layout = NPUDSV4KVLayout.for_v4(is_npu_arch35(), model_config.hf_config)
+    if layout is not NPUDSV4KVLayout.V4_FULL_BF16:
+        return DSV4NPUTokenToKVPool
+    from sglang.srt.hardware_backend.npu.dsv4.bf16_pool import BF16TokenToKVPool
+
+    return BF16TokenToKVPool
