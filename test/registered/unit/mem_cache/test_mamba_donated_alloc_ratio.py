@@ -12,6 +12,7 @@ eviction -- which is why the peak, not the decode steady state, sets the floor.
 
 import unittest
 from array import array
+from contextlib import nullcontext
 from types import MethodType, SimpleNamespace
 from unittest.mock import PropertyMock, patch
 
@@ -631,7 +632,9 @@ class TestExtraMambaCacheSizing(CustomTestCase):
             attn_dp_size=dp_size,
             pp_size=pp_size,
             model_config=SimpleNamespace(num_hidden_layers=4),
-            _calculate_mamba_ratio=lambda: 2,
+            _calculate_mamba_ratio=lambda: (
+                1 if schedule.get("disable_radix_cache") else 2
+            ),
             _linear_lossless_verify_enabled=lambda: tuple_bytes_per_req is not None,
             hybrid_gdn_config=object() if gdn else None,
             hybrid_kda_config=None,
@@ -654,9 +657,13 @@ class TestExtraMambaCacheSizing(CustomTestCase):
         # The tuple verify's per-request scratch, as memory_pool prices it.
         with (
             rc.get_context().override_server_args(**args),
-            patch(
-                "sglang.srt.mem_cache.kv_cache_configurator.spec_intermediate_bytes_per_req",
-                return_value=tuple_bytes_per_req,
+            (
+                patch(
+                    "sglang.srt.mem_cache.kv_cache_configurator.spec_intermediate_bytes_per_req",
+                    return_value=tuple_bytes_per_req,
+                )
+                if tuple_bytes_per_req is not None
+                else nullcontext()
             ),
             patch(
                 "sglang.srt.mem_cache.kv_cache_configurator.pp_spec_stable_rows_enabled",
@@ -888,6 +895,12 @@ class TestExtraMambaCacheSizing(CustomTestCase):
                 row = 2 * mib + columns * (mib // 4)
                 self.assertEqual(left, (120 - 9 * 4) * mib - 5 * row)
 
+        # DP halves the limits. PP halves the bytes per slot and per row.
+        self.assertEqual(
+            self._gdn_size(requests=16, dp_size=2, pp_size=2, max_mamba_cache_size=16),
+            (8, 120 * mib - 9 * 2 * mib - 5 * 3 * mib // 2),
+        )
+
     def test_gdn_replay_auto_capacity(self):
         # At 18 MiB exactly one request fits (3*4 + 2*3). Charging all
         # five ring rows up front would give K=1 and no usable request.
@@ -904,6 +917,40 @@ class TestExtraMambaCacheSizing(CustomTestCase):
             self.assertEqual(
                 self._gdn_size(total_mib=total), (best, (total - costs[best]) * mib)
             )
+
+    def test_gdn_replay_request_sized_pool(self):
+        # With radix disabled, one state slot backs each request. Both pools
+        # have a padding row, even when the configured limit spans DP workers.
+        self.assertEqual(
+            self._gdn_size(requests=8, dp_size=2, disable_radix_cache=True),
+            (4, (120 - 5 * (4 + 3)) << 20),
+        )
+
+    def test_gdn_replay_post_capture(self):
+        # State slots are only VA reservations. The ring and conv windows
+        # already occupy 3 MiB per request row, including the padding row.
+        mib = 1 << 20
+        for requests, dp, slots, rows in (
+            (4, 1, 25, 5),
+            (8, 2, 25, 5),
+            (48, 1, 20, 11),  # State capacity limits the request count.
+        ):
+            with self.subTest(requests=requests, dp=dp):
+                self.assertEqual(
+                    self._gdn_size(post_capture=True, requests=requests, dp_size=dp),
+                    (slots, (120 - rows * 3) * mib),
+                )
+        # Other request-indexed state still uses its own fixed charge.
+        self.assertEqual(
+            self._gdn_size(post_capture=True, row_bytes=mib), (24, 100 * mib)
+        )
+
+    def test_gdn_replay_post_capture_first_request(self):
+        # One request needs three state slots and two replay rows with padding.
+        mib = 1 << 20
+        self.assertEqual(self._gdn_size(post_capture=True, total_mib=18), (2, 12 * mib))
+        with self.assertRaisesRegex(RuntimeError, "Not enough GPU memory"):
+            self._gdn_size(post_capture=True, total_mib=18 - 1 / mib)
 
     def test_gdn_replay_pd_keeps_preallocated_ring_rows(self):
         # The decode pool retains its own pre-allocation policy.

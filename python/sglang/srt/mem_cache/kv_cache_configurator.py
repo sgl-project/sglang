@@ -93,7 +93,6 @@ from sglang.srt.mem_cache.memory_pool import (
     ReqToTokenPool,
     UnlimitedOCRV2KVPool,
     get_minimax_sparse_index_dtype,
-    spec_conv_window_bytes_per_req,
     spec_intermediate_bytes_per_req,
 )
 from sglang.srt.mem_cache.page_interleave import (
@@ -259,20 +258,33 @@ _KV_POOL_BASE_FOR_KIND: dict[str, type] = {
 }
 
 
-def _fit_gdn_replay_slots(
-    budget_bytes: int, slot_bytes: int, row_bytes: int, max_reqs: int, ratio: int
-) -> int:
-    """Largest K fitting K+1 states and min(max_reqs, K//ratio)+1 replay rows."""
-    free = budget_bytes - slot_bytes - row_bytes  # both padding rows
-    group_bytes = ratio * slot_bytes + row_bytes
-    if free < group_bytes:
-        return 0  # no complete request
-    reqs = min(max_reqs, free // group_bytes)
-    slots = (free - reqs * row_bytes) // slot_bytes
-    # Before saturation, reaching the next group would require one more row.
-    if reqs < max_reqs:
-        slots = min(slots, (reqs + 1) * ratio - 1)
-    return slots
+class _GDNReplayBudget(msgspec.Struct, frozen=True, kw_only=True):
+    """Request-indexed ring and rollback windows for the non-PD hybrid pool."""
+
+    row_bytes: int
+    max_reqs: int
+    ratio: int
+
+    def scratch_bytes(self, slots: int) -> int:
+        # Match resolve_max_num_reqs before the final token cap is known.
+        return (min(self.max_reqs, slots // self.ratio) + 1) * self.row_bytes
+
+    def fit_slots(self, budget_bytes: int, slot_bytes: int) -> int:
+        """Largest K fitting K+1 states and the corresponding scratch rows."""
+        free = budget_bytes - slot_bytes - self.row_bytes  # both padding rows
+        group_bytes = self.ratio * slot_bytes + self.row_bytes
+        if free < group_bytes:
+            raise RuntimeError(
+                "Not enough GPU memory for one GDN ReplaySSM request including "
+                f"padding: need {group_bytes + slot_bytes + self.row_bytes} bytes, "
+                f"have {budget_bytes} bytes."
+            )
+        reqs = min(self.max_reqs, free // group_bytes)
+        slots = (free - reqs * self.row_bytes) // slot_bytes
+        # Before saturation, reaching the next group would require one more row.
+        if reqs < self.max_reqs:
+            slots = min(slots, (reqs + 1) * self.ratio - 1)
+        return slots
 
 
 def replayssm_ring_memory_charge(
@@ -4495,7 +4507,7 @@ class KVCacheConfigurator:
             )
             else 0
         )
-        gdn_row_bytes = 0
+        gdn_replay = None
         if (
             has_spec_dec
             and request_scoped
@@ -4504,18 +4516,20 @@ class KVCacheConfigurator:
             and disagg.disaggregation_mode == "null"
             and not disagg.enable_pd_role_switch
         ):
-            # The plain hybrid pool uses the resolved request count. The
-            # token cap is not available yet, so use the state-limited bound.
-            conv_bytes = spec_conv_window_bytes_per_req(
+            conv_bytes = spec_intermediate_bytes_per_req(
                 config.mamba2_cache_params,
                 max_speculative_num_draft_tokens(),
                 speculative_eagle_topk=get_spec().speculative_eagle_topk,
+                allocate_intermediate_ssm=False,
             )
-            gdn_row_bytes = replayssm_ring_per_req + int(conv_bytes * pp_layer_scale)
-            gdn_max_reqs = max(
-                1, get_schedule().max_running_requests // self.attn_dp_size
+            gdn_replay = _GDNReplayBudget(
+                row_bytes=replayssm_ring_per_req + int(conv_bytes * pp_layer_scale),
+                max_reqs=max(
+                    1, get_schedule().max_running_requests // self.attn_dp_size
+                ),
+                ratio=self._calculate_mamba_ratio(),
             )
-            gdn_ratio = self._calculate_mamba_ratio()
+            # Charge scratch in the branch that determines the slot count.
             replayssm_fixed_bytes = replayssm_ring_per_slot = 0
         else:
             replayssm_fixed_bytes, replayssm_ring_per_slot = (
@@ -4600,6 +4614,10 @@ class KVCacheConfigurator:
                     pp_layer_scale,
                 )
                 total_rest_memory = total_rest_memory - (intermediate_size / (1 << 30))
+            elif gdn_replay is not None:
+                fixed_state_bytes += gdn_replay.scratch_bytes(
+                    get_schedule().max_mamba_cache_size
+                )
         elif (
             get_memory().disable_radix_cache or get_exec().mamba.decode_state_free_radix
         ) and get_schedule().max_running_requests is not None:
@@ -4618,15 +4636,22 @@ class KVCacheConfigurator:
                     pp_layer_scale,
                 )
                 total_rest_memory = total_rest_memory - (intermediate_size / (1 << 30))
+            elif gdn_replay is not None:
+                fixed_state_bytes += gdn_replay.scratch_bytes(
+                    get_schedule().max_mamba_cache_size
+                )
         elif self.post_capture_mamba_active:
             # Sized with the KV pool after capture (kv_pool_runtime): reserve VA
             # for as many slots as the whole budget could hold and back none now.
             per_slot = stage_per_req + extra_per_slot
-            reserved_slots = max(
-                1,
-                int((total_rest_memory * (1 << 30) - fixed_state_bytes) // per_slot)
-                - 1,
-            )
+            available = int(total_rest_memory * (1 << 30)) - fixed_state_bytes
+            if gdn_replay is not None:
+                # Only persistent slots are backed after capture. Both scratch
+                # buffers already exist when the free memory is measured again.
+                reserved_slots = gdn_replay.fit_slots(available, per_slot)
+                fixed_state_bytes += gdn_replay.scratch_bytes(reserved_slots)
+            else:
+                reserved_slots = max(1, available // per_slot - 1)
             get_context().override(
                 "mamba_pool.post_capture_reservation",
                 max_mamba_cache_size=reserved_slots,
@@ -4719,14 +4744,11 @@ class KVCacheConfigurator:
                 total_rest_memory = total_rest_memory - (intermediate_size / (1 << 30))
             else:
                 per_slot = per_req + extra_per_slot
-                if gdn_row_bytes:
-                    slots = _fit_gdn_replay_slots(
-                        int(mamba_budget_bytes) - fixed_state_bytes,
-                        per_slot,
-                        gdn_row_bytes,
-                        gdn_max_reqs,
-                        gdn_ratio,
+                if gdn_replay is not None:
+                    slots = gdn_replay.fit_slots(
+                        int(mamba_budget_bytes) - fixed_state_bytes, per_slot
                     )
+                    fixed_state_bytes += gdn_replay.scratch_bytes(slots)
                 else:
                     slots = int(
                         (mamba_budget_bytes - fixed_state_bytes - per_slot) // per_slot
@@ -4758,9 +4780,6 @@ class KVCacheConfigurator:
         # K // ratio) so the charge covers the raise without treating K itself
         # as the request count, which would overcharge whenever num_reqs < K.
         main_slots = get_schedule().max_mamba_cache_size
-        if gdn_row_bytes:
-            replay_reqs = min(gdn_max_reqs, main_slots // gdn_ratio)
-            fixed_state_bytes += (replay_reqs + 1) * gdn_row_bytes
         if is_pd_decode:
             decode_req_bound = main_slots // self._calculate_mamba_ratio()
             if get_schedule().max_running_requests is not None:
