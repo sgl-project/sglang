@@ -2528,6 +2528,103 @@ class TestPrefillAdder(CustomTestCase):
                     never_fits,
                 )
 
+    def test_pp_sibling_collection_and_mode_guards(self):
+        from sglang.srt.disaggregation.mode import DisaggregationMode
+        from sglang.srt.managers.scheduler import Scheduler
+
+        def request(rid):
+            req = self.create_mock_req(rid, priority=0, max_new_tokens=10)
+            req.is_prefill_only = False
+            req.is_retracted = False
+            return req
+
+        current, chunk, done, prefill, zero, retracted = map(request, range(6))
+        done.finished.return_value = True
+        retracted.is_retracted = True
+        prefill.is_prefill_only = True
+        zero.sampling_params.max_new_tokens = 0
+        # Distinct objects can have the same request ID.
+        decoding, launched, sibling = map(request, ("r", "r", "s"))
+        batch = self.create_running_batch([current])
+        scheduler = SimpleNamespace(
+            running_reqs=[current, decoding, done],
+            prefill_launched_reqs=[launched, prefill, zero],
+            chunked_reqs=[chunk],
+            running_mbs=[batch, self.create_running_batch([decoding, retracted])],
+            mbs=[None, self.create_running_batch([launched, chunk, sibling])],
+        )
+        scheduler._get_all_pp_reqs = lambda: Scheduler._get_all_pp_reqs(scheduler)
+        with patch("sglang.srt.managers.scheduler.get_parallel") as parallel:
+            for size, mode, expected in (
+                (2, DisaggregationMode.NULL, [decoding, launched, sibling]),
+                (1, DisaggregationMode.NULL, []),
+                (2, DisaggregationMode.PREFILL, []),
+                (2, DisaggregationMode.DECODE, []),
+            ):
+                with self.subTest(size=size, mode=mode):
+                    parallel.return_value.pp_size = size
+                    scheduler.disaggregation_mode = mode
+                    self.assertEqual(
+                        Scheduler._get_pp_sibling_running_reqs(scheduler, batch),
+                        expected,
+                    )
+
+    def test_pp_sibling_microbatch_prevents_oversubscription_and_admits_after_release(
+        self,
+    ):
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_tree_cache.buffer_pipeline = MagicMock()
+        running, candidate = [
+            self._create_delayer_req(2048, rid=rid, max_new_tokens=3072)
+            for rid in ("slot0", "slot1")
+        ]
+        for req in (running, candidate):
+            req.origin_input_ids = req.full_untruncated_fill_ids
+            req.sampling_params.ignore_eos = True
+
+        # The sibling's prompt is allocated. Its decode and the new request
+        # need 3072 + 2048 + 3072 more rows, exceeding the 6144 free rows.
+        self.mock_token_allocator.available_size.return_value = 8192 - 2048
+        batch = ScheduleBatch(reqs=[])
+        adder = self.create_adder(
+            batch, other_running_reqs=[running], new_token_ratio=0.7
+        )
+        self.assertEqual(adder.rem_total_tokens, 6144 - 3072)
+        self.assertIs(_add_req(adder, candidate), AddReqResult.NO_TOKEN)
+        self.assertEqual(adder.can_run_list, [])
+        self.assertTrue(adder.batch_is_full_after_no_token(candidate))
+        self.mock_tree_cache.buffer_pipeline.defer_staged_admission.assert_not_called()
+
+        running.finished.return_value = True
+        self.mock_token_allocator.available_size.return_value = 8192
+        retry = self.create_adder(
+            batch, other_running_reqs=[running], new_token_ratio=0.7
+        )
+        self.assertFalse(retry.batch_is_full_after_no_token(candidate))
+        self.assertIs(_add_req(retry, candidate), AddReqResult.CONTINUE)
+        self.assertEqual(retry.can_run_list, [candidate])
+
+    def test_pp_sibling_ratio_budget_and_dedup_with_current_batch(self):
+        current = self.create_mock_req("current", priority=0, max_new_tokens=100)
+        sibling = self.create_mock_req(
+            "sibling", priority=0, max_new_tokens=1000, output_len=400
+        )
+        self.mock_token_allocator.available_size.return_value = 4000
+        with patch.object(
+            PrefillBudget, "reserve_running_windows", autospec=True
+        ) as reserve:
+            adder = self.create_adder(
+                self.create_running_batch([current]),
+                new_token_ratio=0.5,
+                other_running_reqs=[current, sibling, sibling],
+            )
+        self.assertEqual(adder.rem_total_tokens, 4000 - 50 - 300)
+        self.assertEqual(adder._running_reqs(), [current, sibling])
+        reserve.assert_called_once_with(
+            adder.memory_budget, [current, sibling], max_new_tokens=[50, 300]
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

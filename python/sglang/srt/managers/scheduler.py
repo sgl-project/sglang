@@ -5851,6 +5851,7 @@ class Scheduler(
             waiting_queue_len=len(self.waiting_queue),
             prefill_tile_block_m=prefill_tile_block_m,
             kv_awaiting_transfer=bool(self.disagg_prefill_transfer_queue),
+            other_running_reqs=self._get_pp_sibling_running_reqs(running_batch),
         )
 
     def _prefill_running_loras(
@@ -6281,6 +6282,35 @@ class Scheduler(
             for req in batch.reqs
             if not req.finished()
         ]
+
+    def _get_pp_sibling_running_reqs(self, running_batch: ScheduleBatch) -> List[Req]:
+        """Other live PP requests sharing this pool, excluding continuing chunks."""
+        if (
+            get_parallel().pp_size <= 1
+            or self.disaggregation_mode != DisaggregationMode.NULL
+        ):
+            return []
+        # chunked_req is the first entry in chunked_reqs. Its remaining
+        # prefill and decode are budgeted separately by the continuation.
+        seen = {id(req) for req in running_batch.reqs}
+        seen.update(id(req) for req in self.chunked_reqs)
+        siblings = []
+        for req in (
+            *self.running_reqs,
+            *self.prefill_launched_reqs,
+            *self._get_all_pp_reqs(),
+        ):
+            if (
+                id(req) in seen
+                or req.finished()
+                or req.is_retracted
+                or req.is_prefill_only
+                or req.sampling_params.max_new_tokens == 0
+            ):
+                continue
+            seen.add(id(req))
+            siblings.append(req)
+        return siblings
 
     def request_lists(self) -> Dict[ListKind, ReqList]:
         """The lists that hold the live requests, by kind. A request is in at
