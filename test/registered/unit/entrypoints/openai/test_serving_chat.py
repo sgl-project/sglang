@@ -52,6 +52,7 @@ from sglang.srt.entrypoints.openai.protocol import (
 )
 from sglang.srt.entrypoints.openai.serving_chat import (
     OpenAIServingChat,
+    _incomplete_streamed_call_indices,
     normalize_tool_content,
 )
 from sglang.srt.entrypoints.openai.sse_utils import build_sse_content
@@ -3186,6 +3187,33 @@ class ServingChatTestCase(CustomTestCase):
             created=0,
         )
         self.assertIsNone(result)
+
+    def test_dropped_incomplete_call_keeps_the_tool_calls_finish_reason(self):
+        """A stop string inside a second call that parallel_tool_calls=False
+        dropped must not turn the finish reason of the complete first call into
+        "stop"; without the drop the client did get an incomplete call."""
+        tools = [Tool(type="function", function=Function(name="get_weather"))]
+
+        def call(index, city):
+            return (
+                f'<|open|>call tool="get_weather" index="{index}"<|sep|>'
+                f'<|open|>argument key="city" type="string"<|sep|>{city}'
+            )
+
+        text = (
+            "<|open|>tools<|sep|>"
+            + call(1, "Hanoi")
+            + "<|close|>argument<|sep|><|close|>call<|sep|>"
+            + call(2, "Tok")
+        )
+        for parallel, incomplete in ((False, set()), (True, {1})):
+            with self.subTest(parallel_tool_calls=parallel):
+                parser = FunctionCallParser(
+                    tools, "kimi_k3", parallel_tool_calls=parallel
+                )
+                parser.parse_stream_chunk(text)
+                self.assertEqual(parser.detector.incomplete_tool_call_indices, {1})
+                self.assertEqual(_incomplete_streamed_call_indices(parser), incomplete)
 
     def test_parallel_tool_calls_false_reaches_tool_call_parser(self):
         """parallel_tool_calls=False must reach the FunctionCallParser built for

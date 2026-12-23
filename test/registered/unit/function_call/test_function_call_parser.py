@@ -1,5 +1,6 @@
 import functools
 import json
+import re
 import unittest
 import warnings
 from unittest.mock import patch
@@ -6006,6 +6007,98 @@ class TestParallelToolCallsFalse(unittest.TestCase):
 
     def test_stream_default_keeps_all_calls(self):
         self.assertEqual(sorted(self._stream(parallel_tool_calls=True)), [0, 1])
+
+    def _streamed_calls(self, parser_name, text):
+        """(index, name, arguments) per opened call, as a client collects them.
+        Special tokens arrive whole, as the detokenizer emits them."""
+        parser = FunctionCallParser(self.tools, parser_name, parallel_tool_calls=False)
+        items = []
+        for chunk in re.findall(r"</?[|｜][^>]*>|[^<]{1,4}|<", text):
+            items += parser.parse_stream_chunk(chunk)[1]
+        items += parser.parse_stream_end()[1]
+        calls = []
+        for item in items:
+            if item.name is not None:
+                calls.append([item.tool_index, item.name, ""])
+            self.assertEqual(item.tool_index, calls[-1][0])
+            calls[-1][2] += item.parameters
+        return [(index, name, json.loads(args)) for index, name, args in calls]
+
+    def test_stream_drops_a_second_call_that_reuses_the_index(self):
+        """pythonic numbers the calls of every bracketed list from 0, so a second
+        list opens another call at the kept call's index."""
+        text = '[get_weather(city="Hanoi")]\n[get_weather(city="Tokyo")]'
+        self.assertEqual(
+            self._streamed_calls("pythonic", text),
+            [(0, "get_weather", {"city": "Hanoi"})],
+        )
+
+    @staticmethod
+    def _deepseekv3_call(name, city):
+        return (
+            f"<｜tool▁call▁begin｜>function<｜tool▁sep｜>{name}\n```json\n"
+            f'{{"city": "{city}"}}\n```<｜tool▁call▁end｜>'
+        )
+
+    @staticmethod
+    def _deepseekv32_call(name, city):
+        return (
+            f'<｜DSML｜invoke name="{name}">\n'
+            f'<｜DSML｜parameter name="city" string="true">{city}</｜DSML｜parameter>\n'
+            "</｜DSML｜invoke>\n"
+        )
+
+    def test_stream_skips_an_undeclared_call_like_non_stream(self):
+        """These detectors stream a call to an undeclared tool that their
+        non-streaming parse drops; it must not take the single call's place."""
+        v3 = self._deepseekv3_call
+        v32 = self._deepseekv32_call
+        cases = {
+            "deepseekv3": "<｜tool▁calls▁begin｜>"
+            + v3("nope", "Hue")
+            + "\n"
+            + v3("get_weather", "Hanoi")
+            + "<｜tool▁calls▁end｜>",
+            "deepseekv32": "<｜DSML｜function_calls>\n"
+            + v32("nope", "Hue")
+            + v32("get_weather", "Hanoi")
+            + "</｜DSML｜function_calls>",
+        }
+        for name, text in cases.items():
+            with self.subTest(parser=name):
+                parser = FunctionCallParser(self.tools, name, parallel_tool_calls=False)
+                _, calls = parser.parse_non_stream(text)
+                self.assertEqual(
+                    [(c.name, json.loads(c.parameters)) for c in calls],
+                    [("get_weather", {"city": "Hanoi"})],
+                )
+                self.assertEqual(
+                    self._streamed_calls(name, text),
+                    [(0, "get_weather", {"city": "Hanoi"})],
+                )
+
+    def test_stream_keeps_an_undeclared_call_that_non_stream_returns(self):
+        """kimi_k2 returns undeclared calls in both modes, so the first one is
+        the call to keep."""
+
+        def call(name, city, index):
+            return (
+                f"<|tool_call_begin|>functions.{name}:{index}"
+                f'<|tool_call_argument_begin|>{{"city": "{city}"}}<|tool_call_end|>'
+            )
+
+        text = (
+            "<|tool_calls_section_begin|>"
+            + call("nope", "Hue", 0)
+            + call("get_weather", "Hanoi", 1)
+            + "<|tool_calls_section_end|>"
+        )
+        parser = FunctionCallParser(self.tools, "kimi_k2", parallel_tool_calls=False)
+        _, calls = parser.parse_non_stream(text)
+        self.assertEqual([c.name for c in calls], ["nope"])
+        self.assertEqual(
+            self._streamed_calls("kimi_k2", text), [(0, "nope", {"city": "Hue"})]
+        )
 
 
 if __name__ == "__main__":

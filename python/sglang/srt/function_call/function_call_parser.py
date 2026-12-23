@@ -169,6 +169,19 @@ class _KimiAnswerFramingTrimmer:
         return text
 
 
+# These return a call to an undeclared tool from detect_and_parse whatever
+# SGLANG_FORWARD_UNKNOWN_TOOLS says; the other detectors drop it.
+_UNDECLARED_CALL_DETECTORS = (
+    Gemma4Detector,
+    GraniteToolCallDetector,
+    InklingDetector,
+    KimiK2Detector,
+    KimiK3Detector,
+    Qwen3CoderDetector,
+    Qwen4Detector,
+)
+
+
 class FunctionCallParser:
     """
     Parser for function/tool calls in model outputs.
@@ -257,7 +270,10 @@ class FunctionCallParser:
         # tool_choice and strict tools; plain auto output is unconstrained, so
         # parallel_tool_calls=False is also enforced on the parsed result.
         self.parallel_tool_calls = parallel_tool_calls
-        self._single_call_index: Optional[int] = None
+        # Detector index of the one call kept, and whether the items now
+        # streaming belong to it.
+        self._kept_call_index: Optional[int] = None
+        self._in_kept_call = False
         detector_class = self.ToolCallParserEnum.get(tool_call_parser)
         if detector_class:
             kwargs = {}
@@ -287,6 +303,18 @@ class FunctionCallParser:
             tool_choice = ToolChoice(function={"name": tool_choice["name"]})
         self._required_tool_parser = detector.get_required_tool_parser(tool_choice)
         self.detector = self._required_tool_parser or detector
+        # Several detectors stream a call to an undeclared tool that their
+        # detect_and_parse drops. None: any name may be kept.
+        self._keepable_names: Optional[frozenset[str]] = None
+        if (
+            tools
+            and not parallel_tool_calls
+            and not isinstance(self.detector, _UNDECLARED_CALL_DETECTORS)
+            and not envs.SGLANG_FORWARD_UNKNOWN_TOOLS.get()
+        ):
+            self._keepable_names = frozenset(
+                tool.function.name for tool in tools if tool.function.name
+            )
 
     def owns_tool_format(self) -> bool:
         return (
@@ -462,6 +490,8 @@ class FunctionCallParser:
                 self.raise_for_unparsed_call(
                     finish_reason, stop_token_ids=stop_token_ids
                 )
+        if self.parallel_tool_calls:
+            return [(result.normal_text, result.calls) for result in results]
         return [
             (result.normal_text, self._keep_first_call(result.calls))
             for result in results
@@ -489,20 +519,33 @@ class FunctionCallParser:
         return normal_text, calls
 
     def _keep_first_call(self, calls: list[ToolCallItem]) -> list[ToolCallItem]:
-        """Streaming items of one call share a tool_index; keep only the first."""
-        if self.parallel_tool_calls or not calls:
-            return calls
-        if self._single_call_index is None:
-            self._single_call_index = calls[0].tool_index
-        return [c for c in calls if c.tool_index == self._single_call_index]
+        """The items of the first call that may be kept, sent as call 0.
 
-    def drops_tool_call(self, tool_index: int) -> bool:
-        """Whether parallel_tool_calls=False drops the call at tool_index."""
-        return (
-            not self.parallel_tool_calls
-            and self._single_call_index is not None
-            and tool_index != self._single_call_index
-        )
+        A name opens a call and its argument deltas follow without one. The
+        index cannot tell calls apart: pythonic restarts it for every list.
+        """
+        kept = []
+        for call in calls:
+            if call.name is not None:
+                self._in_kept_call = self._kept_call_index is None and (
+                    self._keepable_names is None or call.name in self._keepable_names
+                )
+                if self._in_kept_call:
+                    self._kept_call_index = call.tool_index
+            if self._in_kept_call:
+                kept.append(
+                    call.model_copy(update={"tool_index": 0})
+                    if call.tool_index
+                    else call
+                )
+        return kept
+
+    def sent_tool_index(self, tool_index: int) -> Optional[int]:
+        """The index the client got for the detector's streamed call, or None
+        if parallel_tool_calls=False dropped it."""
+        if self.parallel_tool_calls:
+            return tool_index
+        return 0 if tool_index == self._kept_call_index else None
 
     def parse_stream_end(self) -> Tuple[str, list[ToolCallItem]]:
         """Flush detector state once the stream ends.
@@ -520,6 +563,8 @@ class FunctionCallParser:
             self._answer_branch_state = "answer"
             return self.strip_answer_outer_markers(flushed), []
         sp_result = self.detector.finish(self.tools)
+        if self.parallel_tool_calls:
+            return sp_result.normal_text, sp_result.calls
         return sp_result.normal_text, self._keep_first_call(sp_result.calls)
 
     def raise_for_unparsed_call(

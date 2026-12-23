@@ -116,6 +116,7 @@ from sglang.srt.entrypoints.openai.responses_tools.minicpm import MiniCPMToolAda
 from sglang.srt.entrypoints.openai.serving_base import request_chat_template_error
 from sglang.srt.entrypoints.openai.serving_chat import (
     OpenAIServingChat,
+    _incomplete_streamed_call_indices,
     _incomplete_tool_call_indices,
     _InlineThinkSplitter,
 )
@@ -1784,7 +1785,8 @@ class OpenAIServingResponses(OpenAIServingChat):
                 ),
                 answer_or_tools=request._answer_or_tools_constrained,
                 strip_answer_framing=self.reasoning_parser != "kimi_k3",
-                parallel_tool_calls=request.parallel_tool_calls is not False,
+                parallel_tool_calls=request.parallel_tool_calls is not False
+                or request._is_web_tool_turn,
             )
             detector_owns_format = self._tool_parser_owns_format(parser)
             should_try_native = not is_required or detector_owns_format
@@ -3598,7 +3600,7 @@ class OpenAIServingResponses(OpenAIServingChat):
             else:
                 item_status = (
                     "incomplete"
-                    if tool_index in _incomplete_tool_call_indices(tool_parser)
+                    if tool_index in _incomplete_streamed_call_indices(tool_parser)
                     or not _complete_function_arguments(arguments)
                     else "completed"
                 )
@@ -4543,6 +4545,7 @@ class OpenAIServingResponses(OpenAIServingChat):
         prepared: Optional[tuple[list, MessageProcessingResult]] = None,
     ) -> tuple[list, int]:
         """Generate one turn, returning its output items and the tokens it took."""
+        turn_request._is_web_tool_turn = True
         tokenizer = self.tokenizer_manager.tokenizer
         if prepared is None:
             _, _, engine_prompts, processed_messages = await self._make_request(

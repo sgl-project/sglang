@@ -315,6 +315,15 @@ def _incomplete_tool_call_indices(parser) -> set[int]:
     return getattr(detector, "incomplete_tool_call_indices", set())
 
 
+def _incomplete_streamed_call_indices(parser) -> set[int]:
+    """The incomplete calls among those the client got, by their sent index."""
+    incomplete = _incomplete_tool_call_indices(parser)
+    if not isinstance(parser, FunctionCallParser):
+        return incomplete
+    sent = {parser.sent_tool_index(index) for index in incomplete}
+    return {index for index in sent if index is not None}
+
+
 def normalize_tool_content(role: str, content):
     """Normalize tool message content from OpenAI array format to plain string.
 
@@ -4122,7 +4131,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 if (
                     has_tool_calls.get(idx, False)
                     and finish_reason_type == "stop"
-                    and not _incomplete_tool_call_indices(parser_dict.get(idx))
+                    and not _incomplete_streamed_call_indices(parser_dict.get(idx))
                 ):
                     final_finish_reason = "tool_calls"
 
@@ -5707,9 +5716,12 @@ class OpenAIServingChat(OpenAIServingBase):
             return None
         if tool_index in _incomplete_tool_call_indices(parser):
             return None
-        if isinstance(parser, FunctionCallParser) and parser.drops_tool_call(
-            tool_index
-        ):
+        sent_index = (
+            parser.sent_tool_index(tool_index)
+            if isinstance(parser, FunctionCallParser)
+            else tool_index
+        )
+        if sent_index is None:
             return None
 
         # Get expected vs actual arguments
@@ -5731,7 +5743,7 @@ class OpenAIServingChat(OpenAIServingBase):
             # Create tool call chunk with remaining arguments
             tool_call = ToolCall(
                 id=None,  # No ID for argument deltas
-                index=tool_index,
+                index=sent_index,
                 function=FunctionResponse(
                     name=None,  # No name for argument deltas
                     arguments=remaining_call,
