@@ -379,6 +379,15 @@ jobs:
                 cp -r "${src_dir}/." "${IMAGE_SGLANG_PKG}/${subdir}/"
               fi
             done
+            python3 - <<'PY'
+          import sglang
+          import sglang.test
+          import sglang.benchmark
+
+          print("sglang:", sglang.__file__)
+          print("test:", sglang.test.__file__)
+          print("benchmark:", sglang.benchmark.__file__)
+          PY
           fi
 
           # External env scripts may reference unset shell vars (e.g. ZSH_VERSION),

@@ -164,6 +164,15 @@ if [ "${SGLANG_USE_IMAGE:-}" = "true" ] || [ "${SGLANG_USE_IMAGE:-}" = "True" ];
             cp -r "${src_dir}/." "${IMAGE_SGLANG_PKG}/${subdir}/"
         fi
     done
+    python - <<'PY'
+import sglang
+import sglang.test
+import sglang.benchmark
+
+print("sglang:", sglang.__file__)
+print("test:", sglang.test.__file__)
+print("benchmark:", sglang.benchmark.__file__)
+PY
 else
     export PYTHONPATH="${sglang_source_path}/python${PYTHONPATH:+:${PYTHONPATH}}"
 fi
