@@ -5,6 +5,7 @@ one request (``rows_per_request``) so its keys are read once. The scores must
 match the one-row-per-request call bit for bit, for FP8 and FP4 index keys.
 """
 
+import sys
 from unittest.mock import patch
 
 import pytest
@@ -140,3 +141,7 @@ def test_grouped_rows_score_like_one_row_per_request(
     a, b = per_row[visible], grouped[visible]
     assert a.isfinite().all() and a.std() > 0
     assert torch.equal(a.view(torch.int32), b.view(torch.int32))
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))
