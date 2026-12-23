@@ -189,7 +189,7 @@ def test_streaming_session_eviction_trim_media_and_dflash_bonus():
         MultimodalInputs(mm_items=[mm]),
         True,
     )
-    sess._inflight, sess._inflight_req = True, req
+    sess._inflight_req = req
     ss.slots["ev1"] = SessionSlot(kv=kv, publishes_prompt=False)
     with patch.object(MultimodalDataItem, "release_transport_proxies") as mock_rel:
         assert ss.try_cache_finished_req(req) is True
@@ -206,21 +206,46 @@ def test_streaming_session_eviction_trim_media_and_dflash_bonus():
     assert pool.alloc([NS(kv=kv)]) == [0]
 
 
+def test_abort_before_turn_registration_releases_eviction_reservation():
+    """Rejecting an append after prepare could block every later append."""
+    from sglang.test.test_utils import published_topology
+
+    sess = Session(256, "s1", streaming=True, attention_eviction=True)
+    req = Req("a", "", [1], SP(max_new_tokens=1), session=sess)
+    req.eviction_request = sess.eviction_state.prepare(
+        [1], _pos(0, 1), evict_to=None, prefill_only=False
+    )
+    with published_topology():
+        req.set_finish_with_abort("invalid append")
+    retry = sess.eviction_state.prepare(
+        [2], _pos(0, 1), evict_to=None, prefill_only=False
+    )
+    assert retry.input_ids == (2,)
+
+
 def test_session_abort_identity_guard_and_match_tree_bypass():
     sess = Session(256, "s1", streaming=True, attention_eviction=True)
     ev = sess.eviction_state.prepare(
         [1, 2], _pos(0, 2), evict_to=None, prefill_only=False
     )
     req_a = NS(eviction_request=ev, kv=ReqKvInfo())
-    sess._inflight, sess._inflight_req = True, req_a
+    sess._inflight_req = req_a
     sess.abort_req(NS(eviction_request=None, kv=ReqKvInfo()))
     assert sess._inflight is True and sess._inflight_req is req_a
     sess.abort_req(req_a)
     assert sess._inflight is False and sess.eviction_state.failed is False
-    # Direct _inflight=True without _inflight_req still clears on abort_req(req).
-    sess._inflight = True
-    sess.abort_req(req_a)
-    assert sess._inflight is False
+    # A late abort from the previous turn cannot clear its successor.
+    next_req = NS(
+        eviction_request=sess.eviction_state.prepare(
+            [3], _pos(0, 1), evict_to=None, prefill_only=False
+        ),
+        kv=ReqKvInfo(),
+    )
+    sess._inflight_req = next_req
+    sess.abort_req(NS(eviction_request=ev, kv=ReqKvInfo()))
+    assert sess._inflight_req is next_req
+    with pytest.raises(ValueError, match="already has an active request"):
+        sess.eviction_state.prepare([4], _pos(0, 1), evict_to=None, prefill_only=False)
 
     empty = object()
     fail = MagicMock(side_effect=AssertionError("must not match tree"))
@@ -423,9 +448,8 @@ def test_eviction_rope_bounds_backend_gate_skip_radix_retract_and_queue_tracking
             chunked_req_waits=False,
             running_batch=NS(reqs=[built]),
             preempt_list=[],
-            rem_total_tokens=0,
             priority_scheduling_preemption_threshold=0,
-            memory_budget=NS(request_slot_reserve=lambda r: 0),
+            memory_budget=NS(remaining_for_preemption=lambda r: 0),
             _get_running_request_total_token_offset=lambda r: 100,
         )
         assert PrefillAdder.preempt_to_schedule(adder, hi, None) is False
