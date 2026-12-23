@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""gfx942 DeepSeek-V3/R1 MoE layer output from the router logits (TP8 shard, FP8 128x128 block-scaled weights)."""
+"""gfx942 DeepSeek-V3/R1 MoE layer output (TP8 shard, FP8 128x128 block-scaled weights)."""
 
 import csv
 import ctypes
@@ -10,6 +10,7 @@ import torch
 
 _D = os.path.dirname(os.path.abspath(__file__))
 H, I, E, TOPK, ER1 = 7168, 256, 257, 9, 257
+_S64 = "fmoe_dsr1_s64.co"
 
 
 @functools.cache
@@ -63,6 +64,8 @@ def supported(x, gate_weight, bias, w1, w2, w1_scale, w2_scale):
         (M, H, I, E, TOPK) in _rows()
         and bias is not None
         and bias.shape == (E - 1,)
+        and bias.dtype in (torch.bfloat16, f32)
+        and bias.is_contiguous()
         and bias.device == dev
         and all(
             t.shape == s and t.dtype == d and t.device == dev and t.is_contiguous()
@@ -84,20 +87,22 @@ def logits_ok(x, logits):
 
 
 @functools.cache
-def _fns(dev, co):
-    h, m = _hip(), ctypes.c_void_p()
+def _module(dev, co):
+    m = ctypes.c_void_p()
     with torch.cuda.device(dev):
-        rc = h.hipModuleLoad(ctypes.byref(m), os.path.join(_D, co).encode())
-        if rc != 0:
-            raise RuntimeError(f"hipModuleLoad({co}) failed: {rc}")
-        out = []
-        for n in ("fm_routezc4", "fm_s1P4id", "fm_s2E14d", "fm_s2F"):
-            f = ctypes.c_void_p()
-            rc = h.hipModuleGetFunction(ctypes.byref(f), m, n.encode())
-            if rc != 0:
-                raise RuntimeError(f"hipModuleGetFunction({n}) failed: {rc}")
-            out.append(f)
-    return m, tuple(out)
+        rc = _hip().hipModuleLoad(ctypes.byref(m), os.path.join(_D, co).encode())
+    if rc != 0:
+        raise RuntimeError(f"hipModuleLoad({co}) failed: {rc}")
+    return m
+
+
+@functools.cache
+def _fn(dev, co, name):
+    f = ctypes.c_void_p()
+    rc = _hip().hipModuleGetFunction(ctypes.byref(f), _module(dev, co), name.encode())
+    if rc != 0:
+        raise RuntimeError(f"hipModuleGetFunction({name}) failed: {rc}")
+    return f
 
 
 @functools.cache
@@ -120,6 +125,11 @@ def _ws(dev, M, stream):
         "io": z(512, dtype=i32),
         "ic": z(512, dtype=i32),
         "ni": z(1, dtype=i32),
+        "sl9": z(2 * M * TOPK, dtype=i32),
+        "cntr": z(1, dtype=i32),
+        "gate": (
+            z(M, E - 1, dtype=torch.bfloat16) if M <= 4 else z(M, 16, E - 1, dtype=f32)
+        ),
     }
 
 
@@ -167,7 +177,10 @@ def fmoe_dsr1_l64(
     """x [M, 7168] bf16, logits [M, 256] bf16, correction_bias [256] fp32, aiter-shuffled FP8 w1 / w2 -> [M, 7168] bf16."""
     M, dev = x.shape[0], x.device
     r = _rows()[(M, x.shape[1], w2.shape[2], w1.shape[0], TOPK)]
-    _, (frt, fs1, fs2, fsf) = _fns(dev.index, r["co_name"])
+    frt, fs1, fs2, fsf = (
+        _fn(dev.index, r["co_name"], n)
+        for n in ("fm_routezc4", "fm_s1P4id", "fm_s2E14d", "fm_s2F")
+    )
     s = torch.cuda.current_stream(dev).cuda_stream
     B, S = _ws(dev.index, M, s), _shared(dev.index, s)
     if out is None:
@@ -246,4 +259,124 @@ def fmoe_dsr1_l64(
         s,
     )
     _launch(fsf, M * 7, 256, [S["y"], S["sinv"], S["tcnt"], B["sw"], out, M], s)
+    return out
+
+
+def is_small(M):
+    return any(k[0] == M and r["co_name"] == _S64 for k, r in _rows().items())
+
+
+def fmoe_dsr1_s64(
+    x,
+    gate_weight,
+    correction_bias,
+    w1,
+    w2,
+    w1_scale,
+    w2_scale,
+    routed_scaling_factor,
+):
+    M, dev = x.shape[0], x.device
+    fn = functools.partial(_fn, dev.index, _S64)
+    s = torch.cuda.current_stream(dev).cuda_stream
+    B = _ws(dev.index, M, s)
+    out = torch.empty(M, H, dtype=torch.bfloat16, device=dev)
+    units = min(8 * M + 1, E) * 16
+    bf_bias = correction_bias.dtype == torch.bfloat16
+    slots = [B[k] for k in ("eid", "off", "cnt")]
+    if M <= 4:
+        _launch(
+            fn(f"fm_e{M}"),
+            284,
+            64 * M,
+            [x, gate_weight, B["gate"], B["xq"], B["xs"], 0],
+            s,
+        )
+        _launch(
+            fn("fm_d4"),
+            units,
+            256,
+            [
+                B["gate"],
+                correction_bias,
+                B["xq"],
+                B["xs"],
+                w1,
+                w1_scale,
+                B["act"],
+                *slots,
+                B["ne"],
+                B["sl9"],
+                B["sw"],
+                B["stok"],
+                M + 256 * bf_bias,
+                float(routed_scaling_factor),
+            ],
+            s,
+        )
+        items = [*slots, B["ne"]]
+    else:
+        _launch(
+            fn("fm_gb"),
+            (M + 15) // 16 * 256,
+            64,
+            [x, gate_weight, B["gate"], M, 0],
+            s,
+        )
+        per = 16 if M <= 8 else 4
+        nt = (M + per - 1) // per
+        _launch(
+            fn("fr16g" if M <= 8 else "fr4g"),
+            nt + (M * 56 + 31) // 32,
+            1024,
+            [
+                B["gate"],
+                correction_bias,
+                B["ti"],
+                B["tw"],
+                *slots,
+                B["stok"],
+                B["sw"],
+                B["ne"],
+                B["sl9"],
+                B["act"],
+                x,
+                B["xq"],
+                B["xs"],
+                M,
+                0,
+                0,
+                M * 56,
+                float(routed_scaling_factor),
+                128 * bf_bias,
+                B["cntr"],
+                nt,
+            ],
+            s,
+        )
+        items = [B[k] for k in ("ie", "io", "ic", "ni")]
+        _launch(
+            fn("fm_h1"),
+            units + 1,
+            256,
+            [
+                B["xq"],
+                B["xs"],
+                w1,
+                w1_scale,
+                *slots,
+                B["stok"],
+                B["act"],
+                B["ne"],
+                M,
+                *items,
+            ],
+            s,
+        )
+    if M <= 2:
+        args = [B["act"], w2, w2_scale, B["sl9"], B["sw"], out, M, 0]
+        _launch(fn("fm_u2n1"), M * 448, 192, args, s)
+    else:
+        args = [B["act"], w2, w2_scale, *items[:3], B["stok"], B["sw"], items[3]]
+        _launch(fn("fm_h2f"), 224, 256, [*args, out, M, 0], s)
     return out

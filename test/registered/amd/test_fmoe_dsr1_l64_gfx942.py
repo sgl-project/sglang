@@ -14,6 +14,7 @@ from sglang.test.test_utils import CustomTestCase
 register_amd_ci(est_time=120, suite="base-b-test-1-gpu-small-amd")
 
 H, I, E, TOPK, M, RSF = 7168, 256, 257, 9, 64, 2.5
+MS = (1, 3, 4, 5, 8, 9, 16, 28, 33, 63, 64)
 
 
 def _gfx942_aiter():
@@ -141,10 +142,28 @@ class TestFmoeDsr1L64Gfx942(CustomTestCase):
     def _ours(self, x):
         out = self.hm.fmoe_dsr1_l64_output(self.moe, x)
         self.assertIsNotNone(out)
-        ws = self.l64._ws(
-            x.device.index, x.shape[0], torch.cuda.current_stream().cuda_stream
+        m, ws = (
+            x.shape[0],
+            self.l64._ws(
+                x.device.index, x.shape[0], torch.cuda.current_stream().cuda_stream
+            ),
         )
-        return out.clone(), ws["ti"].clone(), ws["tw"].clone()
+        if self.l64.is_small(m):
+            pos, ids = ws["sl9"].view(2, m, TOPK)
+            return out.clone(), ids.clone(), ws["sw"][(pos >> 2).long()]
+        ne = int(ws["ne"][0])
+        ids = ws["eid"][:ne].repeat_interleave(ws["cnt"][:ne])
+        order = ws["stok"].sort(stable=True).indices
+        return (
+            out.clone(),
+            ids[order].view(m, TOPK),
+            ws["sw"][order].view(m, TOPK),
+        )
+
+    def _router(self, x):
+        from aiter.tuned_gemm import tgemm
+
+        return tgemm.mm(x, self.gate.weight, otype=torch.bfloat16)
 
     def _stock(self, x, ids, w):
         from aiter import ActivationType, QuantType
@@ -191,13 +210,18 @@ class TestFmoeDsr1L64Gfx942(CustomTestCase):
         args = (g.weight, g.e_score_correction_bias, ex.w13_weight, ex.w2_weight)
         scales = (ex.w13_weight_scale_inv, ex.w2_weight_scale_inv)
         for m, want in (
+            (1, True),
+            (2, True),
+            (16, True),
+            (17, False),
+            (27, False),
+            (28, True),
+            (63, True),
             (64, True),
             (128, False),
-            (63, False),
             (65, False),
             (127, False),
             (129, False),
-            (1, False),
         ):
             x = self._x(3, m)
             self.assertEqual(self.l64.supported(x, *args, *scales), want, m)
@@ -239,23 +263,24 @@ class TestFmoeDsr1L64Gfx942(CustomTestCase):
             self.assertEqual(launch.call_count, 0)
 
     def test_routing(self):
-        for seed in (21, 22, 23):
-            x = self._x(seed)
+        for m, seed in ((k[0], s) for k in self.l64._rows() for s in (21, 22, 23)):
+            x = self._x(seed, m)
+            logits = self._router(x) if self.l64.is_small(m) else self.gate(x)
             _, ti, tw = self._ours(x)
-            ids, w = _route_truth(self.gate(x), self.gate.e_score_correction_bias)
+            ids, w = _route_truth(logits, self.gate.e_score_correction_bias)
             oi, ow = _by_id(ti, tw)
             ri, rw = _by_id(ids, w)
-            self.assertTrue(torch.equal(oi, ri), seed)
+            self.assertTrue(torch.equal(oi, ri), (m, seed))
             torch.testing.assert_close(ow, rw, rtol=1e-5, atol=0)
 
     def test_run_to_run_and_accuracy(self):
-        for seed in (11, 12, 13):
-            x = self._x(seed)
+        for m, seed in ((m, s) for m in MS for s in (11, 12, 13)):
+            x = self._x(seed, m)
             runs = [self._ours(x) for _ in range(4)]
             for o in runs[1:]:
                 self.assertTrue(
                     torch.equal(o[0].view(torch.int16), runs[0][0].view(torch.int16)),
-                    seed,
+                    (m, seed),
                 )
             out, ti, tw = runs[0]
             truth = self._truth(x, ti, tw)
@@ -265,13 +290,18 @@ class TestFmoeDsr1L64Gfx942(CustomTestCase):
             base_err = max((b - truth).abs().max().item() for b in base)
             base_rel = max(((b - truth).norm() / truth.norm()).item() for b in base)
             print(
-                f"seed {seed} err {err:.6g} stock {base_err:.6g} rel {rel:.6g} stock {base_rel:.6g}"
+                f"M {m} seed {seed} err {err:.6g} stock {base_err:.6g} rel {rel:.6g} stock {base_rel:.6g}"
             )
-            self.assertLessEqual(err, base_err, seed)
-            self.assertLessEqual(rel, base_rel, seed)
+            self.assertLessEqual(err, base_err, (m, seed))
+            self.assertLessEqual(rel, base_rel, (m, seed))
 
     def test_two_streams(self):
-        xs = [self._x(31, M), self._x(32, M)]
+        for m in (4, 16, M):
+            with self.subTest(m=m):
+                self._two_streams(m)
+
+    def _two_streams(self, m):
+        xs = [self._x(31, m), self._x(32, m)]
         st = [torch.cuda.Stream(), torch.cuda.Stream()]
         ref = []
         for x, s in zip(xs, st):

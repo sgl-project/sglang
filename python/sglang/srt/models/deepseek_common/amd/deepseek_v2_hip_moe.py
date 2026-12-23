@@ -228,18 +228,12 @@ def fmoe_dsr1_l64_output(moe, hidden_states: torch.Tensor) -> Optional[torch.Ten
         )
     ):
         return None
+    tail = (w1, w2, w1_scale, w2_scale, moe.routed_scaling_factor)
+    if l64.is_small(hidden_states.shape[0]):
+        return l64.fmoe_dsr1_s64(hidden_states, gate.weight, bias, *tail)
     logits = gate(hidden_states)
     if not l64.logits_ok(hidden_states, logits):
         return None
     # The kernels read the bias as fp32. Convert on every call: a cached copy would go
     # stale inside captured graphs when the weights are updated in place.
-    return l64.fmoe_dsr1_l64(
-        hidden_states,
-        logits,
-        bias.float(),
-        w1,
-        w2,
-        w1_scale,
-        w2_scale,
-        moe.routed_scaling_factor,
-    )
+    return l64.fmoe_dsr1_l64(hidden_states, logits, bias.float(), *tail)
