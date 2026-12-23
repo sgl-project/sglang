@@ -100,6 +100,32 @@ class HyperConnectionConfig(msgspec.Struct, frozen=True):
     hc_per_branch_norm: bool = False
 
 
+def try_npu_grouped_gemma_rmsnorm(
+    x: torch.Tensor, weight: torch.Tensor, group_size: Optional[int], eps: float
+) -> Optional[torch.Tensor]:
+    from sgl_kernel_npu.operators.norm import (
+        can_use_grouped_gemma_rmsnorm,
+        grouped_gemma_rmsnorm,
+    )
+
+    # The legacy predicate only recognizes four groups of 2560, even on
+    # kernels that advertise support for other widths.
+    if getattr(grouped_gemma_rmsnorm, "SUPPORTS_GENERAL_SHAPES", False):
+        if not (
+            x.device.type == "npu"
+            and x.device == weight.device
+            and x.dtype == weight.dtype == torch.bfloat16
+            and x.ndim >= 2
+            and weight.shape == (x.shape[-1],)
+            and x.is_contiguous()
+            and weight.is_contiguous()
+        ):
+            return None
+    elif not can_use_grouped_gemma_rmsnorm(x, weight, group_size):
+        return None
+    return grouped_gemma_rmsnorm(x, weight, group_size, eps)
+
+
 class GroupedGemmaRMSNorm(nn.Module):
     def __init__(
         self, hidden_size: int, eps: float = 1e-6, group_size: Optional[int] = None
@@ -126,15 +152,11 @@ class GroupedGemmaRMSNorm(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if _is_npu:
-            from sgl_kernel_npu.operators.norm import (
-                can_use_grouped_gemma_rmsnorm,
-                grouped_gemma_rmsnorm,
+            normed = try_npu_grouped_gemma_rmsnorm(
+                x, self.weight, self.group_size, self.variance_epsilon
             )
-
-            if can_use_grouped_gemma_rmsnorm(x, self.weight, self.group_size):
-                return grouped_gemma_rmsnorm(
-                    x, self.weight, self.group_size, self.variance_epsilon
-                )
+            if normed is not None:
+                return normed
         if (
             self._jit_group_size is not None
             and not _is_npu
