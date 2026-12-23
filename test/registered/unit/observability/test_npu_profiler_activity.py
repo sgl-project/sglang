@@ -94,6 +94,93 @@ class TestNPUProfilerActivity(unittest.TestCase):
             inner.start()
         self.assertIn(activity, calls["activities"])
 
+    def test_oot_explicit_activity_creates_single_torch_profiler(self):
+        from sglang.srt.observability import profile_utils
+
+        activity = object()
+        fake_platform = SimpleNamespace(
+            is_out_of_tree=lambda: True,
+            try_get_torch_profiler_activity=lambda: ("NPU", activity),
+            is_mlu=lambda: False,
+        )
+        kwargs = dict(
+            output_dir="/tmp/profile",
+            output_prefix="trace",
+            output_suffix="",
+            profile_id="1",
+            cpu_group=None,
+            first_rank_in_node=True,
+        )
+        for requested, expected in (
+            (["CPU", "NPU"], ["CPU", "NPU"]),
+            (["CPU", "GPU"], ["CPU", "NPU"]),
+        ):
+            with self.subTest(activities=requested), mock.patch.object(
+                profile_utils, "current_platform", fake_platform
+            ):
+                profiler = profile_utils._ProfilerBase.create(
+                    requested, False, False, **kwargs
+                )
+            tracers = [
+                inner
+                for inner in profiler.inners
+                if isinstance(inner, profile_utils._ProfilerTorch)
+            ]
+            self.assertEqual(len(tracers), 1)
+            self.assertEqual(tracers[0].activities, expected)
+
+    def test_v1_registers_platform_activity(self):
+        from sglang.srt.managers.scheduler_components import profiler_manager as pm
+
+        activity = object()
+        fake_platform = SimpleNamespace(
+            is_out_of_tree=lambda: True,
+            try_get_torch_profiler_activity=lambda: ("NPU", activity),
+            is_mlu=lambda: False,
+        )
+        calls = {}
+
+        class _FakeProfile:
+            def __init__(self, **kwargs):
+                calls["kwargs"] = kwargs
+
+            def start(self):
+                calls["started"] = True
+
+        manager = pm.SchedulerProfilerManager.__new__(pm.SchedulerProfilerManager)
+        manager.profiler_activities = ["CPU", "GPU"]
+        manager.torch_profiler_with_stack = None
+        manager.torch_profiler_record_shapes = None
+        manager.torch_profiler_output_dir = "/tmp/profile"
+        manager.profile_id = "test"
+        manager.detailed_annotations = False
+        manager.torch_profiler = None
+        manager._native_profiler_active = None
+        manager._apply_detailed_annotations = lambda enabled: None
+
+        with (
+            mock.patch.object(
+                pm.envs,
+                "SGLANG_PROFILE_V2",
+                SimpleNamespace(get=lambda: False),
+            ),
+            mock.patch.object(pm, "current_platform", fake_platform),
+            mock.patch.object(
+                pm,
+                "get_device",
+                lambda: SimpleNamespace(gpu_id=0, base_gpu_id=0),
+            ),
+            mock.patch.object(pm.torch.profiler, "profile", _FakeProfile),
+        ):
+            result = manager._start_profile()
+
+        self.assertTrue(result.success)
+        self.assertTrue(calls.get("started"))
+        activities = calls["kwargs"]["activities"]
+        self.assertIn(activity, activities)
+        self.assertIn(pm.torch.profiler.ProfilerActivity.CPU, activities)
+        self.assertNotIn(pm.torch.profiler.ProfilerActivity.CUDA, activities)
+
 
 if __name__ == "__main__":
     unittest.main()
