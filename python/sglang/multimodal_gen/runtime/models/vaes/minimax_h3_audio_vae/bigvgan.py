@@ -61,7 +61,6 @@ def get_padding(kernel_size, dilation=1):
 
 
 # Adapted from https://github.com/EdwardDixon/snake under the MIT license.
-@torch.jit.script
 def snakebeta(x, alpha, beta):
     shape = x.shape
     x = x.reshape(shape[0], shape[1], -1)
