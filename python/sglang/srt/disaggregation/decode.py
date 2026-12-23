@@ -1175,6 +1175,16 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                         kv_pool.page_size,
                         slot_layer_ids=slot_layer_ids,
                     )
+                elif hasattr(kv_manager, "set_page_row_staging_info"):
+                    from sglang.srt.disaggregation.common.page_row_staging import (
+                        collect_page_row_staging_entries,
+                    )
+
+                    page_row_info = collect_page_row_staging_entries(
+                        self.token_to_kv_pool, self.draft_token_to_kv_pool
+                    )
+                    if page_row_info is not None:
+                        kv_manager.set_page_row_staging_info(page_row_info)
         return kv_manager
 
     def add(
@@ -1828,6 +1838,20 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             running_loras.update(req.lora_id for req in self.transfer_queue.queue)
             running_loras.update(req.lora_id for req in self.scheduler.waiting_queue)
 
+        # Cap KV reserved for long in-flight prefills so deferred monsters cannot
+        # swallow Decode VRAM as dead pre-allocated usage and lock out fast turns.
+        # Purely derived from TP-identical queue/pool state and tick counters.
+        total_kv_tokens = self.scheduler.max_total_num_tokens
+        prealloc_kv_cap = int(total_kv_tokens * 0.40)
+        prealloc_hard_kv_cap = int(total_kv_tokens * 0.55)
+        prealloc_max_inflight = 36
+        prealloc_kv_used = self.pre_allocated_token_counts()[0]
+        prealloc_inflight = len(self.transfer_queue.queue)
+        long_req_threshold = 65536
+        max_hol_skips_per_tick = 256
+        max_aging_skips = 256
+        hol_skips_this_tick = 0
+
         # Then, preallocate the remaining requests if possible
         self.host_pool_blocked = False
         for i, decode_req in enumerate(queue):
@@ -1961,20 +1985,69 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 }
 
             state_slots = self._pending_state_slots(decode_req.req)
-            if not self._prealloc_reservation_fits(
-                self._prealloc_demand(
-                    decode_req.req,
-                    full_required_for_admission,
-                    reserved=True,
-                    state_slots=state_slots,
-                    window_tokens=window_admission_tokens,
-                ),
-                full_allocatable_tokens=full_allocatable_tokens,
-                window_allocatable_tokens=window_allocatable_tokens,
+            aging_skips = getattr(decode_req, "_prealloc_aging_skips", 0)
+            slot_cap_hit = prealloc_inflight >= prealloc_max_inflight
+            hard_kv_already_full = (
+                prealloc_inflight >= 8 and prealloc_kv_used >= prealloc_hard_kv_cap
+            )
+            hard_stop = slot_cap_hit or hard_kv_already_full
+            exceeds_hard_kv_cap = (
+                prealloc_inflight >= 8
+                and prealloc_kv_used + required_alloc_tokens > prealloc_hard_kv_cap
+                and aging_skips < max_aging_skips
+            )
+            capped_long_prealloc = (
+                required_alloc_tokens > long_req_threshold
+                and prealloc_inflight >= 4
+                and prealloc_kv_used + required_alloc_tokens > prealloc_kv_cap
+                and aging_skips < max_aging_skips
+            )
+            if (
+                hard_stop
+                or exceeds_hard_kv_cap
+                or capped_long_prealloc
+                or not self._prealloc_reservation_fits(
+                    self._prealloc_demand(
+                        decode_req.req,
+                        full_required_for_admission,
+                        reserved=True,
+                        state_slots=state_slots,
+                        window_tokens=window_admission_tokens,
+                    ),
+                    full_allocatable_tokens=full_allocatable_tokens,
+                    window_allocatable_tokens=window_allocatable_tokens,
+                )
             ):
                 if prefix_match is not None and prefix_match.l1_prefix_len > 0:
                     self.tree_cache.unlock(decode_req.req.lock)
                     decode_req.req.lock = None
+                    full_allocatable_tokens = self._allocatable_token_budgets(
+                        retractable_tokens=retractable_tokens,
+                        count_retracted=True,
+                        extra_reserved_reqs=num_device_preallocated,
+                        hicache_reserved_tokens=reserved_restore_tokens,
+                    )
+                    if uses_swa_tail_prealloc:
+                        window_allocatable_tokens = (
+                            self._window_allocatable_token_budgets(
+                                retractable_tokens=retractable_tokens,
+                                retractable_window_tokens=retractable_window_tokens,
+                                count_retracted=True,
+                                extra_reserved_reqs=num_device_preallocated,
+                            )
+                        )
+                if (
+                    not hard_stop
+                    and (exceeds_hard_kv_cap or required_alloc_tokens > long_req_threshold)
+                    and aging_skips < max_aging_skips
+                    and hol_skips_this_tick < max_hol_skips_per_tick
+                ):
+                    # Age only the headmost skipped long request per tick so a wave
+                    # of cold prompts cannot expire on the same tick and stampede KV.
+                    if hol_skips_this_tick == 0:
+                        decode_req._prealloc_aging_skips = aging_skips + 1
+                    hol_skips_this_tick += 1
+                    continue
                 break
 
             # Admission includes evictable pages; allocation needs them physically
@@ -2103,6 +2176,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     fill_len=fill_len,
                 )
             num_device_preallocated += 1
+            prealloc_kv_used += required_alloc_tokens
+            prealloc_inflight += 1
             preallocated_reqs.append(decode_req)
             indices_to_remove.add(i)
             if self.scheduler.enable_lora:

@@ -1026,6 +1026,7 @@ class Envs:
     # Staging buffer for heterogeneous TP KV transfer
     SGLANG_DISAGG_STAGING_BUFFER = EnvBool(False)
     SGLANG_DISAGG_STAGING_POOL_SIZE_MB = EnvInt(4096)
+    SGLANG_DISAGG_STAGING_MAX_CHUNK_PAGES = EnvInt(0)
     SGLANG_ENABLE_NIXL_KV_PACKING = EnvBool(False)
     SGLANG_NIXL_KV_PACK_BUFFER_SIZE_MB = EnvInt(64)
     # Queue incoming KV scatters between forwards; disabled by default.

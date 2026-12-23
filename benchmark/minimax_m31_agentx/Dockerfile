@@ -1,20 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # Self-contained MI355X (gfx950) Docker image for MiniMax-M3.1-Flash SGLang AgentX.
 #
-# Build from the root of the sglang repository (`m3.1-amd-agentX` branch):
+# Build from the root of the sglang repository (`codex/m31-1p2d-build` branch):
 #   docker build -f benchmark/minimax_m31_agentx/Dockerfile \
 #     -t lmsysorg/sglang-rocm:m31-flash-agentx-mi35x .
 #
 # Or trigger the full ROCm 10 CI build directly on sgl-project/sglang
 # (docker/rocm.Dockerfile installs the pinned sgl-amd-mono commit automatically):
-#   gh workflow run release-docker-amd-rocm10.yml --ref m3.1-amd-agentX \
+#   gh workflow run release-docker-amd-rocm10.yml --ref codex/m31-1p2d-build \
 #     -f job_select=publish -f gpu_arch=gfx950-rocm1000 -f push=true
 
 ARG BASE_IMAGE="lmsysorg/sglang-rocm:v1.0.0-rocm10-mi35x-20261205@sha256:84cb806da54e742298045c262374d9f55c2d09f2c3d27dde13f9cba18a90b5fb"
 FROM ${BASE_IMAGE}
 
 ARG SGL_AMD_MONO_REPO="https://github.com/sgl-project/sgl-amd-mono.git"
-ARG SGL_AMD_MONO_COMMIT="6fe9b998767ccc657f07560ede93ed6f1dd7c4e6"
+ARG SGL_AMD_MONO_COMMIT="2c266983ccca894f6d6fda4d9105031aa07ae99d"
 
 # Preserve prebuilt Rust multimodal extension from the base image, then overlay
 # this branch's sglang Python tree.

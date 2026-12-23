@@ -561,9 +561,38 @@ def alloc_with_host_register(
         assert device == "cpu", f"HiCache host pools are CPU memory; got {device!r}"
         _log_hip_owned_host_pool()
         return _alloc_hip_host_tensor(dims=dims, dtype=dtype)
+    audit = _is_hip and pin_memory and os.getenv("SGLANG_M31_NUMA_AUDIT") == "1"
+    if audit:
+        try:
+            from sglang.srt.mem_cache.pool_host.numa_audit import (
+                node_memory,
+                prefill_snapshot,
+            )
+
+            logger.info("M31_NUMA_BEFORE node_kib=%s", json.dumps(node_memory()))
+            begin = time.perf_counter()
+        except Exception as exc:
+            logger.warning("M31_NUMA unavailable (%s)", type(exc).__name__)
+            audit = False
     buffer = allocator.allocate(dims, dtype=dtype, device=device)
+    if audit:
+        allocated = time.perf_counter()
     if pin_memory:
         _cuda_host_register(buffer, registration_granularity_bytes)
+    if audit:
+        try:
+            registered = time.perf_counter()
+            sample = prefill_snapshot(
+                buffer.data_ptr(), buffer.numel() * buffer.element_size(),
+                torch.cuda.current_device(),
+            )
+            sample["allocate_s"] = round(allocated - begin, 3)
+            sample["register_and_lock_s"] = round(registered - allocated, 3)
+            sample["locked"] = hasattr(buffer, _HOST_LOCKED_RANGE_ATTR)
+            logger.info("M31_NUMA %s", json.dumps(sample, sort_keys=True))
+        except Exception as exc:
+            # Never undo a successful pin on a telemetry error.
+            logger.warning("M31_NUMA unavailable (%s)", type(exc).__name__)
     return buffer
 
 

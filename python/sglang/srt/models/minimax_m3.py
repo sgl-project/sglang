@@ -461,11 +461,12 @@ class MiniMaxM3MLP(nn.Module):
         forward_batch: Optional[ForwardBatch] = None,
     ):
         if (
-            isinstance(x, tuple)
+            getattr(self.down_proj, "_m31_target_swiglu", False)
+            and isinstance(x, tuple)
             and len(x) == 3
+            and isinstance(x[2], int)
             and 1 <= x[2] <= 8
             and x[0].shape == (16, 6144)
-            and getattr(self.down_proj, "_m31_target_swiglu", False)
             and not get_forward().sp_active
         ):
             from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op

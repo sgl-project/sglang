@@ -14,12 +14,15 @@ limitations under the License.
 """
 
 
+import itertools
 import logging
 import threading
 import time
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import partial
-from queue import Empty, Queue
+from queue import Empty, PriorityQueue, Queue
 from typing import TYPE_CHECKING, Any, Callable, List, NamedTuple, Optional
 
 import torch
@@ -374,6 +377,54 @@ def check_dcp_l3_extra_pool(entry: Any, anchor: Any) -> None:
     )
 
 
+class _PriorityChunkExecutor:
+    """Bounded worker pool executing prefetch chunks by ``(op_seq, chunk_idx)``.
+
+    Keeps total concurrent storage read RPCs per rank strictly ``<= max_workers``
+    while letting the FIFO head operation fan out across all workers instead of
+    serializing 50+ chunks on one thread and stalling ``_drain_ready``.
+    """
+
+    def __init__(self, max_workers: int, thread_name_prefix: str = "hicache-chunk-w"):
+        self._queue: PriorityQueue = PriorityQueue()
+        self._seq = itertools.count()
+        self._threads = [
+            threading.Thread(
+                target=self._worker,
+                name=f"{thread_name_prefix}-{idx}",
+                daemon=True,
+            )
+            for idx in range(max_workers)
+        ]
+        for t in self._threads:
+            t.start()
+
+    def _worker(self) -> None:
+        while True:
+            item = self._queue.get()
+            if item[2] is None:
+                return
+            _, _, fn, fut = item
+            try:
+                res = fn()
+            except BaseException as exc:
+                fut.set_exception(exc)
+            else:
+                fut.set_result(res)
+
+    def submit(self, priority: tuple[int, int], fn: Callable[[], Any]) -> Future:
+        fut: Future = Future()
+        self._queue.put((priority, next(self._seq), fn, fut))
+        return fut
+
+    def shutdown(self) -> None:
+        sentinel_prio = (1 << 62, 1 << 62)
+        for _ in self._threads:
+            self._queue.put((sentinel_prio, next(self._seq), None, None))
+        for t in self._threads:
+            t.join(timeout=10)
+
+
 class HiCacheController:
     # Default for controllers built without __init__ (unit tests read backup_skip).
     storage_backend = None
@@ -476,6 +527,15 @@ class HiCacheController:
         self.ack_write_queue: List[HiCacheAck] = []
 
         self.l2_transfer_engine = L2TransferEngine(io_backend)
+        self._restore_probe = None
+        if (
+            os.getenv("SGLANG_M31_RESTORE_TIMING") == "1"
+            and device_module is torch.cuda
+            and get_parallel().attn_tp_rank == 0
+        ):
+            from sglang.srt.mem_cache.restore_probe import RestoreProbe
+
+            self._restore_probe = RestoreProbe(device_module)
 
         # If a storage backend is provided at startup, treat it as an implicit attach,
         # so init/runtime share the same lifecycle semantics and code paths.
@@ -1337,6 +1397,13 @@ class HiCacheController:
         producer_event = self.layer_done_counter.events[producer_id]
         producer_event.start_event.record()
 
+        probe = getattr(self, "_restore_probe", None)
+        sample = None
+        if probe is not None and not self.l2_transfer_engine._h2d_on_current_stream:
+            sample = probe.begin(
+                self.l2_transfer_engine.host_to_device_stream, len(op.device_indices)
+            )
+        fence = "none"
         if self.load_fence_stream is not None:
             # in overlap scheduling, reclaimed pages might still be written by the forward thread
             # therefore a fence is needed for loading thread to prevent memory corruption
@@ -1344,16 +1411,23 @@ class HiCacheController:
             self.l2_transfer_engine.host_to_device_stream.wait_stream(
                 self.load_fence_stream
             )
+            fence = "forward"
 
+        on_layer_done = producer_event.complete
+        if sample is not None:
+            sample.mark_wait(fence)
+            on_layer_done = sample.wrap(on_layer_done)
         transfers = self._l2_load_transfers(
             host_indices, device_indices, pool_transfers
         )
         completion = self.l2_transfer_engine.submit_host_to_device(
             transfers,
             start_event=producer_event.start_event,
-            on_layer_done=producer_event.complete,
+            on_layer_done=on_layer_done,
             transfer_layer_id_max=self.transfer_layer_id_max,
         )
+        if sample is not None:
+            probe.finish(sample, completion)
 
         if self.kv_storage is not None:
             self.kv_storage.record_host_transfer(
@@ -1481,6 +1555,31 @@ class HiCacheController:
         # owned page loaded, the full length lets other ranks set the limit.
         return positions[hits] if hits < len(positions) else len(hash_values)
 
+    def _storage_batch_size(self) -> int:
+        if getattr(self.storage_backend, "supports_fused_kv_get_v2", False):
+            # 40 pages x 4 workers keeps peak burst <=145 MiB/owner so 256 MiB
+            # Node1 SSD offload buffers stay overflow-free (zero prefix_shrank).
+            return 40
+        return STORAGE_BATCH_SIZE
+
+    def _storage_backup_batch_size(self) -> int:
+        if getattr(self.storage_backend, "supports_fused_kv_get_v2", False):
+            return 256
+        return STORAGE_BATCH_SIZE
+
+    def _prefetch_io_workers(self) -> int:
+        if getattr(self.storage_backend, "supports_fused_kv_get_v2", False):
+            return 4
+        return 1
+
+    def _emit_prefetch_ack(self, ack: PrefetchAck) -> None:
+        tls = getattr(self, "_ack_sink_tls", None)
+        sink = getattr(tls, "acks", None) if tls is not None else None
+        if sink is not None:
+            sink.append(ack)
+        else:
+            self.prefetch_sync_queue.put(ack)
+
     def _page_transfer(self, operation: PrefetchOperation) -> int:
         # Transfer batch by batch
         prefix_keys = operation.prefix_keys
@@ -1491,7 +1590,78 @@ class HiCacheController:
         ]
         all_success = True
         completed_pages = 0
-        for i in range(0, len(operation.hash_value), STORAGE_BATCH_SIZE):
+        batch_size = self._storage_batch_size()
+        total_pages = len(operation.hash_value)
+        chunk_exec = getattr(self, "_prefetch_chunk_executor", None)
+        if chunk_exec is not None and total_pages > 0:
+            tls = getattr(self, "_ack_sink_tls", None)
+            op_seq = getattr(tls, "op_seq", 0) if tls is not None else 0
+            stop_ev = threading.Event()
+            submitted: List[tuple[int, Future]] = []
+            for chunk_idx, i in enumerate(range(0, total_pages, batch_size)):
+                batch_hashes = operation.hash_value[i : i + batch_size]
+                batch_host_indices = operation.host_indices[
+                    i * self.page_size : (i + len(batch_hashes)) * self.page_size
+                ]
+                chunk_prefix_keys = (
+                    prefix_keys + operation.hash_value[:i]
+                    if prefix_keys is not None
+                    else None
+                )
+
+                def _run_chunk(
+                    bh=batch_hashes,
+                    bhi=batch_host_indices,
+                    cpk=chunk_prefix_keys,
+                ) -> int:
+                    if (
+                        stop_ev.is_set()
+                        or operation.is_terminated()
+                        or self.storage_stop_event.is_set()
+                    ):
+                        return 0
+                    extra_info = HiCacheStorageExtraInfo(prefix_keys=cpk)
+                    try:
+                        hits = self._page_transfer_kv_batch(
+                            operation,
+                            bh,
+                            bhi,
+                            extra_info,
+                            kv_derived_transfers,
+                        )
+                    except Exception:
+                        logger.exception(
+                            "HiCache prefetch transfer failed for request %s",
+                            operation.request_id,
+                        )
+                        hits = 0
+                    if hits != len(bh):
+                        stop_ev.set()
+                    return hits
+
+                submitted.append(
+                    (
+                        len(batch_hashes),
+                        chunk_exec.submit((op_seq, chunk_idx), _run_chunk),
+                    )
+                )
+            for expected_pages, fut in submitted:
+                hit_pages = fut.result()
+                if all_success:
+                    completed_pages += hit_pages
+                    if hit_pages != expected_pages:
+                        all_success = False
+                        stop_ev.set()
+                self._emit_prefetch_ack(
+                    PrefetchAck(
+                        rid=operation.request_id,
+                        completed_tokens=completed_pages * self.page_size,
+                        operation=operation,
+                    )
+                )
+            return completed_pages
+
+        for i in range(0, total_pages, batch_size):
             # When an error is occurred, we should keep looping and produce the same number of
             # PrefetchAck as other ranks do, because prefetch_sync_thread (i.e. consumer of
             # prefetch_sync_queue) perform reduce on the results.  This is so tricky.
@@ -1502,7 +1672,7 @@ class HiCacheController:
             ):
                 all_success = False
             if all_success:
-                batch_hashes = operation.hash_value[i : i + STORAGE_BATCH_SIZE]
+                batch_hashes = operation.hash_value[i : i + batch_size]
                 batch_host_indices = operation.host_indices[
                     i * self.page_size : (i + len(batch_hashes)) * self.page_size
                 ]
@@ -1535,7 +1705,7 @@ class HiCacheController:
                 completed_tokens=completed_pages * self.page_size,
                 operation=operation,
             )
-            self.prefetch_sync_queue.put(ack)
+            self._emit_prefetch_ack(ack)
         return completed_pages
 
     def _page_transfer_kv_batch(
@@ -1553,6 +1723,32 @@ class HiCacheController:
 
         Here, "batch" means a single unit of L3 read, not a "batch" in model forward.
         """
+        if (
+            len(kv_derived_transfers) > 0
+            and self.page_get_func == self._page_get_zero_copy
+            and getattr(self.storage_backend, "supports_fused_kv_get_v2", False)
+        ):
+            fused_transfers = [
+                PoolTransfer(
+                    name=PoolName.KV,
+                    host_indices=batch_host_indices,
+                    keys=batch_hashes,
+                ),
+                *[
+                    PoolTransfer(
+                        name=transfer.name,
+                        host_indices=batch_host_indices,
+                        keys=batch_hashes,
+                    )
+                    for transfer in kv_derived_transfers
+                ],
+            ]
+            fused_results = self.storage_backend.batch_get_v2(
+                fused_transfers, extra_info=extra_info
+            )
+            fused_hits = count_pool_hits(fused_results)
+            return min(fused_hits.values()) if fused_hits else 0
+
         # Read from KV pool.
         kv_hits = self.page_get_func(
             operation, batch_hashes, batch_host_indices, extra_info
@@ -1594,36 +1790,126 @@ class HiCacheController:
         """
         Auxiliary function conducting IO operations for prefetching.
         """
-        # After the stop event the queued operations are still taken, and the
-        # worker waits for any producer still alive, so every rank publishes the
-        # acks of the same lockstep-dispatched operations (_page_transfer issues
-        # no backend read once the event is set).
-        while self._io_thread_should_run():
-            try:
-                operation = self.prefetch_buffer.get(block=True, timeout=1)
-            except Empty:
-                continue
-            if operation is None:
-                continue
-            try:
-                self._page_transfer(operation)
-            except Exception:
-                # An exception escaping the transfer ends this worker; the
-                # tick's dead-worker check then fails the rank loudly.
-                logger.error(
-                    "HiCache prefetch transfer failed for request %s; the "
-                    "prefetch IO worker exits",
-                    operation.request_id,
-                )
-                raise
-            finally:
-                self.prefetch_sync_queue.put(
-                    PrefetchAck(
-                        rid=operation.request_id,
-                        completed_req=True,
-                        operation=operation,
+        max_workers = self._prefetch_io_workers()
+        logger.info(
+            "HiCache prefetch IO worker started: max_workers=%d, batch_size=%d, backup_batch_size=%d, fused_kv_get_v2=%s, chunk_parallel=%s",
+            max_workers,
+            self._storage_batch_size(),
+            self._storage_backup_batch_size(),
+            getattr(self.storage_backend, "supports_fused_kv_get_v2", False),
+            max_workers > 1,
+        )
+        if max_workers <= 1:
+            # After the stop event the queued operations are still taken, and the
+            # worker waits for any producer still alive, so every rank publishes the
+            # acks of the same lockstep-dispatched operations (_page_transfer issues
+            # no backend read once the event is set).
+            while self._io_thread_should_run():
+                try:
+                    operation = self.prefetch_buffer.get(block=True, timeout=1)
+                except Empty:
+                    continue
+                if operation is None:
+                    continue
+                try:
+                    self._page_transfer(operation)
+                except Exception:
+                    # An exception escaping the transfer ends this worker; the
+                    # tick's dead-worker check then fails the rank loudly.
+                    logger.error(
+                        "HiCache prefetch transfer failed for request %s; the "
+                        "prefetch IO worker exits",
+                        operation.request_id,
                     )
+                    raise
+                finally:
+                    self.prefetch_sync_queue.put(
+                        PrefetchAck(
+                            rid=operation.request_id,
+                            completed_req=True,
+                            operation=operation,
+                        )
+                    )
+            return
+
+        if getattr(self, "_ack_sink_tls", None) is None:
+            self._ack_sink_tls = threading.local()
+
+        def _run_op(op: PrefetchOperation, op_seq: int) -> List[PrefetchAck]:
+            acks: List[PrefetchAck] = []
+            self._ack_sink_tls.acks = acks
+            self._ack_sink_tls.op_seq = op_seq
+            try:
+                self._page_transfer(op)
+            finally:
+                self._ack_sink_tls.acks = None
+                self._ack_sink_tls.op_seq = 0
+            acks.append(
+                PrefetchAck(
+                    rid=op.request_id,
+                    completed_req=True,
+                    operation=op,
                 )
+            )
+            return acks
+
+        op_seq_counter = itertools.count()
+        in_flight: deque[tuple[PrefetchOperation, Future]] = deque()
+        chunk_exec = _PriorityChunkExecutor(
+            max_workers=max_workers, thread_name_prefix="hicache-prefetch-chunk-w"
+        )
+        self._prefetch_chunk_executor = chunk_exec
+        try:
+            with ThreadPoolExecutor(
+                max_workers=max_workers, thread_name_prefix="hicache-prefetch-io-w"
+            ) as pool:
+                def _drain_ready(block_head: bool = False) -> None:
+                    while in_flight:
+                        op, fut = in_flight[0]
+                        if not block_head and not fut.done():
+                            break
+                        in_flight.popleft()
+                        try:
+                            acks = fut.result()
+                        except Exception:
+                            logger.error(
+                                "HiCache prefetch transfer failed for request %s; the "
+                                "prefetch IO worker exits",
+                                op.request_id,
+                            )
+                            self.prefetch_sync_queue.put(
+                                PrefetchAck(
+                                    rid=op.request_id,
+                                    completed_req=True,
+                                    operation=op,
+                                )
+                            )
+                            raise
+                        for ack in acks:
+                            self.prefetch_sync_queue.put(ack)
+                        block_head = False
+
+                while self._io_thread_should_run():
+                    _drain_ready(block_head=False)
+                    if len(in_flight) >= max_workers:
+                        _drain_ready(block_head=True)
+                        continue
+                    try:
+                        timeout = 0.001 if in_flight else 1.0
+                        operation = self.prefetch_buffer.get(block=True, timeout=timeout)
+                    except Empty:
+                        continue
+                    if operation is None:
+                        continue
+                    op_seq = next(op_seq_counter)
+                    in_flight.append(
+                        (operation, pool.submit(_run_op, operation, op_seq))
+                    )
+                while in_flight:
+                    _drain_ready(block_head=True)
+        finally:
+            self._prefetch_chunk_executor = None
+            chunk_exec.shutdown()
 
     def prefetch_rate_limited(self) -> bool:
         """
@@ -1682,8 +1968,9 @@ class HiCacheController:
         )
         operation.all_hash_values = page_hashes
 
-        for start in range(0, len(page_hashes), STORAGE_BATCH_SIZE):
-            batch_hashes = page_hashes[start : start + STORAGE_BATCH_SIZE]
+        batch_size = self._storage_batch_size()
+        for start in range(0, len(page_hashes), batch_size):
+            batch_hashes = page_hashes[start : start + batch_size]
             extra_info = HiCacheStorageExtraInfo(prefix_keys=prefix_keys)
             hit_page_num = self.storage_backend.batch_exists(batch_hashes, extra_info)
             hash_value.extend(batch_hashes[:hit_page_num])
@@ -1805,11 +2092,12 @@ class HiCacheController:
     def _page_backup(self, operation):
         # Backup batch by batch
         prefix_keys = operation.prefix_keys
-        for i in range(0, len(operation.hash_value), STORAGE_BATCH_SIZE):
+        batch_size = self._storage_backup_batch_size()
+        for i in range(0, len(operation.hash_value), batch_size):
             if self.storage_stop_event.is_set():
                 # Stopping: no new backend writes; the ack carries what completed.
                 break
-            batch_hashes = operation.hash_value[i : i + STORAGE_BATCH_SIZE]
+            batch_hashes = operation.hash_value[i : i + batch_size]
             batch_host_indices = operation.host_indices[
                 i * self.page_size : (i + len(batch_hashes)) * self.page_size
             ]

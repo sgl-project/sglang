@@ -94,7 +94,12 @@ class L2TransferEngine:
         self.device_to_host_stream = device_module.Stream()
         # Device-to-host copies that wait for another stream's queued work.
         self.fenced_device_to_host_stream = device_module.Stream()
-        self.host_to_device_stream = device_module.Stream()
+        # High-priority H2D stream prevents 32K prefill GEMMs from CU-starving
+        # KV load-backs until forward_stream stalls on layer_transfer_counter.
+        try:
+            self.host_to_device_stream = device_module.Stream(priority=-1)
+        except TypeError:
+            self.host_to_device_stream = device_module.Stream()
         # Index preparation runs here, never queued behind earlier copies: the
         # direct backend reads the device indices back on the host.
         self.index_stream = device_module.Stream()
