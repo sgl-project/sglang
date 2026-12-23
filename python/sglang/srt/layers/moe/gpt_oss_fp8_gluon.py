@@ -234,12 +234,6 @@ class GptOssFp8GluonMoeBackend(GluonMoeBackend):
         skip_shared_experts: bool = False,
         num_token_non_padded: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        from aiter.ops.triton.moe.reduce import reduce_grouped
-
-        from sglang.kernels.ops.moe.gluon_moe_gfx1250.moe_gemm_a8w8 import (
-            moe_gemm_a8w8,
-        )
-        from sglang.kernels.ops.quantization.fp8_kernel import scaled_fp8_quant
         from sglang.srt.layers.moe.topk import resolve_routing_inputs
 
         _require(
@@ -252,11 +246,8 @@ class GptOssFp8GluonMoeBackend(GluonMoeBackend):
             and hidden_states.dtype == torch.bfloat16,
             f"GPT-OSS Gluon MoE requires BF16 [M, {self.hidden_size}] input",
         )
-        num_tokens = hidden_states.shape[0]
-        if num_tokens == 0:
+        if hidden_states.shape[0] == 0:
             return hidden_states.new_empty(hidden_states.shape)
-        w13, w13_scale, b13, w2, w2_scale, b2 = self.parameters
-        top_k = self.top_k
 
         num_token_non_padded, _ = resolve_routing_inputs(
             layer_id=self.layer.layer_id,
@@ -267,7 +258,32 @@ class GptOssFp8GluonMoeBackend(GluonMoeBackend):
         topk_output = self.layer.topk(
             hidden_states, router_logits, num_token_non_padded=num_token_non_padded
         )
-        topk_weights, topk_ids = topk_output.topk_weights, topk_output.topk_ids
+        return self._run_experts(
+            hidden_states=hidden_states,
+            topk_weights=topk_output.topk_weights,
+            topk_ids=topk_output.topk_ids,
+            num_token_non_padded=num_token_non_padded,
+        )
+
+    def _run_experts(
+        self,
+        *,
+        hidden_states: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        num_token_non_padded: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        """This rank's partial MoE output; the caller's all-reduce sums the EP ranks."""
+        from aiter.ops.triton.moe.reduce import reduce_grouped
+
+        from sglang.kernels.ops.moe.gluon_moe_gfx1250.moe_gemm_a8w8 import (
+            moe_gemm_a8w8,
+        )
+        from sglang.kernels.ops.quantization.fp8_kernel import scaled_fp8_quant
+
+        num_tokens = hidden_states.shape[0]
+        w13, w13_scale, b13, w2, w2_scale, b2 = self.parameters
+        top_k = self.top_k
         if num_token_non_padded is None:
             num_valid = torch.full(
                 (1,), num_tokens, dtype=torch.int32, device=hidden_states.device
