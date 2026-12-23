@@ -776,22 +776,37 @@ class DFlashWorkerV2(BaseSpecWorker):
                     tp_group=get_parallel().tp_group,
                 )
         # A sequence-parallel Muse Spark target projects its packed captures with the draft's fc itself and gathers
-        # the projected rows (ROCm only, where the Muse Spark target is the ROCm model).
-        if (
-            is_muse_spark_architecture(
-                target_worker.model_runner.model_config.hf_config.architectures[0]
-            )
-            and self.draft_model.token_shards_context_fc
+        # the projected rows instead of [N, K * H].
+        if is_muse_spark_architecture(
+            target_worker.model_runner.model_config.hf_config.architectures[0]
         ):
-            target_worker.model_runner.model.set_dflash_context_projector(
-                self.draft_model.project_context_shard
-            )
-            self.draft_model.context_projected_by_target = True
-            if get_parallel().tp_rank == 0:
-                logger.info(
-                    "DFLASH prefill context projection runs before the target's "
-                    "sequence-parallel gather."
-                )
+            target_model = target_worker.model_runner.model
+            projector = None
+            if self.draft_model.token_shards_context_fc:
+                projector = self.draft_model.project_context_shard
+            elif (
+                is_cuda()
+                and type(self)._split_target_hidden
+                is DFlashWorkerV2._split_target_hidden
+                and get_exec().features.aux_hidden_state_capture is None
+            ):
+                from sglang.srt.models.dflash import DFlashDraftModel
+                from sglang.srt.models.muse_spark import MuseSparkTextForCausalLM
+
+                if (
+                    isinstance(target_model, MuseSparkTextForCausalLM)
+                    and isinstance(self.draft_model, DFlashDraftModel)
+                    and self.draft_model.supports_row_local_target_projection()
+                ):
+                    projector = self.draft_model.project_target_hidden_local
+            if projector is not None:
+                target_model.set_dflash_context_projector(projector)
+                self.draft_model.context_projected_by_target = True
+                if get_parallel().tp_rank == 0:
+                    logger.info(
+                        "DFLASH prefill context projection runs before the target's "
+                        "sequence-parallel gather."
+                    )
         self.xpress = getattr(self.draft_model, "xpress_head", None)
         if self.xpress is not None:
             if not is_cuda() or is_hip():

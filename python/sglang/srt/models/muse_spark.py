@@ -13,7 +13,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import logging
-from typing import Iterable, List, Optional, Tuple, Union
+from typing import Callable, Iterable, List, Optional, Tuple, Union
 
 import torch
 import torch.nn.functional as F
@@ -662,12 +662,11 @@ class MuseSpark1xAttention(nn.Module):
         )
         if attn_out is not None:
             return self.output_projection(attn_out)
-        # Only the Hopper prefill tail sets rows;
-        # every other call keeps the three-argument form plugin hooks take.
-        if rows is None:
-            output = self.gated_attention(positions, qkv, forward_batch)
-        else:
-            output = self.gated_attention(positions, qkv, forward_batch, rows)
+        # Always keep the three-argument call plugin hooks take; slice rows
+        # after o_norm_gate (row-wise independent) instead of passing a 4th arg.
+        output = self.gated_attention(positions, qkv, forward_batch)
+        if rows is not None:
+            output = output[rows]
         return self.output_projection(output)
 
     def gated_attention(
@@ -681,7 +680,9 @@ class MuseSpark1xAttention(nn.Module):
         q, k, v, o_gate, kv_stored = self.qk_norm_store(positions, qkv, forward_batch)
         output = self.attend(q, k, v, forward_batch, kv_stored=kv_stored)
         if rows is not None:
-            output, o_gate = output[rows], o_gate[rows]
+            output = output[rows]
+            if o_gate is not None:
+                o_gate = o_gate[rows]
         return self.o_norm_gate(output, o_gate)
 
     def qk_norm_store(
@@ -1791,7 +1792,12 @@ class MuseSpark1xModel(nn.Module):
         # Layer indices whose output residual stream feeds the DFLASH draft context.
         self.layers_to_capture: List[int] = []
         self.rows_out = None
-        if self.hopper_kernels:
+        self._fuse_final_norm = self.hopper_kernels or (
+            is_cuda()
+            and get_device_capability()[0] == 10
+            and self.operator_dtype == torch.bfloat16
+        )
+        if self._fuse_final_norm:
             last = self.layers[-1]
             last._sp_ag_next, last._fused_ffn_boundary = (
                 None,
@@ -1830,10 +1836,18 @@ class MuseSpark1xModel(nn.Module):
             )
         )
         del hidden_states
-        hopper = self.hopper_kernels
         last = len(self.layers) - 1
+        # Under breakable prefill CUDA graph capture on Blackwell, breaking out
+        # to eager `_last_layer` for non-SP buckets drains the host queue. Keep
+        # Layer 61 inside the graph for non-SP captured buckets, and enable
+        # `_last_layer` when SP is active or running eagerly.
+        use_tail = self._fuse_final_norm and (
+            self.hopper_kernels
+            or sp_active
+            or not (glue._capturing() or get_flags().dp.capturing_prefill_graph)
+        )
         tail = (
-            hopper
+            use_tail
             and forward_batch.forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
             and last not in self.layers_to_capture
         )
@@ -1855,7 +1869,7 @@ class MuseSpark1xModel(nn.Module):
                 sp_active,
                 layernorm_sp.sp_num_tokens(),
             )
-        elif hopper:
+        elif self._fuse_final_norm:
             hidden_states = attn_input  # final norm applied by the last layer
         else:
             norm_input = stream.to(self.operator_dtype)
@@ -2014,7 +2028,16 @@ class MuseSparkTextForCausalLM(nn.Module):
             config, logit_scale=config.output_multiplier
         )
         self.capture_aux_hidden_states = False
+        self._dflash_context_projector: Optional[
+            Callable[[torch.Tensor], Optional[torch.Tensor]]
+        ] = None
         bind_hopper_post_load_hook(self)
+
+    def set_dflash_context_projector(
+        self, projector: Callable[[torch.Tensor], Optional[torch.Tensor]]
+    ) -> None:
+        """Bind a row-local DFLASH context projector to run before SP gather."""
+        self._dflash_context_projector = projector
 
     def forward(
         self,
@@ -2040,17 +2063,24 @@ class MuseSparkTextForCausalLM(nn.Module):
             # FULL capture also needs the entry-scatter padding removed.
             # Pack while sequence-sharded so the logits processor does not
             # duplicate the full replicated draft context with torch.cat.
-            # Release the tap list before allocating the gathered output.
+            # When the draft holds replicated fc weights, project [M/TP, K*H] ->
+            # [M/TP, H] row-locally before sp_exit_gather.
             aux_hidden_states = pack_aux_hidden_states(aux_hidden_states)
+            if self._dflash_context_projector is not None:
+                projected = self._dflash_context_projector(aux_hidden_states)
+                if projected is not None:
+                    aux_hidden_states = projected
             aux_hidden_states = self.exit_gather_taps(
                 aux_hidden_states, num_tokens=num_tokens
             )
+        lm = self.model.language_model
         # Omni prefill calls the language model with materialized embeddings and
         # ``input_ids=None``. The generic logits processor cannot infer the full
         # token count in that form, so close the SP region here using the
         # replicated embedding length before it indexes last-token positions.
         if (
-            input_ids is None
+            lm.rows_out is None
+            and input_ids is None
             and input_embeds is not None
             and layernorm_sp.runs_sp(forward_batch.forward_mode, input_embeds.shape[0])
         ):
@@ -2058,7 +2088,6 @@ class MuseSparkTextForCausalLM(nn.Module):
                 hidden_states, num_tokens=input_embeds.shape[0]
             )
             get_forward().set("sp_active", False)
-        lm = self.model.language_model
         if lm.rows_out is not None and forward_batch.forward_mode in (
             ForwardMode.EXTEND,
             ForwardMode.MIXED,

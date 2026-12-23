@@ -286,6 +286,7 @@ def _model(num_layers=4, captured=()):
         layers=layers,
         layers_to_capture=set(captured),
         hopper_kernels=False,
+        _fuse_final_norm=False,
         operator_dtype=torch.float16,
         residual_dtype=torch.float32,
         embed_norm=Mock(side_effect=lambda x: x + 1),
@@ -406,6 +407,7 @@ class TestModelSteps(CustomTestCase):
         lm = SimpleNamespace(
             model=model,
             capture_aux_hidden_states=True,
+            _dflash_context_projector=None,
             exit_gather_taps=Mock(return_value="gathered"),
             lm_head="lm_head",
             logits_processor=Mock(return_value="logits"),

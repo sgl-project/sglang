@@ -24,6 +24,7 @@ from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecutio
 from sglang.srt.configs.laguna import normalize_gating
 from sglang.srt.environ import envs
 from sglang.srt.hf_transformers import get_rope_config
+from sglang.srt.layers import layernorm_sp
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.hyperconnection import GatedResidual, HyperConnectionConfig
 from sglang.srt.layers.layer_boundary import AttentionInputs, get_attn_tp_context
@@ -204,6 +205,17 @@ def _is_ergo_model() -> bool:
     except Exception:
         return False
     return getattr(getattr(config, "hf_config", None), "model_type", None) == "ergo"
+
+
+def _is_muse_spark_target() -> bool:
+    try:
+        config = process_model_config()
+    except Exception:
+        return False
+    architectures = config.hf_config.architectures
+    return bool(
+        architectures and layernorm_sp.is_muse_spark_architecture(architectures[0])
+    )
 
 
 class DFlashAttention(nn.Module):
@@ -1522,6 +1534,20 @@ class DFlashDraftModel(nn.Module):
         # [start, end) fc output columns this rank computes; None = replicated fc.
         self.fc_tp_columns = self._resolve_fc_tp_columns()
         self._fc_ag_comm = None
+        # When LayerNorm SP is enabled alongside SGLANG_OPT_DFLASH_TP_AUX_FC, keep
+        # the full fc weight replicated so SP prefill can project [M/TP, K*H] ->
+        # [M/TP, H] row-locally before sp_exit_gather, while decode still slices
+        # weight[start:end].
+        self._fc_replicated_for_sp = bool(
+            not self._fc_is_quantized
+            and self.fc_tp_columns is not None
+            and self.num_context_features * self.target_hidden_size != hidden_size
+            and layernorm_sp.layernorm_sp_enabled()
+            and _is_muse_spark_target()
+        )
+        # Set by the DFlash worker once the target projects its sequence-parallel
+        # captures before gather (project_context_shard / project_target_hidden_local).
+        self.context_projected_by_target = False
         if self._fc_is_quantized:
             self.fc = ReplicatedLinear(
                 self.num_context_features * self.target_hidden_size,
@@ -1532,14 +1558,18 @@ class DFlashDraftModel(nn.Module):
             )
         elif self.fc_tp_columns is not None:
             start, end = self.fc_tp_columns
+            fc_out_features = (
+                hidden_size if self._fc_replicated_for_sp else (end - start)
+            )
             self.fc = nn.Linear(
                 self.num_context_features * self.target_hidden_size,
-                end - start,
+                fc_out_features,
                 bias=False,
             )
             logger.info(
-                "DFLASH aux fc split across TP: columns [%d, %d) of %d "
+                "DFLASH aux fc %s across TP: columns [%d, %d) of %d "
                 "(SGLANG_OPT_DFLASH_TP_AUX_FC)",
+                "replicated for SP + sliced" if self._fc_replicated_for_sp else "split",
                 start,
                 end,
                 hidden_size,
@@ -1656,6 +1686,13 @@ class DFlashDraftModel(nn.Module):
 
     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
         """Project concatenated target-layer hidden states into draft hidden_size."""
+        if (
+            self.context_projected_by_target
+            and target_hidden.ndim == 2
+            and target_hidden.shape[-1] == self.fc.out_features
+        ):
+            # Already projected by the target before SP gather.
+            return self.hidden_norm(target_hidden)
         expected = self.target_hidden_width
         if target_hidden.ndim != 2 or int(target_hidden.shape[-1]) != expected:
             raise ValueError(
@@ -1669,7 +1706,12 @@ class DFlashDraftModel(nn.Module):
         if self._fc_is_quantized:
             projected = self.fc(target_hidden)[0]
         elif self.fc_tp_columns is not None:
-            projected = self._gather_fc_columns(self.fc(target_hidden))
+            if self._fc_replicated_for_sp:
+                start, end = self.fc_tp_columns
+                local = F.linear(target_hidden, self.fc.weight[start:end])
+            else:
+                local = self.fc(target_hidden)
+            projected = self._gather_fc_columns(local)
         elif (
             self.shards_context_fc
             and muse_gfx95_like
@@ -1681,6 +1723,24 @@ class DFlashDraftModel(nn.Module):
         else:
             projected = self.fc(target_hidden)
         return self.hidden_norm(projected)
+
+    def supports_row_local_target_projection(self) -> bool:
+        """Whether each TP rank holds full unquantized fc weights for SP row-local projection."""
+        return not self.token_shards_context_fc and self._fc_replicated_for_sp
+
+    def project_target_hidden_local(
+        self, target_hidden: torch.Tensor
+    ) -> Optional[torch.Tensor]:
+        """``fc`` over one rank's SP token rows [M/TP, K*H] -> [M/TP, H], or None to decline."""
+        weight = self.fc.weight
+        if not (
+            self._fc_replicated_for_sp
+            and target_hidden.ndim == 2
+            and target_hidden.dtype == weight.dtype
+            and target_hidden.shape[1] == weight.shape[1]
+        ):
+            return None
+        return F.linear(target_hidden, weight)
 
     def _resolve_fc_tp_columns(self) -> Optional[Tuple[int, int]]:
         hidden_size = int(self.config.hidden_size)
@@ -1713,12 +1773,7 @@ class DFlashDraftModel(nn.Module):
             return all_gather(
                 self._fc_ag_comm, local, local.new_empty(local.shape[0], hidden_size)
             )
-        # Each element is one rank's value plus zeros, so the all-reduce gathers
-        # exactly (a -0.0 comes back as +0.0).
-        start, end = self.fc_tp_columns
-        full = local.new_zeros(local.shape[0], int(self.config.hidden_size))
-        full[:, start:end] = local
-        return get_parallel().tp_group.all_reduce(full)
+        return get_parallel().tp_group.all_gather(local, dim=-1)
 
     def _project_target_hidden_tp(self, target_hidden: torch.Tensor) -> torch.Tensor:
         """``fc(target_hidden)`` with each TP rank projecting its contiguous slice of the
@@ -1902,7 +1957,10 @@ class DFlashDraftModel(nn.Module):
                             getattr(param, "pack_factor", None) is None
                             and tuple(loaded_weight.shape) == tuple(param.shape)
                         )
-                    elif self.fc_tp_columns is not None:
+                    elif (
+                        self.fc_tp_columns is not None
+                        and not self._fc_replicated_for_sp
+                    ):
                         expected_shape = (
                             int(self.config.hidden_size),
                             int(self.num_context_features * self.target_hidden_size),
@@ -2453,9 +2511,6 @@ class DFlash2DraftModel(DFlashDraftModel):
             and self.fc_tp_columns is None
             and self.fc.in_features != self.fc.out_features
         )
-        # Set by the DFlash worker once the target projects its sequence-parallel captures with
-        # project_context_shard.
-        self.context_projected_by_target = False
 
     def project_context_shard(self, shard: torch.Tensor) -> Optional[torch.Tensor]:
         """``fc`` over one rank's sequence-parallel token rows of the target's packed captures, or None when this
@@ -2469,16 +2524,6 @@ class DFlash2DraftModel(DFlashDraftModel):
         ):
             return None
         return F.linear(shard, weight)
-
-    def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
-        if (
-            self.context_projected_by_target
-            and target_hidden.dim() == 2
-            and target_hidden.shape[-1] == self.fc.out_features
-        ):
-            # Already projected by the target (project_context_shard).
-            return self.hidden_norm(target_hidden)
-        return super().project_target_hidden(target_hidden)
 
     def _transform_unary_logits(self, logits: torch.Tensor) -> torch.Tensor:
         logits = logits.float()
