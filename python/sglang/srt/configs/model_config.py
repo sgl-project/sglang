@@ -2644,20 +2644,31 @@ class ModelConfig:
             and checkpoint_quant_method == "quark"
         ):
             return False
+        # The draft shares the target's checkpoint config, so its exclude list
+        # covers every layer. Only an entry naming a draft layer says the
+        # draft's own experts are BF16; the MTP depths are appended after the
+        # trunk as model.layers.<num_hidden_layers + i>.
+        draft_prefixes = tuple(
+            f"model.layers.{self.hf_text_config.num_hidden_layers + i}."
+            for i in range(
+                getattr(self.hf_text_config, "num_nextn_predict_layers", None) or 1
+            )
+        )
         bf16_experts = [
             name
             for name in (quant_cfg or {}).get("exclude") or ()
-            if ".mlp.experts." in name
+            if name.startswith(draft_prefixes) and ".mlp.experts." in name
         ]
         if bf16_experts:
             logger.info_once(
-                "Draft mxfp4 over quark: the checkpoint excludes the MoE experts "
-                f"from quantization ({bf16_experts[:3]}), so they are quantized to "
-                "MXFP4 online."
+                "Draft mxfp4 over quark: the checkpoint excludes the draft's MoE "
+                f"experts from quantization ({bf16_experts[:3]}), so they are "
+                "quantized to MXFP4 online."
             )
         else:
             logger.info_once(
-                "Draft mxfp4 over quark: no quark exclude entry contains "
+                f"Draft mxfp4 over quark: no quark exclude entry under {draft_prefixes} "
+                "contains "
                 "'.mlp.experts.', so the draft keeps the checkpoint's quark experts."
             )
         return bool(bf16_experts)

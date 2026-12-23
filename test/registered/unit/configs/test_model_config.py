@@ -220,11 +220,20 @@ class TestDraftModelConfig(CustomTestCase):
                     None if native else {"quant_method": "fp8"},
                 )
 
-    def test_online_mxfp4_moe_draft_only_on_gfx95(self):
+    @staticmethod
+    def _mxfp4_draft_config():
+        """A GLM-5.x draft: one MTP depth appended after a 78-layer trunk."""
         config = _bare_model_config()
         config.is_draft_model = True
         config.is_draft_quantization_explicit = True
         config.quantization = "mxfp4"
+        config.hf_text_config = SimpleNamespace(
+            num_hidden_layers=78, num_nextn_predict_layers=1
+        )
+        return config
+
+    def test_online_mxfp4_moe_draft_only_on_gfx95(self):
+        config = self._mxfp4_draft_config()
         quant_cfg = {"exclude": ["model.layers.78.mlp.experts.0.gate_proj"]}
         for gfx95, expected in ((True, True), (False, False)):
             with (
@@ -237,6 +246,29 @@ class TestDraftModelConfig(CustomTestCase):
                 self.assertEqual(
                     config._is_online_mxfp4_moe_draft("quark", quant_cfg), expected
                 )
+
+    def test_online_mxfp4_moe_draft_reads_only_the_draft_layers(self):
+        """The draft shares the target's checkpoint config, so a target-layer
+        expert exclusion must not route an already-quantized draft into the
+        online loader."""
+        config = self._mxfp4_draft_config()
+        cases = [
+            (["model.layers.78.mlp.experts.0.gate_proj"], True),
+            (["model.layers.5.mlp.experts.0.gate_proj"], False),
+            (["model.layers.780.mlp.experts.0.gate_proj"], False),
+            (["model.layers.78.self_attn.q_proj"], False),
+            ([], False),
+            (None, False),
+        ]
+        with mock.patch(
+            "sglang.srt.configs.model_config.is_gfx95_supported", return_value=True
+        ):
+            for exclude, expected in cases:
+                with self.subTest(exclude=exclude):
+                    quant_cfg = None if exclude is None else {"exclude": exclude}
+                    self.assertEqual(
+                        config._is_online_mxfp4_moe_draft("quark", quant_cfg), expected
+                    )
 
 
 class TestExternalModelConfig(CustomTestCase):
