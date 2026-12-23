@@ -838,7 +838,7 @@ def metadata_buffer_device(custom_mem_pool=None) -> str:
     if custom_mem_pool:
         # TODO(shangming): Fix me (use 'cuda') when nvlink_transport of Mooncake is bug-free
         return "cpu"
-    if envs.SGLANG_MOONCAKE_CUSTOM_MEM_POOL.get() == "INTRA_NODE_NVLINK":
+    if envs.SGLANG_CUSTOM_MEM_POOL.get() == "INTRA_NODE_NVLINK":
         return "cuda"
     return "cpu"
 
