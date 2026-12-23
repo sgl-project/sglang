@@ -1,6 +1,8 @@
 """Dispatch gate, fallback and load order of the opt-in two-launch MoE front (SGLANG_OPT_USE_INKLING2_MOE_FRONT2K) in
-Inkling2's AITER MoE module. Gate logic only (no kernels run); the kernel's own bitwise check needs a ROCm GPU."""
+Inkling2's AITER MoE module, and on gfx950 the rows the gate opens with the in-tree fused-MoE table. No kernels run;
+the kernels' bitwise check against AITER's chain is test_fused_front_matches_aiter_chain in test_inkling2_moe_rocm.py."""
 
+import os
 import sys
 from types import SimpleNamespace
 
@@ -131,6 +133,52 @@ def test_state_always_carries_front2k(monkeypatch, rows):
     # resolved from the layout the front is resolved from, before the weights moved
     assert {"w13", "w2", "gate_mode", "quant_dtype"} <= set(vars(seen["layout"]))
     assert not seen["w13"].any() and experts.w13_weight.data.all()
+
+
+_needs_gfx950 = pytest.mark.skipif(
+    torch.version.hip is None
+    or not torch.cuda.is_available()
+    or "gfx95" not in torch.cuda.get_device_properties(0).gcnArchName,
+    reason="the in-tree fused-MoE rows are gfx950's",
+)
+
+
+@_needs_gfx950
+@pytest.mark.parametrize("fp8", [False, True])
+def test_intree_table_opens_every_front2k_row(monkeypatch, tmp_path, fp8):
+    """With the knob on and the in-tree fused-MoE rows installed, AITER's own resolver picks, at every row count of
+    65-512 on Inkling-2-Small at TP8, a two-stage config that reads the two-launch front's input (block_m 32,
+    pre-quantized MX); a row tuned again with another tile or mode would turn the front off there with only a log."""
+    pytest.importorskip("aiter")
+    import aiter.fused_moe as fused_moe
+    from aiter import dtypes
+
+    from sglang.srt.utils.aiter_tuned_tables import TABLES, install_intree_table
+
+    table = next(t for t in TABLES if t.env == "AITER_CONFIG_FMOE")
+    if table.env in os.environ:
+        monkeypatch.setenv(table.env, os.environ[table.env])
+    else:
+        monkeypatch.delenv(table.env, raising=False)
+    monkeypatch.setattr(fused_moe, "cfg_2stages", None)
+    fused_moe.get_2stage_cfgs.cache_clear()
+    install_intree_table(table, table.csv_paths(), out_dir=str(tmp_path))
+    # one EP8 rank of Inkling-2-Small: 48 local experts, hidden 4608, intermediate 2304 (FP4 packs two per byte),
+    # and its gate and up caps
+    pack = 1 if fp8 else 2
+    state = SimpleNamespace(
+        w13=torch.empty(48, 2 * 2304, 4608 // pack, device="meta"),
+        w2=torch.empty(48, 4608, 2304 // pack, device="meta"),
+        gate_mode="interleave" if fp8 else "separated",
+        quant_dtype=dtypes.fp8 if fp8 else dtypes.fp4x2,
+    )
+    experts = SimpleNamespace(gate_cap=4.0, up_cap=25.0)
+    try:
+        with envs.SGLANG_OPT_USE_INKLING2_MOE_FRONT2K.override(True):
+            rows = moe._front2k_state(experts, state)
+    finally:
+        fused_moe.get_2stage_cfgs.cache_clear()
+    assert rows == frozenset(range(65, 513))
 
 
 if __name__ == "__main__":

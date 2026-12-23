@@ -433,8 +433,9 @@ def test_expert_gemm_mfma_order(monkeypatch, fmt, tokens, gather):
     assert all(torch.equal(plain[:, local], o[:, local]) for o in order)
 
 
-# Inkling2's fused decode MoE front against the chain it replaces: route_topk, then AITER's moe_sorting and its
-# fused MX quant-sort; every buffer AITER's 2-stage MoE reads must match bitwise.
+# Inkling2's decode MoE fronts against the chain they replace: route_topk, then AITER's moe_sorting and its fused MX
+# quant-sort; every buffer AITER's 2-stage MoE reads must match bitwise. The fused front takes 1-16 tokens, the
+# two-launch front (inkling2_front2k) the 65-512 that SGLANG_OPT_USE_INKLING2_MOE_FRONT2K gives it.
 _needs_gfx950_front = pytest.mark.skipif(
     not torch.cuda.is_available()
     or "gfx95" not in torch.cuda.get_device_properties(0).gcnArchName,
@@ -497,7 +498,11 @@ def _aiter_chain(partials, bias, one, x, start, fp8):
 
 
 def _inputs(tokens, start, case, seed):
-    from sglang.kernels.ops.gemm.inkling2_linear import linear_k_group_partials
+    from sglang.kernels.ops.gemm.inkling2_linear import (
+        linear,
+        linear_k_group_partials,
+        uses_k_groups,
+    )
 
     g = torch.Generator(device="cuda").manual_seed(seed)
     gate = (torch.randn(EXPERTS, HIDDEN, device="cuda", generator=g) * 0.02).bfloat16()
@@ -515,20 +520,29 @@ def _inputs(tokens, start, case, seed):
         # amax 0, AITER's e8m0 rule on empty blocks: whole rows, and one 32-block inside the other rows
         x[::2] = 0
         x[1::2, 64:96] = 0
-    return linear_k_group_partials(x, gate), bias, x
+    # as Inkling2Gate.partials: split-K groups where they fit (up to 128 rows on gfx950), else one FP32 group
+    if uses_k_groups(x, gate):
+        return linear_k_group_partials(x, gate), bias, x
+    return linear(x, gate, out_dtype=torch.float32)[None], bias, x
 
 
 @_needs_gfx950_front
 @pytest.mark.parametrize("case", ["random", "one_expert", "zero_rows"])
 @pytest.mark.parametrize("fp8", [False, True])
 @pytest.mark.parametrize("start", [0, LOCAL])
-@pytest.mark.parametrize("tokens", [1, 4, 16])
+@pytest.mark.parametrize("tokens", [1, 4, 16, 65, 128, 257, 512])
 def test_fused_front_matches_aiter_chain(tokens, start, fp8, case):
     """Routing, sorted layout, valid counts, the quantized x of routed tokens and the sorted e8m0 scales of real rows
     match bitwise, and the output buffer is zeroed, over two launches with different inputs on the same state (a
-    graph replay after the in-kernel reset)."""
+    graph replay after the in-kernel reset). Above 16 tokens the two-launch front runs; it keeps no state, and
+    one_expert at 512 tokens fills its largest expert, 16 blocks."""
     pytest.importorskip("aiter")
-    from sglang.kernels.ops.moe.inkling2_aiter_front import FrontState, fused_front
+    from sglang.kernels.ops.moe.inkling2_aiter_front import (
+        MAX_TOKENS,
+        FrontState,
+        fused_front,
+    )
+    from sglang.kernels.ops.moe.inkling2_front2k import fused_front_2k
 
     one = torch.ones((), device="cuda")
     state = FrontState(torch.device("cuda"), LOCAL)
@@ -545,10 +559,15 @@ def test_fused_front_matches_aiter_chain(tokens, start, fp8, case):
         )
         # AITER quantizes only tokens with a local route; stage 1 reads no other row
         routed = ((r_ids >= start) & (r_ids < start + LOCAL)).any(1)
-        out = fused_front(
-            state=state, partials=partials, bias=bias, global_scale=one, route_scale=ROUTE_SCALE, x=x,
-            start=start, num_experts=EXPERTS, fp8=fp8,
-        )  # fmt: skip
+        if tokens <= MAX_TOKENS:
+            out = fused_front(
+                state=state, partials=partials, bias=bias, global_scale=one, route_scale=ROUTE_SCALE, x=x,
+                start=start, num_experts=EXPERTS, fp8=fp8,
+            )  # fmt: skip
+        else:
+            out = fused_front_2k(
+                partials, bias, one, ROUTE_SCALE, x, start, EXPERTS, LOCAL, fp8=fp8
+            )
         w, ids, si, sw, se, nv, q, s, moe_buf = [t.cpu() for t in out]
         assert torch.equal(w, r_w) and torch.equal(ids, r_ids)
         assert torch.equal(nv, r_nv)
