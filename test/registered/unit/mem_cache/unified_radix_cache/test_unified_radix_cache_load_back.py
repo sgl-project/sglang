@@ -732,6 +732,7 @@ class UnifiedRadixCacheLoadBackSuite(UnifiedRadixCacheLoadBackFixtures):
         if len(chain) < 3:
             self.skipTest("chain too short")
         leaf = chain[-1]
+        comp = cache.components[ComponentType.MAMBA]
 
         self._backup_node(cache, leaf)
         cache.evict(EvictParams(num_tokens=node_key_length(cache, leaf)))
@@ -1209,6 +1210,75 @@ class UnifiedRadixCacheLoadBackSuite(UnifiedRadixCacheLoadBackFixtures):
         evict_for_alloc.assert_called_once_with(KVDemand(state_slots=1))
         self.assertIs(prep.allocated_mamba_slot, retry_slot)
         self.assertEqual(int(req.kv.mamba_pool_idx), int(retry_slot[0]))
+
+    @requires_full_mamba_ps1
+    def test_prepare_load_back_mamba_pool_exhausted_is_retryable(self):
+        cache, allocator, req_to_token_pool = self._build_hicache_fixture()
+        chain = self._build_chain_pages(cache, allocator, req_to_token_pool, 3)
+        if len(chain) < 3:
+            self.skipTest("chain too short")
+        leaf = chain[-1]
+        comp = cache.components[ComponentType.MAMBA]
+
+        self._backup_node(cache, leaf)
+        cache.evict(EvictParams(num_tokens=node_key_length(cache, leaf)))
+
+        req = self._make_req(req_to_token_pool)
+        req_to_token_pool.mamba_allocator.free(req.kv.mamba_pool_idx.unsqueeze(0))
+        req.kv.mamba_pool_idx = None
+
+        # A race can consume the slot after scheduler admission and after the
+        # one eviction retry.  Preparation reports a transient refusal instead
+        # of asserting with an incomplete load-back destination.
+        with (
+            mock.patch.object(
+                req_to_token_pool.mamba_allocator,
+                "alloc",
+                side_effect=[None, None],
+            ),
+            mock.patch.object(
+                cache, "evict_for_alloc", autospec=True
+            ) as evict_for_alloc,
+        ):
+            prep = comp.prepare_load_back(leaf, req=req)
+
+        evict_for_alloc.assert_called_once_with(KVDemand(state_slots=1))
+        self.assertTrue(prep.allocation_failed)
+        self.assertIsNone(prep.allocated_mamba_slot)
+        self.assertIsNone(req.kv.mamba_pool_idx)
+
+    @requires_full_mamba_ps1
+    def test_load_back_releases_locks_when_mamba_slot_admission_races(self):
+        cache, allocator, req_to_token_pool = self._build_hicache_fixture()
+        chain = self._build_chain_pages(cache, allocator, req_to_token_pool, 3)
+        if len(chain) < 3:
+            self.skipTest("chain too short")
+        leaf = chain[-1]
+
+        self._backup_node(cache, leaf)
+        cache.evict(EvictParams(num_tokens=node_key_length(cache, leaf)))
+
+        req = self._make_req(req_to_token_pool)
+        req_to_token_pool.mamba_allocator.free(req.kv.mamba_pool_idx.unsqueeze(0))
+        req.kv.mamba_pool_idx = None
+
+        # The scheduler's budget check and the cache-level destination take are
+        # separate operations.  When the latter loses a race, load_back must
+        # decline without leaving an anchor lock or an allocated request slot.
+        with (
+            mock.patch.object(
+                req_to_token_pool.mamba_allocator,
+                "alloc",
+                side_effect=[None, None],
+            ),
+            mock.patch.object(cache, "evict_for_alloc", autospec=True),
+        ):
+            loaded = cache.load_back(leaf, req=req)
+
+        self.assertFalse(loaded)
+        self.assertIsNone(req.kv.mamba_pool_idx)
+        self.assertNotIn(leaf, cache.ongoing_load_back)
+        self._release_ongoing_load_back_locks(cache)
 
     @requires_swa
     @requires(
