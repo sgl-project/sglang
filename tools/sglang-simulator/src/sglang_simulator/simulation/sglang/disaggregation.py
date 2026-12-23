@@ -385,6 +385,19 @@ class _RoomConnection:
         self.send(b"abort", room)
 
 
+def _full_model_page_bytes(kv_item_lens, pp_rank: int, pp_size: int) -> int:
+    local_page_bytes = sum(kv_item_lens)
+    if pp_size <= 1:
+        return local_page_bytes
+    from sglang_simulator.simulation.manager import ConfigManager
+    from sglang_simulator.time_predictor.base import stage_layer_weight
+
+    model_info = ConfigManager.get_model_info()
+    num_layers = model_info.num_hidden_layers if model_info is not None else None
+    stage_weight = stage_layer_weight(num_layers, pp_rank, pp_size)
+    return round(local_page_bytes / stage_weight)
+
+
 def _wall_clock_endpoints(fake_sender, fake_receiver):
     """Time the same fake sender and receiver used for OFFLINE and for warmup."""
     from sglang.srt.disaggregation.base.conn import KVPoll
@@ -400,8 +413,10 @@ def _wall_clock_endpoints(fake_sender, fake_receiver):
             self.matched = False
             self.reply = None
             self.connection = None
-            # SGLang reduces native poll results within the attention TP group.
-            if get_parallel().attn_tp_rank == 0:
+            # SGLang reduces native poll results within the attention TP group
+            # and aggregates PP stage status onto PP rank 0.
+            parallel = get_parallel()
+            if parallel.attn_tp_rank == 0 and parallel.pp_rank == 0:
                 if address not in mgr.connections:
                     mgr.connections[address] = _RoomConnection(
                         address, decode=role == b"D"
@@ -460,7 +475,12 @@ def _wall_clock_endpoints(fake_sender, fake_receiver):
             )
             self.wave_index = 0
             self.estimator = mgr.estimator
-            self.page_bytes = sum(mgr.kv_args.kv_item_lens)
+            parallel = get_parallel()
+            self.page_bytes = _full_model_page_bytes(
+                kv_item_lens=mgr.kv_args.kv_item_lens,
+                pp_rank=parallel.pp_rank,
+                pp_size=parallel.pp_size,
+            )
 
         def clear(self):
             super().clear()

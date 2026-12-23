@@ -1,10 +1,9 @@
 import os
 import unittest
-from types import SimpleNamespace
 
 from sglang.srt.utils import kill_process_tree
 from sglang.test.ci.ci_register import register_cuda_ci
-from sglang.test.run_eval import run_eval
+from sglang.test.run_eval import gsm8k_completion_args, run_eval
 from sglang.test.test_utils import (
     DEFAULT_DEEPSEEK_NVFP4_MODEL_FOR_TEST,
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
@@ -71,14 +70,8 @@ class TestDeepseekR1Nvfp4CuteDSLDeepEP(CustomTestCase):
         kill_process_tree(cls.process.pid)
 
     def test_gsm8k(self):
-        args = SimpleNamespace(
-            base_url=self.base_url,
-            model=self.model,
-            eval_name="gsm8k",
-            api="completion",
-            max_tokens=512,
-            num_examples=512,
-            num_threads=512,
+        args = gsm8k_completion_args(
+            self.base_url, self.model, num_examples=512, num_threads=512
         )
         metrics = run_eval(args)
         print(f"Eval accuracy of GSM8K: {metrics=}")
