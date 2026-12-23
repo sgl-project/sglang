@@ -126,6 +126,12 @@ register_op(
     module="fp4_indexer_quant",
 )
 register_op(
+    "quantization.nvfp4_kv_quantize_triton",
+    KernelBackend.TRITON,
+    spec.CUDA_SM100_PLUS,
+    module="nvfp4_kv_4over6",
+)
+register_op(
     "quantization.downcast_to_mxfp4",
     KernelBackend.TRITON,
     spec.CUDA_SM89_PLUS,

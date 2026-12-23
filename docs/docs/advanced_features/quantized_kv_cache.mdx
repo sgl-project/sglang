@@ -99,6 +99,21 @@ python3 -m sglang.launch_server \
     --kv-cache-dtype int8 \
 ```
 
+### NVFP4 block-scale search
+
+On NVIDIA SM100 and SM120, you can enable `--nvfp4-kv-scale-search 4over6` for the NVFP4 MHA KV cache. MLA and MiniMax-M3's packed NVFP4 cache do not support this option.
+
+By default, each block of 16 values uses a scale that maps its largest magnitude to 6. With `4over6`, the store kernel also tries mapping it to 4 and keeps the candidate with lower squared reconstruction error. The cache layout, capacity, and attention kernels stay the same.
+
+Check accuracy on your workload. On gpt-oss-20b, 4over6 lowered GSM8K by about 1.7 points.
+
+```bash Command
+python3 -m sglang.launch_server \
+    --model-path Qwen/Qwen3-8B \
+    --kv-cache-dtype nvfp4 \
+    --nvfp4-kv-scale-search 4over6
+```
+
 ### SM100 native NVFP4 recipes
 
 On SM100, prefill can either consume packed NVFP4 directly or dequantize it into an FP8 E4M3 workspace. Select the online dequantization dtype with `--prefill-kv-cache-dequant-dtype`; SGLang chooses the corresponding attention implementation.
