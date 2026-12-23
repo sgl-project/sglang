@@ -1,7 +1,7 @@
 """Bounded-window opportunity estimates for cache-aware scheduling."""
 
 from array import array
-from itertools import chain
+from itertools import accumulate, chain
 
 import numpy as np
 
@@ -124,8 +124,18 @@ def competition_opportunity(requests, capacity, *, include_pairs=True):
 
     risk = 0
     pairs = []
+    offsets = None
     for positions in groups.values():
         for left, right in zip(positions, positions[1:]):
+            if not include_pairs:
+                if offsets is None:
+                    offsets = list(accumulate(map(len, sequences), initial=0))
+                # Count the intervening tokens and at most the shorter endpoint.
+                # Deduplication and prefix overlap can only shrink this bound.
+                between = offsets[right] - offsets[left + 1]
+                shorter = min(len(sequences[left]), len(sequences[right]))
+                if between + shorter <= capacity:
+                    continue
             prefix = common(left, right, PREFIX_TOKENS)
             intervening = defaultdict(list)
             for index in range(left + 1, right):
