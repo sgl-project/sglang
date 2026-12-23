@@ -304,6 +304,16 @@ def unshuffle_aiter_fp8_weight(weight: torch.Tensor) -> torch.Tensor:
     )
 
 
+def restore_e4m3fn_from_e4m3fnuz(
+    weight: torch.nn.Parameter, *scales: Optional[torch.Tensor]
+) -> None:
+    """Undo ``normalize_e4m3fn_to_e4m3fnuz`` in place, keeping the storage."""
+    weight.data = weight.data.view(torch.float8_e4m3fn)
+    for scale in scales:
+        if scale is not None:
+            scale.data.div_(2.0)
+
+
 def materialize_bpreshuffle_fp8_scale_tuple(
     value: Tuple[torch.Tensor, ...],
 ) -> Tuple[torch.Tensor, ...]:
