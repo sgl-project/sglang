@@ -17,7 +17,6 @@ from sglang.srt.disaggregation.prefill import (  # noqa: E402
     PrefillBootstrapQueue,
     SchedulerDisaggregationPrefillMixin,
 )
-from sglang.srt.disaggregation.utils import pre_alloc_fill_len
 from sglang.srt.environ import envs  # noqa: E402
 from sglang.srt.lora.lora_manager import LoRAManager  # noqa: E402
 from sglang.srt.managers.req import Req, ReqKvInfo  # noqa: E402
@@ -30,6 +29,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
     move,
 )
 from sglang.srt.mem_cache.base_prefix_cache import CacheRequestOutcome
+from sglang.srt.mem_cache.decode_prealloc import DecodePreallocator, pre_alloc_fill_len
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache  # noqa: E402
 from sglang.srt.runtime_context import get_context, publish, reset_context  # noqa: E402
 from sglang.srt.server_args import ServerArgs
@@ -328,6 +328,12 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
         scheduler.output_streamer = MagicMock()
         queue.scheduler = scheduler
         queue.request_retirer = leaving_retirer()
+        queue.preallocator = DecodePreallocator(
+            queue.req_to_token_pool,
+            queue.token_to_kv_pool_allocator,
+            0,
+            bind_window_tails=False,
+        )
         return queue
 
     def test_hisparse_prealloc_reserves_scratch_for_pending_transfers(self):
@@ -364,7 +370,6 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
                         for _ in range(pending)
                     ],
                 )
-                queue._uses_swa_tail_prealloc = MagicMock(return_value=False)
                 queue._uses_swa_reservation = MagicMock(return_value=False)
                 queue._send_kv_metadata = MagicMock()
 

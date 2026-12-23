@@ -4,9 +4,9 @@ from typing import TYPE_CHECKING, List
 
 import torch
 
-from sglang.srt.disaggregation.utils import pre_alloc_fill_len
 from sglang.srt.managers.overlap_utils import RelayPayload
 from sglang.srt.mem_cache.common import checkpoint_kv_cache
+from sglang.srt.mem_cache.decode_prealloc import pre_alloc_fill_len
 from sglang.srt.model_executor.forward_batch_info import direct_load_back_ints_to_device
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo

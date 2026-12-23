@@ -36,6 +36,7 @@ from sglang.srt.mem_cache.common import (
     release_kv_cache,
     restore_kv_cache,
 )
+from sglang.srt.mem_cache.decode_prealloc import DecodePreallocator, binds_window_tails
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.kv.memory.host_backing import _SharedPageEnvelopeHostBacking
 from sglang.srt.mem_cache.kv_cache_builder import maybe_register_hicache_draft
@@ -989,6 +990,12 @@ class TestDecodeRetractionBackup(CustomTestCase):
                 ),
             ),
         )
+        queue.preallocator = DecodePreallocator(
+            env.req_to_token_pool,
+            env.allocator,
+            0,
+            bind_window_tails=binds_window_tails(env.target_pool, env.allocator),
+        )
         with (
             patch.object(FakeKVManager, "supports_host_destination", True),
             get_parallel().override(dp_rank=0),
@@ -1440,7 +1447,7 @@ class TestDecodeRetractionBackup(CustomTestCase):
             with (
                 patch.object(queue, "_uses_swa_reservation", return_value=False),
                 patch.object(queue, "_admission_budget"),
-                patch.object(queue, "_prealloc_required", return_value=(0, {})),
+                patch.object(queue.preallocator, "required", return_value=(0, {})),
                 patch.object(queue, "_admit_preallocation", return_value=True),
                 patch.object(queue, "_pre_alloc", side_effect=pre_alloc),
                 torch.cuda.stream(queue.scheduler.schedule_stream),

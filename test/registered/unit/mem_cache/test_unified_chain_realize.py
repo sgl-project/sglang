@@ -14,6 +14,7 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.mem_cache.capacity import create_prefill_budget
+from sglang.srt.mem_cache.decode_prealloc import DecodePreallocator
 from sglang.srt.mem_cache.kv.alloc import band as band_module
 from sglang.srt.mem_cache.kv.alloc.band import allocator_operation
 from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
@@ -1012,7 +1013,12 @@ class TestDecodePreallocationTakesItsStateSlots(CustomTestCase):
                         if held_tokens:
                             self.assertIsNotNone(allocator.alloc(held_tokens))
                         queue = self._queue(allocator)
-                        slots = queue._pending_state_slots(req)
+                        slots = DecodePreallocator(
+                            queue.req_to_token_pool,
+                            queue.token_to_kv_pool_allocator,
+                            0,
+                            bind_window_tails=False,
+                        ).pending_state_slots(req)
                         self.assertEqual(slots, 1)
                         budget = create_prefill_budget(allocator, queue.tree_cache)
                         alone = queue._prealloc_reservation_fits(

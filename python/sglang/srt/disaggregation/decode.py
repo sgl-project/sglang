@@ -88,7 +88,6 @@ from sglang.srt.disaggregation.utils import (
     poll_and_all_reduce,
     poll_and_all_reduce_pp,
     poll_and_all_reduce_with_staging,
-    pre_alloc_fill_len,
     prepare_abort,
     record_network_transfer,
     setup_page_row_kv_args,
@@ -150,14 +149,14 @@ from sglang.srt.mem_cache.common import (
     start_restore_kv_cache,
     suffix_page_indices,
 )
+from sglang.srt.mem_cache.decode_prealloc import (
+    DecodePreallocator,
+    binds_window_tails,
+    pre_alloc_fill_len,
+)
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
-from sglang.srt.mem_cache.kv.alloc.demand import (
-    DEMAND_RULES,
-    DemandPurpose,
-    KVDemand,
-    StateSlots,
-)
+from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv_cache_builder import decode_retraction_max_tokens
 from sglang.srt.mem_cache.memory_pool import (
@@ -646,10 +645,23 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         self.tp_rank = parallel.tp_rank
         self.gpu_id = gpu_id
         self.bootstrap_port = bootstrap_port
-        self.max_total_num_tokens = max_total_num_tokens
         self.pp_rank = parallel.pp_rank
         self.pp_size = parallel.pp_size
         self.num_reserved_decode_tokens = num_reserved_decode_tokens
+        worker = scheduler.tp_worker
+        self.preallocator = DecodePreallocator(
+            req_to_token_pool,
+            token_to_kv_pool_allocator,
+            num_reserved_decode_tokens,
+            logical_capacity=(
+                (lambda: worker.model_runner.max_token_pool_size)
+                if scheduler.enable_hisparse
+                else None
+            ),
+            bind_window_tails=binds_window_tails(
+                self.token_to_kv_pool, token_to_kv_pool_allocator
+            ),
+        )
         self.transfer_backend = transfer_backend
         # Queue for requests pending pre-allocation
         self.queue = IndexedReqList(
@@ -683,16 +695,12 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         if self.enable_staging:
             self.transfer_queue._init_staging_handler(self.kv_manager)
 
-        if (
-            self.scheduler.tp_worker.is_hybrid_swa
-            and not self._uses_swa_tail_prealloc()
-        ):
-            # Fallback for SWA allocators that still allocate the SWA pool at
-            # full prompt length.
-            self.max_total_num_tokens = min(
-                self.max_total_num_tokens,
-                self.scheduler.tp_worker.model_runner.swa_max_total_num_tokens,
-            )
+        self.max_total_num_tokens = self.preallocator.input_capacity(
+            max_total_num_tokens,
+            worker.model_runner.swa_max_total_num_tokens
+            if worker.is_hybrid_swa
+            else None,
+        )
 
         enable_kv_checksum = get_disagg().disaggregation_enable_kv_checksum
         self.kv_checksum_signature = 0
@@ -713,17 +721,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         else:
             self.scheduler.kv_checksum_computer = None
 
-    def _uses_swa_tail_prealloc(self) -> bool:
-        return (
-            (
-                self.token_to_kv_pool.layer_router.sub_pool(IdSpaceKind.SLIDING_WINDOW)
-                is not None
-                or isinstance(self.token_to_kv_pool, DeepSeekV4TokenToKVPool)
-            )
-            and self.token_to_kv_pool_allocator.page_size > 1
-            and hasattr(self.token_to_kv_pool_allocator, "alloc_extend_swa_tail")
-        )
-
     def _admits_on_prefill_budget(self) -> bool:
         from sglang.srt.mem_cache.capacity import shares_memory
 
@@ -734,7 +731,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         tail preallocation, or when windows share the owner's bytes."""
         from sglang.srt.mem_cache.capacity import windows_share_owner_memory
 
-        return self._uses_swa_tail_prealloc() or windows_share_owner_memory(
+        return self.preallocator.bind_window_tails or windows_share_owner_memory(
             self.token_to_kv_pool_allocator
         )
 
@@ -768,28 +765,13 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             return False
         allocator = self.token_to_kv_pool_allocator
         full_len = pre_alloc_fill_len(req)
-        take = self._prealloc_demand(
+        take = self.preallocator.demand(
             req,
             ceil_align(full_len, allocator.page_size),
             reserved=False,
             state_slots=state_slots,
         )
         return reclaim_for_prealloc(self.tree_cache, allocator, take) is None
-
-    def _pending_state_slots(self, req: Req) -> int:
-        """State slots the preallocation takes for ``req``: its working state
-        unless it holds one, plus the extra buffer's tracking slots."""
-        return self._state_slots(req, DemandPurpose.DECODE_PREALLOC)
-
-    def _state_slots(self, req: Req, purpose: DemandPurpose) -> int:
-        """The state slots ``purpose`` prices for ``req`` (`DEMAND_RULES`):
-        what a fresh request acquires, or what ``req`` still lacks."""
-        state = self.token_to_kv_pool_allocator.state
-        if state is None or not self.req_to_token_pool.holds_state_slots:
-            return 0
-        if DEMAND_RULES[purpose].state_slots is StateSlots.FRESH:
-            return state.fresh_request_slots(self.req_to_token_pool)
-        return state.pending_request_slots(self.req_to_token_pool, req)
 
     def _reclaim_prealloc_capacity(
         self, demand: KVDemand, req_id: str
@@ -818,9 +800,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     def _storage(self):
         return kv_storage_of(self.req_to_token_pool, self.token_to_kv_pool_allocator)
 
-    def _keep_insert_boundary(self) -> bool:
-        return get_disagg().disaggregation_decode_enable_radix_cache
-
     def _window_available_sizes(self) -> Dict[str, int]:
         """Each window pool's free tokens, by name."""
         allocator = self.token_to_kv_pool_allocator
@@ -836,59 +815,18 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             for name in self.token_to_kv_pool_allocator.window_pool_names()
         }
 
-    def _window_tails(self, seq_len: int) -> Dict[str, int]:
-        """The tail every window pool keeps of ``seq_len`` tokens, by name (the
-        storage's), or the whole sequence without tail preallocation."""
-        names = self.token_to_kv_pool_allocator.window_pool_names()
-        if not self._uses_swa_tail_prealloc():
-            return {name: max(seq_len, 0) for name in names}
-        tails = self._storage().window_tails(
-            seq_len, keep_insert_boundary=self._keep_insert_boundary()
-        )
-        return {name: tails.get(name, max(seq_len, 0)) for name in names}
-
-    def _prealloc_demand(
-        self,
-        req: Req,
-        full_tokens: int,
-        *,
-        reserved: bool,
-        state_slots: int = 0,
-        window_tokens: Optional[Dict[str, int]] = None,
-    ) -> KVDemand:
-        """A preallocation's demand over every window, in whole pages: each window's
-        kept tail (plus the decode reservation when ``reserved``) with tail
-        preallocation, else the owner's tokens; ``window_tokens`` overrides."""
-        allocator = self.token_to_kv_pool_allocator
-        page_size = allocator.page_size
-        if self._uses_swa_tail_prealloc():
-            extra = 0
-            if reserved and not get_memory().disable_radix_cache:
-                extra = self.num_reserved_decode_tokens
-            windows = {
-                name: ceil_align(tail, page_size) + extra
-                for name, tail in self._window_tails(pre_alloc_fill_len(req)).items()
-            }
-        else:
-            windows = dict.fromkeys(allocator.window_pool_names(), full_tokens)
-        if window_tokens is not None:
-            windows.update(window_tokens)
-        # The preallocation binds a request row unless the request holds one.
-        request_rows = int(
-            bool(allocator.request_allocators) and req.kv.req_pool_idx is None
-        )
-        return KVDemand(full_tokens, windows, state_slots, request_rows)
-
     def _window_retractable_lens(self, req: Req) -> Dict[str, int]:
         """What retracting ``req`` frees in each window sub-pool, by name."""
-        if not self._uses_swa_tail_prealloc():
+        if not self.preallocator.bind_window_tails:
             held = len(req.origin_input_ids) + len(req.output_ids)
             return dict.fromkeys(
                 self.token_to_kv_pool_allocator.window_pool_names(), held
             )
         return {
             name: tail + len(req.output_ids)
-            for name, tail in self._window_tails(len(req.origin_input_ids)).items()
+            for name, tail in self.preallocator.window_tails(
+                len(req.origin_input_ids)
+            ).items()
         }
 
     def _running_window_retractable_tokens(self) -> Dict[str, int]:
@@ -897,24 +835,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             for name, tokens in self._window_retractable_lens(req).items():
                 total[name] += tokens
         return total
-
-    def _prealloc_required(self, req: Req) -> Tuple[int, Dict[str, int]]:
-        """Tokens a preallocation of ``req`` needs, the owner's and each window's
-        tail by name, in whole pages plus the decode reservation."""
-        full_len = pre_alloc_fill_len(req)
-        windows = self._window_tails(full_len)
-        page_size = self.token_to_kv_pool_allocator.page_size
-        if page_size > 1:
-            # Match the allocator, which charges whole pages for every pool.
-            full_len = ceil_align(full_len, page_size)
-            windows = {name: ceil_align(t, page_size) for name, t in windows.items()}
-        window_reserved = self.num_reserved_decode_tokens
-        if get_memory().disable_radix_cache:
-            window_reserved = 0
-        return (
-            full_len + self.num_reserved_decode_tokens,
-            {name: tokens + window_reserved for name, tokens in windows.items()},
-        )
 
     def _pending_reservations(
         self,
@@ -1012,7 +932,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         allocator = self.token_to_kv_pool_allocator
         if self.scheduler.enable_hisparse:
             logical = allocator.logical_attn_allocator
-            if self._uses_swa_tail_prealloc() and hasattr(
+            if self.preallocator.bind_window_tails and hasattr(
                 logical, "full_available_size"
             ):
                 return logical.full_available_size()
@@ -1382,13 +1302,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             decode_req.awaiting_prefill_dp_rank = True
 
     def _match_prefix_and_lock(self, req: Req) -> DecodePrefixMatch:
-        max_prefix_len = None
-        if self._uses_swa_tail_prealloc():
-            fill_len = pre_alloc_fill_len(req)
-            # Every window's tail, the longest included, is allocated afresh.
-            max_prefix_len = fill_len - max(
-                self._window_tails(fill_len).values(), default=fill_len
-            )
+        max_prefix_len = self.preallocator.prefix_limit(req)
         if req.bidir_prefix_len >= 0:
             # Question tokens attend to each other; only the state block is reusable.
             max_prefix_len = (
@@ -1474,44 +1388,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
     def _check_if_req_exceed_kv_capacity(self, req: Req) -> bool:
         """Whether the request can never fit; one that cannot is finished."""
-        message = None
-        allocator = self.token_to_kv_pool_allocator
-        full_required, _ = self._prealloc_required(req)
-        # A request no empty pool can give its tokens and its state slots
-        # together would wait in the queue forever.
-        demand = self._prealloc_demand(
-            req,
-            full_required,
-            reserved=True,
-            state_slots=self._state_slots(req, DemandPurpose.CEILING),
+        message = self.preallocator.ceiling_error(
+            req, capacity=self.max_total_num_tokens
         )
-        ceiling_fits = allocator.prealloc_ceiling_fits(demand)
-        if ceiling_fits is False:
-            message = (
-                f"Request {req.rid} exceeds the unified KV byte budget: "
-                f"full={full_required}, windows={dict(demand.window_tokens)}, "
-                f"state_slots={demand.state_slots}"
-            )
-        elif ceiling_fits is None:
-            # HiSparse admits up to the host-backed logical capacity.
-            capacity = (
-                self.scheduler.tp_worker.model_runner.max_token_pool_size
-                if self.scheduler.enable_hisparse
-                else self.max_total_num_tokens
-            )
-            input_len = pre_alloc_fill_len(req)
-            if input_len > capacity:
-                message = f"Request {req.rid} exceeds the maximum number of tokens: {input_len} > {capacity}"
-            elif self._uses_swa_tail_prealloc():
-                _, window_required = self._prealloc_required(req)
-                swa_capacity = self.token_to_kv_pool_allocator.size_swa
-                for name, required in window_required.items():
-                    if required > swa_capacity:
-                        message = (
-                            f"Request {req.rid} requires too many {name} KV tokens "
-                            f"for decode preallocation: {required} > {swa_capacity}"
-                        )
-                        break
         if message is not None:
             logger.error(message)
             prepare_abort(req, message, status_code=HTTPStatus.BAD_REQUEST)
@@ -1584,11 +1463,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             ):
                 break
 
-            full_required, _ = self._prealloc_required(req)
-            state_slots = self._pending_state_slots(req)
+            full_required, _ = self.preallocator.required(req)
+            state_slots = self.preallocator.pending_state_slots(req)
             if not self._admit_preallocation(
                 req,
-                self._prealloc_demand(
+                self.preallocator.demand(
                     req, full_required, reserved=True, state_slots=state_slots
                 ),
                 state_slots=state_slots,
@@ -1883,7 +1762,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             for r in self.scheduler.running_batch.reqs
         )
 
-        uses_swa_tail_prealloc = self._uses_swa_tail_prealloc()
+        uses_swa_tail_prealloc = self.preallocator.bind_window_tails
         uses_swa_reservation = self._uses_swa_reservation()
         retractable_window_tokens = None
         if uses_swa_reservation:
@@ -2065,8 +1944,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             )
             window_admission_tokens = None
             if uses_swa_tail_prealloc:
-                _, window_required = self._prealloc_required(decode_req.req)
-                window_lens = self._window_tails(pre_alloc_fill_len(decode_req.req))
+                _, window_required = self.preallocator.required(decode_req.req)
+                window_lens = self.preallocator.window_tails(
+                    pre_alloc_fill_len(decode_req.req)
+                )
                 max_new_tokens = min(
                     decode_req.req.sampling_params.max_new_tokens,
                     CLIP_MAX_NEW_TOKEN,
@@ -2083,9 +1964,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     for name, required in window_required.items()
                 }
 
-            state_slots = self._pending_state_slots(decode_req.req)
+            state_slots = self.preallocator.pending_state_slots(decode_req.req)
             if not self._prealloc_reservation_fits(
-                self._prealloc_demand(
+                self.preallocator.demand(
                     decode_req.req,
                     full_required_for_admission,
                     reserved=True,
@@ -2106,7 +1987,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 and not self.scheduler.enable_hisparse
             ):
                 reclaim_error = self._reclaim_prealloc_capacity(
-                    self._prealloc_demand(
+                    self.preallocator.demand(
                         decode_req.req,
                         ceil_align(
                             required_alloc_tokens,
@@ -2894,12 +2775,12 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             retractable_tokens=retractable_tokens,
             retractable_window_tokens=retractable_window_tokens,
         )
-        state_slots = self._pending_state_slots(req)
+        state_slots = self.preallocator.pending_state_slots(req)
         # The request's state slots are taken before its tokens: admission
         # reclaims what it credited for both first.
         if not self._admit_preallocation(
             req,
-            self._prealloc_demand(
+            self.preallocator.demand(
                 req, required_tokens, reserved=True, state_slots=state_slots
             ),
             state_slots=state_slots,
@@ -3012,7 +2893,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         full_tokens = 0
         window_tokens: Dict[str, int] = {}
         for req in self.retracted_queue:
-            full_required, window_required = self._prealloc_required(req)
+            full_required, window_required = self.preallocator.required(req)
             full_tokens += full_required
             for name, tokens in window_required.items():
                 window_tokens[name] = window_tokens.get(name, 0) + tokens
@@ -3063,7 +2944,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             max_window_req_tokens = {}
             for x in running:
                 max_new = min(x.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKEN)
-                tails = self._window_tails(len(x.origin_input_ids))
+                tails = self.preallocator.window_tails(len(x.origin_input_ids))
                 for name, tail in tails.items():
                     max_window_req_tokens[name] = max(
                         max_window_req_tokens.get(name, tail + max_new),
@@ -3154,8 +3035,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         )
 
         allocator = self.token_to_kv_pool_allocator
-        uses_swa_tail = self._uses_swa_tail_prealloc()
-        window_tails = self._window_tails(fill_len)
+        uses_swa_tail = self.preallocator.bind_window_tails
+        window_tails = self.preallocator.window_tails(fill_len)
         swa_pages_charged = (
             uses_swa_tail
             and not is_swa_req_ring(allocator)
@@ -3170,7 +3051,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             if swa_pages_charged or shares_memory:
                 # Reclaims the take's whole demand: the window, then the full side.
                 reclaim_error = self._reclaim_prealloc_capacity(
-                    self._prealloc_demand(
+                    self.preallocator.demand(
                         req,
                         ceil_align(required_alloc_tokens, allocator.page_size),
                         reserved=False,
