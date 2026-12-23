@@ -66,6 +66,28 @@ def pool_hidden_states(
         return hidden_states[first_token_flat_indices]
     elif pooling_type == PoolingType.MEAN:
         prompt_lens = forward_batch.extend_seq_lens
+        if (
+            hidden_states.device.type == "cpu"
+            and prompt_lens.numel()
+            and not torch.compiler.is_compiling()
+        ):
+            # A batch-wide prefix sum can round away a short request or carry
+            # a nonfinite value into every later request. Ignore tail padding.
+            lengths = prompt_lens.tolist()
+            packed = hidden_states[: sum(lengths)]
+            if min(lengths) == max(lengths):
+                rows = packed.unflatten(0, (len(lengths), lengths[0]))
+                sums = rows.sum(dim=1, dtype=torch.float32)
+            else:
+                sums = torch.stack(
+                    [
+                        part.sum(dim=0, dtype=torch.float32)
+                        for part in packed.split(lengths)
+                    ]
+                )
+            # Zero-length padding rows should produce zeros, as on CUDA.
+            counts = prompt_lens.clamp_min(1).unsqueeze(-1)
+            return (sums / counts).to(hidden_states.dtype)
         if hidden_states.is_cuda and torch.version.hip is None:
             from sglang.kernels.ops.embeddings.mean_pool import (
                 can_use_packed_mean_pool,
