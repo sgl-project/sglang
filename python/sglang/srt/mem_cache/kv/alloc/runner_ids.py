@@ -138,7 +138,14 @@ def _window_metadata_builders(backend, via: tuple = ()) -> list:
 
     steps = getattr(backend, "attn_backends", None)
     if steps is not None:
-        builders = [b for step in steps for b in _window_metadata_builders(step, via)]
+        # A backend may list itself as its step (ATOM's DSV4 plugin backend uses
+        # `attn_backends = [self] * n`); treat that as a leaf instead of recursing.
+        builders = [
+            b
+            for step in steps
+            if step is not backend
+            for b in _window_metadata_builders(step, via)
+        ]
         if isinstance(backend, AttentionBackend):
             builders.append((backend, via))
         return builders
