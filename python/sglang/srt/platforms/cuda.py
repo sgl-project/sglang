@@ -110,4 +110,5 @@ class CudaSRTPlatform(CudaDeviceMixin, SRTPlatform):
         hicache_device_kernels=True,
         supports_pynccl=True,
         supports_flashinfer=True,
+        supports_sgl_kernel=True,
     )

@@ -46,6 +46,7 @@ class SailSRTPlatform(SailDeviceMixin, SRTPlatform):
         piecewise_graph=True,
         supports_pynccl=True,
         supports_flashinfer=True,
+        supports_sgl_kernel=True,
     )
 
     def get_default_kda_prefill_backend(self):
