@@ -29,9 +29,17 @@ def _takes_one_value(action: argparse.Action) -> bool:
 
 
 def _is_boolean_flag(action: argparse.Action) -> bool:
-    from sglang.srt.arg_groups.argparse_actions import DeprecatedAction
+    from sglang.srt.arg_groups.argparse_actions import (
+        DeprecatedAction,
+        DeprecatedStoreConstAction,
+        DeprecatedStoreTrueAction,
+    )
 
-    return isinstance(action, argparse._StoreTrueAction) or (
+    if isinstance(action, argparse._StoreTrueAction):
+        return True
+    if isinstance(action, (DeprecatedStoreTrueAction, DeprecatedStoreConstAction)):
+        return action.nargs == 0
+    return (
         isinstance(action, DeprecatedAction)
         and action.nargs == 0
         and action.error_message is None
