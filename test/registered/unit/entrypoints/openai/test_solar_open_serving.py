@@ -97,6 +97,44 @@ class TestSolarOpenServing(CustomTestCase):
         )
         self.assertEqual(replay["tool_call_id"], call.call_id)
 
+    def test_responses_required_json_without_think_block(self):
+        serving = make_serving(model_type="solar_open")
+        serving.reasoning_parser = "solar_open"
+        serving.tool_call_parser = "solar_open"
+        request = ResponsesRequest(
+            model="x",
+            input="Call example",
+            stream=True,
+            store=False,
+            tools=[
+                {
+                    "type": "function",
+                    "name": "example",
+                    "parameters": {"type": "object"},
+                }
+            ],
+            tool_choice="required",
+        )
+        raw = '[{"name":"example","parameters":{"value":"literal <|end|>"}}]'
+        items = serving._make_response_output_items(
+            request, raw, tokenizer=Mock(), require_reasoning=True
+        )
+        self.assertEqual(len(items), 1)
+        call = items[0]
+        self.assertEqual(call.type, "function_call")
+        self.assertEqual(json.loads(call.arguments), {"value": "literal <|end|>"})
+        self.assertRegex(call.call_id, r"^[a-z0-9]{10}$")
+        events = StreamFixture(serving, request, require_reasoning=True).run(
+            [engine_chunk(raw[:20]), engine_chunk(raw, 2, finish=True)]
+        )
+        output = find_completed_event(events)["response"]["output"]
+        self.assertEqual(len(output), 1)
+        self.assertEqual(output[0]["type"], "function_call")
+        self.assertEqual(
+            json.loads(output[0]["arguments"]), {"value": "literal <|end|>"}
+        )
+        self.assertRegex(output[0]["call_id"], r"^[a-z0-9]{10}$")
+
 
 if __name__ == "__main__":
     unittest.main()
