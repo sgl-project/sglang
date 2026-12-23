@@ -14,7 +14,7 @@ from sglang.srt.arg_groups.auto_kv_sizing import (
     record_auto_kv_sizing,
 )
 from sglang.srt.arg_groups.model_override_base import (
-    decode_only_of,
+    is_decode_only,
     model_config_of,
     resolved_view,
     resolving_view,
@@ -425,7 +425,7 @@ def reserve_for_graph_mb(server_args: Any) -> float:
             reserved_mem += decode_cuda_graph_config.max_bs * cfg.attn_dp_size * 1.5
 
     if (
-        not decode_only_of(cfg)
+        not is_decode_only(cfg)
         and prefill_cuda_graph_config.backend != Backend.DISABLED
     ):
         if not use_mla_backend(server_args):

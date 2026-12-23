@@ -12,7 +12,7 @@ import torch
 
 from sglang.kernels.ops.quantization.dsa_quant_k_cache import fp8_ds_mla_row_width
 from sglang.srt.arg_groups.kv_cache_hook import draft_rows_refusal
-from sglang.srt.arg_groups.model_override_base import decode_only_of, resolving_view
+from sglang.srt.arg_groups.model_override_base import is_decode_only, resolving_view
 from sglang.srt.configs.attention_execution import attention_dcp_size
 from sglang.srt.configs.deepseek_v4 import COMPRESS_RATIO_NEXTN_LAYER
 from sglang.srt.configs.draft_parallel import DraftParallelLayout
@@ -4285,7 +4285,7 @@ class KVCacheConfigurator:
                 radix_cache=not get_memory().disable_radix_cache,
                 # A decode server that prefills locally holds prefill
                 # checkpoints like an aggregated one.
-                decode_only=decode_only_of(get_disagg()),
+                decode_only=is_decode_only(get_disagg()),
                 extra_buffer=get_exec().mamba.enable_mamba_extra_buffer,
                 overlap=schedule.launches_before_result,
                 lazy=get_exec().mamba.enable_mamba_extra_buffer_lazy,
@@ -4734,7 +4734,7 @@ def calculate_mla_kv_cache_dim(
     from sglang.srt.layers.attention.dsa_backend import uses_raw_fp8_dsa_kv_layout
 
     disaggregation_mode = get_disagg().disaggregation_mode
-    if disaggregation_mode == "decode" and decode_only_of(get_disagg()):
+    if disaggregation_mode == "decode" and is_decode_only(get_disagg()):
         uses_raw_fp8_kv_layout = uses_raw_fp8_dsa_kv_layout(
             get_exec().kernel.dsa_decode_backend
         )

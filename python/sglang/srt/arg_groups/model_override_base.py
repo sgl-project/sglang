@@ -199,7 +199,7 @@ def is_attention_backend_not_set(cfg: Any):
     )
 
 
-def decode_only_of(cfg: Any) -> bool:
+def is_decode_only(cfg: Any) -> bool:
     """Whether this server never runs a prefill forward: a PD decode server
     without --disaggregation-decode-enable-local-prefill. Aggregated and
     prefill servers, and decode servers that prefill locally, return False."""

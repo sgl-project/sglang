@@ -7,7 +7,7 @@ if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
 
 from sglang.srt.arg_groups.model_override_base import (
-    decode_only_of,
+    is_decode_only,
     model_config_of,
     resolving_view,
 )
@@ -304,7 +304,7 @@ def validate_mega_moe_token_budget(
                 f"{decode_tokens} or lower --cuda-graph-max-bs / "
                 "--max-running-requests / --speculative-num-draft-tokens."
             )
-    if decode_only_of(cfg):
+    if is_decode_only(cfg):
         # A decode node that does not prefill locally skips the check because
         # decode bs is not relevant with --chunked-prefill-size.
         return

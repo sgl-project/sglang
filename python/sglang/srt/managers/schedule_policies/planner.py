@@ -6,7 +6,7 @@ import os
 import random
 from typing import TYPE_CHECKING, Callable, Iterable, List, Optional, Set
 
-from sglang.srt.arg_groups.model_override_base import decode_only_of
+from sglang.srt.arg_groups.model_override_base import is_decode_only
 from sglang.srt.environ import envs
 from sglang.srt.managers.mm_cache_proof import is_mm_page_proof_namespace
 from sglang.srt.managers.schedule_policies.bounded_lpm import BoundedLpmAdmission
@@ -217,7 +217,7 @@ class SchedulePlanner:
         """Whether this ranking pass may prefix-match its requests: the server
         prefills them itself and the caller did not hand over transferred
         requests whose prefix metadata prealloc owns."""
-        return match_prefix and not decode_only_of(get_disagg())
+        return match_prefix and not is_decode_only(get_disagg())
 
     def calc_priority(
         self,

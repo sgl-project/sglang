@@ -25,7 +25,7 @@ from functools import lru_cache, partial
 import torch
 from torch import nn
 
-from sglang.srt.arg_groups.model_override_base import decode_only_of
+from sglang.srt.arg_groups.model_override_base import is_decode_only
 from sglang.srt.compilation.compilation_config import register_split_op
 from sglang.srt.configs.nemotron_h import ATTENTION, MAMBA, MLP, MOE, NemotronHConfig
 from sglang.srt.environ import envs
@@ -1261,7 +1261,7 @@ class NemotronHForCausalLM(nn.Module):
         # No prefill CUDA graphs here, so compile Mamba2 prefill kernels before serving.
         # A PD decode worker that does not prefill locally never runs an
         # extend forward, so it skips them.
-        if decode_only_of(get_disagg()):
+        if is_decode_only(get_disagg()):
             return
         start = time.perf_counter()
         cases = precompile_mamba2_prefill_kernels(
@@ -1281,7 +1281,7 @@ class NemotronHForCausalLM(nn.Module):
     def prepare_before_cuda_graph_capture(self, model_runner) -> None:
         # The causal conv1d specializes on the conv cache's strides, which the
         # state pool fixes; precompile_kernels_after_loading ran before it existed.
-        if decode_only_of(get_disagg()):
+        if is_decode_only(get_disagg()):
             return
         start = time.perf_counter()
         cases = precompile_mamba2_prefill_conv_for_cache(
