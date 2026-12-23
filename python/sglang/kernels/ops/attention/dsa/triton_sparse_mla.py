@@ -961,7 +961,7 @@ def _sparse_mla_fused_kernel(
     """Single-pass with head-block splitting. grid=(seq, head_blocks).
 
     HAS_SINK adds a per-head learnable sink logit (natural-log units, like the
-    scaled scores) to the softmax denominator."""
+    scaled scores) to the softmax denominator; the stored LSE excludes it."""
     t = tl.program_id(0).to(tl.int64)
     pid_h = tl.program_id(1)
 
@@ -1200,6 +1200,7 @@ def _sparse_mla_split_k_kernel(
     FIXED_TRIP: tl.constexpr = False,
     topk_length_ptr=None,
     USE_TOPK_LENGTH: tl.constexpr = False,
+    TOPK_TAIL_INVALID: tl.constexpr = True,
     KV_SCALED: tl.constexpr = False,
     KV_MXFP4: tl.constexpr = False,
     MXFP4_HW_UNPACK: tl.constexpr = False,
@@ -1270,10 +1271,14 @@ def _sparse_mla_split_k_kernel(
         other=0.0,
     ).to(input_type)
 
+    MASK_LENGTH: tl.constexpr = USE_TOPK_LENGTH and not TOPK_TAIL_INVALID
+    index_bound = topk
     if USE_TOPK_LENGTH:
         # The reduce reads all KV_SPLITS partials, so a split left with no tiles
         # must fall through and store an empty one rather than return early.
         valid_topk = tl.minimum(tl.maximum(tl.load(topk_length_ptr + t), 0), topk)
+        if MASK_LENGTH:
+            index_bound = valid_topk
         num_tiles = tl.cdiv(valid_topk, BLOCK_K)
         tiles_per_segment = tl.cdiv(num_tiles, KV_SPLITS)
         tile_start = pid_k * tiles_per_segment
@@ -1317,17 +1322,16 @@ def _sparse_mla_split_k_kernel(
         k_start = j * BLOCK_K
         k_pos = k_start + k_offs
 
-        if DENSE_TILES and not FIXED_TRIP:
+        if DENSE_TILES and not FIXED_TRIP and not MASK_LENGTH:
             slot = tl.load(idx_row + k_pos)
         else:
-            # Under FIXED_TRIP the last split may run past ``topk``: its
-            # extra tiles read slot -1, i.e. fully masked.
-            slot = tl.load(idx_row + k_pos, mask=k_pos < topk, other=-1)
+            # The last tile can straddle the per-row bound or the table width.
+            slot = tl.load(idx_row + k_pos, mask=k_pos < index_bound, other=-1)
 
         if DENSE_TILES:
             valid = slot >= 0
         else:
-            valid = (k_pos < topk) & (slot >= 0)
+            valid = (k_pos < index_bound) & (slot >= 0)
         page = tl.where(valid, slot, 0)
         if USE_I64_PAGE:
             page = page.to(tl.int64)
@@ -1589,7 +1593,8 @@ def _sparse_mla_reduce_kernel(
 ):
     """Reduce split-K partials via log-space combine. grid=(seq, H, d_v_chunks).
 
-    HAS_SINK adds a per-head sink logit to the softmax denominator."""
+    HAS_SINK adds a per-head sink logit to the softmax denominator; the stored
+    LSE excludes it."""
     t = tl.program_id(0).to(tl.int64)
     h = tl.program_id(1)
     dc = tl.program_id(2)

@@ -604,9 +604,9 @@ def check_dfly_attention_backends(
     rather than request-local positions.
     """
     unsupported = []
-    if draft_decode_impl != "flashmla_sparse":
+    if draft_decode_impl not in ("flashmla_sparse", "triton"):
         unsupported.append(
-            f"--dsa-decode-backend {draft_decode_impl!r} (use flashmla_sparse)"
+            f"--dsa-decode-backend {draft_decode_impl!r} (use flashmla_sparse or triton)"
         )
     if draft_fused_topk != target_fused_topk:
         unsupported.append(

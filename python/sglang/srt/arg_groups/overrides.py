@@ -764,17 +764,31 @@ def _learnable_sink_dsa_backends(
         )
     dcp = (getattr(view, "dcp_size", 1) or 1) > 1
     # Only TRT-LLM returns the LSE that DCP merges the sink through, and it is the
-    # only sink backend that reads FP8 KV; flashmla_sparse decode reads it as bf16.
+    # only sink backend that reads FP8 KV; flashmla_sparse and Triton read bf16.
     trtllm_only = dcp or fp8_kv
     backend = "trtllm" if trtllm_only else "flashmla_sparse"
-    allowed = ("trtllm",) if trtllm_only else ("flashmla_sparse", "trtllm")
+    if trtllm_only:
+        allowed_by_field = {
+            "dsa_prefill_backend": ("trtllm",),
+            "dsa_decode_backend": ("trtllm",),
+        }
+    elif get_platform().is_hip:
+        allowed_by_field = {
+            "dsa_prefill_backend": ("flashmla_sparse", "trtllm"),
+            "dsa_decode_backend": ("flashmla_sparse", "trtllm"),
+        }
+    else:
+        allowed_by_field = {
+            "dsa_prefill_backend": ("flashmla_sparse", "trtllm", "triton_sparse_mla"),
+            "dsa_decode_backend": ("flashmla_sparse", "trtllm", "triton"),
+        }
     if dcp:
         condition = " under --dcp-size > 1"
     elif fp8_kv:
         condition = " with --kv-cache-dtype fp8_e4m3"
     else:
         condition = ""
-    for field in ("dsa_prefill_backend", "dsa_decode_backend"):
+    for field, allowed in allowed_by_field.items():
         value = getattr(view, field)
         if value is not None and value not in allowed:
             option = "--" + field.replace("_", "-")
@@ -801,6 +815,11 @@ def _learnable_sink_dsa_backends(
             f"prefill={prefill}, decode={decode}{condition}, but the TRT-LLM-gen "
             "sparse MLA kernel runs only on SM100, SM103 and SM107. "
             f"Got SM{capability[0]}{capability[1]}; {remedy}."
+        )
+    if prefill == "triton_sparse_mla" and capability[0] < 9:
+        raise ValueError(
+            "--dsa-prefill-backend triton_sparse_mla requires SM90 (Hopper) or "
+            f"newer; got SM{capability[0]}{capability[1]}."
         )
     logger.warning(
         "Set DSA backends for learnable attention sinks: "
