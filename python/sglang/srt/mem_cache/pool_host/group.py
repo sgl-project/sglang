@@ -14,7 +14,7 @@ from sglang.srt.mem_cache.hicache_storage import (
     merge_source_transfers,
 )
 from sglang.srt.mem_cache.kv.memory.views import MHAKVView
-from sglang.srt.mem_cache.pool_host.base import HostKVCache, shared_host_layout_domains
+from sglang.srt.mem_cache.pool_host.base import HostKVCache, acquire_host_layouts
 
 
 @dataclass
@@ -89,9 +89,7 @@ class HostPoolGroup:
 
     @contextmanager
     def layout_lease(self):
-        domains = shared_host_layout_domains(entry.host_pool for entry in self.entries)
-        for domain in domains:
-            domain.acquire_layout()
+        domains = acquire_host_layouts(entry.host_pool for entry in self.entries)
         try:
             yield
         finally:

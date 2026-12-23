@@ -2,6 +2,7 @@ import ctypes
 import threading
 import unittest
 from array import array
+from functools import partial
 from itertools import product
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -32,11 +33,12 @@ from sglang.srt.mem_cache.allocator import (
 from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.common import (
+    RetractionBackup,
     backup_kv_cache,
     release_kv_cache,
     restore_kv_cache,
 )
-from sglang.srt.mem_cache.hicache_storage import PoolName
+from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
 from sglang.srt.mem_cache.kv.memory.host_backing import _SharedPageEnvelopeHostBacking
 from sglang.srt.mem_cache.kv_cache_builder import maybe_register_hicache_draft
 from sglang.srt.mem_cache.l2_transfer import L2Transfer, L2TransferEngine
@@ -45,6 +47,8 @@ from sglang.srt.mem_cache.memory_pool import (
     MLATokenToKVPool,
     ReqToTokenPool,
 )
+from sglang.srt.mem_cache.memory_pool_host import LogicalHostPool
+from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
 from sglang.srt.mem_cache.pool_host.base import HostKVCache
 from sglang.srt.mem_cache.static_kv_storage import StaticPoolShape, kv_storage_of
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
@@ -99,6 +103,7 @@ class _LayoutHostPool(HostKVCache):
 def _layout_ledger() -> _SharedPageEnvelopeHostBacking:
     """A shared host layout's transfer ledger, without its pages."""
     ledger = object.__new__(_SharedPageEnvelopeHostBacking)
+    ledger._destroyed = False
     ledger.lock = threading.RLock()
     ledger._layout_condition = threading.Condition(ledger.lock)
     ledger._layout_users = 0
@@ -113,6 +118,104 @@ class TestDecodeRetractionBackup(CustomTestCase):
     num_tokens = 8
     dtype = torch.bfloat16
     device = "cuda"
+
+    @staticmethod
+    def _cache_for_backup_release(count=1):
+        cache = UnifiedRadixCache(
+            CacheInitParams(
+                disable=True,
+                req_to_token_pool=None,
+                token_to_kv_pool_allocator=None,
+                page_size=1,
+                tree_slots=tree_slots_of((ComponentType.FULL,)),
+                tree_core_backend="python",
+            )
+        )
+        pools = {
+            name: LogicalHostPool(size=2, page_size=1)
+            for name in (PoolName.KV, PoolName.SWA, PoolName.INDEXER)
+        }
+        cache.host_pool_group = HostPoolGroup(
+            [
+                PoolEntry(name, pool, None, lambda layer: layer)
+                for name, pool in pools.items()
+            ]
+        )
+        for _ in range(count):
+            backup = RetractionBackup(
+                host_indices=pools[PoolName.KV].alloc(1),
+                pool_transfers=[
+                    PoolTransfer(name=name, host_indices=pools[name].alloc(1))
+                    for name in (PoolName.SWA, PoolName.INDEXER)
+                ],
+            )
+            cache._pending_restore_backups.append((Mock(), backup))
+        return cache, pools
+
+    def _assert_reclaimed(self, cache, pools):
+        self.assertEqual(cache._pending_restore_backups, [])
+        self.assertEqual(cache._backup_release_progress, {})
+        for pool in pools.values():
+            self.assertEqual(pool.available_size(), pool.size)
+            self.assertEqual(torch.unique(pool.alloc(pool.size)).numel(), pool.size)
+
+    def test_retry_reset_returns_each_restored_slot_once(self):
+        """A retried restore drain must not return completed slots or transfers twice."""
+        cache, pools = self._cache_for_backup_release(count=2)
+        (first, _), (second, _) = cache._pending_restore_backups
+        second.synchronize.side_effect = [RuntimeError("restore fence"), None]
+        with self.assertRaisesRegex(RuntimeError, "restore fence"):
+            cache._discard_restore_backups()
+        for pool in pools.values():
+            self.assertEqual(pool.available_size(), 1)
+        cache._discard_restore_backups()
+        first.synchronize.assert_called_once()
+        self.assertEqual(second.synchronize.call_count, 2)
+        self._assert_reclaimed(cache, pools)
+
+    def test_partial_release_retry_preserves_slots_and_restore_event(self):
+        """Retry from the failed copy fence or side free, including unqueued discards."""
+        for mode in ("reset", "finish", "direct", "copy"):
+            with self.subTest(mode=mode):
+                cache, pools = self._cache_for_backup_release()
+                event, backup = cache._pending_restore_backups[0]
+                kv = SimpleNamespace(restore_done_event=event)
+                release = cache._discard_restore_backups
+                if mode == "finish":
+                    release = partial(cache._finish_restore, kv)
+                elif mode in ("direct", "copy"):
+                    cache._pending_restore_backups.clear()
+                    if mode == "copy":
+                        backup = backup._replace(copy_events=(event,))
+                        event.synchronize.side_effect = [
+                            RuntimeError("copy fence"),
+                            None,
+                        ]
+                    release = partial(cache.discard_kv_cache_backup, backup)
+
+                side = pools[PoolName.INDEXER]
+                error = "copy fence" if mode == "copy" else "side release"
+                with patch.object(
+                    side, "free", side_effect=RuntimeError("side release")
+                ):
+                    with self.assertRaisesRegex(RuntimeError, error):
+                        release()
+                self.assertEqual(side.available_size(), 1)
+                for name in (PoolName.KV, PoolName.SWA):
+                    self.assertEqual(
+                        pools[name].available_size(), 1 if mode == "copy" else 2
+                    )
+                queued = 1 if mode in ("reset", "finish") else 0
+                self.assertEqual(len(cache._pending_restore_backups), queued)
+                if mode == "finish":
+                    self.assertIs(kv.restore_done_event, event)
+                    cache._finish_restore(kv)
+                    self.assertIsNone(kv.restore_done_event)
+                else:
+                    cache._discard_restore_backups()
+                if mode == "copy":
+                    self.assertEqual(event.synchronize.call_count, 2)
+                self._assert_reclaimed(cache, pools)
 
     def test_host_receive_dense_subclass_checks_actual_buffer_geometry(self):
         class DensePool(MHATokenToKVPool):
@@ -924,12 +1027,9 @@ class TestDecodeRetractionBackup(CustomTestCase):
             quick = engine.submit_device_to_host([transfer], after_stream=fence)
             quick.finish_event.synchronize()
             held_running = not held.finish_event.query()
-            # What a compaction waits for before moving pages, under the ledger's lock.
-            with ledger.lock:
-                for event in ledger._begin_compaction():
-                    event.synchronize()
-                ledger._finish_compaction()
-            return held_running, held.finish_event.query()
+            # Both copies must be complete before compaction can move pages.
+            with ledger._quiesced_layout():
+                return held_running, held.finish_event.query()
 
         # First launches sync the device: warm up.
         copy_pair(held_cycles=1)

@@ -151,6 +151,7 @@ class UnifiedPageEnvelopeHostPool(HostKVCache):
         )
         self.fd = _shared_backing.fd
         self.lock = _shared_backing.lock
+        self._destroying = False
         self._destroyed = False
         _shared_backing.retain(pool_label)
 
@@ -293,12 +294,19 @@ class UnifiedPageEnvelopeHostPool(HostKVCache):
         return raw.data_ptr(), raw.nbytes, side.page_bytes
 
     def destroy(self) -> None:
-        if self._destroyed:
-            return
-        self._destroyed = True
-        self.kv_buffer = None
-        self._host_page_buffer_view = None
-        self._shared_backing.release(self.pool_label)
+        with self.lock:
+            # release() drops the lock while draining leases. Only its caller
+            # may clear the views, and a duplicate caller may itself hold a lease.
+            if self._destroyed or self._destroying:
+                return
+            self._destroying = True
+            try:
+                self._shared_backing.release(self.pool_label)
+            finally:
+                self._destroying = False
+            self.kv_buffer = None
+            self._host_page_buffer_view = None
+            self._destroyed = True
 
     def _to_page_indices(self, indices: torch.Tensor) -> torch.Tensor:
         indices = indices.to(dtype=torch.int64)

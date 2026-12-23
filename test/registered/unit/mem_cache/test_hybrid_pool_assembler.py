@@ -2,6 +2,7 @@
 
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from queue import Queue
 from types import SimpleNamespace
@@ -10,6 +11,7 @@ from unittest.mock import MagicMock, patch
 import msgspec
 import torch
 
+from sglang.srt.mem_cache import l2_transfer
 from sglang.srt.mem_cache.base_prefix_cache import CacheRequestHandle
 from sglang.srt.mem_cache.device_pool_info import IndexKeyLayout
 from sglang.srt.mem_cache.hicache_storage import (
@@ -828,6 +830,203 @@ class TestFusedDraftHiCacheValidation(CustomTestCase):
 
 
 class TestUnifiedPageEnvelopeHostPool(CustomTestCase):
+    def _host_pair(self):
+        full, swa = _build_unified_host_pair(_build_unified_swa_pool())
+        self.addCleanup(full.destroy)
+        self.addCleanup(swa.destroy)
+        return full, swa, full.shared_allocation_domain
+
+    @staticmethod
+    def _failed_fence():
+        event = MagicMock()
+        event.query.return_value = False
+        event.synchronize.side_effect = [RuntimeError("wait"), None]
+        return event
+
+    def _submit_waiting(self, workers, backing, fn):
+        """Keep the current lease until the worker enters the condition wait."""
+        waiting = threading.Event()
+        condition = backing._layout_condition
+        wait = condition.wait
+
+        def signal_wait(timeout=None):
+            waiting.set()
+            return wait(timeout)
+
+        with patch.object(condition, "wait", signal_wait):
+            future = workers.submit(fn)
+            self.assertTrue(waiting.wait(5))
+        return future
+
+    def test_destroyed_backing_rejects_data_and_capacity_operations(self):
+        full, swa, backing = self._host_pair()
+        indices = full.alloc(full.page_size)
+        full.destroy()
+        swa.destroy()
+        self.assertIsNone(backing.raw)
+        name, size = full.pool_label, full.page_size
+        operations = {
+            "alloc": lambda: full.alloc(size),
+            "alloc_many": lambda: backing.alloc_many(((name, size),)),
+            "free": lambda: full.free(indices),
+            "clear": full.clear,
+            "translate_indices": lambda: backing.translate_indices(name, indices),
+            "translate_index": lambda: backing.translate_index(name, int(indices[0])),
+            "available_size": full.available_size,
+            "free_bytes": backing.free_bytes,
+            "can_fit_many_then": lambda: backing.can_fit_many_then((), ()),
+            "acquire_layout": backing.acquire_layout,
+            "retain": lambda: backing.retain(name),
+            "page_buffer": lambda: backing.page_buffer(name),
+        }
+        for operation, call in operations.items():
+            with self.subTest(operation=operation):
+                with self.assertRaisesRegex(RuntimeError, "destroyed"):
+                    call()
+
+    def test_clear_and_destroy_retry_failed_transfer_fence(self):
+        """Failed layout waits must retain backing and ownership until a safe retry."""
+        full, swa, backing = self._host_pair()
+        self.assertIsNotNone(full.alloc(full.page_size))
+        swa_indices = swa.alloc(swa.page_size)
+        swa.set_from_flat_data_page(
+            int(swa_indices[0]), torch.full((swa.item_bytes,), 37, dtype=torch.uint8)
+        )
+        available = full.available_size()
+        event = self._failed_fence()
+        backing.acquire_layout()
+        backing.release_layout(finish_event=event)
+
+        with self.assertRaisesRegex(RuntimeError, "wait"):
+            full.clear()
+        self.assertEqual(full.available_size(), available)
+        full.clear()
+        self.assertEqual(full.available_size(), available + full.page_size)
+        self.assertEqual(backing.sides[full.pool_label].logical_to_physical, {})
+        self.assertTrue(torch.all(swa.get_data_page(int(swa_indices[0])) == 37))
+        self.assertEqual(event.synchronize.call_count, 2)
+
+        destroy_event = self._failed_fence()
+        swa.destroy()
+        page = int(full.alloc(full.page_size)[0])
+        with ThreadPoolExecutor(2) as workers:
+            backing.acquire_layout()
+            try:
+                destroy = self._submit_waiting(workers, backing, full.destroy)
+                # A duplicate destroy must leave the lease holder's view intact.
+                workers.submit(full.destroy).result(timeout=5)
+                self.assertEqual(full.get_data_page(page).numel(), full.item_bytes)
+            finally:
+                backing.release_layout(finish_event=destroy_event)
+            with self.assertRaisesRegex(RuntimeError, "wait"):
+                destroy.result(timeout=5)
+        self.assertIsNotNone(backing.raw)
+
+        full.destroy()
+        full.destroy()
+        self.assertIsNone(backing.raw)
+        self.assertEqual(destroy_event.synchronize.call_count, 2)
+        with self.assertRaisesRegex(RuntimeError, "destroyed"):
+            backing.acquire_layout()
+
+    def test_allocation_retries_compaction_without_losing_live_pages(self):
+        """A failed compaction fence must preserve mappings until allocation retries."""
+        full, swa, backing = self._host_pair()
+        indices = full.alloc(full.available_size())
+        self.assertGreaterEqual(indices.numel(), 3 * full.page_size)
+        pages = indices[full.page_size :: full.page_size].tolist()
+        expected = {}
+        for value, page in enumerate(pages, 1):
+            data = torch.full((full.item_bytes,), value % 251, dtype=torch.uint8)
+            full.set_from_flat_data_page(page, data)
+            expected[page] = data
+        full.free(indices[: full.page_size])
+        side = backing.sides[full.pool_label]
+        original = side.logical_to_physical.copy()
+        event = self._failed_fence()
+        backing.acquire_layout()
+        backing.release_layout(finish_event=event)
+
+        with self.assertRaisesRegex(RuntimeError, "wait"):
+            swa.alloc(swa.page_size)
+        self.assertEqual(side.logical_to_physical, original)
+        self.assertEqual(backing.sides[swa.pool_label].logical_to_physical, {})
+        self.assertIsNotNone(swa.alloc(swa.page_size))
+        self.assertNotEqual(side.logical_to_physical, original)
+        self.assertEqual(event.synchronize.call_count, 2)
+        for page, data in expected.items():
+            torch.testing.assert_close(full.get_data_page(page), data)
+
+    def test_quiesced_layout_owns_its_condition_lock(self):
+        """A quiesced layout must exclude another thread from its condition lock."""
+        full, _, backing = self._host_pair()
+
+        def probe_lock():
+            if backing.lock.acquire(blocking=False):
+                backing.lock.release()
+                self.fail("quiesced layout did not hold the condition lock")
+
+        with ThreadPoolExecutor(1) as worker, backing._quiesced_layout():
+            worker.submit(probe_lock).result(timeout=5)
+        self.assertIsNotNone(full.alloc(full.page_size))
+
+    @patch.object(l2_transfer, "device_module", torch.cpu)
+    @patch.object(l2_transfer, "_timing_events_supported", return_value=False)
+    def test_partial_layout_acquisition_returns_earlier_leases(self, _timing):
+        """A later destroyed domain must not strand an earlier domain's lease."""
+        first, _, backing = self._host_pair()
+        second, swa, _ = self._host_pair()
+        group = HostPoolGroup(
+            [
+                PoolEntry(PoolName.KV, first, None, lambda layer: layer),
+                PoolEntry(PoolName.SWA, second, None, lambda layer: layer),
+            ]
+        )
+        second.destroy()
+        swa.destroy()
+        engine = l2_transfer.L2TransferEngine("kernel")
+        transfers = [
+            l2_transfer.L2Transfer(pool, None, None, None) for pool in (first, second)
+        ]
+        for owner, lease in (
+            ("group", group.layout_lease()),
+            ("submission", engine._submission(transfers, None, "rejected")),
+        ):
+            with self.subTest(owner=owner):
+                try:
+                    with self.assertRaisesRegex(RuntimeError, "destroyed"), lease:
+                        self.fail("destroyed layout reached submission")
+                    self.assertEqual(backing._layout_users, 0)
+                    with backing._quiesced_layout():
+                        self.assertIsNotNone(backing.raw)
+                finally:
+                    # A leaked lease would otherwise block cleanup on the buggy path.
+                    while backing._layout_lease_state.depth:
+                        backing.release_layout()
+
+    def test_layout_waiter_rejects_backing_destroyed_while_waiting(self):
+        """Lease and attachment waiters must reject backing released while waiting."""
+        for operation in ("acquire_layout", "retain"):
+            with self.subTest(operation=operation), ThreadPoolExecutor(2) as workers:
+                full, swa, backing = self._host_pair()
+                swa.destroy()
+
+                def acquire():
+                    # Balance an unexpected success so teardown can still finish.
+                    if operation == "retain":
+                        backing.retain(full.pool_label)
+                        backing.release(full.pool_label)
+                    else:
+                        backing.acquire_layout()
+                        backing.release_layout()
+
+                with backing.layout_lease():
+                    destroy = self._submit_waiting(workers, backing, full.destroy)
+                    waiter = self._submit_waiting(workers, backing, acquire)
+                destroy.result(timeout=5)
+                with self.assertRaisesRegex(RuntimeError, "destroyed"):
+                    waiter.result(timeout=5)
+
     def test_shared_hosts_use_one_captured_description_per_device_pool(self):
         """Shared backing and both hosts must consume the same captured views."""
         bundle = _build_unified_swa_pool()
