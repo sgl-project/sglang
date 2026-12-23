@@ -50,7 +50,7 @@ For SGLang-native pipelines, the CLI accepts the lowercase names of `AttentionBa
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`fa` / `fa3` / `fa4`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)", whiteSpace: "nowrap"}}>`FA`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>FlashAttention. <code>fa3/fa4</code> are normalized to <code>fa</code> during argument parsing (<code>ServerArgs.__post_init__</code>). On Ascend NPU, <code>fa</code> selects <a href="#dense-attention-options">Ascend FlashAttention</a> and supports <a href="#ascend-quantized-attention-with-mindie-sd">quantized attention through MindIE-SD</a>.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>FlashAttention. <code>fa3/fa4</code> are normalized to <code>fa</code> during argument parsing (<code>ServerArgs.__post_init__</code>). On Ascend NPU, <code>fa</code> selects <a href="#dense-attention-options">Ascend FA</a> and supports <a href="#ascend-quantized-attention-with-mindie-sd">quantized attention through MindIE-SD</a>.</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`fa2`</td>
@@ -584,7 +584,7 @@ supports quantized attention with MindIE-SD.
 This backend uses MindIE-SD to accelerate diffusion inference by skipping
 attention blocks with low estimated importance.
 For details on the supported sparse attention algorithms (`rf_v2`, `rf_v3`,
-and `ada_bsa`), see the [MindIE-SD sparse attention documentation](https://www.hiascend.com/en-sg/document/detail/en/mindie/320/viewframe/sddev/docs/en/features/sparse.md).
+and `ada_bsa`), see the [MindIE-SD sparse attention documentation](https://gitcode.com/Ascend/MindIE-SD/blob/dev/docs/en/features/sparse.md).
 
 See [Ascend quantized attention](#ascend-quantized-attention-with-mindie-sd)
 for setup and examples.
@@ -1232,12 +1232,15 @@ See [Ascend FlashAttention options](#dense-attention-options) for all parameters
 
 #### Using Ascend Sparse Attention
 
-For a video pipeline on Ascend 950, add these arguments to `sglang generate`. Of the 30 steps, the
+For a video pipeline on Ascend 950, of the 50 steps, the
 first 10 and last 2 use dense MXFP8 FA. The middle 18 steps use
 FP8 Rain Fusion v3 and discard 70% of attention blocks.
 
 ```bash
---num-inference-steps 30 \
+sglang generate \
+  --model-path <MODEL_PATH_OR_ID> \
+  --prompt "..." \
+  --num-inference-steps 50 \
   --attention-backend ascend_sparse_attn \
   --attention-backend-config '{
     "sparse_type": "rf_v3",
