@@ -14,7 +14,6 @@
 #                           nightly test container.
 #   <out_dir>/host-info.txt static host configuration.
 #   <out_dir>/perf-stat.csv raw per-socket perf intervals, with epoch markers.
-#   <out_dir>/numa.csv      container process placement by PID and NUMA node.
 #
 # Stops when <out_dir>/stop exists, after 16 hours, or when killed.
 # Read-only: it never changes host settings.
@@ -188,7 +187,6 @@ cat /proc/stat > "$TMP/stat.old"
 start=$(date +%s)
 perf_sample &
 perf_pid=$!
-echo "epoch,pid,node,resident_mib" > "$OUT/numa.csv"
 i=0
 while [[ ! -e $OUT/stop ]] && (( $(date +%s) - start < MAX_SECONDS )); do
   sleep "$INTERVAL"
@@ -196,10 +194,6 @@ while [[ ! -e $OUT/stop ]] && (( $(date +%s) - start < MAX_SECONDS )); do
   sample
   if (( i % TOP_EVERY == 0 )); then
     top_sample
-    if [[ -n $CID ]]; then
-      timeout 8 docker exec "$CID" python3 /sglang-checkout/scripts/ci/xeon/process_numa.py \
-        >> "$OUT/numa.csv" || echo "NUMA snapshot unavailable at $(date -u)" >&2
-    fi
   fi
   i=$((i + 1))
 done

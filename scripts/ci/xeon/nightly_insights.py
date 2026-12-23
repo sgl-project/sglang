@@ -534,8 +534,7 @@ def perf_report(mon, windows):
         "### Xeon socket counters (report-only)",
         "",
         "Host-wide, 1 s intervals assigned by midpoint. Estimated prefill ends at "
-        "last TTFT; short windows may have no sample. Per-PID resident MiB (including "
-        "shared mappings) in host-monitor/numa.csv.",
+        "last TTFT; short windows may have no sample.",
         "",
         "| Model | Phase | UTC | Socket | Read / Write / Total GiB/s | IPC | Cache miss % | MPKI | Local DRAM reads/s |",
         "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
