@@ -96,6 +96,15 @@ class TestPagedAllocatorLazyRelease(CustomTestCase):
             _alloc_decode_page(allocator, seq_len=5, last_loc=int(running[-1])), 3
         )
 
+    def test_decode_step_inside_a_page_keeps_the_free_list(self):
+        """Most decode steps need no new page; such a step must take none."""
+        allocator = _make_allocator(need_sort=True)
+        running = allocator.alloc(PAGE_SIZE)
+        self.assertEqual(
+            _alloc_decode_page(allocator, seq_len=2, last_loc=int(running[0])), 1
+        )
+        self.assertEqual(allocator.free_pages.tolist(), list(range(2, NUM_PAGES + 1)))
+
     def test_clear_drops_staged_pages(self):
         allocator = _make_allocator(need_sort=True)
         allocator.free(allocator.alloc(4))
@@ -182,6 +191,20 @@ class TestReceiveRangesStayContiguous(CustomTestCase):
                 num_needed_tokens=2,
             )
         self.assertEqual(write.call_args.args[4].tolist(), [14, 15])
+
+    def test_page_size_one_decode_reuses_released_slots(self):
+        """Released slots wait unmerged under need_sort; a decode step that
+        needs them must get them, as a head allocation does."""
+        allocator = TokenToKVPoolAllocator(
+            4, torch.float16, "cpu", None, need_sort=True
+        )
+        storage = StaticKVStorage(None, allocator)
+        held = storage.take_tokens(4, make_room=lambda _: None, receive=True)
+        storage.free_tokens(held[:2])
+        self.assertEqual(
+            storage.take_tokens(2, make_room=lambda _: None, decode=True).tolist(),
+            [1, 2],
+        )
 
     def test_page_size_one_prefill_extends_a_cached_prefix_in_one_range(self):
         """A PD prefill server sends a cached prefix one descriptor per
