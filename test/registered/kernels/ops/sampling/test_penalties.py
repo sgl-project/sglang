@@ -426,5 +426,36 @@ def test_direct_validation_and_empty_noop() -> None:
         )
 
 
+def test_apply_fallback_on_non_unit_stride_and_fp64(monkeypatch) -> None:
+    reqs = [
+        _req([4, 4], frequency_penalty=0.5, repetition_penalty=1.3),
+        _req([5], presence_penalty=0.25),
+    ]
+    pool = PenaltyStatePool(VOCAB_SIZE, "cuda")
+    pool.alloc(reqs)
+    pool.reset_history(reqs)
+    step = build_penalty_rows(reqs, pool)
+
+    # Non-unit inner stride (transposed view) must fall back cleanly to torch.
+    base = torch.randn(VOCAB_SIZE, len(reqs), dtype=torch.float32, device="cuda")
+    actual = base.t()
+    expected = base.clone().t()
+    step.for_another_launch().apply(actual)
+    with monkeypatch.context() as patch:
+        patch.setattr(penalties, "_has_penalty_kernel", False)
+        step.for_another_launch().apply(expected)
+    _assert_bitwise(actual.contiguous(), expected.contiguous())
+
+    # Unsupported dtype (float64) falls back cleanly without failing JIT dispatch.
+    raw64 = torch.randn(len(reqs), VOCAB_SIZE, dtype=torch.float64, device="cuda")
+    actual64 = raw64.clone()
+    expected64 = raw64.clone()
+    step.for_another_launch().apply(actual64)
+    with monkeypatch.context() as patch:
+        patch.setattr(penalties, "_has_penalty_kernel", False)
+        step.for_another_launch().apply(expected64)
+    assert torch.equal(actual64, expected64)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

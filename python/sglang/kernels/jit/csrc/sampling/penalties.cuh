@@ -71,9 +71,11 @@ penalize_logit(T logit, Penalty penalty, bool has_additive, bool has_repetition,
   float x = device::cast<float>(logit);
   if (has_additive) {
     x = device::cast<float>(device::cast<T>(__fadd_rn(x, penalty.additive)));
-    if (has_repetition && active_scale) x = scale_logit(x, penalty.scaling);
-  } else if (has_repetition) {
-    x = active_scale ? scale_logit(x, penalty.scaling) : __fmul_rn(x, 1.0f);
+  }
+  if (active_scale) {
+    x = scale_logit(x, penalty.scaling);
+  } else if (!has_additive && has_repetition) {
+    x = __fmul_rn(x, 1.0f);
   }
   return device::cast<T>(x);
 }
@@ -86,16 +88,20 @@ SGL_DEVICE packed_t<T> penalize_pair(
   if (has_additive) {
     const fp32x2_t x = device::cast<fp32x2_t>(logits);
     logits = device::cast<packed_t<T>>(fp32x2_t{__fadd_rn(x.x, first.additive), __fadd_rn(x.y, second.additive)});
-    if (has_repetition && active_scale != 0u) {
-      fp32x2_t y = device::cast<fp32x2_t>(logits);
-      if (active_scale & 1u) y.x = scale_logit(y.x, first.scaling);
-      if (active_scale & 2u) y.y = scale_logit(y.y, second.scaling);
-      logits = device::cast<packed_t<T>>(y);
-    }
-  } else if (has_repetition) {
+  }
+  const bool canonicalize = !has_additive && has_repetition;
+  if (active_scale != 0u || canonicalize) {
     fp32x2_t y = device::cast<fp32x2_t>(logits);
-    y.x = (active_scale & 1u) ? scale_logit(y.x, first.scaling) : __fmul_rn(y.x, 1.0f);
-    y.y = (active_scale & 2u) ? scale_logit(y.y, second.scaling) : __fmul_rn(y.y, 1.0f);
+    if (active_scale & 1u) {
+      y.x = scale_logit(y.x, first.scaling);
+    } else if (canonicalize) {
+      y.x = __fmul_rn(y.x, 1.0f);
+    }
+    if (active_scale & 2u) {
+      y.y = scale_logit(y.y, second.scaling);
+    } else if (canonicalize) {
+      y.y = __fmul_rn(y.y, 1.0f);
+    }
     logits = device::cast<packed_t<T>>(y);
   }
   return logits;

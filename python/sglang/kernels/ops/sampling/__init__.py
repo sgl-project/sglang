@@ -45,7 +45,7 @@ register_op("sampling.argmax", KernelBackend.JIT, spec.CUDA_ONLY, module="argmax
 register_op(
     "sampling.apply_penalties",
     KernelBackend.JIT,
-    spec.CUDA_ONLY,
+    frozenset({CapabilityRequirement.cuda(min_sm=(8, 0))}),
     module="penalties",
 )
 register_op(

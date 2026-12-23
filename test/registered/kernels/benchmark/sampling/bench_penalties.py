@@ -10,7 +10,7 @@ from sglang.srt.sampling.penalties import (
 from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(
-    est_time=15, stage="base-b-kernel-benchmark", runner_config="1-gpu-small"
+    est_time=15, stage="base-b-kernel-benchmark", runner_config="1-gpu-large"
 )
 
 
@@ -90,7 +90,8 @@ def benchmark(vocab_size: int, batch_size: int, impl: str):
         # Rotate logits and counts so L2 stays cold across CUDA-graph iterations.
         graph_clone_args=(0, 3),
         memory_args=(logits, counts),
-        memory_output=(logits,),
+        # Sparse ~500-token history skips >99% of logit writes, so HBM traffic is read-only.
+        memory_output=None,
     )
 
 

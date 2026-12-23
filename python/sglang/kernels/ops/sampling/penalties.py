@@ -12,6 +12,16 @@ if TYPE_CHECKING:
 _SUPPORTED_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
 
 
+def can_apply_penalties(logits: torch.Tensor) -> bool:
+    """Whether ``apply_penalties`` accepts ``logits`` directly."""
+    return (
+        logits.is_cuda
+        and logits.ndim == 2
+        and logits.stride(-1) == 1
+        and logits.dtype in _SUPPORTED_DTYPES
+    )
+
+
 @cache_once
 def _jit_penalties_module(dtype: torch.dtype) -> Module:
     if dtype not in _SUPPORTED_DTYPES:
