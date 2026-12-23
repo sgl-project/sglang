@@ -287,7 +287,7 @@ class TestOutOfTreeMegakernelSelection(unittest.TestCase):
             getattr(envs, REPLICATION).override(False),
             self.assertRaises(ValueError) as caught,
         ):
-            megakernel.install_oot_megakernel(runner)
+            megakernel.install_megakernel(runner)
         for reason in (
             "tp_size 8",
             "decode CUDA graphs",
@@ -309,7 +309,7 @@ class TestOutOfTreeMegakernelSelection(unittest.TestCase):
                 patch.object(megakernel, "_gather_tp", side_effect=reports),
                 self.assertRaisesRegex(ValueError, reason),
             ):
-                megakernel.install_oot_megakernel(runner)
+                megakernel.install_megakernel(runner)
             self.platform.install_megakernel_dispatch.assert_not_called()
             self.assertIsNone(megakernel.oot_built_megakernel(runner.model))
 
@@ -317,7 +317,7 @@ class TestOutOfTreeMegakernelSelection(unittest.TestCase):
         runner = self.runner()
         self.platform.install_megakernel_dispatch.return_value = None
         with self.assertRaisesRegex(ValueError, "dispatch installation failed"):
-            megakernel.install_oot_megakernel(runner)
+            megakernel.install_megakernel(runner)
         self.assertIsNone(megakernel.oot_megakernel_dispatch(runner.model))
 
     def test_install_and_prepare_platform_delegate_once(self):
@@ -328,13 +328,15 @@ class TestOutOfTreeMegakernelSelection(unittest.TestCase):
         self.provider.SPEC = replace(
             self.provider.SPEC, prepare=lambda built, view: calls.append((built, view))
         )
-        megakernel.install_oot_megakernel(runner)
+        megakernel.install_megakernel(runner)
         built = self.provider.SPEC.build.return_value
+        self.assertIs(megakernel.installed_megakernel(runner.model).built, built)
+        self.assertIsNone(binding.built_megakernel(runner.model))
         self.assertIs(megakernel.oot_built_megakernel(runner.model), built)
         self.assertIs(megakernel.oot_megakernel_dispatch(runner.model), dispatch)
         self.assertEqual(calls, [])
-        megakernel.prepare_oot_megakernel(runner)
-        megakernel.prepare_oot_megakernel(runner)
+        megakernel.prepare_megakernel(runner)
+        megakernel.prepare_megakernel(runner)
         self.assertEqual(
             calls,
             [

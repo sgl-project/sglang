@@ -113,9 +113,11 @@ from sglang.srt.eplb.expert_location_updater import ExpertLocationUpdater
 from sglang.srt.kernel_plugins.amd.binding import (
     install_monokernel_forward,
 )
-from sglang.srt.kernel_plugins.nvidia.binding import (
+from sglang.srt.kernel_plugins.megakernel import (
     install_megakernel,
     megakernel_state,
+    oot_megakernel_dispatch,
+    prepare_megakernel,
 )
 from sglang.srt.kv_canary.api import install_canary
 from sglang.srt.kv_canary.runner.canary_manager import CanaryManager, context_tuple
@@ -971,23 +973,7 @@ class ModelRunner:
         self.maybe_enable_batch_invariant_mode()
         self.configure_kv_cache_dtype()
         # after every post-load change to the model, before the KV cache is sized
-        from sglang.srt.kernel_plugins.megakernel import (
-            get_oot_megakernel_selection,
-            install_oot_megakernel,
-        )
-
-        if get_oot_megakernel_selection(self.server_args) is not None:
-            install_oot_megakernel(self)
-        else:
-            install_megakernel(
-                model=self.model,
-                hf_config=self.model_config.hf_config,
-                capture_tail_hooks=self.capture_tail_hooks,
-                is_draft=self.is_draft_worker,
-                launch_provider=getattr(
-                    self.server_args, "_nvidia_megakernel_provider", None
-                ),
-            )
+        install_megakernel(self)
         allocate_mega_moe_buffers(self.model)
 
     def init_memory_saver_adapter(self):
@@ -1612,9 +1598,10 @@ class ModelRunner:
 
     @_in_model_scope
     def init_cuda_graphs(self, capture_decode_cuda_graph: bool = True):
-        from sglang.srt.kernel_plugins.megakernel import prepare_oot_megakernel
-
-        prepare_oot_megakernel(self)
+        # Whole-step delegates also serve platform graphs. Forward wrappers
+        # prepare later in BaseRunner, after CUDA warmup resources exist.
+        if oot_megakernel_dispatch(self.model) is not None:
+            prepare_megakernel(self)
         # from sglang.srt.layers.moe.utils import get_moe_runner_backend
 
         # if get_moe_runner_backend().is_flashinfer_megamoe():

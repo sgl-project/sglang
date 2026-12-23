@@ -702,6 +702,10 @@ class TestEagleEntries(CustomTestCase):
             patch.object(runtime, "_tokens_per_request", return_value=2),
             patch.object(runtime, "_decode_graphs_enabled", return_value=True),
             patch.object(runtime, "_gather_tp", side_effect=lambda x, group=None: [x]),
+            patch(
+                "sglang.srt.kernel_plugins.megakernel._gather_tp",
+                side_effect=lambda x: [x],
+            ),
             patch.object(torch.cuda, "mem_get_info", return_value=(0, 0)),
         ):
             yield

@@ -18,7 +18,7 @@ kernels/plugin_kernels/      # provider contracts and registration
   amd/spec.py                #   AMD monokernel contract and registry
   <hardware>/<model>/        #   thin wrappers around the library's kernels
 srt/kernel_plugins/          # SGLang's integration
-  megakernel.py              #   worker hooks, TP coordination and platform dispatch
+  megakernel.py              #   shared install, TP agreement, preparation and dispatch
   megakernel_validation.py   #   launch and worker requirement checks
   nvidia/settings.py         #   NVIDIA provider launch settings
   <hardware>/binding.py      #   startup checks, weight observation, TP agreement,
@@ -91,16 +91,19 @@ callbacks.
 2. After loading weights, each worker checks TP size, decode graph backend,
    environment and model configuration, then calls `model_disable_reasons`
    if provided.
-3. Out-of-tree providers build locally and can declare a model-scoped layout
-   for KV and recurrent-state pools. All TP ranks report errors and agree on
-   the build before any rank enters `install_megakernel_dispatch`. A platform
-   that performs collectives inside this callback must coordinate its own
-   local failures before entering them.
+3. `install_provider` builds the selected spec and checks widths, preparation
+   and binding-specific metadata across TP ranks. NVIDIA reports draft entries
+   and graph variants. Platform delegates report the selection and pool layout.
+   All ranks agree before staging dispatch. Only after staging succeeds on every
+   rank does SRT publish the model's installation and any forward replacements.
+   Providers that enter collectives during a callback must coordinate their
+   own local failures before entering those collectives.
 4. Once pools and attention backends exist, the platform path calls the
    optional `spec.prepare(built, view)` with a `PlatformPreparationView`
    containing `token_to_kv_pool`, `req_to_token_pool` and `attn_backend`.
    The delegate's optional `prepare(model_runner)` then initializes its runtime.
-   NVIDIA providers continue to receive their binding's model-specific view.
+   CUDA warmup prepares the same installation with its model-specific view
+   after model resources exist, including when recapturing graphs.
 5. A platform delegate owns eager input staging and receives the usual
    model forward arguments, including embedding overrides on extend.
 

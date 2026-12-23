@@ -100,6 +100,9 @@ def capture_draft_graphs(spec, capture_bs, steps=2):
         patch.object(binding, "get_device_target", return_value=ISA),
         patch.object(binding, "deadline_s", return_value=30.0),
         patch.object(binding, "_gather_tp", side_effect=lambda x, group=None: [x]),
+        patch(
+            "sglang.srt.kernel_plugins.megakernel._gather_tp", side_effect=lambda x: [x]
+        ),
         patch.object(binding, "_tokens_per_request", return_value=4),
         patch.object(binding, "_decode_graphs_enabled", return_value=True),
         patch.object(torch.cuda, "current_device", return_value=0),

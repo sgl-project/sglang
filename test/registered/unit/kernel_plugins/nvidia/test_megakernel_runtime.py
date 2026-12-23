@@ -11,6 +11,7 @@ import torch
 from msgspec.structs import replace
 
 from sglang.kernels.plugin_kernels.megakernel import spec as registry
+from sglang.srt.kernel_plugins import megakernel
 from sglang.srt.kernel_plugins.nvidia import (
     binding,
     dspark_runtime_binding,
@@ -65,18 +66,24 @@ def install(
             "_gather_tp",
             side_effect=gathered or (lambda x, group=None: [x]),
         ),
+        patch.object(megakernel, "_gather_tp", side_effect=gathered or (lambda x: [x])),
         patch.object(binding, "_tokens_per_request", return_value=tokens),
         patch.object(binding, "_decode_graphs_enabled", return_value=True),
         patch.object(torch.cuda, "current_device", return_value=0),
         patch.object(torch.cuda, "get_device_properties", return_value=gpu),
         patch.object(torch.cuda, "mem_get_info", return_value=(0, 0)),
     ):
-        binding.install_megakernel(
+        runner = SimpleNamespace(
             model=lm,
-            hf_config=SimpleNamespace(architectures=list(archs)),
+            server_args=SimpleNamespace(),
+            model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(architectures=list(archs))
+            ),
             capture_tail_hooks=hooks,
-            is_draft=is_draft,
+            is_draft_worker=is_draft,
         )
+        with patch("sglang.srt.platforms.current_platform", binding.current_platform):
+            megakernel.install_megakernel(runner)
     return lm
 
 
@@ -115,6 +122,52 @@ class TestMegakernelRuntime(CustomTestCase):
             self.assertEqual(lm(batch(6).input_ids, None, batch(6)), "standard")
         # only a covered step runs the megakernel, with the running forward's view
         self.assertEqual((built.steps, built.views), ([4], ["view"]))
+
+    def test_remote_failure_never_publishes_cuda_forward_or_capture_hooks(self):
+        for phase in ("build", "dispatch installation"):
+            hooks, models = [], []
+
+            def gather(value, group=None):
+                if value is None and models and ((phase == "build") or staged.called):
+                    return [None, "bad " + phase]
+                return [value, value]
+
+            def build(model, config, context):
+                models.append(model)
+                return SPEC.build(model, config, context)
+
+            with (
+                self.subTest(phase=phase),
+                patch.object(
+                    binding._Dispatch, "wrapped", return_value=lambda: None
+                ) as staged,
+                self.assertRaisesRegex(ValueError, "rank 1: bad " + phase),
+            ):
+                self._install_spec(
+                    replace(SPEC, build=build), gathered=gather, hooks=hooks
+                )
+            self.assertEqual(staged.called, phase != "build")
+            self.assertIsNone(megakernel.installed_megakernel(models[0]))
+            self.assertNotIn("forward", models[0].__dict__)
+            self.assertNotIn("_derived_weight_cache_error", models[0].__dict__)
+            self.assertEqual(hooks, [])
+
+    def test_cuda_prepares_again_on_recapture_without_a_whole_step_delegate(self):
+        calls = []
+        model = self._install_spec(
+            replace(SPEC, prepare=lambda built, view: calls.append((built, view)))
+        )
+        runner = SimpleNamespace(model=model)
+        built = binding.built_megakernel(model)
+        self.assertIsNotNone(built)
+        self.assertIsNone(megakernel.oot_megakernel_dispatch(model))
+        self.assertIsNone(megakernel.oot_built_megakernel(model))
+        with patch.object(
+            MegakernelBinding, "preparation_view", side_effect=["first", "again"]
+        ):
+            megakernel.prepare_megakernel(runner)
+            megakernel.prepare_megakernel(runner)
+        self.assertEqual(calls, [(built, "first"), (built, "again")])
 
     def test_a_target_without_a_usable_spec_is_refused_and_a_draft_keeps_its_forward(
         self,
@@ -212,10 +265,14 @@ class TestMegakernelRuntime(CustomTestCase):
         self.assertIsNone(binding.megakernel_entry(Lm(), "draft_loop"))
 
         def fewer_entries_on_rank_1(value, group=None):
-            entries = value == ("draft_loop", "begin_draft_round")
-            return [value, value[:1]] if entries else [value]
+            if isinstance(value, dict) and value["entries"] == (
+                "draft_loop",
+                "begin_draft_round",
+            ):
+                return [value, dict(value, entries=("draft_loop",))]
+            return [value]
 
-        with self.assertRaisesRegex(RuntimeError, "entries fake offers differ"):
+        with self.assertRaisesRegex(ValueError, "ranks disagree.*entries"):
             install(
                 archs=["EagleDraft"], is_draft=True, gathered=fewer_entries_on_rank_1
             )
@@ -255,10 +312,16 @@ class TestMegakernelRuntime(CustomTestCase):
                 )
 
         def fewer_labels_on_rank_1(value, group=None):
-            offered = value == [("draft_loop", ("short", "long"))]
-            return [value, [("draft_loop", ("short",))]] if offered else [value]
+            if isinstance(value, dict) and value["graph variants"] == [
+                ("draft_loop", ("short", "long"))
+            ]:
+                return [
+                    value,
+                    {**value, "graph variants": [("draft_loop", ("short",))]},
+                ]
+            return [value]
 
-        with self.assertRaisesRegex(RuntimeError, "graph variants fake offers differ"):
+        with self.assertRaisesRegex(ValueError, "ranks disagree.*graph variants"):
             self._install_spec(
                 offering({"draft_loop": labels}), gathered=fewer_labels_on_rank_1
             )
@@ -291,12 +354,13 @@ class TestMegakernelRuntime(CustomTestCase):
             return [value, (value[0], "rank-1 reason", None)]
 
         def fewer_widths_on_rank_1(value, group=None):
-            widths = isinstance(value, tuple) and all(isinstance(w, int) for w in value)
-            return [value, value[:1]] if widths else [value]
+            if isinstance(value, dict):
+                return [value, dict(value, widths=value["widths"][:1])]
+            return [value]
 
         with self.assertRaisesRegex(ValueError, "rank 1: rank-1 reason"):
             install(gathered=no_spec_on_rank_1)
-        with self.assertRaisesRegex(RuntimeError, "widths fake built differ"):
+        with self.assertRaisesRegex(ValueError, "ranks disagree.*widths"):
             install(gathered=fewer_widths_on_rank_1)
 
     def test_capture_check_refuses_when_no_graph_runs_the_megakernel(self):

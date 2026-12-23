@@ -173,7 +173,9 @@ class TestHybridVerify(unittest.TestCase):
         f.mamba.size = 2
         f.pool.full_kv_pool.size = 64
         model = torch.nn.Module()
-        model.__dict__["_megakernel"] = NS(binding=f.binding)
+        model.__dict__["_megakernel"] = mb._InstalledMegakernel(
+            built=None, binding=f.binding, prepare=None
+        )
         view = mb.refresh_megakernel_pool_view(model)
         self.assertIs(f.binding.prepared_view, view)
         self.assertEqual(view.hybrid.kda.capacity, 2)
