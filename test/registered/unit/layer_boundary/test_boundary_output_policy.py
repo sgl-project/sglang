@@ -94,7 +94,8 @@ class TestBoundaryOutputPolicy(unittest.TestCase):
                     return value * 2
 
                 # Equal MAX_LEN rows take the fixed-size reduce-scatter when it
-                # is eligible, ahead of reduce_scatterv.
+                # is eligible, ahead of reduce_scatterv; the gatherv patch is
+                # inert because this boundary passes may_reduce_scatterv=False.
                 selected = (
                     "dp_reduce_scatter"
                     if max_len and can_rs and policy in ("rs", "rs+rsv")

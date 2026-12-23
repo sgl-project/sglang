@@ -7,8 +7,11 @@ calls, one per root) or as the fixed-size reduce_scatter_tensor (one
 ncclReduceScatter); with equal MAX_LEN rows both are valid. This measures the
 two against an AllGather of the same rows, eagerly and inside a CUDA graph.
 
-Inputs stay L2-hot on purpose: in serving the combine reads a buffer the
-preceding moeFinalize kernel just wrote, and the cost is NVLink, not HBM.
+Inputs stay cache-hot on purpose (L2 at decode sizes, HBM at the 4096-row
+prefill end): in serving the combine reads a buffer the preceding moeFinalize
+kernel just wrote, and the cost is NVLink, not HBM. The eager columns time
+back-to-back pipelined calls (throughput); the graph columns are the per-call
+figures and drive the ratio.
 
 Usage (one node, inside the serving image so the same NCCL library loads):
     torchrun --nproc_per_node 8 benchmark_reduce_scatterv.py --hidden 6144
@@ -126,12 +129,21 @@ def _max_abs_error_vs_fp32(
         errors[name] = (out.float() - expected).abs().max().item()
     torch.cuda.synchronize()
     # A sum of world_size N(0,1) bf16 values is off by ~1e-2 after rounding; a
-    # large or non-finite error means the collective did not run.
+    # large or non-finite error means the collective did not run. Agree on the
+    # failure first so every rank raises, instead of leaving the others
+    # blocked in the next collective until gloo times out.
+    failed = torch.tensor(
+        [0.0 if all(err < 0.5 for err in errors.values()) else 1.0],
+        dtype=torch.float64,
+    )
+    dist.all_reduce(failed, op=dist.ReduceOp.MAX)
     for name, err in errors.items():
         if not err < 0.5:
             raise RuntimeError(
                 f"{name} rows={rows}: max |err| {err}, collective did not run"
             )
+    if failed.item():
+        raise RuntimeError(f"rows={rows}: a collective did not run on another rank")
     return errors
 
 
@@ -215,7 +227,7 @@ def main() -> None:
             "RS grouped ncclReduce us",
             "RS single ncclReduceScatter us",
             "grouped / single (graph)",
-            "max |err| vs fp32 (grouped / single)",
+            "max abs err vs fp32 (grouped / single)",
         ]
         print(f"world={world} hidden={args.hidden} dtype=bf16")
         print("| " + " | ".join(header) + " |")
