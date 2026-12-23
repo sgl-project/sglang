@@ -123,48 +123,9 @@ def test_t5_layer_norm_triton_matches_eager_and_handles_edge_cases(dtype):
     not (torch.cuda.is_available() and current_platform.is_cuda()),
     reason="requires CUDA",
 )
-def test_t5_multihead_attention_sdpa_beats_or_matches_fp64_oracle():
-    import torch.nn.functional as F
-
-    from sglang.multimodal_gen.runtime.models.encoders.t5 import T5MultiHeadAttention
-
-    torch.manual_seed(13)
-    B, S, H, C = 2, 512, 32, 64
-    q = torch.randn(B, S, H, C, device="cuda", dtype=torch.bfloat16)
-    k = torch.randn(B, S, H, C, device="cuda", dtype=torch.bfloat16)
-    v = torch.randn(B, S, H, C, device="cuda", dtype=torch.bfloat16)
-    bias = torch.randn(B, H, S, S, device="cuda", dtype=torch.bfloat16) * 0.5
-    bias[:, :, :, 120:] = torch.finfo(torch.bfloat16).min
-
-    # FP64 oracle
-    attn64 = F.softmax(
-        torch.einsum("binc,bjnc->bnij", q.double(), k.double()) + bias.double(),
-        dim=-1,
-    )
-    oracle = torch.einsum("bnij,bjnc->binc", attn64, v.double()).reshape(B, S, H * C)
-
-    # Eager reference
-    attn_e = torch.einsum("binc,bjnc->bnij", q, k) + bias
-    attn_e = F.softmax(attn_e.float(), dim=-1).type_as(attn_e)
-    eager = torch.einsum("bnij,bjnc->binc", attn_e, v).reshape(B, S, H * C)
-
-    with torch.no_grad():
-        actual = T5MultiHeadAttention()(q, k, v, bias)
-
-    rms_eager = (eager.double() - oracle).pow(2).mean().sqrt().item()
-    rms_actual = (actual.double() - oracle).pow(2).mean().sqrt().item()
-    max_eager = (eager.double() - oracle).abs().max().item()
-    max_actual = (actual.double() - oracle).abs().max().item()
-    assert rms_actual <= 1.5 * rms_eager
-    assert max_actual <= 1.5 * max_eager
-
-
-@pytest.mark.skipif(
-    not (torch.cuda.is_available() and current_platform.is_cuda()),
-    reason="requires CUDA",
-)
-def test_t5_dense_gated_act_merged_gate_up_proj_loads_and_matches_fp64_oracle():
-    import math
+def test_t5_dense_gated_act_merged_gate_up_proj_loads_and_matches_eager():
+    from types import SimpleNamespace
+    from unittest.mock import patch
 
     from sglang.multimodal_gen.configs.models.encoders.t5 import T5ArchConfig, T5Config
     from sglang.multimodal_gen.runtime.loader.weight_utils import load_stacked_weight
@@ -177,8 +138,6 @@ def test_t5_dense_gated_act_merged_gate_up_proj_loads_and_matches_fp64_oracle():
             feed_forward_proj="gated-gelu",
         )
     )
-    from types import SimpleNamespace
-    from unittest.mock import patch
 
     dummy_tp = SimpleNamespace(world_size=1, rank_in_group=0, all_reduce=lambda t: t)
     torch.manual_seed(17)
@@ -210,39 +169,10 @@ def test_t5_dense_gated_act_merged_gate_up_proj_loads_and_matches_fp64_oracle():
     x = torch.randn(2, 128, 256, device="cuda", dtype=torch.bfloat16)
     with torch.no_grad():
         actual = ffn(x)
-
-    c = math.sqrt(2.0 / math.pi)
-    h0 = torch.nn.functional.linear(x.double(), w0.double())
-    h1 = torch.nn.functional.linear(x.double(), w1.double())
-    oracle = torch.nn.functional.linear(
-        0.5 * h0 * (1.0 + torch.tanh(c * (h0 + 0.044715 * h0.pow(3)))) * h1,
-        wo.double(),
-    )
-    h0_e = torch.nn.functional.linear(x, w0)
-    h1_e = torch.nn.functional.linear(x, w1)
-    eager = torch.nn.functional.linear(
-        0.5 * h0_e * (1.0 + torch.tanh(c * (h0_e + 0.044715 * h0_e.pow(3)))) * h1_e,
-        wo,
-    )
-    rms_eager = (eager.double() - oracle).pow(2).mean().sqrt().item()
-    rms_actual = (actual.double() - oracle).pow(2).mean().sqrt().item()
-    assert rms_actual <= 1.5 * rms_eager
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-def test_t5_multi_head_attention_seq_len_1_fallback():
-    from sglang.multimodal_gen.runtime.models.encoders.t5 import T5MultiHeadAttention
-
-    mha = T5MultiHeadAttention()
-    q = torch.randn(2, 1, 8, 64, device="cuda", dtype=torch.bfloat16)
-    k = torch.randn(2, 1, 8, 64, device="cuda", dtype=torch.bfloat16)
-    v = torch.randn(2, 1, 8, 64, device="cuda", dtype=torch.bfloat16)
-    bias = torch.zeros(2, 8, 1, 1, device="cuda", dtype=torch.bfloat16)
-    with torch.no_grad():
-        out = mha(q, k, v, attn_bias=bias)
-    assert out.shape == (2, 1, 512)
-    assert torch.isfinite(out).all()
-    assert not mha._cudnn_sdpa_failed
+        h0_e = torch.nn.functional.linear(x, w0)
+        h1_e = torch.nn.functional.linear(x, w1)
+        eager = torch.nn.functional.linear(ffn.act(h0_e) * h1_e, wo)
+    torch.testing.assert_close(actual, eager, rtol=0, atol=0)
 
 
 def test_t5_postprocess_text_vectorized_matches_slice_pad():

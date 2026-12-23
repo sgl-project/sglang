@@ -28,7 +28,6 @@ from dataclasses import dataclass
 import torch
 import torch.nn.functional as F
 from torch import nn
-from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from sglang.multimodal_gen.configs.models.encoders import BaseEncoderOutput, T5Config
 from sglang.multimodal_gen.runtime.layers.activation import get_act_fn
@@ -133,20 +132,6 @@ class T5DenseActDense(nn.Module):
         return hidden_states
 
 
-def _gelu_tanh_and_mul_cuda(x: torch.Tensor) -> torch.Tensor | None:
-    try:
-        import sgl_kernel
-    except ImportError:
-        return None
-    fn = getattr(sgl_kernel, "gelu_tanh_and_mul", None)
-    if fn is None:
-        return None
-    d = x.shape[-1] // 2
-    out = torch.empty(x.shape[:-1] + (d,), dtype=x.dtype, device=x.device)
-    fn(x, out)
-    return out
-
-
 class T5DenseGatedActDense(nn.Module):
     def __init__(
         self, config: T5Config, quant_config: QuantizationConfig | None = None
@@ -169,23 +154,10 @@ class T5DenseGatedActDense(nn.Module):
             quant_config=quant_config,
             tp_group=tp_group,
         )
-        self.dense_act_fn = (config.dense_act_fn or "").lower()
         self.act = get_act_fn(config.dense_act_fn)
 
     def forward(self, hidden_states) -> torch.Tensor:
         gate_up, _ = self.gate_up_proj(hidden_states)
-        if (
-            current_platform.is_cuda()
-            and not torch.compiler.is_compiling()
-            and not torch.is_grad_enabled()
-            and gate_up.is_cuda
-            and gate_up.dtype in (torch.bfloat16, torch.float16)
-            and self.dense_act_fn in ("gelu_new", "gelu_pytorch_tanh")
-        ):
-            fused = _gelu_tanh_and_mul_cuda(gate_up)
-            if fused is not None:
-                hidden_states, _ = self.wo(fused)
-                return hidden_states
         hidden_gelu, hidden_linear = gate_up.chunk(2, dim=-1)
         hidden_states = self.act(hidden_gelu) * hidden_linear
         hidden_states, _ = self.wo(hidden_states)
@@ -215,41 +187,8 @@ class T5LayerFF(nn.Module):
 
 # T5 has attn_bias and does not use softmax scaling
 class T5MultiHeadAttention(nn.Module):
-    def __init__(self) -> None:
-        super().__init__()
-        self._cudnn_sdpa_failed = False
-
     def forward(self, q, k, v, attn_bias=None):
         b, _, n, c = q.shape
-        if (
-            q.is_cuda
-            and q.dtype in (torch.bfloat16, torch.float16)
-            and (attn_bias is None or attn_bias.dtype == q.dtype)
-        ):
-            qt = q.transpose(1, 2)
-            kt = k.transpose(1, 2)
-            vt = v.transpose(1, 2)
-            # Prefer cuDNN SDPA on CUDA for seq_len > 1: faster on Hopper/Blackwell
-            # and avoids MemEfficientAttention BF16 mask/softmax error with large
-            # negative T5 relative-bias padding masks.
-            if (
-                not self._cudnn_sdpa_failed
-                and k.shape[1] > 1
-                and not current_platform.is_rocm()
-                and not torch.compiler.is_compiling()
-            ):
-                try:
-                    with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
-                        x = F.scaled_dot_product_attention(
-                            qt, kt, vt, attn_mask=attn_bias, scale=1.0
-                        )
-                    return x.transpose(1, 2).reshape(b, -1, n * c)
-                except RuntimeError:
-                    self._cudnn_sdpa_failed = True
-            x = F.scaled_dot_product_attention(
-                qt, kt, vt, attn_mask=attn_bias, scale=1.0
-            )
-            return x.transpose(1, 2).reshape(b, -1, n * c)
         attn = torch.einsum("binc,bjnc->bnij", q, k)
         if attn_bias is not None:
             attn += attn_bias
