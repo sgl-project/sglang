@@ -34,5 +34,41 @@ def test_clamped_relu2_matches_torch(shape, weighted, clamp):
     )
 
 
+def test_triton_moe_relu2_with_limit_matches_eager():
+    """Identity experts: the routed sum is the weighted activation of +x and -x."""
+    from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe import (
+        fused_experts_impl,
+    )
+    from sglang.srt.runtime_context import get_context, get_parallel
+
+    limit, dtype = 10.0, torch.bfloat16
+    hidden = (torch.arange(-32, 32, device="cuda") * 0.9).to(dtype).repeat(3, 1)
+    eye = torch.eye(64, device="cuda", dtype=dtype)
+    w1 = torch.stack((eye, -eye))
+    w2 = torch.stack((eye, eye))
+    ids = torch.tensor([[0, 1]], device="cuda", dtype=torch.int32).repeat(3, 1)
+    weights = torch.tensor([[0.25, 0.75]], device="cuda").repeat(3, 1)
+    with (
+        get_context().override_server_args(enable_deterministic_inference=False),
+        get_parallel().override(tp_group=None),
+    ):
+        actual = fused_experts_impl(
+            hidden,
+            w1,
+            w2,
+            weights,
+            ids,
+            activation="relu2",
+            is_gated=False,
+            gemm1_limit=limit,
+            filter_expert=False,
+        )
+    expected = (
+        _reference(hidden, limit, None).float() * 0.25
+        + _reference(-hidden, limit, None).float() * 0.75
+    ).to(dtype)
+    torch.testing.assert_close(actual, expected, rtol=1e-2, atol=1e-2)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

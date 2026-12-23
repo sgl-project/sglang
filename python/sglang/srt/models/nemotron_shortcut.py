@@ -27,7 +27,6 @@ from collections.abc import Iterable
 from typing import List, Optional
 
 import torch
-import torch.nn.functional as F
 from torch import nn
 from transformers import PretrainedConfig
 
@@ -97,8 +96,11 @@ logger = logging.getLogger(__name__)
 def clamped_relu2(x: torch.Tensor, clamp_value: float) -> torch.Tensor:
     """Soft-clamped squared ReLU, relu(c * tanh(x / c))^2, with the soft clamp
     taken in FP32 as in the reference."""
-    x = (clamp_value * torch.tanh(x.float() / clamp_value)).to(x.dtype)
-    return torch.square(F.relu(x))
+    from sglang.kernels.ops.activation.clamped_relu2 import (
+        clamped_relu2 as clamped_relu2_op,
+    )
+
+    return clamped_relu2_op(x, clamp_value, torch.empty_like(x))
 
 
 # ---------------------------------------------------------------------------
