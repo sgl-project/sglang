@@ -54,6 +54,124 @@ def aiter_prefers_bf16_input(linear, num_tokens: int) -> bool:
     return linear.bias is None and smallm.prefers_bf16_input(num_tokens, n, k)
 
 
+def deepgemm_takes_fp8_group_input(linear) -> bool:
+    """Whether ``linear`` runs Blackwell DeepGEMM [128, 128] UE8M0 block-FP8
+    and can consume a pre-quantized ``(fp8, packed_int32_ue8m0_scale)`` tuple
+    directly from a fused RMSNorm+quant producer."""
+    if not (is_cuda() and get_platform().is_sm100):
+        return False
+
+    from sglang.kernels.ops.layernorm.rmsnorm_fp8_group_quant import (
+        is_supported_rmsnorm_fp8_group_quant_hidden_size,
+    )
+    from sglang.srt.layers import deep_gemm_wrapper
+    from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+    from sglang.srt.layers.quantization.fp8_utils import (
+        _deepgemm_block_fp8_supported,
+        deepgemm_w8a8_block_fp8_linear_with_fallback,
+    )
+
+    method = getattr(linear, "quant_method", None)
+    weight = getattr(linear, "weight", None)
+    weight_scale = getattr(linear, "weight_scale_inv", None)
+    if not (
+        type(method) is Fp8LinearMethod
+        and method.weight_block_size == [128, 128]
+        and method.quant_config.activation_scheme == "dynamic"
+        and not (method.use_marlin or method.use_mxfp8 or method.block_fp8_as_mxfp8)
+        and deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
+        and weight is not None
+        and weight.ndim == 2
+        and weight_scale is not None
+        and weight_scale.dtype == torch.int32
+        and is_supported_rmsnorm_fp8_group_quant_hidden_size(weight.shape[1])
+        and not hasattr(linear, "base_layer")
+    ):
+        return False
+    backend = method.w8a8_block_fp8_linear
+    if isinstance(backend, partial):
+        if backend.args or set(backend.keywords) - {"act_scale_ue8m0"}:
+            return False
+        backend = backend.func
+    return backend is deepgemm_w8a8_block_fp8_linear_with_fallback and (
+        _deepgemm_block_fp8_supported(
+            weight.shape, method.weight_block_size, torch.bfloat16
+        )
+    )
+
+
+def deepgemm_prefers_bf16_input(linear, num_tokens: int) -> bool:
+    """Whether ``linear`` should keep a BF16 input instead of pre-quantizing:
+    sequence-parallel column projections all-gather BF16 first, and small-M
+    W8A16 projections bypass FP8 activation quantization for M <= 16."""
+    if get_forward().sp_active:
+        return True
+    return bool(
+        getattr(linear, "small_m_w8a16", False)
+        and linear.bias is None
+        and 1 <= num_tokens <= 16
+    )
+
+
+def resolve_deepgemm_norm_quant_formats(
+    layer,
+    forward_batch,
+    positions: torch.Tensor | None,
+) -> tuple[str, str]:
+    """Resolve ``(attn_quant_format, ffn_quant_format)`` for a dense decoder
+    layer targeting Blackwell DeepGEMM [128, 128] UE8M0 block-FP8."""
+    cache = getattr(layer, "_quant_formats_cache", ("", ""))
+    if cache == ("", ""):
+        return "", ""
+    if not (
+        forward_batch.forward_mode.is_decode() or forward_batch.forward_mode.is_extend()
+    ):
+        return "", ""
+
+    norms = (
+        getattr(layer, "input_layernorm", None),
+        getattr(layer, "post_attention_layernorm", None),
+    )
+    linears = (
+        getattr(layer.self_attn, "qkv_proj", None),
+        getattr(layer.mlp, "gate_up_proj", None),
+    )
+    boundaries = (layer.attn_boundary, layer.ffn_boundary)
+    if cache is None:
+        from sglang.srt.layers.layer_boundary.residual.add_norm import (
+            NORM_QUANT_READOUT,
+            NormQuantReadout,
+        )
+
+        cache = tuple(
+            "fp8_ue8m0"
+            if norm is not None
+            and linear is not None
+            and isinstance(
+                getattr(getattr(boundary, "plan", None), "read", NORM_QUANT_READOUT),
+                NormQuantReadout,
+            )
+            and deepgemm_takes_fp8_group_input(linear)
+            and linear.params_dtype == torch.bfloat16
+            else ""
+            for norm, boundary, linear in zip(norms, boundaries, linears)
+        )
+        layer._quant_formats_cache = cache
+    if not any(cache) or not fp8_group_quant_fusion_allowed():
+        return "", ""
+    num_tokens = positions.shape[-1] if positions is not None else 0
+    return tuple(
+        (
+            quant
+            if quant
+            and boundary.reads_quantized(forward_batch)
+            and not deepgemm_prefers_bf16_input(linear, num_tokens)
+            else ""
+        )
+        for quant, boundary, linear in zip(cache, boundaries, linears)
+    )
+
+
 def fp8_group_quant_fusion_allowed() -> bool:
     """Whether this forward may hand an aiter bpreshuffle block-FP8 linear an
     input its producer already quantized, as the fused norm reads and the fused
@@ -86,7 +204,7 @@ class DenseSiluAndMulQuant:
         if _is_hip:
             self.enabled = self._rocm_candidate(down_proj)
             return
-        if not (is_cuda() and get_platform().is_sm100 and get_parallel().tp_size == 1):
+        if not (is_cuda() and get_platform().is_sm100):
             return
 
         from sglang.srt.layers import deep_gemm_wrapper
@@ -186,20 +304,26 @@ class DenseSiluAndMulQuant:
         q, scale = silu_and_mul_fp8_per_tensor(x)
         return q, scale, x.dtype
 
-    def forward_decode(
+    def forward(
         self,
         x: torch.Tensor,
         act_fn: SiluAndMul,
         down_proj: RowParallelLinear,
+        *,
+        is_decode: bool = True,
     ) -> torch.Tensor | tuple[torch.Tensor, ...]:
-        """Try fusion for decode; callers must bypass this helper in other modes."""
+        """Try fused activation+FP8 quantization; fall back to ``act_fn(x)``."""
         # On ROCm, enabled marks a per-tensor down_proj; the aiter group-quant
         # path is for block-FP8 ones, so the two never apply to the same layer.
         if self.aiter and not self.enabled:
+            if not is_decode:
+                return act_fn(x)
             return self._forward_decode_aiter(x, act_fn, down_proj)
         if not self.enabled or torch.compiler.is_compiling():
             return act_fn(x)
         if _is_hip:
+            if not is_decode:
+                return act_fn(x)
             return self._forward_decode_rocm(x, act_fn, down_proj)
 
         from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
@@ -224,6 +348,11 @@ class DenseSiluAndMulQuant:
             or not x.is_cuda
             or x.ndim != 2
             or x.shape[0] == 0
+            or (
+                getattr(down_proj, "small_m_w8a16", False)
+                and down_proj.bias is None
+                and x.shape[0] <= 16
+            )
             or not x.is_contiguous()
             or x.data_ptr() % 32 != 0
             or x.stride(0) % 16 != 0
@@ -244,6 +373,15 @@ class DenseSiluAndMulQuant:
             fuse_silu_and_mul=True,
             silu_and_mul_mode="dense",
         )
+
+    def forward_decode(
+        self,
+        x: torch.Tensor,
+        act_fn: SiluAndMul,
+        down_proj: RowParallelLinear,
+    ) -> torch.Tensor | tuple[torch.Tensor, ...]:
+        """Try fusion for decode; retained for decode-only callers and tests."""
+        return self.forward(x, act_fn, down_proj, is_decode=True)
 
     def _forward_decode_aiter(
         self,

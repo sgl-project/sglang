@@ -26,6 +26,8 @@ from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.fp8_activation import (
     aiter_prefers_bf16_input,
     aiter_takes_fp8_group_input,
+    deepgemm_prefers_bf16_input,
+    deepgemm_takes_fp8_group_input,
     fp8_group_quant_fusion_allowed,
 )
 from sglang.srt.layers.quantization.silu_fp4_quant_fusion import (
@@ -58,6 +60,7 @@ from sglang.srt.runtime_context import (
     attention_backends,
     get_exec,
     get_parallel,
+    get_platform,
     get_spec,
     get_stream,
 )
@@ -610,9 +613,13 @@ class Qwen3DecoderLayer(nn.Module):
             (attn, self.input_layernorm),
             (ffn, self.post_attention_layernorm),
         )
-        # Only aiter on gfx95 needs detection after weight loading.
-        # Other platforms can resolve the empty formats before tracing forward.
-        self._decode_quant_formats = None if (_use_aiter and _is_gfx95) else ("", "")
+        # Both aiter on gfx95 and DeepGEMM block-FP8 on SM100+ need detection
+        # after weight loading (when preshuffle / UE8M0 scale packing finishes).
+        self._decode_quant_formats = (
+            None
+            if ((_use_aiter and _is_gfx95) or (_is_cuda and get_platform().is_sm100))
+            else ("", "")
+        )
 
     @staticmethod
     def stage_facts(config: Qwen3Config, layer_id: int):
@@ -625,28 +632,50 @@ class Qwen3DecoderLayer(nn.Module):
         )
 
     def _quant_formats(self, forward_batch: ForwardBatch, positions: torch.Tensor):
-        """quant_format for the attention and FFN input norms: "fp8" fuses the
-        1x128 fp8 quant of qkv_proj / gate_up_proj into the norm (decode only,
-        unless the linear runs this batch's rows faster on a bf16 input)."""
-        if not forward_batch.forward_mode.is_decode():
+        """quant_format for the attention and FFN input norms: fuses the 1x128
+        fp8 quant of qkv_proj / gate_up_proj into the norm (aiter gfx95 decode,
+        or Blackwell SM100/SM103 DeepGEMM decode + extend)."""
+        use_aiter_fp8 = _use_aiter and _is_gfx95
+        use_cuda_fp8 = not use_aiter_fp8 and _is_cuda and get_platform().is_sm100
+        if use_aiter_fp8:
+            if not forward_batch.forward_mode.is_decode():
+                return "", ""
+        elif use_cuda_fp8:
+            if not (
+                forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_extend()
+            ):
+                return "", ""
+        else:
             return "", ""
+
         linears = (self.self_attn.qkv_proj, self.mlp.gate_up_proj)
         if self._decode_quant_formats is None:
-            self._decode_quant_formats = tuple(
-                "fp8"
-                if _use_aiter
-                and _is_gfx95
-                and aiter_takes_fp8_group_input(linear)
-                # The GEMM returns bf16 for a pre-quantized input.
-                and linear.params_dtype == torch.bfloat16
-                else ""
-                for linear in linears
-            )
+            if use_aiter_fp8:
+                self._decode_quant_formats = tuple(
+                    "fp8"
+                    if aiter_takes_fp8_group_input(linear)
+                    # The GEMM returns bf16 for a pre-quantized input.
+                    and linear.params_dtype == torch.bfloat16
+                    else ""
+                    for linear in linears
+                )
+            else:
+                self._decode_quant_formats = tuple(
+                    "fp8_ue8m0"
+                    if deepgemm_takes_fp8_group_input(linear)
+                    and linear.params_dtype == torch.bfloat16
+                    else ""
+                    for linear in linears
+                )
         if not any(self._decode_quant_formats) or not fp8_group_quant_fusion_allowed():
             return "", ""
         # The layer input may be an opaque OwedOutput; positions has one entry
         # per token (in its last dim under M-RoPE).
         num_tokens = positions.shape[-1]
+        prefers_bf16 = (
+            aiter_prefers_bf16_input if use_aiter_fp8 else deepgemm_prefers_bf16_input
+        )
         # A read that the input moves after (attention DP, scattered rows)
         # cannot hand on the quantized input.
         return tuple(
@@ -654,7 +683,7 @@ class Qwen3DecoderLayer(nn.Module):
                 quant
                 if quant
                 and boundary.reads_quantized(forward_batch)
-                and not aiter_prefers_bf16_input(linear, num_tokens)
+                and not prefers_bf16(linear, num_tokens)
                 else ""
             )
             for quant, boundary, linear in zip(
