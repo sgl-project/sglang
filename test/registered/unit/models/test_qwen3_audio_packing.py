@@ -7,7 +7,7 @@ import torch
 import torch.nn as nn
 
 from sglang.srt.managers import mm_schedule
-from sglang.srt.managers.schedule_batch import Modality, MultimodalDataItem
+from sglang.srt.managers.req_types import Modality, MultimodalDataItem
 from sglang.srt.models.qwen3_asr import Qwen3ASRForConditionalGeneration
 from sglang.srt.models.qwen3_omni_moe import (
     Qwen3OmniMoeThinkerForConditionalGeneration,

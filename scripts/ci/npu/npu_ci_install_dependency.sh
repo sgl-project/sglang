@@ -5,14 +5,20 @@ PIP_INSTALL="python3 -m pip install --no-cache-dir"
 UV_PIP_INSTALL="uv pip install "
 DEVICE_TYPE=$1
 
-CANN_VERSION="${CANN_VERSION:-9.1.0}"
-PYTORCH_VERSION="${PYTORCH_VERSION:-2.10.0}"
-SGLANG_KERNEL_NPU_TAG="${SGLANG_KERNEL_NPU_TAG:-2026.11.0.post14}"
+CANN_VERSION="${CANN_VERSION:-9.2.0}"
+PYTORCH_VERSION="${PYTORCH_VERSION:-2.13.0}"
+MINDIESD_VERSION="${MINDIESD_VERSION:-3.3.4}"
+TORCHVISION_VERSION="${TORCHVISION_VERSION:-0.28.0}"
+TORCHAUDIO_VERSION="${TORCHAUDIO_VERSION:-2.11.0}"
+TORCH_NPU_VERSION="${TORCH_NPU_VERSION:-2.13.0}"
+TORCH_NPU_INDEX_URL="${TORCH_NPU_INDEX_URL:-https://ascend.devcloud.huaweicloud.com/pypi/simple/}"
+SGLANG_KERNEL_NPU_TAG="${SGLANG_KERNEL_NPU_TAG:-2026.12.0.post7}"
 PYARROW_VERSION="${PYARROW_VERSION:-23.0.1}"
 
 ASCEND_HOME_PATH="${ASCEND_HOME_PATH:-/usr/local/Ascend/cann-${CANN_VERSION}}"
 export ASCEND_HOME_PATH
-export LD_LIBRARY_PATH="${ASCEND_HOME_PATH}/lib64:${ASCEND_HOME_PATH}/lib:${ASCEND_HOME_PATH}/$(arch)-linux/devlib/device:/usr/local/Ascend/driver/lib64:/usr/local/lib:${LD_LIBRARY_PATH:-}"
+DEVICE_ARCH="$(arch)"
+export LD_LIBRARY_PATH="${ASCEND_HOME_PATH}/lib64:${ASCEND_HOME_PATH}/lib:${ASCEND_HOME_PATH}/${DEVICE_ARCH}-linux/devlib/device:/usr/local/Ascend/driver/lib64:/usr/local/lib:${LD_LIBRARY_PATH:-}"
 
 GITHUB_PROXY_URL="${GITHUB_PROXY_URL:-}"
 
@@ -33,6 +39,7 @@ apt update -y && apt install -y \
     libgl1-mesa-dri \
     ca-certificates \
     libgl1 \
+    libibverbs-dev \
     libglib2.0-0
 update-ca-certificates
 ${PIP_INSTALL} --upgrade pip
@@ -45,34 +52,54 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 bash "${SCRIPT_DIR}/../utils/install_rustup.sh"
 export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:${PATH}"
 
-${UV_PIP_INSTALL} pybind11 pyyaml decorator scipy attrs psutil
+${UV_PIP_INSTALL} pybind11 decorator attrs evalscope
 
-${PIP_INSTALL} memfabric-hybrid==1.3.0
-mfcli kernel install
-${PIP_INSTALL} memcache-hybrid==1.3.0
+${PIP_INSTALL} cannbot-dsl==0.8.0
 
-### Install memfabric-zbal
-if [ "${DEVICE_TYPE}" = "950" ]; then
-    ${PIP_INSTALL} memfabric-zbal==1.2.21004.post1
-else
-    ${PIP_INSTALL} memfabric-zbal==1.1.3
-fi
+${UV_PIP_INSTALL} torch==${PYTORCH_VERSION} torchvision==${TORCHVISION_VERSION} torchaudio==${TORCHAUDIO_VERSION} --index-url ${TORCH_CACHE_URL:="https://download.pytorch.org/whl/cpu"} --extra-index-url ${PYPI_CACHE_URL:="https://pypi.org/simple/"}
+${PIP_INSTALL} "torch-npu==${TORCH_NPU_VERSION}" \
+    --index-url "${TORCH_NPU_INDEX_URL}"
 
-${UV_PIP_INSTALL} torch==${PYTORCH_VERSION} torchvision==0.25.0 torchaudio==2.10.0 --index-url ${TORCH_CACHE_URL:="https://download.pytorch.org/whl/cpu"} --extra-index-url ${PYPI_CACHE_URL:="https://pypi.org/simple/"}
-${PIP_INSTALL} torch-npu==2.10.0.post6 --extra-index-url https://ascend.devcloud.huaweicloud.com/pypi/simple/
+case "${DEVICE_TYPE}" in
+    950)
+        MF_SOC_VERSION="A5"
+        ;;
+    a3)
+        MF_SOC_VERSION="A3"
+        ;;
+    *)
+        echo "Unsupported DEVICE_TYPE for mfcli kernel install: ${DEVICE_TYPE}" >&2
+        exit 1
+        ;;
+esac
 
-case "$(arch)" in
+${PIP_INSTALL} "memfabric-hybrid==1.5.0.dev20261214" \
+    --index-url https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly/
+
+command -v mfcli
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 mfcli kernel install --soc-version "${MF_SOC_VERSION}"
+
+${PIP_INSTALL} "https://github.com/kvcache-ai/Mooncake/releases/download/v0.3.14/mooncake_transfer_engine_memfabric-0.3.14-cp312-cp312-manylinux_2_35_${DEVICE_ARCH}.whl" \
+    --force --no-deps
+
+${PIP_INSTALL} --no-deps "mindiesd==${MINDIESD_VERSION}" \
+    --index-url https://pypi.org/simple/
+${PIP_INSTALL} triton-ascend==3.6.0.post3
+
+#torch_npu patch
+sed -Ei -e '/^[[:space:]]*"torch\.npu\.random\.manual_seed(_all)?",[[:space:]]*$/d' -e 's/^([[:space:]]*)"torch\.npu\.set_device",/\1"torch.npu.random.manual_seed_all",\n\1"torch.npu.random.manual_seed",\n\1"torch.npu.set_device",/' /usr/local/python3.12.15/lib/python3.12/site-packages/torch_npu/dynamo/trace_rule.py
+
+case "${DEVICE_ARCH}" in
 aarch64)
-    ${PIP_INSTALL} "https://sglang-npu.obs.cn-southwest-2.myhuaweicloud.com:443/Triton-ascend/3.2.2/triton_ascend-3.2.2-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl?AccessKeyId=HPUAAPJN7IAXFCS2GDSQ&Expires=1806290330&Signature=eRq3VKjwgP/tTkObtsho%2BzIsmJM%3D"
+    LIBDIR="/usr/lib/aarch64-linux-gnu"
     ;;
 x86_64)
-    ${PIP_INSTALL} "${GITHUB_PROXY_URL}https://github.com/triton-lang/triton-ascend/releases/download/v3.2.2/triton_ascend-3.2.2-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl"
-    ;;
-*)
-    echo "Unsupported architecture: $(arch)" >&2
-    exit 1
+    LIBDIR="/usr/lib/x86_64-linux-gnu"
     ;;
 esac
+install -Dm755 "${ASCEND_HOME_PATH}/${DEVICE_ARCH}-linux/lib64/libmmpa.so" "${LIBDIR}/libmmpa.so"
+ldconfig
+ldconfig -p | grep libmmpa.so
 
 mkdir -p sgl-kernel-npu
 (
