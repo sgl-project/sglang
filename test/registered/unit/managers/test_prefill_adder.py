@@ -725,16 +725,34 @@ class TestPrefillAdder(CustomTestCase):
             (36864, 16384, True),
         ):
             with self.subTest(pool=pool, chunk=chunk, overlap=overlap):
-                cuts = self._run_lone_window_prompt(
+                cuts, unschedulable = self._run_lone_window_prompt(
                     pool, chunk, align, window, prompt, overlap
                 )
                 self.assertEqual(cuts[-1], prompt)
                 self.assertEqual([c % align for c in cuts], [0] * len(cuts))
+                self.assertFalse(unschedulable)
 
-    def _run_lone_window_prompt(self, pool, chunk, align, window, prompt, overlap):
-        """The cut after each chunk of a lone prompt whose first chunk ran: each
-        pass admits its continuation, which then extends as the scheduler does."""
-        free = {"swa": pool - chunk}
+    def test_continuation_no_holder_can_make_room_for_is_unschedulable(self):
+        # With overlap the second chunk retires nothing. Beside the 8,192 rows
+        # the first chunk holds, no 4,096-token chunk fits a 12,288-row window
+        # pool, so waiting cannot help. Rows another request holds come back.
+        window, align, prompt, chunk = 1024, 4096, 65536, 8192
+        for pool, others, unschedulable in ((12288, 0, True), (20480, 8192, False)):
+            with self.subTest(pool=pool, others=others):
+                cuts, verdict = self._run_lone_window_prompt(
+                    pool, chunk, align, window, prompt, True, others=others
+                )
+                self.assertEqual(cuts, [chunk])
+                self.assertEqual(verdict, unschedulable)
+
+    def _run_lone_window_prompt(
+        self, pool, chunk, align, window, prompt, overlap, *, others=0
+    ):
+        """The cut after each chunk of a lone prompt whose first chunk ran, and
+        whether the pass it waits in finds it unschedulable: each pass admits
+        its continuation, which then extends as the scheduler does. Another
+        request holds ``others`` window rows."""
+        free = {"swa": pool - chunk - others}
         allocator = self.mock_token_allocator
         allocator.swa_available_size.side_effect = lambda: free["swa"]
         allocator.full_available_size.return_value = 1_000_000
@@ -798,7 +816,8 @@ class TestPrefillAdder(CustomTestCase):
                 adder = self._swa_budget_adder(page_size=1, rem_chunk_tokens=chunk)
                 adder.add_chunked_req(req, adder.chunk_budget(req), align)
                 if adder.chunked_req_waits:
-                    break
+                    return cuts, adder.chunked_req_unschedulable
+                self.assertFalse(adder.chunked_req_unschedulable)
                 # The extend retires window rows, then takes its own.
                 retire_batch_windows(
                     SimpleNamespace(
@@ -815,7 +834,7 @@ class TestPrefillAdder(CustomTestCase):
                 req.prefix_len = req.extend_end
                 req.extend_batch_idx += 1
                 cuts.append(req.prefix_len)
-        return cuts
+        return cuts, False
 
     def test_mamba_branch_cut_respects_prefill_alignment(self):
         """A branch below the cut alignment must not admit an empty chunk;

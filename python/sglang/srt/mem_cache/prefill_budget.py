@@ -475,6 +475,13 @@ class PrefillBudget:
     ) -> int | None:
         return chunk_limit
 
+    def continuation_never_fits(
+        self, req, *, extend_input_len: int, max_new_tokens: int, min_chunk: int
+    ) -> bool:
+        """Whether no ``min_chunk`` chunk of chunked ``req`` fits even once every
+        other holder frees its memory, so waiting cannot help."""
+        return False
+
     def reserve(
         self,
         extend_input_len: int,
@@ -616,6 +623,31 @@ class SWAPrefillBudget(PrefillBudget):
         needed = self.swa_tokens(extend_input_len, max_new_tokens, **kwargs)
         size_swa = self._window_capacity()
         return needed > size_swa if self.req_ring else needed >= size_swa
+
+    def continuation_never_fits(
+        self, req, *, extend_input_len: int, max_new_tokens: int, min_chunk: int
+    ) -> bool:
+        # Without prefix sharing a waiting request keeps its own window rows
+        # until it runs again. Rings and sharded pools are not checked.
+        if (
+            self.req_ring
+            or is_cp_sharded_padded()
+            or self.tree_cache.supports_prefix_sharing()
+        ):
+            return False
+        from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
+
+        kv = req.kv
+        held = self.ceil_paged_tokens(kv.kv_allocated_len) - max(
+            kv.get_evicted_seqlen(BaseSWAKVPool.WINDOW_SUB_POOL),
+            kv.window_dead_lo(self.page_size),
+        )
+        needed = self.swa_tokens(
+            self.ceil_paged_tokens(extend_input_len),
+            max_new_tokens,
+            chunk_limit=min_chunk,
+        )
+        return needed >= self._window_capacity() - held
 
     def _chunk_cap(
         self,

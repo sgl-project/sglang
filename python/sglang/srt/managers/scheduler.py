@@ -5674,6 +5674,16 @@ class Scheduler(
             ):
                 # Its last chunk is in this batch.
                 move([resumed_req], self.prefill_launched_reqs)
+            elif adder.chunked_req_unschedulable:
+                # Waiting would stall the queue forever: abort it at the next
+                # step, as a client abort.
+                self._pending_chunked_abort_req = resumed_req
+                self._pending_chunked_abort_reason = FINISH_ABORT(
+                    "The request cannot be scheduled: its next prefill chunk "
+                    "does not fit the sliding-window KV pool beside the rows "
+                    "it holds. Use a larger pool or a smaller chunk size.",
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                )
 
         running_loras = (
             self._prefill_running_loras(adder=adder, running_batch=running_batch)

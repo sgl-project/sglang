@@ -264,6 +264,8 @@ class PrefillAdder:
         # tracked, and others would take its room, so none is admitted. A
         # skipped one does not wait.
         self.chunked_req_waits = False
+        # It waits, and no holder can ever free room for its next chunk.
+        self.chunked_req_unschedulable = False
         self.log_hit_tokens = 0
         self.reprocessed_log_hit_tokens = 0
         self.log_device_hit_tokens = 0
@@ -685,6 +687,15 @@ class PrefillAdder:
             fit = self._fit_next_chunk(req, chunk_tokens, truncation_align_size)
             if fit is None:
                 self.chunked_req_waits = True
+                rest = len(req.full_untruncated_fill_ids) - req.prefix_len
+                self.chunked_req_unschedulable = (
+                    self.memory_budget.continuation_never_fits(
+                        req,
+                        extend_input_len=rest,
+                        max_new_tokens=self._remaining_decode_tokens(req),
+                        min_chunk=min(rest, truncation_align_size or self.page_size),
+                    )
+                )
                 return req
             new_len, chunk_limit = fit
         req.extend_end = req.prefix_len + new_len
