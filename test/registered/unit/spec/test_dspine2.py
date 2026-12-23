@@ -3,11 +3,14 @@
 
 from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 
 import torch
 
 from sglang.kernels.ops.speculative.dspine2 import (
+    FP8LinearWeight,
     choose_qsa_split_k,
+    gdn_state_wy7_gated_norm_npu,
     max_qsa_split_rows,
 )
 from sglang.kernels.ops.speculative.dspine2_tail import (
@@ -19,10 +22,14 @@ from sglang.srt.configs.dspine2 import (
     is_qwen4_dspine2_draft_config,
 )
 from sglang.srt.models.qwen4_dspine2 import (
+    QSAKVPoolDesc,
     Qwen4DSpine2DraftModel,
     _checkpoint_weight_schema,
 )
-from sglang.srt.speculative.dspine2_worker import _supports_sampling_batch
+from sglang.srt.speculative.dspine2_worker import (
+    _draft_graph_api,
+    _supports_sampling_batch,
+)
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -124,6 +131,113 @@ class TestDSpine2ConfigAndAlgorithm(unittest.TestCase):
                     self.assertLessEqual(bs * num_kv_heads * sk, cap)
 
 
+class TestDSpine2AscendContracts(unittest.TestCase):
+    def test_npu_graph_dispatch(self):
+        device = SimpleNamespace(type="npu", index=0)
+        api = Mock()
+        api.current_device.return_value = 0
+        with patch.object(torch, "npu", api, create=True), patch(
+            "sglang.srt.speculative.dspine2_worker.is_cuda",
+            side_effect=AssertionError("unexpected CUDA probe"),
+        ):
+            self.assertEqual(_draft_graph_api(device), (api, api.NPUGraph))
+            api.NPUGraph = None
+            with self.assertRaises(RuntimeError):
+                _draft_graph_api(device)
+
+    def test_bf16_pack(self):
+        w = torch.ones(16, 16, dtype=torch.bfloat16)
+        pack = FP8LinearWeight.from_bf16(w, use_fp8=False)
+        self.assertFalse(pack.use_fp8)
+        self.assertIsNone(pack.w_fp8_row)
+        self.assertIsNone(pack.scale_2d)
+        torch.testing.assert_close(pack.w_bf16, w)
+
+    def test_page_views(self):
+        def describe(k, v):
+            return QSAKVPoolDesc.from_npu_bf16(
+                k, v, heads=2, page_size=128, device=k.device
+            )
+
+        k = torch.empty(3, 129, 2, 256, dtype=torch.bfloat16)[:, :128]
+        for x in (k, k.transpose(1, 2)):
+            desc = describe(x, x)
+            self.assertEqual(desc.k_buf.data_ptr(), k.data_ptr())
+            self.assertEqual(desc.stride_ks, 129 * 2 * 256)
+            self.assertEqual(desc.stride_kh, 256)
+            self.assertEqual(desc.stride_kp, 512)
+            self.assertEqual(desc.page_size, 128)
+        self.assertFalse(describe(k[0], k[0]).is_hnd)
+        with self.assertRaises(ValueError):
+            describe(k, k.to(torch.int8))
+        with self.assertRaises(ValueError):
+            describe(k[:, :127], k[:, :127])
+
+    def test_gdn_state_wy7_gated_norm_npu_parity(self):
+        torch.manual_seed(0)
+        c, n_hv = 2, 2
+        scale = 128.0**-0.5
+        q_hv = torch.randn(c, n_hv, 7, 128, dtype=torch.float32) * 0.2
+        k_hv = torch.nn.functional.normalize(
+            torch.randn(c, n_hv, 7, 128, dtype=torch.float32), dim=-1
+        )
+        v_hv = torch.randn(c, n_hv, 7, 128, dtype=torch.float32) * 0.2
+        g = -torch.rand(c, n_hv, 7, dtype=torch.float32) * 0.3
+        beta = torch.rand(c, n_hv, 7, dtype=torch.float32) * 0.5
+        z_off = 16
+        z_in = torch.randn(c * 7, z_off + n_hv * 128, dtype=torch.bfloat16)
+        ssm_pool = (torch.randn(4, n_hv, 128, 128, dtype=torch.float32) * 0.1).to(
+            torch.bfloat16
+        )
+        mamba_slots = torch.tensor([1, -1], dtype=torch.int32)
+        valid_prev = torch.tensor([True, True], dtype=torch.bool)
+        norm_w = torch.randn(128, dtype=torch.bfloat16)
+
+        for is_wy in (False, True):
+            o_out = torch.empty((c * 7, n_hv * 128), dtype=torch.bfloat16)
+            gdn_state_wy7_gated_norm_npu(
+                q_hv,
+                k_hv,
+                v_hv,
+                g,
+                beta,
+                z_in,
+                ssm_pool,
+                mamba_slots,
+                valid_prev,
+                norm_w,
+                o_out,
+                z_off,
+                1e-6,
+                is_wy=is_wy,
+                k_last=True,
+                direct_batch_state=False,
+            )
+            ref = torch.zeros_like(o_out)
+            for m in range(c):
+                raw_sl = int(mamba_slots[m].item())
+                sv = bool(valid_prev[m].item()) and raw_sl >= 0
+                for h in range(n_hv):
+                    s_cur = ssm_pool[max(raw_sl, 0), h].float().t().clone() if sv else torch.zeros((128, 128))
+                    o7 = torch.zeros((7, 128), dtype=torch.float32)
+                    if not is_wy:
+                        o7 = (q_hv[m, h] @ s_cur) * scale
+                    else:
+                        for t in range(7):
+                            s_cur = s_cur * torch.exp(g[m, h, t])
+                            err = (v_hv[m, h, t] - k_hv[m, h, t] @ s_cur) * beta[m, h, t]
+                            s_cur = s_cur + torch.outer(k_hv[m, h, t], err)
+                            o7[t] = (q_hv[m, h, t] * scale) @ s_cur
+                    for t in range(7):
+                        row = m * 7 + t
+                        z_s = z_in[row, z_off + h * 128 : z_off + (h + 1) * 128].float()
+                        inv_o = torch.rsqrt((o7[t] * o7[t]).mean() + 1e-6)
+                        ref[row, h * 128 : (h + 1) * 128] = (
+                            o7[t] * inv_o * norm_w.float() * torch.sigmoid(z_s)
+                        ).to(torch.bfloat16)
+            self.assertLess((o_out.float() - ref.float()).abs().max().item(), 5e-2)
+
+
 class TestDSpine2ModelSchemaAndSampling(unittest.TestCase):
     def test_load_weights_validation(self):
         model = Qwen4DSpine2DraftModel(make_dspine2_hf_config())
@@ -210,6 +324,53 @@ class TestDSpine2ModelSchemaAndSampling(unittest.TestCase):
         chosen = _sample_categorical_from_cdf(probs, u)
         self.assertEqual(chosen[0].item(), 1)
         self.assertEqual(chosen[1].item(), 0)
+
+    def test_from_npu_bf16_accepts_fia_4d_layout(self):
+        from sglang.srt.models.qwen4_dspine2 import QSAKVPoolDesc
+
+        k = torch.zeros((16, 1, 2, 256), dtype=torch.bfloat16)
+        v = torch.zeros((16, 1, 2, 256), dtype=torch.bfloat16)
+        desc = QSAKVPoolDesc.from_npu_bf16(
+            k, v, heads=2, page_size=1, device=torch.device("cpu")
+        )
+        self.assertFalse(desc.is_hnd)
+        self.assertEqual(desc.k_buf.shape, (16, 2, 256))
+
+    def test_gdn_state_wy7_npu_pre_masks_invalid_and_nan_slots(self):
+        from sglang.kernels.ops.speculative.dspine2 import gdn_state_wy7_gated_norm_npu
+
+        c, n_hv = 2, 2
+        q_hv = torch.randn(c, n_hv, 7, 128)
+        k_hv = torch.randn(c, n_hv, 7, 128)
+        v_hv = torch.randn(c, n_hv, 7, 128)
+        g = torch.zeros(c, n_hv, 7)
+        beta = torch.full((c, n_hv, 7), 0.1)
+        z_in = torch.randn(c * 7, n_hv * 128, dtype=torch.bfloat16)
+        ssm_pool = torch.full((4, n_hv, 128, 128), float("nan"), dtype=torch.bfloat16)
+        # Row 0 invalid via valid_prev=False with OOB slot 99; row 1 invalid via slot -1.
+        mamba_slots = torch.tensor([99, -1], dtype=torch.int32)
+        valid_prev = torch.tensor([False, True], dtype=torch.bool)
+        norm_w = torch.ones(128, dtype=torch.bfloat16)
+        o_out = torch.empty(c * 7, n_hv * 128, dtype=torch.bfloat16)
+        gdn_state_wy7_gated_norm_npu(
+            q_hv,
+            k_hv,
+            v_hv,
+            g,
+            beta,
+            z_in,
+            ssm_pool,
+            mamba_slots,
+            valid_prev,
+            norm_w,
+            o_out,
+            0,
+            1e-6,
+            is_wy=True,
+            k_last=False,
+            direct_batch_state=False,
+        )
+        self.assertTrue(torch.isfinite(o_out).all())
 
 
 if __name__ == "__main__":

@@ -369,8 +369,13 @@ def _handle_dspine2(server_args: ServerArgs) -> None:
     from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
 
     cfg = resolving_view(server_args)
-    if not cfg.device.startswith("cuda") or not current_platform.is_cuda():
-        raise ValueError("DSPINE2 requires an NVIDIA CUDA device.")
+    if cfg.device.split(":", 1)[0] == "npu":
+        import torch
+
+        if not callable(getattr(getattr(torch, "npu", None), "NPUGraph", None)):
+            raise ValueError("DSPINE2 requires an NPU runtime with NPUGraph.")
+    elif not cfg.device.startswith("cuda") or not current_platform.is_cuda():
+        raise ValueError("DSPINE2 requires CUDA or Ascend NPU.")
     if (
         cfg.tp_size not in (1, 2, 4, 8, 16)
         or cfg.pp_size != 1

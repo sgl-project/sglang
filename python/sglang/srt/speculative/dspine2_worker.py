@@ -45,7 +45,8 @@ from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.runtime_context import (
-    get_exec, get_model, get_parallel, get_schedule, get_spec, mamba_track_grid,
+    get_device, get_exec, get_model, get_parallel, get_schedule, get_spec,
+    mamba_track_grid,
 )
 from sglang.srt.sampling.host_verify_tree import HostVerifyTree
 from sglang.srt.sampling.verify_accept import BlockAccept
@@ -72,6 +73,23 @@ from sglang.kernels.ops.speculative.dspine2_tail import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _draft_graph_api(device):
+    if device.type == "npu":
+        api = getattr(torch, "npu", None)
+        for name in (
+            "NPUGraph", "Stream", "stream", "current_stream", "graph",
+            "synchronize", "is_current_stream_capturing", "current_device",
+        ):
+            if not callable(getattr(api, name, None)):
+                raise RuntimeError(f"DSPINE2 requires torch.npu.{name}.")
+        if device.index is not None and api.current_device() != device.index:
+            raise RuntimeError("DSPINE2 target and current NPU differ.")
+        return api, api.NPUGraph
+    if device.type == "cuda" and is_cuda() and not is_hip():
+        return torch.cuda, torch.cuda.CUDAGraph
+    raise ValueError("DSPINE2 requires CUDA or Ascend NPU.")
 
 
 def _load_draft_checkpoint_weights(
@@ -140,6 +158,8 @@ def _is_all_greedy(sampling_info) -> bool:
 def _dequant_vocab_shard_if_needed(
     module: Optional[torch.nn.Module], weight: torch.Tensor, device: torch.device
 ) -> torch.Tensor:
+    if device.type == "npu" and weight.dtype != torch.bfloat16:
+        raise ValueError("DSPINE2 requires BF16 target vocabulary weights on NPU.")
     w = weight.detach().to(device=device)
     if w.dtype == torch.bfloat16:
         return w.contiguous()
@@ -242,8 +262,6 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
         super().__init__()
         if target_worker is None:
             raise ValueError("Qwen4DSpine2Worker requires `target_worker`.")
-        if not is_cuda() or is_hip():
-            raise ValueError("DSPINE2 requires NVIDIA CUDA.")
         self._draft_worker = None
         self.draft_kv_ring = None
         self._target_worker = target_worker
@@ -255,6 +273,12 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
         self.moe_ep_rank = moe_ep_rank
         self.nccl_port = nccl_port
         self.device = torch.device(target_worker.device)
+        self._npu = self.device.type == "npu"
+        if self._npu != (get_device().device == "npu"):
+            raise ValueError("DSPINE2 configured and target device types differ.")
+        self._graph_api, self._graph_cls = _draft_graph_api(self.device)
+        if self._npu and self.device.index is None:
+            self.device = torch.device("npu", self._graph_api.current_device())
         self._tp_sync = SpecTpSync(get_dp_tp_group())
         self._tp_sync.require(
             SpecTpSyncSite.DFLASH_TARGET,
@@ -288,17 +312,17 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
 
         self._mask_token_id = int(self.cfg.mask_token_id)
         self._topk_cand = int(self.cfg.pass1_topk_cand)
-        self._use_fp8 = bool(self.cfg.use_fp8_weights and is_cuda())
+        self._use_fp8 = bool(not self._npu and self.cfg.use_fp8_weights and is_cuda())
         if self._use_fp8:
             major, minor = torch.cuda.get_device_capability(self.device)
             if not (major >= 9 or (major == 8 and minor >= 9)):
                 self._use_fp8 = False
 
-        supports_triton = is_cuda() or is_hip() or is_xpu()
+        supports_triton = not self._npu and (is_cuda() or is_hip() or is_xpu())
         self._use_triton_prepare_block = supports_triton
         self._use_triton_accept_bonus = supports_triton
         self._use_commit_metadata = (
-            is_cuda() and envs.SGLANG_OPT_DFLASH_COMMIT_METADATA.get()
+            not self._npu and is_cuda() and envs.SGLANG_OPT_DFLASH_COMMIT_METADATA.get()
         )
 
         self._block_pos_offsets = torch.arange(
@@ -307,7 +331,7 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
         # Lockstep deterministic RNG across all TP ranks so stochastic draft/verify stay identical
         self._rng = torch.Generator(device=self.device)
         self._rng.manual_seed(target_worker.random_seed)
-        self._exact_sampler = ExactSampler()
+        self._exact_sampler = None if self._npu else ExactSampler()
         self._draft_weight_update_error = (
             "DSPINE2 packs target embeddings and output weights into its draft; "
             "online weight updates require restarting the worker."
@@ -324,7 +348,7 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
         self._mamba_commit_buffers: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
         self._slot_req_rid: Dict[int, Tuple[Any, int]] = {}
 
-        self._draft_graphs: Dict[Tuple[int, str], torch.cuda.CUDAGraph] = {}
+        self._draft_graphs: Dict[Tuple[int, str], Any] = {}
         self._capture_bs_list: List[int] = []
         self._graph_pool = None
         self._hooks: List[torch.utils.hooks.RemovableHandle] = []
@@ -336,7 +360,9 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
             )
             draft_rev = getattr(spec_cfg, "speculative_draft_model_revision", None)
             draft_sd = _load_draft_checkpoint_weights(
-                draft_path, self.device, revision=draft_rev
+                draft_path,
+                torch.device("cpu") if self._npu else self.device,
+                revision=draft_rev,
             )
             self.draft_model.load_weights(draft_sd.items())
             del draft_sd
@@ -409,6 +435,15 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
             else:
                 k_buf = kv_pool.layer_router.read(lid).key()
                 v_buf = kv_pool.layer_router.read(lid).value()
+
+            if self._npu:
+                if quant_name != "unquantized":
+                    raise ValueError("DSPINE2 requires unquantized BF16 QSA on NPU.")
+                descs[lid] = QSAKVPoolDesc.from_npu_bf16(
+                    k_buf, v_buf, heads=self.draft_model._local_kv_heads,
+                    page_size=page_size, device=self.device,
+                )
+                continue
 
             is_hnd = bool(getattr(full_pool, "use_hnd", False)) or (k_buf.ndim == 4)
             eff_ps = int(k_buf.shape[2]) if k_buf.ndim == 4 else page_size
@@ -524,6 +559,9 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
         tp_group_coord = parallel.tp_group
         tp_device_group = getattr(tp_group_coord, "device_group", None)
 
+        if self._npu and tp_size > 1 and tp_device_group is None:
+            raise RuntimeError("DSPINE2 needs a TP device group for NPU capture.")
+
         embed_w_full = _resolve_full_vocab_weight(
             embed_mod,
             raw_embed_w,
@@ -616,6 +654,16 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
             for lid in self.cfg.required_gdn_layers
         }
 
+        if self._npu:
+            for pool in self._gdn_ssm_pools.values():
+                if (
+                    pool.device != self.device
+                    or pool.dtype not in (torch.bfloat16, torch.float32)
+                    or pool.shape[1:] != (32 // tp_size, 128, 128)
+                    or pool.stride()[-2:] != (128, 1)
+                ):
+                    raise ValueError("Unsupported DSPINE2 temporal state.")
+
         processors = [
             m for m in target_model.modules() if isinstance(m, LogitsProcessor)
         ]
@@ -680,6 +728,8 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
         )
         self._verify_qsa_cols_graph: Dict[int, int] = {lid: 512 for lid in self._qsa_lids}
         self._verify_qsa_cols_eager: Dict[int, int] = {lid: 512 for lid in self._qsa_lids}
+        self._npu_verify_width = None
+        self._npu_verify_layers = set()
 
         self._extend_final_hid: Optional[torch.Tensor] = None
         self._extend_aux_taps: Dict[int, torch.Tensor] = {}
@@ -711,7 +761,7 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
             if fb is not None and hasattr(fb, "forward_mode"):
                 return bool(fb.forward_mode.is_target_verify())
             return bool(
-                torch.cuda.is_current_stream_capturing() or self._in_eager_verify
+                self._graph_api.is_current_stream_capturing() or self._in_eager_verify
             )
 
         def _lp_pre_hook(mod, args):
@@ -771,6 +821,11 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
                             )
                         if cols != 512 and not (2048 <= cols <= 2056):
                             raise ValueError(f"Unsupported DSPINE2 QSA index width: {cols}")
+                        if self._npu:
+                            if self._npu_verify_width not in (None, cols):
+                                raise ValueError("DSPINE2 needs one verify index width.")
+                            self._npu_verify_width = cols
+                            self._npu_verify_layers.add(layer_id)
                         c_lim = cols
                         self._verify_qsa_idx[s_idx, :n, :c_lim].copy_(topk[:, :c_lim])
                         if torch.cuda.is_current_stream_capturing():
@@ -969,10 +1024,13 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
         )
 
     def init_cuda_graphs(self) -> None:
-        if not self._hosts_draft or not is_cuda():
+        if not self._hosts_draft:
             return
         decode_cfg = get_exec().graph.cuda_graph_config.decode
+        api = self._graph_api
         if decode_cfg.backend == Backend.DISABLED:
+            if self._npu:
+                raise RuntimeError("DSPINE2 needs ACLGraph decode.")
             logger.info(
                 "Qwen4DSpine2Worker: CUDA graph disabled by config; running Draft eager."
             )
@@ -985,6 +1043,10 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
             if t_graph_runner is not None
             else []
         )
+        if self._npu and self._npu_verify_layers != set(self._qsa_lids):
+            raise RuntimeError("Missing target verify QSA hooks.")
+        if self._npu and not cand_bs:
+            raise RuntimeError("Missing target verify graph buckets.")
         if not cand_bs and decode_cfg.bs:
             cand_bs = list(decode_cfg.bs)
         if not cand_bs:
@@ -996,6 +1058,8 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
 
         self._capture_bs_list = sorted({int(b) for b in cand_bs if int(b) > 0})
         if not self._capture_bs_list:
+            if self._npu:
+                raise RuntimeError("Empty ACLGraph bucket list.")
             return
 
         self._g_req_idx.fill_(-1)
@@ -1013,24 +1077,28 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
             dist.all_reduce(
                 warm, op=dist.ReduceOp.SUM, group=self.draft_model._tp_group
             )
-            torch.cuda.synchronize(self.device)
+            api.synchronize(self.device)
 
-        self._graph_pool = torch.cuda.graph_pool_handle()
-        s_cap = torch.cuda.Stream(device=self.device)
-        s_cap.wait_stream(torch.cuda.current_stream(self.device))
-        with torch.cuda.stream(s_cap):
+        pool = None if self._npu else api.graph_pool_handle
+        self._graph_pool = pool() if callable(pool) else None
+        opts = {} if self._graph_pool is None else {"pool": self._graph_pool}
+        s_cap = api.Stream(device=self.device)
+        if self._npu:
+            opts["stream"] = s_cap
+        s_cap.wait_stream(api.current_stream(self.device))
+        with api.stream(s_cap):
             for bs_g in self._capture_bs_list:
                 for mode in ("greedy", "stochastic"):
                     for _ in range(2):
                         self._run_staged_draft_step(bs_g, mode)
-                    torch.cuda.synchronize(self.device)
-                    g = torch.cuda.CUDAGraph()
-                    with torch.cuda.graph(g, pool=self._graph_pool):
+                    api.synchronize(self.device)
+                    g = self._graph_cls()
+                    with api.graph(g, **opts):
                         self._run_staged_draft_step(bs_g, mode)
                     self._draft_graphs[(bs_g, mode)] = g
-        torch.cuda.current_stream(self.device).wait_stream(s_cap)
+        api.current_stream(self.device).wait_stream(s_cap)
         logger.info(
-            "Qwen4DSpine2Worker captured %d Draft CUDA Graphs (buckets=%s, greedy+stochastic)",
+            "Qwen4DSpine2Worker captured %d draft graphs (buckets=%s, greedy+stochastic)",
             len(self._draft_graphs),
             self._capture_bs_list,
         )
@@ -1139,6 +1207,8 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
             if raw_idx is None:
                 raise RuntimeError(f"DSPINE2 did not capture QSA indices for layer {qlid}.")
             k_raw = raw_idx.shape[1]
+            if self._npu and k_raw != 512 and not 2048 <= k_raw <= 2056:
+                raise ValueError("Unsupported DSPINE2 extend index width.")
             is_blk = k_raw == 512
             _normalize_qsa_phys_slots_kernel[(nv,)](
                 raw_idx,
@@ -1468,7 +1538,7 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
             )
 
         # --- Phase C: Speculative Draft Proposal (`1` CUDA Graph Replay!) ---
-        cur_stream = torch.cuda.current_stream(self.device)
+        cur_stream = self._graph_api.current_stream(self.device)
         batch.seq_lens.record_stream(cur_stream)
         if draft_input.bonus_tokens is not None:
             draft_input.bonus_tokens.record_stream(cur_stream)
@@ -1509,6 +1579,8 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
             self._stage_sampling_info(bs, run_bs, sampling_info, batch.reqs)
 
         graph_obj = self._draft_graphs.get((run_bs, mode)) if bs_g is not None else None
+        if self._npu and graph_obj is None:
+            raise RuntimeError("Missing DSPINE2 draft ACLGraph bucket.")
         if graph_obj is not None:
             graph_obj.replay()
         else:
@@ -1602,7 +1674,7 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
         )
         batch.seq_lens_cpu = seq_lens_cpu_backup
         batch.seq_lens_sum = seq_lens_sum_backup
-        if not get_parallel().attn_dp_enabled:
+        if not (self._npu or get_parallel().attn_dp_enabled):
             verify_forward_batch.mark_forward_metadata_ready()
 
         self._in_eager_verify = True
@@ -1617,6 +1689,8 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
 
         logits_output = target_out.logits_output
         can_run_cuda_graph = target_out.can_run_cuda_graph
+        if self._npu and not can_run_cuda_graph:
+            raise RuntimeError("DSPINE2 requires graph-backed target verify.")
 
         target_lp = self._target_logits_processor
         layout = logits_output.next_token_logits_layout

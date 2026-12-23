@@ -20,6 +20,7 @@ All kernels are 100% CUDA-Graph safe (zero host-device syncs, static buffer frie
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Dict, Optional, Tuple
 
 import torch
@@ -27,15 +28,18 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
-try:
-    import sgl_kernel as _sgl_kernel
-except ImportError:
-    _sgl_kernel = None
 
-try:
-    from sglang.kernels.ops.gemm import fp8_scaled_mm as _sglang_fp8_scaled_mm
-except ImportError:
-    _sglang_fp8_scaled_mm = None
+@lru_cache(maxsize=1)
+def _cuda_fp8_ops():
+    try:
+        import sgl_kernel
+    except ImportError:
+        sgl_kernel = None
+    try:
+        from sglang.kernels.ops.gemm import fp8_scaled_mm
+    except ImportError:
+        fp8_scaled_mm = None
+    return sgl_kernel, fp8_scaled_mm
 
 
 # ============================================================================
@@ -72,6 +76,7 @@ def _per_token_quant_fp8_triton_kernel(
 
 
 def _quant_per_token_fp8(x2: torch.Tensor, xq: torch.Tensor, xs: torch.Tensor) -> None:
+    _sgl_kernel, _ = _cuda_fp8_ops()
     if _sgl_kernel is not None and hasattr(_sgl_kernel, "sgl_per_token_quant_fp8"):
         _sgl_kernel.sgl_per_token_quant_fp8(x2, xq, xs)
         return
@@ -102,6 +107,7 @@ def _resolve_fp8_mm_backend(device: torch.device) -> str:
     sa = torch.ones((16, 1), device=device, dtype=torch.float32)
     sb = torch.ones((1, 32), device=device, dtype=torch.float32)
 
+    _sgl_kernel, _sglang_fp8_scaled_mm = _cuda_fp8_ops()
     for name, fn in (
         ("sglang", _sglang_fp8_scaled_mm),
         (
@@ -145,7 +151,7 @@ class FP8LinearWeight:
         N, K = w_c.shape
         backend = (
             _resolve_fp8_mm_backend(w_c.device)
-            if (use_fp8 and w_c.is_cuda and (N % 16 == 0) and (K % 16 == 0))
+            if (use_fp8 and w_c.device.type == "cuda" and (N % 16 == 0) and (K % 16 == 0))
             else "none"
         )
         if backend == "none":
@@ -173,6 +179,7 @@ def linear_fp8_or_bf16(
         assert x_bf16 is not None and w.w_bf16 is not None
         return F.linear(x_bf16, w.w_bf16)
 
+    _sgl_kernel, _sglang_fp8_scaled_mm = _cuda_fp8_ops()
     mm_fn = (
         _sglang_fp8_scaled_mm if w.backend == "sglang" else _sgl_kernel.fp8_scaled_mm
     )
@@ -733,6 +740,7 @@ def _qsa_splitk_indirect_flash_kernel(
     PAGE_SIZE: tl.constexpr = 1,
     KV_QUANT_MODE: tl.constexpr = 0,  # 0: BF16/FP8, 1: FP4-E4M3/NVFP4, 2: FP4-MX-UE8M0
     HAS_KV_GLOBAL_SCALE: tl.constexpr = False,
+    SLOT_LIMIT: tl.constexpr = 0,
 ):
     pid_mg = tl.program_id(0)
     pid_sk = tl.program_id(1)
@@ -791,7 +799,11 @@ def _qsa_splitk_indirect_flash_kernel(
         in_rng = cur_n < n_end
         slot = tl.load(sel_row + cur_n, mask=in_rng, other=-1).to(tl.int64)
         v_ok = in_rng & (slot >= 0)
-        safe_s = tl.maximum(slot, 0)
+        if SLOT_LIMIT > 0:
+            v_ok = v_ok & (slot < SLOT_LIMIT)
+            safe_s = tl.where(v_ok, slot, 0)
+        else:
+            safe_s = tl.maximum(slot, 0)
 
         if IS_HND:
             page = safe_s // PAGE_SIZE
@@ -858,6 +870,8 @@ def _qsa_splitk_indirect_flash_kernel(
         m_new = tl.maximum(m_max, row_max)
         alpha = tl.math.exp2(m_max - m_new)
         p = tl.math.exp2(scores - m_new[:, None])
+        if SLOT_LIMIT > 0:
+            p = tl.where(v_ok[None, :], p, 0.0)
 
         if KV_QUANT_MODE == 0:
             v_lo = tl.load(
@@ -1322,6 +1336,95 @@ def _gdn_state_wy7_gated_norm_kernel(
         inv_o = tl.rsqrt(tl.sum(o_s * o_s, axis=0) / 128.0 + eps)
         o_gated = (o_s * inv_o * nw * tl.sigmoid(z_s)).to(tl.bfloat16)
         tl.store(o_out_ptr + row_s * out_cols + pid_hv * 128 + d, o_gated)
+
+
+def gdn_state_wy7_gated_norm_npu(
+    q_hv: torch.Tensor,
+    k_hv: torch.Tensor,
+    v_hv: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    z_in: torch.Tensor,
+    ssm_pool: torch.Tensor,
+    mamba_slots: torch.Tensor,
+    valid_prev: torch.Tensor,
+    norm_w: torch.Tensor,
+    o_out: torch.Tensor,
+    z_col_off: int,
+    eps: float,
+    *,
+    is_wy: bool,
+    k_last: bool,
+    direct_batch_state: bool,
+) -> None:
+    """Graph-safe Ascend NPU equivalent of `_gdn_state_wy7_gated_norm_kernel`.
+
+    Avoids Ascend 910B 192 KiB UB overflow from holding the full [128, 128] SSM
+    state tile alongside WY intermediates inside one Triton program.
+    """
+    c, n_hv = q_hv.shape[0], q_hv.shape[1]
+    scale = 0.08838834764831845  # 128 ** -0.5
+    if direct_batch_state:
+        s_valid = valid_prev.to(torch.bool)
+        s_mat = ssm_pool[:c, :n_hv]
+    else:
+        s_valid = (
+            valid_prev.to(torch.bool)
+            & (mamba_slots >= 0)
+            & (mamba_slots < ssm_pool.shape[0])
+        )
+        safe_slots = torch.where(
+            s_valid, mamba_slots, torch.zeros_like(mamba_slots)
+        ).to(torch.long)
+        s_mat = ssm_pool.index_select(0, safe_slots)[:, :n_hv]
+    s_kv = s_mat.transpose(-1, -2) if k_last else s_mat
+    s_valid_b = s_valid.view(c, 1, 1, 1)
+    s_kv_bf = torch.where(
+        s_valid_b,
+        s_kv.to(torch.bfloat16),
+        torch.zeros((), device=s_kv.device, dtype=torch.bfloat16),
+    )
+
+    r_q = torch.matmul(q_hv.to(torch.bfloat16), s_kv_bf).float()
+    if not is_wy:
+        o_7 = r_q * scale
+    else:
+        r_k = torch.matmul(k_hv.to(torch.bfloat16), s_kv_bf).float()
+        cg = torch.cumsum(g, dim=-1)
+        diff_g = cg.unsqueeze(-1) - cg.unsqueeze(-2)
+        tril_mask = torch.tril(
+            torch.ones((7, 7), device=q_hv.device, dtype=torch.bool), diagonal=-1
+        )
+        pd = torch.where(tril_mask, torch.exp(diff_g), torch.zeros_like(diff_g))
+        eye7 = torch.eye(7, device=q_hv.device, dtype=torch.float32)
+
+        kk_t = torch.matmul(k_hv, k_hv.transpose(-1, -2))
+        qk_t = torch.matmul(q_hv * scale, k_hv.transpose(-1, -2))
+        l_mat = (kk_t * beta.unsqueeze(-1)) * pd
+        l2 = torch.matmul(l_mat, l_mat)
+        l4 = torch.matmul(l2, l2)
+        inv_ut = torch.matmul(torch.matmul(eye7 - l_mat, eye7 + l2), eye7 + l4)
+
+        exp_cg = torch.exp(cg)
+        rhs = (v_hv - r_k * exp_cg.unsqueeze(-1)) * beta.unsqueeze(-1)
+        delta = torch.matmul(inv_ut, rhs)
+        intra = torch.matmul(qk_t * (pd + eye7), delta)
+        o_7 = (r_q * scale) * exp_cg.unsqueeze(-1) + intra
+
+    z = (
+        z_in[:, z_col_off : z_col_off + n_hv * 128]
+        .view(c, 7, n_hv, 128)
+        .transpose(1, 2)
+        .float()
+    )
+    inv_o = torch.rsqrt(o_7.square().mean(dim=-1, keepdim=True) + eps)
+    o_gated = (
+        (o_7 * inv_o * norm_w.float() * torch.sigmoid(z))
+        .transpose(1, 2)
+        .reshape(c * 7, n_hv * 128)
+        .to(torch.bfloat16)
+    )
+    o_out.copy_(o_gated)
 
 
 @triton.jit

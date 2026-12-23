@@ -41,6 +41,7 @@ from sglang.kernels.ops.speculative.dspine2 import (
     _slot_init_assemble_with_ctx0_kernel,
     _swiglu_bf16_or_fp8_kernel,
     choose_qsa_split_k,
+    gdn_state_wy7_gated_norm_npu,
     linear_fp8_or_bf16,
     max_qsa_split_rows,
 )
@@ -86,6 +87,32 @@ class QSAKVPoolDesc:
     is_hnd_scale: bool = False
     page_size: int = 1
     kv_quant_mode: int = 0  # 0: BF16/FP8, 1: FP4-E4M3/NVFP4, 2: FP4-MX-Block16
+
+    @classmethod
+    def from_npu_bf16(cls, k, v, *, heads, page_size, device):
+        if (
+            k.dtype != torch.bfloat16 or v.dtype != torch.bfloat16
+            or k.device != v.device or k.device.type != device.type
+            or (device.index is not None and k.device != device)
+            or k.shape != v.shape or k.ndim not in (3, 4)
+            or k.shape[0] == 0 or k.shape[-1] != 256
+            or k.stride(-1) != 1 or v.stride(-1) != 1
+        ):
+            raise ValueError("DSPINE2 needs local BF16 QSA rows of width 256.")
+        if k.ndim == 4:
+            if k.shape[1:3] == (1, heads):
+                # Ascend FIA BF16 layout: [slots, 1, heads, 256].
+                k, v = k.squeeze(1), v.squeeze(1)
+            else:
+                if page_size <= 1 or heads == page_size:
+                    raise ValueError("Ambiguous QSA page layout.")
+                if k.shape[1:3] == (page_size, heads):
+                    k, v = k.transpose(1, 2), v.transpose(1, 2)
+                if k.shape[1:3] != (heads, page_size):
+                    raise ValueError("Unexpected QSA page geometry.")
+        elif k.shape[1] != heads:
+            raise ValueError("Unexpected QSA head count.")
+        return cls.from_plain_tensors(k, v, page_size=page_size)
 
     @classmethod
     def from_plain_tensors(
@@ -159,6 +186,7 @@ class DSpine2GraphWorkspace:
         m_grp = B * g_per_kv
 
         self.max_bs = max_bs
+        use_fp8 = use_fp8 and device.type != "npu"
         self.use_fp8 = use_fp8
         self.k_cand = int(cfg.pass1_topk_cand)
         self.dummy_u8 = torch.zeros((16,), device=device, dtype=torch.uint8)
@@ -653,6 +681,7 @@ class Qwen4DSpine2DraftModel(nn.Module):
         hk1 = hk0 + self._local_k_heads
 
         do_fp8 = cfg.use_fp8_weights if use_fp8 is None else bool(use_fp8)
+        do_fp8 = do_fp8 and dev.type != "npu"
         sd = {k: v.to(dev) for k, v in self._raw_state.items()}
 
         self.device = dev
@@ -1442,6 +1471,10 @@ class Qwen4DSpine2DraftModel(nn.Module):
                 PAGE_SIZE=max(1, kvd.page_size),
                 KV_QUANT_MODE=kvd.kv_quant_mode,
                 HAS_KV_GLOBAL_SCALE=has_kv_gscale,
+                SLOT_LIMIT=(
+                    kvd.k_buf.shape[0] * (kvd.page_size if kvd.is_hnd else 1)
+                    if self.device.type == "npu" else 0
+                ),
                 num_warps=4,
                 num_stages=self._qsa_num_stages,
             )
@@ -1540,29 +1573,42 @@ class Qwen4DSpine2DraftModel(nn.Module):
                         N_HK=n_hk,
                         num_warps=4,
                     )
-                    _gdn_state_wy7_gated_norm_kernel[(c, n_hv)](
-                        ws.gdn_q[:c],
-                        ws.gdn_k[:c],
-                        ws.gdn_v[:c],
-                        ws.gdn_g[:c],
-                        ws.gdn_beta[:c],
-                        z_src,
-                        ssm_pool,
-                        mslots,
-                        valid_prev,
-                        gd["norm_w"],
-                        ws.gdn_ogated[:N_rows],
-                        ssm_pool.stride(0),
-                        ssm_pool.stride(1),
-                        z_src.stride(0),
-                        z_off,
-                        eps,
-                        IS_WY=False,
-                        K_LAST=gdn_k_last,
-                        DIRECT_BATCH_STATE=direct_st,
-                        N_HV=n_hv,
-                        num_warps=4,
+                    _run_gdn_wy7 = (
+                        gdn_state_wy7_gated_norm_npu
+                        if ws.gdn_q.device.type == "npu"
+                        else None
                     )
+                    if _run_gdn_wy7 is not None:
+                        _run_gdn_wy7(
+                            ws.gdn_q[:c], ws.gdn_k[:c], ws.gdn_v[:c], ws.gdn_g[:c],
+                            ws.gdn_beta[:c], z_src, ssm_pool, mslots, valid_prev,
+                            gd["norm_w"], ws.gdn_ogated[:N_rows], z_off, eps,
+                            is_wy=False, k_last=gdn_k_last, direct_batch_state=direct_st,
+                        )
+                    else:
+                        _gdn_state_wy7_gated_norm_kernel[(c, n_hv)](
+                            ws.gdn_q[:c],
+                            ws.gdn_k[:c],
+                            ws.gdn_v[:c],
+                            ws.gdn_g[:c],
+                            ws.gdn_beta[:c],
+                            z_src,
+                            ssm_pool,
+                            mslots,
+                            valid_prev,
+                            gd["norm_w"],
+                            ws.gdn_ogated[:N_rows],
+                            ssm_pool.stride(0),
+                            ssm_pool.stride(1),
+                            z_src.stride(0),
+                            z_off,
+                            eps,
+                            IS_WY=False,
+                            K_LAST=gdn_k_last,
+                            DIRECT_BATCH_STATE=direct_st,
+                            N_HV=n_hv,
+                            num_warps=4,
+                        )
                 else:
                     use_gq_fp8 = do_fp8 and gd["w_q"].use_fp8
                     q_in_bf = (
@@ -1605,29 +1651,37 @@ class Qwen4DSpine2DraftModel(nn.Module):
                         num_warps=4,
                     )
                     kvzab_2d = kvzab.view(N_rows, wy_kvzab_cols)
-                    _gdn_state_wy7_gated_norm_kernel[(c, n_hv)](
-                        ws.gdn_q[:c],
-                        ws.gdn_k[:c],
-                        ws.gdn_v[:c],
-                        ws.gdn_g[:c],
-                        ws.gdn_beta[:c],
-                        kvzab_2d,
-                        ssm_pool,
-                        mslots,
-                        valid_prev,
-                        gd["norm_w"],
-                        ws.gdn_ogated[:N_rows],
-                        ssm_pool.stride(0),
-                        ssm_pool.stride(1),
-                        kvzab_2d.stride(0),
-                        k_dim_gdn + v_dim_gdn,
-                        eps,
-                        IS_WY=True,
-                        K_LAST=gdn_k_last,
-                        DIRECT_BATCH_STATE=direct_st,
-                        N_HV=n_hv,
-                        num_warps=4,
-                    )
+                    if ws.gdn_q.device.type == "npu":
+                        gdn_state_wy7_gated_norm_npu(
+                            ws.gdn_q[:c], ws.gdn_k[:c], ws.gdn_v[:c], ws.gdn_g[:c],
+                            ws.gdn_beta[:c], kvzab_2d, ssm_pool, mslots, valid_prev,
+                            gd["norm_w"], ws.gdn_ogated[:N_rows], k_dim_gdn + v_dim_gdn, eps,
+                            is_wy=True, k_last=gdn_k_last, direct_batch_state=direct_st,
+                        )
+                    else:
+                        _gdn_state_wy7_gated_norm_kernel[(c, n_hv)](
+                            ws.gdn_q[:c],
+                            ws.gdn_k[:c],
+                            ws.gdn_v[:c],
+                            ws.gdn_g[:c],
+                            ws.gdn_beta[:c],
+                            kvzab_2d,
+                            ssm_pool,
+                            mslots,
+                            valid_prev,
+                            gd["norm_w"],
+                            ws.gdn_ogated[:N_rows],
+                            ssm_pool.stride(0),
+                            ssm_pool.stride(1),
+                            kvzab_2d.stride(0),
+                            k_dim_gdn + v_dim_gdn,
+                            eps,
+                            IS_WY=True,
+                            K_LAST=gdn_k_last,
+                            DIRECT_BATCH_STATE=direct_st,
+                            N_HV=n_hv,
+                            num_warps=4,
+                        )
 
                 go = linear_fp8_or_bf16(
                     ws.gdn_ogated[:N_rows],

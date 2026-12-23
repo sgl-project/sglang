@@ -113,7 +113,7 @@ class ExactSampler:
         x = args["target_logits"]
         bs, width = args["candidates"].shape
         if self.disabled or not (
-            x.is_cuda
+            x.device.type == "cuda" and x.is_cuda
             and 1 <= bs <= 8
             and width == 8
             and x.shape == (8 * bs, 248320)
