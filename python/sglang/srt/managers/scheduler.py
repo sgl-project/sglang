@@ -345,6 +345,7 @@ from sglang.srt.managers.scheduler_components.pool_stats_observer import (
 from sglang.srt.managers.scheduler_components.post_capture_transient import (
     measure_post_capture_transient,
 )
+from sglang.srt.managers.scheduler_components.pp_prefill_budget import PPPrefillBudget
 from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
     PrefillAdder,
@@ -574,6 +575,7 @@ class Scheduler(
     kv_checksum_computer: Optional[KvChecksumComputer] = None
     # Unlimited-OCR collaborators; None for every other model.
     uocr_runtime: Optional[UocrSchedulerRuntime] = None
+    pp_prefill_budget: Optional[PPPrefillBudget] = None
     resolve_forward_inputs = staticmethod(resolve_forward_inputs)
     # Class-level defaults so stub schedulers built via __new__ skip the log.
     log_schedule_decisions: bool = False
@@ -1617,6 +1619,20 @@ class Scheduler(
         self.is_mixed_chunk = (
             self.chunked_prefill_size is not None and get_schedule().enable_mixed_chunk
         )
+        self.pp_prefill_budget = None
+        if step := envs.SGLANG_M31_PP_PREFILL_STEP_TOKENS.get():
+            self.pp_prefill_budget = PPPrefillBudget.create(
+                step,
+                producer=get_disagg().disaggregation_mode == "prefill",
+                pp_size=get_parallel().pp_size,
+                page_size=self.page_size,
+                chunk_size=self.chunked_prefill_size,
+                max_prefill_tokens=self.max_prefill_tokens,
+                dynamic=get_schedule().enable_dynamic_chunking,
+                mixed=self.is_mixed_chunk,
+                direct_linker=self.enable_unified_cache_external_linker,
+            )
+            logger.info("Adaptive PP prefill configuration: %s", self.pp_prefill_budget)
 
     def maybe_init_dynamic_chunk_sizer(self) -> None:
         """Profile a PP prefill latency model that sizes chunks per stage."""
@@ -5590,6 +5606,10 @@ class Scheduler(
             if dynamic_size is not None:
                 chunked_prefill_size = dynamic_size
         max_prefill_tokens = self.max_prefill_tokens
+        adaptive = self.pp_prefill_budget
+        if adaptive is not None:
+            max_prefill_tokens = adaptive.choose(self, running_bs)
+            chunked_prefill_size = max_prefill_tokens
         num_mixed_decode_tokens = running_bs if self.is_mixed_chunk else 0
 
         # Prefill policy
@@ -5802,11 +5822,17 @@ class Scheduler(
                         self.schedule_planner.mark_admission_skipped(req)
                     continue
             prev_can_run_len = len(adder.can_run_list)
-            res = adder.add_one_req(
-                req,
-                has_chunked_req=(self.chunked_req is not None),
-                truncation_align_size=self.truncation_align_size,
-            )
+            if adaptive is not None:
+                max_prefill_tokens = adaptive.adjust(adder, req, max_prefill_tokens)
+            if adaptive is not None and adder.rem_chunk_tokens <= 0:
+                # Previously admitted rows exhausted the narrowed step.
+                res = AddReqResult.OTHER
+            else:
+                res = adder.add_one_req(
+                    req,
+                    has_chunked_req=(self.chunked_req is not None),
+                    truncation_align_size=self.truncation_align_size,
+                )
             if len(adder.can_run_list) > prev_can_run_len:
                 if req.bidir_prefix_len >= 0:
                     batch_has_bidir = True
