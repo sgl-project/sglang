@@ -510,10 +510,11 @@ class SchedulerDllmMixin:
                         break
 
                     outcome = admission.add_incoming(
-                        req, truncation_align_size=self.truncation_align_size
+                        req,
+                        truncation_align_size=self.truncation_align_size,
+                        match=scope,
                     )
                     if outcome.admitted:
-                        scope.keep()
                         req.determine_dllm_phase()
                     elif outcome.scan_verdict == AddReqResult.UNSCHEDULABLE or (
                         outcome.scan_verdict == AddReqResult.NO_TOKEN

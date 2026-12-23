@@ -31,13 +31,14 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     IncLockRefResult,
     TreeLock,
 )
-from sglang.srt.mem_cache.kv.alloc.demand import WindowRetirement
+from sglang.srt.mem_cache.kv.alloc.demand import PrefillWrite, WindowRetirement
 from sglang.srt.mem_cache.page_interleave import PageShardSpec
 from sglang.srt.mem_cache.prefill_budget import (
     ChainPrefillBudget,
     PrefillBudget,
     SWAPrefillBudget,
 )
+from sglang.srt.mem_cache.prefill_match import MatchScope
 from sglang.srt.mem_cache.prefill_plan import GridPolicy, PrefillCuts
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
@@ -61,6 +62,11 @@ register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 # Window rows retire at once here; the scheduler's window retirement is
 # priced in test_request_demand.py.
 RETIRE_AT_ONCE = dict(prefill_retire_lag=0, eviction_interval=1)
+
+
+def tearDownModule():
+    # pytest runs module teardown but omits unittest's module cleanup stack.
+    unittest.doModuleCleanups()
 
 
 def setUpModule():
@@ -1944,6 +1950,51 @@ class TestPrefillAdder(CustomTestCase):
                     held = self._write_chunk(allocator, req, held)
                 self.assertEqual(req.extend_end, prompt)
 
+    def test_shape_check_preserves_physical_pages_when_allocator_widens(self):
+        """Charging whole DCP groups at the physical page gate can reject a fitting write."""
+        adder = self.create_shared_adder(total_bytes=8192)
+        adder.page_size = adder.logical_page_size = adder.per_req_token_overhead = 2
+        req = self.create_shared_req("dcp", max_new_tokens=1)
+        req.full_untruncated_fill_ids = [1]
+        budget = adder.memory_budget
+        self.assertEqual(budget.page_size, 4)
+        with patch.object(budget, "reserve", wraps=budget.reserve) as reserve:
+            _add_req(adder, req)
+        cost = reserve.call_args.args[0]
+        self.assertEqual(cost.required.full_tokens, 2 + 2 + 1)
+        self.assertEqual(cost.committed.full_tokens, 4 + 4 + 1)
+
+    def test_selected_chunk_reserves_the_checked_cost(self):
+        """Repricing after truncation can omit the rest of the prompt from the reservation."""
+        adder = self.create_shared_adder(total_bytes=8192)
+        req = self.create_shared_req("chunk")
+        req.full_untruncated_fill_ids = list(range(35))
+        budget = adder.memory_budget
+        with (
+            patch.object(
+                budget, "can_allocate_prefill", wraps=budget.can_allocate_prefill
+            ) as check,
+            patch.object(budget, "reserve", wraps=budget.reserve) as reserve,
+        ):
+            match = MatchScope(previous_kv=req.kv, had_state_slot=False)
+            outcome = adder.add_one_req(req, False, None, match=match)
+        self.assertTrue(outcome.admitted)
+        self.assertTrue(match.retained)
+        self.assertIs(adder.new_chunked_req, req)
+        cost = check.call_args.args[0]
+        reserve.assert_called_once()
+        self.assertIs(reserve.call_args.args[0], cost)
+        self.assertEqual(budget.current_offset, cost.step.full_tokens)
+        self.assertEqual(budget.total_offset, cost.committed.full_tokens)
+        self.assertGreater(budget.total_offset, budget.current_offset)
+        self.assertEqual(budget.window_offsets, cost.committed.window_tokens)
+
+        waiting = self.create_shared_req("waiting")
+        refused = MatchScope(previous_kv=waiting.kv, had_state_slot=False)
+        outcome = adder.add_one_req(waiting, True, None, match=refused)
+        self.assertFalse(outcome.admitted)
+        self.assertFalse(refused.retained)
+
     def test_fresh_chunked_request_commits_its_window_peak(self):
         """A fresh chunked request's first commitment covers its window peak (the
         window plus a chunk), so later chunks never take room promised to others."""
@@ -1996,7 +2047,9 @@ class TestPrefillAdder(CustomTestCase):
             if committed:
                 self.assertIs(probe.add_chunked_req(req, probe.chunk_budget(req)), req)
             else:
-                probe.memory_budget.reserve(16, 0, chunk_limit=16)
+                probe.memory_budget.reserve(
+                    probe.memory_budget.price(PrefillWrite(16, 0, chunk_limit=16))
+                )
             req.extend_end = None
             # Leave chunk budget over, so only memory limits what fits.
             probe.rem_chunk_tokens = 4096

@@ -318,6 +318,7 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
         sched, req, slots, _ = self._build_fixture(trigger="no_token")
 
         def admit_last(req, **kwargs):
+            kwargs["match"].keep()
             self.adder.can_run_list.append(req)
             return PrefillOutcome(admitted=True, scan_verdict=AddReqResult.NO_TOKEN)
 
@@ -363,9 +364,15 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
             with self.subTest(admitted=admitted):
                 sched, req, slots, _ = self._build_fixture(trigger="no_token")
                 req.init_diffusion_llm(DllmConfig("LowConfidence", {}, 4, 15, 8))
-                self.adder.add_one_req.return_value = PrefillOutcome(
-                    admitted=admitted, scan_verdict=AddReqResult.NO_TOKEN
-                )
+
+                def add(req, *, match, **kwargs):
+                    if admitted:
+                        match.keep()
+                    return PrefillOutcome(
+                        admitted=admitted, scan_verdict=AddReqResult.NO_TOKEN
+                    )
+
+                self.adder.add_one_req.side_effect = add
                 verdict = sched.process_dllm_incoming_reqs(
                     DllmAdmission(req.dllm_config, self.adder),
                     [req],
@@ -395,9 +402,12 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
         )
         req.init_diffusion_llm(DllmConfig("LowConfidence", {}, 4, 15, 8))
         sched.get_num_allocatable_reqs = lambda running, num_held_rows: num_held_rows
-        self.adder.add_one_req.return_value = PrefillOutcome(
-            admitted=True, scan_verdict=AddReqResult.CONTINUE
-        )
+
+        def admit(req, *, match, **kwargs):
+            match.keep()
+            return PrefillOutcome(admitted=True, scan_verdict=AddReqResult.CONTINUE)
+
+        self.adder.add_one_req.side_effect = admit
         sched.process_dllm_incoming_reqs(
             DllmAdmission(req.dllm_config, self.adder), [req], sched.running_batch
         )
