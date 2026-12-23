@@ -49,7 +49,10 @@ def _quantize_int4_group(
     n, k = weight.shape
     assert k % group_size == 0, f"K={k} must be divisible by group_size={group_size}"
     wf = weight.float().reshape(n, k // group_size, group_size)
-    scales = (wf.abs().amax(dim=-1).clamp(min=1e-8) / 7.0).to(weight.dtype)
+    # Clamp after the dtype cast too: fp16's smallest subnormal is ~6e-8, so a
+    # 1e-8 floor would round back to zero and divide by zero below.
+    scales = (wf.abs().amax(dim=-1) / 7.0).clamp(min=1e-8).to(weight.dtype)
+    scales = scales.clamp(min=torch.finfo(weight.dtype).tiny)
     q = (
         torch.round(wf / scales.float().unsqueeze(-1))
         .clamp(-8, 7)

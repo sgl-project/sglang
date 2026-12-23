@@ -46,10 +46,11 @@ class TestW4A16MarlinOnlinePacking(CustomTestCase):
         self.assertTrue(torch.all(max_err <= step.max(dim=-1).values * 0.5 + 1e-4))
 
     def test_zero_weight_packs_zero_point(self):
-        weight = torch.zeros(64, 128, dtype=torch.bfloat16)
-        qweight, scales = _quantize_int4_group(weight)
-        self.assertTrue(torch.all(scales > 0))
-        self.assertTrue(torch.all(_unpack_int4(qweight, 64, 128) == 0))
+        for dtype in (torch.bfloat16, torch.float16):
+            weight = torch.zeros(64, 128, dtype=dtype)
+            qweight, scales = _quantize_int4_group(weight)
+            self.assertTrue(torch.all(scales > 0))
+            self.assertTrue(torch.all(_unpack_int4(qweight, 64, 128) == 0))
 
 
 class TestW4A16MarlinOnlineConfig(CustomTestCase):
