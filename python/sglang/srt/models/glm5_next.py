@@ -358,6 +358,15 @@ _KDA_VERIFY_FUSED_ONORM = os.environ.get(
 ).strip() not in ("", "0")
 
 
+# SGLANG_OPT_DSA_ABSORB_UNDER_INDEXER=1: in captured target-verify (and decode) graphs, the DSA
+# layers run q_b_proj, the absorbed w_kc bmm and the (no-RoPE) KV write on alt_stream underneath the
+# indexer chain (DeepseekMLAForwardMixin.dsa_decode_absorb_under_indexer, as Kimi-K3.1 does), instead
+# of q_b before the indexer and the rest after its top-k. Same ops and dtypes: bit-exact.
+_DSA_ABSORB_UNDER_INDEXER = os.environ.get(
+    "SGLANG_OPT_DSA_ABSORB_UNDER_INDEXER", "0"
+).strip() not in ("", "0")
+
+
 class Glm5NextLinearAttention(nn.Module):
     _PACKED_MODULES_MAPPING = {
         "fused_qkvbfg_a_proj": [
@@ -829,6 +838,8 @@ class Glm5NextDecoderLayer(nn.Module):
                 is_nextn=is_nextn,
                 skip_rope=True,
             )
+            if _DSA_ABSORB_UNDER_INDEXER and not is_nextn:
+                self.self_attn.dsa_decode_absorb_under_indexer = True
 
         if config.q_lora_rank is None and envs.SGLANG_USE_AG_AFTER_QLORA.get():
             raise ValueError(

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 import torch
@@ -14,6 +15,7 @@ from sglang.srt.layers.attention.dsa.dsa_indexer import (
     rotate_activation,
 )
 from sglang.srt.layers.attention.dsa import indexer_head_gate as _indexer_head_gate
+from sglang.srt.layers.attention.dsa import indexer_qpath_fused as _indexer_qpath
 from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import BaseIndexerMetadata
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
 from sglang.srt.layers.attention.dsa.paged_mqa_logits_backend import (
@@ -69,6 +71,15 @@ logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
+
+
+# SGLANG_OPT_INDEXER_HEAD_GATE_SIDE=1: in captured target-verify / draft-extend graphs the head gate
+# (weights_proj(x) * H^-0.5, depends on x only) runs on compress_gate_stream instead of between wq_b and the
+# Hadamard on the q chain. Same kernel, same numbers.
+_HEAD_GATE_SIDE = os.environ.get("SGLANG_OPT_INDEXER_HEAD_GATE_SIDE", "0").strip() not in (
+    "",
+    "0",
+)
 
 
 def _should_fuse_kpool_topk(metadata: BaseIndexerMetadata) -> bool:
@@ -668,16 +679,27 @@ class IndexerKPool(MultiPlatformOp):
         forward_batch: ForwardBatch,
         precompute_compress_gate: bool = False,
         precompute_head_gate: bool = False,
+        defer_rotate: bool = False,
+        head_gate_side: bool = False,
     ):
+        # defer_rotate: the caller fuses the Hadamard into the quantization (SGLANG_OPT_INDEXER_QPATH_FUSED).
+        # head_gate_side: the head gate runs on compress_gate_stream, off the q chain; the caller joins
+        # that stream before using head_weights (SGLANG_OPT_INDEXER_HEAD_GATE_SIDE).
         gate_score = None
         head_weights = None
         apply_rope = not self.skip_rope and self.rope_head_dim > 0
         if enable_dual_stream:
             current_stream = torch.cuda.current_stream()
             self.alt_stream.wait_stream(current_stream)
-            if precompute_compress_gate:
+            if precompute_compress_gate or head_gate_side:
                 assert self.compress_gate_stream is not None
                 self.compress_gate_stream.wait_stream(current_stream)
+            if precompute_head_gate and head_gate_side:
+                with torch.cuda.stream(self.compress_gate_stream):
+                    head_weights = self._project_and_scale_head_gates(x)
+                    # joined by event: the compress-gate GEMM queued after it stays off the q chain
+                    self._head_gate_event = torch.cuda.Event()
+                    self._head_gate_event.record(self.compress_gate_stream)
 
             with deep_gemm_wrapper.configure_deep_gemm_num_sms(
                 self.half_device_sm_count
@@ -689,9 +711,9 @@ class IndexerKPool(MultiPlatformOp):
                     [self.rope_head_dim, self.head_dim - self.rope_head_dim],
                     dim=-1,
                 )
-            if precompute_head_gate:
+            if precompute_head_gate and not head_gate_side:
                 head_weights = self._project_and_scale_head_gates(x)
-            if not apply_rope:
+            if not apply_rope and not defer_rotate:
                 query = rotate_activation(query)
             with torch.cuda.stream(self.alt_stream):
                 key, _ = self.wk(x)
@@ -726,7 +748,7 @@ class IndexerKPool(MultiPlatformOp):
             query[..., : self.rope_head_dim] = q_rope
             key[..., : self.rope_head_dim] = k_rope
 
-        if apply_rope or not enable_dual_stream:
+        if (apply_rope or not enable_dual_stream) and not defer_rotate:
             query = rotate_activation(query)
 
         return query, key, gate_score, head_weights
@@ -1631,6 +1653,22 @@ class IndexerKPool(MultiPlatformOp):
         assert plan is not None, "DSA kpool target_verify requires kpool_write_plan"
         num_draft_tokens = plan.num_draft_tokens
 
+        fuse_qpath = (
+            return_indices
+            and _indexer_qpath.enabled()
+            and is_cuda()
+            and self.head_dim == 128
+            and self.block_size == 128
+            and not (not self.skip_rope and self.rope_head_dim > 0)
+            and q_lora.dim() == 2
+            and q_lora.shape[0] * self.n_heads <= _indexer_qpath.MAX_ROWS
+        )
+        head_gate_side = (
+            enable_dual_stream
+            and return_indices
+            and self.compress_gate_stream is not None
+            and _HEAD_GATE_SIDE
+        )
         query, key, gate_score_maybe, head_weights = self._get_q_k_bf16(
             q_lora,
             x,
@@ -1641,7 +1679,34 @@ class IndexerKPool(MultiPlatformOp):
                 enable_dual_stream and self.compress_gate_stream is not None
             ),
             precompute_head_gate=enable_dual_stream and return_indices,
+            defer_rotate=fuse_qpath,
+            head_gate_side=head_gate_side,
         )
+
+        def _quant_and_gate():
+            if head_gate_side:
+                torch.cuda.current_stream().wait_event(self._head_gate_event)
+            if fuse_qpath and not _indexer_qpath.BROKEN:
+                hw = head_weights
+                if hw is None:
+                    hw = self._project_and_scale_head_gates(x)
+                try:
+                    q_fp8_, _, weights_ = _indexer_qpath.fused_indexer_qpath(
+                        query.contiguous(),
+                        hw,
+                        self.softmax_scale,
+                        self.scale_fmt is not None,
+                    )
+                    return q_fp8_, weights_
+                except Exception as e:  # compile failure at the first (eager) call
+                    if get_is_capture_mode():
+                        raise
+                    _indexer_qpath.BROKEN = True
+                    logger.warning("SGLANG_OPT_INDEXER_QPATH_FUSED disabled: %r", e)
+            if fuse_qpath:  # the Hadamard was deferred
+                query = rotate_activation(query)
+            q_fp8_, q_scale_ = act_quant(query, self.block_size, self.scale_fmt)
+            return q_fp8_, self._resolve_head_gate_weights(x, q_scale_, head_weights)
 
         pool = get_token_to_kv_pool()
         tail_k_buf, tail_score_buf = pool.get_compress_tail_buffers(layer_id)
@@ -1683,16 +1748,14 @@ class IndexerKPool(MultiPlatformOp):
                 assert self.compress_gate_stream is not None
                 self.alt_stream.wait_stream(self.compress_gate_stream)
             if return_indices:
-                q_fp8, q_scale = act_quant(query, self.block_size, self.scale_fmt)
-                weights = self._resolve_head_gate_weights(x, q_scale, head_weights)
+                q_fp8, weights = _quant_and_gate()
             with torch.cuda.stream(self.alt_stream):
                 _compress_write()
             current_stream.wait_stream(self.alt_stream)
         else:
             _compress_write()
             if return_indices:
-                q_fp8, q_scale = act_quant(query, self.block_size, self.scale_fmt)
-                weights = self._resolve_head_gate_weights(x, q_scale, head_weights)
+                q_fp8, weights = _quant_and_gate()
 
         if not return_indices:
             return None

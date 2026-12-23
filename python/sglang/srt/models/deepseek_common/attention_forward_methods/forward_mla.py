@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
@@ -71,6 +72,14 @@ logger = logging.getLogger(__name__)
 _SGLANG_EXPERIMENTAL_LORA_OPTI = envs.SGLANG_EXPERIMENTAL_LORA_OPTI.get()
 _ENABLE_DSA_Q8KV8_BORN_FP8_Q = envs.SGLANG_ENABLE_DSA_Q8KV8_BORN_FP8_Q.get()
 _ENABLE_DSA_Q8KV8_QPREP_OVERLAP = envs.SGLANG_ENABLE_DSA_Q8KV8_QPREP_OVERLAP.get()
+# SGLANG_OPT_DSA_QFP8_ON_ALT=1: on the absorb-under-indexer path of a no-RoPE raw-FP8 DSA layer
+# (trtllm route, FP8 KV), also cast the absorbed q to FP8 on alt_stream, so the backend's
+# post-top-k mla_quantize_for_fp8_no_rope (q convert + copy + k convert) leaves the critical path.
+# Same element-wise BF16 -> E4M3 cast as Tensor.to(): bit-exact.
+_DSA_QFP8_ON_ALT = os.environ.get("SGLANG_OPT_DSA_QFP8_ON_ALT", "0").strip() not in (
+    "",
+    "0",
+)
 
 from sglang.srt.model_executor.runner_utils.forward_batch import get_forward_batch
 from sglang.srt.model_executor.runner_utils.prefill_graph import (
@@ -567,6 +576,20 @@ class DeepseekMLAForwardMixin:
                                 q_nope_out_alt = torch.bmm(
                                     q_nope.transpose(0, 1), w_kc
                                 ).transpose(0, 1)
+                                if (
+                                    _DSA_QFP8_ON_ALT
+                                    and self.rotary_emb is None
+                                    and k_pe.shape[-1] == 0
+                                    and get_attn_backend().kv_cache_dtype
+                                    == torch.float8_e4m3fn
+                                ):
+                                    q_fp8 = torch.empty(
+                                        q_nope_out_alt.shape,
+                                        dtype=torch.float8_e4m3fn,
+                                        device=q_nope_out_alt.device,
+                                    )
+                                    q_fp8.copy_(q_nope_out_alt)
+                                    q_nope_out_alt = q_fp8
                             else:
                                 q_all = q_nope.new_empty(
                                     q_nope.shape[:2]
