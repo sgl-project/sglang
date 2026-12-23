@@ -246,14 +246,14 @@ python -m sglang.launch_server \
 
 TP4·EP1 AgentX recipes for the Quark MXFP4 checkpoint [`amd/GLM-5.3-Flash-Quark-MXFP4`](https://huggingface.co/amd/GLM-5.3-Flash-Quark-MXFP4) and the FP8 checkpoint [`zai-org/GLM-5.3-Flash`](https://huggingface.co/zai-org/GLM-5.3-Flash). Measured on MI355X with the InferenceX AgentX harness against the committed GLM-5.3-Flash golden AL curve (MTP3 = 3.00, MTP5 = 3.60).
 
-- **Container image.** `rocm/sgl-dev:v1.0.0-rocm10-mi35x-20261206` or a later MI35x image that includes sglang [#44417](https://github.com/sgl-project/sglang/pull/44417), [#49036](https://github.com/sgl-project/sglang/pull/49036), [#51126](https://github.com/sgl-project/sglang/pull/51126), and an sgl-amd-mono pin at or after [`25986ab63703`](https://github.com/sgl-project/sgl-amd-mono/commit/25986ab63703) (includes [#186](https://github.com/sgl-project/sgl-amd-mono/pull/186) and [#268](https://github.com/sgl-project/sgl-amd-mono/pull/268)).
+- **Container image.** Use an MI35x image built after sglang pins sgl-amd-mono at or after [`25986ab63703`](https://github.com/sgl-project/sgl-amd-mono/commit/25986ab63703), which includes [#186](https://github.com/sgl-project/sgl-amd-mono/pull/186) and [#268](https://github.com/sgl-project/sgl-amd-mono/pull/268). With an older pin, `--enable-amd-monokernel` accepts only the MXFP4 checkpoint with a BF16 KV cache and no ReplaySSM, so the concurrency 1–8 and 16–32 commands below stop at startup with a `ValueError`. The image also needs sglang [#44417](https://github.com/sgl-project/sglang/pull/44417), [#49036](https://github.com/sgl-project/sglang/pull/49036), and [#51126](https://github.com/sgl-project/sglang/pull/51126), all in the images from `20261206` on.
 - **All-reduce.** Set `ROCM_QUICK_REDUCE_QUANTIZATION=NONE` and `AITER_QUICK_REDUCE_QUANTIZATION=NONE`. The ROCm image defaults to INT8; InferenceX forbids integer-quantized all-reduce on GLM-5.3-Flash.
 - **Parallelism.** Prefer TP4·EP1 over TP4·EP4 for AgentX interactivity on this model.
 - **KV and KDA.** Keep `--kv-cache-dtype fp8_e4m3` and `--mamba-ssm-dtype bfloat16` at every concurrency. BF16 KDA state needs [#49036](https://github.com/sgl-project/sglang/pull/49036). Keep `--mamba-radix-cache-strategy extra_buffer` so agent turns can reuse KDA state. `--mamba-full-memory-ratio 0.9` until concurrency 64, then `0.5` with HiCache.
 - **Hybrid cache checkpoints.** Pin `--hybrid-cache-checkpoints-level 3`. Level 2 (the post-#49886 default) checkpoints only at forks and request ends; on this lane it dropped the prefix hit rate and re-prefilled more tokens.
-- **DSA.** Use TileLang for both DSA prefill and decode. Triton DSA needs sglang [#41615](https://github.com/sgl-project/sglang/pull/41615), which is not in the as-shipped image yet.
+- **DSA.** Use TileLang for both DSA prefill and decode. Triton DSA needs sglang [#41615](https://github.com/sgl-project/sglang/pull/41615), which is not merged yet.
 - **Monokernel (concurrency 1–8).** `--enable-amd-monokernel` with MTP 3/1/4 and FP8 KV. Keep ReplaySSM off. [#268](https://github.com/sgl-project/sgl-amd-mono/pull/268) serves both the MXFP4 and the block-FP8 checkpoints on this path.
-- **ReplaySSM (concurrency 16–64).** `--enable-linear-replayssm-spec` with MTP 5/1/6. Leave the monokernel off.
+- **ReplaySSM (concurrency 16–64).** `--enable-linear-replayssm-spec` with MTP 5/1/6. At concurrency 16–32 also set `--enable-amd-monokernel`: with ReplaySSM it runs the wide launch from [#186](https://github.com/sgl-project/sgl-amd-mono/pull/186), which covers verify steps of 3 to 32 requests at TP4. Leave the monokernel off at concurrency 64, because it does not support HiCache.
 - **Prefill CUDA graphs.** `--cuda-graph-backend-prefill breakable` with `--cuda-graph-max-bs-prefill 2560`.
 - **HiCache.** At concurrency 64 only: `--hicache-size 216`, `--hicache-write-policy write_back`, `--hicache-io-backend kernel`, `--hicache-mem-layout page_first` (about 864 GB host for the TP4 server). Keep HiCache off at lower concurrency.
 - **Batch limits.** Set `--max-running-requests` and `--cuda-graph-max-bs-decode` to `2 × concurrency`, except concurrency 64 uses `80`.
@@ -296,7 +296,7 @@ python -m sglang.launch_server \
 
 At concurrency 4 keep `max-running-requests` / `cuda-graph-max-bs-decode` at 8. At concurrency 8 raise both to 16. For FP8, set `--model-path zai-org/GLM-5.3-Flash`.
 
-```bash MXFP4 or FP8 TP4·EP1, ReplaySSM, concurrency 16–32 (MTP 5/1/6)
+```bash MXFP4 or FP8 TP4·EP1, monokernel + ReplaySSM, concurrency 16–32 (MTP 5/1/6)
 ROCM_QUICK_REDUCE_QUANTIZATION=NONE \
 AITER_QUICK_REDUCE_QUANTIZATION=NONE \
 SGLANG_DSA_MQA_LOGITS_FREE_MEM_FRACTION=0.04 \
@@ -325,6 +325,7 @@ python -m sglang.launch_server \
   --speculative-eagle-topk 1 \
   --speculative-num-draft-tokens 6 \
   --enable-linear-replayssm-spec \
+  --enable-amd-monokernel \
   --tool-call-parser glm47 \
   --reasoning-parser glm45 \
   --watchdog-timeout 1800 \
