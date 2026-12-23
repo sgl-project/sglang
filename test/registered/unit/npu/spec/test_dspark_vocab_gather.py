@@ -2,52 +2,45 @@
 
 import json
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
 from safetensors.torch import save_file
 from torch import nn
 
+from sglang.srt.distributed.device_communicators import vocab_gather as vg
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu import draft_quarot, dspark_quarot
 from sglang.srt.layers import vocab_parallel_embedding as vocab
 from sglang.srt.models import dspark_minimax
-from sglang.srt.models.dspark import DSparkDraftMixin, VanillaMarkov
+from sglang.srt.models.dspark import DSparkDraftMixin
 from sglang.test.ci.ci_register import register_npu_ci
 
 register_npu_ci(est_time=3, suite="extra-a-test-npu")
 
 
 @pytest.mark.parametrize(
-    "npu, enabled, expected",
-    [
-        (True, True, False),
-        (True, False, False),
-        (False, True, True),
-        (False, False, False),
-    ],
+    "device, prefer_nvlink", [("npu", True), ("npu", False), ("cuda", False)]
 )
-def test_markov_vocab_gather_skips_nvlink_on_npu(npu, enabled, expected):
-    head = VanillaMarkov(vocab_size=32, markov_rank=4)
-    draft = SimpleNamespace(
-        is_nemotron_35_draft=False,
-        supports_vocab_parallel_draft_logits=True,
-        quantize_markov_bias=DSparkDraftMixin.quantize_markov_bias,
-        vocab_sharded_markov_heads=DSparkDraftMixin.vocab_sharded_markov_heads,
-        markov_head=head,
+def test_vocab_gather_skips_nvlink_probe(device, prefer_nvlink):
+    group = SimpleNamespace(
+        world_size=8, device=SimpleNamespace(type=device), all_gather=Mock()
     )
-    lm_head = SimpleNamespace(tp_size=8)
-    with (
-        patch("sglang.srt.models.dspark.is_npu", return_value=npu),
-        envs.SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD.override(True),
-        envs.SGLANG_DSPARK_NVLINK_VOCAB_GATHER.override(enabled),
-        patch.object(head, "configure_tp_shard") as configure,
-    ):
-        DSparkDraftMixin.attach_shared_modules(
-            draft, embed_tokens=object(), lm_head=lm_head
-        )
-    configure.assert_called_once_with(lm_head=lm_head, prefer_nvlink=expected)
+    with patch.object(vg, "_nvlink_lease") as lease:
+        gather = vg.make_vocab_gather(group, local_width=4, prefer_nvlink=prefer_nvlink)
+    lease.assert_not_called()
+    local = torch.empty(2, 4)
+    assert gather(local) is group.all_gather.return_value
+    group.all_gather.assert_called_once_with(local, dim=-1)
+
+
+def test_cuda_vocab_gather_probes_nvlink():
+    group = SimpleNamespace(world_size=8, device=torch.device("cuda"))
+    with patch.object(vg, "_nvlink_lease", return_value=None) as lease:
+        gather = vg.make_vocab_gather(group, local_width=4, symm_rows=0)
+    lease.assert_called_once()
+    assert isinstance(gather, vg.NcclVocabGather)
 
 
 def _quarot_args(tmp_path):
