@@ -196,6 +196,27 @@ class TestEnvField(unittest.TestCase):
                 ):
                     field.get()
 
+    def test_validation_order_and_export_with_unrelated_names(self):
+        # Populate in reverse declaration order, with both small and large
+        # process environments. Validation still reports the first field.
+        for count in (0, len(vars(type(envs)))):
+            values = {f"UNRELATED_{i}": "1" for i in range(count)}
+            values.update(
+                SGLANG_PORT="bad",
+                SGLANG_ADMIN_API_KEY="secret",
+                SGLANG_WARMUP_TIMEOUT="bad",
+            )
+            with self.subTest(count=count), patch.dict(os.environ, values, clear=True):
+                with self.assertRaisesRegex(ValueError, "SGLANG_WARMUP_TIMEOUT"):
+                    validate_env_values()
+                os.environ["SGLANG_WARMUP_TIMEOUT"] = ""
+                with self.assertRaisesRegex(ValueError, "SGLANG_PORT"):
+                    validate_env_values()
+                self.assertEqual(
+                    environ_module.exportable_env_vars(),
+                    {"SGLANG_PORT": "bad", "SGLANG_WARMUP_TIMEOUT": ""},
+                )
+
     def test_empty_value_reads_as_unset_except_for_strings(self):
         for field in (
             envs.SGLANG_TEST_RETRACT,

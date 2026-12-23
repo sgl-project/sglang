@@ -2787,19 +2787,22 @@ def _registered_fields() -> Iterator[EnvField]:
     return (value for value in vars(Envs).values() if isinstance(value, EnvField))
 
 
+def _configured_fields() -> Iterator[EnvField]:
+    # Keep declaration order so validation reports the same first error.
+    # Snapshotting a smaller environment avoids hundreds of failed lookups.
+    names = set(os.environ) if len(os.environ) < len(vars(Envs)) else os.environ
+    return (field for field in _registered_fields() if field.name in names)
+
+
 def exportable_env_vars() -> dict[str, str]:
-    names = (
-        field.name
-        for field in _registered_fields()
-        if not field.secret and field.name in os.environ
-    )
+    names = (field.name for field in _configured_fields() if not field.secret)
     return {name: _exportable_value(os.environ[name]) for name in sorted(names)}
 
 
 def validate_env_values() -> None:
     """Parse every registered variable that is set, so a malformed value stops
     startup instead of failing at its first read, which may be mid-serving."""
-    for field in _registered_fields():
+    for field in _configured_fields():
         if field.is_set():
             field.get()
 
@@ -2868,11 +2871,8 @@ _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
         "SGLANG_OPT_DSV41_SAMPLING_ACCEPT_GRAPH",
     )
 } | {
-    **{
-        name: _DeprecatedEnv(
-            note="SGLang selects this path automatically. This variable has no effect."
-        )
-        for name in (
+    **dict.fromkeys(
+        (
             "MUSE_FUSE_FFN_BOUNDARY",
             "MUSE_FUSE_QK_NORM",
             "MUSE_ROUTER_GEMV",
@@ -2986,8 +2986,11 @@ _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
             "SGLANG_SAIL_SILU_MUL_MASKED_QUANT_FP8_CHANNEL_CUDA",
             "SGLANG_TRITON_COMPACT_EXTEND_ATTENTION",
             "SGLANG_VIT_ENABLE_VECTORIZED_POS_EMBED",
-        )
-    },
+        ),
+        _DeprecatedEnv(
+            note="SGLang selects this path automatically. This variable has no effect."
+        ),
+    ),
     "SGLANG_DISABLE_LAZY_COMPACTION": _DeprecatedEnv(
         note="Unified memory always uses lazy compaction to protect in-flight pages."
     ),
@@ -3030,6 +3033,12 @@ _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
 
 
 def _handle_deprecated_envs():
+    # When the process environment is smaller, check its names first. In
+    # the common case this avoids a failed lookup for each retired setting.
+    if len(os.environ) < len(_DEPRECATED_ENVS) and _DEPRECATED_ENVS.keys().isdisjoint(
+        os.environ
+    ):
+        return
     for old_name, deprecation in _DEPRECATED_ENVS.items():
         deprecation.apply(old_name)
 
