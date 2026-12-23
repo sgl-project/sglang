@@ -2453,9 +2453,17 @@ class CommonKVManager(BaseKVManager):
                 and self.transfer_backend == "nixl"
                 and self.kv_args.draft_kv_head_num
             ):
-                raise RuntimeError(
-                    "NIXL PD DCP requires matching attention TP sizes for MHA drafts."
-                )
+                # Different TP sizes can share whole draft rows only by replicating heads.
+                heads = self.kv_args.total_draft_kv_head_num
+                if (
+                    self.kv_args.draft_kv_head_num != 1
+                    or not heads
+                    or info.attn_tp_size % heads
+                    or self.attn_tp_size % heads
+                ):
+                    raise RuntimeError(
+                        "NIXL PD DCP requires matching MHA draft head slices."
+                    )
             if info.attn_cp_size != 1:
                 raise RuntimeError(
                     "PD DCP currently requires prefill attention CP=1, "

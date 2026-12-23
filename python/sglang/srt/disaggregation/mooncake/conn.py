@@ -24,6 +24,7 @@ from sglang.srt.disaggregation.common.conn import (
     CommonKVReceiver,
     CommonKVSender,
 )
+from sglang.srt.disaggregation.common.dcp.plan import dcp_target_rows
 from sglang.srt.disaggregation.common.dcp.topology import PeerRoles, tp_head_owners
 from sglang.srt.disaggregation.common.head_slice_layout import (
     draft_window_chunk_start,
@@ -1761,7 +1762,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
     def _dcp_kv_copies(
         self,
-        plans,
+        src,
+        dst,
         src_ptrs,
         src_keys,
         token_bytes,
@@ -1769,27 +1771,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         index_ks,
         pack_buffer,
         draft_bytes=0,
-        dst_shards=None,
+        starts=(0,),
     ) -> List[List[_DcpEntryCopy]]:
-        copies = [[] for _ in plans]
-        if len(plans) == 1:
-            src = plans[0].target_src_token_indices
-            starts = (0,)
-        else:
-            # TP replicas share source rows but have independent destination pages.
-            offsets = {}
-            rows, starts = [], []
-            size = 0
-            for shard, plan in zip(dst_shards or range(len(plans)), plans):
-                if shard not in offsets:
-                    offsets[shard] = size
-                    rows.append(plan.target_src_token_indices)
-                    size += plan.target_src_token_indices.size
-                starts.append(offsets[shard])
-            src = rows[0] if len(rows) == 1 else np.concatenate(rows)
+        copies = [[] for _ in dst]
         if not src.size:
             return copies
-        dst = [plan.target_dst_token_indices for plan in plans]
 
         def append_entries(
             ptrs, keys, widths, destinations, indices, dest_rows, offset
@@ -1992,7 +1978,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             return 0
 
         (entry_copies,) = self._dcp_kv_copies(
-            [plan],
+            plan.target_src_token_indices,
+            [plan.target_dst_token_indices],
             src_kv_ptrs[:num_target],
             src_keys[:num_target],
             dcp_token_item_lens[:num_target],
@@ -3607,6 +3594,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         if self.kv_args.num_draft_entries and not self.kv_args.draft_rows_dcp_collapsed:
             return False
         src_ptrs = src_keys = widths = None
+        shards = defaultdict(list)
         peers = []
         dst_keys = []
         index_ks = []
@@ -3635,6 +3623,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             if peers:
                 if (
                     keys != src_keys
+                    or req.decode_prefix_len != peers[0].decode_prefix_len
                     or info.dcp_token_item_lens != widths
                     or (index_k and index_k.src_keys)
                     != (index_ks[0] and index_ks[0].src_keys)
@@ -3642,41 +3631,51 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     return False
             else:
                 src_ptrs, src_keys, widths = ptrs, keys, info.dcp_token_item_lens
-            peers.append((req, info))
+            shards[info.dst_dcp_size, info.dst_dcp_rank].append(len(peers))
+            peers.append(req)
             dst_keys.append(dst)
             index_ks.append(index_k)
         if len(peers) < 2:
             return False
 
-        dst_shards = [(info.dst_dcp_size, info.dst_dcp_rank) for _, info in peers]
+        # TP replicas share the same source rows and destination slots.
+        dst_pages = [np.asarray(req.dst_kv_indices, dtype=np.int64) for req in peers]
+        page_size = self.kv_args.page_size
         for pages, offset, count in self._dcp_pack_windows(chunk):
-            plans = [
-                self._build_dcp_plan(
-                    chunk.prefill_kv_indices[pages],
-                    req.dst_kv_indices,
-                    dst_dcp_size=info.dst_dcp_size,
-                    dst_dcp_rank=info.dst_dcp_rank,
-                    src_page_offset=offset,
-                    decode_prefix_len=req.decode_prefix_len or 0,
+            src_pages = np.asarray(chunk.prefill_kv_indices[pages], dtype=np.int64)
+            rows, starts, dst = [], [0] * len(peers), [None] * len(peers)
+            size = 0
+            for (dcp_size, rank), replicas in shards.items():
+                _, src, page_ids, slots = dcp_target_rows(
+                    src_pages,
+                    physical_page_size=page_size,
+                    src_dcp_size=self.dcp_size,
+                    src_dcp_rank=self.dcp_rank,
+                    dcp_size=dcp_size,
+                    dcp_rank=rank,
+                    chunk_token_offset=offset * page_size * self.dcp_size,
+                    decode_prefix_len=peers[0].decode_prefix_len or 0,
                     num_kv_tokens=count,
-                    draft_rows_collapsed=info.dst_draft_rows_dcp_collapsed,
-                    roles=info.dcp_roles,
                 )
-                for req, info in peers
-            ]
+                rows.append(src)
+                for i in replicas:
+                    starts[i] = size
+                    dst[i] = dst_pages[i][page_ids] * page_size + slots
+                size += src.size
             batches = self._dcp_kv_copies(
-                plans,
+                rows[0] if len(rows) == 1 else np.concatenate(rows),
+                dst,
                 src_ptrs,
                 src_keys,
                 widths,
                 dst_keys,
                 index_ks,
                 pack_buffer,
-                dst_shards=dst_shards,
+                starts=starts,
             )
             futures = {}
             try:
-                for (req, _), batch in zip(peers, batches):
+                for req, batch in zip(peers, batches):
                     if batch:
                         future = executor.submit(
                             self._transfer_copies,

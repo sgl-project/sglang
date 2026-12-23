@@ -164,7 +164,7 @@ A token at position `t` moves from rank `t % prefill_dcp` to rank `t % decode_dc
 
 Matching KV shards use whole pages. For different layouts, Mooncake and NIXL select rows up to the exact token count of the final page. Mooncake can pack multiple destinations together when they share a source layout.
 
-Use matching physical page sizes and KV dtypes with prefill attention CP `1`. If prefill uses DCP, changing attention TP or DCP size requires Mooncake or NIXL. With an MHA draft, NIXL requires equal attention TP sizes because it transfers whole draft rows. Disable decode radix caching for fan-in. HiCache is unsupported here.
+Use matching physical page sizes and KV dtypes with prefill attention CP `1`. If prefill uses DCP, changing attention TP or DCP size requires Mooncake or NIXL. NIXL transfers whole MHA draft rows. If attention TP sizes differ, both must be multiples of the draft KV head count. Disable decode radix caching for fan-in. HiCache is unsupported here.
 
 ### DCP × HiCache L2
 

@@ -21,6 +21,67 @@ class DCPTokenTransferPlan:
         )
 
 
+def dcp_target_rows(
+    src_pages: npt.NDArray[np.int64],
+    *,
+    physical_page_size: int,
+    src_dcp_size: int,
+    src_dcp_rank: int,
+    dcp_size: int,
+    dcp_rank: int,
+    chunk_token_offset: int,
+    decode_prefix_len: int,
+    num_kv_tokens: int,
+    send_target_kv: bool = True,
+):
+    if src_dcp_size < 1 or dcp_size < 1:
+        raise ValueError(
+            f"PD DCP sizes must be >= 1, got src={src_dcp_size}, dst={dcp_size}"
+        )
+    if not (0 <= src_dcp_rank < src_dcp_size) or not (0 <= dcp_rank < dcp_size):
+        raise ValueError(
+            f"PD DCP rank out of range: src={src_dcp_rank}/{src_dcp_size}, "
+            f"dst={dcp_rank}/{dcp_size}"
+        )
+    if dcp_size % src_dcp_size != 0 and src_dcp_size % dcp_size != 0:
+        raise ValueError(
+            f"PD DCP sizes must divide each other, got src={src_dcp_size}, dst={dcp_size}"
+        )
+
+    prefix_align = physical_page_size * max(src_dcp_size, dcp_size)
+    if decode_prefix_len % prefix_align != 0:
+        raise ValueError(
+            "PD DCP transfer requires decode_prefix_len to align to the virtual "
+            f"DCP page size ({prefix_align}), got {decode_prefix_len}"
+        )
+    gcd_dcp = min(src_dcp_size, dcp_size)
+    if (
+        not num_kv_tokens
+        or not send_target_kv
+        or src_dcp_rank % gcd_dcp != dcp_rank % gcd_dcp
+    ):
+        empty = np.empty(0, dtype=np.int64)
+        return empty, empty, empty, empty
+    chunk_start = decode_prefix_len + chunk_token_offset
+    stride = max(src_dcp_size, dcp_size)
+    owner_mod = dcp_rank if dcp_size >= src_dcp_size else src_dcp_rank
+    target_offsets = np.arange(
+        (owner_mod - chunk_start) % stride,
+        num_kv_tokens,
+        stride,
+        dtype=np.int64,
+    )
+
+    src = _page_rows(src_pages, physical_page_size, target_offsets // src_dcp_size)
+    dst_local = (chunk_token_offset + target_offsets) // dcp_size
+    dst_pages, dst_slots = np.divmod(dst_local, physical_page_size)
+    return target_offsets, src, dst_pages, dst_slots
+
+
+def _page_rows(pages, page_size, local):
+    return pages[local // page_size] * page_size + local % page_size
+
+
 def build_dcp_token_transfer_plan(
     src_page_indices: npt.NDArray[np.int32],
     dst_page_indices: npt.NDArray[np.int32],
@@ -38,81 +99,49 @@ def build_dcp_token_transfer_plan(
     send_target_kv: bool = True,
     send_replicated_draft: bool = True,
 ) -> DCPTokenTransferPlan:
-    if src_dcp_size < 1 or dcp_size < 1:
-        raise ValueError(
-            f"PD DCP sizes must be >= 1, got src={src_dcp_size}, dst={dcp_size}"
-        )
-    if not (0 <= src_dcp_rank < src_dcp_size) or not (0 <= dcp_rank < dcp_size):
-        raise ValueError(
-            f"PD DCP rank out of range: src={src_dcp_rank}/{src_dcp_size}, "
-            f"dst={dcp_rank}/{dcp_size}"
-        )
-    if dcp_size % src_dcp_size != 0 and src_dcp_size % dcp_size != 0:
-        raise ValueError(
-            f"PD DCP sizes must divide each other, got src={src_dcp_size}, dst={dcp_size}"
-        )
-
     src_virtual_page_size = physical_page_size * src_dcp_size
     dst_virtual_page_size = physical_page_size * dcp_size
-    prefix_align = max(src_virtual_page_size, dst_virtual_page_size)
-    if decode_prefix_len % prefix_align != 0:
-        raise ValueError(
-            "PD DCP transfer requires decode_prefix_len to align to the virtual "
-            f"DCP page size ({prefix_align}), got {decode_prefix_len}"
-        )
-    empty = np.empty(0, dtype=np.int64)
-    if num_kv_tokens == 0 or (not send_target_kv and not send_replicated_draft):
-        return DCPTokenTransferPlan(empty, empty, empty, empty)
     src_pages = np.asarray(src_page_indices, dtype=np.int64)
     dst_pages = np.asarray(dst_page_indices, dtype=np.int64)
     if num_kv_tokens is None:
         num_kv_tokens = src_pages.size * src_virtual_page_size
 
-    def rows(
-        pages: npt.NDArray[np.int64], page_size: int, local: npt.NDArray[np.int64]
-    ):
-        return pages[local // page_size] * page_size + local % page_size
-
     chunk_token_offset = src_page_offset * src_virtual_page_size
-    chunk_start = decode_prefix_len + chunk_token_offset
-    gcd_dcp = min(src_dcp_size, dcp_size)
-    if not send_target_kv or src_dcp_rank % gcd_dcp != dcp_rank % gcd_dcp:
-        target_offsets = empty
-    else:
-        stride = max(src_dcp_size, dcp_size)
-        owner_mod = dcp_rank if dcp_size >= src_dcp_size else src_dcp_rank
-        target_offsets = np.arange(
-            (owner_mod - chunk_start) % stride,
-            num_kv_tokens,
-            stride,
-            dtype=np.int64,
-        )
-
-    target_src = rows(src_pages, physical_page_size, target_offsets // src_dcp_size)
-    target_dst = rows(
-        dst_pages, physical_page_size, (chunk_token_offset + target_offsets) // dcp_size
+    target_offsets, target_src, pages, slots = dcp_target_rows(
+        src_pages,
+        physical_page_size=physical_page_size,
+        src_dcp_size=src_dcp_size,
+        src_dcp_rank=src_dcp_rank,
+        dcp_size=dcp_size,
+        dcp_rank=dcp_rank,
+        chunk_token_offset=chunk_token_offset,
+        decode_prefix_len=decode_prefix_len,
+        num_kv_tokens=num_kv_tokens,
+        send_target_kv=send_target_kv,
     )
+    target_dst = dst_pages[pages] * physical_page_size + slots
 
     # A collapsed draft shares the target shard on that side of the transfer.
     if src_draft_rows_collapsed or draft_rows_collapsed:
         draft_src = (
             target_src
             if src_draft_rows_collapsed
-            else rows(src_pages, src_virtual_page_size, target_offsets)
+            else _page_rows(src_pages, src_virtual_page_size, target_offsets)
         )
         draft_dst = (
             target_dst
             if draft_rows_collapsed
-            else rows(
+            else _page_rows(
                 dst_pages, dst_virtual_page_size, chunk_token_offset + target_offsets
             )
         )
         return DCPTokenTransferPlan(target_src, target_dst, draft_src, draft_dst)
     if not send_replicated_draft:
+        empty = np.empty(0, dtype=np.int64)
         return DCPTokenTransferPlan(target_src, target_dst, empty, empty)
     draft_offsets = np.arange(num_kv_tokens, dtype=np.int64)
-    draft_src = rows(src_pages, src_virtual_page_size, draft_offsets)
-    draft_dst = rows(
+    draft_src = _page_rows(src_pages, src_virtual_page_size, draft_offsets)
+    draft_dst = _page_rows(
         dst_pages, dst_virtual_page_size, chunk_token_offset + draft_offsets
     )
     return DCPTokenTransferPlan(target_src, target_dst, draft_src, draft_dst)

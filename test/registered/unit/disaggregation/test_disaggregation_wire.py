@@ -2016,13 +2016,10 @@ class TestQwen4StateWire(unittest.TestCase):
             manager, [64 * 16, 64 * 16, 0, 64 * 32 * 2], dst_dcp_size=2
         )
         self.assertEqual(token_lens, [16, 0, 0, 32])
-        plan = SimpleNamespace(
-            target_src_token_indices=np.array([0, 1], dtype=np.int64),
-            target_dst_token_indices=np.array([2, 3], dtype=np.int64),
-        )
         (copies,) = MooncakeKVManager._dcp_kv_copies(
             manager,
-            plans=[plan],
+            src=np.array([0, 1], dtype=np.int64),
+            dst=[np.array([2, 3], dtype=np.int64)],
             index_ks=[None],
             pack_buffer=None,
             src_ptrs=[0x1000, 0x2000, 0x3000],

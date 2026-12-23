@@ -1114,6 +1114,12 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             draft_token_to_kv_pool=self.draft_token_to_kv_pool,
             transfer_backend=self.transfer_backend,
         )
+        if self.transfer_backend == TransferBackend.NIXL and kv_args.draft_kv_head_num:
+            draft = (
+                self.scheduler.tp_worker.model_runner.spec_aux_config.draft_model_config
+            )
+            if draft is not None:
+                kv_args.total_draft_kv_head_num = draft.get_total_num_kv_heads()
         kv_args.page_size = self.token_to_kv_pool.page_size
 
         kv_args.aux_data_ptrs, kv_args.aux_data_lens, kv_args.aux_item_lens = (
