@@ -24,7 +24,8 @@ class TestLinearBlockScales(CustomTestCase):
         )
         # Regex-only targets have no global Linear block size. A different
         # Linear default must not override the matched projection either.
-        for local, default in ((128, None), (128, 64), (None, 128)):
+        # A larger default can leave scale rows unwritten without raising.
+        for local, default in ((128, None), (128, 64), (128, 256), (None, 128)):
             layer.weight_block_size = [local, 128] if local else None
             config = SimpleNamespace(
                 weight_block_size=[default, 128] if default else None
@@ -41,15 +42,20 @@ class TestLinearBlockScales(CustomTestCase):
                     torch.testing.assert_close(param.data, expected)
 
     def test_qkv(self):
-        layer = QKVParallelLinear(
-            hidden_size=256,
-            head_size=128,
-            total_num_heads=2,
-            total_num_kv_heads=1,
-            bias=False,
-            parallel_group="replicated",
-        )
-        self._check_load(layer, {"q": slice(2), "k": slice(2, 3), "v": slice(3, 4)})
+        for v_head_size in (128, 96):
+            layer = QKVParallelLinear(
+                hidden_size=256,
+                head_size=128,
+                total_num_heads=2,
+                total_num_kv_heads=1,
+                v_head_size=v_head_size,
+                bias=False,
+                parallel_group="replicated",
+            )
+            with self.subTest(v_head_size=v_head_size):
+                self._check_load(
+                    layer, {"q": slice(2), "k": slice(2, 3), "v": slice(3, 4)}
+                )
 
     def test_merged(self):
         layer = MergedColumnParallelLinear(
