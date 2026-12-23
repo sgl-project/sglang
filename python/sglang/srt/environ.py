@@ -3016,6 +3016,9 @@ _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
     "SGLANG_MUSA_FA3_FORCE_UPDATE_METADATA": _DeprecatedEnv(
         note="MUSA FA3 manages metadata updates automatically."
     ),
+    "SGLANG_MXFP4_USE_OFFICIAL_SHUFFLE": _DeprecatedEnv(
+        note="TRT-LLM MXFP4 always uses the gated W3/W1 weight and scale layout."
+    ),
     "SGLANG_OPT_DSPARK_SPLIT_ACCEPT_SAMPLING": _DeprecatedEnv(
         note="Use SGLANG_OPT_DSPARK_SPLIT_ACCEPT_MIN_LOGITS to tune the split threshold."
     ),
