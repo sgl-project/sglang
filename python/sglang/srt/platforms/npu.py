@@ -74,8 +74,10 @@ class NPUSRTPlatform(NPUDeviceMixin, SRTPlatform):
     capabilities = PlatformCapabilities(
         supports_triton=True,
         graph_capture=True,
-        supports_dspark=True,
     )
+
+    def supports_speculative_algorithm(self, algorithm: str) -> bool:
+        return algorithm == "DSPARK"
 
     def get_default_attention_backend(self) -> str:
         return "ascend"

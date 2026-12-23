@@ -43,11 +43,13 @@ class SailSRTPlatform(SailDeviceMixin, SRTPlatform):
     capabilities = PlatformCapabilities(
         supports_triton=True,
         graph_capture=True,
-        supports_dspark=True,
         piecewise_graph=True,
         supports_pynccl=True,
         supports_flashinfer=True,
     )
+
+    def supports_speculative_algorithm(self, algorithm: str) -> bool:
+        return algorithm == "DSPARK"
 
     def get_default_kda_prefill_backend(self):
         from sglang.srt.environ import envs

@@ -116,6 +116,8 @@ class XpuSRTPlatform(XpuDeviceMixin, SRTPlatform):
     capabilities = PlatformCapabilities(
         supports_triton=True,
         graph_capture=True,
-        supports_dspark=True,
         piecewise_graph=True,
     )
+
+    def supports_speculative_algorithm(self, algorithm: str) -> bool:
+        return algorithm == "DSPARK"

@@ -106,9 +106,11 @@ class CudaSRTPlatform(CudaDeviceMixin, SRTPlatform):
     capabilities = PlatformCapabilities(
         supports_triton=True,
         graph_capture=True,
-        supports_dspark=True,
         piecewise_graph=True,
         hicache_device_kernels=True,
         supports_pynccl=True,
         supports_flashinfer=True,
     )
+
+    def supports_speculative_algorithm(self, algorithm: str) -> bool:
+        return algorithm == "DSPARK"

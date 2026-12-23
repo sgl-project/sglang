@@ -39,6 +39,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
 from sglang.srt.managers.scheduler_components.request_retirer import RequestRetirer
 from sglang.srt.mem_cache.base_prefix_cache import CacheRequestOutcome
 from sglang.srt.mem_cache.common import RetractionBackup, backup_kv_cache
+from sglang.srt.mem_cache.decode_prealloc import DecodePreallocator
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import ServerArgs
@@ -284,10 +285,15 @@ class TestAdmissionAbortNotEnqueued(CustomTestCase):
         sched = _make_scheduler()
         q = _decode_queue(sched)
         q.token_to_kv_pool_allocator.prealloc_ceiling_fits.return_value = False
-        q._prealloc_required = MagicMock(return_value=(1 << 30, {}))
-        q._prealloc_demand = MagicMock()
-        q._state_slots = MagicMock(return_value=0)
-        q._uses_swa_tail_prealloc = MagicMock(return_value=False)
+        q.token_to_kv_pool_allocator.page_size = 1
+        q.max_total_num_tokens = 16
+        q.scheduler.enable_hisparse = False
+        q.preallocator = DecodePreallocator(
+            SimpleNamespace(holds_state_slots=False),
+            q.token_to_kv_pool_allocator,
+            0,
+            bind_window_tails=False,
+        )
         q._check_if_req_exceed_kv_capacity = MethodType(
             DecodePreallocQueue._check_if_req_exceed_kv_capacity, q
         )
