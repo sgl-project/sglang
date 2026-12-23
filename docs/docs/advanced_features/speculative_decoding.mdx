@@ -649,26 +649,6 @@ response = client.chat.completions.create(
 print(response.choices[0].message.content)
 ```
 
-### DFlash on CPU
-
-DFLASH runs on x86 CPUs through the `intel_amx` attention backend, which is the
-default there:
-
-```bash Command
-python3 -m sglang.launch_server \
-    --model Qwen/Qwen3-4B \
-    --device cpu \
-    --speculative-algorithm DFLASH \
-    --speculative-draft-model-path z-lab/Qwen3-4B-DFlash-b16
-```
-
-- Scheduling is synchronous: the overlap scheduler is turned off.
-- Only plain DFlash drafts are supported. Drafts with a selector (DFlash2), a
-  Domino or LiLiCorr head, or MLA attention fail at startup.
-- Requests that sample (`temperature > 0`) are verified with greedy argmax:
-  after the first token, the output follows the target's argmax.
-- `--enable-torch-compile` is not supported together with speculative decoding.
-
 ### Domino transformer correctors
 
 For a checkpoint with `architectures: ["DFlash2DominoDraftModel"]` and
@@ -858,6 +838,26 @@ Off by default; with it unset the captured body is `select` itself, so temperatu
 LiLiCorr composes with the grouped dynamic convolutions that wrap each DFlash sublayer, and serving one needs no extra flag: the convolution belongs to the DFlash backbone, so `LiLiCorrDraftModel` inherits the builder and picks it up from `conv_kernel_size` and `conv_group_size` in `dflash_config`.
 
 Both keys default to `0`, so a checkpoint whose config lost them builds no convolution modules and the backbone loader then drops every convolution tensor it cannot resolve. That is correct for rotary caches and the worst case here, because the draft would serve as its convolution-free parent at a lower but entirely believable acceptance length. The loader therefore refuses any checkpoint whose convolution tensors and built modules disagree, in either direction.
+
+### DFlash on CPU
+
+DFLASH runs on x86 CPUs with AMX, through the `intel_amx` attention backend, which
+is the default there:
+
+```bash Command
+python3 -m sglang.launch_server \
+    --model Qwen/Qwen3-4B \
+    --device cpu \
+    --speculative-algorithm DFLASH \
+    --speculative-draft-model-path z-lab/Qwen3-4B-DFlash-b16
+```
+
+- Scheduling is synchronous: the overlap scheduler is turned off.
+- Only plain DFlash drafts are supported. Drafts with a selector (DFlash2), a
+  Domino or LiLiCorr head, or MLA attention fail at startup.
+- Requests that sample (`temperature > 0`) are verified with greedy argmax:
+  after the first token, the output follows the target's argmax.
+- `--enable-torch-compile` is not supported together with speculative decoding.
 
 ---
 
