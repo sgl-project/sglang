@@ -365,8 +365,8 @@ def prepare_block_verify_forward(
     return verify_forward_batch, can_run_cuda_graph
 
 
-def accepted_block_steps(accept_lens: torch.Tensor, block_size: int) -> torch.Tensor:
-    """The verify steps each row accepted, [bs, block_size] padded with -1:
+def block_accept_index(accept_lens: torch.Tensor, block_size: int) -> torch.Tensor:
+    """The verify steps each row accepts, [bs, block_size] padded with -1:
     row i's block is steps ``i * block_size`` onwards of the verify forward."""
     steps = torch.arange(block_size, dtype=torch.int32, device=accept_lens.device)
     rows = torch.arange(len(accept_lens), dtype=torch.int32, device=accept_lens.device)
@@ -398,8 +398,8 @@ class DFlashPPRelayInput(PPSpecRelayInput):
     # The round's ordinary DFLASH draft input. Preparing the decode builds it,
     # so every stage reserves the same KV slots for the block.
     draft_input: Optional[DFlashDraftInputV2] = None
-    # The last draft input this relay prepared. Its scratch buffers only grow,
-    # and every preparation rewrites them, so the next round reuses them.
+    # The last draft input this relay prepared. The next round reuses its scratch
+    # buffers: they only grow, and a round reads only what it wrote itself.
     _buffer_donor: Optional[DFlashDraftInputV2] = None
 
     def prepare_for_decode(self, batch: ScheduleBatch) -> None:

@@ -6,6 +6,7 @@ round's block right after it accepts the current one, the output relay carries
 it to every stage, and each round verifies a relayed block.
 """
 
+import dataclasses
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -26,18 +27,22 @@ from sglang.srt.layers.aux_hidden_states import (  # noqa: E402
     relay_pp_aux_hidden_states,
     relays_dflash_captures,
 )
+from sglang.srt.layers.utils.common import PPMissingLayer  # noqa: E402
+from sglang.srt.managers.schedule_batch import ScheduleBatch  # noqa: E402
 from sglang.srt.managers.scheduler_pp_mixin import (  # noqa: E402
     SchedulerPPMixin,
     _pp_exchange_outputs_before_forward,
     _pp_snapshot_forward_batch,
-    _pp_verify_may_cross_track,
 )
 from sglang.srt.managers.utils import GenerationBatchResult  # noqa: E402
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors  # noqa: E402
-from sglang.srt.model_executor.forward_mode import ForwardMode  # noqa: E402
+from sglang.srt.model_executor.forward_mode import (  # noqa: E402
+    CaptureHiddenMode,
+    ForwardMode,
+)
 from sglang.srt.models.llama import LlamaForCausalLM  # noqa: E402
 from sglang.srt.models.qwen3 import Qwen3ForCausalLM  # noqa: E402
-from sglang.srt.speculative import dflash_info_v2  # noqa: E402
+from sglang.srt.speculative import dflash_info_v2, dflash_worker_v2  # noqa: E402
 from sglang.srt.speculative.dflash_info_v2 import (  # noqa: E402
     DFlashDraftInputV2,
     DFlashPPRelayInput,
@@ -129,10 +134,17 @@ class TestDFlashPPRelayInput(CustomTestCase):
     def test_later_rounds_reuse_the_preparation_buffers(self):
         relay = _relay(["a", "b"])
         batch = SimpleNamespace(seq_lens=torch.tensor([5, 30]))
+        # All of them: they are allocated together, on the size of one.
+        names = [
+            field.name
+            for field in dataclasses.fields(DFlashDraftInputV2)
+            if field.name.startswith("_prepare_")
+        ]
 
         def grow(draft_input, batch):
-            if draft_input._prepare_cur_kv_lens_cpu_buf is None:
-                draft_input._prepare_cur_kv_lens_cpu_buf = torch.empty(32)
+            for name in names:
+                if getattr(draft_input, name) is None:
+                    setattr(draft_input, name, torch.empty(32))
 
         with mock.patch.object(
             DFlashDraftInputV2, "prepare_for_decode", autospec=True, side_effect=grow
@@ -142,10 +154,9 @@ class TestDFlashPPRelayInput(CustomTestCase):
             relay.filter_batch(torch.tensor([1]), [1])
             relay.prepare_for_decode(SimpleNamespace(seq_lens=torch.tensor([31])))
         self.assertIsNot(relay.draft_input, first)
-        self.assertIs(
-            relay.draft_input._prepare_cur_kv_lens_cpu_buf,
-            first._prepare_cur_kv_lens_cpu_buf,
-        )
+        for name in names:
+            with self.subTest(name):
+                self.assertIs(getattr(relay.draft_input, name), getattr(first, name))
 
     @unittest.skipUnless(torch.cuda.is_available(), "needs a CUDA device")
     def test_preparation_buffers_on_the_current_device_are_kept(self):
@@ -195,6 +206,7 @@ class TestDFlashPPRelayInput(CustomTestCase):
                 positions=verify_input.positions.tolist(),
                 out_cache_loc=batch.out_cache_loc.tolist(),
                 host_bound=batch.seq_lens_cpu.tolist(),
+                capture=verify_input.capture_hidden_mode,
             )
             return forward_batch, True
 
@@ -216,6 +228,8 @@ class TestDFlashPPRelayInput(CustomTestCase):
         self.assertEqual(seen["tokens"], relay.tokens.reshape(-1).tolist())
         self.assertEqual(seen["positions"], [5, 6, 7, 8, 30, 31, 32, 33])
         self.assertEqual(seen["out_cache_loc"], [5, 6, 7, 8, 130, 131, 132, 133])
+        # The draft conditions on every position of the block.
+        self.assertEqual(seen["capture"], CaptureHiddenMode.FULL)
         # The verify plans over the block; the batch keeps its committed lengths.
         self.assertEqual(seen["host_bound"], [5 + BLOCK, 30 + BLOCK])
         self.assertEqual(batch.seq_lens_cpu.tolist(), [5, 30])
@@ -240,6 +254,9 @@ class TestDFlashPPRelayInput(CustomTestCase):
         self.assertIs(planned[0], reserved)
         self.assertEqual(planned[1], 51)
         self.assertIsNone(batch.seq_lens_cpu)
+        self.assertTrue(
+            verify_input.prepare_for_verify.call_args.kwargs["defer_metadata_init"]
+        )
 
 
 def _scheduler():
@@ -283,34 +300,30 @@ class TestSchedulerBlockRelay(CustomTestCase):
         tree_round.spec_algorithm = SpeculativeAlgorithm.EAGLE
         self.assertTrue(exchanges_first(tree_round))
         self.assertFalse(exchanges_first(tree_round, is_last_rank=True))
+        # A prefill has no tree to rebuild.
+        tree_round.forward_mode = ForwardMode.EXTEND
+        self.assertFalse(exchanges_first(tree_round))
 
     def test_the_relayed_commit_tracks_into_the_verify_time_slots(self):
         """Forward isolation puts back the track slots the batch had before the
-        verify, which a filter may have cleared; the snapshot the relayed commit
-        runs against keeps the ones the verify ran with."""
-
-        def snapshot(result):
-            batch = _batch(["a", "b"])
-            batch.req_pool_indices = torch.tensor([3, 5])
-            batch.mamba_track_indices = None
-            batch.copy = lambda: SimpleNamespace(mamba_track_indices=None)
-            return _pp_snapshot_forward_batch(batch, result)
-
+        verify, which a filter may have cleared. The snapshot the relayed commit
+        runs against keeps the ones the verify ran with, unless no row can cross
+        a tracking boundary (every 128 tokens here, over blocks of 16)."""
         verify_slots = torch.tensor([7, 9])
-        verified = GenerationBatchResult(
-            spec_verify_out_cache_loc=torch.arange(8),
-            spec_verify_mamba_track_indices=verify_slots,
-        )
-        self.assertIs(snapshot(verified).mamba_track_indices, verify_slots)
-        # A prefill round leaves the batch's own slots alone.
-        self.assertIsNone(snapshot(GenerationBatchResult()).mamba_track_indices)
+        batch_slots = torch.tensor([1, 2])
 
-    def test_the_relayed_commit_tracks_only_when_a_row_can_cross(self):
-        def may_cross(seq_lens):
-            fwd_batch = SimpleNamespace(
-                mamba_track_indices=torch.tensor([7]),
+        def tracked_slots(result, committed_lens):
+            # A real batch: the snapshot depends on which fields copy() keeps
+            # and which of them can be set.
+            batch = ScheduleBatch(
+                reqs=[
+                    SimpleNamespace(kv=SimpleNamespace(kv_committed_len=committed_len))
+                    for committed_len in committed_lens
+                ],
+                req_pool_indices=torch.tensor([3, 5]),
                 tree_cache=SimpleNamespace(page_size=1),
-                seq_lens_cpu=torch.tensor(seq_lens),
+                spec_algorithm=SpeculativeAlgorithm.DFLASH,
+                mamba_track_indices=batch_slots,
             )
             with (
                 mock.patch(
@@ -322,11 +335,18 @@ class TestSchedulerBlockRelay(CustomTestCase):
                     return_value=SimpleNamespace(speculative_num_draft_tokens=16),
                 ),
             ):
-                return _pp_verify_may_cross_track(fwd_batch)
+                return _pp_snapshot_forward_batch(batch, result).mamba_track_indices
 
-        self.assertFalse(may_cross([64, 100, 128]))
-        self.assertTrue(may_cross([64, 112]))
-        self.assertTrue(may_cross([255]))
+        verified = GenerationBatchResult(
+            spec_verify_out_cache_loc=torch.arange(8),
+            spec_verify_mamba_track_indices=verify_slots,
+        )
+        for committed_lens in ([64, 112], [255, 64]):
+            self.assertIs(tracked_slots(verified, committed_lens), verify_slots)
+        for committed_lens in ([64, 111], [100, 128]):
+            self.assertIsNone(tracked_slots(verified, committed_lens))
+        # A prefill round leaves the batch's own slots alone.
+        self.assertIs(tracked_slots(GenerationBatchResult(), [64, 111]), batch_slots)
 
     def test_a_relayed_block_becomes_the_requests_rows(self):
         scheduler = _scheduler()
@@ -399,6 +419,24 @@ class TestSchedulerBlockRelay(CustomTestCase):
                 scheduler._pp_spec_prepare_verify_forward(batch), ("fb", True)
             )
         prepare.assert_called_once_with(batch, scheduler.tp_worker)
+
+    def test_a_stage_without_the_draft_verifies_the_rebuilt_tree(self):
+        scheduler = _scheduler()
+        scheduler.tp_worker = object()
+        scheduler.req_to_token_pool = object()
+        batch = _batch(["a"], spec_info=object())
+        batch.spec_algorithm = SpeculativeAlgorithm.EAGLE
+        with mock.patch(
+            "sglang.srt.speculative.eagle_utils.eagle_prepare_for_verify",
+            autospec=True,
+            return_value=("fb", True),
+        ) as prepare:
+            self.assertEqual(
+                scheduler._pp_spec_prepare_verify_forward(batch), ("fb", True)
+            )
+        prepare.assert_called_once_with(
+            batch.spec_info, scheduler.req_to_token_pool, batch, scheduler.tp_worker
+        )
 
 
 class TestTargetRelaysAuxHiddenStates(CustomTestCase):
@@ -492,10 +530,10 @@ def _worker(**attrs):
 
 
 class TestLastStageRound(CustomTestCase):
-    def test_a_recurrent_target_relays_the_accepted_chain(self):
+    def test_a_recurrent_target_relays_the_accept_chain(self):
         result = GenerationBatchResult(
             next_token_ids=torch.zeros(2 * BLOCK, dtype=torch.long),
-            accept_lens=torch.tensor([1, 3]),
+            accept_lens=torch.tensor([1, BLOCK]),
             new_seq_lens=torch.tensor([10, 12]),
             next_draft_input=SimpleNamespace(bonus_tokens=torch.tensor([5, 6])),
         )
@@ -508,13 +546,12 @@ class TestLastStageRound(CustomTestCase):
             _draft_block=lambda *args, **kwargs: SimpleNamespace(
                 tokens=torch.zeros(2, BLOCK, dtype=torch.long)
             ),
-            _make_next_draft_input_decode=lambda **kwargs: SimpleNamespace(**kwargs),
         )
         out = DFlashWorkerV2._forward_relayed_block(
             worker, object(), SimpleNamespace(draft_input=None), None, None
         )
         # Row i's verify steps start at i * BLOCK; -1 past the accepted ones.
-        self.assertEqual(out.accept_index.tolist(), [[0, -1, -1, -1], [4, 5, 6, -1]])
+        self.assertEqual(out.accept_index.tolist(), [[0, -1, -1, -1], [4, 5, 6, 7]])
 
     def test_verifies_the_relayed_block_then_drafts_the_next(self):
         calls = []
@@ -553,7 +590,6 @@ class TestLastStageRound(CustomTestCase):
             _relayed_block=lambda batch, relay: "relayed block",
             _verify_block=verify,
             _draft_block=draft,
-            _make_next_draft_input_decode=lambda **kwargs: SimpleNamespace(**kwargs),
         )
         out = DFlashWorkerV2._forward_relayed_block(
             worker, object(), relay, None, "proxy"
@@ -578,6 +614,34 @@ class TestLastStageRound(CustomTestCase):
         self.assertEqual(out.new_seq_lens.tolist(), [9])
         # The chain roots the next round; no separate draft input is kept.
         self.assertIsNone(out.next_draft_input)
+
+    def test_only_an_embedding_on_another_stage_is_copied(self):
+        copied = torch.nn.Embedding(2, 2)
+        for embedding, expected in (
+            (PPMissingLayer(), copied),
+            (torch.nn.Embedding(2, 2), None),
+        ):
+            with self.subTest(type(embedding).__name__):
+                worker = _worker(
+                    _pp_input_embedding=None,
+                    device="cpu",
+                    draft_model=SimpleNamespace(),
+                    _target_worker=SimpleNamespace(
+                        model_runner=SimpleNamespace(
+                            model=SimpleNamespace(
+                                get_input_embeddings=lambda: embedding
+                            ),
+                            model_config=None,
+                            load_config=None,
+                            dtype=torch.float32,
+                        )
+                    ),
+                )
+                with mock.patch.object(
+                    dflash_worker_v2, "load_target_input_embedding", return_value=copied
+                ):
+                    DFlashWorkerV2._load_pp_input_embedding(worker)
+                self.assertIs(worker._pp_input_embedding, expected)
 
     def test_a_copied_embedding_table_needs_no_noise_scale(self):
         # A target whose embedding module scales its rows says how to get the
@@ -615,6 +679,14 @@ class TestLastStageRound(CustomTestCase):
         with self.assertRaisesRegex(RuntimeError, "0 wide.*needs 8"):
             DFlashWorkerV2._check_relayed_captures(
                 worker, PPProxyTensors({"hidden_states": hidden})
+            )
+        # One of its two target layers.
+        with self.assertRaisesRegex(RuntimeError, "4 wide.*needs 8"):
+            DFlashWorkerV2._check_relayed_captures(
+                worker,
+                PPProxyTensors(
+                    {"hidden_states": hidden, "dspark_hidden_states": hidden}
+                ),
             )
 
     def test_unsupported_drafts_and_targets_are_refused(self):
@@ -674,15 +746,29 @@ class TestLastStageRound(CustomTestCase):
 
     def test_only_the_decoders_that_relay_are_marked(self):
         from sglang.srt.layers.aux_hidden_states import target_relays_dflash_captures
+        from sglang.srt.models.gpt_oss import GptOssModel
+        from sglang.srt.models.llama import LlamaModel
         from sglang.srt.models.llama4 import Llama4Model
+        from sglang.srt.models.qwen2_moe import Qwen2MoeModel
         from sglang.srt.models.qwen3 import Qwen3Model
+        from sglang.srt.models.qwen3_5 import Qwen3_5ForCausalLM
+        from sglang.srt.models.qwen3_moe import Qwen3MoeModel
         from sglang.srt.models.qwen3_vl import Qwen3LLMModel
 
         def relays(decoder_cls):
             return getattr(decoder_cls.forward, "relays_dflash_captures", False)
 
-        self.assertTrue(relays(Qwen3Model))
-        # Subclasses of a marked decoder that run their own layer loop.
+        for decoder_cls in (
+            LlamaModel,
+            Qwen3Model,
+            Qwen2MoeModel,
+            Qwen3MoeModel,
+            Qwen3_5ForCausalLM,
+            GptOssModel,
+        ):
+            with self.subTest(decoder_cls.__name__):
+                self.assertTrue(relays(decoder_cls))
+        # Decoders behind a marked target class that run their own layer loop.
         self.assertFalse(relays(Qwen3LLMModel))
         self.assertFalse(relays(Llama4Model))
         self.assertFalse(target_relays_dflash_captures(SimpleNamespace()))

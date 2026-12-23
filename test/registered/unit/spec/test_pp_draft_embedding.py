@@ -213,12 +213,16 @@ class TestLoadDraftEmbeddingFromCheckpoint(CustomTestCase):
         self._assert_loaded(embedding.weight, expected)
 
     def test_quantized_target_embedding_fails_loudly(self):
-        # A packed 4-bit table: two values per byte, half the hidden width.
-        packed = torch.zeros(VOCAB, HIDDEN // 2, dtype=torch.uint8)
-        with tempfile.TemporaryDirectory() as root:
-            save_file({MAIN_KEY: packed}, os.path.join(root, "model.safetensors"))
-            with self.assertRaisesRegex(ValueError, "quantized embedding"):
-                self._load_target(root)
+        for name, table in (
+            # Two values per byte, half the hidden width.
+            ("4-bit", torch.zeros(VOCAB, HIDDEN // 2, dtype=torch.uint8)),
+            # Same shape as a plain table; only the dtype tells them apart.
+            ("fp8", torch.zeros(VOCAB, HIDDEN, dtype=torch.float8_e4m3fn)),
+        ):
+            with self.subTest(name), tempfile.TemporaryDirectory() as root:
+                save_file({MAIN_KEY: table}, os.path.join(root, "model.safetensors"))
+                with self.assertRaisesRegex(ValueError, "quantized embedding"):
+                    self._load_target(root)
 
     def test_streamed_draft_embedding_is_reused_without_reopening_checkpoint(self):
         for target_owns_embedding in (False, True):

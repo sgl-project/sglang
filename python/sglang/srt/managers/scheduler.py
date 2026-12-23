@@ -6366,8 +6366,8 @@ class Scheduler(
                                 pp_proxy_tensors=pp_proxy_tensors,
                                 is_verify=True,
                             )
-                            # Rebuilt for this verify and put back with the rest
-                            # of the batch; the relayed commit tracks into them.
+                            # The verify's own slots: leaving the isolation
+                            # restores the earlier ones on the batch.
                             batch_result.spec_verify_mamba_track_indices = (
                                 batch.mamba_track_indices
                             )

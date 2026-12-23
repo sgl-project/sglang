@@ -158,21 +158,22 @@ def _pp_snapshot_forward_batch(
     fwd_batch.req_pool_indices = batch.req_pool_indices.clone()
     if result.spec_verify_out_cache_loc is not None:
         # Forward isolation put back the track slots the batch had before this
-        # verify; the relayed commit needs the ones the verify ran with.
-        fwd_batch.mamba_track_indices = result.spec_verify_mamba_track_indices
+        # verify; the relayed commit needs the ones the verify ran with, or none
+        # when it has nothing to track.
+        track_indices = result.spec_verify_mamba_track_indices
+        if track_indices is not None and not _pp_verify_may_cross_track(batch):
+            track_indices = None
+        fwd_batch.mamba_track_indices = track_indices
     return fwd_batch
 
 
-def _pp_verify_may_cross_track(fwd_batch: ScheduleBatch) -> bool:
+def _pp_verify_may_cross_track(batch: ScheduleBatch) -> bool:
     """Whether a row of this verify can cross a state-tracking boundary: it
     accepts at most ``speculative_num_draft_tokens`` tokens past its committed
-    length, read from the forward-time host lengths."""
-    if fwd_batch.mamba_track_indices is None:
-        return False
-    grid = mamba_track_grid(fwd_batch.tree_cache.page_size)
+    length, which moves only once the round's result is processed."""
+    grid = mamba_track_grid(batch.tree_cache.page_size)
     near = grid - get_spec().speculative_num_draft_tokens
-    # Host ints, stopping at the first row in reach of a boundary.
-    return any(n % grid >= near for n in fwd_batch.seq_lens_cpu.tolist())
+    return any(req.kv.kv_committed_len % grid >= near for req in batch.reqs)
 
 
 def _pp_exchange_outputs_before_forward(
@@ -1713,10 +1714,8 @@ class SchedulerPPMixin:
             # no consumer reads, and storing it would seed the next verify
             # round with a token the model never emitted. The decode rounds
             # relay their own state, so the future_map stash is skipped.
-            # A mixed chunk is the exception: its decode rows each sampled a
-            # real token and dropped their draft, so they need a fresh root
-            # too. The chunked row rides along and is filtered out with its
-            # request before any verify round reads it.
+            # A mixed chunk's decode rows did sample one and dropped their draft;
+            # its chunked row is filtered out before any verify round reads it.
             if batch.contains_last_prefill_chunk or batch.forward_mode.is_mixed():
                 fwd_batch = (
                     mb_metadata.fwd_batch
@@ -1823,12 +1822,6 @@ class SchedulerPPMixin:
 
         # The last stage already commits inside run_eagle_verify.
         if not self.pp_group.is_last_rank:
-            if fwd_batch.seq_lens_cpu is not None and not _pp_verify_may_cross_track(
-                fwd_batch
-            ):
-                # Every tracking step would be -1: commit only the working
-                # state, without launching the checkpoint replay.
-                fwd_batch.mamba_track_indices = None
             commit_mamba_states_after_verify(
                 self.tp_worker,
                 fwd_batch,

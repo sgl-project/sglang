@@ -2,9 +2,9 @@ import functools
 import logging
 import math
 import os
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, List, Optional, Tuple
 
+import msgspec
 import torch
 
 from sglang.kernels.ops.memory.small_copy import try_small_copy
@@ -101,7 +101,7 @@ from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import (
     DFlashDraftInputV2,
     DFlashPPRelayInput,
-    accepted_block_steps,
+    block_accept_index,
     prepare_block_verify_forward,
 )
 from sglang.srt.speculative.dflash_sparse_verify import (
@@ -599,8 +599,7 @@ class _DominoDraftSampler:
         self.out[: bs * (self.block_size - 1)].copy_(proposals.reshape(-1))
 
 
-@dataclass
-class _DraftedBlock:
+class _DraftedBlock(msgspec.Struct, frozen=True, kw_only=True):
     """A block to verify. A block this worker drafted holds views of its step
     buffers, which the next draft overwrites."""
 
@@ -1286,7 +1285,6 @@ class DFlashWorkerV2(BaseSpecWorker):
         if self.draft_kv_ring is not None:
             self.draft_model_runner.attn_backend.set_draft_kv_ring(self.draft_kv_ring)
         if self._drafts_ahead:
-            # The target has its capture layers by now.
             self._check_drafts_ahead_support()
         self._need_mamba_verify_commit = mambaish_config(
             self.model_runner.model_config
@@ -3847,7 +3845,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         if self._need_mamba_verify_commit:
             # The earlier stages commit their recurrent state at the last
             # accepted step, which they read from the accepted chain.
-            result.accept_index = accepted_block_steps(
+            result.accept_index = block_accept_index(
                 result.accept_lens, int(self.block_size)
             )
         # The round's reservation covers this block too (`get_decode_ahead`),
@@ -3859,8 +3857,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             prefix_lens=result.new_seq_lens,
             prefix_lens_cpu=None,
         )
-        # A view of the block buffer, like the accept buffers below. Its
-        # column 0 is the bonus, so the chain alone roots the next round.
+        # Copied: the next draft overwrites the block buffer. Column 0 is the
+        # bonus, so the chain alone roots the next round.
         result.next_verify_chain = ahead.tokens.reshape(-1).clone()
         self._detach_from_accept_buffers(result)
         return result
