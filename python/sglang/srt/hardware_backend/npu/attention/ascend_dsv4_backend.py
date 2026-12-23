@@ -27,6 +27,7 @@ from sglang.srt.hardware_backend.npu.attention.dsv4_prefill_graph import (
     Dsv4PrefillGraphMetadata,
     Dsv41PrefillGraphMetadata,
 )
+from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import uses_full_bf16
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE, rope_cos_sin
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers.cp.base import get_cp_strategy
@@ -3074,6 +3075,19 @@ class DeepseekV4AscendAttnBackend(
     supports_ragged_verify_graph = True
     _is_dsv41_a3_dspark_draft = False
 
+    def __new__(cls, model_runner=None, *args, **kwargs):
+        if (
+            cls is DeepseekV4AscendAttnBackend
+            and model_runner is not None
+            and uses_full_bf16(model_runner.model_config.hf_config)
+        ):
+            from sglang.srt.hardware_backend.npu.attention.dsv4_bf16_backend import (
+                BF16AscendAttnBackend,
+            )
+
+            return super().__new__(BF16AscendAttnBackend)
+        return super().__new__(cls)
+
     def __init__(
         self,
         model_runner: ModelRunner,
@@ -5703,15 +5717,3 @@ class DeepseekV4AscendMultiStepDraftBackend:
                 forward_batch.out_cache_loc_dsv4 = old_bundle
 
         self.common_template(forward_batch, call_fn)
-
-
-def create_npu_dsv4_backend(runner):
-    from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import uses_full_bf16
-
-    if not uses_full_bf16(runner.model_config.hf_config):
-        return DeepseekV4AscendAttnBackend(runner)
-    from sglang.srt.hardware_backend.npu.attention.dsv4_bf16_backend import (
-        BF16AscendAttnBackend,
-    )
-
-    return BF16AscendAttnBackend(runner)

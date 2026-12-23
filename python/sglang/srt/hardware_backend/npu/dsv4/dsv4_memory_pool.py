@@ -32,6 +32,7 @@ from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import (
     NPUDSV4KVLayout,
     get_a3_c2_state_bank_count,
     pa_nd_num_pages,
+    uses_full_bf16,
 )
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.mem_cache.deepseek_v4_buffer_info import (
@@ -45,7 +46,7 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     DeepSeekV4SingleKVPool,
     DeepSeekV4TokenToKVPool,
 )
-from sglang.srt.runtime_context import get_schedule
+from sglang.srt.runtime_context import get_schedule, process_model_config
 
 
 class NPUDeepSeekV4SingleKVPool(DeepSeekV4SingleKVPool):
@@ -432,6 +433,21 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
     generic-accessor / port-hook methods below stand in for the CUDA store-cache
     chain, which the community base leaves as ``NotImplementedError``.
     """
+
+    def __new__(cls, *args, npu_window_generation=None, **kwargs):
+        # The target owns the process model config. Draft pools pin their
+        # generation explicitly and must never inherit the target's layout.
+        if (
+            cls is DSV4NPUTokenToKVPool
+            and (args or kwargs)
+            and npu_window_generation is None
+            and is_npu_arch35()
+            and uses_full_bf16(process_model_config().hf_config)
+        ):
+            from sglang.srt.hardware_backend.npu.dsv4.bf16_pool import BF16TokenToKVPool
+
+            return super().__new__(BF16TokenToKVPool)
+        return super().__new__(cls)
 
     def __init__(
         self,
@@ -1154,12 +1170,3 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         item = self.layer_mapping[layer_id]
         indexer_pool = self._indexer_pool(item.compress_ratio)
         return indexer_pool.get_index_scale(item.compress_layer_id)
-
-
-def get_dsv4_pool_cls(model_config):
-    layout = NPUDSV4KVLayout.for_v4(is_npu_arch35(), model_config.hf_config)
-    if layout is not NPUDSV4KVLayout.V4_FULL_BF16:
-        return DSV4NPUTokenToKVPool
-    from sglang.srt.hardware_backend.npu.dsv4.bf16_pool import BF16TokenToKVPool
-
-    return BF16TokenToKVPool

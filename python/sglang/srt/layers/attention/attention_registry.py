@@ -285,10 +285,10 @@ def create_dsv4_backend(runner):
         )
     if _is_npu:
         from sglang.srt.hardware_backend.npu.attention.ascend_dsv4_backend import (
-            create_npu_dsv4_backend,
+            DeepseekV4AscendAttnBackend,
         )
 
-        return create_npu_dsv4_backend(runner)
+        return DeepseekV4AscendAttnBackend(runner)
     elif _is_hip:
         from sglang.srt.layers.attention.deepseek_v4_backend_hip_radix import (
             DeepseekV4HipRadixBackend,

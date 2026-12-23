@@ -20,8 +20,8 @@ class BF16AscendAttnBackend(DeepseekV4AscendAttnBackend):
 
     _uses_v4_kernel_metadata = False
 
-    def __init__(self, model_runner):
-        super().__init__(model_runner)
+    def __init__(self, model_runner, speculative_step_id=0):
+        super().__init__(model_runner, speculative_step_id=speculative_step_id)
         if not isinstance(self.token_to_kv_pool, BF16TokenToKVPool):
             raise TypeError("DeepSeek-V4 BF16 requires unquantized KV pools")
 

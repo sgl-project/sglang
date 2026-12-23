@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterable, Iterator
+from pathlib import Path
 
 import torch
 
@@ -12,21 +14,31 @@ from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import (
 )
 
 
-def validate_rollout(cfg) -> None:
-    """Validate the standalone rollout before workers allocate their pools."""
+def _validate_rollout() -> None:
+    """Check the worker's resolved settings before it builds the layers."""
     from sglang.srt.environ import envs
+    from sglang.srt.runtime_context import (
+        get_disagg,
+        get_exec,
+        get_memory,
+        get_model,
+        get_parallel,
+        get_spec,
+    )
 
-    if cfg.kv_cache_dtype not in ("auto", "bf16", "bfloat16"):
+    moe = get_exec().moe
+    parallel = get_parallel()
+    if get_model().kv_cache_dtype not in ("auto", "bf16", "bfloat16"):
         raise ValueError("Use --kv-cache-dtype bfloat16 with DeepSeek-V4 BF16")
-    if cfg.moe_a2a_backend not in (None, "none", "ascend_ops"):
+    if moe.moe_a2a_backend not in (None, "none", "ascend_ops"):
         raise ValueError("Use BF16 dispatch via --moe-a2a-backend none or ascend_ops")
-    if cfg.moe_a2a_backend == "ascend_ops":
+    if moe.moe_a2a_backend == "ascend_ops":
         from sglang.srt.layers.moe.utils import AscendOpsConfig
 
-        if AscendOpsConfig.from_json_str(cfg.moe_ascend_ops_config).uses_fused_op:
+        if AscendOpsConfig.from_json_str(moe.moe_ascend_ops_config).uses_fused_op:
             raise ValueError("The A5 fused_op transport requires quantized experts")
     if (
-        cfg.enable_deepseek_v4_fp4_indexer
+        get_exec().kernel.enable_deepseek_v4_fp4_indexer
         or envs.SGLANG_DSV4_FP4_DEQUANT.get()
         or (
             envs.SGLANG_DSV4_FP4_EXPERTS.is_set() and envs.SGLANG_DSV4_FP4_EXPERTS.get()
@@ -40,18 +52,18 @@ def validate_rollout(cfg) -> None:
     ):
         raise ValueError("The NPU compressor requires FP32 state buffers")
     if (
-        cfg.speculative_algorithm
-        or cfg.disaggregation_mode != "null"
-        or cfg.enable_hierarchical_cache
+        get_spec().speculative_algorithm
+        or get_disagg().disaggregation_mode != "null"
+        or get_memory().enable_hierarchical_cache
     ):
         raise ValueError(
             "Use a standalone BF16 rollout without speculation, PD or HiCache"
         )
     if (
-        cfg.enable_dsa_cache_layer_split
-        or cfg.enable_prefill_cp
-        or cfg.attn_cp_size > 1
-        or cfg.dcp_size > 1
+        parallel.enable_dsa_cache_layer_split
+        or parallel.enable_prefill_cp
+        or parallel.attn_cp_size > 1
+        or parallel.dcp_size > 1
     ):
         raise ValueError(
             "DeepSeek-V4 BF16 requires local attention page tables without CP or layer splitting"
@@ -76,29 +88,81 @@ def validate_rollout(cfg) -> None:
         )
 
 
-def configure_bf16(model_config) -> None:
-    """Run after SGLang resolves both CLI and checkpoint quantization."""
+def _has_bf16_weights(model_config) -> bool:
+    """Check both attention and a routed expert, without loading tensor data."""
+    from safetensors import safe_open
+
+    from sglang.srt.utils import find_local_repo_dir
+
+    root = Path(model_config.model_path)
+    if not root.is_dir():
+        cached = find_local_repo_dir(model_config.model_path, model_config.revision)
+        if not cached:
+            return False
+        root = Path(cached)
+
+    # A BF16 attention projection alone cannot distinguish a mixed FP4/FP8
+    # checkpoint. Accept native DeepSeek and HF names, including split shards.
+    attention_keys = (".attn.wkv.weight", ".self_attn.wkv.weight")
+    expert_keys = (".experts.0.w1.weight", ".experts.0.gate_proj.weight")
+    index = root / "model.safetensors.index.json"
+    if index.is_file():
+        weight_map = json.loads(index.read_text())["weight_map"]
+        # Ignore unrelated exports in the same directory and open only the
+        # two shards containing the probes (often the same shard).
+        paths: set[Path] = set()
+        for suffixes in (attention_keys, expert_keys):
+            name = next(
+                (
+                    k
+                    for k in weight_map
+                    if k.endswith(suffixes) and not k.startswith("mtp.")
+                ),
+                None,
+            )
+            if name is None:
+                return False
+            paths.add(root / weight_map[name])
+    else:
+        paths = set(root.glob("*.safetensors"))
+
+    attention = expert = False
+    for path in sorted(paths):
+        if not path.is_file():
+            return False
+        with safe_open(path, framework="pt", device="cpu") as f:
+            for name in f.keys():
+                if name.startswith("mtp."):
+                    continue
+                if name.endswith(attention_keys):
+                    attention = True
+                elif name.endswith(expert_keys):
+                    expert = True
+                else:
+                    continue
+                if f.get_slice(name).get_dtype() != "BF16":
+                    return False
+                if attention and expert:
+                    return True
+    return False
+
+
+def maybe_configure_bf16(model_config) -> None:
+    """Pin the layout once for the loader, pool sizing and graph dispatch."""
+    from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
     hf = model_config.hf_config
-    if hf.model_type != "deepseek_v4" or any(
-        r not in (0, 4, 128) for r in getattr(hf, "compress_ratios", ())
-    ):
-        raise ValueError(
-            "SGLANG_ENABLE_DSV4_NPU_BF16 requires a DeepSeek-V4 checkpoint"
-        )
     if (
-        model_config.quantization is not None
-        or getattr(hf, "quantization_config", None)
+        model_config.is_draft_model
+        or model_config.quantization is not None
+        or model_config.hf_quant_config
+        or model_config.dtype != torch.bfloat16
         or str(getattr(hf, "expert_dtype", "")).lower() in ("fp4", "mxfp4", "fp8")
+        or any(r not in (0, 4, 128) for r in hf.compress_ratios)
+        or not is_npu_arch35()
+        or not _has_bf16_weights(model_config)
     ):
-        raise ValueError(
-            "SGLANG_ENABLE_DSV4_NPU_BF16 needs unquantized weights, including routed "
-            "experts. Check the export and omit --quantization. Changing "
-            "--dtype does not dequantize a packed checkpoint."
-        )
-    if model_config.dtype != torch.bfloat16:
-        raise ValueError("SGLANG_ENABLE_DSV4_NPU_BF16 requires --dtype bfloat16")
-    # The normal layout probe defaults to FP4 if the shard header is not
-    # locally available. The BF16 loader validates the actual tensor stream.
+        return
     model_config.is_fp4_experts = False
     # Match the reference gate's FP32 matmul before sqrt(softplus) / TopK.
     hf.router_fp32 = True
@@ -117,6 +181,7 @@ def init_npu_weight_filter(model, config):
     from sglang.srt.runtime_context import get_exec, get_parallel
 
     NPUDSV4KVLayout.for_v4(is_npu_arch35(), config)
+    _validate_rollout()
     tp = get_parallel().attn_tp_size
     if config.num_attention_heads % tp or config.o_groups % tp:
         raise ValueError(
@@ -128,6 +193,17 @@ def init_npu_weight_filter(model, config):
     if graph.prefill.backend not in (Backend.DISABLED, Backend.BREAKABLE):
         raise ValueError(
             "DeepSeek-V4 NPU BF16 supports breakable or disabled prefill graphs"
+        )
+    if (
+        graph.prefill.backend is Backend.BREAKABLE
+        and get_exec().features.enable_return_routed_experts
+        and get_parallel().attn_dp_enabled
+        and get_exec().moe.moe_a2a_backend in (None, "none")
+    ):
+        # The shared expert capturer slices gathered DP rows by decode BS.
+        raise ValueError(
+            "Use eager prefill with --enable-return-routed-experts and DP attention "
+            "when --moe-a2a-backend is none. Decode graphs are supported."
         )
     model._direct_weight_update_error = (
         "DeepSeek-V4 NPU BF16 requires the default load_format for dtype checks "
