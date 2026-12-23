@@ -1149,7 +1149,7 @@ class TestBidirMambaCacheBoundaries(CustomTestCase):
                 req_sq,
                 lazy_sb,
                 0,
-                verify=VerifyProgress(start=126, end=130, fully_committed=True),
+                verify=VerifyProgress(start=126, end=130, device_end=130),
             )
             crossing.assert_not_called()
 

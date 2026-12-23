@@ -38,6 +38,7 @@ from sglang.srt.multimodal.transport.cuda_ipc import (
     CudaIpcTensorTransportProxy,
 )
 from sglang.srt.session.attention_eviction import AttentionEvictionState
+from sglang.srt.session.streaming_session import tree_namespace
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils.log_utils import log_info_on_rank0
 
@@ -129,8 +130,10 @@ class Session:
         # rid -> that turn's request; a new turn may continue from any of them.
         self.turns: Dict[str, Req] = {}
         self.close_on_finish: bool = False
-        self._inflight: bool = False
         self._inflight_req: Optional[Req] = None
+        # The first committed turn fixes the sharing boundary even when a
+        # retry, abort or cache flush returns the entire device row.
+        self.history_namespace: Optional[tuple] = None
         self.eviction_state: Optional[AttentionEvictionState] = (
             AttentionEvictionState() if attention_eviction else None
         )
@@ -149,6 +152,10 @@ class Session:
         self._released_mm_before_pos: int = 0
         self._next_unreleased_mm_idx: int = 0
         self._slot_dropped_after_mm_release: bool = False
+
+    @property
+    def _inflight(self) -> bool:
+        return self._inflight_req is not None
 
     def is_timed_out(self) -> bool:
         if self.timeout is None:
@@ -486,7 +493,6 @@ class Session:
         elif self.streaming:
             self.last_active_time = time.monotonic()
             # turns is NOT updated here; finish_req() handles it.
-            self._inflight = True
             self._inflight_req = new_req
             new_req.shares_history = bool(session_params.share_history)
         else:
@@ -710,13 +716,15 @@ class Session:
 
     def finish_req(self, req):
         """Update turns after a streaming request finishes successfully."""
-        self._inflight = False
-        self._inflight_req = None
+        if req is not self._inflight_req:
+            return
         if self.turns:
             [prev_req] = self.turns.values()
             if prev_req is not req:
                 prev_req.session = None
             self.turns.clear()
+        else:
+            self.history_namespace = tree_namespace(req)
         self.turns[req.rid] = req
         # Confirm this req's token arrays as the session's rollback point.
         self.committed_origin_len = len(req.origin_input_ids)
@@ -729,11 +737,26 @@ class Session:
         )
         if len(self._turn_outputs) > MAX_FORKABLE_TURNS:
             del self._turn_outputs[next(iter(self._turn_outputs))]
-        # retraction calls finish_req with finished_reason=None; keep this
-        # turn's item list until the turn truly finishes or aborts so a
-        # cancelled queued retry still releases its CUDA IPC slices
+        # retraction no longer calls finish_req; keep the guard for direct unit
+        # test callers that leave finished_reason=None
         if req.finished_reason is not None:
             req._session_mm_items.clear()
+        self._inflight_req = None
+        if (
+            self.streaming
+            and req.finished_reason is not None
+            and self._tree_cache is not None
+            and req.multimodal_inputs is not None
+        ):
+            reusable = self._tree_cache.streaming_session_reusable_prefix_len(
+                self.session_id
+            )
+            if (
+                isinstance(reusable, int)
+                and not isinstance(reusable, bool)
+                and reusable > 0
+            ):
+                self.release_committed_mm_features(reusable)
 
     def _missing_reusable_prefix_for_released_mm(self) -> bool:
         if self._slot_dropped_after_mm_release:
@@ -743,7 +766,11 @@ class Session:
         reusable = self._tree_cache.streaming_session_reusable_prefix_len(
             self.session_id
         )
-        return reusable is not None and reusable < self._released_mm_before_pos
+        return (
+            isinstance(reusable, int)
+            and not isinstance(reusable, bool)
+            and reusable < self._released_mm_before_pos
+        )
 
     def release_committed_mm_features(self, committed_prefix_len: int) -> int:
         """Evict committed historical media payloads beyond this session's window.
@@ -825,17 +852,18 @@ class Session:
 
     def abort_req(self, req: Optional[Req] = None):
         """Release only this request's ownership; preserve the last finished turn."""
-        if (
-            req is not None
-            and self._inflight_req is not None
-            and req is not self._inflight_req
-        ):
+        if req is None:
+            req = self._inflight_req
+        if req is None:
             return
-        if (
-            self.eviction_state is not None
-            and req is not None
-            and req.eviction_request is not None
-        ):
+        # A reservation can precede registration of the turn that owns it.
+        self.abort_eviction(req)
+        if req is self._inflight_req:
+            self._inflight_req = None
+
+    def abort_eviction(self, req: Req) -> None:
+        """Record consumed input while the row still carries that evidence."""
+        if self.eviction_state is not None and req.eviction_request is not None:
             self.eviction_state.abort(
                 req.eviction_request,
                 consumed=(
@@ -844,8 +872,7 @@ class Session:
                     > req.eviction_request.previous_committed_len
                 ),
             )
-        self._inflight = False
-        self._inflight_req = None
+            req.eviction_request = None
 
 
 class SessionController:
@@ -891,6 +918,7 @@ class SessionController:
                 and self.attention_eviction_supported
                 and isinstance(self.tree_cache, UnifiedRadixCache)
                 and self.tree_cache.req_to_token_pool.holds_state_slots
+                and self.tree_cache.token_to_kv_pool_allocator.state.can_resume_after_decode
                 and spec_ok
                 and get_schedule().disable_overlap_schedule
                 and get_disagg().disaggregation_mode == "null"
@@ -898,7 +926,7 @@ class SessionController:
             if not supported:
                 logger.error(
                     "Attention eviction requires a GDN recurrent MRoPE model with a "
-                    "unified streaming cache, no disaggregation, "
+                    "unified streaming cache, self-contained recurrent state, no disaggregation, "
                     "--disable-overlap-schedule, and either no speculation or DFLASH."
                 )
                 return OpenSessionReqOutput(session_id=session_id, success=False)

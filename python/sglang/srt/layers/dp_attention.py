@@ -42,7 +42,14 @@ from sglang.srt.runtime_context import (
     get_spec,
     get_stream,
 )
-from sglang.srt.utils import get_bool_env_var, is_cpu, is_hip, is_xpu
+from sglang.srt.utils import (
+    get_bool_env_var,
+    is_cpu,
+    is_gfx1250_supported,
+    is_hip,
+    is_npu,
+    is_xpu,
+)
 from sglang.srt.utils.common import ceil_align
 
 if is_xpu():
@@ -161,6 +168,8 @@ def update_dp_attention_post_scale(new_dp_size: int, new_dp_rank: int):
 
 
 _is_hip = is_hip()
+_is_gfx1250 = is_gfx1250_supported()
+_is_npu = is_npu()
 _USE_ROCM700A_WA = _is_hip and get_bool_env_var("SGLANG_USE_ROCM700A")
 _is_cpu = is_cpu()
 
@@ -1347,9 +1356,7 @@ def dp_reduce_scatter_tensor(output: torch.Tensor, input: torch.Tensor):
                 cp_local_tokens = output.new_empty(
                     (output.shape[0] // parallel.attn_cp_size, *output.shape[1:])
                 )
-                parallel.attn_tp_group.all_gather_into_tensor(
-                    cp_local_tokens, scattered_local_tokens
-                )
+                attn_tp_all_gather_into_tensor(cp_local_tokens, scattered_local_tokens)
             parallel.attn_cp_group.all_gather_into_tensor(output, cp_local_tokens)
         else:
             attn_tp_all_gather_into_tensor(output, scattered_local_tokens)
@@ -1531,8 +1538,14 @@ def attn_tp_all_reduce(input: torch.Tensor):
 
 
 def attn_tp_all_gather_into_tensor(output: torch.Tensor, input: torch.Tensor):
+    """Gather attention-TP rows in rank-major order."""
     if push_all_gather_into_tensor(output, input):
         return output
+
+    if _is_npu:
+        from sglang.srt.hardware_backend.npu.collectives import attn_tp_all_gather
+
+        return attn_tp_all_gather(output, input)
     return get_parallel().attn_tp_group.all_gather_into_tensor(output, input)
 
 
@@ -1565,6 +1578,12 @@ def attn_tp_all_gather(output_list: List[torch.Tensor], input: torch.Tensor):
     return get_parallel().attn_tp_group.all_gather(
         input, output_tensor_list=output_list
     )
+
+
+def aiter_megamoe_routes_by_dp_rows(moe_a2a_backend) -> bool:
+    """Whether MegaMoE is aiter MegaMoEv2 (ROCm, not gfx1250), whose ranks pick the
+    route of a call from the widest DP rank's rows. MegaMoEGfx1250 plans no route."""
+    return _is_hip and not _is_gfx1250 and moe_a2a_backend.is_megamoe()
 
 
 def lm_head_vp_spans_replicas() -> bool:
@@ -1605,15 +1624,19 @@ def require_mlp_tp_gather(*, moe_a2a_backend=None):
             return True
 
         # These paths use DP token counts for a uniform decode graph bucket,
-        # even when expert inputs stay local (#30242, #30432). FlashInfer and
-        # MORI EPv2 require fixed buffer geometry, MegaMoE shares capacity
-        # profiles, and bounded MORI sizes its receive buffer for peer fan-in.
-        # The LM head's captured row exchange also needs matching buckets.
+        # even when expert inputs stay local (#30242, #30432). FlashInfer,
+        # MORI EPv2 and MSCCL++ require fixed buffer geometry, MegaMoE shares
+        # capacity profiles, and bounded MORI sizes its receive buffer for peer
+        # fan-in. The LM head's captured row exchange also needs matching buckets.
+        # Aiter MegaMoEv2 ranks pick their route from the widest rank's rows, so
+        # each needs every DP count; MegaMoEGfx1250 plans no route.
         if (
             moe_a2a_backend.is_flashinfer()
             or moe_a2a_backend.is_mori_epv2()
+            or moe_a2a_backend.is_mscclpp()
             or moe_a2a_backend.is_flashinfer_megamoe()
             or (moe_a2a_backend.is_mori() and envs.SGLANG_MORI_RECV_BOUND.get())
+            or aiter_megamoe_routes_by_dp_rows(moe_a2a_backend)
             or lm_head_vp_spans_replicas()
         ):
             return True
