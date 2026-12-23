@@ -91,12 +91,12 @@ Replace network placeholders such as `<network-interface>`, `<prefill-head-ip>`,
 
 The cookbook opens on **B300**. Choose your hardware, then choose the operating point that matches your workload:
 
-- **Low Latency** starts with MTP 5/1/6 speculative decoding (3/1/4 on MI355X) and tensor parallelism to shorten interactive responses.
+- **Low Latency** starts with MTP 5/1/6 speculative decoding (3/1/4 on MI355X at concurrency 1–8) and tensor parallelism to shorten interactive responses.
 - **High Throughput** starts with speculative decoding off, which avoids draft-and-verify overhead under sustained batches.
 
 Every listed GPU platform exposes both strategies. TPU7x has a Low Latency recipe only. A **Verified** badge means that exact hardware and command were tested. **Verifying** means the recipe runs and is queued for measurement on the final weights. **Not Verified** means the command is a supported starting point that still needs workload validation. A choice is disabled only when the underlying runtime combination is known to be unsupported.
 
-The recommended selection is only a starting point. The same panel also lets you override the KV/DSA pairing, multimodal feature transport, Breakable CUDA Graph, and HiCache tiers. The MI355X commands are marked **Not Verified**. The commands for each AgentX concurrency are in [MI355X deployment measured with SemiAnalysis InferenceX](#mi355x-deployment-measured-with-semianalysis-inferencex). Do not treat the CUDA benchmark rows as MI355X measurements.
+The recommended selection is only a starting point. The same panel also lets you override the KV/DSA pairing, multimodal feature transport, Breakable CUDA Graph, and HiCache tiers. The MI355X commands are marked **Not Verified**. On MI355X Low Latency, the **Concurrency** row selects the AgentX recipe for that load: MTP depth, ReplaySSM, monokernel, HiCache, and batch limits. The same commands are written out in [MI355X deployment measured with SemiAnalysis InferenceX](#mi355x-deployment-measured-with-semianalysis-inferencex). Do not treat the CUDA benchmark rows as MI355X measurements.
 
 **Breakable CUDA Graph** defaults to **Off**, except for MI355X Low Latency, where it defaults to **On**. Select **On** to add `--cuda-graph-backend-prefill breakable` to the generated command. This requires a build that includes [PR #38522](https://github.com/sgl-project/sglang/pull/38522). On MI355X, the measured AgentX recipe also caps prefill graphs with `--cuda-graph-max-bs-prefill 2560`.
 
@@ -256,7 +256,7 @@ TP4·EP1 AgentX recipes for the Quark MXFP4 checkpoint [`amd/GLM-5.3-Flash-Quark
 - **Hybrid cache checkpoints.** Pin `--hybrid-cache-checkpoints-level 3`. Level 2 (the post-#49886 default) checkpoints only at forks and request ends; on this lane it dropped the prefix hit rate and re-prefilled more tokens.
 - **DSA.** Use TileLang for both DSA prefill and decode. Triton DSA needs sglang [#41615](https://github.com/sgl-project/sglang/pull/41615), which is not merged yet.
 - **Monokernel (concurrency 1–8).** `--enable-amd-monokernel` with MTP 3/1/4 and FP8 KV. Keep ReplaySSM off. [#268](https://github.com/sgl-project/sgl-amd-mono/pull/268) serves both the MXFP4 and the block-FP8 checkpoints on this path.
-- **ReplaySSM (concurrency 16–64).** `--enable-linear-replayssm-spec` with MTP 5/1/6. At concurrency 16–32 also set `--enable-amd-monokernel`: with ReplaySSM it runs the wide launch from [#186](https://github.com/sgl-project/sgl-amd-mono/pull/186), which covers verify steps of 3 to 32 requests at TP4. Leave the monokernel off at concurrency 64, because it does not support HiCache.
+- **ReplaySSM (concurrency 16–64).** `--enable-linear-replayssm-spec` with MTP 5/1/6. At concurrency 16–32 also set `--enable-amd-monokernel`: with ReplaySSM it runs the wide launch from [#186](https://github.com/sgl-project/sgl-amd-mono/pull/186), which covers verify steps of 3 to 32 requests at TP4. Leave the monokernel off above concurrency 32: the wide launch stops at 32 requests, and concurrency 64 uses HiCache, which the monokernel does not support.
 - **Prefill CUDA graphs.** `--cuda-graph-backend-prefill breakable` with `--cuda-graph-max-bs-prefill 2560`.
 - **HiCache.** At concurrency 64 only: `--hicache-size 216`, `--hicache-write-policy write_back`, `--hicache-io-backend kernel`, `--hicache-mem-layout page_first` (about 864 GB host for the TP4 server). Keep HiCache off at lower concurrency.
 - **Batch limits.** Set `--max-running-requests` and `--cuda-graph-max-bs-decode` to `2 × concurrency`, except concurrency 64 uses `80`.
@@ -336,7 +336,7 @@ python -m sglang.launch_server \
   --port 30000
 ```
 
-For FP8, set `--model-path zai-org/GLM-5.3-Flash`. At concurrency 32 raise `max-running-requests` / `cuda-graph-max-bs-decode` to 64.
+For FP8, set `--model-path zai-org/GLM-5.3-Flash`. At concurrency 24 raise `max-running-requests` / `cuda-graph-max-bs-decode` to 48, and at concurrency 32 to 64. For concurrency 40 and 48, remove `--enable-amd-monokernel` and set both limits to 80 and 96.
 
 ```bash MXFP4 or FP8 TP4·EP1, HiCache, concurrency 64 (MTP 5/1/6)
 ROCM_QUICK_REDUCE_QUANTIZATION=NONE \
@@ -424,15 +424,15 @@ The deployment recipes inherit the checkpoint's 1,048,576-token context limit an
 
 ### Choose a strategy
 
-Start with **Low Latency** for chat and agent workloads. It drafts from the checkpoint's MTP head at a fixed depth (5 steps, top-k 1, 6 draft tokens; on MI355X, 3 steps and 4 draft tokens) with natural acceptance. Measure **High Throughput** for heavily batched traffic where disabling speculative decoding can be more efficient. SGLang serves MTP through `--speculative-algorithm EAGLE` (upstream folds the older NEXTN spelling into EAGLE), so generated commands use that flag value.
+Start with **Low Latency** for chat and agent workloads. It drafts from the checkpoint's MTP head at a fixed depth (5 steps, top-k 1, 6 draft tokens; on MI355X at concurrency 1–8, 3 steps and 4 draft tokens) with natural acceptance. Measure **High Throughput** for heavily batched traffic where disabling speculative decoding can be more efficient. SGLang serves MTP through `--speculative-algorithm EAGLE` (upstream folds the older NEXTN spelling into EAGLE), so generated commands use that flag value.
 
-Strategy labels describe the workload goal, not a hardware restriction. Both strategies stay available when you switch hardware; only the verification badge changes. On MI355X, the measured AgentX recipes use EAGLE 3/1/4 at concurrency 1–8, which Low Latency starts from, and 5/1/6 at concurrency 16–64; High Throughput is an unmeasured speculation-off starting point.
+Strategy labels describe the workload goal, not a hardware restriction. Both strategies stay available when you switch hardware; only the verification badge changes. On MI355X, the measured AgentX recipes use EAGLE 3/1/4 at concurrency 1–8 and 5/1/6 at concurrency 16–64, which the **Concurrency** row switches between; High Throughput is an unmeasured speculation-off starting point.
 
 ### Change the speculative algorithm
 
 The **Speculative** card in the Playground changes the algorithm without leaving the selected strategy:
 
-- **EAGLE / MTP 5-1-6** is exactly what Low Latency serves, so a Low Latency base starts on this chip, except on MI355X, which serves 3-1-4. Pick it from a High Throughput base to keep that recipe's other settings and add the MTP head.
+- **EAGLE / MTP 5-1-6** is exactly what Low Latency serves, so a Low Latency base starts on this chip, except on MI355X at concurrency 1–8, which serves 3-1-4. Pick it from a High Throughput base to keep that recipe's other settings and add the MTP head.
 - **Off (greedy)** strips the whole `--speculative-*` family, which is what High Throughput already starts from.
 - **DFlash2** swaps the in-checkpoint MTP head for the trained block-diffusion draft in [`incoai/GLM-5.3-Flash-DFlash2`](https://huggingface.co/incoai/GLM-5.3-Flash-DFlash2). The draft proposes a whole block per step and the target verifies it in one forward pass, so output quality stays the target's. Its block size comes from the draft checkpoint, and the draft runs on `fa4` rather than the target's DSA backends. The hidden-state capture it needs ([PR #36708](https://github.com/sgl-project/sglang/pull/36708)) shipped with the GLM-5.3-Flash support in v0.5.20, so the image pinned above is enough. The draft repository is access-gated: request access on its model page, then download it alongside the target before serving. This combination is not yet measured on the cookbook hardware, so treat it as a starting point.
 

@@ -14,8 +14,8 @@ export const config = {
       id: "strategy",
       title: "Strategy",
       options: [
-        { id: "low-latency", label: "Low Latency", subtitle: "MTP 5/1/6", showWhen: (s) => s.hw !== "mi355x" },
-        { id: "low-latency", label: "Low Latency", subtitle: "MTP 3/1/4", showWhen: (s) => s.hw === "mi355x" },
+        { id: "low-latency", label: "Low Latency", subtitle: "MTP 5/1/6", showWhen: (s) => s.hw !== "mi355x" || !["c4", "c8"].includes(s.conc) },
+        { id: "low-latency", label: "Low Latency", subtitle: "MTP 3/1/4", showWhen: (s) => s.hw === "mi355x" && ["c4", "c8"].includes(s.conc) },
         {
           id: "high-throughput",
           label: "High Throughput",
@@ -62,7 +62,7 @@ export const config = {
     return (
       s.kvDsaPair === pairing &&
       s.mmTransport === "auto" &&
-      s.hicache === "off" &&
+      ["off", "mi355x-c64-l2"].includes(s.hicache) &&
       s.bcg === (s.hw === "mi355x" && s.strategy === "low-latency" ? "mi355x-on" : "off")
     );
   },
@@ -79,6 +79,68 @@ export const config = {
       ],
     },
 
+    // AgentX concurrency for MI355X Low Latency. The cells carry 1–4; the other
+    // picks rewrite MTP depth, ReplaySSM, monokernel and batch limits. Keep this
+    // row above hicache, whose options depend on it.
+    {
+      id: "conc",
+      showWhen: (s) => s.hw === "mi355x" && s.strategy === "low-latency",
+      title: "Concurrency",
+      default: "c4",
+      options: [
+        { id: "c4", label: "1–4" },
+        {
+          id: "c8",
+          label: "8",
+          stripPrefixes: ["--max-running-requests", "--cuda-graph-max-bs-decode"],
+          flags: ["--max-running-requests 16", "--cuda-graph-max-bs-decode 16"],
+        },
+        {
+          id: "c16",
+          label: "16",
+          stripPrefixes: ["--speculative-num-steps", "--speculative-num-draft-tokens", "--max-running-requests", "--cuda-graph-max-bs-decode"],
+          flags: ["--max-running-requests 32", "--cuda-graph-max-bs-decode 32",
+            "--speculative-num-steps 5", "--speculative-num-draft-tokens 6", "--enable-linear-replayssm-spec"],
+        },
+        {
+          id: "c24",
+          label: "24",
+          stripPrefixes: ["--speculative-num-steps", "--speculative-num-draft-tokens", "--max-running-requests", "--cuda-graph-max-bs-decode"],
+          flags: ["--max-running-requests 48", "--cuda-graph-max-bs-decode 48",
+            "--speculative-num-steps 5", "--speculative-num-draft-tokens 6", "--enable-linear-replayssm-spec"],
+        },
+        {
+          id: "c32",
+          label: "32",
+          stripPrefixes: ["--speculative-num-steps", "--speculative-num-draft-tokens", "--max-running-requests", "--cuda-graph-max-bs-decode"],
+          flags: ["--max-running-requests 64", "--cuda-graph-max-bs-decode 64",
+            "--speculative-num-steps 5", "--speculative-num-draft-tokens 6", "--enable-linear-replayssm-spec"],
+        },
+        {
+          id: "c40",
+          label: "40",
+          stripPrefixes: ["--speculative-num-steps", "--speculative-num-draft-tokens", "--max-running-requests", "--cuda-graph-max-bs-decode", "--enable-amd-monokernel"],
+          flags: ["--max-running-requests 80", "--cuda-graph-max-bs-decode 80",
+            "--speculative-num-steps 5", "--speculative-num-draft-tokens 6", "--enable-linear-replayssm-spec"],
+          hints: ["The monokernel is off because its ReplaySSM launch covers at most 32 requests."],
+        },
+        {
+          id: "c48",
+          label: "48",
+          stripPrefixes: ["--speculative-num-steps", "--speculative-num-draft-tokens", "--max-running-requests", "--cuda-graph-max-bs-decode", "--enable-amd-monokernel"],
+          flags: ["--max-running-requests 96", "--cuda-graph-max-bs-decode 96",
+            "--speculative-num-steps 5", "--speculative-num-draft-tokens 6", "--enable-linear-replayssm-spec"],
+          hints: ["The monokernel is off because its ReplaySSM launch covers at most 32 requests."],
+        },
+        {
+          id: "c64",
+          label: "64",
+          stripPrefixes: ["--speculative-num-steps", "--speculative-num-draft-tokens", "--max-running-requests", "--cuda-graph-max-bs-decode", "--enable-amd-monokernel"],
+          flags: ["--max-running-requests 80", "--cuda-graph-max-bs-decode 80",
+            "--speculative-num-steps 5", "--speculative-num-draft-tokens 6", "--enable-linear-replayssm-spec"],
+        },
+      ],
+    },
     {
       id: "kvDsaPair",
       showWhen: (s) => !["a3", "a5"].includes(s.hw),
@@ -219,11 +281,30 @@ export const config = {
       title: "HiCache",
       default: "off",
       options: [
-        { id: "off", label: "Off" },
+        // MI355X concurrency 64 is measured with HiCache, so it gets its own pair:
+        // L1 + L2 comes first, so it is the default there.
+        {
+          id: "mi355x-c64-l2",
+          label: "L1 + L2",
+          subtitle: "Host memory",
+          showWhen: (s) => s.hw === "mi355x" && s.strategy === "low-latency" && s.conc === "c64",
+          stripPrefixes: ["--mamba-full-memory-ratio"],
+          flags: ["--mamba-full-memory-ratio 0.5", "--enable-hierarchical-cache", "--hicache-size 216",
+            "--hicache-write-policy write_back", "--hicache-io-backend kernel",
+            "--hicache-mem-layout page_first"],
+          hints: ["About 864 GB of host memory for TP4. The monokernel is off because it does not support HiCache."],
+        },
+        {
+          id: "mi355x-c64-off",
+          label: "Off",
+          showWhen: (s) => s.hw === "mi355x" && s.strategy === "low-latency" && s.conc === "c64",
+        },
+        { id: "off", label: "Off", showWhen: (s) => !(s.hw === "mi355x" && s.strategy === "low-latency" && s.conc === "c64") },
         {
           id: "l2",
           label: "L1 + L2",
           subtitle: "Host memory",
+          showWhen: (s) => !(s.hw === "mi355x" && s.strategy === "low-latency" && s.conc === "c64"),
           disabled: (s) => s.hw === "tpu7x",
           disableReason: "HiCache is not qualified for GLM-5.3-Flash on TPU7x.",
           // The AMD monokernel refuses HiCache at startup.
@@ -234,7 +315,7 @@ export const config = {
               "--hicache-mem-layout page_first"]
             : ["--enable-hierarchical-cache", "--hicache-size 32"],
           hints: (s) => s.hw === "mi355x"
-            ? ["About 864 GB of host memory for TP4. The monokernel is off because it does not support HiCache. The measured concurrency-64 command is in the MI355X deployment section."]
+            ? ["About 864 GB of host memory for TP4. The monokernel is off because it does not support HiCache. For the AgentX concurrency-64 recipe, select Low Latency and Concurrency 64."]
             : ["32 GB host tier; the default ratio can demand more host RAM than the node has free."],
         },
         {
@@ -457,8 +538,9 @@ sgl-eval run gsm8k \\
     pdDisagg: {
       modes: [
         { id: "off", label: "Off" },
+        // A prefill server also refuses ReplaySSM, which only runs in spec verify.
         { id: "prefill", label: "Prefill",
-          stripFlags: ["--attn-cp-size", "--enable-prefill-cp", "--cp-strategy", "--enable-amd-monokernel"] },
+          stripFlags: ["--attn-cp-size", "--enable-prefill-cp", "--cp-strategy", "--enable-amd-monokernel", "--enable-linear-replayssm-spec"] },
         { id: "decode", label: "Decode",
           stripFlags: ["--attn-cp-size", "--enable-prefill-cp", "--cp-strategy", "--enable-amd-monokernel"] },
       ],
@@ -775,9 +857,8 @@ sgl-eval run gsm8k \\
         "--port {{PORT}}",
       ],
     },
-    // Four MI355X VFs, TP4/EP1. Low Latency cells are the measured AgentX c1–8
-    // monokernel base (FP8 KV + MTP 3/1/4). ReplaySSM c16–64 and HiCache c64
-    // live in the mdx section. Keep TileLang DSA; Triton needs #41615.
+    // Four MI355X VFs, TP4/EP1. Low Latency cells are the AgentX c1–4
+    // monokernel base (FP8 KV + MTP 3/1/4); the conc overlay derives c8–64. Keep TileLang DSA; Triton needs #41615.
     {
       match: { hw: "mi355x", strategy: "low-latency", quant: "fp8" },
       nnodes: 1,
