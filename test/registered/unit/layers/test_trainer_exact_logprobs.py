@@ -493,6 +493,14 @@ class TestTrainerExactLogprobsCPU(CustomTestCase):
             torch.bfloat16
         )
         ref = F.log_softmax(bf16_logits.float(), dim=-1)
+        # Built before BI mode turns on, with fast input logprobs enabled.
+        with (
+            envs.SGLANG_ENABLE_FAST_INPUT_LOGPROBS.override(True),
+            published_topology(),
+        ):
+            lp = LogitsProcessor(SimpleNamespace(vocab_size=bf16_logits.shape[-1]))
+        self.assertTrue(lp.input_logprob_processor.enable_fast_input_logprobs)
+        lp._get_logits = lambda hidden, *a, **kw: hidden
 
         with patch.object(
             batch_invariant_ops,
@@ -520,9 +528,6 @@ class TestTrainerExactLogprobsCPU(CustomTestCase):
             )
 
             # 2. LogitsProcessor.compute_logprobs_for_multi_item_scoring & at_positions
-            with published_topology():
-                lp = LogitsProcessor(SimpleNamespace(vocab_size=bf16_logits.shape[-1]))
-            lp._get_logits = lambda hidden, *a, **kw: hidden
             input_ids = torch.arange(5, dtype=torch.long, device="cpu")
             meta = LogitsMetadata(
                 forward_mode=ForwardMode.EXTEND,
