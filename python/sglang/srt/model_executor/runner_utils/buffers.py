@@ -49,6 +49,10 @@ def _grouped_foreach_copy_(dsts: List[torch.Tensor], srcs: List[torch.Tensor]) -
                 dst.copy_(src)
 
     if dsts and dsts[0].is_cuda:
+        from sglang.kernels.ops.memory.small_field_copy import cached_small_field_copy
+
+        if cached_small_field_copy(dsts, srcs):
+            return
         from sglang.kernels.ops.memory.small_copy import try_small_copy
 
         if try_small_copy(dsts, srcs):
@@ -75,13 +79,16 @@ def allocate_pp_proxy_tensors(
     pp_proxy_topk_size: Optional[int] = None,
     pp_proxy_residual_num_blocks: Optional[int] = None,
     pp_proxy_dspark_hidden_size: int = 0,
+    include_hidden_states: bool = True,
 ) -> Dict[str, torch.Tensor]:
     """Allocate the stable buffers consumed by an incoming PP proxy."""
     is_mhc = hc_hidden_size is not None
     pp_hidden_size = hc_hidden_size if is_mhc else hidden_size
-    pp_proxy_tensors = {
-        "hidden_states": torch.zeros((max_hidden_tokens, pp_hidden_size), dtype=dtype),
-    }
+    pp_proxy_tensors: Dict[str, torch.Tensor] = {}
+    if include_hidden_states:
+        pp_proxy_tensors["hidden_states"] = torch.zeros(
+            (max_hidden_tokens, pp_hidden_size), dtype=dtype
+        )
     if pp_proxy_residual_num_blocks is not None:
         # Only Kimi K3 supplies num_blocks: its attention-residual bank is
         # token-major [T, blocks, H] and takes the residual's place.
@@ -154,10 +161,13 @@ class DecodeInputBuffers(ForwardInputBuffers):
         pp_proxy_residual_num_blocks: Optional[int] = None,
         pp_proxy_dspark_hidden_size: int = 0,
         aux_hidden_states_width: int = 0,
+        input_embeds_hidden_size: Optional[int] = None,
     ) -> DecodeInputBuffers:
         with torch.device(device):
             input_ids = torch.zeros((max_num_token,), dtype=torch.int64)
-            input_embeds = torch.zeros((max_num_token, hidden_size), dtype=dtype)
+            input_embeds = torch.zeros(
+                (max_num_token, input_embeds_hidden_size or hidden_size), dtype=dtype
+            )
             req_pool_indices = torch.zeros((max_bs,), dtype=torch.int64)
             seq_lens = torch.full((max_bs,), seq_len_fill_value, dtype=torch.int64)
             out_cache_loc = torch.zeros((max_num_token,), dtype=cache_loc_dtype)
@@ -283,6 +293,7 @@ class PrefillInputBuffers(ForwardInputBuffers):
     positions: torch.Tensor
     input_embeds: Optional[torch.Tensor]
     mrope_positions: Optional[torch.Tensor]
+    input_deepstack_embeds: Optional[torch.Tensor]
     pp_proxy_tensors: Optional[Dict[str, torch.Tensor]]
 
     @classmethod
@@ -297,6 +308,7 @@ class PrefillInputBuffers(ForwardInputBuffers):
         hidden_size: int,
         dtype: torch.dtype,
         enable_mamba_track: bool,
+        deepstack_replay_width: int = 0,
         enable_input_embeds: Optional[bool] = None,
         pp_size: int = 1,
         is_first_pp_rank: bool = False,
@@ -305,6 +317,8 @@ class PrefillInputBuffers(ForwardInputBuffers):
         pp_proxy_residual_num_blocks: Optional[int] = None,
         pp_proxy_dspark_hidden_size: int = 0,
         input_embeds_dtype: Optional[torch.dtype] = None,
+        max_proxy_tokens: Optional[int] = None,
+        pp_proxy_include_hidden_states: bool = True,
     ) -> PrefillInputBuffers:
         with torch.device(device):
             input_ids = torch.zeros((max_num_tokens,), dtype=torch.int64)
@@ -337,19 +351,30 @@ class PrefillInputBuffers(ForwardInputBuffers):
 
             if is_multimodal:
                 mrope_positions = torch.zeros((3, max_num_tokens), dtype=torch.int64)
+                if deepstack_replay_width > 0:
+                    input_deepstack_embeds = torch.zeros(
+                        (max_num_tokens, deepstack_replay_width), dtype=dtype
+                    )
+                else:
+                    input_deepstack_embeds = None
             else:
                 mrope_positions = None
+                input_deepstack_embeds = None
 
+            proxy_tokens = (
+                max_num_tokens if max_proxy_tokens is None else max_proxy_tokens
+            )
             pp_proxy_tensors = (
                 allocate_pp_proxy_tensors(
-                    max_num_tokens=max_num_tokens,
-                    max_hidden_tokens=max_num_tokens,
+                    max_num_tokens=proxy_tokens,
+                    max_hidden_tokens=proxy_tokens,
                     hidden_size=hidden_size,
                     dtype=dtype,
                     hc_hidden_size=hc_hidden_size,
                     pp_proxy_topk_size=pp_proxy_topk_size,
                     pp_proxy_residual_num_blocks=pp_proxy_residual_num_blocks,
                     pp_proxy_dspark_hidden_size=pp_proxy_dspark_hidden_size,
+                    include_hidden_states=pp_proxy_include_hidden_states,
                 )
                 if pp_size > 1 and not is_first_pp_rank
                 else None
@@ -365,5 +390,6 @@ class PrefillInputBuffers(ForwardInputBuffers):
             positions=positions,
             input_embeds=input_embeds,
             mrope_positions=mrope_positions,
+            input_deepstack_embeds=input_deepstack_embeds,
             pp_proxy_tensors=pp_proxy_tensors,
         )

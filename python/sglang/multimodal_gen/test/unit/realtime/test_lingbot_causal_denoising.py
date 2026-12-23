@@ -986,7 +986,7 @@ def test_lingbot_qkv_pack_is_freed_by_layerwise_release(monkeypatch):
     from sglang.multimodal_gen.runtime.managers.memory_managers import (
         layerwise_offload as layerwise_offload_mod,
     )
-    from sglang.multimodal_gen.test.unit.test_layerwise_offload import (
+    from sglang.multimodal_gen.test.unit.memory.test_layerwise_offload import (
         _FakeDeviceModule,
     )
 

@@ -14,11 +14,11 @@ class AscendLoRABackend(BaseLoRABackend):
 
     def __init__(
         self,
-        max_loras_per_batch: int,
+        max_device_loras: int,
         device: torch.device,
         **kwargs,
     ):
-        super().__init__(max_loras_per_batch, device)
+        super().__init__(max_device_loras, device)
 
     def run_lora_a_embedding(
         self, input_ids, weights, vocab_size, extra_embeddings=None, *args, **kwargs
@@ -233,8 +233,8 @@ class AscendLoRABackend(BaseLoRABackend):
                 seg_indptr=torch.empty(max_bs_in_cuda_graph + 1, dtype=torch.int32),
                 max_len=num_tokens_per_req,
                 weight_indices=torch.zeros(max_bs_in_cuda_graph, dtype=torch.int32),
-                lora_ranks=torch.zeros(self.max_loras_per_batch, dtype=torch.int32),
-                scalings=torch.zeros(self.max_loras_per_batch, dtype=torch.float16),
+                lora_ranks=torch.zeros(self.max_device_loras, dtype=torch.int32),
+                scalings=torch.zeros(self.max_device_loras, dtype=torch.float16),
                 permutation=None,
             )
 
@@ -301,19 +301,18 @@ class AscendLoRABackend(BaseLoRABackend):
                     (bs,), dtype=torch.int32, device=self.device
                 ),
                 lora_ranks=torch.empty(
-                    (self.max_loras_per_batch,), dtype=torch.int32, device=self.device
+                    (self.max_device_loras,), dtype=torch.int32, device=self.device
                 ),
                 scalings=torch.empty(
-                    (self.max_loras_per_batch,), dtype=torch.float16, device=self.device
+                    (self.max_device_loras,), dtype=torch.float16, device=self.device
                 ),
                 permutation=None,
             )
 
-        # Copy to device asynchronously
-        batch_info.lora_ranks[: self.max_loras_per_batch].copy_(
+        batch_info.lora_ranks[: self.max_device_loras].copy_(
             lora_ranks_tensor, non_blocking=True
         )
-        batch_info.scalings[: self.max_loras_per_batch].copy_(
+        batch_info.scalings[: self.max_device_loras].copy_(
             scalings_tensor, non_blocking=True
         )
         batch_info.weight_indices[:bs].copy_(weight_indices_tensor, non_blocking=True)
