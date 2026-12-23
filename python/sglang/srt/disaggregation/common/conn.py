@@ -3696,6 +3696,11 @@ class CommonKVReceiver(BaseKVReceiver):
             all_bootstrap_infos.extend(self.bootstrap_infos)
 
         self.bootstrap_infos = all_bootstrap_infos
+        # Bound under the generation its rows were fetched at (the first is the oldest), not the one the table
+        # held before: a fetch that finds a newer one has the new ranks' rows.
+        self._prefill_generation = all_bootstrap_infos[0].get(
+            "generation", self._prefill_generation
+        )
 
     def invalidate_cached_bootstrap_infos(self) -> None:
         with self.kv_mgr.connection_lock:
@@ -3726,6 +3731,7 @@ class CommonKVReceiver(BaseKVReceiver):
                     )
                     return None
                 bootstrap_info["pp_rank"] = int(target_pp_rank)
+                bootstrap_info["generation"] = _prefill_generation_of(response.headers)
                 return bootstrap_info
             else:
                 logger.error(

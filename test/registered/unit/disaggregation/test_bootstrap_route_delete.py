@@ -339,6 +339,8 @@ class Decode(Engine):
         new_ports = self.switch_out_and_back()
         receiver = self.receiver(room=2, dp_rank=1)
         self.send_metadata(receiver)
+        # the rows it fetched are the new rank's: kept, not fetched and registered again at the poll
+        self.assertEqual(self.sent.count((new_ports[1], b"REGISTER")), 1)
 
         self.heartbeat()
         self.assertEqual(receiver.poll(), KVPoll.WaitingForInput)
