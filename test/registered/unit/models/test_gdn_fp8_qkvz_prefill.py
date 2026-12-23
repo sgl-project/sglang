@@ -6,6 +6,7 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.layers.quantization.fp8 import Fp8Config
+from sglang.srt.layers.quantization.utils import is_layer_skipped
 from sglang.srt.models import qwen3_5
 from sglang.srt.models.qwen3_5 import Qwen3_5GatedDeltaNet as GDN
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -59,8 +60,13 @@ class TestGDNFP8Prefill(unittest.TestCase):
         prefix = "model.layers.1.linear_attn.in_proj_qkvz"
         self.assertFalse(check(SimpleNamespace(), None, prefix))
         self.assertTrue(check(config, fp8, prefix))
+        mapping = {"in_proj_qkvz": ["in_proj_qkv", "in_proj_z"]}
         for ignored, expected in (
             ("in_proj_qkvz", False),
+            ("in_proj_qkv", False),
+            ("in_proj_z", False),
+            ("model.layers.1.linear_attn.in_proj_z", False),
+            ("model.layers.11.linear_attn.in_proj_z", True),
             ("other, model.layers.1.linear_attn ", False),
             ("model.layers.11.linear_attn", True),
             ("in_proj_ba", True),
@@ -73,9 +79,14 @@ class TestGDNFP8Prefill(unittest.TestCase):
                 ),
             ):
                 cfg = Fp8Config(
-                    is_checkpoint_fp8_serialized=True, ignored_layers=[prefix]
+                    is_checkpoint_fp8_serialized=True,
+                    ignored_layers=["in_proj_qkv", "in_proj_z"],
+                    packed_modules_mapping=mapping,
                 )
+                self.assertTrue(is_layer_skipped(prefix, cfg.ignored_layers, mapping))
                 self.assertEqual(check(config, cfg, prefix), expected)
+        with self.assertRaisesRegex(ValueError, "some but not all shards"):
+            is_layer_skipped(prefix, ["in_proj_z"], mapping)
         for other in (None, object(), Fp8Config(is_checkpoint_fp8_serialized=False)):
             self.assertFalse(check(config, other, prefix))
         for key, value in vars(config).items():

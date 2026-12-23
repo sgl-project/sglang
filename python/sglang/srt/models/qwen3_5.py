@@ -810,9 +810,12 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         if quant_config is None or config.model_type != "qwen4_exp_text":
             return False
         from sglang.srt.layers.quantization.fp8 import Fp8Config
-        from sglang.srt.layers.quantization.utils import is_layer_skipped
+        from sglang.srt.layers.quantization.utils import (
+            is_layer_skipped,
+            resolve_dynamic_fused_shards,
+        )
 
-        return (
+        if not (
             isinstance(quant_config, Fp8Config)
             and quant_config.is_checkpoint_fp8_serialized
             and config.hidden_size == 2560
@@ -820,11 +823,19 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             and config.num_experts == 512
             and config.linear_num_key_heads == 16
             and config.linear_num_value_heads == 48
-            and not is_layer_skipped(
-                prefix,
-                quant_config.user_ignored_layers,
-                fused_mapping=quant_config.packed_modules_mapping,
-            )
+        ):
+            return False
+
+        # The loader validates shard consistency against the combined exclusions.
+        # A user opt-out on any shard disables online FP8 for the whole projection.
+        ignored = quant_config.user_ignored_layers
+        if not ignored:
+            return True
+        parent, _, projection = prefix.rpartition(".")
+        shards = resolve_dynamic_fused_shards(quant_config, projection) or []
+        return not any(
+            is_layer_skipped(add_prefix(name, parent), ignored)
+            for name in (projection, *shards)
         )
 
     @staticmethod
