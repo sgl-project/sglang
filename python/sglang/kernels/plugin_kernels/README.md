@@ -15,6 +15,7 @@ The code is split at the kernel/runtime boundary.
 ```
 kernels/plugin_kernels/      # provider contracts and registration
   megakernel/spec.py         #   shared megakernel contract and target-aware registry
+  megakernel/nvidia.py       #   NvidiaMegakernelSpec and NvidiaRequirements for CUDA providers
   amd/spec.py                #   AMD monokernel contract and registry
   <hardware>/<model>/        #   thin wrappers around the library's kernels
 srt/kernel_plugins/          # SGLang's integration
