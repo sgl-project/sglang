@@ -39,10 +39,14 @@ from sglang.srt.layers.linear import (
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.utils.common import add_prefix
+from sglang.srt.managers.mm_utils import require_vision_tower
 from sglang.srt.managers.req_types import MultimodalDataItem
+from sglang.srt.model_loader.auto_loader import VL_STACKED_MAPPING
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.qwen3_vl import Qwen3VLMoeVisionModel
 from sglang.srt.models.qwen3_vl_moe import (
+    QWEN_VL_FUSED_EXPERT_PARAMS_MAPPING,
+    QWEN_VL_IGNORE_SUFFIXES,
     Qwen3MoeLLMModel,
     Qwen3VLMoeForConditionalGeneration,
     load_fused_expert_weights,
@@ -50,7 +54,7 @@ from sglang.srt.models.qwen3_vl_moe import (
 from sglang.srt.multimodal.mrope_rope_index import (
     _get_feat_extract_output_lengths,
 )
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_parallel, should_skip_vision_tower
 from sglang.srt.utils import is_cpu, is_npu, logger
 
 _is_cpu = is_cpu()
@@ -445,6 +449,7 @@ class Qwen3OmniMoeVisionEncoder(Qwen3VLMoeVisionModel):
 
 class Qwen3OmniMoeThinkerForConditionalGeneration(Qwen3VLMoeForConditionalGeneration):
     config: Qwen3OmniMoeThinkerConfig
+    vision_weight_prefixes = ("visual.", "audio_tower.")
 
     def __init__(
         self,
@@ -455,16 +460,23 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(Qwen3VLMoeForConditionalGenera
         super().__init__(
             config, quant_config, prefix, language_model_cls=Qwen3MoeLLMModel
         )
-        self.audio_tower = Qwen3OmniMoeAudioEncoder(config.audio_config, quant_config)
-        self.visual = Qwen3OmniMoeVisionEncoder(
-            config.vision_config,
-            quant_config=quant_config,
-            norm_eps=getattr(config, "rms_norm_eps", 1e-6),
-            prefix=add_prefix("visual", prefix),
-        )
+        if should_skip_vision_tower(config):
+            self.audio_tower = None
+            self.visual = None
+        else:
+            self.audio_tower = Qwen3OmniMoeAudioEncoder(
+                config.audio_config, quant_config
+            )
+            self.visual = Qwen3OmniMoeVisionEncoder(
+                config.vision_config,
+                quant_config=quant_config,
+                norm_eps=getattr(config, "rms_norm_eps", 1e-6),
+                prefix=add_prefix("visual", prefix),
+            )
 
     def get_audio_feature(self, items: List[MultimodalDataItem]):
-        device = next(self.audio_tower.parameters()).device
+        audio_tower = require_vision_tower(self.audio_tower, type(self).__name__)
+        device = next(audio_tower.parameters()).device
         feature_attention_mask = (
             torch.cat([item.feature_attention_mask for item in items], dim=0)
             .type(torch.long)
@@ -489,6 +501,13 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(Qwen3VLMoeForConditionalGenera
 
 
 class Qwen3OmniMoeForConditionalGeneration(PreTrainedModel):
+    vision_weight_prefixes = (
+        "thinker.visual.",
+        "thinker.model.visual.",
+        "thinker.audio_tower.",
+        "thinker.model.audio_tower.",
+    )
+
     def __init__(
         self,
         config: Qwen3VLMoeConfig,
@@ -506,14 +525,7 @@ class Qwen3OmniMoeForConditionalGeneration(PreTrainedModel):
         self.forward = self.thinker.forward
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
-        stacked_params_mapping = [
-            # (param_name, shard_name, shard_id)
-            (".qkv_proj", ".q_proj", "q"),
-            (".qkv_proj", ".k_proj", "k"),
-            (".qkv_proj", ".v_proj", "v"),
-            ("gate_up_proj", "up_proj", 1),
-            ("gate_up_proj", "gate_proj", 0),
-        ]
+        stacked_params_mapping = VL_STACKED_MAPPING.mappings
 
         expert_params_mapping = FusedMoE.make_expert_params_mapping(
             ckpt_gate_proj_name="gate_proj",
@@ -523,29 +535,19 @@ class Qwen3OmniMoeForConditionalGeneration(PreTrainedModel):
         )
 
         # Skip loading extra parameters for GPTQ/modelopt models.
-        ignore_suffixes = (
-            ".bias",
-            "_bias",
-            ".k_scale",
-            "_k_scale",
-            ".v_scale",
-            "_v_scale",
-            ".weight_scale",
-            "_weight_scale",
-            ".input_scale",
-            "_input_scale",
-        )
+        ignore_suffixes = QWEN_VL_IGNORE_SUFFIXES
 
         is_fused_expert = False
-        fused_expert_params_mapping = [
-            ("experts.w13_weight", "experts.gate_up_proj", 0, "w1"),
-            ("experts.w2_weight", "experts.down_proj", 0, "w2"),
-        ]
+        fused_expert_params_mapping = QWEN_VL_FUSED_EXPERT_PARAMS_MAPPING
 
         # Pre-define `params_dict` to avoid repeated expensive traversal of model parameters.
         params_dict = dict(self.named_parameters())
 
         for name, loaded_weight in weights:
+            if self.thinker.visual is None and name.startswith(
+                self.vision_weight_prefixes
+            ):
+                continue
             name = name.replace(r"model.language_model.", r"model.")
 
             if ("talker" in name or "code2wav" in name) and not self.enable_talker:

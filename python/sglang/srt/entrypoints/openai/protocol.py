@@ -22,6 +22,7 @@ import unicodedata
 import uuid
 from dataclasses import dataclass
 from typing import (
+    TYPE_CHECKING,
     Annotated,
     Any,
     Callable,
@@ -84,6 +85,9 @@ try:
 except:
     StructuralTag = Any
 
+if TYPE_CHECKING:
+    # Importing it for real would cycle: web_tools builds these request models.
+    from sglang.srt.entrypoints.search.web_tools import WebToolSession
 
 logger = logging.getLogger(__name__)
 
@@ -320,7 +324,7 @@ StructuralTagResponseFormat: TypeAlias = Union[
 ]
 
 ToolCallConstraint: TypeAlias = Union[
-    Tuple[Literal["structural_tag"], StructuralTagResponseFormat],
+    Tuple[Literal["structural_tag"], Union[StructuralTagResponseFormat, str]],
     Tuple[Literal["json_schema"], Any],  # json_schema can be dict/str/None
     Tuple[Literal["ebnf"], str],
     Tuple[Literal["full_assistant_ebnf"], str],
@@ -992,6 +996,17 @@ class DocSplitOptions(BaseModel):
     max_page_tokens: Optional[int] = Field(default=None, ge=1)
 
 
+class WebSearchOptions(BaseModel):
+    """OpenAI Chat Completions ``web_search_options`` configuration."""
+
+    model_config = ConfigDict(extra="allow")
+
+    search_context_size: Optional[Literal["low", "medium", "high"]] = None
+    user_location: Optional[Dict[str, Any]] = None
+    allowed_domains: Optional[List[str]] = None
+    blocked_domains: Optional[List[str]] = None
+
+
 class ChatCompletionRequest(PDRoutingFields):
     _is_anthropic_messages: bool = PrivateAttr(default=False)
     _response_parser_prefix: str = PrivateAttr(default="")
@@ -1001,10 +1016,14 @@ class ChatCompletionRequest(PDRoutingFields):
     _response_parser_grammar_start: Optional[str] = PrivateAttr(default=None)
     _response_parser_json_response_format: bool = PrivateAttr(default=False)
     _response_parser_tool_grammar: bool = PrivateAttr(default=False)
+    _answer_or_tools_constrained: bool = PrivateAttr(default=False)
     _format_add_generation_prompt: Optional[bool] = PrivateAttr(default=None)
     _format_add_special_tokens: bool = PrivateAttr(default=False)
     _continuation_prefix: Optional[str] = PrivateAttr(default=None)
     _enable_thinking_from_effort: bool = PrivateAttr(default=False)
+    # Set once per request when web_search_options enables the built-in web
+    # tools; the chat handlers run the server-side tool loop off it.
+    _web_tools: Optional[WebToolSession] = PrivateAttr(default=None)
 
     # Ordered by official OpenAI API documentation
     # https://platform.openai.com/docs/api-reference/chat/create
@@ -1042,6 +1061,7 @@ class ChatCompletionRequest(PDRoutingFields):
     temperature: Optional[float] = Field(default=None, ge=0.0, allow_inf_nan=False)
     top_p: Optional[float] = None
     user: Optional[str] = None
+    web_search_options: Optional[WebSearchOptions] = None
     tools: Optional[List[Tool]] = Field(default=None, examples=[None])
     # Set by /v1/responses when the request has namespace tools: the chat template
     # renders these, while ``tools`` (flattened to ``<namespace>.<function>``) still
@@ -1126,6 +1146,7 @@ class ChatCompletionRequest(PDRoutingFields):
     stop_token_ids: Optional[List[int]] = None
     stop_regex: Optional[Union[str, List[str]]] = None
     no_stop_trim: bool = False
+    ignore_stop_in_reasoning: bool = False
     ignore_eos: bool = False
     continue_final_message: bool = False
     skip_special_tokens: bool = True
@@ -1197,7 +1218,11 @@ class ChatCompletionRequest(PDRoutingFields):
                 and messages[index]["role"].lower() in ("root", "system", "developer")
                 for index in message_tools_indices
             )
-            if values.get("tools") is None and not has_message_level_tools:
+            if (
+                values.get("tools") is None
+                and values.get("web_search_options") is None
+                and not has_message_level_tools
+            ):
                 values["tool_choice"] = "none"
             else:
                 values["tool_choice"] = "auto"
@@ -1289,6 +1314,28 @@ class ChatCompletionRequest(PDRoutingFields):
 
     @model_validator(mode="before")
     @classmethod
+    def map_deepseek_prefix_completion(cls, values):
+        # The DeepSeek API spells prefix completion as a final assistant message
+        # carrying `prefix: true`; SGLang spells it `continue_final_message`.
+        messages = values.get("messages")
+        if not isinstance(messages, list) or not messages:
+            return values
+        last = messages[-1]
+        if not isinstance(last, dict):
+            return values
+        role = last.get("role")
+        # Raw input: the role is lowercased only later, by `_normalize_role`.
+        if (
+            isinstance(role, str)
+            and role.lower() == "assistant"
+            and last.get("prefix") is True
+        ):
+            # An explicit prefix wins over continue_final_message=False.
+            values["continue_final_message"] = True
+        return values
+
+    @model_validator(mode="before")
+    @classmethod
     def set_json_schema(cls, values):
         response_format = values.get("response_format")
         if not response_format:
@@ -1351,6 +1398,7 @@ class ChatCompletionRequest(PDRoutingFields):
         model_generation_config: Dict[str, Any],
         tool_call_constraint: Optional[ToolCallConstraint] = None,
         renderer_handles_response_format: bool = False,
+        tool_call_constraint_covers_answer: bool = False,
     ) -> Dict[str, Any]:
         """
         Convert request to sampling parameters.
@@ -1389,6 +1437,7 @@ class ChatCompletionRequest(PDRoutingFields):
             "ebnf": self.ebnf,
             "n": self.n,
             "no_stop_trim": self.no_stop_trim,
+            "ignore_stop_in_reasoning": self.ignore_stop_in_reasoning,
             "ignore_eos": self.ignore_eos,
             "skip_special_tokens": self.skip_special_tokens,
             "logit_bias": self.logit_bias,
@@ -1416,6 +1465,8 @@ class ChatCompletionRequest(PDRoutingFields):
             and response_format
             and response_format.type in JSON_RESPONSE_FORMATS
         ):
+            response_format = None
+        if tool_call_constraint_covers_answer:
             response_format = None
 
         if response_format and response_format.type == "json_schema":
@@ -1458,7 +1509,9 @@ class ChatCompletionRequest(PDRoutingFields):
             constraint_type, constraint_value = tool_call_constraint
             if constraint_type == "structural_tag":
                 sampling_params[constraint_type] = convert_json_schema_to_str(
-                    constraint_value.model_dump(by_alias=True)
+                    constraint_value
+                    if isinstance(constraint_value, str)
+                    else constraint_value.model_dump(by_alias=True)
                 )
             elif constraint_type == "json_schema":
                 sampling_params[constraint_type] = convert_json_schema_to_str(
@@ -1478,12 +1531,15 @@ class ChatMessage(BaseModel):
     content: Optional[str] = None
     reasoning_content: Optional[str] = None
     tool_calls: Optional[List[ToolCall]] = Field(default=None, examples=[None])
+    annotations: Optional[List[Dict[str, Any]]] = None
 
     @model_serializer(mode="wrap")
     def _serialize(self, handler):
         data = handler(self)
         if self.tool_calls is None:
             data.pop("tool_calls", None)
+        if self.annotations is None:
+            data.pop("annotations", None)
         return data
 
 
@@ -2054,12 +2110,13 @@ class ResponseReasoningParam(BaseModel):
     )
 
 
-# Only ``function`` / ``web_search*`` / ``code_interpreter`` are wired to
-# execution paths; the rest pass validation so clients aren't rejected.
+# Only ``function`` / ``web_search*`` / ``web_fetch`` / ``code_interpreter`` are
+# wired to execution paths; the rest pass validation so clients aren't rejected.
 RESPONSE_TOOL_TYPES = Literal[
     "function",
     "web_search",
     "web_search_preview",
+    "web_fetch",
     "code_interpreter",
     "file_search",
     "image_generation",
@@ -2167,6 +2224,7 @@ class ResponsesRequest(PDRoutingFields):
     _response_parser_grammar_start: Optional[str] = PrivateAttr(default=None)
     _response_parser_json_response_format: bool = PrivateAttr(default=False)
     _response_parser_tool_grammar: bool = PrivateAttr(default=False)
+    _answer_or_tools_constrained: bool = PrivateAttr(default=False)
     _enable_thinking_from_effort: bool = PrivateAttr(default=False)
     _inline_reasoning_open: bool = PrivateAttr(default=False)
 
@@ -2388,6 +2446,7 @@ class ResponsesRequest(PDRoutingFields):
         default_params: Optional[Dict] = None,
         stop: Optional[Union[str, List[str]]] = None,
         tool_call_constraint: Optional[ToolCallConstraint] = None,
+        tool_call_constraint_covers_answer: bool = False,
     ) -> Dict[str, Any]:
         """Convert to sampling parameters for generation.
 
@@ -2440,7 +2499,7 @@ class ResponsesRequest(PDRoutingFields):
                 params[key] = value
 
         json_schema = self._json_schema_from_text_format(self.text)
-        if json_schema is not None:
+        if json_schema is not None and not tool_call_constraint_covers_answer:
             params["json_schema"] = json_schema
             _set_answer_allows_tools(params, self.tools, self.tool_choice)
 
@@ -2695,6 +2754,7 @@ class MessageProcessingResult:
     modalities: List[str]
     stop: List[str]
     tool_call_constraint: Optional[ToolCallConstraint] = None
+    tool_call_constraint_covers_answer: bool = False
     skip_special_tokens: bool = True
     require_reasoning: bool = False
     reasoning_end_token_ids: Optional[List[int]] = None

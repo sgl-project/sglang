@@ -618,6 +618,21 @@ def long_kv_verify_splits(context_len, base_splits):
 REL_VERIFY_MAX_EXTEND = 16
 
 
+def _verify_launch(window, batch, kv_heads, gfx950):
+    """Launch shape of rel_verify_attention: (splits, block_n, split kernel kwargs,
+    combine kernel kwargs)."""
+    # Swept on MI350X (8-token verify, 8k-128k prefixes): long full-attention
+    # prefixes at small batch want more splits and wider key tiles.
+    small = window < 0 and batch * kv_heads <= 4
+    # gfx950: 16x16 MFMA in the split kernel, 2-warp combine, and 16 splits on window
+    # layers (a window lists at most its window's keys, so 32 splits half-fill).
+    tuned = gfx950 and not small
+    splits = 128 if small else (16 if tuned and window >= 0 else 32)
+    split_kw = {"matrix_instr_nonkdim": 16} if tuned else {}
+    combine_kw = {"num_warps": 2} if tuned else {}
+    return splits, 64 if small else 32, split_kw, combine_kw
+
+
 def rel_verify_attention(
     q,
     k_ext,
@@ -655,18 +670,12 @@ def rel_verify_attention(
     lp = triton.next_power_of_2(max_extend_len)
     bm = max(16, triton.next_power_of_2(group * lp))
     batch = qo_indptr.shape[0] - 1
-    # Swept on MI350X (8-token verify, 8k-128k prefixes): long full-attention
-    # prefixes at small batch want more splits and wider key tiles.
-    small = window < 0 and batch * kv_heads <= 4
-    # gfx950: 16x16 MFMA in the split kernel, 2-warp combine, and 16 splits on window
-    # layers (a window lists at most its window's keys, so 32 splits half-fill).
-    tuned = is_gfx95_supported() and not small
-    splits = 128 if small else (16 if tuned and window >= 0 else 32)
-    split_kw = {"matrix_instr_nonkdim": 16} if tuned else {}
-    combine_kw = {"num_warps": 2} if tuned else {}
-    block_n = 64 if small else 32
+    splits, block_n, split_kw, combine_kw = _verify_launch(
+        window, batch, kv_heads, is_gfx95_supported()
+    )
     t2_kw, t2_combine_kw = {}, {}
-    if tuned and window < 0 and envs.SGLANG_OPT_INKLING2_ROCM_VERIFY_LONG_KV.get():
+    # The long-KV split runs on gfx950's tuned launch, the one with split kernel options.
+    if split_kw and window < 0 and envs.SGLANG_OPT_INKLING2_ROCM_VERIFY_LONG_KV.get():
         # Each request picks its split count from the live KV length within
         # this fixed graph grid, sized for the longest prefix the server admits.
         base_splits = splits
