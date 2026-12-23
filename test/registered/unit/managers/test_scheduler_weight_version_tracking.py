@@ -405,7 +405,7 @@ class TestWeightUpdateSession(_WeightUpdaterManagerTestBase):
         self.assertTrue(output.success)
         for runner in (target, draft):
             runner.weight_updater.end_weight_update.assert_called_once_with(
-                run_post_load=True
+                run_post_load=True, load_error=None
             )
         self.assertIsNone(manager._session)
 
@@ -428,13 +428,63 @@ class TestWeightUpdateSession(_WeightUpdaterManagerTestBase):
 
         with patch(
             "sglang.srt.managers.scheduler_components.weight_updater.control_request_all_gather_object",
-            return_value=[None, "target: only one half", "target: only one half"],
+            return_value=[
+                (None, None),
+                ("target: only one half", None),
+                ("target: only one half", None),
+            ],
         ):
             output = manager.end_weight_update(EndWeightUpdateReqInput())
 
         self.assertFalse(output.success)
         self.assertEqual(output.message, "target: only one half")
         self.assertIsNone(manager._session)
+
+    def test_a_failed_load_keeps_the_weights_invalid_through_end(self):
+        """A load that fails part-way leaves old and new weights mixed: end must not
+        report success or run the P2P post-load step over them."""
+        reason = "update_weights_from_distributed failed after it may have written parameters"
+        target = _runner((False, reason))
+        target.weight_updater.weights_invalid_reason.return_value = reason
+        manager = self._manager(target)
+
+        self.assertFalse(manager.update_weights_from_distributed(_request()).success)
+        output = manager.end_weight_update(EndWeightUpdateReqInput())
+
+        self.assertFalse(output.success)
+        self.assertIn(reason, output.message)
+        target.weight_updater.end_weight_update.assert_called_once_with(
+            run_post_load=False, load_error=reason
+        )
+        self.assertEqual(self.recorded, [])
+
+    def test_a_rejection_before_any_write_is_not_a_failed_load(self):
+        """A runner that refuses the load up front leaves its weights valid."""
+        target = _runner((False, "derived-weight cache is active"))
+        target.weight_updater.weights_invalid_reason.return_value = None
+        manager = self._manager(target)
+
+        manager.update_weights_from_tensor(_request())
+
+        self.assertIsNone(manager._session.load_error)
+
+    def test_a_failed_load_on_another_rank_invalidates_this_ranks_weights(self):
+        """This rank loaded its part of an update the group did not complete."""
+        target, draft = _runner(), _runner()
+        manager = self._manager(target, draft)
+        reason = (
+            "update_weights_from_tensor failed after it may have written parameters"
+        )
+
+        with patch(
+            "sglang.srt.managers.scheduler_components.weight_updater.control_request_all_gather_object",
+            return_value=[(None, None), (f"target: {reason}", reason)],
+        ):
+            output = manager.end_weight_update(EndWeightUpdateReqInput())
+
+        self.assertFalse(output.success)
+        for runner in (target, draft):
+            runner.weight_updater.mark_weights_invalid.assert_called_once_with(reason)
 
     def test_session_selector_confines_begin_and_end_to_selected_runners(self):
         """end finalizing a runner begin never restored would repack unrestored weights."""
@@ -525,7 +575,7 @@ class TestPluginWeightUpdate(_WeightUpdaterManagerTestBase):
                 manager.end_weight_update(EndWeightUpdateReqInput())
 
                 target.weight_updater.end_weight_update.assert_called_once_with(
-                    run_post_load=run_post_load
+                    run_post_load=run_post_load, load_error=None
                 )
 
     def test_a_failed_receive_loads_nothing_on_its_rank_and_keeps_the_cache_and_version(
