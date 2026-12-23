@@ -14,7 +14,8 @@ export const config = {
       id: "strategy",
       title: "Strategy",
       options: [
-        { id: "low-latency", label: "Low Latency", subtitle: "MTP 5/1/6" },
+        { id: "low-latency", label: "Low Latency", subtitle: "MTP 5/1/6", showWhen: (s) => s.hw !== "mi355x" },
+        { id: "low-latency", label: "Low Latency", subtitle: "MTP 3/1/4", showWhen: (s) => s.hw === "mi355x" },
         {
           id: "high-throughput",
           label: "High Throughput",
@@ -62,7 +63,7 @@ export const config = {
       s.kvDsaPair === pairing &&
       s.mmTransport === "auto" &&
       s.hicache === "off" &&
-      s.bcg === "off"
+      s.bcg === (s.hw === "mi355x" && s.strategy === "low-latency" ? "mi355x-on" : "off")
     );
   },
 
@@ -155,11 +156,25 @@ export const config = {
       showWhen: (s) => !["a3", "a5"].includes(s.hw),
       title: "Breakable CUDA Graph",
       default: "off",
+      // The MI355X Low Latency cells carry the breakable flags, so that selection
+      // gets its own pair: On keeps them and comes first, so it is the default there.
       options: [
-        { id: "off", label: "Off" },
+        {
+          id: "mi355x-on",
+          label: "On",
+          showWhen: (s) => s.hw === "mi355x" && s.strategy === "low-latency",
+        },
+        {
+          id: "mi355x-off",
+          label: "Off",
+          showWhen: (s) => s.hw === "mi355x" && s.strategy === "low-latency",
+          stripPrefixes: ["--cuda-graph-backend-prefill", "--cuda-graph-max-bs-prefill"],
+        },
+        { id: "off", label: "Off", showWhen: (s) => !(s.hw === "mi355x" && s.strategy === "low-latency") },
         {
           id: "on",
           label: "On",
+          showWhen: (s) => !(s.hw === "mi355x" && s.strategy === "low-latency"),
           disabled: (s) => s.hw === "tpu7x",
           disableReason: "The breakable prefill CUDA graph path is not qualified on TPU.",
           flags: (s) => s.hw === "mi355x"
@@ -211,13 +226,15 @@ export const config = {
           subtitle: "Host memory",
           disabled: (s) => s.hw === "tpu7x",
           disableReason: "HiCache is not qualified for GLM-5.3-Flash on TPU7x.",
+          // The AMD monokernel refuses HiCache at startup.
+          stripPrefixes: ["--enable-amd-monokernel"],
           flags: (s) => s.hw === "mi355x"
             ? ["--enable-hierarchical-cache", "--hicache-size 216",
               "--hicache-write-policy write_back", "--hicache-io-backend kernel",
               "--hicache-mem-layout page_first"]
             : ["--enable-hierarchical-cache", "--hicache-size 32"],
           hints: (s) => s.hw === "mi355x"
-            ? ["About 864 GB of host memory for TP4; the measured MI355X AgentX c64 recipe."]
+            ? ["About 864 GB of host memory for TP4. The monokernel is off because it does not support HiCache. The measured concurrency-64 command is in the MI355X deployment section."]
             : ["32 GB host tier; the default ratio can demand more host RAM than the node has free."],
         },
         {
@@ -226,6 +243,8 @@ export const config = {
           subtitle: "Mooncake",
           disabled: (s) => s.hw === "tpu7x",
           disableReason: "HiCache is not qualified for GLM-5.3-Flash on TPU7x.",
+          // The AMD monokernel refuses HiCache at startup.
+          stripPrefixes: ["--enable-amd-monokernel"],
           flags: ["--enable-hierarchical-cache", "--hicache-size 32", "--hicache-storage-backend mooncake"],
           env: ["SGLANG_HICACHE_MOONCAKE_CONFIG_PATH={{MOONCAKE_CONFIG}}"],
           hints: ["Start Mooncake and place the configuration file on every serving node."],
@@ -439,9 +458,9 @@ sgl-eval run gsm8k \\
       modes: [
         { id: "off", label: "Off" },
         { id: "prefill", label: "Prefill",
-          stripFlags: ["--attn-cp-size", "--enable-prefill-cp", "--cp-strategy"] },
+          stripFlags: ["--attn-cp-size", "--enable-prefill-cp", "--cp-strategy", "--enable-amd-monokernel"] },
         { id: "decode", label: "Decode",
-          stripFlags: ["--attn-cp-size", "--enable-prefill-cp", "--cp-strategy"] },
+          stripFlags: ["--attn-cp-size", "--enable-prefill-cp", "--cp-strategy", "--enable-amd-monokernel"] },
       ],
       transferBackends: [{ id: "mooncake", label: "Mooncake" }],
       notes: [{ mode: ["prefill", "decode"], when: { hw: ["tpu7x"] },
