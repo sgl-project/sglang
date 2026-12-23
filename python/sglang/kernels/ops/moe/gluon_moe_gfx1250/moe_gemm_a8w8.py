@@ -327,7 +327,7 @@ def moe_gemm_a8w8(
     out_dtype: torch.dtype = torch.bfloat16,
     config: Optional[tuple] = None,
 ) -> torch.Tensor:
-    """Expert-sorted FP8 MoE GEMM.
+    """Expert-sorted FP8 MoE GEMM, gfx1250 only (per-tensor scales, top-k routing).
 
     ``x`` is ``[num_tokens, K]`` FP8 when ``gather_indx`` is given (rows are
     gathered by ``gather_indx // n_expts_act``), otherwise ``[n_rows, K]`` FP8
