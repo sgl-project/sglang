@@ -1,7 +1,9 @@
 import ast
+import io
 import json
 import logging
 import re
+import tokenize
 from typing import List
 
 from sglang.srt.entrypoints.openai.protocol import Tool
@@ -15,6 +17,41 @@ from sglang.srt.function_call.core_types import (
 from sglang.srt.function_call.utils import safe_ast_parse
 
 logger = logging.getLogger(__name__)
+
+_NAME = r"[a-zA-Z]\w*(?:[-.]\w+)*"
+_PUNCTUATED_NAME = re.compile(r"[a-zA-Z]\w*(?:[-.]\w+)+(?=\(|=(?!=))")
+
+
+def _mask_names(text: str) -> tuple[str, dict[str, str]]:
+    """Keep tool and keyword names like docs.search and max-len out of the Python grammar."""
+    if not re.search(r"[-.]\w+[=(]", text):
+        return text, {}
+
+    # Only consider name tokens at call or keyword boundaries. In particular,
+    # a quoted argument can itself contain text like ", max-len=3".
+    names = {}
+    line_starts = [0] + [m.end() for m in re.finditer("\n", text)]
+    parts = []
+    pos = 0
+    previous = None
+    for token in tokenize.generate_tokens(io.StringIO(text).readline):
+        if token.type == tokenize.NL:
+            continue
+        if token.type == tokenize.NAME and previous in ("[", "(", ","):
+            line, col = token.start
+            match = _PUNCTUATED_NAME.match(token.line, col)
+            if match:
+                alias = f"__tool_name_{len(names)}"
+                while alias in text:
+                    alias += "_"
+                names[alias] = match.group()
+                offset = line_starts[line - 1]
+                parts.extend((text[pos : offset + col], alias))
+                pos = offset + match.end()
+        previous = token.string
+
+    parts.append(text[pos:])
+    return "".join(parts), names
 
 
 class PythonicDetector(BaseFormatDetector):
@@ -35,7 +72,8 @@ class PythonicDetector(BaseFormatDetector):
     def __init__(self):
         super().__init__()
         self.tool_call_regex = re.compile(
-            r"\[([a-zA-Z]+\w*\(([a-zA-Z]+\w*=.*,\s*)*([a-zA-Z]+\w*=.*\s)?\),\s*)*([a-zA-Z]+\w*\(([a-zA-Z]+\w*=.*,\s*)*([a-zA-Z]+\w*=.*\s*)?\)\s*)+\]",
+            rf"\[({_NAME}\(({_NAME}=.*,\s*)*({_NAME}=.*\s)?\),\s*)*"
+            rf"({_NAME}\(({_NAME}=.*,\s*)*({_NAME}=.*\s*)?\)\s*)+\]",
             re.DOTALL,
         )
 
@@ -73,7 +111,8 @@ class PythonicDetector(BaseFormatDetector):
         normal_text = normal_text_before + normal_text_after
 
         try:
-            module = safe_ast_parse(tool_call_text)
+            masked, names = _mask_names(tool_call_text)
+            module = safe_ast_parse(masked)
             parsed = getattr(module.body[0], "value", None)
             if not (
                 isinstance(parsed, ast.List)
@@ -86,7 +125,7 @@ class PythonicDetector(BaseFormatDetector):
             for call_index, call in enumerate(parsed.elts):
                 if not isinstance(call.func, ast.Name):
                     continue
-                function_name = call.func.id
+                function_name = names.get(call.func.id, call.func.id)
                 # Validate that the function exists in the tools
                 if function_name not in tool_indices:
                     logger.warning(
@@ -101,9 +140,8 @@ class PythonicDetector(BaseFormatDetector):
                 try:
                     arguments = {}
                     for keyword in call.keywords:
-                        arguments[keyword.arg] = self._get_parameter_value(
-                            keyword.value
-                        )
+                        key = names.get(keyword.arg, keyword.arg)
+                        arguments[key] = self._get_parameter_value(keyword.value)
                     # allow_nan=False: a non-finite float (e.g. the literal
                     # 1e999 overflowing to inf) would otherwise serialize as
                     # Infinity, which is not valid JSON for downstream clients.
@@ -121,6 +159,9 @@ class PythonicDetector(BaseFormatDetector):
                     )
                 )
 
+            if names and not calls:
+                # An unregistered dotted expression can also be ordinary prose.
+                return StreamingParseResult(normal_text=text, calls=[])
             return StreamingParseResult(normal_text=normal_text, calls=calls)
         except Exception:
             logger.exception("Error in pythonic tool call parsing.")

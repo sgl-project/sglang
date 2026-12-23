@@ -608,6 +608,53 @@ class TestPythonicDetector(unittest.TestCase):
         self.assertTrue(self.detector.has_tool_call('[get_weather(location="Tokyo")]'))
         self.assertFalse(self.detector.has_tool_call("plain text only"))
 
+    def test_non_identifier_names_in_both_parsing_modes(self):
+        for name in ("resolve-library-id", "docs.lookup", "docs.get-page"):
+            with self.subTest(name=name):
+                tools = [function_tool(name=name)]
+                parser = FunctionCallParser(tools, "pythonic")
+                text = f"[{name}(library='a-b.c', max-len=3)]"
+                self.assertTrue(parser.has_tool_call(text))
+                normal, calls = parser.parse_non_stream(text)
+                self.assertEqual(normal, "")
+                self.assertEqual([c.name for c in calls], [name])
+                expected = {"library": "a-b.c", "max-len": 3}
+                self.assertEqual(json.loads(calls[0].parameters), expected)
+
+                streamed = []
+                for char in text:
+                    content, delta = parser.parse_stream_chunk(char)
+                    self.assertEqual(content, "")
+                    streamed.extend(delta)
+                self.assertEqual([c.name for c in streamed], [name])
+                self.assertEqual(json.loads(streamed[0].parameters), expected)
+
+    def test_punctuated_names_do_not_rewrite_strings_or_siblings(self):
+        tools = [function_tool(name=n) for n in ("get-weather", "get_weather")]
+        text = (
+            "[get-weather(city='a, max-len=3, get-weather()'), get_weather(city='b')]"
+        )
+        result = self.detector.detect_and_parse(text, tools)
+        self.assertEqual([c.name for c in result.calls], ["get-weather", "get_weather"])
+        self.assertEqual(
+            json.loads(result.calls[0].parameters),
+            {"city": "a, max-len=3, get-weather()"},
+        )
+
+    def test_punctuated_keyword_on_plain_tool(self):
+        text = "[search(query='a-b', max-len=5)]"
+        result = self.detector.detect_and_parse(text, self.tools)
+        self.assertEqual([c.name for c in result.calls], ["search"])
+        self.assertEqual(
+            json.loads(result.calls[0].parameters), {"query": "a-b", "max-len": 5}
+        )
+
+    def test_unregistered_dotted_expression_remains_text(self):
+        text = "Example: [docs.lookup()]"
+        result = self.detector.detect_and_parse(text, self.tools)
+        self.assertEqual(result.calls, [])
+        self.assertEqual(result.normal_text, text)
+
     def test_invalid_escape_sequence_still_parses(self):
         """An invalid Python escape (e.g. "\\d+") must not drop the tool call.
 
