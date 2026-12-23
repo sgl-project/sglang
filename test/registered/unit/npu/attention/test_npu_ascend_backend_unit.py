@@ -1528,5 +1528,116 @@ class TestPrepareDsaCpMetadata(CustomTestCase):
         self.assertEqual(fm.actual_seq_lengths_kv.tolist(), [1, 3])
 
 
+class TestForwardDecodeGraphHybridSwa(CustomTestCase):
+    def _backend(self, **overrides):
+        attrs = dict(
+            graph_mode=True,
+            enable_torch_compile=False,
+            dense_mla_dcp_target=False,
+            use_mla=False,
+            use_quant_flash_attn=False,
+            is_hybrid_swa=True,
+            use_fia=True,
+            page_size=16,
+            fia_mask=torch.zeros(4, 4, dtype=torch.bool),
+        )
+        attrs.update(overrides)
+        backend = _bare(**attrs)
+        pool = MagicMock()
+        pool.get_key_buffer.return_value = torch.zeros(2, 16, 1, 8)
+        pool.get_value_buffer.return_value = torch.zeros(2, 16, 1, 8)
+        backend.token_to_kv_pool = pool
+        backend.forward_metadata = _meta(
+            block_tables=torch.zeros(2, 4, dtype=torch.int32),
+            block_tables_swa=torch.ones(2, 4, dtype=torch.int32),
+            seq_lens_cpu_int=None,
+            seq_lens_cpu_list=[10, 600],
+        )
+        return backend
+
+    def _layer(self, sliding_window_size: int) -> Any:
+        return SimpleNamespace(
+            layer_id=0,
+            tp_q_head_num=2,
+            tp_k_head_num=1,
+            tp_v_head_num=1,
+            qk_head_dim=8,
+            v_head_dim=8,
+            scaling=0.25,
+            sliding_window_size=sliding_window_size,
+        )
+
+    def _run_decode(self, backend, sliding_window_size: int, sinks=None):
+        q = torch.zeros(2, 2, 8)
+        k = torch.zeros(2, 1, 8)
+        v = torch.zeros(2, 1, 8)
+        out = torch.zeros(2, 2, 8)
+        with patch.object(
+            ab, "fused_infer_attention_score_v2", return_value=(out, None)
+        ) as kernel:
+            result = backend.forward_decode(
+                q,
+                k,
+                v,
+                self._layer(sliding_window_size=sliding_window_size),
+                SimpleNamespace(),
+                save_kv_cache=False,
+                sinks=sinks,
+            )
+        kernel.assert_called_once()
+        _, kwargs = kernel.call_args
+        return result, kwargs
+
+    def test_swa_layer_uses_zero_next_tokens(self):
+        for window in (128, 512):
+            with self.subTest(sliding_window_size=window):
+                backend = self._backend()
+                result, kwargs = self._run_decode(backend, sliding_window_size=window)
+                self.assertEqual(result.shape, (2, 16))
+                self.assertEqual(kwargs["input_layout"], "TND")
+                self.assertEqual(kwargs["sparse_mode"], 4)
+                self.assertEqual(kwargs["pre_tokens"], window)
+                self.assertEqual(kwargs["next_tokens"], 0)
+                self.assertIs(
+                    kwargs["block_table"], backend.forward_metadata.block_tables_swa
+                )
+                self.assertEqual(kwargs["atten_mask"].dtype, torch.int8)
+                self.assertEqual(kwargs["actual_seq_qlen"], [1, 2])
+                self.assertEqual(kwargs["actual_seq_kvlen"], [10, 600])
+
+    def test_full_attention_layer_uses_full_window_next_tokens(self):
+        backend = self._backend()
+        result, kwargs = self._run_decode(backend, sliding_window_size=-1)
+        self.assertEqual(result.shape, (2, 16))
+        self.assertEqual(kwargs["input_layout"], "TND")
+        self.assertEqual(kwargs["sparse_mode"], 3)
+        self.assertEqual(kwargs["pre_tokens"], ab.FULL_ATTENTION_WINDOW)
+        self.assertEqual(kwargs["next_tokens"], ab.FULL_ATTENTION_WINDOW)
+        self.assertIs(kwargs["block_table"], backend.forward_metadata.block_tables)
+        self.assertEqual(kwargs["atten_mask"].dtype, torch.int8)
+        self.assertEqual(kwargs["actual_seq_qlen"], [1, 2])
+        self.assertEqual(kwargs["actual_seq_kvlen"], [10, 600])
+
+    def test_sinks_path_respects_swa_next_tokens(self):
+        sinks = torch.zeros(2)
+        for window, expected_sparse, expected_pre, expected_next in (
+            (128, 4, 128, 0),
+            (-1, 3, ab.FULL_ATTENTION_WINDOW, ab.FULL_ATTENTION_WINDOW),
+        ):
+            with self.subTest(sliding_window_size=window):
+                backend = self._backend(is_hybrid_swa=False)
+                result, kwargs = self._run_decode(
+                    backend, sliding_window_size=window, sinks=sinks
+                )
+                self.assertEqual(result.shape, (2, 16))
+                self.assertEqual(kwargs["sparse_mode"], expected_sparse)
+                self.assertEqual(kwargs["pre_tokens"], expected_pre)
+                self.assertEqual(kwargs["next_tokens"], expected_next)
+                self.assertIs(
+                    kwargs["block_table"], backend.forward_metadata.block_tables
+                )
+                self.assertIs(kwargs["learnable_sink"], sinks)
+
+
 if __name__ == "__main__":
     unittest.main()
