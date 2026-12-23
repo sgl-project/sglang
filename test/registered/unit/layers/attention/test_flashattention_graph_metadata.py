@@ -156,6 +156,58 @@ class TestFlashAttentionDraftWidth(CustomTestCase):
             encoder_lens=None,
         )
 
+    def test_dllm_graph_keeps_query_blocks_and_refreshes_prefixes(self):
+        backend = self._make_backend(
+            algorithm=SpeculativeAlgorithm.NONE,
+            is_draft_worker=False,
+            sample_from_anchor=False,
+            fa_impl_ver=3,
+        )
+        backend.runner_ids.reads_are_translated = False
+        backend.supports_dllm_extend = True
+        backend.init_cuda_graph_state(max_bs=2, max_num_tokens=8)
+        batch = self._make_forward_batch(actual_query_width=4)
+        batch.forward_mode = ForwardMode.DLLM_EXTEND
+        batch.spec_info = None
+        batch.positions = torch.arange(8)
+        batch.extend_seq_lens_cpu = [4, 4]
+        batch.extend_seq_lens = torch.tensor([4, 4])
+        batch.extend_prefix_lens_cpu = [0, 4]
+        batch.seq_lens = batch.seq_lens_cpu = torch.tensor([4, 8])
+        with patch.object(
+            flashattention_module, "is_cp_sharded_padded", return_value=False
+        ):
+            backend.init_forward_metadata(batch)
+        eager = backend.forward_metadata
+        self.assertEqual(eager.cu_seqlens_q.tolist(), [0, 4, 8])
+        self.assertEqual(eager.cu_seqlens_k.tolist(), [0, 4, 12])
+
+        def fill(
+            lengths, offsets, pages, table, rows, _, seq_lens, delta, *args, **kwargs
+        ):
+            self.assertEqual(seq_lens.data_ptr(), batch.seq_lens.data_ptr())
+            self.assertEqual(delta, 0)
+            lengths.copy_(seq_lens + delta)
+            offsets[1:].copy_(lengths.cumsum(0))
+            pages.copy_(table[rows])
+
+        with patch.object(flashattention_module, "normal_decode_set_metadata", fill):
+            backend.init_forward_metadata_out_graph(batch, in_capture=True)
+            captured = backend.forward_metadata
+            self.assertEqual(captured.max_seq_len_q, 4)
+            torch.testing.assert_close(captured.cu_seqlens_q, eager.cu_seqlens_q)
+            batch.seq_lens_cpu = None
+            batch.seq_lens = torch.tensor([12, 4])
+            backend.req_to_token[2, 0] = 37
+            backend.init_forward_metadata_out_graph(batch, in_capture=False)
+            self.assertIs(backend.forward_metadata, captured)
+            batch.positions = torch.arange(4)
+            backend.init_forward_metadata_out_graph(batch, in_capture=True)
+            self.assertEqual(backend.forward_metadata.cu_seqlens_q.tolist(), [0, 2, 4])
+        self.assertEqual(captured.cu_seqlens_k.tolist(), [0, 12, 16])
+        self.assertEqual(captured.page_table[1, 0].item(), 37)
+        self.assertEqual(captured.cu_seqlens_q.tolist(), [0, 4, 8])
+
     def test_fa3_and_fa4_use_draft_query_width_contract(self):
         cases = (
             ("DSpark draft, no anchor", SpeculativeAlgorithm.DSPARK, True, False, 8, 8),
