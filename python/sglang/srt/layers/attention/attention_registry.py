@@ -168,8 +168,53 @@ def _create_linear_attention_backend(runner, fallback):
     return backend
 
 
+def _check_flashinfer_mla_dcp_target_verify(runner):
+    """Reject FlashInfer MLA target verify under decode context parallelism.
+
+    FlashInfer MLA plans target verify with the local head count and returns
+    no LSE, but under DCP verify gathers the whole DCP group's heads and
+    merges partial outputs across ranks, so the combination crashes on the
+    first verify forward. Reject it at startup, like FA3 and trtllm_mla do,
+    but only when FlashInfer is the backend speculative_attention_mode
+    selects for target verify: a hybrid setup that verifies on another
+    backend (e.g. cutedsl_mla) and uses FlashInfer only for the other side
+    is unaffected. Draft runners never run target verify.
+    """
+    if (
+        not runner.use_mla_backend
+        or runner.is_draft_worker
+        or not get_parallel().dcp_enabled
+        or get_spec().speculative_algorithm is None
+    ):
+        return
+    # The runner's stamped pair carries the resolved default (flashinfer on
+    # SM100 MLA) even when no backend flag was passed; fall back to the
+    # configured pair for runners built without stamping.
+    prefill_backend = getattr(runner, "prefill_attention_backend_str", None)
+    decode_backend = getattr(runner, "decode_attention_backend_str", None)
+    if prefill_backend is None or decode_backend is None:
+        prefill_backend, decode_backend = attention_backends_of(
+            resolved_view(runner.server_args)
+        )
+    verify_backend = (
+        decode_backend
+        if get_spec().speculative_attention_mode == "decode"
+        else prefill_backend
+    )
+    if verify_backend == "flashinfer":
+        raise ValueError(
+            "FlashInfer MLA does not support decode context parallelism "
+            "with speculative decoding: its target-verify path plans "
+            "the local head count and returns no LSE for the cross-rank "
+            "merge. Use a backend that supports DCP target verify "
+            "(cutedsl_mla) for the side that verifies, or disable "
+            "--dcp-size / speculative decoding."
+        )
+
+
 @register_attention_backend("flashinfer")
 def create_flashinfer_backend(runner):
+    _check_flashinfer_mla_dcp_target_verify(runner)
     if not runner.use_mla_backend:
         from sglang.srt.beam_search.shared_context_backend import (
             flashinfer_backend_cls,
