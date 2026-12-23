@@ -101,7 +101,6 @@ SGLang supports various environment variables that can be used to configure its 
 | `SGLANG_FLASHINFER_WORKSPACE_SIZE` | FlashInfer workspace size in bytes (default ≈ 384 MiB). | `402653184` |
 | `SGLANG_EAGER_INPUT_NO_COPY` | In eager forward, wrap the ForwardBatch's own tensors instead of copying them into the CUDA graph buffer registry (skips a per-iter device-to-device copy). | `false` |
 | `SGLANG_DEEPGEMM_SANITY_CHECK` | Run extra sanity checks on DeepGEMM kernels. | `false` |
-| `SGLANG_DEEPGEMM_PDL` | Enable Programmatic Dependent Launch (PDL) for DeepGEMM kernels. | `true` |
 | `SGLANG_PP_PARALLEL_DEEPGEMM_WARMUP` | Run DeepGEMM warmup in parallel across pipeline-parallel ranks. | `false` |
 | `SGLANG_DISABLE_STATIC_WATERFILL` | Force dynamic Waterfill with runtime EP all-reduce instead of the default static local-batch path. | `false` |
 | `SGLANG_NIXL_EP_BF16_DISPATCH` | Use BF16 for NIXL-EP dispatch. | `false` |
