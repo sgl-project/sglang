@@ -28,16 +28,15 @@ from typing import (
     Collection,
     Mapping,
     Optional,
+    Protocol,
     Sequence,
+    cast,
+    runtime_checkable,
 )
 
 import msgspec
 import torch
 
-from sglang.kernels.plugin_kernels.megakernel.nvidia import (
-    NvidiaMegakernelSpec,
-    NvidiaRequirements,
-)
 from sglang.kernels.plugin_kernels.megakernel.spec import (
     ENTRIES,
     GRAPH_VARIANT_RUNNERS,
@@ -1141,25 +1140,37 @@ def plugin_reasons() -> list[str]:
     return []
 
 
+@runtime_checkable
+class _CudaOptions(Protocol):
+    """Extra fields the CUDA binding reads from a provider's own spec."""
+
+    binding: str
+    prefill_graph: bool
+    tensor_verify_binding_kind: int
+    tensor_verify_build: Callable[[Any, float], BuiltMegakernel] | None
+
+
+@runtime_checkable
+class _GridRequirements(Protocol):
+    resident_blocks: int
+
+
 def _nvidia_spec(
     spec: MegakernelSpec | None, reason: str
-) -> tuple[NvidiaMegakernelSpec | None, str]:
-    """Validate the concrete binding contract at both launch and worker lookup."""
+) -> tuple[MegakernelSpec | None, str]:
+    """Check the binding's inputs before launch or worker rank agreement."""
     if spec is None:
         return None, reason
-    if not isinstance(spec, NvidiaMegakernelSpec) or not isinstance(
-        spec.requires, NvidiaRequirements
-    ):
-        return (
-            None,
-            "the NVIDIA binding requires NvidiaMegakernelSpec and NvidiaRequirements",
-        )
+    if not isinstance(spec, _CudaOptions):
+        return None, f"{spec.name} lacks CUDA binding, prefill or tensor verify options"
+    if not isinstance(spec.requires, _GridRequirements):
+        return None, f"{spec.name} lacks requires.resident_blocks for the CUDA binding"
     return spec, ""
 
 
 def megakernel_disable_reasons(
     *, cfg: Any, hf_config: Any, isa: Optional[str]
-) -> tuple[Optional[NvidiaMegakernelSpec], list[str]]:
+) -> tuple[Optional[MegakernelSpec], list[str]]:
     """The spec for this model and every reason it cannot serve this configuration."""
     if isa is None:
         return None, ["no GPU is visible"]
@@ -1341,7 +1352,8 @@ def install_megakernel(
     # Argument resolution checks the target against launch settings. Installation
     # checks the selected provider against this worker and its loaded model.
     tokens = _tokens_per_request()
-    tensor_verify = tokens > 1 and spec.tensor_verify_build is not None
+    options = cast(_CudaOptions, spec)
+    tensor_verify = tokens > 1 and options.tensor_verify_build is not None
     reasons = _requirement_reasons(spec=spec, hf_config=hf_config)
     # The draft's own forward serves a draft spec this server or GPU does not meet; all
     # ranks decline together, skipping the collectives below.
@@ -1361,7 +1373,7 @@ def install_megakernel(
         reasons += _model_disable_reasons(spec=spec, model=model, hf_config=hf_config)
     _refuse(_gather_reasons(reasons))
 
-    binding = _binding_class(hf_config.architectures, kind=spec.binding)(
+    binding = _binding_class(hf_config.architectures, kind=options.binding)(
         model=model, role="draft" if is_draft else "target"
     )
     context = BuildContext(
@@ -1370,16 +1382,16 @@ def install_megakernel(
         ),
         tokens_per_request=tokens,
         deadline_s=deadline_s(get_device().watchdog_timeout),
-        binding=None if tokens > 1 and spec.tensor_verify_binding_kind else binding,
+        binding=None if tokens > 1 and options.tensor_verify_binding_kind else binding,
     )
     start, free_before = time.perf_counter(), torch.cuda.mem_get_info()[0]
     tensor_entry = None
     if tensor_verify:
-        tensor_entry = _tensor_entry(spec.tensor_verify_binding_kind, binding)
+        tensor_entry = _tensor_entry(options.tensor_verify_binding_kind, binding)
         weights = tensor_entry.weights_view(
             int(get_model().context_length), query_width=tokens
         )
-        built = spec.tensor_verify_build(weights, float(context.deadline_s))
+        built = options.tensor_verify_build(weights, float(context.deadline_s))
     else:
         built = spec.build(model, hf_config, context)
     if tensor_entry is None and _decode_entry_kind(built):
@@ -1442,7 +1454,7 @@ def install_megakernel(
         tensor_entry=tensor_entry,
     )
     model.forward = dispatch.wrapped()
-    if spec.prefill_graph:
+    if options.prefill_graph:
         _install_prefill_body(model, spec=spec, dispatch=dispatch)
     if _decode_graphs_enabled():
         capture_tail_hooks.append(_CaptureCheck(spec=spec, dispatch=dispatch))
@@ -1601,7 +1613,7 @@ def _offered_graph_variants(
     return {} if built is None or built.graph_variants is None else built.graph_variants
 
 
-# NvidiaMegakernelSpec.binding -> the binding SGLang builds for that spec.
+# Provider binding key -> the binding SGLang builds for that spec.
 BINDING_KINDS: Mapping[str, type] = MappingProxyType(
     {"default": MegakernelBinding, "eagle_hybrid": EagleBinding}
 )
@@ -1646,7 +1658,7 @@ def _find_spec_on_every_rank(
     hf_config: PretrainedConfig,
     is_draft: bool,
     launch_provider: tuple[str, str, int] | None = None,
-) -> Optional[NvidiaMegakernelSpec]:
+) -> Optional[MegakernelSpec]:
     """The spec every rank found; for a draft model, None when no rank has one
     registered; else raise on every rank."""
     archs = hf_config.architectures
@@ -1702,7 +1714,7 @@ def _find_spec_on_every_rank(
 
 
 def _requirement_reasons(
-    *, spec: NvidiaMegakernelSpec, hf_config: PretrainedConfig
+    *, spec: MegakernelSpec, hf_config: PretrainedConfig
 ) -> list[str]:
     """The spec's requirements this runner can check without the server arguments."""
     reasons = requirement_reasons(
@@ -1711,10 +1723,9 @@ def _requirement_reasons(
         tp_size=get_parallel().tp_size,
         graph=get_exec().graph.cuda_graph_config,
     )
-    if spec.binding and spec.binding not in BINDING_KINDS:
-        reasons.append(
-            f"binding {spec.binding!r} is not one of {sorted(BINDING_KINDS)}"
-        )
+    kind = cast(_CudaOptions, spec).binding
+    if kind and kind not in BINDING_KINDS:
+        reasons.append(f"binding {kind!r} is not one of {sorted(BINDING_KINDS)}")
     return reasons
 
 
@@ -1736,7 +1747,7 @@ def _layout_reasons() -> list[str]:
 
 
 def _model_disable_reasons(
-    *, spec: NvidiaMegakernelSpec, model: torch.nn.Module, hf_config: PretrainedConfig
+    *, spec: MegakernelSpec, model: torch.nn.Module, hf_config: PretrainedConfig
 ) -> list[str]:
     """This rank's reasons the loaded model cannot run the spec."""
     reasons = []
@@ -1747,14 +1758,12 @@ def _model_disable_reasons(
     return reasons + _residency_reasons(spec)
 
 
-def _residency_reasons(spec: NvidiaMegakernelSpec) -> list[str]:
+def _residency_reasons(spec: MegakernelSpec) -> list[str]:
     """This rank's GPU cannot keep the spec's persistent grids resident."""
     sms = torch.cuda.get_device_properties(get_device().gpu_id).multi_processor_count
-    if sms < spec.requires.resident_blocks:
-        return [
-            f"partitioned GPUs: {sms} SMs, the persistent grids need "
-            f"{spec.requires.resident_blocks}"
-        ]
+    required = cast(_GridRequirements, spec.requires).resident_blocks
+    if sms < required:
+        return [f"partitioned GPUs: {sms} SMs, the persistent grids need {required}"]
     return []
 
 
@@ -1842,7 +1851,7 @@ class _Dispatch:
 
 
 def _install_prefill_body(
-    model: torch.nn.Module, *, spec: NvidiaMegakernelSpec, dispatch: _Dispatch
+    model: torch.nn.Module, *, spec: MegakernelSpec, dispatch: _Dispatch
 ) -> None:
     """Route the layer module's forward, as the prefill graph runner resolves it."""
     from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
@@ -1862,7 +1871,7 @@ class _CaptureCheck:
     """Once every decode graph is captured, log the ones that run the megakernel and
     refuse a runner none of whose graphs do."""
 
-    def __init__(self, *, spec: NvidiaMegakernelSpec, dispatch: _Dispatch):
+    def __init__(self, *, spec: MegakernelSpec, dispatch: _Dispatch):
         self.spec, self.dispatch = spec, dispatch
         self.is_done = False
 

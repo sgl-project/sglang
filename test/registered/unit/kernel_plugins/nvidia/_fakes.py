@@ -7,10 +7,6 @@ import torch
 from msgspec.structs import replace
 
 from sglang.kernels.plugin_kernels.megakernel import spec as registry
-from sglang.kernels.plugin_kernels.megakernel.nvidia import (
-    NvidiaMegakernelSpec,
-    NvidiaRequirements,
-)
 from sglang.kernels.plugin_kernels.megakernel.spec import (
     Numerics,
     NumericsKind,
@@ -25,6 +21,18 @@ register_cpu_ci(
 )
 
 ARCH, ISA = "FakeMegaForCausalLM", "sm_103"
+
+
+class FakeRequirements(registry.Requirements, frozen=True):
+    resident_blocks: int = 0
+
+
+class FakeSpec(registry.MegakernelSpec, frozen=True):
+    requires: FakeRequirements
+    binding: str = ""
+    prefill_graph: bool = False
+    tensor_verify_binding_kind: int = 0
+    tensor_verify_build: object = None
 
 
 class FakeBuilt:
@@ -58,9 +66,9 @@ def _build(model, hf_config, context):
     return FakeBuilt(context.widths)
 
 
-SPEC = NvidiaMegakernelSpec(
+SPEC = FakeSpec(
     name="fake",
-    requires=NvidiaRequirements(
+    requires=FakeRequirements(
         device_targets=frozenset({ISA}),
         tp_sizes=frozenset({4}),
         server_args={"speculative_algorithm": frozenset()},

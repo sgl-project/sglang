@@ -7,10 +7,6 @@ from unittest.mock import patch
 from msgspec.structs import replace
 
 from sglang.kernels.plugin_kernels.megakernel import spec as registry
-from sglang.kernels.plugin_kernels.megakernel.nvidia import (
-    NvidiaMegakernelSpec,
-    NvidiaRequirements,
-)
 from sglang.srt.kernel_plugins.nvidia import binding
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -43,29 +39,29 @@ class TestMegakernelRegistry(unittest.TestCase):
         registry.register(architecture=ARCH, path="default_provider:SPEC")
         registry.register(architecture=ARCH, target=OOT, path="target_provider:SPEC")
 
-    def test_nvidia_provider_uses_the_shared_registry(self):
-        spec = NvidiaMegakernelSpec(
-            name="cuda",
-            requires=NvidiaRequirements(
-                device_targets=frozenset({CUDA}),
-                tp_sizes=frozenset(),
-                resident_blocks=8,
+    def test_cuda_checks_extension_fields_at_launch_and_on_each_worker(self):
+        spec = make_spec("plain", CUDA)
+        config = SimpleNamespace(architectures=[ARCH])
+        with (
+            patch.object(
+                registry.importlib,
+                "import_module",
+                return_value=SimpleNamespace(SPEC=spec),
             ),
-            numerics=registry.Numerics(kind=registry.NumericsKind.BITWISE),
-            max_rows=1,
-            build=lambda model, config, context: None,
-            api_version=registry.MEGAKERNEL_API_VERSION,
-            binding="eagle_hybrid",
-            prefill_graph=True,
-        )
-        with patch.object(
-            registry.importlib, "import_module", return_value=SimpleNamespace(SPEC=spec)
+            patch.object(binding, "get_device", return_value=SimpleNamespace(gpu_id=0)),
+            patch.object(binding, "get_device_target", return_value=CUDA),
+            patch.object(binding, "_gather_tp", side_effect=lambda value: [value]),
         ):
             self.assertEqual(
                 registry.find_spec(architectures=[ARCH], isa=CUDA), (spec, "")
             )
-        self.assertIsInstance(spec.requires, registry.Requirements)
-        self.assertEqual(replace(spec.requires, resident_blocks=16).resident_blocks, 16)
+            selected, reasons = binding.megakernel_disable_reasons(
+                cfg=SimpleNamespace(), hf_config=config, isa=CUDA
+            )
+            self.assertIsNone(selected)
+            self.assertIn("plain lacks CUDA", reasons[0])
+            with self.assertRaisesRegex(ValueError, "rank 0: plain lacks CUDA"):
+                binding._find_spec_on_every_rank(hf_config=config, is_draft=False)
 
     def test_requirements_expose_device_targets(self):
         targets = frozenset({CUDA})

@@ -15,7 +15,6 @@ The code is split at the kernel/runtime boundary.
 ```
 kernels/plugin_kernels/      # provider contracts and registration
   megakernel/spec.py         #   shared megakernel contract and target-aware registry
-  megakernel/nvidia.py       #   NvidiaMegakernelSpec and NvidiaRequirements for CUDA providers
   amd/spec.py                #   AMD monokernel contract and registry
   <hardware>/<model>/        #   thin wrappers around the library's kernels
 srt/kernel_plugins/          # SGLang's integration
@@ -81,10 +80,11 @@ registrations loaded at startup.
 
 ## Provider lifecycle
 
-NVIDIA providers instantiate `NvidiaMegakernelSpec` and `NvidiaRequirements`
-from `sglang.kernels.plugin_kernels.megakernel.nvidia`. These extend the shared
-types with the host binding, tensor verify entry, prefill graph support and SM
-residency requirement. Both use the same registry and API v5 callbacks.
+Providers can extend `MegakernelSpec` and `Requirements` in their own packages.
+For example, `sgl-nvidia-mega` supplies the binding key, tensor verify entry,
+prefill graph support and SM residency requirement. Only the CUDA binding
+checks these extra fields. All providers use the shared registry and API v5
+callbacks.
 
 1. The scheduler applies the selected provider's optional `register_hooks()`
    before constructing workers.

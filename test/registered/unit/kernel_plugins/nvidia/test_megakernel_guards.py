@@ -57,6 +57,21 @@ class TestMegakernelGuards(CustomTestCase):
             )
         self.assertEqual(vars(model), {})
 
+    def test_cuda_rejects_provider_missing_grid_requirements(self):
+        requirements = registry.Requirements(
+            device_targets=frozenset({ISA}), tp_sizes=frozenset()
+        )
+        spec = replace(SPEC, requires=requirements)
+        registry.register(architecture=ARCH, path="_fakes:SPEC")
+        with patch("_fakes.SPEC", spec):
+            selected, reasons = megakernel_disable_reasons(
+                cfg=server_args(),
+                hf_config=SimpleNamespace(architectures=[ARCH]),
+                isa=ISA,
+            )
+        self.assertIsNone(selected)
+        self.assertIn("requires.resident_blocks", reasons[0])
+
     def test_launch_checks_use_resolved_settings_and_provider_support(self):
         registry.register(architecture=ARCH, path="_fakes:SPEC")
         args = server_args(enable_megakernel=True, speculative_algorithm=None)
