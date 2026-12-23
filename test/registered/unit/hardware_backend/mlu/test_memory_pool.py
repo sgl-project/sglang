@@ -141,9 +141,10 @@ class TestMLUMHATokenToKVPool(CustomTestCase):
     def test_int8_kv_cache_storage_and_movement(self):
         for input_dtype in (torch.bfloat16, torch.float16):
             with self.subTest(input_dtype=input_dtype):
-                # Check that the K and V byte counts include their FP32 scales.
+                # Check the per-layer scales and the workspace shared by both layers.
                 pool = self._create_pool(dtype=torch.int8, start=5)
-                expected_bytes = 2 * (128 + 16) * 2 * (128 + 4)
+                workspace = 128 * 2 * 128 * 2
+                expected_bytes = 2 * (128 + 16) * 2 * (128 + 4) + workspace
                 self.assertEqual(
                     pool.get_kv_size_bytes(), (expected_bytes, expected_bytes)
                 )
@@ -293,7 +294,7 @@ class TestMLUMLATokenToKVPool(CustomTestCase):
     def test_gather_dtype_and_optional_rope(self):
         """The pool preserves latent/RoPE components when selecting output dtype."""
         layer = SimpleNamespace(layer_id=5)
-        loc = torch.tensor([16, 1], device="mlu")
+        loc = torch.tensor([16, 5, 1], device="mlu")[::2]
 
         for rope_dim in (64, 0):
             with self.subTest(rope_dim=rope_dim):
@@ -304,8 +305,8 @@ class TestMLUMLATokenToKVPool(CustomTestCase):
                 # Convert the reference values to FP32 on CPU.
                 expected = values.float()
 
-                # Write the cache and gather FP32 outputs on MLU.
-                pool.set_kv_buffer(layer, loc, values.to("mlu"), None)
+                # Gather FP32 outputs using strided slot indices.
+                pool.set_kv_buffer(layer, loc.contiguous(), values.to("mlu"), None)
                 nope, rope = pool.get_mla_kv_buffer(layer, loc, dst_dtype=torch.float32)
 
                 # Check the latent values and optional RoPE output.
@@ -318,6 +319,35 @@ class TestMLUMLATokenToKVPool(CustomTestCase):
                     )
                 else:
                     self.assertIsNone(rope)
+
+    def test_int8_gather_reuses_workspace(self):
+        layer = SimpleNamespace(layer_id=5)
+        loc = torch.tensor([16, 5, 31, 6, 47], device="mlu")[::2]
+        slots = loc.contiguous()
+        for rope_dim in (0, 64):
+            pool = self._create_pool(rope_dim=rope_dim, dtype=torch.int8)
+            rows = torch.randn(3, 1, 512 + rope_dim, dtype=torch.bfloat16, device="mlu")
+            pool.set_kv_buffer(layer, slots, rows, None)
+            workspace, _ = pool.get_dequant_workspace()
+            ref_nope, ref_rope = pool.get_mla_kv_buffer(
+                layer, slots, dst_dtype=torch.float32
+            )
+            for dtype in (torch.float16, torch.bfloat16):
+                with self.subTest(rope_dim=rope_dim, dtype=dtype):
+                    nope, rope = pool.get_mla_kv_buffer(layer, loc, dst_dtype=dtype)
+
+                    # Verify both outputs are contiguous views of the same workspace.
+                    self.assertTrue(nope.is_contiguous())
+                    self.assertEqual(nope.data_ptr(), workspace.data_ptr())
+                    torch.testing.assert_close(nope, ref_nope.to(dtype), rtol=0, atol=0)
+                    if rope_dim:
+                        self.assertTrue(rope.is_contiguous())
+                        self.assertEqual(rope.data_ptr(), nope.data_ptr() + nope.nbytes)
+                        torch.testing.assert_close(
+                            rope, ref_rope.to(dtype), rtol=0, atol=0
+                        )
+                    else:
+                        self.assertIsNone(rope)
 
     def test_int8_latent_scale_and_slot_movement(self):
         torch.manual_seed(42)
@@ -366,9 +396,10 @@ class TestMLUMLATokenToKVPool(CustomTestCase):
                 # Check that the quantization error stays within tolerance.
                 torch.testing.assert_close(actual, expected, atol=2e-2, rtol=1e-3)
 
-                # Check that the byte count and pool metadata include the scales.
+                # Check the workspace size and the per-layer scale metadata.
+                workspace = 32 * (512 + rope_dim) * 2
                 self.assertEqual(
-                    pool.get_kv_size_bytes(), 2 * 48 * (512 + rope_dim + 4)
+                    pool.get_kv_size_bytes(), 2 * 48 * (512 + rope_dim + 4) + workspace
                 )
                 (info,) = pool.get_device_pool_infos()
                 info.buffer_info.validate(layer_ids=info.layer_ids)

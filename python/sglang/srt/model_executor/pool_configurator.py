@@ -606,14 +606,11 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 calculate_mla_kv_cache_dim,
             )
 
-            per_layer_bytes = (
-                calculate_mla_kv_cache_dim(
-                    model_config=model_config,
-                    kv_cache_dtype=kv_cache_dtype,
-                )
-                * kv_size
+            kv_cache_dim = calculate_mla_kv_cache_dim(
+                model_config=model_config,
+                kv_cache_dtype=kv_cache_dtype,
             )
-            cell_size = per_layer_bytes * effective_num_layers
+            cell_size = kv_cache_dim * kv_size * effective_num_layers
             if is_float4_e2m1fn_x2(kv_cache_dtype):
                 # kv_scale_buffer
                 scale_block_size = 16
@@ -637,9 +634,11 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 if not kvc.is_draft_worker and not dsa_shards_index_k():
                     indexer_cell_size *= dcp_size
                 cell_size += indexer_cell_size
-            elif self.kv_cache_dtype_str == "int8":
+            elif self.kv_cache_dtype_str == "int8" and effective_num_layers:
                 # One FP32 scale covers the entire latent row, including RoPE.
                 cell_size += torch.float32.itemsize * effective_num_layers
+                # One shared BF16 row per token for prefill dequantization.
+                cell_size += kv_cache_dim * torch.bfloat16.itemsize
         elif is_minimax_sparse(model_config.hf_config):
             from sglang.srt.server_args import m3_fp8_attn_gemm_enabled
 
@@ -740,12 +739,8 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             return main_bytes + index_bytes
         else:
             n = model_config.get_num_kv_heads(tp_size, dcp_size)
-            cell_size = (
-                n
-                * (model_config.head_dim + model_config.v_head_dim)
-                * effective_num_layers
-                * kv_size
-            )
+            kv_row_elements = n * (model_config.head_dim + model_config.v_head_dim)
+            cell_size = kv_row_elements * effective_num_layers * kv_size
 
             if is_float4_e2m1fn_x2(kv_cache_dtype):
                 from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
@@ -773,9 +768,11 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                     effective_num_layers,
                     kv_size,
                 )
-            elif self.kv_cache_dtype_str == "int8":
+            elif self.kv_cache_dtype_str == "int8" and effective_num_layers:
                 # K and V each have one FP32 scale per token and local KV head.
                 cell_size += 2 * n * torch.float32.itemsize * effective_num_layers
+                # One shared pair of BF16 K/V rows per token for prefill dequantization.
+                cell_size += kv_row_elements * torch.bfloat16.itemsize
             elif self.kv_cache_dtype_str == "mxfp8":
                 scale_block_size = 32
                 cell_size += (

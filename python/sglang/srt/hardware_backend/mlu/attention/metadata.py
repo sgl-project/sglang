@@ -49,9 +49,47 @@ class ForwardMetadata:
     mixed_prefill_tokens: int = 0
     prefill_kv_tokens: int = 0
 
+    # Query slices and per-group metadata when prefill KV exceeds the workspace.
+    prefill_groups: list[tuple[slice, "ForwardMetadata"]] | None = None
+
     @property
     def prefill_block_tables(self) -> torch.Tensor:
         return self.block_tables[: self.cu_seqlens_q.numel() - 1]
+
+    def _prepare_prefill_groups(
+        self, query_lens: list[int], kv_lens: list[int], workspace_size: int
+    ) -> None:
+        """Pack whole requests into groups that fit the dequantization workspace."""
+        if self.prefill_kv_tokens <= workspace_size:
+            return
+        self.prefill_groups = []
+        req_start = q_start = kv_start = 0
+        while req_start < len(kv_lens):
+            req_end = req_start + 1
+            num_kv_tokens = kv_lens[req_start]
+            while (
+                req_end < len(kv_lens)
+                and num_kv_tokens + kv_lens[req_end] <= workspace_size
+            ):
+                num_kv_tokens += kv_lens[req_end]
+                req_end += 1
+            req_slice = slice(req_start, req_end)
+            cu_slice = slice(req_start, req_end + 1)
+            q_end = q_start + sum(query_lens[req_slice])
+            group = type(self)(
+                block_tables=self.block_tables[req_slice],
+                seq_lens=self.seq_lens[req_slice],
+                cu_seqlens_q=self.cu_seqlens_q[cu_slice] - q_start,
+                cu_seqlens_kv=self.cu_seqlens_kv[cu_slice] - kv_start,
+                max_seq_len_q=max(query_lens[req_slice]),
+                max_seq_len_kv=max(kv_lens[req_slice]),
+                prefill_kv_tokens=num_kv_tokens,
+                is_uncached_prefill=num_kv_tokens == q_end - q_start,
+            )
+            self.prefill_groups.append((slice(q_start, q_end), group))
+            req_start = req_end
+            q_start = q_end
+            kv_start += num_kv_tokens
 
 
 _MetadataT = TypeVar("_MetadataT", bound=ForwardMetadata)
@@ -63,6 +101,8 @@ def build_forward_metadata(
     req_to_token: torch.Tensor,
     page_size: int,
     max_context_len: int,
+    *,
+    dequant_workspace_size: int | None = None,
 ) -> ForwardMetadata: ...
 
 
@@ -74,6 +114,7 @@ def build_forward_metadata(
     max_context_len: int,
     *,
     metadata_cls: type[_MetadataT],
+    dequant_workspace_size: int | None = None,
 ) -> _MetadataT: ...
 
 
@@ -84,6 +125,7 @@ def build_forward_metadata(
     max_context_len: int,
     *,
     metadata_cls: type[ForwardMetadata] = ForwardMetadata,
+    dequant_workspace_size: int | None = None,
 ) -> ForwardMetadata:
     """Build shared metadata for a non-idle MLU attention batch."""
     fb = forward_batch
@@ -125,6 +167,10 @@ def build_forward_metadata(
             prefill_kv_tokens=sum(kv_lens),
             is_uncached_prefill=not any(fb.extend_prefix_lens_cpu[:prefill_count]),
         )
+        if dequant_workspace_size is not None:
+            forward_metadata._prepare_prefill_groups(
+                query_lens, kv_lens, dequant_workspace_size
+            )
         if fb.forward_mode.is_mixed():
             forward_metadata.mixed_prefill_reqs = prefill_count
             forward_metadata.mixed_prefill_tokens = sum(query_lens)

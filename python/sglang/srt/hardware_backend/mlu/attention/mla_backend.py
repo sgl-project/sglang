@@ -8,10 +8,7 @@ import torch_mlu_ops
 
 from sglang.srt.configs.model_config import is_deepseek_dsa
 from sglang.srt.hardware_backend.mlu.attention.base_backend import MLUAttentionBackend
-from sglang.srt.hardware_backend.mlu.attention.metadata import (
-    ForwardMetadata,
-    build_forward_metadata,
-)
+from sglang.srt.hardware_backend.mlu.attention.metadata import ForwardMetadata
 from sglang.srt.hardware_backend.mlu.attention.utils import validate_attention
 from sglang.srt.hardware_backend.mlu.memory_pool import MLUMLATokenToKVPool
 from sglang.srt.runtime_context import get_parallel
@@ -104,19 +101,17 @@ class MLUMLABackend(MLUAttentionBackend):
         self.mha_chunk_kv_runner = MLUMhaChunkKVRunner(self)
 
     def init_forward_metadata(self, forward_batch: "ForwardBatch") -> None:
-        if forward_batch.forward_mode.is_idle():
+        super().init_forward_metadata(forward_batch)
+        mode = forward_batch.forward_mode
+        if mode.is_idle() or mode.is_decode():
             return
-        self.forward_metadata = build_forward_metadata(
-            forward_batch,
-            self.req_to_token,
-            self.page_size,
-            self.max_context_len,
-            metadata_cls=MLAForwardMetadata,
-        )
-        if forward_batch.forward_mode.is_decode():
+        if self.kv_cache_dtype == torch.int8:
+            # Bound MHA one-shot and chunked KV reads by the dequantization workspace.
+            forward_batch.mha_kv_workspace_size = self.dequant_workspace_size
             return
+
         forward_metadata = self.forward_metadata
-        if self.kv_cache_dtype == torch.int8 or forward_metadata.is_uncached_prefill:
+        if forward_metadata.is_uncached_prefill:
             return
         num_prefill_reqs = forward_metadata.mixed_prefill_reqs
         if num_prefill_reqs < 0:
@@ -195,11 +190,12 @@ class MLUMLABackend(MLUAttentionBackend):
             else q.shape[0]
         )
         if num_prefill_tokens == q.shape[0]:
-            return self._forward_mla_prefill(q, k, layer, return_lse=return_lse)
+            return self._forward_prefill(q, k, None, layer, return_lse=return_lse)
         output = q.new_empty((q.shape[0], layer.tp_q_head_num, layer.v_head_dim))
-        prefill = self._forward_mla_prefill(
+        prefill = self._forward_prefill(
             q[:num_prefill_tokens],
             k,
+            None,
             layer,
             return_lse=return_lse,
             out=output[:num_prefill_tokens],
@@ -215,24 +211,18 @@ class MLUMLABackend(MLUAttentionBackend):
             return output.flatten(1), torch.cat((prefill[1], decode[1]), dim=0)
         return output.flatten(1)
 
-    def _forward_mla_prefill(
+    def _forward_prefill_group(
         self,
         q: torch.Tensor,
         k: torch.Tensor | None,
+        v: torch.Tensor | None,
         layer: "RadixAttention",
-        return_lse: bool = False,
+        forward_metadata: MLAForwardMetadata,
         out: torch.Tensor | None = None,
+        return_lse: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        forward_metadata = self.forward_metadata
         if self.kv_cache_dtype == torch.int8:
-            prefill_k, _ = self._dequantize_prefill_kv(
-                forward_metadata,
-                dst_dtype=q.dtype,
-                k_cache=self.token_to_kv_pool.get_key_buffer(layer.layer_id).view(
-                    -1, 1, self.page_size, layer.qk_head_dim
-                ),
-                k_scale=self.token_to_kv_pool.get_kv_scale_buffer(layer.layer_id),
-            )
+            prefill_k, _ = self._dequantize_prefill_kv(layer, forward_metadata, q.dtype)
         elif forward_metadata.is_uncached_prefill:
             if k is None:
                 raise NotImplementedError(

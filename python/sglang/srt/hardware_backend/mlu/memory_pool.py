@@ -56,13 +56,19 @@ class MLUMHATokenToKVPool(MHATokenToKVPool):
             )
 
         super()._create_buffers()
-        if self.dtype == torch.int8:
+        if self.dtype == torch.int8 and self.layer_num:
             with self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
                 self.k_scale_buffer = [
                     buf.new_zeros(buf.shape[:-1], dtype=torch.float32)
                     for buf in self.k_buffer
                 ]
                 self.v_scale_buffer = [torch.zeros_like(s) for s in self.k_scale_buffer]
+                self.dq_k_buffer = torch.empty(
+                    (self.size, self.head_num, self.head_dim),
+                    dtype=torch.bfloat16,
+                    device=self.device,
+                )
+                self.dq_v_buffer = torch.empty_like(self.dq_k_buffer)
 
     def _mha_scale_buffers(self) -> KVScaleBuffers | None:
         if self.k_scale_buffer is None:
@@ -165,12 +171,25 @@ class MLUMLATokenToKVPool(MLATokenToKVPool):
                 "MLU MLA requires a dense latent kv cache in bf16 or int8."
             )
         super()._create_buffers()
-        if self.dtype == torch.int8:
+        self.dq_kv_buffer = None
+        if self.dtype == torch.int8 and self.layer_num:
             with self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
                 self.kv_scale_buffer = [
                     buf.new_zeros(buf.shape[0], dtype=torch.float32)
                     for buf in self.kv_buffer
                 ]
+                self.dq_kv_buffer = torch.empty(
+                    (self.size, 1, self.kv_cache_dim),
+                    dtype=torch.bfloat16,
+                    device=self.device,
+                )
+
+    def get_dequant_workspace(self) -> tuple[torch.Tensor, None]:
+        if self.dq_kv_buffer is None:
+            raise RuntimeError(
+                "Dequant workspace requested from an MLA pool without dequant buffers."
+            )
+        return self.dq_kv_buffer, None
 
     def get_kv_scale_buffer(self, layer_id: int) -> torch.Tensor:
         return self.kv_scale_buffer[layer_id - self.start_layer].view(
@@ -188,11 +207,13 @@ class MLUMLATokenToKVPool(MLATokenToKVPool):
         size = super().get_kv_size_bytes()
         if self.kv_scale_buffer is not None:
             size += sum(scale.nbytes for scale in self.kv_scale_buffer)
+            size += self.dq_kv_buffer.nbytes
         return size
 
     def _clear_buffers(self) -> None:
         super()._clear_buffers()
         self.kv_scale_buffer = None
+        self.dq_kv_buffer = None
 
     def move_kv_cache(self, tgt_loc: torch.Tensor, src_loc: torch.Tensor) -> None:
         super().move_kv_cache(tgt_loc, src_loc)
@@ -281,25 +302,42 @@ class MLUMLATokenToKVPool(MLATokenToKVPool):
         dst_dtype: torch.dtype | None = None,
         layer_id_override: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        # get k nope and k rope from the kv buffer, and optionally cast them to dst_dtype.
+        """Gather latent KV and RoPE in the requested dtype.
+
+        For an int8 cache, FP16 and BF16 outputs share the pool's workspace
+        and are overwritten by the next dequantization.
+        """
         layer_id = (
             layer_id_override if layer_id_override is not None else layer.layer_id
         )
         kv_buffer = self.get_key_buffer(layer_id)
         dst_dtype = dst_dtype or torch.bfloat16
-        cache_k_nope = torch.empty(
-            (loc.shape[0], 1, self.kv_lora_rank),
-            dtype=dst_dtype,
-            device=kv_buffer.device,
-        )
-        if self.qk_rope_head_dim == 0:
-            cache_k_rope = None
+        loc = loc.reshape(-1).contiguous()
+        num_tokens = loc.numel()
+        cache_k_rope = None
+        workspace = self.dq_kv_buffer
+        if workspace is not None and dst_dtype in (torch.float16, torch.bfloat16):
+            if num_tokens > self.size:
+                raise ValueError(
+                    f"MLA gather needs {num_tokens} rows, but the dequantization "
+                    f"workspace holds {self.size}."
+                )
+            # Split flat storage so both projection inputs are contiguous.
+            workspace = workspace[:num_tokens].view(dst_dtype).flatten()
+            split = num_tokens * self.kv_lora_rank
+            cache_k_nope = workspace[:split].view(num_tokens, 1, self.kv_lora_rank)
+            if self.qk_rope_head_dim:
+                cache_k_rope = workspace[split:].view(
+                    num_tokens, 1, self.qk_rope_head_dim
+                )
         else:
-            cache_k_rope = torch.empty(
-                (loc.shape[0], 1, self.qk_rope_head_dim),
-                dtype=dst_dtype,
-                device=kv_buffer.device,
+            cache_k_nope = kv_buffer.new_empty(
+                (num_tokens, 1, self.kv_lora_rank), dtype=dst_dtype
             )
+            if self.qk_rope_head_dim:
+                cache_k_rope = kv_buffer.new_empty(
+                    (num_tokens, 1, self.qk_rope_head_dim), dtype=dst_dtype
+                )
         scale = None
         if self.kv_scale_buffer is not None:
             scale = self.kv_scale_buffer[layer_id - self.start_layer]

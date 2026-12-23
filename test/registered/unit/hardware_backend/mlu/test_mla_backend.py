@@ -8,10 +8,12 @@ from types import SimpleNamespace as NS
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.mlu.attention.mla_backend import MLUMLABackend
 from sglang.srt.hardware_backend.mlu.memory_pool import MLUMLATokenToKVPool
 from sglang.srt.layers.attention.merge_state import merge_state
 from sglang.srt.layers.radix_attention import AttentionType
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_mlu_ci
@@ -85,11 +87,13 @@ class TestMLUMLABackend(CustomTestCase):
                 for i, (query_len, kv_len) in enumerate(zip(query_lens, kv_lens))
             ]
         )
-        forward_batch = NS(
+        forward_batch = ForwardBatch(
             batch_size=2,
+            input_ids=torch.empty_like(loc),
             req_pool_indices=torch.arange(2, device="mlu"),
             seq_lens=torch.tensor(kv_lens, device="mlu"),
             seq_lens_cpu=torch.tensor(kv_lens),
+            seq_lens_sum=sum(kv_lens),
             extend_seq_lens=torch.tensor(query_lens, device="mlu"),
             extend_seq_lens_cpu=query_lens,
             extend_prefix_lens_cpu=[
@@ -98,9 +102,6 @@ class TestMLUMLABackend(CustomTestCase):
             mixed_prefill_reqs=mixed_prefill_reqs,
             forward_mode=mode,
             out_cache_loc=loc,
-            attn_attend_prefix_cache=None,
-            mha_one_shot=None,
-            mha_return_lse=None,
         )
         backend.init_forward_metadata(forward_batch)
         return NS(
@@ -302,6 +303,17 @@ class TestMLUMLABackend(CustomTestCase):
                     lse.cpu(), expected_lse, atol=3e-3, rtol=1e-3
                 )
 
+    def test_int8_mha_chunk_capacity(self):
+        f = self._create_fixture([3, 5], [21, 35], cache_dtype=torch.int8)
+        bf16 = self._create_fixture([3, 5], [21, 35])
+
+        # Check that both the workspace and a smaller user limit bound KV reads.
+        with envs.SGLANG_MAX_KV_CHUNK_CAPACITY.override(512):
+            self.assertEqual(f.forward_batch.get_max_chunk_capacity(), f.pool.size)
+            self.assertEqual(bf16.forward_batch.get_max_chunk_capacity(), 512)
+        with envs.SGLANG_MAX_KV_CHUNK_CAPACITY.override(128):
+            self.assertEqual(f.forward_batch.get_max_chunk_capacity(), 128)
+
     def test_int8_chunked_mha_matches_one_shot_kv(self):
         """Current rows must use the same latent values in both projection paths."""
         from sglang.srt.model_executor.forward_context import (
@@ -331,7 +343,8 @@ class TestMLUMLABackend(CustomTestCase):
                 return (x.clone(),)
 
             def kv_b_proj(self, x):
-                return (x,)
+                # The projection output must survive the next workspace reuse.
+                return (x.clone(),)
 
         f = self._create_latent_fixture([3, 5], [21, 35], cache_dtype=torch.int8)
         attn = Attention()

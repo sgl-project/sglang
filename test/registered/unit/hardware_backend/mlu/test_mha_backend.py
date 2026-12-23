@@ -8,6 +8,7 @@ from types import SimpleNamespace as NS
 from unittest.mock import patch
 
 import torch
+import torch_mlu_ops
 
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.mlu.attention.mha_backend import MLUMHABackend
@@ -211,6 +212,39 @@ class TestMLUMHABackend(CustomTestCase):
                     cache_dtype=torch.int8,
                     input_dtype=dtype,
                 )
+
+    def test_int8_prefill_groups_reuse_workspace(self):
+        f = self._create_fixture(ForwardMode.EXTEND, [2, 3], cache_dtype=torch.int8)
+        forward = partial(
+            f.backend.forward,
+            q=f.q,
+            layer=f.layer,
+            forward_batch=f.forward_batch,
+            return_lse=True,
+        )
+        expected, expected_lse = forward(k=f.current_k, v=f.current_v)
+
+        # Each request fits individually, but their 56 KV rows need two groups.
+        f.backend.dequant_workspace_size = 35
+        f.backend.init_forward_metadata(f.forward_batch)
+        with patch.object(
+            torch_mlu_ops,
+            "dequant_from_paged_cache",
+            wraps=torch_mlu_ops.dequant_from_paged_cache,
+        ) as dequant:
+            actual, lse = forward(k=None, v=None, save_kv_cache=False)
+
+        # Verify both calls use the same K/V buffers and keep each request intact.
+        k_buf, v_buf = f.backend.token_to_kv_pool.get_dequant_workspace()
+        self.assertEqual(dequant.call_count, 2)
+        for call, rows in zip(dequant.call_args_list, (21, 35)):
+            self.assertEqual(call.kwargs["key"].shape[0], rows)
+            self.assertEqual(call.kwargs["key"].data_ptr(), k_buf.data_ptr())
+            self.assertEqual(call.kwargs["value"].data_ptr(), v_buf.data_ptr())
+
+        # Verify that splitting at request boundaries preserves output and LSE order.
+        torch.testing.assert_close(actual, expected, atol=3e-3, rtol=1e-3)
+        torch.testing.assert_close(lse, expected_lse, atol=3e-3, rtol=1e-3)
 
     def test_paged_gqa(self):
         for mode, query_lens, count in (

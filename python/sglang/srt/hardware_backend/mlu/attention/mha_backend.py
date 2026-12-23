@@ -12,10 +12,7 @@ import torch
 import torch_mlu_ops
 
 from sglang.srt.hardware_backend.mlu.attention.base_backend import MLUAttentionBackend
-from sglang.srt.hardware_backend.mlu.attention.metadata import (
-    ForwardMetadata,
-    build_forward_metadata,
-)
+from sglang.srt.hardware_backend.mlu.attention.metadata import ForwardMetadata
 from sglang.srt.hardware_backend.mlu.attention.utils import validate_attention
 from sglang.srt.hardware_backend.mlu.memory_pool import MLUMHATokenToKVPool
 
@@ -26,16 +23,6 @@ if TYPE_CHECKING:
 
 class MLUMHABackend(MLUAttentionBackend):
     int8_pool_cls = MLUMHATokenToKVPool
-
-    def init_forward_metadata(self, forward_batch: "ForwardBatch") -> None:
-        if forward_batch.forward_mode.is_idle():
-            return
-        self.forward_metadata = build_forward_metadata(
-            forward_batch,
-            self.req_to_token,
-            self.page_size,
-            self.max_context_len,
-        )
 
     def forward_extend(
         self,
@@ -72,7 +59,6 @@ class MLUMHABackend(MLUAttentionBackend):
                 k[:split] if k is not None else None,
                 v[:split] if v is not None else None,
                 layer,
-                forward_metadata,
                 out=out[:split],
                 return_lse=return_lse,
             )
@@ -87,11 +73,9 @@ class MLUMHABackend(MLUAttentionBackend):
             if return_lse:
                 return out, torch.cat((prefill_result[1], decode_result[1]), dim=0)
             return out
-        return self._forward_prefill(
-            q, k, v, layer, forward_metadata, out=out, return_lse=return_lse
-        )
+        return self._forward_prefill(q, k, v, layer, out=out, return_lse=return_lse)
 
-    def _forward_prefill(
+    def _forward_prefill_group(
         self,
         q: torch.Tensor,
         k: torch.Tensor | None,
@@ -102,16 +86,7 @@ class MLUMHABackend(MLUAttentionBackend):
         return_lse: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         if self.kv_cache_dtype == torch.int8:
-            k_cache, v_cache = self.token_to_kv_pool.get_kv_buffer(layer.layer_id)
-            k_scale, v_scale = self.token_to_kv_pool.get_kv_scale_buffer(layer.layer_id)
-            k, v = self._dequantize_prefill_kv(
-                forward_metadata,
-                dst_dtype=q.dtype,
-                k_cache=k_cache,
-                k_scale=k_scale,
-                v_cache=v_cache,
-                v_scale=v_scale,
-            )
+            k, v = self._dequantize_prefill_kv(layer, forward_metadata, q.dtype)
             block_tables = None
         elif forward_metadata.is_uncached_prefill and k is not None and v is not None:
             k = k.view(-1, layer.tp_k_head_num, layer.qk_head_dim)
