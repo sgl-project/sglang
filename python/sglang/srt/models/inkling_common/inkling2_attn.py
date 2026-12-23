@@ -39,6 +39,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
     check_cuda_graph_backend,
 )
 from sglang.srt.model_executor.forward_context import get_attn_backend
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.models.inkling_common.attn import (
     RelLogitsProj,
@@ -63,6 +64,10 @@ PADDED_DECODE_MIN_TOKENS = 8
 # linear() sums split-K partials up to this many rows (its tiles < 256 branch).
 PAIRED_PARTIALS_MAX_TOKENS = 2048
 VERIFY_REL_BIAS_MAX_TOKENS = 32
+# Use the static query bucket, never a host read of replay-time KV lengths.
+# Even a 128-token append can attend to a long cached prefix. Keep smaller
+# buckets on the single-call path to avoid the extra FA4 launch and merge.
+SPLIT_PREFILL_MIN_TOKENS = 128
 QKVR_SHARD_K = 0
 QKVR_SHARD_V = 1
 QKVR_SHARD_Q = 2
@@ -700,6 +705,58 @@ class Inkling2Attention(nn.Module):
                 attn_padded=attn_padded,
             )
 
+    def _try_split_prefill(self, attn, q, k, v, rel_bias, batch):
+        from sglang.srt.layers.attention.flashattention_backend import (
+            FlashAttentionBackend,
+        )
+        from sglang.srt.layers.attention.graph_utils import padded_extend_real_tokens
+        from sglang.srt.mem_cache.layout.paged_view import paged_view
+        from sglang.srt.mem_cache.memory_pool import KVWriteLoc
+        from sglang.srt.model_executor.runner_utils.prefill_graph import (
+            is_in_full_prefill_graph,
+            is_in_prefill_graph_scope,
+        )
+
+        backend = get_attn_backend().resolve(batch.forward_mode)
+        if (
+            not isinstance(backend, FlashAttentionBackend)
+            or backend.fa_impl_ver != 4
+            or backend.page_size != 128
+            or (is_in_prefill_graph_scope() and not is_in_full_prefill_graph())
+            or padded_extend_real_tokens(q.shape[0], batch) is not None
+            or is_batch_invariant_mode_enabled()
+            or get_exec().deterministic.enable_deterministic_inference
+        ):
+            return None
+
+        # Use the same eligibility contract as the fused KV writers. This
+        # excludes sharded, translated, CP, and non-BF16 caches before any write.
+        buffers = backend.get_fused_kv_write_buffers(attn, batch)
+        if buffers is None:
+            return None
+        k_buffer, v_buffer, _ = buffers
+
+        from sglang.kernels.ops.attention.inkling2_rel_prefill_sm120 import (
+            split_rel_prefill,
+        )
+
+        meta = backend.forward_metadata
+        # Both calls read the same global pages. Write the current chunk once.
+        backend.kv_layers.layer(attn.layer_id).store(
+            attn, KVWriteLoc.for_layer(batch, attn), k, v, attn.k_scale, attn.v_scale
+        )
+        return split_rel_prefill(
+            q,
+            paged_view(k_buffer, backend.page_size),
+            paged_view(v_buffer, backend.page_size),
+            rel_bias,
+            page_table=meta.page_table,
+            cache_seqlens=meta.cache_seqlens_int32,
+            cu_seqlens_q=meta.cu_seqlens_q,
+            max_seqlen_q=meta.max_seq_len_q,
+            softmax_scale=attn.scaling,
+        )
+
     def _forward(self, hidden_states, positions, forward_batch, *, attn, attn_padded):
         assert serving_attention_backend(forward_batch) == (
             "triton" if self.hip else "fa4"
@@ -797,7 +854,24 @@ class Inkling2Attention(nn.Module):
             )
         else:
             attention_kwargs = dict(rel_bias=rel_bias, **bias_kwargs)
-        if compact:
+        split = None
+        if (
+            not self.is_local
+            and tokens >= SPLIT_PREFILL_MIN_TOKENS
+            and get_platform().is_sm120
+            and mode == ForwardMode.EXTEND
+            and not mxfp8
+            and self.tp_size == 1
+            and self.head_dim == 128
+            and self.rel_extent == 1024
+            and q.dtype == torch.bfloat16
+            and not torch.compiler.is_compiling()
+        ):
+            split = self._try_split_prefill(attn, q, k, v, rel_bias, forward_batch)
+        if split is not None:
+            output, lse = split
+            head_groups = None
+        elif compact:
             output = attn(
                 q,
                 k,
