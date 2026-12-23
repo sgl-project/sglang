@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.srt.models.dflash import CandidateSelector
 from sglang.srt.runtime_context import get_context
 from sglang.srt.speculative.dmtp_worker import (
     DMTPWorkerV2,
@@ -13,6 +14,7 @@ from sglang.srt.speculative.dmtp_worker import (
     _T1Proposer,
     _tail_lattice,
 )
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -25,6 +27,9 @@ class _Selector:
     def build_lattice(self, **kwargs):
         return kwargs["unary_logits"]
 
+    def greedy_path(self, *, candidate_ids, scores):
+        return candidate_ids[..., 0]
+
     def sample_path(self, *, candidate_ids, scores, uniforms, **kwargs):
         assert uniforms.shape == candidate_ids.shape[:2]
         return candidate_ids[..., 0], scores.softmax(-1)
@@ -35,6 +40,8 @@ class _WorkerStub:
     _fill_draft_block = DMTPWorkerV2._fill_draft_block
     _condition_draft_embeds = DMTPWorkerV2._condition_draft_embeds
     _sampling_params = DMTPWorkerV2._sampling_params
+    _keep_batch = DMTPWorkerV2._keep_batch
+    validate_request = DMTPWorkerV2.validate_request
     _propose_selector_block = DMTPWorkerV2._propose_selector_block
 
 
@@ -53,6 +60,7 @@ def _worker(draft_slots, verify_slots=9):
     worker.draft_block_size = draft_slots
     worker.device = "cpu"
     worker._draft_sampler = None
+    worker._selector_sampling_enabled = False
     worker.selector = _Selector()
     worker.draft_model = SimpleNamespace(
         block_size=draft_slots,
@@ -120,6 +128,122 @@ class TestDMTPWorker(CustomTestCase):
                 self.assertTrue(torch.equal(state.residual[rows], hidden * 2))
                 self.assertTrue(torch.all(state.tokens[[0, 2, 5]] == -1))
 
+    def test_greedy_t1_only_updates_token_and_residual(self):
+        state = SimpleNamespace(
+            tokens=torch.full((4,), -1, dtype=torch.int64),
+            residual=torch.full((4, 2), -1.0),
+        )
+        proposer = _T1Proposer(
+            mixer=SimpleNamespace(mix=lambda x: (x, None)),
+            lm_head=None,
+            conditioner=lambda x: x * 2,
+            top_k=2,
+            state=state,
+            max_bs=2,
+            device="cpu",
+            sampling_enabled=False,
+        )
+        hidden = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+        rows = torch.tensor([3, 1])
+        with patch(
+            "sglang.srt.speculative.dmtp_worker.candidate_topk",
+            return_value=(
+                torch.tensor([[10, 20], [30, 40]]),
+                torch.tensor([[3.0, 3.0], [1.0, 2.0]]),
+                None,
+            ),
+        ):
+            proposer.propose(hidden, rows)
+        self.assertEqual(state.tokens.tolist(), [-1, 40, -1, 10])
+        torch.testing.assert_close(state.residual[rows], hidden * 2)
+        torch.testing.assert_close(state.residual[[0, 2]], torch.full((2, 2), -1.0))
+
+    def test_greedy_t1_duplicate_padding_writes_inert_state(self):
+        state = SimpleNamespace(
+            tokens=torch.full((4,), -1, dtype=torch.int64),
+            residual=torch.full((4, 2), -1.0),
+        )
+        proposer = _T1Proposer(
+            mixer=SimpleNamespace(mix=lambda x: (x, None)),
+            lm_head=None,
+            conditioner=lambda x: x * 2,
+            top_k=2,
+            state=state,
+            max_bs=3,
+            device="cpu",
+            sampling_enabled=False,
+        )
+        rows = torch.tensor([2, 0, 0])
+        hidden = torch.tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]])
+        with patch(
+            "sglang.srt.speculative.dmtp_worker.candidate_topk",
+            return_value=(
+                torch.tensor([[5, 6], [7, 8], [9, 10]]),
+                torch.tensor([[2.0, 1.0], [1.0, 2.0], [2.0, 1.0]]),
+                None,
+            ),
+        ):
+            proposer.propose(hidden, rows)
+        self.assertEqual(state.tokens.tolist(), [0, -1, 5, -1])
+        torch.testing.assert_close(state.residual[0], torch.zeros(2))
+        torch.testing.assert_close(state.residual[2], hidden[0] * 2)
+        torch.testing.assert_close(state.residual[[1, 3]], torch.full((2, 2), -1.0))
+
+    def test_greedy_walk_matches_original_selector(self):
+        selector = CandidateSelector(
+            hidden_size=4, vocab_size=16, state_rank=2, top_k=4
+        )
+        for slots in (1, 6, 7):
+            candidate_ids = torch.arange(2 * slots * 4).view(2, slots, 4)
+            scores = torch.randn(
+                2, slots, 4, 4, generator=torch.Generator().manual_seed(9)
+            )
+            # Walk distinct predecessor rows, including an initial argmax tie.
+            scores[0, 0, 0] = torch.tensor([0.0, 3.0, 3.0, -1.0])
+            scores[1, 0, 0] = torch.tensor([0.0, -1.0, 3.0, 1.0])
+            if slots > 1:
+                scores[0, 1, 1] = torch.tensor([3.0, 1.0, 0.0, 3.0])
+                scores[1, 1, 2] = torch.tensor([0.0, 1.0, 2.0, 3.0])
+            expected, _ = selector.sample_path(
+                candidate_ids=candidate_ids,
+                scores=scores,
+                uniforms=torch.zeros(2, slots),
+                temperatures=torch.ones(2),
+                greedy_mask=torch.ones(2, dtype=torch.bool),
+            )
+            actual = selector.greedy_path(candidate_ids=candidate_ids, scores=scores)
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    def test_greedy_only_worker_rejects_sampling_request(self):
+        worker = _worker(8)
+        request = SimpleNamespace(sampling_params=SimpleNamespace(top_k=1))
+        self.assertIsNone(worker.validate_request(request))
+        request.sampling_params.top_k = 16
+        self.assertIn("requires greedy decoding", worker.validate_request(request))
+        worker._selector_sampling_enabled = True
+        self.assertIsNone(worker.validate_request(request))
+
+    def test_native_mtp_batch_context_restored_on_failure(self):
+        worker = _worker(8)
+        worker._mtp = SimpleNamespace(speculative_algorithm=SpeculativeAlgorithm.EAGLE)
+        batch = SimpleNamespace(
+            input_ids=object(),
+            spec_info=object(),
+            spec_algorithm=SpeculativeAlgorithm.DFLASH,
+            forward_mode=object(),
+            prefix_lens=[],
+            extend_lens=[],
+            extend_num_tokens=4,
+        )
+        saved = vars(batch).copy()
+        with self.assertRaisesRegex(RuntimeError, "mock failure"):
+            with worker._keep_batch(batch):
+                self.assertIs(batch.spec_algorithm, SpeculativeAlgorithm.EAGLE)
+                batch.input_ids = object()
+                batch.spec_info = object()
+                raise RuntimeError("mock failure")
+        self.assertEqual(vars(batch), saved)
+
     def test_t1_greedy_and_sampled_q_and_conditioner(self):
         state = SimpleNamespace(
             tokens=torch.zeros(3, dtype=torch.int64),
@@ -183,6 +307,9 @@ class TestDMTPWorker(CustomTestCase):
         with get_context().override_server_args():
             with self.assertRaises(ValueError):
                 _worker(7)._resolve_draft_block_size()
+            with self.assertRaisesRegex(ValueError, "at least one DFlash proposal"):
+                _worker(2, verify_slots=2)._resolve_draft_block_size()
+            self.assertEqual(_worker(2, verify_slots=3)._resolve_draft_block_size(), 2)
 
     def test_seven_scored_queries_in_both_layouts(self):
         for draft_slots in (8, 9):
@@ -206,7 +333,10 @@ class TestDMTPWorker(CustomTestCase):
             hidden = torch.arange(2 * draft_slots * 2).float().view(-1, 2)
             inputs = torch.zeros((2, draft_slots), dtype=torch.int64)
             inputs[:, 1] = torch.tensor([91, 92])
-            sampler(hidden, inputs.flatten(), torch.arange(2))
+            with patch.object(
+                worker.selector, "sample_path", side_effect=AssertionError
+            ):
+                sampler(hidden, inputs.flatten(), torch.arange(2))
             out = sampler.out[:16].view(2, 8)
             torch.testing.assert_close(out[:, 0], inputs[:, 1])
             torch.testing.assert_close(
@@ -218,8 +348,6 @@ class TestDMTPWorker(CustomTestCase):
         worker._mask_offsets = torch.arange(1, 7)
         worker._t1_state = SimpleNamespace(
             tokens=torch.tensor([90, 91, 92]),
-            candidate_ids=torch.arange(6).view(3, 2),
-            q=torch.ones((3, 2)) / 2,
             residual=torch.tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]),
         )
         block = torch.full((2, 9), 248280, dtype=torch.int64)
@@ -239,6 +367,21 @@ class TestDMTPWorker(CustomTestCase):
         expected = torch.zeros_like(actual)
         expected[:, 1] = worker._t1_state.residual[[2, 0]]
         torch.testing.assert_close(actual, expected)
+
+    def test_eager_greedy_block_skips_sampling_state(self):
+        worker = _worker(8)
+        worker._t1 = torch.tensor([91, 92])
+        hidden = torch.arange(32).float().view(16, 2)
+        with patch.object(worker.selector, "sample_path", side_effect=AssertionError):
+            tokens = worker._propose_selector_block(
+                draft_logits_output=SimpleNamespace(hidden_states=hidden),
+                bs=2,
+                lm_head=None,
+                anchor_token_ids=None,
+                sampling_info=None,
+            )
+        torch.testing.assert_close(tokens[:, 0], worker._t1)
+        torch.testing.assert_close(tokens[:, 1:], hidden.view(2, 8, 2)[:, 1:, 0].long())
 
     def test_eager_rs_candidate_buffers_keep_addresses(self):
         worker = _worker(8)

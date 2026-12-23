@@ -45,6 +45,95 @@ with (
     )
 
 
+class TestMtpSlidingWindow(CustomTestCase):
+    def test_fia_window_parameters_for_dflash_blocks(self):
+        from sglang.srt.layers.radix_attention import AttentionType
+
+        for width in (8, 9):
+            for use_v2 in (False, True):
+                for causal in (False, True):
+                    with self.subTest(width=width, use_v2=use_v2, causal=causal):
+                        backend = AscendAttnBackend.__new__(AscendAttnBackend)
+                        backend.use_mla = False
+                        backend.use_flash_mla = False
+                        backend.use_paged_mtp = False
+                        backend.use_quant_flash_attn = False
+                        backend.dense_mla_dcp_target = False
+                        backend.is_hybrid_swa = False
+                        backend.use_fias_v2_bsnd = use_v2
+                        backend.graph_mode = False
+                        backend.page_size = 16
+                        backend.speculative_num_draft_tokens = width
+                        backend.mtp_mask = AscendAttnMaskBuilder.generate_mask_flag(
+                            2048
+                        )
+                        cache = torch.zeros(2, 16, 1, 8)
+                        backend.token_to_kv_pool = SimpleNamespace(
+                            get_key_buffer=lambda _: cache,
+                            get_value_buffer=lambda _: cache,
+                        )
+                        backend.forward_metadata = ForwardMetadata(
+                            seq_lens_cpu_int=torch.tensor([16 + width]),
+                            block_tables=torch.tensor([[0, 1]], dtype=torch.int32),
+                        )
+                        layer = SimpleNamespace(
+                            layer_id=0,
+                            attn_type=(
+                                AttentionType.DECODER
+                                if causal
+                                else AttentionType.ENCODER_ONLY
+                            ),
+                            sliding_window_size=12,
+                            tp_q_head_num=2,
+                            tp_k_head_num=1,
+                            tp_v_head_num=1,
+                            qk_head_dim=8,
+                            v_head_dim=8,
+                            scaling=8**-0.5,
+                        )
+                        batch = SimpleNamespace(
+                            spec_info=None,
+                            forward_mode=ForwardMode.TARGET_VERIFY,
+                            global_num_token_non_padded_cpu=width,
+                        )
+                        query = torch.zeros(width, 2, 8)
+                        op = (
+                            "fused_infer_attention_score_v2"
+                            if use_v2
+                            else "fused_infer_attention_score"
+                        )
+                        with patch(
+                            f"sglang.srt.hardware_backend.npu.attention.ascend_backend.{op}",
+                            return_value=(query, None),
+                        ) as fia:
+                            backend.forward_mtp(query, None, None, layer, batch, False)
+                        kwargs = fia.call_args.kwargs
+                        self.assertEqual(kwargs["sparse_mode"], 4)
+                        self.assertIs(kwargs["atten_mask"], backend.mtp_mask)
+                        self.assertEqual(
+                            kwargs["pre_tokens"], layer.sliding_window_size
+                        )
+                        self.assertEqual(kwargs["next_tokens"], 0 if causal else width)
+                        self.assertEqual(
+                            list(
+                                kwargs[
+                                    "actual_seq_qlen"
+                                    if use_v2
+                                    else "actual_seq_lengths"
+                                ]
+                            ),
+                            [width],
+                        )
+                        self.assertEqual(
+                            kwargs[
+                                "actual_seq_kvlen"
+                                if use_v2
+                                else "actual_seq_lengths_kv"
+                            ],
+                            [16 + width],
+                        )
+
+
 class TestSparseKVGraphCapacity(CustomTestCase):
     def test_graph_batch_is_checked_before_graph_state_allocation(self):
         from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fused_budget import (
