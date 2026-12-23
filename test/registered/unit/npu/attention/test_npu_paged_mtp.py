@@ -219,6 +219,42 @@ def test_forward_uses_device_lengths_without_host_attention_and_restores_dp_padd
     assert kernel.call_args.kwargs["causal"] is causal
 
 
+@pytest.mark.parametrize("v2", [False, True])
+@pytest.mark.parametrize("window", [-1, 4095])
+def test_fia_draft_respects_bidirectional_window(backend, v2, window):
+    backend.use_paged_mtp = False
+    backend.use_fias_v2_bsnd = v2
+    backend.mtp_mask = torch.ones(16, 16, dtype=torch.bool).triu(1)
+    fb = batch((8192,))
+    backend.forward_metadata = mod.ForwardMetadata(
+        seq_lens_cpu_int=fb.seq_lens.int() + 7,
+        block_tables=torch.arange(65, dtype=torch.int32).view(1, -1),
+    )
+    layer = SimpleNamespace(
+        layer_id=0,
+        tp_q_head_num=4,
+        tp_k_head_num=2,
+        tp_v_head_num=2,
+        qk_head_dim=16,
+        v_head_dim=16,
+        scaling=0.25,
+        sliding_window_size=window,
+        attn_type=mod.AttentionType.ENCODER_ONLY,
+    )
+    q = torch.zeros(7, 4, 16)
+    op = "fused_infer_attention_score_v2" if v2 else "fused_infer_attention_score"
+    with patch.object(mod, op, return_value=(q, None)) as kernel:
+        backend.forward_mtp(q, None, None, layer, fb, save_kv_cache=False)
+    args = kernel.call_args.kwargs
+    if window == -1:
+        assert args["sparse_mode"] == 0
+        assert args["atten_mask"] is None
+    else:
+        assert args["sparse_mode"] == 4
+        assert args["atten_mask"] is backend.mtp_mask
+        assert args["pre_tokens"] == args["next_tokens"] == window
+
+
 @pytest.mark.parametrize(
     "needs_cpu,mirror,allocation",
     [
