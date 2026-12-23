@@ -399,8 +399,10 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
                     tempfile.TemporaryDirectory() as folder,
                     patch.dict(os.environ),
                 ):
-                    # Either one set by the caller's shell would change the KV sizing decision.
+                    # The hook only defaults these when unset, and any of them set by
+                    # the caller's shell would turn post-capture sizing off.
                     os.environ.pop("SGLANG_ENABLE_POST_CAPTURE_KV_SIZING", None)
+                    os.environ.pop("SGLANG_CUSTOM_MEM_POOL", None)
                     os.environ.pop("SGLANG_MOONCAKE_CUSTOM_MEM_POOL", None)
                     target, draft = Path(folder) / "target", Path(folder) / "draft"
                     self._write_nvfp4_checkpoint(target, standalone_quant_config)
@@ -765,7 +767,7 @@ class TestPrepareServerArgs(CustomTestCase):
 
     @staticmethod
     def _check_with_custom_mem_pool(device: str, pool: str) -> None:
-        with patch.dict(os.environ, {"SGLANG_MOONCAKE_CUSTOM_MEM_POOL": pool}):
+        with patch.dict(os.environ, {"SGLANG_CUSTOM_MEM_POOL": pool}):
             ServerArgs(
                 model_path="dummy",
                 served_model_name="dummy",
@@ -779,7 +781,7 @@ class TestPrepareServerArgs(CustomTestCase):
             with (
                 self.subTest(pool=pool),
                 self.assertRaisesRegex(
-                    ValueError, "SGLANG_MOONCAKE_CUSTOM_MEM_POOL is not supported"
+                    ValueError, "SGLANG_CUSTOM_MEM_POOL is not supported"
                 ),
             ):
                 self._check_with_custom_mem_pool("xpu", pool)
@@ -2746,6 +2748,16 @@ class TestContextParallelServerArgs(CustomTestCase):
         defaults.update(overrides)
         return ServerArgs(**defaults)
 
+    def test_cp_decode_attn_mode(self):
+        base = ["--model-path", "dummy", "--enable-prefill-cp"]
+        self.assertIsNone(self.parser.parse_args(base).cp_decode_attn_mode)
+        for mode in ("tp", "dp"):
+            with self.subTest(mode=mode):
+                args = self.parser.parse_args([*base, "--cp-decode-attn-mode", mode])
+                self.assertEqual(args.cp_decode_attn_mode, mode)
+        with self.assertRaises(SystemExit):
+            self.parser.parse_args([*base, "--cp-decode-attn-mode", "invalid"])
+
     def test_canonical_prefill_cp_requires_strategy(self):
         args = self.parser.parse_args(["--model", "dummy", "--enable-prefill-cp"])
 
@@ -2794,6 +2806,7 @@ class TestContextParallelServerArgs(CustomTestCase):
 
     def test_generic_v1_cp_options_are_not_public_cli(self):
         removed_options = (
+            ("--enable-cp-decode-attn-tp", []),
             ("--enable-prefill-context-parallel", []),
             ("--enable-nsa-prefill-context-parallel", []),
             ("--nsa-prefill-cp-mode", ["round-robin-split"]),
@@ -6522,7 +6535,7 @@ class TestDcpCommBackendDefault(CustomTestCase):
         with patch(
             "sglang.srt.arg_groups.overrides.is_fi_a2a_supported", return_value=False
         ):
-            self.assertEqual(self._resolved(dcp_size=2), "ag_rs")
+            self.assertEqual(self._resolved(dcp_size=2), "a2a")
 
     @override_platform(is_cuda=True, is_hip=False)
     def test_fi_a2a_where_supported(self):
@@ -6538,7 +6551,7 @@ class TestDcpCommBackendDefault(CustomTestCase):
         ):
             self.assertEqual(self._resolved(dcp_size=4), "a2a")
 
-    @override_platform(is_cuda=False, is_hip=False, is_xpu=False)
+    @override_platform(is_cuda=False, is_hip=False, is_xpu=False, is_npu=False)
     def test_ag_rs_off_cuda(self):
         with patch(
             "sglang.srt.arg_groups.overrides.is_fi_a2a_supported", return_value=False
