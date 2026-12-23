@@ -17,6 +17,7 @@ from sglang.srt.model_executor.runner.eager_runner import EagerRunner
 from sglang.srt.models.deepseek_v4 import (
     DeepseekV4ForCausalLM,
 )
+from sglang.srt.multimodal.deepseek_v41_image_processing import image_token_types
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -104,6 +105,37 @@ class _PreparedModel(NS, LanguageModelInputPreparation):
 
 
 class TestDSV41MultimodalCP(CustomTestCase):
+    def test_image_span_matches_token_layout(self):
+        model = DeepseekV4ForCausalLM.__new__(DeepseekV4ForCausalLM)
+        torch.nn.Module.__init__(model)
+        model.config = NS(vision_downsample_ratio=3, hidden_size=4)
+        model.vision = Mock()
+        model.aligner = Mock()
+        model.image_start = torch.full((4,), -1.0)
+        model.image_newline = torch.full((4,), -2.0)
+        model.image_end = torch.full((4,), -3.0)
+        for h, w in ((3, 3), (6, 9), (5, 7)):
+            with self.subTest(h=h, w=w):
+                item = NS(
+                    n_vit_h=h,
+                    n_vit_w=w,
+                    reconstruct=Mock(),
+                    model_specific_data={},
+                    feature=torch.zeros(h * w, 4),
+                )
+                types = image_token_types((h + 2) // 3, (w + 2) // 3)
+                features = torch.arange((types == 1).sum() * 4).reshape(-1, 4)
+                model.aligner.return_value = features.to(torch.bfloat16)
+                expected = torch.empty(len(types), 4)
+                expected[types == 0] = model.image_start
+                expected[types == 1] = features.float()
+                expected[types == 2] = model.image_newline
+                expected[types == 3] = model.image_end
+                parallel = NS(attn_cp_size=1, attn_tp_group=None)
+                with patch(MODEL + ".get_parallel", return_value=parallel):
+                    (span,) = model.get_image_feature([item])
+                torch.testing.assert_close(span, expected, rtol=0, atol=0)
+
     def test_bcg_router_ids_follow_moe_row_layout_across_replays(self):
         for backend_name in ("none", "megamoe"):
             with (

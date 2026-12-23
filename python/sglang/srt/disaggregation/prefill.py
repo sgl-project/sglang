@@ -118,6 +118,7 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+from sglang.srt.multimodal.modality import Modality
 from sglang.srt.observability.req_time_stats import set_schedule_time_batch
 from sglang.srt.observability.scheduler_stage_metrics import (
     SCHEDULER_STAGE_GET_NEXT_BATCH,
@@ -1151,11 +1152,33 @@ def _batch_extend_tokens(batch: Any) -> int:
     return 0
 
 
-def _is_eager_only_prefill_req(req: Any) -> bool:
-    return (
-        getattr(req, "multimodal_inputs", None) is not None
-        or bool(getattr(req, "input_embeds", None))
+def _supports_cp_bcg_image_replay(runner: Any) -> bool:
+    if not getattr(runner, "enable_cp_bcg_capture", False):
+        return False
+    cp_input = getattr(runner, "prefill_cp_bcg_input", None)
+    supports_images = getattr(cp_input, "supports_image_inputs", None)
+    return callable(supports_images) and supports_images()
+
+
+def _is_eager_only_prefill_req(req: Any, *, allow_images: bool) -> bool:
+    if (
+        bool(getattr(req, "input_embeds", None))
         or getattr(req, "positional_embed_overrides", None) is not None
+    ):
+        return True
+    mm_inputs = getattr(req, "multimodal_inputs", None)
+    if mm_inputs is None:
+        return False
+    if not allow_images:
+        return True
+
+    # A prefix cache hit can leave an empty item list. Missing metadata
+    # cannot establish that the request is safe to replay.
+    items = getattr(mm_inputs, "mm_items", None)
+    return items is None or any(
+        getattr(item, "modality", None) != Modality.IMAGE
+        for item in items
+        if item is not None
     )
 
 
@@ -1554,10 +1577,22 @@ class SchedulerDisaggregationPrefillMixin:
         if min_tokens <= 0:
             return False
         oldest_batch = self.inflight_steps.oldest().batch
-        if _batch_extend_tokens(oldest_batch) < min_tokens:
+        # With more work queued, keep both forwards in flight even for a
+        # short batch. Eager-only requests still need to drain first.
+        if (
+            not self.waiting_queue
+            and self.chunked_req is None
+            and _batch_extend_tokens(oldest_batch) < min_tokens
+        ):
             return True
+        model_runner = getattr(getattr(self, "tp_worker", None), "model_runner", None)
+        runner = getattr(model_runner, "prefill_cuda_graph_runner", None)
+        allow_images = _supports_cp_bcg_image_replay(runner)
         next_reqs = getattr(next_batch, "reqs", None) or ()
-        return any(_is_eager_only_prefill_req(req) for req in next_reqs)
+        return any(
+            _is_eager_only_prefill_req(req, allow_images=allow_images)
+            for req in next_reqs
+        )
 
     @torch.no_grad()
     def event_loop_overlap_disagg_prefill(self: Scheduler) -> None:
@@ -1663,6 +1698,11 @@ class SchedulerDisaggregationPrefillMixin:
                         war_barrier_pending = True
                     else:
                         self._apply_war_barrier()
+                    # The worker has consumed the embeddings. Let the next
+                    # forward reuse their storage while this result is pending.
+                    logits_output = getattr(batch_result, "logits_output", None)
+                    if logits_output is not None:
+                        logits_output.mm_input_embeds = None
                     self.inflight_steps.push(InflightStep(batch.copy(), batch_result))
 
             if self.last_batch:

@@ -1,6 +1,6 @@
 import sys
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
@@ -17,6 +17,7 @@ from sglang.srt.speculative.dp_spec_prefill_coordination import (
 )
 from sglang.srt.speculative.dspark_components.dspark_draft import DraftBlockProposer
 from sglang.srt.speculative.dspark_components.dspark_worker_v2 import (
+    DSparkWorkerV2,
     _draft_requires_dp_sync,
     _validate_dp_deepep_draft,
 )
@@ -29,6 +30,42 @@ MODULE = "sglang.srt.speculative.dspark_components.dspark_worker_v2"
 
 
 class TestDSparkDPSpecPrefillCoordination(CustomTestCase):
+    def test_prefill_releases_multimodal_embeddings(self):
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            is_extend_in_batch=False,
+            seq_lens=torch.tensor([3]),
+        )
+        for hosts_draft in (False, True):
+            with self.subTest(hosts_draft=hosts_draft):
+                worker = object.__new__(DSparkWorkerV2)
+                worker._hosts_draft = hosts_draft
+                worker._target_hidden_projection_enabled = False
+                worker._verify_planner = MagicMock()
+                worker._observers = MagicMock()
+                worker._draft_context = MagicMock()
+                injector = worker._kv_injector = MagicMock()
+                injector.place_prefill.return_value.positions = torch.arange(3)
+                injector.draft_model_runner.token_to_kv_pool = SimpleNamespace()
+                worker._tp_sync = MagicMock()
+                hidden = torch.empty(3, 4)
+                logits = SimpleNamespace(
+                    hidden_states=hidden,
+                    hidden_states_token_indices=None,
+                    mm_input_embeds=torch.empty(3, 4),
+                )
+                worker._target_worker = MagicMock()
+                output = SimpleNamespace(
+                    logits_output=logits, next_token_ids=torch.tensor([4])
+                )
+                worker.target_worker.forward_batch_generation.return_value = output
+
+                result = worker.forward_batch_generation(batch)
+                if hosts_draft:
+                    call = injector.inject_prefill.call_args
+                    self.assertIs(call.kwargs["target_hidden"], hidden)
+                self.assertIsNone(result.logits_output.mm_input_embeds)
+
     def test_v4_idle_draft_attention_returns_empty_rows_without_kv_work(self):
         """Idle ranks must skip projection of empty, arbitrarily strided HC rows."""
         attention = object.__new__(DSparkAttention)

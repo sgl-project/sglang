@@ -17,6 +17,7 @@ from sglang.srt.environ import envs
 from sglang.srt.managers.schedule_batch import NextBatchPlan
 from sglang.srt.managers.scheduler_components.inflight_steps import InflightSteps
 from sglang.srt.mem_cache.dsv41_request_window import RequestWindow
+from sglang.srt.multimodal.modality import Modality
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -104,7 +105,9 @@ class _DummyDisaggOverlapScheduler(SchedulerDisaggregationPrefillMixin):
 
     def run_batch(self, batch: _FakeBatch) -> SimpleNamespace:
         self.actions.append(("launch", batch.name))
-        return SimpleNamespace(name=batch.name)
+        return SimpleNamespace(
+            name=batch.name, logits_output=SimpleNamespace(mm_input_embeds=object())
+        )
 
     def process_batch_result(self, batch: _FakeBatch, result: SimpleNamespace) -> None:
         self.actions.append(("process_result", batch.name))
@@ -270,6 +273,72 @@ class TestDisaggPrefillConsecutiveOverlap(CustomTestCase):
                 ("transfer_poll", None),
             ],
         )
+
+    def _assert_launch_order(self, sched, *, overlap: bool) -> None:
+        with (
+            envs.SGLANG_DISABLE_OVERLAP_AFTER_PREFILL.override(False),
+            envs.SGLANG_OPT_DISAGG_PREFILL_OVERLAP_MIN_TOKENS.override(24576),
+            self.assertRaises(_StopLoop),
+        ):
+            sched.event_loop_overlap_disagg_prefill()
+        self.assertEqual(
+            sched.actions.index(("launch", "B2"))
+            < sched.actions.index(("process_result", "B1")),
+            overlap,
+        )
+        pending = sched.inflight_steps.oldest().result
+        self.assertIsNone(pending.logits_output.mm_input_embeds)
+
+    def test_image_overlap_requires_replay_support(self) -> None:
+        image = SimpleNamespace(modality=Modality.IMAGE)
+        video = SimpleNamespace(modality=Modality.VIDEO)
+        enabled = SimpleNamespace(supports_image_inputs=lambda: True)
+        disabled = SimpleNamespace(supports_image_inputs=lambda: False)
+        for items, adapter, capture, overlap in (
+            ([image], enabled, True, True),
+            ([], enabled, True, True),
+            ([image, video], enabled, True, False),
+            (None, enabled, True, False),
+            ([image], enabled, False, False),
+            ([image], disabled, True, False),
+            ([image], object(), True, False),
+        ):
+            with self.subTest(items=items, adapter=adapter, capture=capture):
+                req = SimpleNamespace(multimodal_inputs=SimpleNamespace(mm_items=items))
+                sched = _DummyDisaggOverlapScheduler(
+                    [
+                        _FakeBatch("B1", extend_lens=[32768]),
+                        _FakeBatch("B2", reqs=[SimpleNamespace(), req]),
+                    ]
+                )
+                runner = SimpleNamespace(
+                    enable_cp_bcg_capture=capture, prefill_cp_bcg_input=adapter
+                )
+                sched.tp_worker = SimpleNamespace(
+                    model_runner=SimpleNamespace(prefill_cuda_graph_runner=runner)
+                )
+                self._assert_launch_order(sched, overlap=overlap)
+
+    def test_backlog_only_bypasses_the_short_batch_drain(self) -> None:
+        for backlog in ("waiting", "chunked"):
+            for req, overlap in (
+                (SimpleNamespace(), True),
+                (SimpleNamespace(input_embeds=[[1.0]]), False),
+                (SimpleNamespace(positional_embed_overrides=object()), False),
+                (SimpleNamespace(multimodal_inputs=object()), False),
+            ):
+                with self.subTest(backlog=backlog, req=req):
+                    sched = _DummyDisaggOverlapScheduler(
+                        [
+                            _FakeBatch("B1", extend_lens=[64]),
+                            _FakeBatch("B2", reqs=[req]),
+                        ]
+                    )
+                    if backlog == "waiting":
+                        sched.waiting_queue.append(object())
+                    else:
+                        sched.chunked_req = object()
+                    self._assert_launch_order(sched, overlap=overlap)
 
     def test_request_window_page_indices_matches_torch_reference(self) -> None:
         win = object.__new__(RequestWindow)
