@@ -11,6 +11,7 @@ from typing import Any
 
 from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
 from sglang.srt.arg_groups.overrides import declare_resolution, register_post_process
+from sglang.srt.configs.inkling import InklingModelConfig
 from sglang.srt.environ import envs
 from sglang.srt.lora.lora_config import (
     MOE_LORA_PROJECTIONS,
@@ -324,6 +325,21 @@ def _matching_mlp_projection_names(pattern: str, model_config: Any) -> Iterator[
             yield name
 
 
+def _may_fuse_shared_sink(model_config: Any) -> bool:
+    # Mirrors use_inkling_shared_fused_moe with LoRA on: triton_v2 serves that sink only
+    # through a LoRA runner. Any quantization counts, since layer exclusions pick FP4.
+    config = model_config.hf_text_config
+    return (
+        isinstance(config, InklingModelConfig)
+        and config.n_shared_experts > 0
+        and config.shared_expert_sink
+        and (
+            not config.inference_moe_w13_interleaved
+            or model_config.quantization is not None
+        )
+    )
+
+
 def _targets_routed_experts(cfg: Any, model_config: Any) -> bool:
     if cfg.lora_target_modules:
         names = get_normalized_target_modules(cfg.lora_target_modules)
@@ -355,7 +371,11 @@ def _targets_routed_experts(cfg: Any, model_config: Any) -> bool:
                         return True
                     has_routed = True
         names = get_normalized_target_modules(targets)
-        if not has_routed and "all" not in names:
+        if (
+            not has_routed
+            and "all" not in names
+            and not _may_fuse_shared_sink(model_config)
+        ):
             return False
     return "all" in names or {"gate_up_proj", "down_proj"} <= names
 

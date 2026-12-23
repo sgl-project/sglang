@@ -16,6 +16,7 @@ from sglang.srt.arg_groups.lora_hook import (
     resolve_lora_moe_runner_backend,
 )
 from sglang.srt.arg_groups.model_override_base import ResolvedView
+from sglang.srt.configs.inkling import InklingModelConfig
 from sglang.srt.configs.nemotron_h import NemotronHConfig
 from sglang.srt.environ import envs
 from sglang.srt.lora.lora_registry import LoRARef
@@ -160,6 +161,32 @@ class TestLoraMoeRunnerDefault(CustomTestCase):
                             hf_text_config=config,
                             lora_paths=[down, gate],
                         )
+
+    def test_inkling_fused_shared_sink_selects_lora_runner(self):
+        """triton_v2 fails at startup when Inkling's fused shared sink keeps the native runner."""
+        shared = "model.layers.0.mlp.shared_experts.gate_proj.lora_A.weight"
+        save_file(
+            {shared: torch.ones(2, 4)},
+            Path(self.moe_adapter) / "adapter_model.safetensors",
+        )
+        for interleaved, quantization, backend in (
+            (False, None, "lora_cutedsl"),
+            (True, "modelopt_fp4", "lora_marlin"),
+            (True, None, None),
+        ):
+            with self.subTest(interleaved=interleaved, quantization=quantization):
+                config = InklingModelConfig(
+                    n_routed_experts=8,
+                    n_shared_experts=1,
+                    shared_expert_sink=True,
+                    inference_moe_w13_interleaved=interleaved,
+                )
+                self.assert_runner(
+                    backend,
+                    quantization=quantization,
+                    hf_text_config=config,
+                    lora_paths=[self.moe_adapter],
+                )
 
     def test_wildcard_uses_preloaded_expert_weights(self):
         """A shared-only wildcard also matches the synthetic packed down projection.
