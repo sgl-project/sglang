@@ -5,6 +5,7 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
     get_platform,
+    get_spec,
 )
 
 """
@@ -360,6 +361,7 @@ class FlashInferAttnBackend(AttentionBackend):
     # kv_indptr/qo_indptr are preallocated at (req pool + 1); an extend batch
     # can never carry more seqs than the pool.
     extend_dummy_seqs_capped_by_req_pool: bool = True
+    _device_verify = False
 
     def __init__(
         self,
@@ -662,6 +664,53 @@ class FlashInferAttnBackend(AttentionBackend):
             List[BatchPrefillWithPagedKVCacheWrapper]
         ] = None
         self.full_cg_prefill_swa_out_cache_loc: Optional[torch.Tensor] = None
+        self._device_verify_buckets: set[int] = set()
+        if (
+            envs.SGLANG_OPT_DFLASH_FA2_DEVICE_PLAN.get()
+            and get_platform().is_sm120
+            and self.__class__ is FlashInferAttnBackend
+            and self.dispatch_reason == WrapperDispatch.SLIDING_WINDOW
+            and not self.skip_prefill
+            and not self.enable_deterministic
+            and check_cuda_graph_backend(Phase.DECODE, Backend.FULL)
+            and self.prefill_backend == "fa2"
+            and self.flashinfer_kv_cache_dtype == torch.bfloat16
+            and self.page_size == 1
+            and self.max_kv_len <= 131072
+            and self.indices_updater_prefill.head_dim == 128
+            and get_spec().speculative_algorithm == "DFLASH"
+            and get_spec().speculative_num_draft_tokens == 16
+            and get_parallel().tp_size == 1
+            and get_parallel().pp_size == 1
+            and not get_parallel().attn_dp_enabled
+            and not self.runner_ids.reads_are_translated
+            and (
+                self._swa_kv_pool is None
+                or getattr(self._swa_kv_pool, "full_to_swa_index_mapping", None)
+                is not None
+            )
+            and model_runner.model_config.hf_config.architectures[0]
+            in (
+                "MuseGlimmerForConditionalGeneration",
+                "MuseGlimmerForCausalLM",
+                "DFlash2DraftModel",
+            )
+        ):
+            import flashinfer
+
+            if flashinfer.__version__ == "0.7.7":
+                self._device_verify = True
+                self.needs_cpu_seq_lens = False
+                self._max_ctas = (
+                    2
+                    * torch.cuda.get_device_properties(
+                        self.kv_last_page_len.device
+                    ).multi_processor_count
+                )
+                logger.info(
+                    "DFlash device FA2 planning enabled for %s",
+                    model_runner.model_config.hf_config.architectures[0],
+                )
 
     def prefill_cp_unsupported_reason(self) -> Optional[str]:
         """Why zigzag prefill CP cannot run on this backend, or None if it can.
@@ -953,6 +1002,17 @@ class FlashInferAttnBackend(AttentionBackend):
                 req_pool_indices=req_pool_indices,
                 plan=forward_batch.iteration_ids,
             )
+        elif (
+            not in_capture
+            and self._device_verify
+            and forward_mode.is_target_verify()
+            and spec_info is not None
+            and spec_info.spec_input_type == SpecInputType.DFLASH_VERIFY
+            and spec_info.custom_mask is None
+            and spec_info.draft_token_num == 16
+            and bs in self._device_verify_buckets
+        ):
+            self._replay_verify_plan(forward_batch)
         elif forward_mode.is_target_verify():
             self.indices_updater_prefill.update(
                 req_pool_indices[:bs],
@@ -1013,6 +1073,31 @@ class FlashInferAttnBackend(AttentionBackend):
             )
         else:
             raise ValueError("Invalid forward mode")
+
+        if in_capture and self._device_verify and forward_mode.is_target_verify():
+            from sglang.kernels.ops.attention.dflash_fa2_plan import (
+                supports_verify_plan,
+            )
+
+            self._device_verify_buckets.discard(bs)
+            wrappers = self.prefill_cuda_graph_metadata[bs]
+            if 0 < bs <= 64 and all(
+                supports_verify_plan(w, bs, 16, self._max_ctas) for w in wrappers
+            ):
+                self._device_verify_buckets.add(bs)
+                logger.info(
+                    "DFlash device FA2 plan bs=%d (query heads, KV heads, tile, grid)=%s",
+                    bs,
+                    [
+                        (
+                            w._num_qo_heads,
+                            w._num_kv_heads,
+                            w._plan_info[3],
+                            w._plan_info[0],
+                        )
+                        for w in wrappers
+                    ],
+                )
 
         if in_capture and forward_mode.is_decode_or_idle():
             # fast_decode_plan needs _cached_module from the initial begin_forward
@@ -1097,6 +1182,39 @@ class FlashInferAttnBackend(AttentionBackend):
                 )
             if in_capture:
                 self.forward_metadata.swa_out_cache_loc = swa_out_cache_loc[:n]
+
+    def _replay_verify_plan(self, batch):
+        from sglang.kernels.ops.attention.dflash_fa2_plan import fill_verify_plan
+
+        bs = batch.batch_size
+        seq_lens = batch.seq_lens[:bs]
+        req_pool_indices = batch.req_pool_indices[:bs]
+        # Both plans run on the replay stream. Each pack consumes its own
+        # offsets before the next wrapper overwrites the temporary lengths.
+        read_lens = torch.empty_like(seq_lens)
+        starts = torch.empty_like(seq_lens)
+        for i, wrapper in enumerate(self.prefill_cuda_graph_metadata[bs]):
+            window = (
+                self.indices_updater_prefill.sliding_window_size
+                if i == 0
+                else self.max_kv_len
+            )
+            fill_verify_plan(
+                wrapper, seq_lens, read_lens, starts, 16, window, self._max_ctas
+            )
+            self.runner_ids.pack_read_stream(
+                batch.iteration_ids,
+                req_pool_indices=req_pool_indices,
+                seq_lens=read_lens,
+                indptr=wrapper._paged_kv_indptr_buf,
+                out=wrapper._paged_kv_indices_buf,
+                kv_start_idx=starts,
+                token_mapping=(
+                    self._swa_kv_pool.full_to_swa_index_mapping
+                    if i == 0 and self._swa_kv_pool is not None
+                    else None
+                ),
+            )
 
     def _prepare_dequant_workspace_metadata_for_extend(
         self, forward_batch: ForwardBatch, use_ragged: bool = False
@@ -1288,6 +1406,7 @@ class FlashInferAttnBackend(AttentionBackend):
         window_kv_indices_buf: Optional[torch.Tensor] = None,
     ):
         # Recapture replaces buffers; wrappers must bind to the new ones.
+        self._device_verify_buckets = set()
         self.decode_cuda_graph_metadata = {}
         self.prefill_cuda_graph_metadata = {}
         self.draft_extend_cuda_graph_metadata = {}
@@ -2312,6 +2431,16 @@ class FlashInferIndicesUpdaterPrefill:
             raise RuntimeError(
                 "NVFP4 custom KV indices are only supported by the single-wrapper FlashInfer path."
             )
+        if (
+            spec_info is not None
+            and spec_info.spec_input_type == SpecInputType.DFLASH_VERIFY
+            and self.attn_backend._device_verify
+        ):
+            # Eager or unsupported bucket. With no FutureMap CPU mirror the
+            # host tensor may only be a reservation. Rebuild the exact prefix
+            # before sizing either read. DFlash adds the query width below.
+            seq_lens_cpu = seq_lens.cpu()
+            seq_lens_sum = int(seq_lens_cpu.sum())
         if (
             prefix_lens is None
             and spec_info is not None
