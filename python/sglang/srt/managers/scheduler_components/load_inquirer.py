@@ -95,13 +95,17 @@ class SchedulerLoadInquirer:
             num_pending_tokens += req.seqlen - req.prefix_len - chunk_deduct
         return num_pending_tokens
 
-    def get_num_waiting_uncached_tokens(self) -> int:
+    def get_num_waiting_uncached_tokens(
+        self, recent_cache_hit_rate: float | None = None
+    ) -> int:
         """Estimate input tokens waiting for prefill compute."""
         mode = current_disaggregation_mode()
         if mode == DisaggregationMode.DECODE:
             return 0
         waiting_queue_prefix_matched = self.waiting_queue_prefix_matched()
-        cache_miss_rate = 1.0 - self.get_recent_cache_hit_rate()
+        if recent_cache_hit_rate is None:
+            recent_cache_hit_rate = self.get_recent_cache_hit_rate()
+        cache_miss_rate = 1.0 - recent_cache_hit_rate
         num_tokens = 0
         for req in self.get_waiting_queue():
             if waiting_queue_prefix_matched:
@@ -302,6 +306,9 @@ class SchedulerLoadInquirer:
             else PrefetchLoadStats()
         )
 
+        # A sample may expire between reads. Use one rate for both queue
+        # estimates and the frontend's unreceived tokens.
+        recent_cache_hit_rate = self.get_recent_cache_hit_rate()
         return LoadSnapshot(
             dp_rank=int(get_parallel().dp_rank)
             if get_parallel().dp_rank is not None
@@ -309,7 +316,9 @@ class SchedulerLoadInquirer:
             timestamp=time.time(),
             num_running_reqs=num_running_reqs,
             num_waiting_reqs=num_waiting_reqs,
-            num_waiting_uncached_tokens=self.get_num_waiting_uncached_tokens(),
+            num_waiting_uncached_tokens=self.get_num_waiting_uncached_tokens(
+                recent_cache_hit_rate
+            ),
             num_used_tokens=num_used_tokens,
             num_total_tokens=num_total_tokens,
             num_active_tokens=num_active_tokens,
@@ -321,7 +330,7 @@ class SchedulerLoadInquirer:
             cache_hit_rate=round(stats.cache_hit_rate, 4),
             # Unrounded: the frontend scales unreceived tokens by it, as
             # get_num_waiting_uncached_tokens scales waiting ones.
-            recent_cache_hit_rate=self.get_recent_cache_hit_rate(),
+            recent_cache_hit_rate=recent_cache_hit_rate,
             utilization=round(stats.utilization, 4),
             memory=memory,
             speculative=speculative,

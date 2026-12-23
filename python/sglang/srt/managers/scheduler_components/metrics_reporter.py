@@ -92,6 +92,9 @@ class _CacheHitRateWindow:
             self.hit_tokens += hit_tokens
             self.total_tokens += total_tokens
 
+        return self.rate(now)
+
+    def rate(self, now: float) -> float:
         cutoff = now - CACHE_HIT_RATE_WINDOW_SECONDS
         while self.samples and self.samples[0][0] <= cutoff:
             _, expired_hit_tokens, expired_total_tokens = self.samples.popleft()
@@ -260,9 +263,12 @@ class SchedulerMetricsReporter:
             deque(maxlen=window_size) for window_size in EPLB_BALANCEDNESS_WINDOW_SIZES
         ]
         self.cache_hit_rate_window = _CacheHitRateWindow()
-        # Windowed rate for waiting-queue load estimation only; the exported
-        # cache_hit_rate stats keep their per-report semantics.
-        self.recent_cache_hit_rate = 0.0
+
+    @property
+    def recent_cache_hit_rate(self) -> float:
+        # A load snapshot can follow a long decode-only stretch with no new
+        # prefill report to expire old samples. Keep stats.cache_hit_rate per report.
+        return self.cache_hit_rate_window.rate(time.perf_counter())
 
     def _current_gen_throughput(self, now: float) -> float:
         """last_gen_throughput, decayed to 0 once decode-stats stop arriving.
@@ -865,7 +871,7 @@ class SchedulerMetricsReporter:
             cache_hit_rate = (
                 effective_hit_tokens / total_tokens if total_tokens > 0 else 0.0
             )
-            self.recent_cache_hit_rate = self.cache_hit_rate_window.add(
+            self.cache_hit_rate_window.add(
                 effective_hit_tokens,
                 total_tokens,
                 now,

@@ -240,6 +240,19 @@ class TestSchedulerLoadInquirer(unittest.TestCase):
         ):
             return inquirer.get_loads()
 
+    def test_snapshot_uses_one_hit_rate_for_waiting_and_unreceived_work(self):
+        # A sample can expire while the snapshot is being built.
+        rate = Mock(side_effect=[0.75, 0.0])
+        loads = self.get_full_loads(
+            disaggregation_mode=DisaggregationMode.NULL,
+            waiting_queue_prefix_matched=lambda: False,
+            get_chunked_req=lambda: None,
+            get_recent_cache_hit_rate=rate,
+        )
+        self.assertEqual(loads.num_waiting_uncached_tokens, 25)
+        self.assertEqual(loads.recent_cache_hit_rate, 0.75)
+        rate.assert_called_once_with()
+
     def test_total_tokens_count_the_rest_of_a_chunked_prefill(self):
         """The unprefilled part of the chunked request counts toward the DP load."""
         loads = self.get_loads_with_used_tokens(self.make_inquirer(), 200)
