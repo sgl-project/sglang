@@ -20,6 +20,7 @@
   "/docs/oauth2-redirect": "normal",
   "/dump_expert_distribution_record": "admin_force",
   "/dumper/{method}": "admin_force",
+  "/elastic_ep_capabilities": "admin_optional",
   "/encode": "normal",
   "/end_weight_update": "admin_force",
   "/flush_cache": "admin_optional",

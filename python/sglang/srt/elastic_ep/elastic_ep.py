@@ -637,69 +637,40 @@ def assert_shrink_supported() -> None:
     """Fail a shrink this deployment cannot serve. Checked per request, not at init, so
     fault-tolerance-only deployments boot; parallel_hook asserts these only when
     --max-ep-size > tp_size."""
+    from sglang.srt.elastic_ep.capabilities import (
+        evaluate_shrink_blockers,
+        mooncake_deactivate_ranks_available,
+    )
     from sglang.srt.runtime_context import get_disagg, get_serving
 
-    if get_exec().moe.moe_a2a_backend == "mooncake":
+    moe_cfg = get_exec().moe
+    mooncake_ep_elastic_enabled = False
+    if moe_cfg.moe_a2a_backend == "mooncake":
         from sglang.srt.layers.moe.token_dispatcher.mooncake import EPBuffer
 
-        if EPBuffer.is_elastic_ep_enabled():
-            raise RuntimeError(
-                "Elastic Mooncake EP Buffer does not support scale-down."
-            )
+        mooncake_ep_elastic_enabled = EPBuffer.is_elastic_ep_enabled()
 
     parallel = get_parallel()
     disagg = get_disagg()
-    # Only the base event loops tick the FSM; the others drop a scale silently.
-    for ok, requirement in (
-        (
-            parallel.pp_size == 1,
-            f"--pp-size 1 (got {parallel.pp_size}); WORLD must not span PP stages",
+    blockers = evaluate_shrink_blockers(
+        elastic_ep_backend=moe_cfg.elastic_ep_backend,
+        moe_a2a_backend=moe_cfg.moe_a2a_backend,
+        pp_size=parallel.pp_size,
+        disaggregation_mode=disagg.disaggregation_mode,
+        tokenizer_worker_num=get_serving().tokenizer_worker_num,
+        load_balance_method=parallel.load_balance_method,
+        attn_dp_enabled=parallel.attn_dp_enabled,
+        attn_tp_size=parallel.attn_tp_size,
+        scalable=parallel.elastic_ep_initial_size is not None,
+        mooncake_ep_elastic_enabled=mooncake_ep_elastic_enabled,
+        mooncake_deactivate_ranks_available=(
+            mooncake_deactivate_ranks_available()
+            if moe_cfg.elastic_ep_backend == "mooncake"
+            else True
         ),
-        (
-            disagg.disaggregation_mode == "null",
-            f"no disaggregation (got {disagg.disaggregation_mode})",
-        ),
-        (
-            get_serving().tokenizer_worker_num == 1,
-            f"--tokenizer-worker-num 1 (got {get_serving().tokenizer_worker_num})",
-        ),
-        (
-            parallel.load_balance_method == "round_robin",
-            "--load-balance-method round_robin, so a retired slot stops being "
-            f"handed work (got {parallel.load_balance_method})",
-        ),
-        (
-            # Not enable_dp_attention: parallel_hook consumes it and leaves it False.
-            parallel.attn_dp_enabled,
-            "--attn-dp-size > 1: the shrink retires EP ranks as DP slots",
-        ),
-        (
-            # Not dp_size vs tp_size: at runtime tp_size is per-worker attention TP.
-            parallel.attn_tp_size == 1,
-            "attn_tp_size == 1 (got "
-            f"attn_tp_size={parallel.attn_tp_size}): the shrink reports retired EP "
-            "ranks as DP slots. Retiring whole logical replicas is not implemented yet",
-        ),
-        (
-            # Set only under the launch hook's "scalable" predicate (max_ep_size >
-            # tp_size); without it the expert map cannot be rebuilt at a smaller width.
-            parallel.elastic_ep_initial_size is not None,
-            "--max-ep-size larger than --tp-size. Without it this deployment "
-            "was launched as fault-tolerance only, and the launch checks were relaxed "
-            "on the understanding that it never retires a rank",
-        ),
-    ):
-        if not ok:
-            raise RuntimeError(f"Elastic EP scale-down requires {requirement}.")
-    if get_exec().moe.elastic_ep_backend != "mooncake":
-        return
-    try:
-        from mooncake.pg import deactivate_ranks  # noqa: F401
-    except ImportError as exc:
-        raise RuntimeError(
-            "Elastic EP scale-down requires a mooncake build providing "
-            "mooncake.pg.deactivate_ranks; upgrade mooncake."
-        ) from exc
+    )
+    if blockers:
+        raise RuntimeError(blockers[0])
 
 
 def live_cohort_ranks() -> tuple[int, ...]:
