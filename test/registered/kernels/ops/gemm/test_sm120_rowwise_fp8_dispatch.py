@@ -12,6 +12,7 @@ import torch
 
 from sglang.kernels import fused_op
 from sglang.kernels.ops import gemm as gemm_ops
+from sglang.kernels.selector import select_kernel
 from sglang.kernels.spec import KernelBackend, PlatformInfo
 from sglang.srt.layers.quantization import fp8_utils
 from sglang.srt.utils import device as device_utils
@@ -247,6 +248,8 @@ def test_apply_fp8_linear_sm120_dispatch_and_fallbacks(
 def test_fp8_scaled_mm_out_is_independent_of_fused_op_dispatch():
     args = (object(), object(), object(), object())
     out = torch.empty(1, 16, dtype=torch.bfloat16)
+    spec = select_kernel("gemm.fp8_scaled_mm_out", KernelBackend.AOT)
+    assert spec.target == "sgl_kernel:fp8_scaled_mm_out"
     write = mock.Mock(return_value=out)
     with (
         mock.patch.object(gemm_ops, "get_kernel", return_value=write) as resolve,
