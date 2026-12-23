@@ -1021,6 +1021,11 @@ class MqaAttentionBase(nn.Module):
     wo_a_fp8_block128: bool = False
     use_mega_attention: bool = False
     enable_decode_dp_for_prefill_cp: bool = False
+    use_v41f_wv_o_proj: bool = False
+    use_v41f_fp8_einsum: bool = False
+    _v41f_wv = None
+    _v41f_o = None
+    _v41f_deep_gemm = None
     # ROCm q_norm state, read by _normalize_q_lora through _hip.q_norm_for_wq_b.
     # __init__ resolves it from the quant config on HIP.
     fused_rmsnorm_fake_quant: bool = False
@@ -1378,7 +1383,10 @@ class MqaAttentionBase(nn.Module):
         self._attn_sink_local[: src.numel()].copy_(src)
 
     def setup_npu_wq_b(self) -> None:
-        from sglang.srt.hardware_backend.npu.dsv4.gemm import prepare_fp8_projection
+        from sglang.srt.hardware_backend.npu.dsv4.gemm import (
+            mark_derived_weight_cache,
+            prepare_fp8_projection,
+        )
 
         projections = [(self.wq_b, self.n_local_heads * self.head_dim)]
         indexer = getattr(self, "indexer", None)
@@ -1395,14 +1403,23 @@ class MqaAttentionBase(nn.Module):
                 )
             )
         for linear, width in projections:
-            linear._npu_deepgemm_weight = (
+            prepared = (
                 prepare_fp8_projection(
                     linear, input_size=self.q_lora_rank, output_size=width
                 )
                 if self._npu_fp8_wq_b
                 else None
             )
-            if self._npu_fp8_wq_b and linear._npu_deepgemm_weight is None:
+            linear._npu_deepgemm_weight = prepared
+            mark_derived_weight_cache(linear, prepared is not None)
+            # Online --quantization mxfp8 keeps BF16 weights until
+            # process_weights_after_loading; do not warn for that path.
+            if (
+                self._npu_fp8_wq_b
+                and prepared is None
+                and torch.is_tensor(getattr(linear, "weight", None))
+                and linear.weight.dtype == torch.float8_e4m3fn
+            ):
                 logger.warning(
                     "WQ-B DeepGEMM unsupported weight layout: layer=%s shape=%s",
                     self.layer_id,
@@ -1746,6 +1763,33 @@ class MQALayer(MqaAttentionBase):
         wo_a = self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1)
         self.mega_wo_a = quantize_wo_a(interleave_output_columns(wo_a))
 
+    def _v41f_has_lora(self) -> bool:
+        for module in (getattr(self, "wo_a", None), getattr(self, "wo_b", None)):
+            if module is None:
+                continue
+            # BaseLayerWithLoRA wraps the base linear and exposes a property
+            # that queries the backend; checking base_layer first is side-effect
+            # free and catches the wrapper before the property runs.
+            if hasattr(module, "base_layer") or getattr(
+                module, "lora_active", False
+            ):
+                return True
+        return False
+
+    def _v41f_runtime_gate_ok(self) -> bool:
+        return (
+            getattr(self, "is_dsv41", False)
+            and self.attn_tp_size == 1
+            and self.n_local_groups == 8
+            and self.n_local_heads == 64
+            and self.n_heads == 64
+            and self.n_groups == 8
+            and self.qk_nope_head_dim + self.qk_rope_head_dim == 512
+            and self.o_lora_rank == 1024
+            and self.hidden_size == 5120
+            and not self._v41f_has_lora()
+        )
+
     def setup_v41f_wv_o_proj(self) -> None:
         """Prepare the DeepGEMM fused WV+O projection for NPU decode.
 
@@ -1754,54 +1798,34 @@ class MQALayer(MqaAttentionBase):
         only valid for the fixed V4.1-Flash geometry on a full 32-core Ascend
         950 with unsharded attention (attn_tp == 1); every other configuration
         keeps the two-step path.
+
+        Prefill uses the separate ``deep_gemm.fp8_einsum`` operator and is
+        gated by ``use_v41f_fp8_einsum``. Both paths keep derived copies of
+        ``wo_a`` (and ``wo_b`` for decode) in DeepGEMM's packed layout: about
+        32 MiB per layer for ``_v41f_wv`` (~1.95 GiB/card across 61 layers),
+        plus the packed scales. These caches are not refreshed by online weight
+        updates; ``_derived_weight_cache_error`` makes the weight updater
+        reject updates instead of silently serving stale weights.
         """
+        from sglang.srt.hardware_backend.npu.dsv4.gemm import (
+            mark_derived_weight_cache,
+        )
+
         self.use_v41f_wv_o_proj = False
+        self.use_v41f_fp8_einsum = False
+        self._v41f_deep_gemm = None
         self._v41f_wv = None
         self._v41f_o = None
-        if not getattr(type(self), "_v41f_setup_diag_logged", False):
-            type(self)._v41f_setup_diag_logged = True
-            _d = {
-                "layer_id": self.layer_id,
-                "obj_id": id(self),
-                "is_npu": _is_npu,
-                "arch35_wo_a": bool(self.use_npu_arch35_mxfp8_wo_a),
-                "env": bool(envs.SGLANG_NPU_V41F_WV_O_PROJ.get()),
-                "attn_tp_size": self.attn_tp_size,
-                "n_local_groups": self.n_local_groups,
-                "geom": (
-                    self.n_heads,
-                    self.qk_nope_head_dim + self.qk_rope_head_dim,
-                    self.o_lora_rank,
-                    self.hidden_size,
-                ),
-                "wo_b_bias_none": self.wo_b.bias is None,
-                "wv_dtype": str(self.wo_a.weight.dtype),
-                "o_dtype": str(self.wo_b.weight.dtype),
-                "wv_sf": getattr(self.wo_a, "weight_scale_inv", None) is not None,
-                "o_sf": getattr(self.wo_b, "weight_scale_inv", None) is not None,
-            }
-            try:
-                import deep_gemm
+        mark_derived_weight_cache(self.wo_a, False)
+        mark_derived_weight_cache(self.wo_b, False)
 
-                _d["has_v41f_op"] = hasattr(
-                    getattr(deep_gemm, "experimental", None), "v41f_wv_o_proj"
-                )
-                _d["num_sms"] = deep_gemm.get_num_sms()
-            except Exception as _e:
-                _d["deep_gemm_err"] = repr(_e)
-            logger.info("v41f setup diag: %s", _d)
-        if not _is_npu or not self.use_npu_arch35_mxfp8_wo_a:
-            return
-        if not envs.SGLANG_NPU_V41F_WV_O_PROJ.get():
-            return
-        if self.attn_tp_size != 1 or self.n_local_groups != 8:
-            return
         if (
-            self.n_heads,
-            self.qk_nope_head_dim + self.qk_rope_head_dim,
-            self.o_lora_rank,
-            self.hidden_size,
-        ) != (64, 512, 1024, 5120):
+            not _is_npu
+            or not getattr(self, "is_dsv41", False)
+            or not self.use_npu_arch35_mxfp8_wo_a
+            or not envs.SGLANG_NPU_V41F_WV_O_PROJ.get()
+            or not self._v41f_runtime_gate_ok()
+        ):
             return
         if self.wo_b.bias is not None:
             return
@@ -1809,75 +1833,170 @@ class MQALayer(MqaAttentionBase):
             import deep_gemm
         except Exception:
             return
+        try:
+            if deep_gemm.get_num_sms() != 32:
+                return
+        except Exception:
+            return
+
         exp = getattr(deep_gemm, "experimental", None)
-        if exp is None or not hasattr(exp, "v41f_wv_o_proj"):
+        has_decode_op = callable(getattr(exp, "v41f_wv_o_proj", None))
+        has_prefill_op = (
+            callable(getattr(deep_gemm, "fp8_einsum", None))
+            and envs.SGLANG_NPU_V41F_FP8_EINSUM.get()
+        )
+        if not has_decode_op and not has_prefill_op:
             return
-        if deep_gemm.get_num_sms() != 32:
+
+        G = self.n_local_groups
+        R = self.o_lora_rank
+        D = (
+            self.n_heads
+            * (self.qk_nope_head_dim + self.qk_rope_head_dim)
+            // self.n_groups
+        )
+        hidden = self.hidden_size
+        GR = G * R
+        if (G, R, D, hidden) != (8, 1024, 4096, 5120):
             return
+
         wv = self.wo_a.weight
         o_w = self.wo_b.weight
         wv_sf = getattr(self.wo_a, "weight_scale_inv", None)
         o_sf = getattr(self.wo_b, "weight_scale_inv", None)
         if (
-            wv.dtype != torch.float8_e4m3fn
+            not torch.is_tensor(wv)
+            or not torch.is_tensor(o_w)
+            or not torch.is_tensor(wv_sf)
+            or not torch.is_tensor(o_sf)
+            or wv.dtype != torch.float8_e4m3fn
             or o_w.dtype != torch.float8_e4m3fn
-            or wv_sf is None
-            or o_sf is None
         ):
             return
-        def _sf_to_fp32(sf: torch.Tensor) -> torch.Tensor:
-            # The checkpoint stores UE8M0 bytes; the loader may hand us fp32
-            # (exact powers of two), e8m0 or raw uint8. Normalize to fp32 so
-            # DeepGEMM can cast it back to ue8m0 inside the layout transform.
+
+        def _sf_to_fp32(sf: torch.Tensor):
             if sf.dtype == torch.float32:
                 return sf
             if sf.dtype == torch.float8_e8m0fnu:
                 sf = sf.view(torch.uint8)
             if sf.dtype == torch.uint8:
                 return (sf.to(torch.int32) << 23).view(torch.float32)
-            return sf.to(torch.float32)
+            return None
 
-        # Raw (pre-quant-postprocess) checkpoint layout:
-        #   wo_a.weight [G*R, D]  -> kernel wants [G, R, D] contiguous
-        #   wo_a.scale  [G*R/32, D/32] -> [G, R, D/64] int16 MN-major
-        #   wo_b.weight [hidden, G*R] -> kernel wants [hidden, G*R] contiguous
-        #   wo_b.scale  [hidden/32, G*R/32] -> [hidden, G*R/64] int16 MN-major
-        wv_input_dim = wv.shape[-1]
-        wv_data = (
-            wv.view(self.n_local_groups, self.o_lora_rank, wv_input_dim)
-            .detach()
-            .contiguous()
-        )
-        o_data = (
-            o_w if o_w.shape[0] == self.hidden_size else o_w.transpose(0, 1)
-        ).detach().contiguous()
+        def _is_ue8m0_fp32(sf: torch.Tensor) -> bool:
+            if sf.dtype != torch.float32:
+                return False
+            bits = sf.contiguous().view(torch.int32)
+            return not (bits & 0x807FFFFF).any().item()
 
-        wv_sf_f32 = _sf_to_fp32(wv_sf.detach()).contiguous().reshape(
-            self.n_local_groups, self.o_lora_rank // 32, wv_input_dim // 32
-        )
-        wv_scale = deep_gemm.transform_sf_into_required_layout(
-            wv_sf_f32,
-            self.o_lora_rank,
-            wv_input_dim,
-            recipe=(1, 32, 32),
-            num_groups=self.n_local_groups,
-            is_sfa=False,
-        )
+        def _sf_to_u8(sf: torch.Tensor):
+            if sf.dtype == torch.float8_e8m0fnu:
+                return sf.view(torch.uint8)
+            if sf.dtype == torch.uint8:
+                return sf
+            if sf.dtype == torch.float32:
+                if not _is_ue8m0_fp32(sf):
+                    return None
+                return ((sf.contiguous().view(torch.int32) >> 23) & 0xFF).to(
+                    torch.uint8
+                )
+            return None
 
-        o_sf_f32 = _sf_to_fp32(o_sf.detach()).contiguous()
-        if o_sf_f32.shape[0] != o_data.shape[0] // 32:
-            o_sf_f32 = o_sf_f32.transpose(0, 1).contiguous()
-        o_scale = deep_gemm.transform_sf_into_required_layout(
-            o_sf_f32.reshape(o_data.shape[0] // 32, o_data.shape[1] // 32),
-            o_data.shape[0],
-            o_data.shape[1],
-            recipe=(1, 32, 32),
-            is_sfa=False,
-        )
+        def _raw_block_ok(linear) -> bool:
+            method = getattr(linear, "quant_method", None)
+            config = getattr(method, "quant_config", None)
+            block = getattr(config, "weight_block_size", None)
+            return getattr(config, "scale_fmt", None) == "ue8m0" and tuple(
+                block or ()
+            ) == (32, 32)
 
+        raw_layout = (
+            tuple(wv.shape) == (GR, D)
+            and tuple(o_w.shape) == (hidden, GR)
+            and tuple(wv_sf.shape) == (GR // 32, D // 32)
+            and tuple(o_sf.shape) == (hidden // 32, GR // 32)
+        )
+        processed_layout = (
+            tuple(wv.shape) == (G, D, R)
+            and tuple(o_w.shape) == (GR, hidden)
+            and tuple(wv_sf.shape) == (G, D // 64, R, 2)
+            and tuple(o_sf.shape) == (GR // 64, hidden, 2)
+        )
+        if not raw_layout and not processed_layout:
+            return
+
+        if raw_layout:
+            if not _raw_block_ok(self.wo_a) or not _raw_block_ok(self.wo_b):
+                return
+            transform = getattr(
+                deep_gemm, "transform_sf_into_required_layout", None
+            )
+            if not callable(transform):
+                return
+            wv_sf_f32 = _sf_to_fp32(wv_sf.detach())
+            o_sf_f32 = _sf_to_fp32(o_sf.detach())
+            if wv_sf_f32 is None or o_sf_f32 is None:
+                return
+            # UE8M0 block scales may arrive as raw ue8m0 bytes/e8m0/fp32; any
+            # other dtype or non-power-of-two fp32 value is not UE8M0.
+            if wv_sf_f32.dtype == torch.float32 and not _is_ue8m0_fp32(wv_sf_f32):
+                return
+            if o_sf_f32.dtype == torch.float32 and not _is_ue8m0_fp32(o_sf_f32):
+                return
+            wv_data = wv.detach().reshape(G, R, D).contiguous()
+            wv_scale = transform(
+                wv_sf_f32.contiguous().reshape(G, R // 32, D // 32),
+                R,
+                D,
+                recipe=(1, 32, 32),
+                num_groups=G,
+                is_sfa=False,
+            )
+            o_data = o_w.detach().contiguous()
+            o_scale = transform(
+                o_sf_f32.contiguous(),
+                hidden,
+                GR,
+                recipe=(1, 32, 32),
+                is_sfa=False,
+            )
+        else:
+            wv_sf_u8 = _sf_to_u8(wv_sf.detach())
+            o_sf_u8 = _sf_to_u8(o_sf.detach())
+            if wv_sf_u8 is None or o_sf_u8 is None:
+                return
+            wv_data = wv.detach().transpose(1, 2).contiguous()
+            wv_scale = (
+                wv_sf_u8.contiguous()
+                .view(torch.int16)
+                .squeeze(-1)
+                .permute(0, 2, 1)
+            )
+            o_data = o_w.detach().transpose(0, 1).contiguous()
+            o_scale = (
+                o_sf_u8.contiguous().view(torch.int16).squeeze(-1).transpose(0, 1)
+            )
+
+        if (
+            tuple(wv_data.shape) != (G, R, D)
+            or tuple(o_data.shape) != (hidden, GR)
+            or tuple(wv_scale.shape) != (G, R, D // 64)
+            or tuple(o_scale.shape) != (hidden, GR // 64)
+            or wv_scale.dtype != torch.int16
+            or o_scale.dtype != torch.int16
+        ):
+            return
+
+        self._v41f_deep_gemm = deep_gemm
         self._v41f_wv = (wv_data, wv_scale)
-        self._v41f_o = (o_data, o_scale)
-        self.use_v41f_wv_o_proj = True
+        if has_prefill_op:
+            self.use_v41f_fp8_einsum = True
+            mark_derived_weight_cache(self.wo_a, True)
+        if has_decode_op:
+            self._v41f_o = (o_data, o_scale)
+            self.use_v41f_wv_o_proj = True
+            mark_derived_weight_cache(self.wo_a, True)
+            mark_derived_weight_cache(self.wo_b, True)
 
     def accepts_deepgemm_mxfp8_input(self) -> bool:
         return self.fuse_wqa_wkv and self.wqkv_a.deepgemm_mxfp8_input
@@ -3541,55 +3660,21 @@ class MQALayer(MqaAttentionBase):
     def _can_use_v41f_wv_o_proj(
         self, o, forward_batch, inv_rope, wo_a_quant_freqs, defer_all_reduce
     ) -> bool:
-        _is_decode = forward_batch.forward_mode.is_decode()
-        _seen = getattr(type(self), "_v41f_rt_diag_seen", None)
-        if _seen is None:
-            _seen = set()
-            type(self)._v41f_rt_diag_seen = _seen
-        _mode = "decode" if _is_decode else "prefill"
-        if _mode not in _seen:
-            _seen.add(_mode)
-            _d = {
-                "layer_id": self.layer_id,
-                "obj_id": id(self),
-                "mode": _mode,
-                "use_v41f": self.use_v41f_wv_o_proj,
-                "defer_all_reduce": defer_all_reduce,
-                "inv_rope_none": inv_rope is None,
-                "wo_a_quant_freqs_none": wo_a_quant_freqs is None,
-                "is_tensor": isinstance(o, torch.Tensor),
-                "T": o.shape[0] if isinstance(o, torch.Tensor) else None,
-                "dtype": str(o.dtype) if isinstance(o, torch.Tensor) else None,
-                "is_decode": _is_decode,
-            }
-            try:
-                import deep_gemm
-
-                _d["num_sms"] = deep_gemm.get_num_sms()
-            except Exception as _e:
-                _d["deep_gemm_err"] = repr(_e)
-            logger.info("v41f runtime diag: %s", _d)
-        if (
-            not self.use_v41f_wv_o_proj
-            or defer_all_reduce
-            or inv_rope is not None
-            or wo_a_quant_freqs is not None
-            or not isinstance(o, torch.Tensor)
-            or o.shape[0] == 0
-            or o.dtype != torch.bfloat16
-            or not forward_batch.forward_mode.is_decode()
-        ):
-            return False
-        import deep_gemm
-
-        return deep_gemm.get_num_sms() == 32
+        return (
+            self.use_v41f_wv_o_proj
+            and self._v41f_wv is not None
+            and self._v41f_o is not None
+            and self._v41f_runtime_gate_ok()
+            and not defer_all_reduce
+            and inv_rope is None
+            and wo_a_quant_freqs is None
+            and isinstance(o, torch.Tensor)
+            and o.shape[0] > 0
+            and o.dtype == torch.bfloat16
+            and forward_batch.forward_mode.is_decode()
+        )
 
     def _project_wv_o_fused(self, o, positions, forward_batch):
-        if not getattr(self, "_v41f_wv_o_proj_logged", False):
-            logger.info(
-                "v41f_wv_o_proj called: T=%d hidden=%d", o.shape[0], self.hidden_size
-            )
-            self._v41f_wv_o_proj_logged = True
         # Fused path consumes the post-attention output exactly like the NPU
         # wo_a branch: inverse RoPE in place, then view to [T, G, D].
         cos4, sin4 = self._get_npu_rope_position_cache(
@@ -3614,8 +3699,9 @@ class MQALayer(MqaAttentionBase):
             dtype=torch.bfloat16,
             device=x_fp8.device,
         )
-        import deep_gemm
-
+        deep_gemm = self._v41f_deep_gemm
+        if deep_gemm is None:
+            import deep_gemm
         deep_gemm.experimental.v41f_wv_o_proj(
             (x_fp8, x_sf), self._v41f_wv, self._v41f_o, y
         )
@@ -3624,20 +3710,18 @@ class MQALayer(MqaAttentionBase):
     def _can_use_v41f_fp8_einsum(
         self, o, forward_batch, inv_rope, wo_a_quant_freqs, defer_all_reduce
     ) -> bool:
-        if (
-            not self.use_v41f_wv_o_proj
-            or defer_all_reduce
-            or inv_rope is not None
-            or wo_a_quant_freqs is not None
-            or not isinstance(o, torch.Tensor)
-            or o.shape[0] == 0
-            or o.dtype != torch.bfloat16
-            or forward_batch.forward_mode != ForwardMode.EXTEND
-        ):
-            return False
-        import deep_gemm
-
-        return deep_gemm.get_num_sms() == 32
+        return (
+            self.use_v41f_fp8_einsum
+            and self._v41f_wv is not None
+            and self._v41f_runtime_gate_ok()
+            and not defer_all_reduce
+            and inv_rope is None
+            and wo_a_quant_freqs is None
+            and isinstance(o, torch.Tensor)
+            and o.shape[0] > 0
+            and o.dtype == torch.bfloat16
+            and forward_batch.forward_mode == ForwardMode.EXTEND
+        )
 
     def _project_wv_o_einsum(self, o, positions, forward_batch):
         # Prefill counterpart of _project_wv_o_fused: keep the two GEMMs separate
@@ -3670,8 +3754,9 @@ class MQALayer(MqaAttentionBase):
         mid_sf = torch.empty_strided(
             (t, mid_dim // 64), (1, t), dtype=torch.int16, device=x_fp8.device
         )
-        import deep_gemm
-
+        deep_gemm = self._v41f_deep_gemm
+        if deep_gemm is None:
+            import deep_gemm
         deep_gemm.fp8_einsum(
             "bhr,hdr->bhd",
             (x_fp8, x_sf),

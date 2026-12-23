@@ -1492,10 +1492,14 @@ class Envs:
     # Requantization is lossy (128x128 FP32 scales -> 1x32 UE8M0): enable
     # explicitly for performance after validating workload accuracy.
     SGLANG_NPU_ARCH35_REQUANT_BLOCK_FP8 = EnvBool(False)
-    # Fuse the V4.1-Flash decode WV (wo_a) + O (wo_b) projections into the
-    # DeepGEMM experimental.v41f_wv_o_proj kernel when the geometry, FP8
-    # weights and 32-core budget all match. Set to 0 to keep the two-step path.
+    # V4.1-Flash DeepGEMM attention WV+O master switch for the fixed geometry
+    # (attn_tp == 1, 8 groups, 32-core budget, UE8M0 FP8 weights). Set to 0 to
+    # keep the existing two-step path for both decode and prefill.
     SGLANG_NPU_V41F_WV_O_PROJ = EnvBool(True)
+    # Prefill sub-switch: use deep_gemm.fp8_einsum for WV in EXTEND mode when
+    # the master switch above is on. Requires a DeepGEMM build that provides
+    # fp8_einsum + transform_sf_into_required_layout.
+    SGLANG_NPU_V41F_FP8_EINSUM = EnvBool(True)
     # DSV4.1-Flash on Ascend 950: BF16 -> FP32 vocabulary projections and
     # standalone MXFP8 WQ-B GEMMs. Set before loading; 0 restores CANN matmul.
     SGLANG_NPU_DSV41_BF16_LM_HEAD = EnvBool(True)

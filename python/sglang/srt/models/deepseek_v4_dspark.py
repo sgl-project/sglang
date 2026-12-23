@@ -839,8 +839,10 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         if _is_npu:
             from sglang.srt.hardware_backend.npu.dsv4.gemm import projection_enabled
 
-            self._use_npu_bf16_lm_head = projection_enabled(
-                config, projection="lm_head"
+            self._use_npu_bf16_lm_head = (
+                projection_enabled(config, projection="lm_head")
+                and not self._use_fp32_lm_head
+                and not batch_invariant_or_deterministic()
             )
             self._use_npu_fp8_main_proj = projection_enabled(
                 config, projection="dspark_main"
@@ -868,23 +870,32 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         self.markov_head.configure_tp_shard(lm_head=self.lm_head)
 
     def setup_npu_main_proj(self) -> None:
-        from sglang.srt.hardware_backend.npu.dsv4.gemm import prepare_fp8_projection
+        from sglang.srt.hardware_backend.npu.dsv4.gemm import (
+            mark_derived_weight_cache,
+            prepare_fp8_projection,
+        )
 
         layer = self.stages[0].main_proj
-        layer._npu_deepgemm_weight = (
+        prepared = (
             prepare_fp8_projection(
                 layer, input_size=layer.input_size, output_size=layer.output_size
             )
             if self._use_npu_fp8_main_proj
             else None
         )
+        layer._npu_deepgemm_weight = prepared
+        mark_derived_weight_cache(layer, prepared is not None)
         if self._use_npu_fp8_main_proj:
-            if layer._npu_deepgemm_weight is None:
-                logger.warning(
-                    "DSpark main_proj DeepGEMM unsupported weight layout: shape=%s dtype=%s",
-                    tuple(layer.weight.shape),
-                    layer.weight.dtype,
-                )
+            if prepared is None:
+                if torch.is_tensor(getattr(layer, "weight", None)) and (
+                    layer.weight.dtype == torch.float8_e4m3fn
+                ):
+                    logger.warning(
+                        "DSpark main_proj DeepGEMM unsupported weight layout: "
+                        "shape=%s dtype=%s",
+                        tuple(layer.weight.shape),
+                        layer.weight.dtype,
+                    )
             else:
                 logger.info(
                     "DSpark main_proj DeepGEMM enabled: N=%s K=%s",

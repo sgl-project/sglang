@@ -2155,9 +2155,12 @@ class Engram(nn.Module):
             self._npu_fp8_wkv = projection_enabled(config, projection="engram")
 
     def setup_npu_wkv(self) -> None:
-        from sglang.srt.hardware_backend.npu.dsv4.gemm import prepare_fp8_projection
+        from sglang.srt.hardware_backend.npu.dsv4.gemm import (
+            mark_derived_weight_cache,
+            prepare_fp8_projection,
+        )
 
-        self.wkv._npu_deepgemm_weight = (
+        prepared = (
             prepare_fp8_projection(
                 self.wkv,
                 input_size=self.wkv.input_size,
@@ -2166,13 +2169,19 @@ class Engram(nn.Module):
             if self._npu_fp8_wkv
             else None
         )
+        self.wkv._npu_deepgemm_weight = prepared
+        mark_derived_weight_cache(self.wkv, prepared is not None)
         if self._npu_fp8_wkv:
-            if self.wkv._npu_deepgemm_weight is None:
-                logger.warning(
-                    "Engram WKV DeepGEMM unsupported weight layout: shape=%s dtype=%s",
-                    tuple(self.wkv.weight.shape),
-                    self.wkv.weight.dtype,
-                )
+            if prepared is None:
+                if torch.is_tensor(getattr(self.wkv, "weight", None)) and (
+                    self.wkv.weight.dtype == torch.float8_e4m3fn
+                ):
+                    logger.warning(
+                        "Engram WKV DeepGEMM unsupported weight layout: "
+                        "shape=%s dtype=%s",
+                        tuple(self.wkv.weight.shape),
+                        self.wkv.weight.dtype,
+                    )
             else:
                 logger.info(
                     "Engram WKV DeepGEMM enabled: N=%s K=%s",
