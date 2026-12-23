@@ -313,7 +313,6 @@ jobs:
       - name: Run test
         timeout-minutes: ${{ fromJson(inputs.run_timeout_minutes) }}
         env:
-          CONTINUE_ON_ERROR_FLAG: ${{ inputs.continue_on_error == 'true' && '--continue-on-error' || '' }}
           TEST_LOG_DIR: /tmp/test-logs
           ONLY_TESTS: ${{ inputs.only_tests }}
         shell: bash
@@ -394,7 +393,7 @@ jobs:
             --auto-partition-id ${{ matrix.partition }} \
             --auto-partition-size ${{ fromJson(inputs.partitions).size }} \
             ${{ inputs.timeout_per_file && format('--timeout-per-file {0}', inputs.timeout_per_file) || '' }} \
-            $ONLY_FILE_ARGS $NIGHTLY_FLAG $CONTINUE_ON_ERROR_FLAG 2>&1 | tee "${LOG_FILE}"
+            $ONLY_FILE_ARGS $NIGHTLY_FLAG 2>&1 | tee "${LOG_FILE}"
 
       # Second pass for the extra block: tests registered with nightly=True.
       # Runs in the same job/container as the key-path pass, so the extra block
