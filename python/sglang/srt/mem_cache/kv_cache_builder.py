@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 
+from sglang.srt.arg_groups.model_override_base import is_decode_only
 from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.runtime_context import get_exec
 
@@ -369,10 +370,12 @@ def swa_gates_tree_prefix_match(token_to_kv_pool_allocator, token_to_kv_pool) ->
     # i.e. only when a turn adds more than a window past the cached end. The cap
     # exists only with SWA tail prealloc (DecodePreallocQueue._uses_swa_tail_prealloc:
     # page_size > 1 and alloc_extend_swa_tail); without it the match could end
-    # where decode holds no SWA KV, so the gate stays.
+    # where decode holds no SWA KV, so the gate stays. A decode server with
+    # local prefill also matches for its own prompts through the aggregated
+    # path, which nothing caps, so it keeps the gate too.
     disagg = get_disagg()
     decode_caps_match_below_swa_tail = (
-        disagg.disaggregation_mode == "decode"
+        is_decode_only(disagg)
         and disagg.disaggregation_decode_enable_radix_cache
         and token_to_kv_pool_allocator.page_size > 1
         and hasattr(token_to_kv_pool_allocator, "alloc_extend_swa_tail")
