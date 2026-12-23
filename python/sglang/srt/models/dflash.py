@@ -7,7 +7,7 @@ from __future__ import annotations
 import copy
 import logging
 from functools import partial
-from typing import TYPE_CHECKING, Any, Iterable, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Iterable, Iterator, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
@@ -2591,23 +2591,28 @@ class DFlash2DraftLfm3(DFlash2DraftModel):
     of q_norm/k_norm, o_proj, and gate/up/down_proj).
     """
 
+    _WEIGHT_RENAMES = (
+        ("self_attn.q_layernorm.weight", "self_attn.q_norm.weight"),
+        ("self_attn.k_layernorm.weight", "self_attn.k_norm.weight"),
+        ("self_attn.out_proj.weight", "self_attn.o_proj.weight"),
+        ("mlp.w1.weight", "mlp.gate_proj.weight"),
+        ("mlp.w3.weight", "mlp.up_proj.weight"),
+        ("mlp.w2.weight", "mlp.down_proj.weight"),
+    )
+
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
-        renamed = []
+        return super().load_weights(self._rename_lfm3_weights(weights))
+
+    @classmethod
+    def _rename_lfm3_weights(
+        cls, weights: Iterable[Tuple[str, torch.Tensor]]
+    ) -> Iterator[Tuple[str, torch.Tensor]]:
         for name, weight in weights:
-            if name.endswith("self_attn.q_layernorm.weight"):
-                name = name[: -len("q_layernorm.weight")] + "q_norm.weight"
-            elif name.endswith("self_attn.k_layernorm.weight"):
-                name = name[: -len("k_layernorm.weight")] + "k_norm.weight"
-            elif name.endswith("self_attn.out_proj.weight"):
-                name = name[: -len("out_proj.weight")] + "o_proj.weight"
-            elif name.endswith("mlp.w1.weight"):
-                name = name[: -len("mlp.w1.weight")] + "mlp.gate_proj.weight"
-            elif name.endswith("mlp.w3.weight"):
-                name = name[: -len("mlp.w3.weight")] + "mlp.up_proj.weight"
-            elif name.endswith("mlp.w2.weight"):
-                name = name[: -len("mlp.w2.weight")] + "mlp.down_proj.weight"
-            renamed.append((name, weight))
-        return super().load_weights(renamed)
+            for src_suffix, dst_suffix in cls._WEIGHT_RENAMES:
+                if name.endswith(src_suffix):
+                    name = name[: -len(src_suffix)] + dst_suffix
+                    break
+            yield name, weight
 
 
 EntryClass = [
