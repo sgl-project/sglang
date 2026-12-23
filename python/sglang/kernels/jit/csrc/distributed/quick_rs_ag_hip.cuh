@@ -453,6 +453,7 @@ struct AllGatherSegs {
           reinterpret_cast<int32x4_t*>(buffer_list[r] + comm_data1_offset + rank * Codec::kRankTransmittedTileSize);
       codec.send(send_buffer, tR);
     }
+    wait_own_stores();
     __syncthreads();
     if (thread < kWorldSize) {
       uint32_t* flag_ptr =
