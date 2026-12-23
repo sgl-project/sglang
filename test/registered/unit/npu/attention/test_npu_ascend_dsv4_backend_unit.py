@@ -3373,6 +3373,65 @@ class TestDs41IndexKStore(CustomTestCase):
         ops = SimpleNamespace(indexer_prologue_k_dsl=MagicMock())
         return rope, ops
 
+    def test_compressor_shares_rope_rows_only_for_decode_and_verify(self):
+        backend = _lr_backend()
+        backend.token_to_kv_pool = MagicMock()
+        layer = self._layer(freqs_cis=torch.empty(8, 32))
+        layer.indexer.owns_k = True
+        x = torch.randn(2, 512, dtype=torch.bfloat16)
+        layer.compressor = SimpleNamespace(
+            project=lambda x: (x, None), norm=SimpleNamespace(weight=None, eps=1e-6)
+        )
+        fm = _fm(backend)
+        fm.c1_loc = torch.tensor([3, -1], dtype=torch.int32)
+        fm.positions_cmp_padding_c1 = torch.tensor([6, 7])
+        cos, sin = torch.randn(2, 64), torch.randn(2, 64)
+        table = MagicMock()
+        table.ensure_tables.return_value = (torch.randn(8, 64), torch.randn(8, 64))
+        table.get_cos_sin.return_value = (cos, sin)
+        ops = MagicMock()
+        slots = fm.c1_loc.long()
+        rotated = torch.empty_like(x)
+        with (
+            patch.object(dsv4, "is_npu_arch35", return_value=True),
+            patch.object(dsv4, "_ds41_ops", return_value=ops),
+            patch.object(
+                dsv4.npu_data_move_ops, "format_cast", side_effect=lambda t, f: t
+            ),
+            patch.object(dsv4.npu_norm_ops, "rms_norm", return_value=(x,)),
+            patch.object(dsv4.Dsv4NpuRoPE, "for_freqs", return_value=table),
+            patch.object(dsv4.Dsv4NpuRoPE, "apply_rotary_mul_inplace"),
+            patch.object(
+                dsv4.npu_indexer_ops,
+                "compressed_index_rope",
+                create=True,
+                return_value=(rotated, cos, sin, slots),
+            ) as fused,
+        ):
+            for enabled, mode, expected in (
+                (False, ForwardMode.DECODE, False),
+                (True, ForwardMode.EXTEND, False),
+                (True, ForwardMode.DECODE, True),
+                (True, ForwardMode.TARGET_VERIFY, True),
+            ):
+                backend._fuse_compressed_index_rope = enabled
+                fused.reset_mock()
+                table.reset_mock()
+                batch = SimpleNamespace(forward_mode=mode)
+                latent = backend._low_ratio_compress(layer, x, None, batch)
+                backend._dsv41_index_k_store(layer, latent)
+                self.assertEqual(fused.called, expected)
+                self.assertEqual(table.get_cos_sin.call_count, 0 if expected else 2)
+                if expected:
+                    call = ops.indexer_prologue_k_dsl.call_args.kwargs
+                    self.assertIs(call["rope_cos"], cos)
+                    self.assertIs(call["rope_sin"], sin)
+                    self.assertIs(call["cache_index"], slots)
+                    self.assertEqual(call["latent"].data_ptr(), x.data_ptr())
+                    self.assertIs(
+                        _pool(backend).set_compress_buffer.call_args.args[2], rotated
+                    )
+
     def test_normal_single_write(self):
         backend = _lr_backend()
         backend.token_to_kv_pool = MagicMock()

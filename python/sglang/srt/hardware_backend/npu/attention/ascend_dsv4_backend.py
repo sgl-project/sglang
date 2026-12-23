@@ -6,7 +6,7 @@ import math
 from contextlib import contextmanager
 from copy import copy
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, NamedTuple, Optional
 
 import torch
 import torch.nn.functional as F
@@ -1355,6 +1355,15 @@ class C4IndexerAscendBackendMixin:
         return local if local is not None else forward_batch.positions
 
 
+class _PreparedIndexK(NamedTuple):
+    """Pre-RoPE latent and the rows gathered by this layer's compressor."""
+
+    latent: torch.Tensor
+    cos: torch.Tensor
+    sin: torch.Tensor
+    slots: torch.Tensor
+
+
 class LowRatioCompressAscendBackendMixin:
     """NPU implementation of the DeepSeek-V4.1 low-ratio (1 / 2) source path.
 
@@ -1373,6 +1382,7 @@ class LowRatioCompressAscendBackendMixin:
     # default keeps sources at an eager break.  ``_low_ratio_sources_break``
     # reads it only inside a breakable graph scope.
     low_ratio_prefill_graph = False
+    _fuse_compressed_index_rope = False
     # Set by write_tail_source_kv; forward_low_ratio_sources skips the
     # compressor for this layer inside the tail.
     tail_source_kv_layer_id: Optional[int] = None
@@ -1435,8 +1445,8 @@ class LowRatioCompressAscendBackendMixin:
 
     def _low_ratio_compress(self, layer, x, pos, forward_batch):
         """Project, normalize and RoPE one ratio-1/2 compressed latent, then
-        write it into the ratio's compressed pool. Returns the pre-RoPE latent
-        for the index step.
+        write it into the ratio's compressed pool. The fused path also passes
+        the gathered FP32 coefficients to Index-K for this forward only.
         """
         ratio = layer.compress_ratio
         compressor = layer.compressor
@@ -1472,37 +1482,61 @@ class LowRatioCompressAscendBackendMixin:
             )
         out_dim = kv.shape[-1]
         kv = npu_norm_ops.rms_norm(kv, compressor.norm.weight, compressor.norm.eps)[0]
-        latent = kv.clone()
-
-        from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE
+        slot = getattr(fm, f"c{ratio}_loc", None)
+        if slot is None:
+            raise RuntimeError(
+                f"DeepSeek-V4.1 ratio {ratio} has no c-pool slot metadata: "
+                "the compress-loc builder has not been run for this mode yet."
+            )
 
         # DeepseekV41Compressor carries no freqs_cis; the layer's table (built
         # with compress_rope_theta + YaRN) ropes the latents and the indexer K/Q.
         freqs_cis = layer.freqs_cis
         table = Dsv4NpuRoPE.for_freqs(freqs_cis, getattr(layer, "rotary_emb", None))
         rope_dim = freqs_cis.shape[-1] * 2
-        cos, sin = table.get_cos_sin(
-            getattr(fm, f"positions_cmp_padding_c{ratio}"),
-            kv.dtype,
-            view_4d=True,
-            # the fp32 table is built at model init; never build one inside
-            # a captured decode graph.
-            allow_build=False,
-            cache_dtype=torch.float32,
-        )
-        Dsv4NpuRoPE.apply_rotary_mul_inplace(
-            kv.view(-1, 1, out_dim),
-            None,
-            cos,
-            sin,
-            qk_nope_dim=out_dim - rope_dim,
-        )
-
-        slot = getattr(fm, f"c{ratio}_loc", None)
-        if slot is None:
-            raise RuntimeError(
-                f"DeepSeek-V4.1 ratio {ratio} has no c-pool slot metadata: "
-                "the compress-loc builder has not been run for this mode yet."
+        positions = getattr(fm, f"positions_cmp_padding_c{ratio}")
+        if (
+            self._fuse_compressed_index_rope
+            and (
+                forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_target_verify()
+            )
+            and layer.indexer is not None
+            and layer.indexer.owns_k
+            and rope_dim == 64
+            and kv.dtype == torch.bfloat16
+            and kv.ndim == 2
+            and 64 <= out_dim <= 1024
+            and kv.is_contiguous()
+            and positions.is_contiguous()
+            and slot.is_contiguous()
+            and positions.shape == slot.shape == (kv.shape[0],)
+        ):
+            latent = kv
+            kv, cos, sin, slots = npu_indexer_ops.compressed_index_rope(
+                latent,
+                positions,
+                slot,
+                *table.ensure_tables(torch.float32, allow_build=False),
+            )
+            latent = _PreparedIndexK(latent, cos, sin, slots)
+        else:
+            latent = kv.clone()
+            cos, sin = table.get_cos_sin(
+                positions,
+                kv.dtype,
+                view_4d=True,
+                # the fp32 table is built at model init; never build one inside
+                # a captured decode graph.
+                allow_build=False,
+                cache_dtype=torch.float32,
+            )
+            Dsv4NpuRoPE.apply_rotary_mul_inplace(
+                kv.view(-1, 1, out_dim),
+                None,
+                cos,
+                sin,
+                qk_nope_dim=out_dim - rope_dim,
             )
         self.token_to_kv_pool.set_compress_buffer(layer.layer_id, slot, kv, None, False)
         return latent
@@ -1568,32 +1602,34 @@ class LowRatioCompressAscendBackendMixin:
         ratio = layer.compress_ratio
         fm = self.forward_metadata
         pool = self.token_to_kv_pool
-        # -1 rows are the compressor's padding rows; the operator skips them.
-        cache_index = getattr(fm, f"c{ratio}_loc", None)
-        if cache_index is None:
-            raise RuntimeError(
-                f"DeepSeek-V4.1 index K for layer {layer.layer_id} has no "
-                f"c{ratio}_loc slot metadata to write into."
-            )
-        positions = getattr(fm, f"positions_cmp_padding_c{ratio}", None)
-        if positions is None:
-            raise RuntimeError(
-                f"DeepSeek-V4.1 index K for layer {layer.layer_id} has no "
-                f"positions_cmp_padding_c{ratio} metadata."
-            )
-        from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE
+        if isinstance(latent, _PreparedIndexK):
+            latent, cos, sin, cache_index = latent
+        else:
+            # -1 rows are the compressor's padding rows; the operator skips them.
+            cache_index = getattr(fm, f"c{ratio}_loc", None)
+            if cache_index is None:
+                raise RuntimeError(
+                    f"DeepSeek-V4.1 index K for layer {layer.layer_id} has no "
+                    f"c{ratio}_loc slot metadata to write into."
+                )
+            positions = getattr(fm, f"positions_cmp_padding_c{ratio}", None)
+            if positions is None:
+                raise RuntimeError(
+                    f"DeepSeek-V4.1 index K for layer {layer.layer_id} has no "
+                    f"positions_cmp_padding_c{ratio} metadata."
+                )
 
-        # indexer_prologue_k wants flat FP32 [T, Dr] RoPE tensors, unlike
-        # inplace_partial_rotary_mul's [T, 1, 1, Dr] bf16.
-        cos, sin = Dsv4NpuRoPE.for_freqs(
-            layer.freqs_cis, getattr(layer, "rotary_emb", None)
-        ).get_cos_sin(
-            positions,
-            torch.float32,
-            view_4d=False,
-            allow_build=False,
-            cache_dtype=torch.float32,
-        )
+            # indexer_prologue_k wants flat FP32 [T, Dr] RoPE tensors, unlike
+            # inplace_partial_rotary_mul's [T, 1, 1, Dr] bf16.
+            cos, sin = Dsv4NpuRoPE.for_freqs(
+                layer.freqs_cis, getattr(layer, "rotary_emb", None)
+            ).get_cos_sin(
+                positions,
+                torch.float32,
+                view_4d=False,
+                allow_build=False,
+                cache_dtype=torch.float32,
+            )
         if not is_npu_arch35():
             # This checkpoint does not require FP4 rounding. Store ordinary
             # BF16 index keys, using the same pre-RoPE compressed latent.
@@ -3221,6 +3257,14 @@ class DeepseekV4AscendAttnBackend(
             )
         if self._dsv4_has_low_ratio:
             if is_npu_arch35():
+                if envs.SGLANG_NPU_DSV41_FUSED_COMPRESSED_INDEX_ROPE.get():
+                    self._fuse_compressed_index_rope = hasattr(
+                        npu_indexer_ops, "compressed_index_rope"
+                    )
+                    if not self._fuse_compressed_index_rope:
+                        logger.warning(
+                            "sgl-kernel-npu lacks compressed_index_rope, using separate RoPE calls"
+                        )
                 # MQSMLA fixes N1 = 64 and does not shard query heads over TP.
                 assert self._dsv4_q_head_num == 64, (
                     "DeepSeek-V4.1 on NPU needs all 64 query heads on every rank "
