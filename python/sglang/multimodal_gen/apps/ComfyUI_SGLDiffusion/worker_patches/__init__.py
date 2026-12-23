@@ -62,7 +62,7 @@ def _bootstrap(target, name, spec):
 @contextmanager
 def scheduler_profiles(names):
     names = canonical_profiles(names)
-    from sglang.multimodal_gen.runtime import launch_server
+    from sglang.multimodal_gen.runtime.entrypoints import launch_server
 
     # Serialize patched and default launches; restore the parent even on failure.
     with _STARTUP_LOCK:

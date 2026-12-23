@@ -1,4 +1,4 @@
-"""Eager BF16 MLA with dense MHA one-shot and chunked-prefix prefill."""
+"""BF16 MLA with full decode graphs and breakable prefill graphs."""
 
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -6,13 +6,19 @@ from typing import TYPE_CHECKING
 import torch
 import torch_mlu_ops
 
+from sglang.kernels.ops.attention.kv_indices import (
+    create_flashinfer_kv_indices_triton as create_kv_indices_triton,
+)
+from sglang.kernels.ops.attention.kv_indices import (
+    kv_indices_num_token_blocks,
+)
 from sglang.srt.configs.model_config import is_deepseek_dsa
+from sglang.srt.hardware_backend.mlu.attention.base_backend import MLUAttentionBackend
 from sglang.srt.hardware_backend.mlu.attention.metadata import (
     ForwardMetadata,
     build_forward_metadata,
 )
 from sglang.srt.hardware_backend.mlu.attention.utils import validate_attention
-from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.runtime_context import get_parallel
 
 if TYPE_CHECKING:
@@ -87,7 +93,9 @@ class MLUMhaChunkKVRunner:
         return result
 
 
-class MLUMLABackend(AttentionBackend):
+class MLUMLABackend(MLUAttentionBackend):
+    metadata_cls = MLAForwardMetadata
+
     def __init__(self, model_runner: "ModelRunner") -> None:
         self.device = model_runner.device
         self.page_size = model_runner.page_size
@@ -106,10 +114,6 @@ class MLUMLABackend(AttentionBackend):
         self.kv_lora_rank = model_runner.model_config.kv_lora_rank
         self.mha_chunk_kv_runner = MLUMhaChunkKVRunner(self)
 
-    def get_cuda_graph_seq_len_fill_value(self) -> int:
-        # Eager DP attention also uses this value when padding requests.
-        return 1
-
     def init_forward_metadata(self, forward_batch: "ForwardBatch") -> None:
         if forward_batch.forward_mode.is_idle():
             return
@@ -125,19 +129,25 @@ class MLUMLABackend(AttentionBackend):
         forward_metadata = self.forward_metadata
         if forward_metadata.is_uncached_prefill:
             return
-        num_prefill_reqs = forward_metadata.mixed_prefill_reqs
-        if num_prefill_reqs < 0:
-            num_prefill_reqs = forward_batch.batch_size
-        # Physical slots, in packed request order. Build once, reuse across layers.
-        rows = self.req_to_token[
-            forward_batch.req_pool_indices[:num_prefill_reqs],
-            : forward_metadata.max_seq_len_kv,
-        ]
-        mask = (
-            torch.arange(forward_metadata.max_seq_len_kv, device=self.device)[None, :]
-            < forward_metadata.seq_lens[:num_prefill_reqs, None]
+        num_prefill_reqs = forward_metadata.cu_seqlens_kv.numel() - 1
+        forward_metadata.prefill_kv_indices = torch.empty(
+            forward_metadata.num_prefill_kv_tokens,
+            dtype=torch.int64,
+            device=self.device,
         )
-        forward_metadata.prefill_kv_indices = rows[mask].long()
+        num_blocks = kv_indices_num_token_blocks(
+            forward_metadata.max_seq_len_kv, num_prefill_reqs
+        )
+        create_kv_indices_triton[(num_prefill_reqs, num_blocks)](
+            self.req_to_token,
+            forward_batch.req_pool_indices,
+            forward_metadata.seq_lens,
+            forward_metadata.cu_seqlens_kv,
+            None,
+            forward_metadata.prefill_kv_indices,
+            self.req_to_token.stride(0),
+            TOKEN_BLOCK_PARALLEL=True,
+        )
 
     def forward_decode(
         self,

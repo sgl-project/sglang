@@ -9,7 +9,11 @@ import torch
 import torch.distributed as dist
 from torch.distributed.tensor.experimental._attention import _cp_options
 
-from sglang.kernels.ops.diffusion import pack_qkv_destination_major, usp_merge_heads
+from sglang.kernels.ops.diffusion import (
+    pack_qkv_destination_major,
+    pack_qkv_destination_major_cpu,
+    usp_merge_heads,
+)
 from sglang.multimodal_gen.runtime.distributed.device_communicators import (
     flashinfer_ulysses,
 )
@@ -96,7 +100,6 @@ def _a2a_staging_buffer(
         or torch.get_device_module(device).is_current_stream_capturing()
     ):
         return torch.empty(shape, dtype=dtype, device=device)
-
     device_index = device.index
     if device_index is None:
         device_index = torch.get_device_module(device).current_device()
@@ -370,7 +373,7 @@ def _usp_input_all_to_all(x: torch.Tensor, head_dim: int = 1) -> torch.Tensor:
     if world_size <= 1:
         return x
 
-    if not _UNCACHED_STAGING:
+    if x.is_cuda and not _UNCACHED_STAGING:
         fast = flashinfer_ulysses.exchange(
             x, get_sp_group().ulysses_group, scatter=True, head_dim=head_dim
         )
@@ -430,7 +433,7 @@ def _usp_input_all_to_all_packed_qkv(
     if world_size <= 1:
         return q, k, v
 
-    if not _UNCACHED_STAGING:
+    if q.is_cuda and not _UNCACHED_STAGING:
         fast = flashinfer_ulysses.exchange_qkv(q, k, v, get_sp_group().ulysses_group)
         if fast is not None:
             return fast
@@ -459,6 +462,22 @@ def _usp_input_all_to_all_packed_qkv(
                 q.device,
             ),
         )
+    elif (
+        current_platform.is_cpu()
+        and q.dtype in (torch.float16, torch.bfloat16)
+        and q.dtype == k.dtype == v.dtype
+        and q.stride(-1) == k.stride(-1) == v.stride(-1) == 1
+        and not torch.compiler.is_compiling()
+    ):
+        # CPU C++ fast path.
+        packed = _a2a_staging_buffer(
+            "usp_packed_qkv_src",
+            (world_size, s_local, h_local, 3 * head_size),
+            q.dtype,
+            q.device,
+        )
+
+        pack_qkv_destination_major_cpu(q, k, v, world_size, out=packed)
     else:
         packed = torch.empty(
             (world_size, s_local, h_local, 3 * head_size),
@@ -475,6 +494,99 @@ def _usp_input_all_to_all_packed_qkv(
     packed = packed.reshape(s_local * world_size, h_local, 3 * head_size)
     q, k, v = packed.split(head_size, dim=-1)
     return q, k, v
+
+
+def _usp_exchange_prepacked_qkv(
+    packed: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Exchange pre-packed ``[world_size, s_local, h_local, 3 * head_size]`` QKV."""
+    world_size, s_local, h_local, width = packed.shape
+    head_size = width // 3
+    received = _usp_all_to_all_single(packed, role="usp_packed_qkv_recv")
+    received = received.reshape(s_local * world_size, h_local, width)
+    return received.split(head_size, dim=-1)
+
+
+_GROUP_AGREEMENT: dict[tuple, bool] = {}
+
+
+def ulysses_group_agrees(key, local_ok: bool, device: torch.device) -> bool:
+    """Whether ``local_ok`` holds on every Ulysses rank; voted once per ``key``.
+
+    For a rank-local answer (device capability in a mixed group) that decides
+    whether the ranks enter a collective together.
+    """
+    group = get_sp_group().ulysses_group
+    cache_key = (key, group, device)
+    agreed = _GROUP_AGREEMENT.get(cache_key)
+    if agreed is None:
+        vote = torch.tensor([int(local_ok)], dtype=torch.int32, device=device)
+        dist.all_reduce(vote, op=dist.ReduceOp.MIN, group=group)
+        agreed = _GROUP_AGREEMENT[cache_key] = bool(vote.item())
+    return agreed
+
+
+def ulysses_attention_in_format(fmt, q, k, v) -> torch.Tensor:
+    """Ulysses attention over [B, S_local, H, D] shards, exchanged in ``fmt``.
+
+    One all-to-all carries ``fmt.encode``'s records (a UlyssesQKVFormat);
+    ``fmt.attend`` runs over the gathered sequence and the output exchange
+    restores the sequence shards.
+    """
+    world = get_ulysses_parallel_world_size()
+    batch, rows, heads, _ = q.shape
+    record = (heads // world, fmt.record_bytes)
+    send = _a2a_staging_buffer(
+        "usp_format_src", (world, batch * rows, *record), torch.uint8, q.device
+    )
+    fmt.encode(q, k, v, send)
+    received = _usp_all_to_all_single(send, role="usp_format_recv")
+    if batch == 1:
+        received = received.view(1, world * rows, *record)
+    else:
+        received = (
+            received.view(world, batch, rows, *record)
+            .permute(1, 0, 2, 3, 4)
+            .reshape(batch, world * rows, *record)
+        )
+    out = fmt.attend(received)
+    exchanged = fmt.exchange_output(out)
+    if exchanged is None:
+        exchanged = _usp_output_all_to_all(out, head_dim=2)
+    return exchanged
+
+
+def _run_head_group_pipelined_attention(
+    exchanges: list[dist.Work],
+    received: torch.Tensor,
+    attend,
+    group,
+) -> torch.Tensor:
+    groups, world_size, rows, group_heads, width = received.shape
+    head_size = width // 3
+    heads = world_size * groups * group_heads
+    out = _a2a_staging_buffer(
+        "usp_output",
+        (groups, world_size, rows, group_heads, head_size),
+        received.dtype,
+        received.device,
+    )
+    for g in range(groups):
+        exchanges[g].wait()
+        group_qkv = received[g].view(world_size * rows, group_heads, width)
+        group_out = attend(*group_qkv.split(head_size, dim=-1))
+        exchanges.append(
+            dist.all_to_all_single(
+                out[g],
+                group_out.reshape(world_size, rows, group_heads, head_size),
+                group=group,
+                async_op=True,
+            )
+        )
+    for exchange in exchanges[groups:]:
+        exchange.wait()
+    # [group, rank, row, head, dim] -> [row, rank, group, head, dim]
+    return out.permute(2, 1, 0, 3, 4).reshape(rows, heads, head_size)
 
 
 def ulysses_head_group_pipelined_attention(
@@ -524,23 +636,42 @@ def ulysses_head_group_pipelined_attention(
         )
         for g in range(groups)
     ]
-    out = _a2a_staging_buffer(
-        "usp_output",
-        (groups, world_size, rows, group_heads, head_size),
-        q.dtype,
-        q.device,
-    )
-    for g in range(groups):
-        exchanges[g].wait()
-        group_qkv = received[g].view(world_size * rows, group_heads, 3 * head_size)
-        group_out = attend(*group_qkv.split(head_size, dim=-1))
-        exchanges.append(
-            dist.all_to_all_single(out[g], group_out, group=group, async_op=True)
+    return _run_head_group_pipelined_attention(exchanges, received, attend, group)
+
+
+def ulysses_head_group_pipelined_prepacked_attention(
+    packed_qkv: torch.Tensor,
+    attend,
+) -> torch.Tensor:
+    """Ulysses head-group pipelined attention for pre-packed QKV.
+
+    ``packed_qkv`` has shape
+    ``[groups, world_size, rows, group_heads, 3 * head_size]``, so each group
+    slice is contiguous across ranks and exchanges via ``all_to_all_single``.
+    """
+    group = get_sp_group().ulysses_group
+    world_size = get_ulysses_parallel_world_size()
+    if (
+        packed_qkv.ndim != 5
+        or packed_qkv.shape[1] != world_size
+        or packed_qkv.shape[-1] % 3 != 0
+    ):
+        raise ValueError(
+            f"Expected packed_qkv shape [groups, {world_size}, rows, group_heads, 3 * head_size], "
+            f"got {tuple(packed_qkv.shape)}"
         )
-    for exchange in exchanges[groups:]:
-        exchange.wait()
-    # [group, rank, row, head, dim] -> [row, rank, group, head, dim]
-    return out.permute(2, 1, 0, 3, 4).reshape(rows, heads, head_size)
+    groups = packed_qkv.shape[0]
+    received = _a2a_staging_buffer(
+        "usp_packed_qkv_recv",
+        packed_qkv.shape,
+        packed_qkv.dtype,
+        packed_qkv.device,
+    )
+    exchanges = [
+        dist.all_to_all_single(received[g], packed_qkv[g], group=group, async_op=True)
+        for g in range(groups)
+    ]
+    return _run_head_group_pipelined_attention(exchanges, received, attend, group)
 
 
 def _packed_qkv_row_view_is_free(x: torch.Tensor) -> bool:
@@ -559,7 +690,7 @@ def _can_use_packed_qkv_a2a_4d(
     q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, world_size: int
 ) -> bool:
     return (
-        q.device.type in _A2A_DEVICE_TYPES
+        (current_platform.is_cpu() or q.device.type in _A2A_DEVICE_TYPES)
         and q.ndim == 4
         and q.shape == k.shape == v.shape
         and q.dtype == k.dtype == v.dtype
@@ -591,7 +722,7 @@ def _usp_input_all_to_all_qkv(
     if world_size <= 1:
         return q, k, v
 
-    if not _UNCACHED_STAGING:
+    if q.is_cuda and not _UNCACHED_STAGING:
         fast = flashinfer_ulysses.exchange_qkv(q, k, v, get_sp_group().ulysses_group)
         if fast is not None:
             return fast
@@ -605,13 +736,21 @@ def _usp_input_all_to_all_qkv(
     b, s_local, h_global, d = q.shape
     h_local = h_global // world_size
     rows = b * s_local
-    packed = pack_qkv_destination_major(
+    if current_platform.is_cpu():
+        pack_fn = pack_qkv_destination_major_cpu
+    else:
+        pack_fn = pack_qkv_destination_major
+
+    packed = pack_fn(
         q.view(rows, h_global, d),
         k.view(rows, h_global, d),
         v.view(rows, h_global, d),
         world_size,
         out=_a2a_staging_buffer(
-            "usp_packed_qkv_src", (world_size, rows, h_local, 3 * d), q.dtype, q.device
+            "usp_packed_qkv_src",
+            (world_size, rows, h_local, 3 * d),
+            q.dtype,
+            q.device,
         ),
     )
     packed = _usp_all_to_all_single(packed, role="usp_packed_qkv_recv")
@@ -743,7 +882,7 @@ def _usp_output_all_to_all(x: torch.Tensor, head_dim: int = 1) -> torch.Tensor:
     if world_size <= 1:
         return x
 
-    if not _UNCACHED_STAGING:
+    if x.is_cuda and not _UNCACHED_STAGING:
         fast = flashinfer_ulysses.exchange(
             x, get_sp_group().ulysses_group, scatter=False, head_dim=head_dim
         )

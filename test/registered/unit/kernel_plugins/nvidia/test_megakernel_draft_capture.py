@@ -14,8 +14,8 @@ from unittest.mock import patch
 import torch
 from msgspec.structs import replace
 
-from sglang.kernels.plugin_kernels.nvidia import spec as registry
-from sglang.kernels.plugin_kernels.nvidia.spec import Step
+from sglang.kernels.plugin_kernels.megakernel import spec as registry
+from sglang.kernels.plugin_kernels.megakernel.spec import Step
 from sglang.srt.kernel_plugins.nvidia import binding
 from sglang.srt.kernel_plugins.nvidia.binding import MegakernelBinding
 from sglang.srt.model_executor.forward_context import get_attn_backend
@@ -30,9 +30,17 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _fakes import ARCH, ISA, SPEC, Lm, batch, server_args  # noqa: E402
+from _fakes import (  # noqa: E402
+    ARCH,
+    ISA,
+    SPEC,
+    Lm,
+    batch,
+    server_args,
+    use_cuda_binding,
+)
 
-register_cpu_ci(est_time=5, stage="base-a", runner_config="cpu")
+register_cpu_ci(est_time=2, stage="base-a", runner_config="cpu")
 
 
 class DraftBuilt:
@@ -86,8 +94,10 @@ def capture_draft_graphs(spec, capture_bs, steps=2):
     lm, hooks = Lm(), []
     gpu = SimpleNamespace(multi_processor_count=160)
     with (
-        patch.object(binding, "find_spec", return_value=(spec, "")),
-        patch.object(binding, "device_isa", return_value=ISA),
+        patch.object(
+            binding, "find_spec_with_path", return_value=(spec, "_fakes:SPEC", "")
+        ),
+        patch.object(binding, "get_device_target", return_value=ISA),
         patch.object(binding, "deadline_s", return_value=30.0),
         patch.object(binding, "_gather_tp", side_effect=lambda x, group=None: [x]),
         patch.object(binding, "_tokens_per_request", return_value=4),
@@ -112,11 +122,12 @@ def capture_draft_graphs(spec, capture_bs, steps=2):
 
 class TestMegakernelDraftCapture(CustomTestCase):
     def setUp(self):
+        use_cuda_binding(self)
         registry_patch = patch.dict(registry._REGISTRY, clear=True)
         registry_patch.start()
         self.addCleanup(registry_patch.stop)
         registry.register(architecture=ARCH, path="_fakes:SPEC")
-        publish(server_args(enable_nvidia_megakernel=True), role="test")
+        publish(server_args(enable_megakernel=True), role="test")
         self.addCleanup(reset_context)
         view_patch = patch.object(
             MegakernelBinding, "forward_view", return_value=SimpleNamespace(hybrid=None)

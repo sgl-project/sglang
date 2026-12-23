@@ -5,11 +5,11 @@
 // lmsysorg/sglang:v0.5.23-cu130 with each cell's exact launch flags. The sparse step
 // runs on the built-in Triton path (the image does not bundle the MSA kernel).
 //
-// SPEED: sglang.benchmark.serving --dataset-name random --flush-cache (default
+// SPEED: sglang.benchmark.server_traffic --dataset-name random --flush-cache (default
 // --random-range-ratio), 1 warm-up run discarded, mean of 3 measured runs.
 // tokens_per_sec_per_gpu = total (input + output) tok/s / GPU count. TTFT/TPOT are
 // means. GB200 is a bare-match stub (inferred-supported, not benchmarked). AMD:
-// MI355X at 8-GPU tp8 (native MXFP8) carries a bench_serving speed row; MI300X
+// MI355X at 8-GPU tp8 (native MXFP8) carries a server_traffic speed row; MI300X
 // (MXFP8 -> block-fp8) was accuracy-only. MI350X / MI325X inherit their same-arch
 // sibling's recipe (stubs).
 //
@@ -67,7 +67,7 @@ export const benchmarks = [
     ],
     accuracy: { gsm8k_pct: 95.3 }, // 95.29% on 1317/1319 (2 runaway generations at the 75 min cap)
   },
-  // MI355X (gfx950): native MXFP8. Speed: bench_serving 1024/1024 @ conc 64, tp8
+  // MI355X (gfx950): native MXFP8. Speed: server_traffic 1024/1024 @ conc 64, tp8
   // -> 1678 output tok/s (3355 total incl. input); 3355 / 8 = ~420 tokens/sec/GPU (total, in+out).
   // No TTFT/TPOT reported for this run.
   {
