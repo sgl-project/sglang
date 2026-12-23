@@ -59,6 +59,8 @@ bcg_indexer_with_kv = eager_on_graph(True)(_indexer_with_kv)
 
 
 class InterleaveCPBCGInput(PrefillCPBCGInput):
+    supports_mm_replay: bool = True
+
     @classmethod
     def create(cls, runner):
         result = super().create(runner)
@@ -72,10 +74,18 @@ class InterleaveCPBCGInput(PrefillCPBCGInput):
         result.moe_local_token_count = torch.zeros(
             (), dtype=torch.int32, device=runner.device
         )
+        model = runner.model_runner.model
+        # Multimodal CP BCG uses the model's prepare_cp_inputs() boundary with
+        # 1-D positions; keep mRoPE models (3-D positions) eager until supported.
+        result.supports_mm_replay = callable(
+            getattr(model, "prepare_cp_inputs", None)
+        ) and not getattr(model, "is_mrope_enabled", False)
         return result
 
     def allows_replay(self, batch_size, num_tokens, prefix_lens, contains_mm_inputs):
-        return batch_size > 0 and not contains_mm_inputs and prefix_lens is not None
+        if contains_mm_inputs and not self.supports_mm_replay:
+            return False
+        return batch_size > 0 and prefix_lens is not None
 
     # GLM-5.3 Flash and Kimi-K3.1 (KDA hybrids) and the dense-DSA GLM MoE
     # family (GLM-5.2 / GLM-5.3 and their fine-tunes) share the interleave BCG
