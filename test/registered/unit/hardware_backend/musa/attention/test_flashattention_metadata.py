@@ -141,8 +141,8 @@ class TestMusaFlashAttentionMetadata(unittest.TestCase):
         forward_mode = Mock()
         forward_mode.is_decode_or_idle.return_value = decode
         forward_mode.is_target_verify.return_value = target_verify
-        forward_mode.is_dllm_extend.return_value = False
         forward_mode.is_draft_extend_v2.return_value = draft_extend
+        forward_mode.is_dllm_extend.return_value = False
         forward_mode.is_extend_or_draft_extend_or_mixed.return_value = has_prefix
         forward_mode.is_context_parallel_extend.return_value = context_parallel_extend
         return SimpleNamespace(

@@ -18,7 +18,6 @@ from unittest.mock import patch
 from transformers import PretrainedConfig
 
 from sglang.srt.arg_groups import model_override_base as base_module
-from sglang.srt.arg_groups import overrides as overrides_module
 from sglang.srt.arg_groups.arg_utils import A, Arg, resolvable_fields
 from sglang.srt.arg_groups.model_override_base import register_model_override
 from sglang.srt.arg_groups.model_overrides import beam as beam_module
@@ -330,62 +329,48 @@ class TestNemotronLabsDiffusionDefaults(CustomTestCase):
 
 
 class TestDllmAttentionBackend(CustomTestCase):
-    def test_musa_uses_fa3_with_or_without_decode_graph(self):
-        algorithm_cls = SimpleNamespace(
-            supported_attention_backends=(),
-            required_attention_backend=None,
-        )
-        platform = SimpleNamespace(is_hip=False, is_npu=False, is_musa=True)
+    @staticmethod
+    def _overrides(*, is_musa, attention_backend, graph_backend):
+        from sglang.srt.arg_groups.overrides import _dllm_attention_backend
 
-        for graph_backend in (Backend.DISABLED, Backend.FULL):
-            view = SimpleNamespace(
-                dllm_algorithm="TestAlgorithm",
-                attention_backend="triton",
-                prefill_attention_backend=None,
-                decode_attention_backend=None,
-                cuda_graph_config=SimpleNamespace(
-                    decode=SimpleNamespace(backend=graph_backend)
-                ),
-            )
-            with (
-                self.subTest(graph_backend=graph_backend),
-                patch.object(overrides_module, "get_platform", return_value=platform),
-                patch(
-                    "sglang.srt.dllm.algorithm.get_algorithm_cls",
-                    return_value=algorithm_cls,
-                ),
-            ):
-                self.assertEqual(
-                    overrides_module._dllm_attention_backend(view),
-                    {"attention_backend": "fa3"},
-                )
-
-    def test_non_musa_decode_graph_keeps_flashinfer_fallback(self):
         algorithm_cls = SimpleNamespace(
             supported_attention_backends=(),
             required_attention_backend=None,
         )
         view = SimpleNamespace(
             dllm_algorithm="TestAlgorithm",
-            attention_backend="fa3",
+            attention_backend=attention_backend,
             prefill_attention_backend=None,
             decode_attention_backend=None,
             cuda_graph_config=SimpleNamespace(
-                decode=SimpleNamespace(backend=Backend.FULL)
+                decode=SimpleNamespace(backend=graph_backend)
             ),
         )
-        platform = SimpleNamespace(is_hip=False, is_npu=False, is_musa=False)
         with (
-            patch.object(overrides_module, "get_platform", return_value=platform),
+            override_platform(is_hip=False, is_npu=False, is_musa=is_musa),
             patch(
                 "sglang.srt.dllm.algorithm.get_algorithm_cls",
                 return_value=algorithm_cls,
             ),
         ):
-            self.assertEqual(
-                overrides_module._dllm_attention_backend(view),
-                {"attention_backend": "flashinfer"},
-            )
+            return _dllm_attention_backend(view)
+
+    def test_musa_uses_fa3_with_or_without_decode_graph(self):
+        """Disabling decode graphs must not leave MUSA dLLM on Triton."""
+        for graph_backend in (Backend.DISABLED, Backend.FULL):
+            with self.subTest(graph_backend=graph_backend):
+                overrides = self._overrides(
+                    is_musa=True,
+                    attention_backend="triton",
+                    graph_backend=graph_backend,
+                )
+                self.assertEqual(overrides, {"attention_backend": "fa3"})
+
+    def test_non_musa_decode_graph_keeps_flashinfer_fallback(self):
+        overrides = self._overrides(
+            is_musa=False, attention_backend="fa3", graph_backend=Backend.FULL
+        )
+        self.assertEqual(overrides, {"attention_backend": "flashinfer"})
 
 
 class TestModelOverrideRegistry(_IsolatedRegistry):

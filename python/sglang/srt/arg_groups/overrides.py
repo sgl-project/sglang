@@ -2122,7 +2122,9 @@ def _dllm_attention_backend(view: Any) -> dict:
             return {"attention_backend": "ascend"}
     elif get_platform().is_musa:
         if view.attention_backend != "fa3":
-            logger.info("Using FA3 for dLLM inference on MUSA")
+            logger.warning(
+                "Attention backend is overridden to 'fa3' when running on MUSA for diffusion LLM inference."
+            )
             return {"attention_backend": "fa3"}
     elif view.cuda_graph_config.decode.backend != Backend.DISABLED:
         if view.attention_backend != "flashinfer":

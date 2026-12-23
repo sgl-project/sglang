@@ -648,8 +648,6 @@ class MusaFlashAttentionBackend(FlashAttentionBackend):
         forward_mode: ForwardMode,
         spec_info: Optional[SpecInput],
     ) -> MusaCudaGraphMetadataKey:
-        if forward_mode.is_dllm_extend():
-            return MusaCudaGraphMetadataKey(mode="dllm_extend", batch_size=bs)
         if forward_mode.is_target_verify():
             return MusaCudaGraphMetadataKey(
                 mode="target_verify",
@@ -664,6 +662,8 @@ class MusaFlashAttentionBackend(FlashAttentionBackend):
                 topk=self.topk,
                 speculative_step_id=self.speculative_step_id,
             )
+        if forward_mode.is_dllm_extend():
+            return MusaCudaGraphMetadataKey(mode="dllm_extend", batch_size=bs)
         return MusaCudaGraphMetadataKey(mode="decode", batch_size=bs)
 
     @staticmethod
@@ -1324,6 +1324,7 @@ class MusaFlashAttentionBackend(FlashAttentionBackend):
             return
 
         is_decode = forward_batch.forward_mode.is_decode_or_idle()
+        is_dllm = forward_batch.forward_mode.is_dllm_extend()
         use_cascade = self.topk > 1 and (
             (is_decode and forward_batch.spec_info is not None)
             or forward_batch.forward_mode.is_target_verify()
@@ -1344,7 +1345,6 @@ class MusaFlashAttentionBackend(FlashAttentionBackend):
         needs_encoder_kvcache_metadata = (
             needs_kvcache_metadata or metadata.encoder_lens_int32 is not None
         )
-        is_dllm = forward_batch.forward_mode.is_dllm_extend()
         cu_seqlens_k_new = None if is_decode or is_dllm else metadata.cu_seqlens_k
         full_num_splits = self.num_splits
         self._init_full_attention_metadata(
@@ -1786,11 +1786,12 @@ class MusaFlashAttentionBackend(FlashAttentionBackend):
             q = q.to(self.kv_cache_dtype)
             q_rope = q_rope.to(self.kv_cache_dtype) if q_rope is not None else None
             k_rope = k_rope.to(self.kv_cache_dtype) if k_rope is not None else None
+        is_dllm = forward_batch.forward_mode.is_dllm_extend()
         causal = not (
             layer.is_cross_attention
             or layer.attn_type
             in (AttentionType.ENCODER_ONLY, AttentionType.DECODER_BIDIRECTIONAL)
-            or forward_batch.forward_mode.is_dllm_extend()
+            or is_dllm
         )
 
         use_local_attn = (
@@ -1926,7 +1927,7 @@ class MusaFlashAttentionBackend(FlashAttentionBackend):
 
             deterministic_cached_prefix = (
                 get_exec().deterministic.enable_deterministic_inference
-                and not forward_batch.forward_mode.is_dllm_extend()
+                and not is_dllm
                 and forward_batch.extend_prefix_lens_cpu is not None
                 and any(forward_batch.extend_prefix_lens_cpu)
             )
@@ -2036,7 +2037,6 @@ class MusaFlashAttentionBackend(FlashAttentionBackend):
             elif self._needs_no_mla_kvcache_scheduler_metadata(
                 forward_batch, is_cross_attention=layer.is_cross_attention
             ):
-                is_dllm = forward_batch.forward_mode.is_dllm_extend()
                 dllm_lse = is_dllm and return_lse
                 result = flash_attn_with_kvcache(
                     q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
