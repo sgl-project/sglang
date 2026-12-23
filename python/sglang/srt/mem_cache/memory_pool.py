@@ -4457,8 +4457,7 @@ class MHATokenToKVPoolMXFP8(MHATokenToKVPool):
         idx = layer_id - self.start_layer
 
         if k_scale is None or v_scale is None:
-            # Fused path (SGLANG_OPT_INKLING_MXFP8_FUSED_QUANT_STORE): the layer
-            # hands us bf16 K/V and one kernel quantizes + scatters the fp8
+            # For bf16 K/V, one kernel quantizes and scatters the FP8
             # payload and the interleaved UE8M0 scales.
             if not self.mxfp8_sf_interleaved or cache_k.dtype == self.store_dtype:
                 raise ValueError("MXFP8 KV cache requires K and V scale tensors.")

@@ -2553,31 +2553,13 @@ class Envs:
     # Multi-layer chain-MTP boundary-KV fix: widen the draft-extend window to
     # rewrite rejected-draft KV rows before reuse (acc_len repair; on by default).
     SGLANG_ENABLE_MTP_BOUNDARY_KV_FIX = EnvBool(True)
-    SGLANG_OPT_USE_INKLING_MULTI_STREAM_OVERLAP = EnvBool(True)
     SGLANG_OPT_USE_INKLING_SHEARED_BIAS = EnvBool(True)
-    # Use feature-stacked GEMMs for the no-LoRA BF16 shared sink. Eligible LoRA
-    # serving enables this layout independently of the flag.
-    SGLANG_OPT_LINEARIZED_SHARED_SINK = EnvBool(True)
     # Use the autotuned JIT all-reduce, falling back to torch multimem for
     # shapes where it wins.
     SGLANG_OPT_USE_INKLING_CUSTOM_AR = EnvBool(True)
-    # Fuse small-batch decode all-reduce, MLP convolution, and attention norm.
-    # Requires the custom all-reduce; other shapes use the unfused path.
-    SGLANG_OPT_USE_INKLING_FUSED_AR_SCONV_NORM = EnvBool(True)
     # Fuse eligible extend all-reduce, convolution, and cache updates.
     # Supports scattered or full-width state and requires the custom all-reduce.
     SGLANG_OPT_USE_INKLING_FUSED_AR_SCONV = EnvBool(True)
-    # Fuse eligible convolution, QK norm, window, and KV-store prologue work.
-    # Non-BF16 caches retain the backend KV store.
-    SGLANG_OPT_USE_INKLING_FUSED_ATTN_PROLOGUE = EnvBool(True)
-    # Override shared-expert selection: true uses grouped GEMM, false uses BMM.
-    # When unset, selection follows model, quantization, and LoRA requirements.
-    SGLANG_OPT_USE_INKLING_SHARED_FUSED_MOE = EnvBool(True)
-    # Fold the MoE shared-expert partials into the custom AR kernels instead
-    # of a separate {routed + shared} torch.add per MoE layer; some buckets
-    # keep a pre-add during the AR stage-in. torch.add numerics
-    # (bit-identical). Requires SGLANG_OPT_USE_INKLING_CUSTOM_AR.
-    SGLANG_OPT_USE_INKLING_FUSED_AR_SHARED = EnvBool(True)
     # Fold the conditional long-context log-scaling tau into its producers
     # instead of separate output-sized scale kernels: the fused attn
     # prologue's q path (bit-exact, before MXFP8 quantization there) and the
@@ -2586,35 +2568,20 @@ class Envs:
     # before the GEMM). Flag-off keeps the standalone apply_log_scaling_tau
     # on the outputs.
     SGLANG_OPT_USE_INKLING_FUSED_LOG_TAU = EnvBool(True)
-    # Dispatch the rel_logits projection around einsum's hidden compaction
-    # copy of the strided r operand (a view into the packed qkvr output):
-    # zero-copy strided-batched matmul at small t, JIT row-compact + einsum
-    # above the band, single-launch tau-folded kernel in the small-t tau
-    # band. Bit-identical to the plain einsum; flag-off restores it.
-    SGLANG_OPT_USE_INKLING_REL_PROJ_DISPATCH = EnvBool(True)
-    # Quantize and store MXFP8 K/V data and scales in one fused kernel.
-    SGLANG_OPT_INKLING_MXFP8_FUSED_QUANT_STORE = EnvBool(True)
     # Default reasoning effort in [0.0, 0.99] when omitted by a request.
     # An empty string falls back to the protocol default (0.9); the effort
     # directive is always emitted.
     SGLANG_INKLING_DEFAULT_REASONING_EFFORT = EnvStr("0.9")
-    SGLANG_INKLING_RS_MM_PREPROCESS = EnvBool(True)
     # MTP verify attention up to 64 tokens through the split-KV relative-bias
     # decode kernel, all draft tokens of a sequence in one launch; changes the
     # softmax reduction order.
     SGLANG_OPT_INKLING2_VERIFY_REL_BIAS_KERNEL = EnvBool(False)
-    # Decode and MTP verify attention all-reduce through the push all-reduce
-    # (rank-order FP32 sum) instead of the multimem one-shot.
-    SGLANG_OPT_INKLING2_ATTN_PUSH_ALL_REDUCE = EnvBool(True)
     # EP MoE combine sums each rank's own top-k rows per token, then all-reduces
     # the FP32 token sums.
     SGLANG_OPT_INKLING2_EP_PARTIAL_COMBINE = EnvBool(True)
     # With --moe-a2a-backend megamoe, Inkling2 forwards with fewer tokens (all
     # ranks) keep the routed expert kernels instead of DeepGEMM MegaMoE.
     SGLANG_OPT_INKLING2_MEGA_MOE_MIN_TOKENS = EnvInt(64)
-    # Under MegaMoE, prefill computes the MoE input (AttnRes, norm, router) only
-    # for the tokens this rank dispatches.
-    SGLANG_OPT_INKLING2_MEGA_MOE_LOCAL_INPUT = EnvBool(True)
 
     # ===================================================================
     # DSA backend (GLM 5 and DeepSeek V3.2)
