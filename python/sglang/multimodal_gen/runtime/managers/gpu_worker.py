@@ -363,6 +363,13 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         # settle the import/model-loading GC debt before serving requests, rather
         # than letting the first denoise step trigger a full-heap collection
         gc.collect()
+        if (
+            current_platform.is_cuda()
+            and _device_initialized()
+            and torch.cuda.memory_reserved() - torch.cuda.memory_allocated()
+            >= 2 * 1024**3
+        ):
+            torch.cuda.empty_cache()
 
     def release_realtime_session(self, session_id: str) -> OutputBatch:
         """release the session of a realtime connection"""

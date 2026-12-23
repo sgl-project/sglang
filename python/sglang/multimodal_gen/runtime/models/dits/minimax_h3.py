@@ -38,6 +38,7 @@ from sglang.kernels.ops.diffusion import (
     can_use_rmsnorm_indexed_scale_shift,
     fused_inplace_qknorm_rope,
     fused_qknorm_rope_out_of_place,
+    fused_qknorm_rope_out_of_place_qkv,
     indexed_gate_bf16,
     indexed_gate_bf16_,
     indexed_gate_fp32,
@@ -87,6 +88,7 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
 from sglang.multimodal_gen.runtime.layers.activation import SiluAndMul
 from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend import (
     AttentionRequirements,
+    trailing_padding_used_len,
 )
 from sglang.multimodal_gen.runtime.layers.attention.backends.sdpa import (
     DynamicCudnnSDPAImpl,
@@ -2253,19 +2255,103 @@ class MiniMaxH3Attention(nn.Module):
                     )
                     if out is not None:
                         return out.reshape(total, self.num_heads * self.head_dim)
-                fused_inplace_qknorm_rope(
-                    q,
-                    k,
-                    self.q_norm.weight,
-                    self.k_norm.weight,
-                    cos_sin_cache,
-                    positions,
-                    is_neox=True,
-                    eps=self.q_norm.eps,
-                    head_dim=self.head_dim,
-                    rope_dim=cos_sin_cache.shape[-1],
-                    round_norm_before_rope=True,
-                )
+                if (
+                    not ulysses_active
+                    and not ring_active
+                    and not q.is_contiguous()
+                    and not torch.compiler.is_compiling()
+                    and not (self.bcg_breakpoint and is_in_breakable_cuda_graph())
+                ):
+                    _minimax_h3_bind_attention_backend(self, q.dtype)
+                    impl = self._attention_impl
+                    if (
+                        self._attention_backend_enum
+                        in (
+                            AttentionBackendEnum.DYNAMIC_CUDNN_SDPA,
+                            AttentionBackendEnum.FLASHINFER_CUTE_DSL,
+                        )
+                        and getattr(impl, "prefers_dense_qkv", None) is not None
+                    ):
+                        bounds = (
+                            tuple(cu_seqlens_host)
+                            if cu_seqlens_host is not None and len(cu_seqlens_host) > 0
+                            else None
+                        )
+                        used = (
+                            trailing_padding_used_len(
+                                total_tokens=total,
+                                max_seqlen=max_seqlen,
+                                bounds=bounds,
+                            )
+                            if bounds is not None
+                            and getattr(impl, "packed_trailing_padding", False)
+                            else None
+                        )
+                        live = used if used is not None else total
+                        q_in = q[:live]
+                        k_in = k[:live]
+                        v_in = v[:live]
+                        if impl.prefers_dense_qkv(q_in, k_in, v_in):
+                            # Single-launch out-of-place QK-norm + RoPE + dense V copy
+                            # over live rows eliminates strided Q/K write-back and the
+                            # 3 separate dense copies required by CuTe-DSL FMHA.
+                            qkv_dense = torch.empty(
+                                (3, live, self.num_heads, self.head_dim),
+                                dtype=q.dtype,
+                                device=q.device,
+                            )
+                            q_dense, k_dense, v_dense = qkv_dense.unbind(0)
+                            fused_qknorm_rope_out_of_place_qkv(
+                                q_in,
+                                k_in,
+                                v_in,
+                                q_dense,
+                                k_dense,
+                                v_dense,
+                                self.q_norm.weight,
+                                self.k_norm.weight,
+                                cos_sin_cache,
+                                positions[:live],
+                                is_neox=True,
+                                eps=self.q_norm.eps,
+                                head_dim=self.head_dim,
+                                rope_dim=cos_sin_cache.shape[-1],
+                                round_norm_before_rope=True,
+                            )
+                            if used is not None:
+                                out = q.new_empty(total, self.num_heads, self.head_dim)
+                                out[used:].zero_()
+                                dst = out[:used].unsqueeze(0)
+                                q_4d = q_dense.unsqueeze(0)
+                                k_4d = k_dense.unsqueeze(0)
+                                v_4d = v_dense.unsqueeze(0)
+                                if not impl.forward_into(q_4d, k_4d, v_4d, dst, None):
+                                    dst.copy_(impl.forward(q_4d, k_4d, v_4d, None))
+                                return out.reshape(
+                                    total, self.num_heads * self.head_dim
+                                )
+                            q, k, v = q_dense, k_dense, v_dense
+                            fused_done = True
+                        else:
+                            fused_done = False
+                    else:
+                        fused_done = False
+                else:
+                    fused_done = False
+                if not fused_done:
+                    fused_inplace_qknorm_rope(
+                        q,
+                        k,
+                        self.q_norm.weight,
+                        self.k_norm.weight,
+                        cos_sin_cache,
+                        positions,
+                        is_neox=True,
+                        eps=self.q_norm.eps,
+                        head_dim=self.head_dim,
+                        rope_dim=cos_sin_cache.shape[-1],
+                        round_norm_before_rope=True,
+                    )
             else:
                 q, k = _apply_qk_norm_rope(
                     q,
