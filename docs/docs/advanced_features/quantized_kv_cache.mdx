@@ -67,9 +67,10 @@ and runs BF16 sparse attention after dequantization on read.
   new tokens' KV. INT8 always uses this KV gather path, including short
   continuations of a cached prefix, to avoid materializing a full top-k of
   KV records for each new query on each rank.
-- **Decode and target verify:** the query is gathered across the DCP group.
-  Each rank reads and dequantizes its local top-k records, computes BF16 sparse
-  attention and returns partial outputs and LSE for the DCP merge.
+- **Decode and target verify:** with `--dcp-replicate-q-proj`, supported layers
+  compute the full DCP-group query locally. Other layers gather the query.
+  Each rank dequantizes its local top-k records, computes BF16 sparse attention
+  and returns partial outputs and LSE for the DCP merge.
 
 Set `--speculative-draft-kv-cache-dtype bf16` to use unquantized attention
 for the replicated draft. Allow memory for temporary BF16 buffers and FP32

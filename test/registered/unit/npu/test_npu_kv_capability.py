@@ -236,6 +236,20 @@ class TestNpuMlaPoolLayout(CustomTestCase):
             [INDEX_HEAD_DIM * page_size] * 2 + [2 * page_size] * 2,
         )
 
+    def test_int8_prefix_read_uses_physical_rows_and_layer_override(self):
+        pool = _build_pool(INT8, arch35=False, start_layer=3, dcp_size=2)
+        loc = torch.tensor([13, 1, 12])
+        latent = torch.randint(-128, 128, (3, KV_LORA_RANK), dtype=INT8)
+        rope = torch.randn(3, QK_ROPE_HEAD_DIM, dtype=torch.bfloat16)
+        scales = torch.full((3, 4), 0.5, dtype=torch.float32)
+        rows = pool.get_key_buffer(4).view(-1, PACKED_KV_CACHE_DIM)
+        rows[loc] = torch.cat((latent, rope.view(INT8), scales.view(INT8)), dim=-1)
+        key, pe = pool.get_mla_kv_buffer(
+            SimpleNamespace(layer_id=3), loc, layer_id_override=4
+        )
+        torch.testing.assert_close(key[:, 0], latent.bfloat16() * 0.5, atol=0, rtol=0)
+        torch.testing.assert_close(pe[:, 0], rope, atol=0, rtol=0)
+
     def test_int8_main_kv_composes_with_the_int8_indexer(self):
         """The INT8 indexer recipe stacks on the packed INT8 record: PD moves
         K (656 B rows), INT8 index K (128 B rows) and FP16 scales (2 B rows)."""
