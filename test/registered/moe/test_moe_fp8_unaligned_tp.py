@@ -29,6 +29,10 @@ from sglang.srt.layers.quantization.fp8_utils import block_quant_dequant
 from sglang.srt.model_executor.model_runner_components.weight_updater import (
     WeightUpdater,
 )
+from sglang.srt.model_executor.weight_checker_comparator import (
+    Fp8BlockComparable,
+    select_comparable_weight,
+)
 from sglang.srt.runtime_context import get_context, get_flags, get_lora, get_parallel
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.layer_ut_utils import init_single_process_dist
@@ -240,6 +244,7 @@ def test_fp8_moe_method_align_with_bias(tp_size, tp_rank):
 
 
 def test_aiter_keeps_existing_scale_allocation():
+    """AITER unaligned TP8 shards must retain 1 scale block per shard, not _span's 2."""
     quant_cfg = Fp8Config(
         is_checkpoint_fp8_serialized=True,
         activation_scheme="dynamic",
@@ -277,6 +282,7 @@ def test_aiter_keeps_existing_scale_allocation():
 
 
 def test_ascend_npu_rejects_unaligned_shard():
+    """Backends that skip post-load padding (e.g. NPU/override) must reject unaligned shards."""
     class _OverridingFp8MoEMethod(Fp8MoEMethod):
         def process_weights_after_loading(self, layer):
             return None
@@ -318,6 +324,7 @@ def test_ascend_npu_rejects_unaligned_shard():
 
 
 def test_routed_lora_gates_out_blockwise_padding():
+    """Blockwise padding must stay disabled when LoRA is enabled or uses a LoRA runner."""
     quant_cfg = Fp8Config(
         is_checkpoint_fp8_serialized=True,
         activation_scheme="dynamic",
@@ -341,6 +348,7 @@ def test_routed_lora_gates_out_blockwise_padding():
 
 
 def test_already_packed_ue8m0_scales_skipped_on_partial_update():
+    """Restore and post-load must not truncate or unpack already packed UE8M0 scales."""
     quant_cfg = Fp8Config(
         is_checkpoint_fp8_serialized=True,
         activation_scheme="dynamic",
@@ -383,6 +391,7 @@ def test_already_packed_ue8m0_scales_skipped_on_partial_update():
 
 
 def test_modelopt_mixed_mtp_uses_effective_fp8_method_block_size():
+    """Mixed-precision MTP layers must read block size from the effective Fp8MoEMethod."""
     quant_cfg = Fp8Config(
         is_checkpoint_fp8_serialized=True,
         activation_scheme="dynamic",
@@ -405,8 +414,12 @@ def test_modelopt_mixed_mtp_uses_effective_fp8_method_block_size():
 
         global_w1_scale = torch.arange(5 * 2, dtype=torch.float32).reshape(5, 2)
         global_w2_scale = torch.arange(2 * 5, dtype=torch.float32).reshape(2, 5)
-        w1_slice = _narrow_unaligned_tp_block_scale(layer, global_w1_scale, 0, "w1")
-        w2_slice = _narrow_unaligned_tp_block_scale(layer, global_w2_scale, 1, "w2")
+        w1_slice = _narrow_unaligned_tp_block_scale(
+            layer=layer, loaded_weight=global_w1_scale, shard_dim=0, shard_id="w1"
+        )
+        w2_slice = _narrow_unaligned_tp_block_scale(
+            layer=layer, loaded_weight=global_w2_scale, shard_dim=1, shard_id="w2"
+        )
 
     assert w1_slice is not None and torch.equal(w1_slice, global_w1_scale[0:2, :])
     assert w2_slice is not None and torch.equal(w2_slice, global_w2_scale[:, 0:2])
@@ -423,6 +436,7 @@ def test_modelopt_mixed_mtp_uses_effective_fp8_method_block_size():
 def test_reload_padded_layer_restores_layout(
     tp_size, tp_rank, global_inter, explicit_restore
 ):
+    """Full reload of a padded layer must reproduce the initial aligned weights and scales."""
     torch.manual_seed(7)
     e_cnt, topk, h = 4, 2, 256
     gq, gs = _quantize_block_fp8(
@@ -440,7 +454,17 @@ def test_reload_padded_layer_restores_layout(
         patch.object(fp8_module, "_tp_refined_moe_block_sizes", return_value=None),
     ):
         layer = _build_and_load_layer(
-            tp_size, e_cnt, h, global_inter, topk, gq, gs, uq, us, dq, ds
+            tp_size=tp_size,
+            e_cnt=e_cnt,
+            h=h,
+            global_inter=global_inter,
+            topk=topk,
+            gq=gq,
+            gs=gs,
+            uq=uq,
+            us=us,
+            dq=dq,
+            ds=ds,
         )
         w13_first = layer.w13_weight.data.clone()
         w13_s_first = layer.w13_weight_scale_inv.data.clone()
@@ -450,30 +474,9 @@ def test_reload_padded_layer_restores_layout(
         if explicit_restore:
             layer.quant_method.restore_weights_before_loading(layer)
         for e in range(e_cnt):
-            for param, src, wtype, sid in (
-                (layer.w13_weight, gq[e], f"experts.{e}.gate_proj.weight", "w1"),
-                (
-                    layer.w13_weight_scale_inv,
-                    gs[e],
-                    f"experts.{e}.gate_proj.weight_scale_inv",
-                    "w1",
-                ),
-                (layer.w13_weight, uq[e], f"experts.{e}.up_proj.weight", "w3"),
-                (
-                    layer.w13_weight_scale_inv,
-                    us[e],
-                    f"experts.{e}.up_proj.weight_scale_inv",
-                    "w3",
-                ),
-                (layer.w2_weight, dq[e], f"experts.{e}.down_proj.weight", "w2"),
-                (
-                    layer.w2_weight_scale_inv,
-                    ds[e],
-                    f"experts.{e}.down_proj.weight_scale_inv",
-                    "w2",
-                ),
-            ):
-                layer.weight_loader(param, src, wtype, sid, e)
+            _load_single_expert(
+                layer=layer, e=e, gq=gq, gs=gs, uq=uq, us=us, dq=dq, ds=ds
+            )
         layer.quant_method.process_weights_after_loading(layer)
 
     assert torch.equal(layer.w13_weight.data, w13_first)
@@ -506,7 +509,13 @@ def _load_single_expert(layer, e, gq, gs, uq, us, dq, ds):
             "w2",
         ),
     ):
-        layer.weight_loader(param, src, wtype, sid, e)
+        layer.weight_loader(
+            param=param,
+            loaded_weight=src,
+            weight_name=wtype,
+            shard_id=sid,
+            expert_id=e,
+        )
 
 
 def _make_weight_updater(model):
@@ -525,6 +534,7 @@ def _make_weight_updater(model):
 
 @pytest.mark.parametrize("tp_size,tp_rank,global_inter", [(4, 1, 768), (8, 1, 768)])
 def test_partial_update_preserves_untouched_experts(tp_size, tp_rank, global_inter):
+    """Weight-update sessions writing zero or one expert must not erase other experts."""
     e_cnt, topk, h = 4, 2, 256
     torch.manual_seed(11)
     ckpt_a = (
@@ -612,6 +622,7 @@ def test_partial_update_preserves_untouched_experts(tp_size, tp_rank, global_int
 
 
 def test_packed_ue8m0_padded_layer_restore_and_partial_update():
+    """Restoring or partially updating a packed UE8M0 padded layer keeps other slots intact."""
     e_cnt, topk, h, tp_size, tp_rank, global_inter = 4, 2, 256, 4, 1, 768
     torch.manual_seed(17)
     ckpt_a = (
@@ -703,6 +714,7 @@ def test_packed_ue8m0_padded_layer_restore_and_partial_update():
 
 
 def test_partial_requant_incomplete_expert_raises_without_mutating_untouched():
+    """Incomplete partial updates on requantized padded experts must fail without mutation."""
     e_cnt, topk, h, tp_size, tp_rank, global_inter = 4, 2, 256, 8, 1, 768
     torch.manual_seed(23)
     ckpt_a = (
@@ -729,7 +741,11 @@ def test_partial_requant_incomplete_expert_raises_without_mutating_untouched():
 
         layer.quant_method.restore_weights_before_loading(layer)
         layer.weight_loader(
-            layer.w13_weight, ckpt_a[0][1], "experts.1.gate_proj.weight", "w1", 1
+            param=layer.w13_weight,
+            loaded_weight=ckpt_a[0][1],
+            weight_name="experts.1.gate_proj.weight",
+            shard_id="w1",
+            expert_id=1,
         )
         with pytest.raises(ValueError, match="Incomplete partial block-FP8 MoE update"):
             layer.quant_method.process_weights_after_loading(layer)
@@ -738,6 +754,21 @@ def test_partial_requant_incomplete_expert_raises_without_mutating_untouched():
     assert torch.equal(layer.w13_weight_scale_inv.data, w13_s_orig)
     assert torch.equal(layer.w2_weight.data, w2_orig)
     assert torch.equal(layer.w2_weight_scale_inv.data, w2_s_orig)
+
+
+def test_weight_checker_rejects_padded_block_fp8_moe():
+    """Weight checker must reject padded block-FP8 MoE layers rather than mis-scaling."""
+    quant_cfg = Fp8Config(
+        is_checkpoint_fp8_serialized=True,
+        activation_scheme="dynamic",
+        weight_block_size=[128, 128],
+    )
+    with _moe_runtime(MoeRunnerBackend.TRITON, tp_size=4, tp_rank=1):
+        method = Fp8MoEMethod(quant_cfg)
+        assert select_comparable_weight(method) is Fp8BlockComparable
+        method.weights_padded_for_block_quant = True
+        with pytest.raises(NotImplementedError, match="refined or padded"):
+            select_comparable_weight(method)
 
 
 if __name__ == "__main__":

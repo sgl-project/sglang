@@ -171,7 +171,6 @@ def _weight_layout_method(layer):
 
 
 def _effective_fp8_moe_method(layer) -> Optional[Fp8MoEMethod]:
-    """Return the active Fp8MoEMethod for a FusedMoE layer, unwrapping KT/scheme wrappers."""
     if not isinstance(layer, FusedMoE):
         return None
     method = layer.scheme if layer.scheme is not None else _weight_layout_method(layer)
@@ -186,7 +185,6 @@ def _narrow_unaligned_tp_block_scale(
     shard_dim: int,
     shard_id: str,
 ) -> Optional[torch.Tensor]:
-    """Slice overlapping checkpoint block scales [b0, b1) for unaligned TP shards."""
     method = _effective_fp8_moe_method(layer)
     if (
         method is None
@@ -236,7 +234,10 @@ def _narrow_tp_shard_or_block_scale(
 ) -> torch.Tensor:
     if not is_bias:
         narrowed_scale = _narrow_unaligned_tp_block_scale(
-            layer, loaded_weight, shard_dim, shard_id
+            layer=layer,
+            loaded_weight=loaded_weight,
+            shard_dim=shard_dim,
+            shard_id=shard_id,
         )
         if narrowed_scale is not None:
             return narrowed_scale
@@ -993,7 +994,11 @@ class FusedMoE(torch.nn.Module):
         else:
             if not self.use_presharded_weights:
                 loaded_weight = _narrow_tp_shard_or_block_scale(
-                    self, loaded_weight, shard_dim, shard_id, is_bias=is_bias
+                    layer=self,
+                    loaded_weight=loaded_weight,
+                    shard_dim=shard_dim,
+                    shard_id=shard_id,
+                    is_bias=is_bias,
                 )
 
             expert_data = expert_data.narrow(shard_dim, start, shard_size)
@@ -1082,7 +1087,11 @@ class FusedMoE(torch.nn.Module):
                 )
             elif not is_bias and not self.use_presharded_weights:
                 loaded_weight = _narrow_tp_shard_or_block_scale(
-                    self, loaded_weight, shard_dim, shard_id
+                    layer=self,
+                    loaded_weight=loaded_weight,
+                    shard_dim=shard_dim,
+                    shard_id=shard_id,
+                    is_bias=False,
                 )
 
         # w2, down_proj: Load into only logical weight of w2.
@@ -1311,7 +1320,7 @@ class FusedMoE(torch.nn.Module):
         fp8_method = _effective_fp8_moe_method(self)
         if fp8_method is not None and fp8_method.weights_padded_for_block_quant:
             for local_expert_id in self._weight_loader_expert_ids(param, expert_id):
-                staged_param = fp8_method.stage_padded_expert_param(
+                staged_param = fp8_method._stage_padded_expert_param(
                     layer=self,
                     param=param,
                     local_expert_id=local_expert_id,
@@ -1794,7 +1803,7 @@ class FusedMoE(torch.nn.Module):
             fp8_method = _effective_fp8_moe_method(self)
             if fp8_method is not None and fp8_method.weights_padded_for_block_quant:
                 for local_expert_id in range(param.shape[0]):
-                    staged_param = fp8_method.stage_padded_expert_param(
+                    staged_param = fp8_method._stage_padded_expert_param(
                         layer=self,
                         param=param,
                         local_expert_id=local_expert_id,
