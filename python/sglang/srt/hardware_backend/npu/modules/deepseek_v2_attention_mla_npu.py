@@ -693,7 +693,11 @@ class _DcpGatherPrefetcher:
         self.reuse_send = not tbo and (
             envs.SGLANG_NPU_DCP_REUSE_GATHER_SEND.get() or self.single_buffer
         )
-        self.prefetch = not (blocking_wait_enabled or tbo)
+        self.prefetch = (
+            envs.SGLANG_NPU_DCP_GATHER_PREFETCH.get()
+            and not blocking_wait_enabled
+            and not tbo
+        )
 
     def _gather_prefix(self, m, metadata, plan, layer_id):
         pool = get_token_to_kv_pool()

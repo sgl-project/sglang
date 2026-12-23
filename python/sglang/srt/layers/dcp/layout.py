@@ -19,6 +19,7 @@ from typing import NamedTuple, Optional
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_exec, get_parallel
 
 # NOTE(yhyang201): under DCP, Kimi-K3.1 shards the DSA index-K cache by token like
@@ -336,7 +337,6 @@ class DcpPackedReadPlan(NamedTuple):
 # Measured on GLM-5.2/A3 (DCP16, 972k context): the monolithic gather was one
 # 9-16 ms AIV episode (93% MTE2) that starved the compute stream's own AIV work;
 # 8 sub-collectives leave the inter-collective windows for it. 1 = monolithic.
-_DCP_GATHER_CHUNKS = 8
 
 
 def plan_dcp_packed_read(
@@ -374,7 +374,7 @@ def dcp_gather_chunks_for(send_rows: int) -> int:
     rather than being a special case. 1 is "off": the monolithic collective and
     the rank-major layout, bit for bit.
     """
-    chunks = _DCP_GATHER_CHUNKS
+    chunks = envs.SGLANG_NPU_DCP_GATHER_CHUNKS.get()
     if chunks <= 1:
         return 1
     return min(chunks, max(1, int(send_rows)))

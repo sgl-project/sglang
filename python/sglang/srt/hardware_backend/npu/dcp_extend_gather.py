@@ -439,7 +439,7 @@ def dcp_issue_gather_chunks(
     monolithic gather was one 9-16 ms AIV kernel (93% MTE2) that starved the
     compute stream's own AIV work for its whole flight; N sub-collectives of
     roughly 1-2 ms leave the inter-collective windows in which that work runs.
-    See _DCP_GATHER_CHUNKS in layers/dcp/layout.py for the measurement.
+    See the packed gather plan in layers/dcp/layout.py for the measurement.
 
     Wait for each chunk on the calling stream before it records the ready
     event. HCCL's default wait enqueues a completion dependency on that stream.

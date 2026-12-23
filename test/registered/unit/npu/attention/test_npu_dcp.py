@@ -192,6 +192,15 @@ class TestNpuDcpPackedForward(CustomTestCase):
         npu = SimpleNamespace(Stream=MagicMock())
         for environment, expected in (
             ({}, True),
+            ({"SGLANG_NPU_DCP_GATHER_PREFETCH": "0"}, False),
+            ({"SGLANG_NPU_DCP_GATHER_PREFETCH": "1"}, True),
+            (
+                {
+                    "SGLANG_NPU_DCP_GATHER_PREFETCH": "1",
+                    "TORCH_HCCL_BLOCKING_WAIT": "1",
+                },
+                False,
+            ),
             ({"TORCH_HCCL_BLOCKING_WAIT": "1"}, False),
             ({"TORCH_HCCL_BLOCKING_WAIT": "YES"}, False),
             ({"HCCL_BLOCKING_WAIT": "t"}, False),

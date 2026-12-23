@@ -1558,6 +1558,9 @@ class Envs:
     # DCP extend on NPU: rows per prefix-gather collective, capping the scratch.
     # <= 0 gathers the whole prefix in one.
     SGLANG_NPU_DCP_EXTEND_GATHER_PIECE_ROWS = EnvInt(1 << 18)
+    # Packed DCP gather (#52616): 1 = monolithic; 8 is the upstream default.
+    SGLANG_NPU_DCP_GATHER_CHUNKS = EnvInt(8)
+    SGLANG_NPU_DCP_GATHER_PREFETCH = EnvBool(True)
     SGLANG_NPU_DCP_REUSE_GATHER_SEND = EnvBool(False)
     # Reuse a single packed output slot after sparse attention completes.
     SGLANG_NPU_DCP_SINGLE_GATHER_BUFFER = EnvBool(False)
