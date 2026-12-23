@@ -77,6 +77,7 @@ pub(super) fn pick(inputs: &LocalPrefillInputs<'_>) -> Result<Arc<Worker>, PdLoc
     for found in inputs.matches {
         let Some(worker) = inputs.decode_workers.iter().find(|worker| {
             worker.mode() == WorkerMode::Decode
+                && worker.decode_local_prefill()
                 && worker.url == found.address
                 && worker.breaker.would_allow()
         }) else {
@@ -110,13 +111,25 @@ mod tests {
     use std::sync::Arc;
 
     fn worker(id: &str, mode: WorkerMode) -> Arc<Worker> {
-        Arc::new(Worker::new(WorkerSpec {
-            id: WorkerId(id.into()),
-            url: format!("http://{id}:30000"),
-            mode,
-            model_ids: vec![ModelId("model".into())],
-            ..Default::default()
-        }))
+        worker_with_capability(id, mode, true)
+    }
+
+    fn worker_with_capability(id: &str, mode: WorkerMode, local_prefill: bool) -> Arc<Worker> {
+        let profile = crate::workers::EngineProfile {
+            decode_local_prefill: local_prefill,
+            ..crate::workers::WireProtocol::default().into()
+        };
+        Arc::new(Worker::with_cb_config(
+            WorkerSpec {
+                id: WorkerId(id.into()),
+                url: format!("http://{id}:30000"),
+                mode,
+                model_ids: vec![ModelId("model".into())],
+                ..Default::default()
+            },
+            None,
+            profile,
+        ))
     }
 
     fn found(id: &str, blocks: u32) -> PrefixMatch {
@@ -159,6 +172,24 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(outcome, PdLocalPrefillOutcome::UncachedOverLimit);
+    }
+
+    #[test]
+    fn a_worker_without_the_engine_flag_is_never_picked() {
+        // A decode worker restarted without
+        // --disaggregation-decode-enable-local-prefill must not receive a
+        // marked, bootstrap-less request, however deep its stale match.
+        let legacy = worker_with_capability("d1", WorkerMode::Decode, false);
+        let matches = [found("d1", 10)];
+        let outcome = pick(&LocalPrefillInputs {
+            max_uncached_tokens: 200,
+            prompt_tokens: 1000,
+            block_size: 100,
+            matches: &matches,
+            decode_workers: &[legacy],
+        })
+        .unwrap_err();
+        assert_eq!(outcome, PdLocalPrefillOutcome::NoPrefix);
     }
 
     #[test]
