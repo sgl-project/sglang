@@ -201,6 +201,7 @@ class MHATokenToKVPoolHost(HostKVCache):
     # CTA quota of the per-layer JIT load (None: the stock quota); set with the
     # transfer views.
     load_block_quota: int | None = None
+    _use_layer_major_backup = False
 
     def __init__(
         self,
@@ -738,7 +739,7 @@ class MHATokenToKVPoolHost(HostKVCache):
             if self.layout == "layer_first":
                 if self.can_use_jit:
                     jit_transfer_hicache_all_layer(
-                        layer_major=getattr(self, "_use_layer_major_backup", False),
+                        layer_major=self._use_layer_major_backup,
                         page_size=self.page_size,
                         k_ptr_dst=self.k_data_ptrs,
                         v_ptr_dst=self.v_data_ptrs,
@@ -1543,7 +1544,8 @@ class HiSparseMHATokenToKVPoolHost(HiSparseHostPoolMixin, MHATokenToKVPoolHost):
         if host_indices.numel() == 0 and device_indices.numel() == 0:
             return
         if (
-            getattr(device_pool, "layer_transfer_counter", None) is None
+            self.can_use_jit
+            and getattr(device_pool, "layer_transfer_counter", None) is None
             and device_pool.end_layer - device_pool.start_layer == self.layer_num
             and getattr(device_pool, "k_data_ptrs", None) is self.device_k_data_ptrs
             and getattr(device_pool, "v_data_ptrs", None) is self.device_v_data_ptrs

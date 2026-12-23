@@ -529,12 +529,21 @@ class TestMiniMaxSparseHiCacheTransfer(CustomTestCase):
 
     def test_hisparse_mha_all_layer_backup_scattered_and_nonzero_start_layer(self):
         """Check both copied and untouched slots with nonzero start_layer."""
-        for page_size, n_tokens in ((1, 8), (64, 64), (1, 8192)):
-            with self.subTest(page_size=page_size, n_tokens=n_tokens):
+        for page_size, n_tokens, disable_jit in (
+            (1, 8, False),
+            (64, 64, False),
+            (1, 8192, False),
+            (1, 8, True),
+        ):
+            with self.subTest(
+                page_size=page_size, n_tokens=n_tokens, disable_jit=disable_jit
+            ):
                 device_pool, host_pool = self._make_hisparse_mha_pools(
                     page_size, size=max(512, 2 * n_tokens)
                 )
-                if is_cuda():
+                if disable_jit:
+                    host_pool.can_use_jit = False
+                elif is_cuda():
                     self.assertTrue(host_pool.can_use_jit)
                 for key, value in self._hisparse_mha_layers(device_pool):
                     key.normal_()
@@ -549,8 +558,10 @@ class TestMiniMaxSparseHiCacheTransfer(CustomTestCase):
                 ]
 
                 with (
-                    patch(
-                        "sglang.srt.mem_cache.pool_host.mha.transfer_kv_per_layer"
+                    patch.object(
+                        mha_pool_host,
+                        "transfer_kv_per_layer",
+                        wraps=mha_pool_host.transfer_kv_per_layer,
                     ) as per_layer,
                     patch.object(
                         MHATokenToKVPoolHost,
@@ -567,14 +578,18 @@ class TestMiniMaxSparseHiCacheTransfer(CustomTestCase):
                     host_pool.backup_from_device_all_layer(
                         device_pool, host_idx, dev_idx, "kernel"
                     )
-                batched.assert_called_once()
-                per_layer.assert_not_called()
                 if host_pool.can_use_jit:
+                    batched.assert_called_once()
+                    per_layer.assert_not_called()
                     jit_transfer.assert_called_once()
                     self.assertIs(jit_transfer.call_args.kwargs["layer_major"], True)
-                _, _, dst, src, _ = batched.call_args.args
-                self.assertIs(dst, host_idx)
-                self.assertIs(src, dev_idx)
+                    _, _, dst, src, _ = batched.call_args.args
+                    self.assertIs(dst, host_idx)
+                    self.assertIs(src, dev_idx)
+                else:
+                    batched.assert_not_called()
+                    jit_transfer.assert_not_called()
+                    self.assertEqual(per_layer.call_count, host_pool.layer_num)
                 self._assert_hisparse_backup(device_pool, host_pool, dev_idx, host_idx)
                 unselected = torch.ones(host_pool.size, dtype=torch.bool)
                 unselected[host_idx.cpu()] = False

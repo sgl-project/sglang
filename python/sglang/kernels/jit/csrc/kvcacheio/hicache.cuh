@@ -329,7 +329,7 @@ SGL_HICACHE_KERNEL void hicache_transfer_all_layer(const __grid_constant__ Hicac
 }
 
 // Layer-major variant of hicache_transfer_all_layer: keeps neighboring host
-// writes within the same layer to avoid PCIe/TLB thrashing on fragmented slots.
+// writes within the same layer to preserve locality with fragmented host slots.
 template <typename T, int64_t kElementSize, uint32_t kUnroll, uint32_t kBlockQuota, uint32_t kBlockSize>
 SGL_HICACHE_KERNEL void hicache_backup_layer_major(const __grid_constant__ HicacheKernelParams params) {
   using namespace device;
