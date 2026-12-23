@@ -591,7 +591,7 @@ def flashinfer_autotune_context(model_runner: ModelRunner, *, run_lm_head: bool)
     mr = model_runner
     root = _process_managed_cache_root(mr)
     if root is not None:
-        tuning = _managed_cache_autotune(root)
+        tuning = _managed_cache_autotune(mr, root)
     else:
         tuning = _json_cache_autotune(mr)
 
@@ -647,7 +647,7 @@ def _megamoe_autotune(model_runner: ModelRunner, *, managed: bool):
 
 
 @contextlib.contextmanager
-def _managed_cache_autotune(root: Path):
+def _managed_cache_autotune(model_runner: ModelRunner, root: Path):
     """Tune into this rank's managed store, agreeing on winners across TP.
 
     Over the sync group FlashInfer reduces the timings and checks every cache
@@ -656,10 +656,22 @@ def _managed_cache_autotune(root: Path):
     for serving after warmup; it is not reloaded, so serving keeps the winners
     the group agreed on.
     """
+    from flashinfer.autotuner import AutoTuner
+
+    from sglang.srt.layers.muse_spark.flashinfer_moe_tactics import (
+        preload_shipped_moe_tactics,
+    )
+
     sync_group = _autotune_tactic_sync_group(get_parallel().tp_group)
-    if envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.get():
+    reuse_cache = envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.get()
+    if reuse_cache:
         logger.info("Running FlashInfer autotune with managed cache: %s", root)
     else:
+        tuner = AutoTuner.get()
+        with tuner._lock:
+            tuner._file_configs.clear()
+            tuner._file_config_policies.clear()
+            tuner._file_config_selections.clear()
         logger.info(
             "Running FlashInfer autotune (cache reuse DISABLED via "
             "SGLANG_FLASHINFER_AUTOTUNE_CACHE=0) with a fresh managed cache: %s",
@@ -673,6 +685,10 @@ def _managed_cache_autotune(root: Path):
             skip_ops=get_flashinfer_autotune_skip_ops(),
         ),
     ):
+        if reuse_cache:
+            # Attached store is now active; preload only keys missing from the store
+            # so user-cached tactics always override shipped ones.
+            preload_shipped_moe_tactics(model_runner, AutoTuner.get())
         yield
 
 
@@ -681,6 +697,10 @@ def _json_cache_autotune(model_runner: ModelRunner):
     """Tune with this rank's JSON cache, loading it before and saving it after."""
     from flashinfer import autotune_v2
     from flashinfer.autotuner import AutoTuner, autotune
+
+    from sglang.srt.layers.muse_spark.flashinfer_moe_tactics import (
+        preload_shipped_moe_tactics,
+    )
 
     mr = model_runner
     cache_path = flashinfer_autotune_cache_path(mr)
@@ -713,8 +733,11 @@ def _json_cache_autotune(model_runner: ModelRunner):
             tuner._file_configs.clear()
             tuner._file_config_policies.clear()
             tuner._file_config_selections.clear()
-    elif autotune_cache.is_file():
-        tuner.load_configs(str(autotune_cache))
+    else:
+        # Shipped tactics first: the user cache loaded next overrides them entry by entry.
+        preload_shipped_moe_tactics(mr, tuner)
+        if autotune_cache.is_file():
+            tuner.load_configs(str(autotune_cache))
     with (
         _autotune_process_group(sync_group),
         autotune(
