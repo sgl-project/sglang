@@ -466,7 +466,7 @@ LONG_KV_PREFIXES = (262_145, 0, 37, 524_289, 3000, 262_144, 524_288, 1100)
 LONG_KV_EXT = (8, 1, 5, 8, 2, 8, 3, 8)
 
 
-def _long_kv_verify(problem, max_extend_len, long_kv, context_len=None):
+def _long_kv_verify(problem, max_extend_len, long_kv, context_len=None, gate_sink=None):
     """rel_verify_attention on a _paged_problem with the long-KV split on or off:
     o, lse and the peak bytes the launch allocated."""
     from sglang.kernels.ops.attention.inkling2_attn_hip import rel_verify_attention
@@ -481,7 +481,7 @@ def _long_kv_verify(problem, max_extend_len, long_kv, context_len=None):
     with envs.SGLANG_OPT_INKLING2_ROCM_VERIFY_LONG_KV.override(long_kv):
         rel_verify_attention(
             q, k_ext, v_ext, kc, vc, bias, o, lse, qo, kvp, kvi, max_extend_len,
-            D**-0.5, page_size=128, context_len=context_len,
+            D**-0.5, page_size=128, context_len=context_len, gate_sink=gate_sink,
         )  # fmt: skip
     torch.cuda.synchronize()
     return o, lse, torch.cuda.max_memory_allocated() - allocated
@@ -556,6 +556,35 @@ def test_long_kv_verify_context_cap_only_shrinks_the_workspace(prefixes):
     for (_, _, peak), splits in ((full, 128), (capped, cap)):
         workspace = len(prefixes) * HKV * splits * 64 * (D + 1) * 4
         assert workspace <= peak < workspace + (1 << 20), (splits, peak, workspace)
+
+
+# An even graph batch rotates its requests across the splits, an odd one not.
+@pytest.mark.parametrize("batch", [6, 7])
+def test_long_kv_verify_gate_sink_in_combine(batch):
+    """The fused target verify on the long-KV split: gate_sink in its combine writes
+    bitwise what gate_sink(o, gate, lse, sinks) gives after the unfused launch, with o
+    and lse unchanged, for prefixes on both sides of the split's doubling thresholds."""
+    from sglang.kernels.ops.attention.inkling2_attn import gate_sink
+    from sglang.srt.utils import is_gfx95_supported
+
+    if not is_gfx95_supported():
+        pytest.skip("the long-KV verify split is gfx950's")
+    prefixes, ext = LONG_KV_PREFIXES[:batch], LONG_KV_EXT[:batch]
+    problem = _paged_problem(prefixes, ext, None)
+    q = problem[0]
+    tokens = q.shape[0]
+    proj = torch.randn(tokens, H * D + H + 4, device="cuda").bfloat16()
+    gate, sinks = proj[:, : H * D], proj[:, H * D : H * D + H]
+    y = torch.full((tokens, H * D), 1e3, device="cuda", dtype=q.dtype)
+    fused_o, fused_lse, peak = _long_kv_verify(
+        problem, max(ext), True, gate_sink=(gate, sinks, y)
+    )
+    # It took the long-KV split, whose partials span 128 splits instead of 32.
+    assert peak > _long_kv_verify(problem, max(ext), False)[2]
+    o, lse, _ = _long_kv_verify(problem, max(ext), True)
+    assert torch.equal(fused_o, o) and torch.equal(fused_lse, lse)
+    ref = gate_sink(o.view(tokens, -1), gate, lse, sinks, output_dtype=q.dtype)
+    assert torch.equal(y, ref)
 
 
 @pytest.mark.parametrize("batch,ext", [(3, 8), (2, 5)])

@@ -16,7 +16,7 @@ exercised. Adjust paths / model / GPU as needed.
 
 ### 1. Prereqs
 
-* `lmsysorg/sglang:dev` (or any sglang container with CUDA 12.x + torch 2.10+).
+* `lmsysorg/sglang-nightly:dev` (or any sglang container with CUDA 12.x + torch 2.10+).
 * This sglang fork (branch `feat/flexkv-main-connector`) and FlexKV
   (branch `main`) checked out somewhere reachable from the container
   — e.g. `/raid/fly/sglang-connector-dir/{sglang,FlexKV}`. Verified
@@ -32,7 +32,7 @@ docker run -d --name flexkv-sglang \
   -v /raid/fly:/raid/fly \
   --workdir /raid/fly/sglang-connector-dir \
   --entrypoint "" \
-  lmsysorg/sglang:dev sleep infinity
+  lmsysorg/sglang-nightly:dev sleep infinity
 
 docker exec flexkv-sglang bash -c "
   apt-get update -qq &&
@@ -104,7 +104,7 @@ docker exec -d flexkv-sglang bash -c '
 ```
 
 `SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK=1` bypasses the prebuilt
-`sglang-kernel` version assertion (the `lmsysorg/sglang:dev` image ships
+`sglang-kernel` version assertion (the `lmsysorg/sglang-nightly:dev` image ships
 0.4.2.post2; main expects ≥ 0.4.3). Not a FlexKV-specific issue;
 remove when the container image is refreshed.
 
