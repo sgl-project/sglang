@@ -3303,7 +3303,7 @@ class Scheduler(
     def _observed_storage(self):
         """The sub-pools the pool observers report: a unified pool's own
         storage, else the static pools described by their sizing."""
-        global_tokens = self.max_total_num_tokens * self.kv_shard_widening
+        global_tokens = self.max_total_num_tokens
         if is_cp_sharded_padded():
             global_tokens = from_cp_sharded(global_tokens)
         return kv_storage_of(
@@ -3428,13 +3428,13 @@ class Scheduler(
         self._prev_step: Optional[Tuple[int, float, bool]] = None
         self._prev_prefill_end_ts: Optional[float] = None
         self._sched_idled = False
-        global_tokens = self.max_total_num_tokens * self.kv_shard_widening
+        global_tokens = self.max_total_num_tokens
         if is_cp_sharded_padded():
             global_tokens = from_cp_sharded(global_tokens)
         from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
         self.load_inquirer = SchedulerLoadInquirer(
-            # The worker reports logical DCP capacity; add KV shard widening.
+            # The worker already reports logical DCP/page-interleave capacity.
             max_total_num_tokens=global_tokens,
             get_max_running_requests=self.get_max_running_requests,
             pool_stats_observer=self.pool_stats_observer,
@@ -3662,9 +3662,8 @@ class Scheduler(
         )
         # PrefillAdder reserves one page per shard; the allocator reserves one.
         # Subtract the other N - 1 pages to keep queue admission schedulable.
-        token_capacity = (
-            self.max_total_num_tokens * self.kv_shard_widening
-            - self.page_size * (self.kv_shard_widening - 1)
+        token_capacity = self.max_total_num_tokens - self.page_size * (
+            self.kv_shard_widening - 1
         )
         # An allocator may own a wider logical page across DCP ranks.
         # Leave ordinary prompt rounding to that allocator.

@@ -592,9 +592,7 @@ class TpModelWorker(BaseTpWorker):
         # The runner already reports logical DCP capacity.
         allocator = self.model_runner.token_to_kv_pool_allocator
         kv_shard_size = page_interleave_shard_size(allocator)
-        kv_capacity = (
-            self.model_runner.effective_logical_max_total_num_tokens * kv_shard_size
-        )
+        kv_capacity = self.model_runner.effective_logical_max_total_num_tokens
         if is_cp_sharded_padded():
             kv_capacity = from_cp_sharded(kv_capacity)
         # Not an error: a deployment that never sends max-length requests may
