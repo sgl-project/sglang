@@ -60,10 +60,6 @@ from sglang.multimodal_gen.runtime.entrypoints.utils import (
     save_outputs,
     warm_image_writer,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.auto_residency import (
-    WarmupMemoryRecord,
-    estimate_default_workload_peak_bytes,
-)
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     WarmupPhasePeak,
     get_global_component_residency_manager,
@@ -75,6 +71,12 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload im
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.memory_occupation_controller import (
     MemoryOccupationController,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.types import (
+    WarmupMemoryRecord,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.workload import (
+    estimate_default_workload_peak_bytes,
 )
 from sglang.multimodal_gen.runtime.managers.request_cancel import raise_if_cancelled
 from sglang.multimodal_gen.runtime.managers.request_cancel_error import (
@@ -361,6 +363,13 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         # settle the import/model-loading GC debt before serving requests, rather
         # than letting the first denoise step trigger a full-heap collection
         gc.collect()
+        if (
+            current_platform.is_cuda()
+            and _device_initialized()
+            and torch.cuda.memory_reserved() - torch.cuda.memory_allocated()
+            >= 2 * 1024**3
+        ):
+            torch.cuda.empty_cache()
 
     def release_realtime_session(self, session_id: str) -> OutputBatch:
         """release the session of a realtime connection"""
