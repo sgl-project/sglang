@@ -2,7 +2,7 @@
 
 Each new key and value row (per token and KV head) is quantized as int_exact_quant8 does
 and written at its slot: int8 codes plus one fp32 scale. Coverage: head_dim a power of two;
-CUDA and ROCm.
+ROCm (CUDA not yet verified).
 """
 
 import torch

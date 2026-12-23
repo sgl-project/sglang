@@ -4,7 +4,7 @@ a = round((g / (1 + exp(-g))) * u) on [gate | up] rows, with a portable exp and 
 division. Optionally also the per-row int8 codes of a for the next int_exact linear layer,
 the same codes int_exact_quant8 makes from a.
 
-Coverage: any float dtype; CUDA and ROCm. The fused codes take one program per row, which
+Coverage: any float dtype; ROCm (CUDA not yet verified). The fused codes take one program per row, which
 is faster than two launches up to 4,096-wide rows (MoE experts) and slower beyond (dense
 MLPs, measured on MI350X), so wider rows return no codes and the caller quantizes them.
 """

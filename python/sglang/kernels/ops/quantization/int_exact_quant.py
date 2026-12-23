@@ -1,6 +1,6 @@
 """Per-row int8 quantization of the int_exact recipe (quantization="int_exact").
 
-Coverage: any float dtype, rows up to the Triton block limit; CUDA and ROCm.
+Coverage: any float dtype, rows up to the Triton block limit; ROCm (CUDA not yet verified).
 """
 
 from typing import Tuple

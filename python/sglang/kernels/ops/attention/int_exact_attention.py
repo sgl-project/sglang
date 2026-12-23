@@ -10,7 +10,7 @@ depends only on its own prefix: not on the batch, the chunking of its prefill, t
 the device.
 
 Coverage: causal decoder attention over a paged cache (GQA / MHA, head_dim a power of two),
-sliding windows and attention sinks; CUDA and ROCm.
+sliding windows and attention sinks; ROCm (CUDA not yet verified).
 """
 
 from typing import Optional

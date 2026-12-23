@@ -686,4 +686,4 @@ for _fn in ("hc_norm_mix_sm120", "hc_mix_sm120"):
     register_op(f"gemm.{_fn}", KernelBackend.JIT, _SM120, module="hc_mix_sm120")
 del _fn
 
-register_op("gemm.int_exact_gemm", KernelBackend.TRITON, spec.CUDA_OR_HIP)
+register_op("gemm.int_exact_gemm", KernelBackend.TRITON, spec.HIP_ONLY)

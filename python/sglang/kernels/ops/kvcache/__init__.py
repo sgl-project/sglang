@@ -79,6 +79,6 @@ register_op(
 register_op(
     "kvcache.int_exact_store_kv",
     KernelBackend.TRITON,
-    spec.CUDA_OR_HIP,
+    spec.HIP_ONLY,
     module="int_exact_store",
 )

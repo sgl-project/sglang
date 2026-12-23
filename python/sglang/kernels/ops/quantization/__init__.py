@@ -187,6 +187,6 @@ del _fn
 register_op(
     "quantization.int_exact_quant8",
     KernelBackend.TRITON,
-    spec.CUDA_OR_HIP,
+    spec.HIP_ONLY,
     module="int_exact_quant",
 )

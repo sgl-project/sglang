@@ -5,7 +5,7 @@ a portable rsqrt; with a residual, x = round(x + residual) first (returned as th
 residual). Optionally also the per-row int8 codes of y for the int_exact linear layer that
 reads it, the same codes int_exact_quant8 makes from y.
 
-Coverage: any float dtype, rows up to the Triton block limit; CUDA and ROCm.
+Coverage: any float dtype, rows up to the Triton block limit; ROCm (CUDA not yet verified).
 """
 
 from typing import Optional, Tuple

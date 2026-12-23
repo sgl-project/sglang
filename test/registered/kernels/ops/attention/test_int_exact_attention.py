@@ -14,10 +14,9 @@ from sglang.kernels.ops.attention.int_exact_rope import (
 )
 from sglang.kernels.ops.kvcache.int_exact_store import int_exact_store_kv
 from sglang.kernels.ops.layernorm.int_exact_rmsnorm import int_exact_rmsnorm
-from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=40, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 register_amd_ci(est_time=40, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 TINY = torch.finfo(torch.float32).tiny

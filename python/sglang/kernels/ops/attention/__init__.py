@@ -625,16 +625,19 @@ for _fn in ("int_exact_rope", "int_exact_qk_norm_rope"):
     register_op(
         f"attention.{_fn}",
         KernelBackend.TRITON,
-        spec.CUDA_OR_HIP,
+        spec.HIP_ONLY,
         module="int_exact_rope",
     )
+# The torch definition the Triton kernel is bit-equal to: a second backend of the same op.
 register_op(
-    "attention.int_exact_rope_torch", KernelBackend.TORCH, module="int_exact_rope"
+    "attention.int_exact_rope",
+    KernelBackend.TORCH,
+    target="sglang.kernels.ops.attention.int_exact_rope:int_exact_rope_torch",
 )
 register_op(
     "attention.int_exact_paged_attention",
     KernelBackend.TRITON,
-    spec.CUDA_OR_HIP,
+    spec.HIP_ONLY,
     module="int_exact_attention",
 )
 del _fn
