@@ -356,6 +356,10 @@ def _block_k_for_shared_memory(
     kv_dim: int,
     element_size: int,
     max_shared_memory: int | None,
+    *,
+    d_qk: int | None = None,
+    use_fp8_dot: bool | None = None,
+    is_cuda_backend: bool = False,
 ) -> int:
     """Choose the largest supported KV tile that fits in shared memory.
 
@@ -363,34 +367,73 @@ def _block_k_for_shared_memory(
     for every BLOCK_K entry. A 64x576 BF16 tile therefore needs 73,984 bytes,
     which exceeds the 64 KiB workgroup limit on gfx942. FP8 needs only 37,120
     bytes, while devices with a larger limit can retain the preferred tile.
+
+    When ``use_fp8_dot`` is False (BF16 KV, 656-byte scaled ``fp8_ds_mla`` KV,
+    packed MXFP4 KV, or ``bf16_dot=True``), the kernel unpacks KV fragments to
+    BF16 before ``tl.dot``. On CUDA, Triton additionally stages the ``[16, D]``
+    BF16 query tile and pipelined BF16 KV MMA buffers (~110 KiB at
+    ``BLOCK_K=64, D=576``), exceeding the 99 KiB (101,376 B) opt-in shared
+    memory limit on SM86/SM89/SM120/SM121 GPUs while fitting on >=163 KiB GPUs.
     """
+    if use_fp8_dot is None:
+        use_fp8_dot = element_size == 1 and d_qk is None
+
     block_k = _PREFERRED_BLOCK_K
     if max_shared_memory is None:
         # Prefer a conservative BF16 tile when the backend cannot report its
         # limit. One-byte FP8 inputs fit the common 64 KiB minimum at D=576.
-        return block_k if element_size == 1 else block_k // 2
+        return block_k if use_fp8_dot else block_k // 2
 
-    bytes_per_entry = kv_dim * element_size + _INDEX_ELEMENT_SIZE
-    while block_k > _MIN_BLOCK_K and block_k * bytes_per_entry > max_shared_memory:
+    storage_row_bytes = kv_dim * element_size
+    if use_fp8_dot:
+        row_bytes = storage_row_bytes
+        q_bytes = 0
+    else:
+        bf16_row_bytes = d_qk * 2 if d_qk is not None else storage_row_bytes
+        row_bytes = max(storage_row_bytes, bf16_row_bytes)
+        q_bytes = 16 * bf16_row_bytes if is_cuda_backend else 0
+
+    def _required_bytes(bk: int) -> int:
+        if is_cuda_backend and not use_fp8_dot:
+            return q_bytes + ((3 * bk) // 2) * row_bytes + bk * _INDEX_ELEMENT_SIZE
+        return bk * (row_bytes + _INDEX_ELEMENT_SIZE)
+
+    while block_k > _MIN_BLOCK_K and _required_bytes(block_k) > max_shared_memory:
         block_k //= 2
     return block_k
 
 
-def _sparse_mla_block_k(kv: torch.Tensor) -> int:
+def _sparse_mla_block_k(
+    kv: torch.Tensor,
+    *,
+    d_qk: int | None = None,
+    use_fp8_dot: bool | None = None,
+) -> int:
     device = kv.device.index
     if device is None:
         device = torch.cuda.current_device()
     return _block_k_for_shared_memory(
-        kv.shape[-1], kv.element_size(), _max_shared_memory(device)
+        kv.shape[-1],
+        kv.element_size(),
+        _max_shared_memory(device),
+        d_qk=d_qk,
+        use_fp8_dot=use_fp8_dot,
+        is_cuda_backend=kv.is_cuda and torch.version.hip is None,
     )
 
 
 def _scaled_kv_block_k(
-    kv: torch.Tensor, kv_scaled: bool, kv_mxfp4: bool = False
+    kv: torch.Tensor,
+    kv_scaled: bool,
+    kv_mxfp4: bool = False,
+    *,
+    d_qk: int | None = None,
+    use_fp8_dot: bool | None = None,
 ) -> int:
     # gfx950 with scaled-FP8 (fp8_ds_mla) or packed MXFP4 KV: 64-key tiles spill
     # scratch, 32-key tiles do not (1.4-2.1x faster at 8-384 rows on MI350X, K3.1).
-    block_k = _sparse_mla_block_k(kv)
+    effective_fp8_dot = False if (kv_scaled or kv_mxfp4) else use_fp8_dot
+    block_k = _sparse_mla_block_k(kv, d_qk=d_qk, use_fp8_dot=effective_fp8_dot)
     if (kv_scaled or kv_mxfp4) and is_gfx95_supported():
         return min(block_k, 32)
     return block_k
@@ -521,7 +564,13 @@ def _row_strides(x: torch.Tensor) -> tuple[torch.Tensor, int, int]:
 def _prune_configs(configs, named_args, **kwargs):
     """Drop wasteful configs and retain the established FP8 search space."""
     topk = named_args["topk"]
-    max_block_n = _sparse_mla_block_k(named_args["kv_ptr"])
+    max_block_n = _scaled_kv_block_k(
+        named_args["kv_ptr"],
+        kwargs["KV_SCALED"],
+        kv_mxfp4=kwargs["KV_MXFP4"],
+        d_qk=kwargs["D_V"] + kwargs["D_TAIL"],
+        use_fp8_dot=kwargs["USE_FP8_DOT"],
+    )
     candidates = configs
     if kwargs["KV_SCALED"] and is_gfx95_supported():
         # num_warps=1 spills ~4 KB of scratch a lane on gfx950 (16 head rows x 576
@@ -1764,7 +1813,13 @@ def _triton_sparse_mla_fwd_splitk(
     q_rope, stride_qr_t, stride_qr_h = _row_strides(q_rope)
 
     BLOCK_H = H if decode_tuned else 16
-    BLOCK_K = _scaled_kv_block_k(kv, kv_scaled, kv_mxfp4=kv_mxfp4)
+    BLOCK_K = _scaled_kv_block_k(
+        kv,
+        kv_scaled,
+        kv_mxfp4=kv_mxfp4,
+        d_qk=d_v + d_tail,
+        use_fp8_dot=use_fp8_dot,
+    )
     n_head_blocks = (H + BLOCK_H - 1) // BLOCK_H
     h_padded = n_head_blocks * BLOCK_H
     num_cu = _cu_count(q_nope.device)
@@ -2026,9 +2081,22 @@ def triton_sparse_mla_fwd(
     kv_mxfp4 = kv_format == "mxfp4"
     seq = q_nope.shape[0]
     H = q_nope.shape[1]
+    d_tail = q_rope.shape[-1]
     num_cu = _cu_count(q_nope.device)
     BLOCK_H = 16
-    BLOCK_K = _sparse_mla_block_k(kv)
+    if kv_mxfp4:
+        kv_scaled = False
+        use_fp8_dot = False
+    else:
+        kv_view, kv_scaled = _as_scaled_fp8_kv(kv, d_v, d_tail)
+        use_fp8_dot = kv_view.dtype != torch.bfloat16 and not kv_scaled and not bf16_dot
+    BLOCK_K = _scaled_kv_block_k(
+        kv,
+        kv_scaled,
+        kv_mxfp4=kv_mxfp4,
+        d_qk=d_v + d_tail,
+        use_fp8_dot=use_fp8_dot,
+    )
     topk = indices.shape[-1]
     max_kv_splits = max(1, topk // _PREFERRED_BLOCK_K)
     head_blocks = max(1, (H + BLOCK_H - 1) // BLOCK_H)
