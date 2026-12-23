@@ -1958,16 +1958,23 @@ def megamoe_routing():
         _megamoe_routing_active.reset(token)
 
 
+def _expert_recorder_idle() -> bool:
+    """Whether this pass records no expert distribution: no recorder, or one that
+    skips the pass (the MegaMoE prefill-only recorder on decode and verify)."""
+    if get_exec().moe.expert_distribution_recorder_mode is None:
+        return True
+    return not get_global_expert_distribution_recorder().is_recording_current_pass()
+
+
 def _router_gate_static_eplb_enabled() -> bool:
-    """Static EPLB (a fixed map, no rebalance, no recorder) on gfx950: the ROCm router gate
-    maps logical ids to physical slots in its launch, and MegaMoE pad masking stays on."""
-    moe_args = get_exec().moe
+    """Static dispatch on gfx950 in a pass the recorder skips: the ROCm router gate maps
+    logical ids to physical slots in its launch, and MegaMoE pad masking stays on.
+    EPLB rebalance rewrites the map in place, so captured graphs read the live map."""
     return (
         _use_aiter
         and _is_gfx95
-        and moe_args.ep_dispatch_algorithm == "static"
-        and not moe_args.enable_eplb
-        and moe_args.expert_distribution_recorder_mode is None
+        and get_exec().moe.ep_dispatch_algorithm == "static"
+        and _expert_recorder_idle()
     )
 
 
@@ -1998,7 +2005,7 @@ def megamoe_topk_masks_padded_rows(topk_config: TopKConfig) -> bool:
         and topk_config.shared_experts.num_fused_shared_experts == 0
         and get_moe_a2a_backend().is_megamoe()
         and (not is_expert_remapping_enabled() or _router_gate_static_eplb_enabled())
-        and get_exec().moe.expert_distribution_recorder_mode is None
+        and _expert_recorder_idle()
     )
 
 
