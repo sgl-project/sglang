@@ -192,7 +192,9 @@ class MiniMaxNPUSparseAttnBackend(MiniMaxSparseBaseBackend):
         native_bt = None
         if self._native_sparse_ok and _native_attn_enabled():
             max_blocks = (self._max_seqlen_k + self.page_size - 1) // self.page_size
-            native_bt = self._build_native_block_table(requests, max_blocks)
+            native_bt = self._build_native_block_table(
+                requests, max_blocks, requests.device
+            )
         return VerifyMetadata(
             per_query_seq_lens=lengths,
             per_query_req=requests,
@@ -395,14 +397,13 @@ class MiniMaxNPUSparseAttnBackend(MiniMaxSparseBaseBackend):
         return topk_merged.permute(1, 0, 2).contiguous()
 
     def _build_native_block_table(
-        self, req_indices: torch.Tensor, max_blocks: int
+        self, req_indices: torch.Tensor, max_blocks: int, device
     ) -> torch.Tensor:
         """Logical->physical page table for the native sparse main op."""
-        # Select page starts before gathering rows to avoid copying the full context.
-        page_starts = self.req_to_token[
-            :, : max_blocks * self.page_size : self.page_size
-        ]
-        return (page_starts.index_select(0, req_indices) // self.page_size).to(
+        blk_cols = (
+            torch.arange(max_blocks, device=device, dtype=torch.long) * self.page_size
+        ).clamp(max=self.max_kv_len - 1)
+        return (self.req_to_token[req_indices][:, blk_cols] // self.page_size).to(
             torch.int32
         )
 
@@ -454,7 +455,7 @@ class MiniMaxNPUSparseAttnBackend(MiniMaxSparseBaseBackend):
                 _bt = self._native_decode_bt.get(_fb_id)
                 if _bt is None or _bt.shape[0] != q.shape[0]:
                     _bt = self._build_native_block_table(
-                        forward_batch.req_pool_indices.long(), max_blocks
+                        forward_batch.req_pool_indices.long(), max_blocks, q.device
                     )
                     self._native_decode_bt = {_fb_id: _bt}
                 _native_main_kwargs = {"block_table": _bt}
@@ -580,7 +581,7 @@ class MiniMaxNPUSparseAttnBackend(MiniMaxSparseBaseBackend):
                 _bt = vmeta.native_bt if vmeta is not None else None
                 if _bt is None:
                     _bt = self._build_native_block_table(
-                        per_query_req.long(), max_blocks
+                        per_query_req.long(), max_blocks, q.device
                     )
                 _native_main_kwargs = {"block_table": _bt}
             except Exception:
