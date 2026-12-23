@@ -82,6 +82,11 @@ def npu_wrapper_rmsnorm_forward(func):
         if residual is not None:
             if post_residual_addition is not None:
                 residual = residual + post_residual_addition
+            # add_rmsnorm_bias (unlike torch_npu.npu_add_rms_norm, which
+            # tolerates non-contiguous inputs) returns wrong results when the
+            # residual view is non-contiguous — force a dense copy, same as x.
+            if not residual.is_contiguous():
+                residual = residual.contiguous()
             from sgl_kernel_npu.operators.norm import add_rmsnorm_bias
 
             out, residual_out = add_rmsnorm_bias(

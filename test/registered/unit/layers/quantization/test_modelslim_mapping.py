@@ -343,5 +343,101 @@ class TestRmsnormBiasPatchTrigger(CustomTestCase):
         p.assert_not_called()
 
 
+class TestNonContigResidualGuard(CustomTestCase):
+    """add_rmsnorm_bias must never see a non-contiguous residual.
+
+    The sgl_kernel_npu op silently returns wrong results for a
+    non-contiguous residual view (unlike torch_npu.npu_add_rms_norm,
+    which tolerates them), so the wrapper forces a dense copy first —
+    same treatment x already gets.
+    """
+
+    def _wrapped(self):
+        import sglang.srt.layers.quantization.modelslim.modelslim as mod
+
+        return mod.npu_wrapper_rmsnorm_forward(lambda self, *a, **k: None), mod
+
+    def _fake_norm_module(self, fake_add):
+        import sys
+        import types
+
+        norm = types.ModuleType("sgl_kernel_npu.operators.norm")
+        norm.add_rmsnorm_bias = fake_add
+        backup = sys.modules.get("sgl_kernel_npu.operators.norm")
+        sys.modules["sgl_kernel_npu.operators.norm"] = norm
+        return backup
+
+    def test_wrapper_forces_residual_contiguous(self):
+        import sys
+        import torch
+
+        T, H = 8, 64
+        x = torch.randn(T, H)
+        residual = torch.randn(H, T).t()  # non-contiguous [T, H]
+        self.assertFalse(residual.is_contiguous())
+
+        captured = {}
+
+        def fake_add(x_, res_, w_, b_, eps_):
+            captured["contig"] = res_.is_contiguous()
+            captured["values_equal"] = torch.equal(res_, residual.contiguous())
+            return x_, res_
+
+        backup = self._fake_norm_module(fake_add)
+        try:
+            wrapped, _ = self._wrapped()
+            wrapped(
+                SimpleNamespace(
+                    weight=SimpleNamespace(data=None),
+                    bias=None,
+                    variance_epsilon=1e-6,
+                ),
+                x,
+                residual,
+            )
+        finally:
+            if backup is None:
+                sys.modules.pop("sgl_kernel_npu.operators.norm", None)
+            else:
+                sys.modules["sgl_kernel_npu.operators.norm"] = backup
+
+        self.assertTrue(captured["contig"], "residual not forced contiguous")
+        self.assertTrue(captured["values_equal"], "values changed by the copy")
+
+    def test_contiguous_residual_passes_through(self):
+        import sys
+        import torch
+
+        T, H = 8, 64
+        x = torch.randn(T, H)
+        residual = torch.randn(T, H)  # already contiguous
+
+        captured = {}
+
+        def fake_add(x_, res_, w_, b_, eps_):
+            captured["same_obj"] = res_ is residual
+            return x_, res_
+
+        backup = self._fake_norm_module(fake_add)
+        try:
+            wrapped, _ = self._wrapped()
+            wrapped(
+                SimpleNamespace(
+                    weight=SimpleNamespace(data=None),
+                    bias=None,
+                    variance_epsilon=1e-6,
+                ),
+                x,
+                residual,
+            )
+        finally:
+            if backup is None:
+                sys.modules.pop("sgl_kernel_npu.operators.norm", None)
+            else:
+                sys.modules["sgl_kernel_npu.operators.norm"] = backup
+
+        self.assertTrue(captured["same_obj"], "copy made for contiguous input")
+
+
 if __name__ == "__main__":
     unittest.main()
