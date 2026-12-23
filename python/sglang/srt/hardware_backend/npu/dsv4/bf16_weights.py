@@ -148,26 +148,40 @@ def _has_bf16_weights(model_config) -> bool:
 
 
 def maybe_configure_bf16(model_config) -> None:
-    """Pin the layout once for the loader, pool sizing and graph dispatch."""
+    """Register the adapter only for a worker serving a native V4 BF16 target."""
     from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 
     hf = model_config.hf_config
     if (
-        model_config.is_draft_model
+        hf.model_type != "deepseek_v4"
+        or hf.architectures[0] != "DeepseekV4ForCausalLM"
+        or model_config.is_draft_model
         or model_config.quantization is not None
         or model_config.hf_quant_config
         or model_config.dtype != torch.bfloat16
         or str(getattr(hf, "expert_dtype", "")).lower() in ("fp4", "mxfp4", "fp8")
         or any(r not in (0, 4, 128) for r in hf.compress_ratios)
         or not is_npu_arch35()
-        or not _has_bf16_weights(model_config)
+        or not (uses_full_bf16(hf) or _has_bf16_weights(model_config))
     ):
         return
+
+    from sglang.srt.hardware_backend.npu.dsv4.models.bf16 import (
+        DeepseekV4ForCausalLM as AscendBF16Model,
+    )
+    from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
+    from sglang.srt.models.registry import ModelRegistry
+
+    current, _ = ModelRegistry.resolve_model_cls(hf.architectures)
+    if current is DeepseekV4ForCausalLM:
+        ModelRegistry.register(
+            "sglang.srt.hardware_backend.npu.dsv4.models", overwrite=True, strict=True
+        )
+    elif current is not AscendBF16Model:
+        # An external model package owns this architecture.
+        return
+
     model_config.is_fp4_experts = False
-    # Match the reference gate's FP32 matmul before sqrt(softplus) / TopK.
-    hf.router_fp32 = True
-    # ModelConfig owns this copy of the HF config. Pin the decision for
-    # model construction, refits, pool sizing, allocation and dispatch.
     hf._npu_v4_layout = NPUDSV4KVLayout.V4_FULL_BF16
 
 

@@ -1239,12 +1239,6 @@ class ModelConfig:
         # Verify quantization
         self._verify_quantization()
         self._apply_load_format_quantization(load_format)
-        if is_npu() and self.hf_config.model_type == "deepseek_v4":
-            from sglang.srt.hardware_backend.npu.dsv4.bf16_weights import (
-                maybe_configure_bf16,
-            )
-
-            maybe_configure_bf16(self)
 
         if getattr(self.hf_config, "dual_chunk_attention_config", None) is not None:
             logger.warning(
