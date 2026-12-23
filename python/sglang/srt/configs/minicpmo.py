@@ -24,6 +24,8 @@ from sglang.srt.configs.minicpmv4_6 import MiniCPMV4_6VisionConfig
 from sglang.srt.configs.qwen3_5 import Qwen3_5MoeTextConfig
 
 HYBRID_TEXT_MODEL_TYPE = "qwen3_5_moe_text"
+_FULL_ATTENTION = "full_attention"
+_LINEAR_ATTENTION = "linear_attention"
 
 # Config-root keys that describe the omni wrapper rather than the text backbone.
 _OMNI_ONLY_KEYS = (
@@ -109,11 +111,21 @@ def _derive_full_attention_interval(layer_types: Sequence[str]) -> int:
     That property marks layer ``i`` as full attention iff
     ``(i + 1) % full_attention_interval == 0``. Checkpoints that ship only
     ``layer_types`` therefore encode the same information, and a pattern that
-    does not match any period is rejected rather than silently misread.
+    does not match any period is rejected rather than silently misread. Only
+    ``full_attention`` and ``linear_attention`` are valid layer types.
     """
     interval = 0
     for position, layer_type in enumerate(layer_types, start=1):
-        is_full = layer_type == "full_attention"
+        if layer_type == _FULL_ATTENTION:
+            is_full = True
+        elif layer_type == _LINEAR_ATTENTION:
+            is_full = False
+        else:
+            raise ValueError(
+                "Cannot derive full_attention_interval from layer_types: "
+                f"layer {position - 1} has unknown layer_type {layer_type!r}; "
+                f"expected {_FULL_ATTENTION!r} or {_LINEAR_ATTENTION!r}"
+            )
         if is_full and interval == 0:
             interval = position
         expected_full = interval != 0 and position % interval == 0
@@ -121,7 +133,7 @@ def _derive_full_attention_interval(layer_types: Sequence[str]) -> int:
             raise ValueError(
                 "Cannot derive full_attention_interval from layer_types: "
                 f"layer {position - 1} is {layer_type!r}, expected "
-                f"{'full_attention' if expected_full else 'linear_attention'}"
+                f"{(_FULL_ATTENTION if expected_full else _LINEAR_ATTENTION)!r}"
             )
     return interval or len(layer_types) + 1
 

@@ -112,6 +112,18 @@ class TestMiniCPMOConfig(CustomTestCase):
                 }
             )
 
+    def test_unknown_layer_type_raises_instead_of_being_read_as_linear(self):
+        """layer_types other than full_attention/linear_attention must not be misread."""
+        with self.assertRaisesRegex(
+            ValueError, "unknown layer_type 'chunked_attention'"
+        ):
+            self._load(
+                {
+                    **_HYBRID_CONFIG,
+                    "layer_types": ["linear_attention", "chunked_attention"],
+                }
+            )
+
     def test_final_vision_config_fields_parse(self):
         config = self._load(
             {
