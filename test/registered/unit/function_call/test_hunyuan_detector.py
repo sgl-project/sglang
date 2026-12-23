@@ -243,11 +243,28 @@ def _collect_streamed_tool_calls(all_calls):
 
 class TestHunyuanOneOf(unittest.TestCase):
     def test_discriminator_in_either_position(self):
+        self._check_discriminator({})
+
+    def test_discriminator_narrows_root_union(self):
+        for keyword in ("anyOf", "oneOf"):
+            with self.subTest(keyword=keyword):
+                self._check_discriminator(
+                    {
+                        "properties": {
+                            "payload": {
+                                keyword: [{"type": "object"}, {"type": "string"}]
+                            }
+                        }
+                    }
+                )
+
+    def _check_discriminator(self, schema):
         branches = [
             {"properties": {"kind": {"const": kind}, "payload": {"type": typ}}}
             for kind, typ in [("acme", "object"), ("other", "string")]
         ]
-        tools = [Tool(function=Function(name="acme", parameters={"oneOf": branches}))]
+        schema["oneOf"] = branches
+        tools = [Tool(function=Function(name="acme", parameters=schema))]
         plain = json.dumps({"value": "hello"})
         escaped = json.dumps(plain)[1:-1]
         for kind, raw, expected in [

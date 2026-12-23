@@ -613,7 +613,14 @@ def resolve_schema_properties(schema: Any, arguments: Dict[str, str]) -> Dict[st
                     resolved[key] = {}
     common = schema.get("properties")
     if isinstance(common, dict):
-        resolved.update(common)
+        for key, field in common.items():
+            # A selected branch can narrow a simple union on the same property.
+            selected = resolved.get(key)
+            if selected and isinstance(field, dict) and len(field) == 1:
+                options = field.get("anyOf") or field.get("oneOf")
+                if isinstance(options, list) and selected in options:
+                    continue
+            resolved[key] = field
     return resolved
 
 
