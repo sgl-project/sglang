@@ -37,6 +37,13 @@ pub struct RankDepths {
     /// `(dp_rank, cached prefix blocks)`, from KV events and, under media
     /// affinity, the rank remembered for the chat.
     pub depths: Vec<(u32, usize)>,
+    /// Number of block hashes queried for the prompt (`hashes.len()`), matching
+    /// [`PrefixLookupResult::query_blocks`].
+    pub query_blocks: usize,
+    /// Ranks whose reported depth is a remembered media placement (strictly
+    /// deeper than every confirmed match). Exempt from the absolute token
+    /// floor, matching [`PrefixLookupResult::media_winners`].
+    pub media_winners: Vec<u32>,
     /// Under media affinity with no rank remembered for the chat: the rank a
     /// rendezvous hash of the conversation prefers among those tied at the
     /// deepest depth, so every replica prefers the same one. A tie-break only:
@@ -226,11 +233,11 @@ impl RadixTreePrefixProvider {
             .filter(|(worker, _)| worker.url == worker_url)
             .map(|(worker, depth)| (worker.dp_rank, depth))
             .collect();
+        let mut media_winners = Vec::new();
         let mut preferred = None;
         if let Some(media) = self.media_chain(tokens, namespace, &hashes) {
             let before = depths.iter().map(|&(_, d)| d).max();
             let owner_prefix = format!("{worker_url}#");
-            let mut remembered = false;
             for (owner, matched) in self.tree.media_ranks().depths(&media.chain) {
                 let depth = media.depth(matched);
                 // Confirmed first, as for workers: a remembered rank counts only
@@ -250,9 +257,11 @@ impl RadixTreePrefixProvider {
                     Some((_, d)) => *d = (*d).max(depth),
                     None => depths.push((rank, depth)),
                 }
-                remembered = true;
+                if !media_winners.contains(&rank) {
+                    media_winners.push(rank);
+                }
             }
-            if !remembered {
+            if media_winners.is_empty() {
                 // No rank remembered (another router may have routed the previous
                 // turn): every router prefers the same tied rank, by rendezvous
                 // hash. A preference only: rank load decides first, as nothing at
@@ -269,7 +278,12 @@ impl RadixTreePrefixProvider {
                 }
             }
         }
-        RankDepths { depths, preferred }
+        RankDepths {
+            depths,
+            query_blocks: hashes.len(),
+            media_winners,
+            preferred,
+        }
     }
 
     /// A media chat's routing chain; `None` for a text prompt or with media
@@ -810,6 +824,7 @@ mod tests {
                 let mut depths = placement.depths.clone();
                 depths.sort();
                 assert_eq!(depths, [(0, 4), (1, 4)], "no rank is boosted");
+                assert!(placement.media_winners.is_empty());
                 assert_eq!(
                     provider.tree.media_tiebreaks(),
                     0,
@@ -822,6 +837,7 @@ mod tests {
                 let mut depths = placement.depths.clone();
                 depths.sort();
                 assert_eq!(depths, [(0, 4), (1, 7)]);
+                assert_eq!(placement.media_winners, [1]);
                 assert_eq!(placement.preferred, None);
                 preferred
             })

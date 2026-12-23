@@ -14,9 +14,7 @@ from torch.nn.parameter import UninitializedParameter
 from sglang.srt.batch_overlap.single_batch_overlap import DownGemmOverlapArgs
 from sglang.srt.batch_overlap.two_batch_overlap import MaybeTboDeepEPDispatcher
 from sglang.srt.configs.moe_model_registry import model_requires_fp32_silu_mul
-from sglang.srt.distributed import (
-    tensor_model_parallel_all_reduce,
-)
+from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
@@ -39,6 +37,9 @@ from sglang.srt.layers.moe.token_dispatcher.ascend_ops import AscendOpsDispatche
 from sglang.srt.layers.moe.token_dispatcher.base import BaseDispatcher
 from sglang.srt.layers.moe.token_dispatcher.deepep_v2 import DeepEPv2Dispatcher
 from sglang.srt.layers.moe.token_dispatcher.flashinfer import FlashinferDispatcher
+from sglang.srt.layers.moe.token_dispatcher.mscclpp import (
+    MSCCLPPDispatcher,
+)
 from sglang.srt.layers.moe.token_dispatcher.standard import (
     GatheredMxfp8Scale,
     StandardDispatcher,
@@ -54,6 +55,8 @@ from sglang.srt.layers.moe.utils import (
     DispatcherOutputDtype,
     RoutingMethodType,
     get_deepep_v2_dispatcher_output_dtype,
+    get_mscclpp_ep_layout,
+    get_mscclpp_mode,
     has_per_rank_fused_shared_slots,
     is_draft_moe_model,
     is_w4a4_mxfp4_megamoe_enabled,
@@ -126,6 +129,7 @@ def _fuses_routed_scaling_factor_in_topk(quant_method, runner_backend) -> bool:
                 # when a quantization wrapper delegates to a layer-owned scheme.
                 runner_backend.is_flashinfer_trtllm()
                 or runner_backend.is_flashinfer_trtllm_routed()
+                or runner_backend.is_flashinfer_batch_invariant()
                 or isinstance(quant_method, Fp8MoEMethod)
                 and runner_backend.is_cutlass()
             )
@@ -314,6 +318,17 @@ def create_moe_dispatcher(
             num_local_experts=moe_runner_config.num_local_experts,
             hidden_size=moe_runner_config.hidden_size,
             moe_runner_config=moe_runner_config,
+        )
+    elif a2a_backend.is_mscclpp():
+        return MSCCLPPDispatcher(
+            group=get_parallel().tp_group.cpu_group,
+            router_topk=moe_runner_config.top_k,
+            num_experts=moe_runner_config.num_experts,
+            num_local_experts=moe_runner_config.num_local_experts,
+            hidden_size=moe_runner_config.hidden_size,
+            params_dtype=moe_runner_config.params_dtype,
+            mode=get_mscclpp_mode(),
+            output_layout=get_mscclpp_ep_layout(),
         )
     else:
         raise NotImplementedError(f"Unsupported a2a backend: {a2a_backend}")
@@ -509,6 +524,7 @@ class FusedMoE(torch.nn.Module):
         self._has_fused_shared = num_fused_shared_experts > 0
         # Set by the quant method when it repacks experts for MegaMoE.
         self._mega_moe_weights_built = False
+        self._mega_moe_sm90_mxfp4 = False
         self._mega_moe_nvfp4 = False
         self._mega_moe_trtllm_layout = False
         # Read at construction: the model's MoE choices carry the draft's own value.
@@ -1500,6 +1516,10 @@ class FusedMoE(torch.nn.Module):
                 param=param,
                 weight_name=weight_name,
             )
+            method.maybe_restore_flashinfer_bi_w13_for_load(
+                layer=self,
+                param=param,
+            )
         elif isinstance(method, Fp8MoEMethod) and (self.use_flashinfer_trtllm_moe):
             # Drop the GPU mxfp8 shuffle-index cache on every reload for mxfp8 trtllm, trtllm_routed
             from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
@@ -1841,6 +1861,10 @@ class FusedMoE(torch.nn.Module):
                 layer=self,
                 param=param,
                 weight_name=weight_name,
+            )
+            method.maybe_restore_flashinfer_bi_w13_for_load(
+                layer=self,
+                param=param,
             )
 
         if (
