@@ -54,6 +54,10 @@ from sglang.multimodal_gen.runtime.models.dits.qwen_image21 import (
     QwenImage21Attention,
     QwenImage21TransformerBlock,
     build_layout,
+    can_pack_convrot_int8_projection,
+    can_pack_convrot_int8_qkv,
+    consecutive_slices_view,
+    share_slices,
 )
 from sglang.multimodal_gen.runtime.models.encoders.base import (
     EncoderTensorParallelMixin,
@@ -1119,3 +1123,166 @@ def test_prefix_pad_replay_writes_the_captured_output():
         with replay_token_scope():
             assert graph._break_fns[0]() is None
     assert torch.all(out == 5)
+
+
+def test_share_slices_keeps_values_and_shares_one_storage():
+    layers = [
+        SimpleNamespace(weight=torch.arange(12.0).reshape(4, 3)) for _ in range(3)
+    ]
+    originals = [layer.weight.clone() for layer in layers]
+    share_slices(layers, ("weight",), 4)
+    base = layers[0].weight.untyped_storage().data_ptr()
+    assert all(layer.weight.untyped_storage().data_ptr() == base for layer in layers)
+    assert all(
+        layer.weight.storage_offset() == i * 12 for i, layer in enumerate(layers)
+    )
+    assert all(
+        torch.equal(layer.weight, original)
+        for layer, original in zip(layers, originals)
+    )
+
+
+def test_can_pack_convrot_int8_projection_requires_the_convrot_int8_method():
+    # Anything that is not a convrot_int8 ColumnParallelLinear stays unpacked.
+    assert (
+        can_pack_convrot_int8_projection(SimpleNamespace(weight=torch.empty(2, 2)))
+        is False
+    )
+
+
+def test_convrot_int8_qkv_pack_requires_equal_shapes_without_mutating_inputs():
+    def layer(rows):
+        return SimpleNamespace(
+            weight=torch.empty(rows, 4, dtype=torch.int8),
+            weight_scale=torch.empty(rows, 1, dtype=torch.float32),
+            quant_method=SimpleNamespace(group_size=256),
+        )
+
+    q, k, v = layer(8), layer(6), layer(8)
+    originals = [
+        (layer.weight.clone(), layer.weight_scale.clone()) for layer in (q, k, v)
+    ]
+    with patch(
+        "sglang.multimodal_gen.runtime.models.dits.qwen_image21.can_pack_convrot_int8_projection",
+        return_value=True,
+    ):
+        assert not can_pack_convrot_int8_qkv((q, k, v))
+        assert can_pack_convrot_int8_qkv((q, layer(8), v))
+    for layer, (weight, scale) in zip((q, k, v), originals):
+        assert torch.equal(layer.weight, weight)
+        assert torch.equal(layer.weight_scale, scale)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_consecutive_slices_view_requires_shared_consecutive_storage():
+    base = torch.arange(18.0, device="cuda").reshape(6, 3)
+    slices = [base[2 * i : 2 * i + 2] for i in range(3)]
+    assert torch.equal(consecutive_slices_view(slices), base)
+    # Gaps in the storage and separate storages must not be read as packed.
+    assert consecutive_slices_view([base[:2], base[4:6]]) is None
+    assert consecutive_slices_view([base[:2], base[2:4].clone()]) is None
+
+
+def test_packed_qkv_projection_convrot_int8_is_skipped_under_compile():
+    # Its storage-identity checks cannot be traced; compiled graphs keep the
+    # plain projections instead of breaking in every attention.
+    method = QwenImage21Attention._project_qkv_packed_convrot_int8
+    with patch.object(torch.compiler, "is_compiling", return_value=True):
+        assert method(object(), None, [], []) is None
+
+
+def test_convrot_int8_qkv_verifies_each_gemm_signature_once():
+    from sglang.kernels.ops.diffusion.sites.bitexact_gate import BitExactFusionGate
+
+    reference_calls = 0
+
+    def projection(x):
+        nonlocal reference_calls
+        reference_calls += 1
+        return (x,)
+
+    layers = []
+    for _ in range(3):
+        layer = Mock(side_effect=projection)
+        layer.quant_method.group_size = 256
+        layers.append(layer)
+    self = SimpleNamespace(
+        heads=2,
+        head_dim=2,
+        to_q=layers[0],
+        to_k=layers[1],
+        to_v=layers[2],
+    )
+    weight = torch.empty(12, 4, dtype=torch.int8)
+    scale = torch.empty(12, 1, dtype=torch.float32)
+    self.packed_convrot_int8_qkv_weight = Mock(return_value=(weight, scale))
+    gate = BitExactFusionGate("test", per_signature=True)
+    method = QwenImage21Attention._project_qkv_packed_convrot_int8
+
+    def packed_linear(x, packed_weight, packed_scale, group_size, **kwargs):
+        return torch.cat((x, x, x), dim=-1)
+
+    with (
+        patch(
+            "sglang.multimodal_gen.runtime.models.dits.qwen_image21._QKV_PACK_CONVROT_INT8_FUSION",
+            gate,
+        ),
+        patch(
+            "sglang.multimodal_gen.runtime.models.dits.qwen_image21.get_sp_world_size",
+            return_value=1,
+        ),
+        patch(
+            "sglang.multimodal_gen.runtime.layers.quantization.convrot_int8_comfy_kitchen.int8_linear",
+            side_effect=packed_linear,
+        ) as packed_call,
+    ):
+        for seq in (2, 3, 2):
+            x = torch.randn(1, seq, 4)
+            assert method(self, x, [object()], None) is not None
+        assert packed_call.call_count == 3
+        # Two distinct sequence lengths are checked independently; the revisit
+        # of seq=2 reuses its verified signature and adds no reference calls.
+        assert reference_calls == 6
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_int8_linear_packed_weight_is_bit_exact_against_separate_calls():
+    pytest.importorskip("comfy_kitchen")
+    from comfy_kitchen.tensor.int8 import TensorWiseINT8Layout
+
+    from sglang.multimodal_gen.runtime.layers.quantization.convrot_int8_comfy_kitchen import (
+        int8_linear,
+    )
+
+    def quantize(w):
+        qdata, params = TensorWiseINT8Layout.quantize(
+            w,
+            is_weight=True,
+            per_channel=True,
+            convrot=True,
+            convrot_groupsize=256,
+            stochastic_rounding=0,
+        )
+        return qdata.contiguous(), params.scale.to(torch.float32).contiguous()
+
+    # Production shapes (C=4096, M=4096): at these the packed [3C, C] call and
+    # the separate [C, C] calls share one CUTLASS tile schedule, so the call is
+    # bit-exact (mirrors the 20261013-1610 bench and the e2e md5 check).
+    torch.manual_seed(0)
+    c = 4096
+    m = 4096
+    weights = torch.randn(3 * c, c, dtype=torch.bfloat16, device="cuda")
+    x = torch.randn(m, c, dtype=torch.bfloat16, device="cuda")
+    q_full, scale_full = quantize(weights)
+    packed = int8_linear(x, q_full, scale_full, 256, split_out_features=c)
+    for i in range(3):
+        q_i, scale_i = quantize(weights[i * c : (i + 1) * c])
+        # Quantising the packed weight equals quantising each block, so the
+        # packed storage is exact.
+        assert torch.equal(q_i, q_full[i * c : (i + 1) * c])
+        assert torch.equal(scale_i, scale_full[i * c : (i + 1) * c])
+        # One packed call is bit-exact against the separate calls.
+        assert torch.equal(
+            packed[:, i * c : (i + 1) * c],
+            int8_linear(x, q_i, scale_i, 256),
+        )
