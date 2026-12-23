@@ -49,7 +49,7 @@ class _TelemetryStats:
 class KVCRRuntime:
     """KVCR resources constructed, polled, and closed by the linker owner thread."""
 
-    def __init__(self, layout, options: dict, *, rank: int):
+    def __init__(self, layout, options: dict, *, rank: int, schedule_poll=None):
         defaults = {
             "dram_size_gb": 1,
             "kvcr_service_socket_path": "/run/kvcr/memory.sock",
@@ -183,6 +183,7 @@ class KVCRRuntime:
                 inventory_sink=inventory,
                 on_resilience_event=self.events.append,
                 stats_factory=_TelemetryStats if self._telemetry_enabled else None,
+                schedule_poll=schedule_poll,
             )
             if guard_socket is not None:
                 guard = KVCRGuardConfig(

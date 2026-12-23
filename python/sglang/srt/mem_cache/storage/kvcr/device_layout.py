@@ -186,6 +186,62 @@ class KVCRLayout:
             )
         return tuple(prepared)
 
+    def labels(self, name: PoolName, layers: Sequence[int] | None = None) -> tuple:
+        """Piece labels of one pool, for all layers or only the given ones."""
+        components = self._labels[name]
+        if layers is None:
+            return tuple(label for component in components for label in component)
+        mapping = self.group.entry_map[name].layer_mapping
+        labels = []
+        for layer in layers:
+            mapped = mapping.get(layer)
+            if mapped is None:
+                continue
+            indices = (mapped,) if isinstance(mapped, int) else mapped
+            labels.extend(
+                component[index] for component in components for index in indices
+            )
+        return tuple(dict.fromkeys(labels))
+
+    def batches(self, prepared: Sequence[PreparedTransfer], layers=None) -> list:
+        """One MemoryRefBatch per pool and key repetition, for the given layers.
+
+        Every page of a pool shares the same ordered labels, so KVCR receives
+        one index per key instead of a reference object per piece.
+        """
+        import numpy as np
+        from kvcr.types import MemoryRefBatch
+
+        batches = []
+        for transfer in prepared:
+            if len(transfer.keys) != len(transfer.locations):
+                raise ValueError(
+                    f"KVCR pool {transfer.name} transfer has no locations."
+                )
+            labels = self.labels(transfer.name, layers)
+            if not labels or not transfer.keys:
+                continue
+            span = self.group.entry_map[transfer.name]._row_span
+            rounds: list[tuple[list, list]] = []
+            seen: Counter[bytes] = Counter()
+            for key, location in zip(transfer.keys, transfer.locations):
+                index = seen[key]
+                seen[key] += 1
+                if index == len(rounds):
+                    rounds.append(([], []))
+                rounds[index][0].append(key)
+                rounds[index][1].append(location // span)
+            batches.extend(
+                MemoryRefBatch(
+                    end_point_name=self.endpoint_name,
+                    keys=keys,
+                    labels=labels,
+                    element_indices=np.asarray(rows, dtype=np.int64),
+                )
+                for keys, rows in rounds
+            )
+        return batches
+
     def mappings(
         self, prepared: Sequence[PreparedTransfer], layer: int | None = None
     ) -> list[dict[bytes, list[MemoryRef]]]:

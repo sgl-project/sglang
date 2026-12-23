@@ -102,12 +102,32 @@ class Client:
         )
         return handle
 
+    def probe(self, keys, request_id=None, expected_layout=None):
+        handle = self._submit("probe", dict.fromkeys(keys, expected_layout), request_id)
+        self.complete(
+            handle,
+            success={key: self.fetch_data.get(key) == expected_layout for key in keys},
+        )
+        return handle
+
     def release(self, handles):
         results = [(handle, handle in self.claims) for handle in handles]
         self.claims.difference_update(handles)
         return results
 
     def _submit(self, kind, blocks, request_id):
+        if not isinstance(blocks, dict):
+            blocks = {
+                key: [
+                    SimpleNamespace(
+                        end_point_name=blocks.end_point_name,
+                        label=label,
+                        element_index=int(index),
+                    )
+                    for label in blocks.labels
+                ]
+                for key, index in zip(blocks.keys, blocks.element_indices)
+            }
         self.next_handle += 1
         self.calls.append(
             (self.next_handle, kind, blocks, request_id, threading.get_ident())
@@ -189,7 +209,9 @@ class TestKVCRDirectLinker(CustomTestCase):
                 "sys.modules",
                 {
                     "kvcr.types": SimpleNamespace(
-                        RegionDescriptor=SimpleNamespace, MemoryRef=SimpleNamespace
+                        RegionDescriptor=SimpleNamespace,
+                        MemoryRef=SimpleNamespace,
+                        MemoryRefBatch=SimpleNamespace,
                     )
                 },
             ),
@@ -217,6 +239,7 @@ class TestKVCRDirectLinker(CustomTestCase):
             SimpleNamespace(enable_linker_mla_dedup=False),
             self.params,
             components=set(),
+            extra_config={"load_layer_group": 1},
             runtime_factory=lambda *args, **kwargs: self.runtime,
         )
         self.addCleanup(self.linker.close)
@@ -403,12 +426,15 @@ class TestKVCRDirectLinker(CustomTestCase):
             prepare.assert_not_called()
             ready.ready = True
             eventually(lambda: len(self.client.calls) == 1)
-        blocks = self.client.calls[0][2]
+        # One deposit per pool, each submitted after the previous completes.
+        self.client.complete(1)
+        eventually(lambda: len(self.client.calls) == 2)
+        blocks = {**self.client.calls[0][2], **self.client.calls[1][2]}
         self.assertEqual(set(blocks), keys)
         for refs in blocks.values():
             self.assertEqual(len(refs), 3)
             self.assertEqual({ref.element_index for ref in refs}, {1})
-        self.client.complete(1)
+        self.client.complete(2)
         eventually(lambda: self.linker.num_completed_offloads() == 1)
         self.assertTrue(self.linker.pop_completed_offload())
         self.assertCountEqual(self.linker.pop_storage_removals(), ["before", "before"])
@@ -759,7 +785,7 @@ class TestKVCRDirectLinker(CustomTestCase):
         )
         self.assertEqual(self.linker.lookup("a", transfers), [])
 
-    def trailing_transfers(self, pool=PoolName.SWA):
+    def trailing_transfers(self, pool=PoolName.SWA, **config):
         from sglang.srt.mem_cache.storage.kvcr.kvcr_direct_linker import (
             KVCRDirectLinker,
         )
@@ -778,6 +804,7 @@ class TestKVCRDirectLinker(CustomTestCase):
                 None,
                 self.params,
                 components=set(),
+                extra_config={"load_layer_group": 1, **config},
                 runtime_factory=lambda *a, **kw: self.runtime,
             )
         self.addCleanup(self.linker.close)
@@ -876,8 +903,8 @@ class TestKVCRDirectLinker(CustomTestCase):
         self.linker._call(lambda: None)
         self.assertFalse(self.client.claims)
 
-    def peer_trailing(self, swa_on_peer):
-        transfers = self.trailing_transfers()
+    def peer_trailing(self, swa_on_peer, **config):
+        transfers = self.trailing_transfers(**config)
         encode = self.linker.layout.encode_key
         peer = (SimpleNamespace(value="FETCHABLE"), SimpleNamespace(value="REMOTE_G2"))
         for key in "abc":
@@ -909,6 +936,27 @@ class TestKVCRDirectLinker(CustomTestCase):
         self.assertFalse(self.linker.confirm_lookup("a", transfers, 3))
         # A repeated lookup discards the first one's claims before its own.
         self.linker.lookup("a", transfers)
+        self.linker.release_request_context(CacheRequestHandle("a", 0))
+        self.linker._call(lambda: None)
+        self.assertFalse(self.client.claims)
+
+    def test_trailing_probe_confirms_a_peer_window_without_claiming_it(self):
+        transfers, swa_c = self.peer_trailing(swa_on_peer=True, trailing_probe=True)
+        self.assertIn(3, self.linker.lookup("a", transfers))
+        self.assertTrue(self.linker.confirm_lookup("a", transfers, 3))
+        self.assertFalse(self.fetched(swa_c))
+        self.assertEqual(
+            [c[1] for c in self.client.calls if swa_c in c[2]], ["probe"]
+        )
+        self.assertFalse(self.client.claims)
+        self.assertTrue(self.linker.load("a", transfers))
+        self.assertEqual(self.linker._loads["a"].claims, [])
+
+    def test_trailing_probe_miss_falls_back_to_a_shorter_prefix(self):
+        transfers, swa_c = self.peer_trailing(swa_on_peer=False, trailing_probe=True)
+        self.linker.lookup("a", transfers)
+        self.assertFalse(self.linker.confirm_lookup("a", transfers, 3))
+        self.assertFalse(self.fetched(swa_c))
         self.linker.release_request_context(CacheRequestHandle("a", 0))
         self.linker._call(lambda: None)
         self.assertFalse(self.client.claims)
@@ -985,6 +1033,46 @@ class TestKVCRDirectLinker(CustomTestCase):
             counter.wait_until(layer)
         self.assertIn(threading.get_ident(), polls)
         self.assertFalse(any(batch.driven for batch in self.linker._batches))
+        self.assertTrue(self.linker.finish_layer_wise_loading(index))
+
+    def test_layer_groups_share_one_batch_delivery(self):
+        self.linker._layer_group = 2
+        raw = []
+        deliver = self.client.deliver
+
+        def capture(blocks, request_id=None):
+            raw.append(blocks)
+            return deliver(blocks, request_id)
+
+        self.client.deliver = capture
+        self.linker.load("a", self.transfer(["a", "b"]))
+        index = self.linker.start_layer_wise_loading()
+        # Layers 0-1 and layer 2: one index per key, not a reference per piece.
+        self.assertEqual(len(raw), 2)
+        self.assertEqual([len(b.labels) for b in raw], [2, 1])
+        self.assertEqual(list(raw[0].element_indices), [0, 1])
+        counter = self.linker.layer_done_counter
+        counter.set_consumer(index)
+        self.client.complete(1)
+        counter.wait_until(1)
+        self.client.complete(2)
+        counter.wait_until(2)
+        self.assertTrue(self.linker.finish_layer_wise_loading(index))
+
+    def test_kvcr_wakes_the_poll_thread_unless_a_restore_is_driven(self):
+        self.linker._wake.clear()
+        self.linker._schedule_poll()
+        self.assertTrue(self.linker._wake.is_set())
+        self.linker.load("a", self.transfer(["a"]))
+        with patch.object(self.linker._wake, "set") as wake:
+            index = self.linker.start_layer_wise_loading()
+            self.linker._schedule_poll()
+            wake.assert_not_called()
+        counter = self.linker.layer_done_counter
+        counter.set_consumer(index)
+        for layer in range(3):
+            self.client.complete(layer + 1)
+            counter.wait_until(layer)
         self.assertTrue(self.linker.finish_layer_wise_loading(index))
 
     def test_driven_restore_failure_fails_its_layers(self):

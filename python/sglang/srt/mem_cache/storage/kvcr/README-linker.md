@@ -15,10 +15,11 @@ delivered while the forward runs the earlier layers.
 
 ## Requirements
 
-- KVCR main at or after commit `6e5fb4f`, which adds the idle-wait and
-  wake-pipe fixes (#189, #206) after the 0.2.0 release. The linker has not been
-  tested with 0.2.0. Install it as in [README.md](README.md) (`--no-deps` in
-  the SGLang image).
+- KVCR main at or after commit `9681c15`, which adds `MemoryRefBatch`
+  deliveries and deposits (#272) and `probe()` (#265). Install it as in
+  [README.md](README.md) (`--no-deps` in the SGLang image). Until the KVCR DRAM
+  pool is page-locked, set `KVCR_LOCAL_CUDA_BATCH=0`: KVCR's CUDA batch copies
+  from pageable memory are slower than its RDMA path.
 - `load_mode=layer_wise` (the only supported mode).
 - TP above 1 needs rank-replicated pools (MLA models) and
   `--enable-linker-mla-dedup`: each rank then reads 1/TP of the pages and every
@@ -118,6 +119,8 @@ Unknown option names fail startup.
 | `publish_inventory` | `false` | Report DRAM additions and removals in the KV event stream with `ownership="kvcr"`, as a KVCR HiCache backend does, for Dynamo's KV state agent. Needs `--kv-events-config` with `"format": "dynamo"` and a zmq endpoint bound to a wildcard or routable address, and a non-loopback `advertise_host`. In-process DRAM and single-node TP1/CP1/PP1 only; the linker cannot then be detached at runtime. |
 | `gc_full_collection_threshold` | `1000000` | At the first load or offload, the linker freezes the existing Python objects out of GC and sets this full-collection threshold; `0` keeps the current thresholds. |
 | `load_mode` | `layer_wise` | Only `layer_wise` is supported. |
+| `load_layer_group` | `1` | Layers per delivery; a layer becomes ready when its group lands. |
+| `trailing_probe` | `false` | Check a peer's SWA/state window with `KVCR.probe()` at lookup and deliver it at load, instead of copying it into local DRAM. A missing page still falls back to a shorter prefix. |
 
 ## Lookup, confirmation and failures
 

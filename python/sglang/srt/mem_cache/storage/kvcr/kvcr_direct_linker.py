@@ -100,8 +100,10 @@ class _Confirm:
 class _Operation:
     owner: _Batch | _Offload | _Confirm
     keys: set[bytes]
-    layer: int | None = None
+    layers: tuple[int, ...] = ()
     result: object = None
+    # A metadata probe: success means the key is available, not claimed.
+    probe: bool = False
 
 
 # Claim placeholder for a page confirmed on a peer but not copied: the load
@@ -375,8 +377,15 @@ class KVCRDirectLinker(UnifiedCacheLinker):
                 "KVCR gc_full_collection_threshold must be a non-negative integer"
             )
         self._full_gc_threshold = full_gc_threshold
+        layer_group = options.pop("load_layer_group", 1)
+        if type(layer_group) is not int or layer_group < 1:
+            raise ValueError("KVCR load_layer_group must be a positive integer")
+        self._layer_group = layer_group
+        self._trailing_probe = options.pop("trailing_probe", False)
+        if type(self._trailing_probe) is not bool:
+            raise ValueError("KVCR trailing_probe must be a boolean")
         self._make_runtime = lambda: (runtime_factory or KVCRRuntime)(
-            self.layout, options, rank=rank
+            self.layout, options, rank=rank, schedule_poll=self._schedule_poll
         )
         # Rank-replicated pools hold the same bytes on every TP rank: with
         # --enable-linker-mla-dedup each rank reads only the pages it owns and
@@ -513,6 +522,13 @@ class KVCRDirectLinker(UnifiedCacheLinker):
             wait = (
                 _ACTIVE_WAIT_SECONDS if busy else min(wait * 2, _IDLE_POLL_MAX_SECONDS)
             )
+
+    def _schedule_poll(self):
+        # Called on a KVCR thread when results are ready. A driven restore polls
+        # from its layer waits; waking the poll thread then would take the GIL
+        # from the forward's kernel launches.
+        if not any(batch.driven for batch in tuple(self._batches)):
+            self._wake.set()
 
     def _needs_active_poll(self):
         # Driven restores poll from their layer waits, and a batch that only
@@ -655,15 +671,20 @@ class KVCRDirectLinker(UnifiedCacheLinker):
             ]
             if not pending:
                 continue
-            labels = [
-                label
-                for component in self.layout._labels[transfer.name]
-                for label in component
-            ]
-            handle = self._runtime.client.fetch(
-                pending, request_id=scope, expected_layout=labels
+            labels = list(self.layout.labels(transfer.name))
+            if self._trailing_probe:
+                # Check the window on the peer without copying it; the load
+                # delivers it from the peer like an all-pages pool.
+                handle = self._runtime.client.probe(
+                    pending, request_id=scope, expected_layout=labels
+                )
+            else:
+                handle = self._runtime.client.fetch(
+                    pending, request_id=scope, expected_layout=labels
+                )
+            self._operations[handle] = _Operation(
+                early, set(pending), probe=self._trailing_probe
             )
-            self._operations[handle] = _Operation(early, set(pending))
             early.active += 1
         if early.active:
             self._early_fetches[scope] = early
@@ -740,9 +761,7 @@ class KVCRDirectLinker(UnifiedCacheLinker):
                 pending = self._confirm_remote(pending, scope, claims)
             if not pending:
                 continue
-            labels = [
-                label for component in self.layout._labels[name] for label in component
-            ]
+            labels = list(self.layout.labels(name))
             handle = self._runtime.client.fetch(
                 pending, request_id=scope, expected_layout=labels
             )
@@ -1008,12 +1027,14 @@ class KVCRDirectLinker(UnifiedCacheLinker):
                 return
 
     def _layer_work(self, loads):
-        for layer in range(self.pool_group.num_layers):
+        num_layers = self.pool_group.num_layers
+        for first in range(0, num_layers, self._layer_group):
+            layers = tuple(range(first, min(first + self._layer_group, num_layers)))
             for load in loads:
-                for blocks in self.layout.mappings(load.transfers, layer):
-                    yield layer, load.scope, blocks
-            # The sentinel accounts for work not yet submitted in this layer.
-            yield layer, None, None
+                for blocks in self.layout.batches(load.transfers, layers):
+                    yield layers, load.scope, blocks
+            # The sentinel accounts for work not yet submitted in these layers.
+            yield layers, None, None
 
     def offload(self, transfers, session_id=None):
         # Row conversion copies indices to CPU and waits for queued GPU work.
@@ -1079,26 +1100,26 @@ class KVCRDirectLinker(UnifiedCacheLinker):
             )
         sizes = {region.label: region.size for region in self.layout.registrations}
         batches = []
-        for blocks in self.layout.mappings(prepared):
-            batch, size, descriptors = {}, 0, 0
-            for key, refs in blocks.items():
-                key_bytes = sum(sizes[ref.label] for ref in refs)
-                if (
-                    key_bytes > _MAX_DEPOSIT_BYTES
-                    or len(refs) > _MAX_DEPOSIT_DESCRIPTORS
-                ):
-                    raise ValueError("KVCR page exceeds native deposit limits")
-                if batch and (
-                    size + key_bytes > _MAX_DEPOSIT_BYTES
-                    or descriptors + len(refs) > _MAX_DEPOSIT_DESCRIPTORS
-                ):
-                    batches.append(batch)
-                    batch, size, descriptors = {}, 0, 0
-                batch[key] = refs
-                size += key_bytes
-                descriptors += len(refs)
-            if batch:
-                batches.append(batch)
+        for batch in self.layout.batches(prepared):
+            key_bytes = sum(sizes[label] for label in batch.labels)
+            if (
+                key_bytes > _MAX_DEPOSIT_BYTES
+                or len(batch.labels) > _MAX_DEPOSIT_DESCRIPTORS
+            ):
+                raise ValueError("KVCR page exceeds native deposit limits")
+            step = min(
+                _MAX_DEPOSIT_BYTES // key_bytes,
+                _MAX_DEPOSIT_DESCRIPTORS // len(batch.labels),
+            )
+            batches.extend(
+                type(batch)(
+                    end_point_name=batch.end_point_name,
+                    keys=batch.keys[i : i + step],
+                    labels=batch.labels,
+                    element_indices=batch.element_indices[i : i + step],
+                )
+                for i in range(0, len(batch.keys), step)
+            )
         # Prepare before submitting: invalid pages cannot leave partial work.
         # _progress serializes chunks and acknowledges the whole offload only
         # after terminal completion, retaining all keys while DMA is uncertain.
@@ -1147,12 +1168,13 @@ class KVCRDirectLinker(UnifiedCacheLinker):
             owner = operation.owner
             owner.active -= 1
             if isinstance(owner, _Batch):
-                owner.remaining[operation.layer] -= 1
-                self._complete_layer(owner, operation.layer)
+                for layer in operation.layers:
+                    owner.remaining[layer] -= 1
+                    self._complete_layer(owner, layer)
             elif isinstance(owner, _Confirm):
                 owner.claims.update(dict.fromkeys(operation.keys))
                 owner.claims.update(
-                    (key, entry.release_handle)
+                    (key, _REMOTE if operation.probe else entry.release_handle)
                     for key, entry in operation.result.items()
                     if entry.success
                 )
@@ -1165,26 +1187,29 @@ class KVCRDirectLinker(UnifiedCacheLinker):
                 continue
             while not batch.exhausted and deliveries < _DELIVERY_WINDOW:
                 try:
-                    layer, scope, blocks = next(batch.work)
+                    layers, scope, blocks = next(batch.work)
                 except StopIteration:
                     batch.exhausted = True
                     break
                 if blocks is None:
-                    batch.remaining[layer] -= 1
-                    self._complete_layer(batch, layer)
+                    for layer in layers:
+                        batch.remaining[layer] -= 1
+                        self._complete_layer(batch, layer)
                     continue
                 started = time.perf_counter()
                 handle = self._runtime.client.deliver(blocks, request_id=scope)
                 logger.debug(
-                    "KVCR submission batch=%d layer=%d keys=%d cpu_ms=%.3f",
+                    "KVCR submission batch=%d layers=%d-%d keys=%d cpu_ms=%.3f",
                     batch.index,
-                    layer,
-                    len(blocks),
+                    layers[0],
+                    layers[-1],
+                    len(blocks.keys),
                     (time.perf_counter() - started) * 1000,
                 )
-                self._operations[handle] = _Operation(batch, set(blocks), layer)
+                self._operations[handle] = _Operation(batch, set(blocks.keys), layers)
                 batch.active += 1
-                batch.remaining[layer] += 1
+                for layer in layers:
+                    batch.remaining[layer] += 1
                 deliveries += 1
         # Completion queues preserve admission order even if transport does not.
         while (
@@ -1232,7 +1257,7 @@ class KVCRDirectLinker(UnifiedCacheLinker):
                         task.exhausted = True
                     else:
                         handle = self._runtime.client.deposit(blocks)
-                        self._operations[handle] = _Operation(task, set(blocks))
+                        self._operations[handle] = _Operation(task, set(blocks.keys))
                         task.active += 1
             if task.exhausted and not task.active:
                 self._completed_offloads.put((task.success, task.keys))
