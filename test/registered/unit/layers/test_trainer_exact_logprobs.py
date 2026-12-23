@@ -64,6 +64,9 @@ def _make_sampler(*, enable_deterministic: bool) -> Sampler:
         patch.object(sampler_module, "get_parallel", return_value=fake_parallel),
         patch.object(sampler_module, "is_dp_attention_enabled", return_value=False),
         patch.object(sampler_module, "get_exec", return_value=fake_exec),
+        patch.object(
+            sampler_module, "get_device", return_value=SimpleNamespace(device="cpu")
+        ),
     ):
         return Sampler()
 
