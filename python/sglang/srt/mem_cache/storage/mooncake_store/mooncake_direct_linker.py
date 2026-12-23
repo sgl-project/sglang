@@ -174,6 +174,12 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         rank_replicated = self.pool_group.rank_replicated
         self.offload_owner = not rank_replicated or tp_rank == 0
         extra_config = deepcopy(extra_config or {})
+        from .minimax_pp_store import PipelineStores, configure_stage
+
+        stage_pools = configure_stage(
+            extra_config, pp_rank=params.pp_rank, pp_size=params.pp_size,
+            tp_size=tp_size,
+        )
         self.load_layer_group = max(
             1,
             int(extra_config.get("linker_load_layer_group", DEFAULT_LOAD_LAYER_GROUP)),
@@ -267,6 +273,11 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         }
         # PP0 probes every stage's keys, so it records each stage's suffixes.
         self.pp_stage_suffixes = self._gather_pp_stage_suffixes(params, local_suffixes)
+        self._m31_pp_stores = None
+        if stage_pools is not None and self.pp_rank == 0:
+            self._m31_pp_stores = PipelineStores(
+                self.storage, stage_pools, self.pp_stage_suffixes
+            )
         if self.pp_stage_suffixes is not None:
             self.uniform_attn_keys = self._attn_group_keys_are_uniform(
                 params, local_suffixes
@@ -401,6 +412,16 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         # Under PP, one query probes every stage's keys of every request.
         if self.pp_stage_suffixes is None or self.pp_rank != 0:
             return super().lookup_many(requests)
+        stores = getattr(self, "_m31_pp_stores", None)
+        if stores is not None:
+            batches = [
+                list(next(t for t in transfers if t.name == PoolName.KV).keys)
+                for _, transfers in requests
+            ]
+            results = stores.lookup(batches)
+            for (rid, _), result in zip(requests, results):
+                self._record_lookup(rid, result)
+            return results
         keys: list[str] = []
         plans = []
         for index, (rid, transfers) in enumerate(requests):
@@ -456,6 +477,10 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         hashes: list[str],
         rid: str = "",
     ) -> LookupCoverage:
+        stores = getattr(self, "_m31_pp_stores", None)
+        if stores is not None:
+            (present,) = stores.lookup([hashes])
+            return LookupCoverage(available_pages=present, valid_end_pages=present)
         children = self.pool_group.resolve_transfers(transfers, allow_partial=True)
         keys, pools = [], []
         for child in children:
@@ -1063,6 +1088,8 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self.offload_thread.join()
         self.load_io_executor.shutdown()
         logger.info("Mooncake direct linker stats: %s", self.stats)
+        if getattr(self, "_m31_pp_stores", None) is not None:
+            self._m31_pp_stores.close()
         self.storage.close()
         if self.mla_broadcaster is not None:
             self.mla_broadcaster.destroy()
