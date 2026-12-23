@@ -9,6 +9,9 @@ import torch
 
 from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
 from sglang.srt.environ import envs
+
+# Registers this runner's paged-experts contract (import side effect).
+from sglang.srt.hardware_backend.npu.moe import paged_experts  # noqa: F401
 from sglang.srt.hardware_backend.npu.moe import standard_dispatch as ascend_dispatch
 from sglang.srt.hardware_backend.npu.moe.activation import (
     AllGatherActivationWrapper,
@@ -310,7 +313,23 @@ class AscendRunnerCore(MoeRunnerCore):
                     # gemm1_alpha and gemm1_clamp_limit to the triton kernel.
                     inner = NPUSwigluOAI(moe_runner_config=config)
                 elif config.activation == "silu":
-                    if config.gemm1_clamp_limit is not None:
+                    if (
+                        config.gemm1_alpha is not None
+                        and config.gemm1_clamp_limit is not None
+                        and config.gemm1_beta == 1.0
+                        and config.is_gated
+                        and not config.gate_up_interleaved
+                        and isinstance(w13_kernel, NPUUnquantMoEMethod)
+                        and isinstance(kernel, NPUUnquantMoEMethod)
+                    ):
+                        # MiniMax stores gate and up in contiguous halves. The
+                        # grouped OAI kernel also accepts standard routing rows.
+                        inner = NPUSwigluDeepEPKernel(
+                            need_quant=False,
+                            alpha=config.gemm1_alpha,
+                            limit=config.gemm1_clamp_limit,
+                        )
+                    elif config.gemm1_clamp_limit is not None:
                         inner = NPUSwigluStepAndMul(
                             clamp_limit=config.gemm1_clamp_limit
                         )
@@ -385,8 +404,11 @@ class AscendRunnerCore(MoeRunnerCore):
 
             # --- Activation ---
             # Grouped-row activations require dispatch metadata.
+            activation = self.activation
+            if isinstance(activation, AllGatherActivationWrapper):
+                activation = activation.inner
             if isinstance(
-                self.activation,
+                activation,
                 (
                     NPUSwigluDeepEPKernel,
                     NPUSitu,

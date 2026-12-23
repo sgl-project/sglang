@@ -1,13 +1,12 @@
 from typing import Any, Dict, List, Literal, Optional, Set, Tuple, Union
 
-from xgrammar import Grammar, StructuralTag
+from xgrammar import StructuralTag
 from xgrammar.structural_tag import (
     AnyTextFormat,
     AnyTokensFormat,
     ConstStringFormat,
     ExcludeTokenFormat,
     Format,
-    GrammarFormat,
     JSONSchemaFormat,
     OptionalFormat,
     OrFormat,
@@ -449,7 +448,9 @@ def _tool_call_tag(tool: Tool, arguments_format: Optional[Format] = None) -> Tag
         begin=f'{CALL_OPEN} tool="{name}" index="',
         content=SequenceFormat(
             elements=[
-                RegexFormat(pattern=r"[1-9][0-9]*"),
+                # Bound index digits so a reluctant model cannot stall inside
+                # the call header before `<|sep|>`.
+                RegexFormat(pattern=r"[1-9][0-9]{0,3}"),
                 ConstStringFormat(value='"<|sep|>'),
                 arguments_format,
             ]
@@ -493,6 +494,12 @@ _NONEMPTY_RESPONSE = _response(
     SequenceFormat(
         elements=[RegexFormat(pattern=r"[^ \t\r\n<]|<[^|<]"), _RESPONSE_TEXT]
     )
+)
+
+# Without thinking the prompt already opens the response channel, so a named
+# tool call may close that empty channel before opening the tools section.
+_OPTIONAL_RESPONSE_CLOSE = OptionalFormat(
+    content=ConstStringFormat(value=RESPONSE_CLOSE)
 )
 
 # K3 emits MESSAGE_CLOSE before EOS, and EOS is masked until the grammar
@@ -611,17 +618,31 @@ def get_kimik3_auto_tool_call_structural_tag(
 
 def get_kimik3_answer_structural_tag(
     tools: List[Tool],
-    answer_json_schema: Dict[str, Any],
+    answer_format: Format,
+    *,
     thinking_mode: bool = False,
     parallel_tool_calls: bool = True,
     strict_arguments: bool = False,
     any_whitespace: bool = True,
     max_whitespace_cnt: Optional[int] = None,
-) -> Optional[StructuralTag]:
-    """Automatic tool choice whose final answer, when no tool is called, is
-    JSON matching `answer_json_schema`."""
+) -> StructuralTag:
+    """Kimi-K3 structural tag admitting either a JSON response channel or (when
+    ``tools`` is non-empty) a tool-calls section."""
+    if max_whitespace_cnt is not None:
+        ws_pattern = rf"[ \t\r\n]{{0,{max_whitespace_cnt}}}"
+    elif not any_whitespace:
+        ws_pattern = r"[ \t\r\n]{0,2}"
+    else:
+        ws_pattern = r"[ \t\r\n]*"
+    ws = RegexFormat(pattern=ws_pattern)
+    answer_branch = SequenceFormat(
+        elements=[
+            _response(SequenceFormat(elements=[ws, answer_format])),
+            _OPTIONAL_MESSAGE_CLOSE,
+        ]
+    )
     if not tools:
-        return None
+        return StructuralTag(format=_with_reasoning(answer_branch, thinking_mode))
 
     call_tags = [
         _tool_call_tag(
@@ -630,37 +651,14 @@ def get_kimik3_answer_structural_tag(
         for tool in tools
     ]
     tools_tag = _tool_calls_tag(call_tags, parallel_tool_calls)
-    if any_whitespace:
-        answer_format = JSONSchemaFormat(
-            json_schema=answer_json_schema, max_whitespace_cnt=max_whitespace_cnt
-        )
-    else:
-        # JSONSchemaFormat cannot forbid the whitespace, so the answer takes the
-        # grammar a plain json_schema request compiles.
-        answer_format = GrammarFormat(
-            grammar=str(
-                Grammar.from_json_schema(
-                    answer_json_schema,
-                    any_whitespace=False,
-                    max_whitespace_cnt=max_whitespace_cnt,
-                )
-            )
-        )
-    answer = _response(answer_format)
-    suffix = OrFormat(
+    tools_branch = SequenceFormat(
         elements=[
-            SequenceFormat(
-                elements=[
-                    # Prose before the calls would let the model answer freely
-                    # and then be forced into a call to end the turn.
-                    OptionalFormat(content=_response(RegexFormat(pattern=r"\s*"))),
-                    tools_tag,
-                    _OPTIONAL_MESSAGE_CLOSE,
-                ]
-            ),
-            SequenceFormat(elements=[answer, _OPTIONAL_MESSAGE_CLOSE]),
+            OptionalFormat(content=_response(ws)),
+            tools_tag,
+            _OPTIONAL_MESSAGE_CLOSE,
         ]
     )
+    suffix = OrFormat(elements=[answer_branch, tools_branch])
     return StructuralTag(format=_with_reasoning(suffix, thinking_mode))
 
 
@@ -693,10 +691,15 @@ def get_kimik3_structural_tag(
     if not selected_tools:
         raise ValueError("Kimi K3 structural tags require at least one tool")
 
+    is_named = isinstance(tool_choice, ToolChoice)
     call_tags = [_tool_call_tag(tool) for tool in selected_tools]
     tools_tag = _tool_calls_tag(call_tags, parallel_tool_calls)
-    if at_least_one:
+    if is_named:
         suffix: Format = SequenceFormat(
+            elements=[_OPTIONAL_RESPONSE_CLOSE, tools_tag, _OPTIONAL_MESSAGE_CLOSE]
+        )
+    elif at_least_one:
+        suffix = SequenceFormat(
             elements=[
                 # Only a response may precede the tools section, so a model that
                 # decides no tool is needed cannot close the message or end the
