@@ -17,6 +17,7 @@ import triton.language as tl
 from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 
 from sglang.kernels.ops.attention.muse_verify_flydsl import CHUNK, QL, _launcher
+from sglang.srt.environ import envs
 
 # slot groups per chunk group of the kernel's main loop (``slots`` of verify_fly_partials)
 NS = 2
@@ -335,9 +336,22 @@ def swa_verify_flydsl(
     return out
 
 
+def balanced_min_seqs(kv_heads: int) -> int:
+    """Smallest batch on the balanced plan: SGLANG_ROCM_MUSE_VERIFY_BALANCED_MIN_SEQS (1 .. MAX_REQUESTS), else
+    (unset or 0) 4 at 4 KV heads per rank and 6 at 2. Negative values and values above MAX_REQUESTS are rejected."""
+    min_seqs = envs.SGLANG_ROCM_MUSE_VERIFY_BALANCED_MIN_SEQS.get()
+    if min_seqs < 0 or min_seqs > MAX_REQUESTS:
+        raise ValueError(
+            f"SGLANG_ROCM_MUSE_VERIFY_BALANCED_MIN_SEQS={min_seqs}: use 0 (built-in threshold) or 1..{MAX_REQUESTS}"
+        )
+    if min_seqs > 0:
+        return min_seqs
+    return 4 if kv_heads >= 4 else 6
+
+
 def use_balanced_full(num_seqs: int, kv_heads: int) -> bool:
     # the plan holds at most MAX_REQUESTS requests; larger batches keep the per-request splits
-    return (4 if kv_heads >= 4 else 6) <= num_seqs <= MAX_REQUESTS
+    return balanced_min_seqs(kv_heads) <= num_seqs <= MAX_REQUESTS
 
 
 def use_flydsl_sliding(num_seqs: int, kv_heads: int) -> bool:
