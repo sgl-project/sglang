@@ -524,9 +524,7 @@ class TestDSV4HipBreakableCudaGraphMetadata(unittest.TestCase):
         """Captured prefill buckets must not each retain full-context metadata: every
         bucket's core, indexer and FP4 workspace tables view one buffer per field."""
         page_table_width = 64
-        backend = object.__new__(DeepseekV4HipRadixBackend)
-        backend.low_ratios = ()
-        backend.MAX_SEQ_LEN_FOR_CAPTURE = 4096
+        backend = _make_backend(block_size=1, device="cpu")
         backend._bcg_shared_rows = {}
         backend.init_forward_metadata_in_graph = mock.Mock()
 
