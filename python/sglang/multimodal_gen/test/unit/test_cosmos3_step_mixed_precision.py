@@ -258,19 +258,21 @@ class TestStepPolicyDispatch(unittest.TestCase):
 
 class TestCosmos3AsyncTP(CustomTestCase):
     @staticmethod
-    def _decoder(config=None):
-        group = SimpleNamespace(world_size=2, rank_in_group=0, device_group=object())
+    def _decoder(config=None, tp_size=2):
+        group = SimpleNamespace(
+            world_size=tp_size, rank_in_group=0, device_group=object()
+        )
         with (
             mock.patch.object(linear, "get_tp_group", return_value=group),
-            mock.patch.object(cosmos3video, "get_tp_world_size", return_value=2),
+            mock.patch.object(cosmos3video, "get_tp_world_size", return_value=tp_size),
             mock.patch.object(
                 cosmos3video, "USPAttention", return_value=torch.nn.Identity()
             ),
         ):
             layer = cosmos3video.Cosmos3GenDecoderLayer(
                 hidden_size=4,
-                num_attention_heads=2,
-                num_key_value_heads=2,
+                num_attention_heads=tp_size,
+                num_key_value_heads=tp_size,
                 head_dim=2,
                 intermediate_size=8,
                 rms_norm_eps=1e-6,
@@ -425,30 +427,31 @@ class TestCosmos3AsyncTP(CustomTestCase):
         hidden.numel.return_value = 10560 * 4
         hidden.is_contiguous.return_value = True
         layers = [object(), object()]
+        group = SimpleNamespace(world_size=2, device_group=object())
 
         def plan(quality, controller=None):
             batch = SimpleNamespace(sampling_params=SimpleNamespace(quality=quality))
             with set_forward_context(0, None, batch):
                 return cosmos3video._plan_async_tp(layers, hidden, controller)
 
-        def check_schedule(controller, chunks):
+        def check_schedule(controller, chunks, quality="lossless"):
             bands = AsyncTpPlan(chunks, tuple(range(1, chunks)))
             expected = [
                 tp.LayerPlan(bands, bands),
                 tp.LayerPlan(bands, AsyncTpPlan(chunks)),
             ]
-            self.assertEqual(plan("lossless", controller), expected)
+            self.assertEqual(plan(quality, controller), expected)
             return expected
 
         with (
             mock.patch.multiple(
                 cosmos3video,
                 get_global_server_args=lambda: args,
-                get_tp_world_size=lambda: 2,
+                get_tp_world_size=lambda: group.world_size,
             ),
             mock.patch.multiple(
                 tp,
-                get_tp_group=mock.Mock(),
+                get_tp_group=lambda: group,
                 _standard_layer=lambda *_: True,
                 use_triton_w8a8_fp8_kernel=False,
             ),
@@ -487,6 +490,94 @@ class TestCosmos3AsyncTP(CustomTestCase):
             self.assertEqual(plan("high", fp8), [edge, edge])
             args.allow_bf16_reduced_precision_reduction = False
             self.assertEqual(plan("lossless", fp8), [edge, edge])
+
+            # TP4 changes the order of additions even with BF16 reduction disabled.
+            group.world_size = 4
+            with mock.patch.object(tp, "_shared_input_scales", return_value=False):
+                for controller, step in ((None, 0), (fp8, 0), (fp8, 1)):
+                    fp8.set_step(step, 3)
+                    self.assertIsNone(plan("lossless", controller))
+                    check_schedule(controller, 4, "high")
+
+    @torch.no_grad()
+    def test_tp4_sharded_residual_and_next_column_scales(self):
+        def norm(x, carry):
+            return carry.add_(x), carry
+
+        layers = [
+            mock.Mock(input_layernorm=norm, post_attention_layernorm=norm)
+            for _ in range(2)
+        ]
+        for layer, qkv, gate in zip(layers, (8.0, 2.0), (1.0, 4.0)):
+            layer.cross_attention.to_qkv.input_scale = torch.tensor(qkv)
+            layer.mlp.gate_up_proj.input_scale = torch.tensor(gate)
+        x = torch.arange(32, dtype=torch.bfloat16).view(1, 16, 2)
+        expected = x + 3
+        group = SimpleNamespace(world_size=4, rank_in_group=1, device_group=object())
+        # Rank 1 owns the last row of each band. This permutation is not its inverse.
+        owners = (0, 2, 3, 1)
+
+        def gather(local):
+            torch.testing.assert_close(local, expected[0, 3::4].unsqueeze(1))
+            return expected.view(4, 4, 1, 2).transpose(0, 1)[[0, 3, 1, 2]]
+
+        with (
+            mock.patch.multiple(
+                tp,
+                get_tp_group=lambda: group,
+                _standard_layer=lambda *_: True,
+                static_quant_fp8=lambda t, scale: (
+                    (t / scale).to(torch.float8_e4m3fn),
+                ),
+            ),
+            mock.patch.object(torch.distributed, "all_reduce"),
+            mock.patch.object(tp.ASYNC_TP, "ready", return_value=True),
+            mock.patch.object(tp.ASYNC_TP, "comm", SimpleNamespace(shard_ranks=owners)),
+        ):
+            group.all_gather = lambda s: torch.stack([s, s, s, s + 1])
+            fallback = tp.plan_projections(layers, x, None, "w8a8", allowed=True)
+            self.assertIsNone(fallback[0].attention.transform_shard)
+            group.all_gather = lambda s: s.repeat(4)
+            first, last = tp.plan_projections(layers, x, None, "w8a8", allowed=True)
+            self.assertIsNone(last.down.transform_shard)
+            for row in range(3, 16, 4):
+                region = slice(row, row + 1)
+                ref = x[0, region].clone()
+                for plan, scale in (
+                    (first.attention, 1),
+                    (first.down, 2),
+                    (last.attention, 4),
+                ):
+                    data = plan.transform_shard(region, torch.ones_like(ref))
+                    ref += 1
+                    quantized = (ref / scale).to(torch.float8_e4m3fn)
+                    torch.testing.assert_close(data, quantized.view(torch.uint8))
+
+            group.all_gather = gather
+            torch.testing.assert_close(tp.gather_residual(x, 4), expected)
+
+    def test_tp4_splits_queries_with_full_keys_and_values(self):
+        attn = self._decoder(tp_size=4).cross_attention
+        attn.to_out.weight.copy_(torch.eye(2).repeat(2, 1))
+        q = torch.arange(14, dtype=torch.bfloat16).view(1, 7, 1, 2)
+        k, v = q[:, :3], q[:, 1:4]
+        residual = q.new_empty(1, 7, 4)
+
+        def attend(query, keys, values):
+            self.assertIs(keys, k)
+            self.assertIs(values, v)
+            return query
+
+        def submit(layer, hidden, like, *, write_rows, plan):
+            out = torch.empty_like(like).view(7, 4)
+            for rows in plan.producer_slices(7):
+                write_rows(hidden[0, rows], out[rows])
+            return out
+
+        attn.attn.forward = attend
+        with mock.patch.object(tp.ASYNC_TP, "submit", submit):
+            out = tp.project_attention_rows(attn, q, k, v, residual, tp._band_plan(7))
+        torch.testing.assert_close(out, q.flatten(2).repeat(1, 1, 2))
 
     def test_tp2_requires_a_common_precision_mode(self):
         group = SimpleNamespace(device_group=object())

@@ -85,7 +85,9 @@ from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT
 from sglang.multimodal_gen.runtime.models.dits.cosmos3_async_tp import (
     LayerPlan,
     cosmos3_row_parallel,
+    gather_residual,
     plan_projections,
+    project_attention_rows,
     project_mlp_rows,
     project_ready_rows,
     supports_projections,
@@ -112,7 +114,7 @@ def _plan_async_tp(layers, hidden, controller) -> list[LayerPlan] | None:
         torch.compiler.is_compiling()
         or not hidden.is_cuda
         or hidden.numel() == 0
-        or get_tp_world_size() != 2
+        or get_tp_world_size() not in (2, 4)
     ):
         return None
     args = get_global_server_args()
@@ -121,6 +123,13 @@ def _plan_async_tp(layers, hidden, controller) -> list[LayerPlan] | None:
         or not request_allows_lossless()
         or torch.cuda.is_current_stream_capturing()
     ):
+        return None
+
+    # TP4 changes the order of the BF16 additions even on W8A8 steps.
+    if get_tp_world_size() == 4 and not request_allows("high"):
+        logger.info_once(
+            "Cosmos3 Async TP4 requires high quality or lower. Using standard TP4."
+        )
         return None
 
     if controller is not None and not controller.use_high_precision(GENERATION_PATH):
@@ -988,7 +997,6 @@ class Cosmos3CrossAttention(nn.Module):
                 rope_cache_positions,
                 round_norm_before_rope=round_norm_before_rope,
             )
-            out = self.attn.forward(q, packed_k, packed_v)
         elif use_fused_qk_norm_rope:
             q, k = _apply_qwen3_qk_norm_rope(
                 q,
@@ -1011,7 +1019,27 @@ class Cosmos3CrossAttention(nn.Module):
             out = self._forward_multiview(q, k, v, k_und, v_und, multiview_layout)
         elif is_ragged_und:
             out = self._forward_ragged_prefix_attention(q, k, v, k_und, v_und)
-        elif not use_fused_kv_pack:
+        elif (
+            output_plan is not None
+            and self.tp_size == 4
+            and batch_size == 1
+            and get_sp_world_size() == 1
+            and self.attn.backend
+            in (
+                AttentionBackendEnum.TORCH_SDPA,
+                AttentionBackendEnum.DYNAMIC_CUDNN_SDPA,
+            )
+            and not self.attn.causal
+        ):
+            if not use_fused_kv_pack:
+                packed_k = torch.cat((k_und, k), dim=1)
+                packed_v = torch.cat((v_und, v), dim=1)
+            return project_attention_rows(
+                self, q, packed_k, packed_v, hidden_states, output_plan
+            )
+        elif use_fused_kv_pack:
+            out = self.attn.forward(q, packed_k, packed_v)
+        else:
             # K/V = [UND prefix (replicated on SP ranks) | GEN suffix].
             # USPAttention applies the configured backend and SP collectives.
             out = self.attn.forward_with_replicated_kv_prefix(q, k_und, v_und, k, v)
@@ -2283,6 +2311,8 @@ class Cosmos3OmniTransformer(CachableDiT, LayerwiseOffloadableModuleMixin):
         # local shard and only gather the (much smaller) patch-space
         # output. With patch_latent_dim ~= hidden_size / 21 for cosmos3,
         # this cuts the post-loop SP collective bandwidth ~21x.
+        if plans and plans[0].attention.transform_shard is not None:
+            residual = gather_residual(residual, plans[0].attention.chunks)
         hidden_gen = hidden_gen + residual
         hidden_gen = self.norm_moe_gen(hidden_gen)
 

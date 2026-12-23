@@ -8,12 +8,15 @@ from unittest.mock import MagicMock, Mock, call
 import pytest
 import torch
 
+from sglang.multimodal_gen.runtime.distributed import cuda_topology
 from sglang.multimodal_gen.runtime.distributed.device_communicators import (
     tp_peer_partial,
 )
 from sglang.multimodal_gen.runtime.distributed.device_communicators.async_tp import (
     AsyncTp,
+    AsyncTp4,
     AsyncTpPlan,
+    _tp4_shard_ranks,
 )
 
 
@@ -31,7 +34,7 @@ def tp2(monkeypatch):
     layer = SimpleNamespace(
         tp_size=2,
         reduce_results=True,
-        tp_group=SimpleNamespace(device_group=comm.group),
+        tp_group=SimpleNamespace(world_size=2, device_group=comm.group),
     )
     x = torch.arange(44, dtype=torch.bfloat16).view(11, 4)
     # Loop back pushes as if the peer computed the same partials.
@@ -41,6 +44,42 @@ def tp2(monkeypatch):
     monkeypatch.setattr(torch.cuda, "current_stream", Mock(return_value=Mock()))
     monkeypatch.setattr(torch.cuda, "stream", MagicMock())
     return state, layer, x
+
+
+def test_async_tp_switches_groups_after_retiring_reads(tp2, monkeypatch):
+    state, layer, _ = tp2
+
+    def ready(comm, group):
+        comm.group = group.device_group
+        return True
+
+    monkeypatch.setattr(AsyncTp4, "ready", ready)
+    group = SimpleNamespace(world_size=4, device_group=object())
+    assert state.ready(group)
+    stream = state.compute_stream = Mock()
+    assert state.ready(group)
+    stream.synchronize.assert_not_called()
+    assert state.ready(SimpleNamespace(world_size=4, device_group=object()))
+    stream.synchronize.assert_called_once()
+    assert state.ready(layer.tp_group) and state.comm.world_size == 2
+
+
+@pytest.mark.parametrize(
+    "links, owners",
+    [
+        ([], (0, 2, 1, 3)),
+        ([(0, 3, "PIX"), (1, 2, "PXB"), (0, 2, "NODE"), (1, 3, "NODE")], (0, 2, 3, 1)),
+        # Two NODE links beat a fast link paired with SYS.
+        ([(0, 1, 18), (0, 2, "NODE"), (1, 3, "NODE")], (0, 1, 2, 3)),
+    ],
+)
+def test_tp4_pairs_in_group_order(monkeypatch, links, owners):
+    paths = [["SYS"] * 4 for _ in range(4)]
+    for i, j, path in links:
+        paths[i][j] = paths[j][i] = path
+    peers = [[i != j for j in range(4)] for i in range(4)]
+    monkeypatch.setattr(cuda_topology, "query_gpu_topology", lambda _: (paths, peers))
+    assert _tp4_shard_ranks([5, 2, 7, 0]) == owners
 
 
 @pytest.mark.parametrize("failure", ["slot", "writer"])

@@ -128,3 +128,12 @@ for _fn in (
         target=f"sglang.kernels.ops.communication.tlx:{_fn}",
     )
 del _fn
+
+for _fn in ("pair_reduce", "pair_reduce_scatter", "push_shard_to_peers"):
+    register_op(
+        f"communication.{_fn}",
+        KernelBackend.TRITON,
+        spec.CUDA_ONLY,
+        module="pair_reduce",
+    )
+del _fn

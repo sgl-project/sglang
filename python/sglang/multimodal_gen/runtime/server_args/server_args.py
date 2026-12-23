@@ -2732,9 +2732,10 @@ class ServerArgs(DisaggServerArgsMixin):
             default=ServerArgs.enable_async_tp,
             help=(
                 "Enable asynchronous tensor parallelism for Cosmos3 BF16 and "
-                "ModelOpt FP8 at TP size 2. Cosmos3 allows chunked projections "
-                "at high quality. At lossless quality, BF16 GEMMs (including "
-                "W8A16 steps) require --allow-bf16-reduced-precision-reduction false."
+                "ModelOpt FP8 at TP size 2 or 4. Both sizes support chunking "
+                "at high quality. At lossless quality, TP4 uses standard TP "
+                "and TP2 chunks BF16 GEMMs (including W8A16 steps) only with "
+                "--allow-bf16-reduced-precision-reduction false."
             ),
         )
         parser.add_argument(
@@ -4560,8 +4561,8 @@ class ServerArgs(DisaggServerArgsMixin):
         return self.component_direct_gpu_weight_loading.get(component_name, False)
 
     def _validate_parallelism(self):
-        if self.enable_async_tp and self.tp_size != 2:
-            raise ValueError("--enable-async-tp requires --tp-size 2")
+        if self.enable_async_tp and self.tp_size not in (2, 4):
+            raise ValueError("--enable-async-tp requires --tp-size 2 or 4")
 
         if self.enable_topology_aware_placement and (
             not current_platform.is_cuda()

@@ -173,9 +173,9 @@ class TestExplicitCliArgs(unittest.TestCase):
         self.assertIs(parser.parse_args([]).enable_async_tp, False)
         enabled = parser.parse_args(["--tp-size", "2", "--enable-async-tp"])
         self.assertIs(enabled.enable_async_tp, True)
-        enabled.tp_size = 4
+        enabled.tp_size = 3
         with self.assertRaisesRegex(
-            ValueError, "--enable-async-tp requires --tp-size 2"
+            ValueError, "--enable-async-tp requires --tp-size 2 or 4"
         ):
             ServerArgs._validate_parallelism(enabled)
 

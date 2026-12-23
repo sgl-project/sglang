@@ -81,7 +81,7 @@ def supports_projections(layer, controller, precision: str, group=None) -> bool:
     ):
         if (
             type(projection) is not expected
-            or projection.tp_size != 2
+            or projection.tp_size not in (2, 4)
             or (group is not None and projection.tp_group is not group)
             or projection.bias is not None
         ):
@@ -173,6 +173,7 @@ def plan_projections(
     eligible = (
         allowed
         and envs.SGLANG_DIFFUSION_TP_PEER_PARTIALS
+        and (group.world_size != 4 or width % 2 == 0)
         and hidden.dtype is torch.bfloat16
         and hidden.is_contiguous()
         and not torch.is_grad_enabled()
@@ -188,19 +189,70 @@ def plan_projections(
         return None
     if not ASYNC_TP.ready(group):
         return None
-    if precision == "w8a16":
+    if precision == "w8a16" and group.world_size == 2:
         # At M=10560, swapping these counts changes cuBLAS accumulation order.
         return [LayerPlan(AsyncTpPlan(5), AsyncTpPlan(4))] * len(layers)
 
-    # With a copy stream, later Gate/Up projections overlap the first Down copies.
-    chunks = 6 if ASYNC_TP.copy_stream is not None else 4
-    bands = _band_plan(hidden.numel() // width, chunks)
+    # TP4 uses four bands even when it has a copy stream.
+    chunks = 6 if group.world_size == 2 and ASYNC_TP.copy_stream is not None else 4
+    rows = hidden.numel() // width
+    bands = _band_plan(rows, chunks)
+    if (
+        group.world_size == 4
+        and precision == "w8a8"
+        and rows % (chunks * 4) == 0
+        and _shared_input_scales(layers, group)
+    ):
+        return _sharded_plans(layers, hidden.view(rows, width), bands)
     # Only the last down projection has no subsequent QKV consumer.
     final = AsyncTpPlan(bands.chunks)
     return [
         LayerPlan(bands, bands if i + 1 < len(layers) else final)
         for i in range(len(layers))
     ]
+
+
+def _shared_input_scales(layers, group) -> bool:
+    # A byte produced by one rank must mean the same thing on every rank.
+    # The first QKV has no upstream Down and quantizes its own input.
+    columns = [layer.mlp.gate_up_proj for layer in layers]
+    columns.extend(layer.cross_attention.to_qkv for layer in layers[1:])
+    scales = torch.stack([col.input_scale.reshape(()) for col in columns])
+    gathered = group.all_gather(scales).view(group.world_size, -1)
+    return torch.equal(gathered, scales.expand_as(gathered))
+
+
+def _sharded_plans(layers, residual, bands):
+    # The residual stays row-sharded through all decoder layers. Each owner
+    # runs the same add + RMSNorm and static quantization as the full path.
+    def plan(norm, column):
+        def transform(region, values):
+            normalized, _ = norm(values, residual[region])
+            return static_quant_fp8(normalized, column.input_scale)[0].view(torch.uint8)
+
+        return bands._replace(transform_shard=transform)
+
+    final = AsyncTpPlan(bands.chunks)
+    plans = []
+    for i, layer in enumerate(layers):
+        attention = plan(layer.post_attention_layernorm, layer.mlp.gate_up_proj)
+        if i + 1 < len(layers):
+            nxt = layers[i + 1]
+            down = plan(nxt.input_layernorm, nxt.cross_attention.to_qkv)
+        else:
+            down = final
+        plans.append(LayerPlan(attention, down))
+    return plans
+
+
+def gather_residual(residual, chunks):
+    """Restore each band's row order once before the final add."""
+    group = get_tp_group()
+    owners = ASYNC_TP.comm.shard_ranks
+    width = residual.shape[-1]
+    owned = residual.view(chunks, 4, -1, width)[:, owners.index(group.rank_in_group)]
+    full = group.all_gather(owned.contiguous()).view(4, chunks, -1, width)
+    return torch.stack([full[r] for r in owners], dim=1).reshape_as(residual)
 
 
 def _supports_fp8_out(layer) -> bool:
@@ -280,6 +332,30 @@ def _projector(layer, dtype):
     return write
 
 
+def _reduced(x: PartialSum | torch.Tensor) -> torch.Tensor:
+    # TP2 publishes both partials. TP4 publishes an already reduced band.
+    return x.reduce() if isinstance(x, PartialSum) else x
+
+
+def project_attention_rows(attn, q, k, v, residual, plan):
+    """Start each Out reduction while later queries still attend to all keys."""
+    project = _projector(attn.to_out, q.dtype)
+    heads = q.shape[2:]
+
+    def attend(rows, dst):
+        hidden = attn.attn.forward(rows.view(1, len(rows), *heads), k, v)
+        project(hidden.reshape(len(rows), -1).contiguous(), dst)
+
+    output = ASYNC_TP.submit(
+        attn.to_out, q.flatten(2), residual, write_rows=attend, plan=plan
+    )
+    if output is None:
+        raise RuntimeError("Cosmos3 lost its agreed Async TP group")
+    if isinstance(output, PendingPartials):
+        return output
+    return output.view_as(residual)
+
+
 def cosmos3_row_parallel(
     layer,
     hidden: torch.Tensor,
@@ -300,10 +376,23 @@ def cosmos3_row_parallel(
         return layer(hidden)[0]
     if isinstance(result, PendingPartials):
         return result
-    return result.reduce().view(like.shape)
+    return _reduced(result).view_as(like)
 
 
 # Column-parallel consumers
+
+
+def _column_projector(norm, column, rows):
+    project = _projector(column, rows.dtype)
+
+    def apply(region, parts, output):
+        if isinstance(parts, torch.Tensor) and parts.dtype is torch.uint8:
+            _write_fp8_rows(column, parts.view(torch.float8_e4m3fn), output)
+        else:
+            normalized, _ = norm(_reduced(parts), rows[region])
+            project(normalized, output)
+
+    return apply
 
 
 def project_ready_rows(pending: PendingPartials, norm, column, residual):
@@ -311,11 +400,10 @@ def project_ready_rows(pending: PendingPartials, norm, column, residual):
     rows = residual.view(-1, residual.shape[-1])
     n = column.output_size_per_partition
     output = residual.new_empty((rows.shape[0], n))
-    project = _projector(column, rows.dtype)
+    project = _column_projector(norm, column, rows)
 
-    def consume_rows(region: slice, parts: PartialSum) -> None:
-        normalized, _ = norm(parts.reduce(), rows[region])
-        project(normalized, output[region])
+    def consume_rows(region: slice, parts: PartialSum | torch.Tensor) -> None:
+        project(region, parts, output[region])
 
     pending.consume(consume_rows)
     return output.view(*residual.shape[:-1], n)
@@ -327,13 +415,16 @@ def project_mlp_rows(
     """Enqueue each Down projection before waiting for the next attention band."""
     rows = residual.view(-1, residual.shape[-1])
     column = mlp.gate_up_proj
-    gate_up_proj = _projector(column, rows.dtype)
+    gate_up_proj = _column_projector(norm, column, rows)
     down_proj = _projector(mlp.down_proj, rows.dtype)
 
-    def write_rows(region: slice, parts: PartialSum, dst: torch.Tensor) -> None:
-        normalized, _ = norm(parts.reduce(), rows[region])
-        gate_up = rows.new_empty((len(normalized), column.output_size_per_partition))
-        gate_up_proj(normalized, gate_up)
+    def write_rows(
+        region: slice, parts: PartialSum | torch.Tensor, dst: torch.Tensor
+    ) -> None:
+        gate_up = rows.new_empty(
+            (region.stop - region.start, column.output_size_per_partition)
+        )
+        gate_up_proj(region, parts, gate_up)
         down_proj(mlp.act_fn(gate_up), dst)
 
     result = pending.consume_into(
@@ -341,4 +432,4 @@ def project_mlp_rows(
     )
     if isinstance(result, PendingPartials):
         return result
-    return result.reduce().view(residual.shape)
+    return _reduced(result).view_as(residual)
