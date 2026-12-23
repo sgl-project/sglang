@@ -18,8 +18,8 @@
 #include <cstdint>
 #include <cstring>
 #include <optional>
-#include <type_traits>
 #include <sgl_kernel/dsa/legacy_radix_topk.cuh>
+#include <type_traits>
 
 namespace {
 

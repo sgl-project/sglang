@@ -113,9 +113,11 @@ template <size_t SMEM_SIZE>
 __device__ void
 radix_topk(const float* __restrict__ input, int32_t* __restrict__ output, uint32_t length, uint32_t topk) {
   static_assert(SMEM_SIZE % (2 * sizeof(int32_t)) == 0, "SMEM_SIZE must be a multiple of 8 bytes.");
-  ::sglang::device::legacy_radix_topk::
-      select<static_cast<int>(kBlockSize), static_cast<int>(kMaxTopK), static_cast<int>(SMEM_SIZE / (2 * sizeof(int32_t)))>(
-          input, output, 0, static_cast<int>(length), static_cast<int>(topk));
+  ::sglang::device::legacy_radix_topk::select<
+      static_cast<int>(kBlockSize),
+      static_cast<int>(kMaxTopK),
+      static_cast<int>(SMEM_SIZE / (2 * sizeof(int32_t)))>(
+      input, output, 0, static_cast<int>(length), static_cast<int>(topk));
   __syncthreads();
 }
 

@@ -1859,7 +1859,9 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         self.is_fp4_expert = self.quant_config.is_fp4_experts
         self.dequant_fp4_to_fp8 = self.quant_config.dequant_fp4_to_fp8
         self.use_triton_w4a16 = (
-            self.is_fp4_expert and not self.dequant_fp4_to_fp8 and _use_rdna_triton_w4a16
+            self.is_fp4_expert
+            and not self.dequant_fp4_to_fp8
+            and _use_rdna_triton_w4a16
         )
         self.with_bias = False
         # The MxFP4 wrapper methods borrow this instance for weight loading;

@@ -387,7 +387,9 @@ class TestHiCacheHostRegister(unittest.TestCase):
                     "hip_host_memory_is_gtt",
                     return_value=gtt_free is not None,
                 ),
-                mock.patch.object(rocm_budget, "_gtt_free_bytes", return_value=gtt_free),
+                mock.patch.object(
+                    rocm_budget, "_gtt_free_bytes", return_value=gtt_free
+                ),
                 mock.patch.object(base, "ranks_per_host", return_value=8),
                 mock.patch.object(
                     base, "available_host_memory_bytes", return_value=2048 * gib
@@ -413,6 +415,7 @@ class TestHiCacheHostRegister(unittest.TestCase):
         expected = (512 * gib - rocm_budget.ROCM_PINNED_RESERVE_BYTES * 8) // 8
         self.assertEqual(preflight(512 * gib // 4096).available_bytes, expected)
         self.assertEqual(preflight(0, gtt_free=512 * gib).available_bytes, expected)
+
 
 if __name__ == "__main__":
     unittest.main()
