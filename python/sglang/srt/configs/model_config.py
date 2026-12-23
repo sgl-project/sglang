@@ -39,6 +39,7 @@ from sglang.srt.configs.ernie55 import (
     to_dspark_draft_config,
     to_nextn_draft_config,
 )
+from sglang.srt.configs.glm_loop import GLM_LOOP_ARCHITECTURE, glm_loop_window_slots
 from sglang.srt.configs.inkling2 import INKLING2_ARCHS
 from sglang.srt.configs.linear_attn_model_registry import get_linear_attn_config
 from sglang.srt.configs.load_config import LoadFormat
@@ -249,6 +250,8 @@ _DSA_ARCHITECTURES = frozenset(
         "GlmMoeDsaForCausalLMNextN",
         "Glm5NextForConditionalGenerationNextN",
         "Glm5NextForConditionalGeneration",
+        "GlmLoopForConditionalGeneration",
+        "GlmLoopForConditionalGenerationNextN",
         "LongcatFlashForCausalLM",
         "LongcatFlashForCausalLMNextN",
         "Dots3NoteForCausalLM",
@@ -1547,6 +1550,14 @@ class ModelConfig:
             self.hf_text_config.num_nextn_predict_layers = 1
             self.hf_text_config.linear_attn_config = None
 
+        if (
+            is_draft_model
+            and self.hf_config.architectures[0] == "GlmLoopForConditionalGeneration"
+        ):
+            self.hf_config.architectures[0] = "GlmLoopForConditionalGenerationNextN"
+            self.hf_text_config.architectures = list(self.hf_config.architectures)
+            self.hf_text_config.num_nextn_predict_layers = 1
+
         if is_draft_model and self.hf_config.architectures[0] in [
             "GlmOcrForConditionalGeneration",
         ]:
@@ -1762,6 +1773,10 @@ class ModelConfig:
                         self.hf_text_config,
                     )
                 )
+            if GLM_LOOP_ARCHITECTURE in self.hf_config.architectures:
+                # The window a later cycle's current bank reads; the config
+                # names it loop_swa_window rather than sliding_window.
+                self.sliding_window_size = self.hf_text_config.loop_swa_window
 
         self.has_attention_sinks = self._detect_attention_sinks()
 
@@ -1927,6 +1942,8 @@ class ModelConfig:
             or "GlmMoeDsaForCausalLMNextN" in self.hf_config.architectures
             or "Glm5NextForConditionalGeneration" in self.hf_config.architectures
             or "Glm5NextForConditionalGenerationNextN" in self.hf_config.architectures
+            or "GlmLoopForConditionalGeneration" in self.hf_config.architectures
+            or "GlmLoopForConditionalGenerationNextN" in self.hf_config.architectures
             or "LongcatFlashForCausalLM" in self.hf_config.architectures
             or "LongcatFlashForCausalLMNextN" in self.hf_config.architectures
             or "HYV4ForCausalLM" in self.hf_config.architectures
@@ -3127,6 +3144,7 @@ multimodal_model_archs = [
     "Glm4vForConditionalGeneration",
     "Glm4vMoeForConditionalGeneration",
     "Glm5NextForConditionalGeneration",
+    "GlmLoopForConditionalGeneration",
     "GlmOcrForConditionalGeneration",
     "GlmAsrForConditionalGeneration",
     "GlmImageForConditionalGeneration",
@@ -3214,6 +3232,7 @@ piecewise_cuda_graph_disabled_model_archs = [
     "Ernie5_5_MoeForCausalLMDSpark",
     "Qwen3NextForCausalLM",
     "Glm5NextForConditionalGeneration",
+    "GlmLoopForConditionalGeneration",
     "BailingMoeV2_5ForCausalLM",
     "LLaDAModelLM",
 ]
@@ -3241,6 +3260,7 @@ multimodal_breakable_cuda_graph_supported_model_archs = [
     "Gemma4ForConditionalGeneration",
     "Gemma4UnifiedForConditionalGeneration",
     "Glm5NextForConditionalGeneration",
+    "GlmLoopForConditionalGeneration",
     "InternS2MobiusForConditionalGeneration",
     "PaddleOCRVLForConditionalGeneration",
     "Qwen3_5ForConditionalGeneration",
@@ -3493,6 +3513,9 @@ def _is_listed_hybrid_swa_model(
         ):
             return False
         return True
+    # The NextN draft architecture is not matched: its one slot is full attention.
+    if GLM_LOOP_ARCHITECTURE in model_architectures and hf_text_config is not None:
+        return glm_loop_window_slots(hf_text_config) is not None
     # Also recognize models that explicitly opt-in via their HF text config,
     # so custom hybrid-SWA architectures don't need to be added to the allowlist.
     if hf_text_config is not None and getattr(hf_text_config, "is_hybrid_swa", False):
@@ -3613,6 +3636,12 @@ def get_hybrid_layer_ids(
     elif "UnlimitedOCRForCausalLM" in model_architectures:
         swa_attention_layer_ids = list(range(num_hidden_layers))
         full_attention_layer_ids = []
+    elif GLM_LOOP_ARCHITECTURE in model_architectures:
+        window_slots = set(glm_loop_window_slots(hf_text_config))
+        swa_attention_layer_ids = sorted(window_slots)
+        full_attention_layer_ids = [
+            i for i in range(num_hidden_layers) if i not in window_slots
+        ]
     elif "MuseSparkForConditionalGeneration" in model_architectures:
         swa_attention_layer_ids = [
             i

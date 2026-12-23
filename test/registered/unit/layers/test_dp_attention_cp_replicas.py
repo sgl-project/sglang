@@ -70,10 +70,13 @@ class TestDpGatherCpReplicas(CustomTestCase):
                         torch.testing.assert_close(value, local_contribution)
                         return summed.clone()
 
-                    def reduce_scatter(output, value):
+                    def all_to_all_single(output, value):
                         calls.append("reduce_scatter")
-                        torch.testing.assert_close(value, local_contribution)
-                        output.copy_(summed.tensor_split(tp_size)[rank])
+                        torch.testing.assert_close(
+                            value.view_as(local_contribution), local_contribution
+                        )
+                        shard = local_contribution.tensor_split(tp_size)[rank]
+                        output.copy_(shard.repeat(tp_size, 1).reshape(-1))
 
                     def tp_gather(output, value):
                         calls.append("attn_tp_gather")
@@ -98,13 +101,18 @@ class TestDpGatherCpReplicas(CustomTestCase):
                         attn_cp_rank=cp,
                         attn_tp_size=attn_tp_size,
                         tp_group=SimpleNamespace(
-                            reduce_scatter_tensor=reduce_scatter, all_reduce=all_reduce
+                            world_size=tp_size,
+                            all_to_all_single=all_to_all_single,
+                            all_reduce=all_reduce,
                         ),
                         attn_tp_group=SimpleNamespace(all_gather_into_tensor=tp_gather),
                         attn_cp_group=SimpleNamespace(all_gather_into_tensor=cp_gather),
                     )
                     output = torch.empty_like(dp_rows)
                     with (
+                        dp_attention.envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.override(
+                            False
+                        ),
                         patch.object(
                             dp_attention, "get_parallel", return_value=parallel
                         ),
@@ -120,7 +128,8 @@ class TestDpGatherCpReplicas(CustomTestCase):
                     if rows % (cp_size * attn_tp_size):
                         self.assertEqual(calls, ["all_reduce"])
                     else:
-                        self.assertEqual(calls[0], "reduce_scatter")
+                        if rows > 0:
+                            self.assertEqual(calls[0], "reduce_scatter")
                         self.assertEqual(
                             calls.count("attn_cp_gather"), int(cp_size > 1)
                         )

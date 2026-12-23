@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <stdint.h>
 #include <string>
+#include <type_traits>
 
 namespace sglang {
 
@@ -372,11 +373,12 @@ template <
     bool PassThroughDeviceLocs,
     bool LateBoundHostBase,
     typename SeqLensT,
-    typename ReqPoolIndicesT>
+    typename ReqPoolIndicesT,
+    typename HostLocT = int64_t>
 __global__ void load_cache_to_device_buffer_kernel(
     const int32_t* __restrict__ top_k,
     int32_t* __restrict__ device_buffer_tokens,
-    const int64_t* __restrict__ host_cache_locs,
+    const HostLocT* __restrict__ host_cache_locs,
     const int32_t* __restrict__ device_buffer_locs,
     // [max_reqs, max_positions] pool slot per position, or < 0 once the pool has
     // given the position up. Read only when PassThroughDeviceLocs.
@@ -444,7 +446,7 @@ __global__ void load_cache_to_device_buffer_kernel(
   const int64_t buffer_offset = rid * buffer_stride_0;
   int32_t* req_device_buffer_tokens = device_buffer_tokens + buffer_offset;
   const int32_t* req_device_buffer_locs = device_buffer_locs + buffer_offset;
-  const int64_t* req_host_cache_locs = host_cache_locs + rid * host_stride;
+  const HostLocT* req_host_cache_locs = host_cache_locs + rid * host_stride;
   int16_t* req_lru_slots = lru_slots + rid * lru_slot_stride_0;
   const int32_t* req_device_locs = PassThroughDeviceLocs ? device_locs + rid * device_locs_stride : nullptr;
 
@@ -683,7 +685,7 @@ __global__ void load_cache_to_device_buffer_kernel(
       // Record the plan where the eviction is decided so it cannot disagree
       // with the copy phase; locs are layer-independent (lockstep buffers).
       if constexpr (RecordMissPlan) {
-        miss_src_out[bid * plan_stride + miss_offset] = req_host_cache_locs[my_token];
+        miss_src_out[bid * plan_stride + miss_offset] = static_cast<int64_t>(req_host_cache_locs[my_token]);
         miss_dst_out[bid * plan_stride + miss_offset] = req_device_buffer_locs[evict_slot];
       }
     }
@@ -738,7 +740,7 @@ __global__ void load_cache_to_device_buffer_kernel(
       const int32_t miss_token = s_top_k_tokens[miss_idx];
       const int16_t evict_slot = s_lru_slots_out[HOT_BUFFER_SIZE - 1 - miss_idx];
 
-      const int64_t src_loc = req_host_cache_locs[miss_token];
+      const int64_t src_loc = static_cast<int64_t>(req_host_cache_locs[miss_token]);
       const int64_t dst_loc = static_cast<int64_t>(req_device_buffer_locs[evict_slot]);
 
       copy_miss_item<IsMLA, IsDsv4Layout>(
@@ -766,7 +768,8 @@ template <
     bool RecordMissPlan,
     bool SkipIO,
     bool PassThroughDeviceLocs,
-    bool LateBoundHostBase>
+    bool LateBoundHostBase,
+    bool HostLocsIsInt32 = false>
 void load_cache_to_device_buffer(
     tvm::ffi::TensorView top_k,
     tvm::ffi::TensorView device_buffer_tokens,
@@ -819,6 +822,12 @@ void load_cache_to_device_buffer(
   const void* const host_cache_v_ptr =
       (IsMLA || host_cache_v.ndim() == 0) ? nullptr : runtime::get_device_accessible_ptr(host_cache_v);
 
+  using HostLocT = std::conditional_t<HostLocsIsInt32, int32_t, int64_t>;
+  const auto host_loc_dtype = host_cache_locs.dtype();
+  RuntimeCheck(
+      host_loc_dtype.code == kDLInt && host_loc_dtype.bits == (HostLocsIsInt32 ? 32 : 64),
+      "load_cache_to_device_buffer: host_cache_locs dtype mismatch");
+
   // Generic lambda: int32/int64 kernel variants are compiled for both
   // seq_lens and req_pool_indices; the correct combo is selected at runtime.
   auto launch = [&](auto kernel_fn, const auto* seq_lens_ptr, const auto* req_pool_indices_ptr) {
@@ -835,7 +844,7 @@ void load_cache_to_device_buffer(
         kernel_fn,
         static_cast<const int32_t*>(top_k.data_ptr()),
         static_cast<int32_t*>(device_buffer_tokens.data_ptr()),
-        static_cast<const int64_t*>(host_cache_locs.data_ptr()),
+        static_cast<const HostLocT*>(host_cache_locs.data_ptr()),
         static_cast<const int32_t*>(device_buffer_locs.data_ptr()),
         device_locs_ptr,
         device_locs_stride,
@@ -882,7 +891,8 @@ void load_cache_to_device_buffer(
             PassThroughDeviceLocs,
             LateBoundHostBase,
             int64_t,
-            int64_t>,
+            int64_t,
+            HostLocT>,
         static_cast<const int64_t*>(seq_lens.data_ptr()),
         static_cast<const int64_t*>(req_pool_indices.data_ptr()));
   } else if (seq_is_i64 && !rpi_is_i64) {
@@ -900,7 +910,8 @@ void load_cache_to_device_buffer(
             PassThroughDeviceLocs,
             LateBoundHostBase,
             int64_t,
-            int32_t>,
+            int32_t,
+            HostLocT>,
         static_cast<const int64_t*>(seq_lens.data_ptr()),
         static_cast<const int32_t*>(req_pool_indices.data_ptr()));
   } else if (!seq_is_i64 && rpi_is_i64) {
@@ -918,7 +929,8 @@ void load_cache_to_device_buffer(
             PassThroughDeviceLocs,
             LateBoundHostBase,
             int32_t,
-            int64_t>,
+            int64_t,
+            HostLocT>,
         static_cast<const int32_t*>(seq_lens.data_ptr()),
         static_cast<const int64_t*>(req_pool_indices.data_ptr()));
   } else {
@@ -936,7 +948,8 @@ void load_cache_to_device_buffer(
             PassThroughDeviceLocs,
             LateBoundHostBase,
             int32_t,
-            int32_t>,
+            int32_t,
+            HostLocT>,
         static_cast<const int32_t*>(seq_lens.data_ptr()),
         static_cast<const int32_t*>(req_pool_indices.data_ptr()));
   }

@@ -1,4 +1,5 @@
 import logging
+from contextlib import nullcontext
 from functools import lru_cache
 from typing import TYPE_CHECKING, Optional
 
@@ -25,6 +26,7 @@ from sglang.srt.runtime_context import (
     get_disagg,
     get_memory,
     get_parallel,
+    get_platform,
     process_model_config,
 )
 from sglang.srt.utils import get_bool_env_var, is_cuda, is_hip, is_musa, is_npu
@@ -296,15 +298,13 @@ def is_graph_dsa_split_op_surface(forward_batch: "ForwardBatch") -> bool:
 
 
 def can_dsa_prefill_cp_interleave(forward_batch: "ForwardBatch"):
-    if not forward_batch.forward_mode.is_context_parallel_extend():
-        return False
-    cp_size = get_parallel().attn_cp_size
-    seq_len = sum(forward_batch.extend_seq_lens_cpu)
+    from sglang.srt.layers.cp.base import get_cp_strategy
+
+    strategy = get_cp_strategy()
     return (
         is_dsa_prefill_cp_interleave()
-        and seq_len > 0
-        and seq_len >= cp_size
-        and cp_size > 1
+        and strategy is not None
+        and strategy.can_apply(0, forward_batch)
     )
 
 
@@ -674,23 +674,85 @@ def resolve_fp8_mqa_logits_fn():
 
 
 def use_bf16_indexer_logits() -> bool:
-    return envs.SGLANG_DSA_INDEXER_BF16_LOGITS.get() and is_cuda()
+    return (
+        envs.SGLANG_DSA_INDEXER_BF16_LOGITS.get()
+        and is_cuda()
+        and get_platform().is_sm100
+    )
 
 
-def fp8_mqa_logits_bf16(q_fp8, kv_fp8, weights, ks, ke):
+def _deep_gemm_supports_mx_mqa_logits() -> bool:
+    try:
+        import deep_gemm
+    except ImportError:
+        return False
+    return hasattr(deep_gemm, "fp8_fp4_mqa_logits") and hasattr(
+        deep_gemm, "get_mqa_logits_metadata"
+    )
+
+
+def _is_dcp_active() -> bool:
+    try:
+        return get_parallel().attn_dcp_size > 1
+    except (RuntimeError, ValueError):
+        return False
+
+
+def use_mx_indexer_logits() -> bool:
+    """Use DeepGEMM's MX MQA logits kernel on Blackwell (SM100/SM103) when DCP
+    is off and neither BF16 nor PyTorch MQA logits was explicitly requested."""
+    return (
+        is_cuda()
+        and get_platform().is_sm100
+        and not use_bf16_indexer_logits()
+        and not _use_torch_mqa_logits()
+        and not _is_dcp_active()
+        and _deep_gemm_supports_mx_mqa_logits()
+    )
+
+
+def fp8_mqa_logits_mx(q_fp8, kv_fp8, weights, ks, ke, *, alloc_ctx=None):
+    """fp8_fp4_mqa_logits on today's indexer inputs: fp8 Q (its scale is in `weights`) gets unit UE8M0 scales, and
+    the K cache's power-of-two fp32 scale becomes its exponent byte for all 32-dim groups.
+    """
+    import deep_gemm
+
+    k_fp8, k_scale = kv_fp8
+    e = (k_scale.view(torch.int32) >> 23) & 0xFF
+    k_sf = e | (e << 8) | (e << 16) | (e << 24)
+    q_sf = torch.full(
+        q_fp8.shape[:2], 0x7F7F7F7F, dtype=torch.int32, device=q_fp8.device
+    )
+    num_kv = k_fp8.shape[0]
+    schedule_meta = deep_gemm.get_mqa_logits_metadata(ks, ke, num_kv, q_fp8.shape[1])
+    with alloc_ctx if alloc_ctx is not None else nullcontext():
+        return deep_gemm.fp8_fp4_mqa_logits(
+            (q_fp8, q_sf),
+            (k_fp8, k_sf),
+            weights.to(torch.bfloat16),
+            ks,
+            ke,
+            num_kv,
+            schedule_meta,
+        )
+
+
+def fp8_mqa_logits_bf16(q_fp8, kv_fp8, weights, ks, ke, *, alloc_ctx=None):
     import deep_gemm
 
     schedule_meta = deep_gemm.get_mqa_logits_metadata_legacy(
         ks, ke, kv_fp8[0].shape[0], q_fp8.shape[1]
     )
-    return deep_gemm.fp8_fp4_mqa_logits_legacy(
-        q_fp8,
-        kv_fp8,
-        weights.to(torch.bfloat16),
-        ks,
-        ke,
-        False,
-        0,
-        torch.bfloat16,
-        schedule_meta,
-    )
+    weights_bf16 = weights.to(torch.bfloat16)
+    with alloc_ctx if alloc_ctx is not None else nullcontext():
+        return deep_gemm.fp8_fp4_mqa_logits_legacy(
+            q_fp8,
+            kv_fp8,
+            weights_bf16,
+            ks,
+            ke,
+            False,
+            0,
+            torch.bfloat16,
+            schedule_meta,
+        )

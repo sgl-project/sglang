@@ -2453,7 +2453,7 @@ class UpdateWeightsFromTensorReqInput(BaseReq, kw_only=True):
     """Internal IPC request for updating model weights from serialized tensors."""
 
     # Serialized named tensors, one per engine rank in world-rank order
-    # (tp_size * pp_rank + tp_rank), normalized to raw MultiprocessingSerializer
+    # (engine_world_rank), normalized to raw MultiprocessingSerializer
     # bytes before scheduler IPC. Python Engine callers construct this field
     # with bytes directly. FastAPI HTTP callers send base64 strings because JSON
     # has no bytes type; the Annotated Base64Bytes marker is used only by the

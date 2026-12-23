@@ -141,10 +141,17 @@ def get_shared_kv_shard_pool(
         return None
 
     allocator = kvc.token_to_kv_pool_allocator
+    full_allocator = getattr(allocator, "full_attn_allocator", None)
+    if isinstance(full_allocator, PageInterleavePoolAllocator):
+        allocator = full_allocator
     if not isinstance(allocator, PageInterleavePoolAllocator):
         return None
 
     pool = allocator.get_kvcache()
+    if hasattr(pool, "full_kv_pool") and not isinstance(
+        pool, page_interleave_pool.PageInterleaveKVPoolMixin
+    ):
+        pool = pool.full_kv_pool
     if not isinstance(pool, page_interleave_pool.PageInterleaveKVPoolMixin):
         raise ValueError("A sharded MTP draft requires the target's sharded KV pool.")
     if (

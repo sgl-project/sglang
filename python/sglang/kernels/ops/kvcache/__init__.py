@@ -52,6 +52,8 @@ __all__ = ["reshape_and_cache_flash"]
 # Other Triton kernels migrated into this group (from attention/mem_cache
 # triton_ops); registered for inventory. Import them from their modules.
 _TRITON_KERNELS = [
+    ("dsa_fp4", "store_dsa_fp4"),
+    ("dsa_fp4", "gather_dsa_fp4"),
     ("dsv41_window_layout", "build_window_layout"),
     ("shuffle_5d_cache", "launch_reshape_and_cache_shuffle_5d"),
     ("shuffle_5d_cache", "launch_gather_shuffle_5d_to_linear"),

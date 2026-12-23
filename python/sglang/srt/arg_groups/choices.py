@@ -208,6 +208,8 @@ MOE_RUNNER_BACKEND_CHOICES = [
     "flashinfer_trtllm",
     "experimental_sgl_trtllm",
     "flashinfer_trtllm_routed",
+    "flashinfer_trtllm_fp8_block_decode",
+    "flashinfer_trtllm_mxfp8_decode",
     "flashinfer_cutlass",
     "flashinfer_mxfp4",
     "flashinfer_cutedsl",
@@ -235,6 +237,7 @@ MXFP8_MOE_RUNNER_BACKEND_CHOICES = [
     "flashinfer_megamoe",
     "flashinfer_prims_ts",
     "flashinfer_trtllm",
+    "flashinfer_trtllm_mxfp8_decode",
     "flashinfer_trtllm_routed",
     "hpc_ops",
 ]

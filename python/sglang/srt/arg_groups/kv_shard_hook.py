@@ -183,7 +183,8 @@ def handle_kv_cache_sharding(server_args: Any, gpu_mem: Optional[float] = None) 
         # PP1 is checked once by the DSA backend gate below.
         if (
             cfg.speculative_algorithm != "EAGLE"
-            or model_config.hf_config.architectures[0] != "GlmMoeDsaForCausalLM"
+            or model_config.hf_config.architectures[0]
+            not in ("GlmMoeDsaForCausalLM", "GlmLoopForConditionalGeneration")
             or model_config.num_nextn_predict_layers != 1
             or cfg.speculative_eagle_topk != 1
             or cfg.enable_multi_layer_eagle

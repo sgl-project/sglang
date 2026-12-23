@@ -27,7 +27,7 @@ TILE_KEYS, MAX_SAMPLE_TILES, ALPHA = 256, 32, 4.0
 
 
 def sample_stride(span: int) -> int:
-    return 65 if span <= 524288 else 129 if span <= 1048576 else 257
+    return 67 if span <= 524288 else 131 if span <= 1048576 else 257
 
 
 def make_ragged(

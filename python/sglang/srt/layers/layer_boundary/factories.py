@@ -56,7 +56,10 @@ from sglang.srt.layers.layer_boundary.residual.add_norm import (
 from sglang.srt.layers.layer_boundary.row_transport import RowTransport
 from sglang.srt.layers.layer_boundary.stage import StageBoundary
 from sglang.srt.layers.moe import is_moe_input_scattered_across_dp_ranks
-from sglang.srt.layers.moe.utils import bound_moe_backends
+from sglang.srt.layers.moe.utils import (
+    bound_moe_backends,
+    stage_moe_input_scattered,
+)
 from sglang.srt.runtime_context import get_exec, get_parallel
 
 _use_ag_after_qlora = envs.SGLANG_USE_AG_AFTER_QLORA.get()
@@ -122,10 +125,12 @@ def _row_layouts(variant):
     return axes, attention, local, Layout.sharded_over(axis_sizes=axes)
 
 
-def _ffn_on_rank_rows(sparse, dense_tp_size) -> bool:
+def _ffn_on_rank_rows(sparse, dense_tp_size, moe_scattered=None) -> bool:
     """Whether an FFN computes on this rank's own rows (its attention-TP slice
     of them, or an unpadded batch's rows) rather than on the attention's."""
     if sparse:
+        if moe_scattered is not None:
+            return moe_scattered
         return is_moe_input_scattered_across_dp_ranks()
     if dense_tp_size is None:
         return is_dense_ffn_fully_dp()
@@ -1227,7 +1232,7 @@ def _note_origin(error: Exception, origin: str) -> None:
         add_note(f"while binding the stages appended at {origin}")
 
 
-def _handed_off(declaration):
+def _handed_off(declaration, moe_scattered=None):
     """A stage whose output crosses to another pipeline rank: an FFN leaves it
     on the attention's rows, which is what the handoff carries and the next
     rank's first stage reads, even where it would otherwise stay on this
@@ -1241,7 +1246,9 @@ def _handed_off(declaration):
         exit_rows=ExitRows.ATTENTION,
         writes_at_handoff=(
             declaration.row_transport is not None
-            or _ffn_on_rank_rows(declaration.sparse, declaration.dense_tp_size)
+            or _ffn_on_rank_rows(
+                declaration.sparse, declaration.dense_tp_size, moe_scattered
+            )
         ),
     )
 
@@ -1285,7 +1292,9 @@ def connect_layer_line(declarations, origins, *, previous, following, final_read
     line = _return_before_trailing_attention(line)
     if following is None:
         line[-1] = _ended(replace(line[-1], terminal=True), final_read)
-    producer = facts_of(_handed_off(previous))
+    producer = facts_of(
+        _handed_off(previous, moe_scattered=_previous_stage_moe_scattered())
+    )
     chained = []
     for declaration in line:
         chained.append(replace(declaration, previous=producer, prepared_from=None))
@@ -1331,6 +1340,14 @@ def connect_prepared_line(declarations, origins, *, source_incoming):
         _note_origin(error, origins[0])
         raise
     return _connect_line(chained, origins, before=source_declaration, arrivals=arrivals)
+
+
+def _previous_stage_moe_scattered():
+    """The producing pipeline stage's own answer when stages differ in expert groups."""
+    parallel = get_parallel()
+    if not parallel.pp_stage_ep_sizes or parallel.pp_rank == 0:
+        return None
+    return stage_moe_input_scattered(parallel.pp_rank - 1)
 
 
 def _bind_stack(appends, *, previous, following, final_read=None):

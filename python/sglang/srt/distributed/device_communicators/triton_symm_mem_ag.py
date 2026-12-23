@@ -455,7 +455,8 @@ class MultimemAllGatherer:
     first eager call, and uses the kernel only when the input fits its
     dtype/shape/alignment contract. Guards use TP-replicated quantities so all
     ranks pick the same path. ``skip_entry_sync=True`` drops the entry barrier;
-    only safe when a cross-rank sync sits between consecutive calls."""
+    only safe when a cross-rank sync sits between consecutive calls. Opting into
+    FP32 views requires consuming the result before the next call."""
 
     _UNINIT = object()
 
@@ -465,9 +466,11 @@ class MultimemAllGatherer:
         *,
         enabled: bool = True,
         skip_entry_sync: bool = False,
+        allow_fp32_views: bool = False,
     ):
         self._max_tokens = int(max_tokens)
         self._skip_entry_sync = skip_entry_sync
+        self._allow_fp32_views = allow_fp32_views
         # None => always NCCL; _UNINIT => build on first eager call.
         if not get_platform().is_cuda:
             # Multimem symmetric-memory all-gather is an NVLink/CUDA feature;
@@ -512,6 +515,15 @@ class MultimemAllGatherer:
                 self._state = None
 
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
+        if (
+            self._allow_fp32_views
+            and x.is_cuda
+            and x.dtype == torch.float32
+            and x.dim() == 2
+            and x.is_contiguous()
+        ):
+            # Each FP32 word travels as two unchanged 16-bit halves.
+            return self(x.view(torch.bfloat16)).view(torch.float32)
         state = self._state
         if state is self._UNINIT:
             state = self._build(x)

@@ -399,7 +399,76 @@ def check_server_args(server_args: Any):
     cfg = resolving_view(server_args)
 
     # Check parallel size constraints (offset joiners run per-cohort tp_size).
-    if not ep_offset_joiner_of(cfg):
+    if widths := getattr(cfg, "pp_stage_tp_sizes", None):
+        if (
+            any(w <= 0 for w in widths)
+            or len(widths) != cfg.pp_size
+            or sum(widths) % cfg.nnodes
+        ):
+            raise ValueError(
+                "--pp-stage-tp-sizes requires one positive width per stage and equal GPU counts per node"
+            )
+        # Prefill CP resolves --attn-cp-size to the first stage's width; the
+        # per-stage sizes of --pp-stage-cp-sizes replace it at launch.
+        sizes = (
+            cfg.dp_size,
+            cfg.attn_dp_size,
+            1 if cfg.pp_stage_cp_sizes else cfg.attn_cp_size,
+            cfg.dcp_size,
+            cfg.moe_dp_size,
+            # An all-to-all backend rewrites --ep-size to the TP size; the stage
+            # sizes of --pp-stage-ep-sizes replace it at launch.
+            1 if cfg.pp_stage_ep_sizes else cfg.ep_size,
+        )
+        if sizes != (1, 1, 1, 1, 1, 1):
+            raise ValueError(
+                "unequal-width pipeline stages require TP-only attention and MoE; "
+                f"got dp, attn_dp, attn_cp, dcp, moe_dp, ep = {sizes}"
+            )
+        # A PD prefill maps each stage to decode as its own TP group; a decode
+        # server would need the reverse mapping, which is not implemented.
+        if cfg.enable_unified_memory or cfg.disaggregation_mode == "decode":
+            raise ValueError(
+                "unequal-width pipeline stages support integrated serving and PD "
+                "prefill with static KV pools"
+            )
+        # PP does not relay draft_probs, which rejection sampling and block
+        # verification need at the verify step.
+        single_layer_eagle = (
+            bool(cfg.speculative_algorithm)
+            and cfg.speculative_algorithm.upper() == "EAGLE"
+            and not cfg.enable_multi_layer_eagle
+            and not cfg.speculative_use_rejection_sampling
+            and not cfg.speculative_use_block_verification
+        )
+        if cfg.disaggregation_mode == "null":
+            # Integrated serving verifies on the PP pipeline itself.
+            if cfg.speculative_algorithm and not (
+                single_layer_eagle and envs.SGLANG_ENABLE_PP_SPEC.get()
+            ):
+                raise ValueError(
+                    "unequal-width pipeline stages support EAGLE speculative "
+                    "decoding only when SGLANG_ENABLE_PP_SPEC=1 without "
+                    "--speculative-use-rejection-sampling or "
+                    "--speculative-use-block-verification"
+                )
+        elif cfg.speculative_algorithm and not single_layer_eagle:
+            # Only single-layer EAGLE has been validated on a PD prefill.
+            raise ValueError(
+                "unequal-width pipeline stages on a PD prefill support only "
+                "single-layer EAGLE, without --speculative-use-rejection-sampling "
+                "or --speculative-use-block-verification"
+            )
+        # TODO(yz-wqf): without loop CP, MegaMoE's local rows reach
+        # blend_cycle_output with the wrong count (64 vs 256 on 2/4/2).
+        if cfg.moe_a2a_backend == "megamoe" and not any(
+            size > 1 for size in cfg.pp_stage_cp_sizes or ()
+        ):
+            raise ValueError(
+                "unequal-width pipeline stages with MegaMoE require prefill CP on "
+                "the loop stage (e.g. --pp-stage-cp-sizes 1 4 1)"
+            )
+    elif not ep_offset_joiner_of(cfg):
         assert (cfg.tp_size * cfg.pp_size) % cfg.nnodes == 0, (
             "tp_size must be divisible by number of nodes"
         )

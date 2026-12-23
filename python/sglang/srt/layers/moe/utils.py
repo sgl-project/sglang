@@ -252,7 +252,18 @@ class _MoeRunnerBackendPredicates:
         return self.value in (
             MoeRunnerBackend.FLASHINFER_TRTLLM.value,
             MoeRunnerBackend.EXPERIMENTAL_SGL_TRTLLM.value,
+            MoeRunnerBackend.FLASHINFER_TRTLLM_FP8_BLOCK_DECODE.value,
+            MoeRunnerBackend.FLASHINFER_TRTLLM_MXFP8_DECODE.value,
         )
+
+    def is_flashinfer_trtllm_fp8_block_decode(self):
+        return self.value in (
+            MoeRunnerBackend.FLASHINFER_TRTLLM_FP8_BLOCK_DECODE.value,
+            MoeRunnerBackend.FLASHINFER_TRTLLM_MXFP8_DECODE.value,
+        )
+
+    def is_flashinfer_trtllm_mxfp8_decode(self):
+        return self.value == MoeRunnerBackend.FLASHINFER_TRTLLM_MXFP8_DECODE.value
 
     def is_experimental_sgl_trtllm(self):
         return self.value == MoeRunnerBackend.EXPERIMENTAL_SGL_TRTLLM.value
@@ -324,6 +335,8 @@ class MoeRunnerBackend(_MoeRunnerBackendPredicates, Enum):
     FLASHINFER_TRTLLM = "flashinfer_trtllm"
     EXPERIMENTAL_SGL_TRTLLM = "experimental_sgl_trtllm"
     FLASHINFER_TRTLLM_ROUTED = "flashinfer_trtllm_routed"
+    FLASHINFER_TRTLLM_FP8_BLOCK_DECODE = "flashinfer_trtllm_fp8_block_decode"
+    FLASHINFER_TRTLLM_MXFP8_DECODE = "flashinfer_trtllm_mxfp8_decode"
     FLASHINFER_CUTLASS = "flashinfer_cutlass"
     FLASHINFER_MXFP4 = "flashinfer_mxfp4"
     FLASHINFER_CUTEDSL = "flashinfer_cutedsl"
@@ -635,6 +648,9 @@ def initialize_moe_config():
     overlap = get_exec().overlap
     moe = get_flags().moe
     moe.a2a_backend = MoeA2ABackend(exec_moe.moe_a2a_backend)
+    if get_parallel().pp_stage_ep_sizes and get_parallel().moe_ep_size == 1:
+        # A pipeline stage without an expert group runs its MoE in tensor parallelism.
+        moe.a2a_backend = MoeA2ABackend.NONE
     moe.runner_backend = resolve_moe_runner_backend(exec_moe.moe_runner_backend)
     moe.runner_backend_explicit = bool(exec_moe._moe_runner_backend_explicitly_set)
     moe.deepep_mode = DeepEPMode(exec_moe.deepep_mode)
@@ -1088,6 +1104,21 @@ def should_use_flashinfer_cutlass_moe_fp4_allgather():
         # The current model's own method: a draft may be quantized differently.
         and get_model().quantization == "modelopt_fp4"
         and get_parallel().moe_ep_size == get_parallel().attn_dp_size
+    )
+
+
+def stage_moe_input_scattered(stage: int) -> bool:
+    """Whether pipeline stage `stage` routes its MoE on a rank-local token shard.
+
+    A stage reads its neighbour's answer from the neighbour's own expert group,
+    not from this process's a2a flag, which a stage without one forces off.
+    """
+    parallel = get_parallel()
+    sizes = parallel.pp_stage_ep_sizes
+    if not sizes:
+        return is_moe_input_scattered_across_dp_ranks()
+    return (
+        not MoeA2ABackend(get_exec().moe.moe_a2a_backend).is_none() and sizes[stage] > 1
     )
 
 

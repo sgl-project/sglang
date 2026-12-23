@@ -176,6 +176,14 @@ Dense-layer K/V and index K stay on GPU; sparse-layer K/V use host memory plus a
 - Set `device_buffer_size` to at least 2048 in `--hisparse-config`; `top_k` does not override the model's selection width.
 - PD retraction backup is not supported. Use `--num-reserved-decode-tokens` to reserve capacity for the expected output length.
 
+### DSA models with a sliding-window sub-pool
+
+When a DSA model keeps some layers in a sliding-window sub-pool, only the full-attention sub-pool uses HiSparse: those layers keep their full KV in host memory and a per-request GPU buffer, while the window layers stay wholly on GPU. Under PD disaggregation the full-attention KV goes directly to the decode host pool and the window rows to the GPU window sub-pool.
+
+- Keep the sliding-window sub-pool: `--disable-hybrid-swa-memory` is rejected with `--enable-hisparse`, since a HiSparse buffer holds only the selected rows, not a window.
+- `--enable-unified-memory` is not supported.
+- With the radix cache disabled, `--max-running-requests` sizes the window sub-pool for that many requests; set it to the concurrency you expect HiSparse to reach, which is usually far above the same server's concurrency without HiSparse.
+
 ### Kimi-K3.1
 
 Only the DSA layers use HiSparse; the KDA recurrent state stays on GPU and is transferred as usual.

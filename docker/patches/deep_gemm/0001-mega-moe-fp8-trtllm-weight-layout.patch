@@ -1,0 +1,452 @@
+Mega MoE: FP8xFP8 experts in the FlashInfer trtllm-gen MXFP8 layout, and in checkpoint order
+
+`row_shuffled` (alias `trtllm`) now also takes FP8xFP8 experts: the FlashInfer
+trtllm-gen MXFP8 MoE weights built from `[up; gate]` W13 (L1 per 16 pairs
+[u0 u2 .. u14, g0 g2 .. g14, u1 u3 .. u15, g1 g3 .. g15], L2 32-row shuffled,
+uint8 UE8M0 SFs in 128x4 atoms) are read in place. L1 loads plainly; the
+epilogue moves each lane group's channels (2r, 2r + 1) to the (r, r + 8) the
+FP8 store takes. L2 rows and SFs are unshuffled by the existing NVFP4
+descriptors.
+
+`gate_up_concat`: checkpoint (TRT-LLM DeepSeekFp8) `[gate; up]` L1 and plain L2
+FP8 weights with MegaMoE SFs; L1 goes through a 5-D TMA descriptor (K, 8 rows,
+gate/up half, 16-row group, expert) into the 8-row interleaved SMEM tile. Shared
+experts are supported in `gate_up_concat` as well (both MXFP8 per-32 and
+blockwise-128 recipes): the shared expert's `[gate; up]` L1 loads through the
+same 5-D TMA descriptor (one expert), and its L2 is plain.
+
+tests/test_mega_moe_inference.py --mma-type fp8xfp8 --weight-layout
+row_shuffled|gate_up_concat checks the output against gate_up_block8 bitwise
+(with --num-shared-experts 0 for row_shuffled, and 0 or >0 for gate_up_concat).
+
+Applies on sgl-project/DeepGEMM v0.3.0 (9e63a8d8dc).
+
+diff --git a/csrc/apis/mega_moe_inference.hpp b/csrc/apis/mega_moe_inference.hpp
+index 6a89ba7..e7b30c5 100644
+--- a/csrc/apis/mega_moe_inference.hpp
++++ b/csrc/apis/mega_moe_inference.hpp
+@@ -331,6 +331,7 @@ static void fp8_fp4_mega_moe(
+     const bool use_shuffled_weights = weight_layout == MegaMoEWeightLayout::RowShuffled;
+     const bool use_interleaved_weights = weight_layout == MegaMoEWeightLayout::GateUpInterleaved or
+                                          weight_layout == MegaMoEWeightLayout::UpGateBlock16;
++    const bool use_concat_weights = weight_layout == MegaMoEWeightLayout::GateUpConcat;
+
+     // Config checks; a broadcast `y` holds every rank's rows (rank-major) inside the symmetric buffer
+     const auto num_ranks_y = broadcast_y ? static_cast<int>(sym_buffer_ptrs.size()) : 1;
+@@ -358,7 +359,6 @@ static void fp8_fp4_mega_moe(
+                             " does not match `" + mma_type + "` (expected " +
+                             std::to_string(get_sf_gran_k(mma_kind)) + ", or 128 for blockwise-128 FP8 SFs)");
+     DG_HOST_ASSERT(not use_x_scales or mma_kind == MmaKind::NVFP4);
+-    DG_HOST_ASSERT(not use_shuffled_weights or mma_kind == MmaKind::NVFP4);
+     const auto activation_kind = parse_activation(activation);
+     const bool is_gated = is_gated_activation(activation_kind);
+     const bool is_relu2 = activation_kind == MegaMoEActivation::ReLU2;
+@@ -395,11 +395,18 @@ static void fp8_fp4_mega_moe(
+     DG_HOST_ASSERT(is_localized(l1_weights) == is_localized(l2_weights));
+     DG_HOST_ASSERT(not use_shuffled_weights or not is_localized(l1_weights));
+     DG_HOST_ASSERT(not use_interleaved_weights or not is_localized(l1_weights));
++    DG_HOST_ASSERT(not use_concat_weights or not is_localized(l1_weights));
+     const auto weight_dtype = l1_weights.scalar_type();
+     DG_HOST_ASSERT(weight_dtype == torch::kFloat8_e4m3fn or weight_dtype == kPackedFP4);
+     DG_HOST_ASSERT(activation_kind != MegaMoEActivation::PowLU3p5 or weight_dtype == kPackedFP4);
+     DG_HOST_ASSERT(not use_interleaved_weights or mma_kind == MmaKind::NVFP4 or
+                    (mma_kind == MmaKind::MXFP8FP4 and weight_dtype == torch::kFloat8_e4m3fn));
++    DG_HOST_ASSERT(not use_shuffled_weights or mma_kind == MmaKind::NVFP4 or
++                   (mma_kind == MmaKind::MXFP8FP4 and weight_dtype == torch::kFloat8_e4m3fn));
++    DG_HOST_ASSERT(not use_concat_weights or
++                   (mma_kind == MmaKind::MXFP8FP4 and weight_dtype == torch::kFloat8_e4m3fn));
++    const bool use_atom_sf = use_interleaved_weights or (use_shuffled_weights and mma_kind != MmaKind::NVFP4);
++    DG_HOST_ASSERT(not use_atom_sf or not blockwise_128);
+     DG_HOST_ASSERT(l2_weights.scalar_type() == weight_dtype);
+     DG_HOST_ASSERT(num_tokens <= num_max_tokens_per_rank);
+     DG_HOST_ASSERT(num_experts_per_rank == num_experts_per_rank_);
+@@ -414,7 +421,7 @@ static void fp8_fp4_mega_moe(
+     // TRT weights require matching dense TRT scales; descriptors encode their layout.
+     if (use_shuffled_weights or use_interleaved_weights)
+         DG_HOST_ASSERT(l1_weights_sf.is_contiguous() and l2_weights_sf.is_contiguous());
+-    if (use_interleaved_weights) {
++    if (use_atom_sf) {
+         // CUTLASS 128x4 atoms: one byte per (row, K group) over 128-row-padded rows
+         DG_HOST_ASSERT(l1_n_expected % 128 == 0 and hidden % 128 == 0);
+         DG_HOST_ASSERT(l1_weights_sf.nbytes() == int64_t(num_experts_per_rank) * l1_n_expected * (hidden / kGranK));
+@@ -613,7 +620,8 @@ static void bf16_mega_moe(
+     const auto num_tokens = static_cast<int>(y.size(0));
+     const auto weight_layout = parse_weight_layout(weight_layout_str);
+     DG_HOST_ASSERT(weight_layout != MegaMoEWeightLayout::GateUpInterleaved and
+-                   weight_layout != MegaMoEWeightLayout::UpGateBlock16);
++                   weight_layout != MegaMoEWeightLayout::UpGateBlock16 and
++                   weight_layout != MegaMoEWeightLayout::GateUpConcat);
+     const bool use_shuffled_weights = weight_layout == MegaMoEWeightLayout::RowShuffled;
+     DG_HOST_ASSERT(parse_activation(activation) == MegaMoEActivation::SwiGLU);
+     DG_HOST_ASSERT(shared_l1_weights_opt.has_value() == shared_l2_weights_opt.has_value());
+diff --git a/csrc/jit_kernels/heuristics/mega_moe.hpp b/csrc/jit_kernels/heuristics/mega_moe.hpp
+index 5590c75..db7b108 100644
+--- a/csrc/jit_kernels/heuristics/mega_moe.hpp
++++ b/csrc/jit_kernels/heuristics/mega_moe.hpp
+@@ -225,6 +225,8 @@ static MegaMoEWeightLayout parse_weight_layout(const std::string& weight_layout_
+         return MegaMoEWeightLayout::RowShuffled;
+     if (weight_layout_str == "gate_up_interleaved")
+         return MegaMoEWeightLayout::GateUpInterleaved;
++    if (weight_layout_str == "gate_up_concat")
++        return MegaMoEWeightLayout::GateUpConcat;
+     DG_HOST_ASSERT(weight_layout_str == "up_gate_block16");
+     return MegaMoEWeightLayout::UpGateBlock16;
+ }
+@@ -235,6 +237,7 @@ static std::string to_weight_layout_name(const MegaMoEWeightLayout& weight_layou
+         case MegaMoEWeightLayout::RowShuffled:          return "MegaMoEWeightLayout::RowShuffled";
+         case MegaMoEWeightLayout::GateUpInterleaved:    return "MegaMoEWeightLayout::GateUpInterleaved";
+         case MegaMoEWeightLayout::UpGateBlock16:        return "MegaMoEWeightLayout::UpGateBlock16";
++        case MegaMoEWeightLayout::GateUpConcat:         return "MegaMoEWeightLayout::GateUpConcat";
+     }
+     DG_HOST_UNREACHABLE("Unknown weight layout");
+ }
+diff --git a/csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe_inference.hpp b/csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe_inference.hpp
+index dc37bc7..0230a86 100644
+--- a/csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe_inference.hpp
++++ b/csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe_inference.hpp
+@@ -188,6 +188,7 @@ static void sm100_fp8_fp4_mega_moe(
+     const bool use_shuffled_weights = weight_layout == MegaMoEWeightLayout::RowShuffled;
+     const bool use_up_gate_block16 = weight_layout == MegaMoEWeightLayout::UpGateBlock16;
+     const bool use_interleaved_weights = weight_layout == MegaMoEWeightLayout::GateUpInterleaved or use_up_gate_block16;
++    const bool use_concat_weights = weight_layout == MegaMoEWeightLayout::GateUpConcat;
+     const auto num_ranks = static_cast<int>(sym_buffer_ptrs.size());
+     const auto num_experts = num_experts_per_rank * num_ranks;
+     const auto num_ring_tokens = static_cast<int>(l1_acts.size(0));
+@@ -210,7 +211,11 @@ static void sm100_fp8_fp4_mega_moe(
+         DG_HOST_ASSERT(config.block_n % 128 == 0 and config.block_k % (config.gran_k * 4) == 0);
+     }
+     if (use_shuffled_weights)
+-        DG_HOST_ASSERT(mma_kind == MmaKind::NVFP4);
++        DG_HOST_ASSERT(mma_kind == MmaKind::NVFP4 or
++                       (mma_kind == MmaKind::MXFP8FP4 and l1_weights.scalar_type() == torch::kFloat8_e4m3fn));
++    if (use_concat_weights)
++        DG_HOST_ASSERT(mma_kind == MmaKind::MXFP8FP4 and is_gated and
++                       config.block_n % 16 == 0 and not uses_packed_fp4_weights(config.mainloop));
+
+     // Make tensormap
+     const bool is_packed_fp4 = mma_kind == MmaKind::NVFP4 or mma_kind == MmaKind::MXFP4;
+@@ -239,8 +244,16 @@ static void sm100_fp8_fp4_mega_moe(
+                                                         config.sf_block_m, kGranK,
+                                                         1, 0, 0, false,
+                                                         sf_smem_outer_dim, static_cast<int>(l1_acts_sf.stride(-1)));
+-    // TRT L1 rows are addressed as one 2D `[E * N, K]` matrix; the rest use the localizable 4D layout
+-    const auto tensor_map_l1_weights = use_interleaved_weights ?
++    // TRT L1 rows are addressed as one 2D `[E * N, K]` matrix; the rest use the localizable 4D layout.
++    // `[gate; up]` rows load as (K, 8 rows, gate/up half, 16-row group, expert) into the 8-row interleaved SMEM tile
++    const auto tensor_map_l1_weights = use_concat_weights ?
++        make_tma_5d_desc(l1_weights,
++                         hidden, 8, 2, intermediate_hidden / 8, num_experts_per_rank,
++                         block_k_inner, 8, 2, config.load_block_n / 16, 1,
++                         l1_weights.stride(-2), intermediate_hidden * l1_weights.stride(-2),
++                         8 * l1_weights.stride(-2), l1_weights.stride(0),
++                         config.swizzle_weights_mode) :
++        use_interleaved_weights ?
+         make_interleaved_l1_tma_desc(l1_weights, weight_inner(hidden),
+                                      num_experts_per_rank * intermediate_hidden * 2,
+                                      config.load_block_n, is_packed_fp4, use_up_gate_block16) :
+@@ -317,7 +330,16 @@ static void sm100_fp8_fp4_mega_moe(
+         config.sf_block_m, kGranK,
+         1, 0, 0, false,
+         sf_smem_outer_dim, static_cast<int>(shared_l1_acts_sf.stride(-1))) : tensor_map_l1_acts_sf;
+-    const auto tensor_map_shared_l1_weights = num_shared_experts > 0 ?
++    // `gate_up_concat`: the shared expert's checkpoint `[gate; up]` L1 loads like a routed expert's (one expert)
++    const bool shared_concat = num_shared_experts > 0 and use_concat_weights;
++    const auto tensor_map_shared_l1_weights = shared_concat ?
++        make_tma_5d_desc(shared_l1_weights,
++                         hidden, 8, 2, shared_intermediate_hidden / 8, 1,
++                         block_k_inner, 8, 2, config.load_block_n / 16, 1,
++                         shared_l1_weights.stride(-2), shared_intermediate_hidden * shared_l1_weights.stride(-2),
++                         8 * shared_l1_weights.stride(-2), 2 * shared_intermediate_hidden * shared_l1_weights.stride(-2),
++                         config.swizzle_weights_mode) :
++        num_shared_experts > 0 ?
+         make_tma_weights_2d_desc(weight_tensor(shared_l1_weights), shared_block_k_inner, config.load_block_n, shared_weights_swizzle_mode) : tensor_map_l1_weights;
+     const auto tensor_map_shared_l1_weights_sf = num_shared_experts > 0 ? make_tma_sf_desc(
+         cute::UMMA::Major::MN, shared_l1_weights_sf,
+diff --git a/deep_gemm/include/deep_gemm/common/types.cuh b/deep_gemm/include/deep_gemm/common/types.cuh
+index 301c2a4..efad65f 100644
+--- a/deep_gemm/include/deep_gemm/common/types.cuh
++++ b/deep_gemm/include/deep_gemm/common/types.cuh
+@@ -38,13 +38,15 @@ enum class MegaMoEWeightLayout {
+     GateUpBlock8        = 0,
+     // TRT-LLM `shuffle_matrix_a` order. L1 per 16 pairs: [u0 u2 .. u14, g0 g2 .. g14, u1 u3 .. u15, g1 g3 .. g15].
+     // L2: in each 32-row group, row 8 * i1 + i2 holds row 4 * i2 + i1. BF16 weights are also K-blocked,
+-    // `[E, K / 64, N, 64]`. SFs in CUTLASS 128x4 atoms.
++    // `[E, K / 64, N, 64]`. SFs in CUTLASS 128x4 atoms. NVFP4, FP8xFP8 (FlashInfer trtllm-gen MXFP8) or BF16.
+     RowShuffled         = 1,
+     // L1 [g0 u0 g1 u1 ..], L2 rows plain, SFs in CUTLASS 128x4 atoms.
+     GateUpInterleaved   = 2,
+     // FlashInfer CuTe DSL swap-AB order. L1 per 16 pairs: [u0 .. u15, g0 .. g15]. L2 rows plain,
+     // SFs in CUTLASS 128x4 atoms.
+     UpGateBlock16       = 3,
++    // Checkpoint order: L1 [g0 .. g(I - 1), u0 .. u(I - 1)], L2 rows plain, SFs as `GateUpBlock8`; FP8xFP8 only.
++    GateUpConcat        = 4,
+ };
+
+ // SM10x architecture variants
+diff --git a/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe_inference.cuh b/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe_inference.cuh
+index ba0572f..7463586 100644
+--- a/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe_inference.cuh
++++ b/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe_inference.cuh
+@@ -273,6 +273,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+     constexpr bool kUseShuffledWeights = kWeightLayout == MegaMoEWeightLayout::RowShuffled;
+     constexpr bool kUseUpGateBlock16 = kWeightLayout == MegaMoEWeightLayout::UpGateBlock16;
+     constexpr bool kUseInterleavedWeights = kWeightLayout == MegaMoEWeightLayout::GateUpInterleaved or kUseUpGateBlock16;
++    constexpr bool kUseConcatWeights = kWeightLayout == MegaMoEWeightLayout::GateUpConcat;
+     constexpr bool kUseSitu = kActivation == MegaMoEActivation::SiTU;
+     constexpr bool kUsePowLU = kActivation == MegaMoEActivation::PowLU3p5;
+     constexpr bool kUseReLU2 = kActivation == MegaMoEActivation::ReLU2;
+@@ -304,8 +305,14 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+                       kActivationClamp == cute::numeric_limits<float>::infinity()),
+                      "ReLU2 requires MXFP8FP4 (gran_k=32), gate_up_block8 weights, no shared experts, and no clamp");
+     DG_STATIC_ASSERT(not kUseShuffledWeights or
+-                     (kMmaKind == MmaKind::NVFP4 and kNumSharedExperts == 0),
+-                     "TRT weight layout requires routed NVFP4 experts");
++                     (kNumSharedExperts == 0 and
++                      (kMmaKind == MmaKind::NVFP4 or (kMmaKind == MmaKind::MXFP8FP4 and
++                                                      cute::is_same_v<weight_dtype_t, cutlass::float_e4m3_t>))),
++                     "TRT weight layout requires routed NVFP4 or FP8xFP8 experts");
++    DG_STATIC_ASSERT(not kUseConcatWeights or
++                     (kMmaKind == MmaKind::MXFP8FP4 and kIsGated and
++                      cute::is_same_v<weight_dtype_t, cutlass::float_e4m3_t>),
++                     "Gate/up concatenated weight layout requires gated FP8xFP8 experts");
+     DG_STATIC_ASSERT(not kUseInterleavedWeights or
+                      (kNumSharedExperts == 0 and
+                       (kMmaKind == MmaKind::NVFP4 or (kMmaKind == MmaKind::MXFP8FP4 and
+@@ -1622,8 +1629,14 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+                             shared_storage.full_barriers[stage_idx].arrive(0u);
+                         }
+                     } else if (task_info.is_shared()) {
+-                        tma::copy_nd<BLOCK_K_BYTES, LOAD_BLOCK_N, kSwizzleBMode, shared_b_dtype_t, 4>(
+-                            tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], reinterpret_cast<shared_b_dtype_t*>(shared_storage.smem_b[stage_idx]), 2, k_idx, half_n_idx, half_idx, expert_idx);
++                        if (kUseConcatWeights and task_info.block_phase == sched::BlockPhase::SharedLinear1) {
++                            // `[gate; up]` rows, read like a routed expert's (the shared expert is expert 0 of its own tensor)
++                            tma::copy_nd<BLOCK_K_BYTES, LOAD_BLOCK_N, kSwizzleBMode, shared_b_dtype_t, 5>(
++                                tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], reinterpret_cast<shared_b_dtype_t*>(shared_storage.smem_b[stage_idx]), 2, k_idx, 0u, 0u, n_idx / 16, 0u);
++                        } else {
++                            tma::copy_nd<BLOCK_K_BYTES, LOAD_BLOCK_N, kSwizzleBMode, shared_b_dtype_t, 4>(
++                                tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], reinterpret_cast<shared_b_dtype_t*>(shared_storage.smem_b[stage_idx]), 2, k_idx, half_n_idx, half_idx, expert_idx);
++                        }
+                         if (load_sfb) {
+                             tma::copy<BLOCK_N, 1, 0>(
+                                 tensor_map_sfb_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_sfb[stage_idx], sfb_n_idx, sfb_k_idx, 2);
+@@ -1643,6 +1656,14 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+                                 tma::copy_nd<BLOCK_K, LOAD_BLOCK_N, kSwizzleK64Mode, cutlass::float_e2m1_t, 4, kWeightEvictNormal>(
+                                     tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], reinterpret_cast<cutlass::float_e2m1_t*>(shared_storage.smem_b[stage_idx]), 2, k_idx, half_n_idx, half_idx, expert_idx);
+                             }
++                        } else if (kUseConcatWeights and task_info.block_phase == sched::BlockPhase::Linear1) {
++                            if (reuse_weights_in_l2) {
++                                tma::copy_nd<BLOCK_K_BYTES, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t, 5, kWeightEvictLast>(
++                                    tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_b[stage_idx], 2, k_idx, 0u, 0u, n_idx / 16, expert_idx);
++                            } else {
++                                tma::copy_nd<BLOCK_K_BYTES, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t, 5, kWeightEvictNormal>(
++                                    tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_b[stage_idx], 2, k_idx, 0u, 0u, n_idx / 16, expert_idx);
++                            }
+                         } else if (reuse_weights_in_l2) {
+                             tma::copy_nd<BLOCK_K_BYTES, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t, 4, kWeightEvictLast>(
+                                 tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_b[stage_idx], 2, k_idx, half_n_idx, half_idx, expert_idx);
+@@ -2516,7 +2537,14 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+                                         static_cast<uint8_t>(packed >> (t * 8));
+                                 }
+                             } else {
+-                                const auto fp8x4_values = __nv_fp8x4_e4m3(make_float4(first.x, first.y, second.x, second.y));
++                                auto fp8x4_values = __nv_fp8x4_e4m3(make_float4(first.x, first.y, second.x, second.y));
++                                if constexpr (kUseShuffledWeights) {
++                                    // Row-shuffled L1: lane group `r` holds channels (2r, 2r + 1) of its warp, the store takes (r, r + 8)
++                                    const uint32_t src_lane = (lane_idx / 8) * 4 + lane_idx % 4;
++                                    const uint32_t lo = __shfl_sync(0xffffffff, fp8x4_values.__x, src_lane);
++                                    const uint32_t hi = __shfl_sync(0xffffffff, fp8x4_values.__x, src_lane + 16);
++                                    fp8x4_values.__x = __byte_perm(lo, hi, (lane_idx / 4) % 2 ? 0x7632 : 0x5410);
++                                }
+
+                                 // STSM
+                                 uint32_t row = lane_idx;
+diff --git a/deep_gemm/mega/__init__.py b/deep_gemm/mega/__init__.py
+index 7559860..c566479 100644
+--- a/deep_gemm/mega/__init__.py
++++ b/deep_gemm/mega/__init__.py
+@@ -292,21 +292,25 @@ _WEIGHT_LAYOUTS = {
+     'row_shuffled': 'row_shuffled', 'trtllm': 'row_shuffled',
+     'gate_up_interleaved': 'gate_up_interleaved',
+     'up_gate_block16': 'up_gate_block16',
++    'gate_up_concat': 'gate_up_concat',
+ }
+
+
+ def _validate_weight_layout(weight_layout, shared_l1_weights, shared_l2_weights) -> str:
+     # Row orders are spelled out on `MegaMoEWeightLayout` (`common/types.cuh`).
+     # `gate_up_block8`: `transform_weights_for_mega_moe` output; supports shared experts.
+-    # `row_shuffled`: TRT-LLM / FlashInfer `shuffle_matrix_a` order, CUTLASS 128x4-atom SFs; NVFP4 or BF16.
++    # `row_shuffled`: TRT-LLM / FlashInfer `shuffle_matrix_a` order, CUTLASS 128x4-atom SFs; NVFP4, FP8xFP8
++    # (FlashInfer trtllm-gen MXFP8 MoE weights, uint8 UE8M0 SFs) or BF16.
+     # `gate_up_interleaved`: L1 gate/up rows interleaved per row, unpacked `[E, N, K]` weights,
+     # CUTLASS 128x4-atom SFs (`[E][N / 128][K / (4 * gran_k)][128 words]`); NVFP4 or FP8xFP8.
+     # `up_gate_block16`: as `gate_up_interleaved`, with L1 rows in 16-row blocks of up then gate
+     # (FlashInfer CuTe DSL swap-AB MoE order); NVFP4 or FP8xFP8.
++    # `gate_up_concat`: checkpoint `[gate; up]` L1 and plain L2 weights, SFs as `gate_up_block8`; FP8xFP8 (supports shared experts).
+     if weight_layout not in _WEIGHT_LAYOUTS:
+         raise ValueError(f'Unsupported MegaMoE weight layout: {weight_layout!r}')
+     weight_layout = _WEIGHT_LAYOUTS[weight_layout]
+-    if weight_layout != 'gate_up_block8' and (shared_l1_weights is not None or shared_l2_weights is not None):
++    if weight_layout not in ('gate_up_block8', 'gate_up_concat') and \
++            (shared_l1_weights is not None or shared_l2_weights is not None):
+         raise ValueError(f'{weight_layout} weight layout does not support shared experts')
+     return weight_layout
+
+@@ -412,8 +416,10 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
+     _validate_global_num_tokens(global_num_tokens, sym_buffer.group.size(), sym_buffer.num_max_tokens_per_rank)
+     if activation == 'relu2' and weight_layout != 'gate_up_block8':
+         raise ValueError('ReLU2 requires gate_up_block8 weight layout')
+-    if weight_layout == 'row_shuffled' and sym_buffer.mma_type != 'nvfp4xnvfp4':
+-        raise ValueError('Row-shuffled (TRT-LLM) weights require NVFP4 MMA')
++    if weight_layout == 'row_shuffled' and sym_buffer.mma_type not in ('nvfp4xnvfp4', 'fp8xfp8'):
++        raise ValueError('Row-shuffled (TRT-LLM) weights require NVFP4 or FP8xFP8 MMA')
++    if weight_layout == 'gate_up_concat' and sym_buffer.mma_type != 'fp8xfp8':
++        raise ValueError('Gate/up concatenated weights require FP8xFP8 MMA')
+     if weight_layout in ('gate_up_interleaved', 'up_gate_block16') and sym_buffer.mma_type not in ('nvfp4xnvfp4', 'fp8xfp8'):
+         raise ValueError('Gate/up interleaved weights require NVFP4 or FP8xFP8 MMA')
+     if post_expert_norm_weight is not None and post_expert_norm_weight.dim() == 2:
+@@ -540,8 +546,8 @@ def bf16_mega_moe(y: torch.Tensor,
+                   post_expert_norm_eps: float = 1e-6,
+                   post_expert_norm_weight_first: bool = False):
+     weight_layout = _validate_weight_layout(weight_layout, shared_l1_weights, shared_l2_weights)
+-    if weight_layout in ('gate_up_interleaved', 'up_gate_block16'):
+-        raise ValueError('Gate/up interleaved weights require NVFP4 or FP8xFP8 MMA')
++    if weight_layout in ('gate_up_interleaved', 'up_gate_block16', 'gate_up_concat'):
++        raise ValueError(f'{weight_layout} weights require NVFP4 or FP8xFP8 MMA')
+     _validate_global_num_tokens(global_num_tokens, sym_buffer.group.size(), sym_buffer.num_max_tokens_per_rank)
+     _C.bf16_mega_moe(
+         y,
+diff --git a/tests/test_mega_moe_inference.py b/tests/test_mega_moe_inference.py
+index 9129e19..c9fc8de 100644
+--- a/tests/test_mega_moe_inference.py
++++ b/tests/test_mega_moe_inference.py
+@@ -16,6 +16,10 @@ from deep_gemm.testing import bench_kineto, calc_diff
+ def import_baseline():
+     # Load legacy implements from third-party
+     deep_ep, tilelang_ops, do_bench, is_legacy_loaded = None, None, None, False
++    # `ElasticBuffer` needs DeepEP v2 over NCCL GIN and throws past this guard without it.
++    if os.environ.get('DG_SKIP_LEGACY'):
++        dist_print('DG_SKIP_LEGACY set, skip baseline benchmarking', once_in_node=True)
++        return deep_ep, tilelang_ops, do_bench, is_legacy_loaded
+     # noinspection PyBroadException
+     try:
+         import deep_ep
+@@ -104,6 +108,21 @@ def _fp32_combine_reference(x: torch.Tensor, handle, shared: Optional[torch.Tens
+     return combined
+
+
++def _to_trtllm_mxfp8_layout(w: torch.Tensor, sf: torch.Tensor, is_l1: bool) -> Tuple[torch.Tensor, torch.Tensor]:
++    # FlashInfer trtllm-gen MXFP8 MoE weights from `[E, N, K]` FP8 (L1 `[gate; up]`) and per-32 power-of-two SFs:
++    # L1 rows `[u0 g0 u1 g1 ..]`, then row 4a + b of every 32 moves to 8b + a; SFs as UE8M0 bytes in 128x4 atoms
++    num_groups, n, k = w.shape
++    sf = (sf.contiguous().view(torch.int32) >> 23).to(torch.uint8)
++    rows = torch.arange(n, device=w.device)
++    if is_l1:
++        rows = rows.view(2, n // 2).flip(0).t().reshape(-1)
++    shuffle = torch.arange(32, device=w.device).view(8, 4).t().reshape(-1)
++    rows = rows.view(n // 32, 32)[:, shuffle].reshape(-1)
++    w, sf = w[:, rows].contiguous(), sf[:, rows]
++    sf = sf.view(num_groups, n // 128, 4, 32, k // 128, 4).permute(0, 1, 4, 3, 2, 5).contiguous()
++    return w, sf.view(torch.int32).view(num_groups, n, k // 128)
++
++
+ # TODO: skip the test for SM90
+ # noinspection PyUnboundLocalVariable,PyShadowingNames
+ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
+@@ -159,9 +178,12 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
+         w_sf = torch.empty((num_groups, n, k // 32), device='cuda', dtype=torch.float)
+         for i in range(num_groups):
+             w[i], w_sf[i] = per_token_cast_to_fp8(bf16_weights[i], use_ue8m0=True, gran_k=32)
++        raw_fp8_weights.append((w, w_sf))
+         w_sf = deep_gemm.transform_sf_into_required_layout(w_sf, n, k, (1, 32), num_groups)
+         return w, w_sf
+
++    raw_fp8_weights = []
++
+     def _cast_weights_to_fp8_blockwise(bf16_weights: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+         num_groups, n, k = bf16_weights.shape
+         w = torch.empty((num_groups, n, k), device='cuda', dtype=torch.float8_e4m3fn)
+@@ -174,6 +196,8 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
+     # Create inputs
+     # noinspection PyGlobalUndefined
+     def create_inputs():
++        global layout_l1_weights, layout_l2_weights, layout_shared_l1_weights, layout_shared_l2_weights
++        raw_fp8_weights.clear()
+         global x, shared_x, shared_l1_x_sf, topk_idx, topk_weights, l1_weights, l2_weights
+         global transformed_l1_weights, transformed_l2_weights, rms_weights
+         global shared_l1_weights, shared_l2_weights, transformed_shared_l1_weights, transformed_shared_l2_weights
+@@ -240,6 +264,21 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
+         else:
+             transformed_shared_l1_weights = transformed_shared_l2_weights = None
+
++        if args.weight_layout == 'row_shuffled':
++            assert gran_k == 32 and num_shared_experts == 0, 'row_shuffled FP8xFP8 test requires gran_k=32 and num_shared_experts=0'
++            (l1_w, l1_sf), (l2_w, l2_sf) = raw_fp8_weights
++            layout_l1_weights = _to_trtllm_mxfp8_layout(l1_w, l1_sf, True)
++            layout_l2_weights = _to_trtllm_mxfp8_layout(l2_w, l2_sf, False)
++            layout_shared_l1_weights = layout_shared_l2_weights = None
++        elif args.weight_layout == 'gate_up_concat':
++            layout_l1_weights = (l1_weights[0], transformed_l1_weights[1])
++            layout_l2_weights = transformed_l2_weights
++            if num_shared_experts > 0:
++                layout_shared_l1_weights = (shared_l1_weights[0], transformed_shared_l1_weights[1])
++                layout_shared_l2_weights = transformed_shared_l2_weights
++            else:
++                layout_shared_l1_weights = layout_shared_l2_weights = None
++
+         if args.use_localization:
+             def localize(transformed):
+                 if isinstance(transformed, tuple):
+@@ -282,6 +321,14 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
+                 shared_l1_weights=transformed_shared_l1_weights,
+                 shared_l2_weights=transformed_shared_l2_weights
+             )
++        if args.weight_layout != 'gate_up_block8':
++            kernel_kwargs.update(l1_weights=layout_l1_weights, l2_weights=layout_l2_weights,
++                                 weight_layout=args.weight_layout)
++            if num_shared_experts > 0 and not no_shared[0]:
++                kernel_kwargs.update(
++                    shared_l1_weights=layout_shared_l1_weights,
++                    shared_l2_weights=layout_shared_l2_weights
++                )
+         (deep_gemm.bf16_mega_moe if is_bf16xbf16 else deep_gemm.fp8_fp4_mega_moe)(**kernel_kwargs)
+         return y, cumulative_local_expert_recv_stats_fused
+
+@@ -290,6 +337,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
+     dist_print(f' > Output: {args.output_dtype}, RMSNorm: {bool(args.rms_norm)}, eps: {args.rms_eps}', once_in_node=True)
+     dist_print(f' > SF K granularity: {gran_k}', once_in_node=True)
+     dist_print(f' > Localized weights: {args.use_localization}', once_in_node=True)
++    dist_print(f' > Weight layout: {args.weight_layout}', once_in_node=True)
+     dist_print(f' > Tokens: {num_tokens}/{num_max_tokens_per_rank}', once_in_node=True)
+     dist_print(f' > Hidden: {hidden}', once_in_node=True)
+     dist_print(f' > Intermediate: {intermediate_hidden}', once_in_node=True)
+@@ -432,6 +480,19 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
+     else:
+         create_inputs()
+
++    if args.weight_layout != 'gate_up_block8':
++        layout = args.weight_layout
++        for i in range(num_correctness_tests):
++            if i > 0:
++                create_inputs()
++            y_layout, stats_layout = (t.clone() for t in run_fused())
++            args.weight_layout = 'gate_up_block8'
++            y_ref, stats_ref = run_fused()
++            args.weight_layout = layout
++            assert torch.equal(stats_layout, stats_ref)
++            assert torch.equal(y_layout, y_ref), f'calc_diff={calc_diff(y_layout, y_ref)}'
++        dist_print(f' > {layout} output equals gate_up_block8 bitwise ({num_correctness_tests} inputs)', once_in_node=True)
++
+     if gran_k == 128 and num_shared_experts > 0:
+         def shared_ref() -> torch.Tensor:
+             # FP32 shared expert with the kernel's quantization: 1x128 inputs, 128x128 weights, the L1 output rounded
+@@ -570,6 +631,9 @@ if __name__ == '__main__':
+     parser.add_argument('--gran-k', type=int, default=32, choices=(32, 128),
+                         help='SF K granularity: 32 (MX) or 128 (blockwise-128 FP8, `fp8xfp8` only)')
+     parser.add_argument('--use-localization', action='store_true', help='Localize the weights into the locality domains (requires MLOPart)')
++    parser.add_argument('--weight-layout', type=str, default='gate_up_block8',
++                        choices=('gate_up_block8', 'row_shuffled', 'gate_up_concat'),
++                        help='fp8xfp8: also run this layout and check it against gate_up_block8 bitwise (row_shuffled requires gran_k=32 and num_shared_experts=0)')
+     parser.add_argument('--rms-norm', action='store_true', help='Enable fused post-combine RMSNorm (FP8/FP4 only)')
+     parser.add_argument('--rms-eps', type=float, default=1e-6, help='RMSNorm epsilon')
+     parser.add_argument('--output-dtype', type=str, default='bf16', choices=('bf16', 'fp32'), help='Output tensor dtype')

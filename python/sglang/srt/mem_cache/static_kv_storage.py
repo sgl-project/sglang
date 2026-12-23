@@ -568,8 +568,9 @@ class StaticKVStorage:
         # KV sharding; only the page-interleaved pool frees by it.
         if sub_pool == _WINDOW:
             self._allocator.free_swa_segment(ids, start_pos=0)
-        elif rotation_base is not None and isinstance(
-            self._allocator, PageInterleavePoolAllocator
+        elif (
+            rotation_base is not None
+            and page_interleave_shard_size(self._allocator) > 1
         ):
             self._allocator.free_segment(ids, start_pos=0, rotation_base=rotation_base)
         else:
@@ -578,8 +579,9 @@ class StaticKVStorage:
     def free_token_rows(
         self, ids: torch.Tensor, *, rotation_base: Optional[int] = None
     ) -> None:
-        if rotation_base is not None and isinstance(
-            self._allocator, PageInterleavePoolAllocator
+        if (
+            rotation_base is not None
+            and page_interleave_shard_size(self._allocator) > 1
         ):
             self._allocator.free_segment(ids, start_pos=0, rotation_base=rotation_base)
         else:
@@ -1067,6 +1069,20 @@ def _static_state_entries(
             )
         )
 
+    def add_dsa_index_state(dsa_pool) -> None:
+        """``dsa_pool``'s index cache and kpool tail, the draft's appended."""
+        pools = [dsa_pool]
+        if isinstance(draft_token_to_kv_pool, DSATokenToKVPool):
+            pools.append(draft_token_to_kv_pool)
+        index_infos = [pool.get_state_buf_infos() for pool in pools]
+        tail_infos = [pool.get_compress_tail_buf_infos() for pool in pools]
+        add(StateType.DSA, *(sum(parts, []) for parts in zip(*index_infos)))
+        tail_ptrs, tail_lens, tail_item_lens = (
+            sum(parts, []) for parts in zip(*tail_infos)
+        )
+        if tail_ptrs:
+            add(StateType.DSA_TAIL, tail_ptrs, tail_lens, tail_item_lens)
+
     if registers_plain_block_scales(token_to_kv_pool):
         # Block scales travel with the quantized payload they describe
         # (MXFP8 and the per-token FP4 recipes).
@@ -1144,6 +1160,10 @@ def _static_state_entries(
                 ):
                     if isinstance(pool, MHATokenToKVPoolMXFP8):
                         add(state_type, *pool.get_kv_scale_buf_infos())
+                # The index cache stays with the full-attention sub-pool; the
+                # window state above carries no indexer rows.
+                if isinstance(token_to_kv_pool.full_kv_pool, DSATokenToKVPool):
+                    add_dsa_index_state(token_to_kv_pool.full_kv_pool)
             # unified_kv: the SWA ring lives in the unified buffers (no separate
             # swa_kv_pool) and is addressed per-row, so ship it as SWA_RING.
             if getattr(token_to_kv_pool, "_unified_kv", False) and hasattr(
@@ -1313,29 +1333,7 @@ def _static_state_entries(
                 add, token_to_kv_pool, draft_token_to_kv_pool, total_kv_layers
             )
         elif isinstance(token_to_kv_pool, DSATokenToKVPool):
-            tail_ptrs, tail_lens, tail_item_lens = (
-                token_to_kv_pool.get_compress_tail_buf_infos()
-            )
-            if draft_token_to_kv_pool is not None and isinstance(
-                draft_token_to_kv_pool, DSATokenToKVPool
-            ):
-                (
-                    draft_data_ptrs,
-                    draft_data_lens,
-                    draft_item_lens,
-                ) = draft_token_to_kv_pool.get_state_buf_infos()
-                data_ptrs = data_ptrs + draft_data_ptrs
-                data_lens = data_lens + draft_data_lens
-                item_lens = item_lens + draft_item_lens
-                draft_tail_ptrs, draft_tail_lens, draft_tail_item_lens = (
-                    draft_token_to_kv_pool.get_compress_tail_buf_infos()
-                )
-                tail_ptrs = tail_ptrs + draft_tail_ptrs
-                tail_lens = tail_lens + draft_tail_lens
-                tail_item_lens = tail_item_lens + draft_tail_item_lens
-            add(StateType.DSA, data_ptrs, data_lens, item_lens)
-            if tail_ptrs:
-                add(StateType.DSA_TAIL, tail_ptrs, tail_lens, tail_item_lens)
+            add_dsa_index_state(token_to_kv_pool)
 
     if is_npu() and _is_dsv4_npu(token_to_kv_pool):
         # Register unconditionally: under layer split a rank may own no

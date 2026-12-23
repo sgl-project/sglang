@@ -71,6 +71,7 @@ from sglang.srt.layers.cp.bcg.bcg import (
     PrefillCPBCGInput,
     execute_prefill_cp_bcg,
     filter_prefill_cp_bcg_capture_num_tokens,
+    pp_neighbor_uses_global_rows,
 )
 from sglang.srt.layers.cp.utils import (
     is_cp_active,
@@ -275,6 +276,13 @@ def _resolve_transformer_layer_model(model: torch.nn.Module) -> torch.nn.Module:
             break
         seen.add(obj_id)
         layer_model = layer_model.model
+
+    # A DeepSeek-style MTP draft (DeepseekModelNextN) holds its single block as
+    # ``decoder``; its forward is the transformer body the graph captures.
+    if not hasattr(layer_model, "layers") and hasattr(
+        getattr(layer_model, "decoder", None), "self_attn"
+    ):
+        return layer_model
 
     if not hasattr(layer_model, "layers"):
         raise RuntimeError(
@@ -804,7 +812,9 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
 
         server_args = model_runner.server_args
         self.enable_cp_bcg_capture = (
-            self._is_breakable_backend and supports_prefill_cp_bcg(server_args)
+            self._is_breakable_backend
+            and get_parallel().attn_cp_size > 1
+            and supports_prefill_cp_bcg(server_args)
         )
         if self.enable_cp_bcg_capture:
             self.capture_num_tokens = filter_prefill_cp_bcg_capture_num_tokens(
@@ -1030,8 +1040,11 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
 
     def _pp_proxy_rows(self, num_tokens: int) -> int:
         """Rows of the stage-to-stage proxy for a global token bucket: CP
-        pipeline stages exchange CP-local rows (see execute_prefill_cp_bcg)."""
-        if getattr(self, "enable_cp_bcg_capture", False):
+        pipeline stages exchange CP-local rows when the previous stage also
+        runs CP, and global rows when it runs without CP."""
+        if getattr(self, "enable_cp_bcg_capture", False) and not (
+            pp_neighbor_uses_global_rows(-1)
+        ):
             local_tokens = self.prefill_cp_bcg_input.bucket_local_tokens.get(num_tokens)
             if local_tokens is not None:
                 return local_tokens
@@ -2659,15 +2672,29 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         buffers = self.buffers.pp_proxy_tensors
         if pp_proxy_tensors is None or buffers is None:
             return
-        captured_rows = self.prefill_cp_bcg_input.bucket_local_tokens[static_num_tokens]
+        captured_rows = (
+            static_num_tokens
+            if pp_neighbor_uses_global_rows(-1)
+            else self.prefill_cp_bcg_input.bucket_local_tokens[static_num_tokens]
+        )
         for name, buffer in buffers.items():
             received = pp_proxy_tensors.tensors.get(name)
             received_rows = 0 if received is None else int(received.shape[0])
             if received_rows < captured_rows:
                 buffer[received_rows:captured_rows].zero_()
 
-    def _fill_input_embeds_slot(self, args, layer_kwargs, static_num_tokens: int):
+    def _fill_input_embeds_slot(
+        self,
+        args,
+        layer_kwargs,
+        static_num_tokens: int,
+        raw_num_tokens: int,
+        forward_batch: Optional[ForwardBatch] = None,
+    ):
         """A text-only batch would otherwise replay the captured input_embeds."""
+        slot = self.buffer_registry.get_slot("input_embeds").slice_for(
+            1, static_num_tokens
+        )
         ie_idx = self._input_embeds_arg_idx
         ie = layer_kwargs.get("input_embeds")
         if ie is None:
@@ -2679,16 +2706,59 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             if input_ids is None and len(args) > 0:
                 input_ids = args[0]
             embed = getattr(self.model_runner.model, "get_input_embeddings", None)
+            mm_embeds = (
+                getattr(forward_batch, "mm_input_embeds", None)
+                if getattr(self.model_runner, "is_draft_worker", False)
+                else None
+            )
+            if mm_embeds is not None:
+                mm_embeds = mm_embeds[:raw_num_tokens]
+                slot[: mm_embeds.shape[0]].copy_(mm_embeds)
+                if (
+                    forward_batch.forward_mode.is_extend()
+                    and forward_batch.contains_mm_inputs()
+                    and not forward_batch.forward_mode.is_draft_extend_v2()
+                ):
+                    assert input_ids is not None and embed is not None, (
+                        "prefill CUDA graph replay needs input_embeds for the static "
+                        "slot, and the model exposes no get_input_embeddings()"
+                    )
+                    embed_tokens = embed()
+                    last_indices = (
+                        forward_batch.extend_start_loc
+                        + forward_batch.extend_seq_lens
+                        - 1
+                    ).long()
+                    tail_ids = input_ids[last_indices]
+                    vocab = getattr(embed_tokens, "num_embeddings", None)
+                    if vocab is not None:
+                        tail_ids = tail_ids.masked_fill(
+                            (tail_ids < 0) | (tail_ids >= vocab), 0
+                        )
+                    slot[last_indices] = embed_tokens(tail_ids).to(slot.dtype)
+                if mm_embeds.shape[0] < static_num_tokens:
+                    slot[mm_embeds.shape[0] :].zero_()
+                return
             assert input_ids is not None and embed is not None, (
                 "prefill CUDA graph replay needs input_embeds for the static "
                 "slot, and the model exposes no get_input_embeddings()"
             )
-            ie = embed()(input_ids)
-        slot_slice = self.buffer_registry.get_slot("input_embeds").slice_for(
-            1, static_num_tokens
-        )[: ie.shape[0]]
+            # BCG replays on the static batch, whose input_ids are padded to the
+            # bucket (and, under DP attention, to the shared MAX_LEN bucket).
+            # Pad rows are not token ids: an EAGLE draft-extend batch builds
+            # its input_ids with empty_like, so they can hold stale memory.
+            # Their outputs are discarded; map them to id 0 before the lookup.
+            embed_tokens = embed()
+            ids = input_ids[:raw_num_tokens]
+            vocab = getattr(embed_tokens, "num_embeddings", None)
+            if vocab is not None:
+                ids = ids.masked_fill((ids < 0) | (ids >= vocab), 0)
+            ie = embed_tokens(ids)
+        slot_slice = slot[: ie.shape[0]]
         if slot_slice.data_ptr() != ie.data_ptr():
             slot_slice.copy_(ie)
+        if ie.shape[0] < static_num_tokens:
+            slot[ie.shape[0] :].zero_()
 
     def _pack_qwen_bcg_hc_output(self, output):
         if self._qwen_bcg_hc_sidechannel:
@@ -2735,7 +2805,13 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 self.model_runner.pp_group.is_first_rank
                 and self.buffer_registry.has_slot("input_embeds")
             ):
-                self._fill_input_embeds_slot(args, layer_kwargs, static_num_tokens)
+                self._fill_input_embeds_slot(
+                    args,
+                    layer_kwargs,
+                    static_num_tokens,
+                    raw_num_tokens,
+                    forward_batch=forward_batch,
+                )
             if self.buffer_registry.has_slot("input_deepstack_embeds"):
                 _refresh_deepstack_replay_slot(
                     slot=self.buffer_registry.get_slot(

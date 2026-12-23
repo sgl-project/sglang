@@ -165,6 +165,7 @@ class TestMlpSyncPadUnpad(CustomTestCase):
         batch = SimpleNamespace(
             global_num_tokens=[2, 0, 3],
             global_num_tokens_for_logprob=[2, 0, 3],
+            dp_all_num_tokens=[2, 0, 3],
             can_run_decode_cuda_graph=True,
             can_run_dp_draft_cuda_graph=False,
             dp_spec_prefill_coordination_applied=False,
@@ -216,11 +217,15 @@ class TestMlpSyncPadUnpad(CustomTestCase):
             runner.disable_padding = False
             runner.captured_req_width = 1
             runner.max_bs = 8
+            runner.capture_bs = [1, 2, 4, 8]
+            runner.require_uniform_dp_decode_graph = False
+            runner.ep_fp8_block_max_tokens = None
 
         forward_batch = SimpleNamespace(
             spec_info=SimpleNamespace(num_tokens_per_req=1),
             batch_size=1,
             seq_lens=torch.ones(1),
+            dp_all_num_tokens_cpu=[1],
             can_run_decode_cuda_graph=True,
             can_run_dp_draft_cuda_graph=False,
         )
@@ -691,6 +696,7 @@ class TestLazyMlpSyncGpuTransfers(CustomTestCase):
         return SimpleNamespace(
             global_num_tokens=global_num_tokens,
             global_num_tokens_for_logprob=global_num_tokens_for_logprob,
+            dp_all_num_tokens=global_num_tokens,
             draft_global_num_tokens=draft_global_num_tokens,
             draft_global_num_tokens_for_logprob=draft_global_num_tokens_for_logprob,
             dp_spec_prefill_coordination_applied=coordination_applied,

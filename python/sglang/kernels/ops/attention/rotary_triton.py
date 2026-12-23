@@ -124,14 +124,21 @@ def native_bf16_rope(
 def _triton_mrope_forward_fused(
     q_ptr,
     k_ptr,
+    q_out_ptr,
+    k_out_ptr,
     cos_sin_cache_ptr,
     positions_ptr,
     q_stride,
     k_stride,
+    q_head_stride,
+    k_head_stride,
+    q_out_stride,
+    k_out_stride,
+    q_out_head_stride,
+    k_out_head_stride,
     positions_stride,
     n_qh: tl.constexpr,
     n_kh: tl.constexpr,
-    hd: tl.constexpr,
     rd: tl.constexpr,
     pad_n_qh: tl.constexpr,
     pad_n_kh: tl.constexpr,
@@ -147,6 +154,8 @@ def _triton_mrope_forward_fused(
     pid = tl.program_id(0)
     q_ptr = q_ptr + pid * q_stride
     k_ptr = k_ptr + pid * k_stride
+    q_out_ptr = q_out_ptr + pid * q_out_stride
+    k_out_ptr = k_out_ptr + pid * k_out_stride
     half_rd = rd // 2
     t = tl.load(positions_ptr + 0 * positions_stride + pid)
     h = tl.load(positions_ptr + 1 * positions_stride + pid)
@@ -182,9 +191,14 @@ def _triton_mrope_forward_fused(
     w_sin_row = tl.load(w_sin + cos_offsets, mask=w_mask, other=0)
     cos_row = t_cos_row + h_cos_row + w_cos_row
     sin_row = t_sin_row + h_sin_row + w_sin_row
+    q_heads = tl.arange(0, pad_n_qh)[:, None]
+    k_heads = tl.arange(0, pad_n_kh)[:, None]
     if is_neox_style:
-        fhq = tl.arange(0, pad_n_qh)[:, None] * hd + tl.arange(0, pad_hd // 2)[None, :]
-        fhk = tl.arange(0, pad_n_kh)[:, None] * hd + tl.arange(0, pad_hd // 2)[None, :]
+        lanes = tl.arange(0, pad_hd // 2)[None, :]
+        fhq = q_heads * q_head_stride + lanes
+        fhk = k_heads * k_head_stride + lanes
+        out_fhq = q_heads * q_out_head_stride + lanes
+        out_fhk = k_heads * k_out_head_stride + lanes
         fqm = (tl.arange(0, pad_n_qh)[:, None] < n_qh) & (
             tl.arange(0, pad_hd // 2)[None, :] < rd // 2
         )
@@ -193,17 +207,17 @@ def _triton_mrope_forward_fused(
         )
         q1 = tl.load(q_ptr + fhq, mask=fqm, other=0).to(sin_row.dtype)
         k1 = tl.load(k_ptr + fhk, mask=fkm, other=0).to(sin_row.dtype)
-        shq = fhq + (rd // 2)
-        shk = fhk + (rd // 2)
-        q2 = tl.load(q_ptr + shq, mask=fqm, other=0).to(sin_row.dtype)
-        k2 = tl.load(k_ptr + shk, mask=fkm, other=0).to(sin_row.dtype)
-        tl.store(q_ptr + fhq, q1 * cos_row - q2 * sin_row, mask=fqm)
-        tl.store(q_ptr + shq, q2 * cos_row + q1 * sin_row, mask=fqm)
-        tl.store(k_ptr + fhk, k1 * cos_row - k2 * sin_row, mask=fkm)
-        tl.store(k_ptr + shk, k2 * cos_row + k1 * sin_row, mask=fkm)
+        q2 = tl.load(q_ptr + fhq + (rd // 2), mask=fqm, other=0).to(sin_row.dtype)
+        k2 = tl.load(k_ptr + fhk + (rd // 2), mask=fkm, other=0).to(sin_row.dtype)
+        tl.store(q_out_ptr + out_fhq, q1 * cos_row - q2 * sin_row, mask=fqm)
+        tl.store(q_out_ptr + out_fhq + (rd // 2), q2 * cos_row + q1 * sin_row, mask=fqm)
+        tl.store(k_out_ptr + out_fhk, k1 * cos_row - k2 * sin_row, mask=fkm)
+        tl.store(k_out_ptr + out_fhk + (rd // 2), k2 * cos_row + k1 * sin_row, mask=fkm)
     else:
-        bq = tl.arange(0, pad_n_qh)[:, None] * hd
-        bk = tl.arange(0, pad_n_kh)[:, None] * hd
+        bq = q_heads * q_head_stride
+        bk = k_heads * k_head_stride
+        out_bq = q_heads * q_out_head_stride
+        out_bk = k_heads * k_out_head_stride
         ei = 2 * tl.arange(0, pad_hd // 2)[None, :]
         oi = ei + 1
         im = tl.arange(0, pad_hd // 2)[None, :] < (rd // 2)
@@ -213,10 +227,63 @@ def _triton_mrope_forward_fused(
         qo = tl.load(q_ptr + bq + oi, mask=qm, other=0).to(sin_row.dtype)
         ke = tl.load(k_ptr + bk + ei, mask=km, other=0).to(sin_row.dtype)
         ko = tl.load(k_ptr + bk + oi, mask=km, other=0).to(sin_row.dtype)
-        tl.store(q_ptr + bq + ei, qe * cos_row - qo * sin_row, mask=qm)
-        tl.store(q_ptr + bq + oi, qo * cos_row + qe * sin_row, mask=qm)
-        tl.store(k_ptr + bk + ei, ke * cos_row - ko * sin_row, mask=km)
-        tl.store(k_ptr + bk + oi, ko * cos_row + ke * sin_row, mask=km)
+        tl.store(q_out_ptr + out_bq + ei, qe * cos_row - qo * sin_row, mask=qm)
+        tl.store(q_out_ptr + out_bq + oi, qo * cos_row + qe * sin_row, mask=qm)
+        tl.store(k_out_ptr + out_bk + ei, ke * cos_row - ko * sin_row, mask=km)
+        tl.store(k_out_ptr + out_bk + oi, ko * cos_row + ke * sin_row, mask=km)
+
+
+def _launch_mrope(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    q_out: torch.Tensor,
+    k_out: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    positions: torch.Tensor,
+    mrope_section: List[int],
+    rotary_dim: int,
+    mrope_interleaved: bool,
+    mrope_interleaved_glm: bool,
+    is_neox_style: bool,
+    axis_map: torch.Tensor,
+) -> None:
+    """Rotate ``[tokens, heads, head_size]`` q and k into q_out and k_out.
+
+    Any row and head strides work; the last stride must be 1. The output may
+    alias the input, which rotates in place.
+    """
+    num_tokens, n_qh, head_size = q.shape
+    n_kh = k.shape[1]
+    _triton_mrope_forward_fused[(num_tokens,)](
+        q,
+        k,
+        q_out,
+        k_out,
+        cos_sin_cache,
+        positions,
+        q.stride(0),
+        k.stride(0),
+        q.stride(1),
+        k.stride(1),
+        q_out.stride(0),
+        k_out.stride(0),
+        q_out.stride(1),
+        k_out.stride(1),
+        positions.stride(0),
+        n_qh,
+        n_kh,
+        rotary_dim,
+        triton.next_power_of_2(n_qh),
+        triton.next_power_of_2(n_kh),
+        triton.next_power_of_2(head_size),
+        mrope_section[0],
+        mrope_section[1],
+        mrope_section[2],
+        mrope_interleaved,
+        mrope_interleaved_glm,
+        is_neox_style,
+        axis_map,
+    )
 
 
 def triton_mrope_fused(
@@ -232,31 +299,61 @@ def triton_mrope_fused(
     is_neox_style: bool,
     axis_map: torch.Tensor,
 ) -> None:
-    num_tokens, n_q_dim = q.shape
-    n_k_dim = k.shape[1]
-    n_qh = n_q_dim // head_size
-    n_kh = n_k_dim // head_size
-    pad_n_qh = triton.next_power_of_2(n_qh)
-    pad_n_kh = triton.next_power_of_2(n_kh)
-    pad_hd = triton.next_power_of_2(head_size)
-    _triton_mrope_forward_fused[(num_tokens,)](
+    """Rotate ``[tokens, heads * head_size]`` q and k in place."""
+    q = q.unflatten(1, (q.shape[1] // head_size, head_size))
+    k = k.unflatten(1, (k.shape[1] // head_size, head_size))
+    _launch_mrope(
+        q,
+        k,
         q,
         k,
         cos_sin_cache,
         positions,
-        q.stride(0),
-        k.stride(0),
-        positions.stride(0),
-        n_qh,
-        n_kh,
-        head_size,
+        mrope_section,
         rotary_dim,
-        pad_n_qh,
-        pad_n_kh,
-        pad_hd,
-        mrope_section[0],
-        mrope_section[1],
-        mrope_section[2],
+        mrope_interleaved,
+        mrope_interleaved_glm,
+        is_neox_style,
+        axis_map,
+    )
+
+
+def triton_mrope_fused_into(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    q_out: torch.Tensor,
+    k_out: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    positions: torch.Tensor,
+    mrope_section: List[int],
+    rotary_dim: int,
+    mrope_interleaved: bool,
+    mrope_interleaved_glm: bool,
+    is_neox_style: bool,
+    axis_map: torch.Tensor,
+) -> None:
+    """Rotate ``[tokens, heads, head_size]`` q and k into q_out and k_out.
+
+    The four tensors may have any row and head strides with a unit last stride,
+    e.g. MLA's q_pe slice of q_b_proj's output and the rope slice of a
+    head-padded query; the arithmetic is that of :func:`triton_mrope_fused`.
+    """
+    if q.shape != q_out.shape or k.shape != k_out.shape:
+        raise ValueError(
+            f"MRoPE output shapes {tuple(q_out.shape)}, {tuple(k_out.shape)} "
+            f"differ from the inputs' {tuple(q.shape)}, {tuple(k.shape)}"
+        )
+    if {t.stride(-1) for t in (q, k, q_out, k_out)} != {1}:
+        raise ValueError("MRoPE tensors need a unit last-dimension stride")
+    _launch_mrope(
+        q,
+        k,
+        q_out,
+        k_out,
+        cos_sin_cache,
+        positions,
+        mrope_section,
+        rotary_dim,
         mrope_interleaved,
         mrope_interleaved_glm,
         is_neox_style,

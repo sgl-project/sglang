@@ -176,6 +176,7 @@ class MockIndexerMetadata(BaseIndexerMetadata):
         ke_offset: Optional[torch.Tensor] = None,
         batch_idx_list: Optional[torch.Tensor] = None,
         topk_indices_offset_override: Optional[torch.Tensor] = None,
+        row_slice: Optional[slice] = None,
     ) -> torch.Tensor:
         """
         Perform topk selection on the logits.
@@ -1556,6 +1557,85 @@ class TestDSAIndexer(CustomTestCase):
                     topk,
                 )
 
+    def test_packed_paged_extend_pcp8_long_context_parity(self):
+        import sgl_kernel
+
+        topk, page_size = 2048, 64
+        i32 = dict(dtype=torch.int32, device=self.device)
+        # Smallest, typical, and 1M boundary with PCP8-strided causal lengths.
+        for ctx_len in (32_768, 262_144, 524_288, 1_048_576):
+            with self.subTest(ctx_len=ctx_len):
+                num_pages = ctx_len // page_size
+                real_page_table = (
+                    torch.randperm(num_pages * 2, device=self.device)[:num_pages]
+                    .to(torch.int32)
+                    .unsqueeze(0)
+                )
+                pos = torch.arange(ctx_len, **i32)
+                page_table_1 = (
+                    real_page_table[0, pos // page_size] * page_size + pos % page_size
+                ).unsqueeze(0)
+                # Interleave PCP8 rank-3 style causal rows near the context end plus boundary < topk.
+                row_lengths = torch.tensor(
+                    [1024, ctx_len - 21, ctx_len - 13, ctx_len - 5], **i32
+                )
+                num_rows = row_lengths.shape[0]
+                row_starts = torch.zeros(num_rows, **i32)
+                row_batch = torch.zeros(num_rows, **i32)
+                row_stride = -(-ctx_len // 256) * 256
+                scores = self._make_tie_free_logits(num_rows, row_stride)[:, :ctx_len]
+                clipped = torch.clamp(row_lengths, max=topk)
+                cu_q = torch.tensor([0, num_rows], **i32)
+                cu_k = torch.tensor([0, ctx_len], **i32)
+                metadata = DSAIndexerMetadata(
+                    attn_metadata=DSAMetadata(
+                        page_size=page_size,
+                        cache_seqlens_int32=torch.tensor([ctx_len], **i32),
+                        max_seq_len_q=num_rows,
+                        max_seq_len_k=ctx_len,
+                        cu_seqlens_q=cu_q,
+                        cu_seqlens_k=cu_k,
+                        page_table_1=page_table_1,
+                        real_page_table=real_page_table,
+                        dsa_cache_seqlens_int32=clipped,
+                        dsa_cu_seqlens_q=torch.arange(num_rows + 1, **i32),
+                        dsa_cu_seqlens_k=torch.nn.functional.pad(
+                            torch.cumsum(clipped, 0, dtype=torch.int32), (1, 0)
+                        ),
+                        dsa_extend_seq_lens_list=[num_rows],
+                        dsa_seqlens_expanded=row_lengths,
+                        token_to_batch_idx=row_batch,
+                        prefill_cp_sharded=True,
+                    ),
+                    topk_transform_method=TopkTransformMethod.PAGED,
+                    topk_backend=DSATopKBackend.SGL_KERNEL,
+                )
+                chunk_kw = dict(
+                    cu_seqlens_q=torch.ones(num_rows, **i32),
+                    ke_offset=row_lengths,
+                    batch_idx_list=row_batch,
+                )
+                with (
+                    envs.SGLANG_DSA_FUSE_TOPK.override(True),
+                    envs.SGLANG_OPT_USE_TOPK_V2.override(True),
+                    patch(
+                        "sglang.srt.layers.attention.dsa.dsa_topk_backend."
+                        "_topk_transform_v2_packed",
+                        wraps=_topk_transform_v2_packed,
+                    ) as packed,
+                    patch(
+                        "sgl_kernel.fast_topk_transform_fused",
+                        wraps=sgl_kernel.fast_topk_transform_fused,
+                    ) as legacy,
+                ):
+                    out = metadata.topk_transform(
+                        scores.clone(), topk, ks=row_starts, **chunk_kw
+                    )
+                self.assertEqual((packed.call_count, legacy.call_count), (1, 0))
+                self._assert_paged_topk_exact(
+                    out, scores, row_starts, row_lengths, row_batch, page_table_1, topk
+                )
+
     def test_topk_v2_respects_topk_backend(self):
         seq_lens = torch.tensor([2048, 4096], dtype=torch.int32, device=self.device)
         expected_plan = torch.empty(3, dtype=torch.int32, device=self.device)
@@ -1669,6 +1749,117 @@ class TestDSAIndexer(CustomTestCase):
                 expected_blocks = (seq_len + 63) // 64
                 self.assertEqual(page_table.shape[0], batch_size)
                 self.assertGreaterEqual(page_table.shape[1], expected_blocks)
+
+    def test_mqa_logits_scratch_pool_reuse_fp32_bf16_and_graph_safety(self):
+        import deep_gemm
+
+        from sglang.srt.layers.attention.dsa.utils import fp8_mqa_logits_bf16
+        from sglang.srt.layers.attention.mqa_logits_utils import (
+            MQA_LOGITS_BF16_BYTES_PER_ELEM,
+            MQA_LOGITS_BYTES_PER_ELEM,
+            mqa_logits_alloc_bytes,
+            mqa_logits_scratch_pool_ctx,
+            reset_mqa_logits_scratch_pools,
+        )
+
+        reset_mqa_logits_scratch_pools()
+        device = torch.device(self.device)
+        dev_idx = device.index or 0
+        cap = 64 * (1 << 20)
+        min_bytes = 1 << 20
+        try:
+            q = torch.randn((128, 32, 128), device=device, dtype=torch.bfloat16).to(
+                torch.float8_e4m3fn
+            )
+            w = torch.randn((128, 32), device=device, dtype=torch.float32)
+            k = torch.randn((16384, 128), device=device, dtype=torch.bfloat16).to(
+                torch.float8_e4m3fn
+            )
+            k_sf = torch.ones((16384,), device=device, dtype=torch.float32)
+            ks = torch.zeros((128,), dtype=torch.int32, device=device)
+            ke = torch.full((128,), 16384, dtype=torch.int32, device=device)
+
+            # Warm pool once, then verify zero segment frees across fp32/bf16 & shapes.
+            alloc_fp32 = mqa_logits_alloc_bytes(
+                num_rows=128, num_cols=16384, elem_bytes=MQA_LOGITS_BYTES_PER_ELEM
+            )
+            with mqa_logits_scratch_pool_ctx(
+                dev_idx, alloc_bytes=alloc_fp32, cap_bytes=cap, min_bytes=min_bytes
+            ):
+                ref_fp32 = deep_gemm.fp8_mqa_logits(
+                    q, (k, k_sf), w, ks, ke, clean_logits=False
+                )
+            ref_fp32_default = deep_gemm.fp8_mqa_logits(
+                q, (k, k_sf), w, ks, ke, clean_logits=False
+            )
+            self.assertTrue(torch.equal(ref_fp32, ref_fp32_default))
+            del ref_fp32, ref_fp32_default
+
+            torch.cuda.synchronize(device)
+            st0 = torch.cuda.memory_stats(device)
+            for rows in (128, 64, 37, 128):
+                alloc_b = mqa_logits_alloc_bytes(
+                    num_rows=rows, num_cols=16384, elem_bytes=MQA_LOGITS_BYTES_PER_ELEM
+                )
+                with mqa_logits_scratch_pool_ctx(
+                    dev_idx, alloc_bytes=alloc_b, cap_bytes=cap, min_bytes=min_bytes
+                ):
+                    out = deep_gemm.fp8_mqa_logits(
+                        q[:rows],
+                        (k, k_sf),
+                        w[:rows],
+                        ks[:rows],
+                        ke[:rows],
+                        clean_logits=False,
+                    )
+                del out
+
+                alloc_bf16 = mqa_logits_alloc_bytes(
+                    num_rows=rows,
+                    num_cols=16384,
+                    elem_bytes=MQA_LOGITS_BF16_BYTES_PER_ELEM,
+                )
+                ctx = mqa_logits_scratch_pool_ctx(
+                    dev_idx, alloc_bytes=alloc_bf16, cap_bytes=cap, min_bytes=min_bytes
+                )
+                out_bf16 = fp8_mqa_logits_bf16(
+                    q[:rows], (k, k_sf), w[:rows], ks[:rows], ke[:rows], alloc_ctx=ctx
+                )
+                ref_bf16 = fp8_mqa_logits_bf16(
+                    q[:rows], (k, k_sf), w[:rows], ks[:rows], ke[:rows]
+                )
+                self.assertTrue(torch.equal(out_bf16, ref_bf16))
+                del out_bf16, ref_bf16
+
+            torch.cuda.synchronize(device)
+            st1 = torch.cuda.memory_stats(device)
+            self.assertEqual(st1["num_alloc_retries"] - st0["num_alloc_retries"], 0)
+            self.assertEqual(st1["segment.all.freed"] - st0["segment.all.freed"], 0)
+
+            # CUDA Graph capture must bypass the scratch pool cleanly.
+            g = torch.cuda.CUDAGraph()
+            s = torch.cuda.Stream(device=device)
+            s.wait_stream(torch.cuda.current_stream(device))
+            with torch.cuda.stream(s):
+                _ = deep_gemm.fp8_mqa_logits(
+                    q[:32], (k, k_sf), w[:32], ks[:32], ke[:32], clean_logits=False
+                )
+            torch.cuda.current_stream(device).wait_stream(s)
+            with torch.cuda.graph(g, stream=s):
+                with mqa_logits_scratch_pool_ctx(
+                    dev_idx, alloc_bytes=alloc_fp32, cap_bytes=cap, min_bytes=min_bytes
+                ):
+                    g_out = deep_gemm.fp8_mqa_logits(
+                        q[:32], (k, k_sf), w[:32], ks[:32], ke[:32], clean_logits=False
+                    )
+            g.replay()
+            torch.cuda.synchronize(device)
+            ref_g = deep_gemm.fp8_mqa_logits(
+                q[:32], (k, k_sf), w[:32], ks[:32], ke[:32], clean_logits=False
+            )
+            self.assertTrue(torch.equal(g_out, ref_g))
+        finally:
+            reset_mqa_logits_scratch_pools()
 
 
 if __name__ == "__main__":

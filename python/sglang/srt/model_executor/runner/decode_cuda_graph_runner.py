@@ -62,8 +62,10 @@ from sglang.srt.layers.cp.utils import is_mla_cp_enabled
 from sglang.srt.layers.dp_attention import (
     DpPaddingMode,
     dp_capacity_for,
+    dp_ranks_can_run_decode_graph,
     require_attn_tp_gather,
     require_mlp_tp_gather,
+    require_uniform_dp_decode_graph,
     set_dp_buffer_len,
     set_is_extend_in_batch,
 )
@@ -308,6 +310,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     private_input_ids = False
     # Set in __init__ under a MAX_LEN DP gather (see _set_dp_real_rows).
     dp_real_rows: Optional[torch.Tensor] = None
+    # Class default for runners constructed without __init__ (e.g. unit stubs).
+    require_uniform_dp_decode_graph: bool = False
 
     def __init__(
         self,
@@ -346,6 +350,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         )
         self.require_mlp_sync = (
             get_parallel().attn_dp_enabled or self.require_gathered_buffer
+        )
+        self.require_uniform_dp_decode_graph = (
+            require_uniform_dp_decode_graph()
+            and not self._forward_is_dp_local(model_runner)
         )
         self.enable_two_batch_overlap = get_exec().overlap.enable_two_batch_overlap
         self.use_ngram_embedding = model_runner.ngram_embedding_manager.enabled
@@ -430,6 +438,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             gathered_buffer_required=self.require_gathered_buffer,
         )
         self.max_bs = max(self.capture_bs)
+        from sglang.srt.layers.moe.mega_moe import model_ep_fp8_block_max_tokens
+
+        self.ep_fp8_block_max_tokens = model_ep_fp8_block_max_tokens(model_runner.model)
         if KTRANSFORMERS_AVAILABLE:
             KTMoEWrapper.set_capture_batch_sizes(self.capture_bs)
         # a target megakernel's verify variants, unless SGLang captures its own
@@ -968,13 +979,19 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         if forward_batch.replace_embeds is not None:
             return False
 
-        ragged_layout = (
-            forward_batch.ragged_verify_layout if self.ragged_verify_mode else None
-        )
-        if ragged_layout is not None:
-            return self._can_run_ragged_verify_graph(forward_batch, ragged_layout)
-        if self.ragged_verify_mode and forward_batch.forward_mode.is_target_verify():
-            return False
+        if self.ragged_verify_mode:
+            if (
+                self.require_mlp_sync
+                and not self.require_mlp_tp_gather
+                and self.require_uniform_dp_decode_graph
+            ):
+                return False
+            if forward_batch.ragged_verify_layout is not None:
+                return self._can_run_ragged_verify_graph(
+                    forward_batch, forward_batch.ragged_verify_layout
+                )
+            if forward_batch.forward_mode.is_target_verify():
+                return False
 
         # Uniform-width replay invariant: the batch's actual per-request width
         # must match this runner's capture width; anything else falls back to
@@ -1019,8 +1036,34 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         )
 
         if self.require_mlp_sync:
+            from sglang.srt.layers.moe.mega_moe import ep_fp8_block_dp_can_run_graph
+
+            dp_num_tokens_cpu = (
+                forward_batch.dp_all_num_tokens_cpu
+                or forward_batch.original_global_num_tokens_cpu
+            )
             is_bs_supported = (
-                is_bs_supported and forward_batch.can_run_decode_cuda_graph
+                is_bs_supported
+                and forward_batch.can_run_decode_cuda_graph
+                and dp_ranks_can_run_decode_graph(
+                    require_mlp_sync=self.require_mlp_sync,
+                    require_mlp_tp_gather=self.require_mlp_tp_gather,
+                    require_uniform_dp_decode_graph=self.require_uniform_dp_decode_graph,
+                    max_bs=self.max_bs,
+                    capture_bs=self.capture_bs,
+                    disable_padding=self.disable_padding,
+                    dp_num_tokens_cpu=dp_num_tokens_cpu,
+                )
+                and ep_fp8_block_dp_can_run_graph(
+                    require_mlp_sync=self.require_mlp_sync,
+                    require_mlp_tp_gather=self.require_mlp_tp_gather,
+                    ep_max_tokens=self.ep_fp8_block_max_tokens,
+                    captured_req_width=self.captured_req_width,
+                    max_bs=self.max_bs,
+                    capture_bs=self.capture_bs,
+                    disable_padding=self.disable_padding,
+                    global_num_tokens_cpu=dp_num_tokens_cpu,
+                )
             )
 
         # NOTE: cuda graph cannot handle mixed batch (encoder_len = 0)
@@ -1057,6 +1100,15 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
 
     def _can_run_ragged_verify_graph(self, forward_batch: ForwardBatch, ragged_layout):
         if not self.attn_backend.supports_ragged_verify_graph:
+            return False
+        if (
+            self.require_mlp_sync
+            and not self.require_mlp_tp_gather
+            and (
+                self.ep_fp8_block_max_tokens is not None
+                or self.require_uniform_dp_decode_graph
+            )
+        ):
             return False
 
         admission_tokens = ragged_layout.graph_num_tokens
@@ -1274,6 +1326,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             ),
             global_dp_buffer_len=global_dp_buffer_len,
             global_num_tokens_cpu=global_num_tokens_cpu,
+            dp_all_num_tokens_cpu=(
+                [bs] * self.num_dp_ranks if self.require_mlp_sync else None
+            ),
             can_run_decode_cuda_graph=True,
             mrope_positions=mrope_positions,
             spec_algorithm=self.model_runner.spec_algorithm,
@@ -1822,7 +1877,21 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 max_batch_size = self._max_dp_batch_size(forward_batch)
                 bs = self._pad_to_bucket(max_batch_size, self.capture_bs)
             else:
-                bs = self._pad_to_bucket(raw_bs, self.capture_bs)
+                from sglang.srt.layers.moe.mega_moe import ep_fp8_block_dp_replay_bs
+
+                bs = ep_fp8_block_dp_replay_bs(
+                    raw_bs=raw_bs,
+                    pad_to_bucket=self._pad_to_bucket,
+                    capture_bs=self.capture_bs,
+                    require_mlp_sync=self.require_mlp_sync,
+                    require_mlp_tp_gather=self.require_mlp_tp_gather,
+                    ep_max_tokens=self.ep_fp8_block_max_tokens,
+                    captured_req_width=self.captured_req_width,
+                    global_num_tokens_cpu=(
+                        forward_batch.dp_all_num_tokens_cpu
+                        or forward_batch.original_global_num_tokens_cpu
+                    ),
+                )
             padded_num_tokens = bs * self.captured_req_width
             graph_size_key = self._capture_graph_size(
                 bs=bs, num_tokens=padded_num_tokens

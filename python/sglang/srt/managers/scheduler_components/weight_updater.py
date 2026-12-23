@@ -370,19 +370,23 @@ class SchedulerWeightUpdaterManager:
                 runners, named_tensors, recv_req.load_format, recv_req.selector
             ):
                 return UpdateWeightsFromTensorReqOutput(success=False, message=error)
+            success, message = True, "Success"
             # A PP stage hosting none of the selected runners must not open the handles.
             if runners and recv_req.load_format != "flattened_bucket":
-                named_tensors = unwrap_local_serialized_tensors(
-                    named_tensors, device=self.tp_worker.model_runner.device
-                )
-            success, message = True, "Success"
-            for _, runner in runners:
-                success, message = runner.weight_updater.update_weights_from_tensor(
-                    named_tensors=named_tensors,
-                    load_format=recv_req.load_format,
-                )
-                if not success:
-                    break
+                try:
+                    named_tensors = unwrap_local_serialized_tensors(
+                        named_tensors, device=self.tp_worker.model_runner.device
+                    )
+                except ValueError as e:
+                    success, message = False, str(e)
+            if success:
+                for _, runner in runners:
+                    success, message = runner.weight_updater.update_weights_from_tensor(
+                        named_tensors=named_tensors,
+                        load_format=recv_req.load_format,
+                    )
+                    if not success:
+                        break
             # Dropped before the flush, so torch_empty_cache can return their blocks.
             del named_tensors
             if success:

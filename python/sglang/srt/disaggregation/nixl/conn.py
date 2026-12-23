@@ -3370,6 +3370,16 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             )
             dst_indices = dst_state_indices[i] if i < len(dst_state_indices) else []
             if (
+                st == StateType.SWA
+                and self.kv_shard_size > 1
+                and self.attn_cp_size > 1
+                and self.attn_cp_rank != 0
+            ):
+                # SWA window layers are CP-replicated (unsharded); only CP rank
+                # 0 transfers them while every CP rank sends its own sharded
+                # full-layer KV and DSA indexer pages.
+                continue
+            if (
                 st == StateType.DSA
                 and self.kv_shard_size > 1
                 and src_indices is not None

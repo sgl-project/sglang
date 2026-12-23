@@ -877,6 +877,13 @@ class Glm47MoeDetector(BaseFormatDetector):
 
         return StreamingParseResult(normal_text=normal_text, calls=calls)
 
+    def finish(self, tools: List[Tool]) -> StreamingParseResult:
+        # An active call may have emitted arguments already; its raw buffer
+        # must never be repeated as ordinary content.
+        text = self._buffer if self.bot_token not in self._buffer else ""
+        self._buffer = ""
+        return StreamingParseResult(normal_text=text)
+
     def _parse_argument_pairs(
         self, pairs: List[Tuple[str, str]], func_name: str, tools: List[Tool]
     ) -> Dict[str, Any]:

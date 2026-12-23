@@ -134,6 +134,7 @@ from sglang.srt.parser.template_manager import TemplateManager
 from sglang.srt.platforms import current_platform
 from sglang.srt.plugins import load_plugins
 from sglang.srt.runtime_context import (
+    engine_world_size,
     get_device,
     get_disagg,
     get_exec,
@@ -951,57 +952,43 @@ class Engine(EngineScoreMixin, EngineBase):
             )
             scheduler_pipe_readers = []
 
-            pp_rank_range, tp_rank_range, pp_size_per_node, tp_size_per_node = (
-                _calculate_rank_ranges(get_parallel().node_rank)
-            )
-
             scheduler_inits = []
-            for pp_rank in pp_rank_range:
-                for tp_rank in tp_rank_range:
-                    reader, writer = mp.Pipe(duplex=True)
-                    gpu_id = compute_local_gpu_id(
-                        pp_rank,
-                        tp_rank,
-                        pp_size_per_node,
-                        tp_size_per_node,
-                        base_gpu_id=get_device().base_gpu_id,
-                        gpu_id_step=get_device().gpu_id_step,
+            for pp_rank, tp_rank, gpu_id in _local_scheduler_ranks():
+                reader, writer = mp.Pipe(duplex=True)
+                with maybe_reindex_device_id(gpu_id) as gpu_id:
+                    # Arguments follow over the pipe: pickled with the process,
+                    # ones larger than a pipe buffer block start() until the
+                    # child has imported the scheduler, one rank after another.
+                    proc = mp.Process(
+                        target=run_scheduler_process_with_init_pipe,
+                        args=(run_scheduler_process_func, writer),
                     )
-
-                    with maybe_reindex_device_id(gpu_id) as gpu_id:
-                        # Arguments follow over the pipe: pickled with the process,
-                        # ones larger than a pipe buffer block start() until the
-                        # child has imported the scheduler, one rank after another.
-                        proc = mp.Process(
-                            target=run_scheduler_process_with_init_pipe,
-                            args=(run_scheduler_process_func, writer),
-                        )
-                        with (
-                            memory_saver_adapter.configure_subprocess(),
-                            foundry_adapter.configure_subprocess(server_args),
-                            numa_utils.configure_subprocess(server_args, gpu_id),
-                        ):
-                            proc.start()
-                    writer.close()
-
-                    scheduler_procs.append(proc)
-                    if envs.SGLANG_RUST_SERVER.get() and _rank_hosts_rust_listener(
-                        pp_rank, tp_rank
+                    with (
+                        memory_saver_adapter.configure_subprocess(),
+                        foundry_adapter.configure_subprocess(server_args),
+                        numa_utils.configure_subprocess(server_args, gpu_id),
                     ):
-                        rust_listener_procs.append(proc)
-                    if prelaunch_dp_schedulers:
-                        prelaunched_schedulers[pp_rank, tp_rank] = (proc.pid, reader)
-                    else:
-                        scheduler_args = (
-                            server_args,
-                            port_args,
-                            gpu_id,
-                            tp_rank,
-                            pp_rank,
-                            None,
-                        )
-                        scheduler_inits.append((reader, scheduler_args))
-                        scheduler_pipe_readers.append(reader)
+                        proc.start()
+                writer.close()
+
+                scheduler_procs.append(proc)
+                if envs.SGLANG_RUST_SERVER.get() and _rank_hosts_rust_listener(
+                    pp_rank, tp_rank
+                ):
+                    rust_listener_procs.append(proc)
+                if prelaunch_dp_schedulers:
+                    prelaunched_schedulers[pp_rank, tp_rank] = (proc.pid, reader)
+                else:
+                    scheduler_args = (
+                        server_args,
+                        port_args,
+                        gpu_id,
+                        tp_rank,
+                        pp_rank,
+                        None,
+                    )
+                    scheduler_inits.append((reader, scheduler_args))
+                    scheduler_pipe_readers.append(reader)
 
             _send_scheduler_args(
                 scheduler_inits=scheduler_inits, scheduler_procs=scheduler_procs
@@ -1905,19 +1892,18 @@ class Engine(EngineScoreMixin, EngineBase):
         tensors,
         load_format: Optional[str],
     ) -> List[bytes]:
-        """One serialized payload per engine rank (tp_size * pp_size, in world
-        rank order): each rank deserializes only its own copy, so producer-side
-        CUDA-IPC refcounts drop cleanly after every load. flattened_bucket
-        callers pass pre-serialized per-rank payloads."""
+        """One serialized payload per engine rank, in world rank order: each
+        rank deserializes only its own copy, so producer-side CUDA-IPC
+        refcounts drop cleanly after every load. flattened_bucket callers pass
+        pre-serialized per-rank payloads."""
         if load_format == "flattened_bucket":
             return normalize_serialized_named_tensor_payloads(
                 cast(List[SerializedTensorPayload], tensors)
             )
         else:
-            parallel = get_parallel()
             return [
                 MultiprocessingSerializer.serialize(tensors)
-                for _ in range(parallel.tp_size * parallel.pp_size)
+                for _ in range(engine_world_size(get_parallel()))
             ]
 
     def load_lora_adapter_from_tensors(
@@ -2227,6 +2213,35 @@ def _wait_for_scheduler_ready(
                     raise _scheduler_died_error(j, scheduler_procs[j])
 
     return scheduler_infos
+
+
+def _local_scheduler_ranks():
+    parallel = get_parallel()
+    device = get_device()
+    if parallel.pp_stage_tp_sizes:
+        from sglang.srt.distributed.pipeline_layout import PipelineLayout
+
+        layout = PipelineLayout(tuple(parallel.pp_stage_tp_sizes))
+        for stage, lane, gpu in layout.workers_on_node(
+            parallel.node_rank, parallel.nnodes
+        ):
+            yield stage, lane, device.base_gpu_id + gpu * device.gpu_id_step
+        return
+    stages, lanes, ps, ts = _calculate_rank_ranges(parallel.node_rank)
+    for stage in stages:
+        for lane in lanes:
+            yield (
+                stage,
+                lane,
+                compute_local_gpu_id(
+                    stage,
+                    lane,
+                    ps,
+                    ts,
+                    base_gpu_id=device.base_gpu_id,
+                    gpu_id_step=device.gpu_id_step,
+                ),
+            )
 
 
 def _calculate_rank_ranges(node_rank: int) -> Tuple[range, range, int, int]:

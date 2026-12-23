@@ -76,6 +76,106 @@ class TestFlashinferFp8Routed(CustomTestCase):
             value
         )
 
+    def test_block_fp8_experts_served_as_mxfp8_match_deepseek_fp8(self):
+        """128x128 block-FP8 experts requantized to MXFP8 and laid out for the
+        MXFP8 kernels must compute what the DeepSeek-FP8 kernels compute on the
+        original weights, up to the two quantizations' difference (about 9% of
+        the output here): a gate/up order the MXFP8 layout misreads gives
+        about 100%."""
+        from sglang.srt.layers.moe.moe_runner import flashinfer_trtllm as runner
+        from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+        from sglang.srt.layers.moe.token_dispatcher.standard import (
+            StandardDispatchOutput,
+        )
+        from sglang.srt.layers.moe.topk import TopK
+        from sglang.srt.layers.moe.utils import MoeRunnerBackend, RoutingMethodType
+        from sglang.srt.layers.quantization.fp8_utils import requant_block_fp8_to_mxfp8
+        from sglang.srt.model_executor.forward_context import (
+            ForwardContext,
+            forward_context,
+        )
+        from sglang.srt.models.llama4 import Llama4MoE
+
+        m, h, inter, experts = 64, 512, 256, 4
+        generator = torch.Generator(device="cuda").manual_seed(0)
+
+        def block_fp8(shape):
+            e, n, k = shape
+            weight = torch.randn(shape, device="cuda", generator=generator)
+            blocks = weight.view(e, n // 128, 128, k // 128, 128)
+            scale = blocks.abs().amax(dim=(2, 4)) / 448
+            quantized = (blocks / scale[:, :, None, :, None]).to(torch.float8_e4m3fn)
+            return quantized.view(shape), scale
+
+        w13, w13_scale = block_fp8((experts, 2 * inter, h))
+        w2, w2_scale = block_fp8((experts, h, inter))
+        hidden = torch.randn(m, h, device="cuda", generator=generator).bfloat16()
+        logits = torch.randn(m, experts, device="cuda", generator=generator)
+        common = dict(
+            global_num_experts=experts,
+            local_expert_offset=0,
+            local_num_experts=experts,
+            intermediate_size=inter,
+            routing_method_type=RoutingMethodType.Llama4,
+            block_quant=True,
+        )
+        deepseek = runner.FlashInferTrtllmFp8MoeQuantInfo(
+            w13_weight=w13,
+            w2_weight=w2,
+            weight_block_k=128,
+            w13_weight_scale_inv=w13_scale,
+            w2_weight_scale_inv=w2_scale,
+            **common,
+        )
+        layer = torch.nn.Module()
+        layer.moe_runner_config = SimpleNamespace(is_gated=True)
+        for name, value in (
+            ("w13_weight", w13.clone()),
+            ("w13_weight_scale_inv", w13_scale.clone()),
+            ("w2_weight", w2.clone()),
+            ("w2_weight_scale_inv", w2_scale.clone()),
+        ):
+            setattr(layer, name, torch.nn.Parameter(value, requires_grad=False))
+        for weight, scale in (
+            (layer.w13_weight, layer.w13_weight_scale_inv),
+            (layer.w2_weight, layer.w2_weight_scale_inv),
+        ):
+            scale.data = requant_block_fp8_to_mxfp8(weight, scale)
+        runner.align_mxfp8_moe_weights_for_flashinfer_trtllm(layer)
+        mxfp8 = runner.FlashInferTrtllmFp8MoeQuantInfo(
+            w13_weight=layer.w13_weight,
+            w2_weight=layer.w2_weight,
+            use_mxfp8=True,
+            weight_block_k=32,
+            w13_weight_scale_inv=layer.w13_weight_scale_inv,
+            w2_weight_scale_inv=layer.w2_weight_scale_inv,
+            **common,
+        )
+        router = TopK(
+            top_k=1,
+            layer_id=0,
+            renormalize=False,
+            custom_routing_function=Llama4MoE.custom_routing_function,
+        )
+        router.bind_runner_backend(
+            MoeRunnerBackend.FLASHINFER_TRTLLM,
+            routing_method_type=RoutingMethodType.Llama4,
+        )
+        outputs = []
+        with forward_context(ForwardContext(attn_backend=object())):
+            for quant in (deepseek, mxfp8):
+                topk = router.forward_cuda(hidden, logits)
+                outputs.append(
+                    runner.fused_experts_none_to_flashinfer_trtllm_fp8(
+                        StandardDispatchOutput(hidden, None, topk),
+                        quant,
+                        MoeRunnerConfig(activation="silu"),
+                    ).hidden_states.float()
+                )
+        reference, served = outputs
+        error = ((served - reference).norm() / reference.norm()).item()
+        self.assertLess(error, 0.15, error)
+
     def _check_live_routes(self, *, block_quant, dtype):
         from sglang.srt.layers.moe.moe_runner import flashinfer_trtllm as runner
         from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
