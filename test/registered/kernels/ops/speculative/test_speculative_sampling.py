@@ -344,6 +344,7 @@ def test_tree_sampling_mask_follows_the_actual_accept_and_bonus():
     out = build_tree_sampling_mask(
         SimpleNamespace(
             sampling_mask_batch_indices=torch.arange(2, device=device),
+            top_ks=torch.full((2,), 3, device=device),
             sampling_support_logprobs_capture_indices=torch.arange(2, device=device),
         ),
         probs,

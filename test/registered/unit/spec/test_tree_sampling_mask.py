@@ -37,6 +37,7 @@ class TestTreeSamplingMask(CustomTestCase):
                 out = build_tree_sampling_mask(
                     SimpleNamespace(
                         sampling_mask_batch_indices=torch.tensor([0, 2]),
+                        top_ks=torch.tensor([3, 3, 3]),
                         sampling_support_logprobs_capture_indices=torch.tensor([0]),
                     ),
                     probs,
@@ -130,6 +131,7 @@ class TestTreeSamplingMask(CustomTestCase):
         out = build_tree_sampling_mask(
             SimpleNamespace(
                 sampling_mask_batch_indices=torch.tensor([0]),
+                top_ks=torch.tensor([2]),
                 sampling_support_logprobs_capture_indices=None,
             ),
             torch.full((1, 1, 4), 0.25),
