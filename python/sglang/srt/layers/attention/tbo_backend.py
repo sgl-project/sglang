@@ -20,6 +20,9 @@ class TboAttnBackend(AttentionBackend):
     def window_capacity_children(self) -> list:
         return [self.primary, *self.children]
 
+    def resolve(self, forward_mode: ForwardMode) -> AttentionBackend:
+        return self.primary.resolve(forward_mode)
+
     def __init__(self, primary: AttentionBackend, children: List[AttentionBackend]):
         super().__init__()
         self.primary = primary
