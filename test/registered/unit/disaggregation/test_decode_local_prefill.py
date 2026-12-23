@@ -522,6 +522,29 @@ class TestDecodeLocalPrefillMemory(CustomTestCase):
         )
         return queue
 
+    def test_activation_reserve_covers_local_chunks(self):
+        """The pre-capture activation reserve must cover a local prefill chunk,
+        not just the decode batch (mirrors pre_capture_activation_reserve_mb_of)."""
+        from sglang.srt.runtime_context import pre_capture_activation_reserve_mb
+
+        reserves = {}
+        for local_prefill in (False, True):
+            reset_context()
+            publish(
+                ServerArgs(
+                    model_path="dummy",
+                    disaggregation_mode="decode",
+                    disaggregation_decode_enable_local_prefill=local_prefill,
+                    chunked_prefill_size=8192,
+                    max_running_requests=16,
+                ),
+                role="test",
+            )
+            reserves[local_prefill] = pre_capture_activation_reserve_mb(gpu_mem=None)
+        reset_context()
+        # 8192-token chunks need (8192 - 2048) * 1.5 MB more than decode alone.
+        self.assertEqual(reserves[True] - reserves[False], (8192 - 2048) * 1.5)
+
     def test_prealloc_counts_rows_parked_in_last_batch(self):
         """After a MIXED step the decoding rows wait in last_batch until the
         next merge; dropping their decode reservations would let transfers

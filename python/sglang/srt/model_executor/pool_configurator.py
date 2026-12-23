@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
-from sglang.srt.arg_groups.model_override_base import resolving_view, runs_prefill_of
+from sglang.srt.arg_groups.model_override_base import decode_only_of, resolving_view
 from sglang.srt.arg_groups.model_overrides.deepseek_v4 import (
     DSV4_DEFAULT_SWA_FULL_TOKENS_RATIO,
 )
@@ -1441,7 +1441,7 @@ def compute_swa_request_cap(
     cap = per_request * num_reqs
     if decode_node:
         cap += (window + page_size) * get_disagg().disaggregation_decode_extra_slots
-    if runs_prefill_of(get_disagg()):
+    if not decode_only_of(get_disagg()):
         chunks_in_flight = 1 if get_schedule().disable_overlap_schedule else 2
         cap += chunks_in_flight * get_schedule().chunked_prefill_size + page_size
     return cap

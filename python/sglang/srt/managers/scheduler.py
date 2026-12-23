@@ -4118,6 +4118,13 @@ class Scheduler(
                             f"decode server with "
                             f"--disaggregation-decode-enable-local-prefill. {req.rid=}"
                         )
+                    elif recv_req.mm_inputs is not None:
+                        # A decode server skips its vision tower; the router
+                        # keeps media requests on the regular PD path.
+                        error_msg = (
+                            f"Invalid request: disagg_local_prefill does not "
+                            f"support multimodal inputs. {req.rid=}"
+                        )
                 elif (
                     recv_req.bootstrap_room is None
                     and self.transfer_backend != TransferBackend.FAKE

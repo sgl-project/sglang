@@ -14,10 +14,10 @@ from sglang.srt.arg_groups.auto_kv_sizing import (
     record_auto_kv_sizing,
 )
 from sglang.srt.arg_groups.model_override_base import (
+    decode_only_of,
     model_config_of,
     resolved_view,
     resolving_view,
-    runs_prefill_of,
     use_mla_backend,
 )
 from sglang.srt.arg_groups.overrides import (
@@ -424,7 +424,10 @@ def reserve_for_graph_mb(server_args: Any) -> float:
         if decode_cuda_graph_config.max_bs > 300:
             reserved_mem += decode_cuda_graph_config.max_bs * cfg.attn_dp_size * 1.5
 
-    if runs_prefill_of(cfg) and prefill_cuda_graph_config.backend != Backend.DISABLED:
+    if (
+        not decode_only_of(cfg)
+        and prefill_cuda_graph_config.backend != Backend.DISABLED
+    ):
         if not use_mla_backend(server_args):
             # Only non-torch memory is counted; torch memory is reused by cuda graph capture.
             reserved_mem += len(prefill_cuda_graph_config.bs) * 8

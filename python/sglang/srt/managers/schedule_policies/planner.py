@@ -6,7 +6,7 @@ import os
 import random
 from typing import TYPE_CHECKING, Callable, Iterable, List, Optional, Set
 
-from sglang.srt.arg_groups.model_override_base import runs_prefill_of
+from sglang.srt.arg_groups.model_override_base import decode_only_of
 from sglang.srt.environ import envs
 from sglang.srt.managers.mm_cache_proof import is_mm_page_proof_namespace
 from sglang.srt.managers.schedule_policies.bounded_lpm import BoundedLpmAdmission
@@ -213,11 +213,11 @@ class SchedulePlanner:
             envs.SGLANG_TEST_FORCE_SKIP_CHUNK_PROB.get()
         )
 
-    def _runs_prefill(self, match_prefix: bool) -> bool:
+    def _may_match_prefixes(self, match_prefix: bool) -> bool:
         """Whether this ranking pass may prefix-match its requests: the server
-        runs prefills and the caller did not hand over transferred requests
-        whose prefix metadata prealloc owns."""
-        return match_prefix and runs_prefill_of(get_disagg())
+        prefills them itself and the caller did not hand over transferred
+        requests whose prefix metadata prealloc owns."""
+        return match_prefix and not decode_only_of(get_disagg())
 
     def calc_priority(
         self,
@@ -259,7 +259,7 @@ class SchedulePlanner:
         if (
             self._priority_fcfs.priority_sign is not None
             and not isinstance(ranker.match_plan, NoMatch)
-            and not self._runs_prefill(match_prefix)
+            and not self._may_match_prefixes(match_prefix)
         ):
             # Decode preallocation and retraction own the prefix metadata. A
             # decode server with local prefill ranks its waiting prompts itself.
@@ -317,7 +317,7 @@ class SchedulePlanner:
         # NOTE: a decode server's prefix_len and last_node come from prealloc or
         # retraction; matching here would overwrite them. With local prefill the
         # waiting queue holds prompts this server prefills, so matching is wanted.
-        if not self._runs_prefill(match_prefix):
+        if not self._may_match_prefixes(match_prefix):
             return waiting_queue
         head = waiting_queue[:WAITING_QUEUE_PREFIX_MATCH_MAX]
         tail = waiting_queue[WAITING_QUEUE_PREFIX_MATCH_MAX:]
@@ -333,8 +333,9 @@ class SchedulePlanner:
         """Whether waiting requests the ranking does not match get a prefix match
         anyway: cheap on a fast-match cache, and never on a decode server
         without local prefill, which does not prefill."""
-        return self.tree_cache.supports_fast_match_prefix() and self._runs_prefill(
-            match_prefix
+        return (
+            self.tree_cache.supports_fast_match_prefix()
+            and self._may_match_prefixes(match_prefix)
         )
 
     def _prepare_unranked_tail(
@@ -389,7 +390,7 @@ class SchedulePlanner:
         if (
             not (waiting_queue or (bootstrap_queue and bootstrap_max > 0))
             or not envs.SGLANG_ENABLE_WAITING_PREFIX_REFRESH.get()
-            or not self._runs_prefill(match_prefix)
+            or not self._may_match_prefixes(match_prefix)
             or get_memory().radix_eviction_policy.lower()
             not in ("lru", "joint_lru", "state_cost")
             or self.tree_cache.supports_fast_match_prefix()
