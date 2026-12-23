@@ -1188,6 +1188,7 @@ def save_materialized_output(
     os.makedirs(os.path.dirname(save_file_path), exist_ok=True)
     if data_type == DataType.VIDEO:
         quality = output_compression / 10 if output_compression is not None else 5
+        # TODO: Remove the temporary PyAV flag once the encoder is stable.
         if runtime_envs.SGLANG_USE_PYAV_VIDEO_ENCODER.get():
             from sglang.multimodal_gen.runtime.postprocess.pyav_video_encoder import (
                 save_video_pyav,

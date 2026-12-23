@@ -12,6 +12,19 @@ from functools import lru_cache
 import numpy as np
 
 from sglang.multimodal_gen.runtime.postprocess.ffmpeg_video_encoder import X264_PRESET
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+
+try:
+    import av
+except ModuleNotFoundError as exc:
+    if exc.name != "av":
+        raise
+    av = None
+else:
+    from av.codec import Codec
+    from av.video.reformatter import VideoReformatter
+
+logger = init_logger(__name__)
 
 _MAX_CONVERSION_THREADS = 8
 _MAX_PENDING_FRAMES = 16
@@ -22,7 +35,8 @@ _frame_state = threading.local()
 def _frame_executor() -> ThreadPoolExecutor:
     try:
         cpus = len(os.sched_getaffinity(0))
-    except (AttributeError, OSError):
+    except (AttributeError, OSError) as exc:
+        logger.warning("Cannot read CPU affinity (%s), using os.cpu_count()", exc)
         cpus = os.cpu_count() or 1
     return ThreadPoolExecutor(
         max_workers=min(_MAX_CONVERSION_THREADS, cpus), thread_name_prefix="video-yuv"
@@ -30,9 +44,6 @@ def _frame_executor() -> ThreadPoolExecutor:
 
 
 def _prepare_frame(frame: np.ndarray, width: int, height: int):
-    import av
-    from av.video.reformatter import VideoReformatter
-
     channels = frame.shape[2] if frame.ndim == 3 else 1
     pixel_format = {1: "gray", 3: "rgb24", 4: "rgba"}[channels]
     if channels == 1:
@@ -70,9 +81,6 @@ def _iter_prepared_frames(frames: list, width: int, height: int):
 
 
 def _encode_audio(container, audio: np.ndarray, sample_rate: int) -> None:
-    import av
-    from av.codec import Codec
-
     samples = np.asarray(audio, dtype=np.float32)
     if samples.ndim == 1:
         samples = samples[:, None]
@@ -108,7 +116,8 @@ def save_video_pyav(
     Prepare up to 16 frames ahead, with one reformatter per conversion thread.
     Encode and mux on the calling thread to preserve frame order.
     """
-    import av
+    if av is None:
+        raise ImportError("PyAV video encoding requires the av package")
 
     if not frames:
         raise ValueError("video output requires at least one frame")
