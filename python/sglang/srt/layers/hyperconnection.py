@@ -90,6 +90,31 @@ def _hc_gate_stream(device: int) -> torch.cuda.Stream:
     return torch.cuda.Stream(device=device)
 
 
+@lru_cache(maxsize=8)
+def _l2_cache_bytes(device_index: int) -> int:
+    return int(torch.cuda.get_device_properties(device_index).L2_cache_size)
+
+
+def _hc_mix_tile_rows(x: torch.Tensor) -> int:
+    """Power-of-two row tile in [512, 4096] keeping the [tile, HC*H] gate L2-resident."""
+    row_bytes = x.shape[-1] * x.element_size()
+    if row_bytes <= 0:
+        return 0
+    dev_idx = (
+        x.device.index
+        if x.device.index is not None
+        else (torch.cuda.current_device() if x.device.type == "cuda" else 0)
+    )
+    l2_bytes = _l2_cache_bytes(dev_idx)
+    if l2_bytes <= 0:
+        return 0
+    target = l2_bytes // (4 * row_bytes)
+    tile = 512
+    while tile * 2 <= target and tile < 4096:
+        tile *= 2
+    return tile
+
+
 class HyperConnectionConfig(msgspec.Struct, frozen=True):
     hc_count: int = 4
     hidden_size: int = 64
@@ -340,8 +365,45 @@ class GatedResidual(nn.Module):
         # Disable torch.compile on NPU; NPU graph capture remains unchanged.
         # TODO: Re-enable after both fresh-cache and cached-restart tests pass
         # on NPU with compatible dependencies.
+        def _mix_up_compute(
+            lowrank_act: torch.Tensor,
+            x_slice: torch.Tensor,
+            input_mix_weight_up: torch.Tensor,
+            hc: int,
+            hs: int,
+        ) -> torch.Tensor:
+            w = torch.sigmoid(F.linear(lowrank_act, input_mix_weight_up)).unflatten(
+                -1, (hc, hs)
+            )
+            return (w * x_slice.unflatten(-1, (hc, hs))).mean(dim=-2)
+
         self._mix_compute = torch.compile(_mix_compute, disable=_is_npu)
+        self._mix_up_compute = torch.compile(_mix_up_compute, disable=_is_npu)
         self._combine_compute = torch.compile(_combine_compute, disable=_is_npu)
+
+    def _mix_tiled_up(
+        self, hyper_input_normed: torch.Tensor, tile_rows: int
+    ) -> torch.Tensor:
+        """Tile large-M mix up-projection so [tile, HC*H] gates stay L2-resident."""
+        rows = hyper_input_normed.shape[0]
+        lowrank_act = F.silu(
+            F.linear(hyper_input_normed, self.input_mix_weight_down.weight)
+            / self.hc_count
+        )
+        mixed_input = hyper_input_normed.new_empty(
+            (rows, self.hidden_size), dtype=self.params_dtype
+        )
+        w_up = self.input_mix_weight_up.weight
+        for start in range(0, rows, tile_rows):
+            end = min(start + tile_rows, rows)
+            mixed_input[start:end] = self._mix_up_compute(
+                lowrank_act[start:end],
+                hyper_input_normed[start:end],
+                w_up,
+                self.hc_count,
+                self.hidden_size,
+            ).to(self.params_dtype)
+        return mixed_input
 
     def _flydsl_mix_ok(self) -> bool:
         if self._mix_flydsl_ok is None:
@@ -611,6 +673,16 @@ class GatedResidual(nn.Module):
                 self.hc_count,
                 self.hidden_size,
             ).to(self.params_dtype)
+        elif (
+            hyper_input_normed.is_cuda
+            and not _is_npu
+            and hyper_input_normed.ndim == 2
+            and not torch.compiler.is_compiling()
+            and not is_batch_invariant_mode_enabled()
+            and (tile_rows := _hc_mix_tile_rows(hyper_input_normed)) > 0
+            and hyper_input_normed.shape[0] > 2 * tile_rows
+        ):
+            mixed_input = self._mix_tiled_up(hyper_input_normed, tile_rows)
         else:
             mixed_input = self._mix_compute(
                 hyper_input_normed,
