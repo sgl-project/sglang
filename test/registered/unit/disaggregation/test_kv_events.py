@@ -754,9 +754,7 @@ class TestKvEventsNativeHashPrecondition(CustomTestCase):
             dp_rank=0,
         )
         with (
-            patch.object(
-                kv_events_publisher, "get_parallel", return_value=parallel
-            ),
+            patch.object(kv_events_publisher, "get_parallel", return_value=parallel),
             patch(
                 "sglang.srt.disaggregation.kv_events.get_parallel",
                 return_value=parallel,
@@ -834,9 +832,7 @@ class TestKvEventsNativeHashPrecondition(CustomTestCase):
                 "radix_cache_disabled",
                 config,
                 0,
-                RadixCache.create_simulated(
-                    disable=True, enable_kv_cache_events=True
-                ),
+                RadixCache.create_simulated(disable=True, enable_kv_cache_events=True),
             ),
             (
                 "native_hashing_recorder",
