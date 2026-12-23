@@ -43,8 +43,10 @@ class PendingPartials:
     """
 
     state: AsyncTp
-    parts: PartialSum
+    mine: torch.Tensor
     tickets: tuple[tuple[int, int], ...]
+    wait: Callable[[slice, int], PartialSum]
+    can_chain: bool
 
     def _take_tickets(
         self, chunks: tuple[slice, ...] | None = None
@@ -63,21 +65,11 @@ class PendingPartials:
         tickets, self.tickets = self.tickets, ()
         return tickets
 
-    @property
-    def can_chain(self) -> bool:
-        # A TP2 pull still needs the peer's source buffer.
-        return self.state.pushed
-
-    def _wait_rows(self, rows: slice, ticket: int) -> PartialSum:
-        state = self.state
-        state.memops.wait(state.compute_stream, state.flag, ticket)
-        return PartialSum(self.parts.mine[rows], self.parts.theirs[rows])
-
     def consume(self, callback: Callable[[slice, PartialSum], None]) -> None:
         start = 0
         for end, ticket in self._take_tickets():
             rows = slice(start, end)
-            callback(rows, self._wait_rows(rows, ticket))
+            callback(rows, self.wait(rows, ticket))
             start = end
         self.state.pending = None
 
@@ -96,13 +88,13 @@ class PendingPartials:
         Write the entire destination slice on the original compute stream.
         """
         if (
-            layer.tp_size != 2
+            layer.tp_size != self.state.comm.world_size
             or not layer.reduce_results
-            or layer.tp_group.device_group is not self.state.group
+            or layer.tp_group.device_group is not self.state.comm.group
         ):
             raise ValueError("Chained projections require the same TP group")
         # Matching partials let next_slot alternate without resizing live buffers.
-        mine = self.parts.mine
+        mine = self.mine
         if (
             like.numel() != mine.numel()
             or like.shape[-1] != mine.shape[-1]
@@ -118,24 +110,74 @@ class PendingPartials:
         def fill(i, region, dst):
             # The first ticket means the peer has finished reading the old
             # contents of the alternate slot. Only then can we overwrite it.
-            write_rows(region, self._wait_rows(region, tickets[i - 1][1]), dst)
+            write_rows(region, self.wait(region, tickets[i - 1][1]), dst)
 
         return self.state._publish(like, plan, chunks, fill)
 
 
-class AsyncTp(TpPeerPartials):
-    """A separate IPC instance: a slot can publish more than once per call."""
+class AsyncTp2(TpPeerPartials):
+    """Each TP2 slot can publish several ranges with independent signals."""
+
+    world_size = 2
 
     def __init__(self):
         super().__init__()
+        self.signal = 0
+
+    def prepare(self, like: torch.Tensor, plan: AsyncTpPlan, stream: torch.cuda.Stream):
+        """Bind send and wait to this projection. Only publication points signal."""
+        dim = like.shape[-1]
+        mine, peer, peer_recv = self.next_slot(like.numel(), like.dtype)
+        mine = mine.view(-1, dim)
+        peer = peer.view(-1, dim)
+        publish_stream = stream
+        if peer_recv is not None:
+            peer_recv = peer_recv.view(-1, dim)
+            publish_stream = self.copy_stream
+
+        def send(rows: slice, notify: bool) -> int | None:
+            if peer_recv is not None:
+                publish_stream.wait_event(stream.record_event())
+                with torch.cuda.stream(publish_stream):
+                    peer_recv[rows].copy_(mine[rows], non_blocking=True)
+            if notify:
+                self.signal += 1
+                self.memops.write(publish_stream, self.peer_flag, self.signal)
+                return self.signal
+            return None
+
+        # consume_into prepares the next slot before it finishes reading this one.
+        def wait(rows: slice, ticket: int) -> PartialSum:
+            self.memops.wait(stream, self.flag, ticket)
+            return PartialSum(mine[rows], peer[rows])
+
+        # Pull needs the peer's source buffer until the last read.
+        return mine, send, wait, self.pushed
+
+
+class AsyncTp:
+    """Schedule row production, publication and consumption across projections."""
+
+    def __init__(self):
+        self.comm = AsyncTp2()
         self.compute_stream = None
         self.pending: AsyncTpPlan | PendingPartials | None = None
-        self.signal = 0
+
+    @property
+    def copy_stream(self) -> torch.cuda.Stream | None:
+        return self.comm.copy_stream
+
+    def reset(self) -> None:
+        self.comm.reset()
+        self.compute_stream = None
+        self.pending = None
 
     def ready(self, tp_group) -> bool:
         if self.pending is not None:
             raise RuntimeError("Consume pending TP partials before another projection")
-        return super().ready(tp_group)
+        if self.comm.group is not None and self.comm.group is not tp_group.device_group:
+            self.reset()
+        return self.comm.ready(tp_group)
 
     def submit(
         self,
@@ -152,7 +194,7 @@ class AsyncTp(TpPeerPartials):
         Whole results also alias the slot and follow this lifetime.
         """
         if (
-            layer.tp_size != 2
+            layer.tp_size != self.comm.world_size
             or not layer.reduce_results
             or like.numel() == 0
             or not self.ready(layer.tp_group)
@@ -184,37 +226,24 @@ class AsyncTp(TpPeerPartials):
         chunks: tuple[slice, ...],
         fill: Callable[[int, slice, torch.Tensor], None],
     ) -> PartialSum | PendingPartials:
-        stream = self.compute_stream
-        dim = like.shape[-1]
         # Once slot acquisition starts, a peer may already be in a collective.
         # Leave the submission pending on error so the worker cannot retry it.
         self.pending = plan
-        mine, theirs, peer_recv = super().next_slot(like.numel(), like.dtype)
-        parts = PartialSum(mine.view(-1, dim), theirs.view(-1, dim))
-        publish_stream = stream
-        if peer_recv is not None:
-            peer_recv = peer_recv.view(-1, dim)
-            publish_stream = self.copy_stream
-
+        mine, send, wait, can_chain = self.comm.prepare(like, plan, self.compute_stream)
         tickets = []
         for chunk, region in enumerate(chunks, 1):
-            output = parts.mine[region]
-            fill(chunk, region, output)
-            if peer_recv is not None:
-                publish_stream.wait_event(stream.record_event())
-                with torch.cuda.stream(publish_stream):
-                    peer_recv[region].copy_(output, non_blocking=True)
-            if chunk in plan.publish_after or chunk == len(chunks):
-                self.signal += 1
-                self.memops.write(publish_stream, self.peer_flag, self.signal)
-                if plan.publish_after:
-                    tickets.append((region.stop, self.signal))
-        if tickets:
-            self.pending = PendingPartials(self, parts, tuple(tickets))
+            fill(chunk, region, mine[region])
+            notify = chunk in plan.publish_after or chunk == len(chunks)
+            ticket = send(region, notify)
+            if ticket is not None:
+                tickets.append((region.stop, ticket))
+
+        if plan.publish_after:
+            self.pending = PendingPartials(self, mine, tuple(tickets), wait, can_chain)
             return self.pending
-        self.memops.wait(stream, self.flag, self.signal)
+        result = wait(slice(None), tickets[-1][1])
         self.pending = None
-        return parts
+        return result
 
 
 ASYNC_TP = AsyncTp()
