@@ -1888,6 +1888,7 @@ class DeepseekV2MoE(nn.Module):
     ) -> torch.Tensor:
         shared_output = None
         npu_shared_tiled = False
+        npu_shared_stream = None
         sbo_enabled_flag = self._fuse_shared_experts_inside_sbo and not self.is_nextn
         sbo_overlap_dispatch_flag = (
             sbo_enabled_flag and SboFlags.enable_dispatch_shared_one_stream_overlap()
@@ -1905,15 +1906,27 @@ class DeepseekV2MoE(nn.Module):
             )
             if npu_shared_tiled:
                 from sglang.srt.hardware_backend.npu.moe.shared_expert import (
-                    tiled_shared_expert,
+                    launch_tiled_shared_expert,
                 )
 
-                # Keep large shared-expert intermediates on the current stream
-                # and finish them before router/routed-expert allocations.
-                shared_output = tiled_shared_expert(
+                # Default: same-stream tiles. Optionally overlap with the
+                # router and TopK, but not the native routed-expert workspace.
+                overlap_stream = None
+                if envs.SGLANG_NPU_A5_SHARED_EXPERT_OVERLAP.get():
+                    from sglang.srt.hardware_backend.npu.cmo import (
+                        get_share_stream,
+                        set_share_stream,
+                    )
+
+                    overlap_stream = get_share_stream()
+                    if overlap_stream is None:
+                        overlap_stream = torch.npu.Stream()
+                        set_share_stream(overlap_stream)
+                shared_output, npu_shared_stream = launch_tiled_shared_expert(
                     self.shared_experts,
                     hidden_states,
                     envs.SGLANG_NPU_A5_SHARED_EXPERT_TILE_ROWS.get(),
+                    overlap_stream=overlap_stream,
                 )
 
             router_logits = self.gate(hidden_states, forward_batch=forward_batch)
@@ -2098,6 +2111,11 @@ class DeepseekV2MoE(nn.Module):
             post_combine_hook_handle = (
                 self.experts.dispatcher.register_post_combine_hook(_post_combine_hook)
             )
+
+        if npu_shared_stream is not None:
+            # Routing only reads the input. Join before routed experts may
+            # mutate it, and before native MegaMoE work is enqueued.
+            torch.npu.current_stream().wait_stream(npu_shared_stream)
 
         final_hidden_states = self.experts(
             hidden_states=hidden_states,

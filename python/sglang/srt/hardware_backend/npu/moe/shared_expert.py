@@ -83,7 +83,7 @@ def try_swiglu_mxfp8(gate_up: torch.Tensor, limit: Optional[float]):
 
 
 def tiled_shared_expert(mlp, hidden_states: torch.Tensor, tile_rows: int):
-    """Bound shared-expert activation storage without a second execution stream.
+    """Bound shared-expert activation storage by computing row tiles.
 
     The shared MLP is replicated and row-local. The output must survive routed
     MoE (which may mutate its input), but intermediate tensors need not.
@@ -103,3 +103,23 @@ def tiled_shared_expert(mlp, hidden_states: torch.Tensor, tile_rows: int):
         output[start:end].copy_(tile)
         del tile
     return output
+
+
+def launch_tiled_shared_expert(
+    mlp, hidden_states: torch.Tensor, tile_rows: int, *, overlap_stream=None
+):
+    """Optionally enqueue shared tiles on a side stream.
+
+    The caller must wait for the returned stream after routing and before
+    routed experts can mutate the input. Keep both cross-stream tensors alive.
+    """
+    if overlap_stream is None:
+        return tiled_shared_expert(mlp, hidden_states, tile_rows), None
+
+    compute_stream = torch.npu.current_stream()
+    overlap_stream.wait_stream(compute_stream)
+    with torch.npu.stream(overlap_stream):
+        hidden_states.record_stream(overlap_stream)
+        output = tiled_shared_expert(mlp, hidden_states, tile_rows)
+    output.record_stream(compute_stream)
+    return output, overlap_stream

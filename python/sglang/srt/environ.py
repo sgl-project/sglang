@@ -1580,6 +1580,8 @@ class Envs:
     SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS = EnvBool(True)
     SGLANG_NPU_A5_MEGAMOE_SHARED_EXPERT_OPT = EnvBool(False)
     SGLANG_NPU_A5_SHARED_EXPERT_TILE_ROWS = EnvInt(2048)
+    # Opt-in overlap with routing only; join before native MegaMoE.
+    SGLANG_NPU_A5_SHARED_EXPERT_OVERLAP = EnvBool(False)
 
     # ===================================================================
     # MUSA
