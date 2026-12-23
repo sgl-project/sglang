@@ -32,12 +32,15 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from sglang.multimodal_gen.runtime.models.vaes.conv_fold import (
-    fold_upsample2x_conv2d_weight,
-)
 from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
     VaeFastPathGate,
     register_vae_fast_path_gate,
+)
+from sglang.multimodal_gen.runtime.models.vaes.weight_fold import (
+    can_fold_upsample_conv,
+    folded_upsample_weight,
+    folded_vproj,
+    register_weight_fold,
 )
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
@@ -202,9 +205,6 @@ def _install_norm_silu(
 # Fuse B: nearest-2x upsample + Conv2d(3x3, p1) == ConvTranspose2d(k4, s2, p1)
 # ---------------------------------------------------------------------------
 
-# Which 3x3 conv taps sum into each 4x4 transposed-conv tap (per spatial axis).
-_fold_upsample2x_conv2d_weight = fold_upsample2x_conv2d_weight
-
 
 class FusedUpsample2xConv2d(nn.Module):
     """ConvTranspose2d(k4, s2, p1) equivalent of diffusers Upsample2D
@@ -221,7 +221,7 @@ class FusedUpsample2xConv2d(nn.Module):
         self.conv = upsample.conv
         self.channels = upsample.channels
         self._sgl_gate = gate
-        self._fused_weight = None
+        register_weight_fold(self)
 
     def forward(self, hidden_states, output_size=None, *args, **kwargs):
         if (
@@ -231,10 +231,7 @@ class FusedUpsample2xConv2d(nn.Module):
         ):
             return self._orig(hidden_states, output_size=output_size)
         conv = self.conv
-        w = self._fused_weight
-        if w is None:
-            w = _fold_upsample2x_conv2d_weight(conv)
-            self._fused_weight = w
+        w = folded_upsample_weight(self, conv)
         return F.conv_transpose2d(hidden_states, w, conv.bias, stride=2, padding=1)
 
 
@@ -247,17 +244,13 @@ def _install_fused_upsample(decoder, upsample_cls, gate: VaeFastPathGate) -> int
         for i, up in enumerate(upsamplers):
             if type(up) is not upsample_cls:
                 continue
-            conv = getattr(up, "conv", None)
             if (
                 up.use_conv
                 and not up.use_conv_transpose
                 and up.interpolate
                 and up.norm is None
                 and up.name == "conv"
-                and type(conv) is nn.Conv2d
-                and conv.kernel_size == (3, 3)
-                and conv.stride == (1, 1)
-                and conv.padding == (1, 1)
+                and can_fold_upsample_conv(up.conv)
             ):
                 upsamplers[i] = FusedUpsample2xConv2d(up, gate)
                 count += 1
@@ -267,17 +260,6 @@ def _install_fused_upsample(decoder, upsample_cls, gate: VaeFastPathGate) -> int
 # ---------------------------------------------------------------------------
 # Fuse C: layout-safe single-head attention forward with the V/proj fold
 # ---------------------------------------------------------------------------
-
-
-def _fold_attn_vproj(m) -> tuple[torch.Tensor, torch.Tensor]:
-    w_v = m.to_v.weight.detach().float()
-    b_v = m.to_v.bias.detach().float()
-    w_o = m.to_out[0].weight.detach().float()
-    b_o = m.to_out[0].bias.detach().float()
-    dtype = m.to_v.weight.dtype
-    # Softmax rows sum to 1, so the folded bias broadcasts exactly like the
-    # original output-projection bias.
-    return (w_o @ w_v).to(dtype).contiguous(), (w_o @ b_v + b_o).to(dtype)
 
 
 def _attn_fast_forward(
@@ -322,11 +304,7 @@ def _attn_fast_forward(
 
     query = self.to_q(hs)
     key = self.to_k(hs)
-    folded = self._sgl_folded_v
-    if folded is None:
-        folded = _fold_attn_vproj(self)
-        self._sgl_folded_v = folded
-    value = F.linear(hs, folded[0], folded[1])
+    value = F.linear(hs, *folded_vproj(self))
 
     out = None
     if (
@@ -467,7 +445,7 @@ def _install_decoder_fast_paths(
     for m in attn_modules:
         m._sgl_gate = gate
         m._sgl_wide_attention = sm103_decoder
-        m._sgl_folded_v = None
+        register_weight_fold(m)
         m.forward = MethodType(_attn_fast_forward, m)
     n_norm = _install_norm_silu(
         decoder, ResnetBlock2D, gate, vectorize_conv_bias=sm103_decoder
