@@ -26,6 +26,7 @@ import msgspec
 import torch
 
 from sglang.srt.mem_cache.base_prefix_cache import CacheRequestHandle, InsertParams
+from sglang.srt.mem_cache.events import slice_mm_routing_spans
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
     PoolName,
@@ -70,6 +71,7 @@ class StreamPrefetchState(msgspec.Struct):
     storage_read_metadata: Optional[dict]
     kv_event_metadata: Optional[dict] = None
     media_identity: MediaPrefixIdentity = MediaPrefixIdentity()
+    mm_routing_spans: tuple[tuple[int, int, str], ...] = ()
     in_flight_is_intermediate: bool = True
 
 
@@ -90,6 +92,7 @@ class PendingStreamLoad(msgspec.Struct):
     hash_values: list[str]
     operation_id: int
     media_identity: MediaPrefixIdentity = MediaPrefixIdentity()
+    mm_routing_spans: tuple[tuple[int, int, str], ...] = ()
     defers: int = 0
 
 
@@ -109,6 +112,7 @@ class InFlightStreamMeta(msgspec.Struct):
     chunk_end: int
     rotation_base: Optional[int]
     media_identity: MediaPrefixIdentity = MediaPrefixIdentity()
+    mm_routing_spans: tuple[tuple[int, int, str], ...] = ()
 
 
 class BufferStreamRestore:
@@ -256,6 +260,7 @@ class BufferStreamRestore:
         cache_salt: Optional[str],
         request_cache_salt: str | None | msgspec.UnsetType,
         media_identity: MediaPrefixIdentity,
+        mm_routing_spans: tuple[tuple[int, int, str], ...] = (),
     ) -> RadixKey:
         cache = self._pipeline._cache
         return RadixKey(
@@ -265,6 +270,7 @@ class BufferStreamRestore:
             cache_salt=cache_salt,
             media_identity=media_identity,
             request_cache_salt=request_cache_salt,
+            mm_routing_spans=mm_routing_spans,
         )
 
     # ---- planning & staging ----
@@ -378,6 +384,7 @@ class BufferStreamRestore:
 
         old_key = info.prefetch_key
         chunk_raw_len = chunk_tokens + int(old_key.is_bigram)
+        old_spans = () if old_key.is_bigram else old_key.mm_routing_spans
         chunk_key = RadixKey(
             old_key.raw_token_ids()[:chunk_raw_len],
             extra_key=old_key.extra_key,
@@ -385,6 +392,7 @@ class BufferStreamRestore:
             cache_salt=old_key.cache_salt,
             media_identity=old_key.media_identity.slice(0, chunk_raw_len),
             request_cache_salt=old_key.request_cache_salt,
+            mm_routing_spans=slice_mm_routing_spans(old_spans, 0, chunk_tokens),
         )
         remaining_key = RadixKey(
             old_key.raw_token_ids()[chunk_tokens:],
@@ -395,6 +403,9 @@ class BufferStreamRestore:
                 chunk_tokens, old_key._raw_len()
             ),
             request_cache_salt=old_key.request_cache_salt,
+            mm_routing_spans=slice_mm_routing_spans(
+                old_spans, chunk_tokens, old_key._raw_len()
+            ),
         )
         remaining_tokens = hit_tokens - chunk_tokens
         self._record_stream_state(
@@ -449,6 +460,9 @@ class BufferStreamRestore:
         media_identity = (
             prefix_ctx[3] if prefix_ctx is not None else MediaPrefixIdentity()
         )
+        routing_spans = getattr(self._pipeline, "_prefetch_routing_spans", {}).get(
+            request, ()
+        )
         self._states[request] = StreamPrefetchState(
             request=request,
             stream_storage_start=operation.storage_start,
@@ -472,6 +486,7 @@ class BufferStreamRestore:
             storage_read_metadata=operation.storage_read_metadata,
             kv_event_metadata=operation.kv_event_metadata,
             media_identity=media_identity,
+            mm_routing_spans=routing_spans,
             in_flight_is_intermediate=True,
         )
 
@@ -487,6 +502,7 @@ class BufferStreamRestore:
         aux_xfers: list[PoolTransfer],
         occupied_tokens: int,
         media_identity: MediaPrefixIdentity,
+        mm_routing_spans: tuple[tuple[int, int, str], ...] = (),
     ) -> bool:
         pipeline = self._pipeline
         cache = pipeline._cache
@@ -507,6 +523,7 @@ class BufferStreamRestore:
                 aux_xfers=aux_xfers,
                 occupied_tokens=occupied_tokens,
                 media_identity=media_identity,
+                mm_routing_spans=mm_routing_spans,
             )
 
         key = info.prefetch_key
@@ -528,6 +545,9 @@ class BufferStreamRestore:
             hash_values=chunk_hashes,
             operation_id=operation.id,
             media_identity=media_identity.slice(0, raw_len),
+            mm_routing_spans=pipeline._resolve_staged_routing_spans(
+                key, len(prefix_tokens), num_tokens, mm_routing_spans
+            ),
         )
         if not self._try_launch_load(pending):
             self._pending_loads.append(pending)
@@ -545,6 +565,7 @@ class BufferStreamRestore:
         aux_xfers: list[PoolTransfer],
         occupied_tokens: int,
         media_identity: MediaPrefixIdentity,
+        mm_routing_spans: tuple[tuple[int, int, str], ...] = (),
     ) -> bool:
         pipeline = self._pipeline
         cache = pipeline._cache
@@ -564,6 +585,7 @@ class BufferStreamRestore:
                 aux_xfers,
                 occupied_tokens,
                 media_identity=media_identity,
+                mm_routing_spans=mm_routing_spans,
                 stream_loaded_tokens=stream.materialized_tokens,
                 stream_storage_start=stream.stream_storage_start,
             )
@@ -722,6 +744,7 @@ class BufferStreamRestore:
                 chunk_end=chunk_end,
                 rotation_base=rotation_base,
                 media_identity=pending.media_identity,
+                mm_routing_spans=pending.mm_routing_spans,
             ),
         )
         cc.start_loading()
@@ -773,6 +796,7 @@ class BufferStreamRestore:
             cache_salt=meta.cache_salt,
             request_cache_salt=meta.request_cache_salt,
             media_identity=meta.media_identity,
+            mm_routing_spans=meta.mm_routing_spans,
         )
         matched_now, anchor_node = pipeline._match_full_device_anchor(chunk_key)
         if matched_now < meta.matched_len or (
@@ -935,6 +959,7 @@ class BufferStreamRestore:
             extra_key=stream.remaining_key.extra_key,
             cache_salt=stream.remaining_key.cache_salt,
             media_identity=stream.media_identity,
+            mm_routing_spans=stream.mm_routing_spans,
         )
         cache.ongoing_prefetch[request] = _OngoingPrefetch(
             anchor_node_id,

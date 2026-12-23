@@ -306,6 +306,15 @@ def _move_items_to_device(
             item.feature = item.feature.to(device, non_blocking=True)
 
 
+def _chunk_first_pos(
+    offsets: List[Tuple[int, int]], chunk_start: int, chunk_end: int
+) -> Optional[int]:
+    return min(
+        (max(s, chunk_start) for s, e in offsets if e >= chunk_start and s < chunk_end),
+        default=None,
+    )
+
+
 def _item_overlap(
     item: MultimodalDataItem, chunk_start: int, chunk_end: int
 ) -> Optional[int]:
@@ -580,9 +589,43 @@ class PerImageRequestInfo:
     extend_prefix_len: int
     extend_seq_len: int
     owner: Optional[str] = None
+    preselected: Optional[List[Tuple[int, MultimodalDataItem, int]]] = None
     overlapping: List[
         Tuple[MultimodalDataItem, int, Optional[tuple], Optional[_PrefillRows]]
     ] = field(default_factory=list)
+
+
+def _overlapping_item_rows(
+    items: List[MultimodalDataItem],
+    preselected: Optional[List[Tuple[int, MultimodalDataItem, int]]],
+    owner: Optional[str],
+    chunk_start: int,
+    chunk_end: int,
+    prefetched: Optional[PrefetchedEmbeddingFunc],
+) -> List[Tuple[MultimodalDataItem, int, Optional[tuple], Optional[_PrefillRows]]]:
+    if chunk_end <= chunk_start:
+        return []
+    selected = (
+        preselected
+        if preselected is not None
+        else (
+            (idx, item, count)
+            for idx, item in enumerate(items)
+            if (count := _item_overlap(item, chunk_start, chunk_end)) is not None
+        )
+    )
+    overlapping = []
+    for _, item, token_count in selected:
+        key = _item_rows_key(
+            owner=owner,
+            item=item,
+            chunk_start=chunk_start,
+            chunk_end=chunk_end,
+            prefetched=prefetched,
+        )
+        kept = _find_prefill_rows(key=key, chunk_start=chunk_start)
+        overlapping.append((item, token_count, key, kept))
+    return overlapping
 
 
 def _batch_encode_per_image_misses(
@@ -604,27 +647,20 @@ def _batch_encode_per_image_misses(
     hash_to_embedding: Dict[Tuple[bytes, int], torch.Tensor] = {}
 
     prefetched = _prefetched_source(data_embedding_func)
-    # Phase 1a: find overlapping items per request and collect cache misses
+    # Phase 1a: find overlapping items per request (unless preselected) and collect cache misses
     for req_info in per_image_requests:
         chunk_start = req_info.extend_prefix_len
         chunk_end = chunk_start + req_info.extend_seq_len  # exclusive
-        overlapping = []
-        if req_info.extend_seq_len > 0:
-            for item in req_info.items:
-                token_count = _item_overlap(item, chunk_start, chunk_end)
-                if token_count is not None:
-                    key = _item_rows_key(
-                        owner=req_info.owner,
-                        item=item,
-                        chunk_start=chunk_start,
-                        chunk_end=chunk_end,
-                        prefetched=prefetched,
-                    )
-                    kept = _find_prefill_rows(key=key, chunk_start=chunk_start)
-                    overlapping.append((item, token_count, key, kept))
-        req_info.overlapping = overlapping
+        req_info.overlapping = _overlapping_item_rows(
+            req_info.items,
+            req_info.preselected,
+            req_info.owner,
+            chunk_start,
+            chunk_end,
+            prefetched,
+        )
 
-        for item, expected_token_count, _key, kept in overlapping:
+        for item, expected_token_count, _key, kept in req_info.overlapping:
             if kept is not None:
                 continue
             cache_key = (item.cache_key, expected_token_count)
@@ -699,6 +735,7 @@ def _get_chunked_embedding_by_item(
     extend_seq_len: int,
     device: torch.device,
     *,
+    preselected: Optional[List[Tuple[int, MultimodalDataItem, int]]] = None,
     owner: Optional[str] = None,
     cache_fresh_rows: bool = True,
 ) -> List[torch.Tensor]:
@@ -709,30 +746,17 @@ def _get_chunked_embedding_by_item(
     chunk_start = extend_prefix_len
     chunk_end = extend_prefix_len + extend_seq_len  # exclusive
 
-    if extend_seq_len <= 0:
-        return []
-
     prefetched = _prefetched_source(data_embedding_func)
-    overlapping = []
-    for idx, item in enumerate(embedding_items_per_req):
-        token_count = _item_overlap(item, chunk_start, chunk_end)
-        if token_count is not None:
-            key = _item_rows_key(
-                owner=owner,
-                item=item,
-                chunk_start=chunk_start,
-                chunk_end=chunk_end,
-                prefetched=prefetched,
-            )
-            kept = _find_prefill_rows(key=key, chunk_start=chunk_start)
-            overlapping.append((idx, item, token_count, key, kept))
+    overlapping = _overlapping_item_rows(
+        embedding_items_per_req, preselected, owner, chunk_start, chunk_end, prefetched
+    )
 
     if not overlapping:
         return []
 
     cached_embeddings = {}
     miss_items = []
-    for idx, item, expected_token_count, _key, kept in overlapping:
+    for idx, (item, expected_token_count, _key, kept) in enumerate(overlapping):
         if kept is not None:
             continue
         if prefetched is not None:
@@ -799,7 +823,7 @@ def _get_chunked_embedding_by_item(
             chunk_start=chunk_start,
             chunk_len=extend_seq_len,
         )
-        for idx, item, _, key, kept in overlapping
+        for idx, (item, _, key, kept) in enumerate(overlapping)
     ]
 
 
@@ -1338,6 +1362,10 @@ def _get_chunked_prefill_embedding(
     items_offset_list: List[List[Tuple[int, int]]],
     input_ids: torch.Tensor,
     owner_rids: Optional[List[str]] = None,
+    *,
+    overlapping_per_req: Optional[
+        List[List[Tuple[int, MultimodalDataItem, int]]]
+    ] = None,
 ) -> tuple[torch.Tensor | None, torch.Tensor]:
     """
     Chunked prefill embedding: encode items across all requests and extract
@@ -1350,9 +1378,42 @@ def _get_chunked_prefill_embedding(
 
     # Phase 0: classify requests into per-image vs full/EVS path
     per_image_requests = []  # batched ViT encoding
-    full_path_requests = []  # per-request encoding (EVS etc.)
+    full_path_requests: List[Tuple[PerImageRequestInfo, int]] = []
     frame_group_requests = []  # long videos, per request
-    all_chunks: List[Tuple[int, torch.Tensor]] = []
+    all_chunks: List[Tuple[Tuple[int, int, int], torch.Tensor]] = []
+
+    def _append_slices(
+        req_info: PerImageRequestInfo, items_for_pos, slices, mixed: bool
+    ) -> None:
+        pfx = req_info.extend_prefix_len
+        end_pos = pfx + req_info.extend_seq_len
+        for k, chunk in enumerate(slices):
+            pos = (
+                _chunk_first_pos(items_for_pos[k].offsets, pfx, end_pos) or 0
+                if mixed and items_for_pos is not None
+                else 0
+            )
+            all_chunks.append(((req_info.req_idx, pos, k), chunk))
+
+    def _enqueue_per_image(req_info: PerImageRequestInfo, mixed=False) -> None:
+        if _is_hip or _is_xpu:
+            slices = _get_chunked_embedding_by_item(
+                data_embedding_func,
+                req_info.items,
+                req_info.extend_prefix_len,
+                req_info.extend_seq_len,
+                device,
+                preselected=req_info.preselected,
+                owner=req_info.owner,
+            )
+            ov_items = (
+                [e[1] for e in req_info.preselected]
+                if req_info.preselected is not None
+                else None
+            )
+            _append_slices(req_info, ov_items, slices, mixed)
+        else:
+            per_image_requests.append(req_info)
 
     for i in range(max_iterations):
         if items_size[i] == items_size[i + 1]:
@@ -1366,9 +1427,15 @@ def _get_chunked_prefill_embedding(
         if extend_seq_len <= 0:
             continue
 
+        req_overlapping = (
+            None if overlapping_per_req is None else overlapping_per_req[i]
+        )
         # Multi-span items (e.g. videos) use the full encoder path below.
         # Do not encode them for chunks before, after, or between their spans.
-        if not any(
+        if req_overlapping is not None:
+            if not req_overlapping:
+                continue
+        elif not any(
             end >= extend_prefix_len and start < extend_prefix_len + extend_seq_len
             for start, end in items_offset
         ):
@@ -1381,38 +1448,78 @@ def _get_chunked_prefill_embedding(
             extend_prefix_len=extend_prefix_len,
             extend_seq_len=extend_seq_len,
             owner=None if owner_rids is None else owner_rids[i],
+            preselected=req_overlapping,
         )
 
         # Audio items may span several runs (interleaved with transcript text).
-        is_per_image = all(
-            len(item.offsets) == 1 or item.is_audio()
-            for item in embedding_items_per_req
+        active_items = (
+            embedding_items_per_req
+            if req_overlapping is None
+            else (item for _, item, _ in req_overlapping)
         )
-        if is_per_image:
-            if _is_hip or _is_xpu:
-                # ROCm CI regressed with one large cross-request ViT batch; keep
-                # the previous per-request path on HIP/XPU while CUDA and NPU use batching.
-                chunk_slices = _get_chunked_embedding_by_item(
-                    data_embedding_func,
-                    embedding_items_per_req,
-                    extend_prefix_len,
-                    extend_seq_len,
-                    device,
-                    owner=req_info.owner,
-                )
-                all_chunks.extend((i, chunk) for chunk in chunk_slices)
-            else:
-                per_image_requests.append(req_info)
+        is_per_image = all(
+            len(item.offsets) == 1 or item.is_audio() for item in active_items
+        )
+        multi = [
+            it
+            for it in embedding_items_per_req
+            if it.offsets and len(it.offsets) > 1 and not it.is_audio()
+        ]
+        # Decide request-level interleaving before the per-item fast path so an
+        # interleaved request like [A, S, B] never splits a middle-S-only chunk
+        # into per-item cache and evicts the full-request entry.
+        req_interleaved = False
+        multi_offs: List[Tuple[int, int]] = []
+        if multi and len(multi) < len(embedding_items_per_req):
+            multi_offs = [o for it in multi for o in it.offsets]
+            m_min, m_max = min(s for s, _ in multi_offs), max(e for _, e in multi_offs)
+            req_interleaved = any(
+                it.offsets
+                and (len(it.offsets) == 1 or it.is_audio())
+                and any(s <= m_max and e >= m_min for s, e in it.offsets)
+                for it in embedding_items_per_req
+            )
+        if is_per_image and not req_interleaved:
+            _enqueue_per_image(req_info)
         else:
             frame_group_request = _plan_frame_groups(
                 data_embedding_func,
                 req_info,
                 owner_rid=req_info.owner,
             )
-            if frame_group_request is None:
-                full_path_requests.append(req_info)
-            else:
+            if frame_group_request is not None:
                 frame_group_requests.append(frame_group_request)
+                continue
+            if (
+                req_interleaved
+                or not multi
+                or len(multi) == len(embedding_items_per_req)
+            ):
+                full_path_requests.append((req_info, 0))
+                continue
+            end_pos = extend_prefix_len + extend_seq_len
+            m_pos = _chunk_first_pos(multi_offs, extend_prefix_len, end_pos)
+            per_ov = (
+                [
+                    e
+                    for e in req_overlapping
+                    if len(e[1].offsets) == 1 or e[1].is_audio()
+                ]
+                if req_overlapping is not None
+                else [
+                    (idx, it, tc)
+                    for idx, it in enumerate(embedding_items_per_req)
+                    if it.offsets
+                    and (len(it.offsets) == 1 or it.is_audio())
+                    and (tc := _item_overlap(it, extend_prefix_len, end_pos))
+                    is not None
+                ]
+            )
+            if per_ov:
+                _enqueue_per_image(replace(req_info, preselected=per_ov), mixed=True)
+            if m_pos is not None:
+                req_info.items, req_info.items_offset = multi, multi_offs
+                full_path_requests.append((req_info, m_pos))
 
     # Phase 1: batch encode all per-image cache misses in ONE ViT call
     hash_to_embedding: Dict[Tuple[bytes, int], torch.Tensor] = {}
@@ -1422,13 +1529,19 @@ def _get_chunked_prefill_embedding(
         )
 
     # Phase 2: assemble per-request chunks in original request order
+    mixed_reqs = {r.req_idx for r, _ in full_path_requests}
     for req_info in per_image_requests:
         chunk_slices = _assemble_per_image_chunk(
             req_info=req_info, hash_to_embedding=hash_to_embedding
         )
-        all_chunks.extend((req_info.req_idx, chunk) for chunk in chunk_slices)
+        _append_slices(
+            req_info,
+            [e[0] for e in req_info.overlapping],
+            chunk_slices,
+            req_info.req_idx in mixed_reqs,
+        )
 
-    for req_info in full_path_requests:
+    for req_info, sort_pos in full_path_requests:
         chunk_embedding, input_ids = _get_chunked_embedding_full(
             data_embedding_func,
             req_info.items,
@@ -1440,13 +1553,13 @@ def _get_chunked_prefill_embedding(
             owner=req_info.owner,
         )
         if chunk_embedding is not None:
-            all_chunks.append((req_info.req_idx, chunk_embedding))
+            all_chunks.append(((req_info.req_idx, sort_pos, 0), chunk_embedding))
 
     for request in frame_group_requests:
         all_chunks.extend(
-            (request.req_idx, chunk)
-            for chunk in _encode_frame_group_request(
-                data_embedding_func, request, device
+            ((request.req_idx, 0, k), chunk)
+            for k, chunk in enumerate(
+                _encode_frame_group_request(data_embedding_func, request, device)
             )
         )
 
@@ -1535,6 +1648,11 @@ def get_embedding_and_mask(
     extend_length: List[int],
     items_offset_list: List[List[Tuple[int, int]]],
     owner_rids: Optional[List[str]] = None,
+    *,
+    overlapping_per_req: Optional[
+        List[List[Tuple[int, MultimodalDataItem, int]]]
+    ] = None,
+    num_mm_tokens_in_input_ids: Optional[int] = None,
 ) -> Tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor]:
     """
     Generate multimodal embeddings and create a mask for identifying their positions in the input sequence.
@@ -1557,11 +1675,12 @@ def get_embedding_and_mask(
         - If EVS is used, the pruned input ids tensor; otherwise, the original input ids tensor
     """
     original_input_ids = input_ids
-    num_mm_tokens_in_input_ids = _count_mm_tokens_in_extend(
-        prefix_length,
-        extend_length,
-        items_offset_list,
-    )
+    if num_mm_tokens_in_input_ids is None:
+        num_mm_tokens_in_input_ids = _count_mm_tokens_in_extend(
+            prefix_length,
+            extend_length,
+            items_offset_list,
+        )
 
     # 1. Get embedding
     embedding = _get_precomputed_embedding(
@@ -1577,6 +1696,7 @@ def get_embedding_and_mask(
             items_offset_list,
             input_ids,
             owner_rids=owner_rids,
+            overlapping_per_req=overlapping_per_req,
         )
         if embedding is None:
             return None, None, input_ids

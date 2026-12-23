@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import sys
 from array import array
+from collections import OrderedDict
 from typing import TYPE_CHECKING, Callable, Mapping, Optional, Sequence
 
 import msgspec
@@ -33,6 +34,7 @@ from sglang.srt.mem_cache.events import (
     KVCacheEventRecorder,
     KvEventLoraNames,
     mm_routing_spans,
+    slice_mm_routing_spans,
 )
 from sglang.srt.mem_cache.evict_policy import StateCostStrategy
 from sglang.srt.mem_cache.hicache_storage import PoolHitPolicy, PoolName, PoolTransfer
@@ -120,12 +122,97 @@ def _radix_key_buffer(key: RadixKey) -> array | memoryview:
     return token_ids if n == len(token_ids) else memoryview(token_ids)[:n]
 
 
+_BLOCK_ROUTING_SPAN_CAPACITY = 1 << 18
+
+
+def _tiered_lru_put(
+    values: OrderedDict,
+    mediums: Optional[dict[int, set[StorageMedium]]],
+    key: int,
+    value,
+    medium: StorageMedium,
+) -> None:
+    values[key] = value
+    values.move_to_end(key)
+    if mediums is not None:
+        mediums.setdefault(key, set()).add(medium)
+    if len(values) > _BLOCK_ROUTING_SPAN_CAPACITY:
+        evicted, _ = values.popitem(last=False)
+        if mediums is not None:
+            mediums.pop(evicted, None)
+
+
+def _tiered_lru_discard(
+    values: Optional[OrderedDict],
+    mediums: Optional[dict[int, set[StorageMedium]]],
+    keys: Sequence[int],
+    medium: StorageMedium,
+) -> None:
+    if values is None or mediums is None:
+        return
+    for key in keys:
+        tiers = mediums.get(key)
+        if tiers is not None:
+            tiers.discard(medium)
+            if not tiers:
+                mediums.pop(key, None)
+                values.pop(key, None)
+
+
+def _resolve_rust_routing_spans(
+    block_hashes: Sequence[int],
+    token_ids,
+    block_size: int,
+    medium: StorageMedium,
+    occurrence_spans: tuple[tuple[int, int, str], ...],
+    block_routing_spans: Optional[OrderedDict[int, list[tuple[int, int, str]]]],
+    block_mediums: Optional[dict[int, set[StorageMedium]]] = None,
+):
+    if occurrence_spans:
+        spans = mm_routing_spans(
+            token_ids, block_size, len(block_hashes), occurrence_spans=occurrence_spans
+        )
+        if spans is not None and block_routing_spans is not None:
+            for block_hash, block_span in zip(block_hashes, spans):
+                if block_span:
+                    _tiered_lru_put(
+                        block_routing_spans,
+                        block_mediums,
+                        block_hash,
+                        block_span,
+                        medium,
+                    )
+        return spans
+    # Preserve cached spans for blocks still live on another resident tier
+    # (first-label-wins across GPU/CPU); eviction from the last tier clears them.
+    if block_routing_spans and any(h in block_routing_spans for h in block_hashes):
+        per_block, any_span = [], False
+        for idx, block_hash in enumerate(block_hashes):
+            cached = block_routing_spans.get(block_hash)
+            if cached is not None:
+                if block_mediums is not None:
+                    block_mediums.setdefault(block_hash, set()).add(medium)
+                block_span = cached
+            else:
+                fallback = mm_routing_spans(
+                    token_ids[idx * block_size : (idx + 1) * block_size], block_size, 1
+                )
+                block_span = fallback[0] if fallback else []
+            per_block.append(block_span)
+            any_span = any_span or bool(block_span)
+        return per_block if any_span else None
+    return mm_routing_spans(token_ids, block_size, len(block_hashes))
+
+
 def _kv_event_from_tagged(
     event: tuple,
     lora_names: KvEventLoraNames,
     dynamo_format: bool = False,
     *,
     routing_spans: bool = True,
+    occurrence_spans: tuple[tuple[int, int, str], ...] = (),
+    block_routing_spans: Optional[OrderedDict[int, list[tuple[int, int, str]]]] = None,
+    block_mediums: Optional[dict[int, set[StorageMedium]]] = None,
 ):
     """Build the Python KV cache event for one of the binding's tagged tuples.
 
@@ -144,10 +231,10 @@ def _kv_event_from_tagged(
             else None
         )
         parent = event[2]
+        block_hashes = [namespaced_block_hash(h, namespace_seed=seed) for h in event[1]]
+        medium = StorageMedium(event[5])
         return BlockStored(
-            block_hashes=[
-                namespaced_block_hash(h, namespace_seed=seed) for h in event[1]
-            ],
+            block_hashes=block_hashes,
             parent_block_hash=(
                 None
                 if parent is None
@@ -156,7 +243,7 @@ def _kv_event_from_tagged(
             token_ids=event[3],
             block_size=event[4],
             lora_id=None,
-            medium=StorageMedium(event[5]),
+            medium=medium,
             cache_salt=event[6],
             request_cache_salt=(
                 event[9] if dynamo_format and event[10] else msgspec.UNSET
@@ -164,7 +251,15 @@ def _kv_event_from_tagged(
             session_id=event[7],
             lora_name=lora_name,
             mm_routing_spans=(
-                mm_routing_spans(event[3], event[4], len(event[1]))
+                _resolve_rust_routing_spans(
+                    block_hashes,
+                    event[3],
+                    event[4],
+                    medium,
+                    occurrence_spans,
+                    block_routing_spans,
+                    block_mediums,
+                )
                 if dynamo_format and routing_spans
                 else None
             ),
@@ -176,13 +271,15 @@ def _kv_event_from_tagged(
             and (lora_names.get(event[3]) is not None or _is_bidir_extra_key(event[3]))
             else None
         )
-        return BlockRemoved(
-            block_hashes=[
-                namespaced_block_hash(h, namespace_seed=seed) for h in event[1]
-            ],
-            medium=StorageMedium(event[2]),
-        )
+        block_hashes = [namespaced_block_hash(h, namespace_seed=seed) for h in event[1]]
+        medium = StorageMedium(event[2])
+        _tiered_lru_discard(block_routing_spans, block_mediums, block_hashes, medium)
+        return BlockRemoved(block_hashes=block_hashes, medium=medium)
     if tag == "all_blocks_cleared":
+        if block_routing_spans is not None:
+            block_routing_spans.clear()
+        if block_mediums is not None:
+            block_mediums.clear()
         return AllBlocksCleared()
     raise ValueError(f"unknown kv event tag: {tag}")
 
@@ -391,14 +488,144 @@ class _RustKVCacheEventRecorder(KVCacheEventRecorder):
         page_size: int,
         lora_names: KvEventLoraNames,
         dynamo_format: bool = False,
+        *,
+        track_mm_routing_spans: bool = True,
     ):
         self._binding = binding
+        self._native_events: list = []
+        self._block_routing_spans: OrderedDict[int, list[tuple[int, int, str]]] = (
+            OrderedDict()
+        )
+        self._block_mediums: dict[int, set[StorageMedium]] = {}
+        # End token depth (from root) and resident tiers for stored block hashes
+        # (populated only on trees that can publish Dynamo MM routing spans).
+        self._track_mm_routing_spans = (
+            enabled and dynamo_format and track_mm_routing_spans
+        )
+        self._block_depth: OrderedDict[int, int] = OrderedDict()
+        self._block_depth_mediums: dict[int, set[StorageMedium]] = {}
         super().__init__(
             enabled=enabled,
             page_size=page_size,
             dynamo_format=dynamo_format,
             lora_names=lora_names,
         )
+
+    def clear_routing_spans(self) -> None:
+        self._block_routing_spans.clear()
+        self._block_mediums.clear()
+        self._block_depth.clear()
+        self._block_depth_mediums.clear()
+
+    def _record_block_depths(
+        self,
+        block_hashes: Sequence[int],
+        start_depth: int,
+        block_size: int,
+        medium: StorageMedium,
+    ) -> None:
+        if not self._track_mm_routing_spans or block_size <= 0:
+            return
+        for i, block_hash in enumerate(block_hashes):
+            _tiered_lru_put(
+                self._block_depth,
+                self._block_depth_mediums,
+                block_hash,
+                start_depth + (i + 1) * block_size,
+                medium,
+            )
+
+    def _prune_block_depths(self, event: tuple) -> None:
+        if not self._track_mm_routing_spans:
+            return
+        if event[0] == "block_removed":
+            _tiered_lru_discard(
+                self._block_depth,
+                self._block_depth_mediums,
+                event[1],
+                StorageMedium(event[2]),
+            )
+        elif event[0] == "all_blocks_cleared":
+            self._block_depth.clear()
+            self._block_depth_mediums.clear()
+
+    def drain_native(
+        self,
+        *,
+        occurrence_key: Optional[RadixKey] = None,
+        first_offset: Optional[int] = None,
+        terminal_end_offset: Optional[int] = None,
+        relative_to_parent: bool = False,
+    ) -> None:
+        tagged = self._binding.take_events()
+        if not tagged:
+            return
+        stored_idxs = (
+            [i for i, e in enumerate(tagged) if e[0] == "block_stored"]
+            if occurrence_key is not None
+            else ()
+        )
+        first_stored_idx = stored_idxs[0] if stored_idxs else -1
+        last_stored_idx = stored_idxs[-1] if stored_idxs else -1
+        base_depth: Optional[int] = 0
+        if occurrence_key is not None and relative_to_parent:
+            base_depth = None
+            if first_stored_idx >= 0:
+                first_parent = tagged[first_stored_idx][2]
+                if first_parent is None:
+                    base_depth = 0
+                elif first_offset is not None and first_parent in self._block_depth:
+                    base_depth = self._block_depth[first_parent] - first_offset
+
+        key_spans = () if occurrence_key is None else occurrence_key.mm_routing_spans
+        batch_end_offsets: dict[int, int] = {}
+        for idx, event in enumerate(tagged):
+            occ = ()
+            if event[0] == "block_stored":
+                parent = event[2]
+                start_depth = 0 if parent is None else self._block_depth.get(parent)
+                if occurrence_key is not None:
+                    event_len = len(event[3])
+                    offset: Optional[int] = None
+                    if parent is None:
+                        offset = 0
+                    elif base_depth is not None and start_depth is not None:
+                        offset = start_depth - base_depth
+                    elif parent in batch_end_offsets:
+                        offset = batch_end_offsets[parent]
+                    elif first_offset is not None and idx == first_stored_idx:
+                        offset = first_offset
+                    elif (
+                        terminal_end_offset is not None
+                        and idx == last_stored_idx
+                        and terminal_end_offset >= event_len
+                    ):
+                        offset = terminal_end_offset - event_len
+                    if offset is not None:
+                        if event[1]:
+                            batch_end_offsets[event[1][-1]] = offset + event_len
+                        if base_depth is not None:
+                            start_depth = base_depth + offset
+                        if key_spans:
+                            occ = slice_mm_routing_spans(
+                                key_spans, offset, offset + event_len
+                            )
+                if start_depth is not None:
+                    self._record_block_depths(
+                        event[1], start_depth, event[4], StorageMedium(event[5])
+                    )
+            else:
+                self._prune_block_depths(event)
+            self._native_events.append(
+                _kv_event_from_tagged(
+                    event,
+                    self.lora_names,
+                    self.dynamo_format,
+                    occurrence_spans=occ,
+                    block_routing_spans=self._block_routing_spans,
+                    block_mediums=self._block_mediums,
+                )
+            )
 
     def record_store(self, node, medium=None, *, session_id=None) -> None:
         raise NotImplementedError("The Rust tree core records placements natively")
@@ -407,13 +634,14 @@ class _RustKVCacheEventRecorder(KVCacheEventRecorder):
         raise NotImplementedError("The Rust tree core records placements natively")
 
     def record_all_cleared(self) -> None:
+        self.drain_native()
+        self.clear_routing_spans()
         self._binding.record_all_cleared_event()
 
     def take(self) -> list:
-        events = [
-            _kv_event_from_tagged(event, self.lora_names, self.dynamo_format)
-            for event in self._binding.take_events()
-        ]
+        self.drain_native()
+        events = self._native_events
+        self._native_events = []
         events.extend(super().take())
         return events
 
@@ -671,7 +899,11 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
             page_size=params.page_size,
             lora_names=params.kv_event_lora_names,
             dynamo_format=params.dynamo_kv_event_format,
+            track_mm_routing_spans=(
+                params.enable_mm_routing_spans and not self.is_eagle
+            ),
         )
+        self._active_insert_key: Optional[RadixKey] = None
         # The default-root empty result, prebuilt once from the binding.
         self._empty_match_result = self._match_result_from_binding(
             self._binding.empty_match_result()
@@ -691,6 +923,8 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
 
     def reset(self) -> None:
         self._binding.reset()
+        self._active_insert_key = None
+        self.kv_events.clear_routing_spans()
         # Node handles are never re-minted, so the fresh root gets a new one.
         self._empty_match_result = self._match_result_from_binding(
             self._binding.empty_match_result()
@@ -1030,6 +1264,14 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
             self._emit_request_cache_salt
             and key.request_cache_salt is not key.cache_salt
         )
+        track_spans = (
+            self.kv_events.enabled
+            and self.kv_events.dynamo_format
+            and bool(key.mm_routing_spans)
+        )
+        self._active_insert_key = None
+        if track_spans:
+            self.kv_events.drain_native()
         step = self._binding.begin_insert(
             self._bindings.InsertParamsBinding(
                 key=_radix_key_buffer(key),
@@ -1054,16 +1296,52 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
                 rotation_base=params.rotation_base,
             )
         )
+        if track_spans:
+            self._active_insert_key = key
+            self._drain_active_insert_events(step)
         return self._insert_step_from_binding(step)
 
+    def _drain_active_insert_events(self, step) -> None:
+        if self._active_insert_key is None:
+            return
+        try:
+            aligned_len = (
+                len(self._active_insert_key) // self._page_size * self._page_size
+            )
+            terminal_end_offset = (
+                aligned_len
+                if step.result is not None and step.result.prefix_len < aligned_len
+                else None
+            )
+            self.kv_events.drain_native(
+                occurrence_key=self._active_insert_key,
+                terminal_end_offset=terminal_end_offset,
+            )
+        finally:
+            if step.result is not None:
+                self._active_insert_key = None
+
     def resume_insert(self) -> InsertStepResult:
-        return self._insert_step_from_binding(self._binding.resume_insert())
+        try:
+            step = self._binding.resume_insert()
+        except BaseException:
+            self._active_insert_key = None
+            raise
+        self._drain_active_insert_events(step)
+        return self._insert_step_from_binding(step)
 
     def has_ongoing_insert(self) -> bool:
         return self._binding.has_ongoing_insert()
 
     def end_insert(self) -> list[CacheAction | ComponentAction]:
-        return self._cache_actions_from_tagged(self._binding.end_insert())
+        try:
+            actions = self._cache_actions_from_tagged(self._binding.end_insert())
+        finally:
+            active_key = self._active_insert_key
+            self._active_insert_key = None
+            if active_key is not None:
+                self.kv_events.drain_native(occurrence_key=active_key)
+        return actions
 
     def drive_host_eviction(
         self, component_type: ComponentType, num_tokens: int
@@ -1176,6 +1454,13 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
             self._emit_request_cache_salt
             and key.request_cache_salt is not key.cache_salt
         )
+        track_spans = (
+            self.kv_events.enabled
+            and self.kv_events.dynamo_format
+            and bool(key.mm_routing_spans)
+        )
+        if track_spans:
+            self.kv_events.drain_native()
         result = self._binding.insert_host(
             node_id,
             key.extra_key,
@@ -1190,6 +1475,12 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
             rotation_base=rotation_base,
             media_boundaries=key.media_identity.slice(0, key._raw_len()).boundaries,
         )
+        if track_spans:
+            self.kv_events.drain_native(
+                occurrence_key=key,
+                first_offset=result.prefix_len,
+                relative_to_parent=True,
+            )
         return InsertResult(
             prefix_len=result.prefix_len,
             total_len=result.total_len,

@@ -52,6 +52,23 @@ class LocalEncoder(MediaEncoder):
     def pack_record(self, obj):
         if _is_shm_pointer_mm_data(obj):
             return ["shm", self.pack(_encode_shm_pointer_mm_data(obj))]
+        from sglang.srt.managers.mm_utils import ShmTensorViewMMData
+
+        if type(obj) is ShmTensorViewMMData:
+            pointer = obj.pointer
+            if id(pointer) in self._memo:
+                ref = ["ref", self._memo[id(pointer)][0]]
+            else:
+                idx = len(self._memo)
+                self._memo[id(pointer)] = (idx, pointer)
+                ref = ["store", idx, self.pack(pointer)]
+            return [
+                "shm_view",
+                ref,
+                obj.element_offset,
+                list(obj.shape),
+                obj.precomputed_hash,
+            ]
         if type(obj) is CudaVmmPackedTensorTransportProxy:
             owner = obj._packed_owner
             if id(owner) not in self._memo:
@@ -87,6 +104,14 @@ class LocalDecoder(MediaDecoder):
     def unpack_special(self, tag, args):
         if tag == "shm":
             return _decode_shm_pointer_mm_data(self.unpack(args[0]))
+        if tag == "shm_view":
+            from sglang.srt.managers.mm_utils import ShmTensorViewMMData
+
+            ref, offset, shape, precomputed_hash = args
+            pointer = self.unpack(ref)
+            return ShmTensorViewMMData(
+                pointer, offset, torch.Size(shape), pointer.dtype, precomputed_hash
+            )
         if tag == "packed":
             owner, layout = args
             return CudaVmmPackedTensorTransportProxy(
