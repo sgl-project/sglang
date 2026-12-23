@@ -20,14 +20,11 @@ maybe_stub_sgl_kernel()
 from sglang.srt.managers.overlap_utils import resolve_forward_inputs
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler import Scheduler
-from sglang.srt.managers.scheduler_components.prefill_admission import (
-    AddReqResult,
-    PrefillAdder,
-)
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     KeyedReqList,
     ListKind,
+    move,
 )
 from sglang.srt.runtime_context import get_context
 
@@ -37,29 +34,8 @@ TOKENS = [1, 2, 3, 4]
 
 
 class _Req:
-    def __init__(self):
-        self.rid = "r"
-        self.kv = SimpleNamespace(holds_kv=False, holds_mamba=False)
-        self.beam_group = None
-        self.token_indices_to_pool = None
-
-    def init_next_round_input(self, tree_cache=None):
-        pass
-
-
-class _Adder(PrefillAdder):
-    def __init__(self, *args, **kwargs):
-        self.can_run_list = []
-        self.preempt_list = []
-        self.new_chunked_req = None
-        self.rem_chunk_tokens = 0
-
-    def budget_state(self):
-        return AddReqResult.CONTINUE
-
-    def add_one_req(self, req, has_chunked_req, truncation_align_size):
-        self.can_run_list.append(req)
-        return AddReqResult.CONTINUE
+    owner_list = None
+    rid = "r"
 
 
 class _PinnedTokens:
@@ -85,19 +61,52 @@ def _batch(order=None, **over):
     return SimpleNamespace(**fields)
 
 
-def _handover_scheduler(order, hicache=True, linker=False):
-    s = Scheduler.__new__(Scheduler)
-    s.enable_hierarchical_cache = hicache
-    s.enable_unified_cache_external_linker = linker
-    s.tree_cache = SimpleNamespace(
-        ready_to_load_host_cache=lambda: order.append("handover") or 7
-    )
-    return s
+class _Scheduler:
+    """The state batch formation reads, driving the production methods."""
+
+    _finish_prefill_batch = Scheduler._finish_prefill_batch
+    _build_prefill_batch = Scheduler._build_prefill_batch
+    _handover_hicache_load = Scheduler._handover_hicache_load
+
+    def __init__(self, order, hicache=True, linker=False):
+        self.order = order
+        self.enable_hierarchical_cache = hicache
+        self.enable_unified_cache_external_linker = linker
+        self.enable_hicache_storage = False
+        self.enable_priority_scheduling = False
+        self.is_mixed_chunk = False
+        self.tree_cache = SimpleNamespace(
+            storage_prefetch_retries=None,
+            ready_to_load_host_cache=lambda: order.append("handover") or 7,
+        )
+        self.waiting_queue = IndexedReqList(ListKind.WAITING)
+        self.prefill_launched_reqs = KeyedReqList(ListKind.PREFILL_LAUNCHED)
+        self.chunked_req = None
+        self.invariant_checker = Mock()
+        self.sampling_params_pool = Mock()
+        self.load_inquirer = Mock()
+        self.tp_worker = SimpleNamespace(
+            model_runner=SimpleNamespace(prefill_aware_swa=False)
+        )
+        self.req_to_token_pool = None
+        self.token_to_kv_pool_allocator = None
+        self.model_config = None
+        self.spec_algorithm = None
+        self.hisparse_coordinator = None
+
+    def _maybe_log_schedule_decision(self, **kwargs):
+        pass
+
+    def _mix_prefill_with_running(self, *, new_batch, running_batch):
+        self.order.append("mix")
+        return Scheduler._mix_prefill_with_running(
+            self, new_batch=new_batch, running_batch=running_batch
+        )
 
 
 def _handover(order, batch, pp_size=1, **flags):
     with get_context().override_server_args(pp_size=pp_size):
-        Scheduler._handover_hicache_load(_handover_scheduler(order, **flags), batch)
+        _Scheduler(order, **flags)._handover_hicache_load(batch)
 
 
 class TestHiCacheLoadHandover(CustomTestCase):
@@ -105,7 +114,11 @@ class TestHiCacheLoadHandover(CustomTestCase):
         order = []
         req = _Req()
         new_batch = _batch(
-            order, prefill_input_ids_cpu=None, return_logprob=False, input_embeds=None
+            order,
+            reqs=[req],
+            prefill_input_ids_cpu=None,
+            return_logprob=False,
+            input_embeds=None,
         )
 
         def prepare_for_extend():
@@ -114,56 +127,10 @@ class TestHiCacheLoadHandover(CustomTestCase):
 
         new_batch.prepare_for_extend = prepare_for_extend
 
-        s = _handover_scheduler(order)
-        s.tree_cache.buffer_pipeline = None
-        s.tree_cache.storage_prefetch_retries = None
-        s.grammar_manager = SimpleNamespace(has_waiting_grammars=lambda: False)
-        s.enable_priority_preemption = False
-        s.enable_priority_scheduling = False
-        s.is_hybrid_swa = False
-        s.waiting_queue = IndexedReqList(ListKind.WAITING)
-        s.waiting_queue.join([req])
-        s.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
-        s.chunked_req = None
-        s.running_reqs = KeyedReqList(ListKind.DECODING)
-        s.min_free_slots_delayer = None
-        s.invariant_checker = Mock()
-        s.policy = Mock(calc_priority=lambda waiting, *args, **kwargs: list(waiting))
-        s.policy.shortest_prefill_chunk_limit.return_value = None
-        s.processed_tokens_counter = 0
-        s.chunked_prefill_size = 8192
-        s.dynamic_chunk_sizer = None
-        s.tp_worker = SimpleNamespace(
-            model_runner=SimpleNamespace(
-                attn_backend=SimpleNamespace(), prefill_aware_swa=False
-            )
-        )
-        s.get_prefill_adder_class = lambda: _Adder
-        s.get_num_allocatable_reqs = lambda *args, **kwargs: 4
-        s.request_retirer = None
-        s.page_size = 1
-        s.token_to_kv_pool_allocator = SimpleNamespace(state_slots=None)
-        s.req_to_token_pool = None
-        s.new_token_ratio_tracker = SimpleNamespace(current=0.0)
-        s.max_prefill_tokens = 1 << 20
-        s.is_mixed_chunk = False
-        s.priority_scheduling_preemption_threshold = 0
-        s.max_prefill_bs = 0
-        s.max_running_requests = 4
-        s.dllm_config = None
-        s.enable_lora = False
-        s.disaggregation_mode = None
-        s.disagg_prefill_bootstrap_queue = None
-        s.disagg_prefill_transfer_queue = []
-        s.enable_hicache_storage = False
-        s.enable_lmcache = False
-        s.truncation_align_size = None
-        s.model_config = None
-        s.enable_overlap = False
-        s.spec_algorithm = None
-        s.hisparse_coordinator = None
-        s.load_inquirer = SimpleNamespace(
-            _get_num_pending_tokens=lambda chunk_deduct: 0
+        s = _Scheduler(order)
+        move([req], s.waiting_queue)
+        adder = SimpleNamespace(
+            can_run_list=[req], preempt_list=[], new_chunked_req=None
         )
 
         with (
@@ -172,13 +139,13 @@ class TestHiCacheLoadHandover(CustomTestCase):
             patch("sglang.srt.managers.scheduler.set_time_batch"),
             patch("sglang.srt.managers.scheduler.PrefillStats"),
         ):
-            built, _ = s._get_new_batch_prefill_raw(
-                prefill_delayer_single_pass=None,
-                running_batch=ScheduleBatch(reqs=[]),
+            built, _ = s._finish_prefill_batch(
+                adder, ScheduleBatch(reqs=[]), resumed_req=None
             )
 
         self.assertIs(built, new_batch)
-        self.assertEqual(order, ["prepare", "upload", "handover"])
+        # After the mix: a mixed batch must be recognized before the upload.
+        self.assertEqual(order, ["prepare", "mix", "upload", "handover"])
         self.assertEqual(built.hicache_consumer_index, 7)
 
     def test_forward_entry_keeps_the_uploaded_input_ids(self):
