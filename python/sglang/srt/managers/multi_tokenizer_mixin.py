@@ -66,15 +66,22 @@ from sglang.srt.managers.io_struct import (
 )
 from sglang.srt.managers.load_snapshot import (
     PushedToRanks,
+    UnsentToRanks,
     create_load_snapshot_reader,
     pushed_counts_path,
+    unsent_counts_path,
     zmq_reader_owner,
 )
 from sglang.srt.managers.mm_utils import discard_shm_features
 from sglang.srt.managers.pending_abort_table import PendingAbortTable
 from sglang.srt.observability.cpu_monitor import start_cpu_monitor_thread
 from sglang.srt.observability.trace import process_tracing_init
-from sglang.srt.runtime_context import get_observability, get_parallel
+from sglang.srt.runtime_context import (
+    get_observability,
+    get_parallel,
+    get_serving,
+    publish,
+)
 from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.utils import (
     configure_logger,
@@ -238,6 +245,7 @@ _UNCHECKED_LENGTH_FIELDS = frozenset(
         "input_top_logprobs_idx_flat",
         "input_top_logprobs_flat_null_prefix",
         "input_top_logprobs_weights",
+        "input_logprob_columns",
         "output_top_logprobs_val",
         "output_top_logprobs_idx",
         "input_token_ids_logprobs_val",
@@ -439,6 +447,16 @@ class MultiTokenizerRouter:
             get_parallel().num_dp_ranks,
             create=True,
         )
+        # And the file each worker counts the requests it has not sent yet,
+        # and their input ids, in. uvicorn starts a replacement worker only
+        # once the old one is gone; the extra rows are for the workers SIGTTIN
+        # adds, and for a starting worker whose claim fails on a row another
+        # worker is briefly probing.
+        UnsentToRanks.create_shared(
+            unsent_counts_path(port_args.instance_id),
+            get_parallel().num_dp_ranks,
+            num_rows=2 * get_serving().tokenizer_worker_num,
+        )
         self._loop = asyncio.new_event_loop()
         self._thread = threading.Thread(target=self._run_loop, daemon=True)
         self._thread.start()
@@ -517,7 +535,10 @@ class MultiTokenizerRouter:
             ):
                 # Broadcast to ALL workers so every worker's is_pause is set
                 is_pause = isinstance(recv_obj, PauseGenerationReqInput)
-                broadcast = PauseContinueBroadcastReq(is_pause=is_pause)
+                broadcast = PauseContinueBroadcastReq(
+                    is_pause=is_pause,
+                    control_id=recv_obj.control_id,
+                )
                 for ipc_name in self.all_worker_ipcs:
                     self.socket_mapping.send_output(ipc_name, broadcast)
                 # Forward to scheduler rank 0 (it broadcasts to all TP/PP/DP
@@ -670,6 +691,7 @@ def run_multi_detokenizer_router_process(
     kill_itself_when_parent_died()
     setproctitle.setproctitle("sglang::detokenizer_router")
     configure_logger(server_args)
+    publish(server_args, role="detokenizer")
     parent_process = psutil.Process().parent()
 
     router = None
