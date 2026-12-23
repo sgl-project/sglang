@@ -40,7 +40,8 @@ def _rel_err(got: torch.Tensor, ref: torch.Tensor) -> float:
 @gfx115
 @pytest.mark.parametrize("m", [1, 5, 8, 16])
 @pytest.mark.parametrize(
-    "n,k", [(34816, 5120), (5120, 17408), (5120, 6144), (16384, 5120)]
+    "n,k",
+    [(34816, 5120), (5120, 17408), (5120, 6144), (16384, 5120), (4096, 11008)],
 )
 @pytest.mark.parametrize("padded", [False, True])
 def test_w4a16_small_m_gemm(m, n, k, padded):
@@ -56,6 +57,18 @@ def test_w4a16_small_m_gemm(m, n, k, padded):
     assert _rel_err(got, x.float() @ _dequant(w, s).T) < 1e-2
     if padded:
         assert torch.equal(got, w4.w4a16_small_m_gemm(x, w, s))
+
+
+@gfx115
+@pytest.mark.parametrize("n,k", [(4096, 256), (4096, 128)])
+def test_w4a16_small_m_rejects_short_k(n, k):
+    from sglang.kernels.ops.quantization import w4a16_small_m_gfx1151 as w4
+
+    # groups == 2 has a two-group tail but no full chunk for the entry prefetch.
+    assert not w4.supports(n, k)
+    w, s = _rand_w4(n, k)
+    x = torch.randn(1, k, device="cuda", dtype=torch.bfloat16)
+    assert not w4.covered(x, w, s)
 
 
 @gfx115
