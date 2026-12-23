@@ -855,6 +855,29 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
         forward_batch.extend_prefix_lens_cpu = [9, 1]
         self.assertFalse(runner.can_run_graph(forward_batch))
 
+    def test_split_prefix_shape_key_respects_local_and_dp_prefix(self):
+        runner = _load_batch_runner(SimpleNamespace())
+        runner._capture_split_prefix_variant = True
+        batch = _three_token_extend(runner)
+
+        batch.extend_prefix_lens_cpu = [0]
+        self.assertEqual(runner._shape_key(64, batch), ShapeKey(size=64))
+
+        batch.extend_prefix_lens_cpu = [32]
+        self.assertEqual(
+            runner._shape_key(64, batch),
+            ShapeKey(size=64, variant_label=runner_module._SPLIT_PREFIX_VARIANT),
+        )
+
+        # A peer DP rank with a prefix forces the prefixed variant so all DP
+        # ranks replay matching graph topology in collective lockstep.
+        batch.extend_prefix_lens_cpu = [0]
+        batch.dp_prefill_cuda_graph_max_prefix_len = 128
+        self.assertEqual(
+            runner._shape_key(64, batch),
+            ShapeKey(size=64, variant_label=runner_module._SPLIT_PREFIX_VARIANT),
+        )
+
     def test_bidir_blocks_force_eager_prefill_and_dp_vote(self):
         runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
         runner._capture_req_slots = 4
