@@ -47,6 +47,8 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
+from sglang.srt.platforms.cuda import CudaSRTPlatform
+from sglang.srt.platforms.rocm import RocmSRTPlatform
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, publish_build_topology
 
@@ -525,7 +527,11 @@ def _init_tp8_dcp(
             _SHARED_EXPERTS_TP=None,
         ),
         patch.object(parallel_state, "is_hip", return_value=is_hip),
-        patch.object(parallel_state, "is_cuda", return_value=not is_hip),
+        patch.object(
+            parallel_state.platforms,
+            "_current_platform",
+            RocmSRTPlatform() if is_hip else CudaSRTPlatform(),
+        ),
         patch("torch.distributed.is_initialized", return_value=True),
         patch("torch.distributed.get_world_size", return_value=8),
         patch("torch.distributed.get_rank", return_value=0),

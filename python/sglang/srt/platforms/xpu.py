@@ -116,5 +116,6 @@ class XpuSRTPlatform(XpuDeviceMixin, SRTPlatform):
     capabilities = PlatformCapabilities(
         supports_triton=True,
         graph_capture=True,
+        supports_decode_context_parallel=True,
         piecewise_graph=True,
     )

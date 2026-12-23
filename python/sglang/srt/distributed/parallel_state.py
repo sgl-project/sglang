@@ -72,7 +72,6 @@ from sglang.srt.utils import (
     get_current_device_stream_fast,
     get_int_env_var,
     is_cpu,
-    is_cuda,
     is_cuda_alike,
     is_gfx95_supported,
     is_gfx942_supported,
@@ -2970,18 +2969,13 @@ def initialize_model_parallel(
         raise RuntimeError(
             f"decode_context_parallel_size ({decode_context_parallel_size}) must be >= 1"
         )
-    if decode_context_parallel_size > 1 and not (
-        is_hip()
-        or is_cuda()
-        or _is_npu
-        or _is_xpu
-        or platforms.current_platform.supports_decode_context_parallel()
+    if (
+        decode_context_parallel_size > 1
+        and not platforms.current_platform.capabilities.supports_decode_context_parallel
     ):
         raise RuntimeError(
-            "Decode context parallel (decode_context_parallel_size > 1) is "
-            "supported on AMD HIP, CUDA, NPU, Intel XPU, or platforms that "
-            "opt in. Got decode_context_parallel_size "
-            f"({decode_context_parallel_size}) on an unsupported platform."
+            f"decode_context_parallel_size ({decode_context_parallel_size}) is greater "
+            "than 1 on an unsupported platform."
         )
     if tensor_model_parallel_size % decode_context_parallel_size != 0:
         raise RuntimeError(

@@ -69,6 +69,8 @@ class PlatformCapabilities(msgspec.Struct, frozen=True, kw_only=True):
     ``supports_pynccl``: model-parallel groups create a PyNccl communicator
     when the caller does not choose. Read for out-of-tree platforms; in-tree
     devices decide in ``parallel_state``.
+    ``supports_decode_context_parallel``: SRT can create decode context-parallel
+    groups on this platform.
     ``supports_flashinfer``: FlashInfer can run on this platform when the
     package is installed and enabled.
     ``prefill_only_noop_kv_pool``: the platform builds its plain MHA KV pool
@@ -83,6 +85,7 @@ class PlatformCapabilities(msgspec.Struct, frozen=True, kw_only=True):
     hicache_device_kernels: bool = False
     supports_pynccl: bool = False
     supports_flashinfer: bool = False
+    supports_decode_context_parallel: bool = False
     prefill_only_noop_kv_pool: bool = False
 
 
@@ -343,10 +346,6 @@ class SRTPlatform(DeviceMixin):
     # ------------------------------------------------------------------
     # Distributed
     # ------------------------------------------------------------------
-
-    def supports_decode_context_parallel(self) -> bool:
-        """Whether this platform can use SGLang's decode context-parallel groups."""
-        return False
 
     def get_group_coordinator_device(self, local_rank: int) -> torch.device:
         """Return the device a ``GroupCoordinator`` binds to on this rank.
