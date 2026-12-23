@@ -2337,7 +2337,6 @@ class Envs:
     SGLANG_OPT_USE_TILELANG_MHC_PRE = EnvBool(True)
     SGLANG_OPT_USE_TILELANG_MHC_POST = EnvBool(True)
     SGLANG_OPT_USE_FLASHINFER_MHC = EnvBool(False)
-    SGLANG_OPT_FUSE_MHC_POST_PRE = EnvBool(True)
     # SM103a (Blackwell) Early-PDL fused mHC post-combine-norm decode kernel.
     SGLANG_OPT_USE_EARLY_PDL_MHC_POST = EnvBoolWithAlias(
         True, deprecated_name="SGLANG_ENABLE_SM103_MHC_POST"
@@ -2378,9 +2377,6 @@ class Envs:
     # gfx950 aiter MXFP8 dense route: keep the weight (16, 16)-preshuffled and run aiter's FlyDSL MXFP8
     # GEMM (needs aiter with ROCm/aiter#5896) instead of the Triton group32 GEMM on the plain weight.
     SGLANG_ROCM_MXFP8_AITER_PRESHUFFLE = EnvBool(False)
-    # V4.1 low-ratio decode / target-verify indexer: score with aiter's schedule-free row-group
-    # FP4 MQA logits kernel, a request's verify rows sharing each key load.
-    SGLANG_HIP_FP4_INDEXER_ROWGROUP = EnvBool(_default_hip)
     # V4.1 low-ratio prefill indexer (64-slot pages): score with aiter's OPUS MXFP4 MQA logits
     # kernel (a wave scores several rows of a request on each key tile) instead of the FlyDSL
     # prefill kernel and its schedule; the scale pools are permuted to its layout per layer.
@@ -2938,6 +2934,7 @@ _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
             "SGLANG_FUSED_ROPE_KV_TILED",
             "SGLANG_HIP_DSPARK_DRAFT_RAW_METADATA",
             "SGLANG_HIP_FOLD_ENCODER_SWA_REPLAY",
+            "SGLANG_HIP_FP4_INDEXER_ROWGROUP",
             "SGLANG_HIP_REQUEST_WINDOW_DIRECT",
             "SGLANG_INKLING_RS_MM_PREPROCESS",
             "SGLANG_K3_FUSED_FRONT",
@@ -2953,6 +2950,7 @@ _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
             "SGLANG_OPT_DSV4_NONPAGED_INDEXER",
             "SGLANG_OPT_FLASHMLA_SPARSE_PREFILL",
             "SGLANG_OPT_FUSED_QK_NORM_ROPE_VERIFY",
+            "SGLANG_OPT_FUSE_MHC_POST_PRE",
             "SGLANG_OPT_INKLING2_ATTN_PUSH_ALL_REDUCE",
             "SGLANG_OPT_INKLING2_MEGA_MOE_LOCAL_INPUT",
             "SGLANG_OPT_INKLING_MXFP8_FUSED_QUANT_STORE",

@@ -335,11 +335,8 @@ DEEPSEEK_V4_STACKED_PARAMS_MAPPING: List[Tuple[str, str, int]] = [
 ]
 
 
-def _is_fused_mhc_post_pre_enabled_xpu() -> bool:
-    if _is_xpu:
-        return envs.SGLANG_OPT_FUSE_MHC_POST_PRE.get()
-
-    return False
+def _use_fused_mhc_post_pre() -> bool:
+    return is_cross_layer_mhc_fusion_enabled() or _is_xpu
 
 
 # FlashInfer's mhc_pre_big_fuse only accepts these split-K counts.
@@ -3473,9 +3470,7 @@ class DeepseekV4DecoderLayerBase(nn.Module):
         ) = make_hc_mixing_params(hc_mult, config.hidden_size)
         self.rms_norm_eps = config.rms_norm_eps
         self.dsa_enable_prefill_cp = is_dsa_enable_prefill_cp()
-        self.use_fused_mhc_post_pre = (
-            is_cross_layer_mhc_fusion_enabled() or _is_fused_mhc_post_pre_enabled_xpu()
-        )
+        self.use_fused_mhc_post_pre = _use_fused_mhc_post_pre()
         # The fused post+pre boundary bakes in the same-sublayer pre-mix.
         self.hc_pre_from_prev_sublayer = config.hc_pre_from_prev_sublayer
         if self.hc_pre_from_prev_sublayer:
@@ -4212,10 +4207,7 @@ class DeepseekV4Model(nn.Module):
         )
 
         if not _is_cuda:
-            self.use_fused_mhc_post_pre = (
-                is_cross_layer_mhc_fusion_enabled()
-                or _is_fused_mhc_post_pre_enabled_xpu()
-            )
+            self.use_fused_mhc_post_pre = _use_fused_mhc_post_pre()
 
         self.dspark_layers_to_capture: Optional[List[int]] = None
 
