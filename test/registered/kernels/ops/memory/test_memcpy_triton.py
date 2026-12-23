@@ -9,6 +9,7 @@ import torch
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 register_cuda_ci(est_time=10, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+# backend-specific: Triton HIP codegen and HIP graph replay with a changing size.
 register_amd_ci(est_time=10, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 _DEVICE = "cuda"

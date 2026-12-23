@@ -20,6 +20,7 @@ from sglang.srt.layers.dp_attention import (
 )
 from sglang.srt.runtime_context import get_flags, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
@@ -91,7 +92,7 @@ class TestSetDpBufferLenFromBatch(unittest.TestCase):
         self.assertEqual(get_local_dp_buffer_len(), 0)
 
 
-class TestDpScatterFusedZeroTail(unittest.TestCase):
+class TestDpScatterFusedZeroTail(CustomTestCase):
     """Regression tests for fused tail zeroing in dp_scatter without full fill_(0)."""
 
     def _run_scatter(
