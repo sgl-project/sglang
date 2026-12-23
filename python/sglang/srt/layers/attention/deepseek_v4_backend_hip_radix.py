@@ -894,14 +894,11 @@ class DeepseekV4HipRadixBackend(
     tbo_supports_cuda_graph = False
     supports_prefill_cuda_graph_max_context_size = True
     supports_ragged_verify_graph: bool = True
+    folds_encoder_swa_replay: bool = True
     # each bucket keeps one metadata object; the captured segments read the SWA store target by address
     use_captured_forward_metadata_for_breakable_cuda_graph: bool = True
 
     forward = DeepseekV4AttnBackend.forward
-
-    @property
-    def folds_encoder_swa_replay(self) -> bool:
-        return envs.SGLANG_HIP_FOLD_ENCODER_SWA_REPLAY.get()
 
     # the ratio-1/2 compressor and indexer orchestration is the CUDA backend's, taken
     # unbound; HIP differs only in the paged top-k (_low_ratio_index_topk below)
@@ -3881,11 +3878,7 @@ class DeepseekV4HipRadixBackend(
                 swa_replay_start = _cuda_backend._pad_rows(
                     self.encoder_row_floor, num_rows=raw_positions.shape[0]
                 )
-            if (
-                direct_window
-                and not self.encoder_replay
-                and envs.SGLANG_HIP_REQUEST_WINDOW_DIRECT.get()
-            ):
+            if direct_window and not self.encoder_replay:
                 rows_per_request = max(1, self.target_verify_num_draft_tokens or 1)
                 assert window.capacity >= SWA_WINDOW + rows_per_request - 1, (
                     f"ring capacity {window.capacity} cannot hold a {SWA_WINDOW}-row "

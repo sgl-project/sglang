@@ -1250,10 +1250,6 @@ class Envs:
     # Qwen4-Exp HC sites with <= 128 rows on gfx950: fold the per-branch norm and the
     # inject GEMV into a FlyDSL mix. Off by default: not bit-exact (~1 bf16 ulp).
     SGLANG_ROCM_OPT_QWEN4_FUSED_HC = EnvBool(False)
-    # Fuse MiniMax-M3 main/index QK norm + RoPE with main KV and index-K cache
-    # insertion. Requires an AITER build with the fp8_e4m3_unit cache contract.
-    # Enabled by default for supported configurations; set to 0 to disable.
-    SGLANG_M3_USE_AITER_FUSED_QKNORM = EnvBool(True)
     SGLANG_USE_AITER_AG = EnvBool(True)
     # Kimi-K3 gfx950 prefill: the MoE front on row shards, shared experts TP-sharded
     SGLANG_ENABLE_ROCM_K3_ROW_SHARDED_ROUTED_FRONT = EnvBool(False)
@@ -1426,10 +1422,6 @@ class Envs:
     # 288 GB MI355 in nightly-4-gpu-mi35x-minimax-m3). Worth setting only when the
     # scaled fraction is itself too small to hold the model weights.
     SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION = EnvBool(False)
-    # Route Kimi-K3-style h12 + fp8 MLA decode through aiter Triton Gluon when
-    # import and Triton cga_layout prerequisites hold. Set to 0 to force the
-    # zero-pad mla_decode_fwd fallback (benchmarking / emergency disable).
-    SGLANG_AITER_MLA_GLUON = EnvBool(True)
     # Select the AITER MLA kernel for decode: "asm" (aiter.mla.mla_decode_fwd),
     # "gluon" (aiter mla_gluon where prefer_mla_gluon_decode holds, else ASM) or
     # "triton" (aiter.ops.triton.attention.mla.mla_decode_fwd, not sglang's
@@ -1680,10 +1672,6 @@ class Envs:
     # ===================================================================
     SGLANG_TRITON_DECODE_ATTN_STATIC_KV_SPLITS = EnvBool(False)
     SGLANG_USE_CUSTOM_TRITON_KERNEL_CACHE = EnvBool(False)
-    # A-B kill-switch for Work-Centric (Lean) Attention. When True, forces the
-    # standard Triton decode kernel even if --enable-lean-attention or the auto-gate
-    # would select Lean. Used to isolate the Lean kernel in benchmarks.
-    SGLANG_DISABLE_LEAN_ATTENTION = EnvBool(False)
     # Persistent-grid size multiplier for the Lean decode kernel:
     # total_programs = round(device_CU_count * this). Default 1.0 (one CTA per CU), which
     # maximizes KV work-tiles per CTA and minimizes the cross-CTA combine/atomic reduction.
@@ -1747,9 +1735,6 @@ class Envs:
     SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16_MMA = EnvBool(False)
     # Use gather-read for GEMM1 in TP MoE; the physical scatter path stays the default.
     SGLANG_SAIL_DEEPGEMM_MOE_TP_FUSED = EnvBool(False)
-    # Let the channel-wise masked DeepGEMM path use the JIT kernel that fuses
-    # SiLU+Mul with per-token fp8 quantization; set to 0 to fall back to Triton.
-    SGLANG_SAIL_SILU_MUL_MASKED_QUANT_FP8_CHANNEL_CUDA = EnvBool(True)
     SGLANG_DEEPGEMM_STANDARD_LAYOUT = EnvStr("auto")
     SGLANG_DEEPGEMM_MASKED_MEMORY_BUDGET_FRACTION = EnvFloat(0.25)
     # Cap the DeepGEMM masked grouped-GEMM per-expert padded capacity at
@@ -1997,10 +1982,6 @@ class Envs:
     SGLANG_SANITIZE_NAN_LOGITS = EnvBool(False)
     SGLANG_ENABLE_LOGPROB_CHUNK = EnvBool(True)
     SGLANG_LOGPROB_CHUNK_SIZE = EnvInt(2048)
-    # Compute input logprobs from logits via per-row logsumexp instead of
-    # materializing the full-vocab log-softmax. Escape hatch only; the two
-    # paths are mathematically identical.
-    SGLANG_ENABLE_FAST_INPUT_LOGPROBS = EnvBool(True)
 
     # ===================================================================
     # Deterministic inference and all-reduce
@@ -2194,10 +2175,6 @@ class Envs:
     # None = unset = 1280; 0 = no total, only the per-source caps.
     SGLANG_MM_RS_MAX_REQUEST_MB = EnvInt(None)
     SGLANG_VIT_ENABLE_CUDA_GRAPH = EnvBool(False)
-    # Use the fully-vectorized ViT position-embedding interpolation (no per-image
-    # Python loop / CPU<->GPU sync). Bit-exact with the legacy implementation;
-    # set False to fall back to the per-image loop.
-    SGLANG_VIT_ENABLE_VECTORIZED_POS_EMBED = EnvBool(True)
     SGLANG_MM_SKIP_COMPUTE_HASH = EnvBool(False)
     # Name every media identity of a request in its KV namespace, even those its
     # padded prompt binds; requests then share KV only with identical media lists.
@@ -2240,9 +2217,6 @@ class Envs:
     # ===================================================================
     SGLANG_MAMBA_CONV_DTYPE = EnvStr("bfloat16")
     SGLANG_MAMBA_SSM_DTYPE = EnvStr(None)
-    # Kill-switch for the fused per-slot conv clear/copy kernel (MambaPool);
-    # falls back to the per-conv-type Python loop.
-    SGLANG_DISABLE_FUSED_MAMBA_SLOT_OPS = EnvBool(False)
     # Opt-in: on the unified radix tree, leave the matched-prefix mamba evictable
     # during decode (it is already COW'd to the request's own slot) and shrink the
     # mamba pool ratio accordingly. Frees one resident slot per running request,
@@ -2277,10 +2251,6 @@ class Envs:
     # Eager forward wraps the ForwardBatch's own tensors instead of copying them
     # into the CUDA graph buffer registry (no per-iter device-to-device copy).
     SGLANG_EAGER_INPUT_NO_COPY = EnvBool(False)
-    # Breakable prefill CUDA graphs capture the Triton KDA extend instead of
-    # breaking the graph at every KDA layer (layers/attention/linear/
-    # kda_prefill_graph.py); this kill-switch restores the eager break.
-    SGLANG_DISABLE_KDA_PREFILL_GRAPH_EXTEND = EnvBool(False)
     # Sequences a captured KDA extend bucket accepts; a larger prefill batch on
     # any dp rank runs the step eagerly. Bounds the padded grids and scratch.
     SGLANG_KDA_PREFILL_GRAPH_MAX_SEQS = EnvInt(128)
@@ -2505,12 +2475,6 @@ class Envs:
     # V4.1 ratio-1 index-K pool in aiter's row-group page-8 layout (8 consecutive 8-slot pages per
     # 64-slot page), so a candidate consumer layer scores only its published blocks.
     SGLANG_HIP_DSV41_INDEX_K_PAGE8 = EnvBool(False)
-    # Encoder SWA replay on HIP: fold each hit's replay rows into its extend
-    # instead of running a separate replay forward first.
-    SGLANG_HIP_FOLD_ENCODER_SWA_REPLAY = EnvBool(True)
-    # Encoder SWA replay on HIP: decode and target-verify read and write the
-    # per-request SWA ring in place; only prefill/extend stage it in the workspace.
-    SGLANG_HIP_REQUEST_WINDOW_DIRECT = EnvBool(True)
     # gfx950 shared-expert SwiGLU + MXFP8 quant (the native / aiter down_proj operand) on the
     # FlyDSL flat-chunk kernel instead of Triton, from MIN_M rows; bit-equal output.
     SGLANG_HIP_SILU_MXFP8_FLYDSL = EnvBool(False)
@@ -2581,10 +2545,6 @@ class Envs:
     # ===================================================================
     # Inkling
     # ===================================================================
-    SGLANG_OPT_USE_FUSED_GATE_TOPK = EnvBool(True)
-    # Inside the fused gate: use the CUDA JIT top-k+renorm kernel (v2) instead
-    # of the triton kernel when the production Inkling shape applies.
-    SGLANG_OPT_USE_GATE_TOPK_JIT = EnvBool(True)
     # Inside the fused gate: replace the cublas gate linear with the
     # expert-per-block GEMV JIT kernel at small token counts (GateGemvMode).
     SGLANG_OPT_GATE_GEMV_MODE = EnvInt(GateGemvMode.PAIR)
@@ -2680,10 +2640,6 @@ class Envs:
     # localization in one kernel (DcpFusedTopK, SM100, multicast).
     SGLANG_ENABLE_DSA_DCP_FUSED_TOPK = EnvBool(False)
     SGLANG_DISABLE_DSA_INDEXER_FUSION = EnvBool(False)
-    # HIP analog of CUDA SGLANG_DISABLE_DSA_INDEXER_FUSION (default on).
-    # Set 1 for the legacy split writer. Omits Hadamard; pre-quant logits match.
-    # Separate from the CUDA flag: that one also packs wk+weights_proj.
-    SGLANG_DISABLE_AITER_FUSED_FP8_DSA_INDEXER = EnvBool(False)
     # Opt-in perf path for --dsa-prefill-backend flashmla_sparse_q8: fuse the
     # absorbed q bmm with the nope/rope concat + fp8 cast so q is written
     # directly in fp8 ("born fp8") and the standalone concat-cast kernel
@@ -2767,9 +2723,6 @@ class Envs:
     SGLANG_MINIMAX_VIT_TOKEN_BLOCK = EnvInt(32768)
     # MiniMax-M3 sparse decode indexer: single JIT radix-select kernel replaces the 2-stage split-K Triton topk.
     SGLANG_OPT_USE_MINIMAX_DECODE_TOPK_RADIX = EnvBool(True)
-    # Fused JIT store (minimax_store_kv_index) of main+index K/V instead of separate
-    # set_*_buffer copies; falls back when main/index dtypes differ or non-CUDA.
-    SGLANG_OPT_USE_MINIMAX_FUSED_KV_INDEX_STORE = EnvBool(True)
     # MiniMax-M3 MXFP8 MoE experimental fusion toggles (default off; A/B only).
     SGLANG_MINIMAX_M3_FUSED_SWIGLU_MXFP8 = EnvBool(False)
     SGLANG_MINIMAX_M3_FUSED_MOE_COMBINE = EnvBool(False)

@@ -1187,8 +1187,7 @@ class AiterAttnBackend(AttentionBackend):
                 _use_mla_ps_kernel = False
                 fast_mode = False
                 intra_batch_mode = False
-            # Batches on SGLANG_AITER_MLA_DECODE_BACKEND=triton do not read
-            # SGLANG_AITER_MLA_GLUON or SGLANG_AITER_MLA_PERSIST.
+            # The Triton backend bypasses the Gluon and persistent MLA paths.
             if is_gfx1250_supported():
                 self.use_aiter_triton_mla_decode = self.mla_decode_backend == "triton"
                 logger.info(

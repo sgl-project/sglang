@@ -593,10 +593,7 @@ class InputLogprobProcessor:
         # keeps the exact log_softmax path: the fused logsumexp reduces in a
         # different order, which breaks the prefill/decode logprob
         # bit-identity that mode guarantees.
-        self.enable_fast_input_logprobs = (
-            envs.SGLANG_ENABLE_FAST_INPUT_LOGPROBS.get()
-            and not _deterministic_inference_enabled()
-        )
+        self.enable_fast_input_logprobs = not _deterministic_inference_enabled()
 
     def forward(
         self,

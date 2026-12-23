@@ -406,7 +406,6 @@ class InklingGate(nn.Module):
         # bypass the fused shortcut whenever an experts capturer is active.
         if (
             get_global_experts_capturer() is None
-            and envs.SGLANG_OPT_USE_FUSED_GATE_TOPK.get()
             and self.n_total_experts == _INKLING_FUSED_GATE_OUT_FEATURES
             and self.gate_activation == "sigmoid"
             and self.norm_after_topk
