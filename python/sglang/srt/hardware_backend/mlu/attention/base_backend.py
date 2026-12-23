@@ -5,7 +5,6 @@ from functools import cached_property, partial
 from typing import TYPE_CHECKING
 
 import torch
-import torch_mlu_ops
 
 from sglang.srt.hardware_backend.mlu.attention.metadata import (
     ForwardMetadata,
@@ -171,6 +170,8 @@ class MLUAttentionBackend(AttentionBackend):
         dst_dtype: torch.dtype,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Dequantize one prefill group into the pool's shared workspace."""
+        import torch_mlu_ops
+
         kv_layer = self.kv_layers.read(layer.layer_id)
         k_out, v_out = kv_layer.dequant_workspace()
         if v_out is None:
