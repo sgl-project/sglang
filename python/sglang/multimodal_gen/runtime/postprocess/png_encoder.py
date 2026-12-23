@@ -44,17 +44,23 @@ def _png_chunk(tag: bytes, data) -> bytes:
 
 
 def _encode_png_stored(frame: np.ndarray) -> bytes:
-    """an 8-bit PNG of frame with unfiltered rows in stored (uncompressed) deflate blocks
+    """an 8- or 16-bit PNG of frame with unfiltered rows in stored (uncompressed) deflate blocks
 
     PIL still filters every row at compress_level 0, which cannot shrink stored
     blocks; skipping the filter writes the same pixels over ten times faster
     """
     height, width = frame.shape[:2]
     channels = 1 if frame.ndim == 2 else frame.shape[2]
-    rows = np.zeros((height, 1 + width * channels), np.uint8)
-    rows[:, 1:] = frame.reshape(height, width * channels)
+    bit_depth = frame.dtype.itemsize * 8
+    # PNG stores 16-bit samples big-endian
+    samples = frame.astype(">u2") if bit_depth == 16 else frame
+    row_bytes = width * channels * frame.dtype.itemsize
+    rows = np.zeros((height, 1 + row_bytes), np.uint8)
+    rows[:, 1:] = (
+        np.ascontiguousarray(samples).view(np.uint8).reshape(height, row_bytes)
+    )
     header = struct.pack(
-        ">IIBBBBB", width, height, 8, _PNG_COLOR_TYPES[channels], 0, 0, 0
+        ">IIBBBBB", width, height, bit_depth, _PNG_COLOR_TYPES[channels], 0, 0, 0
     )
     return b"".join(
         (
@@ -73,7 +79,7 @@ def encode_png(frame: np.ndarray, output_compression: int | None) -> bytes:
         compress_level = max(0, min(9, round(output_compression / 100 * 9)))
     if frame.ndim == 3 and frame.shape[-1] == 1:
         frame = frame[..., 0]
-    if compress_level == 0 and frame.dtype == np.uint8:
+    if compress_level == 0 and frame.dtype in (np.uint8, np.uint16):
         return _encode_png_stored(frame)
     if (
         frame.dtype == np.uint8
