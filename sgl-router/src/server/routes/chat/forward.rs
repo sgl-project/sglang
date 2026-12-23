@@ -220,8 +220,8 @@ async fn dispatch<T: Transport>(
 }
 
 /// One attempt on `workers`, under a span naming the worker that answers. In PD
-/// mode the worker's span and the prefill span are siblings. The span ends
-/// with the worker's answer, so its status says whether that attempt failed.
+/// mode the prefill span is a child of the dispatch span. The span ends with
+/// the worker's answer, so its status says whether that attempt failed.
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_once<T: Transport>(
     transport: T,

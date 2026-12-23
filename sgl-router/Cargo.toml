@@ -153,7 +153,7 @@ tokio = { version = "1.42", features = ["test-util"] }
 # The hand-rolled mock engine in tests/proxy/common/grpc_engine.rs.
 prost = "0.14"
 tonic-prost = "0.14.6"
-# The mock OTLP collector in tests/tracing.rs, which decodes what the router exports.
+# The mock OTLP collector in tests/tracing_support/mod.rs, which decodes what the router exports.
 opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["gen-tonic", "trace"] }
 # Low-level msgpack encoder used to hand-construct wire bytes in
 # kv_events golden-bytes tests (decode-only path uses rmp-serde).

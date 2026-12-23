@@ -423,7 +423,8 @@ pub struct TraceConfig {
     /// and `OTEL_TRACES_SAMPLER_ARG`, which sample every span when unset.
     pub trace_sampler_ratio: Option<f64>,
     /// How much of a request's handling becomes spans; see [`TraceLevel`].
-    /// `None` defers to `SGLANG_TRACE_LEVEL`, then [`TraceLevel::DEFAULT`].
+    /// Unset when neither the flag nor `SGLANG_TRACE_LEVEL` gave a value, in
+    /// which case [`TraceLevel::DEFAULT`] applies.
     pub trace_level: Option<TraceLevel>,
     /// The OTLP transport. `None` defers to `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL`
     /// and then `OTEL_EXPORTER_OTLP_PROTOCOL` (default gRPC).
