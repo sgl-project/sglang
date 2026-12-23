@@ -581,6 +581,7 @@ class Envs:
     SGLANG_MEM_PROFILE_MAX_ENTRIES = EnvInt(100000)
     SGLANG_OTLP_EXPORTER_SCHEDULE_DELAY_MILLIS = EnvInt(500)
     SGLANG_OTLP_EXPORTER_MAX_EXPORT_BATCH_SIZE = EnvInt(64)
+    SGLANG_TRACE_DECODE_MAX_STEPS = EnvInt(-1)
     SGLANG_TRACE_ASYNC = EnvBool(False)
     SGLANG_TRACE_ASYNC_FLUSH_THRESHOLD = EnvInt(100)
     SGLANG_ENABLE_REQUEST_TRACE_LEVEL = EnvBool(False)
@@ -1085,7 +1086,10 @@ class Envs:
     # TODO(yangminl): remove SGLANG_STAGING_USE_TORCH and the torch fallback in
     # staging_buffer.py once Triton kernels are fully validated in production.
     SGLANG_STAGING_USE_TORCH = EnvBool(False)
-    SGLANG_MOONCAKE_CUSTOM_MEM_POOL = EnvStr(None)
+    # KV-cache allocator for PD transfer; shared by the Mooncake and NIXL backends.
+    SGLANG_CUSTOM_MEM_POOL = EnvStrWithAlias(
+        None, deprecated_name="SGLANG_MOONCAKE_CUSTOM_MEM_POOL"
+    )
     # Opt-in limit for the number of KV cache indices represented by one
     # synchronous all-layer Mooncake batch. Set to a positive value to split
     # larger transfers; 0 preserves the legacy single-batch behavior.
@@ -1909,6 +1913,13 @@ class Envs:
     SGLANG_DEEPEP_LL_COMBINE_SEND_NUM_SMS = EnvInt(32)
     SGLANG_BLACKWELL_OVERLAP_SHARED_EXPERTS_OUTSIDE_SBO = EnvBool(False)
     SGLANG_ENABLE_QWEN_DEEPEP_SHARED_OVERLAP = EnvBool(True)
+
+    # MSCCL++ EP
+    # Use direct-send combine instead of the default rank-local reduction.
+    SGLANG_MSCCLPP_ENABLE_DIRECT_SEND = EnvBool(False)
+    # Retain SM capacity for shared-expert work by reducing the rank-major
+    # combine grid while keeping the full dispatch grid.
+    SGLANG_MSCCLPP_ENABLE_SHARED_EXPERTS_OVERLAP = EnvBool(False)
     # Force dynamic Waterfill with runtime EP all-reduce instead of the default
     # static local-batch path.
     SGLANG_DISABLE_STATIC_WATERFILL = EnvBool(False)
@@ -1958,6 +1969,7 @@ class Envs:
     # the tuned production path); the Triton path is bit-exact on DeepSeek-V3.2 e2e
     # and benchmarks at parity, so this is a consolidation escape hatch, not a perf flip.
     SGLANG_OPT_USE_JIT_KERNEL_GROUPED_TOPK = EnvBool(False)
+    # ROCm and XPU only: CUDA always runs the top-k v2 kernel for sparse-attention top-k.
     SGLANG_OPT_USE_TOPK_V2 = EnvBool(True)
     # Exactness of the top-k v2 kernel, compiled in once per process: 0 fast (an
     # overflowing threshold bin keeps an arbitrary subset; opt-in), 1 exact (values
@@ -2031,13 +2043,14 @@ class Envs:
     # on links that can drive more channels.
     SGLANG_DETERMINISTIC_NCCL_NCHANNELS = EnvInt(8)
     # FlashInfer's batch-invariant kernels under the deterministic and
-    # batch-invariant modes on SM100/SM103/SM107: the BF16 GEMM, the MXFP8
-    # activation quantizer and the dense MXFP8 GEMM. False returns to the
-    # previous kernels (DeepGEMM/Triton for BF16; the previous quantizer and the
-    # pinned GEMM tactic for MXFP8).
+    # batch-invariant modes on SM100/SM103/SM107: the BF16 GEMM, the BF16 MoE,
+    # the MXFP8 activation quantizer and the dense MXFP8 GEMM. False returns to
+    # the previous kernels (DeepGEMM/Triton for BF16 GEMM, Triton for BF16 MoE;
+    # the previous quantizer and the pinned GEMM tactic for MXFP8).
     SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_KERNELS = EnvBool(True)
     # ROCm: only an explicit value is read; unset means on only for single-node
-    # gfx1250 SPX TP2/TP4 (_use_custom_all_reduce_v2 in custom_all_reduce.py).
+    # gfx1250 SPX TP2/TP4 and partition-pair TP4/TP6/TP8, and multi-node
+    # partition-pair TP12/TP16 (_use_custom_all_reduce_v2 in custom_all_reduce.py).
     SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2 = EnvBool(True)
     # ROCm CustomAllReduceV2 workspace sharing: auto, fabric or posix_fd
     SGLANG_HIP_VMM_HANDLE_TYPE = EnvStr("auto")
@@ -2473,7 +2486,8 @@ class Envs:
     # attention-TP group and all-gather the selections, instead of every rank
     # scoring every row. Identical to the replicated path under fp32 logits;
     # bf16 logits vary with the tile's row count, so picks near the selection
-    # floor can differ there.
+    # floor can differ there. Also shard SM120 ratio-1 verify candidates
+    # with static verification, deterministic top-k v2 and overlap disabled.
     SGLANG_OPT_DSV4_INDEXER_TP_SHARD = EnvBool(False)
     SGLANG_OPT_DSV4_NONPAGED_INDEXER = EnvBool(True)
     # Per-rank local query rows (after DP-attention sharding when enabled),
@@ -3147,8 +3161,8 @@ class _DeprecatedEnv:
 # The single registry for deprecated environment variables, processed once at
 # import by _handle_deprecated_envs(). Add new deprecations here instead of
 # ad-hoc warnings. For a rename where the old name must keep working through a
-# descriptor, use EnvBoolWithAlias / EnvIntWithAlias instead. Once the
-# deprecation period ends, move the entry to REMOVED_ENVS.
+# descriptor, use EnvBoolWithAlias / EnvIntWithAlias / EnvStrWithAlias instead.
+# Once the deprecation period ends, move the entry to REMOVED_ENVS.
 _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
     name: _DeprecatedEnv(
         note="Only the NVIDIA megakernel plugin runs this path now; the "

@@ -3842,8 +3842,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             break
 
                         if kv_chunk.is_last_chunk:
+                            state_peer_only = (
+                                self.kv_shard_state_peer_only
+                                or get_parallel().enable_dsa_cache_layer_split
+                            )
                             is_request_peer = (
-                                not self.kv_shard_state_peer_only
+                                not state_peer_only
                                 or self._is_request_peer(
                                     target_rank_registration_info.dst_tp_rank
                                 )
@@ -4329,6 +4333,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         wait_event: Optional[object] = None,
         indices_event: Optional[object] = None,
         trace_ctx: Optional[Union[TraceReqContext, TraceNullContext]] = None,
+        speculative_zero_prefix: bool = False,
     ):
         assert self.disaggregation_mode == DisaggregationMode.PREFILL
         # Only a non-last PP stage can leave the last chunk's aux to another stage.
@@ -4361,6 +4366,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             trace_ctx=trace_ctx,
             wait_event=wait_event,
             indices_event=indices_event,
+            speculative_zero_prefix=speculative_zero_prefix,
         )
         if self._hold_until_transfer_info(kv_chunk):
             return

@@ -714,13 +714,13 @@ def test_aiter_ep_reduce_keeps_the_fake_quantized_paths_dtypes(monkeypatch, toke
 def test_aiter_layout_is_off_under_deterministic_inference():
     """AITER's stage 2 accumulates atomically, so deterministic inference keeps the experts off its path, decided
     before batch-invariant mode is on; the same layer takes it otherwise, but only in the measured layout (EP8, at
-    most 64 local experts) and not with SGLANG_OPT_USE_INKLING2_AITER_MOE=0."""
+    most 64 local experts), with both softcaps positive and not with SGLANG_OPT_USE_INKLING2_AITER_MOE=0."""
     pytest.importorskip("aiter")
     from sglang.srt.environ import envs
     from sglang.srt.models.inkling_common.inkling2_moe_aiter import applies
     from sglang.srt.runtime_context import get_context
 
-    def decide(deterministic, ep_size=8, num_local=48, enabled=True):
+    def decide(deterministic, ep_size=8, num_local=48, enabled=True, caps=(4.0, 25.0)):
         override = get_context().override_server_args(
             enable_deterministic_inference=deterministic
         )
@@ -732,7 +732,7 @@ def test_aiter_layout_is_off_under_deterministic_inference():
             ):
                 return applies(
                     fmt="nvfp4", hidden=HIDDEN, intermediate=INTER, moe_tp_size=1, ep_size=ep_size,
-                    num_local=num_local,
+                    num_local=num_local, gate_cap=caps[0], up_cap=caps[1],
                 )  # fmt: skip
         finally:
             override.restore()
@@ -740,6 +740,9 @@ def test_aiter_layout_is_off_under_deterministic_inference():
     assert decide(False)
     assert not decide(True)
     assert not decide(False, enabled=False)
+    # a softcap of 0 (no cap) is valid in the config, but AITER's SiTUv2 rejects it
+    for caps in ((0, 25), (4, 0)):
+        assert not decide(False, caps=caps), caps
     # only the measured layout: Inkling-2-Small at EP8 (48 local experts); EP16 (24), EP4 / EP2 (96 / 192) keep the
     # existing path, as does EP8 with more local experts than the fused front covers
     assert decide(False, num_local=64)
