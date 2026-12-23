@@ -142,6 +142,9 @@ class Gemma4UnifiedForConditionalGeneration(Gemma4ForConditionalGeneration):
     vision tower and conformer audio tower for the encoder-free embedders.
     """
 
+    # forward() masks suppressed token ids in the full-vocabulary logits.
+    needs_full_vocab_decode_logits = True
+
     vision_weight_prefixes = ()
 
     @classmethod
