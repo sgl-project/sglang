@@ -15,6 +15,7 @@ inside that call rather than by the caller.
 
 import pickle
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 import msgspec
@@ -39,6 +40,35 @@ def _round_trip(
 
 def _meta_info(stats: rts.SchedulerReqTimeStats) -> dict:
     return _round_trip(stats.to_output_time_stats()).to_meta_info()
+
+
+class TestOutputTimeStatsKeepUnsetStamps(CustomTestCase):
+    def test_unset_stamp_stays_unset(self):
+        stats = rts.SchedulerReqTimeStats(enable_metrics=True)
+        stats.forward_entry_time = 123.456
+        stats.prefill_finished_time = 0.0
+
+        with mock.patch.object(rts, "global_diff_realtime_monotonic", 1_000_000.0):
+            sent = _round_trip(stats.to_output_time_stats())
+
+        self.assertIsNone(sent.prefill_finished_time)
+        self.assertNotIn("prefill_finished_time", sent.to_meta_info())
+        self.assertAlmostEqual(sent.forward_entry_time, 1_000_123.456)
+
+    def test_metrics_disabled_still_sends_time_stats(self):
+        # Scheduler timestamps are recorded for every request, so the output
+        # stats are sent even when Prometheus metrics are off; only stamps
+        # that were never recorded stay None.
+        stats = rts.SchedulerReqTimeStats()
+        stats.forward_entry_time = 123.456
+        stats.prefill_finished_time = 0.0
+
+        with mock.patch.object(rts, "global_diff_realtime_monotonic", 1_000_000.0):
+            sent = _round_trip(stats.to_output_time_stats())
+
+        self.assertAlmostEqual(sent.forward_entry_time, 1_000_123.456)
+        self.assertIsNone(sent.prefill_finished_time)
+        self.assertNotIn("prefill_finished_time", sent.to_meta_info())
 
 
 class TestOutputMetaInfo(CustomTestCase):
@@ -128,6 +158,33 @@ class TestConvertToGenAiSpanAttrs(CustomTestCase):
         )
 
 
+class TestInitTraceCtx(CustomTestCase):
+    def test_health_checks_are_not_traced(self):
+        """In sync and async tracing alike, a health check gets no trace
+        context and a normal request gets the one of the mode in use."""
+        for async_tracing, matching_name, other_name in (
+            (False, "TraceReqContext", "TraceReqContextAsync"),
+            (True, "TraceReqContextAsync", "TraceReqContext"),
+        ):
+            with (
+                self.subTest(async_tracing=async_tracing),
+                mock.patch.object(
+                    rts, "is_async_tracing_available", return_value=async_tracing
+                ),
+                mock.patch.object(rts, matching_name) as matching,
+                mock.patch.object(rts, other_name) as other,
+            ):
+                stats = rts.APIServerReqTimeStats()
+                stats.init_trace_ctx(rid="HEALTH_CHECK_1f2e", bootstrap_room=None)
+                self.assertIsInstance(stats.trace_ctx, rts.TraceNullContext)
+                matching.assert_not_called()
+                other.assert_not_called()
+
+                stats.init_trace_ctx(rid="req-1", bootstrap_room=None)
+                self.assertIs(stats.trace_ctx, matching.return_value)
+                other.assert_not_called()
+
+
 class TestSetFinishedTimeSpanAttrs(CustomTestCase):
     def _tracing_stats(self) -> rts.APIServerReqTimeStats:
         stats = rts.APIServerReqTimeStats()
@@ -143,6 +200,149 @@ class TestSetFinishedTimeSpanAttrs(CustomTestCase):
         stats.set_finished_time(ts=2.0, span_attrs=caller_attrs)
 
         self.assertEqual(caller_attrs, {"gen_ai.request.id": "rid-1"})
+
+
+class TestDecodeLoopTraceLimit(CustomTestCase):
+    def setUp(self):
+        limit = mock.patch.object(rts, "SGLANG_TRACE_DECODE_MAX_STEPS", 10)
+        limit.start()
+        self.addCleanup(limit.stop)
+
+    def _stats(self, context_cls=rts.TraceReqContext):
+        ctx = mock.MagicMock(spec=context_cls)
+        ctx.tracing_enable = True
+        ctx.trace_level = 3
+        return rts.SchedulerReqTimeStats(trace_ctx=ctx, last_prefill_finished_time=1.0)
+
+    def _decode_slices(self, stats):
+        return [
+            call.args[0]
+            for call in stats.trace_ctx.trace_slice.call_args_list
+            if call.args[0].slice_name == rts.RequestStage.DECODE_LOOP.stage_name
+        ]
+
+    def test_default_traces_every_step(self):
+        self.assertEqual(rts.envs.SGLANG_TRACE_DECODE_MAX_STEPS.default, -1)
+        self.assertEqual(rts.RequestStage.DECODE_LOOP.level, 3)
+        with mock.patch.object(
+            rts,
+            "SGLANG_TRACE_DECODE_MAX_STEPS",
+            rts.envs.SGLANG_TRACE_DECODE_MAX_STEPS.default,
+        ):
+            stats = self._stats()
+            for i in range(12):
+                stats.set_last_decode_finish_time(ts=2.0 + i)
+            slices = self._decode_slices(stats)
+        self.assertEqual([s.attrs["decode_ct"] for s in slices], list(range(12)))
+
+    def test_limit_sync_and_async(self):
+        for context_cls in (rts.TraceReqContext, rts.TraceReqContextAsync):
+            with self.subTest(context=context_cls.__name__):
+                stats = self._stats(context_cls=context_cls)
+                for i in range(12):
+                    stats.set_last_decode_finish_time(ts=2.0 + i)
+                slices = self._decode_slices(stats)
+                self.assertEqual(
+                    [s.attrs["decode_ct"] for s in slices], list(range(10))
+                )
+                self.assertTrue(all(s.level == 3 for s in slices))
+                for i, span in enumerate(slices):
+                    self.assertEqual(
+                        span.start_time_ns, rts.convert_time_to_realtime_ns(1.0 + i)
+                    )
+                    self.assertEqual(
+                        span.end_time_ns, rts.convert_time_to_realtime_ns(2.0 + i)
+                    )
+                self.assertEqual(stats.decode_ct, 12)
+                self.assertEqual(stats.last_decode_finish_time, 13.0)
+
+    def test_configured_limits(self):
+        # A negative limit traces every decode step (the default behavior).
+        for limit, expected in ((-1, 12), (0, 0), (1, 1), (3, 3), (20, 12)):
+            with (
+                self.subTest(limit=limit),
+                mock.patch.object(rts, "SGLANG_TRACE_DECODE_MAX_STEPS", limit),
+            ):
+                stats = self._stats()
+                for i in range(12):
+                    stats.set_last_scheduled_time(rts.ForwardMode.DECODE, ts=1.5 + i)
+                    stats.set_last_decode_finish_time(ts=2.0 + i)
+                self.assertEqual(len(self._decode_slices(stats)), expected)
+                self.assertEqual(stats.trace_ctx.trace_event.call_count, expected)
+                self.assertEqual(stats.decode_ct, 12)
+                self.assertEqual(stats.last_decode_scheduled_time, 12.5)
+                self.assertEqual(stats.last_decode_finish_time, 13.0)
+
+                for mode in (rts.ForwardMode.EXTEND, rts.ForwardMode.PREBUILT):
+                    stats.set_last_scheduled_time(mode, ts=14.0)
+                self.assertEqual(stats.trace_ctx.trace_event.call_count, expected + 2)
+
+    def test_requests_have_independent_limits(self):
+        long_request = self._stats()
+        short_request = self._stats()
+        for i in range(15):
+            long_request.set_last_decode_finish_time(ts=2.0 + i)
+            if i < 4:
+                short_request.set_last_decode_finish_time(ts=2.0 + i)
+        self.assertEqual(len(self._decode_slices(long_request)), 10)
+        self.assertEqual(len(self._decode_slices(short_request)), 4)
+
+    def test_retract_preserves_limit_and_other_slices(self):
+        with mock.patch.object(rts, "SGLANG_TRACE_DECODE_MAX_STEPS", 3):
+            stats = self._stats()
+            stats.set_last_decode_finish_time(ts=2.0)
+            stats.set_last_decode_finish_time(ts=3.0)
+            stats.set_retract_time(ts=4.0)
+            stats.last_prefill_finished_time = 5.0
+            stats.set_last_decode_finish_time(ts=6.0)
+            stats.set_last_decode_finish_time(ts=7.0)
+            slices = self._decode_slices(stats)
+            self.assertEqual([s.attrs["decode_ct"] for s in slices], [0, 1, 2])
+            self.assertEqual(
+                slices[-1].start_time_ns, rts.convert_time_to_realtime_ns(5.0)
+            )
+            self.assertEqual(stats.decode_ct, 4)
+            self.assertEqual(stats.last_decode_finish_time, 7.0)
+            stats.trace_slice(rts.RequestStage.DECODE_FORWARD, 1.0, 7.0)
+            self.assertEqual(
+                stats.trace_ctx.trace_slice.call_args.args[0].slice_name,
+                rts.RequestStage.DECODE_FORWARD.stage_name,
+            )
+
+    def test_prefill_and_prebuilt_do_not_consume_limit(self):
+        for disagg_mode in (rts.DisaggregationMode.NULL, rts.DisaggregationMode.DECODE):
+            with self.subTest(disagg_mode=disagg_mode):
+                stats = self._stats()
+                stats.disagg_mode = disagg_mode
+                stats.last_forward_entry_time = 1.0
+                stats.set_last_chunked_prefill_finish_time(ts=2.0)
+                stats.set_prefill_finished_time(ts=3.0)
+                if disagg_mode == rts.DisaggregationMode.DECODE:
+                    stats.set_decode_prebuilt_finish_time(ts=3.0)
+                self.assertEqual(stats.decode_ct, 0)
+                stats.set_last_decode_finish_time(ts=4.0)
+                slices = self._decode_slices(stats)
+                self.assertEqual(len(slices), 1)
+                self.assertEqual(slices[0].attrs["decode_ct"], 0)
+                self.assertEqual(
+                    slices[0].start_time_ns, rts.convert_time_to_realtime_ns(3.0)
+                )
+
+    def test_metrics_unaffected_by_limit(self):
+        for limit in (0, 3):
+            with (
+                self.subTest(limit=limit),
+                mock.patch.object(rts, "SGLANG_TRACE_DECODE_MAX_STEPS", limit),
+            ):
+                collector = mock.MagicMock()
+                stats = rts.SchedulerReqTimeStats(
+                    enable_metrics=True, metrics_collector=collector
+                )
+                for i in range(12):
+                    stats.set_last_decode_finish_time(ts=2.0 + i)
+                self.assertEqual(stats.last_decode_finish_time, 13.0)
+                self.assertEqual(stats.decode_ct, 12)
+                self.assertFalse(stats.trace_ctx.tracing_enable)
 
 
 class TestQueueTimeAcrossRetraction(CustomTestCase):
@@ -330,6 +530,181 @@ class TestStorageAdmissionWait(CustomTestCase):
             stats.observe_storage_staging_ready(True)
             self.assertIsNone(stats.storage_prefetch_wait_s)
             self.assertIsNone(stats.storage_staging_wait_s)
+
+
+class TestPrefillAdmissionTrace(CustomTestCase):
+    def test_first_occurrence_of_each_reason_has_own_snapshot(self):
+        ctx = SimpleNamespace(tracing_enable=True, trace_event=mock.Mock())
+        stats = rts.SchedulerReqTimeStats(trace_ctx=ctx)
+        stats.record_admission_wait("prefill_input_budget", remaining_input_tokens=20)
+        stats.record_admission_wait("prefill_input_budget", remaining_input_tokens=10)
+        stats.record_admission_wait("prefill_max_requests", max_requests=2)
+        self.assertEqual(ctx.trace_event.call_count, 2)
+        first = ctx.trace_event.call_args_list[0].args
+        self.assertEqual(first[0], "try_schedule")
+        self.assertEqual(first[1], 4)
+        self.assertEqual(
+            first[3],
+            {"reason": "prefill_input_budget", "remaining_input_tokens": 20},
+        )
+        second = ctx.trace_event.call_args_list[1].args
+        self.assertEqual(
+            second[3],
+            {"reason": "prefill_max_requests", "max_requests": 2},
+        )
+
+    def test_disabled_trace_ctx_has_no_state_or_events(self):
+        ctx = SimpleNamespace(tracing_enable=False, trace_event=mock.Mock())
+        stats_disabled = rts.SchedulerReqTimeStats(trace_ctx=ctx)
+        stats_disabled.record_admission_wait("prefill_max_requests", max_requests=1)
+        ctx.trace_event.assert_not_called()
+        self.assertIsNone(stats_disabled._prefill_admission_reasons)
+
+        stats_null = rts.SchedulerReqTimeStats()
+        stats_null.record_admission_wait("prefill_max_requests", max_requests=1)
+        self.assertIsNone(stats_null._prefill_admission_reasons)
+
+    def test_post_forward_skipped_until_retry_reset(self):
+        ctx = mock.MagicMock(tracing_enable=True)
+        stats = rts.SchedulerReqTimeStats(trace_ctx=ctx)
+        stats.set_wait_queue_entry_time(10.0)
+        stats.record_admission_wait("prefill_input_budget", remaining_input_tokens=10)
+        stats.set_forward_entry_time(12.0)
+        stats.record_admission_wait("prefill_max_requests", max_requests=1)
+        self.assertEqual(ctx.trace_event.call_count, 1)
+
+        stats.reset_prefill_retry_time()
+        stats.set_wait_queue_entry_time(20.0)
+        stats.record_admission_wait("prefill_input_budget", remaining_input_tokens=5)
+        self.assertEqual(ctx.trace_event.call_count, 2)
+        self.assertEqual(ctx.trace_event.call_args.args[3]["remaining_input_tokens"], 5)
+
+    def test_try_schedule_attaches_to_prefill_waiting_and_respects_trace_level(self):
+        try:
+            from opentelemetry import trace
+            from opentelemetry.sdk.trace import TracerProvider
+            from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+            from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+                InMemorySpanExporter,
+            )
+        except ImportError:
+            self.skipTest("OpenTelemetry SDK not installed")
+
+        from sglang.srt.observability import trace as implementation
+
+        for level in (3, 4):
+            with self.subTest(level=level):
+                exporter = InMemorySpanExporter()
+                provider = TracerProvider()
+                provider.add_span_processor(SimpleSpanProcessor(exporter))
+                tracer = provider.get_tracer("admission-test")
+                parent = tracer.start_span("scheduler-thread")
+                with mock.patch.object(
+                    implementation, "opentelemetry_initialized", True
+                ):
+                    ctx = implementation.TraceReqContext("req", trace_level=level)
+                ctx.root_span_context = trace.set_span_in_context(parent)
+                ctx.thread_context = SimpleNamespace(
+                    thread_span=parent, cur_slice_stack=[]
+                )
+                stats = rts.SchedulerReqTimeStats(enable_metrics=False, trace_ctx=ctx)
+                stats.scheduler_recv_time = 9.0
+                try:
+                    with (
+                        mock.patch.object(implementation, "tracer", tracer),
+                        mock.patch.object(
+                            rts, "global_diff_realtime_monotonic", 1000.0
+                        ),
+                    ):
+                        stats.set_wait_queue_entry_time(10.0)
+                        with mock.patch.object(
+                            rts.time, "perf_counter", return_value=11.0
+                        ):
+                            stats.record_admission_wait(
+                                "prefill_input_budget",
+                                input_tokens=12,
+                                remaining_input_tokens=10,
+                            )
+                        stats.set_forward_entry_time(12.0)
+                        stats.set_prefill_finished_time(13.0)
+                        # Retract and re-queue: must not emit a floating event.
+                        stats.set_wait_queue_entry_time(15.0)
+                        with mock.patch.object(
+                            rts.time, "perf_counter", return_value=16.0
+                        ):
+                            stats.record_admission_wait(
+                                "prefill_max_requests", max_requests=1
+                            )
+                        stats.set_forward_entry_time(17.0)
+                        stats.set_completion_time(18.0)
+
+                    spans = {s.name: s for s in exporter.get_finished_spans()}
+                    self.assertIn("prefill_waiting", spans)
+                    waiting_span = spans["prefill_waiting"]
+                    if level >= 4:
+                        self.assertEqual(len(waiting_span.events), 1)
+                        event = waiting_span.events[0]
+                        self.assertEqual(event.name, "try_schedule")
+                        self.assertEqual(
+                            event.attributes["reason"], "prefill_input_budget"
+                        )
+                        self.assertEqual(event.attributes["remaining_input_tokens"], 10)
+                        self.assertGreaterEqual(
+                            event.timestamp, waiting_span.start_time
+                        )
+                        self.assertLess(event.timestamp, waiting_span.end_time)
+                    else:
+                        self.assertEqual(len(waiting_span.events), 0)
+                    self.assertIn("prefill_forward", spans)
+                    self.assertEqual(
+                        [e.name for e in spans["prefill_forward"].events], []
+                    )
+                    self.assertEqual([e.name for e in parent.events], ["retract"])
+                    self.assertEqual(ctx.events_cache, [])
+                finally:
+                    ctx.tracing_enable = False
+                    if parent.is_recording():
+                        parent.end()
+                    provider.shutdown()
+
+    def test_async_scheduler_copy_flushes_level4_event(self):
+        from sglang.srt.observability import trace_async as impl
+
+        for level in (3, 4):
+            with (
+                self.subTest(level=level),
+                mock.patch.object(
+                    impl, "is_async_tracing_available", return_value=True
+                ),
+                mock.patch.object(impl._trace_mod, "opentelemetry_initialized", True),
+                mock.patch.object(
+                    impl._trace_mod, "get_global_trace_level", return_value=level
+                ),
+                mock.patch.object(impl, "_get_zmq_socket") as socket,
+            ):
+                ctx = impl.TraceReqContextAsync("req")
+                restored = pickle.loads(pickle.dumps(ctx))
+                socket.return_value.send_pyobj.reset_mock()
+                stats = rts.SchedulerReqTimeStats(trace_ctx=restored)
+                for remaining in (10, 5):
+                    stats.record_admission_wait(
+                        "prefill_input_budget",
+                        remaining_input_tokens=remaining,
+                    )
+                restored.flush()
+                ops = [
+                    op
+                    for call in socket.return_value.send_pyobj.call_args_list
+                    for op in call.args[0]["operations"]
+                    if op["type"] == "event"
+                ]
+                expected = int(level >= 4)
+                self.assertEqual(len(ops), expected)
+                if expected:
+                    self.assertEqual(ops[0]["name"], "try_schedule")
+                    self.assertEqual(ops[0]["level"], 4)
+                    self.assertEqual(ops[0]["attrs"]["remaining_input_tokens"], 10)
+                ctx.tracing_enable = restored.tracing_enable = False
 
 
 if __name__ == "__main__":
