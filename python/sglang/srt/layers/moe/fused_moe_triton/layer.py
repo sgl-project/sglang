@@ -170,6 +170,84 @@ def _weight_layout_method(layer):
     return getattr(layer, "weight_load_method", None) or layer.quant_method
 
 
+def _effective_fp8_moe_method(layer) -> Optional[Fp8MoEMethod]:
+    """Return the active Fp8MoEMethod for a FusedMoE layer, unwrapping KT/scheme wrappers."""
+    if not isinstance(layer, FusedMoE):
+        return None
+    method = layer.scheme if layer.scheme is not None else _weight_layout_method(layer)
+    if isinstance(method, KTEPWrapperMethod):
+        method = method.gpu_method
+    return method if isinstance(method, Fp8MoEMethod) else None
+
+
+def _narrow_unaligned_tp_block_scale(
+    layer,
+    loaded_weight: torch.Tensor,
+    shard_dim: int,
+    shard_id: str,
+) -> Optional[torch.Tensor]:
+    """Slice overlapping checkpoint block scales [b0, b1) for unaligned TP shards."""
+    method = _effective_fp8_moe_method(layer)
+    if (
+        method is None
+        or layer.use_presharded_weights
+        or layer.moe_tp_size <= 1
+        or not method._supports_blockwise_fp8_padding(layer)
+    ):
+        return None
+    weight_block_size = method.quant_config.weight_block_size
+    if weight_block_size is None:
+        return None
+
+    unpadded_n = layer.intermediate_size_per_partition_unpadded
+    block_sz = int(weight_block_size[1 if shard_id == "w2" else 0])
+    if block_sz <= 1 or unpadded_n % block_sz == 0:
+        return None
+
+    global_blocks = (unpadded_n * layer.moe_tp_size + block_sz - 1) // block_sz
+    is_fused_gated_w13 = shard_id == "w13" and layer.moe_runner_config.is_gated
+    expected_scale_dim = (2 * global_blocks) if is_fused_gated_w13 else global_blocks
+    if (
+        shard_dim >= loaded_weight.dim()
+        or loaded_weight.shape[shard_dim] != expected_scale_dim
+    ):
+        return None
+
+    g0 = layer.moe_tp_rank * unpadded_n
+    b0 = g0 // block_sz
+    b1 = (g0 + unpadded_n + block_sz - 1) // block_sz
+    if is_fused_gated_w13:
+        return torch.cat(
+            [
+                loaded_weight.narrow(shard_dim, b0, b1 - b0),
+                loaded_weight.narrow(shard_dim, global_blocks + b0, b1 - b0),
+            ],
+            dim=shard_dim,
+        )
+    return loaded_weight.narrow(shard_dim, b0, b1 - b0)
+
+
+def _narrow_tp_shard_or_block_scale(
+    layer,
+    loaded_weight: torch.Tensor,
+    shard_dim: int,
+    shard_id: str,
+    is_bias: bool = False,
+) -> torch.Tensor:
+    if not is_bias:
+        narrowed_scale = _narrow_unaligned_tp_block_scale(
+            layer, loaded_weight, shard_dim, shard_id
+        )
+        if narrowed_scale is not None:
+            return narrowed_scale
+    # Derive shard size from the loaded weight so padded buffers do not
+    # cause out-of-bounds indexing into the checkpoint.
+    loaded_shard_size = loaded_weight.shape[shard_dim] // layer.moe_tp_size
+    return loaded_weight.narrow(
+        shard_dim, loaded_shard_size * layer.moe_tp_rank, loaded_shard_size
+    )
+
+
 def _get_deepep_comm_group(a2a_backend):
     group = get_parallel().tp_group.device_group
 
@@ -805,79 +883,6 @@ class FusedMoE(torch.nn.Module):
         elif shard_id == "w2":
             param_data[expert_id] = loaded_weight
 
-    def _narrow_unaligned_tp_block_scale(
-        self,
-        loaded_weight: torch.Tensor,
-        shard_dim: int,
-        shard_id: str,
-    ) -> Optional[torch.Tensor]:
-        """Slice overlapping checkpoint block scales [b0, b1) for unaligned TP shards."""
-        if self.use_presharded_weights or self.moe_tp_size <= 1 or self.quant_config is None:
-            return None
-        weight_block_size = getattr(self.quant_config, "weight_block_size", None)
-        if (
-            weight_block_size is None
-            or getattr(self.quant_config, "use_mxfp8", False)
-            or getattr(self.quant_config, "is_fp4_experts", False)
-        ):
-            return None
-
-        method = self.scheme if self.scheme is not None else _weight_layout_method(self)
-        if isinstance(method, KTEPWrapperMethod):
-            method = method.gpu_method
-        if isinstance(method, Fp8MoEMethod) and (
-            method.w2_weight_block_size is not None
-            or method.weight_block_size != weight_block_size
-        ):
-            return None
-
-        unpadded_n = self.intermediate_size_per_partition_unpadded
-        block_sz = int(weight_block_size[1 if shard_id == "w2" else 0])
-        if block_sz <= 1 or unpadded_n % block_sz == 0:
-            return None
-
-        global_blocks = (unpadded_n * self.moe_tp_size + block_sz - 1) // block_sz
-        is_fused_gated_w13 = shard_id == "w13" and self.moe_runner_config.is_gated
-        expected_scale_dim = (2 * global_blocks) if is_fused_gated_w13 else global_blocks
-        if (
-            shard_dim >= loaded_weight.dim()
-            or loaded_weight.shape[shard_dim] != expected_scale_dim
-        ):
-            return None
-
-        g0 = self.moe_tp_rank * unpadded_n
-        b0 = g0 // block_sz
-        b1 = (g0 + unpadded_n + block_sz - 1) // block_sz
-        if is_fused_gated_w13:
-            return torch.cat(
-                [
-                    loaded_weight.narrow(shard_dim, b0, b1 - b0),
-                    loaded_weight.narrow(shard_dim, global_blocks + b0, b1 - b0),
-                ],
-                dim=shard_dim,
-            )
-        return loaded_weight.narrow(shard_dim, b0, b1 - b0)
-
-    def _narrow_tp_shard_or_block_scale(
-        self,
-        loaded_weight: torch.Tensor,
-        shard_dim: int,
-        shard_id: str,
-        is_bias: bool = False,
-    ) -> torch.Tensor:
-        if not is_bias:
-            narrowed_scale = self._narrow_unaligned_tp_block_scale(
-                loaded_weight, shard_dim, shard_id
-            )
-            if narrowed_scale is not None:
-                return narrowed_scale
-        # Derive shard size from the loaded weight so padded buffers do not
-        # cause out-of-bounds indexing into the checkpoint.
-        loaded_shard_size = loaded_weight.shape[shard_dim] // self.moe_tp_size
-        return loaded_weight.narrow(
-            shard_dim, loaded_shard_size * self.moe_tp_rank, loaded_shard_size
-        )
-
     def _load_model_weight_or_group_weight_scale(
         self,
         shard_dim: int,
@@ -987,8 +992,8 @@ class FusedMoE(torch.nn.Module):
             )
         else:
             if not self.use_presharded_weights:
-                loaded_weight = self._narrow_tp_shard_or_block_scale(
-                    loaded_weight, shard_dim, shard_id, is_bias=is_bias
+                loaded_weight = _narrow_tp_shard_or_block_scale(
+                    self, loaded_weight, shard_dim, shard_id, is_bias=is_bias
                 )
 
             expert_data = expert_data.narrow(shard_dim, start, shard_size)
@@ -1076,8 +1081,8 @@ class FusedMoE(torch.nn.Module):
                     not self.use_presharded_weights,
                 )
             elif not is_bias and not self.use_presharded_weights:
-                loaded_weight = self._narrow_tp_shard_or_block_scale(
-                    loaded_weight, shard_dim, shard_id
+                loaded_weight = _narrow_tp_shard_or_block_scale(
+                    self, loaded_weight, shard_dim, shard_id
                 )
 
         # w2, down_proj: Load into only logical weight of w2.
@@ -1303,6 +1308,10 @@ class FusedMoE(torch.nn.Module):
         shard_id: str,
         expert_id: Optional[int],
     ) -> None:
+        fp8_method = _effective_fp8_moe_method(self)
+        if fp8_method is not None and fp8_method.weights_padded_for_block_quant:
+            fp8_method.restore_weights_before_loading(self)
+
         # if expert_id is None, then
         # all the experts are loaded at the same time
         if (

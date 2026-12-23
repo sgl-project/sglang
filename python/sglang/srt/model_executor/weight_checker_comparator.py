@@ -196,7 +196,7 @@ def select_comparable_weight(quant_method) -> Optional[type]:
         # Fp8BlockComparable assumes the checkpoint's square blocks.
         if isinstance(quant_method, Fp8MoEMethod) and (
             quant_method.w2_weight_block_size is not None
-            or getattr(quant_method, "weights_padded_for_block_quant", False)
+            or quant_method.weights_padded_for_block_quant
         ):
             raise NotImplementedError(
                 "weight checker has no ComparableWeight for block-FP8 MoE "

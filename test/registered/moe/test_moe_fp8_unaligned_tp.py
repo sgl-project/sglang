@@ -1,7 +1,9 @@
 """Block-FP8 MoE alignment padding and rank-aware scale slicing for unaligned TP shards."""
 
 import socket
+import sys
 from contextlib import contextmanager
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -11,13 +13,20 @@ import torch.nn.functional as F
 from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype, fp8_max
 from sglang.srt import runtime_context
 from sglang.srt.layers import deep_gemm_wrapper
-from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+from sglang.srt.layers.moe.fused_moe_triton.layer import (
+    FusedMoE,
+    _narrow_unaligned_tp_block_scale,
+)
 from sglang.srt.layers.moe.topk import StandardTopKOutput
 from sglang.srt.layers.moe.utils import MoeRunnerBackend
 from sglang.srt.layers.quantization import fp8 as fp8_module
-from sglang.srt.layers.quantization.fp8 import Fp8Config, _compute_block_quant_alignment
+from sglang.srt.layers.quantization.fp8 import (
+    Fp8Config,
+    Fp8MoEMethod,
+    _compute_block_quant_alignment,
+)
 from sglang.srt.layers.quantization.fp8_utils import block_quant_dequant
-from sglang.srt.runtime_context import get_context, get_flags, get_parallel
+from sglang.srt.runtime_context import get_context, get_flags, get_lora, get_parallel
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.layer_ut_utils import init_single_process_dist
 
@@ -225,3 +234,249 @@ def test_fp8_moe_method_align_with_bias(tp_size, tp_rank):
 
     assert F.cosine_similarity(out.flatten(), ref.flatten(), dim=0).item() > 0.995
     assert float((out - ref).norm() / ref.norm()) < 0.04
+
+
+def test_aiter_keeps_existing_scale_allocation():
+    quant_cfg = Fp8Config(
+        is_checkpoint_fp8_serialized=True,
+        activation_scheme="dynamic",
+        weight_block_size=[128, 128],
+    )
+    method = Fp8MoEMethod(quant_cfg)
+    layer = torch.nn.Module()
+    layer.moe_tp_size = 8
+    layer.moe_tp_rank = 1
+    layer.use_presharded_weights = False
+    layer.moe_runner_config = SimpleNamespace(is_gated=True)
+
+    with patch.object(fp8_module, "_use_aiter", True), patch.object(
+        fp8_module, "get_moe_padding_size", return_value=128
+    ):
+        assert not method._supports_blockwise_fp8_padding(layer)
+        Fp8MoEMethod.create_fp8_moe_weight_(
+            layer=layer,
+            num_experts=2,
+            hidden_size=256,
+            intermediate_size_per_partition=96,
+            block_quant=True,
+            quant_config=quant_cfg,
+            use_mxfp8=False,
+            is_checkpoint_fp8_serialized=True,
+            is_fp4_expert=False,
+            params_dtype=torch.bfloat16,
+            weight_block_size=[128, 128],
+            allow_fp8_blockwise_tail=False,
+            allow_fp8_blockwise_pad=method._supports_blockwise_fp8_padding(layer),
+        )
+    # AITER keeps 1 block per shard (not 2 from _span) for I=768 at TP=8 rank 1.
+    assert layer.w13_weight_scale_inv.shape == (2, 2, 2)
+    assert layer.w2_weight_scale_inv.shape == (2, 2, 1)
+
+
+def test_ascend_npu_rejects_unaligned_shard():
+    class _OverridingFp8MoEMethod(Fp8MoEMethod):
+        def process_weights_after_loading(self, layer):
+            return None
+
+    quant_cfg = Fp8Config(
+        is_checkpoint_fp8_serialized=True,
+        activation_scheme="dynamic",
+        weight_block_size=[128, 128],
+    )
+    layer = torch.nn.Module()
+    layer.moe_tp_size = 8
+    layer.moe_tp_rank = 1
+    layer.use_presharded_weights = False
+    layer.moe_runner_config = SimpleNamespace(is_gated=True)
+
+    override_method = _OverridingFp8MoEMethod(quant_cfg)
+    assert not override_method._supports_blockwise_fp8_padding(layer)
+    with pytest.raises(ValueError, match="not divisible by"):
+        Fp8MoEMethod.create_fp8_moe_weight_(
+            layer=layer,
+            num_experts=2,
+            hidden_size=256,
+            intermediate_size_per_partition=80,
+            block_quant=True,
+            quant_config=quant_cfg,
+            use_mxfp8=False,
+            is_checkpoint_fp8_serialized=True,
+            is_fp4_expert=False,
+            params_dtype=torch.bfloat16,
+            weight_block_size=[128, 128],
+            allow_fp8_blockwise_pad=override_method._supports_blockwise_fp8_padding(
+                layer
+            ),
+        )
+
+    base_method = Fp8MoEMethod(quant_cfg)
+    with patch.object(fp8_module, "_is_npu", True):
+        assert not base_method._supports_blockwise_fp8_padding(layer)
+
+
+def test_routed_lora_gates_out_blockwise_padding():
+    quant_cfg = Fp8Config(
+        is_checkpoint_fp8_serialized=True,
+        activation_scheme="dynamic",
+        weight_block_size=[128, 128],
+    )
+    with _moe_runtime(MoeRunnerBackend.LORA_TRITON, tp_size=4, tp_rank=1):
+        method = Fp8MoEMethod(quant_cfg)
+        layer = torch.nn.Module()
+        layer.moe_tp_size = 4
+        layer.moe_tp_rank = 1
+        layer.use_presharded_weights = False
+        layer.moe_runner_config = SimpleNamespace(is_gated=True)
+        assert not method._supports_blockwise_fp8_padding(layer)
+
+    with (
+        _moe_runtime(MoeRunnerBackend.TRITON, tp_size=4, tp_rank=1),
+        get_lora().override(enable_lora=True),
+    ):
+        method = Fp8MoEMethod(quant_cfg)
+        assert not method._supports_blockwise_fp8_padding(layer)
+
+
+def test_already_packed_ue8m0_scales_skipped_on_partial_update():
+    quant_cfg = Fp8Config(
+        is_checkpoint_fp8_serialized=True,
+        activation_scheme="dynamic",
+        weight_block_size=[128, 128],
+    )
+    with _moe_runtime(MoeRunnerBackend.DEEP_GEMM, tp_size=1, tp_rank=0):
+        method = Fp8MoEMethod(quant_cfg)
+        layer = torch.nn.Module()
+        layer.moe_tp_size = 1
+        layer.moe_tp_rank = 0
+        layer.use_presharded_weights = False
+        layer.moe_runner_config = SimpleNamespace(is_gated=True)
+        layer.w13_weight = torch.nn.Parameter(
+            torch.zeros((2, 1536, 256), dtype=fp8_dtype), requires_grad=False
+        )
+        layer.w2_weight = torch.nn.Parameter(
+            torch.zeros((2, 256, 768), dtype=fp8_dtype), requires_grad=False
+        )
+        packed_w13_s = torch.arange(2 * 1536 * 2, dtype=torch.int32).reshape(2, 1536, 2)
+        packed_w2_s = torch.arange(2 * 256 * 2, dtype=torch.int32).reshape(2, 256, 2)
+        layer.w13_weight_scale_inv = torch.nn.Parameter(
+            packed_w13_s.clone(), requires_grad=False
+        )
+        layer.w2_weight_scale_inv = torch.nn.Parameter(
+            packed_w2_s.clone(), requires_grad=False
+        )
+        layer.w13_weight_scale_inv.format_ue8m0 = True
+        layer.w2_weight_scale_inv.format_ue8m0 = True
+
+        with patch.object(
+            fp8_module, "requant_block_scale_ue8m0_for_deepgemm", return_value=False
+        ):
+            method.process_weights_after_loading_block_quant(layer)
+
+    assert layer.w13_weight_scale_inv.shape == (2, 1536, 2)
+    assert layer.w2_weight_scale_inv.shape == (2, 256, 2)
+    assert torch.equal(layer.w13_weight_scale_inv.data, packed_w13_s)
+    assert torch.equal(layer.w2_weight_scale_inv.data, packed_w2_s)
+
+
+def test_modelopt_mixed_mtp_uses_effective_fp8_method_block_size():
+    quant_cfg = Fp8Config(
+        is_checkpoint_fp8_serialized=True,
+        activation_scheme="dynamic",
+        weight_block_size=[128, 128],
+    )
+    with _moe_runtime(MoeRunnerBackend.TRITON, tp_size=8, tp_rank=1):
+        method = Fp8MoEMethod(quant_cfg)
+        layer = FusedMoE.__new__(FusedMoE)
+        torch.nn.Module.__init__(layer)
+        layer.use_presharded_weights = False
+        layer.moe_tp_size = 8
+        layer.moe_tp_rank = 1
+        layer.intermediate_size_per_partition_unpadded = 80
+        layer.moe_runner_config = SimpleNamespace(is_gated=True)
+        # Simulate ModelOpt mixed MTP head: wrapper quant_config has no weight_block_size,
+        # while the effective Fp8MoEMethod carries [128, 128].
+        layer.quant_config = SimpleNamespace(weight_block_size=None)
+        layer.scheme = None
+        layer.quant_method = method
+
+        global_w1_scale = torch.arange(5 * 2, dtype=torch.float32).reshape(5, 2)
+        global_w2_scale = torch.arange(2 * 5, dtype=torch.float32).reshape(2, 5)
+        w1_slice = _narrow_unaligned_tp_block_scale(layer, global_w1_scale, 0, "w1")
+        w2_slice = _narrow_unaligned_tp_block_scale(layer, global_w2_scale, 1, "w2")
+
+    assert w1_slice is not None and torch.equal(w1_slice, global_w1_scale[0:2, :])
+    assert w2_slice is not None and torch.equal(w2_slice, global_w2_scale[:, 0:2])
+
+
+@pytest.mark.parametrize(
+    "tp_size,tp_rank,global_inter,explicit_restore",
+    [
+        (4, 1, 768, True),
+        (4, 1, 768, False),
+        (8, 1, 768, False),
+    ],
+)
+def test_reload_padded_layer_restores_layout(
+    tp_size, tp_rank, global_inter, explicit_restore
+):
+    torch.manual_seed(7)
+    e_cnt, topk, h = 4, 2, 256
+    gq, gs = _quantize_block_fp8(
+        torch.randn((e_cnt, global_inter, h), dtype=torch.bfloat16, device="cuda") * 0.02
+    )
+    uq, us = _quantize_block_fp8(
+        torch.randn((e_cnt, global_inter, h), dtype=torch.bfloat16, device="cuda") * 0.02
+    )
+    dq, ds = _quantize_block_fp8(
+        torch.randn((e_cnt, h, global_inter), dtype=torch.bfloat16, device="cuda") * 0.02
+    )
+
+    with (
+        _moe_runtime(MoeRunnerBackend.TRITON, tp_size=tp_size, tp_rank=tp_rank),
+        patch.object(fp8_module, "_tp_refined_moe_block_sizes", return_value=None),
+    ):
+        layer = _build_and_load_layer(
+            tp_size, e_cnt, h, global_inter, topk, gq, gs, uq, us, dq, ds
+        )
+        w13_first = layer.w13_weight.data.clone()
+        w13_s_first = layer.w13_weight_scale_inv.data.clone()
+        w2_first = layer.w2_weight.data.clone()
+        w2_s_first = layer.w2_weight_scale_inv.data.clone()
+
+        if explicit_restore:
+            layer.quant_method.restore_weights_before_loading(layer)
+        for e in range(e_cnt):
+            for param, src, wtype, sid in (
+                (layer.w13_weight, gq[e], f"experts.{e}.gate_proj.weight", "w1"),
+                (
+                    layer.w13_weight_scale_inv,
+                    gs[e],
+                    f"experts.{e}.gate_proj.weight_scale_inv",
+                    "w1",
+                ),
+                (layer.w13_weight, uq[e], f"experts.{e}.up_proj.weight", "w3"),
+                (
+                    layer.w13_weight_scale_inv,
+                    us[e],
+                    f"experts.{e}.up_proj.weight_scale_inv",
+                    "w3",
+                ),
+                (layer.w2_weight, dq[e], f"experts.{e}.down_proj.weight", "w2"),
+                (
+                    layer.w2_weight_scale_inv,
+                    ds[e],
+                    f"experts.{e}.down_proj.weight_scale_inv",
+                    "w2",
+                ),
+            ):
+                layer.weight_loader(param, src, wtype, sid, e)
+        layer.quant_method.process_weights_after_loading(layer)
+
+    assert torch.equal(layer.w13_weight.data, w13_first)
+    assert torch.equal(layer.w13_weight_scale_inv.data, w13_s_first)
+    assert torch.equal(layer.w2_weight.data, w2_first)
+    assert torch.equal(layer.w2_weight_scale_inv.data, w2_s_first)
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))
