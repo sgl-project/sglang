@@ -52,8 +52,12 @@ _EXPORTS: dict[str, str] = {
     "load_extension_with_recovery": "sglang.srt.utils.cpp_extension_loader",
     # Normalization: RMSNorm / LayerNorm / GroupNorm and their fused epilogues
     "can_defer_flux2_gated_residual": "norm.flux2_gated_resnorm_jit",
+    "can_defer_qwen21_gated_residual": "norm.flux2_gated_resnorm_jit",
     "can_use_flux2_gated_resnorm": "norm.flux2_gated_resnorm_jit",
+    "can_use_qwen21_gated_resnorm": "norm.flux2_gated_resnorm_jit",
     "flux2_gated_resnorm_raw": "norm.flux2_gated_resnorm_jit",
+    "qwen21_gated_resnorm_output_only_raw": "norm.flux2_gated_resnorm_jit",
+    "qwen21_gated_resnorm_raw": "norm.flux2_gated_resnorm_jit",
     "can_use_fused_scale_residual_norm_scale_shift_sycl": "norm.scale_residual_norm_scale_shift_sycl",
     "can_use_fused_scale_residual_norm_scale_shift_triton": "norm.scale_residual_norm_scale_shift_triton",
     "flydsl_norm_supports": "norm.fused_residual_norm_flydsl",
@@ -564,6 +568,12 @@ for _symbol in (
     "bias_residual_add",
 ):
     _register(_symbol, KernelBackend.JIT)
+_register("qwen21_gated_resnorm_raw", KernelBackend.JIT, op="qwen21_gated_resnorm")
+_register(
+    "qwen21_gated_resnorm_output_only_raw",
+    KernelBackend.JIT,
+    op="qwen21_gated_resnorm_output_only",
+)
 _register("pixel_norm_silu", KernelBackend.TRITON)
 _register("vdn_delta_factors", KernelBackend.JIT)
 for _symbol in (
