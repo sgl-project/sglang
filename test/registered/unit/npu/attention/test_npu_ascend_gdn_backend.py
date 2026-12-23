@@ -455,6 +455,43 @@ class TestForwardExtend(CustomTestCase):
         self.assertEqual(out.shape, (6, 2, 4))
         backend.fused_recurrent_gated_delta_rule_update.assert_called_once()
 
+    def test_graph_falls_back_for_three_token_verify(self):
+        backend, batch = self._backend(ForwardMode.TARGET_VERIFY)
+        backend.graph_mode = True
+        backend.is_draft_worker = False
+        backend.enable_unified_memory = False
+        backend._cube_graphs = {}
+        backend.topk = 1
+        backend.fused_recurrent_gated_delta_rule_update = MagicMock(
+            return_value=torch.zeros(2, 3, 2, 4)
+        )
+        with (
+            gdn_mod.envs.SGLANG_NPU_CUBE_GDN_VERIFY.override(True),
+            patch.object(
+                gdn_mod, "get_parallel", return_value=SimpleNamespace(pp_size=1)
+            ),
+            patch.object(
+                gdn_mod,
+                "get_spec",
+                return_value=SimpleNamespace(
+                    speculative_algorithm="EAGLE", speculative_num_steps=2
+                ),
+            ),
+            patch.object(gdn_mod, "causal_conv1d", return_value=torch.zeros(6, 24)),
+            patch.object(
+                gdn_mod,
+                "fused_gdn_gating_without_sigmoid",
+                return_value=(torch.zeros(6, 2), torch.zeros(6, 2)),
+            ),
+            patch.object(MambaPool, "SpeculativeState", (SimpleNamespace,)),
+        ):
+            out = backend.forward_extend(
+                _make_layer(), batch, torch.zeros(6, 24), torch.zeros(6), torch.zeros(6)
+            )
+        backend.fused_recurrent_gated_delta_rule_update.assert_called_once()
+        self.assertIsNone(backend.cube_verify)
+        self.assertEqual(out.shape, (6, 2, 4))
+
     def test_target_verify_trims_and_pads(self):
         backend, forward_batch = self._backend(
             ForwardMode.TARGET_VERIFY, global_num_token_non_padded_cpu=4
@@ -570,6 +607,151 @@ class TestFusedRecurrentGatedDeltaRuleUpdate(CustomTestCase):
                 torch.tensor([1, 1], dtype=torch.int32),
             )
         )
+
+
+class TestCubeVerify(CustomTestCase):
+    def test_shape_gate(self):
+        eligible = gdn_mod.supports_cube_verify
+        for nk, nv in [(16, 16), (16, 32), (16, 48), (16, 64), (1, 2), (2, 6)]:
+            self.assertTrue(eligible(8, nk, nv, 4, 128, 128, 1, torch.bfloat16))
+        for args in [
+            (8, 16, 32, 3, 128, 128, 1, torch.bfloat16),
+            (8, 16, 32, 4, 128, 128, 2, torch.bfloat16),
+            (8, 16, 32, 4, 128, 128, 1, torch.float32),
+            (8, 16, 32, 4, 64, 128, 1, torch.bfloat16),
+            (8, 16, 32, 4, 128, 64, 1, torch.bfloat16),
+            (8, 1, 3, 4, 128, 128, 1, torch.bfloat16),
+            (8, 3, 8, 4, 128, 128, 1, torch.bfloat16),
+            (65, 16, 32, 4, 128, 128, 1, torch.bfloat16),
+        ]:
+            self.assertFalse(eligible(*args))
+
+    def test_disabled_cube_skips_plan_creation(self):
+        backend = _make_backend()
+        backend._cube_graphs = {}
+        x = torch.empty(8, 4, 1024, dtype=torch.bfloat16)
+        with (
+            gdn_mod.envs.SGLANG_NPU_CUBE_GDN_VERIFY.override(False),
+            patch.object(gdn_mod, "CubeVerify") as plan,
+        ):
+            self.assertFalse(backend._use_cube_verify(_make_layer(), x))
+            plan.assert_not_called()
+        self.assertIsNone(backend.cube_verify)
+
+    def test_replay_selects_captured_bucket_then_eager_clears_it(self):
+        backend = _make_backend()
+        marker = object()
+        backend._cube_graphs = {(4, 4): marker, (8, 4): None}
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.TARGET_VERIFY,
+            batch_size=4,
+            spec_info=SimpleNamespace(draft_token_num=4),
+        )
+        backend.forward_metadata = _make_metadata()
+        with (
+            patch.object(AscendMambaAttnBackendBase, "init_forward_metadata_out_graph"),
+            patch.object(AscendMambaAttnBackendBase, "init_forward_metadata"),
+        ):
+            backend.init_forward_metadata_out_graph(batch)
+            self.assertIs(backend.cube_verify, marker)
+            batch.batch_size = 8
+            backend.init_forward_metadata_out_graph(batch)
+            self.assertIsNone(backend.cube_verify)
+            batch.batch_size = 4
+            backend.init_forward_metadata_out_graph(batch)
+            backend.init_forward_metadata(batch)
+            self.assertIsNone(backend.cube_verify)
+
+    @unittest.skipUnless(
+        hasattr(torch, "npu")
+        and torch.npu.is_available()
+        and str(torch.npu.get_device_name()).startswith("Ascend910_93"),
+        "requires Ascend 910 A3",
+    )
+    def test_padded_batch_with_shorter_checkpoint(self):
+        # Compare the accepted and tracked states with independent fp32 recurrence.
+        generator = torch.Generator().manual_seed(851)
+        layers, batch, nk, nv = 3, 8, 2, 6
+        state = (
+            torch.randn(
+                layers, 16, nv, 128, 128, dtype=torch.bfloat16, generator=generator
+            )
+            * 0.05
+        )
+        x = (
+            torch.randn(
+                layers,
+                batch,
+                4,
+                (2 * nk + nv) * 128,
+                dtype=torch.bfloat16,
+                generator=generator,
+            )
+            * 0.05
+        )
+        beta = torch.randn(
+            layers, batch, 4, nv, dtype=torch.bfloat16, generator=generator
+        )
+        g = -torch.rand(layers, batch, 4, nv, generator=generator)
+        active = 5
+        src = torch.tensor([3, 1, 5, 2, 4, 0, 0, 0], dtype=torch.int32)
+        dst = torch.tensor([6, 9, 7, 8, 10], dtype=torch.int64)
+        steps = torch.tensor([3, 2, 1, 0, -1])
+        track = torch.tensor([1, 0, -1, 0, -1])
+        device_state = state.npu()
+        snapshots = device_state.new_empty(layers, batch, 4, nv, 128, 128)
+        plan = gdn_mod.CubeVerify(device_state, snapshots, batch, nk)
+        out = torch.stack(
+            [
+                plan.verify(
+                    i, x[i].npu(), device_state[i], src.npu(), beta[i].npu(), g[i].npu()
+                )
+                for i in range(layers)
+            ]
+        )
+        working = src[:active].long().npu()
+        plan.publish(device_state, working, dst.npu(), track.npu())
+        plan.publish(device_state, working, working, steps.npu())
+        q, k, v = x.float().split([128 * nk, 128 * nk, 128 * nv], -1)
+
+        def norm(a):
+            a = a.unflatten(-1, (nk, 128))
+            return (a * torch.rsqrt(a.square().sum(-1, True) + 1e-6)).repeat_interleave(
+                nv // nk, dim=3
+            )
+
+        q, k = norm(q), norm(k)
+        v = v.unflatten(-1, (nv, 128))
+        ref = state.float()
+        z = ref[:, src]
+        expected = []
+        for t in range(4):
+            z = z * g[:, :, t].exp()[..., None, None]
+            key = k[:, :, t]
+            u = (v[:, :, t] - (z @ key.unsqueeze(-1)).squeeze(-1)) * beta[
+                :, :, t
+            ].float().sigmoid()[..., None]
+            z = z + u[..., None] * key[..., None, :]
+            expected.append((z @ q[:, :, t].unsqueeze(-1)).squeeze(-1) * (128**-0.5))
+            for indices, accepted in [(src[:active], steps), (dst, track)]:
+                mask = accepted == t
+                ref[:, indices[mask]] = z[:, :active][:, mask]
+        result = device_state.cpu()
+        for actual, expected_tensor in [
+            (out.cpu(), torch.stack(expected, 2)),
+            (result[:, src[:active]], ref[:, src[:active]]),
+            (result[:, dst], ref[:, dst]),
+        ]:
+            self.assertLess(
+                float(
+                    (actual.float() - expected_tensor).norm() / expected_tensor.norm()
+                ),
+                0.01,
+            )
+        untouched = torch.ones(state.shape[1], dtype=torch.bool)
+        untouched[src[:active][steps >= 0]] = False
+        untouched[dst[track >= 0]] = False
+        self.assertTrue(torch.equal(result[:, untouched], state[:, untouched]))
 
 
 if __name__ == "__main__":

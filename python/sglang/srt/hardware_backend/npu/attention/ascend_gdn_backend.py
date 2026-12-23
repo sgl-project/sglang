@@ -1,3 +1,4 @@
+import logging
 from typing import Optional, Tuple, Union
 
 import torch
@@ -11,8 +12,13 @@ from sgl_kernel_npu.operators.attention.gdn.gdn_utils import prepare_chunk_indic
 from sgl_kernel_npu.operators.mamba import causal_conv1d
 from sgl_kernel_npu.operators.norm import l2norm_fwd
 
+from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.attention.ascend_hybrid_linear_attn_backend import (
     AscendMambaAttnBackendBase,
+)
+from sglang.srt.hardware_backend.npu.attention.cube_gdn import (
+    CubeVerify,
+    supports_cube_verify,
 )
 from sglang.srt.layers.attention.linear.gdn_backend import GDNKernelDispatcher
 from sglang.srt.layers.attention.linear.utils import bound_linear_attn_backends
@@ -21,12 +27,18 @@ from sglang.srt.mem_cache.memory_pool import MambaPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.model_runner import ModelRunner
+from sglang.srt.runtime_context import get_parallel, get_spec
 from sglang.srt.speculative.eagle_info import EagleDraftInput, EagleVerifyInput
+
+logger = logging.getLogger(__name__)
 
 
 class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
+    cube_verify: Optional[CubeVerify] = None
+
     def __init__(self, model_runner: ModelRunner):
         super().__init__(model_runner)
+        self._cube_graphs = {}
         self.conv_states_shape = torch.Size(
             (
                 *model_runner.req_to_token_pool.mamba_pool.mamba_cache.conv[0].shape[
@@ -94,6 +106,13 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         )
         self._prepare_mamba_track_metadata(forward_batch)
         self.graph_mode = True
+        # On replay only metadata runs in Python. Select the plan captured for
+        # this padded bucket, not the last graph that happened to be captured.
+        self.cube_verify = None
+        if forward_batch.forward_mode.is_target_verify():
+            self.cube_verify = self._cube_graphs.get(
+                (forward_batch.batch_size, forward_batch.spec_info.draft_token_num)
+            )
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         if forward_batch.forward_mode.is_draft_extend_v2():
@@ -106,6 +125,86 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         )
         self._prepare_mamba_track_metadata(forward_batch)
         self.graph_mode = False
+        self.cube_verify = None
+
+    def _uniform_gdn_layers(self, nk, nv):
+        # A bucket commits all layers together. Reject a mixed geometry before
+        # the first layer reuses the native snapshot arena.
+        layers = [
+            m
+            for m in self._model_runner.model.modules()
+            if isinstance(m, RadixLinearAttention)
+        ]
+        return [m.layer_id for m in layers] == list(self.state_layer_indices) and all(
+            m.num_q_heads == m.num_k_heads == nk
+            and m.num_v_heads == nv
+            and m.head_q_dim == m.head_k_dim == m.head_v_dim == 128
+            for m in layers
+        )
+
+    def _use_cube_verify(self, layer, x):
+        key = (x.shape[0], x.shape[1])
+        if key not in self._cube_graphs:
+            self._cube_graphs[key] = self._make_cube_plan(layer, x)
+        self.cube_verify = self._cube_graphs[key]
+        return self.cube_verify is not None
+
+    def _make_cube_plan(self, layer, x) -> Optional[CubeVerify]:
+        batch, steps, width = x.shape
+        nk, nv = layer.num_k_heads, layer.num_v_heads
+        if not (
+            envs.SGLANG_NPU_CUBE_GDN_VERIFY.get()
+            and not self.is_draft_worker
+            and not self.enable_unified_memory
+            and get_parallel().pp_size == 1
+            and get_spec().speculative_algorithm == "EAGLE"
+            and get_spec().speculative_num_steps == 3
+            and x.device.type == "npu"
+            and x.is_contiguous()
+            and layer.num_q_heads == nk
+            and layer.head_q_dim == layer.head_k_dim
+            and width == (2 * nk + nv) * 128
+            and supports_cube_verify(
+                batch,
+                nk,
+                nv,
+                steps,
+                layer.head_k_dim,
+                layer.head_v_dim,
+                self.topk,
+                x.dtype,
+            )
+            and torch.npu.get_device_name().startswith("Ascend910_93")
+        ):
+            return None
+
+        cache = self.state_pool.get_speculative_mamba2_params_all_layers()
+        state, scratch = cache.temporal, cache.intermediate_ssm
+        # The scratch belongs to this forward and is no longer needed
+        # after commit. All GDN layers must use one common layout.
+        if not (
+            scratch is not None
+            and not self.state_pool.verify_scratch_by_request_unit
+            and scratch.ndim == 6
+            and state.ndim == 5
+            and scratch.is_contiguous()
+            and scratch.shape[0] == state.shape[0]
+            and scratch.dtype == state.dtype == x.dtype
+            and scratch.shape[1] >= batch
+            and scratch.shape[2:] == (4, nv, 128, 128)
+            and state.shape[2:] == (nv, 128, 128)
+            and state[0].is_contiguous()
+            and state.stride(0) % state.stride(1) == 0
+            and list(self.state_layer_indices.values()) == list(range(state.shape[0]))
+            and self.state_layer_indices[layer.layer_id] == 0
+            and self._uniform_gdn_layers(nk, nv)
+        ):
+            return None
+
+        logger.info(
+            "Capturing Cube GDN verify for batch %d, K/V heads %d/%d", batch, nk, nv
+        )
+        return CubeVerify(state, scratch, batch, nk)
 
     def _get_conv_weights_t(self, layer: RadixLinearAttention) -> torch.Tensor:
         w = getattr(layer, "_conv_weights_t", None)
@@ -269,18 +368,28 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
             beta = beta.view(batch_size, -1, num_value_heads)
             g = g.view(batch_size, -1, num_value_heads)
 
-            core_attn_out = self.fused_recurrent_gated_delta_rule_update(
-                mixed_qkv,
-                num_heads,
-                num_value_heads,
-                head_k_dim,
-                head_v_dim,
-                recurrent_state=ssm_states,
-                beta=beta,
-                g=g,
-                cache_indices=cache_indices,
-                intermediate_state=intermediate_state_cache,
-            )
+            if self.graph_mode and self._use_cube_verify(layer, mixed_qkv):
+                core_attn_out = self.cube_verify.verify(
+                    self.state_layer_indices[layer.layer_id],
+                    mixed_qkv,
+                    ssm_states,
+                    cache_indices,
+                    beta.bfloat16().contiguous(),
+                    g.float().contiguous(),
+                )
+            else:
+                core_attn_out = self.fused_recurrent_gated_delta_rule_update(
+                    mixed_qkv,
+                    num_heads,
+                    num_value_heads,
+                    head_k_dim,
+                    head_v_dim,
+                    recurrent_state=ssm_states,
+                    beta=beta,
+                    g=g,
+                    cache_indices=cache_indices,
+                    intermediate_state=intermediate_state_cache,
+                )
             core_attn_out = core_attn_out.view(-1, num_value_heads, head_v_dim)
             if (not self.graph_mode) and core_attn_out.shape[0] < num_token_padding:
                 core_attn_out = torch.cat(
