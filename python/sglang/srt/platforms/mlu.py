@@ -14,8 +14,6 @@ from sglang.srt.platforms.device_mixin import (
 from sglang.srt.platforms.interface import KVPoolKind, PlatformCapabilities, SRTPlatform
 from sglang.srt.runtime_context import attention_backends
 
-MLU_SPECULATIVE_ALGORITHMS = frozenset({"EAGLE", "EAGLE3", "STANDALONE"})
-
 
 class MluDeviceMixin(DeviceMixin):
     """MLU implementation of the shared device operations."""
@@ -70,7 +68,7 @@ class MluDeviceMixin(DeviceMixin):
 class MluSRTPlatform(MluDeviceMixin, SRTPlatform):
     """In-tree Cambricon MLU SRT platform."""
 
-    _supported_speculative_algorithms = MLU_SPECULATIVE_ALGORITHMS
+    _supported_speculative_algorithms = frozenset({"EAGLE", "EAGLE3", "STANDALONE"})
     capabilities = PlatformCapabilities(
         supports_triton=True,
         graph_capture=True,

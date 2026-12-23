@@ -135,6 +135,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
     Phase,
     PhaseConfig,
 )
+from sglang.srt.platforms.cuda import CudaSRTPlatform
 from sglang.srt.runtime_context import (
     describe_kv_events_publisher,
     get_context,
@@ -799,7 +800,6 @@ class TestPrepareServerArgs(CustomTestCase):
     def test_mlu_disables_custom_all_reduce_by_default(self):
         """MLU must not enable unsupported Custom AllReduce by default."""
         from sglang.srt.environ import envs
-        from sglang.srt.platforms.cuda import CudaSRTPlatform
         from sglang.srt.platforms.mlu import MluSRTPlatform
         from sglang.srt.runtime_context import get_exec, publish, reset_context
 
@@ -3868,6 +3868,7 @@ class TestHiCacheArgs(CustomTestCase):
         handle_cache_compatibility(args)
 
 
+@patch("sglang.srt.arg_groups.speculative_hook.current_platform", CudaSRTPlatform())
 class TestNgramExternalSamArgs(CustomTestCase):
     def _make_dummy_ngram_args(self, **overrides):
         args = ServerArgs(model_path="dummy")
@@ -3948,6 +3949,7 @@ class TestDecoupledSpecArgs(CustomTestCase):
             )
 
 
+@patch("sglang.srt.arg_groups.speculative_hook.current_platform", CudaSRTPlatform())
 class TestAdaptiveSpecArgs(CustomTestCase):
     def test_adaptive_defaults_to_config_step_when_spec_params_omitted(self):
         with tempfile.NamedTemporaryFile("w", suffix=".json") as f:

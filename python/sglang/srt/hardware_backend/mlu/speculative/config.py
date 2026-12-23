@@ -5,8 +5,6 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING
 
-from sglang.srt.platforms.mlu import MLU_SPECULATIVE_ALGORITHMS
-
 if TYPE_CHECKING:
     from sglang.srt.arg_groups.model_override_base import ResolvingConfig
     from sglang.srt.server_args import ServerArgs
@@ -15,14 +13,9 @@ logger = logging.getLogger(__name__)
 
 
 def validate_speculative_config(cfg: ResolvingConfig) -> None:
-    """Check the final algorithm and model-selected speculative settings."""
+    """Check the model-selected speculative settings."""
     from sglang.srt.arg_groups.model_override_base import attention_backends_of
 
-    algorithm = cfg.speculative_algorithm
-    if algorithm not in MLU_SPECULATIVE_ALGORITHMS:
-        raise NotImplementedError(
-            f"MLU does not support {algorithm} speculative decoding."
-        )
     steps = cfg.speculative_num_steps
     if steps < 1:
         raise ValueError("MLU speculative decoding requires positive num_steps.")
