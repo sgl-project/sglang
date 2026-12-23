@@ -8,7 +8,10 @@ import pytest
 import torch
 
 from sglang.kernels.ops.attention.rotary_triton import triton_mrope_fused
-from sglang.srt.layers.rotary_embedding.mrope import MRotaryEmbedding
+from sglang.srt.layers.rotary_embedding.mrope import (
+    MRotaryEmbedding,
+    apply_interleaved_rope,
+)
 from sglang.srt.layers.rotary_embedding.utils import apply_rotary_emb
 from sglang.test.ci.ci_register import register_cuda_ci
 
@@ -55,14 +58,37 @@ def _reference_mrope(
     cos_sin_cache: torch.Tensor,
     head_size: int,
     rotary_dim: int,
-    axis_map: torch.Tensor,
+    mrope_section: list[int],
+    is_interleaved: bool,
+    is_interleaved_glm: bool,
     is_neox_style: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     cos_sin = cos_sin_cache[positions]
     cos, sin = cos_sin.chunk(2, dim=-1)
-    lanes = torch.arange(rotary_dim // 2, device=positions.device)
-    cos = cos[axis_map, :, lanes].T
-    sin = sin[axis_map, :, lanes].T
+    if is_interleaved and is_interleaved_glm:
+        num_pairs = rotary_dim // 2
+        axes = []
+        spent = [0, 0, 0]
+        for lane in range(num_pairs):
+            axis = lane % 3
+            while spent[axis] >= mrope_section[axis]:
+                axis = (axis + 1) % 3
+            spent[axis] += 1
+            axes.append(axis)
+        axis_map = torch.tensor(axes, dtype=torch.long, device=positions.device)
+        lanes = torch.arange(num_pairs, device=positions.device)
+        cos = cos[axis_map, :, lanes].T
+        sin = sin[axis_map, :, lanes].T
+    elif is_interleaved:
+        cos = apply_interleaved_rope(cos, mrope_section)
+        sin = apply_interleaved_rope(sin, mrope_section)
+    else:
+        cos = torch.cat(
+            [m[i] for i, m in enumerate(cos.split(mrope_section, dim=-1))], dim=-1
+        )
+        sin = torch.cat(
+            [m[i] for i, m in enumerate(sin.split(mrope_section, dim=-1))], dim=-1
+        )
 
     def _rotate(x: torch.Tensor) -> torch.Tensor:
         orig_shape = x.shape
@@ -101,8 +127,8 @@ def test_triton_mrope_fused_matches_reference(
     """Fused Triton MRoPE matches reference and preserves unrotated tail dims."""
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
-    if layout in ("interleaved_glm", "glm_only") and not use_axis_map:
-        pytest.skip("GLM layout requires axis_map")
+    if layout == "interleaved_glm" and not use_axis_map:
+        pytest.skip("GLM interleaved layout requires axis_map")
 
     torch.manual_seed(0)
     device = torch.device("cuda")
@@ -137,7 +163,9 @@ def test_triton_mrope_fused_matches_reference(
         cache,
         head_size,
         rotary_dim,
-        axis_map,
+        mrope_section,
+        is_interleaved,
+        is_interleaved_glm,
         is_neox_style,
     )
 
@@ -233,23 +261,42 @@ def test_partial_rotary_boundary_positions_no_oob(
     torch.cuda.synchronize()
 
 
-def test_mrotary_embedding_partial_rotary_cuda_matches_native():
-    """MRotaryEmbedding.forward_cuda matches forward_native for partial RoPE."""
+@pytest.mark.parametrize(
+    "head_size,rotary_dim,mrope_section,mrope_interleaved,mrope_interleaved_glm,is_neox_style,dtype",
+    [
+        (256, 64, [11, 11, 10], True, False, True, torch.bfloat16),
+        (128, 128, [16, 24, 24], False, True, False, torch.float32),
+        (128, 128, [16, 24, 24], False, True, False, torch.bfloat16),
+        (128, 64, [16, 8, 8], False, True, True, torch.float32),
+        (128, 128, [16, 24, 24], False, False, False, torch.float32),
+    ],
+)
+def test_mrotary_embedding_cuda_matches_native(
+    head_size: int,
+    rotary_dim: int,
+    mrope_section: list[int],
+    mrope_interleaved: bool,
+    mrope_interleaved_glm: bool,
+    is_neox_style: bool,
+    dtype: torch.dtype,
+):
+    """MRotaryEmbedding.forward_cuda matches forward_native across layouts."""
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
 
     torch.manual_seed(7)
     device = torch.device("cuda")
-    head_size, rotary_dim, max_pos = 256, 64, 64
+    max_pos = 64
     rope = MRotaryEmbedding(
         head_size=head_size,
         rotary_dim=rotary_dim,
         max_position_embeddings=max_pos,
         base=10000,
-        is_neox_style=True,
-        dtype=torch.bfloat16,
-        mrope_section=[11, 11, 10],
-        mrope_interleaved=True,
+        is_neox_style=is_neox_style,
+        dtype=dtype,
+        mrope_section=mrope_section,
+        mrope_interleaved=mrope_interleaved,
+        mrope_interleaved_glm=mrope_interleaved_glm,
     ).to(device)
 
     num_tokens = 16
@@ -261,15 +308,20 @@ def test_mrotary_embedding_partial_rotary_cuda_matches_native():
         ],
         dim=0,
     )
-    q = torch.randn(num_tokens, 8 * head_size, dtype=torch.bfloat16, device=device)
-    k = torch.randn(num_tokens, 2 * head_size, dtype=torch.bfloat16, device=device)
+    q = torch.randn(num_tokens, 8 * head_size, dtype=dtype, device=device)
+    k = torch.randn(num_tokens, 2 * head_size, dtype=dtype, device=device)
 
     q_cuda, k_cuda = rope.forward_cuda(positions, q.clone(), k.clone())
     q_ref, k_ref = rope.forward_native(positions, q.clone(), k.clone())
     torch.cuda.synchronize()
 
-    torch.testing.assert_close(q_cuda, q_ref, rtol=1e-2, atol=2e-2)
-    torch.testing.assert_close(k_cuda, k_ref, rtol=1e-2, atol=2e-2)
+    tol = (
+        dict(rtol=1e-5, atol=1e-5)
+        if dtype == torch.float32
+        else dict(rtol=1e-2, atol=2e-2)
+    )
+    torch.testing.assert_close(q_cuda, q_ref, **tol)
+    torch.testing.assert_close(k_cuda, k_ref, **tol)
 
 
 if __name__ == "__main__":

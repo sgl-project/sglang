@@ -115,7 +115,7 @@ class MRotaryEmbedding(RotaryEmbedding):
         assert len(section) == 3 and sum(section) == num_pairs, (
             f"mrope_section {section} must be three axes summing to {num_pairs}"
         )
-        if self.mrope_interleaved_glm:
+        if self.mrope_interleaved and self.mrope_interleaved_glm:
             axes = []
             spent = [0, 0, 0]
             for lane in range(num_pairs):
