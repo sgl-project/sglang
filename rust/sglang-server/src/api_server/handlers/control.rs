@@ -242,7 +242,7 @@ impl CoreHandle {
             !results.is_empty() && results.iter().all(|result| result.safe_to_restore);
         let message = if all_success && !switch.prepare_only {
             // The role changed on every scheduler; refresh the cached mode.
-            self.inner.frontend.invalidate();
+            self.inner.frontend.note_role_switch(&switch.new_role);
             "ok".to_owned()
         } else if all_success {
             "ready".to_owned()
@@ -586,6 +586,8 @@ impl CoreHandle {
                 .map_err(|error| CoreError::Internal(error.to_string()));
         }
         let effect = RelayedEffect::for_tag(&forwarded.tag);
+        let committed_role_switch = forwarded.tag == "PdRoleSwitchReqInput"
+            && forwarded_role_switch_is_commit(&forwarded.header);
         // A weight update holds this listener too while its scheduler runs
         // it (the origin holds its own), released once the reply is in.
         let hold = match effect {
@@ -600,7 +602,17 @@ impl CoreHandle {
             RelayedEffect::None | RelayedEffect::WeightUpdate => {}
             // Set regardless of the reply, as the origin did before fanning out.
             RelayedEffect::SetPaused(paused) => self.inner.frontend.set_paused(paused),
-            RelayedEffect::Invalidate => self.inner.frontend.invalidate(),
+            RelayedEffect::Invalidate => {
+                if committed_role_switch
+                    && let Ok(bytes) = &reply
+                    && let Ok(outcome) = rmp_serde::from_slice::<PdRoleSwitchOutcome>(bytes)
+                    && outcome.success
+                {
+                    self.inner.frontend.note_role_switch(&outcome.new_role);
+                } else {
+                    self.inner.frontend.invalidate();
+                }
+            }
         }
         reply
     }
@@ -688,6 +700,15 @@ impl CoreHandle {
             None => Err(CoreError::ResponseTruncated),
         }
     }
+}
+
+/// Whether a forwarded `PdRoleSwitchReqInput` wire array is a commit (`prepare_only == false`).
+fn forwarded_role_switch_is_commit(header: &[u8]) -> bool {
+    let Ok(rmpv::Value::Array(items)) = rmpv::decode::read_value(&mut &header[..]) else {
+        return false;
+    };
+    // [tag, rid, ipc, new_role, decode_cuda_graph_bs, memory_gb, prepare_only]
+    items.get(6).and_then(rmpv::Value::as_bool) == Some(false)
 }
 
 /// Python's `SetInternalStateReq.server_args` contract: a JSON object whose
@@ -844,7 +865,9 @@ mod tests {
     use crate::message::ids::Rid;
     use crate::message::io_struct::GetInternalStateReq;
     use crate::message::request::{GenerateRequest, Request};
+    use crate::tokenizer_manager::channel::PushedCounters;
     use bytes::Bytes;
+    use std::sync::Arc;
 
     /// `start_profile` resolves the body as Python's
     /// `TokenizerManager.start_profile`: a body `false` or an env knob not
@@ -1331,11 +1354,15 @@ mod tests {
     }
 
     /// Pause holds this listener's generates before the schedulers hear of
-    /// it, continue releases them, and a relayed pause from another listener
-    /// does the same here after the local scheduler replied.
+    /// it, counted in `/v1/loads` while held, continue releases them, and a
+    /// relayed pause from another listener does the same here after the
+    /// local scheduler replied.
     #[tokio::test]
     async fn pause_and_continue_gate_generates_locally_and_through_the_relay() {
         let harness = Harness::unbounded(8);
+        harness
+            .handle
+            .set_pushed_counters(Arc::new(PushedCounters::default()));
         let bare =
             Bytes::from(rmp_serde::to_vec_named(&serde_json::json!({"success": true})).unwrap());
         let handle = harness.handle.clone();
@@ -1375,9 +1402,29 @@ mod tests {
                 )
                 .await
         });
+        let batch_handle = harness.handle.clone();
+        let parked_batch = tokio::spawn(async move {
+            let request = |input_ids| GenerateRequest {
+                rid: Rid::new(),
+                input_ids: Some(input_ids),
+                ..Default::default()
+            };
+            batch_handle
+                .generate_batch(
+                    vec![request(vec![1, 2]), request(vec![3, 4, 5])],
+                    ReceivedAs::without_headers(),
+                )
+                .await
+        });
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
         assert!(!parked.is_finished(), "generate waits while paused");
+        assert!(!parked_batch.is_finished(), "a batch waits while paused");
         assert!(harness.intake_rx.try_recv().is_err());
+        assert_eq!(harness.handle.pushed(), (3, 6), "held requests count");
+        // A held batch whose client is gone leaves the count.
+        parked_batch.abort();
+        assert!(parked_batch.await.is_err_and(|err| err.is_cancelled()));
+        assert_eq!(harness.handle.pushed(), (1, 1));
 
         let handle = harness.handle.clone();
         let (outcome, ()) = tokio::join!(handle.continue_generation(true), async {

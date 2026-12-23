@@ -28,6 +28,7 @@ from sglang.srt.runtime_context import (
     process_model_config,
 )
 from sglang.srt.utils import get_bool_env_var, is_cuda, is_hip, is_musa, is_npu
+from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.common import ceil_div
 
 logger = logging.getLogger(__name__)
@@ -57,7 +58,7 @@ def aiter_can_use_preshuffle_paged_mqa() -> bool:
     """
     if not is_hip():
         return False
-    if not envs.SGLANG_USE_AITER.get():
+    if not use_aiter():
         return False
     if envs.SGLANG_DSA_HIP_DISABLE_PRESHUFFLE.get():
         return False
@@ -97,7 +98,7 @@ def gfx950_fused_indexer_runtime_ok() -> bool:
     # No hardware term here: gfx950_fused_indexer.supported_hardware() is the
     # hardware half of the gate and runs first, so anything reaching this point
     # is already on gfx950. What is left is what a deployment can get wrong.
-    if not envs.SGLANG_USE_AITER.get():
+    if not use_aiter():
         return _refuse("SGLANG_USE_AITER is not set")
     if not aiter_can_use_preshuffle_paged_mqa():
         return _refuse("aiter cannot use preshuffled paged MQA logits")
@@ -430,14 +431,28 @@ def maybe_prefetch_next_full_attention_kv(
             if not get_memory().disable_radix_cache
             else _dsa_split_row_bound(forward_batch)
         )
-        prefetch_kv_buffer = getattr(get_token_to_kv_pool(), "prefetch_kv_buffer", None)
-        if prefetch_kv_buffer is not None:
-            prefetch_kv_buffer(next_full_attention_layer_id, used_bound=used_bound)
-        prefetch_index_k = getattr(
-            get_token_to_kv_pool(), "prefetch_index_k_buffer", None
-        )
-        if prefetch_index_k is not None:
-            prefetch_index_k(next_full_attention_layer_id, used_bound=used_bound)
+        pool = get_token_to_kv_pool()
+        full_pool = getattr(pool, "full_kv_pool", pool)
+        if getattr(full_pool, "layer_shard_enabled", False):
+            # Owner-side rows must be received first (same barrier as the get path).
+            wait_for_layer = getattr(pool, "_wait_for_layer", None)
+            if wait_for_layer is not None:
+                wait_for_layer(next_full_attention_layer_id)
+            # The hybrid wrapper numbers its child densely over the full-attention
+            # layers while the model kicks with global ids, so the prefetch kick
+            # must translate too; flat pools are addressed globally already.
+            transfer_id = getattr(pool, "_transfer_full_attention_id", None)
+            layer_id = (
+                transfer_id(next_full_attention_layer_id)
+                if transfer_id is not None
+                else next_full_attention_layer_id
+            )
+            prefetch_kv_buffer = getattr(full_pool, "prefetch_kv_buffer", None)
+            if prefetch_kv_buffer is not None:
+                prefetch_kv_buffer(layer_id, used_bound=used_bound)
+            prefetch_index_k = getattr(full_pool, "prefetch_index_k_buffer", None)
+            if prefetch_index_k is not None:
+                prefetch_index_k(layer_id, used_bound=used_bound)
     else:
         prefetch_kv_buffer = getattr(get_token_to_kv_pool(), "prefetch_kv_buffer", None)
         if prefetch_kv_buffer is not None:

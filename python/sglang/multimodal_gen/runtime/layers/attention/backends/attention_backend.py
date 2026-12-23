@@ -126,6 +126,13 @@ class UlyssesQKVFormat(ABC):
         Returns the [B, S, H / world, D] output ``forward`` would return.
         """
 
+    def exchange_output(self, output: torch.Tensor) -> torch.Tensor | None:
+        """Return ``attend``'s output to the sequence shards, [B, S / world, H, D].
+
+        None takes the BF16 output all-to-all.
+        """
+        return None
+
 
 class AttentionImpl(ABC, Generic[T]):
     @abstractmethod
@@ -207,6 +214,8 @@ class AttentionImpl(ABC, Generic[T]):
         """
         return None
 
+    supports_asymmetric_varlen: bool = False
+
     def forward_varlen(
         self,
         query: torch.Tensor,
@@ -216,6 +225,9 @@ class AttentionImpl(ABC, Generic[T]):
         cu_seqlens: torch.Tensor,
         max_seqlen: int,
         cu_seqlens_host: tuple[int, ...] | None = None,
+        cu_seqlens_k: torch.Tensor | None = None,
+        max_seqlen_k: int | None = None,
+        cu_seqlens_k_host: tuple[int, ...] | None = None,
     ) -> torch.Tensor:
         raise NotImplementedError(
             f"{type(self).__name__} does not implement packed varlen attention"
