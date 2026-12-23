@@ -152,7 +152,7 @@ from sglang.srt.hf_transformers import (
     get_tokenizer,
     get_tokenizer_from_processor,
 )
-from sglang.srt.kernel_plugins.nvidia.binding import install_megakernel_hooks
+from sglang.srt.kernel_plugins.megakernel import install_megakernel_hooks
 from sglang.srt.layers.cp.base import get_cp_strategy, is_cp_sharded_padded
 from sglang.srt.layers.cp.utils import from_cp_sharded
 from sglang.srt.layers.dp_attention import get_dp_tp_group, require_mlp_sync

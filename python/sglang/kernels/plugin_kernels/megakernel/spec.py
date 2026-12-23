@@ -6,21 +6,19 @@ from __future__ import annotations
 import enum
 import importlib
 from typing import (
-    TYPE_CHECKING,
     Any,
     Callable,
+    Generic,
     Mapping,
     Optional,
     Protocol,
     Sequence,
+    TypeVar,
     runtime_checkable,
 )
 
 import msgspec
 import torch
-
-if TYPE_CHECKING:
-    from sglang.srt.kernel_plugins.nvidia.binding import PreparationView
 
 # bumped on any breaking change to the contracts in this module
 MEGAKERNEL_API_VERSION = 5
@@ -35,7 +33,6 @@ class Requirements(msgspec.Struct, frozen=True):
 
     device_targets: frozenset[str]  # e.g. "sm_103" or "trn3"
     tp_sizes: frozenset[int]
-    resident_blocks: int = 0  # SMs the persistent grids need
     dtypes: frozenset[str] = frozenset()
     # the decode CUDA graph backends the served steps run under
     decode_graph_backends: frozenset[str] = frozenset({"full", "disabled"})
@@ -353,11 +350,22 @@ class SupportsDecodeTensorEntry(Protocol):
     tensor_binding_kind: int
 
 
-class MegakernelSpec(msgspec.Struct, frozen=True):
+class PlatformPreparationView(msgspec.Struct, frozen=True):
+    """Resources available to a platform provider after pool allocation."""
+
+    token_to_kv_pool: Any
+    req_to_token_pool: Any
+    attn_backend: Any
+
+
+_View = TypeVar("_View")
+
+
+class MegakernelSpec(msgspec.Struct, Generic[_View], frozen=True):
     """A model-specific plugin contract; build returns its BuiltMegakernel.
 
     Argument resolution checks the served model's spec in full. A spec found only
-    at load, e.g. for a draft model, is checked there against its ISA, tp_sizes,
+    at load, e.g. for a draft model, is checked there against its device target, tp_sizes,
     decode_graph_backends, hf_config, env and model_disable_reasons.
 
     The calls, in order, in each model process that runs the flag:
@@ -368,10 +376,10 @@ class MegakernelSpec(msgspec.Struct, frozen=True):
     2. build(model, hf_config, context), once per model (target and each draft)
        on every TP rank, after the weights load and every post-load transform and
        before the KV cache is sized: what it allocates is not given to the KV
-       cache. A multi-token verify spec gets tensor_verify_build instead.
+       cache. The NVIDIA binding can supply a separate tensor verify build.
     3. prepare(built, view) (optional), after model preparation, once the
        attention backends and pools exist, before autotune and graph capture. It
-       receives a typed PreparationView rather than the model runner and must be
+       receives the binding's preparation view and must be
        idempotent: preparation may repeat when the warmup lifecycle resets for
        recapture.
     """
@@ -386,15 +394,9 @@ class MegakernelSpec(msgspec.Struct, frozen=True):
     model_disable_reasons: Optional[Callable[[torch.nn.Module, Any], list[str]]] = None
     # (cfg, hf_config), before load: the checks requires cannot state
     config_disable_reasons: Optional[Callable[[Any, Any], list[str]]] = None
-    # Optional tensor entry: (weights view, deadline seconds), for a multi-token verify
-    tensor_verify_binding_kind: int = 0
-    tensor_verify_build: Optional[Callable[[Any, float], BuiltMegakernel]] = None
-    # Pool preparation after allocation and before any forward or graph capture.
-    prepare: Optional[Callable[[BuiltMegakernel, PreparationView], None]] = None
-    # A key of binding.BINDING_KINDS; empty picks the binding by architecture.
-    binding: str = ""
-    # The build offers SupportsPrefillBody.
-    prefill_graph: bool = False
+    # The platform path supplies PlatformPreparationView. Native bindings supply
+    # the view of the model-specific pools their provider consumes.
+    prepare: Optional[Callable[[BuiltMegakernel, _View], None]] = None
     # None: the spec hooks none of SGLang's code.
     register_hooks: Optional[Callable[[], None]] = None
 

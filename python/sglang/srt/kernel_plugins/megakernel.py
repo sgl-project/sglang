@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Launcher and child-process selection of out-of-tree megakernel providers."""
+"""Megakernel worker hooks, TP coordination and out-of-tree provider lifecycle."""
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, TypeVar
 
@@ -14,11 +15,20 @@ from sglang.kernels.plugin_kernels.megakernel.spec import (
     BuildContext,
     BuiltMegakernel,
     MegakernelSpec,
+    PlatformPreparationView,
     find_spec,
     find_target_registration,
 )
 from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
-from sglang.srt.runtime_context import get_device, get_parallel
+from sglang.srt.kernel_plugins.megakernel_validation import (
+    deadline_s,
+    megakernel_config_disable_reasons,
+    requirement_reasons,
+)
+from sglang.srt.plugins.hook_registry import HookRegistry, HookSource
+from sglang.srt.runtime_context import get_device, get_exec, get_parallel
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -78,7 +88,9 @@ def select_oot_megakernel(server_args: ServerArgs) -> None:
     )
 
 
-def load_selected_oot_megakernel(server_args: ServerArgs) -> MegakernelSpec | None:
+def load_selected_oot_megakernel(
+    server_args: ServerArgs,
+) -> MegakernelSpec[PlatformPreparationView] | None:
     """Resolve the selected provider against this process's existing registry."""
     selection = get_oot_megakernel_selection(server_args)
     if selection is None:
@@ -125,10 +137,6 @@ def validate_oot_megakernel(server_args: ServerArgs) -> None:
     if spec is None:
         return
 
-    from sglang.srt.kernel_plugins.nvidia.binding import (
-        megakernel_config_disable_reasons,
-    )
-
     cfg = resolving_view(server_args)
     model_config = model_config_of(server_args)
     selection = get_oot_megakernel_selection(server_args)
@@ -144,11 +152,67 @@ def validate_oot_megakernel(server_args: ServerArgs) -> None:
         )
 
 
+def install_megakernel_hooks(server_args: ServerArgs, *, gpu_id: int) -> None:
+    """Apply hooks for the served provider before the scheduler creates workers."""
+    selection = get_oot_megakernel_selection(server_args)
+    if selection is None:
+        from sglang.srt.kernel_plugins.nvidia import binding
+
+        binding.install_megakernel_hooks(server_args, gpu_id=gpu_id)
+        return
+    spec = load_selected_oot_megakernel(server_args)
+    if spec is not None and spec.register_hooks is not None:
+        apply_provider_hooks(
+            spec, HookSource(plugin_name=selection.path, dist_name=None)
+        )
+
+
+def apply_provider_hooks(spec: MegakernelSpec, source: HookSource) -> None:
+    """Refuse a target that was already patched or that could not be patched."""
+
+    def refuse(reasons: list[str]) -> None:
+        if reasons:
+            raise ValueError(f"Cannot install {spec.name} hooks: " + "; ".join(reasons))
+
+    before = HookRegistry.hook_counts()
+    with HookRegistry.registering_as(source):
+        spec.register_hooks()
+    targets = sorted(
+        target
+        for target, count in HookRegistry.hook_counts().items()
+        if count > before.get(target, 0)
+    )
+    # apply_hooks() skips a patched target and only logs one it fails to patch
+    refuse(
+        [
+            f"{target} was patched at plugin load, before {spec.name} hooked it"
+            for target in targets
+            if target in HookRegistry.applied_targets()
+        ]
+    )
+    HookRegistry.apply_hooks()
+    applied = HookRegistry.applied_targets()
+    refuse(
+        [
+            f"{spec.name}'s hooks on {target} did not apply; see 'Failed to apply "
+            "hooks' above"
+            for target in targets
+            if target not in applied
+        ]
+    )
+    logger.info(
+        "Megakernel: %s hooks %d targets before the model is built",
+        spec.name,
+        len(targets),
+    )
+
+
 @dataclass
 class _InstalledMegakernel:
     built: BuiltMegakernel
     dispatch: Callable
     pool_layout: Any
+    prepare: Callable[[BuiltMegakernel, PlatformPreparationView], None] | None
     prepared: bool = False
 
 
@@ -171,13 +235,14 @@ def oot_megakernel_pool_layout(model) -> Any:
     return None if installed is None else installed.pool_layout
 
 
-def _gather_tp(value: Any) -> list[Any]:
-    group = get_parallel().tp_group
+def _gather_tp(obj: Any, group: Any = None) -> list[Any]:
+    """Gather a value from every rank of group (default: TP) through its CPU group."""
+    group = get_parallel().tp_group if group is None else group
     if group.world_size == 1:
-        return [value]
-    values = [None] * group.world_size
-    dist.all_gather_object(values, value, group=group.cpu_group)
-    return values
+        return [obj]
+    out: list[Any] = [None] * group.world_size
+    dist.all_gather_object(out, obj, group=group.cpu_group)
+    return out
 
 
 _T = TypeVar("_T")
@@ -207,7 +272,6 @@ def install_oot_megakernel(model_runner: ModelRunner) -> None:
     if selection is None or model_runner.is_draft_worker:
         return
 
-    from sglang.srt.kernel_plugins.nvidia.binding import deadline_s
     from sglang.srt.platforms import current_platform
 
     model = model_runner.model
@@ -215,21 +279,19 @@ def install_oot_megakernel(model_runner: ModelRunner) -> None:
 
     def preflight():
         spec = load_selected_oot_megakernel(model_runner.server_args)
+        assert spec is not None
         if selection.architecture not in (hf_config.architectures or ()):
             raise ValueError(f"loaded model does not match the selected {selection}")
-        if (
-            spec.binding
-            or spec.tensor_verify_build
-            or spec.prepare
-            or spec.prefill_graph
-        ):
-            raise ValueError("the selected provider uses CUDA-specific binding entries")
-        if spec.requires.resident_blocks:
-            raise ValueError("the selected provider requires a CUDA SM residency check")
+        reasons = requirement_reasons(
+            spec=spec,
+            hf_config=hf_config,
+            tp_size=get_parallel().tp_size,
+            graph=get_exec().graph.cuda_graph_config,
+        )
         if spec.model_disable_reasons is not None:
-            reasons = spec.model_disable_reasons(model, hf_config)
-            if reasons:
-                raise ValueError("; ".join(reasons))
+            reasons += spec.model_disable_reasons(model, hf_config)
+        if reasons:
+            raise ValueError("; ".join(reasons))
         return spec
 
     spec = _local_phase("model validation", preflight)
@@ -251,26 +313,36 @@ def install_oot_megakernel(model_runner: ModelRunner) -> None:
                     "a custom megakernel pool layout cannot share pools with a speculative draft"
                 )
             current_platform.activate_megakernel_pool_layout(layout)
-        dispatch = current_platform.install_megakernel_dispatch(
-            model=model, built=built, binding=context.binding
+        signature = (
+            selection,
+            spec.name,
+            spec.prepare is not None,
+            tuple(built.widths),
+            type(layout).__module__,
+            type(layout).__qualname__,
         )
-        if not callable(dispatch):
-            raise TypeError("the platform must return a whole-step megakernel callable")
-        return _InstalledMegakernel(built, dispatch, layout)
+        return built, layout, context.binding, signature
 
-    installed = _local_phase("build", build)
-    layout = installed.pool_layout
-    signature = (
-        selection,
-        tuple(installed.built.widths),
-        type(layout).__module__,
-        type(layout).__qualname__,
-    )
+    # Platform installation can run its own TP collectives. No rank may enter
+    # it while a peer is still reporting a local build or layout failure.
+    built, layout, binding, signature = _local_phase("build", build)
     if any(other != signature for other in _gather_tp(signature)):
         raise ValueError(
             f"ranks disagree on the selected megakernel or its build: {signature}"
         )
-    model.__dict__["_oot_megakernel"] = installed
+
+    def install_dispatch():
+        dispatch = current_platform.install_megakernel_dispatch(
+            model=model, built=built, binding=binding
+        )
+        if not callable(dispatch):
+            raise TypeError("the platform must return a whole-step megakernel callable")
+        return dispatch
+
+    dispatch = _local_phase("dispatch installation", install_dispatch)
+    model.__dict__["_oot_megakernel"] = _InstalledMegakernel(
+        built, dispatch, layout, spec.prepare
+    )
     model._derived_weight_cache_error = (
         f"Online weight updates are not supported with {spec.name}"
     )
@@ -281,6 +353,17 @@ def prepare_oot_megakernel(model_runner: ModelRunner) -> None:
     installed = _installed(model_runner.model)
     if installed is None or installed.prepared:
         return
+
+    def prepare_provider():
+        view = PlatformPreparationView(
+            token_to_kv_pool=model_runner.token_to_kv_pool,
+            req_to_token_pool=model_runner.req_to_token_pool,
+            attn_backend=model_runner.attn_backend,
+        )
+        installed.prepare(installed.built, view)
+
+    if installed.prepare is not None:
+        _local_phase("provider preparation", prepare_provider)
     prepare = getattr(installed.dispatch, "prepare", None)
     if prepare is not None:
         prepare(model_runner)

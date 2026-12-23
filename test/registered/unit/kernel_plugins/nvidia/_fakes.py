@@ -7,11 +7,13 @@ import torch
 from msgspec.structs import replace
 
 from sglang.kernels.plugin_kernels.megakernel import spec as registry
+from sglang.kernels.plugin_kernels.megakernel.nvidia import (
+    NvidiaMegakernelSpec,
+    NvidiaRequirements,
+)
 from sglang.kernels.plugin_kernels.megakernel.spec import (
-    MegakernelSpec,
     Numerics,
     NumericsKind,
-    Requirements,
     Step,
 )
 from sglang.srt.model_executor.cuda_graph_config import default_cuda_graph_config
@@ -56,9 +58,9 @@ def _build(model, hf_config, context):
     return FakeBuilt(context.widths)
 
 
-SPEC = MegakernelSpec(
+SPEC = NvidiaMegakernelSpec(
     name="fake",
-    requires=Requirements(
+    requires=NvidiaRequirements(
         device_targets=frozenset({ISA}),
         tp_sizes=frozenset({4}),
         server_args={"speculative_algorithm": frozenset()},

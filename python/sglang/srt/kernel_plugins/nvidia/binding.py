@@ -33,8 +33,11 @@ from typing import (
 
 import msgspec
 import torch
-import torch.distributed as dist
 
+from sglang.kernels.plugin_kernels.megakernel.nvidia import (
+    NvidiaMegakernelSpec,
+    NvidiaRequirements,
+)
 from sglang.kernels.plugin_kernels.megakernel.spec import (
     ENTRIES,
     GRAPH_VARIANT_RUNNERS,
@@ -55,6 +58,15 @@ from sglang.kernels.plugin_kernels.megakernel.spec import (
 from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.amd.binding import msa_serves
+from sglang.srt.kernel_plugins.megakernel import _gather_tp, apply_provider_hooks
+from sglang.srt.kernel_plugins.megakernel_validation import (
+    deadline_s as wait_deadline_s,
+)
+from sglang.srt.kernel_plugins.megakernel_validation import (
+    dtype_reasons,
+    megakernel_config_disable_reasons,
+    requirement_reasons,
+)
 from sglang.srt.kernel_plugins.nvidia.eagle_binding import EagleBinding
 from sglang.srt.kernel_plugins.nvidia.settings import (
     ENTRY_POINT,
@@ -69,7 +81,7 @@ from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.platforms import current_platform
 from sglang.srt.plugins import GENERAL_PLUGINS_GROUP
-from sglang.srt.plugins.hook_registry import HookRegistry, HookSource
+from sglang.srt.plugins.hook_registry import HookSource
 from sglang.srt.runtime_context import (
     get_context,
     get_device,
@@ -1093,8 +1105,10 @@ def _identity(value: Any) -> tuple:
 
 PLUGIN_URL = "https://github.com/sgl-project/sgl-nvidia-mega"
 
-# Leave time for peers to abort before the process watchdog fires.
-MAX_DEADLINE_S, MIN_DEADLINE_S = 60.0, 5.0
+
+def deadline_s(watchdog_timeout: Optional[float]) -> float:
+    """Public binding entry used by GLM to check its compiled wait timeout."""
+    return wait_deadline_s(watchdog_timeout)
 
 
 def get_device_target(gpu_id: Optional[int] = None) -> Optional[str]:
@@ -1114,74 +1128,6 @@ def _device_target_before_cuda(gpu_id: int) -> Optional[str]:
     return f"sm_{sm}" if sm else None
 
 
-def deadline_s(watchdog_timeout: Optional[float]) -> float:
-    """The deadline of every cross-GPU wait: half the watchdog, at most MAX_DEADLINE_S."""
-    if not watchdog_timeout or watchdog_timeout <= 0:
-        return MAX_DEADLINE_S
-    return min(MAX_DEADLINE_S, 0.5 * float(watchdog_timeout))
-
-
-# Reject active launch options unless the provider overrides that argument.
-# Predicates preserve the launcher's unset and disabled values.
-_DEFAULT_LAUNCH_REJECTIONS = {
-    "pp_size": lambda value: value > 1,
-    "nnodes": lambda value: value > 1,
-    "attn_dp_size": lambda value: (value or 1) > 1,
-    "ep_size": lambda value: (value or 1) > 1,
-    "enable_eplb": bool,
-    "attn_cp_size": lambda value: (value or 1) > 1,
-    "dcp_size": lambda value: (value or 1) > 1,
-    "enable_prefill_cp": bool,
-    "speculative_algorithm": lambda value: value is not None,
-    "enable_two_batch_overlap": bool,
-    "enable_single_batch_overlap": bool,
-    "enable_lora": bool,
-    "lora_paths": bool,
-    "disaggregation_mode": lambda value: (value or "null") != "null",
-    "enable_return_routed_experts": bool,
-    "enable_return_indexer_topk": bool,
-    "enable_hierarchical_cache": bool,
-    "disaggregation_decode_enable_offload_kvcache": bool,
-    "enable_lmcache": bool,
-    "enable_flexkv": bool,
-    "enable_hisparse": bool,
-    "enable_memory_saver": bool,
-    "enable_weights_cpu_backup": bool,
-    "cpu_offload_gb": lambda value: (value or 0) > 0,
-    "offload_group_size": lambda value: (value or 0) > 0,
-    "enable_torch_compile": bool,
-    "enable_deterministic_inference": bool,
-    "rl_on_policy_target": bool,
-}
-
-
-def _launch_arg_value(cfg: Any, arg: str) -> Any:
-    value = getattr(cfg, arg)
-    if arg == "enable_lora" and value is None and cfg.lora_paths:
-        # Match the implicit enablement in check_lora_server_args.
-        return True
-    return value
-
-
-def megakernel_launch_disable_reasons(cfg: Any, spec: MegakernelSpec) -> list[str]:
-    """Check shared megakernel admission against the resolving config."""
-    requires = spec.requires
-    reasons = [
-        f"{arg}={value!r} is in use and {spec.name} does not accept it"
-        for arg, rejects in _DEFAULT_LAUNCH_REJECTIONS.items()
-        if arg not in requires.server_args
-        and rejects(value := _launch_arg_value(cfg, arg))
-    ]
-    if cfg.speculative_algorithm is not None and requires.ragged_verify_modes:
-        mode = envs.SGLANG_RAGGED_VERIFY_MODE.get().lower()
-        if mode not in requires.ragged_verify_modes:
-            reasons.append(
-                f"SGLANG_RAGGED_VERIFY_MODE={mode!r} is not one of "
-                f"{sorted(requires.ragged_verify_modes)}"
-            )
-    return reasons
-
-
 def plugin_reasons() -> list[str]:
     """Why the plugin that registers the specs will not load ([] when it will)."""
     if ENTRY_POINT not in {ep.name for ep in entry_points(group=GENERAL_PLUGINS_GROUP)}:
@@ -1195,13 +1141,30 @@ def plugin_reasons() -> list[str]:
     return []
 
 
+def _nvidia_spec(
+    spec: MegakernelSpec | None, reason: str
+) -> tuple[NvidiaMegakernelSpec | None, str]:
+    """Validate the concrete binding contract at both launch and worker lookup."""
+    if spec is None:
+        return None, reason
+    if not isinstance(spec, NvidiaMegakernelSpec) or not isinstance(
+        spec.requires, NvidiaRequirements
+    ):
+        return (
+            None,
+            "the NVIDIA binding requires NvidiaMegakernelSpec and NvidiaRequirements",
+        )
+    return spec, ""
+
+
 def megakernel_disable_reasons(
     *, cfg: Any, hf_config: Any, isa: Optional[str]
-) -> tuple[Optional[MegakernelSpec], list[str]]:
+) -> tuple[Optional[NvidiaMegakernelSpec], list[str]]:
     """The spec for this model and every reason it cannot serve this configuration."""
     if isa is None:
         return None, ["no GPU is visible"]
     spec, why = find_spec(architectures=hf_config.architectures, isa=isa)
+    spec, why = _nvidia_spec(spec, why)
     if spec is None and not registered_architectures():
         # the plugin loader logs and skips a plugin that fails, so nothing registered
         why = (
@@ -1213,56 +1176,6 @@ def megakernel_disable_reasons(
     return spec, megakernel_config_disable_reasons(
         spec=spec, cfg=cfg, hf_config=hf_config
     )
-
-
-def megakernel_config_disable_reasons(
-    *, spec: MegakernelSpec, cfg: Any, hf_config: Any, model_config: Any = None
-) -> list[str]:
-    """Validate a resolved provider configuration without querying the device."""
-    req = spec.requires
-    reasons = megakernel_launch_disable_reasons(cfg, spec)
-    one_of = [
-        ("tp_size", cfg.tp_size, req.tp_sizes),
-        (
-            "decode CUDA graphs",
-            cfg.cuda_graph_config.decode.backend,
-            req.decode_graph_backends,
-        ),
-    ] + [(arg, _launch_arg_value(cfg, arg), ok) for arg, ok in req.server_args.items()]
-    exactly = [
-        # another model's config may not have the field at all
-        (f"config.{key}", getattr(hf_config, key, None), want)
-        for key, want in req.hf_config.items()
-    ] + [(name, getattr(envs, name).get(), want) for name, want in req.env.items()]
-    reasons += [
-        f"{what} {value!r} is not one of {sorted(map(str, allowed))}"
-        for what, value, allowed in one_of
-        if allowed and value not in allowed
-    ]
-    reasons += [
-        f"{what} {value!r} is not {want!r}"
-        for what, value, want in exactly
-        if value != want
-    ]
-    watchdog = cfg.watchdog_timeout
-    if watchdog and deadline_s(watchdog) < MIN_DEADLINE_S:
-        reasons.append(
-            f"--watchdog-timeout {watchdog:g} s leaves the waits a deadline under "
-            f"{MIN_DEADLINE_S:g} s"
-        )
-    if spec.config_disable_reasons is not None:
-        reasons += spec.config_disable_reasons(cfg, hf_config)
-    if model_config is not None:
-        reasons += _dtype_reasons(spec, model_config)
-    return reasons
-
-
-def _dtype_reasons(spec: Optional[MegakernelSpec], model_config: Any) -> list[str]:
-    # the resolved dtype, which the HF config alone does not give
-    dtype = str(model_config.dtype).replace("torch.", "")
-    if spec is None or not spec.requires.dtypes or dtype in spec.requires.dtypes:
-        return []
-    return [f"dtype {dtype!r} is not one of {sorted(spec.requires.dtypes)}"]
 
 
 def set_flag_env(spec: Optional[MegakernelSpec]) -> list[str]:
@@ -1303,7 +1216,7 @@ def handle_nvidia_megakernel(server_args: Any) -> None:
         spec, reasons = megakernel_disable_reasons(
             cfg=cfg, hf_config=hf_config, isa=target
         )
-        reasons += _dtype_reasons(spec, model_config)
+        reasons += dtype_reasons(spec, model_config)
     if cfg.enable_amd_monokernel:
         # both replace the model's forward, which would fail only after weights load
         reasons.append("--enable-amd-monokernel is also set; use one of the two")
@@ -1336,37 +1249,7 @@ def install_megakernel_hooks(server_args: Any, *, gpu_id: int) -> None:
     spec, _ = find_spec(architectures=archs, isa=_device_target_before_cuda(gpu_id))
     if spec is None or spec.register_hooks is None:
         return
-    before = HookRegistry.hook_counts()
-    with HookRegistry.registering_as(_plugin_source()):
-        spec.register_hooks()
-    targets = sorted(
-        target
-        for target, count in HookRegistry.hook_counts().items()
-        if count > before.get(target, 0)
-    )
-    # apply_hooks() skips a patched target and only logs one it fails to patch
-    _refuse(
-        [
-            f"{target} was patched at plugin load, before {spec.name} hooked it"
-            for target in targets
-            if target in HookRegistry.applied_targets()
-        ]
-    )
-    HookRegistry.apply_hooks()
-    applied = HookRegistry.applied_targets()
-    _refuse(
-        [
-            f"{spec.name}'s hooks on {target} did not apply; see 'Failed to apply "
-            "hooks' above"
-            for target in targets
-            if target not in applied
-        ]
-    )
-    logger.info(
-        "NVIDIA megakernel: %s hooks %d targets before the model is built",
-        spec.name,
-        len(targets),
-    )
+    apply_provider_hooks(spec, _plugin_source())
 
 
 def _plugin_source() -> HookSource:
@@ -1718,7 +1601,7 @@ def _offered_graph_variants(
     return {} if built is None or built.graph_variants is None else built.graph_variants
 
 
-# MegakernelSpec.binding -> the binding SGLang builds for that spec.
+# NvidiaMegakernelSpec.binding -> the binding SGLang builds for that spec.
 BINDING_KINDS: Mapping[str, type] = MappingProxyType(
     {"default": MegakernelBinding, "eagle_hybrid": EagleBinding}
 )
@@ -1763,13 +1646,14 @@ def _find_spec_on_every_rank(
     hf_config: PretrainedConfig,
     is_draft: bool,
     launch_provider: tuple[str, str, int] | None = None,
-) -> Optional[MegakernelSpec]:
+) -> Optional[NvidiaMegakernelSpec]:
     """The spec every rank found; for a draft model, None when no rank has one
     registered; else raise on every rank."""
     archs = hf_config.architectures
     gpu_id = get_device().gpu_id
     target = get_device_target(gpu_id)
     spec, path, why = find_spec_with_path(architectures=archs, isa=target)
+    spec, why = _nvidia_spec(spec, why)
     identity = None if spec is None else (path, spec.name, spec.api_version)
     if (
         identity is not None
@@ -1818,32 +1702,19 @@ def _find_spec_on_every_rank(
 
 
 def _requirement_reasons(
-    *, spec: MegakernelSpec, hf_config: PretrainedConfig
+    *, spec: NvidiaMegakernelSpec, hf_config: PretrainedConfig
 ) -> list[str]:
     """The spec's requirements this runner can check without the server arguments."""
-    req, tp_size = spec.requires, get_parallel().tp_size
-    reasons = []
+    reasons = requirement_reasons(
+        spec=spec,
+        hf_config=hf_config,
+        tp_size=get_parallel().tp_size,
+        graph=get_exec().graph.cuda_graph_config,
+    )
     if spec.binding and spec.binding not in BINDING_KINDS:
         reasons.append(
             f"binding {spec.binding!r} is not one of {sorted(BINDING_KINDS)}"
         )
-    # an empty set accepts any TP size, as at argument resolution
-    if req.tp_sizes and tp_size not in req.tp_sizes:
-        reasons.append(f"tp_size {tp_size} is not one of {sorted(req.tp_sizes)}")
-    graph = get_exec().graph.cuda_graph_config
-    backend = Backend.DISABLED if graph is None else graph.decode.backend
-    if req.decode_graph_backends and backend not in req.decode_graph_backends:
-        reasons.append(
-            f"decode CUDA graphs {backend!r} are not one of "
-            f"{sorted(req.decode_graph_backends)}"
-        )
-    exactly = [
-        (f"config.{key}", getattr(hf_config, key, None), want)
-        for key, want in req.hf_config.items()
-    ] + [(name, getattr(envs, name).get(), want) for name, want in req.env.items()]
-    reasons += [
-        f"{what} {v!r} is not {want!r}" for what, v, want in exactly if v != want
-    ]
     return reasons
 
 
@@ -1865,7 +1736,7 @@ def _layout_reasons() -> list[str]:
 
 
 def _model_disable_reasons(
-    *, spec: MegakernelSpec, model: torch.nn.Module, hf_config: PretrainedConfig
+    *, spec: NvidiaMegakernelSpec, model: torch.nn.Module, hf_config: PretrainedConfig
 ) -> list[str]:
     """This rank's reasons the loaded model cannot run the spec."""
     reasons = []
@@ -1876,7 +1747,7 @@ def _model_disable_reasons(
     return reasons + _residency_reasons(spec)
 
 
-def _residency_reasons(spec: MegakernelSpec) -> list[str]:
+def _residency_reasons(spec: NvidiaMegakernelSpec) -> list[str]:
     """This rank's GPU cannot keep the spec's persistent grids resident."""
     sms = torch.cuda.get_device_properties(get_device().gpu_id).multi_processor_count
     if sms < spec.requires.resident_blocks:
@@ -1971,7 +1842,7 @@ class _Dispatch:
 
 
 def _install_prefill_body(
-    model: torch.nn.Module, *, spec: MegakernelSpec, dispatch: _Dispatch
+    model: torch.nn.Module, *, spec: NvidiaMegakernelSpec, dispatch: _Dispatch
 ) -> None:
     """Route the layer module's forward, as the prefill graph runner resolves it."""
     from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
@@ -1991,7 +1862,7 @@ class _CaptureCheck:
     """Once every decode graph is captured, log the ones that run the megakernel and
     refuse a runner none of whose graphs do."""
 
-    def __init__(self, *, spec: MegakernelSpec, dispatch: _Dispatch):
+    def __init__(self, *, spec: NvidiaMegakernelSpec, dispatch: _Dispatch):
         self.spec, self.dispatch = spec, dispatch
         self.is_done = False
 
@@ -2036,16 +1907,6 @@ def _tokens_per_request() -> int:
 def _decode_graphs_enabled() -> bool:
     graph = get_exec().graph.cuda_graph_config
     return graph is not None and graph.decode.backend != Backend.DISABLED
-
-
-def _gather_tp(obj: Any, group: Any = None) -> list[Any]:
-    """Gather a value from every rank of group (default: TP) through its CPU group."""
-    group = get_parallel().tp_group if group is None else group
-    if group.world_size == 1:
-        return [obj]
-    out: list[Any] = [None] * group.world_size
-    dist.all_gather_object(out, obj, group=group.cpu_group)
-    return out
 
 
 def _gather_reasons(reasons: list[str]) -> list[str]:

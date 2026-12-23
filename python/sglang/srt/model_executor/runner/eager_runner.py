@@ -217,6 +217,13 @@ class EagerRunner(BaseRunner):
         with self.model_context():
             if self._megakernel_dispatch is not None:
                 runner = self.model_runner
+                forward_kwargs = (
+                    runner._extend_forward_kwargs(forward_batch, pp_proxy_tensors)
+                    if forward_batch.forward_mode.is_extend(
+                        include_draft_extend_v2=True
+                    )
+                    else runner._pp_kwargs(pp_proxy_tensors)
+                )
                 batch = self.load_batch(forward_batch, pp_proxy_tensors)
                 with (
                     device_timer_ctx(runner.device_timer, "megakernel"),
@@ -226,7 +233,7 @@ class EagerRunner(BaseRunner):
                         batch.input_ids,
                         batch.positions,
                         batch,
-                        **runner._pp_kwargs(pp_proxy_tensors),
+                        **forward_kwargs,
                     )
             mode = forward_batch.forward_mode
             mixed_as_extend = (

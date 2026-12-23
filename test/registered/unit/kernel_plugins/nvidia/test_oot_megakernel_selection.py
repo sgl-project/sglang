@@ -3,28 +3,33 @@
 import pickle
 import sys
 import unittest
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+import torch
 from msgspec.structs import replace
 
 from sglang.kernels.plugin_kernels.megakernel import spec as registry
 from sglang.srt import platforms
 from sglang.srt.arg_groups.model_override_base import resolving_view
+from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins import megakernel
 from sglang.srt.kernel_plugins.amd.binding import selected_monokernel
 from sglang.srt.kernel_plugins.nvidia import binding
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner import eager_runner
 from sglang.srt.platforms.interface import (
     PlatformCapabilities,
     PlatformEnum,
     SRTPlatform,
 )
+from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 from sglang.test.ci.ci_register import register_cpu_ci
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _fakes import ARCH, SPEC, server_args  # noqa: E402
+from _fakes import ARCH, REPLICATION, server_args  # noqa: E402
 
 register_cpu_ci(est_time=2, stage="base-a", runner_config="cpu")
 
@@ -49,9 +54,17 @@ class TestOutOfTreeMegakernelSelection(unittest.TestCase):
             hf_config=SimpleNamespace(architectures=[ARCH]), dtype="bfloat16"
         )
         self.provider = SimpleNamespace(
-            SPEC=replace(
-                SPEC,
-                requires=replace(SPEC.requires, device_targets=frozenset({TARGET})),
+            SPEC=registry.MegakernelSpec(
+                name="fake OOT",
+                requires=registry.Requirements(
+                    device_targets=frozenset({TARGET}),
+                    tp_sizes=frozenset({4}),
+                    server_args={"speculative_algorithm": frozenset()},
+                ),
+                numerics=registry.Numerics(kind=registry.NumericsKind.BITWISE),
+                build=Mock(return_value=SimpleNamespace(widths=(1, 2))),
+                max_rows=2,
+                api_version=registry.MEGAKERNEL_API_VERSION,
             )
         )
         stack = self.enterContext(ExitStack())
@@ -190,40 +203,201 @@ class TestOutOfTreeMegakernelSelection(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "this process cannot serve"):
             megakernel.load_selected_oot_megakernel(args)
 
-    def test_install_and_prepare_platform_delegate_once(self):
+    def runner(self):
         self.register_provider()
-        args = self.select()
-        model = SimpleNamespace()
-        runner = SimpleNamespace(
-            server_args=args,
-            model=model,
-            model_config=self.model,
-            is_draft_worker=False,
-            decode_num_tokens_per_req=lambda: 1,
+        self.parallel = SimpleNamespace(
+            tp_size=4, tp_group=SimpleNamespace(world_size=1)
         )
-        calls = []
-        built = SimpleNamespace(widths=(1, 2))
-
-        def dispatch(*args):
-            pass
-
-        dispatch.prepare = lambda mr: calls.append(mr)
-        self.provider.SPEC = replace(self.provider.SPEC, build=lambda *args: built)
-        self.platform.install_megakernel_dispatch = lambda **kwargs: dispatch
-        with (
-            patch.object(megakernel, "_gather_tp", side_effect=lambda obj: [obj]),
+        self.graph = SimpleNamespace(cuda_graph_config=None)
+        self.enterContext(
+            patch.object(megakernel, "get_parallel", return_value=self.parallel)
+        )
+        self.enterContext(
+            patch.object(
+                megakernel, "get_exec", return_value=SimpleNamespace(graph=self.graph)
+            )
+        )
+        self.enterContext(
             patch.object(
                 megakernel,
                 "get_device",
                 return_value=SimpleNamespace(watchdog_timeout=None),
+            )
+        )
+        self.platform.install_megakernel_dispatch = Mock(return_value=Mock())
+        return SimpleNamespace(
+            server_args=self.select(),
+            model=SimpleNamespace(),
+            model_config=self.model,
+            is_draft_worker=False,
+            decode_num_tokens_per_req=lambda: 1,
+            req_to_token_pool=object(),
+            token_to_kv_pool=object(),
+            attn_backend=object(),
+        )
+
+    def test_shared_spec_has_no_nvidia_binding_entries(self):
+        for field in (
+            "binding",
+            "tensor_verify_binding_kind",
+            "tensor_verify_build",
+            "prefill_graph",
+        ):
+            self.assertNotIn(field, registry.MegakernelSpec.__struct_fields__)
+        self.assertNotIn("resident_blocks", registry.Requirements.__struct_fields__)
+
+    def test_hooks_apply_before_build_and_have_provider_source(self):
+        self.register_provider()
+        args = self.select()
+        HookRegistry.reset()
+        self.addCleanup(HookRegistry.reset)
+        target = "fake_oot_megakernel.forward"
+        self.provider.forward = lambda: "original"
+
+        def register_hooks():
+            HookRegistry.register(
+                target, lambda original: original() + " hooked", HookType.AROUND
+            )
+
+        self.provider.SPEC = replace(self.provider.SPEC, register_hooks=register_hooks)
+        megakernel.install_megakernel_hooks(args, gpu_id=0)
+        self.assertEqual(self.provider.forward(), "original hooked")
+        self.assertEqual(HookRegistry._hooks[target][0][2].plugin_name, PATH)
+        self.provider.SPEC.build.assert_not_called()
+
+    def test_worker_rechecks_live_values_before_build(self):
+        runner = self.runner()
+        self.model.hf_config.model_type = "expected"
+        self.provider.SPEC = replace(
+            self.provider.SPEC,
+            requires=replace(
+                self.provider.SPEC.requires,
+                env={REPLICATION: True},
+                hf_config={"model_type": "expected"},
             ),
+        )
+        with getattr(envs, REPLICATION).override(True):
+            megakernel.validate_oot_megakernel(runner.server_args)
+        self.model.hf_config.model_type = "changed"
+        self.parallel.tp_size = 8
+        self.graph.cuda_graph_config = SimpleNamespace(
+            decode=SimpleNamespace(backend="other")
+        )
+        with (
+            getattr(envs, REPLICATION).override(False),
+            self.assertRaises(ValueError) as caught,
         ):
             megakernel.install_oot_megakernel(runner)
-            megakernel.prepare_oot_megakernel(runner)
-            megakernel.prepare_oot_megakernel(runner)
-        self.assertIs(megakernel.oot_built_megakernel(model), built)
-        self.assertIs(megakernel.oot_megakernel_dispatch(model), dispatch)
-        self.assertEqual(calls, [runner])
+        for reason in (
+            "tp_size 8",
+            "decode CUDA graphs",
+            "config.model_type",
+            REPLICATION,
+        ):
+            self.assertIn(reason, str(caught.exception))
+        self.provider.SPEC.build.assert_not_called()
+        self.platform.install_megakernel_dispatch.assert_not_called()
+
+    def test_build_failure_or_disagreement_precedes_dispatch_collectives(self):
+        runner = self.runner()
+        for reports, reason in (
+            ([[None, None], [None, "bad layout"]], "rank 1: bad layout"),
+            ([[None, None], [None, None], ["different"]], "ranks disagree"),
+        ):
+            with (
+                self.subTest(reason=reason),
+                patch.object(megakernel, "_gather_tp", side_effect=reports),
+                self.assertRaisesRegex(ValueError, reason),
+            ):
+                megakernel.install_oot_megakernel(runner)
+            self.platform.install_megakernel_dispatch.assert_not_called()
+            self.assertIsNone(megakernel.oot_built_megakernel(runner.model))
+
+    def test_dispatch_failure_is_not_published(self):
+        runner = self.runner()
+        self.platform.install_megakernel_dispatch.return_value = None
+        with self.assertRaisesRegex(ValueError, "dispatch installation failed"):
+            megakernel.install_oot_megakernel(runner)
+        self.assertIsNone(megakernel.oot_megakernel_dispatch(runner.model))
+
+    def test_install_and_prepare_platform_delegate_once(self):
+        runner = self.runner()
+        calls = []
+        dispatch = self.platform.install_megakernel_dispatch.return_value
+        dispatch.prepare = lambda mr: calls.append(mr)
+        self.provider.SPEC = replace(
+            self.provider.SPEC, prepare=lambda built, view: calls.append((built, view))
+        )
+        megakernel.install_oot_megakernel(runner)
+        built = self.provider.SPEC.build.return_value
+        self.assertIs(megakernel.oot_built_megakernel(runner.model), built)
+        self.assertIs(megakernel.oot_megakernel_dispatch(runner.model), dispatch)
+        self.assertEqual(calls, [])
+        megakernel.prepare_oot_megakernel(runner)
+        megakernel.prepare_oot_megakernel(runner)
+        self.assertEqual(
+            calls,
+            [
+                (
+                    built,
+                    registry.PlatformPreparationView(
+                        token_to_kv_pool=runner.token_to_kv_pool,
+                        req_to_token_pool=runner.req_to_token_pool,
+                        attn_backend=runner.attn_backend,
+                    ),
+                ),
+                runner,
+            ],
+        )
+
+    def test_eager_delegate_gets_extend_arguments_only_on_extend(self):
+        from sglang.srt.model_executor.model_runner import ModelRunner
+
+        embeds = torch.ones((1, 2))
+        runner = SimpleNamespace(
+            device_timer=None,
+            dtype=torch.float16,
+            is_generation=False,
+            _pp_kwargs=lambda proxy: {"pp_proxy_tensors": proxy},
+        )
+        runner._extend_forward_kwargs = ModelRunner._extend_forward_kwargs.__get__(
+            runner
+        )
+        dispatch = Mock()
+        eager = SimpleNamespace(
+            model_runner=runner,
+            model_context=nullcontext,
+            _megakernel_dispatch=dispatch,
+            load_batch=lambda batch, proxy: batch,
+        )
+        for mode in (
+            ForwardMode.EXTEND,
+            ForwardMode.MIXED,
+            ForwardMode.DECODE,
+            ForwardMode.IDLE,
+        ):
+            batch = SimpleNamespace(
+                forward_mode=mode,
+                input_ids=None,
+                positions=None,
+                input_embeds=embeds,
+                replace_embeds=None,
+            )
+            with (
+                self.subTest(mode=mode),
+                patch.object(eager_runner, "get_forward_context", return_value=None),
+                patch.object(
+                    eager_runner, "forward_context", return_value=nullcontext()
+                ),
+            ):
+                eager_runner.EagerRunner.execute(eager, batch, "proxy")
+                kwargs = dispatch.call_args.kwargs
+                self.assertEqual(kwargs["pp_proxy_tensors"], "proxy")
+                if mode in (ForwardMode.EXTEND, ForwardMode.MIXED):
+                    self.assertTrue(kwargs["get_embedding"])
+                    torch.testing.assert_close(kwargs["input_embeds"], embeds.half())
+                else:
+                    self.assertEqual(kwargs, {"pp_proxy_tensors": "proxy"})
 
     def test_local_phase_reports_remote_failure_before_the_next_phase(self):
         with patch.object(

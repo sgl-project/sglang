@@ -15,6 +15,9 @@ from msgspec.structs import replace
 from sglang.kernels.plugin_kernels.megakernel import spec as registry
 from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.environ import envs
+from sglang.srt.kernel_plugins.megakernel_validation import (
+    megakernel_launch_disable_reasons,
+)
 from sglang.srt.kernel_plugins.nvidia import binding
 from sglang.srt.kernel_plugins.nvidia.binding import (
     megakernel_disable_reasons,
@@ -80,12 +83,12 @@ class TestMegakernelGuards(CustomTestCase):
             requires=replace(SPEC.requires, server_args={"lora_paths": frozenset()}),
         )
         args = server_args(lora_paths=["adapter"], speculative_algorithm=None)
-        reasons = binding.megakernel_launch_disable_reasons(args, spec)
+        reasons = megakernel_launch_disable_reasons(args, spec)
         self.assertEqual(
             reasons, ["enable_lora=True is in use and fake does not accept it"]
         )
         self.assertEqual(
-            binding.megakernel_launch_disable_reasons(
+            megakernel_launch_disable_reasons(
                 server_args(
                     enable_lora=False,
                     lora_paths=["adapter"],
