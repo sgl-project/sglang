@@ -126,8 +126,8 @@ class TestPlatformDispatch(unittest.TestCase):
         stub = ModuleType("sgl_kernel_npu.operators.hyper_conn")
         stub.mhc_post_dpskv4 = cann
         with (
-            patch.object(mhc, "_is_npu", True),
-            patch.object(mhc, "is_npu_arch35", return_value=False),
+            patch.object(mhc, "_model_ops", SimpleNamespace(mhc=npu_mhc)),
+            patch.object(npu_mhc, "is_npu_arch35", return_value=False),
             patch.object(npu_mhc, "post_torch", fallback),
             patch.dict(sys.modules, {"sgl_kernel_npu.operators.hyper_conn": stub}),
         ):

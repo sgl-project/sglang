@@ -1,11 +1,10 @@
 # Model tests for compressed tensors (FP8)
 
 import unittest
-from types import SimpleNamespace
 
 from sglang.srt.utils import is_hip, kill_process_tree
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
-from sglang.test.run_eval import run_eval
+from sglang.test.run_eval import gsm8k_completion_args, run_eval
 from sglang.test.test_utils import (
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
     DEFAULT_URL_FOR_TEST,
@@ -34,15 +33,7 @@ class TestCompressedTensorsLlama3FP8(CustomTestCase):
         kill_process_tree(cls.process.pid)
 
     def test_gsm8k(self):
-        args = SimpleNamespace(
-            base_url=self.base_url,
-            model=self.model,
-            eval_name="gsm8k",
-            api="completion",
-            max_tokens=512,
-            num_examples=200,
-            num_threads=128,
-        )
+        args = gsm8k_completion_args(self.base_url, self.model)
         metrics = run_eval(args)
         print(f"{metrics=}")
         if is_hip():

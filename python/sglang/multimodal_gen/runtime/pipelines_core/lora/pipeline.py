@@ -33,6 +33,7 @@ from sglang.multimodal_gen.runtime.layers.lora.linear import (
     wrap_with_lora_layer,
 )
 from sglang.multimodal_gen.runtime.loader.utils import get_param_names_mapping
+from sglang.multimodal_gen.runtime.loader.weights.hub import maybe_download_lora
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
     is_layerwise_offloaded_module,
     iter_materialized_weights,
@@ -63,7 +64,6 @@ from sglang.multimodal_gen.runtime.pipelines_core.lora.request_adapters import (
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import LORA_MERGE_MODES, ServerArgs
-from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import maybe_download_lora
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 # to avoid deadlocks when forking
@@ -532,15 +532,14 @@ class LoRAPipeline(ComposedPipelineBase):
         current_platform.empty_cache()
 
         offload_disabled_modules = []
-        for module_name in module_names:
-            module = self._lora_module(module_name)
-            if isinstance(module, torch.nn.Module):
-                restore_weight_snapshot(module)
-            if module is not None and is_layerwise_offloaded_module(module):
-                module.disable_offload()
-                offload_disabled_modules.append(module)
-
         try:
+            for module_name in module_names:
+                module = self._lora_module(module_name)
+                if isinstance(module, torch.nn.Module):
+                    restore_weight_snapshot(module)
+                if module is not None and is_layerwise_offloaded_module(module):
+                    module.disable_offload()
+                    offload_disabled_modules.append(module)
             yield offload_disabled_modules
         finally:
             # Re-enable layerwise offload: sync weights to CPU and restore hooks
