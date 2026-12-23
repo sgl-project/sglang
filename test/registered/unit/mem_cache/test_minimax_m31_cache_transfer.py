@@ -428,13 +428,13 @@ def test_minimax_nvfp4_rejects_direct_io_on_hip():
 def test_page_row_host_table_uses_device_aliases(monkeypatch):
     """ROCm maps registered host memory at a distinct device address, so the
     page-row kernel's host table must hold each layer's device alias."""
-    from sglang.kernels.ops.kvcache import nvfp4_hicache
+    from sglang.kernels.ops.kvcache import hicache
     from sglang.srt.mem_cache.pool_host import common
     from sglang.srt.mem_cache.pool_host import minimax_m3_nvfp4 as module
 
     alias_offset = 1 << 40
     monkeypatch.setattr(module, "_is_hip", True)
-    monkeypatch.setattr(nvfp4_hicache, "warmup_page_row_transfer", lambda: None)
+    monkeypatch.setattr(hicache, "warmup_page_row_transfer", lambda: None)
     monkeypatch.setattr(
         common,
         "_resolve_device_accessible_ptr_fn",

@@ -974,6 +974,7 @@ def _dsv4_low_ratio_entries(
                     num_host_pages=num_host_pages,
                     slot_page_size=page_size,
                     layout=get_memory().hicache_mem_layout,
+                    io_backend=get_memory().hicache_io_backend,
                     allocator_type=_get_allocator_type(),
                     page_aligned_only=True,
                 ),
@@ -1032,6 +1033,7 @@ def _extra_host_region_entries(
                     num_host_pages=num_host_pages,
                     slot_page_size=page_size,
                     layout=get_memory().hicache_mem_layout,
+                    io_backend=get_memory().hicache_io_backend,
                     allocator_type=_get_allocator_type(),
                     page_aligned_only=True,
                 ),
@@ -1071,6 +1073,7 @@ def _build_dsv4_rope_entry(
             num_host_pages=num_host_pages,
             slot_page_size=slot_page_size,
             layout=get_memory().hicache_mem_layout,
+            io_backend=get_memory().hicache_io_backend,
             allocator_type=_get_allocator_type(),
             page_aligned_only=True,
         ),
@@ -1217,6 +1220,7 @@ def build_deepseek_v4_hicache_stack(
             num_host_pages=swa_num_host_pages,
             slot_page_size=kvcache.swa_page_size,
             layout=get_memory().hicache_mem_layout,
+            io_backend=get_memory().hicache_io_backend,
             allocator_type=_get_allocator_type(),
             page_aligned_only=_dsv4_region_page_aligned_only(swa_info),
         )
@@ -1249,6 +1253,7 @@ def build_deepseek_v4_hicache_stack(
             num_host_pages=num_host_pages,
             slot_page_size=page_size,
             layout=get_memory().hicache_mem_layout,
+            io_backend=get_memory().hicache_io_backend,
             allocator_type=_get_allocator_type(),
             page_aligned_only=_dsv4_region_page_aligned_only(c4_info),
         )
@@ -1282,6 +1287,7 @@ def build_deepseek_v4_hicache_stack(
                         num_host_pages=num_host_pages,
                         slot_page_size=page_size,
                         layout=get_memory().hicache_mem_layout,
+                        io_backend=get_memory().hicache_io_backend,
                         allocator_type=_get_allocator_type(),
                         page_aligned_only=_dsv4_region_page_aligned_only(region),
                     ),
@@ -1312,6 +1318,7 @@ def build_deepseek_v4_hicache_stack(
                 num_host_pages=swa_num_host_pages,
                 swa_page_size=kvcache.swa_page_size,
                 layout=get_memory().hicache_mem_layout,
+                io_backend=get_memory().hicache_io_backend,
                 allocator_type=_get_allocator_type(),
             )
             c4_indexer_state_host_pool = DeepSeekV4StateHostPool(
@@ -1320,6 +1327,7 @@ def build_deepseek_v4_hicache_stack(
                 num_host_pages=swa_num_host_pages,
                 swa_page_size=kvcache.swa_page_size,
                 layout=get_memory().hicache_mem_layout,
+                io_backend=get_memory().hicache_io_backend,
                 allocator_type=_get_allocator_type(),
             )
             entries.extend(
@@ -1355,6 +1363,7 @@ def build_deepseek_v4_hicache_stack(
             num_host_pages=c128_num_host_pages,
             slot_page_size=c128_slot_page_size,
             layout=get_memory().hicache_mem_layout,
+            io_backend=get_memory().hicache_io_backend,
             allocator_type=_get_allocator_type(),
             page_aligned_only=_dsv4_region_page_aligned_only(c128_info),
         )
@@ -1980,6 +1989,7 @@ def _build_qsa_indexer_host_pool(
         info,
         num_host_pages=root_host_pool.page_num,
         layout=root_host_pool.layout,
+        io_backend=root_host_pool.io_backend,
         device=root_host_pool.device,
         pin_memory=root_host_pool.pin_memory,
         allocator_type=_get_allocator_type(),
@@ -2002,6 +2012,7 @@ def _build_sdsa_indexer_host_pool(
         info,
         num_host_pages=root_host_pool.page_num,
         layout=root_host_pool.layout,
+        io_backend=root_host_pool.io_backend,
         device=root_host_pool.device,
         pin_memory=root_host_pool.pin_memory,
         allocator_type=_get_allocator_type(),
@@ -2243,6 +2254,7 @@ def build_swa_draft_pools(
             num_host_pages=target_swa_host_pool.num_host_pages,
             slot_page_size=draft_swa_pool.page_size,
             layout=target_swa_host_pool.layout,
+            io_backend=get_memory().hicache_io_backend,
             allocator_type=_get_allocator_type(),
             page_aligned_only=_dsv4_region_page_aligned_only(draft_swa_info),
         )

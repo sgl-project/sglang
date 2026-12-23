@@ -817,6 +817,10 @@ class HostKVCache(abc.ABC):
             device_pool, host_indices, device_indices, io_backend
         )
 
+    def can_load_to_device_layers(self, host_indices, device_indices) -> bool:
+        """Whether this kernel IO transfer can copy a contiguous layer range."""
+        return False
+
     def make_host_to_device_layer_loader(self) -> HostToDeviceLayerLoader:
         """Bind one loader per physical transfer, before iterating its layers."""
         return self.load_to_device_per_layer_physical
