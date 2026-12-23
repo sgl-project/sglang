@@ -16,6 +16,7 @@ from typing import (
 
 import torch
 
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.configs.model_config import (
     dsa_draft_shards_under_dcp,
     dsa_shared_kv_providers,
@@ -937,9 +938,6 @@ class DeepseekSparseAttnBackend(
         self.dsa_index_topk = get_dsa_index_topk(hf_config)
         kimi_k31 = is_kimi_k31(hf_config)
         self.plans_padded_extend_rows = kimi_k31
-        # Every model's PAGED extend takes the packed v2 top-k for an unsharded
-        # batch; this flag also sends prefill-CP shards to it (DSATopKBackend).
-        self.dsa_packed_extend_topk = _is_hip or kimi_k31
         self.dsa_fp4_index_k = get_exec().kernel.enable_dsa_fp4_indexer
         self.dsa_index_kpool = get_dsa_index_kpool(hf_config)
         self.physical_page_size = model_runner.page_size // self.dsa_index_kpool
@@ -5817,9 +5815,14 @@ class DeepseekSparseAttnBackend(
         is_blackwell = self._is_blackwell
 
         # Decide MHA vs MLA
-        if is_in_tc_piecewise_cuda_graph() or is_in_breakable_cuda_graph():
-            # Can't branch on seq_lens_cpu in graph replay, force MHA off to
-            # guarantee correctness.
+        if (
+            is_in_tc_piecewise_cuda_graph()
+            or is_in_breakable_cuda_graph()
+            or is_batch_invariant_mode_enabled()
+        ):
+            # Can't branch on batch-wide seq_lens_cpu in graph replay or
+            # batch-invariant mode: disable dense MHA so short prompts never
+            # switch between dense MHA and sparse MLA across batches.
             self.use_mha = False
         elif (
             forward_batch and forward_batch.forward_mode.is_extend_without_speculative()
@@ -5855,7 +5858,9 @@ class DeepseekSparseAttnBackend(
 
         # Set MLA implementation only if not using MHA
         if not self.use_mha and self.enable_auto_select_prefill_impl:
-            if self.dsa_kv_cache_store_fp8:
+            if is_batch_invariant_mode_enabled():
+                self.dsa_prefill_impl = "flashmla_sparse"
+            elif self.dsa_kv_cache_store_fp8:
                 if (
                     is_blackwell()
                     and forward_batch is not None
@@ -5927,7 +5932,6 @@ class DeepseekSparseAttnBackend(
             paged_mqa_schedule_metadata=self.forward_metadata.paged_mqa_schedule_metadata,
             paged_mqa_ctx_lens_2d=self.forward_metadata.paged_mqa_ctx_lens_2d,
             force_unfused_topk=force_unfused,
-            packed_extend_topk=self.dsa_packed_extend_topk,
             dcp_size=1 if self.dsa_shards_index_k else self.attn_dcp_size,
         )
 
@@ -5950,6 +5954,30 @@ class DeepseekSparseAttnBackend(
             is_fp8_kvcache=True,
             topk=self.dsa_index_topk,
         )
+
+        if is_batch_invariant_mode_enabled() and num_splits is not None:
+            # Pin 1 split per request so FlashMLA decode does not vary its
+            # split-KV reduction tree with batch size.
+            bs = cache_seqlens.shape[0]
+            num_sm_parts = flashmla_metadata.shape[0]
+            num_blocks = (
+                self.dsa_index_topk + self.physical_page_size - 1
+            ) // self.physical_page_size
+            cols = flashmla_metadata.shape[1]
+            rows = [
+                [bs, bs - 1, 0, num_blocks] + [0] * (cols - 4)
+                for _ in range(num_sm_parts)
+            ]
+            active = min(bs, num_sm_parts)
+            for p in range(active):
+                rows[p][0] = p * bs // active
+                rows[p][1] = (p + 1) * bs // active - 1
+            flashmla_metadata = torch.tensor(
+                rows, dtype=flashmla_metadata.dtype, device=flashmla_metadata.device
+            ).reshape(num_sm_parts, cols)
+            num_splits = torch.arange(
+                bs + 1, dtype=num_splits.dtype, device=num_splits.device
+            )
 
         return DSAFlashMLAMetadata(
             flashmla_metadata=flashmla_metadata,
