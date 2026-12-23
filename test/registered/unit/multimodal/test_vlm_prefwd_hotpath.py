@@ -60,6 +60,7 @@ from sglang.srt.multimodal.exact_gpu_image_preprocess import (
 from sglang.srt.multimodal.media_budget import media_budget
 from sglang.srt.multimodal.media_io import configure_media_url_security
 from sglang.srt.multimodal.modality import Modality
+from sglang.srt.multimodal.processors import qwen_vl as qwen_vl_mod
 from sglang.srt.multimodal.processors.qwen_vl import QwenVLImageProcessor
 from sglang.srt.multimodal.transport import cuda_vmm, memory_pool
 from sglang.srt.runtime_context import publish, reset_context
@@ -439,6 +440,37 @@ class TestQwenFastImageTokenExpansion(CustomTestCase):
         # image token at index 0 without vision_start raises ValueError
         with self.assertRaisesRegex(ValueError, "prompt placeholders"):
             processor._expand_image_prompt_ids([_IMAGE, _END], ((1, 4, 4),))
+
+    def test_exact_image_processor_is_installed_on_cuda_and_rocm(self):
+        server_args = ServerArgs(
+            model_path="dummy",
+            disable_radix_cache=True,
+            mm_preprocess_cache_size_mb=0,
+            mm_process_config={},
+            mm_feature_transport="cpu",
+            mm_processor_worker_num=1,
+            mm_io_worker_num=2,
+        )
+        publish(server_args, role="test")
+        for cuda, hip, expected in (
+            (True, False, exact_mod.ExactGpuQwen2VLImageProcessor),
+            (False, True, exact_mod.ExactGpuQwen2VLImageProcessor),
+            (False, False, Qwen2VLImageProcessor),
+        ):
+            with (
+                self.subTest(cuda=cuda, hip=hip),
+                patch.object(qwen_vl_mod, "_is_cuda", cuda),
+                patch.object(qwen_vl_mod, "_is_hip", hip),
+            ):
+                processor = QwenVLImageProcessor(
+                    _make_qwen_config("qwen3_5", 16),
+                    server_args,
+                    _make_qwen_hf_processor(Qwen3VLProcessor, 16),
+                    None,
+                    skip_mm_pool=True,
+                )
+                self.addCleanup(processor.shutdown)
+                self.assertIs(type(processor._processor.image_processor), expected)
 
     def test_radix_on_uncached_pil_skips_raw_snapshot_and_matches_jpeg_identity(self):
         server_args = ServerArgs(

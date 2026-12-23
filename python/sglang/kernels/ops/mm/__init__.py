@@ -9,5 +9,5 @@ __all__ = ["process"]
 
 # Public entry points inventoried by logical operator group (RFC #29630).
 register_op(
-    "mm.resize_rgb", KernelBackend.TRITON, spec.CUDA_ONLY, module="process.resize"
+    "mm.resize_rgb", KernelBackend.TRITON, spec.CUDA_OR_HIP, module="process.resize"
 )

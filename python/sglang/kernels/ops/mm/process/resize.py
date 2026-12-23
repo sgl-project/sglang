@@ -358,8 +358,8 @@ def _check_options(
             f"{reference} reference supports filters "
             f"{_REFERENCE_FILTERS[reference]}, got {filter!r}"
         )
-    if not image.is_cuda or torch.version.hip is not None:
-        raise ValueError("RGB resampling requires a CUDA tensor")
+    if not image.is_cuda:
+        raise ValueError("RGB resampling requires a CUDA or ROCm tensor")
     if (
         image.dtype != torch.uint8
         or image.ndim not in (3, 4)
@@ -435,7 +435,7 @@ def resize_rgb(
     patches: tuple[int, int, int] | None = None,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Resize CUDA uint8 HWC/NHWC RGB or RGBA to ``height x width`` bit-exactly.
+    """Resize GPU uint8 HWC/NHWC RGB or RGBA to ``height x width`` bit-exactly.
 
     ``reference`` names the CPU implementation the output equals bit for bit;
     callers choose it, the kernel never substitutes one for another:
@@ -470,7 +470,7 @@ def resize_rgb(
     patches and padding take RGB input. ``out`` receives the result when
     given (contiguous, matching shape and dtype). Batched inputs share all
     parameters and may have padded strides. The input is borrowed until the
-    kernels finish on the current CUDA stream.
+    kernels finish on the current stream.
     """
     crop, pad, mean, std = _check_options(
         image, height, width, filter, reference, crop, mean, std, lut, patches, pad
