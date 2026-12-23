@@ -3,15 +3,20 @@ from __future__ import annotations
 import logging
 import time
 from concurrent import futures
-from typing import TYPE_CHECKING, List
+from typing import TYPE_CHECKING, Callable, List, TypeVar
 
 import torch
 
 from sglang.srt.constrained.base_grammar_backend import (
+    FollowerGrammarProxy,
     InvalidGrammarObject,
     create_grammar_backend,
 )
 from sglang.srt.constrained.reasoner_grammar_backend import ReasonerGrammarObject
+from sglang.srt.disaggregation.mode import (
+    DisaggregationMode,
+    current_disaggregation_mode,
+)
 from sglang.srt.distributed.communication_tags import P2PTag
 from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
 from sglang.srt.environ import envs
@@ -20,7 +25,12 @@ from sglang.srt.managers.scheduler_components.request_list import (
     ListKind,
     move,
 )
-from sglang.srt.runtime_context import get_parallel, get_serving
+from sglang.srt.runtime_context import (
+    get_context,
+    get_exec,
+    get_parallel,
+    get_serving,
+)
 from sglang.srt.sampling.sampling_params import (
     get_request_answer_frame,
     get_request_reasoning_end_token_ids,
@@ -34,6 +44,7 @@ if TYPE_CHECKING:
     from sglang.srt.managers.scheduler import Scheduler
 
 logger = logging.getLogger(__name__)
+_T = TypeVar("_T")
 
 
 class GrammarManager:
@@ -41,22 +52,6 @@ class GrammarManager:
         self.scheduler = scheduler
         self.server_args = scheduler.server_args
         self.grammar_queue = IndexedReqList(ListKind.GRAMMAR, abort=self._abort)
-        if not get_serving().skip_tokenizer_init:
-            self.grammar_backend = create_grammar_backend(
-                self.server_args,
-                scheduler.tokenizer,
-                scheduler.model_config.vocab_size,
-                scheduler.model_config.hf_eos_token_id,
-                think_end_ids=scheduler.model_config.think_end_ids,
-            )
-        else:
-            self.grammar_backend = None
-
-        self._enable_strict_thinking = (
-            self.grammar_backend.enable_strict_thinking
-            if self.grammar_backend is not None
-            else False
-        )
 
         self.grammar_sync_group = scheduler.dp_tp_cpu_group
         self.grammar_sync_size = scheduler.dp_tp_group.world_size
@@ -77,6 +72,75 @@ class GrammarManager:
         self.pp_sync_send_window = PPSyncSendWindow(
             self.pp_size + get_parallel().pp_async_batch_depth
         )
+
+        # In pure TP (and DP-attention TP groups without CP/PP/spec/PD/watermark/dLLM),
+        # only the TP leader compiles, caches, masks, and steps grammars; followers
+        # hold FollowerGrammarProxy and sync admission + termination from the leader.
+        spec_algorithm = getattr(scheduler, "spec_algorithm", None)
+        self.tp_leader_only_grammar = (
+            self.grammar_sync_size > 1
+            and self.grammar_sync_group is not None
+            and self.pp_size == 1
+            and self.grammar_sync_cp_group is None
+            and not get_serving().skip_tokenizer_init
+            and get_exec().kernel.grammar_backend != "none"
+            and not get_exec().features.enable_watermark
+            and spec_algorithm is not None
+            and spec_algorithm.is_none()
+            and getattr(scheduler, "dllm_config", None) is None
+            and current_disaggregation_mode() == DisaggregationMode.NULL
+        )
+        self.is_grammar_leader = (
+            not self.tp_leader_only_grammar or self.is_grammar_sync_entry
+        )
+
+        if self.tp_leader_only_grammar:
+            if not self.is_grammar_leader:
+                self.grammar_backend = None
+
+            def _init_leader_backend() -> tuple[bool, bool]:
+                self.grammar_backend = create_grammar_backend(
+                    self.server_args,
+                    scheduler.tokenizer,
+                    scheduler.model_config.vocab_size,
+                    scheduler.model_config.hf_eos_token_id,
+                    think_end_ids=scheduler.model_config.think_end_ids,
+                )
+                return (
+                    self.grammar_backend is not None,
+                    (
+                        self.grammar_backend.enable_strict_thinking
+                        if self.grammar_backend is not None
+                        else False
+                    ),
+                )
+
+            has_backend, enable_strict_thinking = self._broadcast_from_leader(
+                _init_leader_backend, "Grammar backend initialization"
+            )
+            self._has_grammar_backend = bool(has_backend)
+            self._enable_strict_thinking = bool(enable_strict_thinking)
+            if not self.is_grammar_leader and not self._has_grammar_backend:
+                get_context().override(
+                    "grammar.import_fallback", grammar_backend="none"
+                )
+        else:
+            if not get_serving().skip_tokenizer_init:
+                self.grammar_backend = create_grammar_backend(
+                    self.server_args,
+                    scheduler.tokenizer,
+                    scheduler.model_config.vocab_size,
+                    scheduler.model_config.hf_eos_token_id,
+                    think_end_ids=scheduler.model_config.think_end_ids,
+                )
+            else:
+                self.grammar_backend = None
+            self._has_grammar_backend = self.grammar_backend is not None
+            self._enable_strict_thinking = (
+                self.grammar_backend.enable_strict_thinking
+                if self.grammar_backend is not None
+                else False
+            )
 
         self.SGLANG_GRAMMAR_POLL_INTERVAL = envs.SGLANG_GRAMMAR_POLL_INTERVAL.get()
         self.SGLANG_GRAMMAR_MAX_POLL_ITERATIONS = (
@@ -230,6 +294,109 @@ class GrammarManager:
         if thinking_budget is not None:
             req.grammar.max_think_tokens = thinking_budget
 
+    def _dispatch_constraint_req(self, req: Req) -> tuple[bool, str | None, str | None]:
+        if req.sampling_params.json_schema is not None:
+            key = ("json", req.sampling_params.json_schema)
+        elif req.sampling_params.regex is not None:
+            key = ("regex", req.sampling_params.regex)
+        elif req.sampling_params.ebnf is not None:
+            key_type = (
+                "full_assistant_ebnf"
+                if req.sampling_params.ebnf_full_assistant
+                else "ebnf"
+            )
+            key = (key_type, req.sampling_params.ebnf)
+        else:
+            key = ("structural_tag", req.sampling_params.structural_tag)
+        key = self.grammar_backend.get_request_grammar_key(
+            key,
+            input_ids=req.origin_input_ids,
+            thinking_budget=self._get_request_thinking_budget(req),
+            answer_frame=get_request_answer_frame(req.sampling_params.custom_params),
+        )
+
+        value, cache_hit = self.grammar_backend.get_cached_or_future_value(
+            key, req.require_reasoning
+        )
+        req.grammar = value
+
+        if not cache_hit:
+            req.grammar_key = key
+            return True, None, None
+        if isinstance(value, InvalidGrammarObject):
+            error_msg = f"Failed to compile {key[0]} grammar: {value.error_message}"
+            req.set_finish_with_abort(error_msg)
+            return False, error_msg, value.error_message
+        self._apply_request_reasoning_config(req)
+        return False, None, None
+
+    def _broadcast_from_leader(self, fn: Callable[[], _T], action: str) -> _T:
+        """Run ``fn`` on the TP leader and broadcast its result (or failure) so
+        followers never hang in the collective if the leader raises."""
+        payload: list[object] = [None]
+        if self.is_grammar_leader:
+            try:
+                result = fn()
+            except Exception as e:
+                payload[0] = (False, f"{type(e).__name__}: {e}")
+                torch.distributed.broadcast_object_list(
+                    payload,
+                    src=self.grammar_sync_entry,
+                    group=self.grammar_sync_group,
+                )
+                raise
+            payload[0] = (True, result)
+        torch.distributed.broadcast_object_list(
+            payload,
+            src=self.grammar_sync_entry,
+            group=self.grammar_sync_group,
+        )
+        ok, value = payload[0]
+        if not ok:
+            raise RuntimeError(f"{action} failed on TP leader: {value}")
+        return value
+
+    def _process_tp_leader_only_constraint_req(self, req: Req) -> bool:
+        if not self._has_grammar_backend:
+            error_msg = "Grammar-based generation (json_schema, regex, ebnf, structural_tag) is not supported when the server is launched with --grammar-backend none"
+            req.set_finish_with_abort(error_msg)
+            return False
+
+        add_to_grammar_queue, abort_error_msg, invalid_error_msg = (
+            self._broadcast_from_leader(
+                lambda: self._dispatch_constraint_req(req),
+                "Grammar request dispatch",
+            )
+        )
+        if not self.is_grammar_leader:
+            if abort_error_msg is not None:
+                req.grammar = InvalidGrammarObject(invalid_error_msg)
+                req.set_finish_with_abort(abort_error_msg)
+            else:
+                req.grammar = FollowerGrammarProxy()
+
+        if add_to_grammar_queue:
+            move([req], self.grammar_queue)
+        return bool(add_to_grammar_queue)
+
+    def _process_tp_leader_only_strict_thinking_req(self, req: Req) -> bool:
+        def _init_strict_thinking() -> bool:
+            grammar_obj = self.grammar_backend.init_strict_reasoning_grammar(
+                req.require_reasoning
+            )
+            if grammar_obj is None:
+                return False
+            req.grammar = grammar_obj
+            self._apply_request_reasoning_config(req)
+            return True
+
+        has_grammar = self._broadcast_from_leader(
+            _init_strict_thinking, "Strict thinking grammar initialization"
+        )
+        if not self.is_grammar_leader and has_grammar:
+            req.grammar = FollowerGrammarProxy()
+        return False
+
     def process_req_with_grammar(self, req: Req) -> bool:
         # Init grammar cache for this request
         add_to_grammar_queue = False
@@ -239,51 +406,16 @@ class GrammarManager:
             or req.sampling_params.ebnf is not None
             or req.sampling_params.structural_tag is not None
         ):
+            if self.tp_leader_only_grammar:
+                return self._process_tp_leader_only_constraint_req(req)
             if self.grammar_backend is None:
                 error_msg = "Grammar-based generation (json_schema, regex, ebnf, structural_tag) is not supported when the server is launched with --grammar-backend none"
                 req.set_finish_with_abort(error_msg)
             else:
-                if req.sampling_params.json_schema is not None:
-                    key = ("json", req.sampling_params.json_schema)
-                elif req.sampling_params.regex is not None:
-                    key = ("regex", req.sampling_params.regex)
-                elif req.sampling_params.ebnf is not None:
-                    key_type = (
-                        "full_assistant_ebnf"
-                        if req.sampling_params.ebnf_full_assistant
-                        else "ebnf"
-                    )
-                    key = (key_type, req.sampling_params.ebnf)
-                elif req.sampling_params.structural_tag is not None:
-                    key = ("structural_tag", req.sampling_params.structural_tag)
-                key = self.grammar_backend.get_request_grammar_key(
-                    key,
-                    input_ids=req.origin_input_ids,
-                    thinking_budget=self._get_request_thinking_budget(req),
-                    answer_frame=get_request_answer_frame(
-                        req.sampling_params.custom_params
-                    ),
-                )
-
-                value, cache_hit = self.grammar_backend.get_cached_or_future_value(
-                    key, req.require_reasoning
-                )
-                req.grammar = value
-
-                if not cache_hit:
-                    req.grammar_key = key
-                    add_to_grammar_queue = True
-                else:
-                    if isinstance(
-                        value, InvalidGrammarObject
-                    ):  # We hit a cached invalid grammar.
-                        error_msg = (
-                            f"Failed to compile {key[0]} grammar: {value.error_message}"
-                        )
-                        req.set_finish_with_abort(error_msg)
-                    else:
-                        self._apply_request_reasoning_config(req)
+                add_to_grammar_queue, _, _ = self._dispatch_constraint_req(req)
         elif self._enable_strict_thinking:
+            if self.tp_leader_only_grammar:
+                return self._process_tp_leader_only_strict_thinking_req(req)
             grammar_obj = self.grammar_backend.init_strict_reasoning_grammar(
                 req.require_reasoning
             )
@@ -295,6 +427,124 @@ class GrammarManager:
             move([req], self.grammar_queue)
 
         return add_to_grammar_queue
+
+    def _get_ready_grammar_requests_tp_leader_only(self) -> List[Req]:
+        grammar_queue = list(self.grammar_queue)
+
+        def _poll_leader():
+            assert self.grammar_backend
+            ready_req_idxs: set[int] = set()
+            failed_req_idxs: set[int] = set()
+            start_time = time.perf_counter()
+            while time.perf_counter() - start_time < self.SGLANG_GRAMMAR_POLL_INTERVAL:
+                for i, req in enumerate(grammar_queue):
+                    if i in ready_req_idxs:
+                        continue
+                    if req.finished() or req.grammar is None:
+                        ready_req_idxs.add(i)
+                        continue
+                    assert isinstance(req.grammar, futures.Future), f"{req=}"
+                    if req.grammar.done():
+                        ready_req_idxs.add(i)
+
+                if len(ready_req_idxs) == len(grammar_queue):
+                    break
+                time.sleep(self.SGLANG_GRAMMAR_POLL_INTERVAL / 10)
+
+            for i, req in enumerate(grammar_queue):
+                if i not in ready_req_idxs:
+                    req.grammar_wait_ct += 1
+                    if req.grammar_wait_ct >= self.SGLANG_GRAMMAR_MAX_POLL_ITERATIONS:
+                        failed_req_idxs.add(i)
+
+            ready_list: list[int] = []
+            ready_aborts: dict[int, tuple[str, str]] = {}
+            compile_errors: dict[int, tuple[InvalidGrammarObject, str]] = {}
+            for i in sorted(ready_req_idxs):
+                req = grammar_queue[i]
+                if req.finished() or req.grammar is None:
+                    if isinstance(req.grammar, futures.Future):
+                        self._resolved_futures.pop(req.grammar, None)
+                    ready_list.append(i)
+                    continue
+
+                assert isinstance(req.grammar, futures.Future) and req.grammar_key
+                grammar_future = req.grammar
+                grammar_obj, err_msg, is_cacheable = self._resolve_future(req)
+                self._resolved_futures.pop(grammar_future, None)
+                if err_msg is not None and not is_cacheable:
+                    failed_req_idxs.add(i)
+                    compile_errors[i] = (grammar_obj, err_msg)
+                    continue
+
+                ready_list.append(i)
+                req.grammar = grammar_obj
+                self.grammar_backend.set_cache(req.grammar_key, req.grammar.copy())
+                self._apply_request_reasoning_config(req)
+                if isinstance(req.grammar, InvalidGrammarObject):
+                    abort_msg = f"Failed to compile {req.grammar_key[0]} grammar: {req.grammar.error_message}"
+                    ready_aborts[i] = (req.grammar.error_message, abort_msg)
+                    req.set_finish_with_abort(abort_msg)
+
+            failed_list = sorted(failed_req_idxs)
+            failed_aborts: dict[int, tuple[str | None, str]] = {}
+            for i in failed_list:
+                req = grammar_queue[i]
+                if req.finished() or req.grammar is None:
+                    if isinstance(req.grammar, futures.Future):
+                        self._resolved_futures.pop(req.grammar, None)
+                    continue
+
+                assert isinstance(req.grammar, futures.Future) and req.grammar_key
+                self._resolved_futures.pop(req.grammar, None)
+                req.grammar.cancel()
+                if i in compile_errors:
+                    grammar_obj, err_msg = compile_errors[i]
+                    req.grammar = grammar_obj
+                    abort_msg = (
+                        f"Failed to compile {req.grammar_key[0]} grammar: {err_msg}"
+                    )
+                    failed_aborts[i] = (err_msg, abort_msg)
+                else:
+                    abort_msg = f"Grammar preprocessing timed out: {req.grammar_key=}"
+                    failed_aborts[i] = (None, abort_msg)
+                req.set_finish_with_abort(abort_msg)
+
+            return ready_list, failed_list, ready_aborts, failed_aborts
+
+        ready_list, failed_list, ready_aborts, failed_aborts = (
+            self._broadcast_from_leader(_poll_leader, "Grammar request polling")
+        )
+
+        if self.is_grammar_leader:
+            return [grammar_queue[i] for i in ready_list] + [
+                grammar_queue[i] for i in failed_list
+            ]
+
+        return_reqs: List[Req] = []
+        for i in ready_list:
+            req = grammar_queue[i]
+            return_reqs.append(req)
+            if req.finished() or req.grammar is None:
+                continue
+            if i in ready_aborts:
+                invalid_msg, abort_msg = ready_aborts[i]
+                req.grammar = InvalidGrammarObject(invalid_msg)
+                req.set_finish_with_abort(abort_msg)
+            else:
+                req.grammar = FollowerGrammarProxy()
+
+        for i in failed_list:
+            req = grammar_queue[i]
+            return_reqs.append(req)
+            if req.finished() or req.grammar is None:
+                continue
+            invalid_msg, abort_msg = failed_aborts[i]
+            if invalid_msg is not None:
+                req.grammar = InvalidGrammarObject(invalid_msg)
+            req.set_finish_with_abort(abort_msg)
+
+        return return_reqs
 
     def get_ready_grammar_requests(self) -> List[Req]:
         """
@@ -312,6 +562,8 @@ class GrammarManager:
         PP0 then propagates the synced result to later PP ranks. Later PP
         ranks receive and apply the propagated ready/failed decision.
         """
+        if self.tp_leader_only_grammar:
+            return self._get_ready_grammar_requests_tp_leader_only()
         assert self.grammar_backend
         # Indices into this snapshot are synced across ranks.
         grammar_queue = list(self.grammar_queue)
