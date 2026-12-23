@@ -428,6 +428,80 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
             [reqs[0].req, reqs[2].req],
         )
 
+    def test_prealloc_budget_scales_with_capacity_and_allows_oversized_head(self):
+        # Three tokens per request. At 1.0 only the allocator decides whether
+        # they fit, even if shared prefixes take logical usage over 100%.
+        for capacity, ratio, tokens, admitted in (
+            (12, 0.5, 0, 2),
+            (11, 0.5, 0, 1),
+            (18, 0.5, 0, 3),
+            (12, 0.001, 0, 1),
+            (6, 1.0, 0, 3),
+            (12, 1.0, 2, 1),
+        ):
+            with self.subTest(capacity=capacity, ratio=ratio, tokens=tokens):
+                reqs = [self._new_decode_req(str(i), 1) for i in range(3)]
+                queue = self._new_queue(reqs)
+                queue.scheduler.max_total_num_tokens = capacity
+                with get_context().override_server_args(
+                    disaggregation_decode_prealloc_ratio=ratio,
+                    disaggregation_decode_prealloc_token_budget=tokens,
+                ):
+                    ready, failed = queue.move_preallocated(queue.transfer_queue.queue)
+                self.assertEqual(ready, reqs[:admitted])
+                self.assertEqual(failed, [])
+                self.assertEqual(list(queue.queue.items()), reqs[admitted:])
+
+    def test_prealloc_ratio_floors_at_decimal_token_boundary(self):
+        # Binary floating point puts 100 * 0.29 just below 29. A genuinely
+        # smaller ratio must still round down and leave the second request queued.
+        for ratio, admitted in ((0.29, 2), (0.289999, 1)):
+            with self.subTest(ratio=ratio):
+                reqs = [self._new_decode_req(str(i), 1) for i in range(2)]
+                reqs[0].req.origin_input_ids = [1] * 14
+                reqs[1].req.origin_input_ids = [2] * 15
+                queue = self._new_queue(reqs)
+                queue.scheduler.max_total_num_tokens = 100
+                with get_context().override_server_args(
+                    disaggregation_decode_prealloc_ratio=ratio
+                ):
+                    ready, failed = queue.move_preallocated(queue.transfer_queue.queue)
+                self.assertEqual(ready, reqs[:admitted])
+                self.assertEqual(failed, [])
+                self.assertEqual(list(queue.queue.items()), reqs[admitted:])
+
+    def test_prealloc_budget_excludes_host_and_reuses_released_capacity(self):
+        host, device, first, second = [
+            self._new_decode_req(str(i), 1) for i in range(4)
+        ]
+        queue = self._new_queue([first, second])
+        queue.scheduler.enable_decode_hicache = False
+        host.host_staged = True
+        host.req.extend_end = device.req.extend_end = first.req.extend_end = 3
+        receiving = queue.transfer_queue.queue
+        move([host, device], receiving)
+        with get_context().override_server_args(
+            disaggregation_decode_prealloc_token_budget=6
+        ):
+            self.assertEqual(queue.move_preallocated(receiving), ([first], []))
+            self.assertEqual(queue.move_preallocated(receiving), ([], []))
+            queue.request_retirer.release(device.req)
+            self.assertEqual(queue.move_preallocated(receiving), ([second], []))
+
+    def test_oversized_head_still_reserves_generation_capacity(self):
+        entry = self._new_decode_req("req", 1)
+        queue = self._new_queue([entry])
+        queue.num_reserved_decode_tokens = 10
+        allocator = queue.token_to_kv_pool_allocator
+        receiving = queue.transfer_queue.queue
+        with get_context().override_server_args(
+            disaggregation_decode_prealloc_token_budget=2
+        ):
+            allocator.available_size.return_value = 12
+            self.assertEqual(queue.move_preallocated(receiving), ([], []))
+            allocator.available_size.return_value = 13
+            self.assertEqual(queue.move_preallocated(receiving), ([entry], []))
+
     def test_prealloc_queue_schedules_higher_priority_values_first_by_default(self):
         reqs = [
             self._new_decode_req("low", 1),

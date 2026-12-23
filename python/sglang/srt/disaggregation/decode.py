@@ -27,7 +27,8 @@ import random
 import time
 from concurrent.futures import Future
 from dataclasses import dataclass
-from functools import partial
+from decimal import Decimal
+from functools import lru_cache, partial
 from http import HTTPStatus
 from typing import (
     TYPE_CHECKING,
@@ -245,6 +246,13 @@ class _HostStagedAdmissionStats:
     max_window_req_tokens: Optional[Dict[str, int]] = None
     num_device_transfer_reqs: Optional[int] = None
     retracted_tokens: Optional[Tuple[int, Dict[str, int]]] = None
+
+
+@lru_cache(maxsize=1)
+def _prealloc_ratio_budget(capacity: int, ratio: float) -> int:
+    # Floor the configured decimal ratio (e.g. 100 * 0.29 is 29, not 28).
+    # Cache this conversion off the hot path and keep zero for "no limit".
+    return max(1, int(capacity * Decimal(str(ratio))))
 
 
 def _bootstrap_addr(req: Req) -> str:
@@ -1955,6 +1963,15 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             running_loras.update(req.lora_id for req in self.transfer_queue.queue)
             running_loras.update(req.lora_id for req in self.scheduler.waiting_queue)
 
+        cfg = get_disagg()
+        prealloc_limit = cfg.disaggregation_decode_prealloc_token_budget
+        ratio = cfg.disaggregation_decode_prealloc_ratio
+        if ratio < 1:
+            prealloc_limit = _prealloc_ratio_budget(
+                self.scheduler.max_total_num_tokens, ratio
+            )
+        inflight_tokens = self.num_tokens_pre_allocated if prealloc_limit else 0
+
         # Then, preallocate the remaining requests if possible
         self.host_pool_blocked = False
         budget = None
@@ -1977,12 +1994,12 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 continue
 
             if (
-                get_disagg().disaggregation_decode_host_receive_threshold < 1
+                cfg.disaggregation_decode_host_receive_threshold < 1
                 and not decode_req.is_rebootstrap
                 and not _is_fake_transfer(decode_req.req)
                 and decode_req.kv_receiver.supports_host_destination
                 and self.scheduler.pool_stats_observer.get_pool_stats().full_token_usage
-                >= get_disagg().disaggregation_decode_host_receive_threshold
+                >= cfg.disaggregation_decode_host_receive_threshold
             ):
                 if not self._pre_alloc_host(decode_req):
                     self.host_pool_blocked = True
@@ -1996,8 +2013,18 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             if self.req_to_token_pool.available_size() <= 0:
                 break
 
+            fill_len = pre_alloc_fill_len(decode_req.req)
+            # Allow an oversized request to transfer alone. Check before
+            # reserving state or locking a prefix for a request that must wait.
+            if (
+                prealloc_limit
+                and inflight_tokens
+                and inflight_tokens + fill_len > prealloc_limit
+            ):
+                break
+
             use_decode_radix_cache = (
-                get_disagg().disaggregation_decode_enable_radix_cache
+                cfg.disaggregation_decode_enable_radix_cache
                 and not decode_req.is_rebootstrap
             )
             # Price separate pools and SWA tails after locking the prefix.
@@ -2024,7 +2051,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
             # Memory estimation: don't add if the projected memory cannot be met
             # TODO: add new_token ratio
-            fill_len = pre_alloc_fill_len(decode_req.req)
             prefix_match: Optional[DecodePrefixMatch] = None
             if use_decode_radix_cache:
                 # Match prefix against decode's radix cache.
@@ -2102,7 +2128,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             # Admission includes evictable pages; allocation needs them physically
             # free. A decode radix cache reclaims full-attention pages too.
             if uses_swa_reservation or (
-                get_disagg().disaggregation_decode_enable_radix_cache
+                cfg.disaggregation_decode_enable_radix_cache
                 and not self.scheduler.enable_hisparse
             ):
                 reclaim_error = self._reclaim_prealloc_capacity(
@@ -2211,6 +2237,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     total_prefix_len=total_prefix_len,
                     fill_len=fill_len,
                 )
+            if prealloc_limit:
+                inflight_tokens += fill_len
             num_device_preallocated += 1
             preallocated_reqs.append(decode_req)
             indices_to_remove.add(i)
