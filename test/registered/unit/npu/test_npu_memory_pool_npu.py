@@ -1,7 +1,5 @@
 """Unit tests for NPU KV and MLA memory pools in sglang.srt.hardware_backend.npu.memory_pool_npu."""
 
-import sys
-import types
 import unittest
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -177,32 +175,19 @@ class TestMhaInitVariants(CustomTestCase):
             pool.k_buffer[1].view(-1, pool.page_size, 2, 4).data_ptr(),
         )
 
-    def test_store_dtype_prefix_valid_conversion(self):
-        pool = _make_mha()
-        pool.use_triton_prefix_kv_cache_store = True
-        # Same element size keeps the reshape valid after the dtype view.
-        pool.store_dtype = torch.int16
-        module = types.ModuleType("sgl_kernel_npu.operators.mem_cache")
-        setattr(module, "store_kv_cache_prefix_valid", MagicMock())
-        with patch.dict(
-            sys.modules,
-            {
-                "sgl_kernel_npu": types.ModuleType("sgl_kernel_npu"),
-                "sgl_kernel_npu.operators": types.ModuleType(
-                    "sgl_kernel_npu.operators"
-                ),
-                "sgl_kernel_npu.operators.mem_cache": module,
-            },
-        ):
-            pool.set_kv_buffer_prefix_valid(
-                _layer(),
-                torch.zeros(2, 1, dtype=torch.long),
-                torch.tensor([1, 1]),
-                torch.zeros(2, 2, 4),
-                torch.zeros(2, 2, 4),
-            )
-        cache_k = module.store_kv_cache_prefix_valid.call_args.args[2]
-        self.assertEqual(cache_k.dtype, torch.int16)
+    @patch.object(pool_mod, "store_kv_cache_prefix_valid")
+    def test_store_dtype_prefix_valid_conversion(self, kernel):
+        pool = _make_mha(dtype=torch.float8_e4m3fn)
+        k = torch.ones(2, 2, 4)
+        v = torch.full_like(k, 8)
+        pool.set_kv_buffer_prefix_valid(
+            _layer(), torch.tensor([[1, 2]]), torch.tensor([1]), k, v, 2.0, 4.0
+        )
+        stored_k, stored_v = kernel.call_args.args[2:4]
+        self.assertTrue(torch.equal(stored_k, (k / 2).to(pool.dtype).view(torch.uint8)))
+        self.assertTrue(torch.equal(stored_v, (v / 4).to(pool.dtype).view(torch.uint8)))
+        self.assertTrue(torch.all(k == 1))
+        self.assertTrue(torch.all(v == 8))
 
 
 class TestKOnlyVariants(CustomTestCase):
@@ -630,48 +615,61 @@ class TestNPUMHASetKvBuffer(CustomTestCase):
 
 
 class TestNPUMHASetPrefixValid(CustomTestCase):
-    def test_falls_back_to_parent_when_disabled(self):
-        pool = _make_mha_pool()
-        pool.use_triton_prefix_kv_cache_store = False
-        with patch.object(MHATokenToKVPool, "set_kv_buffer_prefix_valid") as parent:
-            pool.set_kv_buffer_prefix_valid(
-                _layer(),
-                torch.zeros(2, 1, dtype=torch.long),
-                torch.tensor([1, 1]),
-                torch.zeros(2, 2, 4),
-                torch.zeros(2, 2, 4),
-            )
-        parent.assert_called_once()
+    def test_fallback_preserves_prefix_arguments(self):
+        layout = SimpleNamespace(
+            layout="gqa_mxfp8", local_kv_heads=2, key_head_dim=64, value_head_dim=64
+        )
+        for scheme, kernel in ((layout, MagicMock()), (None, None)):
+            with (
+                self.subTest(layout=scheme),
+                patch.object(pool_mod, "store_kv_cache_prefix_valid", kernel),
+                patch.object(MHATokenToKVPool, "set_kv_buffer_prefix_valid") as parent,
+            ):
+                pool = _make_mha(modelslim_cache_layout=scheme)
+                k = torch.zeros(2, 2, pool.head_dim)
+                args = (
+                    _layer(),
+                    torch.tensor([[1, 2]]),
+                    torch.tensor([1]),
+                    k,
+                    k,
+                    2.0,
+                    3.0,
+                    1,
+                )
+                pool.set_kv_buffer_prefix_valid(*args)
+                parent.assert_called_once_with(*args)
 
-    def test_triton_store_launches_kernel(self):
-        pool = _make_mha_pool()
-        pool.use_triton_prefix_kv_cache_store = True
-        kernel = MagicMock()
-        module = types.ModuleType("sgl_kernel_npu.operators.mem_cache")
-        setattr(module, "store_kv_cache_prefix_valid", kernel)
-        with patch.dict(
-            sys.modules,
-            {
-                "sgl_kernel_npu": types.ModuleType("sgl_kernel_npu"),
-                "sgl_kernel_npu.operators": types.ModuleType(
-                    "sgl_kernel_npu.operators"
-                ),
-                "sgl_kernel_npu.operators.mem_cache": module,
-            },
-        ):
-            pool.set_kv_buffer_prefix_valid(
-                _layer(),
-                torch.zeros(2, 1, dtype=torch.long),
-                torch.tensor([1, 1]),
-                torch.zeros(2, 2, 4),
-                torch.zeros(2, 2, 4),
-            )
-        kernel.assert_called_once()
-        self.assertEqual(pool._debug_prefix_valid_backend, "npu_triton")
+    @patch.object(pool_mod, "store_kv_cache_prefix_valid")
+    def test_triton_store_preserves_strided_rows(self, kernel):
+        for dtype, fia in ((torch.bfloat16, False), (torch.float16, True)):
+            with self.subTest(dtype=dtype, fia=fia):
+                pool = _make_mha(env={"ASCEND_USE_FIA": fia}, dtype=dtype, v_head_dim=3)
+                k = torch.zeros(4, 2, 4, dtype=dtype)[::2]
+                v = torch.zeros(4, 2, 3, dtype=dtype)[::2]
+                kernel.reset_mock()
+                pool.set_kv_buffer_prefix_valid(
+                    _layer(), torch.tensor([[1, 2]]), torch.tensor([1]), k, v
+                )
+                kernel.assert_called_once()
+                for actual, src in zip(kernel.call_args.args[2:4], (k, v)):
+                    self.assertEqual(actual.data_ptr(), src.data_ptr())
+                    self.assertEqual(actual.stride(), src.stride())
+
+    @patch.object(pool_mod, "store_kv_cache_prefix_valid")
+    def test_triton_store_packs_strided_heads(self, kernel):
+        pool = _make_mha(dtype=torch.bfloat16, v_head_dim=3)
+        k = torch.arange(16, dtype=pool.dtype).view(2, 4, 2).transpose(1, 2)
+        v = torch.arange(12, dtype=pool.dtype).view(2, 3, 2).transpose(1, 2)
+        pool.set_kv_buffer_prefix_valid(
+            _layer(), torch.tensor([[1, 2]]), torch.tensor([1]), k, v
+        )
+        for actual, src in zip(kernel.call_args.args[2:4], (k, v)):
+            self.assertTrue(actual.is_contiguous())
+            torch.testing.assert_close(actual, src)
 
     def test_rejects_non_2d_locs(self):
         pool = _make_mha_pool()
-        pool.use_triton_prefix_kv_cache_store = True
         with self.assertRaises(ValueError):
             pool.set_kv_buffer_prefix_valid(
                 _layer(),
@@ -683,7 +681,6 @@ class TestNPUMHASetPrefixValid(CustomTestCase):
 
     def test_rejects_row_mismatch(self):
         pool = _make_mha_pool()
-        pool.use_triton_prefix_kv_cache_store = True
         with self.assertRaises(ValueError):
             pool.set_kv_buffer_prefix_valid(
                 _layer(),
