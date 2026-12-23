@@ -40,7 +40,11 @@ from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
-from sglang.srt.session.streaming_session import SessionSlot, StreamingSession
+from sglang.srt.session.streaming_session import (
+    ParkedPrefix,
+    SessionSlot,
+    StreamingSession,
+)
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.scheduler_test_utils import empty_request_lists
 
@@ -346,7 +350,9 @@ class TestRunningReqsHooks(CustomTestCase):
                 _prepare_preempting_pass(s, _Adder, [turn])
                 session = StreamingSession(cache=None)
                 if parked:
-                    session.slots["s"] = SessionSlot(kv=SimpleNamespace(holds_kv=True))
+                    session.slots["s"] = SessionSlot(
+                        kv=SimpleNamespace(holds_kv=True), parked=ParkedPrefix()
+                    )
                 s.tree_cache = SimpleNamespace(
                     buffer_pipeline=None,
                     session=session,

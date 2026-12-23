@@ -346,6 +346,9 @@ from sglang.srt.managers.scheduler_components.metrics_reporter import (
 from sglang.srt.managers.scheduler_components.new_token_ratio_tracker import (
     NewTokenRatioTracker,
 )
+from sglang.srt.managers.scheduler_components.output_sender import (
+    SchedulerOutputCallback,
+)
 from sglang.srt.managers.scheduler_components.output_streamer import (
     SchedulerOutputStreamer,
 )
@@ -628,11 +631,25 @@ class Scheduler(
         self,
         server_args: ServerArgs,
         port_args: PortArgs,
+        *,
+        output_sink: Optional[SchedulerOutputCallback] = None,
     ):
+        """
+        Args:
+            output_sink: If given, called with each scheduler output (token outputs,
+                aborts, control replies) instead of sending it to the tokenizer or
+                detokenizer over ZMQ, on every rank it is passed to. Outputs are
+                not detokenized: token outputs arrive as `BatchTokenIDOutput`.
+                The callback runs on the scheduler thread inside the event loop,
+                so it must return quickly.
+        """
         # NOTE: KEEP THE FOLLOWING CODE STYLE for this function:
         # Keep __init__ as an orchestrator: sequence init_* and maybe_init_* calls
         # with minimal glue. Move substantial component-specific logic into
         # dedicated methods instead of adding inline blocks here.
+        from sglang.srt.kernel_plugins.megakernel import check_oot_megakernel_worker
+
+        check_oot_megakernel_worker(server_args)
         self.init_startup_timing_begin()
         self.is_initializing = True
         # init_soft_watchdog starts a daemon thread that reads these on its first tick.
@@ -704,7 +721,7 @@ class Scheduler(
         self.init_metrics_collector()
 
         # Init inter-process communication
-        self.init_ipc_channels(port_args)
+        self.init_ipc_channels(port_args, output_sink)
         self.init_idle_sleeper()
 
         # Init tokenizer
@@ -1001,7 +1018,9 @@ class Scheduler(
         )
         self.metrics_collector = self.metrics_collector_context.collector
 
-    def init_ipc_channels(self, port_args: PortArgs):
+    def init_ipc_channels(
+        self, port_args: PortArgs, output_sink: Optional[SchedulerOutputCallback] = None
+    ):
         is_rank_zero = is_scheduler_io_rank()
         self.ipc_channels = SchedulerIpcChannels.create(
             port_args=port_args,
@@ -1016,6 +1035,7 @@ class Scheduler(
                 or get_observability().enable_metrics_for_all_schedulers
             ),
             enable_scripted_runtime=envs.SGLANG_TEST_SCRIPTED_RUNTIME.get(),
+            output_sink=output_sink,
         )
 
         self.load_snapshot_writer = None
@@ -3401,6 +3421,7 @@ class Scheduler(
             get_max_running_requests=self.get_max_running_requests,
             max_total_num_tokens=self.max_total_num_tokens,
             get_stats=lambda: self.metrics_reporter.stats,
+            metrics_collector=self.metrics_collector,
             local_relay=self._hosts_rust_server()
             and get_serving().grpc_port is not None,
         )
@@ -4107,7 +4128,6 @@ class Scheduler(
                 req.session_generation = self.tree_cache.ensure_session_generation(
                     session_id
                 )
-            # TODO: set trace context
             if self.metrics_reporter.enable_metrics:
                 req.time_stats.set_metrics_collector(self.metrics_collector)
             # A turn the session rejected keeps a one-token stub for its ids, so
@@ -4115,8 +4135,14 @@ class Scheduler(
             if isinstance(req.finished_reason, FINISH_ABORT) or (
                 self.dllm_config is None and isinstance(req.to_finish, FINISH_ABORT)
             ):
-                self.init_req_max_new_tokens(req)
-                self._add_request_to_queue(req)
+                if (
+                    session.streaming
+                    and self.disaggregation_mode == DisaggregationMode.NULL
+                ):
+                    self.request_retirer.retire_unadmitted(req)
+                else:
+                    self.init_req_max_new_tokens(req)
+                    self._add_request_to_queue(req)
                 return
 
         else:
@@ -4375,6 +4401,7 @@ class Scheduler(
                 req.eviction_request.validate_input(
                     req.origin_input_ids, req.multimodal_inputs
                 )
+                self.tree_cache.session.validate_eviction_resume(req)
             except ValueError as error:
                 self._reject_bad_request(req, str(error))
                 return
@@ -4851,6 +4878,16 @@ class Scheduler(
             req.storage_prefetch_last_match_len = None
             req.staged_prefetch_plan = None
         if self.disaggregation_mode == DisaggregationMode.NULL:
+            # A rejected append cannot borrow the session's row. Waiting for
+            # another row to run its abort stub can keep the session busy forever.
+            if (
+                not is_retracted
+                and isinstance(req.to_finish, FINISH_ABORT)
+                and req.session is not None
+                and req.session.streaming
+            ):
+                self.request_retirer.retire_unadmitted(req)
+                return
             if self._abort_on_queued_limit(req):
                 return
             self._prefetch_kvcache(req)
@@ -6018,6 +6055,7 @@ class Scheduler(
 
                 outcome = adder.add_one_req(
                     req,
+                    match=scope,
                     has_chunked_req=(self.chunked_req is not None),
                     truncation_align_size=self.truncation_align_size,
                 )
@@ -6025,10 +6063,8 @@ class Scheduler(
                     # No holder can free enough memory for a later retry.
                     unschedulable.append(req)
                     continue
-                if outcome.admitted:
-                    scope.keep()
-                    if running_loras is not None:
-                        running_loras.add(req.lora_id)
+                if outcome.admitted and running_loras is not None:
+                    running_loras.add(req.lora_id)
 
                 if outcome.scan_verdict == AddReqResult.NO_TOKEN:
                     # A cache may free capacity even when this request
@@ -6242,13 +6278,14 @@ class Scheduler(
         if (
             self.is_mixed_chunk
             and not running_batch.is_empty()
-            and not (new_batch.return_logprob or running_batch.return_logprob)
             # mix_with_running cats input_ids but not input_embeds — shapes would mismatch
             and new_batch.input_embeds is None
             # Beam member rows are not supported inside a mixed extend batch.
             and all(r.beam_group is None for r in running_batch.reqs)
+            # Prefill-only (scoring, max_new_tokens=0) rows must stay in an
+            # is_prefill_only batch; mixing would sample them.
+            and not any(r.is_prefill_only for r in new_batch.reqs)
         ):
-            # TODO (lianmin): support return_logprob + mixed chunked prefill
             finishing_reqs = self._reqs_finishing_inflight(running_batch)
             running_batch.filter_batch(reqs_to_exclude=finishing_reqs)
             if finishing_reqs:
