@@ -102,6 +102,22 @@ class BaseGrammarObject:
         for entry in entries:
             entry.grammar.fill_vocab_mask(vocab_mask, entry.row)
 
+    def supports_reusable_vocab_mask(self, device_type: str) -> bool:
+        """Whether this grammar's packed int32 bitmask can reuse a pooled buffer."""
+        return False
+
+    def supports_compact_vocab_mask(self, device_type: str) -> bool:
+        """Whether ``apply_vocab_mask_compact`` supports compact indexed rows on ``device_type``."""
+        return False
+
+    def overwrites_full_vocab_mask_row(self) -> bool:
+        """Whether filling this grammar overwrites every int32 word of its mask row."""
+        return False
+
+    def vocab_mask_width(self, vocab_size: int) -> Optional[int]:
+        """Int32 bitmask column count for ``vocab_size``, or None if not a packed int32 bitmask."""
+        return None
+
     @staticmethod
     def reset_vocab_mask(vocab_mask: torch.Tensor) -> None:
         """Restore a reusable mask to the backend's unconstrained state."""
@@ -113,6 +129,14 @@ class BaseGrammarObject:
 
     @staticmethod
     def apply_vocab_mask(logits: torch.Tensor, vocab_mask: torch.Tensor) -> None:
+        raise NotImplementedError()
+
+    @staticmethod
+    def apply_vocab_mask_compact(
+        logits: torch.Tensor,
+        vocab_mask: torch.Tensor,
+        row_indices: torch.Tensor,
+    ) -> None:
         raise NotImplementedError()
 
     def copy(self) -> "BaseGrammarObject":
@@ -148,13 +172,23 @@ class GrammarMask(NamedTuple):
     """A filled vocab_mask plus the backend that applies it.
 
     The grammar is any one of the batch's -- a handle, not per-request state.
+    When ``row_indices`` is set, ``vocab_mask`` stores compact rows aligned
+    with ``row_indices`` in ``logits`` rather than the full batch.
     """
 
     grammar: BaseGrammarObject
     vocab_mask: torch.Tensor
+    row_indices: Optional[torch.Tensor] = None
 
     def apply(self, logits: torch.Tensor) -> None:
-        self.grammar.apply_vocab_mask(logits=logits, vocab_mask=self.vocab_mask)
+        if self.row_indices is not None:
+            self.grammar.apply_vocab_mask_compact(
+                logits=logits,
+                vocab_mask=self.vocab_mask,
+                row_indices=self.row_indices,
+            )
+        else:
+            self.grammar.apply_vocab_mask(logits=logits, vocab_mask=self.vocab_mask)
 
 
 def _grammar_key_contains_nul(key_type: str, key_string: str) -> bool:

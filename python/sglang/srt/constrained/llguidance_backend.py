@@ -182,6 +182,18 @@ class GuidanceGrammar(BaseGrammarObject):
             return
         BaseGrammarObject.fill_vocab_mask_batched(entries, vocab_mask)
 
+    def supports_reusable_vocab_mask(self, device_type: str) -> bool:
+        return (
+            device_type == "cuda"
+            and type(self).allocate_vocab_mask is GuidanceGrammar.allocate_vocab_mask
+            and type(self).move_vocab_mask is GuidanceGrammar.move_vocab_mask
+            and "allocate_vocab_mask" not in self.__dict__
+            and "move_vocab_mask" not in self.__dict__
+        )
+
+    def vocab_mask_width(self, vocab_size: int) -> int:
+        return (self.llguidance_tokenizer.vocab_size + 31) // 32
+
     @staticmethod
     def reset_vocab_mask(vocab_mask: torch.Tensor) -> None:
         if vocab_mask.dtype != torch.int32:
