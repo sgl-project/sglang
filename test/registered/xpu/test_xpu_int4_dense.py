@@ -364,7 +364,51 @@ class TestXPUFractionalQ4Kernel(CustomTestCase):
                 with self.subTest(M=m, K=k, N=n):
                     self._run(m, k, n, group_size=256)
 
-    def _run(self, m, k, n, group_size):
+    def test_fractional_q4_bias(self):
+        for k, n in ((512, 256), (1536, 384)):
+            with self.subTest(K=k, N=n):
+                self._run(8, k, n, group_size=256, with_bias=True)
+
+    def test_fractional_q4_rejects_float16(self):
+        from sglang.srt.hardware_backend.xpu.quantization.fractional_q4_kernels import (
+            FractionalQ4XPULinearKernel,
+        )
+
+        k, n, group_size = 512, 256, 256
+        ng = k // group_size
+        layer = _make_layer()
+        layer.fractional_q4_dtype = torch.float16
+        layer.register_parameter(
+            "weight_packed",
+            torch.nn.Parameter(
+                torch.zeros(n, k // 2, dtype=torch.uint8, device=DEV),
+                requires_grad=False,
+            ),
+        )
+        layer.register_parameter(
+            "weight_scale",
+            torch.nn.Parameter(
+                torch.ones(n, ng, dtype=torch.float16, device=DEV),
+                requires_grad=False,
+            ),
+        )
+        layer.register_parameter(
+            "weight_offset",
+            torch.nn.Parameter(
+                torch.zeros(n, ng, dtype=torch.float16, device=DEV),
+                requires_grad=False,
+            ),
+        )
+        kernel = FractionalQ4XPULinearKernel(group_size)
+        with self.assertRaisesRegex(ValueError, "bfloat16"):
+            kernel.process_weights_after_loading(layer)
+
+        layer.fractional_q4_dtype = torch.bfloat16
+        kernel.process_weights_after_loading(layer)
+        with self.assertRaisesRegex(ValueError, "bfloat16"):
+            kernel.apply(layer, torch.randn(4, k, dtype=torch.float16, device=DEV))
+
+    def _run(self, m, k, n, group_size, with_bias=False):
         from sglang.srt.hardware_backend.xpu.quantization.fractional_q4_kernels import (
             FractionalQ4XPULinearKernel,
         )
@@ -380,7 +424,10 @@ class TestXPUFractionalQ4Kernel(CustomTestCase):
             * scale.float()[..., None]
         ).view(n, k)
         x = torch.randn(m, k, dtype=torch.bfloat16)
+        bias = torch.randn(n, dtype=torch.bfloat16) if with_bias else None
         ref = x.float() @ w_ref.t()
+        if bias is not None:
+            ref = ref + bias.float()
 
         layer = _make_layer()
         layer.fractional_q4_dtype = torch.bfloat16
@@ -394,7 +441,15 @@ class TestXPUFractionalQ4Kernel(CustomTestCase):
             )
         kernel = FractionalQ4XPULinearKernel(group_size)
         kernel.process_weights_after_loading(layer)
-        out = kernel.apply(layer, x.to(DEV)).float().cpu()
+        out = (
+            kernel.apply(
+                layer,
+                x.to(DEV),
+                bias.to(DEV) if bias is not None else None,
+            )
+            .float()
+            .cpu()
+        )
 
         self.assertEqual(tuple(out.shape), (m, n))
         # bf16 activations and the op's bf16 scales bound the error.

@@ -9,6 +9,7 @@ import torch
 
 from sglang.srt.hardware_backend.xpu.quantization.int4pack_utils import (
     SUPPORTED_GROUP_SIZES,
+    xpu_int4pack_mm,
 )
 from sglang.srt.layers.quantization.fractional_q4 import FractionalQ4Weight
 from sglang.srt.layers.quantization.utils import replace_parameter
@@ -22,10 +23,10 @@ _INNER_K_TILES = 8
 class FractionalQ4XPULinearKernel:
     """W4A16 against the integer-zero-point part, plus the fractional residual.
 
-    The XPU op reads its scales as bf16 whatever their dtype, so the fp16
-    checkpoint scales are rounded to bf16 here. The residual GEMM runs in the
-    activation dtype: its error is the same as an fp32 round trip (the output
-    is rounded to that dtype either way) and it saves two casts per linear.
+    Supports ``bfloat16`` activations only: scales are packed as ``bfloat16`` to
+    match the XPU int4pack op, and the residual GEMM runs directly in
+    ``bfloat16`` (same error as an fp32 round trip while saving two casts per
+    linear).
     """
 
     def __init__(self, group_size: int):
@@ -37,6 +38,11 @@ class FractionalQ4XPULinearKernel:
         self.group_size = group_size
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if layer.fractional_q4_dtype != torch.bfloat16:
+            raise ValueError(
+                "fractional_q4 on XPU supports bfloat16 activations only, "
+                f"got {layer.fractional_q4_dtype}."
+            )
         weight = FractionalQ4Weight.from_packed(
             layer.weight_packed.data,
             layer.weight_scale.data,
@@ -62,6 +68,7 @@ class FractionalQ4XPULinearKernel:
                 requires_grad=False,
             ),
         )
+        layer.xpu_out_features = weight.codes.shape[0]
 
     def apply(
         self,
@@ -69,16 +76,20 @@ class FractionalQ4XPULinearKernel:
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        out = torch.ops.aten._weight_int4pack_mm_with_scales_and_zeros(
-            x.contiguous(),
-            layer.weight_packed,
-            self.group_size,
-            layer.weight_scale,
-            layer.weight_zero_point,
+        if x.dtype != torch.bfloat16:
+            raise ValueError(
+                "fractional_q4 on XPU supports bfloat16 activations only, "
+                f"got {x.dtype}."
+            )
+        out = xpu_int4pack_mm(
+            x=x,
+            qweight_packed=layer.weight_packed,
+            group_size=self.group_size,
+            scales=layer.weight_scale,
+            zero_points=layer.weight_zero_point,
+            out_features=layer.xpu_out_features,
+            bias=bias,
         )
         m, k = x.shape
         group_sums = x.reshape(m, k // self.group_size, self.group_size).sum(dim=-1)
-        out = torch.addmm(out, group_sums, layer.residual_scale_t)
-        if bias is not None:
-            out = out + bias
-        return out
+        return torch.addmm(out, group_sums, layer.residual_scale_t)

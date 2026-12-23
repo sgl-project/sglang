@@ -122,7 +122,7 @@ class FractionalQ4Config(QuantizationConfig):
 
     @classmethod
     def get_supported_act_dtypes(cls) -> List[torch.dtype]:
-        return [torch.bfloat16, torch.float16]
+        return [torch.bfloat16] if is_xpu() else [torch.bfloat16, torch.float16]
 
     @classmethod
     def get_min_capability(cls) -> int:

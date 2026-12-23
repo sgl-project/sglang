@@ -12,6 +12,7 @@ from transformers import Qwen3Config
 
 from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.arg_groups.speculative_hook import (
+    _handle_dflash,
     _resolve_dflash_draft_attention_backend,
 )
 from sglang.srt.layers.attention.intel_amx_backend import IntelAMXAttnBackend
@@ -72,7 +73,9 @@ def _packed_parts(n: int, k: int, seed: int):
 
 
 class TestDFlashCpuArgs(CustomTestCase):
-    def _resolve(self, *, target_backend, has_amx: bool = True):
+    def _resolve(
+        self, *, target_backend, has_amx: bool = True, is_cpu_platform: bool = True
+    ):
         args = ServerArgs(
             model_path="dummy",
             device="cpu",
@@ -91,6 +94,7 @@ class TestDFlashCpuArgs(CustomTestCase):
                     is_xpu=False, is_hip=False, is_gfx95=False, is_sm100=False
                 ),
             ),
+            mock.patch(f"{HOOK_MODULE}.is_cpu", return_value=is_cpu_platform),
             mock.patch(f"{HOOK_MODULE}.cpu_has_amx_support", return_value=has_amx),
             mock.patch(
                 f"{HOOK_MODULE}.attention_backends_of",
@@ -101,6 +105,53 @@ class TestDFlashCpuArgs(CustomTestCase):
             _resolve_dflash_draft_attention_backend(args)
         return resolution_result(args, "speculative_draft_attention_backend")
 
+    def test_handle_dflash_cpu_aligned_on_is_cpu(self):
+        """--device cpu requires is_cpu() (SGLANG_USE_CPU_ENGINE=1) in _handle_dflash."""
+        platform = mock.Mock(spec=SRTPlatform)
+        platform.is_out_of_tree.return_value = False
+        config = SimpleNamespace(num_hidden_layers=1, dflash_config={})
+        args = ServerArgs(
+            model_path="dummy",
+            device="cpu",
+            speculative_algorithm="DFLASH",
+            speculative_draft_model_path="draft",
+            speculative_num_draft_tokens=16,
+        )
+        with (
+            mock.patch(f"{HOOK_MODULE}.current_platform", platform),
+            mock.patch(
+                f"{HOOK_MODULE}.get_platform",
+                return_value=SimpleNamespace(
+                    is_xpu=False, is_hip=False, is_gfx95=False, is_sm100=False
+                ),
+            ),
+            mock.patch(f"{HOOK_MODULE}.is_cpu", return_value=True),
+            mock.patch(f"{HOOK_MODULE}.cpu_has_amx_support", return_value=True),
+            mock.patch(
+                f"{HOOK_MODULE}.attention_backends_of", return_value=(None, None)
+            ),
+            mock.patch("sglang.srt.hf_transformers.get_config", return_value=config),
+        ):
+            _handle_dflash(args)
+        self.assertEqual(resolution_result(args, "speculative_num_steps"), 1)
+        self.assertEqual(
+            resolution_result(args, "speculative_draft_attention_backend"), "intel_amx"
+        )
+
+        args_no_cpu_engine = ServerArgs(
+            model_path="dummy",
+            device="cpu",
+            speculative_algorithm="DFLASH",
+            speculative_draft_model_path="draft",
+            speculative_num_draft_tokens=16,
+        )
+        with (
+            mock.patch(f"{HOOK_MODULE}.current_platform", platform),
+            mock.patch(f"{HOOK_MODULE}.is_cpu", return_value=False),
+        ):
+            with self.assertRaisesRegex(ValueError, "DFLASH.*not supported"):
+                _handle_dflash(args_no_cpu_engine)
+
     def test_cpu_draft_runs_on_intel_amx(self):
         """The draft must not fall back to a CUDA-only backend on --device cpu."""
         for target_backend in ("intel_amx", None, "torch_native"):
@@ -109,6 +160,13 @@ class TestDFlashCpuArgs(CustomTestCase):
                     self._resolve(target_backend=target_backend, has_amx=True),
                     "intel_amx",
                 )
+
+    def test_cpu_draft_requires_is_cpu_for_intel_amx_fallback(self):
+        """Without is_cpu(), fallback matches draft_worker_common and skips intel_amx."""
+        self.assertEqual(
+            self._resolve(target_backend=None, has_amx=True, is_cpu_platform=False),
+            "flashinfer",
+        )
 
     def test_cpu_draft_requires_amx_support(self):
         """Without AMX support, CPU must not select intel_amx."""

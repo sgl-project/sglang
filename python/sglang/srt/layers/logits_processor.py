@@ -2390,8 +2390,9 @@ def should_apply_lm_head_quant_method(lm_head, quant_method) -> bool:
 
     method_name = type(quant_method).__name__
     if method_name == "FractionalQ4LinearMethod":
-        # Packed head without a dense `weight`; its logits always come from apply().
-        return True
+        # Packed head without a dense `weight`; guard against stale quant
+        # methods by requiring the packed fractional_q4 runtime attrs.
+        return _has_lm_head_runtime_attrs(lm_head, ("weight_packed", "weight_scale"))
     if not hasattr(lm_head, "weight") or method_name in _UNQUANTIZED_LM_HEAD_METHODS:
         return False
 

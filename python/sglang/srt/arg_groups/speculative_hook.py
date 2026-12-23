@@ -28,7 +28,7 @@ from sglang.srt.configs.ernie55 import ERNIE5_5_MOE_ARCH
 from sglang.srt.environ import envs
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
-from sglang.srt.utils import cpu_has_amx_support
+from sglang.srt.utils import cpu_has_amx_support, is_cpu
 
 if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
@@ -362,10 +362,10 @@ def _handle_dflash(server_args: ServerArgs) -> None:
     if current_platform.is_out_of_tree():
         is_supported = current_platform.supports_speculative_algorithm(algorithm)
     else:
-        is_supported = cfg.device.startswith("cuda") or cfg.device in (
-            "npu",
-            "xpu",
-            "cpu",
+        is_supported = (
+            cfg.device.startswith("cuda")
+            or cfg.device in ("npu", "xpu")
+            or (cfg.device == "cpu" and is_cpu())
         )
     if not is_supported:
         raise ValueError(
@@ -1269,7 +1269,7 @@ def _resolve_dflash_draft_attention_backend(server_args: ServerArgs) -> None:
                     "get_default_speculative_draft_attention_backend()."
                 )
             return fallback_backend
-        if cfg.device == "cpu":
+        if is_cpu():
             if cpu_has_amx_support():
                 return "intel_amx"
             raise ValueError(
