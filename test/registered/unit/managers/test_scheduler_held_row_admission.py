@@ -93,7 +93,8 @@ class _Adder(PrefillAdder):
     def committed_chunk_probe(self, chunked_req):
         return lambda req: True
 
-    def add_one_req(self, req, has_chunked_req, truncation_align_size):
+    def add_one_req(self, req, has_chunked_req, truncation_align_size, *, match):
+        match.keep()
         self._admit(req)
         return PrefillOutcome(admitted=True, scan_verdict=AddReqResult.CONTINUE)
 
@@ -111,10 +112,11 @@ class _SharingAdder(_Adder):
         self._admit(req)
         return req
 
-    def add_one_req(self, req, has_chunked_req, truncation_align_size):
+    def add_one_req(self, req, has_chunked_req, truncation_align_size, *, match):
         if len(req.origin_input_ids) > self.rem_chunk_tokens:
             return PrefillOutcome(admitted=False, scan_verdict=AddReqResult.OTHER)
         self.rem_chunk_tokens -= len(req.origin_input_ids)
+        match.keep()
         self._admit(req)
         return PrefillOutcome(admitted=True, scan_verdict=AddReqResult.CONTINUE)
 
