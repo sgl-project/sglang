@@ -30,6 +30,7 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
+from sglang.srt.arg_groups.fields.disagg import DEFERRED_DECODE_ALLOCATION_POLICIES
 from sglang.srt.configs.model_config import get_dsa_mtp_topk_width, is_deepseek_dsa
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
@@ -67,6 +68,12 @@ logger = logging.getLogger(__name__)
 #########################
 # Constants & Enums
 #########################
+
+
+def defers_decode_allocation(policy: Optional[str] = None) -> bool:
+    if policy is None:
+        policy = get_disagg().disaggregation_decode_allocation_policy
+    return policy in DEFERRED_DECODE_ALLOCATION_POLICIES
 
 
 def pp_sync_polls(
@@ -831,7 +838,7 @@ def metadata_buffer_device(custom_mem_pool=None) -> str:
     if custom_mem_pool:
         # TODO(shangming): Fix me (use 'cuda') when nvlink_transport of Mooncake is bug-free
         return "cpu"
-    if envs.SGLANG_MOONCAKE_CUSTOM_MEM_POOL.get() == "INTRA_NODE_NVLINK":
+    if envs.SGLANG_CUSTOM_MEM_POOL.get() == "INTRA_NODE_NVLINK":
         return "cuda"
     return "cpu"
 
