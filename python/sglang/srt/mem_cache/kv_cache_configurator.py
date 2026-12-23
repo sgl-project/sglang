@@ -127,6 +127,7 @@ from sglang.srt.runtime_context import (
     get_platform,
     get_schedule,
     get_spec,
+    is_pure_pd_decode,
     mamba_cache_chunk_size,
     max_speculative_num_draft_tokens,
     pre_capture_activation_reserve_mb,
@@ -316,7 +317,7 @@ def mm_runtime_reservation_gb(
     the KV budget so it doesn't have to fit in the runtime slack."""
     if not is_multimodal:
         return 0.0
-    reserved_mb = envs.SGLANG_VLM_CACHE_SIZE_MB.get()
+    reserved_mb = 0 if is_pure_pd_decode() else envs.SGLANG_VLM_CACHE_SIZE_MB.get()
     if mm_feature_transport in ("cuda_ipc", "cuda_vmm"):
         reserved_mb += envs.SGLANG_MM_FEATURE_CACHE_MB.get()
     if reserved_mb > 0:
@@ -519,6 +520,9 @@ class KVCacheConfigurator:
     modelslim_cache_layout: Optional[Any] = field(init=False, default=None)
     _unified_plan: Any = field(init=False, default=None)
     _unified_sized: Any = field(init=False, default=None)
+    # The mamba state pool is a VA reservation backed after capture, its slot
+    # count split from the post-capture budget with the KV pool's.
+    post_capture_mamba_active: bool = field(init=False, default=False)
 
     @property
     def use_combined_kv_buffer(self) -> bool:
@@ -2016,6 +2020,7 @@ class KVCacheConfigurator:
             ),
             allocate_intermediate_ssm=self.allocate_intermediate_ssm,
             max_verify_batch_size=max_verify_batch_size(max_num_reqs),
+            mamba_post_capture=self.post_capture_mamba_active,
         )
         return req_to_token_pool
 
@@ -2079,6 +2084,8 @@ class KVCacheConfigurator:
                 host_only_mamba_checkpoint() and self.hybrid_kda_config is not None
             ),
             allocate_intermediate_ssm=self.allocate_intermediate_ssm,
+            mamba_post_capture=self.post_capture_mamba_active,
+            mamba_min_slots=self._post_capture_mamba_min_slots(max_num_reqs),
         )
         return req_to_token_pool
 
@@ -2527,7 +2534,9 @@ class KVCacheConfigurator:
             unified_fp8=unified_fp8,
             kv_source_layers=kv_source_layers,
             full_size=full_max_total_num_tokens,
-            **({"is_draft_worker": self.is_draft_worker} if not _is_npu else {}),
+            # Register swa_valid_from as PD request-row state on every platform;
+            # a PD decode (barred from the encoder window) misses its peer's mark.
+            is_draft_worker=self.is_draft_worker,
             **kv_layout_kwargs,
             **layer_shard_kwargs,
         )
@@ -3358,6 +3367,8 @@ class KVCacheConfigurator:
         elif qsa_profile is None:
             pool_class = HybridLinearKVPool
             extra_args["use_mla"] = self.use_mla_backend
+            if not self.use_mla_backend:
+                extra_args["v_head_dim"] = self.model_config.v_head_dim
         else:
             pool_class = QSATokenToKVPool
             extra_args.update(
@@ -3398,7 +3409,12 @@ class KVCacheConfigurator:
         return token_to_kv_pool
 
     def _dflash_draft_kv_ring_bytes(self) -> int:
-        if self.is_draft_worker or not get_spec().speculative_dflash_draft_kv_ring:
+        # Only the last PP stage builds the draft.
+        if (
+            self.is_draft_worker
+            or not get_spec().speculative_dflash_draft_kv_ring
+            or (self.pp_size > 1 and not self.pp_group.is_last_rank)
+        ):
             return 0
         from sglang.srt.speculative.dflash_draft_ring import (
             draft_kv_ring_pool_rows_from_config,
@@ -3490,6 +3506,11 @@ class KVCacheConfigurator:
                     NPUDSATokenToKVPool,
                 )
 
+                # Both peers need the same KV layout even when Prefill uses DCP=1.
+                if not self.is_draft_worker and is_kimi_k31(
+                    self.model_config.hf_config
+                ):
+                    return partial(NPUDSATokenToKVPool, enable_index_k_sharding=True)
                 return NPUDSATokenToKVPool
             return dsa_pool_class
         if _is_npu:
@@ -3585,7 +3606,13 @@ class KVCacheConfigurator:
                 or is_compressed_kv_model
                 or self.hybrid_gdn_config is not None
             ):
-                if self.is_hybrid_swa:
+                # Encoder replay uses request-window SWA storage. A zero-size SWA
+                # allocator would report no capacity and block every prefill.
+                effective_hybrid_swa = self.is_hybrid_swa and not (
+                    isinstance(token_to_kv_pool, DeepSeekV4TokenToKVPool)
+                    and not token_to_kv_pool.needs_paged_swa_allocator
+                )
+                if effective_hybrid_swa:
                     # DSV4 on NPU: SWA allocator subclass that also drives the
                     # c4/c128 allocators, producing a DSV4OutCacheLoc per alloc.
                     # V4.1 (compress_ratios 1/2) is excluded: its compressed
@@ -3778,6 +3805,13 @@ class KVCacheConfigurator:
         # sized orders of magnitude too small while GPU memory sits idle.
         gc.collect()
         solo_join = get_exec().moe.is_ep_offset_joiner  # No WORLD peers to poll.
+        if _is_npu and not (self.is_draft_worker or solo_join):
+            from sglang.srt.hardware_backend.npu.moe.mega_moe import (
+                prepare_arch35_workspace,
+            )
+
+            # A resident provider buffer is included in the free-memory probe.
+            prepare_arch35_workspace(self.model, self.device)
         available_gpu_memory = get_available_gpu_memory(
             self.device,
             self.gpu_id,
@@ -3830,10 +3864,12 @@ class KVCacheConfigurator:
             and request_slots is not None
             and prefill_max_requests <= request_slots
         )
+        self.post_capture_mamba_active = self._mamba_sized_after_capture()
         mamba_slack_raise_gb = 0.0
         if (
             self.mambaish_config is not None
             and self.post_capture_kv_active
+            and not self.post_capture_mamba_active
             and not capped_full_prefill_role
         ):
             # Mamba state is a fixed pre-capture allocation, so it can't ride the ~0 post-capture slack.
@@ -3885,6 +3921,36 @@ class KVCacheConfigurator:
 
         return int(rest_memory * (1 << 30))  # return in bytes
 
+    def _mamba_sized_after_capture(self) -> bool:
+        """Whether the mamba state pool is sized after capture together with the
+        KV pool: under post-capture KV sizing, when no explicit or request-derived
+        slot count fixes it before capture."""
+        return (
+            self.mambaish_config is not None
+            and self.post_capture_kv_active
+            and not self.is_draft_worker
+            and not get_memory().enable_unified_memory
+            and get_schedule().max_mamba_cache_size is None
+            and not (
+                (
+                    get_memory().disable_radix_cache
+                    or get_exec().mamba.decode_state_free_radix
+                )
+                and get_schedule().max_running_requests is not None
+            )
+        )
+
+    def _post_capture_mamba_min_slots(self, max_num_reqs: int) -> int:
+        """The fewest state slots post-capture sizing may give the pool: those of
+        an explicit --max-running-requests, else one request's. A derived request
+        limit is capped by the slots the split leaves, as before capture."""
+        requests = (
+            max(1, max_num_reqs)
+            if get_schedule()._max_running_requests_explicitly_set
+            else 1
+        )
+        return requests * self._calculate_mamba_ratio()
+
     def _calculate_mamba_ratio(self) -> int:
         if get_memory().disable_radix_cache or get_exec().mamba.decode_state_free_radix:
             return 1
@@ -3907,10 +3973,6 @@ class KVCacheConfigurator:
 
         additional_ratio = 0
         if get_exec().mamba.enable_mamba_extra_buffer:
-            if not get_schedule().launches_before_result:
-                assert not get_exec().mamba.enable_mamba_extra_buffer_lazy, (
-                    "Lazy extra buffer requires overlap schedule (--disable-overlap-schedule is incompatible)"
-                )
             additional_ratio = get_mamba_tracking_slots(
                 extra_buffer=True,
                 overlap=get_schedule().launches_before_result,
@@ -4519,6 +4581,34 @@ class KVCacheConfigurator:
                     pp_layer_scale,
                 )
                 total_rest_memory = total_rest_memory - (intermediate_size / (1 << 30))
+        elif self.post_capture_mamba_active:
+            # Sized with the KV pool after capture (kv_pool_runtime): reserve VA
+            # for as many slots as the whole budget could hold and back none now.
+            per_slot = stage_per_req + extra_per_slot
+            reserved_slots = max(
+                1,
+                int((total_rest_memory * (1 << 30) - fixed_state_bytes) // per_slot)
+                - 1,
+            )
+            get_context().override(
+                "mamba_pool.post_capture_reservation",
+                max_mamba_cache_size=reserved_slots,
+            )
+            if reserves_spec_state:
+                max_reqs = max(
+                    1, get_schedule().max_running_requests // self.attn_dp_size
+                )
+                intermediate_size = self._spec_intermediate_bytes(
+                    max_reqs + spec_pre_alloc_rows + 1, stage_per_req, pp_layer_scale
+                )
+                total_rest_memory = total_rest_memory - (intermediate_size / (1 << 30))
+            logger.info(
+                "Post-capture state sizing: mamba state pool reserves %d slots "
+                "(%.2f MB each); the slot count is set after capture",
+                reserved_slots,
+                per_slot / (1 << 20),
+            )
+            return total_rest_memory - fixed_state_bytes / (1 << 30)
         else:
             # Use ratio-based calculation to auto-fit available memory
             assert stage_per_req > 0

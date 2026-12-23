@@ -136,6 +136,12 @@ def _make_validation_server_args(enable_cfg_parallel: bool) -> MagicMock:
     return sa
 
 
+def _server_warmup(server_args, resolutions, **kwargs):
+    return build_warmup_reqs(
+        server_args, warmup_resolutions=resolutions, **kwargs, server_based_warmup=True
+    )
+
+
 class TestWarmupReqCfgParallel(unittest.TestCase):
     """Warmup request construction and req-based warmup guards."""
 
@@ -155,11 +161,7 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
             "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
             return_value=defaults,
         ):
-            requests = build_warmup_reqs(
-                server_args,
-                warmup_resolutions=["2048x2048"],
-                server_based_warmup=True,
-            )
+            requests = _server_warmup(server_args, ["2048x2048"])
         self.assertEqual(len(requests), 1)
         self.assertEqual(requests[0].prompt, defaults.prompt)
         self.assertEqual(requests[0].image_path, defaults.image_path)
@@ -217,11 +219,7 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
             "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
             return_value=sampling_defaults,
         ):
-            req = build_warmup_reqs(
-                server_args,
-                warmup_resolutions=["512x512"],
-                server_based_warmup=True,
-            )[0]
+            req = _server_warmup(server_args, ["512x512"])[0]
         self.assertIs(req.do_classifier_free_guidance, True)
         self.assertEqual(req.negative_prompt, sampling_defaults.negative_prompt)
 
@@ -231,11 +229,7 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
             "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
             return_value=SamplingParams(negative_prompt=None),
         ):
-            req = build_warmup_reqs(
-                server_args,
-                warmup_resolutions=["512x512"],
-                server_based_warmup=True,
-            )[0]
+            req = _server_warmup(server_args, ["512x512"])[0]
         self.assertIs(req.do_classifier_free_guidance, True)
         self.assertEqual(req.negative_prompt, DEFAULT_PLACEHOLDER_PROMPT)
 
@@ -250,11 +244,7 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
             "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
             return_value=SamplingParams(),
         ):
-            req = build_warmup_reqs(
-                server_args,
-                warmup_resolutions=["512x512"],
-                server_based_warmup=True,
-            )[0]
+            req = _server_warmup(server_args, ["512x512"])[0]
         self.assertIs(req.do_classifier_free_guidance, False)
         self.assertNotEqual(req.negative_prompt, DEFAULT_PLACEHOLDER_PROMPT)
 
@@ -264,11 +254,7 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
             "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
             return_value=SamplingParams(num_inference_steps=9),
         ):
-            req = build_warmup_reqs(
-                server_args,
-                warmup_resolutions=["512x512"],
-                server_based_warmup=True,
-            )[0]
+            req = _server_warmup(server_args, ["512x512"])[0]
         self.assertEqual(req.num_inference_steps, 2)
 
     def test_torch_compile_respects_explicit_server_warmup_steps(self):
@@ -281,11 +267,7 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
             "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
             return_value=SamplingParams(num_inference_steps=9),
         ):
-            req = build_warmup_reqs(
-                server_args,
-                warmup_resolutions=["512x512"],
-                server_based_warmup=True,
-            )[0]
+            req = _server_warmup(server_args, ["512x512"])[0]
         self.assertIn("(512x512, 1/9 steps)", format_warmup_req(req))
 
     def test_torch_compile_server_warmup_repeats_each_bucket(self):
@@ -295,11 +277,7 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
             "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
             return_value=SamplingParams(num_inference_steps=9),
         ):
-            reqs = build_warmup_reqs(
-                server_args,
-                warmup_resolutions=["512x512", "1024x1024"],
-                server_based_warmup=True,
-            )
+            reqs = _server_warmup(server_args, ["512x512", "1024x1024"])
         self.assertEqual(len(reqs), 4)
         self.assertEqual(
             [(req.width, req.height) for req in reqs],
@@ -421,12 +399,7 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
             "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
             return_value=sampling_defaults,
         ):
-            reqs = build_warmup_reqs(
-                server_args,
-                warmup_resolutions=None,
-                return_warmup_result=True,
-                server_based_warmup=True,
-            )
+            reqs = _server_warmup(server_args, None, return_warmup_result=True)
 
         self.assertEqual(len(reqs), 1)
         req = reqs[0]
@@ -476,11 +449,7 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
                 return_value=None,
             ),
         ):
-            reqs = build_warmup_reqs(
-                server_args,
-                warmup_resolutions=None,
-                server_based_warmup=True,
-            )
+            reqs = _server_warmup(server_args, None)
 
         # the bounded warmup runs first so the worker can size the probe, and
         # once more after it so serving starts from a serving-shaped pool
@@ -517,11 +486,7 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
             "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
             return_value=sampling_defaults,
         ):
-            reqs = build_warmup_reqs(
-                server_args,
-                warmup_resolutions=None,
-                server_based_warmup=True,
-            )
+            reqs = _server_warmup(server_args, None)
 
         req = reqs[0]
         self.assertEqual(req.width, 640)
@@ -547,12 +512,7 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
             "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
             return_value=sampling_defaults,
         ):
-            reqs = build_warmup_reqs(
-                server_args,
-                warmup_resolutions=["832x480"],
-                return_warmup_result=True,
-                server_based_warmup=True,
-            )
+            reqs = _server_warmup(server_args, ["832x480"], return_warmup_result=True)
 
         req = reqs[0]
         self.assertEqual((req.width, req.height), (832, 480))
@@ -583,11 +543,7 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
             "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
             return_value=sampling_defaults,
         ):
-            reqs = build_warmup_reqs(
-                server_args,
-                warmup_resolutions=None,
-                server_based_warmup=True,
-            )
+            reqs = _server_warmup(server_args, None)
 
         self.assertEqual((reqs[0].width, reqs[0].height), (1024, 1024))
 
@@ -608,11 +564,7 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
             "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
             return_value=sampling_defaults,
         ):
-            reqs = build_warmup_reqs(
-                server_args,
-                warmup_resolutions=None,
-                server_based_warmup=True,
-            )
+            reqs = _server_warmup(server_args, None)
 
         self.assertEqual((reqs[0].width, reqs[0].height), (1024, 1024))
 
@@ -632,11 +584,7 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
             "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
             return_value=sampling_defaults,
         ):
-            reqs = build_warmup_reqs(
-                server_args,
-                warmup_resolutions=None,
-                server_based_warmup=True,
-            )
+            reqs = _server_warmup(server_args, None)
 
         self.assertEqual((reqs[0].width, reqs[0].height), (1024, 1024))
 
@@ -660,11 +608,7 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
             "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
             return_value=sampling_defaults,
         ):
-            reqs = build_warmup_reqs(
-                server_args,
-                warmup_resolutions=None,
-                server_based_warmup=True,
-            )
+            reqs = _server_warmup(server_args, None)
 
         self.assertEqual(reqs[0].num_inference_steps, 2)
         self.assertEqual(reqs[0].num_frames, 17)
@@ -750,11 +694,8 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
         with patch.object(
             SamplingParams, "from_pretrained", return_value=SanaWMSamplingParams()
         ):
-            reqs = build_warmup_reqs(
-                server_args,
-                warmup_resolutions=[resolution],
-                warmup_input_path="synthetic-warmup.png",
-                server_based_warmup=True,
+            reqs = _server_warmup(
+                server_args, [resolution], warmup_input_path="synthetic-warmup.png"
             )
         self.assertEqual(resolution, case.sampling_params.output_size)
         self.assertEqual(len(reqs), 1)
@@ -873,11 +814,8 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
         with patch.object(
             SamplingParams, "from_pretrained", return_value=LTX25SamplingParams()
         ):
-            reqs = build_warmup_reqs(
-                server_args,
-                warmup_resolutions=[resolution],
-                warmup_input_path="synthetic-warmup.png",
-                server_based_warmup=True,
+            reqs = _server_warmup(
+                server_args, [resolution], warmup_input_path="synthetic-warmup.png"
             )
 
         self.assertEqual(len(reqs), 1)
@@ -918,11 +856,7 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
             "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
             return_value=sampling_defaults,
         ):
-            reqs = build_warmup_reqs(
-                server_args,
-                warmup_resolutions=None,
-                server_based_warmup=True,
-            )
+            reqs = _server_warmup(server_args, None)
 
         self.assertEqual((reqs[0].width, reqs[0].height), (832, 480))
         self.assertEqual(reqs[0].num_frames, 17)
@@ -1009,11 +943,7 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
             "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
             return_value=sampling_defaults,
         ):
-            reqs = build_warmup_reqs(
-                server_args,
-                warmup_resolutions=None,
-                server_based_warmup=True,
-            )
+            reqs = _server_warmup(server_args, None)
 
         self.assertEqual((reqs[0].width, reqs[0].height), (832, 448))
         self.assertEqual(reqs[0].width % 64, 0)
@@ -1112,11 +1042,7 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
             "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
             return_value=SamplingParams(),
         ):
-            reqs = build_warmup_reqs(
-                server_args,
-                warmup_resolutions=None,
-                server_based_warmup=True,
-            )
+            reqs = _server_warmup(server_args, None)
 
         req = reqs[0]
         self.assertEqual(
@@ -1185,11 +1111,7 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
                 "sglang.multimodal_gen.runtime.warmup.request_builder._resolve_default_warmup_resolution"
             ) as resolve_resolution,
         ):
-            reqs = build_warmup_reqs(
-                server_args,
-                warmup_resolutions=None,
-                server_based_warmup=True,
-            )
+            reqs = _server_warmup(server_args, None)
 
         self.assertEqual(reqs, [])
         get_defaults.assert_not_called()
@@ -1234,11 +1156,8 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
                 return_value=False,
             ),
         ):
-            reqs = build_warmup_reqs(
-                server_args,
-                warmup_resolutions=None,
-                warmup_input_path="/tmp/warmup.png",
-                server_based_warmup=True,
+            reqs = _server_warmup(
+                server_args, None, warmup_input_path="/tmp/warmup.png"
             )
             self.assertTrue(should_run_synthetic_server_warmup(server_args))
 
@@ -1274,22 +1193,16 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
                 return_value=False,
             ),
         ):
-            reqs = build_warmup_reqs(
+            reqs = _server_warmup(
                 server_args,
-                warmup_resolutions=None,
+                None,
                 warmup_input_path="/tmp/warmup.png",
                 warmup_audio_path="/tmp/warmup_audio.wav",
-                server_based_warmup=True,
             )
             self.assertTrue(should_run_synthetic_server_warmup(server_args))
             self.assertTrue(should_include_warmup_audio(server_args))
             with self.assertRaisesRegex(RuntimeError, "Warmup audio path"):
-                build_warmup_reqs(
-                    server_args,
-                    warmup_resolutions=None,
-                    warmup_input_path="/tmp/warmup.png",
-                    server_based_warmup=True,
-                )
+                _server_warmup(server_args, None, warmup_input_path="/tmp/warmup.png")
 
         self.assertEqual(len(reqs), 1)
         self.assertEqual(reqs[0].image_path, ["/tmp/warmup.png"])
@@ -1320,12 +1233,11 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
                     f"{builder}.get_model_sampling_defaults",
                     return_value=sampling_defaults,
                 ):
-                    reqs = build_warmup_reqs(
+                    reqs = _server_warmup(
                         server_args,
-                        warmup_resolutions=None,
+                        None,
                         warmup_input_path="/tmp/warmup.png",
                         warmup_audio_path="/tmp/warmup_audio.wav",
-                        server_based_warmup=True,
                     )
                 self.assertTrue(reqs)
                 for req in reqs:
@@ -1342,11 +1254,8 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
             "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
             return_value=SamplingParams(width=512, height=512),
         ):
-            reqs = build_warmup_reqs(
-                server_args,
-                warmup_resolutions=None,
-                warmup_input_path="/tmp/warmup.png",
-                server_based_warmup=True,
+            reqs = _server_warmup(
+                server_args, None, warmup_input_path="/tmp/warmup.png"
             )
 
         self.assertEqual(reqs[0].image_path, ["/tmp/warmup.png"])
@@ -1366,11 +1275,8 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
                 image_path=["first.png", "second.png"],
             ),
         ):
-            reqs = build_warmup_reqs(
-                server_args,
-                warmup_resolutions=None,
-                warmup_input_path="/tmp/warmup.png",
-                server_based_warmup=True,
+            reqs = _server_warmup(
+                server_args, None, warmup_input_path="/tmp/warmup.png"
             )
 
         self.assertEqual(
@@ -1397,11 +1303,7 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
                 num_inference_steps=16,
             ),
         ):
-            req = build_warmup_reqs(
-                server_args,
-                warmup_resolutions=["512x512"],
-                server_based_warmup=True,
-            )[0]
+            req = _server_warmup(server_args, ["512x512"])[0]
 
         self.assertEqual(req.image_path, references)
         self.assertEqual(req.flux3_mode, "i2i")
@@ -1418,11 +1320,8 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
             "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
             return_value=SamplingParams(width=512, height=512),
         ):
-            reqs = build_warmup_reqs(
-                server_args,
-                warmup_resolutions=None,
-                warmup_input_path="/tmp/warmup.png",
-                server_based_warmup=True,
+            reqs = _server_warmup(
+                server_args, None, warmup_input_path="/tmp/warmup.png"
             )
 
         self.assertEqual(reqs[0].image_path, ["/tmp/warmup.png"])
@@ -1439,11 +1338,8 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
             "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
             return_value=SamplingParams(width=512, height=512),
         ):
-            reqs = build_warmup_reqs(
-                server_args,
-                warmup_resolutions=None,
-                warmup_input_path="/tmp/warmup.png",
-                server_based_warmup=True,
+            reqs = _server_warmup(
+                server_args, None, warmup_input_path="/tmp/warmup.png"
             )
 
         self.assertEqual(reqs[0].image_path, ["/tmp/warmup.png"])

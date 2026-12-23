@@ -49,13 +49,7 @@ from sglang.multimodal_gen.runtime.ipc_array import (
     spill_large_arrays_to_file_refs,
 )
 from sglang.multimodal_gen.runtime.managers.cpu_worker import CPUWorker
-from sglang.multimodal_gen.runtime.managers.dynamic_batch_admission import (
-    BatchAdmissionController,
-)
 from sglang.multimodal_gen.runtime.managers.gpu_worker import GPUWorker
-from sglang.multimodal_gen.runtime.managers.pi05_segment_scheduler import (
-    Pi05SegmentSchedulerMixin,
-)
 from sglang.multimodal_gen.runtime.managers.progress_reporter import (
     get_progress_reporter,
     init_progress_reporter,
@@ -64,8 +58,16 @@ from sglang.multimodal_gen.runtime.managers.request_cancel import (
     init_request_cancel,
     poll_cancellations,
 )
-from sglang.multimodal_gen.runtime.managers.request_gc import request_gc
-from sglang.multimodal_gen.runtime.managers.request_watchdog import (
+from sglang.multimodal_gen.runtime.managers.scheduler_components.dynamic_batch_admission import (
+    BatchAdmissionController,
+)
+from sglang.multimodal_gen.runtime.managers.scheduler_components.pi05_segment_scheduler import (
+    Pi05SegmentSchedulerMixin,
+)
+from sglang.multimodal_gen.runtime.managers.scheduler_components.request_gc import (
+    request_gc,
+)
+from sglang.multimodal_gen.runtime.managers.scheduler_components.request_watchdog import (
     init_execution_reporter,
     install_stack_dump_handler,
 )
@@ -1262,14 +1264,18 @@ class Scheduler(
         output_items = self._count_first_dim(output_batch.output)
         output_path_items = self._count_first_dim(output_batch.output_file_paths)
 
-        if output_items is None and output_path_items is None:
-            if not self.worker.is_output_rank:
-                # Only the output rank materializes client-visible payloads for
-                # file-path/raw-frame transports (`output` is cleared on every
-                # rank and only the output rank fills the transport fields).
-                # Non-output ranks deliver nothing per request; that is a valid
-                # split and must not fall into the error path below.
-                return [OutputBatch() for _ in reqs]
+        # Non-output ranks neither keep tensor outputs nor save files, so an
+        # empty result is expected there; only metadata needs to be split.
+        is_empty_non_output_rank = (
+            output_batch.output is None
+            and output_batch.output_file_paths is None
+            and not self.worker.is_output_rank
+        )
+        if (
+            output_items is None
+            and output_path_items is None
+            and not is_empty_non_output_rank
+        ):
             logger.warning(
                 "Batched output has neither tensor outputs nor output_file_paths; cannot split safely."
             )

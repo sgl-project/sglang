@@ -68,9 +68,7 @@ from sglang.srt.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
     get_embedding_tp_kwargs,
 )
-from sglang.srt.managers.mm_utils import (
-    prepare_mm_inputs,
-)
+from sglang.srt.managers.mm_utils import prepare_mm_inputs
 from sglang.srt.managers.req_types import (
     MM_PAD_SHIFT_VALUE,
     MultimodalInputs,
@@ -95,7 +93,12 @@ from sglang.srt.models.hunyuan_v4 import (
 )
 from sglang.srt.models.hunyuan_v4_vl import HYV4VisionMixin, HYV4VisionTransformer
 from sglang.srt.multimodal.modality import Modality
-from sglang.srt.runtime_context import get_forward, get_parallel, get_spec
+from sglang.srt.runtime_context import (
+    get_forward,
+    get_parallel,
+    get_spec,
+    should_skip_vision_tower,
+)
 from sglang.srt.utils import BumpAllocator
 
 logger = logging.getLogger(__name__)
@@ -1583,6 +1586,7 @@ _RENAMED_WEIGHTS = (
 class HYV4FlashForConditionalGeneration(
     HYV4VisionMixin, nn.Module, DeepseekV2WeightLoaderMixin
 ):
+    vision_weight_prefixes = ("visual.", "vit.")
     packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
 
     @classmethod
@@ -1598,18 +1602,20 @@ class HYV4FlashForConditionalGeneration(
         self.num_fused_shared_experts = 0
         self.visual = None
         self.visual_token_ids = None
-        if (
+        has_vision_config = (
             isinstance(config, HYV4FlashConfig)
             and config.vision_config is not None
             and not config.language_model_only
-        ):
+        )
+        if has_vision_config:
             if text_config.mrope_section is None:
                 raise ValueError("Hy4-Flash vision serving requires mrope_section")
-            self.visual = HYV4VisionTransformer(
-                config.vision_config, quant_config=None, prefix="visual"
-            )
             self.visual_token_ids = (config.image_token_id, config.video_token_id)
-        self.is_mrope_enabled = self.visual is not None
+            if not should_skip_vision_tower(config):
+                self.visual = HYV4VisionTransformer(
+                    config.vision_config, quant_config=None, prefix="visual"
+                )
+        self.is_mrope_enabled = has_vision_config
         self.model = HYV4FlashModel(
             text_config,
             quant_config,
@@ -1683,7 +1689,7 @@ class HYV4FlashForConditionalGeneration(
         return self.model.embed_tokens
 
     def pad_input_ids(self, input_ids, mm_inputs: MultimodalInputs):
-        if mm_inputs and mm_inputs.mm_items and self.visual is None:
+        if mm_inputs and mm_inputs.mm_items and self.visual_token_ids is None:
             raise RuntimeError(
                 "Hy4-Flash was loaded language_model_only; multimodal inputs are "
                 "not supported."
