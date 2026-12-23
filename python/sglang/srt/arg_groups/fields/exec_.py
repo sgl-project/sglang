@@ -1130,6 +1130,11 @@ class ExecMoe(msgspec.Struct):
         float,
         "Minimum threshold for GPU average utilization to trigger EPLB rebalancing. Must be in the range [0.0, 1.0].",
     ] = 1.0
+    disable_flash_rebalance: A[
+        bool,
+        "Disable FlashRebalance (fused, peer-grouped, pipelined expert weight "
+        "transfers during online EPLB rebalancing) and use the standard updater.",
+    ] = False
     expert_distribution_recorder_mode: A[
         Optional[Literal["stat", "stat_approx", "per_pass", "per_token"]],
         "Mode of expert distribution recorder.",
@@ -1195,9 +1200,9 @@ class ExecMoe(msgspec.Struct):
     elastic_ep_reuse_cuda_graph: A[
         bool,
         "Keep the decode CUDA graphs across an elastic EP scale-down instead of "
-        "recapturing them. NIXL a2a only. The dispatch keeps the width it was "
-        "captured at, and the transport masks the retired ranks. A scale-up "
-        "still recaptures.",
+        "recapturing them. NIXL and elastic Mooncake a2a only. The dispatch keeps "
+        "the width it was captured at, and the transport masks the retired ranks. "
+        "A scale-up still recaptures.",
     ] = False
     disable_flashinfer_cutlass_moe_fp4_allgather: A[
         bool, "Disables quantize before all-gather for flashinfer cutlass moe."
