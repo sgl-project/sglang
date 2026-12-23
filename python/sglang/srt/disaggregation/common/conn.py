@@ -3587,7 +3587,8 @@ class CommonKVReceiver(BaseKVReceiver):
             return self.conclude_state
         status = self.kv_mgr.check_status(self.bootstrap_room)
         if (
-            status == KVPoll.WaitingForInput
+            # Bootstrapping: under prefill_complete the room waits there for its prefill
+            status in (KVPoll.WaitingForInput, KVPoll.Bootstrapping)
             and self._prefill_generation is not None
             and self._prefill_generation != self.prefill_info.generation
         ):

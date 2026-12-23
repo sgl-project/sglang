@@ -21,7 +21,7 @@ from sglang.srt.disaggregation.base.conn import KVPoll
 from sglang.srt.disaggregation.common import conn
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.io_struct import PdRoleSwitchReqInput
-from sglang.srt.runtime_context import publish, reset_context
+from sglang.srt.runtime_context import get_context, publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -82,7 +82,7 @@ def prefill_rank(**attrs):
     return km
 
 
-def row(dp_rank, rank_port):
+def row(dp_rank, rank_port, **more):
     """What a rank of a prefill engine of two DP ranks registers."""
     return dict(
         attn_tp_size=1,
@@ -99,6 +99,7 @@ def row(dp_rank, rank_port):
         rank_port=rank_port,
         page_size=1,
         kv_cache_dtype="auto",
+        **more,
     )
 
 
@@ -118,12 +119,12 @@ class Engine(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def become_prefill(self):
+    def become_prefill(self, **more):
         """Every rank builds a KV manager, which binds a new port and registers it. Returns the ports."""
         self.ranks, ports = [prefill_rank(), prefill_rank()], []
         for dp_rank, km in enumerate(self.ranks):
             ports.append(next(self.ports))
-            km._register_topology_row(ROUTE, row(dp_rank, ports[-1]))
+            km._register_topology_row(ROUTE, row(dp_rank, ports[-1], **more))
         return ports
 
     def leave_prefill(self):
@@ -263,9 +264,9 @@ class Decode(Engine):
         )
         self.manager._start_heartbeat_checker_thread().join(10)
 
-    def switch_out_and_back(self):
+    def switch_out_and_back(self, **more):
         self.leave_prefill()
-        return self.become_prefill()
+        return self.become_prefill(**more)
 
     def test_ranks_that_left_before_the_first_heartbeat_are_dropped_at_it(self):
         """BUG REGRESSION. The decode engine first compared at its second heartbeat: ranks that left before
@@ -301,6 +302,31 @@ class Decode(Engine):
         self.heartbeat()
         self.assertEqual(receiver.poll(), KVPoll.WaitingForInput)
         self.assertEqual(len(self.sent), 2)
+
+    def test_a_request_waiting_for_its_prefill_is_bound_to_the_ranks_registered_now(
+        self,
+    ):
+        """BUG REGRESSION. With --disaggregation-decode-allocation-policy prefill_complete a room is Bootstrapping
+        until its prefill is done, and only a room that was WaitingForInput was bound again: its Bootstrap had gone
+        to the old endpoint, the new prefill rank never heard of the room and it waited until the timeout."""
+        policy = "prefill_complete"
+        self.manager.__dict__.update(local_ip="10.0.0.2", rank_port=9000)
+        with get_context().override_server_args(
+            disaggregation_decode_allocation_policy=policy
+        ):
+            old_ports = self.become_prefill(decode_allocation_policy=policy)
+            self.receiver(room=1, dp_rank=0)  # the rank's endpoint is cached
+            new_ports = self.switch_out_and_back(decode_allocation_policy=policy)
+            receiver = self.receiver(room=2, dp_rank=0)
+            self.assertEqual(self.sent[-1], (old_ports[0], conn.BOOTSTRAP_TAG))
+
+            del self.sent[:]
+            self.heartbeat()
+            self.assertEqual(receiver.poll(), KVPoll.Bootstrapping)
+            self.assertEqual(
+                self.sent,
+                [(new_ports[0], b"REGISTER"), (new_ports[0], conn.BOOTSTRAP_TAG)],
+            )
 
     def test_a_request_bound_to_the_new_ranks_outlives_the_heartbeat_that_sees_the_switch(
         self,
