@@ -82,10 +82,6 @@ class TestPagedAllocatorLazyRelease(CustomTestCase):
         event.synchronize.assert_called_once_with()
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TestDecodeRequiresMoreThanOneTokenPerPage(CustomTestCase):
     """alloc_decode advances the free list by whole pages, so it needs page_size > 1."""
 
@@ -104,3 +100,7 @@ class TestDecodeRequiresMoreThanOneTokenPerPage(CustomTestCase):
                 seq_lens_cpu=torch.tensor([2]),
                 last_loc=torch.tensor([0]),
             )
+
+
+if __name__ == "__main__":
+    unittest.main()

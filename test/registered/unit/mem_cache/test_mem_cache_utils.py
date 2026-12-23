@@ -17,6 +17,7 @@ from sglang.srt.mem_cache.utils import (
     split_node_hash_value,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=8, suite="base-a-test-cpu")
 
@@ -341,11 +342,7 @@ class TestSplitNodeHashValue(unittest.TestCase):
         self.assertEqual(child_hash, ["b", "c"])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
-class TestGetNumNewPages(unittest.TestCase):
+class TestGetNumNewPages(CustomTestCase):
     """Decode accounting has to agree with the extend form it stands for."""
 
     SEQ_LENS = torch.tensor([5, 6, 9])
@@ -380,3 +377,7 @@ class TestGetNumNewPages(unittest.TestCase):
                     ),
                     2,
                 )
+
+
+if __name__ == "__main__":
+    unittest.main()
