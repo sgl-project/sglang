@@ -4578,6 +4578,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.served_model_name = model_path
         self.model_path = model_path
         self.record_config_updates("tokenizer.update_weights", load_format=load_format)
+        if transport := getattr(self, "live_update_transport", None):
+            transport.disk_source = (model_path, load_format)
 
     async def _wait_for_model_update_from_disk(
         self, obj: UpdateWeightFromDiskReqInput

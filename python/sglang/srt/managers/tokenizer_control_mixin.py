@@ -1225,7 +1225,19 @@ class TokenizerControlMixin:
         responses: List[
             SetInternalStateReqOutput
         ] = await self.set_internal_state_communicator(obj)
-        return [res.updated for res in responses]
+        updated = [res.updated for res in responses]
+        if (
+            updated
+            and all(updated)
+            and (transport := getattr(self, "live_update_transport", None))
+        ):
+            # Only retain acknowledged configuration, never one-shot worker commands.
+            transport.scheduler_settings.update(
+                (k, v)
+                for k, v in obj.server_args.items()
+                if hasattr(self.server_args, k)
+            )
+        return updated
 
     async def dumper_control(
         self: TokenizerManager, obj: DumperControlReqInput

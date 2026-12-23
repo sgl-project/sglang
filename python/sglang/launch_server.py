@@ -7,6 +7,7 @@ import warnings
 
 from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.plugins import load_plugins
+from sglang.srt.runtime_context import live_update_enabled_of
 from sglang.srt.server_args import prepare_server_args
 from sglang.srt.utils import kill_process_tree
 from sglang.srt.utils.log_utils import suppress_noisy_warnings
@@ -17,7 +18,7 @@ from sglang.srt.utils.weight_page_cache_prefetch import (
 suppress_noisy_warnings()
 
 
-def run_server(server_args):
+def run_server(server_args, *, launch_argv=None):
     """Start the server server_args selects: encoder (HTTP or gRPC), Ray, or HTTP."""
     # `prepare_server_args` returns raw input. Resolve it before any server
     # starts, so that its checks, among them that `--grpc-mode` requires
@@ -25,6 +26,15 @@ def run_server(server_args):
     maybe_start_weight_page_cache_prefetch(server_args)
     server_args.resolve_once()
     cfg = resolving_view(server_args)
+
+    if live_update_enabled_of(cfg):
+        from sglang.srt.live_update.bootstrap import launch_from_copy
+
+        if launch_argv is None:
+            raise ValueError(
+                "Use sglang serve or python -m sglang.launch_server for live update"
+            )
+        launch_from_copy(launch_argv)
 
     if cfg.encoder_only:
         # For encoder disaggregation
@@ -70,6 +80,6 @@ if __name__ == "__main__":
     server_args = prepare_server_args(sys.argv[1:])
 
     try:
-        run_server(server_args)
+        run_server(server_args, launch_argv=sys.argv[1:])
     finally:
         kill_process_tree(os.getpid(), include_parent=False)

@@ -153,6 +153,9 @@ class SchedulerWeightUpdaterManager:
 
     @contextmanager
     def _observe_weight_load(self, source: str) -> Iterator[None]:
+        if adapter := getattr(self.scheduler, "live_update_adapter", None):
+            # A partial or in-memory write has no confirmed restart source.
+            adapter.weights_replayable = False
         # Edge-trigger weight_load_duration_seconds at the end of each
         # update_weights_from_* call. Engine is paused during the update so
         # the periodic log_stats path can't carry this.
@@ -222,6 +225,8 @@ class SchedulerWeightUpdaterManager:
                 )
             if not success:
                 logger.error(message)
+            elif adapter := getattr(self.scheduler, "live_update_adapter", None):
+                adapter.weights_replayable = True
             return UpdateWeightFromDiskReqOutput(
                 success=success, message=message, num_paused_requests=0
             )
