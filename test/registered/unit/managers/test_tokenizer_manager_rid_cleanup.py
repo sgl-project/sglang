@@ -17,6 +17,7 @@ Covers:
 import asyncio
 import contextlib
 import itertools
+import json
 import pickle
 import sys
 import time
@@ -48,6 +49,7 @@ from sglang.srt.managers.io_struct import (  # noqa: E402
     AbortReq,
     BatchEmbeddingOutput,
     BatchStrOutput,
+    BatchTokenIDOutput,
     BatchTokenizedGenerateReqInput,
     EmbeddingReqInput,
     GenerateReqInput,
@@ -88,6 +90,7 @@ from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_mask import SamplingMaskChunk  # noqa: E402
 from sglang.srt.sampling.sampling_params import SamplingParams  # noqa: E402
 from sglang.srt.utils.aio_rwlock import RWLock  # noqa: E402
+from sglang.srt.utils.json_response import dumps_json  # noqa: E402
 from sglang.srt.utils.weight_versions import WeightVersionSpan  # noqa: E402
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
@@ -3528,6 +3531,553 @@ class TestReadsInputIdsLate(CustomTestCase):
                 tm._send_one_request.assert_awaited_once()
                 self.assertEqual(out["input_ids"] is None, released)
                 self.assertEqual(out["released"], released)
+
+
+class TestCumulativeSamplingMaskStreaming(CustomTestCase):
+    """Regression tests for cumulative streaming sampling-mask frame stability (#58040)."""
+
+    _ROWS = (
+        [[5, 7, 9], [2]],
+        [[4, 1], [8, 6, 3, 0]],
+        [[11]],
+    )
+
+    @staticmethod
+    def _sampling_chunk(rows, support_logprobs: bool) -> SamplingMaskChunk:
+        token_ids = [t for row in rows for t in row]
+        count = len(token_ids) if support_logprobs else len(rows)
+        return SamplingMaskChunk(
+            lengths=np.asarray([len(row) for row in rows], dtype=np.int32),
+            token_ids=np.asarray(token_ids, dtype=np.int32),
+            logprobs=-np.arange(1, count + 1, dtype=np.float32) / 8,
+        )
+
+    def _make_tm(self, *, incremental: bool = False) -> TokenizerManager:
+        tm = _make_tokenizer_manager(self)
+        tm.incremental_streaming_output = incremental
+        tm.server_args.incremental_streaming_output = incremental
+        tm.server_args.tokenizer_worker_num = 1
+        tm.canary_info_hook = None
+        tm.request_logger = Mock()
+        tm.request_metrics_exporter_manager = Mock()
+        tm.request_metrics_exporter_manager.exporter_enabled.return_value = False
+        tm._dispatch_to_scheduler = Mock()
+        return tm
+
+    @staticmethod
+    def _make_state(
+        rid: str,
+        *,
+        stream: bool = True,
+        return_sampling_mask: bool = True,
+        mode: str = "selected",
+        flat: bool = False,
+    ) -> ReqState:
+        obj = GenerateReqInput(
+            text="hello",
+            rid=rid,
+            stream=stream,
+            return_sampling_mask=return_sampling_mask,
+            sampling_logprobs_mode=mode if return_sampling_mask else None,
+            return_flat_raw_sampling_mask=flat,
+        )
+        obj.normalize_batch_and_arguments()
+        obj.background = False
+        return ReqState(
+            out_list=[],
+            finished=False,
+            event=asyncio.Event(),
+            obj=obj,
+            time_stats=APIServerReqTimeStats(),
+        )
+
+    @staticmethod
+    def _make_batch(
+        rid: str,
+        token_ids: list[int],
+        chunk: SamplingMaskChunk | None,
+        *,
+        completion_tokens: int,
+        with_text: bool,
+        finished: bool = False,
+    ):
+        cls = BatchStrOutput if with_text else BatchTokenIDOutput
+        kwargs = {
+            "rids": [rid],
+            "finished_reasons": [{"type": "stop"} if finished else None],
+            "output_ids_flat": array("q", token_ids),
+            "output_ids_offsets": [0, len(token_ids)],
+            "request_stats": [_request_stats(prompt_tokens=4)],
+            "completion_tokens": [completion_tokens],
+            "reasoning_tokens": [0],
+            "output_token_sampling_mask": [chunk] if chunk is not None else None,
+        }
+        if with_text:
+            kwargs["output_strs"] = ["a" * len(token_ids)]
+        for f in msgspec.structs.fields(cls):
+            if f.name in kwargs:
+                continue
+            if f.name in _PER_REQUEST_INT_FIELDS:
+                kwargs[f.name] = [0]
+            elif f.name in _PER_REQUEST_FLOAT_FIELDS:
+                kwargs[f.name] = [0.0]
+            elif f.name in _PER_REQUEST_NESTED_LIST_FIELDS:
+                kwargs[f.name] = [[]]
+            elif f.name in _PER_REQUEST_OPTIONAL_FIELDS:
+                kwargs[f.name] = [None]
+            elif (
+                f.default is not msgspec.NODEFAULT
+                or f.default_factory is not msgspec.NODEFAULT
+            ):
+                continue
+            else:
+                kwargs[f.name] = [[]]
+        return cls(**kwargs)
+
+    def _produce(
+        self,
+        tm: TokenizerManager,
+        state: ReqState,
+        rows,
+        *,
+        with_text: bool = True,
+        finished: bool = False,
+    ):
+        support = state.obj.sampling_logprobs_mode == "support"
+        chunk = self._sampling_chunk(rows, support) if rows is not None else None
+        num_tokens = len(rows) if rows is not None else 1
+        token_ids = list(
+            range(len(state.output_ids), len(state.output_ids) + num_tokens)
+        )
+        completion_tokens = len(state.output_ids) + num_tokens
+        return tm._handle_batch_output(
+            self._make_batch(
+                state.obj.rid,
+                token_ids,
+                chunk,
+                completion_tokens=completion_tokens,
+                with_text=with_text,
+                finished=finished,
+            )
+        )
+
+    def _assert_json_roundtrip(self, packet: dict) -> None:
+        meta = packet["meta_info"]
+        self.assertIsInstance(meta["output_token_sampling_mask"], list)
+        self.assertIsInstance(meta["output_token_sampling_logprobs"], list)
+        for encoder in (json.dumps, dumps_json):
+            decoded = json.loads(encoder(packet))
+            self.assertEqual(
+                decoded["meta_info"]["output_token_sampling_mask"],
+                meta["output_token_sampling_mask"],
+            )
+            self.assertEqual(
+                decoded["meta_info"]["output_token_sampling_logprobs"],
+                meta["output_token_sampling_logprobs"],
+            )
+
+    def test_disconnect_poll_interleaving_keeps_sampling_mask_aligned(self):
+        for mode in ("selected", "support"):
+            for with_text in (False, True):
+                with self.subTest(mode=mode, with_text=with_text):
+                    tm = self._make_tm()
+                    state = self._make_state(f"poll-{mode}-{with_text}", mode=mode)
+                    tm.rid_to_state[state.obj.rid] = state
+                    support = mode == "support"
+                    exp_masks_0, exp_lp_0 = self._sampling_chunk(
+                        self._ROWS[0], support
+                    ).to_lists(support)
+                    exp_masks_1, exp_lp_1 = self._sampling_chunk(
+                        self._ROWS[1], support
+                    ).to_lists(support)
+
+                    async def drive():
+                        await self._produce(
+                            tm, state, self._ROWS[0], with_text=with_text
+                        )
+
+                        async def is_disconnected():
+                            await self._produce(
+                                tm, state, self._ROWS[1], with_text=with_text
+                            )
+                            return False
+
+                        request = Mock()
+                        request.is_disconnected = is_disconnected
+                        stream = tm._stream_one_response(state.obj, state, request)
+                        try:
+                            return await anext(stream)
+                        finally:
+                            await stream.aclose()
+
+                    packet = asyncio.run(drive())
+                    meta = packet["meta_info"]
+                    expected_len = len(exp_masks_0) + len(exp_masks_1)
+                    self.assertEqual(meta["completion_tokens"], expected_len)
+                    self.assertEqual(len(packet["output_ids"]), expected_len)
+                    self.assertEqual(
+                        meta["output_token_sampling_mask_length"], expected_len
+                    )
+                    self.assertEqual(
+                        meta["output_token_sampling_mask"], exp_masks_0 + exp_masks_1
+                    )
+                    self.assertEqual(
+                        meta["output_token_sampling_logprobs"], exp_lp_0 + exp_lp_1
+                    )
+                    if with_text:
+                        self.assertEqual(packet["text"], "a" * expected_len)
+                    # Single-stream path stays zero-copy (aliases state lists).
+                    self.assertIs(
+                        meta["output_token_sampling_mask"],
+                        state.output_token_sampling_mask,
+                    )
+                    self.assertIs(
+                        meta["output_token_sampling_logprobs"],
+                        state.output_token_sampling_logprobs,
+                    )
+                    self._assert_json_roundtrip(packet)
+
+    def test_batch_stream_stabilizes_sampling_mask_across_lane_interleaving(self):
+        for mode in ("selected", "support"):
+            for with_text in (False, True):
+                with self.subTest(mode=mode, with_text=with_text):
+                    tm = self._make_tm()
+                    states = [
+                        self._make_state(f"lane-a-{mode}-{with_text}", mode=mode),
+                        self._make_state(f"lane-b-{mode}-{with_text}", mode=mode),
+                    ]
+                    for state in states:
+                        tm.rid_to_state[state.obj.rid] = state
+                    support = mode == "support"
+                    exp_masks_0, exp_lp_0 = self._sampling_chunk(
+                        self._ROWS[0], support
+                    ).to_lists(support)
+                    exp_masks_1, exp_lp_1 = self._sampling_chunk(
+                        self._ROWS[1], support
+                    ).to_lists(support)
+                    exp_masks_2, exp_lp_2 = self._sampling_chunk(
+                        self._ROWS[2], support
+                    ).to_lists(support)
+
+                    async def drive():
+                        for state in states:
+                            await self._produce(
+                                tm, state, self._ROWS[0], with_text=with_text
+                            )
+                        gens = [tm._stream_one_response(s.obj, s) for s in states]
+                        batch = tm._stream_batch_responses(
+                            gens, [s.obj.rid for s in states]
+                        )
+                        try:
+                            first = await anext(batch)
+                            for state in states:
+                                await self._produce(
+                                    tm, state, self._ROWS[1], with_text=with_text
+                                )
+                            second = await anext(batch)
+                            third = await anext(batch)
+                            fourth = await anext(batch)
+                            for state in states:
+                                await self._produce(
+                                    tm,
+                                    state,
+                                    self._ROWS[2],
+                                    with_text=with_text,
+                                    finished=True,
+                                )
+                            fifth = await anext(batch)
+                            sixth = await anext(batch)
+                        finally:
+                            await batch.aclose()
+                        return first, second, third, fourth, fifth, sixth
+
+                    packets = asyncio.run(drive())
+                    first, second, third, fourth, fifth, sixth = packets
+                    self.assertEqual({first["index"], second["index"]}, {0, 1})
+                    for pkt in (first, second):
+                        meta = pkt["meta_info"]
+                        self.assertEqual(
+                            meta["output_token_sampling_mask_length"], len(exp_masks_0)
+                        )
+                        self.assertEqual(
+                            meta["output_token_sampling_mask"], exp_masks_0
+                        )
+                        self.assertEqual(
+                            meta["output_token_sampling_logprobs"], exp_lp_0
+                        )
+                        owner = states[pkt["index"]]
+                        self.assertIsNot(
+                            meta["output_token_sampling_mask"],
+                            owner.output_token_sampling_mask,
+                        )
+                        self.assertIsNot(
+                            meta["output_token_sampling_logprobs"],
+                            owner.output_token_sampling_logprobs,
+                        )
+                        self._assert_json_roundtrip(pkt)
+                    for pkt in (third, fourth):
+                        meta = pkt["meta_info"]
+                        self.assertEqual(
+                            meta["output_token_sampling_mask_length"],
+                            len(exp_masks_0) + len(exp_masks_1),
+                        )
+                        self.assertEqual(
+                            meta["output_token_sampling_mask"],
+                            exp_masks_0 + exp_masks_1,
+                        )
+                        self.assertEqual(
+                            meta["output_token_sampling_logprobs"], exp_lp_0 + exp_lp_1
+                        )
+                    for pkt in (fifth, sixth):
+                        meta = pkt["meta_info"]
+                        self.assertEqual(
+                            meta["output_token_sampling_mask_length"],
+                            len(exp_masks_0) + len(exp_masks_1) + len(exp_masks_2),
+                        )
+                        self.assertEqual(
+                            meta["output_token_sampling_mask"],
+                            exp_masks_0 + exp_masks_1 + exp_masks_2,
+                        )
+                        self.assertEqual(
+                            meta["output_token_sampling_logprobs"],
+                            exp_lp_0 + exp_lp_1 + exp_lp_2,
+                        )
+
+    def test_batch_stream_freezes_empty_and_non_sampling_and_flat_edge_cases(self):
+        tm = self._make_tm()
+        empty_states = [
+            self._make_state("empty-a", mode="selected"),
+            self._make_state("empty-b", mode="support"),
+        ]
+        for state in empty_states:
+            tm.rid_to_state[state.obj.rid] = state
+
+        async def drive_empty():
+            for state in empty_states:
+                await self._produce(tm, state, None, with_text=True)
+            gens = [tm._stream_one_response(s.obj, s) for s in empty_states]
+            batch = tm._stream_batch_responses(gens, [s.obj.rid for s in empty_states])
+            try:
+                first = await anext(batch)
+                for state in empty_states:
+                    await self._produce(tm, state, self._ROWS[0], with_text=True)
+                second = await anext(batch)
+            finally:
+                await batch.aclose()
+            return first, second
+
+        first, second = asyncio.run(drive_empty())
+        for pkt in (first, second):
+            meta = pkt["meta_info"]
+            self.assertEqual(meta["output_token_sampling_mask_length"], 0)
+            self.assertEqual(meta["output_token_sampling_mask"], [])
+            self.assertEqual(meta["output_token_sampling_logprobs"], [])
+            self._assert_json_roundtrip(pkt)
+
+        # Mixed batch with non-sampling request and finished flat-raw request.
+        plain = self._make_state("plain-rid", return_sampling_mask=False)
+        flat = self._make_state("flat-rid", stream=False, mode="selected", flat=True)
+        for state in (plain, flat):
+            tm.rid_to_state[state.obj.rid] = state
+
+        async def drive_mixed():
+            await self._produce(tm, plain, None, with_text=True, finished=True)
+            await self._produce(tm, flat, self._ROWS[0], with_text=True, finished=True)
+            gens = [
+                tm._stream_one_response(plain.obj, plain),
+                tm._stream_one_response(flat.obj, flat),
+            ]
+            batch = tm._stream_batch_responses(gens, [plain.obj.rid, flat.obj.rid])
+            return [pkt async for pkt in batch]
+
+        mixed = {pkt["index"]: pkt for pkt in asyncio.run(drive_mixed())}
+        self.assertNotIn("output_token_sampling_mask", mixed[0]["meta_info"])
+        self.assertNotIn("output_token_sampling_mask", mixed[1]["meta_info"])
+        self.assertEqual(
+            mixed[1]["meta_info"]["output_token_sampling_mask_length"],
+            len(self._ROWS[0]),
+        )
+
+    def test_batch_stream_abort_keeps_earlier_frame_stable(self):
+        tm = self._make_tm()
+        states = [
+            self._make_state("abort-a", mode="selected"),
+            self._make_state("abort-b", mode="selected"),
+        ]
+        for state in states:
+            tm.rid_to_state[state.obj.rid] = state
+        exp_masks_0, exp_lp_0 = self._sampling_chunk(self._ROWS[0], False).to_lists(
+            False
+        )
+        exp_masks_1, exp_lp_1 = self._sampling_chunk(self._ROWS[1], False).to_lists(
+            False
+        )
+
+        async def drive():
+            for state in states:
+                await self._produce(tm, state, self._ROWS[0], with_text=True)
+            gens = [tm._stream_one_response(s.obj, s) for s in states]
+            batch = tm._stream_batch_responses(gens, [s.obj.rid for s in states])
+            try:
+                first = await anext(batch)
+                for state in states:
+                    await self._produce(tm, state, self._ROWS[1], with_text=True)
+                    tm._handle_abort_req(_make_abort_req(state.obj.rid))
+                second = await anext(batch)
+                third = await anext(batch)
+                fourth = await anext(batch)
+            finally:
+                await batch.aclose()
+            return first, second, third, fourth
+
+        first, second, third, fourth = asyncio.run(drive())
+        for pkt in (first, second):
+            self.assertEqual(
+                pkt["meta_info"]["output_token_sampling_mask_length"], len(exp_masks_0)
+            )
+            self.assertEqual(
+                pkt["meta_info"]["output_token_sampling_mask"], exp_masks_0
+            )
+            self.assertEqual(
+                pkt["meta_info"]["output_token_sampling_logprobs"], exp_lp_0
+            )
+        for pkt in (third, fourth):
+            self.assertEqual(pkt["meta_info"]["finish_reason"]["type"], "abort")
+            self.assertEqual(
+                pkt["meta_info"]["output_token_sampling_mask_length"],
+                len(exp_masks_0) + len(exp_masks_1),
+            )
+            self.assertEqual(
+                pkt["meta_info"]["output_token_sampling_mask"],
+                exp_masks_0 + exp_masks_1,
+            )
+            self.assertEqual(
+                pkt["meta_info"]["output_token_sampling_logprobs"], exp_lp_0 + exp_lp_1
+            )
+
+    def test_incremental_and_non_stream_and_finished_sampling_mask_unchanged(self):
+        for mode in ("selected", "support"):
+            with self.subTest(mode=mode):
+                support = mode == "support"
+                exp_masks_0, exp_lp_0 = self._sampling_chunk(
+                    self._ROWS[0], support
+                ).to_lists(support)
+                exp_masks_1, exp_lp_1 = self._sampling_chunk(
+                    self._ROWS[1], support
+                ).to_lists(support)
+
+                # Incremental mode emits per-chunk deltas and coalesces backlogs.
+                tm_inc = self._make_tm(incremental=True)
+                inc_state = self._make_state(f"inc-{mode}", mode=mode)
+                tm_inc.rid_to_state[inc_state.obj.rid] = inc_state
+
+                async def drive_inc():
+                    await self._produce(
+                        tm_inc, inc_state, self._ROWS[0], with_text=True
+                    )
+                    stream = tm_inc._stream_one_response(inc_state.obj, inc_state)
+                    try:
+                        c0 = await anext(stream)
+                        await self._produce(
+                            tm_inc, inc_state, self._ROWS[1], with_text=True
+                        )
+                        await self._produce(
+                            tm_inc,
+                            inc_state,
+                            self._ROWS[2],
+                            with_text=True,
+                            finished=True,
+                        )
+                        c1 = await anext(stream)
+                    finally:
+                        await stream.aclose()
+                    return c0, c1
+
+                exp_masks_2, exp_lp_2 = self._sampling_chunk(
+                    self._ROWS[2], support
+                ).to_lists(support)
+                c0, c1 = asyncio.run(drive_inc())
+                self.assertEqual(
+                    c0["meta_info"]["output_token_sampling_mask"], exp_masks_0
+                )
+                self.assertEqual(
+                    c0["meta_info"]["output_token_sampling_logprobs"], exp_lp_0
+                )
+                self.assertEqual(
+                    c1["meta_info"]["output_token_sampling_mask"],
+                    exp_masks_1 + exp_masks_2,
+                )
+                self.assertEqual(
+                    c1["meta_info"]["output_token_sampling_logprobs"],
+                    exp_lp_1 + exp_lp_2,
+                )
+
+                # Non-streaming emits only the finished frame, with no outer-list copy.
+                tm_ns = self._make_tm()
+                ns_state = self._make_state(f"ns-{mode}", stream=False, mode=mode)
+                tm_ns.rid_to_state[ns_state.obj.rid] = ns_state
+
+                async def drive_ns():
+                    await self._produce(tm_ns, ns_state, self._ROWS[0], with_text=True)
+                    mid_len = len(ns_state.out_list)
+                    await self._produce(
+                        tm_ns, ns_state, self._ROWS[1], with_text=True, finished=True
+                    )
+                    stream = tm_ns._stream_one_response(ns_state.obj, ns_state)
+                    try:
+                        return mid_len, await anext(stream)
+                    finally:
+                        await stream.aclose()
+
+                mid_len, ns_pkt = asyncio.run(drive_ns())
+                self.assertEqual(mid_len, 0)
+                ns_meta = ns_pkt["meta_info"]
+                self.assertEqual(
+                    ns_meta["output_token_sampling_mask"], exp_masks_0 + exp_masks_1
+                )
+                self.assertEqual(
+                    ns_meta["output_token_sampling_logprobs"], exp_lp_0 + exp_lp_1
+                )
+                self.assertEqual(
+                    ns_meta["output_token_sampling_mask_length"],
+                    len(exp_masks_0) + len(exp_masks_1),
+                )
+                self.assertIs(
+                    ns_meta["output_token_sampling_mask"],
+                    ns_state.output_token_sampling_mask,
+                )
+                self.assertIs(
+                    ns_meta["output_token_sampling_logprobs"],
+                    ns_state.output_token_sampling_logprobs,
+                )
+
+                # Cumulative backlog single-stream stays zero-copy on finish too.
+                tm_fin = self._make_tm()
+                fin_state = self._make_state(f"fin-{mode}", stream=True, mode=mode)
+                tm_fin.rid_to_state[fin_state.obj.rid] = fin_state
+
+                async def drive_fin():
+                    await self._produce(
+                        tm_fin, fin_state, self._ROWS[0], with_text=True
+                    )
+                    await self._produce(
+                        tm_fin, fin_state, self._ROWS[1], with_text=True, finished=True
+                    )
+                    stream = tm_fin._stream_one_response(fin_state.obj, fin_state)
+                    try:
+                        return await anext(stream)
+                    finally:
+                        await stream.aclose()
+
+                fin_pkt = asyncio.run(drive_fin())
+                self.assertIs(
+                    fin_pkt["meta_info"]["output_token_sampling_mask"],
+                    fin_state.output_token_sampling_mask,
+                )
+                self.assertIs(
+                    fin_pkt["meta_info"]["output_token_sampling_logprobs"],
+                    fin_state.output_token_sampling_logprobs,
+                )
 
 
 if __name__ == "__main__":
