@@ -69,6 +69,21 @@ class TestPoolsideV1Detector(CustomTestCase):
         args = json.loads(result.calls[0].parameters)
         self.assertEqual(args, {"location": "San Francisco"})
 
+    def test_string_newlines_in_both_modes(self):
+        for value in ("\nfirst\nlast\n", "\n", ""):
+            wire = (
+                "<tool_call>search\n<arg_key>query</arg_key>\n"
+                f"<arg_value>{value}</arg_value>\n</tool_call>"
+            )
+            with self.subTest(value=value, stream=False):
+                result = self.detector.detect_and_parse(wire, self.tools)
+                self.assertEqual(
+                    json.loads(result.calls[0].parameters), {"query": value}
+                )
+            with self.subTest(value=value, stream=True):
+                _, params = self._collect(PoolsideV1Detector(), list(wire))
+                self.assertEqual(json.loads(params), {"query": value})
+
     def test_single_tool_call_mixed_types(self):
         text = (
             "<tool_call>get_weather\n"
@@ -118,7 +133,7 @@ class TestPoolsideV1Detector(CustomTestCase):
     def test_malformed_value_falls_back_to_string(self):
         text = (
             "<tool_call>get_weather\n<arg_key>options</arg_key>\n"
-            "<arg_value>not_json</arg_value>\n</tool_call>"
+            "<arg_value>\nnot_json\n</arg_value>\n</tool_call>"
         )
         result = self.detector.detect_and_parse(text, self.tools)
         self.assertEqual(len(result.calls), 1)
