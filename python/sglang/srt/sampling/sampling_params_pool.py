@@ -58,6 +58,9 @@ class SamplingRows(NamedTuple):
     watermark: Optional[WatermarkRows]
     # The rows' logit_bias entries, None unless some row has a logit_bias.
     logit_bias: Optional[LogitBiasRows]
+    # Mixed seeded/unseeded row indices (host-derived, non-deterministic top-k/p only).
+    seeded_row_indices: Optional[torch.Tensor] = None
+    unseeded_row_indices: Optional[torch.Tensor] = None
 
     @classmethod
     def empty(cls, device) -> SamplingRows:
@@ -235,21 +238,45 @@ class SamplingParamsPool:
         values = self.table.values.index_select(1, req_pool_indices)
         floats = values.view(torch.float32)
         seeds = None
-        if _deterministic() or _any_row_with_seed(self.has_seed_host[slots], top_ks):
+        seeded_row_indices = None
+        unseeded_row_indices = None
+        facts = SamplingFacts.from_top_ks(
+            lo,
+            hi,
+            need_top_p=bool(self.uses_top_p_host[slots].any()),
+            need_min_p=bool(self.uses_min_p_host[slots].any()),
+        )
+        deterministic = _deterministic()
+        if deterministic or _any_row_with_seed(self.has_seed_host[slots], top_ks):
             seeds = _join_seed_halves(
                 values[self.table.SEED_LO], values[self.table.SEED_HI]
             )
+            if (
+                not deterministic
+                and not facts.any_greedy
+                and not facts.need_min_p
+                and (facts.need_top_k or facts.need_top_p)
+            ):
+                seeded_mask = self.has_seed_host[slots] & (top_ks > 1)
+                n_s = int(seeded_mask.sum())
+                # Split only when seeded rows are a minority (<= half the batch):
+                # copying nearly-full probs (e.g. S=127/128) inflates peak VRAM
+                # while saving almost no PyTorch full-sort latency.
+                if 0 < n_s and n_s * 2 <= slots.size:
+                    s_np = np.flatnonzero(seeded_mask).astype(np.int32)
+                    u_np = np.flatnonzero(~seeded_mask).astype(np.int32)
+                    packed = async_h2d_tensor(
+                        torch.from_numpy(np.concatenate((s_np, u_np))),
+                        self.table.values.device,
+                    )
+                    seeded_row_indices = packed[:n_s].long()
+                    unseeded_row_indices = packed[n_s:]
         return SamplingRows(
             temperatures=floats[self.table.TEMPERATURE].view(-1, 1),
             top_ps=floats[self.table.TOP_P],
             top_ks=values[self.table.TOP_K],
             min_ps=floats[self.table.MIN_P],
-            facts=SamplingFacts.from_top_ks(
-                lo,
-                hi,
-                need_top_p=bool(self.uses_top_p_host[slots].any()),
-                need_min_p=bool(self.uses_min_p_host[slots].any()),
-            ),
+            facts=facts,
             sampling_seeds=seeds,
             penalties=PenaltyRows.build(
                 self.penalty_state_pool,
@@ -264,6 +291,8 @@ class SamplingParamsPool:
                 values[self.table.LOGIT_BIAS_OFFSET],
                 values[self.table.LOGIT_BIAS_COUNT],
             ),
+            seeded_row_indices=seeded_row_indices,
+            unseeded_row_indices=unseeded_row_indices,
         )
 
 
