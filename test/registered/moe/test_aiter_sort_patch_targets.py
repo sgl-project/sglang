@@ -97,9 +97,12 @@ class TestAiterSortPatchTargets(unittest.TestCase):
 
     def test_moev2_layout_patches_the_live_module(self):
         mods, fm, sort = _make_aiter(moev2_layout=True)
-        with patch.dict(sys.modules, mods), patch(
-            "sglang.kernels.ops.moe.moe_sorting_small.is_gfx95_supported",
-            return_value=True,
+        with (
+            patch.dict(sys.modules, mods),
+            patch(
+                "sglang.kernels.ops.moe.moe_sorting_small.is_gfx95_supported",
+                return_value=True,
+            ),
         ):
             self.assertTrue(apply_aiter_small_moe_sort_patch())
         # The module aiter actually calls must hold the wrapper, not the original.
@@ -110,9 +113,12 @@ class TestAiterSortPatchTargets(unittest.TestCase):
     def test_alias_only_hit_reports_false(self):
         """The live module keeps its own impl: the patch must not claim success."""
         mods, fm, sort = _make_aiter(moev2_layout=True, alias_only=True)
-        with patch.dict(sys.modules, mods), patch(
-            "sglang.kernels.ops.moe.moe_sorting_small.is_gfx95_supported",
-            return_value=True,
+        with (
+            patch.dict(sys.modules, mods),
+            patch(
+                "sglang.kernels.ops.moe.moe_sorting_small.is_gfx95_supported",
+                return_value=True,
+            ),
         ):
             self.assertFalse(apply_aiter_small_moe_sort_patch())
 
@@ -120,9 +126,12 @@ class TestAiterSortPatchTargets(unittest.TestCase):
         """A failed sort patch must not leave fused_moe or quant rewritten."""
         mods, fm, sort = _make_aiter(moev2_layout=True, alias_only=True)
         live_before = sort._moe_sorting_impl
-        with patch.dict(sys.modules, mods), patch(
-            "sglang.kernels.ops.moe.moe_sorting_small.is_gfx95_supported",
-            return_value=True,
+        with (
+            patch.dict(sys.modules, mods),
+            patch(
+                "sglang.kernels.ops.moe.moe_sorting_small.is_gfx95_supported",
+                return_value=True,
+            ),
         ):
             apply_aiter_small_moe_sort_patch()
         self.assertIs(fm._moe_sorting_impl, _sorting_impl)  # rolled back
@@ -133,9 +142,12 @@ class TestAiterSortPatchTargets(unittest.TestCase):
     def test_legacy_layout_still_patches_fused_moe(self):
         """Pre-moev2 aiter: fused_moe owns the definition, so it is live."""
         mods, fm, _ = _make_aiter(moev2_layout=False)
-        with patch.dict(sys.modules, mods), patch(
-            "sglang.kernels.ops.moe.moe_sorting_small.is_gfx95_supported",
-            return_value=True,
+        with (
+            patch.dict(sys.modules, mods),
+            patch(
+                "sglang.kernels.ops.moe.moe_sorting_small.is_gfx95_supported",
+                return_value=True,
+            ),
         ):
             self.assertTrue(apply_aiter_small_moe_sort_patch())
         self.assertIsNot(fm._moe_sorting_impl, _sorting_impl)
@@ -143,9 +155,12 @@ class TestAiterSortPatchTargets(unittest.TestCase):
 
     def test_unsupported_arch_is_a_no_op(self):
         mods, fm, _ = _make_aiter(moev2_layout=True)
-        with patch.dict(sys.modules, mods), patch(
-            "sglang.kernels.ops.moe.moe_sorting_small.is_gfx95_supported",
-            return_value=False,
+        with (
+            patch.dict(sys.modules, mods),
+            patch(
+                "sglang.kernels.ops.moe.moe_sorting_small.is_gfx95_supported",
+                return_value=False,
+            ),
         ):
             self.assertFalse(apply_aiter_small_moe_sort_patch())
         self.assertIs(fm._moe_sorting_impl, _sorting_impl)
