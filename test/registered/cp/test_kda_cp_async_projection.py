@@ -51,11 +51,22 @@ def _check_interleaved_forward(rank, parallel):
         shard = interleave.InterleaveCPStrategy(2).shard_hidden_states(rows, batch)
     torch.testing.assert_close(shard, rows[rank::2], rtol=0, atol=0)
 
-    layer = glm.Glm5NextLinearAttention.__new__(glm.Glm5NextLinearAttention)
-    torch.nn.Module.__init__(layer)
-    layer.hidden_size, layer.head_dim = width, dim
-    layer.kda_cp_async_input_gather = layer.do_fuse_qkvbfg = True
-    layer.split_sizes = (3 * heads * dim, heads, 2 * dim)
+    class KdaForwardFixture(torch.nn.Module):
+        """Run the real KDA forward with small, deterministic test projections."""
+
+        forward = glm.Glm5NextLinearAttention.forward
+        forward_qkvbfg_fused = glm.Glm5NextLinearAttention.forward_qkvbfg_fused
+        kda_cp_async_projection_weight = (
+            glm.Glm5NextLinearAttention.kda_cp_async_projection_weight
+        )
+
+        def __init__(self):
+            super().__init__()
+            self.hidden_size, self.head_dim = width, dim
+            self.kda_cp_async_input_gather = self.do_fuse_qkvbfg = True
+            self.split_sizes = (3 * heads * dim, heads, 2 * dim)
+
+    layer = KdaForwardFixture()
     proj = torch.nn.Linear(
         width, sum(layer.split_sizes), bias=False, device="cuda", dtype=rows.dtype
     )
@@ -184,13 +195,15 @@ def _worker(rank, store, isolated, unsafe_ipc=False, forward_only=False):
     from sglang.srt.layers.linear import MergedColumnParallelRepeatedLinear
     from sglang.srt.models.glm5_next import Glm5NextLinearAttention
 
-    # Exercise the real bias-free wrapper's attribute contract without needing
-    # a model checkpoint or its linear-layer parallel context in this unit test.
-    projection = MergedColumnParallelRepeatedLinear.__new__(
-        MergedColumnParallelRepeatedLinear
-    )
-    torch.nn.Module.__init__(projection)
-    projection.register_parameter("weight", torch.nn.Parameter(weight))
+    # Use a real bias-free projection without requiring a serving TP group.
+    with torch.device(shard.device):
+        projection = MergedColumnParallelRepeatedLinear(
+            input_size=128,
+            column_output_sizes=[32],
+            repeated_output_sizes=[32],
+            params_dtype=weight.dtype,
+            parallel_group="replicated",
+        )
     layer = SimpleNamespace(
         do_fuse_qkvbfg=True, fused_qkvbfg_a_proj=projection, hidden_size=128
     )
