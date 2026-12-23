@@ -3777,9 +3777,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 kv_chunk.index_slice
                             ]
                             if (
-                                self.attn_tp_size
+                                getattr(self.kv_args, "m31_ring_enabled", False) is True
+                                and self.attn_tp_size
                                 != target_rank_registration_info.dst_attn_tp_size
-                                and getattr(self.kv_args, "m31_ring_enabled", False)
                             ):
                                 mismatch = self._m31_page_count_mismatch(
                                     kv_chunk, req, chunked_dst_kv_indice
