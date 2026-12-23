@@ -490,6 +490,11 @@ async def process_results(
     # Group results by minute intervals
     minute_results = []
     num_minutes = int(duration_secs // 60) + (1 if duration_secs % 60 > 0 else 0)
+    if all_results:
+        last_completion = max(r["completion_time"] for r in all_results)
+        # Completions on a minute boundary belong to the next interval.
+        last_minute = int((last_completion - test_start_time) // 60)
+        num_minutes = max(num_minutes, last_minute + 1)
 
     for minute in range(num_minutes):
         minute_start = test_start_time + (minute * 60)
