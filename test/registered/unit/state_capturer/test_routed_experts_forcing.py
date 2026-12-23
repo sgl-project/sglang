@@ -1,10 +1,13 @@
 """Routed-experts forcing with fake capture tables, and its forced top-k."""
 
 import contextlib
+import errno
+import os
 import tempfile
 import unittest
 from array import array
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import torch
@@ -17,7 +20,8 @@ from sglang.srt.layers.moe.topk import (
     fused_topk_torch_native,
 )
 from sglang.srt.managers.req import Req
-from sglang.srt.runtime_context import get_forward
+from sglang.srt.managers.req_types import FINISH_ABORT
+from sglang.srt.runtime_context import get_forward, get_parallel
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.state_capturer.routed_experts_forcing import (
     REFUSED_DISABLED,
@@ -45,7 +49,7 @@ register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 LAYOUT = RouteLayout(moe_layer_ids=(1, 2), top_k=2, num_logical_experts=8)
 GATE = TopKConfig(top_k=2, renormalize=True, scoring_func="softmax")
 # The gate itself, run eagerly: its torch.compile wrapper needs a C++ compiler.
-_biased_topk = biased_topk_impl._torchdynamo_orig_callable
+_biased_topk = biased_topk_impl.eager
 
 
 class _Engine:
@@ -155,6 +159,13 @@ class _Engine:
         self.req_to_token[req.kv.req_pool_idx, start:stop] = slots
         req.kv.kv_committed_len = stop
         return slots
+
+
+def _disk_full():
+    return patch(
+        "sglang.srt.state_capturer.routed_experts_store.open",
+        side_effect=OSError(errno.ENOSPC, "full"),
+    )
 
 
 def _same_sets(a, b):
@@ -329,6 +340,77 @@ class TestRoutedExpertsForcing(CustomTestCase):
         engine.host[in_flight] = 200
         engine.retract(req)
         self.assertEqual(state.held.end, 10)
+
+    def _file_session(self, directory):
+        engine = _Engine(directory=directory)
+        set_global_routed_experts_forcing(engine.forcing)
+        tokens = list(range(8))
+        first, _ = engine.request("s", tokens, force_len=0)
+        engine.extend(first, 0, 8)
+        first.output_ids.append(8)
+        engine.finish(first)
+        req, refusal = engine.request("s", tokens, force_len=4)
+        self.assertIsNone(refusal)
+        return engine, req
+
+    def test_file_failure_aborts_turn_and_invalidates_session(self):
+        """A short prefix read or failed write on one TP rank must abort
+        the commit on its peers before they replace or evict any session."""
+        for failure in ("short_read", "disk_full", "peer"):
+            group = SimpleNamespace(world_size=2, cpu_group=object())
+            with (
+                self.subTest(failure=failure),
+                tempfile.TemporaryDirectory() as directory,
+                get_parallel().override(
+                    tp_size=2, attn_tp_size=2, moe_tp_size=2, tp_group=group
+                ),
+                patch("torch.distributed.all_reduce") as reduce,
+            ):
+                engine, req = self._file_session(directory)
+                engine.extend(req, 0, 8)
+                req.output_ids.append(9)
+                if failure == "short_read":
+                    rows = req.routed_experts_forcing_state.held.segments[0].routes
+                    os.truncate(rows.base.path, 1)
+                elif failure == "peer":
+                    reduce.side_effect = lambda flag, **kw: flag.fill_(1)
+                with (
+                    _disk_full() if failure == "disk_full" else contextlib.nullcontext()
+                ):
+                    engine.finish(req)
+                self.assertIsInstance(req.finished_reason, FINISH_ABORT)
+                self.assertEqual(engine.forcing.dropped_commits, 1)
+                _, refusal = engine.request("s", list(range(8)), force_len=4)
+                self.assertEqual(
+                    refusal, f"{REFUSED_ROUTES_MISSING}: held=0 requested=4"
+                )
+
+    def test_failed_batch_read_discards_only_the_affected_request(self):
+        """A damaged prefix must not poison another session in the batch."""
+        with tempfile.TemporaryDirectory() as directory:
+            engine, req = self._file_session(directory)
+            other, _ = engine.request("other", list(range(8)), force_len=0)
+            rows = req.routed_experts_forcing_state.held.segments[0].routes
+            os.truncate(rows.base.path, 1)
+            batch = engine.forcing.build_batch(
+                reqs=[other, req], prefix_lens=[0, 0], extend_lens=[8, 8]
+            )
+            self.assertFalse(batch.mask.any())
+            self.assertIsInstance(req.discard_output_reason, FINISH_ABORT)
+            self.assertTrue(req.skip_radix_cache_insert)
+            self.assertIsNone(other.discard_output_reason)
+
+    def test_failed_retract_write_discards_output(self):
+        """A retracted request cannot resume with a missing snapshot."""
+        with tempfile.TemporaryDirectory() as directory:
+            engine, req = self._file_session(directory)
+            engine.extend(req, 0, 8)
+            req.output_ids.append(9)
+            with _disk_full():
+                engine.retract(req)
+            self.assertIsInstance(req.discard_output_reason, FINISH_ABORT)
+            self.assertTrue(req.skip_radix_cache_insert)
+            self.assertEqual(req.routed_experts_forcing_state.retract_snapshots, 0)
 
     def test_failed_commit_refuses_next_turn(self):
         """A commit that comes after another attempt of its turn committed, or
