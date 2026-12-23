@@ -86,19 +86,29 @@ impl From<WireProtocol> for EngineProfile {
 /// rust/sglang-server/src/api_server/grpc/app.rs).
 pub const GRPC_MAX_MESSAGE_BYTES: usize = 64 << 20;
 
-/// A client that dials on first use; only an unparsable address yields `None`.
-fn grpc_client(host: &str, port: u16) -> Option<SglangServiceClient<tonic::transport::Channel>> {
-    let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{host}:{port}"))
-        .map_err(|error| tracing::warn!(host, port, %error, "invalid engine gRPC address"))
-        .ok()?
+/// Clients that each dial their own connection on first use; an unparsable
+/// address yields none.
+fn grpc_clients(
+    host: &str,
+    port: u16,
+    count: NonZeroU32,
+) -> Vec<SglangServiceClient<tonic::transport::Channel>> {
+    let Ok(endpoint) = tonic::transport::Endpoint::from_shared(format!("http://{host}:{port}"))
+        .inspect_err(|error| tracing::warn!(host, port, %error, "invalid engine gRPC address"))
+    else {
+        return Vec::new();
+    };
+    let endpoint = endpoint
         .connect_timeout(Duration::from_secs(5))
         .http2_keep_alive_interval(Duration::from_secs(30))
         .keep_alive_while_idle(true);
-    Some(
-        SglangServiceClient::new(endpoint.connect_lazy())
-            .max_decoding_message_size(GRPC_MAX_MESSAGE_BYTES)
-            .max_encoding_message_size(GRPC_MAX_MESSAGE_BYTES),
-    )
+    (0..count.get())
+        .map(|_| {
+            SglangServiceClient::new(endpoint.connect_lazy())
+                .max_decoding_message_size(GRPC_MAX_MESSAGE_BYTES)
+                .max_encoding_message_size(GRPC_MAX_MESSAGE_BYTES)
+        })
+        .collect()
 }
 
 /// Holds one router in-flight slot on a DP rank; see [`Worker::dp_rank_guard`].
@@ -328,8 +338,7 @@ impl Worker {
         };
         let bootstrap_host = parse_bootstrap_host(&spec.url);
         let grpc = grpc_port.map_or_else(Vec::new, |port| {
-            let clients = (0..grpc_connections.get()).map(|_| grpc_client(&bootstrap_host, port));
-            clients.flatten().collect()
+            grpc_clients(&bootstrap_host, port, grpc_connections)
         });
         let active_requests = Arc::new(AtomicUsize::new(0));
         let slots = SlotRegistry::new();
@@ -470,8 +479,14 @@ impl Worker {
     }
 
     pub fn grpc(&self) -> Option<SglangServiceClient<tonic::transport::Channel>> {
-        let turn = self.grpc_turn.fetch_add(1, Ordering::Relaxed);
-        self.grpc.get(turn % self.grpc.len().max(1)).cloned()
+        match self.grpc.as_slice() {
+            [] => None,
+            [only] => Some(only.clone()),
+            many => {
+                let turn = self.grpc_turn.fetch_add(1, Ordering::Relaxed);
+                Some(many[turn % many.len()].clone())
+            }
+        }
     }
 
     pub fn dp_ranks(&self) -> u32 {

@@ -17,6 +17,9 @@ pub const K8S_DEFAULT_GRACE_SECS: u64 = 30;
 /// job, because the operator can raise the budget.
 pub const MAX_SHUTDOWN_DRAIN_SECS: u64 = 1800;
 
+/// Maximum `--worker-grpc-connections`.
+pub const MAX_WORKER_GRPC_CONNECTIONS: u32 = 64;
+
 /// A shutdown pause that exhausts the declared or assumed pod grace period.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ShutdownDrainAdvisory {
@@ -65,6 +68,10 @@ impl Config {
         ensure!(
             self.proxy.initial_backoff_ms <= self.proxy.max_backoff_ms,
             "--retry-initial-backoff-ms must not exceed --retry-max-backoff-ms"
+        );
+        ensure!(
+            self.proxy.worker_grpc_connections.get() <= MAX_WORKER_GRPC_CONNECTIONS,
+            "--worker-grpc-connections must be at most {MAX_WORKER_GRPC_CONNECTIONS}"
         );
         if self.proxy.mm_prefetch.enabled {
             validate_mm_prefetch(&self.proxy.mm_prefetch)?;

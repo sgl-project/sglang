@@ -699,10 +699,6 @@ impl Cli {
         let cache_aware = self.cache.into_config(self.routing.policy)?;
         // Peer bootstrap grafts into this router's own radix tree, so it needs
         // cache-aware over a local tree; checked here because it spans groups.
-        ensure!(
-            self.server.worker_grpc_connections.get() <= 64,
-            "--worker-grpc-connections must be at most 64"
-        );
         let has_peer_selector = discovery.peer_selector().is_some();
         ensure!(
             has_peer_selector
@@ -1358,7 +1354,7 @@ fn bearer(key: &str, option: &str) -> Result<HeaderValue> {
 mod tests {
     use super::*;
     use crate::config::{
-        DiscoveryBackend, ScoreTermKind, MAX_KV_BOOTSTRAP_TIMEOUT_MS,
+        DiscoveryBackend, ScoreTermKind, MAX_KV_BOOTSTRAP_TIMEOUT_MS, MAX_WORKER_GRPC_CONNECTIONS,
         MIN_KV_BOOTSTRAP_FETCH_TIMEOUT_CAP_MS,
     };
 
@@ -1576,6 +1572,11 @@ mod tests {
             into_config_owned(with_model(&flags))
         };
         assert_eq!(config("8").unwrap().proxy.worker_grpc_connections.get(), 8);
+        assert!(config("0").is_err());
+        assert_eq!(
+            config("64").unwrap().proxy.worker_grpc_connections.get(),
+            MAX_WORKER_GRPC_CONNECTIONS
+        );
         assert!(config("65").is_err());
     }
 
