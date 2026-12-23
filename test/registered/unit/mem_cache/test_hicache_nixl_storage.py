@@ -39,6 +39,7 @@ from sglang.srt.mem_cache.pool_host.mha import (
 )
 from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
 from sglang.srt.mem_cache.storage.nixl.hicache_nixl import HiCacheNixl
+from sglang.srt.mem_cache.storage.nixl.nixl_cleaner import HiCacheL3Cleaner
 from sglang.srt.runtime_context import get_context
 from sglang.test.test_utils import CustomTestCase
 
@@ -778,6 +779,49 @@ class TestNixlUnified(CustomTestCase):
                 self.assertEqual(len(created), len(keys))
                 self.assertEqual(self._files_under(self.test_dir), [])
                 self.assertEqual(self.hicache.batch_exists(keys), 0)
+
+    def test_only_a_successful_read_refreshes_the_files_eviction_order(self):
+        """The L3 cleaner evicts by mtime, so a read hit must renew it, a failed
+        read must not, and failing to renew it must not fail the read."""
+        mock_host = MockMemPoolHost(is_zero_copy_mode=True)
+        self.hicache.register_mem_pool_host(mock_host)
+        # Not started: only its bookkeeping is under test.
+        self.hicache._l3_cleaner = HiCacheL3Cleaner([self.test_dir], tp_rank=0)
+        keys = ["hot_k0", "hot_k1"]
+        host_indices = torch.arange(2 * mock_host.page_size, dtype=torch.int64)
+        self.assertEqual(self.hicache.batch_set_v1(keys, host_indices), [True, True])
+        paths = self._files_under(self.test_dir)
+        self.assertEqual(len(paths), 2 * len(keys))
+
+        cases = [
+            ("hit", contextlib.nullcontext(), True, True),
+            (
+                "failed read",
+                mock.patch.object(self.hicache, "_xfer_and_wait", return_value=False),
+                False,
+                False,
+            ),
+            (
+                "mtime not writable",
+                mock.patch(
+                    "sglang.srt.mem_cache.storage.nixl.nixl_cleaner.os.utime",
+                    side_effect=PermissionError,
+                ),
+                True,
+                False,
+            ),
+        ]
+        for name, patch, read_ok, refreshed in cases:
+            with self.subTest(name):
+                for path in paths:
+                    os.utime(path, (100.0, 100.0))
+                with patch:
+                    results = self.hicache.batch_get_v1(keys, host_indices)
+                self.assertEqual(results, [read_ok] * len(keys))
+                self.assertEqual(
+                    [os.stat(path).st_mtime > 100.0 for path in paths],
+                    [refreshed] * len(paths),
+                )
 
     @staticmethod
     def _files_under(directory: str) -> list:
