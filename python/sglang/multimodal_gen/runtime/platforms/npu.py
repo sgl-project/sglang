@@ -192,3 +192,23 @@ class NPUPlatformBase(Platform):
     def enable_dit_layerwise_offload_by_default(cls) -> bool:
         """Whether automatic DiT layerwise offload is enabled on this platform."""
         return False
+
+    @classmethod
+    def optimize_vae(cls, vae: torch.nn.Module) -> torch.nn.Module:
+        """Install quality-gated Ascend NPU VAE fast paths.
+
+        Requests with quality="lossless" (the default) or "high" run the fast
+        paths; "exact" runs the original module path bit-for-bit.
+        """
+        try:
+            from sglang.multimodal_gen.runtime.models.vaes.minimax_h3_vae_npu_opt import (
+                maybe_optimize_minimax_h3_vae_npu,
+            )
+
+            vae = maybe_optimize_minimax_h3_vae_npu(vae)
+        except Exception:
+            logger.warning(
+                "Failed to apply NPU VAE optimizations; using the unmodified VAE.",
+                exc_info=True,
+            )
+        return vae
