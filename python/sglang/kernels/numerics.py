@@ -142,12 +142,13 @@ def tree_sum(x, P: tl.constexpr, LOG2: tl.constexpr):
 
 @triton.jit
 def rsqrt_portable(v):
-    """1 / sqrt(v) for positive normal v: the bit-level initial guess and three Newton steps."""
+    """1 / sqrt(v) for positive normal v: the bit-level initial guess and three Newton steps;
+    0 for +inf (a row whose squares overflow), as IEEE rsqrt, so its finite lanes stay finite."""
     i = v.to(tl.int32, bitcast=True)
     y = (0x5F3759DF - (i >> 1)).to(tl.float32, bitcast=True)
     for _ in tl.static_range(3):
         y = y * (1.5 - ((0.5 * v) * y) * y)
-    return y
+    return tl.where(v == float("inf"), 0.0, y)
 
 
 @triton.jit

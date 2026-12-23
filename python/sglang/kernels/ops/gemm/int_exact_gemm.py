@@ -5,7 +5,7 @@ is the exact int32 product of int8 rows a8 [M, K] (row scales sa) and K-contiguo
 weights w8 [N, K] (channel scales sw). Integer sums do not depend on tiling or on how K is
 split, so the result is the same bits for any batch, tile configuration or device.
 
-Coverage: CUDA and ROCm. The self-cleaning atomic split-K (decode, M <= 16) uses an AMD
+Coverage: ROCm (CUDA not yet verified). The self-cleaning atomic split-K (decode, M <= 16) uses an AMD
 instruction to order its atomics and runs on ROCm only; elsewhere decode takes the
 two-launch split-K, which gives the same bits.
 """
@@ -15,6 +15,9 @@ from typing import Optional
 import torch
 import triton
 import triton.language as tl
+
+# Sums of int8 x int8 products stay in int32 for up to this many terms: 127 * 127 * n < 2^31.
+INT32_SAFE_TERMS = (2**31 - 1) // (127 * 127)
 
 # Split-K limits; the caller sizes its workspaces with them.
 SPLIT_K_MAX_M = 64
@@ -211,6 +214,7 @@ def int_exact_gemm(
     none changes a bit of the result."""
     M, K = a8.shape
     N = w8.shape[0]
+    assert K <= INT32_SAFE_TERMS, f"int_exact: K = {K} could overflow the int32 sums"
     BM, BN, BK, nw, ns, split = _config(M, N, K)
     atomic = (
         torch.version.hip is not None

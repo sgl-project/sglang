@@ -204,7 +204,7 @@ def _int_exact_qk_norm_rope_kernel(
         .to(Y.dtype.element_ty)
         .to(tl.float32)
     )
-    pos = tl.load(POS + tok)
+    pos = tl.load(POS + tok).to(tl.int64)
     cos = tl.load(TAB + pos * D + c)
     sin = tl.load(TAB + pos * D + HALF + c)
     tl.store(Y + i * D + c, ((y1 * cos) - (y2 * sin)).to(Y.dtype.element_ty))
