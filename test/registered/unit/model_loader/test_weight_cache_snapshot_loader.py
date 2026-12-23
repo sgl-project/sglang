@@ -2240,9 +2240,9 @@ class TestSnapshotLoader(CustomTestCase):
     def test_zero_retry_budget_still_allows_one_attempt(self):
         loader = _loader(_load_config(), max_pending_wait=0)
         attempt = mock.Mock(side_effect=["v1", snapshot_loader.Pending(1.0)])
-        self.assertEqual(loader._until_published(attempt), "v1")
+        self.assertEqual(loader._retry_while_pending(attempt), "v1")
         with self.assertRaisesRegex(RuntimeError, "did not publish"):
-            loader._until_published(attempt)
+            loader._retry_while_pending(attempt)
         self.assertEqual(attempt.call_count, 2)
 
     def test_a_source_that_cannot_serve_stops_every_rank(self):

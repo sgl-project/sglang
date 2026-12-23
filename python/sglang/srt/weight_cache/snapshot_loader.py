@@ -466,7 +466,7 @@ class SnapshotLoader(BaseModelLoader):
             raise
         return messages, decoded
 
-    def _until_published(self, attempt):
+    def _retry_while_pending(self, attempt):
         """Budget retries per operation. An in-flight attempt may finish later."""
         deadline = time.monotonic() + self._max_pending_wait
         found = attempt()
@@ -486,7 +486,7 @@ class SnapshotLoader(BaseModelLoader):
     ) -> Optional[str]:
         """Leader: the version the commit marker selects for this load, None if none."""
         group_tag = _group_tag(spec, shared=shared_marker)
-        version = self._until_published(
+        version = self._retry_while_pending(
             lambda: source.get_committed_version(group_tag=group_tag)
         )
         if version is not None and (not isinstance(version, str) or not version):
@@ -506,7 +506,7 @@ class SnapshotLoader(BaseModelLoader):
         manifest, error, agreement_key = None, None, b""
         try:
             tag = spec.digest()
-            found = self._until_published(
+            found = self._retry_while_pending(
                 lambda: source.lookup(
                     tag=tag, version=version, device_config=device_config
                 )
