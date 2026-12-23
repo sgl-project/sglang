@@ -401,7 +401,7 @@ export const KimiK31MambaRatioCalculator = () => {
       </div>
 
       {!valid ? (
-        <div style={{ color: colors.error, fontSize: "12px" }}>
+        <div role="alert" style={{ color: colors.error, fontSize: "12px" }}>
           {!(length > 0)
             ? "Enter a valid request length."
             : 96 % attnTp !== 0
