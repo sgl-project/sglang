@@ -39,7 +39,7 @@ def _gfx115_w4a16_gemm(
     x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor
 ) -> Optional[torch.Tensor]:
     """gfx115x WMMA GEMMs for symmetric group-128 weights: the Gluon small-M GEMM for at
-    most 16 rows (decode, speculative verify) and the prefill GEMM from 256 rows; None
+    most 16 rows (decode, speculative verify) and the prefill GEMM from 48 rows; None
     elsewhere, leaving the skinny GEMM."""
     from sglang.kernels.ops.quantization import w4a16_prefill_gfx1151
 

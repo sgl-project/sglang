@@ -72,18 +72,42 @@ def test_quantize_w4a16_roundtrip():
 
 
 @gfx115
-def test_w4a16_prefill_gemm():
+@pytest.mark.parametrize("m", [53, 101, 300])
+@pytest.mark.parametrize("n,k", [(5120, 6144), (22016, 4096), (4096, 11008)])
+def test_w4a16_prefill_gemm(m, n, k):
     from sglang.kernels.ops.quantization import w4a16_prefill_gfx1151 as pf
 
     torch.manual_seed(0)
     from sglang.kernels.ops.quantization.w4a16_skinny_triton import pad_rows
 
-    w, s = _rand_w4(5120, 6144)
-    x = torch.randn(300, 6144, device="cuda", dtype=torch.bfloat16)
+    w, s = _rand_w4(n, k)
+    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
     assert pf.covered(x, w, s)
     out = pf.w4a16_prefill_gemm(x, w, s)
     assert _rel_err(out, x.float() @ _dequant(w, s).T) < 1e-2
     assert torch.equal(out, pf.w4a16_prefill_gemm(x, pad_rows(w), s))
+
+
+@gfx115
+def test_w4a16_prefill_min_rows():
+    from sglang.kernels.ops.quantization import w4a16_prefill_gfx1151 as pf
+
+    w, s = _rand_w4(5120, 6144)
+    below = torch.randn(pf.MIN_ROWS - 1, 6144, device="cuda", dtype=torch.bfloat16)
+    at = torch.randn(pf.MIN_ROWS, 6144, device="cuda", dtype=torch.bfloat16)
+    assert not pf.covered(below, w, s)
+    assert pf.covered(at, w, s)
+
+
+@gfx115
+def test_w4a16_prefill_partial_config():
+    from sglang.kernels.ops.quantization import w4a16_prefill_gfx1151 as pf
+
+    torch.manual_seed(0)
+    w, s = _rand_w4(4096, 4096)
+    x = torch.randn(101, 4096, device="cuda", dtype=torch.bfloat16)
+    got = pf.w4a16_prefill_gemm(x, w, s, bn=128)
+    assert _rel_err(got, x.float() @ _dequant(w, s).T) < 1e-2
 
 
 @gfx115
