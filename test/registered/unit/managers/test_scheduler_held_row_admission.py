@@ -86,7 +86,8 @@ class _Adder(PrefillAdder):
     def budget_state(self):
         return AddReqResult.CONTINUE
 
-    def add_one_req(self, req, has_chunked_req, truncation_align_size):
+    def add_one_req(self, req, has_chunked_req, truncation_align_size, *, match):
+        match.keep()
         self._admit(req)
         return PrefillOutcome(admitted=True, scan_verdict=AddReqResult.CONTINUE)
 
