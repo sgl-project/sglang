@@ -307,10 +307,20 @@ class DSparkMiniMaxDraftModel(DSparkDraftMixin, MiniMaxDraftBackbone):
             m31_akr_draft.warmup_vocab_gather_norm(self)
 
     def write_target_hidden_kv(self, **kwargs):
-        # A request-owned ring uses physical rows and can run with the HIP
-        # block-FP8 projection. The legacy five-plane writer requires a stacked
-        # projection and assumes a full-context TP4 draft pool.
         if getattr(kwargs["pool"], "m31_draft_ring", None) is not None:
+            if (
+                envs.SGLANG_M31_TP1_FUSED_DRAFT_KV.get()
+                and kwargs.get("cache_loc_2d") is None
+                and kwargs.get("commit_lens") is None
+                and kwargs.get("swa_loc") is None
+                and torch.version.hip
+            ):
+                from sglang.srt.models.minimax_common.amd.m31_pp_draft import (
+                    try_write_prefill,
+                )
+
+                if try_write_prefill(self, kwargs):
+                    return
             return super().write_target_hidden_kv(**kwargs)
 
         from sglang.srt.models import m31_context_live
@@ -410,6 +420,7 @@ class DSparkMiniMaxDraftModel(DSparkDraftMixin, MiniMaxDraftBackbone):
         return ks, vs
 
     def load_weights(self, weights):
+        self._m31_tp1_ctx = None
         self._mxfp8_ctx_kv_cache = False
         # The fused write bundle snapshots stacked weights and k-norm multipliers.
         self._fused_kv_write_cache = None

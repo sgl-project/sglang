@@ -85,17 +85,25 @@ def _five_prefix(
     rows, capacity, trig_rows, n_cols, stride_row, stride_col, eps,
     raw_norm, raw_rope,
     ROUND_PRODUCTS: tl.constexpr, DEBUG_VALUES: tl.constexpr, BLOCK_N: tl.constexpr, WIDTH: tl.constexpr,
+    HEADS: tl.constexpr = 1, PREFILL: tl.constexpr = False,
 ):
     row = tl.program_id(0)
-    layer = tl.program_id(1)
-    count = tl.load(lengths + row // WIDTH)
-    if (row % WIDTH >= count) | (count > WIDTH):
-        return
+    layer = tl.program_id(1) // HEADS
+    head = tl.program_id(1) % HEADS
+    if not PREFILL:
+        count = tl.load(lengths + row // WIDTH)
+        if (row % WIDTH >= count) | (count > WIDTH):
+            return
     slot = tl.load(locations + row).to(tl.int64)
+    if PREFILL:
+        # The prefill placer discards obsolete occupants of a wrapped ring
+        # into page zero. Never race on padding or copy discarded tokens.
+        if slot < 128:
+            return
     pos = tl.load(positions + row).to(tl.int64)
     if (slot < 0) | (slot >= capacity) | (pos < 0) | (pos >= trig_rows):
         return
-    x_ptr = kv + layer*256
+    x_ptr = kv + layer * (256 * HEADS) + head * 128
     w_ptr = weights + layer*128
     # Keep the reference reduction, launch width, argument types and division.
     cols = tl.arange(0, BLOCK_N)
@@ -121,16 +129,16 @@ def _five_prefix(
         q = q.to(tl.bfloat16).to(tl.float32)
     rotated = tl.where(cols < 32, p - q, p + q)
     key = tl.where(cols < 64, rotated, a).to(tl.bfloat16)
-    val = tl.load(x_ptr + row * stride_row + 128 + cols)
+    val = tl.load(x_ptr + row * stride_row + 128 * HEADS + cols)
     if DEBUG_VALUES:
-        off = (layer * rows + row) * 128 + cols
+        off = ((layer * rows + row) * HEADS + head) * 128 + cols
         tl.store(raw_norm + off, a.to(tl.bfloat16))
         tl.store(raw_rope + off, key)
     # The only admitted K/V divisors are +1.0. Reuse the original BF16 clamp
     # before E4M3 conversion. Keep the two independent per-layer NHD planes.
     kp = _planes(layer, k0,k1,k2,k3,k4)
     vp = _planes(layer, v0,v1,v2,v3,v4)
-    dst = slot * 128 + cols
+    dst = (slot * HEADS + head) * 128 + cols
     k8 = _saturate_to_fp8_range(key, 448.0, tl.bfloat16).to(k0.dtype.element_ty)
     v8 = _saturate_to_fp8_range(val, 448.0, tl.bfloat16).to(v0.dtype.element_ty)
     tl.store(kp + dst, k8)

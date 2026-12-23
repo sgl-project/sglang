@@ -887,6 +887,7 @@ class Envs:
     # against the live decoder request budget. Unset keeps the legacy 36.
     SGLANG_DISAGG_DECODE_MAX_INFLIGHT = EnvInt(None)
     SGLANG_M31_DSPARK_DRAFT_RING = EnvBool(False)
+    SGLANG_M31_TP1_FUSED_DRAFT_KV = EnvBool(False)
     SGLANG_DISAGG_CUSTOMIZED_INFO_MAX_BYTES = EnvInt(0)
     # Enable on both P and D with the same --sampling-mask-max-tokens value.
     SGLANG_ENABLE_DISAGG_SAMPLING_MASK = EnvBool(False)
@@ -1057,6 +1058,8 @@ class Envs:
     SGLANG_MOONCAKE_SEND_AUX_TCP = EnvBool(False)
     # PP4/TP1 prefill writes to TP4 decode on four isolated RDMA rails.
     SGLANG_M31_PP_MATCHED_RAILS = EnvBool(False)
+    # Small PP producer step. Zero keeps the static prefill budget.
+    SGLANG_M31_PP_PREFILL_STEP_TOKENS = EnvInt(0)
     # "te" (classic mooncake.engine) or "tent" (native `tent` module).
     SGLANG_MOONCAKE_TRANSFER_ENGINE = EnvStr("te")
     # JSON object deep-merged into the generated TENT config, e.g.
