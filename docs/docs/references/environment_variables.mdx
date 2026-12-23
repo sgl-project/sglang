@@ -159,7 +159,7 @@ SGLang supports various environment variables that can be used to configure its 
 | `SGLANG_DECODE_PROJECTION_HEADROOM` | Scale the projected decode peak that admits an `ignore_eos` request; values below 1 count as 1 | `1.0` |
 | `SGLANG_DETOKENIZER_MAX_STATES` | Maximum states for detokenizer | `65536` |
 | `SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK` | Enable checks for memory imbalance across Tensor Parallel ranks | `true` |
-| `SGLANG_MOONCAKE_CUSTOM_MEM_POOL` | Configure the custom memory pool type for Mooncake. Supports `NVLINK`, `BAREX`, `INTRA_NODE_NVLINK`. If set to `true`, it defaults to `NVLINK`. | `None` |
+| `SGLANG_CUSTOM_MEM_POOL` | Allocate the KV cache from a custom memory pool for PD disaggregation, with either the Mooncake or the NIXL transfer backend. Supports `NVLINK` (cuMemCreate fabric memory for MNNVL), `BAREX` and `INTRA_NODE_NVLINK` (Mooncake only). If set to `true`, it defaults to `NVLINK`. `SGLANG_MOONCAKE_CUSTOM_MEM_POOL` is a deprecated alias. | `None` |
 
 ## Model-Specific Options
 
@@ -214,7 +214,7 @@ SGLang supports various environment variables that can be used to configure its 
 | --- | --- | --- |
 | `SGLANG_BLOCK_NONZERO_RANK_CHILDREN` | On nodes with node rank 1 or higher, block the launch until the schedulers exit. Set to `false` when using `Engine` as a Python API. | `true` |
 | `SGLANG_IS_FIRST_RANK_ON_NODE` | Indicates if the current process is the first rank on its node | `"true"` |
-| `SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2` | Use the JIT custom all-reduce (`CustomAllReduceV2`). Default on CUDA and on single-node AMD gfx1250 SPX groups of 2 or 4 ranks, where it replaces the AITER all-reduce and also takes precedence over `SGLANG_USE_AITER_AR=0`; opt-in (`1`) on other AMD GPUs and gfx1250 layouts. When unset, deterministic inference and DP attention keep the AITER or 1-stage all-reduce. Set to `0` to turn it off (AITER on AMD). | `true` (CUDA, gfx1250 SPX TP2/TP4) |
+| `SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2` | Use the JIT custom all-reduce (`CustomAllReduceV2`). Default on CUDA, on single-node AMD gfx1250 SPX groups of 2 or 4 ranks and on gfx1250 partition-mode groups made of partition pairs (ranks 2g, 2g + 1 on accelerator g) with 4, 6 or 8 ranks on one node or 12 or 16 ranks across nodes in one fabric clique, where it replaces the AITER all-reduce (RCCL across nodes) and also takes precedence over `SGLANG_USE_AITER_AR=0`; opt-in (`1`) on other AMD GPUs and gfx1250 layouts. When unset, deterministic inference and DP attention keep the AITER or 1-stage all-reduce. Set to `0` to turn it off (AITER on AMD). | `true` (CUDA, gfx1250 SPX TP2/TP4, gfx1250 partition-pair TP4/TP6/TP8/TP12/TP16) |
 | `SGLANG_PP_LAYER_PARTITION` | Pipeline parallel layer partition specification | Not set |
 | `SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS` | Set one visible device per process for distributed computing | `false` |
 | `SGLANG_RAY_BUNDLE_INDICES` | Comma-separated bundle indices for Ray actor placement (e.g., `"0,1,2,3"`). Must match world_size. Enables fine-grained GPU assignment in custom placement groups. | Not set |
@@ -225,7 +225,7 @@ SGLang supports various environment variables that can be used to configure its 
 | `SGLANG_TCP_STORE_PORT` | Port for the torch.distributed TCPStore. | `29600` |
 | `SGLANG_SYNC_TOKEN_IDS_ACROSS_TP` | Synchronize sampled token ids across tensor-parallel ranks. | `false` |
 | `SGLANG_GATED_TRANSFER_WATCHDOG_MS` | Gated background transfers: force open a transfer gate whose pause has been held this many milliseconds, and log an error. A pause that never resumes means work the resume depends on is stuck behind a parked chunk (a hardware queue shared with it, a lazy module load or a device sync inside a pause); the transfer then overlaps the foreground op instead of hanging it. `0` disables the watchdog. | `1000` |
-| `SGLANG_ENABLE_KV_SHARD_ZERO_SM_GATHER` | With `--enable-kv-cache-sharding`, allocate the prefix gather scratch of single-node shard groups with PyTorch symmetric memory and run the all-gather on copy engines (zero SMs) through its CUDA multicast mapping, in chunks that a foreground NVLink transfer pause can stop. GPUs without multicast, `--enable-memory-saver`, and `SGLANG_MOONCAKE_CUSTOM_MEM_POOL` keep the NCCL all-gather. Set to `false` to keep the NCCL all-gather. | `true` |
+| `SGLANG_ENABLE_KV_SHARD_ZERO_SM_GATHER` | With `--enable-kv-cache-sharding`, allocate the prefix gather scratch of single-node shard groups with PyTorch symmetric memory and run the all-gather on copy engines (zero SMs) through its CUDA multicast mapping, in chunks that a foreground NVLink transfer pause can stop. GPUs without multicast, `--enable-memory-saver`, and `SGLANG_CUSTOM_MEM_POOL` keep the NCCL all-gather. Set to `false` to keep the NCCL all-gather. | `true` |
 
 ## PD Disaggregation — Staging Buffer (Heterogeneous TP)
 
@@ -268,6 +268,7 @@ SGLang supports various environment variables that can be used to configure its 
 | `SGLANG_ENABLE_NVTX_FORWARD` | Emit the per-step forward span (`step[EXTEND bs=8 toks=4096]`, `step[DECODE bs=48]`, `step[VERIFY bs=48]`, ...) and the speculative-decoding draft stage spans (`draft`, `draft_extend`) as NVTX ranges for Nsight Systems. Requires the `nvtx` package. | `false` |
 | `SGLANG_OTLP_EXPORTER_SCHEDULE_DELAY_MILLIS` | Config BatchSpanProcessor.schedule_delay_millis if tracing is enabled | `500` |
 | `SGLANG_OTLP_EXPORTER_MAX_EXPORT_BATCH_SIZE` | Config BatchSpanProcessor.max_export_batch_size if tracing is enabled | `64` |
+| `SGLANG_TRACE_DECODE_MAX_STEPS` | Trace the first N `decode_loop` slices per request at level 3 (e.g. `10`). Decode `schedule` events use the same completed-step counter and can differ slightly in count under overlap. `0` disables both; a negative value traces every step. Counts decode steps, not accepted tokens in speculative decoding. | `-1` |
 | `SGLANG_TRACE_ASYNC` | Enable async tracing: span creation is offloaded to a dedicated exporter process via ZMQ, reducing OTel overhead on the inference hot path | `false` |
 | `SGLANG_TRACE_ASYNC_FLUSH_THRESHOLD` | Number of buffered trace operations before an automatic flush to the exporter process | `100` |
 | `SGLANG_ENABLE_REQUEST_TRACE_LEVEL` | Let a request set its own trace level through the `sglang-trace-level` entry of its `tracestate` header; ignored while the global trace level is 0 | `false` |
@@ -447,7 +448,7 @@ SGLang supports various environment variables that can be used to configure its 
 
 | Environment Variable | Description | Default Value |
 | --- | --- | --- |
-| `SGLANG_USE_AITER_AG` | Use the custom all-gather of the ROCm custom all-reduce communicator: AITER's, or carv2's on gfx1250 SPX TP2/TP4. Set to `false` to send all-gathers to RCCL. | `true` |
+| `SGLANG_USE_AITER_AG` | Use the custom all-gather of the ROCm custom all-reduce communicator: AITER's, or carv2's on gfx1250 SPX TP2/TP4 and partition-pair TP4/TP6/TP8. Set to `false` to send all-gathers to RCCL. | `true` |
 | `SGLANG_AITER_CAPTURE_COPY_IN` | Under CUDA-graph capture, stage the AITER custom all-gather and reduce-scatter inputs through the pre-registered IPC buffer instead of registering the graph-pool tensors. The registered path can let peers read stale data on replay (NaN in DeepSeek-V4.1 DP attention + TP MoE decode on MI355X); the DeepSeek-V4.1 MI355X DP-attention recipe sets it to `true`. | `false` |
 | `SGLANG_USE_AITER_UNIFIED_ATTN` | Use the AITER unified attention kernel. | `false` |
 | `SGLANG_USE_AITER_FP8_PER_TOKEN` | Use AITER FP8 per-token quantization. | `false` |
