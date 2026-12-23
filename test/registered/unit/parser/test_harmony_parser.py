@@ -105,6 +105,43 @@ class TestIterTokens(CustomTestCase):
         for token, expected_type in zip(tokens, expected_types):
             self.assertEqual(token.type, expected_type)
 
+    def test_unmatched_open_marker_does_not_swallow_next_token(self):
+        """An unmatched '<|' must not treat a later token's '|>' as its close."""
+        text = '{"query":"a<|b"}<|call|>'
+        tokens = list(iter_tokens(text))
+
+        non_empty = [(t.type, text[t.start : t.end]) for t in tokens if t.start < t.end]
+        self.assertEqual(
+            non_empty,
+            [
+                ("TEXT", '{"query":"a'),
+                ("TEXT", "<|"),
+                ("TEXT", 'b"}'),
+                ("CALL", "<|call|>"),
+            ],
+        )
+
+    def test_consecutive_unmatched_open_markers(self):
+        """Consecutive '<|' literals preserve the following structural token."""
+        text = "<|<|<|call|>"
+        tokens = list(iter_tokens(text))
+
+        non_empty = [(t.type, text[t.start : t.end]) for t in tokens if t.start < t.end]
+        self.assertEqual(
+            non_empty,
+            [
+                ("TEXT", "<|"),
+                ("TEXT", "<|"),
+                ("CALL", "<|call|>"),
+            ],
+        )
+        # No zero-length intermediate TEXT tokens before CALL
+        call_idx = next(i for i, t in enumerate(tokens) if t.type == "CALL")
+        self.assertEqual(
+            [(t.type, text[t.start : t.end]) for t in tokens[:call_idx]],
+            [("TEXT", "<|"), ("TEXT", "<|")],
+        )
+
 
 class TestCanonicalStrategy(CustomTestCase):
     def setUp(self):
@@ -613,6 +650,58 @@ class TestEdgeCases(CustomTestCase):
         self.assertEqual(events[1].event_type, "reasoning")
         self.assertEqual(events[0].content, "first reasoning")
         self.assertEqual(events[1].content, "second reasoning")
+
+    def test_tool_call_with_unmatched_literal_marker_in_json(self):
+        """Tool calls are preserved when JSON args contain unmatched '<|'."""
+        header = (
+            "<|start|>assistant<|channel|>commentary to=functions.search "
+            "<|constrain|>json<|message|>"
+        )
+        cases = [
+            '{"query":"a<|b"}',
+            '{"query":"<|<|"}',
+            '{"query":"a<|foo<|bar"}',
+            '{"query":"a<|b","c":"d|>e"}',
+            '{"query":"a<|custom|>b"}',
+            '{"query":"a<b"}',
+        ]
+        for payload in cases:
+            with self.subTest(payload=payload):
+                parser = HarmonyParser()
+                events = parser.parse(header + payload + "<|call|>") + parser.parse("")
+                self.assertEqual(
+                    [(e.event_type, e.content) for e in events],
+                    [("tool_call", payload)],
+                )
+
+    def test_tool_call_with_unmatched_literal_marker_streaming(self):
+        """Streaming across unmatched '<|' and a split '<|call|>' keeps the tool call."""
+        chunks = [
+            "<|start|>assistant<|channel|>commentary to=functions.search ",
+            '<|constrain|>json<|message|>{"query":"a<|',
+            'b"}<|ca',
+            "ll|>",
+            "",
+        ]
+        parser = HarmonyParser()
+        events = []
+        for chunk in chunks:
+            events.extend(parser.parse(chunk))
+
+        self.assertEqual(
+            [(e.event_type, e.content) for e in events],
+            [("tool_call", '{"query":"a<|b"}')],
+        )
+
+    def test_analysis_channel_with_unmatched_literal_marker(self):
+        """Analysis blocks with unmatched '<|' still close on '<|end|>'."""
+        parser = HarmonyParser()
+        text = "<|channel|>analysis<|message|>thinking <|not_closed<|end|>"
+        events = parser.parse(text) + parser.parse("")
+        self.assertEqual(
+            [(e.event_type, e.content) for e in events],
+            [("reasoning", "thinking <|not_closed")],
+        )
 
 
 class TestAdditionalEdgeCases(CustomTestCase):
