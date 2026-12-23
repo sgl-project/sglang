@@ -74,6 +74,15 @@ class IdentityRotaryEmbedding(nn.Module):
         return query, key
 
 
+def _kv_readers_are_nope(config: PretrainedConfig, layer_id: int) -> bool:
+    # A provider's consumers attend through its attn_mqa, so all of them count.
+    return all(
+        layer_flag(config, "nope_layer_flags", reader)
+        for reader, source in enumerate(kv_source_layer_ids(config))
+        if source == layer_id
+    )
+
+
 class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
     def __init__(
         self,
@@ -100,6 +109,7 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
             quant_config=quant_config,
             prefix=prefix,
             skip_rope=skip_rope or not has_rope,
+            is_nope_layer=not has_rope and _kv_readers_are_nope(config, layer_id),
             **kwargs,
         )
         self.has_rope = has_rope
@@ -354,7 +364,7 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
             return maybe_capture_indexer_topk(self.layer_id, prev_topk_indices)
         return self.run_mla_indexer(
             hidden_states,
-            self.indexer.q_input_norm(hidden_states),
+            hidden_states,
             positions,
             forward_batch,
         )
@@ -394,7 +404,9 @@ class MistralLarge4Model(DeepseekV2Model):
                 requires_grad=False,
             )
         self._share_provider_attention()
-        self._skip_rope_on_nope_indexers()
+        # On SM100 the Indexer builds these layers with skip_rope instead.
+        if not get_platform().is_sm100:
+            self._skip_rope_on_nope_indexers()
         self._configure_moe_layers()
 
     def forward(
