@@ -323,6 +323,7 @@ def test_block_indices_expand_on_attention_fallback(monkeypatch):
     from sglang.srt.layers.attention import qwen_sparse_attn_backend as module
     from sglang.srt.layers.attention.qsa.kernel import expand_qsa_block_indices
 
+    monkeypatch.setattr(module, "_sm120_fp4_sparse_decode", lambda: False)
     backend = module.QwenSparseAttnBackend.__new__(module.QwenSparseAttnBackend)
     backend.qsa_profile = SimpleNamespace(block_topk=512, budget=2048)
     backend.compress_ratio = 4
@@ -345,7 +346,7 @@ def test_block_indices_expand_on_attention_fallback(monkeypatch):
     expected = expand_qsa_block_indices(blocks, positions, lengths, 4, 2048)
     marker = object()
 
-    def attention(q, k, v, layer, batch, metadata, indices, trtllm):
+    def attention(q, k, v, layer, batch, metadata, indices, trtllm, kv_scales=None):
         torch.testing.assert_close(indices, expected, rtol=0, atol=0)
         return marker
 
