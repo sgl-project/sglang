@@ -3852,8 +3852,12 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 self.quant_config.weight_block_size,  # block_size
                 None,  # w1 bias
                 None,  # w3 bias
-                None,  # alpha
-                None,  # limit
+                moe_runner_config.gemm1_alpha,  # alpha
+                (
+                    moe_runner_config.gemm1_clamp_limit
+                    if moe_runner_config.gemm1_clamp_limit is not None
+                    else moe_runner_config.swiglu_limit
+                ),  # limit
                 True,  # is_vnni
                 moe_runner_config.activation,  # activation
             )
