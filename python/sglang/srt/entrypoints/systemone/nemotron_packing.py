@@ -8,6 +8,7 @@ from sglang.srt.layers.joint_schema_head import max_joint_prompt_tokens
 from sglang.srt.managers.io_struct import GenerateReqInput
 from sglang.srt.managers.tokenizer_manager_score_mixin import ScoreResult
 from sglang.srt.runtime_context import get_schedule
+from sglang.srt.utils.rid_utils import expand_base_rid
 
 
 def pack_decision_prompts(prompts, max_tokens, shared_prefix):
@@ -40,7 +41,14 @@ def pack_decision_prompts(prompts, max_tokens, shared_prefix):
 
 
 async def score_packed_decisions(
-    manager, encoder, prompts, label_ids, request, shared_prefix, lora_path=None
+    manager,
+    encoder,
+    prompts,
+    label_ids,
+    request,
+    shared_prefix,
+    lora_path=None,
+    rid=None,
 ):
     limit = min(
         encoder.max_prompt_tokens,
@@ -50,7 +58,11 @@ async def score_packed_decisions(
         ),
     )
     scores, logprobs, prompt_tokens = [None] * len(prompts), [None] * len(prompts), 0
-    for ids, layout, indices in pack_decision_prompts(prompts, limit, shared_prefix):
+    groups = pack_decision_prompts(prompts, limit, shared_prefix)
+    group_rids = expand_base_rid(rid, len(groups)) if rid is not None else None
+    for group_idx, (ids, layout, indices) in enumerate(groups):
+        if request is not None and await request.is_disconnected():
+            raise ValueError("Request is disconnected from the client side.")
         labels = sorted({token for i in indices for token in label_ids[i]})
         end, slots = layout[0], []
         for length in layout[1:]:
@@ -61,6 +73,7 @@ async def score_packed_decisions(
             decision_layout=layout,
             token_indices_to_pool=slots,
             lora_path=lora_path,
+            rid=group_rids[group_idx] if group_rids is not None else None,
             sampling_params={"max_new_tokens": 0},
             return_logprob=True,
             logprob_start_len=0,
