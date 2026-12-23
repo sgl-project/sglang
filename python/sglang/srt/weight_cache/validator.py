@@ -1,40 +1,56 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Validator: is a snapshot-loaded rank equal to the owner's raw load?
+"""Compare a rank's final state with its raw load, independently of replay.
 
-It shares no logic with load-diff and never imports it: a check made with
-load-diff's own walk would only show that install repeated export.
+The owner observes the model before export. The reader derives the same records
+from live objects after install. Neither side consumes exporter IDs, paths or
+change lists. The enclosing manifest binds this attestation to a rank and spec.
+
+This first version admits trusted, same-code models with ordinary instance
+fields. Unsupported state refuses the snapshot. Call at a quiescent point,
+after post-processing/installation and before inference or runtime binding.
 """
 
 from __future__ import annotations
 
-from typing import Any
+from collections import OrderedDict, defaultdict
+from dataclasses import is_dataclass
+from types import MethodType, SimpleNamespace
 
+import blake3
+import msgspec
 import torch
 from torch import nn
 
 from sglang.srt.weight_cache.schema import LoadSpec
 
+_HEADER = b"SGV\x01"
+_PARTS = ("Python state", "tensor layout", "storage bytes")
+_SIZE = 32
+# These helpers only hold ordinary Python fields. Other native/opaque holders
+# need an explicit policy before publication.
+_PLAIN_HOLDERS = {
+    "sglang.srt.layers.quantization.unquant.UnquantizedLinearMethod",
+    "sglang.srt.layers.quantization.unquant.UnquantizedEmbeddingMethod",
+}
 
-def record_construction(model: nn.Module) -> Any:
-    """What ``model`` holds right after construction, by the validator's own count."""
-    raise NotImplementedError("the validator lands with sgl-project/sglang#50943 E1")
 
-
-def attest(
-    *,
-    model: nn.Module,
-    storages: dict[str, torch.Tensor],
-    constructed: Any,
-    spec: LoadSpec,
-) -> bytes:
-    """Owner: describe the raw-loaded model and the storages it publishes."""
-    raise NotImplementedError("the validator lands with sgl-project/sglang#50943 E1")
+class ValidationError(RuntimeError):
+    """The final state differs or is outside the supported contract."""
 
 
 def check_format(*, attestation: bytes) -> None:
-    """Reader, before any fetch: raise unless this validator reads the format that
-    ``attestation`` names."""
-    raise NotImplementedError("the validator lands with sgl-project/sglang#50943 E1")
+    """Reject unsupported or truncated attestations before fetching weights."""
+    if (
+        type(attestation) is not bytes
+        or len(attestation) != len(_HEADER) + _SIZE * len(_PARTS)
+        or not attestation.startswith(_HEADER)
+    ):
+        raise ValidationError("Invalid snapshot attestation format or length")
+
+
+def attest(*, model: nn.Module, spec: LoadSpec) -> bytes:
+    """Owner: freeze this rank's raw reference before publishing any bytes."""
+    return _HEADER + b"".join(_describe(model, spec, None))
 
 
 def validate(
@@ -42,13 +58,281 @@ def validate(
     model: nn.Module,
     storages: dict[str, torch.Tensor],
     attestation: bytes,
-    constructed: Any,
     spec: LoadSpec,
 ) -> None:
-    """Reader: raise unless the installed model matches the owner's attestation.
+    """Reader: use fetched ranges only to check isolation of local scratch."""
+    check_format(attestation=attestation)
+    expected = memoryview(attestation)[len(_HEADER) :]
+    actual = _describe(model, spec, storages)
+    differences = [
+        name
+        for i, name in enumerate(_PARTS)
+        if actual[i] != expected[i * _SIZE : (i + 1) * _SIZE]
+    ]
+    if differences:
+        raise ValidationError("Snapshot mismatch in " + ", ".join(differences))
 
-    A process-local field (load_diff.format.process_local_fields) matches when
-    it has the owner's dtype, shape and device kind, holds zeros, its places
-    alias one another as on the owner, and it overlaps no fetched storage.
+
+def _expert_map():
+    from sglang.srt.eplb.expert_location import get_global_expert_location_metadata
+
+    return get_global_expert_location_metadata()
+
+
+def _describe(model, spec, fetched):
+    try:
+        walk = _Walk()
+        walk.visit(spec.role, "role")
+        walk.visit(model, "model")
+        if spec.role == "target":
+            walk.visit(_expert_map(), "expert_map")
+        if walk.registered & walk.local:
+            raise ValidationError("Registered tensor declared as scratch")
+        layout, contents = _tensor_digests(walk.tensors, walk.local, fetched)
+        return walk.state.digest(), layout, contents
+    except ValidationError:
+        raise
+    except Exception as exc:
+        raise ValidationError(f"Cannot fingerprint snapshot: {exc}") from exc
+
+
+def _local_fields(cls):
+    names = set()
+    for base in cls.__mro__:
+        fields = vars(base).get("_process_local_fields", ())
+        if type(fields) not in (tuple, set, frozenset) or any(
+            type(key) is not str for key in fields
+        ):
+            raise ValidationError(f"Invalid process-local declaration on {cls}")
+        names.update(fields)
+    return names
+
+
+class _Walk:
+    """Stream self-delimiting, typed records. Ordinals are local to one walk."""
+
+    def __init__(self):
+        self.state = blake3.blake3()
+        self.seen = {}
+        self.tensors = []
+        self.local = set()
+        self.registered = set()
+
+    def emit(self, *record):
+        self.state.update(msgspec.msgpack.encode(record))
+
+    def visit(self, obj, path, depth=0):
+        if depth > 96:
+            raise ValidationError(f"{path}: nesting too deep")
+        cls = type(obj)
+        if cls in (type(None), bool, int, float, str, bytes):
+            self.emit(cls.__name__, obj)
+            return
+        if cls in (torch.dtype, torch.device, torch.layout):
+            self.emit(cls.__name__, str(obj))
+            return
+        if cls in (tuple, torch.Size):
+            # Immutable tuples can be interned differently across processes.
+            self.emit(cls.__name__, len(obj))
+            for i, value in enumerate(obj):
+                self.visit(value, f"{path}[{i}]", depth + 1)
+            return
+        if id(obj) in self.seen:
+            self.emit("ref", self.seen[id(obj)])
+            return
+        self.seen[id(obj)] = len(self.seen)
+        self.emit("object", cls.__module__, cls.__qualname__)
+        if cls is list:
+            self.emit("items", len(obj))
+            for i, value in enumerate(obj):
+                self.visit(value, f"{path}[{i}]", depth + 1)
+            return
+        if cls in (dict, OrderedDict):
+            if cls is OrderedDict and vars(obj):
+                raise ValidationError(f"{path}: unsupported OrderedDict attributes")
+            # Preserve observable iteration order, including module registries.
+            self.emit("mapping", len(obj))
+            for i, (key, value) in enumerate(obj.items()):
+                self.visit(key, f"{path}.key[{i}]", depth + 1)
+                self.visit(value, f"{path}[{i}]", depth + 1)
+            return
+        if cls in (set, frozenset) and all(type(v) is str for v in obj):
+            self.emit("names", sorted(obj))
+            return
+
+        if cls is MethodType:
+            # A weight_loader must be the actual class method bound to this
+            # receiver. Its Python address varies between processes.
+            fn, receiver = obj.__func__, obj.__self__
+            if fn.__closure__ or not any(
+                vars(base).get(fn.__name__) is fn for base in type(receiver).__mro__
+            ):
+                raise ValidationError(f"{path}: unsupported dynamic method")
+            self.emit("method", fn.__module__, fn.__qualname__)
+            self.visit(receiver, f"{path}.__self__", depth + 1)
+            return
+
+        if cls in (torch.Tensor, nn.Parameter):
+            self.emit("tensor", len(self.tensors))
+            self.tensors.append((path, obj))
+            # Continue into attributes, e.g. FP8 scale.format_ue8m0.
+        elif not (
+            isinstance(obj, nn.Module)
+            or cls is SimpleNamespace
+            or is_dataclass(obj)
+            or f"{cls.__module__}.{cls.__qualname__}" in _PLAIN_HOLDERS
+        ) or isinstance(obj, type):
+            raise ValidationError(f"{path}: unsupported {cls.__qualname__}")
+        if any(vars(base).get("__slots__") for base in cls.__mro__):
+            raise ValidationError(f"{path}: unsupported slots")
+
+        fields = vars(obj)
+        local = _local_fields(cls)
+        if isinstance(obj, nn.Module):
+            for registry in ("_parameters", "_buffers"):
+                self.registered.update(id(t) for t in fields[registry].values())
+        self.emit("fields", len(fields))
+        for name, value in sorted(fields.items()):
+            where = f"{path}.{name}"
+            if (
+                isinstance(obj, nn.Module)
+                and name.startswith("_")
+                and "hook" in name
+                and value
+            ):
+                raise ValidationError(f"{where}: active hooks are unsupported")
+            if name in local and value is not None:
+                if type(value) is not torch.Tensor:
+                    raise ValidationError(f"{where}: expected a scratch tensor")
+                self.local.add(id(value))
+            self.emit("field", name)
+            self.visit(value, where, depth + 1)
+
+
+def _groups(tensors):
+    """Return groups of (tensor index, displacement in bytes) in stable order.
+
+    A wrapper over a subrange can become a view into the outer storage at
+    install. Collapse containment, reject crossing spans and keep adjacent
+    ranges separate. Addresses never enter a digest.
     """
-    raise NotImplementedError("the validator lands with sgl-project/sglang#50943 E1")
+    spans = defaultdict(list)
+    groups = []
+    empty = {}
+    for i, (path, t) in enumerate(tensors):
+        if (
+            t.layout != torch.strided
+            or t.is_quantized
+            or t.is_nested
+            or t.is_meta
+            or t.is_conj()
+            or t.is_neg()
+            or (hasattr(torch.Tensor, "has_names") and t.has_names())
+        ):
+            raise ValidationError(f"{path}: unsupported tensor representation")
+        # A rank can use host memory and its local GPU. Do not bake an
+        # absolute GPU ordinal into a cross-process reference.
+        if t.is_cuda and t.device.index != torch.cuda.current_device():
+            raise ValidationError(f"{path}: tensor on a different CUDA device")
+        storage = t.untyped_storage()
+        if not storage.nbytes():
+            # Unrelated zero-byte allocations all have a null pointer.
+            empty.setdefault(storage, []).append((i, 0))
+        else:
+            start = storage.data_ptr()
+            spans[t.device].append((start, start + storage.nbytes(), i, storage))
+
+    groups.extend(empty.items())
+    for entries in spans.values():
+        end = -1
+        for start, stop, i, storage in sorted(entries, key=lambda v: (v[0], -v[1])):
+            if start >= end:
+                base, end = start, stop
+                members = []
+                groups.append((storage, members))
+            if stop > end:
+                raise ValidationError(f"{tensors[i][0]}: crossing storage ranges")
+            members.append((i, start - base))
+    # Number groups by first occurrence in the graph, never by pointer order.
+    for _, members in groups:
+        members.sort()
+    return sorted(groups, key=lambda group: group[1][0][0])
+
+
+def _tensor_digests(tensors, local, fetched):
+    layout = blake3.blake3()
+    contents = blake3.blake3()
+    weights = []
+    for storage, members in _groups(tensors):
+        group = members[0][0]
+        size = storage.nbytes()
+        scratch = id(tensors[group][1]) in local
+        for index, shift in members:
+            path, t = tensors[index]
+            if (id(t) in local) != scratch:
+                raise ValidationError(f"{path}: scratch aliases model storage")
+            item = t.element_size()
+            offset = shift + t.storage_offset() * item
+            stride = [s * item for s in t.stride()]
+            extent = sum((n - 1) * s for n, s in zip(t.shape, stride)) + item
+            if offset % item or (t.numel() and offset + extent > size):
+                raise ValidationError(f"{path}: invalid tensor range")
+            layout.update(
+                msgspec.msgpack.encode(
+                    (
+                        index,
+                        group,
+                        size,
+                        scratch,
+                        offset,
+                        list(t.shape),
+                        stride,
+                        str(t.dtype),
+                        t.device.type,
+                        t.requires_grad,
+                    )
+                )
+            )
+        raw = torch.empty(0, dtype=torch.uint8, device=storage.device).set_(storage)
+        if not scratch:
+            weights.append(raw)
+        elif fetched is not None and size:
+            start = storage.data_ptr()
+            for data in fetched.values():
+                if (
+                    data.device == storage.device
+                    and data.numel()
+                    and data.data_ptr() < start + size
+                    and start < data.data_ptr() + data.nbytes
+                ):
+                    raise ValidationError(f"{path}: scratch overlaps fetched storage")
+            if torch.count_nonzero(raw).item():
+                raise ValidationError(f"{path}: reader scratch is not zero")
+    for digest in _hash_bytes(weights):
+        contents.update(digest)
+    return layout.digest(), contents.digest()
+
+
+def _hash_bytes(weights: list[torch.Tensor]) -> list[bytes]:
+    """BLAKE3 per logical storage. Batch CUDA work and bound host temporaries."""
+    results = [b""] * len(weights)
+    devices = defaultdict(list)
+    for i, raw in enumerate(weights):
+        if raw.is_cuda and raw.numel():
+            devices[raw.device].append(i)
+        else:
+            h = blake3.blake3()
+            for chunk in raw.split(8 << 20):
+                # Exposing the original CPU storage to NumPy disables resizing.
+                h.update(chunk.to("cpu", copy=True).numpy())
+            results[i] = h.digest()
+    if devices:
+        from sglang.kernels.ops.memory.gpu_tensor_hash_blake3 import gpu_tensors_blake3
+
+        for indices in devices.values():
+            batch = gpu_tensors_blake3([weights[i] for i in indices])
+            for i, digest in zip(indices, batch, strict=True):
+                results[i] = digest
+    if any(len(digest) != _SIZE for digest in results):
+        raise ValidationError("Missing or malformed storage digest")
+    return results
