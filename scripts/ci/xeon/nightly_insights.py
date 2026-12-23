@@ -27,6 +27,7 @@ import sys
 import urllib.error
 import urllib.request
 import zipfile
+from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from typing import Dict, List, Optional, Tuple
 
@@ -337,6 +338,8 @@ BENCH_RE = re.compile(
 BENCH_END_RE = re.compile(r"[✓✗] FTL|Serving Benchmark Result|Running command:")
 
 COUNTERS = [
+    ("numa_miss", "NUMA miss"),
+    ("numa_foreign", "NUMA foreign"),
     ("pgscan_direct", "direct scan"),
     ("allocstall_normal", "alloc stall"),
     ("compact_stall", "compact stall"),
@@ -364,6 +367,7 @@ def parse_windows(log_paths: List[str]):
         test = None
         test_start = test_last = None
         bench = None  # [label, start, last]
+        request_start = latency = accuracy = None
         with open(path, errors="ignore") as f:
             for line in f:
                 m = TEST_RE.search(line)
@@ -378,6 +382,7 @@ def parse_windows(log_paths: List[str]):
                         windows.append((test, "test", test_start, test_last))
                     test, test_start, test_last = m.group(1), None, None
                     bench = None
+                    accuracy = None
                     continue
                 ends_bench = BENCH_END_RE.search(line) or any(
                     marker in line
@@ -392,16 +397,46 @@ def parse_windows(log_paths: List[str]):
                 m = BENCH_RE.search(line)
                 if m:
                     bench = [f"{test} · {m.group(1)} · {m.group(2)}", None, None]
+                    request_start = latency = None
                     continue
+                if line.startswith("Running ACCURACY test for "):
+                    accuracy = [line.split()[-1], None, None]
+                if accuracy and re.search(r"[✓✗] Accuracy", line):
+                    if accuracy[1] and accuracy[2] > accuracy[1]:
+                        windows.append(
+                            (accuracy[0], "accuracy", accuracy[1], accuracy[2])
+                        )
+                    accuracy = None
+                if bench and request_start:
+                    if line.startswith("[METRIC] bench_latency="):
+                        latency = _num(line.split()[1].split("=")[1])
+                    if latency and line.startswith("[METRIC] bench_last_ttft="):
+                        ttft = _num(line.split()[1].split("=")[1])
+                        if ttft and 0 < ttft < latency:
+                            model = bench[0].split(" · ")[-1]
+                            boundary = request_start + ttft
+                            windows.append((model, "prefill", request_start, boundary))
+                            windows.append(
+                                (model, "decode", boundary, request_start + latency)
+                            )
                 m = TS_RE.search(line)
                 if m:
                     t = _epoch(m.group(1))
+                    if accuracy:
+                        accuracy[1] = accuracy[1] or t
+                        accuracy[2] = t
                     if test:
                         test_start = test_start or t
                         test_last = t
                     if bench:
                         bench[1] = bench[1] or t
                         bench[2] = t
+                        # server_batch logs warmup first; only the last request is timed.
+                        if (
+                            "server_batch" in bench[0]
+                            and '"POST /generate HTTP/' in line
+                        ):
+                            request_start = t
         if bench and bench[1]:
             windows.append((bench[0], "benchmark", bench[1], bench[2]))
         if test and test_start:
@@ -414,6 +449,111 @@ def _num(v):
         return float(v)
     except (TypeError, ValueError):
         return None
+
+
+def perf_intervals(path):
+    """perf -x ';' -I emits interval counts but cumulative elapsed seconds."""
+    origin = elapsed = previous = None
+    with open(path, errors="replace") as stream:
+        for line in stream:
+            if line.startswith("# epoch="):
+                origin = _num(line.partition("=")[2])
+                elapsed = 0.0
+                continue
+            fields = line.strip().split(";")
+            if origin is None or len(fields) < 6:
+                continue
+            stamp, socket, _, count, unit, event = (v.strip() for v in fields[:6])
+            stamp, count = _num(stamp), _num(count)
+            if not stamp or not re.fullmatch(r"S\d+", socket):
+                continue
+            if stamp != elapsed:
+                previous, elapsed = elapsed, stamp
+            if count is None or unit or elapsed <= previous:
+                continue
+            yield (
+                origin + (previous + elapsed) / 2,
+                socket,
+                elapsed - previous,
+                event,
+                count,
+            )
+
+
+def socket_stats(counts, seconds):
+    def ratio(num, denom, scale):
+        if not counts.get(denom) or seconds[num] != seconds[denom]:
+            return None
+        return scale * counts[num] / counts[denom]
+
+    def bandwidth(mask):
+        keys = [f"uncore_imc/event={event},umask={mask}/" for event in ("0x05", "0x06")]
+        if not seconds[keys[0]] or seconds[keys[0]] != seconds[keys[1]]:
+            return None
+        # Raw GNR CAS counters, not perf's pre-scaled MiB aliases.
+        return sum(counts[k] / seconds[k] for k in keys) * 64 / 1024**3
+
+    read, write = bandwidth("0xcf"), bandwidth("0xf0")
+    local = "ocr.demand_data_rd.local_dram"
+    return {
+        "read_gib_s": read,
+        "write_gib_s": write,
+        "total_gib_s": read + write if read is not None and write is not None else None,
+        "ipc": ratio("instructions", "cycles", 1),
+        "cache_miss_pct": ratio("cache-misses", "cache-references", 100),
+        "mpki": ratio("cache-misses", "instructions", 1000),
+        "local_dram_reads_s": counts[local] / seconds[local]
+        if seconds.get(local)
+        else None,
+        "seconds": dict(seconds),
+    }
+
+
+def perf_report(mon, windows):
+    path = os.path.join(mon, "perf-stat.csv")
+    if not os.path.isfile(path):
+        return []
+    rows = []
+    for label, kind, start, end in windows:
+        if kind == "test" or end <= start:
+            continue
+        rows.append(dict(label=label, kind=kind, start=start, end=end, sockets={}))
+    totals = defaultdict(lambda: (Counter(), Counter()))
+    for mid, socket, duration, event, count in perf_intervals(path):
+        for index, row in enumerate(rows):
+            if row["start"] <= mid < row["end"]:
+                counts, seconds = totals[index, socket]
+                counts[event] += count
+                seconds[event] += duration
+    for (index, socket), (counts, seconds) in sorted(totals.items()):
+        rows[index]["sockets"][socket] = socket_stats(counts, seconds)
+    with open(os.path.join(mon, "perf.json"), "w") as f:
+        json.dump(rows, f, indent=2)
+    lines = [
+        "",
+        "### Xeon socket counters (report-only)",
+        "",
+        "Host-wide, 1 s intervals assigned by midpoint. Estimated prefill ends at "
+        "last TTFT; short windows may have no sample. Per-PID resident MiB (including "
+        "shared mappings) in host-monitor/numa.csv.",
+        "",
+        "| Model | Phase | UTC | Socket | Read / Write / Total GiB/s | IPC | Cache miss % | MPKI | Local DRAM reads/s |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    if not totals:
+        print("::warning::No usable perf intervals; see host-monitor/perf-stat.csv")
+        return lines[:4] + ["", "No usable perf samples."]
+    for row in sorted(rows, key=lambda r: r["start"]):
+        label = row["label"].split(" · ")[-1]
+        start = datetime.fromtimestamp(row["start"], timezone.utc).strftime("%H:%M:%S")
+        for socket, st in row["sockets"].items():
+            bw = " / ".join(_fmt(st[f"{k}_gib_s"]) for k in ("read", "write", "total"))
+            lines.append(
+                f"| {label} | {row['kind']} | {start} | {socket} | {bw} | "
+                f"{_fmt(st['ipc'])} | {_fmt(st['cache_miss_pct'])} | {_fmt(st['mpki'])} | "
+                f"{_fmt(st['local_dram_reads_s'], 0)} |"
+            )
+    return lines
 
 
 def window_stats(samples, tops, t0, t1, busy_threshold):
@@ -511,9 +651,9 @@ def cmd_monitor_summary(args) -> None:
         "foreign = top processes outside the test container.",
         "",
         "| window | UTC | mean / min MHz | min node MHz | direct scan | alloc stall "
-        "| compact stall | major faults | THP fallback | throttle core/pkg | min free MB (node) "
+        "| compact stall | major faults | THP fallback | NUMA miss/foreign | throttle core/pkg | min free MB (node) "
         "| PSI mem | foreign top CPU % |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
 
     def d(v):
@@ -523,18 +663,27 @@ def cmd_monitor_summary(args) -> None:
         dl = r["deltas"]
         node = [m for m in r["min_node_mhz"] if m]
         foreign = ", ".join(f"{n} {c:.0f}" for n, c in r["foreign_top"]) or "-"
-        label = r["label"] if r["kind"] == "benchmark" else f"**{r['label']}**"
+        label = r["label"]
+        if r["kind"] == "test":
+            label = f"**{label}**"
+        elif r["kind"] != "benchmark":
+            label = f"{label} · {r['kind']}"
         lines.append(
             f"| {label} | {fmt_time(r['start'])}–{fmt_time(r['end'])} | "
             f"{_fmt(r['mean_busy_mhz'], 0)} / {_fmt(r['min_busy_mhz'], 0)} | "
             f"{_fmt(min(node), 0) if node else '-'} | {d(dl['pgscan_direct'])} | "
             f"{d(dl['allocstall_normal'])} | {d(dl['compact_stall'])} | "
             f"{d(dl['pgmajfault'])} | {d(dl['thp_fault_fallback'])} | "
+            f"{d(dl['numa_miss'])}/{d(dl['numa_foreign'])} | "
             f"{d(dl['core_throttle'])}/{d(dl['pkg_throttle'])} | "
             f"{d(r['min_memfree_mb'])} | {_fmt(r['max_psi_mem_some10'])} | {foreign} |"
         )
     if not results:
         lines += ["", "No test windows matched the telemetry time range."]
+    try:
+        lines.extend(perf_report(mon, windows))
+    except OSError as exc:
+        print(f"::warning::Could not process perf telemetry: {exc}")
     with open(out_md, "w") as f:
         f.write("\n".join(lines) + "\n")
     with open(os.path.join(mon, "summary.json"), "w") as f:
