@@ -10,6 +10,7 @@ import random
 import socket
 from typing import Any
 
+from sglang.srt.arg_groups.fields.disagg import DEFERRED_DECODE_ALLOCATION_POLICIES
 from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
 from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.environ import envs
@@ -39,7 +40,9 @@ def handle_watermark_config(server_args: Any) -> None:
     cfg = resolving_view(server_args)
     if cfg.watermark_config is None:
         return
-    config = load_watermark_config(cfg.watermark_config)
+    config = load_watermark_config(
+        cfg.watermark_config, algorithm=cfg.watermark_algorithm
+    )
     resolved = {
         f"watermark_{field}": getattr(config, field)
         for field in config.__struct_fields__
@@ -220,6 +223,8 @@ def handle_media_url_security(server_args: Any):
             cfg.media_url_max_file_size_mb,
             cfg.media_url_timeout,
             cfg.allow_local_media_files,
+            cfg.allow_private_media_hosts,
+            allowed_local_media_paths=cfg.allowed_local_media_paths,
         ),
     )
 
@@ -265,14 +270,8 @@ def handle_debug_utils(server_args: Any):
 
 def handle_grpc_args(server_args: Any):
     cfg = resolving_view(server_args)
-    # Native gRPC tuning knob is env-only; --grpc-port (CLI) enables the
-    # native server, falling back to SGLANG_GRPC_PORT.
-    declare_resolution(
-        server_args,
-        "_handle_grpc_args",
-        grpc_worker_threads=envs.SGLANG_GRPC_WORKER_THREADS.get(),
-    )
-
+    # --grpc-port (CLI) enables the native server, falling back to
+    # SGLANG_GRPC_PORT.
     grpc_port_env = envs.SGLANG_GRPC_PORT.get()
     if cfg.grpc_port is None and grpc_port_env is not None:
         declare_resolution(
@@ -295,10 +294,6 @@ def handle_grpc_args(server_args: Any):
             raise ValueError(
                 "--grpc-port / SGLANG_GRPC_PORT "
                 f"({cfg.grpc_port}) must be between 1 and 65535"
-            )
-        if cfg.grpc_worker_threads is not None and cfg.grpc_worker_threads < 1:
-            raise ValueError(
-                f"SGLANG_GRPC_WORKER_THREADS ({cfg.grpc_worker_threads}) must be >= 1"
             )
 
     if cfg.sidecar_args is not None:
@@ -325,16 +320,18 @@ def handle_grpc_args(server_args: Any):
                 "--grpc-port is not supported with --encoder-only: "
                 "encoder disaggregation uses its own server."
             )
-        if cfg.tokenizer_worker_num > 1:
-            raise ValueError(
-                "Native gRPC does not yet support --tokenizer-worker-num > 1. "
-                "Unset --grpc-port or set --tokenizer-worker-num 1."
-            )
         if cfg.api_key or cfg.admin_api_key:
             raise ValueError(
                 "--grpc-port is incompatible with --api-key/--admin-api-key "
                 "(or SGLANG_ADMIN_API_KEY): "
                 "the native gRPC listener bypasses HTTP auth middleware."
+            )
+        # Only the Rust server serves native gRPC (sglang.api.v1); the Python
+        # server's sglang.runtime.v1 bridge was removed.
+        if not envs.SGLANG_RUST_SERVER.get():
+            raise ValueError(
+                "--grpc-port / SGLANG_GRPC_PORT requires the Rust server: set "
+                "SGLANG_RUST_SERVER=1. The Python server no longer serves gRPC."
             )
 
 
@@ -376,6 +373,10 @@ def handle_environment_variables(server_args: Any):
         )
     if cfg.enable_dsa_fp4_indexer and not is_gfx95_supported():
         raise ValueError("--enable-dsa-fp4-indexer requires gfx950 GPUs.")
+    if cfg.enable_dsa_fp4_indexer and cfg.enable_unified_memory:
+        raise ValueError(
+            "--enable-dsa-fp4-indexer is not supported with --enable-unified-memory."
+        )
     # FP8 W_o GEMM needs DeepGEMM JIT. Enable exactly where the runtime can
     # run it, mirroring the forward scale split: the default sm100 UE8M0
     # path, or explicit opt-in on sm90 (FP32 scales) and sm120 (UE8M0).
@@ -403,6 +404,19 @@ def handle_environment_variables(server_args: Any):
 
 def handle_other_validations(server_args: Any):
     cfg = resolving_view(server_args)
+    if cfg.speculative_token_map_record:
+        # Rejected before any child process starts: each tokenizer worker would
+        # record only its own requests, and the record needs the tokenizer.
+        if cfg.tokenizer_worker_num > 1:
+            raise ValueError(
+                "--speculative-token-map-record needs a single tokenizer worker "
+                f"(got --tokenizer-worker-num {cfg.tokenizer_worker_num})."
+            )
+        if cfg.skip_tokenizer_init:
+            raise ValueError(
+                "--speculative-token-map-record needs the tokenizer; drop "
+                "--skip-tokenizer-init for the profiling run."
+            )
     if cfg.default_chat_template_kwargs is not None and not isinstance(
         cfg.default_chat_template_kwargs, dict
     ):
@@ -410,8 +424,18 @@ def handle_other_validations(server_args: Any):
 
     # Handle optimistic prefill validation
     if cfg.optimistic_prefill_attempts > 0 and cfg.disaggregation_mode == "prefill":
-        if cfg.pp_size > 1:
-            logger.warning("Optimistic prefill does not support pp_size > 1")
+        # Under PP only deferred decode allocation policies resolve parked
+        # requests on a PP-wide consensus; early yield paths act on per-stage polls.
+        if (
+            cfg.pp_size > 1
+            and cfg.disaggregation_decode_allocation_policy
+            not in DEFERRED_DECODE_ALLOCATION_POLICIES
+        ):
+            logger.warning(
+                "Optimistic prefill supports pp_size > 1 only with a deferred "
+                "--disaggregation-decode-allocation-policy (%s)",
+                ", ".join(DEFERRED_DECODE_ALLOCATION_POLICIES),
+            )
             declare_resolution(
                 server_args,
                 "_handle_other_validations",
@@ -439,13 +463,14 @@ def handle_other_validations(server_args: Any):
             )
 
     if (
-        cfg.disaggregation_decode_allocation_policy == "prefill_complete"
+        cfg.disaggregation_decode_allocation_policy
+        in DEFERRED_DECODE_ALLOCATION_POLICIES
         and cfg.disaggregation_mode == "prefill"
         and resolving_view(server_args).optimistic_prefill_attempts <= 0
     ):
         raise ValueError(
-            "prefill_complete requires optimistic prefill, but the resolved "
-            "model/cache configuration disabled it."
+            f"{cfg.disaggregation_decode_allocation_policy} requires optimistic "
+            "prefill, but the resolved model/cache configuration disabled it."
         )
 
     # Handle model inference tensor dump.
@@ -575,6 +600,10 @@ def handle_missing_default_values(server_args: Any):
         declare_resolution(
             server_args, "_handle_missing_default_values", mm_process_config={}
         )
+    if cfg.moe_a2a_backend is None:
+        declare_resolution(
+            server_args, "_handle_missing_default_values", moe_a2a_backend="none"
+        )
 
     # Handle ModelScope model downloads
     if envs.SGLANG_USE_MODELSCOPE.get():
@@ -589,6 +618,14 @@ def handle_missing_default_values(server_args: Any):
             "_handle_missing_default_values",
             _speculative_draft_quantization_explicitly_set=cfg.speculative_draft_model_quantization
             is not None,
+        )
+    if cfg._moe_runner_backend_explicitly_set is None:
+        # The record, not the view: hooks and passes declare backends over auto
+        # later; a rebuilt record keeps the first resolution's answer.
+        declare_resolution(
+            server_args,
+            "_handle_missing_default_values",
+            _moe_runner_backend_explicitly_set=server_args.moe_runner_backend != "auto",
         )
     if cfg.speculative_draft_model_quantization is None:
         declare_resolution(
