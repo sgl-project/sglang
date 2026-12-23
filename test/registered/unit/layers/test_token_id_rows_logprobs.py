@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from sglang.srt.layers import logprob_processor
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.logprob_processor import (
     OutputLogprobProcessor,
@@ -88,6 +89,32 @@ def test_decode_requested_token_ids(ids, no_copy_to_cpu):
             assert torch.equal(row, expected)
         else:
             assert row == expected.tolist()
+
+
+@pytest.mark.parametrize(
+    "width, expected_shapes",
+    [(65536, [(2, 65536)]), (65537, [(65537,), (65537,)])],
+)
+def test_decode_bounds_batched_index(monkeypatch, width, expected_shapes):
+    # The optimization should stage one index up to 1 MiB, not one per row.
+    shapes = []
+    stage = logprob_processor.async_h2d
+
+    def record_stage(*args, **kwargs):
+        index = stage(*args, **kwargs)
+        shapes.append(tuple(index.shape))
+        return index
+
+    monkeypatch.setattr(logprob_processor, "async_h2d", record_stage)
+    ids = [[1] * width, [0] * width]
+    scores = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+    values, indices = logprob_processor.get_token_ids_logprobs(
+        scores, ids, no_copy_to_cpu=True
+    )
+    assert indices == ids
+    assert torch.equal(values[0], torch.full((width,), 2.0))
+    assert torch.equal(values[1], torch.full((width,), 3.0))
+    assert shapes == expected_shapes
 
 
 def test_sampled_token_reports_none():
