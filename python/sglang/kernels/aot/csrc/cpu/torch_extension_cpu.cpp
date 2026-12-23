@@ -338,6 +338,26 @@ at::Tensor chunk_gated_delta_rule_cpu(
     const at::Tensor& initial_state_indices,
     double eps = 1e-6);
 
+at::Tensor chunk_kda_cpu(
+    const at::Tensor& query,
+    const at::Tensor& key,
+    const at::Tensor& value,
+    const at::Tensor& g,
+    const at::Tensor& beta,
+    const std::optional<double>& scale,
+    at::Tensor& initial_state,
+    const at::Tensor& initial_state_indices,
+    const at::Tensor& cu_seqlens,
+    bool use_qk_l2norm_in_kernel,
+    const std::optional<at::Tensor>& A_log,
+    const std::optional<at::Tensor>& dt_bias,
+    const std::optional<double>& lower_bound,
+    bool beta_is_raw,
+    const std::optional<at::Tensor>& track_state,
+    const std::optional<at::Tensor>& track_chunk_idx,
+    double eps = 1e-6,
+    const std::optional<at::Tensor>& out = std::nullopt);
+
 // weight prepack
 at::Tensor convert_weight_packed(at::Tensor& weight);
 
@@ -372,7 +392,8 @@ at::Tensor fp8_scaled_mm_cpu(
     std::vector<int64_t> block_size,
     const std::optional<at::Tensor>& bias,
     at::ScalarType out_dtype,
-    bool is_vnni);
+    bool is_vnni,
+    const std::optional<at::Tensor>& input_scale);
 
 at::Tensor fp8_per_tensor_scaled_mm_cpu(
     at::Tensor& mat1,
@@ -584,6 +605,7 @@ void shm_reduce_scatter_tensor(at::Tensor& output_tensor, at::Tensor& data, int6
 // pack qkv
 at::Tensor pack_qkv_destination_major_cpu(
     const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, int64_t world_size, at::Tensor& out);
+
 // rope
 void rotary_embedding_cpu(
     at::Tensor& positions,
@@ -741,6 +763,11 @@ void store_cache_cpu(
 void copy_all_layer_kv_cache_cpu(
     const at::Tensor& data_ptrs, const at::Tensor& strides, const at::Tensor& tgt_loc, const at::Tensor& src_loc);
 
+#if !defined(SGLANG_CPU_ARM64_SKIP_X86_ONLY_OPS)
+std::tuple<at::Tensor, at::Tensor>
+fp8_linear_prepack_cpu(at::Tensor& weight, const at::Tensor& scales, std::vector<int64_t> block_size, bool weight_only);
+#endif
+
 // [NOTE] When registering kernels, we should accurately describe the in-place information.
 // Taking fused_add_rmsnorm_cpu as an example, add `Tensor(a!)` modifier to all tensors that
 // will be modified in-place to avoid incorrect fusing and execution order on graph mode.
@@ -756,6 +783,13 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.impl("gelu_and_mul_cpu", torch::kCPU, &gelu_and_mul_cpu);
   m.def("fused_sigmoid_mul_cpu(Tensor(a!) input, Tensor gate) -> ()");
   m.impl("fused_sigmoid_mul_cpu", torch::kCPU, &fused_sigmoid_mul_cpu);
+
+#if !defined(SGLANG_CPU_ARM64_SKIP_X86_ONLY_OPS)
+  m.def(
+      "fp8_linear_prepack_cpu(Tensor weight, Tensor scales, int[] block_size, bool weight_only=False) -> (Tensor, "
+      "Tensor)");
+  m.impl("fp8_linear_prepack_cpu", torch::kCPU, &fp8_linear_prepack_cpu);
+#endif
 
   // norm
   m.def("rmsnorm_cpu(Tensor input, Tensor weight, float eps) -> Tensor");
@@ -961,6 +995,15 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
       "bool use_qk_l2norm_in_kernel, Tensor initial_state_indices, float eps=1e-6) -> Tensor");
   m.impl("chunk_gated_delta_rule_cpu", torch::kCPU, &chunk_gated_delta_rule_cpu);
 
+  m.def(
+      "chunk_kda_cpu(Tensor query, Tensor key, Tensor value, Tensor g, Tensor beta, "
+      "float? scale, Tensor(a!) initial_state, Tensor initial_state_indices, "
+      "Tensor cu_seqlens, bool use_qk_l2norm_in_kernel=False, "
+      "Tensor? A_log=None, Tensor? dt_bias=None, float? lower_bound=None, "
+      "bool beta_is_raw=False, Tensor(b!)? track_state=None, "
+      "Tensor? track_chunk_idx=None, float eps=1e-6, Tensor(c!)? out=None) -> Tensor");
+  m.impl("chunk_kda_cpu", torch::kCPU, &chunk_kda_cpu);
+
   // weight prepack
   m.def("convert_weight_packed(Tensor weight) -> Tensor");
   m.impl("convert_weight_packed", torch::kCPU, &convert_weight_packed);
@@ -995,7 +1038,7 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   // fp8 gemm
   m.def(
       "fp8_scaled_mm_cpu(Tensor mat1, Tensor mat2, Tensor scales2, int[] block_size, Tensor? bias, ScalarType "
-      "out_dtype, bool is_vnni) -> Tensor");
+      "out_dtype, bool is_vnni, Tensor? input_scale=None) -> Tensor");
   m.impl("fp8_scaled_mm_cpu", torch::kCPU, &fp8_scaled_mm_cpu);
   m.def(
       "fp8_per_tensor_scaled_mm_cpu(Tensor mat1, Tensor mat2, Tensor scales2, Tensor? bias, ScalarType "

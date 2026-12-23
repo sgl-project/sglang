@@ -189,7 +189,7 @@ def test_streaming_session_eviction_trim_media_and_dflash_bonus():
         MultimodalInputs(mm_items=[mm]),
         True,
     )
-    sess._inflight, sess._inflight_req = True, req
+    sess._inflight_req = req
     ss.slots["ev1"] = SessionSlot(kv=kv, publishes_prompt=False)
     with patch.object(MultimodalDataItem, "release_transport_proxies") as mock_rel:
         assert ss.try_cache_finished_req(req) is True
@@ -206,21 +206,46 @@ def test_streaming_session_eviction_trim_media_and_dflash_bonus():
     assert pool.alloc([NS(kv=kv)]) == [0]
 
 
+def test_abort_before_turn_registration_releases_eviction_reservation():
+    """Rejecting an append after prepare could block every later append."""
+    from sglang.test.test_utils import published_topology
+
+    sess = Session(256, "s1", streaming=True, attention_eviction=True)
+    req = Req("a", "", [1], SP(max_new_tokens=1), session=sess)
+    req.eviction_request = sess.eviction_state.prepare(
+        [1], _pos(0, 1), evict_to=None, prefill_only=False
+    )
+    with published_topology():
+        req.set_finish_with_abort("invalid append")
+    retry = sess.eviction_state.prepare(
+        [2], _pos(0, 1), evict_to=None, prefill_only=False
+    )
+    assert retry.input_ids == (2,)
+
+
 def test_session_abort_identity_guard_and_match_tree_bypass():
     sess = Session(256, "s1", streaming=True, attention_eviction=True)
     ev = sess.eviction_state.prepare(
         [1, 2], _pos(0, 2), evict_to=None, prefill_only=False
     )
     req_a = NS(eviction_request=ev, kv=ReqKvInfo())
-    sess._inflight, sess._inflight_req = True, req_a
+    sess._inflight_req = req_a
     sess.abort_req(NS(eviction_request=None, kv=ReqKvInfo()))
     assert sess._inflight is True and sess._inflight_req is req_a
     sess.abort_req(req_a)
     assert sess._inflight is False and sess.eviction_state.failed is False
-    # Direct _inflight=True without _inflight_req still clears on abort_req(req).
-    sess._inflight = True
-    sess.abort_req(req_a)
-    assert sess._inflight is False
+    # A late abort from the previous turn cannot clear its successor.
+    next_req = NS(
+        eviction_request=sess.eviction_state.prepare(
+            [3], _pos(0, 1), evict_to=None, prefill_only=False
+        ),
+        kv=ReqKvInfo(),
+    )
+    sess._inflight_req = next_req
+    sess.abort_req(NS(eviction_request=ev, kv=ReqKvInfo()))
+    assert sess._inflight_req is next_req
+    with pytest.raises(ValueError, match="already has an active request"):
+        sess.eviction_state.prepare([4], _pos(0, 1), evict_to=None, prefill_only=False)
 
     empty = object()
     fail = MagicMock(side_effect=AssertionError("must not match tree"))
@@ -313,6 +338,35 @@ def test_dflash_eviction_verify_accept_clamps_at_max_tokens_and_stop():
     assert c.bonus_tokens.tolist() == [14, 99, 11, 11, 37]
     assert c.new_seq_lens.tolist() == [104, 202, 301, 401, 507]
     assert c.num_correct_drafts.tolist() == [7, 5, 1, 1, 6]
+
+    class Grammar:
+        current_token = 10
+        count = 0
+
+        def accept_token(self, token):
+            if self.is_terminated():
+                return
+            self.current_token = token
+            self.count += 1
+
+        def is_terminated(self):
+            return self.count == self.end
+
+        def rollback(self, count):
+            self.count -= count
+
+    grammar = reqs[0].grammar = Grammar()
+    for grammar.end, kept in ((1, 1), (2, 2), (6, 4)):
+        guarded = _cl(reqs, None, _ba(toks, lens, T([18, 26, 12, 12, 37]), pl), pl)
+        assert guarded.accept_lens.tolist() == [kept, 2, 1, 1, 7]
+        assert guarded.new_seq_lens[0].item() == 100 + kept
+        assert grammar.count == 0 and grammar.current_token == 10
+
+    # A terminated matcher ignores accepts. Rolling one back would erase a real token.
+    grammar.end = grammar.count = 1
+    with patch.object(grammar, "rollback") as rollback:
+        assert DFlashWorkerV2._eviction_clamped_accept_len(reqs[0], row) == 1
+        rollback.assert_not_called()
 
     _dt = lambda fn: NS(decode=fn, eos_token_id=None, additional_stop_token_ids=None)
     sp_a = SP(max_new_tokens=10, stop_regex="^2")
@@ -423,9 +477,8 @@ def test_eviction_rope_bounds_backend_gate_skip_radix_retract_and_queue_tracking
             chunked_req_waits=False,
             running_batch=NS(reqs=[built]),
             preempt_list=[],
-            rem_total_tokens=0,
             priority_scheduling_preemption_threshold=0,
-            memory_budget=NS(request_slot_reserve=lambda r: 0),
+            memory_budget=NS(remaining_for_preemption=lambda r: 0),
             _get_running_request_total_token_offset=lambda r: 100,
         )
         assert PrefillAdder.preempt_to_schedule(adder, hi, None) is False

@@ -558,12 +558,9 @@ class ReqToTokenPool:
         # Indices of reqs that already have a req_pool_idx and will reuse
         # their existing slot (e.g. chunked prefill continuing across chunks).
         reusing = [i for i, r in enumerate(reqs) if r.kv.holds_kv]
-        # a streaming row can retain initialized recurrent state after its full-attention tail is evicted
-        assert all(
-            reqs[i].kv.kv_allocated_len > 0
-            or (reqs[i].kv.holds_mamba and not reqs[i].kv.mamba_needs_clear)
-            for i in reusing
-        ), "a reused row must carry allocated KV or initialized recurrent state"
+        assert all(reqs[i].kv.can_reuse_row for i in reusing), (
+            "a reused row must carry allocated KV or initialized recurrent state"
+        )
 
         select_index = self.alloc_rows(len(reqs) - len(reusing))
         if select_index is None:
@@ -4714,6 +4711,7 @@ class HybridLinearKVPool(KVCache):
         start_layer: Optional[int] = None,
         full_kv_pool_class: Optional[type] = None,
         quant_method=None,
+        v_head_dim: Optional[int] = None,
         # When provided (shared-KV-pool path), use this pool for the
         # full-attention layers instead of constructing one internally.
         full_kv_pool: Optional[KVCache] = None,
@@ -4759,6 +4757,7 @@ class HybridLinearKVPool(KVCache):
                 dtype=dtype,
                 head_num=head_num,
                 head_dim=head_dim,
+                v_head_dim=v_head_dim,
                 layer_num=self.full_layer_nums,
                 device=device,
                 enable_memory_saver=enable_memory_saver,
@@ -4897,6 +4896,28 @@ class HybridLinearKVPool(KVCache):
     @property
     def index_page_size(self) -> int:
         return getattr(self.full_kv_pool, "index_page_size", self.page_size)
+
+    @property
+    def layer_shard_enabled(self) -> bool:
+        # The CP layer-split plan lives on the full-attention leaf pool; PD
+        # transfer and memory sizing read it through this hybrid root.
+        return bool(getattr(self.full_kv_pool, "layer_shard_enabled", False))
+
+    @property
+    def layer_shard_rank(self):
+        return getattr(self.full_kv_pool, "layer_shard_rank", None)
+
+    @property
+    def layer_shard_size(self) -> int:
+        return getattr(self.full_kv_pool, "layer_shard_size", 1)
+
+    @property
+    def layer_shard_start(self) -> int:
+        return getattr(self.full_kv_pool, "layer_shard_start", self.start_layer)
+
+    def get_kv_transfer_layer_span(self, num_entries: int) -> int:
+        span = getattr(self.full_kv_pool, "get_kv_transfer_layer_span", None)
+        return span(num_entries) if span is not None else num_entries
 
     def get_kv_size_bytes(self):
         return self.full_kv_pool.get_kv_size_bytes()
