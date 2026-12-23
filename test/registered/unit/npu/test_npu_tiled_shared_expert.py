@@ -62,9 +62,17 @@ class TestTiledSharedExpert(unittest.TestCase):
         tiled.assert_called_once_with(None, x, 4)
         output.record_stream.assert_called_once_with(compute)
 
+    def test_zero_tile_rows_runs_full_batch_once(self):
+        x = torch.arange(55, dtype=torch.bfloat16).view(11, 5)
+        mlp = MagicMock(side_effect=lambda rows, **kwargs: rows * 2 + 1)
+        output, stream = launch_tiled_shared_expert(mlp, x, 0)
+        self.assertTrue(torch.equal(output, x * 2 + 1))
+        self.assertIsNone(stream)
+        mlp.assert_called_once_with(x, fuse_npu_swiglu_quant=True)
+
     def test_invalid_tile_size(self):
         with self.assertRaises(ValueError):
-            tiled_shared_expert(None, torch.empty(1, 2), 0)
+            tiled_shared_expert(None, torch.empty(1, 2), -1)
 
 
 if __name__ == "__main__":
