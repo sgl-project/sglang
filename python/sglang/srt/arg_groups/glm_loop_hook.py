@@ -518,7 +518,6 @@ def _validate_prefill_cp(cfg, reject) -> None:
         )
     for flag, value in (
         ("--enable-dsa-cache-layer-split", cfg.enable_dsa_cache_layer_split),
-        ("--enable-kv-cache-sharding", cfg.enable_kv_cache_sharding),
         ("--cp-kv-layout", cfg.cp_kv_layout),
     ):
         if value:

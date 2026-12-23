@@ -568,8 +568,9 @@ class StaticKVStorage:
         # KV sharding; only the page-interleaved pool frees by it.
         if sub_pool == _WINDOW:
             self._allocator.free_swa_segment(ids, start_pos=0)
-        elif rotation_base is not None and isinstance(
-            self._allocator, PageInterleavePoolAllocator
+        elif (
+            rotation_base is not None
+            and page_interleave_shard_size(self._allocator) > 1
         ):
             self._allocator.free_segment(ids, start_pos=0, rotation_base=rotation_base)
         else:
@@ -578,8 +579,9 @@ class StaticKVStorage:
     def free_token_rows(
         self, ids: torch.Tensor, *, rotation_base: Optional[int] = None
     ) -> None:
-        if rotation_base is not None and isinstance(
-            self._allocator, PageInterleavePoolAllocator
+        if (
+            rotation_base is not None
+            and page_interleave_shard_size(self._allocator) > 1
         ):
             self._allocator.free_segment(ids, start_pos=0, rotation_base=rotation_base)
         else:

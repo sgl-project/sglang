@@ -113,6 +113,7 @@ from sglang.srt.mem_cache.page_interleave_pool import (
     PageInterleaveKVPoolMixin,
     PageInterleaveMHATokenToKVPool,
     PageInterleaveMLATokenToKVPool,
+    glm_loop_full_kv_read_schedule,
 )
 from sglang.srt.mem_cache.platform_kv_cache_dtype import (
     registered_kv_cache_storage_dtype,
@@ -1125,10 +1126,10 @@ class KVCacheConfigurator:
                 )
 
         if self.kv_shard_rank is not None:
-            # Hybrid pools stripe their inner full-attention pool.
+            # Hybrid and SWA pools stripe their inner full-attention pool.
             sharded_pool = (
                 token_to_kv_pool.full_kv_pool
-                if isinstance(token_to_kv_pool, HybridLinearKVPool)
+                if isinstance(token_to_kv_pool, (HybridLinearKVPool, SWAKVPool))
                 else token_to_kv_pool
             )
             if not isinstance(sharded_pool, PageInterleaveKVPoolMixin):
@@ -3099,7 +3100,18 @@ class KVCacheConfigurator:
                     dsa_layer_skips_topk(hf_config, layer_id)
                     for layer_id in self.layer_info.full_attention_layer_ids
                 ]
-            if get_memory().enable_hisparse and not self.is_draft_worker:
+            if self.kv_shard_rank is not None:
+                if get_memory().enable_hisparse:
+                    raise ValueError(
+                        "DSA KV sharding cannot combine with HiSparse."
+                    )
+                full_pool_class = PageInterleaveDSATokenToKVPool
+                full_pool_kwargs["shard_spec"] = self.kv_shard_spec
+                full_pool_kwargs["shard_group"] = self.kv_shard_group
+                read_schedule = glm_loop_full_kv_read_schedule(hf_config)
+                if read_schedule is not None:
+                    full_pool_kwargs["read_schedule"] = read_schedule
+            elif get_memory().enable_hisparse and not self.is_draft_worker:
                 reject_out_of_tree_path(
                     current_platform, subsystem="the HiSparse DSA KV pool"
                 )
@@ -3834,6 +3846,18 @@ class KVCacheConfigurator:
                         req_to_token_pool=req_to_token_pool,
                     )
                 elif self.is_hybrid_swa:
+                    full_attn_allocator = None
+                    if self.kv_shard_size > 1:
+                        full_attn_allocator = PageInterleavePoolAllocator(
+                            sizes.full_max_total_num_tokens,
+                            physical_page_size=self.page_size,
+                            shard_size=self.kv_shard_size,
+                            dtype=self.kv_cache_dtype,
+                            device=self.device,
+                            kvcache=token_to_kv_pool.full_kv_pool,
+                            need_sort=need_sort,
+                            shard_spec=self.kv_shard_spec,
+                        )
                     token_to_kv_pool_allocator = SWATokenToKVPoolAllocator(
                         sizes.full_max_total_num_tokens,
                         sizes.swa_max_total_num_tokens,
@@ -3843,6 +3867,7 @@ class KVCacheConfigurator:
                         kvcache=token_to_kv_pool,
                         need_sort=need_sort,
                         req_to_token_pool=req_to_token_pool,
+                        full_attn_allocator=full_attn_allocator,
                     )
                 else:
                     if get_memory().enable_hisparse:

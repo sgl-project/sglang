@@ -468,9 +468,11 @@ class TestGlmLoopServerArgs(CustomTestCase):
         rank too, so it runs under CP with the same rejections."""
         cp = dict(enable_prefill_cp=True, attn_cp_size=8, cp_strategy="interleave")
         validate_glm_loop_server_args(make_server_args(**cp), make_hf_config())
+        validate_glm_loop_server_args(
+            make_server_args(**cp, enable_kv_cache_sharding=True), make_hf_config()
+        )
         for overrides in (
             dict(enable_dsa_cache_layer_split=True),
-            dict(enable_kv_cache_sharding=True),
             dict(cp_kv_layout="sharded"),
         ):
             with self.subTest(**overrides):

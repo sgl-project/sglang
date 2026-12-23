@@ -571,4 +571,7 @@ def page_interleave_shard_size(allocator: BaseTokenToKVPoolAllocator) -> int:
     """
     if isinstance(allocator, PageInterleavePoolAllocator):
         return allocator.shard_size
+    full_allocator = getattr(allocator, "full_attn_allocator", None)
+    if isinstance(full_allocator, PageInterleavePoolAllocator):
+        return full_allocator.shard_size
     return 1

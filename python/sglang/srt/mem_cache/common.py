@@ -142,13 +142,14 @@ def free_kv_row_segments(
     if swa_dead:
         if is_cp_sharded_padded():
             swa_dead = get_cp_sharded_padded_kv_segments(swa_dead)
-        allocator.free_full_segments(swa_dead)
+        if rotation_base is not None and page_interleave_shard_size(allocator) > 1:
+            allocator.free_full_segments(swa_dead, rotation_base=rotation_base)
+        else:
+            allocator.free_full_segments(swa_dead)
     if swa_alive:
         if is_cp_sharded_padded():
             swa_alive = get_cp_sharded_padded_kv_segments(swa_alive)
-        if rotation_base is not None and isinstance(
-            allocator, PageInterleavePoolAllocator
-        ):
+        if rotation_base is not None and page_interleave_shard_size(allocator) > 1:
             allocator.free_segments(swa_alive, rotation_base=rotation_base)
         else:
             allocator.free_segments(swa_alive)

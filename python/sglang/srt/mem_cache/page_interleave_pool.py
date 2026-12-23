@@ -64,7 +64,7 @@ from __future__ import annotations
 import logging
 import math
 from contextlib import contextmanager, nullcontext
-from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Tuple
 
 import torch
 
@@ -197,6 +197,44 @@ class _ScratchSlot:
         self.resident_key: Optional[Tuple[int, int]] = None
 
 
+def glm_loop_full_kv_read_schedule(
+    hf_config,
+) -> Optional[Tuple[Tuple[int, bool, bool], ...]]:
+    """Build the full-KV-pool read schedule for a GLM LoopLM model.
+
+    Each entry is ``(local_full_layer, include_index_k, include_chunk)``:
+    - Prelude (``0 .. P-1``) and cycle 0 (``P .. P+L-1``): first pass, reads
+      both latent KV and indexer keys for the cached prefix; the current chunk
+      is staged directly into the scratch slot by ``set_mla_kv_buffer``.
+    - Later cycles (``1 .. K-1``): re-reads cycle 0's full layers
+      (``P .. P+L-1``) as the dual-bank prefix without running the indexer, so
+      the gather skips ``index_k`` and also re-gathers the current chunk rows
+      written into local shards during cycle 0.
+    - Coda (``P+L .. P+L+C-1``): first pass, same as prelude.
+    """
+    from sglang.srt.configs.glm_loop import resolve_glm_loop_layout
+
+    layout = resolve_glm_loop_layout(hf_config)
+    if layout is None or layout.cycles <= 1:
+        return None
+    schedule: List[Tuple[int, bool, bool]] = []
+    # Prelude
+    for i in range(layout.prelude_layers):
+        schedule.append((i, True, False))
+    # Cycle 0
+    for offset in range(layout.loop_layers):
+        schedule.append((layout.prelude_layers + offset, True, False))
+    # Later cycles re-read cycle 0's full layers (no indexer, include chunk)
+    for _ in range(1, layout.cycles):
+        for offset in range(layout.loop_layers):
+            schedule.append((layout.prelude_layers + offset, False, True))
+    # Coda
+    coda_base = layout.prelude_layers + layout.loop_layers
+    for i in range(layout.coda_layers):
+        schedule.append((coda_base + i, True, False))
+    return tuple(schedule)
+
+
 class PageInterleaveKVPoolMixin:
     """Shard-generic state and mechanics; mixed into concrete pools below.
 
@@ -209,7 +247,10 @@ class PageInterleaveKVPoolMixin:
     # ---- init ---------------------------------------------------------------
 
     def _init_page_shard_state(
-        self, shard_spec: PageShardSpec, shard_group: GroupCoordinator
+        self,
+        shard_spec: PageShardSpec,
+        shard_group: GroupCoordinator,
+        read_schedule: Optional[Sequence[Tuple[int, bool, bool]]] = None,
     ):
         spec = shard_spec
         assert spec.shard_size > 1, "page-interleave sharding needs shard_size > 1"
@@ -228,10 +269,29 @@ class PageInterleaveKVPoolMixin:
         self.shard_rank = spec.shard_rank
         self.shard_size = spec.shard_size
         self.device_module = torch.get_device_module(self.device)
+        self._read_schedule: Optional[Tuple[Tuple[int, bool, bool], ...]] = (
+            tuple(read_schedule) if read_schedule is not None else None
+        )
+        self._has_reread_steps = bool(
+            self._read_schedule
+            and any(include_chunk for _, _, include_chunk in self._read_schedule)
+        )
+        self._write_step_for_layer: Optional[List[int]] = None
+        if self._read_schedule is not None:
+            write_steps = [-1] * self.layer_num
+            for step_idx, (local_layer, _, include_chunk) in enumerate(
+                self._read_schedule
+            ):
+                if not include_chunk and write_steps[local_layer] == -1:
+                    write_steps[local_layer] = step_idx
+            self._write_step_for_layer = write_steps
+        self._read_cursor = 0
 
         # Check the pool's storage device before probing its shard group.
+        # Chunk re-gathers (e.g. GLM LoopLM later cycles) use a dynamic staging
+        # buffer on kv_gather_comm rather than the fixed multicast scratch.
         multicast_device = None
-        if torch.device(self.device).type == "cuda":
+        if not self._has_reread_steps and torch.device(self.device).type == "cuda":
             device = torch.device(self.device)
             if device.index is None:
                 device = torch.device("cuda", torch.cuda.current_device())
@@ -289,6 +349,11 @@ class PageInterleaveKVPoolMixin:
         self._debug_plan_checks = envs.SGLANG_DEBUG_MEMORY_POOL.get()
         self._send_pages: Optional[torch.Tensor] = None
         self._send_rows: Optional[torch.Tensor] = None
+        self._chunk_block_pages = 0
+        self._chunk_send_rows: Optional[torch.Tensor] = None
+        self._chunk_gather_order: Optional[torch.Tensor] = None
+        self._n_chunk_rows = 0
+        self._chunk_gather_buf: Optional[torch.Tensor] = None
         self._write_plan_key = None
         self._write_plan: Optional[torch.Tensor] = None
         self._translate_cache: Dict[Tuple[int, int], torch.Tensor] = {}
@@ -518,6 +583,7 @@ class PageInterleaveKVPoolMixin:
         self._block_pages = block_pages
         self._shard_extend_active = True
         self._translate_cache.clear()
+        self._read_cursor = 0
         if block_pages:
             # This rank's owned pages in slot order (already local-sorted) —
             # logical page l is its local physical page l // N — padded to
@@ -532,10 +598,66 @@ class PageInterleaveKVPoolMixin:
                 self._send_pages[:, None] * ps
                 + torch.arange(ps, dtype=torch.int64, device=self.device)
             ).reshape(-1)
-            self._prefetch_layer(self.start_layer)
         else:
             self._send_pages = None
             self._send_rows = None
+
+        if self._has_reread_steps and n_chunk:
+            # Re-read steps (e.g. GLM LoopLM cycle 1+ reading cycle 0's full
+            # layers) need the current chunk rows that cycle 0 persisted to
+            # local shards, restored into [_chunk_base, _chunk_base + n_chunk*ps).
+            chunk_block_pages = sum(
+                ceil_div(
+                    ceil_div(int(seq_lens_cpu[i]), ps) - int(prefix_lens_cpu[i]) // ps,
+                    shard_size,
+                )
+                for i in range(len(prefix_lens_cpu))
+                if int(seq_lens_cpu[i]) > int(prefix_lens_cpu[i])
+            )
+            chunk_owners = chunk_pages % shard_size
+            chunk_local = chunk_pages // shard_size
+            c_keys, c_order = torch.sort(
+                chunk_owners * self._local_page_stride + chunk_local
+            )
+            c_sorted_pages = chunk_pages[c_order]
+            c_sorted_owners = chunk_owners[c_order]
+            c_counts = c_keys.new_zeros(shard_size)
+            c_counts.scatter_add_(0, c_sorted_owners, torch.ones_like(c_keys))
+            torch._assert_async(c_counts.max() <= chunk_block_pages)
+            c_starts = torch.cumsum(c_counts, 0) - c_counts
+            c_within = (
+                torch.arange(n_chunk, dtype=torch.int64, device=self.device)
+                - c_starts[c_sorted_owners]
+            )
+            # Slot of each sorted chunk page inside the owner-major gather buffer.
+            gather_slot_sorted = c_sorted_owners * chunk_block_pages + c_within
+            gather_slot_for_chunk = torch.empty_like(gather_slot_sorted)
+            gather_slot_for_chunk[c_order] = gather_slot_sorted
+            c_owned = c_sorted_owners == self.shard_rank
+            c_indices = torch.nonzero_static(c_owned, size=chunk_block_pages).flatten()
+            c_send_pages = torch.where(
+                c_indices >= 0, c_sorted_pages[c_indices] // shard_size, 0
+            )
+            row_offsets = torch.arange(ps, dtype=torch.int64, device=self.device)
+            self._chunk_block_pages = chunk_block_pages
+            self._chunk_send_rows = (
+                c_send_pages[:, None] * ps + row_offsets
+            ).reshape(-1)
+            self._chunk_gather_order = (
+                gather_slot_for_chunk[:, None] * ps + row_offsets
+            ).reshape(-1)
+            self._n_chunk_rows = n_chunk * ps
+        else:
+            self._chunk_block_pages = 0
+            self._chunk_send_rows = None
+            self._chunk_gather_order = None
+            self._n_chunk_rows = 0
+
+        if self._read_schedule is not None:
+            if self._read_schedule:
+                self._prefetch_step(0)
+        elif block_pages:
+            self._prefetch_layer(self.start_layer)
 
     def end_shard_extend(self) -> None:
         """Mark no sharded extend in flight (non-extend forward modes)."""
@@ -558,6 +680,102 @@ class PageInterleaveKVPoolMixin:
         return scratch_page * ps + loc64 % ps
 
     # ---- the layer-ahead gather -------------------------------------------------
+
+    def _slot_for_write(self, layer_id: int) -> _ScratchSlot:
+        """Scratch slot staged by ``set_*_buffer`` / indexer writes."""
+        if self._write_step_for_layer is not None:
+            step = self._write_step_for_layer[layer_id - self.start_layer]
+            assert step >= 0, f"layer {layer_id} has no write step in read_schedule"
+            return self._slots[step % 2]
+        return self._slots[layer_id % 2]
+
+    def _gather_pairs_for_step(
+        self, local_layer: int, *, include_index_k: bool
+    ) -> List[Tuple[torch.Tensor, str]]:
+        pairs = self._gather_pairs(local_layer)
+        if include_index_k:
+            return pairs
+        return [(buf, name) for buf, name in pairs if name != "index_k"]
+
+    def _ensure_chunk_gather_buf(
+        self, rows: int, kv_buf: torch.Tensor
+    ) -> torch.Tensor:
+        if (
+            self._chunk_gather_buf is None
+            or self._chunk_gather_buf.shape[0] < rows
+            or self._chunk_gather_buf.dtype != kv_buf.dtype
+        ):
+            self._chunk_gather_buf = torch.empty(
+                (rows, *kv_buf.shape[1:]),
+                dtype=kv_buf.dtype,
+                device=kv_buf.device,
+            )
+        return self._chunk_gather_buf[:rows]
+
+    def _prefetch_step(self, step: int) -> None:
+        """Prefetch ``self._read_schedule[step]`` into ``self._slots[step % 2]``."""
+        assert self._read_schedule is not None
+        if step >= len(self._read_schedule):
+            return
+        local_layer, include_index_k, include_chunk = self._read_schedule[step]
+        needs_prefix = self._block_pages > 0
+        needs_chunk = include_chunk and self._chunk_block_pages > 0
+        if not needs_prefix and not needs_chunk:
+            return
+        slot = self._slots[step % 2]
+        key = (step, self._epoch)
+        if slot.resident_key == key:
+            return
+        self.kv_gather_stream.wait_stream(self.device_module.current_stream())
+        with self.device_module.stream(self.kv_gather_stream):
+            if self.layer_transfer_counter is not None:
+                self.layer_transfer_counter.wait_until(local_layer)
+            pairs = self._gather_pairs_for_step(
+                local_layer, include_index_k=include_index_k
+            )
+            if needs_prefix:
+                for pool_buf, name in pairs:
+                    send_rows = self._gather_send_rows(name)
+                    block = send_rows.numel()
+                    output = slot.tensors[name][: self.shard_size * block]
+                    send = output[
+                        self.shard_rank * block : (self.shard_rank + 1) * block
+                    ]
+                    torch.index_select(pool_buf, 0, send_rows, out=send)
+                    if self._multicast_gather is not None:
+                        slot.ticket = self._multicast_gather.run(
+                            send, output=output, after=self.kv_gather_stream
+                        )
+                    else:
+                        with self.kv_gather_comm.change_state(enable=True):
+                            self.kv_gather_comm.all_gather(output, send)
+            if needs_chunk:
+                assert self._chunk_send_rows is not None
+                assert self._chunk_gather_order is not None
+                block = self._chunk_send_rows.numel()
+                for pool_buf, name in pairs:
+                    if name == "index_k":
+                        continue
+                    gather_buf = self._ensure_chunk_gather_buf(
+                        self.shard_size * block, slot.tensors[name]
+                    )
+                    send = gather_buf[
+                        self.shard_rank * block : (self.shard_rank + 1) * block
+                    ]
+                    torch.index_select(pool_buf, 0, self._chunk_send_rows, out=send)
+                    with self.kv_gather_comm.change_state(enable=True):
+                        self.kv_gather_comm.all_gather(gather_buf, send)
+                    torch.index_select(
+                        gather_buf,
+                        0,
+                        self._chunk_gather_order,
+                        out=slot.tensors[name][
+                            self._chunk_base : self._chunk_base + self._n_chunk_rows
+                        ],
+                    )
+            if self._multicast_gather is None:
+                slot.ready.record(self.kv_gather_stream)
+        slot.resident_key = key
 
     def _prefetch_layer(self, layer_id: int) -> None:
         """Kick the allgather assembling ``layer_id``'s prefix into its slot,
@@ -607,6 +825,43 @@ class PageInterleaveKVPoolMixin:
             "sharded pool read outside an active sharded extend batch "
             "(begin_shard_extend not called?)"
         )
+        if self._read_schedule is not None:
+            local_layer = layer_id - self.start_layer
+            schedule = self._read_schedule
+            cursor = self._read_cursor
+            if schedule[cursor][0] == local_layer:
+                step = cursor
+            elif cursor + 1 < len(schedule) and schedule[cursor + 1][0] == local_layer:
+                step = cursor + 1
+                self._read_cursor = step
+            else:
+                raise AssertionError(
+                    f"unexpected sharded layer read {local_layer} at schedule "
+                    f"cursor {cursor} (expected {schedule[cursor][0]})"
+                )
+            _, _, include_chunk = schedule[step]
+            slot = self._slots[step % 2]
+            needs_gather = self._block_pages > 0 or (
+                include_chunk and self._chunk_block_pages > 0
+            )
+            if needs_gather:
+                if slot.resident_key != (step, self._epoch):
+                    # Deferred prefetch (e.g. L==1 loop where next_local == local).
+                    self._prefetch_step(step)
+                assert slot.resident_key == (step, self._epoch), (
+                    f"prefix scratch miss for schedule step {step} "
+                    f"(layer {local_layer}, resident={slot.resident_key}, "
+                    f"epoch={self._epoch})"
+                )
+                current = self.device_module.current_stream()
+                if self._multicast_gather is not None:
+                    self._multicast_gather.chain.wait(slot.ticket, stream=current)
+                else:
+                    current.wait_event(slot.ready)
+            if step + 1 < len(schedule) and schedule[step + 1][0] != local_layer:
+                self._prefetch_step(step + 1)
+            return slot
+
         slot = self._slots[layer_id % 2]
         if self._block_pages:
             assert slot.resident_key == (layer_id, self._epoch), (
@@ -823,7 +1078,7 @@ class PageInterleaveMLATokenToKVPool(PageInterleaveKVPoolMixin, MLATokenToKVPool
             # Stage the full chunk into this layer's slot (compute
             # stream): the absorbed / one-shot readers cover the current
             # chunk through the translated page table too.
-            slot = self._slots[layer_id % 2]
+            slot = self._slot_for_write(layer_id)
             rows = self._translate_loc_cached(loc)
             self._scratch_kv(slot)[rows] = cache_k
         if loc.numel():
@@ -846,7 +1101,7 @@ class PageInterleaveMLATokenToKVPool(PageInterleaveKVPoolMixin, MLATokenToKVPool
             layer_id_override if layer_id_override is not None else layer.layer_id
         )
         if self._shard_extend_active:
-            slot = self._slots[layer_id % 2]
+            slot = self._slot_for_write(layer_id)
             rows = self._translate_loc_cached(loc)
             self._write_mla_kv_buffer(
                 slot.tensors["kv"], rows, cache_k_nope, cache_k_rope
@@ -969,7 +1224,7 @@ class _PageInterleaveIndexKeyCache(IndexKeyCache):
         if pool._shard_extend_active:
             targets.append(
                 (
-                    pool._slots[layer_id % 2].tensors["index_k"],
+                    pool._slot_for_write(layer_id).tensors["index_k"],
                     pool.translate_loc_to_scratch(loc),
                     None,
                 )
@@ -1036,6 +1291,7 @@ class PageInterleaveDSATokenToKVPool(PageInterleaveMLATokenToKVPool, DSATokenToK
         *args,
         shard_spec: PageShardSpec,
         shard_group: GroupCoordinator,
+        read_schedule: Optional[Sequence[Tuple[int, bool, bool]]] = None,
         **kwargs,
     ):
         # Initialize both DSA buffers before allocating their shared scratch;
@@ -1049,7 +1305,9 @@ class PageInterleaveDSATokenToKVPool(PageInterleaveMLATokenToKVPool, DSATokenToK
         assert self.index_kpool == 1, (
             f"page-interleave DSA does not support index_kpool={self.index_kpool}"
         )
-        self._init_page_shard_state(shard_spec, shard_group)
+        self._init_page_shard_state(
+            shard_spec, shard_group, read_schedule=read_schedule
+        )
 
     def _create_index_key_cache(self) -> IndexKeyCache:
         return _PageInterleaveIndexKeyCache(self, self.index_buf_size)

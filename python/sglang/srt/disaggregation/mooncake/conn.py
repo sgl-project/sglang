@@ -3051,6 +3051,16 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         continue
                 src_indices = list(indices)
                 dst_indices_local = list(dst_indices)
+                if (
+                    st == StateType.SWA
+                    and self.kv_shard_size > 1
+                    and self.attn_cp_size > 1
+                    and self.attn_cp_rank != 0
+                ):
+                    # SWA window layers are CP-replicated (unsharded); only CP
+                    # rank 0 transfers them while every CP rank sends its own
+                    # sharded full-layer KV and DSA indexer pages.
+                    continue
                 if st == StateType.DSA and get_parallel().enable_kv_cache_sharding:
                     src_indices, dst_indices_local = self._prepare_sharded_dsa_indices(
                         src_indices, dst_indices_local
