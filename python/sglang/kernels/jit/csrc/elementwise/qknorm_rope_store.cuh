@@ -1,12 +1,13 @@
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
-#include <sgl_kernel/impl/norm.cuh>
 #include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/tile.cuh>
 #include <sgl_kernel/type.cuh>
 #include <sgl_kernel/utils.cuh>
 #include <sgl_kernel/vec.cuh>
+
+#include <sgl_kernel/impl/norm.cuh>
 
 #include <dlpack/dlpack.h>
 
@@ -41,8 +42,8 @@ struct FusedQKNormRopeStoreParams {
 };
 
 template <uint32_t kPacks, typename Float>
-__device__ __forceinline__ device::AlignedVector<fp8_e4m3_t, kPacks * 2> pack_to_fp8(
-    const device::AlignedVector<packed_t<Float>, kPacks>& vec, float inv_scale) {
+__device__ __forceinline__ device::AlignedVector<fp8_e4m3_t, kPacks * 2>
+pack_to_fp8(const device::AlignedVector<packed_t<Float>, kPacks>& vec, float inv_scale) {
   using namespace device;
   AlignedVector<fp8_e4m3_t, kPacks * 2> out;
 #pragma unroll
@@ -151,8 +152,9 @@ __global__ __launch_bounds__(kQKNormRopeBlockSize) void fused_qknorm_rope_store_
     const uint32_t token_id = row / num_q_and_k_heads;
     const uint32_t head_id = row - token_id * num_q_and_k_heads;
     const bool load_q = head_id < params.num_qo_heads;
-    const auto input_base = load_q ? pointer::offset(params.q_ptr, static_cast<int64_t>(token_id) * params.q_stride_bytes)
-                                   : pointer::offset(params.k_ptr, static_cast<int64_t>(token_id) * params.k_stride_bytes);
+    const auto input_base = load_q
+                                ? pointer::offset(params.q_ptr, static_cast<int64_t>(token_id) * params.q_stride_bytes)
+                                : pointer::offset(params.k_ptr, static_cast<int64_t>(token_id) * params.k_stride_bytes);
     const auto input = pointer::offset(input_base, static_cast<int64_t>(head_id) * params.head_stride_bytes);
     const auto weight_ptr = load_q ? params.q_weight : params.k_weight;
     auto vec = load_as<Storage>(input, row_lane);
@@ -188,8 +190,7 @@ __global__ __launch_bounds__(kQKNormRopeBlockSize) void fused_qknorm_rope_store_
     __syncwarp();
     const uint32_t num_v_rows = params.num_kv_heads * params.num_tokens;
     const uint32_t num_v_workers = num_workers * 2;
-    for (uint32_t v_idx = blockIdx.x * (kQKNormRopeWarpsPerBlock * 2) + (threadIdx.x / kRowLanes);
-         v_idx < num_v_rows;
+    for (uint32_t v_idx = blockIdx.x * (kQKNormRopeWarpsPerBlock * 2) + (threadIdx.x / kRowLanes); v_idx < num_v_rows;
          v_idx += num_v_workers) {
       const uint32_t token_id = v_idx / params.num_kv_heads;
       const uint32_t head_id = v_idx - token_id * params.num_kv_heads;
@@ -199,9 +200,7 @@ __global__ __launch_bounds__(kQKNormRopeBlockSize) void fused_qknorm_rope_store_
           static_cast<int64_t>(token_id) * params.v_stride_bytes,
           static_cast<int64_t>(head_id) * params.head_stride_bytes);
       const auto v_out = pointer::offset(
-          params.v_cache,
-          loc * params.cache_stride_bytes,
-          static_cast<int64_t>(head_id) * params.head_stride_bytes);
+          params.v_cache, loc * params.cache_stride_bytes, static_cast<int64_t>(head_id) * params.head_stride_bytes);
       store_as<Storage>(v_out, load_as<Storage>(v_in, row_lane), row_lane);
     }
   }
@@ -210,7 +209,14 @@ __global__ __launch_bounds__(kQKNormRopeBlockSize) void fused_qknorm_rope_store_
 }
 
 // Warp-level (32 lanes/row, 1 row/warp) specialization for head_dim in {64, 128, 256}.
-template <int64_t kHeadDim, bool kIsNeox, bool kFuseKVStore, bool kWriteKInPlace, bool kUsePDL, typename Float, typename IdType>
+template <
+    int64_t kHeadDim,
+    bool kIsNeox,
+    bool kFuseKVStore,
+    bool kWriteKInPlace,
+    bool kUsePDL,
+    typename Float,
+    typename IdType>
 __global__ __launch_bounds__(kQKNormRopeBlockSize) void fused_qknorm_rope_store_warp(
     const __grid_constant__ FusedQKNormRopeStoreParams params) {
   using namespace device;
@@ -239,8 +245,9 @@ __global__ __launch_bounds__(kQKNormRopeBlockSize) void fused_qknorm_rope_store_
     const uint32_t token_id = row / num_q_and_k_heads;
     const uint32_t head_id = row - token_id * num_q_and_k_heads;
     const bool load_q = head_id < params.num_qo_heads;
-    const auto input_base = load_q ? pointer::offset(params.q_ptr, static_cast<int64_t>(token_id) * params.q_stride_bytes)
-                                   : pointer::offset(params.k_ptr, static_cast<int64_t>(token_id) * params.k_stride_bytes);
+    const auto input_base = load_q
+                                ? pointer::offset(params.q_ptr, static_cast<int64_t>(token_id) * params.q_stride_bytes)
+                                : pointer::offset(params.k_ptr, static_cast<int64_t>(token_id) * params.k_stride_bytes);
     const auto input = pointer::offset(input_base, static_cast<int64_t>(head_id) * params.head_stride_bytes);
     const auto weight_ptr = load_q ? params.q_weight : params.k_weight;
     auto vec = load_as<Storage>(input, lane_id);
@@ -262,9 +269,7 @@ __global__ __launch_bounds__(kQKNormRopeBlockSize) void fused_qknorm_rope_store_
       if constexpr (kFuseKVStore) {
         const int64_t loc = static_cast<int64_t>(static_cast<const IdType*>(params.out_loc)[token_id]);
         const auto k_out = pointer::offset(
-            params.k_cache,
-            loc * params.cache_stride_bytes,
-            static_cast<int64_t>(head_id) * params.head_stride_bytes);
+            params.k_cache, loc * params.cache_stride_bytes, static_cast<int64_t>(head_id) * params.head_stride_bytes);
         store_as<Storage>(k_out, vec, lane_id);
       }
     }
@@ -282,9 +287,7 @@ __global__ __launch_bounds__(kQKNormRopeBlockSize) void fused_qknorm_rope_store_
           static_cast<int64_t>(token_id) * params.v_stride_bytes,
           static_cast<int64_t>(head_id) * params.head_stride_bytes);
       const auto v_out = pointer::offset(
-          params.v_cache,
-          loc * params.cache_stride_bytes,
-          static_cast<int64_t>(head_id) * params.head_stride_bytes);
+          params.v_cache, loc * params.cache_stride_bytes, static_cast<int64_t>(head_id) * params.head_stride_bytes);
       store_as<Storage>(v_out, load_as<Storage>(v_in, lane_id), lane_id);
     }
   }
@@ -333,8 +336,9 @@ __global__ __launch_bounds__(kQKNormRopeBlockSize) void fused_qknorm_rope_store_
     const uint32_t token_id = row / num_q_and_k_heads;
     const uint32_t head_id = row - token_id * num_q_and_k_heads;
     const bool load_q = head_id < params.num_qo_heads;
-    const auto input_base = load_q ? pointer::offset(params.q_ptr, static_cast<int64_t>(token_id) * params.q_stride_bytes)
-                                   : pointer::offset(params.k_ptr, static_cast<int64_t>(token_id) * params.k_stride_bytes);
+    const auto input_base = load_q
+                                ? pointer::offset(params.q_ptr, static_cast<int64_t>(token_id) * params.q_stride_bytes)
+                                : pointer::offset(params.k_ptr, static_cast<int64_t>(token_id) * params.k_stride_bytes);
     const auto input = pointer::offset(input_base, static_cast<int64_t>(head_id) * params.head_stride_bytes);
     const auto weight_ptr = load_q ? params.q_weight : params.k_weight;
     auto vec = load_as<Storage>(input, row_lane);
@@ -361,9 +365,7 @@ __global__ __launch_bounds__(kQKNormRopeBlockSize) void fused_qknorm_rope_store_
         const int64_t loc = static_cast<int64_t>(static_cast<const IdType*>(params.out_loc)[token_id]);
         if (loc != params.reserved_skip_index) {
           const auto k_out = pointer::offset(
-              params.k_cache,
-              loc * params.cache_stride_bytes,
-              static_cast<int64_t>(head_id) * kHeadDim);
+              params.k_cache, loc * params.cache_stride_bytes, static_cast<int64_t>(head_id) * kHeadDim);
           store_as<Fp8Storage>(k_out, pack_to_fp8<kPacks, Float>(vec, inv_k), row_lane);
         }
       }
@@ -373,8 +375,7 @@ __global__ __launch_bounds__(kQKNormRopeBlockSize) void fused_qknorm_rope_store_
   __syncwarp();
   const uint32_t num_v_rows = params.num_kv_heads * params.num_tokens;
   const uint32_t num_v_workers = num_workers * 2;
-  for (uint32_t v_idx = blockIdx.x * (kQKNormRopeWarpsPerBlock * 2) + (threadIdx.x / kRowLanes);
-       v_idx < num_v_rows;
+  for (uint32_t v_idx = blockIdx.x * (kQKNormRopeWarpsPerBlock * 2) + (threadIdx.x / kRowLanes); v_idx < num_v_rows;
        v_idx += num_v_workers) {
     const uint32_t token_id = v_idx / params.num_kv_heads;
     const uint32_t head_id = v_idx - token_id * params.num_kv_heads;
@@ -384,10 +385,8 @@ __global__ __launch_bounds__(kQKNormRopeBlockSize) void fused_qknorm_rope_store_
           params.v_ptr,
           static_cast<int64_t>(token_id) * params.v_stride_bytes,
           static_cast<int64_t>(head_id) * params.head_stride_bytes);
-      const auto v_out = pointer::offset(
-          params.v_cache,
-          loc * params.cache_stride_bytes,
-          static_cast<int64_t>(head_id) * kHeadDim);
+      const auto v_out =
+          pointer::offset(params.v_cache, loc * params.cache_stride_bytes, static_cast<int64_t>(head_id) * kHeadDim);
       const auto v_vec = load_as<Storage>(v_in, row_lane);
       store_as<Fp8Storage>(v_out, pack_to_fp8<kPacks, Float>(v_vec, inv_v), row_lane);
     }
@@ -431,8 +430,9 @@ __global__ __launch_bounds__(kQKNormRopeBlockSize) void fused_qknorm_rope_store_
     const uint32_t token_id = row / num_q_and_k_heads;
     const uint32_t head_id = row - token_id * num_q_and_k_heads;
     const bool load_q = head_id < params.num_qo_heads;
-    const auto input_base = load_q ? pointer::offset(params.q_ptr, static_cast<int64_t>(token_id) * params.q_stride_bytes)
-                                   : pointer::offset(params.k_ptr, static_cast<int64_t>(token_id) * params.k_stride_bytes);
+    const auto input_base = load_q
+                                ? pointer::offset(params.q_ptr, static_cast<int64_t>(token_id) * params.q_stride_bytes)
+                                : pointer::offset(params.k_ptr, static_cast<int64_t>(token_id) * params.k_stride_bytes);
     const auto input = pointer::offset(input_base, static_cast<int64_t>(head_id) * params.head_stride_bytes);
     const auto weight_ptr = load_q ? params.q_weight : params.k_weight;
     auto vec = load_as<Storage>(input, lane_id);
@@ -457,10 +457,8 @@ __global__ __launch_bounds__(kQKNormRopeBlockSize) void fused_qknorm_rope_store_
     } else {
       const int64_t loc = static_cast<int64_t>(static_cast<const IdType*>(params.out_loc)[token_id]);
       if (loc != params.reserved_skip_index) {
-        const auto k_out = pointer::offset(
-            params.k_cache,
-            loc * params.cache_stride_bytes,
-            static_cast<int64_t>(head_id) * kHeadDim);
+        const auto k_out =
+            pointer::offset(params.k_cache, loc * params.cache_stride_bytes, static_cast<int64_t>(head_id) * kHeadDim);
         store_as<Fp8Storage>(k_out, pack_to_fp8<kPacks, Float>(vec, inv_k), lane_id);
       }
     }
@@ -477,10 +475,8 @@ __global__ __launch_bounds__(kQKNormRopeBlockSize) void fused_qknorm_rope_store_
           params.v_ptr,
           static_cast<int64_t>(token_id) * params.v_stride_bytes,
           static_cast<int64_t>(head_id) * params.head_stride_bytes);
-      const auto v_out = pointer::offset(
-          params.v_cache,
-          loc * params.cache_stride_bytes,
-          static_cast<int64_t>(head_id) * kHeadDim);
+      const auto v_out =
+          pointer::offset(params.v_cache, loc * params.cache_stride_bytes, static_cast<int64_t>(head_id) * kHeadDim);
       const auto v_vec = load_as<Storage>(v_in, lane_id);
       store_as<Fp8Storage>(v_out, pack_to_fp8<kPacks, Float>(v_vec, inv_v), lane_id);
     }
@@ -562,7 +558,8 @@ struct FusedQKNormRopeStoreKernel {
     TensorMatcher({D}).with_dtype<DType>().with_device(device).verify(q_weight).verify(k_weight);
     TensorMatcher({-1, D}).with_dtype<float>().with_device(device).verify(cos_sin_cache);
     TensorMatcher({N}).with_dtype<int32_t, int64_t>(id_type).with_device(device).verify(positions).verify(out_loc);
-    TensorMatcher({-1, R}).with_strides({Dc, 1}).with_dtype<DType>().with_device(device).verify(k_cache).verify(v_cache);
+    TensorMatcher({-1, R}).with_strides({Dc, 1}).with_dtype<DType>().with_device(device).verify(k_cache).verify(
+        v_cache);
 
     const uint32_t num_tokens = static_cast<uint32_t>(N.unwrap());
     if (num_tokens == 0) return;
@@ -688,10 +685,10 @@ struct FusedQKNormRopeStoreKernel {
         .num_tokens = num_tokens,
     };
 
-    const uintptr_t addr_bits =
-        reinterpret_cast<uintptr_t>(q.data_ptr()) | reinterpret_cast<uintptr_t>(k.data_ptr()) |
-        reinterpret_cast<uintptr_t>(q_weight.data_ptr()) | reinterpret_cast<uintptr_t>(k_weight.data_ptr()) |
-        static_cast<uintptr_t>(params.q_stride_bytes | params.k_stride_bytes);
+    const uintptr_t addr_bits = reinterpret_cast<uintptr_t>(q.data_ptr()) | reinterpret_cast<uintptr_t>(k.data_ptr()) |
+                                reinterpret_cast<uintptr_t>(q_weight.data_ptr()) |
+                                reinterpret_cast<uintptr_t>(k_weight.data_ptr()) |
+                                static_cast<uintptr_t>(params.q_stride_bytes | params.k_stride_bytes);
     const bool aligned16 = (addr_bits % 16 == 0);
 
     if (id_type.is_type<int32_t>()) {
@@ -710,8 +707,7 @@ struct FusedQKNormRopeStoreKernel {
 #ifndef USE_ROCM
     if constexpr (kHeadDim == 128) {
       if (aligned16) {
-        constexpr auto kKernel =
-            fused_qknorm_rope_store_fp8_half_warp<kIsNeox, kQuantizeQ, kUsePDL, DType, IdType>;
+        constexpr auto kKernel = fused_qknorm_rope_store_fp8_half_warp<kIsNeox, kQuantizeQ, kUsePDL, DType, IdType>;
         static const uint32_t max_occ = runtime::get_blocks_per_sm(kKernel, kQKNormRopeBlockSize);
         const uint32_t needed_blocks = div_ceil(div_ceil(num_total_rows, 2u), kQKNormRopeWarpsPerBlock);
         const uint32_t num_blocks = std::min(kNumSM * max_occ, needed_blocks);
@@ -720,8 +716,7 @@ struct FusedQKNormRopeStoreKernel {
       }
     }
 #endif
-    constexpr auto kKernel =
-        fused_qknorm_rope_store_fp8_warp<kHeadDim, kIsNeox, kQuantizeQ, kUsePDL, DType, IdType>;
+    constexpr auto kKernel = fused_qknorm_rope_store_fp8_warp<kHeadDim, kIsNeox, kQuantizeQ, kUsePDL, DType, IdType>;
     static const uint32_t max_occ = runtime::get_blocks_per_sm(kKernel, kQKNormRopeBlockSize);
     const uint32_t needed_blocks = div_ceil(num_total_rows, kQKNormRopeWarpsPerBlock);
     const uint32_t num_blocks = std::min(kNumSM * max_occ, needed_blocks);
@@ -766,7 +761,8 @@ struct FusedQKNormRopeStoreKernel {
     TensorMatcher({D}).with_dtype<DType>().with_device(device).verify(q_weight).verify(k_weight);
     TensorMatcher({-1, D}).with_dtype<float>().with_device(device).verify(cos_sin_cache);
     TensorMatcher({N}).with_dtype<int32_t, int64_t>(id_type).with_device(device).verify(positions).verify(out_loc);
-    TensorMatcher({-1, R}).with_strides({Dc, 1}).with_dtype<fp8_e4m3_t>().with_device(device).verify(k_cache).verify(v_cache);
+    TensorMatcher({-1, R}).with_strides({Dc, 1}).with_dtype<fp8_e4m3_t>().with_device(device).verify(k_cache).verify(
+        v_cache);
     TensorMatcher({1}).with_dtype<float>().with_device(device).verify(k_scale).verify(v_scale);
 
     const bool quantize_q = q_fp8_out.has_value();
