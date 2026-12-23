@@ -75,7 +75,7 @@ const cfg = {
   overlayDims: [
     {
       id: "spec",
-      title: "Speculative Decoding",
+      title: "Speculative",
       default: "dspark",
       showWhen: (s) => s.hw !== "h200",
       options: [
@@ -242,11 +242,11 @@ const cfg = {
           env: [
             "NCCL_MNNVL_ENABLE=1",
             "NCCL_CUMEM_ENABLE=1",
-            "SGLANG_MOONCAKE_CUSTOM_MEM_POOL=True",
+            "SGLANG_CUSTOM_MEM_POOL=True",
             "MC_FORCE_MNNVL=1",
           ],
           envWhen: { hw: ["gb200", "gb300"] } },
-        { id: "nixl",     label: "NiXL" },
+        { id: "nixl",     label: "NIXL" },
       ],
       ibDevices: [{ id: "auto", label: "Auto" }, "mlx5_0", "mlx5_7"],
       router: {

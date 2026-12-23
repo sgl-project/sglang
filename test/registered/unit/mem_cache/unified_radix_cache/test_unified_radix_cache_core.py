@@ -2324,6 +2324,7 @@ class TestUnifiedRadixCacheActionRouting(CustomTestCase):
         publish(ServerArgs(model_path="dummy"), role="scheduler")
         cache = object.__new__(UnifiedRadixCache)
         cache.disable = False
+        cache.decoder_swa_bounded_replay = False
         cache.session = mock.Mock()
         cache.session.try_match_prefix.return_value = None
         cache.tree_core = mock.Mock()

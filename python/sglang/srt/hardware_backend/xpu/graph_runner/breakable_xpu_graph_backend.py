@@ -120,13 +120,7 @@ class BreakableXPUGraphBackend(BreakableCudaGraphBackend):
             if self._graphs and hasattr(self._device_module, "synchronize"):
                 self._device_module.synchronize()
             for breakable_graph in self._graphs.values():
-                for seg in getattr(breakable_graph, "_segments", ()):
-                    if hasattr(seg, "reset"):
-                        seg.reset()
-                if hasattr(breakable_graph, "_segments"):
-                    breakable_graph._segments.clear()
-                if hasattr(breakable_graph, "_break_fns"):
-                    breakable_graph._break_fns.clear()
+                breakable_graph.reset()
             super().cleanup()
         finally:
             unregister_graph_scratchpad_owner(self)
