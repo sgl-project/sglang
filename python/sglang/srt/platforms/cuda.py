@@ -92,7 +92,7 @@ class CudaDeviceMixin(DeviceMixin):
 
     def get_vmm_backend_class(self) -> type | None:
         # CUDA-alike platforms inherit this mixin without the CUDA driver API
-        if self._enum != PlatformEnum.CUDA:
+        if not self.is_cuda():
             return None
         # lazy: vmm_backend imports sglang.srt.platforms
         from sglang.srt.utils.vmm_backend import CudaVmmBackend

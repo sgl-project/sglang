@@ -108,11 +108,8 @@ class VmmBackend(ABC):
 
     def device_uuids(self) -> list[str]:
         """UUIDs of the devices this process sees, by local ordinal; unlike ordinals they are the same in every process."""
-        device_module = torch.get_device_module(self.torch_device)
-        return [
-            str(device_module.get_device_properties(ordinal).uuid)
-            for ordinal in range(device_module.device_count())
-        ]
+        device_count = torch.get_device_module(self.torch_device).device_count()
+        return [current_platform.get_device_uuid(i) for i in range(device_count)]
 
     @abstractmethod
     def owns_exported_fds(self) -> bool:

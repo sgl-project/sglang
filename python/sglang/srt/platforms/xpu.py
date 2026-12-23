@@ -22,10 +22,16 @@ def query_xpu_memory_info(device_id: int) -> tuple[int, int]:
     reflected, falls back to Level Zero core properties when Sysman is
     unavailable (e.g. WSL2 GPU-PV), and clamps ``free_bytes`` against
     ``total_memory - memory_allocated`` to guard against ``torch 2.14.0+xpu``
-    builds that report ``free == total`` with live allocations.
+    builds that report ``free == total`` with live allocations. Level Zero
+    physical memory this process created (DWDP) is subtracted from both,
+    because neither torch figure sees it.
     """
+    # lazy: xpu_vmm_utils imports sglang.srt.utils.common, which imports this module
+    from sglang.srt.utils.xpu_vmm_utils import local_physical_memory_bytes
+
+    level_zero_bytes = local_physical_memory_bytes(device_id)
     total_memory = int(torch.xpu.get_device_properties(device_id).total_memory)
-    used_memory = int(torch.xpu.memory_allocated(device_id))
+    used_memory = int(torch.xpu.memory_allocated(device_id)) + level_zero_bytes
     process_free = max(0, total_memory - used_memory)
     try:
         device_free, device_total = torch.xpu.mem_get_info(device_id)
@@ -36,7 +42,8 @@ def query_xpu_memory_info(device_id: int) -> tuple[int, int]:
         )
         return process_free, total_memory
 
-    return min(int(device_free), process_free), int(device_total)
+    device_free = max(0, int(device_free) - level_zero_bytes)
+    return min(device_free, process_free), int(device_total)
 
 
 class XpuDeviceMixin(DeviceMixin):
@@ -77,6 +84,12 @@ class XpuDeviceMixin(DeviceMixin):
 
     def synchronize(self) -> None:
         torch.xpu.synchronize()
+
+    def get_vmm_backend_class(self) -> type:
+        # lazy: xpu_vmm_utils imports sglang.srt.utils.common, which imports this module
+        from sglang.srt.utils.xpu_vmm_utils import XpuVmmBackend
+
+        return XpuVmmBackend
 
     def get_available_memory(self, device_id: int = 0) -> tuple[int, int]:
         """Return the available and total device memory in Bytes."""

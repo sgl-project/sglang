@@ -507,17 +507,6 @@ def get_available_gpu_memory(
         free_gpu_memory, _ = torch.mlu.mem_get_info(gpu_id)
 
     elif device == "xpu":
-        num_gpus = torch.xpu.device_count()
-        assert gpu_id < num_gpus
-
-        if torch.xpu.current_device() != gpu_id:
-            logger.warning(
-                "current device is not %s, but %s, which may cause useless "
-                "memory allocation for torch XPU context.",
-                gpu_id,
-                torch.xpu.current_device(),
-            )
-
         if empty_cache:
             empty_device_cache(torch.xpu)
         from sglang.srt.platforms.xpu import query_xpu_memory_info

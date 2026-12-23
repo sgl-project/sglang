@@ -31,7 +31,6 @@ from sglang.srt.runtime_context import (
 from sglang.srt.utils.cuda_vmm_utils import (
     VmmReservation,
     _get_cuda_driver,
-    align_up,
     allocation_handle_type_name,
     check_drv,
     get_allocation_granularity,
@@ -41,7 +40,12 @@ from sglang.srt.utils.cuda_vmm_utils import (
     release_mappings,
     tensor_from_pointer,
 )
-from sglang.srt.utils.vmm_common import FD_SEND_TIMEOUT_S, recv_fd, send_fd
+from sglang.srt.utils.vmm_common import (
+    FD_SEND_TIMEOUT_S,
+    align_up,
+    recv_fd,
+    send_fd,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.managers.req_types import (
