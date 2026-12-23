@@ -8,7 +8,8 @@ capabilities: [moe, tool-calling]
 
 <div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=tool-calling">Tool Calling</a></div>
 
-import { Qwen3CoderNextDeployment } from '/src/snippets/autoregressive/qwen3-coder-next-deployment.jsx';
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config } from "/src/snippets/configs/Qwen/qwen3-coder-next.jsx";
 
 ## 1. Model Introduction
 
@@ -42,7 +43,7 @@ This section provides a progressive guide from quick deployment to performance o
 
 **Interactive Command Generator**: Use the configuration selector below to automatically generate the appropriate deployment command for your hardware platform and deployment options.
 
-<Qwen3CoderNextDeployment />
+<Deployment config={config} />
 
 ### 3.2 Configuration Tips
 

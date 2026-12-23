@@ -642,6 +642,7 @@ def test_corrector_rollout_is_folded_into_the_draft_graph(monkeypatch):
         block_size=4,
         _target_tp_rank=1,
         selector=None,
+        xpress=None,
         lilicorr=None,
         corrector=object(),
         domino_candidate_pool_size=2048,
@@ -933,6 +934,49 @@ def test_accept_commits_the_block_in_one_launch_into_the_accept_ring(
             accept.new_seq_lens.data_ptr() == worker._new_seq_lens_bufs[slot].data_ptr()
         )
     assert len(launches) == (0 if branch == "triton_failed" else 2)
+
+
+@pytest.mark.parametrize("with_cutoff", [False, True])
+def test_selector_broadcasts_sampled_decision_before_commit(with_cutoff):
+    from sglang.srt.speculative import dflash_worker_v2 as worker_mod
+
+    candidates = torch.tensor([[9, 1]])
+    accept_len = torch.tensor([1], dtype=torch.int32)
+    bonus = torch.tensor([7])
+    cap_trim_lens = torch.tensor([0], dtype=torch.int32)
+    sync_tensors = []
+
+    def sync(site, tensor):
+        assert site == worker_mod.SpecTpSyncSite.DFLASH_SELECTOR
+        sync_tensors.append(tensor)
+        if tensor is accept_len:
+            tensor.zero_()
+        if tensor is bonus:
+            tensor.fill_(8)
+
+    worker = SimpleNamespace(
+        _selector_sample=(object(), object()),
+        _selector_sampling_accept=lambda **kwargs: (accept_len, bonus, cap_trim_lens),
+        _use_triton_accept_bonus=False,
+        _tp_sync=SimpleNamespace(sync=sync),
+    )
+    accept = worker_mod.DFlashWorkerV2._accept_block(
+        worker,
+        candidates=candidates,
+        next_token_logits=None,
+        sampling_info=None,
+        draft_input=object(),
+        prefix_lens=torch.tensor([3]),
+        bs=1,
+        cutoff_verify_lens=torch.tensor([2]) if with_cutoff else None,
+    )
+    expected = [accept_len, bonus]
+    if with_cutoff:
+        expected.append(cap_trim_lens)
+    assert list(map(id, sync_tensors)) == list(map(id, expected))
+    assert accept.accept_lens.tolist() == [1]
+    assert accept.tokens.tolist() == [[8, 0]]
+    assert accept.new_seq_lens.tolist() == [4]
 
 
 def test_grouped_conv_supports_runtime_block_sizes():
