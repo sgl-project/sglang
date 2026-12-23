@@ -91,12 +91,9 @@ endif()
 
 option(ENABLE_BELOW_SM90 "Enable gencode below SM90" ${DEFAULT_ENABLE_BELOW_SM90})
 
-# sm_90a gencode for the common ops; off by default on aarch64.
+# sm_90a gencode for the common ops.
 set(DEFAULT_SGL_KERNEL_ENABLE_SM90A OFF)
-if (CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
-    message(STATUS "For aarch64, disable SM90A by default")
-endif()
-if ("${CUDA_VERSION}" VERSION_GREATER_EQUAL "12.4" AND NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+if ("${CUDA_VERSION}" VERSION_GREATER_EQUAL "12.4")
     set(DEFAULT_SGL_KERNEL_ENABLE_SM90A ON)
 endif()
 
