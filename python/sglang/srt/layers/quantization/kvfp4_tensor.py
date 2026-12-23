@@ -135,9 +135,10 @@ class FP4MXBlock16KVQuantizeUtil:
         # Reshape for block-wise scaling
         reshaped = float_vals.view(b, m * n // 16, 16)
 
-        # Apply scale factors
-        scale_exp = scale_factors.float() - 127
-        scaled = reshaped * torch.exp2(scale_exp.unsqueeze(-1))
+        # Apply the exponent directly. Compiled exp2(-127) can flush the
+        # scale to zero even when the decoded value is normal.
+        scale_exp = scale_factors.to(torch.int32) - 127
+        scaled = torch.ldexp(reshaped, scale_exp.unsqueeze(-1))
 
         return scaled.view(b, m, n).to(dtype)
 
