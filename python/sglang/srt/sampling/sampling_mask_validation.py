@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Optional
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.disaggregation.utils import TransferBackend, lacks_decode_peer
 from sglang.srt.environ import envs
+from sglang.srt.hardware_backend.mlx.runtime import use_mlx
 from sglang.srt.sampling.sampling_params import TOP_K_ALL, SamplingParams
 from sglang.srt.speculative.spec_sampling_mask import (
     validate_spec_sampling_mask_request,
@@ -46,6 +47,9 @@ def validate_sampling_mask_request(
     if req.sampling_params.max_new_tokens == 0:
         # No output token, so no row to bound or transfer.
         return None
+
+    if use_mlx():
+        return "The MLX backend does not support return_sampling_mask."
 
     if (
         disaggregation_mode != DisaggregationMode.NULL

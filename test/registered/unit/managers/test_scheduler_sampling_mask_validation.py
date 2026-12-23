@@ -18,6 +18,7 @@ maybe_stub_sgl_kernel()
 
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.disaggregation.utils import TransferBackend
+from sglang.srt.dllm.algorithm.low_confidence import LowConfidence
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.runtime_context import get_context, get_disagg
@@ -125,6 +126,26 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
                     self.assertIsNone(message)
                 else:
                     self.assertIn(error, message)
+
+    def test_backends_without_mask_capture_refuse_the_request(self):
+        enter_scope(self, published_topology())
+        req = SimpleNamespace(
+            bootstrap_host=None,
+            return_sampling_mask=True,
+            sampling_params=SamplingParams(top_p=0.7),
+        )
+        self.assertIn("return_sampling_mask", LowConfidence.validate_request(req))
+        with patch(
+            "sglang.srt.sampling.sampling_mask_validation.use_mlx", return_value=True
+        ):
+            message = validate_sampling_mask_request(
+                req,
+                max_tokens=64,
+                spec_algorithm=SpeculativeAlgorithm.NONE,
+                disaggregation_mode=DisaggregationMode.NULL,
+                transfer_backend=TransferBackend.MOONCAKE,
+            )
+        self.assertIn("MLX", message)
 
     def test_prefill_drops_the_handoff_row_of_a_zero_output_request(self):
         """Prefill samples a handoff token even when the client asked for none."""
