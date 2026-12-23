@@ -871,6 +871,75 @@ class HandOver(Case):
             ["/moved/generate", "/moved/abort_request"],
         )
 
+    def test_the_targets_stream_is_read_line_by_line_and_a_long_line_in_few_pieces(
+        self,
+    ):
+        """The engine's own reader, on a chunked reply from a server on the loopback, as the target's front end
+        streams: every line is there before the next is sent, and a chunk with a long output so far (300 KiB) is
+        read in pieces of 64 KiB, not of 512 bytes, each of which would join and split the line again."""
+        import http.server
+
+        import requests
+
+        sent = [b'data: {"k": %d}' % k for k in range(3)] + [b"data: " + b"x" * 300000]
+        read, late, pieces = [threading.Event() for _ in sent], [], []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.send_response(200)
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                for k, line in enumerate(sent):
+                    data = line + b"\n\n"
+                    self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
+                    if not read[k].wait(PATIENCE):
+                        late.append(k)  # the reader held the line back
+                self.wfile.write(b"0\r\n\r\n")
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        content = requests.Response.iter_content
+
+        def counted(response, *args, **kw):
+            for piece in content(response, *args, **kw):
+                pieces.append(len(piece))
+                yield piece
+
+        got = []
+        with (
+            mock.patch.object(requests.Response, "iter_content", counted),
+            migrate._stream.__wrapped__(
+                f"http://127.0.0.1:{server.server_port}/generate", {"rid": "m1-r"}, {}
+            ) as lines,
+        ):
+            for line in lines:
+                if line:
+                    got.append(line)
+                    read[len(got) - 1].set()
+        self.assertEqual((got, late), (sent, []))
+        self.assertLess(len(pieces), 20)
+
+    def test_what_a_relay_posted_since_the_last_turn_goes_out_as_one_output(self):
+        """The target streamed the rest of the request, a chunk a token, before this engine's loop turned: the loop
+        sends the client one output with all of it and the end, not one for every chunk."""
+        want = view(alone(sampling()))
+        a, b, _, relay = handed_over(sampling(), 3)
+        relay.thread.join(PATIENCE)
+        self.assertFalse(relay.thread.is_alive())
+        self.assertGreater(a.s._pd_migrate_relays.events.qsize(), 2)
+        seen = a.clients["r"].messages
+        a.ingest()
+        self.assertEqual((view(a), a.clients["r"].messages), (want, seen + 1))
+        self.assertFalse(migrate.relaying(a.s))
+
     def test_relays_outlive_a_role_switch_and_idle_does_not_see_them(self):
         """With a request relayed and its output still coming, the engine counts as idle and may change role: the
         engine's own handler tears the decode role down (its queues must be empty, the relays' list is not one of

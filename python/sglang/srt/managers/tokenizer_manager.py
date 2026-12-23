@@ -3247,6 +3247,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 self.positional_embeds_transport.cancel_for_dispatch(prepared_embeds)
                 self._cancel_cuda_ipc_features(tokenized_objs)
 
+    def _streams_deltas(self, obj) -> bool:
+        """Whether a streamed chunk of this request carries only what is new: the server's setting, or a request
+        another decode engine handed over, which its relay reads (disaggregation/migrate.py)."""
+        return self.incremental_streaming_output or migrate.handed_over(obj)
+
     def _coalesce_streaming_chunks(
         self,
         out_list: list,
@@ -3391,7 +3396,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
             # With incremental streaming, each chunk is a delta — coalesce
             # multiple queued chunks to avoid dropping token ids.
-            incremental_stream = is_stream and self.incremental_streaming_output
+            incremental_stream = is_stream and self._streams_deltas(obj)
             if incremental_stream and len(out_list) > 1:
                 out = self._coalesce_streaming_chunks(
                     out_list,
@@ -4192,7 +4197,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             elif isinstance(recv_obj, BatchStrOutput):
                 # Not all request types have `stream` (e.g., EmbeddingReqInput). Default to non-streaming.
                 is_stream = getattr(state.obj, "stream", False)
-                incremental = is_stream and self.incremental_streaming_output
+                incremental = is_stream and self._streams_deltas(state.obj)
                 delta_text = recv_obj.output_strs[i]
                 delta_output_ids = list(row_output_ids(recv_obj, i))
                 output_offset = state.last_output_offset
@@ -4240,7 +4245,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     out_dict["prompt_token_ids"] = state.prompt_token_ids
             elif isinstance(recv_obj, BatchTokenIDOutput):
                 is_stream = getattr(state.obj, "stream", False)
-                incremental = is_stream and self.incremental_streaming_output
+                incremental = is_stream and self._streams_deltas(state.obj)
                 delta_output_ids = list(row_output_ids(recv_obj, i))
                 output_offset = state.last_output_offset
                 state.output_ids.extend(delta_output_ids)
@@ -5193,7 +5198,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 else:
                     meta_info["output_token_sampling_mask_length"] = 0
         meta_info["completion_tokens"] = len(output_ids)
-        if is_stream and self.incremental_streaming_output:
+        if is_stream and migrate.handed_over(state.obj):
+            # For its relay: the count goes on from the tokens that came with the request, as the scheduler's does
+            # in every other chunk, and the ids are those no chunk has carried yet, not the last token once more.
+            meta_info["completion_tokens"] += len(state.obj.pd_migrate_resume_ids)
+            output_ids = output_ids[state.last_output_offset :]
+        elif is_stream and self.incremental_streaming_output:
             output_ids = [output_ids[-1]] if len(output_ids) > 0 else []
         out = {
             "text": text,

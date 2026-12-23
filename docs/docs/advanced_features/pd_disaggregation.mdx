@@ -106,7 +106,6 @@ Every address in `targets` and `prefill` must be allowed with `SGLANG_PD_REQUEST
 - Not with pipeline parallelism.
 - The prefill engines must run without an API key: the target's call that asks one to recompute the KV carries none, so a prefill engine launched with `--api-key` refuses it and the request fails.
 - With `SGLANG_PD_REQUEST_MIGRATION_PENDING=1`, a waiting request is handed over only if it streams, and not at all on an engine with attention TP or CP ranks or with `--disaggregation-decode-allocation-policy prefill_complete`. A waiting request leaves once the target's front end has accepted it; the command holds the engine's scheduler, and so every stream of the engine, until the targets have answered: for the slowest answer plus 0.05 s, and at most 5.05 s. A command with no waiting request to hand over does not wait.
-- The relaying engine reads the target's stream. A target that sends the whole output so far in every chunk (the default) costs it work that grows with the square of the output length; a target launched with `--incremental-streaming-output` sends only what is new.
 - Both engines report the usage of a migrated request, and the target's count includes the tokens it resumed from: summed over a fleet, such a request counts twice.
 
 ## Profiling in PD Disaggregation Mode
