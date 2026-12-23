@@ -2072,8 +2072,14 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         self._attention_breaks = {}
         dp_flags = get_flags().dp
         dp_flags.capturing_prefill_graph = True
+        pool = getattr(self.model_runner, "token_to_kv_pool", None)
+        kv_view_ctx = (
+            pool.backed_prefix_view(pool.page_size)
+            if pool is not None and getattr(pool, "post_capture_active", False)
+            else nullcontext()
+        )
         try:
-            with freeze_gc(get_exec().graph.enable_cudagraph_gc):
+            with kv_view_ctx, freeze_gc(get_exec().graph.enable_cudagraph_gc):
                 with graph_capture(
                     stream=get_or_create_global_graph_capture_stream()
                 ) as graph_capture_context:
