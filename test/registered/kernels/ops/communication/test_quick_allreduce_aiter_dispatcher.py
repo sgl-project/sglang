@@ -4,7 +4,10 @@ import unittest
 import torch
 import torch.distributed as dist
 
-from sglang.srt.distributed.device_communicators.quick_all_reduce import QuickAllReduce
+from sglang.srt.distributed.device_communicators.quick_all_reduce import (
+    QuickAllReduce,
+    aiter_built_flydsl,
+)
 from sglang.srt.utils import is_gfx95_supported
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase, run_distributed_test
@@ -24,9 +27,9 @@ def _check_dispatcher(
 
         assert isinstance(quick_reduce._flydsl_int4, AiterQuickAllReduce)
         assert not quick_reduce.disabled
-        # SGLang reads this private field to log the kernel; a rename in aiter must fail here.
+        # SGLang logs the kernel from these aiter fields; a rename in aiter must fail here.
         if expect_flydsl:
-            assert quick_reduce._flydsl_int4._fly_policy is not None
+            assert aiter_built_flydsl(quick_reduce._flydsl_int4)
 
         rank = dist.get_rank(group=group)
         world_size = dist.get_world_size(group=group)

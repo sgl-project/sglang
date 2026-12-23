@@ -36,7 +36,7 @@ class _FakeAiterQuickAllReduce:
     """Stands in for aiter's QuickAllReduce dispatcher."""
 
     disabled = False
-    _fly_policy = object()
+    uses_fly_ar = True
 
     def __init__(self, group=None, device=None):
         self.env_at_init = {key: os.environ.get(key) for key in _AITER_ENV}
@@ -87,10 +87,16 @@ def _aiter_module(cls=None) -> types.ModuleType:
     return module
 
 
+def _new_quick_reduce() -> QuickAllReduce:
+    # Without a supported ROCm arch the constructor returns before it reads the group.
+    with patch(f"{_QR_MODULE}.qr_rocm_arch_available", return_value=False):
+        return QuickAllReduce(group=None, device="cpu")
+
+
 def _make_dispatcher_quick_reduce(
     dispatcher: _FakeAiterQuickAllReduce,
 ) -> QuickAllReduce:
-    quick_reduce = QuickAllReduce.__new__(QuickAllReduce)
+    quick_reduce = _new_quick_reduce()
     quick_reduce.disabled = False
     quick_reduce._flydsl_int4 = dispatcher
     quick_reduce.world_size = 4
@@ -101,7 +107,7 @@ def _make_dispatcher_quick_reduce(
 
 
 def _make_uninitialized_quick_reduce() -> QuickAllReduce:
-    quick_reduce = QuickAllReduce.__new__(QuickAllReduce)
+    quick_reduce = _new_quick_reduce()
     quick_reduce.disabled = True
     quick_reduce._flydsl_int4 = None
     quick_reduce.group = None
@@ -194,17 +200,17 @@ class TestQuickAllReduceAiterDispatcher(CustomTestCase):
         self.assertIn("QuickAllReduce dispatcher", "\n".join(logs.output))
 
     def test_init_logs_whether_flydsl_or_hip_serves(self):
-        """The switch alone does not mean FlyDSL runs: aiter can build its HIP kernel only."""
-        for fly_policy, level, text in (
-            (object(), "INFO", "uses aiter's FlyDSL kernels"),
-            (None, "WARNING", "uses aiter's HIP INT4 kernel"),
+        """The switch alone does not mean FlyDSL runs: aiter can build its HIP kernel only.
+        The public flag decides; older aiter only has a private field."""
+        for attrs, level, text in (
+            ({"uses_fly_ar": True}, "INFO", "uses aiter's FlyDSL kernels"),
+            ({"uses_fly_ar": False, "_fly_ar": object()}, "WARNING", "HIP INT4 kernel"),
+            ({"uses_fly_ar": None, "_fly_ar": object()}, "INFO", "FlyDSL kernels"),
+            ({"uses_fly_ar": None, "_fly_policy": object()}, "INFO", "FlyDSL kernels"),
+            ({"uses_fly_ar": None}, "WARNING", "uses aiter's HIP INT4 kernel"),
         ):
-            with self.subTest(flydsl=fly_policy is not None):
-                dispatcher_cls = type(
-                    "Dispatcher",
-                    (_FakeAiterQuickAllReduce,),
-                    {"_fly_policy": fly_policy},
-                )
+            with self.subTest(attrs=attrs):
+                dispatcher_cls = type("Dispatcher", (_FakeAiterQuickAllReduce,), attrs)
                 quick_reduce = _make_uninitialized_quick_reduce()
                 with (
                     patch.dict(
