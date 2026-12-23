@@ -95,8 +95,9 @@ jobs:
           JOB_FILTER="$(echo "${JOB_FILTER}" | tr -d '[:space:]')"
           # TEMP: pull_request runs carry no inputs, so pin the PR rerun to the
           # two failed nightly cases in nightly-perf-test-2-npu-a3 and
-          # nightly-acc-test-2-npu-a3; every other test job is disabled in this
-          # temporary pipeline.
+          # nightly-acc-test-2-npu-a3 plus the multi-node GLM-5.3-Flash cases in
+          # nightly-poc-multi-node-specified-tests; every other test job is
+          # disabled in this temporary pipeline.
           if [ -z "${JOB_FILTER}" ] && [ "${{ github.event_name }}" = "pull_request" ]; then
             JOB_FILTER="nightly-perf-test-2-npu-a3,nightly-acc-test-2-npu-a3"
           fi
@@ -360,9 +361,9 @@ jobs:
        device_type_for_deps: 'a5'
        run_start_metadata: ${{ needs.set-image-config.outputs.run_start_metadata }}
 
-  # Disabled in the temporary PR rerun pipeline: the two single-node cases do not need the router.
+  # TEMP: enabled because the multi-node PD cases need the prebuilt router.
   sgl-router-build-aarch64:
-    if: false
+    if: true
     needs: [set-image-config]
     uses: ./.github/workflows/_pr-test-sgl-router-build.yml
     with:
@@ -455,27 +456,54 @@ jobs:
       accuracy_dataset: ${{ matrix.test_config.test_type == 'accuracy' && needs.set-image-config.outputs.accuracy_dataset || '' }}
       sgl_router_artifact: ${{ needs.sgl-router-build-aarch64.outputs.artifact_name }}
 
-  # Runs the GLM-5.3 1P1D 32P multi-node perf script (prefix90 + 16k prefix0 in
-  # one file). The GLM-5.3-Flash 1P1D 16P script and the 1M prefix100 workloads
-  # live in test_npu_glm_5_3_flash_w8a8_1p1d_16p_in128k_out1k_prefix90_20ms.py,
+  # TEMP: PR rerun pipeline. Runs only the three GLM-5.3-Flash cases that failed
+  # in nightly run 51104596975; the GLM-5.3 1P1D 32P prefix90 + 16k prefix0 entry
+  # is commented out below. The GLM-5.3-Flash 1M prefix100 workload and the 1M
+  # prefix100 workloads live in
   # test_npu_glm_5_3_flash_w8a8_1p1d_16p_in1m_out1k_prefix100.py and
   # test_npu_glm_5_3_w8a8_1p1d_32p_in1m_out1k_prefix100.py, which are not in
   # this matrix yet.
   nightly-poc-multi-node-specified-tests:
     name: multi-node-poc-specified-tests
-    if: false
+    if: true
     needs: [set-image-config, sgl-router-build-aarch64]
     strategy:
       fail-fast: false
       max-parallel: 1
       matrix:
         test_config:
-          # glm_5_3 perf tests
-          - name: glm_5_3_w8a8_1p1d_32p_in128k_out1k_prefix90_20ms
-            prefill_size: 2
-            decode_size: 2
+          # TEMP: disabled in the temporary PR rerun pipeline; restore this entry
+          # to run the GLM-5.3 1P1D 32P prefix90 + 16k prefix0 workloads again.
+          # - name: glm_5_3_w8a8_1p1d_32p_in128k_out1k_prefix90_20ms
+          #   prefill_size: 2
+          #   decode_size: 2
+          #   router_size: 1
+          #   test_case: test/registered/npu/performance/glm5_3/test_npu_glm_5_3_w8a8_1p1d_32p_in128k_out1k_prefix90_20ms.py
+          #   test_type: 'perf'
+          #   prefill_decode_deployment: 'separation'
+          # glm_5_3_flash cases that failed in nightly run 51104596975
+          - name: glm_5_3_flash_w8a8_1p1d_16p_in128k_out1k_prefix100_20ms
+            prefill_size: 1
+            decode_size: 1
             router_size: 1
-            test_case: test/registered/npu/performance/glm5_3/test_npu_glm_5_3_w8a8_1p1d_32p_in128k_out1k_prefix90_20ms.py
+            test_case: test/registered/npu/performance/glm5_3/test_npu_glm_5_3_flash_w8a8_1p1d_16p_in128k_out1k_prefix100_20ms.py
+            test_type: 'perf'
+            prefill_decode_deployment: 'separation'
+          - name: glm_5_3_flash_w8a8_1p1d_16p_gpqa
+            prefill_size: 1
+            decode_size: 1
+            router_size: 1
+            test_case: test/registered/npu/accuracy/glm5_3/test_npu_glm_5_3_flash_w8a8_1p1d_16p_gpqa.py
+            test_type: 'accuracy'
+            prefill_decode_deployment: 'separation'
+          # Same topology as the case's NPU_TEST_RESOURCE_INFO (1 prefill +
+          # 1 decode + 1 router, PD separation), passed explicitly because this
+          # job always sends the node counts to the runner.
+          - name: test_npu_glm_5_3_flash_w8a8_1p1d_16p_mooncake
+            prefill_size: 1
+            decode_size: 1
+            router_size: 1
+            test_case: test/registered/npu/basic_function/HiCache/mooncake/test_npu_glm_5_3_flash_w8a8_1p1d_16p_mooncake.py
             test_type: 'perf'
             prefill_decode_deployment: 'separation'
     uses: ./.github/workflows/nightly-test-npu-e2e-multi-node.yml
