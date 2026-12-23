@@ -1449,9 +1449,6 @@ class Envs:
     # routed front / DeepEP dispatch / routed GEMMs, respectively.
     SGLANG_NPU_FINE_GRAINED_MOE_DUAL_STREAM = EnvBool(False)
     SGLANG_NPU_USE_MLAPO = EnvBool(False)
-    # Fuse grouped Kimi-K3 SiTU with valid-row MXFP8 quantization before GMM2.
-    # Set to 0 to restore the separate SiTU + npu_dynamic_mx_quant path.
-    SGLANG_NPU_MOE_SITU_MXFP8_FUSED = EnvBool(True)
     SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT = EnvBool(False)
     SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD = EnvBool(False)
     # Resident KV tokens per request (0 defaults to max query width * model TopK).
@@ -2947,6 +2944,7 @@ _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
             "SGLANG_M3_USE_AITER_FUSED_QKNORM",
             "SGLANG_MINIMAX_NPU_PREFILL_FIA",
             "SGLANG_ML4_DSPARK_STATIC_RUNTIME",
+            "SGLANG_NPU_MOE_SITU_MXFP8_FUSED",
             "SGLANG_OPT_DSV4_NONPAGED_INDEXER",
             "SGLANG_OPT_FLASHMLA_SPARSE_PREFILL",
             "SGLANG_OPT_FUSED_QK_NORM_ROPE_VERIFY",
