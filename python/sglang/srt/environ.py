@@ -2115,6 +2115,7 @@ class Envs:
     SGLANG_OPT_DFLASH_FUSED_CANDIDATE_AG = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get
     )
+    SGLANG_OPT_DFLASH_FA2_SPLIT_GQA = EnvBool(False)
     # Build the DFLASH Mamba commit indices in one kernel on preallocated buffers.
     SGLANG_OPT_DFLASH_COMMIT_METADATA = EnvBool(
         _with_amd_k31(SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION)

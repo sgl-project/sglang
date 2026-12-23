@@ -1677,6 +1677,33 @@ class FlashInferAttnBackend(AttentionBackend):
                     kv_cache_sf=kv_cache_sf,
                     return_lse=return_lse,
                 )
+            if (
+                getattr(self, "_device_verify", False)
+                and envs.SGLANG_OPT_DFLASH_FA2_SPLIT_GQA.get()
+                and causal
+                and not return_lse
+                and forward_batch.forward_mode.is_target_verify()
+                and forward_batch.batch_size in (1, 2, 4, 8)
+                and prefill_wrapper_paged.is_cuda_graph_enabled
+                and forward_batch.batch_size in self._device_verify_buckets
+                and prefill_wrapper_paged._plan_info[3] == 128
+                and query.shape == (forward_batch.batch_size * 16, 32, 128)
+                and query.dtype == torch.bfloat16
+                and layer.tp_k_head_num == 2
+                and paged_window_left in (-1, 2047)
+                and not logits_soft_cap
+                and layer.k_scale_float in (None, 1.0)
+                and layer.v_scale_float in (None, 1.0)
+            ):
+                from sglang.kernels.ops.attention.dflash_fa2_gqa import split_gqa
+
+                return split_gqa(
+                    prefill_wrapper_paged,
+                    query,
+                    kv_cache,
+                    paged_window_left,
+                    layer.scaling,
+                )
             forward = (
                 prefill_wrapper_paged.forward_return_lse
                 if return_lse
