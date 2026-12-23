@@ -75,6 +75,8 @@ class TestTemperatureSoftmax(CustomTestCase):
             (7, 65537),
             (32, 128257),
             (33, 4096),
+            (48, 154880),
+            (384, 154880),
         ):
             with self.subTest(rows=rows, vocab_size=vocab_size):
                 logits = torch.randn(
@@ -169,7 +171,7 @@ class TestTemperatureSoftmax(CustomTestCase):
         torch.testing.assert_close(actual_tiny, expected_tiny, rtol=2e-5, atol=1e-7)
 
     def test_sparse_grammar_mask_with_fully_masked_splits(self):
-        for vocab_size, rows in product((65537, 131072), (1, 3, 16, 32, 64)):
+        for vocab_size, rows in product((65537, 131072), (1, 3, 16, 32, 64, 384)):
             with self.subTest(vocab_size=vocab_size, rows=rows):
                 allowed = torch.tensor(
                     [0, vocab_size // 2, vocab_size - 1],

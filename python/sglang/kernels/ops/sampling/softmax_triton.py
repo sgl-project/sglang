@@ -9,14 +9,13 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.srt.utils.triton_utils import next_power_of_2
+
 _LOG2E = tl.constexpr(1.4426950408889634)
 _SINGLE_PASS_MAX_VOCAB = 8192
 _SPLIT_MIN_BLOCK = 2048
 _MAX_SPLITS = 128
 _INPUT_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
-
-# Kept for backwards compatibility with callers/tests referencing the low-row threshold.
-ROW_LIMIT = 32
 
 
 @functools.cache
@@ -261,7 +260,7 @@ def _temperature_softmax_unchecked(
     t_flat = temperatures.reshape(-1) if has_temp else out
 
     if vocab_size <= _SINGLE_PASS_MAX_VOCAB:
-        block_v = max(1024, triton.next_power_of_2(vocab_size))
+        block_v = max(1024, next_power_of_2(vocab_size))
         num_warps = 8 if block_v >= 4096 else 4
         _row_softmax_kernel[(rows,)](
             logits,
@@ -314,7 +313,7 @@ def _temperature_softmax_unchecked(
                 rows_per_request,
                 HAS_TEMP=has_temp,
                 BLOCK_V=block_v,
-                BLOCK_S=triton.next_power_of_2(num_splits),
+                BLOCK_S=next_power_of_2(num_splits),
                 num_warps=8,
             )
             return out

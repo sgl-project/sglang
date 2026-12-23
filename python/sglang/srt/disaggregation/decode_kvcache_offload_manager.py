@@ -4,12 +4,13 @@ import json
 import logging
 import threading
 import time
-from typing import TYPE_CHECKING, Dict
+from contextlib import contextmanager
+from typing import TYPE_CHECKING, Dict, Optional
 from weakref import WeakKeyDictionary as WeakKeyDict
 
+import msgspec
 import torch
 
-from sglang.srt.disaggregation.kv_events import OffloadedState
 from sglang.srt.environ import envs
 from sglang.srt.managers.cache_controller import HiCacheController
 from sglang.srt.managers.scheduler_components.request_list import (
@@ -44,12 +45,21 @@ from sglang.srt.runtime_context import (
 )
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.managers.scheduler_components.request_retirer import (
         RequestRetirer,
     )
 
 logger = logging.getLogger(__name__)
+
+
+class OffloadedState(msgspec.Struct):
+    """Decode-side offload progress for one request, keyed by Req in the manager."""
+
+    # Decode-incremental length already submitted for D2H offload.
+    inc_len: int = 0
+    # Tail of the page hash chain, extended as each offloaded chunk is backed up.
+    last_hash: Optional[str] = None
 
 
 class DecodeKVCacheOffloadManager:
@@ -67,6 +77,7 @@ class DecodeKVCacheOffloadManager:
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
         self.page_size = get_schedule().page_size
         self.request_counter = 0
+        self._deferred_offloads: Optional[list[tuple[Req, int]]] = None
         self.tree_cache = tree_cache
         self.request_retirer = request_retirer
         env_stride = envs.SGLANG_HICACHE_DECODE_OFFLOAD_STRIDE.get()
@@ -192,6 +203,27 @@ class DecodeKVCacheOffloadManager:
             )
         ]
 
+    def offload_incremental(self, req: Req) -> None:
+        if self._deferred_offloads is None:
+            self.offload_kv_cache(req)
+        else:
+            self._deferred_offloads.append((req, len(req.output_ids)))
+
+    @contextmanager
+    def defer_incremental_offloads(self, running_reqs: ReqList):
+        """Defer incremental writes until retraction has selected survivors."""
+        assert self._deferred_offloads is None
+        self._deferred_offloads = pending = []
+        try:
+            yield
+        finally:
+            self._deferred_offloads = None
+
+        for req, output_len in pending:
+            if req in running_reqs:
+                assert len(req.output_ids) == output_len
+                self.offload_kv_cache(req)
+
     def offload_kv_cache(self, req) -> bool:
         """Offload incremental KV cache for decode side."""
 
@@ -288,6 +320,10 @@ class DecodeKVCacheOffloadManager:
     def drain_before_retraction(self):
         """Drain offloads, then refuse retraction on every rank if any rank still tracks a D2H copy."""
         self.check_offload_progress()
+        self.require_no_pending_offload()
+
+    def require_no_pending_offload(self):
+        """Refuse retraction on every rank if any device copy is pending."""
         cc = self.cache_controller
         # Retraction frees the device KV these copies read. Storage backups read only
         # host memory, so they do not count.

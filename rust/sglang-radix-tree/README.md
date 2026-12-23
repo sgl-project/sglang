@@ -11,7 +11,7 @@ Python in these cases:
 - C128 or other unsupported components.
 - Custom component overrides.
 - Non-Linux platforms.
-- PyTorch versions outside 2.11 through 2.14.
+- PyTorch versions outside 2.11 through 2.15.
 - Devices other than CPU or CUDA.
 - Installations containing neither the Rust extension nor its sources.
 - Source builds with a missing or unusable Rust toolchain.
@@ -39,7 +39,7 @@ Standard SGLang wheels bundle the production extension; some platform
 distributions omit it. A source checkout falls back to
 the shared fingerprinted Rust-extension cache; it never writes a shared object
 into the Python package. LibTorch and the Python headers come from the running
-interpreter's PyTorch install. PyTorch 2.11 through 2.14 are accepted explicitly,
+interpreter's PyTorch install. PyTorch 2.11 through 2.15 are accepted explicitly,
 and `torch_compat.h` covers two alignment APIs removed in PyTorch 2.13 plus
 the `cholesky` and `qr` aliases removed in 2.14. Torch 2.12 and later declare
 C++20, so the builds below pass `-std=c++20` over torch-sys's own `-std=c++17`.
@@ -77,5 +77,13 @@ The `inspection` Cargo feature adds white-box methods for the shared Python/Rust
 cache suite. Production wheels do not enable it.
 
 Unit tests live in `src/tests/`, mirroring the source layout one file per module (wired via `#[cfg(test)] #[path = ...]`), so implementation files stay free of inline test blocks.
+
+## Extending the core from another crate
+
+Pass trusted `TreeComponent` drivers to `UnifiedTreeCore::with_components`. A custom driver wraps `FullComponent` or `SwaComponent` and forwards every hook it does not change, since several default hooks do nothing and some panic. Keep node state by `NodeId` and finish caller-held transfers before splitting a node.
+
+Examples: `tests/extension_api.rs` builds a core from another crate, and `tests/extension_bindings.rs` wraps a core in its own type and generates its Python class.
+
+Depend on the same `pyo3` and `tch` versions as this crate. Use `tree_core_binding!` in its own module, and load both Python modules from one shared library to share their parameter and result types.
 
 Supported component sets are `[Full]`, `[Full, SWA]`, `[Full, Mamba]`, and `[Full, SWA, Mamba]`.

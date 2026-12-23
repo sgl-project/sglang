@@ -123,6 +123,7 @@ class Eagle3MLADecoderLayer(nn.Module):
             quant_config=quant_config,
             prefix=add_prefix("self_attn.fused_qkv_a_proj_with_mqa", prefix),
         )
+        attn.fused_qkv_a_proj_with_mqa.cpu_w8a16_only = True
         # Recompute fused-proj-dependent flags so they reflect the new input dim.
         attn.has_fused_proj = True
         attn._use_min_latency_fused_a_gemm = False
@@ -428,9 +429,6 @@ class Eagle3DeepseekV2ForCausalLM(nn.Module):
         self.lm_head.weight = head
         torch.cuda.empty_cache()
         torch.cuda.synchronize()
-
-    def get_hot_token_id(self):
-        return self.hot_token_id
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]) -> None:
         params_dict = dict(self.named_parameters())
