@@ -24,6 +24,7 @@ class ToolCallItem(BaseModel):
     name: Optional[str] = None
     parameters: str  # JSON string
     source_text: Optional[str] = Field(default=None, exclude=True)
+    tool_call_id: Optional[str] = Field(default=None, exclude=True)
 
 
 class StreamingParseResult(BaseModel):
