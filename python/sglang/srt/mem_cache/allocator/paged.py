@@ -148,6 +148,8 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         kvcache: KVCache,
         need_sort: bool,
     ):
+        if page_size <= 0:
+            raise ValueError(f"page_size must be positive, got {page_size}.")
         super().__init__(size, page_size, dtype, device, kvcache, need_sort)
         self.num_pages = size // page_size
         self.debug_mode = envs.SGLANG_DEBUG_MEMORY_POOL.get()
