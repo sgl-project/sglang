@@ -4,9 +4,9 @@ from typing import TYPE_CHECKING, List
 
 import torch
 
-from sglang.srt.disaggregation.utils import pre_alloc_fill_len
 from sglang.srt.managers.overlap_utils import RelayPayload
-from sglang.srt.mem_cache.common import checkpoint_kv_cache
+from sglang.srt.mem_cache.common import checkpoint_prebuilt_kv_cache
+from sglang.srt.mem_cache.decode_prealloc import pre_alloc_fill_len
 from sglang.srt.model_executor.forward_batch_info import direct_load_back_ints_to_device
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
@@ -124,10 +124,7 @@ class ScheduleBatchDisaggregationDecodeMixin:
         last_tokens: List[int] = []
         for req in self.reqs:
             last_tokens.append(req.output_ids[-1])
-            # PREBUILT does not materialize a local SWA branching window.
-            if req.swa_branching_seqlen is not None:
-                req.swa_branching_seqlen = None
-            checkpoint_kv_cache(req, self.tree_cache)
+            checkpoint_prebuilt_kv_cache(req, self.tree_cache)
         last_tokens_tensor = direct_load_back_ints_to_device(last_tokens, self.device)
 
         spec_info = self.spec_algorithm.build_disagg_draft_input(

@@ -848,6 +848,12 @@ def topk_from_pooled_history_logits(
     )
     if v2_result is not None:
         return v2_result
+    if _is_cuda:
+        # CUDA has no legacy k-pool top-k: the v2 kernel takes every supported layout.
+        raise RuntimeError(
+            "index_kpool top-k v2 rejects this layout: "
+            f"{logits.dtype=} {logits.stride()=} {logits.data_ptr() % 16=} {kpool=}"
+        )
 
     if group_topk in (128, 160, 192, 224, 256, 512):
         from sglang.kernels.ops.attention.dsa.kpool_topk_transform import (

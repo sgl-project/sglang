@@ -242,7 +242,7 @@ impl CoreHandle {
             !results.is_empty() && results.iter().all(|result| result.safe_to_restore);
         let message = if all_success && !switch.prepare_only {
             // The role changed on every scheduler; refresh the cached mode.
-            self.inner.frontend.invalidate();
+            self.inner.frontend.note_role_switch(&switch.new_role);
             "ok".to_owned()
         } else if all_success {
             "ready".to_owned()
@@ -586,6 +586,8 @@ impl CoreHandle {
                 .map_err(|error| CoreError::Internal(error.to_string()));
         }
         let effect = RelayedEffect::for_tag(&forwarded.tag);
+        let committed_role_switch = forwarded.tag == "PdRoleSwitchReqInput"
+            && forwarded_role_switch_is_commit(&forwarded.header);
         // A weight update holds this listener too while its scheduler runs
         // it (the origin holds its own), released once the reply is in.
         let hold = match effect {
@@ -600,7 +602,17 @@ impl CoreHandle {
             RelayedEffect::None | RelayedEffect::WeightUpdate => {}
             // Set regardless of the reply, as the origin did before fanning out.
             RelayedEffect::SetPaused(paused) => self.inner.frontend.set_paused(paused),
-            RelayedEffect::Invalidate => self.inner.frontend.invalidate(),
+            RelayedEffect::Invalidate => {
+                if committed_role_switch
+                    && let Ok(bytes) = &reply
+                    && let Ok(outcome) = rmp_serde::from_slice::<PdRoleSwitchOutcome>(bytes)
+                    && outcome.success
+                {
+                    self.inner.frontend.note_role_switch(&outcome.new_role);
+                } else {
+                    self.inner.frontend.invalidate();
+                }
+            }
         }
         reply
     }
@@ -688,6 +700,15 @@ impl CoreHandle {
             None => Err(CoreError::ResponseTruncated),
         }
     }
+}
+
+/// Whether a forwarded `PdRoleSwitchReqInput` wire array is a commit (`prepare_only == false`).
+fn forwarded_role_switch_is_commit(header: &[u8]) -> bool {
+    let Ok(rmpv::Value::Array(items)) = rmpv::decode::read_value(&mut &header[..]) else {
+        return false;
+    };
+    // [tag, rid, ipc, new_role, decode_cuda_graph_bs, memory_gb, prepare_only]
+    items.get(6).and_then(rmpv::Value::as_bool) == Some(false)
 }
 
 /// Python's `SetInternalStateReq.server_args` contract: a JSON object whose
