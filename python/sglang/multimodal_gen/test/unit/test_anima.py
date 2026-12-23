@@ -24,6 +24,7 @@ from sglang.multimodal_gen.runtime.breakable_cuda_graph.prompt_padding import (
     pad_masked_prompt_kwargs,
 )
 from sglang.multimodal_gen.runtime.entrypoints.openai import utils as openai_utils
+from sglang.multimodal_gen.runtime.loader.weights import hub as hf_diffusers_utils
 from sglang.multimodal_gen.runtime.models.dits.anima import AnimaRotaryEmbedding
 from sglang.multimodal_gen.runtime.models.encoders.qwen3 import Qwen3Attention
 from sglang.multimodal_gen.runtime.models.registry import ModelRegistry
@@ -33,7 +34,6 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.a
     AnimaTextConditioningStage,
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
-from sglang.multimodal_gen.runtime.utils import hf_diffusers_utils
 from sglang.multimodal_gen.runtime.warmup.request_builder import build_warmup_reqs
 
 
