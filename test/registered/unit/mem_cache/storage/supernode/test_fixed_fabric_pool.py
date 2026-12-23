@@ -431,7 +431,7 @@ class MhaPoolStartupTests(CustomTestCase):
                 self._pool_kwargs(quant_method=object()),
                 "quantized KV cache",
             ),
-            ("hnd", self._pool_kwargs(kv_cache_layout="hnd"), "hnd layout"),
+            ("hnd", self._pool_kwargs(size=64, kv_cache_layout="hnd"), "hnd layout"),
             ("subclass", self._pool_kwargs(), "MHATokenToKVPool"),
         ]
         for name, kwargs, message in cases:
