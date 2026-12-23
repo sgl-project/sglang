@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple
 
 import torch
 
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_exec, get_spec
 from sglang.srt.utils import is_cuda
@@ -16,6 +17,12 @@ _FLASHINFER_TIE_BREAK_VALUES = {
     "small": 1,
     "large": 2,
 }
+
+
+def _sort_valid_indices(indices: torch.Tensor) -> torch.Tensor:
+    sentinel = torch.iinfo(indices.dtype).max
+    out = indices.masked_fill(indices < 0, sentinel).sort(dim=-1).values
+    return out.masked_fill(out == sentinel, -1)
 
 
 class TopkTransformMethod(IntEnum):
@@ -286,11 +293,9 @@ def topk_unfused_v2(
     lengths: torch.Tensor,
     topk: int,
     row_starts: Optional[torch.Tensor] = None,
-    deterministic: bool = False,
 ) -> torch.Tensor:
     """Select row-local indices for DSA and QSA. The scorer supplies aligned
-    rows and must not reuse logits after the ragged transform. ``deterministic``
-    keeps the smaller index among equal scores; the output order stays arbitrary."""
+    rows and must not reuse logits after the ragged transform."""
     lengths = lengths.to(torch.int32)
     return _topk_transform_v2_ragged(
         logits,
@@ -298,7 +303,6 @@ def topk_unfused_v2(
         topk,
         torch.zeros_like(lengths),
         None if row_starts is None else row_starts.to(torch.int32),
-        deterministic=deterministic,
     )
 
 
@@ -409,7 +413,24 @@ def _topk_transform_v2_paged(
 
     page_size = attn_metadata.page_size
     out = logits.new_empty((num_rows, topk), dtype=torch.int32)
-    topk_transform_paged_v2(logits, lengths, page_table, out, page_size, plan)
+    raw = (
+        logits.new_empty((num_rows, topk), dtype=torch.int32)
+        if is_batch_invariant_mode_enabled()
+        else None
+    )
+    topk_transform_paged_v2(
+        logits,
+        lengths,
+        page_table,
+        out,
+        page_size,
+        plan,
+        out_raw_indices=raw,
+        deterministic=is_batch_invariant_mode_enabled(),
+    )
+    if raw is not None:
+        order = raw.masked_fill(raw < 0, torch.iinfo(raw.dtype).max).argsort(dim=-1)
+        return out.gather(-1, order)
     return out
 
 
@@ -436,7 +457,10 @@ def _topk_transform_v2_packed(
     are masked); the caller must not reuse it. ``lengths`` must be NON-NEGATIVE,
     for the same reason as in :func:`_topk_transform_v2_paged`.
     """
-    from sglang.kernels.ops.attention.dsv4.topk import topk_transform_packed_v2
+    from sglang.kernels.ops.attention.dsv4.topk import (
+        topk_transform_packed_v2,
+        topk_transform_ragged_v2,
+    )
 
     num_rows = logits.shape[0]
     assert (
@@ -449,6 +473,31 @@ def _topk_transform_v2_packed(
     assert 0 < topk <= 2048, f"v2 top-k supports 0 < topk <= 2048, got {topk=}"
 
     out = logits.new_empty((num_rows, topk), dtype=torch.int32)
+    if is_batch_invariant_mode_enabled():
+        topk_transform_ragged_v2(
+            logits,
+            lengths,
+            out_offsets=torch.zeros(num_rows, dtype=torch.int32, device=logits.device),
+            out_indices=out,
+            row_starts=row_starts.to(torch.int32),
+            deterministic=True,
+        )
+        raw = _sort_valid_indices(out)
+        pt = attn_metadata.real_page_table
+        if pt.shape[1] == 0:
+            return torch.full_like(raw, -1)
+        req_rows = (
+            torch.arange(num_rows, dtype=torch.int64, device=logits.device)
+            if row_to_batch is None
+            else row_to_batch.to(torch.int64)
+        )
+        pos = raw.clamp(min=0)
+        page_size = attn_metadata.page_size
+        slots = pt[req_rows.unsqueeze(1), pos // page_size] * page_size + (
+            pos % page_size
+        )
+        return torch.where(raw >= 0, slots, -1)
+
     topk_transform_packed_v2(
         logits,
         lengths,
@@ -467,7 +516,6 @@ def _topk_transform_v2_ragged(
     topk: int,
     topk_indices_offset: torch.Tensor,
     row_starts: Optional[torch.Tensor],
-    deterministic: bool = False,
 ) -> torch.Tensor:
     """Fused ragged top-k via the DeepSeek-V4 v2 JIT kernel.
 
@@ -489,8 +537,10 @@ def _topk_transform_v2_ragged(
         out_offsets=topk_indices_offset,
         out_indices=out,
         row_starts=row_starts,
-        deterministic=deterministic,
+        deterministic=is_batch_invariant_mode_enabled(),
     )
+    if is_batch_invariant_mode_enabled():
+        return _sort_valid_indices(out)
     return out
 
 
