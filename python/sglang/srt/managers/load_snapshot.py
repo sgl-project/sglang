@@ -480,9 +480,9 @@ class UnsentToRanks:
     ``num_unreceived_*``. A request counts toward the rank it names, or the
     only one, as in ``PushedToRanks``.
 
-    A token-in request counts its ``input_ids`` from acceptance, media
-    placeholders included; a text request counts no tokens until it is
-    tokenized. Once sent, ``PushedToRanks`` counts its final ids and it
+    From acceptance, count input ids (including media placeholders) or
+    the rows of a generation's input embeddings. Text counts no tokens
+    until tokenization. Once sent, ``PushedToRanks`` counts its final ids and it
     leaves these counts, so the total moves by the difference (negative after
     a truncation) and what was sent is exactly what the scheduler receives.
 
