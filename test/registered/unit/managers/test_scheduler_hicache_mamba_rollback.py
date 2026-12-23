@@ -2,6 +2,7 @@
 
 import unittest
 from array import array
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -33,7 +34,11 @@ from sglang.srt.mem_cache.unified_cache.components.mamba import MambaComponent
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.session.session_controller import Session
-from sglang.srt.session.streaming_session import SessionSlot, StreamingSession
+from sglang.srt.session.streaming_session import (
+    ParkedPrefix,
+    SessionSlot,
+    StreamingSession,
+)
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
@@ -106,7 +111,9 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
             can_run_list=[],
             counted_reqs=[],
             preempt_list=[],
-            memory_budget=SimpleNamespace(has_state_slots=False),
+            memory_budget=SimpleNamespace(
+                has_state_slots=False, pricing_match=nullcontext
+            ),
             budget_state=lambda: AddReqResult.CONTINUE,
             should_defer=Mock(return_value=(trigger == "should_defer")),
             batch_is_full_after_no_token=Mock(return_value=True),
@@ -196,6 +203,7 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
         tree_cache.free_kv_row = Mock()
         streaming_session = StreamingSession(tree_cache)
         if session is not None and active_session_slot is not None:
+            active_session_slot.parked = ParkedPrefix()
             streaming_session.slots[session.session_id] = active_session_slot
         tree_cache.session = streaming_session
         sched.tree_cache = tree_cache
@@ -579,24 +587,15 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
             active_session_slot=active_slot,
         )
 
-        # First attempt: req.kv starts fresh (holds_mamba=False), borrows
-        # active_slot.kv inside init_next_round_input(), then gets rejected.
-        plan1 = sched.get_new_batch_prefill(sched.running_batch)
-
-        self.assertIsNone(plan1.batch_to_run)
-        self.assertIs(req.kv, active_slot.kv)
-        self.assertEqual(int(active_slot.kv.mamba_pool_idx.item()), 99)
-        self.assertEqual(sorted(free_mamba_slots), [10, 11, 12])
-
-        # Second attempt (retry): req.kv is already active_slot.kv before match.
-        active_slot.kv.mamba_needs_clear = True
-        plan2 = sched.get_new_batch_prefill(sched.running_batch)
-
-        self.assertIsNone(plan2.batch_to_run)
-        self.assertTrue(active_slot.kv.mamba_needs_clear)
-        self.assertIs(req.kv, active_slot.kv)
-        self.assertEqual(int(active_slot.kv.mamba_pool_idx.item()), 99)
-        self.assertEqual(sorted(free_mamba_slots), [10, 11, 12])
+        original = req.kv
+        for clear in (False, True):
+            active_slot.kv.mamba_needs_clear = clear
+            plan = sched.get_new_batch_prefill(sched.running_batch)
+            self.assertIsNone(plan.batch_to_run)
+            self.assertIs(req.kv, original)
+            self.assertIs(active_slot.kv.mamba_needs_clear, clear)
+            self.assertIs(active_slot.kv.mamba_pool_idx, borrowed_slot_idx)
+            self.assertEqual(sorted(free_mamba_slots), [10, 11, 12])
 
     def test_attention_only_skips_mamba_snapshot_and_rollback(self):
         sched, req, _, _ = self._build_fixture(trigger="should_defer")

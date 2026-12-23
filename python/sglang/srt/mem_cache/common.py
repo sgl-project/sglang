@@ -28,7 +28,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
 )
 from sglang.srt.mem_cache.hicache_storage import PoolTransfer
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
-from sglang.srt.mem_cache.prefill_match import PrefixMatchMode
+from sglang.srt.mem_cache.prefill_match import MatchScope, PrefixMatchMode
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.runtime_context import get_disagg, get_serving, get_spec
@@ -221,6 +221,7 @@ def match_kv_cache(
     token_ids: Optional[array] = None,
     *,
     match_mode: PrefixMatchMode = PrefixMatchMode.PROBE,
+    match_scope: MatchScope | None = None,
     max_prefix_len: Optional[int] = None,
     probe_external: bool = True,
 ) -> MatchResult:
@@ -228,6 +229,7 @@ def match_kv_cache(
     if token_ids is None:
         token_ids = req.origin_input_ids + req.output_ids
 
+    req.session_cut = None
     match_result = tree_cache.match_prefix(
         MatchPrefixParams(
             key=_req_radix_key(tree_cache, req, token_ids, max_prefix_len),
@@ -236,6 +238,8 @@ def match_kv_cache(
             defer_cow_slot=match_mode is PrefixMatchMode.PREFILL_DEFERRED_SLOT,
             req=req,
             probe_external=probe_external,
+            is_probe=match_mode is PrefixMatchMode.PROBE,
+            match_scope=match_scope,
         )
     )
     if envs.SGLANG_RADIX_FORCE_MISS.get():
@@ -541,9 +545,9 @@ def holds_kv_resources(req: Req) -> bool:
 def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool):
     """Give the request's kv row back; with ``checkpoint`` the tree first keeps
     what it can key."""
-    assert (not req.kv.holds_kv) == req.kv.is_kv_released
     # A mamba-capable cache may alloc mamba state before alloc KV cache
     if not req.kv.holds_kv:
+        assert req.kv.is_kv_released
         assert tree_cache.supports_mamba(), (
             "Only a mamba-capable tree cache allows freeing before alloc"
         )
@@ -553,6 +557,8 @@ def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool)
                 tree_cache.req_to_token_pool, tree_cache.token_to_kv_pool_allocator
             ).release_state_slot(req)
         return
+    # A session can lend an empty row and be cancelled before its first write.
+    assert not req.kv.is_kv_released or tree_cache.is_session_owned(req)
     req_pool_idx = req.kv.req_pool_idx
     if tree_cache.claim_kv_row(req):
         # A streaming session can keep its logical row between decode turns.
