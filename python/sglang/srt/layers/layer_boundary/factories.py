@@ -36,6 +36,7 @@ from sglang.srt.layers.layer_boundary.layout import (
     TokenAxis,
     _prefill_cp_shards_tokens,
     batches_are_unpadded,
+    decode_on_attention_rows,
     input_scattered_configured,
     is_dense_ffn_fully_dp,
     moe_gathers_over_moe_cp,
@@ -94,7 +95,7 @@ def _unpadded_possible() -> bool:
     """Whether a batch whose rows do not divide over attention TP may reach an
     FFN that would run on this rank's attention-TP slice, so that FFN needs a
     variant that stays on the attention's rows."""
-    return batches_are_unpadded() and (
+    return (batches_are_unpadded() or decode_on_attention_rows()) and (
         is_moe_input_scattered_across_dp_ranks() or is_dense_ffn_fully_dp()
     )
 
