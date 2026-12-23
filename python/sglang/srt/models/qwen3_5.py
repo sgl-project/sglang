@@ -2651,10 +2651,6 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
             )
         token_ids = config["token_ids"]
         vocab_size = self.lm_head.org_vocab_size
-        if any(tid < 0 or tid >= vocab_size for tid in token_ids):
-            raise ValueError(
-                f"decision_config.json token_ids must be in [0, {vocab_size})"
-            )
         state_dict = load_file(
             cached_file(
                 model.model_path, "readout.safetensors", revision=model.revision

@@ -1617,8 +1617,7 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
                 )
                 try:
                     if (
-                        "resolve_image_token_counts" not in self.__dict__
-                        and type(self).resolve_image_token_counts
+                        type(self).resolve_image_token_counts
                         is _BASE_RESOLVE_IMAGE_TOKEN_COUNTS
                     ):
                         spatial_merge_size = (

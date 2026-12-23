@@ -447,6 +447,66 @@ class TestDPBalanceStats(CustomTestCase):
         self.assertFalse(result.can_run_dp_prefill_cuda_graph)
         vote.assert_not_called()
 
+        with (
+            envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.override(False),
+            patch.object(dp_attn, "_ENABLE_METRICS_DP_ATTENTION", False),
+            patch.object(dp_attn, "TboDPAttentionPreparer", return_value=tbo_preparer),
+            patch.object(dp_attn, "world_dp_gather_enabled", return_value=False),
+            patch.object(
+                dp_attn,
+                "get_parallel",
+                return_value=SimpleNamespace(
+                    num_dp_ranks=1,
+                    attn_tp_size=1,
+                    attn_cp_size=1,
+                    tp_group=SimpleNamespace(
+                        device_group=_DEVICE_GROUP,
+                        device="cpu",
+                        cpu_group=_CPU_GROUP,
+                        active_ranks_cpu=torch.ones(1, dtype=torch.int64),
+                    ),
+                ),
+            ),
+            patch.object(
+                dp_attn,
+                "check_cuda_graph_backend",
+                side_effect=lambda _phase, backend: backend == dp_attn.Backend.FULL,
+            ),
+            patch.object(
+                dp_attn,
+                "get_schedule",
+                return_value=SimpleNamespace(
+                    runs_ahead_of_forwards=False,
+                    disable_overlap_schedule=True,
+                ),
+            ),
+            patch.object(
+                dp_attn,
+                "exchange_sync_rows",
+                side_effect=lambda output, local, group, **_: output.copy_(local),
+            ),
+            patch.object(
+                dp_attn, "_local_prefill_cuda_graph_vote", return_value=True
+            ) as single_rank_vote,
+        ):
+            single_rank = dp_attn.prepare_mlp_sync_batch_raw(
+                batch,
+                model_runner=SimpleNamespace(
+                    prefill_cuda_graph_runner=object(),
+                    spec_algorithm=SpeculativeAlgorithm.NONE,
+                    model_config=object(),
+                    attn_backend=SimpleNamespace(folds_encoder_swa_replay=False),
+                ),
+                get_idle_batch=Mock(
+                    side_effect=AssertionError("local batch must not be replaced")
+                ),
+                disable_cuda_graph=False,
+                require_mlp_tp_gather=True,
+                offload_tags=set(),
+            )
+        self.assertTrue(single_rank.can_run_dp_prefill_cuda_graph)
+        single_rank_vote.assert_called_once()
+
 
 class TestPrefillCudaGraphVote(CustomTestCase):
     def _vote(self, mode, *, mm=None):

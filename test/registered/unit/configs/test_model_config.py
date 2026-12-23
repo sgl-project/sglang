@@ -434,6 +434,33 @@ class TestDecisionCheckpointConfig(CustomTestCase):
             self.assertEqual(loaded_head[3].sum().item(), 4.0)
             self.assertEqual(loaded_head[0].sum().item(), 0.0)
 
+        embed_param = torch.nn.Parameter(torch.zeros((8, 4), dtype=torch.bfloat16))
+        encoder_only_model = SimpleNamespace(
+            named_parameters=lambda remove_duplicate=False: [
+                ("model.embed_tokens.weight", embed_param)
+            ],
+            is_unused_checkpoint_weight=Qwen3_5ForConditionalGeneration.is_unused_checkpoint_weight,
+            visual=None,
+            config=SimpleNamespace(tie_word_embeddings=False),
+            pp_group=SimpleNamespace(is_last_rank=True),
+            lm_head=None,
+            pooler=None,
+            _load_decision_readout=mock.Mock(
+                side_effect=AssertionError("must skip readout when lm_head is None")
+            ),
+        )
+        loaded = Qwen3_5ForConditionalGeneration.load_weights(
+            encoder_only_model,
+            [
+                (
+                    "language_model.embed_tokens.weight",
+                    torch.ones((8, 4), dtype=torch.bfloat16),
+                )
+            ],
+        )
+        encoder_only_model._load_decision_readout.assert_not_called()
+        self.assertNotIn("lm_head.weight", loaded)
+
 
 class TestDefaultContextLength(CustomTestCase):
     """The default context sizes one window, never the document."""

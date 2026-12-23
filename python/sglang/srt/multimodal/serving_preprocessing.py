@@ -224,15 +224,6 @@ class _GridRow:
         yield self._h
         yield self._w
 
-    def __getitem__(self, idx):
-        return (self._t, self._h, self._w)[idx]
-
-    def __len__(self) -> int:
-        return 3
-
-    def tolist(self) -> List[int]:
-        return [self._t, self._h, self._w]
-
 
 class _TokenCountProxy:
     __slots__ = ("_processor", "image_token", "image_processor")

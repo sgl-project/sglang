@@ -744,7 +744,7 @@ def prepare_mlp_sync_batch_raw(
         is_pooled_prefill = bool(
             local_batch.is_prefill_only
             and local_batch.reqs
-            and all(r.token_indices_to_pool is not None for r in local_batch.reqs)
+            and local_batch.reqs[0].token_indices_to_pool is not None
         )
         if is_pooled_prefill:
             num_tokens_for_logprob = sum(
@@ -781,17 +781,16 @@ def prepare_mlp_sync_batch_raw(
         and local_batch.forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
         else 0
     )
-    can_run_prefill_cuda_graph = (
-        not is_pooled_prefill
-        and _local_prefill_cuda_graph_vote(
-            local_batch=local_batch,
-            num_tokens=num_tokens,
-            prefill_graph_runner=prefill_graph_runner,
-            coordinated_prefill=coordinated_prefill,
-            breakable_prefill=breakable_prefill,
-            spec_algorithm=model_runner.spec_algorithm,
-            model_config=model_runner.model_config,
-        )
+    can_run_prefill_cuda_graph = not (
+        is_pooled_prefill and (num_dp_ranks > 1 or attn_tp_size > 1 or not full_prefill)
+    ) and _local_prefill_cuda_graph_vote(
+        local_batch=local_batch,
+        num_tokens=num_tokens,
+        prefill_graph_runner=prefill_graph_runner,
+        coordinated_prefill=coordinated_prefill,
+        breakable_prefill=breakable_prefill,
+        spec_algorithm=model_runner.spec_algorithm,
+        model_config=model_runner.model_config,
     )
 
     is_extend_in_batch = local_batch.forward_mode.is_extend() if local_batch else False
