@@ -159,7 +159,7 @@ SGLang supports various environment variables that can be used to configure its 
 | `SGLANG_DECODE_PROJECTION_HEADROOM` | Scale the projected decode peak that admits an `ignore_eos` request; values below 1 count as 1 | `1.0` |
 | `SGLANG_DETOKENIZER_MAX_STATES` | Maximum states for detokenizer | `65536` |
 | `SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK` | Enable checks for memory imbalance across Tensor Parallel ranks | `true` |
-| `SGLANG_MOONCAKE_CUSTOM_MEM_POOL` | Configure the custom memory pool type for Mooncake. Supports `NVLINK`, `BAREX`, `INTRA_NODE_NVLINK`. If set to `true`, it defaults to `NVLINK`. | `None` |
+| `SGLANG_CUSTOM_MEM_POOL` | Allocate the KV cache from a custom memory pool for PD disaggregation, with either the Mooncake or the NIXL transfer backend. Supports `NVLINK` (cuMemCreate fabric memory for MNNVL), `BAREX` and `INTRA_NODE_NVLINK` (Mooncake only). If set to `true`, it defaults to `NVLINK`. `SGLANG_MOONCAKE_CUSTOM_MEM_POOL` is a deprecated alias. | `None` |
 
 ## Model-Specific Options
 
@@ -178,6 +178,7 @@ SGLang supports various environment variables that can be used to configure its 
 | `SGLANG_MAMBA_SSM_DTYPE` | dtype for the Mamba SSM state. `--mamba-ssm-dtype` takes precedence; when both are unset, the checkpoint config's `mamba_ssm_dtype` for models that read it (KDA and lightning linear attention do not), else `float32`. See [Linear-attention state dtype and FlashInfer](/docs/advanced_features/attention_backend#linear-attention-state-dtype-and-flashinfer). | Not set |
 | `SGLANG_EMBEDDINGS_SPARSE_HEAD` | Name of the sparse-embeddings head to expose for embedding models. | Not set |
 | `SGLANG_DSV4_FP4_EXPERTS` | Whether DeepSeek V4 experts use FP4. Set to `false` when using an FP4-to-FP8 converted DeepSeek V4 checkpoint. | `true` |
+| `SGLANG_OPT_DSV4_INDEXER_TP_SHARD` | Shard DeepSeek V4.1 prefill indexer rows across attention TP ranks. On SM120 with pure attention TP, this also shards ratio-1 candidate rows during static verification with the SGLang top-k backend, `SGLANG_TOPK_V2_MODE=2`, and `SGLANG_OPT_USE_MULTI_STREAM_OVERLAP=0`. Each rank must have at least one row. | `false` |
 | `SGLANG_DSV4_REASONING_EFFORT` | Default `reasoning_effort` for DeepSeek-V4 when a request does not set it: a deepseek-recipe tier name. Unset means deepseek-recipe's default. | `""` |
 | `SGLANG_DSV41_REASONING_EFFORT` | Default `reasoning_effort` for DeepSeek-V4.1 when a request does not set it: a deepseek-recipe tier name or an integer budget in [1, 100]. Unset means deepseek-recipe's default. | `""` |
 | `SGLANG_DSV4_USE_BF16_KV_QUANT_SOURCE` | For DeepSeek V4, quantize the SWA FP8 KV cache from BF16-rounded values instead of FP32 registers. This matches trainer-side QAT and the DSA prefill-CP path, at the cost of an extra BF16 KV materialization and separate cache-store kernels. | `false` |
@@ -224,7 +225,7 @@ SGLang supports various environment variables that can be used to configure its 
 | `SGLANG_TCP_STORE_PORT` | Port for the torch.distributed TCPStore. | `29600` |
 | `SGLANG_SYNC_TOKEN_IDS_ACROSS_TP` | Synchronize sampled token ids across tensor-parallel ranks. | `false` |
 | `SGLANG_GATED_TRANSFER_WATCHDOG_MS` | Gated background transfers: force open a transfer gate whose pause has been held this many milliseconds, and log an error. A pause that never resumes means work the resume depends on is stuck behind a parked chunk (a hardware queue shared with it, a lazy module load or a device sync inside a pause); the transfer then overlaps the foreground op instead of hanging it. `0` disables the watchdog. | `1000` |
-| `SGLANG_ENABLE_KV_SHARD_ZERO_SM_GATHER` | With `--enable-kv-cache-sharding`, allocate the prefix gather scratch of single-node shard groups with PyTorch symmetric memory and run the all-gather on copy engines (zero SMs) through its CUDA multicast mapping, in chunks that a foreground NVLink transfer pause can stop. GPUs without multicast, `--enable-memory-saver`, and `SGLANG_MOONCAKE_CUSTOM_MEM_POOL` keep the NCCL all-gather. Set to `false` to keep the NCCL all-gather. | `true` |
+| `SGLANG_ENABLE_KV_SHARD_ZERO_SM_GATHER` | With `--enable-kv-cache-sharding`, allocate the prefix gather scratch of single-node shard groups with PyTorch symmetric memory and run the all-gather on copy engines (zero SMs) through its CUDA multicast mapping, in chunks that a foreground NVLink transfer pause can stop. GPUs without multicast, `--enable-memory-saver`, and `SGLANG_CUSTOM_MEM_POOL` keep the NCCL all-gather. Set to `false` to keep the NCCL all-gather. | `true` |
 
 ## PD Disaggregation — Staging Buffer (Heterogeneous TP)
 
@@ -267,6 +268,7 @@ SGLang supports various environment variables that can be used to configure its 
 | `SGLANG_ENABLE_NVTX_FORWARD` | Emit the per-step forward span (`step[EXTEND bs=8 toks=4096]`, `step[DECODE bs=48]`, `step[VERIFY bs=48]`, ...) and the speculative-decoding draft stage spans (`draft`, `draft_extend`) as NVTX ranges for Nsight Systems. Requires the `nvtx` package. | `false` |
 | `SGLANG_OTLP_EXPORTER_SCHEDULE_DELAY_MILLIS` | Config BatchSpanProcessor.schedule_delay_millis if tracing is enabled | `500` |
 | `SGLANG_OTLP_EXPORTER_MAX_EXPORT_BATCH_SIZE` | Config BatchSpanProcessor.max_export_batch_size if tracing is enabled | `64` |
+| `SGLANG_TRACE_DECODE_MAX_STEPS` | Trace the first N `decode_loop` slices per request at level 3 (e.g. `10`). Decode `schedule` events use the same completed-step counter and can differ slightly in count under overlap. `0` disables both; a negative value traces every step. Counts decode steps, not accepted tokens in speculative decoding. | `-1` |
 | `SGLANG_TRACE_ASYNC` | Enable async tracing: span creation is offloaded to a dedicated exporter process via ZMQ, reducing OTel overhead on the inference hot path | `false` |
 | `SGLANG_TRACE_ASYNC_FLUSH_THRESHOLD` | Number of buffered trace operations before an automatic flush to the exporter process | `100` |
 | `SGLANG_ENABLE_REQUEST_TRACE_LEVEL` | Let a request set its own trace level through the `sglang-trace-level` entry of its `tracestate` header; ignored while the global trace level is 0 | `false` |
