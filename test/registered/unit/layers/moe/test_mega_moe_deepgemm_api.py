@@ -778,10 +778,13 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                 "combine_epilogue", self.deep_gemm.fp8_fp4_mega_moe.call_args.kwargs
             )
 
-    def _make_relu2_nvfp4_experts(self, swiglu_limit=16.0):
+    def _make_relu2_nvfp4_experts(self, swiglu_limit=16.0, gemm1_clamp_limit=None):
         _, experts = self._make_nvfp4_mega_fixture()
         experts.moe_runner_config = SimpleNamespace(
-            activation="relu2", is_gated=False, swiglu_limit=swiglu_limit
+            activation="relu2",
+            is_gated=False,
+            swiglu_limit=swiglu_limit,
+            gemm1_clamp_limit=gemm1_clamp_limit,
         )
         return experts
 
@@ -832,6 +835,23 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
         self._run_nvfp4(experts, buf, activation_clamp=4.0)
         self.assertEqual(
             self.deep_gemm.fp8_fp4_mega_moe.call_args.kwargs["activation_clamp"], 4.0
+        )
+
+        # gemm1_clamp_limit is the clamp of models that leave swiglu_limit unset,
+        # and wins over it.
+        experts = self._make_relu2_nvfp4_experts(
+            swiglu_limit=None, gemm1_clamp_limit=16.0
+        )
+        self._run_nvfp4(experts, buf)
+        self.assertEqual(
+            self.deep_gemm.fp8_fp4_mega_moe.call_args.kwargs["activation_clamp"], 16.0
+        )
+        experts = self._make_relu2_nvfp4_experts(
+            swiglu_limit=8.0, gemm1_clamp_limit=16.0
+        )
+        self._run_nvfp4(experts, buf)
+        self.assertEqual(
+            self.deep_gemm.fp8_fp4_mega_moe.call_args.kwargs["activation_clamp"], 16.0
         )
 
         # Without a configured clamp the kernel runs unclamped.
@@ -923,8 +943,8 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
         math_module.transform_ue4m3_sf_into_required_layout = lambda sf, n: sf
         utils_module = ModuleType("deep_gemm.utils")
         utils_module.math = math_module
-        method = object.__new__(ModelOptNvFp4FusedMoEMethod)
-        method.use_flashinfer_trtllm_weight_layout = False
+        # The builder only reads this flag from `self`.
+        method = SimpleNamespace(use_flashinfer_trtllm_weight_layout=False)
         with patch.dict(
             sys.modules,
             {
@@ -933,7 +953,7 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                 "deep_gemm.utils.math": math_module,
             },
         ):
-            method._build_mega_moe_weights(layer)
+            ModelOptNvFp4FusedMoEMethod._build_mega_moe_weights(method, layer)
         return layer
 
     def test_modelopt_nvfp4_builds_non_gated_relu2_weights(self):

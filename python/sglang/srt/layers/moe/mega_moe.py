@@ -756,7 +756,13 @@ def run_mega_routed_experts(
         if activation is None:
             activation = "relu2"
         if activation_clamp is None:
-            activation_clamp = experts.moe_runner_config.swiglu_limit
+            # Same resolution as the CuTe-DSL ReLU2 runner: gemm1_clamp_limit first.
+            cfg = experts.moe_runner_config
+            activation_clamp = (
+                cfg.gemm1_clamp_limit
+                if cfg.gemm1_clamp_limit is not None
+                else cfg.swiglu_limit
+            )
     if activation is None:
         activation = "swiglu"
     if relu2_nvfp4 != (mma_type == "nvfp4xnvfp4" and activation == "relu2"):
