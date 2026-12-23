@@ -78,6 +78,25 @@ class TestNumaAudit(unittest.TestCase):
         with patch.object(audit, "_hip_library", side_effect=OSError):
             self.assertEqual(audit._gpu_node(3), (None, None))
 
+    def test_unsplit_owner(self):
+        size = 64 << 30
+        mount = f"Mounting segment: {size} bytes, {size} of {size}"
+        probe = "Failed to get NUMA node, addr: 0x400000, len: "
+        entry = f"{probe}{size}: Operation not permitted [1]"
+        lines = [probe + "33554432", mount, entry, "Starting real client service"]
+        self.assertEqual(audit.owner_segment(lines), (0x400000, size))
+        split = f"Auto-splitting buffer 0x400000 ({size} bytes)"
+        self.assertEqual(audit.owner_segment([mount, split, entry]), (0x400000, size))
+        for bad in (
+            [entry],
+            [mount, probe + "33554432"],
+            [mount, "Starting real client service", entry],
+            [mount, entry, entry.replace("0x400000", "0x500000")],
+            [mount, entry, mount],
+        ):
+            with self.assertRaises(ValueError):
+                audit.owner_segment(bad)
+
     def test_owner_segment_and_identity(self):
         with tempfile.TemporaryDirectory() as tmp:
             proc = Path(tmp) / "42"

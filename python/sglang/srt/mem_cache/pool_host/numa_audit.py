@@ -131,6 +131,36 @@ def prefill_snapshot(start, size, device):
     return result
 
 
+def owner_segment(lines):
+    """Find a single Store range, excluding the much smaller local buffer."""
+    segments = set()
+    mounts = []
+    reported = set()
+    for line in lines:
+        if "Starting real client service" in line:
+            break
+        if match := re.search(r"Mounting segment: (\d+) bytes", line):
+            mounts.append(int(match[1]))
+        if match := re.search(
+            r"Auto-splitting buffer (0x[0-9a-fA-F]+) \((\d+) bytes\)", line
+        ):
+            segments.add((int(match[1], 16), int(match[2])))
+        # Owners no larger than max_mr_size skip automatic splitting. The
+        # optional location probe can still log the exact registration range.
+        probe = re.search(
+            r"Failed to get NUMA node, addr: (0x[0-9a-fA-F]+), len: (\d+)", line
+        )
+        if probe and mounts and int(probe[2]) == mounts[-1]:
+            reported.add((int(probe[1], 16), mounts[-1]))
+    segments.update(reported)
+    if len(mounts) > 1 or len(segments) != 1:
+        raise ValueError("Expected one registered segment")
+    address, size = segments.pop()
+    if not address or not size or (mounts and size != mounts[0]):
+        raise ValueError("Invalid owner segment")
+    return address, size
+
+
 def owner_snapshot(pid, log):
     """Only the launcher's own live Mooncake client may be sampled."""
     proc = Path("/proc") / str(int(pid))
@@ -144,17 +174,9 @@ def owner_snapshot(pid, log):
         raise ValueError("Expected a sibling mooncake_client")
     if not os.path.samefile(proc / "fd/1", log):
         raise ValueError("Owner log mismatch")
-    segments = set()
     with Path(log).open(errors="replace") as lines:
-        for line in lines:
-            match = re.search(
-                r"Auto-splitting buffer (0x[0-9a-fA-F]+) \((\d+) bytes\)", line
-            )
-            if match:
-                segments.add((int(match[1], 16), int(match[2])))
-    if len(segments) != 1:
-        raise ValueError("Expected one registered segment")
-    result = _snapshot(proc, *segments.pop())
+        segment = owner_segment(lines)
+    result = _snapshot(proc, *segment)
     result.update(
         role="owner",
         rail_nodes={
