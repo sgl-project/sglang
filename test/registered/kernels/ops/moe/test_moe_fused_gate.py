@@ -613,8 +613,12 @@ def test_forced_routing_weights_match_sqrtsoftplus_log1p_gate(
     # Logits on both sides of the softplus threshold of 20.
     gating = (torch.randn(M, num_experts, device=DEVICE, generator=g) * 12).to(dtype)
     bias = torch.randn(num_experts, device=DEVICE, generator=g) * 0.1
+    # Tiny scores make the V4.1 denominator epsilon observable. Bias still
+    # selects distinct experts and must not enter their weights.
+    gating[0].fill_(-86.0)
     kwargs = dict(
         scoring_func="sqrtsoftplus",
+        renormalize_epsilon=1e-20,
         renormalize=True,
         routed_scaling_factor=1.5,
         apply_routed_scaling_factor_on_output=True,

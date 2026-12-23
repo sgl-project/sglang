@@ -268,12 +268,16 @@ class RoutedExpertsForcing:
         start = state.held.end
         if end <= start:
             return
-        slots = req_to_token[req.kv.req_pool_idx, start:end].to("cpu", torch.int64)
-        rows = self.layout.narrow(self._host_table[slots].numpy())
         try:
-            with self.store.synchronized_io():
+            with self.store.synchronized_capture():
+                slots = req_to_token[req.kv.req_pool_idx, start:end].to(
+                    "cpu", torch.int64
+                )
+                rows = self.layout.narrow(self._host_table[slots].numpy())
+                if len(rows) != end - start:
+                    raise ValueError(f"{len(rows)} rows for [{start}, {end})")
                 kept = self.store.keep(rows)
-        except OSError:
+        except (OSError, ValueError, IndexError):
             logger.exception("Failed to save held routes on retract for %s", req.rid)
             self._abort_storage(req, finished=False)
             return
@@ -284,8 +288,8 @@ class RoutedExpertsForcing:
         """Commit the session's rows: held rows below the force length, then this
         request's collected routed experts.
 
-        A rejected commit invalidates the key for the next turn. Storage failures
-        also abort the current turn on every TP rank.
+        A rejected commit invalidates the key for the next turn. Capture and
+        storage failures also abort the current turn on file-backed TP peers.
         """
         state = req.routed_experts_forcing_state
         if state is None:
@@ -298,24 +302,27 @@ class RoutedExpertsForcing:
         )
         if len(tokens) - 1 < state.force_len:
             return
-        try:
+
+        def collect_rows() -> HeldRoutes:
             if req.routed_experts is None:
                 raise ValueError("no routed experts were collected")
             own = RouteSegment(
                 start=state.force_len,
                 routes=self.layout.narrow(np.asarray(req.routed_experts)),
             )
-            rows = state.held.truncated(state.force_len).extended(own)
+            return state.held.truncated(state.force_len).extended(own)
+
+        try:
             if self.store.commit(
-                state.key, token_ids=tokens, rows=rows, admission=state.admission
+                state.key,
+                token_ids=tokens,
+                rows=collect_rows,
+                admission=state.admission,
             ):
                 return
             reason = "the key's rows changed after it was admitted"
-        except OSError as error:
+        except (OSError, ValueError, IndexError) as error:
             self._abort_storage(req, finished=True)
-            reason = str(error)
-        except ValueError as error:
-            self.store.invalidate(state.key)
             reason = str(error)
         self.dropped_commits += 1
         if get_parallel().tp_rank == 0:
@@ -394,6 +401,7 @@ class _ForcedForward:
         layer_id: Optional[int],
         topk_config: TopKConfig,
         packed: bool,
+        renormalize_epsilon: float = 0.0,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if not topk_config.allow_routed_experts_capture:
             return topk_ids, topk_weights
@@ -412,6 +420,7 @@ class _ForcedForward:
             mask=self._batch.mask,
             scoring_func=topk_config.scoring_func,
             renormalize=topk_config.renormalize,
+            renormalize_epsilon=renormalize_epsilon,
             routed_scaling_factor=topk_config.routed_scaling_factor,
             apply_routed_scaling_factor_on_output=topk_config.apply_routed_scaling_factor_on_output,
         )
@@ -487,6 +496,7 @@ def _forced_routing_weights(
     renormalize: bool,
     routed_scaling_factor: Optional[float],
     apply_routed_scaling_factor_on_output: bool,
+    renormalize_epsilon: float = 0.0,
 ) -> torch.Tensor:
     """The gate's fp32 weights for ``forced_ids``.
 
@@ -504,7 +514,10 @@ def _forced_routing_weights(
     weights = scores.gather(1, forced_ids.long())
     if renormalize:
         total = weights.sum(dim=-1, keepdim=True)
-        weights = weights / torch.where(total > 0, total, torch.ones_like(total))
+        if renormalize_epsilon > 0:
+            weights = weights / (total + renormalize_epsilon)
+        else:
+            weights = weights / torch.where(total > 0, total, torch.ones_like(total))
         if apply_routed_scaling_factor_on_output and routed_scaling_factor is not None:
             weights = weights * routed_scaling_factor
     return weights
@@ -521,6 +534,7 @@ def apply_forced_routing(
     renormalize: bool,
     routed_scaling_factor: Optional[float],
     apply_routed_scaling_factor_on_output: bool,
+    renormalize_epsilon: float = 0.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Route masked rows to ``forced_ids``.
 
@@ -539,6 +553,7 @@ def apply_forced_routing(
         forced,
         scoring_func=scoring_func,
         renormalize=renormalize,
+        renormalize_epsilon=renormalize_epsilon,
         routed_scaling_factor=routed_scaling_factor,
         apply_routed_scaling_factor_on_output=apply_routed_scaling_factor_on_output,
     ).to(routed_weights.dtype)
