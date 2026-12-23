@@ -58,6 +58,38 @@ class TestDeepGemmMaskedSwiglu(CustomTestCase):
                     mismatch = q.view(torch.uint8)[valid] != expected.view(torch.uint8)
                     self.assertLess(mismatch.float().mean().item(), 1e-4)
 
+    def test_mn_major_graph_replay(self):
+        """Replaying with different active experts must preserve scale indexing."""
+        wrapper = deep_gemm.deep_gemm_wrapper
+        x = torch.randn(4, 32, 4608, device="cuda", dtype=torch.bfloat16)
+        counts = torch.zeros(4, device="cuda", dtype=torch.int32)
+
+        def run(tma):
+            with patch.object(wrapper, "DEEPGEMM_NEED_TMA_ALIGNED_SCALES", tma):
+                return deep_gemm._varlen_deep_gemm_silu_mul_quant(
+                    x, counts, group_size=128, topk=4, swiglu_limit=10.0
+                )
+
+        with patch.object(wrapper, "DEEPGEMM_SCALE_UE8M0", False):
+            run(True)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                q, sf = run(True)
+            self.assertEqual(sf.stride(), (18 * 32, 1, 32))
+            for rows in ([0, 0, 0, 0], [32, 0, 1, 17], [0, 32, 0, 0], [32] * 4):
+                counts.copy_(torch.tensor(rows, device="cuda", dtype=torch.int32))
+                sf.fill_(-1)
+                graph.replay()
+                ref_q, ref_sf = run(False)
+                valid = torch.arange(32, device="cuda") < counts[:, None]
+                self.assertTrue((sf[~valid] == -1).all().item())
+                self.assertTrue(torch.equal(sf[valid], ref_sf[valid]))
+                self.assertTrue(
+                    torch.equal(
+                        q.view(torch.uint8)[valid], ref_q.view(torch.uint8)[valid]
+                    )
+                )
+
     def test_layout_eligibility(self):
         config = SimpleNamespace(swiglu_limit=10.0, num_local_experts=48)
         quant = SimpleNamespace(block_shape=(128, 128))

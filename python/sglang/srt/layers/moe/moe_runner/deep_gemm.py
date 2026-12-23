@@ -1920,11 +1920,18 @@ def _varlen_deep_gemm_silu_mul_quant(
         down_input = torch.empty(
             (E, N, D), device=hidden_states_device, dtype=torch.float8_e4m3fn
         )
-        down_input_scale = torch.empty(
-            (E, G // 4, N) if packed_ue8m0 else (E, N, G),
-            device=hidden_states_device,
-            dtype=torch.int32 if packed_ue8m0 else torch.float32,
-        )
+        if not packed_ue8m0 and deep_gemm_wrapper.DEEPGEMM_NEED_TMA_ALIGNED_SCALES:
+            # N is already aligned to four FP32 values. Write the down GEMM's
+            # MN-major layout directly, including on sparse decode batches.
+            down_input_scale = torch.empty(
+                (E, G, N), device=hidden_states_device, dtype=torch.float32
+            ).transpose(-1, -2)
+        else:
+            down_input_scale = torch.empty(
+                (E, G // 4, N) if packed_ue8m0 else (E, N, G),
+                device=hidden_states_device,
+                dtype=torch.int32 if packed_ue8m0 else torch.float32,
+            )
         silu_and_mul_masked_post_quant(
             gateup_output,
             down_input,
