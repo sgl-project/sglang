@@ -35,6 +35,7 @@ from sglang.srt.managers.scheduler_pp_mixin import (  # noqa: E402
     _pp_snapshot_forward_batch,
 )
 from sglang.srt.managers.utils import GenerationBatchResult  # noqa: E402
+from sglang.srt.mem_cache.kv.track_slots import StateTrackMetadata  # noqa: E402
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors  # noqa: E402
 from sglang.srt.model_executor.forward_mode import (  # noqa: E402
     CaptureHiddenMode,
@@ -323,7 +324,7 @@ class TestSchedulerBlockRelay(CustomTestCase):
                 req_pool_indices=torch.tensor([3, 5]),
                 tree_cache=SimpleNamespace(page_size=1),
                 spec_algorithm=SpeculativeAlgorithm.DFLASH,
-                mamba_track_indices=batch_slots,
+                state_track_metadata=StateTrackMetadata(indices=batch_slots),
             )
             with (
                 mock.patch(
@@ -714,6 +715,7 @@ class TestLastStageRound(CustomTestCase):
                 _is_domino=False,
                 corrector=None,
                 lilicorr=None,
+                xpress=None,
                 draft_model=SimpleNamespace(),
                 _verify_planner=None,
                 _megakernel_dflash_runtime=None,
@@ -728,6 +730,7 @@ class TestLastStageRound(CustomTestCase):
             ({"_is_domino": True}, "Domino"),
             ({"corrector": object()}, "Domino"),
             ({"lilicorr": object()}, "LiLiCorr"),
+            ({"xpress": object()}, "XPress"),
             ({"draft_model": SimpleNamespace(prepare_refinement=None)}, "DSpine"),
             ({"_verify_planner": object()}, "confidence-scheduled verify"),
             ({"_megakernel_dflash_runtime": object()}, "megakernel"),

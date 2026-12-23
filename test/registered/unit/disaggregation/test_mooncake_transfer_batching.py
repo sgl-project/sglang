@@ -34,7 +34,24 @@ FOREGROUND = TransferIntent.FOREGROUND
 register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
 
+def _mock_transfer_parallel(testcase) -> None:
+    """transfer_worker reads get_parallel() on the last chunk, but these tests
+    build managers with __new__ and never publish the parallel namespace."""
+    patcher = patch(
+        "sglang.srt.disaggregation.mooncake.conn.get_parallel",
+        return_value=SimpleNamespace(
+            enable_dsa_cache_layer_split=False,
+            enable_cp_tp_group_sharing=False,
+        ),
+    )
+    patcher.start()
+    testcase.addCleanup(patcher.stop)
+
+
 class TestMooncakeTransferQueueSharding(CustomTestCase):
+    def setUp(self):
+        _mock_transfer_parallel(self)
+
     @staticmethod
     def _make_manager(rooms, queue_count=4):
         queued_rooms = [[] for _ in range(queue_count)]
@@ -703,7 +720,7 @@ class TestDcpCollapsedDraftPack(CustomTestCase):
         )
         with (
             patch(
-                "sglang.srt.disaggregation.common.dcp_pack.try_pack_dcp_src",
+                "sglang.srt.disaggregation.common.dcp.pack.try_pack_dcp_src",
                 side_effect=lambda **kwargs: pack(**{"pack_offset_bytes": 0, **kwargs}),
             ),
             concurrent.futures.ThreadPoolExecutor() as executor,
@@ -916,7 +933,7 @@ class TestDcpPackLifetime(CustomTestCase):
         )
         with (
             patch(
-                "sglang.srt.disaggregation.common.dcp_pack.try_pack_dcp_src",
+                "sglang.srt.disaggregation.common.dcp.pack.try_pack_dcp_src",
                 return_value=([1000, 2000], np.array([0], dtype=np.int64)),
             ),
             concurrent.futures.ThreadPoolExecutor(max_workers=2) as transfers,
@@ -934,6 +951,9 @@ class TestDcpPackLifetime(CustomTestCase):
 
 
 class TestMooncakeEarlySend(CustomTestCase):
+    def setUp(self):
+        _mock_transfer_parallel(self)
+
     def test_sender_queues_event_once_without_waiting_on_scheduler(self):
         for last in (False, True):
             with self.subTest(last=last):
@@ -989,10 +1009,12 @@ class TestMooncakeEarlySend(CustomTestCase):
             dst_kv_ptrs=[1000],
             dst_kv_layer_ids=[0],
             dst_kv_item_len=16,
+            dst_kv_item_lens=[16],
             dst_attn_tp_size=1,
             dst_aux_ptrs=[2000],
             dst_aux_item_lens=[16],
             num_draft_entries=None,
+            has_elided_dst_kv=False,
         )
         manager = SimpleNamespace(
             enable_trace=False,
@@ -1105,6 +1127,9 @@ class TestMooncakeEarlySend(CustomTestCase):
 
 
 class TestMooncakeDcpPackWindows(CustomTestCase):
+    def setUp(self):
+        _mock_transfer_parallel(self)
+
     def test_failed_window_fails_the_last_chunk(self):
         manager, queue = TestMooncakeEarlySend._worker(None)
         chunk = queue.get_nowait()
