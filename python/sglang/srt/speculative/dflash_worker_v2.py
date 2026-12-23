@@ -2521,16 +2521,16 @@ class DFlashWorkerV2(BaseSpecWorker):
         amx_packed = use_intel_amx_backend(lm_head)
 
         def _row_logits(hs: torch.Tensor, rows: slice) -> torch.Tensor:
-            if amx_packed:
-                # Packed rows are interleaved - select them from the logits
-                logits = torch.ops.sgl_kernel.weight_packed_linear(
-                    hs,
-                    weight,
-                    None,  # bias
-                    True,  # is_vnni
-                )
-                return logits[:, rows]
-            return torch.matmul(hs, weight[rows].T)
+            if not amx_packed:
+                return torch.matmul(hs, weight[rows].T)
+            # Packed rows are interleaved - select them from the logits
+            logits = torch.ops.sgl_kernel.weight_packed_linear(
+                hs,
+                weight,
+                None,  # bias
+                True,  # is_vnni
+            )
+            return logits[:, rows]
 
         if not hasattr(lm_head, "shard_indices"):
             for start in range(0, num_tokens, int(chunk_size)):
