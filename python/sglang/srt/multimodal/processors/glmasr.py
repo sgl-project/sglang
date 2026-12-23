@@ -1,33 +1,25 @@
-import re
-
 from sglang.srt.managers.req_types import MultimodalProcessorOutput
 from sglang.srt.models.glmasr import GlmAsrForConditionalGeneration
 from sglang.srt.multimodal.processors.base_processor import (
+    AudioTranscriptionMixin,
     BaseMultimodalProcessor,
-    MultimodalSpecialTokens,
+    _init_audio_tokens,
 )
 
 
-class GlmAsrProcessor(BaseMultimodalProcessor):
+class GlmAsrProcessor(AudioTranscriptionMixin, BaseMultimodalProcessor):
     models = [GlmAsrForConditionalGeneration]
 
     def __init__(self, hf_config, server_args, _processor, *args, **kwargs):
         super().__init__(hf_config, server_args, _processor, *args, **kwargs)
-        self.AUDIO_TOKEN = "<|begin_of_audio|><|pad|><|end_of_audio|>"
-        self.AUDIO_TOKEN_REGEX = re.compile(
-            r"<\|begin_of_audio\|><\|pad\|><\|end_of_audio\|>"
+        _init_audio_tokens(
+            self,
+            _processor,
+            start_token="<|begin_of_audio|>",
+            audio_token="<|pad|>",
+            end_token="<|end_of_audio|>",
+            token_regex=r"<\|begin_of_audio\|><\|pad\|><\|end_of_audio\|>",
         )
-        # Collect special token ids
-        tokenizer = self._processor.tokenizer
-        self.audio_start_id = tokenizer.convert_tokens_to_ids("<|begin_of_audio|>")
-        self.audio_token_id = tokenizer.convert_tokens_to_ids("<|pad|>")
-        self.audio_end_id = tokenizer.convert_tokens_to_ids("<|end_of_audio|>")
-
-        self.mm_tokens = MultimodalSpecialTokens(
-            audio_token=self.AUDIO_TOKEN,
-            audio_token_regex=self.AUDIO_TOKEN_REGEX,
-            audio_token_id=self.audio_token_id,
-        ).build(_processor)
 
     # GLM-ASR's chat template keys on ``{"type": "audio"}`` (or any mapping
     # containing an ``audio`` key) to emit its audio placeholder span.
@@ -40,26 +32,6 @@ class GlmAsrProcessor(BaseMultimodalProcessor):
             ],
         }
     ]
-
-    def _build_transcription_prompt(self, input_text) -> str:
-        """Fall back to a default ASR prompt for audio-only requests.
-
-        The ``/v1/audio/transcriptions`` endpoint sends empty text (and hence
-        empty ``input_ids``), which carries no audio placeholder. Render the
-        GLM-ASR chat prompt with one audio span so the encoder features have a
-        slot to fill; otherwise the caller-supplied text is used as-is.
-        """
-        if isinstance(input_text, list):
-            input_text = (
-                self._processor.tokenizer.decode(input_text) if input_text else ""
-            )
-        if input_text and input_text.strip():
-            return input_text
-        return self._processor.apply_chat_template(
-            self._TRANSCRIPTION_CONVERSATION,
-            add_generation_prompt=True,
-            tokenize=False,
-        )
 
     async def process_mm_data_async(
         self,

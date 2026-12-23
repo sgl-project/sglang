@@ -14,9 +14,7 @@ from torch.nn.parameter import UninitializedParameter
 from sglang.srt.batch_overlap.single_batch_overlap import DownGemmOverlapArgs
 from sglang.srt.batch_overlap.two_batch_overlap import MaybeTboDeepEPDispatcher
 from sglang.srt.configs.moe_model_registry import model_requires_fp32_silu_mul
-from sglang.srt.distributed import (
-    tensor_model_parallel_all_reduce,
-)
+from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
@@ -39,6 +37,9 @@ from sglang.srt.layers.moe.token_dispatcher.ascend_ops import AscendOpsDispatche
 from sglang.srt.layers.moe.token_dispatcher.base import BaseDispatcher
 from sglang.srt.layers.moe.token_dispatcher.deepep_v2 import DeepEPv2Dispatcher
 from sglang.srt.layers.moe.token_dispatcher.flashinfer import FlashinferDispatcher
+from sglang.srt.layers.moe.token_dispatcher.mscclpp import (
+    MSCCLPPDispatcher,
+)
 from sglang.srt.layers.moe.token_dispatcher.standard import (
     GatheredMxfp8Scale,
     StandardDispatcher,
@@ -54,6 +55,8 @@ from sglang.srt.layers.moe.utils import (
     DispatcherOutputDtype,
     RoutingMethodType,
     get_deepep_v2_dispatcher_output_dtype,
+    get_mscclpp_ep_layout,
+    get_mscclpp_mode,
     has_per_rank_fused_shared_slots,
     is_draft_moe_model,
     is_w4a4_mxfp4_megamoe_enabled,
@@ -126,6 +129,7 @@ def _fuses_routed_scaling_factor_in_topk(quant_method, runner_backend) -> bool:
                 # when a quantization wrapper delegates to a layer-owned scheme.
                 runner_backend.is_flashinfer_trtllm()
                 or runner_backend.is_flashinfer_trtllm_routed()
+                or runner_backend.is_flashinfer_batch_invariant()
                 or isinstance(quant_method, Fp8MoEMethod)
                 and runner_backend.is_cutlass()
             )
@@ -315,6 +319,17 @@ def create_moe_dispatcher(
             hidden_size=moe_runner_config.hidden_size,
             moe_runner_config=moe_runner_config,
         )
+    elif a2a_backend.is_mscclpp():
+        return MSCCLPPDispatcher(
+            group=get_parallel().tp_group.cpu_group,
+            router_topk=moe_runner_config.top_k,
+            num_experts=moe_runner_config.num_experts,
+            num_local_experts=moe_runner_config.num_local_experts,
+            hidden_size=moe_runner_config.hidden_size,
+            params_dtype=moe_runner_config.params_dtype,
+            mode=get_mscclpp_mode(),
+            output_layout=get_mscclpp_ep_layout(),
+        )
     else:
         raise NotImplementedError(f"Unsupported a2a backend: {a2a_backend}")
 
@@ -328,20 +343,23 @@ class FusedMoeWeightScaleSupported(Enum):
 
 def _validate_hpc_ops_quant_method(quant_method) -> None:
     """--moe-runner-backend hpc_ops makes the standard dispatcher keep global
-    expert ids for every MoE layer, so the resolved quant method must be the
-    FP8 one the hpc_ops runner supports. Quant methods that never construct a
+    expert ids for every MoE layer, so the resolved quant method must be one
+    the hpc_ops runner supports. Quant methods that never construct a
     MoeRunner (e.g. W4AFp8 calls its kernel directly from apply()) bypass the
     MoeRunner-level guard, so validate here at layer init.
     """
-    if get_moe_runner_backend().is_hpc_ops() and not isinstance(
-        quant_method, Fp8MoEMethod
-    ):
-        raise ValueError(
-            "--moe-runner-backend hpc_ops only supports Fp8MoEMethod "
-            "(FP8 blockwise or per-tensor MoE), but this layer selected "
-            f"{type(quant_method).__name__}. Remove --moe-runner-backend "
-            "hpc_ops for this model."
-        )
+    if not get_moe_runner_backend().is_hpc_ops():
+        return
+    from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod
+
+    if isinstance(quant_method, (Fp8MoEMethod, Mxfp4MoEMethod)):
+        return
+    raise ValueError(
+        "--moe-runner-backend hpc_ops only supports Fp8MoEMethod "
+        "(SM90 FP8 or SM120 W8A8) and Mxfp4MoEMethod (SM120 W4A8), but this "
+        f"layer selected {type(quant_method).__name__}. Remove "
+        "--moe-runner-backend hpc_ops for this model."
+    )
 
 
 def _deepep_v2_experts_are_fp8(quant_method) -> bool:
@@ -453,6 +471,7 @@ class FusedMoE(torch.nn.Module):
         quant_method: Optional[FusedMoEMethodBase] = None,
         uses_expert_location: bool = True,
         allow_fp8_blockwise_tail: bool = False,
+        host_backed_weights: bool = False,
     ):
         super().__init__()
         if params_dtype is None:
@@ -508,6 +527,7 @@ class FusedMoE(torch.nn.Module):
         self._has_fused_shared = num_fused_shared_experts > 0
         # Set by the quant method when it repacks experts for MegaMoE.
         self._mega_moe_weights_built = False
+        self._mega_moe_sm90_mxfp4 = False
         self._mega_moe_nvfp4 = False
         self._mega_moe_trtllm_layout = False
         # Read at construction: the model's MoE choices carry the draft's own value.
@@ -577,6 +597,21 @@ class FusedMoE(torch.nn.Module):
         self.weight_load_method = None
         server_args = get_server_args()
         kt_config = create_kt_config_from_server_args(server_args, layer_id)
+        if host_backed_weights and (
+            kt_config is not None or get_exec().moe.enable_paged_experts
+        ):
+            raise ValueError(
+                f"Host-backed experts (rank={self.moe_ep_rank}, layer={layer_id}) "
+                "cannot be combined with paged experts or KT-EP."
+            )
+        a2a_backend = get_moe_a2a_backend()
+        if host_backed_weights and (
+            a2a_backend.is_megamoe() or a2a_backend.is_flashinfer_megamoe()
+        ):
+            raise ValueError(
+                f"Host-backed experts (rank={self.moe_ep_rank}, layer={layer_id}) "
+                f"cannot be combined with --moe-a2a-backend {a2a_backend.value!r}."
+            )
         if kt_config is not None:
             if self.quant_method is not None:
                 gpu_method = self.quant_method
@@ -647,6 +682,13 @@ class FusedMoE(torch.nn.Module):
         )
         self.supports_deferred_finalize = False
 
+        # Under torch.device("meta") (e.g. structural signatures), keep meta tensors
+        # without querying CUDA or allocating pinned host memory.
+        self._has_host_backed_weights = (
+            host_backed_weights and torch.get_default_device().type != "meta"
+        )
+        self._host_backed_weights: Dict[str, torch.Tensor] = {}
+
         self.quant_method.create_weights(
             layer=self,
             num_experts=self.num_local_experts,
@@ -661,6 +703,16 @@ class FusedMoE(torch.nn.Module):
             with_bias=with_bias,
             moe_intermediate_size=intermediate_size,
         )
+        if self._has_host_backed_weights and set(self._host_backed_weights) != {
+            "w13_weight",
+            "w2_weight",
+        }:
+            raise RuntimeError(
+                f"Host-backed experts (rank={self.moe_ep_rank}, "
+                f"layer={layer_id}): quant method "
+                f"{type(self.quant_method).__name__} did not allocate "
+                "host-backed w13_weight and w2_weight."
+            )
 
         _validate_gluon_quant_method(self, self.quant_method)
         self.quant_method.create_moe_runner(self, self.moe_runner_config)
@@ -1467,6 +1519,10 @@ class FusedMoE(torch.nn.Module):
                 param=param,
                 weight_name=weight_name,
             )
+            method.maybe_restore_flashinfer_bi_w13_for_load(
+                layer=self,
+                param=param,
+            )
         elif isinstance(method, Fp8MoEMethod) and (self.use_flashinfer_trtllm_moe):
             # Drop the GPU mxfp8 shuffle-index cache on every reload for mxfp8 trtllm, trtllm_routed
             from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
@@ -1809,6 +1865,10 @@ class FusedMoE(torch.nn.Module):
                 param=param,
                 weight_name=weight_name,
             )
+            method.maybe_restore_flashinfer_bi_w13_for_load(
+                layer=self,
+                param=param,
+            )
 
         if (
             self.quant_config is not None
@@ -1902,10 +1962,11 @@ class FusedMoE(torch.nn.Module):
             return forward_fuseep(self, hidden_states, topk_output)
         if is_in_tc_piecewise_cuda_graph():
             if TopKOutputChecker.format_is_bypassed(topk_output) and (
-                topk_output.expert_location_dispatch_info is not None
+                topk_output.needs_select_experts
                 or topk_output.num_token_non_padded is not None
             ):
-                # The opaque logits-only op cannot carry padding or placement metadata.
+                # The opaque logits-only op carries neither the padding bound nor the
+                # full TopK config that select_experts needs.
                 return self.forward_impl(
                     hidden_states, topk_output, pre_quant_input=pre_quant_input
                 )
