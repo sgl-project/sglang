@@ -53,11 +53,7 @@ def advance_tracking(storage, req, update: TrackingAdvance) -> None:
 
 
 def tracking_at_park(table: ReqToTokenPool, kv) -> Optional[TrackingAdvance]:
-    """Return an unsettled lazy allocation while the session is idle.
-
-    Eager slots can both hold readable checkpoints. Keep both until the
-    next turn supplies a key, unless the finished turn already cut one off.
-    """
+    """Release lazy lookahead, keeping readable eager checkpoints for the next key."""
     position = kv.mamba_last_track_idx
     if kv.mamba_ping_pong_track_buffer is None or position is None:
         return None

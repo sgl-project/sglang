@@ -50,10 +50,7 @@ class ParkedPrefix(msgspec.Struct, frozen=True, eq=False):
 
 @dataclass
 class SessionSlot:
-    """A session's current KV record and prefix lock.
-
-    Aborting or retracting a borrower releases the slot. The logical
-    session can continue with a new slot."""
+    """The session outlives its KV row and prefix lock on abort or retraction."""
 
     virtual_node: _VirtualNode = field(default_factory=_VirtualNode)
 
@@ -62,8 +59,7 @@ class SessionSlot:
 
     # Tree lock on the session's tree-owned prefix.
     lock: Optional[TreeLock] = None
-    # Only an eligible first turn may publish its prompt. Reallocating a
-    # row for a later turn must keep the accumulated history private.
+    # Reallocating a row must not make later turns eligible to publish history.
     publishes_prompt: bool = False
     tree_namespace: Optional[tuple] = None
     # An active row, including a transfer destination, has no parked prefix.
@@ -210,16 +206,14 @@ class StreamingSession:
         if slot is None:
             return None
         if slot.parked is None:
-            # Decode without radix matching revisits its own preallocated row.
-            # A scan or a different request cannot borrow a live destination.
+            # Only the decode owner can rematch a live transfer destination.
             if (
                 params.is_probe
                 or params.match_scope is not None
                 or params.req.kv is not slot.kv
             ):
                 return None
-            # A direct decode rematch refers to its own transfer, never to
-            # an earlier parked checkpoint. Its destination stays live.
+            # A live transfer cannot rewind to an earlier checkpoint.
             if len(params.key) < slot.kv.kv_committed_len:
                 return None
             return MatchResult(
@@ -238,8 +232,7 @@ class StreamingSession:
             raise RuntimeError("Streaming prefix would release a protected page")
         req = params.req
         if params.is_probe or params.match_scope is not None:
-            # Preemption can follow ranking or a rejected admission without
-            # another probe. Neither observation grants ownership of the row.
+            # Preemption needs the cut even after a rejected match returns the row.
             req.session_cut = SessionCut(slot.parked, point.depth)
         if not params.is_probe:
             if params.match_scope is None:
@@ -304,8 +297,7 @@ class StreamingSession:
         end = min(kv.kv_committed_len, kv.kv_allocated_len, key_limit)
         alignment = self._alignment(req)
         if req.eviction_request is not None:
-            # Eviction carries the state of the consumed history across a
-            # shorter KV tail, including a deliberately empty tail.
+            # Eviction keeps the full recurrent history even with an empty KV tail.
             expected = req.eviction_request.previous_committed_len
             if end != kv.kv_committed_len or end != expected or end % alignment:
                 raise ValueError(
@@ -406,8 +398,7 @@ class StreamingSession:
         if trims_inflight_sampled_tail(self.cache):
             # As release_kv_cache: the next turn prefills the stop token.
             kv_end = drop_inflight_sampled_tail(req, req.kv.kv_committed_len)
-        # Ordinary decode commits its working depth at launch, including
-        # overlap. A verify may consume drafts beyond the visible stop.
+        # Decode commits at launch. Verify may consume drafts past the stop.
         working_depth = (
             req.kv.kv_committed_len
             if req.kv.holds_mamba
@@ -422,10 +413,8 @@ class StreamingSession:
         self._trim_overshoot(req, finished_len, kv_end=kv_end)
 
         slot.publishes_prompt = False
-        # Use the finished length, not the req clock (it lags an in-flight verify
-        # by ~1 under overlap); clamp so committed <= allocated.
-        # Under DFLASH verify, the final bonus token was sampled without being
-        # forwarded into KV or recurrent state, so commit target - 1.
+        # The request clock can lag an overlapping verify. DFLASH also samples
+        # a final bonus token that neither KV nor recurrent state has consumed.
         commit_target = target - int(
             req.eviction_request is not None and req.spec_verify_ct > 0
         )
@@ -441,8 +430,7 @@ class StreamingSession:
             if did_evict:
                 self._trim_evicted_media(req, retained_len)
 
-        # A later key may shorten this prefix, but it cannot make a state
-        # beyond the last readable point usable. Return those pages now.
+        # No future key can reuse KV beyond the last readable state.
         if req.eviction_request is None and slot.kv.holds_mamba:
             point = self._readable_prefix(
                 slot, slot.kv.kv_committed_len, self._alignment(req), working_depth

@@ -110,14 +110,10 @@ class StateStorage:
 
     @property
     def can_resume_after_decode(self) -> bool:
-        """Whether the working slot alone contains every decode update.
-
-        ReplaySSM can leave temporal updates in a device ring while convolution
-        is already current. An extend reads neither ring. Reading a cursor
-        back here would also race an overlapping launch.
-        """
-        # Ordinary decode may carry outstanding updates. Speculative turns
-        # restore checkpoints, except for eviction with DFLASH (always folded).
+        """Whether the working slot alone contains every decode update."""
+        # Extend cannot read pending ReplaySSM updates from the device ring.
+        # Reading its cursor here would race an overlapping launch.
+        # Speculative turns restore checkpoints or fold updates for DFLASH eviction.
         return self.pool is not None and self.pool.replayssm_write_pos is None
 
     def resume_points(
