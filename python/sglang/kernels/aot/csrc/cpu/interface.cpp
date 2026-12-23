@@ -61,6 +61,12 @@ torch::Tensor shm_allgather(torch::Tensor& data, int64_t dim, int64_t handle) {
   if (dim < 0) {
     dim += data.dim();
   }
+  TORCH_CHECK(
+      dim >= 0 && dim < data.dim(),
+      "shm_allgather: dim must be in range [0, ",
+      data.dim(),
+      "), got ",
+      dim);
   int64_t group_size = handle == -1 ? world_size : shm_get_group_size(handle);
   std::vector<int64_t> result_shape = data.sizes().vec();
   result_shape[dim] *= group_size;
