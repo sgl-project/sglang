@@ -125,6 +125,23 @@ class TestNpuConvWeightRefit(CustomTestCase):
             self.model.attn.conv_weights.data_ptr(), self.replacement.data_ptr()
         )
 
+    def test_repeated_refresh_uses_current_parameter_without_another_scan(self):
+        with patch.object(self.model, "modules", wraps=self.model.modules) as modules:
+            self.platform.on_weights_updated(self.model)
+            self.model.conv1d.weight = nn.Parameter(self.replacement)
+            self.platform.on_weights_updated(self.model)
+
+        modules.assert_called_once_with()
+        self._check_new_weights()
+
+    def test_model_without_conv_layers_is_only_scanned_once(self):
+        model = nn.Sequential(nn.Linear(4, 4))
+        with patch.object(model, "modules", wraps=model.modules) as modules:
+            self.platform.on_weights_updated(model)
+            self.platform.on_weights_updated(model)
+
+        modules.assert_called_once_with()
+
     def test_disk_rollback_refreshes_sharded_conv_cache(self):
         # The server started from sharded checkpoint A, then hot-refitted to B.
         original = self.model.conv1d.weight.data.clone()
