@@ -284,6 +284,10 @@ class ExecKernel(msgspec.Struct):
         bool,
         "Enable the AMD monokernels from the sgl-amd-mono package. Supported decode and verify steps use persistent kernels; other steps use the standard forward. An unsupported startup configuration raises an error listing the reasons. Experimental feature.",
     ] = False
+    enable_xpu_monokernel: A[
+        bool,
+        "Enable the Intel XPU monokernels from the sgl-kernel-xpu package. Supported decode and verify steps use persistent kernels; other steps use the standard forward. An unsupported startup configuration raises an error listing the reasons. Experimental feature.",
+    ] = False
     prefill_attention_backend: A[
         Optional[str],
         Arg(
@@ -321,6 +325,7 @@ class ExecKernel(msgspec.Struct):
         Arg(
             help="Choose the backend for grammar-guided decoding.",
             choices=GRAMMAR_BACKEND_CHOICES,
+            resolvable=True,
         ),
     ] = None
     fp8_gemm_runner_backend: A[
@@ -521,8 +526,13 @@ class ExecKernel(msgspec.Struct):
     enable_dsa_fp4_indexer: A[
         bool,
         "Store the DSA indexer keys in MXFP4 and score them with AITER's FP4 MQA-logits kernels "
-        "(Kimi-K3.1 on gfx950 with DCP): the row-group kernel in decode and target verify, the "
-        "prefill kernel over the DCP-gathered keys in prefill.",
+        "(Kimi-K3.1 on gfx950 at DCP1 or with DCP-sharded keys): the row-group kernel in "
+        "decode, target verify and (at DCP1) draft extend v2, the prefill kernel over "
+        "gathered keys in prefill.",
+    ] = False
+    enable_flashindexer: A[
+        bool,
+        "Use FlashIndexer head selection in the DSA indexer: a learned gate keeps the top-8 heads per token on prefill. Needs a checkpoint with the FlashIndexer gate weights (ERNIE 5.5). Default keeps all heads.",
     ] = False
     enable_dsa_fused_indexer: A[
         Optional[bool],
@@ -812,7 +822,7 @@ class ExecGraph(msgspec.Struct):
     cuda_graph_persistence: A[
         Optional[Literal["save", "load"]],
         Arg(
-            help="Persist the CUDA graphs across restarts with Foundry (optional dependency sglang[foundry]). 'save' captures as usual and writes the graphs and the memory layout they reference to an archive; 'load' rebuilds the graphs from that archive instead of capturing. SAVE and LOAD must use the same model, flags and GPUs. Decode graphs use the full backend; prefill graphs are 'full' or 'disabled' (default disabled).",
+            help="Persist the CUDA graphs across restarts with Foundry (optional dependency sglang[foundry]). 'save' captures as usual and writes the graphs and the memory layout they reference to an archive; 'load' rebuilds the graphs from that archive instead of capturing. SAVE and LOAD must use the same model, flags and GPUs. Decode graphs use the full backend; prefill graphs are 'full', 'breakable' or 'disabled' (default disabled).",
             choices=["save", "load"],
         ),
     ] = None
@@ -934,7 +944,15 @@ class ExecComm(msgspec.Struct):
         ),
     ] = None
     enable_aiter_allreduce_fusion: A[
-        bool, Arg(help="Enable Aiter AllReduce Fusion.", resolvable=True)
+        bool,
+        Arg(
+            help=(
+                "Fuse the tensor-parallel all-reduce with the residual add and "
+                "RMSNorm on ROCm, through aiter or custom all-reduce v2."
+            ),
+            aliases=["--enable-rocm-allreduce-fusion"],
+            resolvable=True,
+        ),
     ] = False
     disable_aiter_allreduce_fusion_in_prefill: A[
         bool,
@@ -996,7 +1014,9 @@ class ExecMoe(msgspec.Struct):
             "ascend_ops",
             "pplx",
             "flashinfer_megamoe",
-        ],
+            "mscclpp",
+        ]
+        | None,
         Arg(
             help="Choose the backend for MoE A2A. 'flashinfer_nvlink_one_sided' is "
             "FlashInfer's NVLink one-sided all-to-all.",
@@ -1014,15 +1034,18 @@ class ExecMoe(msgspec.Struct):
                 "pplx",
                 "ascend_ops",
                 "flashinfer_megamoe",
+                "mscclpp",
             ],
             resolvable=True,
+            fallback="none",
         ),
-    ] = "none"
+    ] = None
     enable_w4a4_mxfp4_megamoe: A[
         bool,
-        "Enable the W4A4 MXFP4 MegaMoE path with DeepGEMM's "
-        "mxf4xmxf4 MMA type. Use with "
-        "--moe-a2a-backend megamoe.",
+        "Enable the W4A4 MXFP4 MegaMoE path: DeepGEMM's mxf4xmxf4 MMA type "
+        "with --moe-a2a-backend megamoe, or FlashInfer's SM107 MXFP4 x MXFP4 "
+        "MegaMoE for FP4-expert checkpoints with --moe-a2a-backend "
+        "flashinfer_megamoe.",
     ] = False
     deepep_v2_mode: A[
         Literal["direct", "hybrid"],
@@ -1056,6 +1079,18 @@ class ExecMoe(msgspec.Struct):
         Literal["auto", "normal", "low_latency"],
         "Select the mode when enable DeepEP or MoriEP MoE, could be `normal`, `low_latency` or `auto`. Default is `auto`, which means `low_latency` for decode batch and `normal` for prefill batch.",
     ] = "auto"
+    mscclpp_mode: A[
+        Literal["latency", "throughput"],
+        "Select the transport mode for the `mscclpp` MoE A2A backend. "
+        "The current SGLang integration requires `--ep-size` to equal "
+        "`--tp-size`. "
+        "`throughput` is reserved for future support.",
+    ] = "latency"
+    mscclpp_ep_layout: A[
+        Literal["rank_major", "expert_major", "token_major"],
+        "Select the MSCCL++ EP dispatch layout. "
+        "`token_major` is reserved for future throughput support.",
+    ] = "expert_major"
     fuseep_mode: A[
         Literal[1, 2],
         "Select the mode when enable Ascend FuseEP MoE, 1 -> dispatch_gmm_combine_decode is executed；2 -> dispatch_ffn_combine is executed (support hybrid deployment when 2).",
@@ -1154,9 +1189,9 @@ class ExecMoe(msgspec.Struct):
     elastic_ep_reuse_cuda_graph: A[
         bool,
         "Keep the decode CUDA graphs across an elastic EP scale-down instead of "
-        "recapturing them. NIXL a2a only. The dispatch keeps the width it was "
-        "captured at, and the transport masks the retired ranks. A scale-up "
-        "still recaptures.",
+        "recapturing them. NIXL and elastic Mooncake a2a only. The dispatch keeps "
+        "the width it was captured at, and the transport masks the retired ranks. "
+        "A scale-up still recaptures.",
     ] = False
     disable_flashinfer_cutlass_moe_fp4_allgather: A[
         bool, "Disables quantize before all-gather for flashinfer cutlass moe."
@@ -1324,7 +1359,7 @@ class ExecOffload(msgspec.Struct):
         Arg(
             help="Where the DeepSeek-V4.1 Engram tables live, as JSON: "
             "'placement' gpu|cpu (device memory or host memory; on NPU, "
-            "cpu uses the MemFabric host pool), 'replication' "
+            "cpu uses the MemFabric host pool by default), 'replication' "
             "none|per_node|group_shards, 'lookup' "
             "auto|all_reduce|reduce_scatter|all_to_all|peer_read; an omitted key "
             "takes the first value. 'group_shards' also takes 'group_size' and "
@@ -1333,6 +1368,8 @@ class ExecOffload(msgspec.Struct):
             "'timeout_seconds' (default 1800) and 'executor' (mte by default; "
             "aicpu for A5 cross-node URMA). MemFabric assigns ranks and "
             "discovers contributors. Omit 'pool' to use a node-local pool. "
+            "On Ascend A2, 'host_uva': true maps each rank's INT8 shard directly "
+            "with 'placement': 'cpu', 'replication': 'none', and no 'pool'. "
             "See docs/advanced_features/engram.",
             type_parser=json.loads,
         ),
