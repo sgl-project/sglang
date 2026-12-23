@@ -552,6 +552,8 @@ def _resolve_no_resize_header_counts(
 def uses_default_hf_image_token_counts(processor, image_config: Optional[dict]) -> bool:
     if image_config:
         return False
+    if not callable(getattr(processor, "_get_num_multimodal_tokens", None)):
+        return False
     image_processor = getattr(processor, "image_processor", None)
     if image_processor is None:
         return True

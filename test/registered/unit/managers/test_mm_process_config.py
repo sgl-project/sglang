@@ -822,6 +822,16 @@ class TestResolveImageTokenCountsAndMergeSize(CustomTestCase):
                         ts_proc.shutdown()
                     override.restore()
 
+        from sglang.srt.multimodal.serving_preprocessing import (
+            uses_default_hf_image_token_counts,
+        )
+
+        self.assertFalse(
+            uses_default_hf_image_token_counts(
+                SimpleNamespace(image_processor=SimpleNamespace(do_resize=True)), {}
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -53,12 +53,17 @@ from sglang.srt.entrypoints.systemone.protocol import (
 )
 from sglang.srt.layers.joint_schema_head import max_joint_prompt_tokens
 from sglang.srt.managers.io_struct import EmbeddingReqInput, GenerateReqInput
+from sglang.srt.multimodal.media_budget import (
+    MediaBudgetExceeded,
+    charge_base64,
+    media_budget,
+)
 from sglang.srt.multimodal.media_io import (
     CLIENT_MEDIA_EXCEPTIONS,
     ImageData,
     get_image_bytes,
 )
-from sglang.srt.runtime_context import get_exec, get_schedule
+from sglang.srt.runtime_context import get_exec, get_mm, get_schedule
 from sglang.srt.utils.json_response import ORJSONResponse
 
 # Beyond A to Z, every option gets a two-letter label, in this fixed order.
@@ -493,12 +498,19 @@ class SystemOneServing(OpenAIServingDecisions):
     ) -> Tuple[List[ImageData], List[int]]:
         """Each image read once, and the tokens it expands to at the size the
         processor resizes it to."""
-        read = await asyncio.gather(
-            *(
-                asyncio.to_thread(_read_image, index, image)
-                for index, image in enumerate(images)
+        limit_mm = get_mm().limit_mm_data_per_request
+        image_limit = limit_mm.get("image") if limit_mm else None
+        if image_limit is not None and len(images) > image_limit:
+            raise ValueError(
+                f"Image count {len(images)} exceeds limit {image_limit} per request."
             )
-        )
+        with media_budget():
+            read = await asyncio.gather(
+                *(
+                    asyncio.to_thread(_read_image, index, image)
+                    for index, image in enumerate(images)
+                )
+            )
         counts = self.tokenizer_manager.mm_processor.resolve_image_token_counts(
             [header for _, header in read]
         )
@@ -864,11 +876,15 @@ def _read_image(index: int, image: ImageData) -> Tuple[ImageData, Image.Image]:
         # An inline image is forwarded as sent, and the processor decodes all of it.
         header = _inline_header(url)
         if header is not None:
+            encoded = url[url.find(",") + 1 :] if url.startswith("data:") else url
+            charge_base64(encoded)
             return image, header
     source = unquote(urlparse(url).path) if url.startswith("file://") else url
     try:
         data = get_image_bytes(source)
         header = Image.open(BytesIO(data))
+    except MediaBudgetExceeded:
+        raise
     except CLIENT_MEDIA_EXCEPTIONS as e:
         raise ValueError(f"image {index} could not be read: {e}") from e
     if url.startswith(_MUTABLE_SOURCES):

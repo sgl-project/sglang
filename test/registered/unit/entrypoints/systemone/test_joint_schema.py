@@ -667,6 +667,52 @@ class TestPplxDecider(unittest.IsolatedAsyncioTestCase):
                     finally:
                         flag_override.restore()
 
+    async def test_read_images_enforces_limit_and_byte_budget(self):
+        from sglang.srt.multimodal import media_budget as media_budget_mod
+
+        urls = [f"https://example.invalid/img-{i}.png" for i in range(3)]
+        img_req = SystemOneRequest(**{**REQUEST, "images": urls})
+        for version in (3, 4):
+            with self.subTest(limit_version=version):
+                manager = PplxDecisionManager(self.tokenizer, protocol_version=version)
+                override = get_context().override_server_args(
+                    limit_mm_data_per_request={"image": 1}
+                )
+                override.install()
+                try:
+                    with mock.patch(
+                        "sglang.srt.entrypoints.systemone.serving.get_image_bytes",
+                        side_effect=AssertionError("must not fetch past image limit"),
+                    ) as fetch:
+                        resp = await _handler(manager).handle_request(img_req, None)
+                    self.assertEqual(resp.status_code, 400)
+                    self.assertIn("Image count 3 exceeds limit 1", resp.body.decode())
+                    fetch.assert_not_called()
+                finally:
+                    override.restore()
+
+        png = _png_bytes(56, 56)
+
+        def fake_fetch(_source):
+            media_budget_mod.charge_media_bytes(len(png))
+            return png
+
+        manager = PplxDecisionManager(self.tokenizer, protocol_version=4)
+        orig_media_budget = media_budget_mod.media_budget
+        with (
+            mock.patch(
+                "sglang.srt.entrypoints.systemone.serving.media_budget",
+                side_effect=lambda: orig_media_budget(len(png) * 2 - 1),
+            ),
+            mock.patch(
+                "sglang.srt.entrypoints.systemone.serving.get_image_bytes",
+                side_effect=fake_fetch,
+            ),
+        ):
+            resp = await _handler(manager).handle_request(img_req, None)
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("byte budget", resp.body.decode())
+
 
 if __name__ == "__main__":
     unittest.main()

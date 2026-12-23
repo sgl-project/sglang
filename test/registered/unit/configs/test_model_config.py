@@ -461,6 +461,37 @@ class TestDecisionCheckpointConfig(CustomTestCase):
         encoder_only_model._load_decision_readout.assert_not_called()
         self.assertNotIn("lm_head.weight", loaded)
 
+    def test_noncausal_decision_checkpoint_rejects_aiter_and_allows_triton(self):
+        from sglang.srt.arg_groups.attention_hook import (
+            handle_attention_backend_compatibility,
+        )
+        from sglang.srt.runtime_context import override_platform
+        from sglang.srt.server_args import ServerArgs
+
+        with TemporaryDirectory() as checkpoint:
+            self._checkpoint(
+                checkpoint,
+                format_version=2,
+                attention_mode="noncausal_full_attention",
+                joint=self._JOINT_V3,
+            )
+            model_config = ModelConfig(model_path=checkpoint)
+
+        for backend in (None, "aiter"):
+            with (
+                self.subTest(backend=backend),
+                override_platform(is_hip=True, is_cuda=False),
+            ):
+                args = ServerArgs(model_path=checkpoint, attention_backend=backend)
+                args._model_config = model_config
+                with self.assertRaisesRegex(ValueError, "aiter.*triton"):
+                    handle_attention_backend_compatibility(args)
+
+        with override_platform(is_hip=True, is_cuda=False):
+            args = ServerArgs(model_path=checkpoint, attention_backend="triton")
+            args._model_config = model_config
+            handle_attention_backend_compatibility(args)
+
 
 class TestDefaultContextLength(CustomTestCase):
     """The default context sizes one window, never the document."""
