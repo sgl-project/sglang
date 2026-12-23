@@ -118,6 +118,8 @@ def _select_sampling_mask_rows(
 
 
 class Sampler(nn.Module):
+    use_npu_torch_native_argmax: bool = False
+
     def __init__(self):
         super().__init__()
         self.tp_sync_group = get_parallel().tp_group.device_group
@@ -199,7 +201,16 @@ class Sampler(nn.Module):
                 )
                 _aiter_greedy_sample(batch_next_token_ids, logits)
             else:
+<<<<<<< HEAD
                 batch_next_token_ids = sampler_argmax(logits)
+=======
+                batch_next_token_ids = sampler_argmax(
+                    logits, npu_torch_native=self.use_npu_torch_native_argmax
+                )
+            _trace_e2e_sampler(
+                "greedy_returned", output_shape=tuple(batch_next_token_ids.shape)
+            )
+>>>>>>> bdba71f453 (fix conflicts file npu/attention/ascend_backend.py)
             if return_logprob:
                 original_logprobs = logprobs = torch.nn.functional.log_softmax(
                     logits, dim=-1
@@ -889,7 +900,9 @@ def register_sampler_backend(backend: str, factory: Callable[[], Sampler]) -> No
     _CUSTOM_SAMPLER_FACTORIES[backend] = factory
 
 
-def create_sampler(backend: Optional[str] = None) -> Sampler:
+def create_sampler(
+    backend: Optional[str] = None, *, model_type: Optional[str] = None
+) -> "Sampler":
     """Create a sampler honoring custom backend registrations."""
 
     server_args = get_server_args()
@@ -901,14 +914,15 @@ def create_sampler(backend: Optional[str] = None) -> Sampler:
             raise TypeError(
                 f"Custom sampler factory for backend '{backend}' must return a Sampler"
             )
-        return sampler
+    elif backend is None or backend in BUILT_IN_SAMPLING_BACKENDS:
+        sampler = Sampler()
+    else:
+        raise ValueError(
+            f"Unknown sampling backend '{backend}'. Register it via register_sampler_backend()."
+        )
 
-    if backend is None or backend in BUILT_IN_SAMPLING_BACKENDS:
-        return Sampler()
-
-    raise ValueError(
-        f"Unknown sampling backend '{backend}'. Register it via register_sampler_backend()."
-    )
+    sampler.use_npu_torch_native_argmax = model_type == "iquest_q1"
+    return sampler
 
 
 def top_k_top_p_min_p_filter_sorted_probs_torch(
