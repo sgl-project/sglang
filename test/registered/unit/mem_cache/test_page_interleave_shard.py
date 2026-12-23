@@ -1565,18 +1565,36 @@ class TestScratchTranslation(CustomTestCase):
 
 
 class TestWritePlan(CustomTestCase):
-    def test_partial_tail_page_may_own_nothing(self):
+    def _stub(self):
         spec = _make_spec(shard_rank=3)
-        stub = SimpleNamespace()
+        stub = PageInterleaveKVPoolMixin()
         stub.placement = PageInterleavePlacement(spec)
         stub.shard_rank = 3
         stub._epoch = 1
+        stub._shard_extend_active = True
         stub._write_plan_key = stub._write_plan = None
+        return stub
+
+    def test_partial_tail_page_may_own_nothing(self):
         # 10 tokens: all inside owner-0's page of the group.
         loc = torch.arange(8 * GS, 8 * GS + 10)
-        owned_idx, local_rows = PageInterleaveKVPoolMixin._get_write_plan(stub, loc)
-        self.assertEqual(owned_idx.numel(), 0)
-        self.assertEqual(local_rows.numel(), 0)
+        self.assertTrue(
+            torch.equal(self._stub()._get_write_plan(loc), torch.zeros_like(loc))
+        )
+
+    def test_reused_locations(self):
+        pool = self._stub()
+        loc = torch.arange(5 * GS, 6 * GS)
+        rows = pool._get_write_plan(loc)
+        expected = torch.zeros_like(loc)
+        expected[-PS:] = torch.arange(5 * PS, 6 * PS)
+        self.assertTrue(torch.equal(rows, expected))
+        self.assertIs(rows, pool._get_write_plan(loc))
+        pool._epoch += 1
+        self.assertIsNot(rows, pool._get_write_plan(loc))
+        pool.end_shard_extend()
+        loc.zero_()
+        self.assertTrue(torch.equal(pool._get_write_plan(loc), torch.zeros_like(loc)))
 
 
 class TestShardedPoolFootprint(CustomTestCase):
@@ -2487,11 +2505,12 @@ def _sync_debug_error(device):
         yield
         return
     torch.cuda.synchronize()
+    previous = torch.cuda.get_sync_debug_mode()
     torch.cuda.set_sync_debug_mode("error")
     try:
         yield
     finally:
-        torch.cuda.set_sync_debug_mode("default")
+        torch.cuda.set_sync_debug_mode(previous)
 
 
 @parameterized_class(("tree_core_backend",), [("python",), ("rust",)])

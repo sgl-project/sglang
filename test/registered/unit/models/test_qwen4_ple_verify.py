@@ -19,6 +19,57 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
+class TestQwen4QSAIdle(CustomTestCase):
+    def test_padded_idle_after_prefill_projects_zeros_without_sparse_work(self):
+        # A draft rank can still have the prior prefill's request mapping.
+        # No indexer or sparse kernel may consume it on padded IDLE rows.
+        def live_indices(hidden, positions, batch):
+            self.assertIsNone(batch._original_forward_mode)
+            return positions[:, None]
+
+        def sparse_attention(q, k, v, batch, topk_indices):
+            return q[:, :6] + topk_indices
+
+        layer = SimpleNamespace(
+            is_qsa=True,
+            q_size=6,
+            kv_fp4_quant=False,
+            alt_stream=None,
+            _prepare_qkv_gate=lambda **kw: (kw["hidden_states"], None, None, None),
+            _compute_qsa_topk_indices=live_indices,
+            attn=sparse_attention,
+            o_proj=lambda x: (x + 1, None),
+        )
+        batch = ForwardBatch(
+            forward_mode=ForwardMode.EXTEND,
+            batch_size=1,
+            input_ids=torch.arange(8),
+            req_pool_indices=torch.tensor([0]),
+            seq_lens=torch.tensor([8]),
+            out_cache_loc=torch.arange(8),
+            seq_lens_sum=8,
+        )
+        forward = qwen4_exp.Qwen4ExpAttentionDecoderLayer.self_attention
+        with patch.object(qwen4_exp, "_shards_rows_over_cp", return_value=False):
+            live = forward(layer, torch.arange(8), torch.ones(8, 8), batch)
+        torch.testing.assert_close(live, (torch.arange(8.0) + 2)[:, None].expand(8, 6))
+
+        batch._original_forward_mode = ForwardMode.IDLE
+        layer.alt_stream = object()
+        for mode in (
+            ForwardMode.IDLE,
+            ForwardMode.EXTEND,
+            ForwardMode.TARGET_VERIFY,
+            ForwardMode.DECODE,
+        ):
+            batch.forward_mode = mode
+            for rows in (0, 3):
+                with self.subTest(mode=mode, rows=rows):
+                    hidden = torch.full((rows, 8), float("nan"), dtype=torch.bfloat16)
+                    output = forward(layer, torch.arange(rows), hidden, batch)
+                    torch.testing.assert_close(output, hidden.new_ones(rows, 6))
+
+
 class TestQwen4PLEVerifyPadding(CustomTestCase):
     @contextmanager
     def _case(self, pp_spec, lengths, padding_slot=-1, with_cache_loc=True):
