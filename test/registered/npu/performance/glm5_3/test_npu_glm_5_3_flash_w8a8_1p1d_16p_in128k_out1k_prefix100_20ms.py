@@ -24,7 +24,7 @@ register_npu_ci(
 MOONCAKE_INSTALLED = importlib.util.find_spec("mooncake") is not None
 DISAGGREGATION_TRANSFER_BACKEND = "mooncake" if MOONCAKE_INSTALLED else "ascend"
 
-# Mooncake + TENT + MemFabric, used only when mooncake is installed.
+# Mooncake + TENT + MemFabric, only used when the Mooncake package is present.
 MOONCAKE_ENVS = {
     "MC_USE_TENT": "1",
     "MF_PROTOCOL": "device_sdma",
@@ -32,8 +32,9 @@ MOONCAKE_ENVS = {
     "ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE": "true",
 }
 
-# GLM-5.3-Flash PD-Sep 128k1k envs aligned with the "performance-optimal"
-# launch script of the Wiki "GLM5.3-FLASH-1P1D" page.
+# Common environment variables for GLM-5.3-Flash PD-Sep 128k1k deployment,
+# aligned with the "performance-optimal" launch script of the Wiki
+# "GLM5.3-FLASH-1P1D" page.
 GLM_5_3_FLASH_PD_SEP_COMMON_ENVS = {
     "SGLANG_ENABLE_OVERLAP_PLAN_STREAM": "1",
     "SGLANG_OPT_USE_TILELANG_MHC_PRE": "False",
@@ -67,10 +68,11 @@ GLM_5_3_FLASH_PD_SEP_DECODE_ENVS = {
     "HCCL_IF_BASE_PORT": "61010",
 }
 
-# NEXTN (MTP) speculative args shared by prefill and decode. The MTP draft is
-# W8A8_DYNAMIC in the checkpoint; do NOT set
-# --speculative-draft-model-quantization unquant, it inherits --quantization
-# modelslim by default.
+# NEXTN (MTP) speculative arguments shared by the prefill and decode nodes,
+# aligned with the "performance-optimal" launch script of the Wiki
+# "GLM5.3-FLASH-1P1D" page. The MTP draft layer is W8A8_DYNAMIC in the
+# checkpoint; do NOT set --speculative-draft-model-quantization unquant, the
+# draft inherits --quantization modelslim by default.
 GLM_5_3_FLASH_PD_SEP_SPECULATIVE_ARGS = [
     "--speculative-draft-model-path",
     GLM_5_3_FLASH_W8A8_MODEL_PATH,
@@ -84,8 +86,9 @@ GLM_5_3_FLASH_PD_SEP_SPECULATIVE_ARGS = [
     6,
 ]
 
-# Shared by prefill and decode; the harness injects --model-path,
-# --disaggregation-bootstrap-port and --dist-init-addr.
+# Arguments shared by the prefill and decode nodes. --model-path,
+# --disaggregation-bootstrap-port and --dist-init-addr are injected by the
+# test harness.
 GLM_5_3_FLASH_PD_SEP_COMMON_ARGS = [
     *GLM_5_3_FLASH_PD_SEP_SPECULATIVE_ARGS,
     "--quantization",
@@ -126,7 +129,8 @@ GLM_5_3_FLASH_PD_SEP_COMMON_ARGS = [
     "glm47",
 ]
 
-# Prefill: tp=4 x pp=4 with attn-dp=2 on 16 cards, ascend_ops alltoallv.
+# Prefill uses tp=4 x pp=4 with attn-dp=2 on 16 cards, and ascend_ops
+# alltoallv mode.
 GLM_5_3_FLASH_PD_SEP_PREFILL_ARGS = [
     *GLM_5_3_FLASH_PD_SEP_COMMON_ARGS,
     "--disaggregation-mode",
@@ -157,7 +161,7 @@ GLM_5_3_FLASH_PD_SEP_PREFILL_ARGS = [
     1.5,
 ]
 
-# Decode: tp=16 x attn-dp=16 with ascend_ops low_latency.
+# Decode uses tp=16 x attn-dp=16 with ascend_ops low_latency mode.
 GLM_5_3_FLASH_PD_SEP_DECODE_ARGS = [
     *GLM_5_3_FLASH_PD_SEP_COMMON_ARGS,
     "--disaggregation-mode",
@@ -177,8 +181,9 @@ GLM_5_3_FLASH_PD_SEP_DECODE_ARGS = [
     16,
 ]
 
-# Harness injects --no-tokenizer / --worker-urls /
-# --stale-request-timeout-secs; --request-timeout-secs mirrors the Wiki.
+# The harness injects --no-tokenizer / --worker-urls /
+# --stale-request-timeout-secs into the router command; the stale timeout
+# mirrors --request-timeout-secs, as in the Wiki router command.
 GLM_5_3_FLASH_PD_SEP_MODEL_CONFIG = {
     "model_path": GLM_5_3_FLASH_W8A8_MODEL_PATH,
     "prefill_args": GLM_5_3_FLASH_PD_SEP_PREFILL_ARGS,
