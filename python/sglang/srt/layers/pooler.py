@@ -75,9 +75,20 @@ def pool_hidden_states(
             # a nonfinite value into every later request. Ignore tail padding.
             lengths = prompt_lens.tolist()
             packed = hidden_states[: sum(lengths)]
-            if min(lengths) == max(lengths):
+            max_length = max(lengths)
+            if min(lengths) == max_length:
                 rows = packed.unflatten(0, (len(lengths), lengths[0]))
                 sums = rows.sum(dim=1, dtype=torch.float32)
+            elif max_length <= 16 and packed.shape[1] % 32 == 0:
+                # Amortize dispatch for short, uneven requests. Longer runs
+                # and partial SIMD blocks can round differently from sum.
+                request_ids = torch.repeat_interleave(
+                    prompt_lens.long(), output_size=packed.shape[0]
+                )
+                sums = packed.new_zeros(
+                    (len(lengths), packed.shape[1]), dtype=torch.float32
+                )
+                sums.index_add_(0, request_ids, packed.float())
             else:
                 sums = torch.stack(
                     [
