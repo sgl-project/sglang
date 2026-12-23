@@ -34,7 +34,7 @@ from sglang.srt.speculative.dspark_components.dspark_config import (
     get_dspark_sample_from_anchor,
     parse_dspark_draft_config,
 )
-from sglang.srt.utils.device import is_npu, use_intel_amx_backend
+from sglang.srt.utils.device import is_cpu, is_npu, use_intel_amx_backend
 from sglang.srt.utils.invariants import Bucket, InClosedRange, Invariant, expect
 
 if TYPE_CHECKING:
@@ -942,6 +942,9 @@ class DSparkDraftMixin:
         """
         layers = list(self.layers)
         if not layers:
+            return None
+        # The fused write is a Triton kernel.
+        if is_cpu():
             return None
         # The fused kernel shares one location vector across every layer.
         if any(
