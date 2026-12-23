@@ -25,6 +25,7 @@ from collections import deque
 from contextlib import ExitStack, contextmanager, nullcontext
 from functools import partial
 from http import HTTPStatus
+from itertools import islice
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -401,6 +402,7 @@ from sglang.srt.managers.utils import (
 )
 from sglang.srt.mem_cache import kv_cache_builder
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
+from sglang.srt.mem_cache.capacity import shares_memory
 from sglang.srt.mem_cache.common import checkpoint_kv_cache, storage_prefetch_end
 from sglang.srt.mem_cache.decode_tracking import decode_tracking_needs_sync
 from sglang.srt.mem_cache.events import KvEventLoraNames
@@ -625,6 +627,9 @@ class Scheduler(
     _copy_done_events: Optional[tuple] = None
     _copy_done_idx: int = 0
     _d2h_pinned_ring: Optional[PinnedSmallD2HRing] = None
+    # Class-level defaults so stub schedulers built via __new__ match __init__.
+    prefill_admission_no_token: bool = False
+    enable_unified_cache_external_linker: bool = False
 
     def __init__(
         self,
@@ -4799,10 +4804,190 @@ class Scheduler(
         self._retry_storage_prefetch(req)
         return True
 
+    def _external_prefetch_lookahead(self, num_allocatable: int = 0) -> int:
+        # 0 (default) auto-sizes from the allocatable budget, -1 restores eager
+        # prefetch-on-arrival, positive values pin a fixed window.
+        override = self.tree_cache.linker.prefetch_lookahead
+        if override < 0:
+            return -1
+        if override > 0:
+            return override
+        return min(max(2, num_allocatable + 1), 6)
+
+    def _should_defer_external_prefetch(self) -> bool:
+        return (
+            self.enable_unified_cache_external_linker
+            and self.tree_cache.linker is not None
+            and self.tree_cache.linker.load_mode == "prefetch"
+            and self._external_prefetch_lookahead() > 0
+            and (
+                len(self.running_batch.reqs) >= self.max_running_requests
+                or len(self.waiting_queue) >= self._external_prefetch_lookahead()
+                or self.prefill_admission_no_token
+            )
+        )
+
+    def _external_prefetch_hbm_room(self) -> Optional[int]:
+        if self.token_to_kv_pool_allocator is None or shares_memory(
+            self.token_to_kv_pool_allocator
+        ):
+            return None
+        return int(self.token_to_kv_pool_allocator.available_size()) + int(
+            self.tree_cache.evictable_size()
+        )
+
+    def _trigger_deferred_external_prefetches(
+        self,
+        num_allocatable_reqs: int,
+        no_token: bool = False,
+        running_bs: Optional[int] = None,
+    ) -> None:
+        if not (
+            self.enable_unified_cache_external_linker
+            and self.tree_cache.linker is not None
+            and self.tree_cache.linker.load_mode == "prefetch"
+        ):
+            return
+        base_limit = self._external_prefetch_lookahead(num_allocatable_reqs)
+        if base_limit <= 0 or len(self.waiting_queue) == 0:
+            return
+        linker = self.tree_cache.linker
+        has_pending = any(
+            req.external_prefetch_pending
+            for req in islice(self.waiting_queue, base_limit)
+        )
+        if not has_pending:
+            return
+        # Discarded prefetches still hold their allocated device slots until
+        # their in-flight DMA completes, so they are already accounted for in
+        # available_size() and must not occupy the lookahead scheduling window.
+        active = linker.active_prefetch_count()
+        advanced_timeouts = False
+
+        def _advance_blocked_prefetches(window_limit: int) -> None:
+            nonlocal active, advanced_timeouts
+            policy = self.tree_cache.prefetch_stop_policy
+            if policy == "timeout" and not advanced_timeouts:
+                advanced_timeouts = True
+                linker.advance_active_prefetch_timeouts()
+                active = linker.active_prefetch_count()
+            elif policy == "best_effort" and active >= window_limit:
+                keep_handles = {
+                    req.cache_request_handle
+                    for req in islice(self.waiting_queue, window_limit)
+                }
+                linker.stop_displaced_active_prefetches(keep_handles)
+                active = linker.active_prefetch_count()
+
+        if active >= base_limit:
+            _advance_blocked_prefetches(base_limit)
+            if active >= base_limit:
+                # Nothing to fire: skip the gate all-reduce entirely.
+                return
+        # Taken prefetch slots (including discarded ones) have already been
+        # deducted from available_size(); do not subtract prefetch_kv_tokens()
+        # a second time.
+        hbm_room = self._external_prefetch_hbm_room()
+        # Peer-pinned slots and in-flight prefetches drain asynchronously per
+        # TP rank, so the local net room differs slightly across ranks. Without
+        # a MIN-reduced gate some ranks fire a prefetch others skip, and the
+        # ranks part ways at the next collective.
+        gate = torch.tensor(
+            [hbm_room if hbm_room is not None else -1, 0 if no_token else 1],
+            dtype=torch.int64,
+        )
+        self.tree_cache._all_reduce_attn_groups(gate, torch.distributed.ReduceOp.MIN)
+        reduced_room = int(gate[0].item())
+        hbm_room = reduced_room if reduced_room >= 0 else None
+        no_token = gate[1].item() == 0
+        if no_token and linker.prefetch_lookahead == 0:
+            # Admission is already out of tokens; only the head request gets a
+            # (re-armed) prefetch slot so the queue does not pile into HBM.
+            limit = 1
+        else:
+            limit = base_limit
+        if active >= limit:
+            _advance_blocked_prefetches(limit)
+            if active >= limit:
+                return
+        effective_running_bs = (
+            len(self.running_batch.reqs) if running_bs is None else running_bs
+        )
+        reserved = 0
+        # Scan only the lookahead head: during NO_TOKEN stalls finished
+        # prefetches leave linker.prefetches empty, and an unbounded scan
+        # would eagerly prefetch the whole queue into HBM again.
+        for idx, req in enumerate(islice(self.waiting_queue, limit)):
+            if active >= limit:
+                break
+            if not req.external_prefetch_pending:
+                continue
+            needed = req.external_prefetch_min_hbm_tokens
+            if hbm_room is not None:
+                if needed > 0 and hbm_room - reserved < needed:
+                    if idx == 0 and effective_running_bs == 0 and active == 0:
+                        # Deadlock guard: nothing running will ever free HBM,
+                        # so let the request admit without its prefetch.
+                        req.external_prefetch_pending = False
+                        req.external_prefetch_min_hbm_tokens = 0
+                        break
+                    if idx == 0 and active > 0:
+                        _advance_blocked_prefetches(limit)
+                    # Keep it pending until decode frees the room it needs.
+                    break
+                elif idx > 0:
+                    est = len(req.origin_input_ids)
+                    if est > 0 and reserved + est > hbm_room:
+                        # Speculative lookahead prefetch would not fit behind
+                        # the in-flight and re-armed loads; leave it pending.
+                        break
+            if req.cache_request_handle in linker.prefetches:
+                # An earlier discarded LOAD for this request is still draining;
+                # keep it pending so admission waits instead of skipping prefetch.
+                continue
+            req.external_prefetch_pending = False
+            req.external_prefetch_min_hbm_tokens = 0
+            self._prefetch_kvcache(req)
+            state = linker.prefetches.get(req.cache_request_handle)
+            if state is not None and not state.discard:
+                active += 1
+                reserved += max(needed, len(req.origin_input_ids))
+            elif (
+                req.cache_request_handle
+                in self.tree_cache.prefetch_rejected_tokens_by_reqid
+            ):
+                # A sync-lookup linker rejected this request immediately for
+                # HBM shortage and already dropped it from the live prefetches.
+                # Stop the scan so later queued requests do not prefetch ahead
+                # of it and steal the HBM it is about to re-arm for.
+                break
+
+    def _sync_prefill_admission_no_token(
+        self, running_batch: Optional[ScheduleBatch] = None
+    ) -> None:
+        if not (
+            self.enable_unified_cache_external_linker
+            and self.tree_cache.linker is not None
+            and self.tree_cache.linker.load_mode == "prefetch"
+            and self._external_prefetch_lookahead() > 0
+        ):
+            return
+        batch_full = (
+            int(running_batch.batch_is_full) if running_batch is not None else 0
+        )
+        flags = torch.tensor(
+            [int(self.prefill_admission_no_token), batch_full], dtype=torch.int
+        )
+        self.tree_cache._all_reduce_attn_groups(flags, torch.distributed.ReduceOp.MAX)
+        self.prefill_admission_no_token = bool(flags[0].item())
+        if running_batch is not None:
+            running_batch.batch_is_full = bool(flags[1].item())
+
     def _add_request_to_queue(
         self,
         req: Req,
         is_retracted: bool = False,
+        defer_external_prefetch: bool = False,
     ):
         """Queue a request, moving it out of the list it is in, if any. One
         refused at the door (an abort, the queue limit, the KV capacity) is
@@ -4819,6 +5004,8 @@ class Scheduler(
         if is_retracted:
             req.storage_prefetch_retry_attempts = 0
             req.storage_prefetch_last_match_len = None
+            req.external_prefetch_pending = False
+            req.external_prefetch_min_hbm_tokens = 0
             req.staged_prefetch_plan = None
         if self.disaggregation_mode == DisaggregationMode.NULL:
             # A rejected append cannot borrow the session's row. Waiting for
@@ -4833,7 +5020,10 @@ class Scheduler(
                 return
             if self._abort_on_queued_limit(req):
                 return
-            self._prefetch_kvcache(req)
+            if defer_external_prefetch or self._should_defer_external_prefetch():
+                req.external_prefetch_pending = True
+            else:
+                self._prefetch_kvcache(req)
             if self.uocr_runtime is None:
                 move([req], self.waiting_queue)
             elif not self.uocr_runtime.enqueue(
@@ -5603,6 +5793,7 @@ class Scheduler(
                 return None, running_batch
             # The next chunk runs ahead of the verdict; a failed load aborts both.
             chunked_req.prefix_len = chunked_req.kv.kv_committed_len
+        prev_no_token = self.prefill_admission_no_token
         self.prefill_admission_no_token = False
         # Check if the grammar is ready in the grammar queue
         if self.grammar_manager.has_waiting_grammars():
@@ -5632,6 +5823,22 @@ class Scheduler(
                 ),
             )
         )
+
+        if (
+            self.enable_unified_cache_external_linker
+            and self.tree_cache.linker is not None
+            and self.tree_cache.linker.load_mode == "prefetch"
+        ):
+            running_bs = len(running_batch.reqs)
+            self._trigger_deferred_external_prefetches(
+                self.get_num_allocatable_reqs(
+                    running_bs,
+                    running_batch=running_batch,
+                    num_held_rows=waiting_held_rows,
+                ),
+                no_token=prev_no_token,
+                running_bs=running_bs,
+            )
 
         if TEST_RETRACT and len(running_batch.reqs) > TEST_RETRACT_NO_PREFILL_BS:
             # If we are testing retraction and the running batch size exceeds
@@ -5683,7 +5890,7 @@ class Scheduler(
         with self.tree_cache.prefill_scan(
             adder.memory_budget, num_candidates=len(self.waiting_queue)
         ) as scan:
-            self._scan_waiting_queue(
+            retry_external_prefetches = self._scan_waiting_queue(
                 adder=adder,
                 running_batch=running_batch,
                 scan=scan,
@@ -5691,10 +5898,13 @@ class Scheduler(
                 running_loras=running_loras,
             )
 
+        self._sync_prefill_admission_no_token(running_batch)
+
         return self._finish_prefill_batch(
             adder=adder,
             running_batch=running_batch,
             resumed_req=resumed_req,
+            retry_external_prefetches=retry_external_prefetches,
         )
 
     def _prepare_prefill_admission(
@@ -5831,7 +6041,7 @@ class Scheduler(
         scan: PrefillScan,
         waiting_held_rows: int,
         running_loras: Optional[set[Optional[str]]],
-    ) -> None:
+    ) -> List[Req]:
         """Admit compatible waiting requests and abort permanently unschedulable ones."""
         if (
             adder.chunked_req_waits
@@ -5842,6 +6052,10 @@ class Scheduler(
             self.prefill_admission_no_token = True
         # Requests no memory will ever come back for; aborted after the loop.
         unschedulable: List[Req] = []
+        # Eviction-exposed requests owed a re-prefetch. Retrying mid-loop would
+        # allocate (and evict) HBM out from under rows already admitted here,
+        # so the dispatch waits until admission memory is secured.
+        retry_external_prefetches: List[Req] = []
         # Get requests from the waiting queue to a new prefill batch
         bounded_active = self.schedule_planner.bounded_lpm_active
         candidates = (
@@ -5883,17 +6097,70 @@ class Scheduler(
                     break
 
             if (
+                self.enable_unified_cache_external_linker
+                and req.external_prefetch_pending
+            ):
+                if req.external_prefetch_min_hbm_tokens > 0:
+                    # A re-armed request waits across ticks for HBM; keep the
+                    # congestion flag up so arrivals do not bypass the gate.
+                    self.prefill_admission_no_token = True
+                # Wait one tick for the lookahead window to start its
+                # prefetch rather than admitting it un-prefetched.
+                break
+            if (
                 self.enable_hicache_storage
                 or self.enable_lmcache
                 or self.enable_unified_cache_external_linker
-            ) and not self._prefetch_ready(req):
-                if bounded_active:
-                    self.schedule_planner.mark_admission_skipped(req)
-                continue
+            ):
+                if not self._prefetch_ready(req):
+                    if bounded_active:
+                        self.schedule_planner.mark_admission_skipped(req)
+                    continue
+                if (
+                    self.enable_unified_cache_external_linker
+                    and self.tree_cache.linker is not None
+                ):
+                    rejected_tokens = self.tree_cache.pop_prefetch_rejected_tokens(
+                        req.cache_request_handle
+                    )
+                    if (
+                        rejected_tokens > 0
+                        and self.tree_cache.linker.load_mode == "prefetch"
+                        and self._external_prefetch_lookahead() > 0
+                        and req.storage_prefetch_retry_attempts < 4
+                        and rejected_tokens < self.max_total_num_tokens
+                    ):
+                        # The last prefetch was rejected because HBM could not fit
+                        # it even after eviction. Re-arm it behind the lookahead
+                        # gate, which waits for the room instead of evicting the
+                        # running batch's resident KV out from under it.
+                        req.storage_prefetch_retry_attempts += 1
+                        req.external_prefetch_pending = True
+                        req.external_prefetch_min_hbm_tokens = rejected_tokens
+                        self.prefill_admission_no_token = True
+                        if bounded_active:
+                            self.schedule_planner.mark_admission_skipped(req)
+                        break
 
             with scan.match(req) as scope:
                 if adder.should_defer(req):
                     break
+                if (
+                    self.enable_unified_cache_external_linker
+                    and self.tree_cache.linker is not None
+                    and self.tree_cache.linker.load_mode == "prefetch"
+                    and req.storage_prefetch_last_match_len is not None
+                    and req.prefix_len < req.storage_prefetch_last_match_len
+                    and req.storage_prefetch_retry_attempts < 2
+                ):
+                    # Queue-time eviction shrank the device match below what the
+                    # prefetch covered; re-prefetch the exposed span once more.
+                    req.storage_prefetch_retry_attempts += 1
+                    req.storage_prefetch_last_match_len = None
+                    retry_external_prefetches.append(req)
+                    if bounded_active:
+                        self.schedule_planner.mark_admission_skipped(req)
+                    continue
                 if self.enable_hicache_storage and not self._prepare_matched_prefetch(
                     req
                 ):
@@ -5937,6 +6204,7 @@ class Scheduler(
                     "nothing that holds memory will free it."
                 ),
             )
+        return retry_external_prefetches
 
     def _compatible_prefill_candidate(
         self,
@@ -5997,6 +6265,8 @@ class Scheduler(
         if loaded_tokens > 0:
             req.storage_hit_length = loaded_tokens
             req.storage_hit_start = loaded_start
+            if self.enable_unified_cache_external_linker and loaded_start is not None:
+                req.storage_prefetch_last_match_len = loaded_start + loaded_tokens
             # Cache-mode host memory is a resident L2 tier. Buffer mode
             # marks the staged span when the buffered hit is surfaced.
             req.host_hit_is_storage = False
@@ -6008,6 +6278,7 @@ class Scheduler(
         running_batch: ScheduleBatch,
         *,
         resumed_req: Optional[Req],
+        retry_external_prefetches: List[Req] = (),
     ) -> Tuple[Optional[ScheduleBatch], ScheduleBatch]:
         # Update waiting queue
         can_run_list: List[Req] = adder.can_run_list
@@ -6020,6 +6291,14 @@ class Scheduler(
             self._maybe_log_schedule_decision(
                 can_run_list=can_run_list, running_batch=running_batch, adder=adder
             )
+            for retry_req in retry_external_prefetches:
+                if (
+                    self.prefill_admission_no_token
+                    and self._external_prefetch_lookahead() > 0
+                ):
+                    retry_req.external_prefetch_pending = True
+                else:
+                    self._prefetch_kvcache(retry_req)
             return None, running_batch
 
         can_run_set = set(can_run_list)
@@ -6039,9 +6318,20 @@ class Scheduler(
             [req for req in admitted if req is not new_chunked_req],
             self.prefill_launched_reqs,
         )
+        preempted_for_prefetch: List[Req] = []
         if adder.preempt_list:
+            defer_requeued = (
+                self.disaggregation_mode == DisaggregationMode.NULL
+                and self.enable_unified_cache_external_linker
+                and self.tree_cache.linker is not None
+                and self.tree_cache.linker.load_mode == "prefetch"
+            )
             for req in adder.preempt_list:
-                self._add_request_to_queue(req)
+                if defer_requeued:
+                    self._add_request_to_queue(req, defer_external_prefetch=True)
+                    preempted_for_prefetch.append(req)
+                else:
+                    self._add_request_to_queue(req)
 
         # After the re-queue, so #left-in-queue is what the next pass sees.
         self._maybe_log_schedule_decision(
@@ -6058,6 +6348,24 @@ class Scheduler(
             running_batch=running_batch,
             batch_chunked_req=batch_chunked_req,
         )
+        # Admission memory is secured; re-prefetching now cannot evict it away.
+        for req in preempted_for_prefetch:
+            if (
+                req.external_prefetch_pending
+                and not self._should_defer_external_prefetch()
+            ):
+                req.external_prefetch_pending = False
+                self._prefetch_kvcache(req)
+        for retry_req in retry_external_prefetches:
+            if (
+                self.prefill_admission_no_token
+                and self._external_prefetch_lookahead() > 0
+            ):
+                # ...unless admission already hit the NO_TOKEN wall: re-arm
+                # behind the HBM gate rather than evicting what was just admitted.
+                retry_req.external_prefetch_pending = True
+            else:
+                self._prefetch_kvcache(retry_req)
         running_batch = self._mix_prefill_with_running(
             new_batch=new_batch,
             running_batch=running_batch,
@@ -7323,7 +7631,11 @@ class Scheduler(
                 or (
                     self.enable_unified_cache_external_linker
                     and self.tree_cache.linker is not None
-                    and self.tree_cache.linker.prefetches
+                    and (
+                        self.tree_cache.linker.prefetches
+                        or self.tree_cache.linker.pending_offloads
+                        or self.tree_cache.linker.has_uncommitted_eviction_offloads()
+                    )
                 )
             ):
                 # Storage, transfer, and deferred-output workers need the GIL
@@ -7371,9 +7683,13 @@ class Scheduler(
         if (
             self.enable_unified_cache_external_linker
             and self.tree_cache.linker is not None
-            and self.tree_cache.linker.pending_offloads
+            and (
+                self.tree_cache.linker.prefetches
+                or self.tree_cache.linker.pending_offloads
+                or self.tree_cache.linker.has_uncommitted_eviction_offloads()
+            )
         ):
-            self.tree_cache.check_hicache_events()
+            self.tree_cache.check_hicache_events(allow_proactive_drain=False)
 
     def _record_scheduler_state_for_paused_engine(self) -> None:
         self.process_paused_linker_io()
@@ -7468,7 +7784,11 @@ class Scheduler(
             ):
                 # An offload pins its nodes until its ack commits.
                 linker = self.tree_cache.linker
-                idle &= not linker.prefetches and not linker.pending_offloads
+                idle &= (
+                    not linker.prefetches
+                    and not linker.pending_offloads
+                    and not linker.has_uncommitted_eviction_offloads()
+                )
 
         return idle
 

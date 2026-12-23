@@ -31,7 +31,7 @@ from abc import ABC, abstractmethod
 from collections import deque
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from itertools import islice
 from typing import TYPE_CHECKING, NamedTuple, Optional
@@ -45,9 +45,11 @@ from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
     DecLockRefParams,
+    EvictParams,
     InsertParams,
     MatchResult,
 )
+from sglang.srt.mem_cache.capacity import shares_memory
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
     PoolName,
@@ -59,8 +61,14 @@ from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.components import (
     ComponentType,
     ExternalLinkerLoadPhase,
+    FullComponent,
     LinkerTransferPhase,
+    MambaComponent,
     TreeComponent,
+)
+from sglang.srt.mem_cache.unified_cache.linker_config import (
+    validate_write_back_headroom_ratio,
+    validate_write_through_threshold,
 )
 from sglang.srt.mem_cache.utils import get_storage_hash_str
 from sglang.srt.session.streaming_session import is_virtual_node
@@ -196,6 +204,11 @@ class TransferReady(NamedTuple):
         if self.forward_done is not None:
             self.forward_done.synchronize()
 
+    def is_done(self) -> bool:
+        if not self.indices_ready.query():
+            return False
+        return self.forward_done is None or self.forward_done.query()
+
     def wait(self, stream: torch.cuda.Stream) -> None:
         stream.wait_event(self.indices_ready)
         if self.forward_done is not None:
@@ -231,6 +244,12 @@ class UnifiedCacheLinker(ABC):
     total_prefetch_reqs = 0
     prefetch_policy = "timeout"
     prefetch_async_lookup = False
+    prefetch_lookahead = 0
+    write_policy = "write_through"
+    write_through_threshold = 1
+    write_back_headroom_ratio = 0.08
+    # True: every offload chain is followed by touch_prefix with its whole prefix.
+    wants_prefix_touch = False
     publishes_inserted_kv = False
     supports_peer_hint = False
     supernode_domain: Optional[str] = None
@@ -261,9 +280,26 @@ class UnifiedCacheLinker(ABC):
             self.layer_done_counter, min(self.pools[PoolName.DRAFT].layer_mapping)
         )
 
+    def publish_generation(self) -> int | None:
+        """Return a monotonic catalog publication generation, if tracked."""
+        return None
+
+    @contextmanager
+    def unpublishing_evicted_keys(self, keys: list[str], max_gen: int | None = None):
+        """Hook wrapping the device free of evicted keys.
+
+        Linkers that publish inserted KV may use it to drop their catalog
+        entries before the free runs, keeping the free off the host-copy path.
+        """
+        yield
+
     def prefetch(self, transfers: list[PoolTransfer]) -> Future[bool] | None:
         """Read all layers; the future completes after all device writes stop."""
         return None
+
+    def prefetch_direct(self, transfers: list[PoolTransfer]) -> Future[bool] | None:
+        """Read all layers directly from storage, bypassing peer fanout."""
+        return self.prefetch(transfers)
 
     def select_prefetch_path(
         self,
@@ -395,6 +431,36 @@ class UnifiedCacheLinker(ABC):
         when known; backends may attribute the stored objects to it.
         """
 
+    def offload_sync(
+        self, transfers: list[PoolTransfer], *, wait_ready: bool = True
+    ) -> bool:
+        """Persist transfers synchronously for an eviction safety net, if supported."""
+        return False
+
+    def offload_async_evict(
+        self, transfers: list[PoolTransfer], *, wait_ready: bool = True
+    ) -> Future[bool] | None:
+        """Asynchronously persist evicted leaves for write_back; return None if unsupported."""
+        return None
+
+    @property
+    def supports_sync_evict_offload(self) -> bool:
+        return type(self).offload_sync is not UnifiedCacheLinker.offload_sync
+
+    @property
+    def supports_async_evict_offload(self) -> bool:
+        return (
+            type(self).offload_async_evict is not UnifiedCacheLinker.offload_async_evict
+        )
+
+    def touch_prefix(self, keys: list[str]) -> None:
+        """Mark the stored pages of a prefix as just used, after its offload.
+
+        ``keys`` are the KV page hashes from the root to the deepest offloaded
+        node, head first. Called only when ``wants_prefix_touch`` is set, so a
+        backend can keep the head of a reused prefix from aging out first.
+        """
+
     @abstractmethod
     def num_completed_offloads(self) -> int:
         """Return the number of completed offloads waiting to be consumed."""
@@ -452,6 +518,11 @@ class _ExternalCachePrefetch:
     discard: bool = False
     # Outcome label when it ends unpublished for a known reason; "failed" otherwise.
     stop_reason: str = ""
+    # Rejected because HBM could not fit the load even after eviction.
+    hbm_alloc_rejected: bool = False
+    # Ensures rejection tokens are published at most once and never after release.
+    rejection_published: bool = False
+    released: bool = False
 
 
 class _PendingOffload(NamedTuple):
@@ -459,6 +530,18 @@ class _PendingOffload(NamedTuple):
     lock_params: DecLockRefParams
     publish_node_ids: list[NodeId]
     queued_at: float
+
+
+class _PendingEvictionOffload(NamedTuple):
+    seq: int
+    futures: list[Future[bool]]
+    evicted_keys: list[str] | None
+    results: list
+    touch_keys: list[str]
+    tokens: int
+    queued_at: float
+    evict_gen: int | None = None
+    metrics_recorded: bool = False
 
 
 class UnifiedCacheLinkerWrapper:
@@ -495,6 +578,7 @@ class UnifiedCacheLinkerWrapper:
                 f"supported: {cache_linker.supported_load_modes}."
             )
         self.prefetch_async_lookup = cache_linker.prefetch_async_lookup
+        self.prefetch_lookahead = cache_linker.prefetch_lookahead
         self.kv_sharded = (
             page_interleave_shard_size(cache.token_to_kv_pool_allocator) > 1
         )
@@ -525,6 +609,10 @@ class UnifiedCacheLinkerWrapper:
         self.inflight_load_index = -1
         # PP loads the backend refused to queue, reported as failed after the forward.
         self.rejected_pp_loads: set[str] = set()
+        # Insert-time readiness of writes that may later be evicted under write_back.
+        self._write_back_inflight_ready: deque[tuple[frozenset[str], TransferReady]] = (
+            deque()
+        )
         # Offloads in flight, each holding a lock on its node until it lands.
         self.pending_offloads: list[_PendingOffload] = []
         # PP: ACKs popped from the backend but not yet committed, oldest first.
@@ -536,15 +624,148 @@ class UnifiedCacheLinkerWrapper:
         ] = deque()
         # Page-aligned radix-key prefix excluded from offload during an insert.
         self.offload_skip_prefix_len = 0
+        # KV page hashes delegated to another writer (e.g. PD prefill) on a
+        # straddling write_back node, so later eviction does not re-upload them.
+        self._write_back_skip_keys: set[str] = set()
         self.pp_boundary_miss_count = 0
         self._ingress_match_capture: Optional[list[_PreparedIngressMatch]] = None
 
         cache.tree_core.enable_external_cache_linker = True
         self.saved_write_through_threshold = cache.write_through_threshold
-        cache.write_through_threshold = 1
+        self.write_policy = cache_linker.write_policy
+        if self.write_policy not in ("write_through", "write_back"):
+            raise ValueError(
+                "Linker write_policy must be 'write_through' or 'write_back', "
+                f"got {self.write_policy!r}"
+            )
+        self.is_write_back = self.write_policy == "write_back"
+        if self.is_write_back and not cache_linker.supports_sync_evict_offload:
+            raise ValueError(
+                f"Linker backend {type(cache_linker).__name__} does not support "
+                "write_policy='write_back' (missing synchronous eviction offload)."
+            )
+        self.write_back_headroom_ratio = validate_write_back_headroom_ratio(
+            cache_linker.write_back_headroom_ratio
+        )
+        write_through_threshold = validate_write_through_threshold(
+            cache_linker.write_through_threshold
+        )
+        self.pending_eviction_offloads: deque[_PendingEvictionOffload] = deque()
+        self._next_evict_offload_seq = 0
+        self._local_finalized_evict_seq = 0
+        self._committed_evict_offload_seq = 0
+        if self.is_write_back:
+            # Effectively infinite sentinel to suppress insert-time write-through
+            # while still fitting comfortably in Rust TreeCore's i64 threshold.
+            if write_through_threshold != 1:
+                logger.info(
+                    "Ignoring write_through_threshold=%d under write_policy='write_back'",
+                    write_through_threshold,
+                )
+            cache.write_through_threshold = 1 << 30
+        else:
+            cache.write_through_threshold = write_through_threshold
+        logger.info(
+            "UnifiedCacheLinkerWrapper initialized: load_mode=%s "
+            "write_through_threshold=%d policy=%s%s",
+            self.load_mode,
+            cache.write_through_threshold,
+            self.write_policy,
+            (
+                f" write_back_headroom_ratio={self.write_back_headroom_ratio}"
+                if self.is_write_back
+                else ""
+            ),
+        )
         self.metrics = cache.metrics_collector
         if self.metrics is not None:
             self.metrics.init_linker_metrics()
+
+    def _tracks_write_back_ready(self) -> bool:
+        has_device_events = (
+            device_module is not torch.cpu and device_module.is_available()
+        )
+        return self.is_write_back and (
+            has_device_events
+            or type(self.cache_linker).record_transfer_ready
+            is not UnifiedCacheLinker.record_transfer_ready
+        )
+
+    def _prune_write_back_ready(self) -> None:
+        while self._write_back_inflight_ready:
+            if not self._write_back_inflight_ready[0][1].is_done():
+                return
+            self._write_back_inflight_ready.popleft()
+
+    def note_write_back_insert(
+        self, node_id: Optional[NodeId], prev_prefix_len: int = 0
+    ) -> None:
+        if not self.is_write_back or node_id is None:
+            return
+        self._prune_write_back_ready()
+        tree = self.cache.tree_core
+        path_infos = tree.collect_path_info([node_id])[0]
+        page = self.cache.page_size
+        if self.offload_skip_prefix_len or self._write_back_skip_keys:
+            for info in path_infos:
+                hashes = tree.get_hash_values(info.node_id)
+                path_start = info.path_end - len(hashes) * page
+                if self.offload_skip_prefix_len > path_start:
+                    if info.path_end <= self.offload_skip_prefix_len:
+                        tree.mark_external_cache_stored_path(
+                            info.node_id, info.parent_id
+                        )
+                    else:
+                        drop = min(
+                            len(hashes),
+                            (self.offload_skip_prefix_len - path_start) // page,
+                        )
+                        self._write_back_skip_keys.update(hashes[:drop])
+                        if (
+                            self._write_back_skip_keys
+                            and info.path_end > prev_prefix_len
+                        ):
+                            for key in hashes[drop:]:
+                                self._write_back_skip_keys.discard(key)
+                elif self._write_back_skip_keys and info.path_end > prev_prefix_len:
+                    for key in hashes:
+                        self._write_back_skip_keys.discard(key)
+        if not self._tracks_write_back_ready():
+            return
+        keys = []
+        for info in path_infos:
+            if info.path_end > prev_prefix_len:
+                keys.extend(tree.get_hash_values(info.node_id))
+        if not keys:
+            return
+        ready = self.cache_linker.record_transfer_ready()
+        if not ready.is_done():
+            self._write_back_inflight_ready.append((frozenset(keys), ready))
+
+    def _sync_write_back_ready(self, kv_keys: Sequence[str]) -> bool:
+        # Synchronize insert-time KV write completion for any hot evicted pages.
+        # Returning False tells backends with CPU-side metadata they do not need
+        # an extra insert fence; CUDA-indexed backends still record an eviction
+        # read fence over device_indices.
+        self._prune_write_back_ready()
+        if not self._tracks_write_back_ready():
+            return True
+        if kv_keys and self._write_back_inflight_ready:
+            key_set = set(kv_keys)
+            for entry_keys, ready in list(self._write_back_inflight_ready):
+                if not entry_keys.isdisjoint(key_set):
+                    ready.synchronize()
+            self._prune_write_back_ready()
+        return False
+
+    @contextmanager
+    def unpublishing_evicted_keys(self, keys: list[str], max_gen: int | None = None):
+        if max_gen is None:
+            with self.cache_linker.unpublishing_evicted_keys(keys):
+                yield
+        else:
+            with self.cache_linker.unpublishing_evicted_keys(keys, max_gen=max_gen):
+                yield
 
     @property
     def layer_done_counter(self) -> object:
@@ -884,14 +1105,68 @@ class UnifiedCacheLinkerWrapper:
                 if state.wait_started is None:
                     state.wait_started = now
                 return False
-        # Consume any fully completed read before stopping. Running reads keep
-        # their private slots until every rank has stopped writing to them.
-        self.check_prefetch_events()
+        # Consume any fully completed read before stopping without launching
+        # new LOAD allocations for unrelated requests mid-admission.
+        self.check_prefetch_events(promote_lookups=False)
         state = self.prefetches.get(request)
         if state is not None and not state.stop_reason:
             state.stop_reason = "stopped"
         self._cancel_prefetch(request)
         return True
+
+    def advance_active_prefetch_timeouts(self) -> None:
+        if self.cache.prefetch_stop_policy != "timeout":
+            return
+        active = [
+            (req, state) for req, state in self.prefetches.items() if not state.discard
+        ]
+        if not active:
+            return
+        now = time.perf_counter()
+        expired = torch.tensor(
+            [
+                int(
+                    state.wait_started is not None
+                    and now - state.wait_started > state.timeout_s
+                )
+                for _, state in active
+            ],
+            dtype=torch.int,
+        )
+        self.cache._all_reduce_attn_groups(expired, torch.distributed.ReduceOp.MAX)
+        expired_reqs: list[CacheRequestHandle] = []
+        for (req, state), exp in zip(active, expired.tolist(), strict=True):
+            if exp:
+                expired_reqs.append(req)
+            elif state.wait_started is None:
+                state.wait_started = now
+        if expired_reqs:
+            self.check_prefetch_events(promote_lookups=False)
+            for req in expired_reqs:
+                state = self.prefetches.get(req)
+                if state is not None and not state.stop_reason:
+                    state.stop_reason = "stopped"
+                self._cancel_prefetch(req)
+
+    def stop_displaced_active_prefetches(
+        self, keep_handles: set[CacheRequestHandle]
+    ) -> None:
+        if self.cache.prefetch_stop_policy != "best_effort":
+            return
+        displaced = [
+            req
+            for req, state in self.prefetches.items()
+            if not state.discard and req not in keep_handles
+        ]
+        if not displaced:
+            return
+        self.check_prefetch_events(promote_lookups=False)
+        for req in displaced:
+            state = self.prefetches.get(req)
+            if state is not None and not state.discard:
+                if not state.stop_reason:
+                    state.stop_reason = "stopped"
+                self._cancel_prefetch(req)
 
     def _cancel_prefetch(self, request: CacheRequestHandle, reason: str = "") -> None:
         state = self.prefetches.get(request)
@@ -944,6 +1219,14 @@ class UnifiedCacheLinkerWrapper:
             if transfer.name == pool and transfer.device_indices is not None
         )
 
+    def active_prefetch_count(self) -> int:
+        """Prefetches still eligible to publish (excludes discarded writes)."""
+        return sum(1 for state in self.prefetches.values() if not state.discard)
+
+    def prefetch_kv_tokens(self) -> int:
+        """KV tokens in flight across all live prefetches."""
+        return self.prefetch_size(PoolName.KV)
+
     @staticmethod
     def _load_progress(state: _ExternalCachePrefetch) -> tuple[int, int]:
         future = state.load_future
@@ -964,13 +1247,14 @@ class UnifiedCacheLinkerWrapper:
             completed += 1
         return completed
 
-    def check_prefetch_events(self) -> None:
+    def check_prefetch_events(self, *, promote_lookups: bool = True) -> None:
         has_publications = bool(self.pending_publications)
         lookup_pending = []
         load_pending = []
         for request, state in self.prefetches.items():
             if self.prefetch_async_lookup and state.lookup_future is not None:
-                lookup_pending.append((request, state))
+                if promote_lookups:
+                    lookup_pending.append((request, state))
             else:
                 load_pending.append((request, state))
         if not has_publications and not lookup_pending and not load_pending:
@@ -1077,6 +1361,118 @@ class UnifiedCacheLinkerWrapper:
             return 0, None
         return pages, submit
 
+    def _prefetch_pre_evict_consensus(
+        self, can_load: bool, pages: int
+    ) -> tuple[bool, bool]:
+        full_comp = next(
+            (c for c in self._components if isinstance(c, FullComponent)),
+            None,
+        )
+        mamba_comp = next(
+            (c for c in self._components if isinstance(c, MambaComponent)),
+            None,
+        )
+        allocator = self.cache.token_to_kv_pool_allocator
+        use_uniform_evict = (
+            allocator is not None
+            and not shares_memory(allocator)
+            and (full_comp is not None or mamba_comp is not None)
+        )
+        if not use_uniform_evict:
+            gate = torch.tensor([int(can_load)], dtype=torch.int)
+            self.cache._all_reduce_attn_groups(gate, torch.distributed.ReduceOp.MIN)
+            return bool(gate[0].item()), True
+
+        num_tokens = pages * self.cache.page_size
+        full_storage_sub = (
+            full_comp.storage_and_sub_pool() if full_comp is not None else None
+        )
+        prev_evictable: Optional[tuple[int, int]] = None
+        while True:
+            if full_storage_sub is not None:
+                storage, sub_pool = full_storage_sub
+                full_fit = bool(storage.units_fit(sub_pool, num_tokens))
+                full_avail = int(storage.available_units(sub_pool))
+                full_evictable = int(self.cache.evictable_size())
+                full_can_fit = full_fit or (full_avail + full_evictable >= num_tokens)
+            else:
+                full_fit = True
+                full_avail = num_tokens
+                full_evictable = 0
+                full_can_fit = True
+
+            if mamba_comp is not None:
+                mamba_avail = int(allocator.state_slots.available_size())
+                mamba_fit = mamba_avail >= 1
+                mamba_evictable = int(
+                    self.cache.mamba_evictable_size(include_pinned=False)
+                )
+                mamba_can_fit = mamba_fit or (mamba_avail + mamba_evictable >= 1)
+            else:
+                mamba_fit = True
+                mamba_avail = 1
+                mamba_evictable = 0
+                mamba_can_fit = True
+
+            pending_evict_count = len(self.pending_eviction_offloads)
+            gate = torch.tensor(
+                [
+                    int(can_load),
+                    int(full_can_fit and mamba_can_fit),
+                    int(full_fit),
+                    int(mamba_fit),
+                    full_avail,
+                    full_evictable,
+                    mamba_evictable,
+                    -pending_evict_count,
+                ],
+                dtype=torch.int64,
+            )
+            self.cache._all_reduce_attn_groups(gate, torch.distributed.ReduceOp.MIN)
+            (
+                all_can_load,
+                all_can_fit,
+                all_full_fit,
+                all_mamba_fit,
+                min_full_avail,
+                min_full_evictable,
+                min_mamba_evictable,
+                neg_max_pending_evict,
+            ) = (int(x) for x in gate.tolist())
+            if not all_can_load:
+                return False, True
+            if all_full_fit and all_mamba_fit:
+                return True, True
+            if -neg_max_pending_evict > 0:
+                if self.pending_eviction_offloads:
+                    self.drain_eviction_offloads_for_tokens(1)
+                continue
+            if not all_can_fit:
+                return True, False
+            full_shortfall = (
+                max(self.cache.page_size, num_tokens - min_full_avail)
+                if not all_full_fit
+                else 0
+            )
+            mamba_shortfall = 1 if not all_mamba_fit else 0
+            if (full_shortfall > 0 and min_full_evictable <= 0) or (
+                mamba_shortfall > 0 and min_mamba_evictable <= 0
+            ):
+                return True, False
+            cur_evictable = (min_full_evictable, min_mamba_evictable)
+            if prev_evictable is not None and not (
+                (full_shortfall > 0 and cur_evictable[0] < prev_evictable[0])
+                or (mamba_shortfall > 0 and cur_evictable[1] < prev_evictable[1])
+            ):
+                return True, False
+            prev_evictable = cur_evictable
+            self.cache.evict(
+                EvictParams(
+                    num_tokens=full_shortfall,
+                    mamba_num=mamba_shortfall,
+                )
+            )
+
     def _start_prefetch_load(
         self,
         request: CacheRequestHandle,
@@ -1088,6 +1484,7 @@ class UnifiedCacheLinkerWrapper:
         submit_fn = self.cache_linker.prefetch if submit is None else submit
         end = state.device_hit_len + pages * self.cache.page_size
         state.key = state.key[:end]
+        can_load = False
         try:
             can_load = submit is not None or self._lease_agreed_prefix(
                 rid=request.rid,
@@ -1095,33 +1492,71 @@ class UnifiedCacheLinkerWrapper:
                 restorable=restorable,
                 pages=pages,
             )
-            if can_load:
+        except Exception:
+            logger.warning("External linker prefetch submission failed", exc_info=True)
+            if self.metrics is not None:
+                self.metrics.increment_linker_failures("load")
+        all_can_load, all_can_fit = self._prefetch_pre_evict_consensus(can_load, pages)
+        alloc_ok = all_can_fit
+        if all_can_load and alloc_ok:
+            try:
                 for component in self._components:
                     transfer = component.build_external_linker_transfer(
                         LinkerTransferPhase.LOAD, None, state.hashes[:pages]
                     )
                     if transfer is None:
+                        alloc_ok = False
                         break
                     state.component_transfers.append((component, transfer))
-                if len(state.component_transfers) == len(self._components):
-                    state.load_future = submit_fn(
-                        [transfer for _, transfer in state.component_transfers]
-                    )
-        except Exception:
-            logger.warning("External linker prefetch submission failed", exc_info=True)
-            if self.metrics is not None:
-                self.metrics.increment_linker_failures("load")
+            except Exception:
+                alloc_ok = False
+                logger.warning(
+                    "External linker prefetch allocation failed", exc_info=True
+                )
+                if self.metrics is not None:
+                    self.metrics.increment_linker_failures("load")
+        # Always run allocation consensus unconditionally across TP ranks so a
+        # rank-local lease failure or transfer-build exception cannot skew collectives.
+        alloc_ready = (
+            all_can_load
+            and alloc_ok
+            and len(state.component_transfers) == len(self._components)
+        )
+        alloc_t = torch.tensor([alloc_ready, alloc_ok], dtype=torch.int)
+        self.cache._all_reduce_attn_groups(alloc_t, torch.distributed.ReduceOp.MIN)
+        all_alloc_ready, all_alloc_ok = alloc_t.tolist()
+        if all_alloc_ready:
+            try:
+                state.load_future = submit_fn(
+                    [transfer for _, transfer in state.component_transfers]
+                )
+            except Exception:
+                logger.warning(
+                    "External linker prefetch submission failed", exc_info=True
+                )
+                if self.metrics is not None:
+                    self.metrics.increment_linker_failures("load")
         accepted = torch.tensor(
             [
                 state.load_future is not None,
                 state.load_future is None or state.load_future.done(),
+                all_alloc_ok,
             ],
             dtype=torch.int,
         )
         self.cache._all_reduce_attn_groups(accepted, torch.distributed.ReduceOp.MIN)
-        all_accepted, all_done = accepted.tolist()
+        all_accepted, all_done, all_alloc_ok = accepted.tolist()
         if not all_accepted:
             state.stop_reason = "rejected"
+            state.hbm_alloc_rejected = not all_alloc_ok
+            # Publish the HBM rejection outcome immediately once consensus is
+            # reached so scheduler admission sees it even while another rank's
+            # in-flight load is still draining, and a late release cannot leak.
+            if state.hbm_alloc_rejected and not state.released:
+                needed = max(0, end - state.device_hit_len)
+                if needed > 0:
+                    self.cache.prefetch_rejected_tokens_by_reqid[request] = needed
+                state.rejection_published = True
             self._cancel_prefetch(request)
             if all_done:
                 self._finish_prefetch(request, publish=False)
@@ -1142,6 +1577,15 @@ class UnifiedCacheLinkerWrapper:
             self.metrics.increment_linker_prefetch_requests(outcome)
         try:
             if not publish:
+                if (
+                    state.hbm_alloc_rejected
+                    and not state.rejection_published
+                    and not state.released
+                ):
+                    needed = max(0, end - state.device_hit_len)
+                    if needed > 0:
+                        self.cache.prefetch_rejected_tokens_by_reqid[request] = needed
+                    state.rejection_published = True
                 self._update_load(
                     ExternalLinkerLoadPhase.ABORT, None, state.component_transfers, end
                 )
@@ -1507,32 +1951,456 @@ class UnifiedCacheLinkerWrapper:
             )
         return transfers
 
+    def _prepare_offload_transfers(
+        self, node_id: NodeId, *, apply_skip_prefix: bool = True
+    ) -> Optional[list[PoolTransfer]]:
+        transfers = self.cache.tree_core.build_external_linker_offload_transfers(
+            node_id
+        )
+        if transfers is None:
+            return None
+        if self.kv_sharded:
+            start_owner = self.cache.tree_core.rotation_phase_of(node_id)
+            transfers = [
+                (replace(t, start_owner=start_owner) if t.name == PoolName.KV else t)
+                for t in transfers
+            ]
+        if self._skipped_windows:
+            skipped = {window.pool_name for window in self._skipped_windows}
+            transfers = [t for t in transfers if t.name not in skipped]
+        if apply_skip_prefix and self.offload_skip_prefix_len:
+            transfers = self._drop_offload_skip_prefix(node_id, transfers)
+        return transfers
+
     def offload_nodes(self, node_ids: Sequence[NodeId]) -> None:
         """Persist a write-through chain, skipping nodes already in the store."""
         for node_id in node_ids:
-            transfers = self.cache.tree_core.build_external_linker_offload_transfers(
-                node_id
-            )
+            transfers = self._prepare_offload_transfers(node_id)
             if transfers is None:
                 continue
-            if self.kv_sharded:
-                start_owner = self.cache.tree_core.rotation_phase_of(node_id)
-                transfers = [
-                    (
-                        replace(t, start_owner=start_owner)
-                        if t.name == PoolName.KV
-                        else t
-                    )
-                    for t in transfers
-                ]
-            if self._skipped_windows:
-                skipped = {window.pool_name for window in self._skipped_windows}
-                transfers = [t for t in transfers if t.name not in skipped]
-            if self.offload_skip_prefix_len:
-                transfers = self._drop_offload_skip_prefix(node_id, transfers)
-                if transfers is None:
-                    continue
             self._offload_node(node_id, transfers)
+        if self.cache_linker.wants_prefix_touch and node_ids:
+            # Write-through chains list ancestors first, so the last node is the deepest.
+            tree = self.cache.tree_core
+            try:
+                self.cache_linker.touch_prefix(
+                    tree.get_prefix_hash_values(node_ids[-1])
+                    + tree.get_hash_values(node_ids[-1])
+                )
+            except Exception:
+                logger.warning("External linker touch_prefix failed", exc_info=True)
+
+    def discard_write_back_skip_keys(self, keys: Sequence[str] | None) -> None:
+        if keys and self._write_back_skip_keys:
+            self._write_back_skip_keys.difference_update(keys)
+
+    def _drop_write_back_skip_keys(
+        self, transfers: list[PoolTransfer]
+    ) -> Optional[list[PoolTransfer]]:
+        page = self.cache.page_size
+        kept = []
+        for transfer in transfers:
+            keys = transfer.keys or []
+            drop = 0
+            while drop < len(keys) and keys[drop] in self._write_back_skip_keys:
+                drop += 1
+            if drop == len(keys):
+                if transfer.name == PoolName.KV:
+                    return None
+                continue
+            if drop:
+                transfer = replace(
+                    transfer,
+                    keys=keys[drop:],
+                    device_indices=(
+                        None
+                        if transfer.device_indices is None
+                        else transfer.device_indices[drop * page :]
+                    ),
+                    start_owner=(
+                        None
+                        if transfer.start_owner is None
+                        else transfer.start_owner + drop
+                    ),
+                )
+            kept.append(transfer)
+        return kept
+
+    def prepare_write_back_eviction(
+        self, node_id: NodeId
+    ) -> Optional[tuple[list[PoolTransfer], list[str]]]:
+        transfers = self._prepare_offload_transfers(node_id, apply_skip_prefix=False)
+        if transfers is None:
+            return None
+        if self._write_back_skip_keys:
+            transfers = self._drop_write_back_skip_keys(transfers)
+            if transfers is None:
+                return None
+        if self.cache_linker.wants_prefix_touch:
+            tree = self.cache.tree_core
+            touch_keys = list(tree.get_prefix_hash_values(node_id)) + list(
+                tree.get_hash_values(node_id)
+            )
+        else:
+            touch_keys = []
+        return transfers, touch_keys
+
+    def _merge_write_back_groups(self, prepared):
+        def pure_kv(transfers):
+            return (
+                len(transfers) == 1
+                and transfers[0].name == PoolName.KV
+                and transfers[0].start_owner is None
+            )
+
+        groups = []
+        mergeable = []
+
+        def flush_mergeable():
+            if not mergeable:
+                return
+            first = mergeable[0]
+            device_indices = (
+                None
+                if any(transfer.device_indices is None for transfer in mergeable)
+                else torch.cat([transfer.device_indices for transfer in mergeable])
+            )
+            groups.append(
+                [
+                    PoolTransfer(
+                        name=PoolName.KV,
+                        device_indices=device_indices,
+                        keys=[
+                            key for transfer in mergeable for key in transfer.keys or []
+                        ],
+                        hit_policy=first.hit_policy,
+                    )
+                ]
+            )
+            mergeable.clear()
+
+        for transfers, _ in prepared:
+            if pure_kv(transfers) and (
+                not mergeable or transfers[0].hit_policy == mergeable[0].hit_policy
+            ):
+                mergeable.append(transfers[0])
+                continue
+            flush_mergeable()
+            if pure_kv(transfers):
+                mergeable.append(transfers[0])
+            else:
+                groups.append(list(transfers))
+        flush_mergeable()
+        return groups
+
+    def _record_evict_offload_group(
+        self, group: Sequence[PoolTransfer], ok: bool
+    ) -> None:
+        if self.metrics is None:
+            return
+        kv = next((t for t in group if t.name == PoolName.KV), None)
+        self.metrics.increment_linker_offload_tokens(
+            len(kv.keys) * self.cache.page_size if kv is not None else 0
+        )
+        if not ok:
+            self.metrics.increment_linker_failures("offload")
+
+    def _apply_eviction_results(
+        self,
+        results: Sequence,
+        evicted_keys: list[str] | None,
+        max_gen: int | None = None,
+    ) -> None:
+        cm = (
+            self.unpublishing_evicted_keys(evicted_keys, max_gen=max_gen)
+            if evicted_keys is not None
+            else nullcontext()
+        )
+        with cm:
+            for result in results:
+                self.cache._apply_eviction_result(result)
+
+    def offload_sync_batch(
+        self, prepared: Sequence[tuple[list[PoolTransfer], list[str]]]
+    ) -> bool:
+        if not prepared:
+            return True
+        all_kv_keys = [
+            key
+            for transfers, _ in prepared
+            for transfer in transfers
+            if transfer.name == PoolName.KV
+            for key in transfer.keys or []
+        ]
+        wait_ready = self._sync_write_back_ready(all_kv_keys)
+        groups = self._merge_write_back_groups(prepared)
+
+        all_ok = True
+        for group in groups:
+            if not group:
+                continue
+            try:
+                ok = bool(self.cache_linker.offload_sync(group, wait_ready=wait_ready))
+            except Exception:
+                logger.warning(
+                    "Synchronous eviction write-back failed for group", exc_info=True
+                )
+                ok = False
+            all_ok &= ok
+            self._record_evict_offload_group(group, ok)
+        if all_ok and self.cache_linker.wants_prefix_touch:
+            touch_keys = list(
+                dict.fromkeys(key for _, keys in prepared for key in keys)
+            )
+            if touch_keys:
+                try:
+                    self.cache_linker.touch_prefix(touch_keys)
+                except Exception:
+                    logger.warning("External linker touch_prefix failed", exc_info=True)
+        return all_ok
+
+    def supports_async_evict_write_back(self) -> bool:
+        return (
+            self.is_write_back
+            and self.write_back_headroom_ratio > 0.0
+            and self.cache_linker.supports_async_evict_offload
+        )
+
+    def has_uncommitted_eviction_offloads(self) -> bool:
+        return (
+            bool(self.pending_eviction_offloads)
+            or self._committed_evict_offload_seq < self._next_evict_offload_seq
+        )
+
+    def submit_async_write_back_evictions(self, batch, tokens: int) -> bool:
+        """Queue eviction write-back copies and defer their slot frees until consensus."""
+        prepared = [item for item, _, _ in batch if item is not None]
+        evicted_keys = None
+        for _, keys, _ in batch:
+            if keys is not None:
+                if evicted_keys is None:
+                    evicted_keys = []
+                evicted_keys.extend(keys)
+        results = [r for _, _, r in batch]
+        touch_keys = list(dict.fromkeys(k for _, keys in prepared for k in keys))
+        if not prepared:
+            if results or evicted_keys is not None:
+                self._apply_eviction_results(results, evicted_keys)
+            done_future: Future[bool] = Future()
+            done_future.set_result(True)
+            self._next_evict_offload_seq += 1
+            self.pending_eviction_offloads.append(
+                _PendingEvictionOffload(
+                    seq=self._next_evict_offload_seq,
+                    futures=[done_future],
+                    evicted_keys=None,
+                    results=[],
+                    touch_keys=[],
+                    tokens=0,
+                    queued_at=time.perf_counter(),
+                    evict_gen=0,
+                    metrics_recorded=True,
+                )
+            )
+            return True
+
+        evict_gen: int | None = None
+        try:
+            evict_gen = self.cache_linker.publish_generation()
+            all_kv_keys = [
+                key
+                for transfers, _ in prepared
+                for transfer in transfers
+                if transfer.name == PoolName.KV
+                for key in transfer.keys or []
+            ]
+            wait_ready = self._sync_write_back_ready(all_kv_keys)
+            groups = self._merge_write_back_groups(prepared)
+        except BaseException:
+            logger.exception("Async eviction write-back prepare failed")
+            self._apply_eviction_results(results, evicted_keys, max_gen=evict_gen)
+            done_future = Future()
+            done_future.set_result(False)
+            self._next_evict_offload_seq += 1
+            self.pending_eviction_offloads.append(
+                _PendingEvictionOffload(
+                    seq=self._next_evict_offload_seq,
+                    futures=[done_future],
+                    evicted_keys=None,
+                    results=[],
+                    touch_keys=[],
+                    tokens=0,
+                    queued_at=time.perf_counter(),
+                    evict_gen=0,
+                    metrics_recorded=True,
+                )
+            )
+            if self.metrics is not None:
+                self.metrics.increment_linker_failures("offload")
+            return False
+        futures = []
+        fallback_at = None
+        for index, group in enumerate(groups):
+            try:
+                fut = self.cache_linker.offload_async_evict(
+                    group, wait_ready=wait_ready
+                )
+            except BaseException:
+                logger.exception("Async eviction write-back submit failed")
+                fut = None
+            if fut is None:
+                fallback_at = index
+                break
+            futures.append((group, fut))
+
+        if fallback_at is not None:
+            all_ok = True
+            for group, fut in futures:
+                try:
+                    ok = bool(fut.result())
+                except BaseException:
+                    logger.exception("Async eviction write-back failed")
+                    ok = False
+                all_ok &= ok
+                self._record_evict_offload_group(group, ok)
+            for group in groups[fallback_at:]:
+                try:
+                    ok = bool(
+                        self.cache_linker.offload_sync(group, wait_ready=wait_ready)
+                    )
+                except BaseException:
+                    logger.exception("Synchronous eviction write-back fallback failed")
+                    ok = False
+                all_ok &= ok
+                self._record_evict_offload_group(group, ok)
+            # Keep fallback batches aligned on sequence and consensus commit so
+            # a single rank's fallback never diverges seq/queue/free timing.
+            done_future: Future[bool] = Future()
+            done_future.set_result(all_ok)
+            self._next_evict_offload_seq += 1
+            self.pending_eviction_offloads.append(
+                _PendingEvictionOffload(
+                    seq=self._next_evict_offload_seq,
+                    futures=[done_future],
+                    evicted_keys=evicted_keys,
+                    results=results,
+                    touch_keys=touch_keys,
+                    tokens=tokens,
+                    queued_at=time.perf_counter(),
+                    evict_gen=evict_gen,
+                    metrics_recorded=True,
+                )
+            )
+            return False
+
+        self._next_evict_offload_seq += 1
+        futures_only = [fut for _, fut in futures]
+        self.pending_eviction_offloads.append(
+            _PendingEvictionOffload(
+                seq=self._next_evict_offload_seq,
+                futures=futures_only,
+                evicted_keys=evicted_keys,
+                results=results,
+                touch_keys=touch_keys,
+                tokens=tokens,
+                queued_at=time.perf_counter(),
+                evict_gen=evict_gen,
+            )
+        )
+        if self.metrics is not None:
+            offload_tokens = sum(
+                len(kv.keys) * self.cache.page_size
+                for group, _ in futures
+                if (kv := next((t for t in group if t.name == PoolName.KV), None))
+                is not None
+            )
+            self.metrics.increment_linker_offload_tokens(offload_tokens)
+        return True
+
+    def ready_eviction_offload_seq(self) -> int:
+        ready = self._local_finalized_evict_seq
+        for entry in self.pending_eviction_offloads:
+            if not all(f.done() for f in entry.futures):
+                break
+            ready = entry.seq
+        return ready
+
+    def pending_eviction_tokens(self) -> int:
+        return sum(entry.tokens for entry in self.pending_eviction_offloads)
+
+    def pending_eviction_component_size(self, component: ComponentType) -> int:
+        return sum(
+            result.tracker.get(component, 0)
+            for entry in self.pending_eviction_offloads
+            for result in entry.results
+        )
+
+    def _finalize_eviction_offload(self, entry: _PendingEvictionOffload) -> int:
+        all_ok = True
+        for future in entry.futures:
+            try:
+                all_ok &= bool(future.result())
+            except BaseException:
+                logger.exception("Async eviction write-back failed")
+                all_ok = False
+        try:
+            if all_ok and self.cache_linker.wants_prefix_touch and entry.touch_keys:
+                try:
+                    self.cache_linker.touch_prefix(entry.touch_keys)
+                except Exception:
+                    logger.warning("External linker touch_prefix failed", exc_info=True)
+        finally:
+            if entry.results or entry.evicted_keys is not None:
+                self._apply_eviction_results(
+                    entry.results, entry.evicted_keys, max_gen=entry.evict_gen
+                )
+        if self.metrics is not None:
+            if entry.results or not entry.metrics_recorded:
+                self.metrics.observe_linker_offload_duration(
+                    time.perf_counter() - entry.queued_at
+                )
+            if not all_ok and not entry.metrics_recorded:
+                self.metrics.increment_linker_failures("offload")
+        self._local_finalized_evict_seq = max(
+            self._local_finalized_evict_seq, entry.seq
+        )
+        return entry.tokens
+
+    def commit_eviction_offloads_through(self, target_seq: int) -> int:
+        freed = 0
+        while (
+            self.pending_eviction_offloads
+            and self.pending_eviction_offloads[0].seq <= target_seq
+        ):
+            freed += self._finalize_eviction_offload(
+                self.pending_eviction_offloads.popleft()
+            )
+        self._committed_evict_offload_seq = max(
+            self._committed_evict_offload_seq, target_seq
+        )
+        return freed
+
+    def drain_eviction_offloads_for_tokens(self, needed_tokens: int) -> int:
+        freed = 0
+        while self.pending_eviction_offloads and freed < needed_tokens:
+            freed += self._finalize_eviction_offload(
+                self.pending_eviction_offloads.popleft()
+            )
+        return freed
+
+    def drain_all_eviction_offloads(self) -> int:
+        freed = 0
+        while self.pending_eviction_offloads:
+            freed += self._finalize_eviction_offload(
+                self.pending_eviction_offloads.popleft()
+            )
+        return freed
+
+    def offload_sync_node(self, node_id: NodeId) -> bool:
+        item = self.prepare_write_back_eviction(node_id)
+        if item is None:
+            return True
+        return self.offload_sync_batch([item])
 
     @contextmanager
     def skip_offload_prefix(self, length: int):
@@ -1748,10 +2616,17 @@ class UnifiedCacheLinkerWrapper:
     # ---- lifecycle ----
 
     def reset(self) -> None:
+        self.drain_all_eviction_offloads()
         self.cache_linker.reset()
         self._clear_state()
 
     def _clear_state(self) -> None:
+        self.drain_all_eviction_offloads()
+        self._write_back_inflight_ready.clear()
+        self._write_back_skip_keys.clear()
+        self._next_evict_offload_seq = 0
+        self._local_finalized_evict_seq = 0
+        self._committed_evict_offload_seq = 0
         for request, state in list(self.prefetches.items()):
             state.stop_reason = state.stop_reason or "released"
             self._finish_prefetch(request, publish=False)
@@ -1777,6 +2652,10 @@ class UnifiedCacheLinkerWrapper:
     def release_request(self, request: CacheRequestHandle) -> None:
         rid = request.rid
         self.hit_markers.pop(rid, None)
+        self.cache.prefetch_rejected_tokens_by_reqid.pop(request, None)
+        state = self.prefetches.get(request)
+        if state is not None:
+            state.released = True
         self._cancel_prefetch(request, reason="released")
         # A queued load targets slots the request owns and is about to free.
         # A started one is finished by finish_loads before anything is freed.
@@ -1788,6 +2667,7 @@ class UnifiedCacheLinkerWrapper:
             self.private_load_indices.pop(rid, None)
 
     def close(self) -> None:
+        self.drain_all_eviction_offloads()
         self.cache_linker.close()
         self._clear_state()
         self.cache.tree_core.enable_external_cache_linker = False

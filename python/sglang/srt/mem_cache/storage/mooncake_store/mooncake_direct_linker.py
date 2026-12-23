@@ -22,6 +22,7 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolTransfer,
 )
 from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
+    compact_indexer_layout_tag,
     resolve_hybrid_device_pool_group,
 )
 from sglang.srt.mem_cache.unified_cache.linker_mla_dedup import (
@@ -123,6 +124,20 @@ def _storage_sharing(
         )
     }
     return suffixes, offload_pools, tp_shared
+
+
+def _apply_indexer_layout_suffix(
+    pools: dict[PoolName, object],
+    pool_suffixes: dict[PoolName, str],
+    default_suffix: str,
+) -> dict[PoolName, str]:
+    """Tag compact DSA indexer keys so elided and dense layouts do not alias."""
+    indexer = pools.get(PoolName.INDEXER)
+    tag = compact_indexer_layout_tag(indexer) if indexer is not None else None
+    if tag is None:
+        return pool_suffixes
+    base = pool_suffixes.get(PoolName.INDEXER, default_suffix)
+    return {**pool_suffixes, PoolName.INDEXER: f"{base}_{tag}"}
 
 
 def _restorable_prefixes(transfer: PoolTransfer, page_exists: list[bool]) -> list[int]:
@@ -248,6 +263,9 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             dcp_size=get_parallel().attn_dcp_size,
             dcp_rank=get_parallel().attn_dcp_rank,
         )
+        self.storage.pool_suffixes = _apply_indexer_layout_suffix(
+            self.pools, self.storage.pool_suffixes, storage_suffix
+        )
         logger.info(
             "Mooncake direct linker storage topology: "
             "rank_replicated=%s, tp_rank=%d/%d, offload_owner=%s, suffix=%s, "
@@ -313,12 +331,16 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             tuple[list[PoolTransfer], int, list[object], str | None] | None
         ] = Queue()
         self.offload_results: Queue[bool] = Queue()
-        self.stats = {"lookup": 0, "load": 0, "offload": 0}
+        self.stats = {"lookup": 0, "load": 0, "offload": 0, "evict_offload": 0}
+        self._stats_lock = threading.Lock()
         self.total_prefetch_tokens = 0
         self.total_prefetch_busy_us = 0
         self.total_prefetch_reqs = 0
         self.load_io_executor = ThreadPoolExecutor(
             self.load_threads, thread_name_prefix=f"mooncake-load-io-tp{tp_rank}"
+        )
+        self._evict_offload_executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="mooncake-evict-offload"
         )
         self.lookup_thread: threading.Thread | None = None
         if self.load_mode == "prefetch" and self.prefetch_async_lookup:
@@ -1009,6 +1031,99 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 f"transferred={result}, expected={expected}"
             )
 
+    @staticmethod
+    def _completed_future(value: bool) -> Future[bool]:
+        future: Future[bool] = Future()
+        future.set_running_or_notify_cancel()
+        future.set_result(value)
+        return future
+
+    def _prepare_evict_offload(
+        self, transfers: list[PoolTransfer], wait_ready: bool
+    ) -> tuple[bool, list[PoolTransfer], bool]:
+        resolved = self.pool_group.resolve_transfers(transfers, allow_partial=True)
+        if not resolved:
+            return False, [], False
+        expanded = [
+            transfer for transfer in resolved if transfer.name in self.offload_pools
+        ]
+        if not expanded:
+            return True, [], False
+        self.freeze_gc_once()
+        # Even if the caller already synchronized insert-time KV writes
+        # (wait_ready=False), CUDA index tensors still require an event fence so
+        # the worker thread does not read them before prior GPU kernels finish.
+        has_cuda_indices = any(
+            (transfer.host_indices is not None and transfer.host_indices.is_cuda)
+            or (transfer.device_indices is not None and transfer.device_indices.is_cuda)
+            for transfer in expanded
+        )
+        return True, expanded, wait_ready or has_cuda_indices
+
+    def _execute_offload_batch(
+        self,
+        expanded: list[PoolTransfer],
+        extra_info: HiCacheStorageExtraInfo | None = None,
+    ) -> bool:
+        expanded = [transfer for transfer in expanded if transfer.keys]
+        results = self.storage.batch_set_v2(expanded, extra_info) if expanded else {}
+        return all(all(pool_results) for pool_results in results.values())
+
+    def offload_sync(
+        self, transfers: list[PoolTransfer], *, wait_ready: bool = True
+    ) -> bool:
+        try:
+            resolved_ok, expanded, needs_ready = self._prepare_evict_offload(
+                transfers, wait_ready
+            )
+            if not expanded:
+                return resolved_ok
+            if needs_ready:
+                self.record_transfer_ready().synchronize()
+            success = self._execute_offload_batch(expanded)
+            if success:
+                with self._stats_lock:
+                    self.stats["offload"] += 1
+                    self.stats["evict_offload"] += 1
+            return success
+        except Exception:
+            logger.warning(
+                "Mooncake synchronous eviction offload failed", exc_info=True
+            )
+            return False
+
+    @property
+    def supports_async_evict_offload(self) -> bool:
+        return True
+
+    def offload_async_evict(
+        self, transfers: list[PoolTransfer], *, wait_ready: bool = True
+    ) -> Future[bool] | None:
+        resolved_ok, expanded, needs_ready = self._prepare_evict_offload(
+            transfers, wait_ready
+        )
+        if not expanded:
+            return self._completed_future(resolved_ok)
+        ready = self.record_transfer_ready() if needs_ready else None
+
+        def run() -> bool:
+            try:
+                if self.device is not None:
+                    device_module.set_device(self.device)
+                if ready is not None:
+                    ready.synchronize()
+                success = self._execute_offload_batch(expanded)
+                if success:
+                    with self._stats_lock:
+                        self.stats["offload"] += 1
+                        self.stats["evict_offload"] += 1
+                return success
+            except Exception:
+                logger.warning("Mooncake async eviction offload failed", exc_info=True)
+                return False
+
+        return self._evict_offload_executor.submit(run)
+
     def offload(
         self, transfers: list[PoolTransfer], session_id: str | None = None
     ) -> bool:
@@ -1039,14 +1154,12 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                     else None
                 )
                 # A shard rank may own none of the pages; it still ACKs in order.
-                expanded = [transfer for transfer in expanded if transfer.keys]
-                results = (
-                    self.storage.batch_set_v2(expanded, extra_info) if expanded else {}
-                )
-                success = all(all(pool_results) for pool_results in results.values())
+                success = self._execute_offload_batch(expanded, extra_info)
                 if success:
-                    self.stats["offload"] += 1
-                    if self.stats["offload"] == 1:
+                    with self._stats_lock:
+                        self.stats["offload"] += 1
+                        first_offload = self.stats["offload"] == 1
+                    if first_offload:
                         logger.info("Mooncake direct linker offload: tokens=%d", tokens)
                 self.offload_results.put(success)
             except BaseException:
@@ -1067,6 +1180,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self.lookup_queue.join()
         self.load_queue.join()
         self.offload_queue.join()
+        self._evict_offload_executor.submit(lambda: None).result()
         self.broadcast_loads.clear()
         while True:
             try:
@@ -1086,6 +1200,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self.load_thread.join()
         self.offload_thread.join()
         self.load_io_executor.shutdown()
+        self._evict_offload_executor.shutdown()
         logger.info("Mooncake direct linker stats: %s", self.stats)
         self.storage.close()
         if self.mla_broadcaster is not None:

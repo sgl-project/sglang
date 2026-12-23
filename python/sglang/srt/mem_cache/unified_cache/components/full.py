@@ -12,6 +12,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     MatchPrefixParams,
     MatchResult,
 )
+from sglang.srt.mem_cache.capacity import shares_memory
 from sglang.srt.mem_cache.hicache_storage import (
     PoolName,
     PoolTransfer,
@@ -499,6 +500,14 @@ class FullComponent(TreeComponent):
             storage, sub_pool = self.storage_and_sub_pool()
             num_tokens = len(keys) * self.cache.page_size
             if not storage.units_fit(sub_pool, num_tokens):
+                if (
+                    not shares_memory(self.cache.token_to_kv_pool_allocator)
+                    and storage.available_units(sub_pool) + self.cache.evictable_size()
+                    < num_tokens
+                ):
+                    # Even evicting everything cannot fit the load; eviction
+                    # would only drop resident KV the running batch still needs.
+                    return None
                 self.cache.evict_for_alloc(KVDemand(full_tokens=num_tokens))
             slots = storage.take_units(sub_pool, num_tokens)
             if slots is None:
