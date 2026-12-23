@@ -41,6 +41,7 @@ from sglang.srt.disaggregation.decode import (
 from sglang.srt.disaggregation.decode_hicache_mixin import (
     DecodeHiCacheTransferMixin,
     DecodePrefixMatch,
+    HiCacheRestoreResult,
 )
 from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.scheduler_components.request_list import (
@@ -583,6 +584,7 @@ class TestDecodeLockRefScenarios(CustomTestCase):
         )
         decode_req.hicache_restore_lock = restore_lock
         decode_req.hicache_restored_kv_indices = torch.arange(4, 8, dtype=torch.int64)
+        decode_req.hicache_restore_status = HiCacheRestoreResult.READY
 
         q._commit_hicache_local_restore_to_req(decode_req)
 

@@ -363,6 +363,8 @@ class InitLoadBackParams:
     host_hit_length: int
     mem_quota: Optional[int] = None
     req: Optional[Req] = None
+    ignore_threshold: bool = False
+    skip_req_mamba_restore: bool = False
 
 
 class MatchResult(NamedTuple):

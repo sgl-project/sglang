@@ -528,14 +528,37 @@ class UnifiedRadixCache(BasePrefixCache):
             f"Tree Core: {type(self.tree_core).__name__}"
         )
 
+    def _has_attn_collective_groups(self) -> bool:
+        if not torch.distributed.is_initialized():
+            return False
+        for group in (
+            getattr(self, "attn_cp_group", None),
+            getattr(self, "attn_tp_group", None),
+        ):
+            if group is not None and torch.distributed.get_world_size(group=group) > 1:
+                return True
+        tp_group = getattr(self, "tp_group", None)
+        return (
+            getattr(self, "tp_world_size", 1) > 1
+            and tp_group is not None
+            and torch.distributed.get_world_size(group=tp_group) > 1
+        )
+
     def _all_reduce_attn_groups(self, tensor: torch.Tensor, op):
+        if not torch.distributed.is_initialized():
+            return
         reduced = False
-        for group in (self.attn_cp_group, self.attn_tp_group):
+        for group in (
+            getattr(self, "attn_cp_group", None),
+            getattr(self, "attn_tp_group", None),
+        ):
             if group is not None and torch.distributed.get_world_size(group=group) > 1:
                 torch.distributed.all_reduce(tensor, op=op, group=group)
                 reduced = True
-        if not reduced and self.tp_world_size > 1:
-            torch.distributed.all_reduce(tensor, op=op, group=self.tp_group)
+        if not reduced and getattr(self, "tp_world_size", 1) > 1:
+            tp_group = getattr(self, "tp_group", None)
+            if tp_group is not None:
+                torch.distributed.all_reduce(tensor, op=op, group=tp_group)
 
     def _bound_async_work(self) -> None:
         self.work_rounds.append([])
@@ -635,6 +658,20 @@ class UnifiedRadixCache(BasePrefixCache):
         self.ongoing_load_back: dict[
             int, _OngoingLoadBack | list[_OngoingLoadBack]
         ] = {}
+        self._load_back_meta: dict[
+            NodeId, list[tuple[tuple[NodeId, ...], Optional[NodeId]]]
+        ] = {}
+        self._pending_load_back_nodes: list[NodeId] = []
+        self._next_load_back_gen: int = 0
+        self._latest_load_back_token: tuple[int, int] = (-1, 0)
+        self._ack_load_meta: dict[int, tuple[int, int, tuple[NodeId, ...]]] = {}
+        self._failed_load_back_gens: set[int] = set()
+        self._completed_load_back_gens: set[int] = set()
+        self._failed_load_back_events: set[int] = set()
+        self._tainted_spans: list[tuple[NodeId, Optional[NodeId], bool]] = []
+        self._tainted_device_nodes: set[NodeId] = set()
+        self._quarantined_nodes: set[NodeId] = set()
+        self._quarantined_device_slots: list[torch.Tensor] = []
         self.enable_storage = False
         self.prefetch_loaded_tokens_by_reqid: dict[CacheRequestHandle, int] = {}
         self.prefetch_loaded_storage_start_by_reqid: dict[CacheRequestHandle, int] = {}
@@ -883,6 +920,17 @@ class UnifiedRadixCache(BasePrefixCache):
     def _finalize_match_result(
         self, params: MatchPrefixParams, result: MatchResult
     ) -> MatchResult:
+        if not getattr(self, "_in_taint_rematch", False) and (
+            getattr(self, "_tainted_spans", None)
+            or getattr(self, "_tainted_device_nodes", None)
+        ):
+            clean_len = self._earliest_tainted_offset(result)
+            if clean_len is not None:
+                self._in_taint_rematch = True
+                try:
+                    return self._match_tree(replace(params, key=params.key[:clean_len]))
+                finally:
+                    self._in_taint_rematch = False
         for component in self._components_tuple:
             result = component.finalize_match_result_in_cache(params, result)
         # Finalizers must not emit actions; the walk's were applied above.
@@ -989,6 +1037,17 @@ class UnifiedRadixCache(BasePrefixCache):
     def insert(self, params: InsertParams) -> InsertResult:
         if self.disable:
             return InsertResult(prefix_len=0)
+        if getattr(self, "_tainted_spans", None) or getattr(
+            self, "_tainted_device_nodes", None
+        ):
+            self._reclaim_tainted_device_nodes()
+            if self._tainted_device_nodes and self._key_overlaps_tainted_nodes(
+                params.key
+            ):
+                # A still-locked tainted/quarantined node overlaps this prefix:
+                # decline before begin_insert so dedup never frees the caller's
+                # valid KV pages or overwrites req_to_token with faulted slots.
+                return InsertResult(prefix_len=0, rotation_tail_declined=True)
         # Fail fast on re-entrancy without touching the in-flight walk.
         assert not self.tree_core.has_ongoing_insert(), "re-entrant insert"
         if self.buffer_pipeline is not None:
@@ -1396,13 +1455,32 @@ class UnifiedRadixCache(BasePrefixCache):
         self._accumulate_tracker(tracker, result.tracker)
         return result.node_id, result.made_progress
 
+    def _apply_eviction_result_maybe_quarantined(
+        self, result: BaseEvictionResult, *, quarantine: bool
+    ) -> None:
+        if not quarantine:
+            self._apply_eviction_result(result)
+            return
+        for tensors in result.device_frees.values():
+            self._quarantined_device_slots.extend(tensors)
+        result.device_frees.clear()
+        self._free_values({}, result.host_frees)
+        self._apply_cache_actions(result.cache_actions)
+
     def _evict_device_leaf(
         self, node_id: NodeId, tracker: dict[ComponentType, int]
     ) -> Optional[BackupKV]:
         """Evict one device leaf, consuming its step result; returns the
         deferred write-back BackupKV when one must run before the demote."""
         result = self.tree_core.evict_device_leaf(node_id, self.is_write_back)
-        self._apply_eviction_result(result)
+        quarantine = (
+            bool(getattr(self, "_quarantined_nodes", None))
+            and node_id in self._quarantined_nodes
+        )
+        self._apply_eviction_result_maybe_quarantined(result, quarantine=quarantine)
+        if quarantine:
+            self._quarantined_nodes.discard(node_id)
+            self._tainted_device_nodes.discard(node_id)
         if self._tracks_write_through_unbacked_evictions():
             self._record_dropped_tokens(
                 result.unbacked_tokens,
@@ -1414,7 +1492,14 @@ class UnifiedRadixCache(BasePrefixCache):
     def _demote(self, node_id: NodeId, tracker: dict[ComponentType, int]) -> None:
         """Demote a backed-up node, consuming its step result."""
         result = self.tree_core.demote(node_id)
-        self._apply_eviction_result(result)
+        quarantine = (
+            bool(getattr(self, "_quarantined_nodes", None))
+            and node_id in self._quarantined_nodes
+        )
+        self._apply_eviction_result_maybe_quarantined(result, quarantine=quarantine)
+        if quarantine:
+            self._quarantined_nodes.discard(node_id)
+            self._tainted_device_nodes.discard(node_id)
         self._accumulate_tracker(tracker, result.tracker)
 
     def _drop_subtree_no_host(
@@ -1732,7 +1817,12 @@ class UnifiedRadixCache(BasePrefixCache):
     ) -> DecLockRefResult:
         if self.disable:
             return DecLockRefResult()
-        return self.tree_core.dec_lock_ref(node_id, params, skip_swa)
+        result = self.tree_core.dec_lock_ref(node_id, params, skip_swa)
+        if getattr(self, "_tainted_spans", None) or getattr(
+            self, "_tainted_device_nodes", None
+        ):
+            self._reclaim_tainted_device_nodes()
+        return result
 
     def lock(
         self, node_id: NodeId, skip_lock_components: Sequence[ComponentType] = ()
@@ -1927,6 +2017,11 @@ class UnifiedRadixCache(BasePrefixCache):
                 for comp in self._components_tuple:
                     comp.cleanup_after_caching_req(req, is_finished=True)
             return
+
+        if getattr(self, "_tainted_spans", None) or getattr(
+            self, "_tainted_device_nodes", None
+        ):
+            self._reclaim_tainted_device_nodes()
 
         kv_indices_orig = self.req_to_token_pool.req_to_token[
             req.kv.req_pool_idx, : len(token_ids)
@@ -2994,37 +3089,52 @@ class UnifiedRadixCache(BasePrefixCache):
         node_id: NodeId,
         mem_quota: Optional[int] = None,
         req=None,
+        *,
+        ignore_threshold: bool = False,
+        skip_req_mamba_restore: bool = False,
     ) -> bool:
         """Load evicted KV data from host back to device (H→D)."""
         if self.cache_controller is None:
             return False
 
         host_anchor_params = self.inc_host_lock_ref(node_id).to_dec_params()
-
-        # Lock the path before building transfers (the aux build can evict).
-        result = self.inc_lock_ref(node_id)
-        ancestor_lock_params = result.to_dec_params()
-
-        # Let each component pre-allocate per-request state for the load-back;
-        # the finally below lets components recover it unless the load succeeds.
-        preps: dict[ComponentType, PrepareLoadBackResult] = {
-            comp.component_type: comp.prepare_load_back(node_id, req=req)
-            for comp in self._components_tuple
-        }
+        ancestor_lock_params: Optional[DecLockRefParams] = None
+        load_req = None if skip_req_mamba_restore else req
+        preps: dict[ComponentType, PrepareLoadBackResult] = {}
         success = False
+        locks_handed_to_transfers = False
         try:
+            # Lock the path before building transfers (the aux build can evict).
+            result = self.inc_lock_ref(node_id)
+            ancestor_lock_params = result.to_dec_params()
+
+            # Let each component pre-allocate per-request state for the load-back;
+            # the finally below lets components recover it unless the load succeeds.
+            for comp in self._components_tuple:
+                preps[comp.component_type] = comp.prepare_load_back(
+                    node_id, req=load_req
+                )
+
+            locks_handed_to_transfers = True
             success = self._load_back_transfers(
                 node_id=node_id,
                 mem_quota=mem_quota,
-                req=req,
+                req=load_req,
                 result=result,
                 ancestor_lock_params=ancestor_lock_params,
                 host_anchor_params=host_anchor_params,
+                ignore_threshold=ignore_threshold,
             )
             return success
         finally:
+            if not locks_handed_to_transfers:
+                if ancestor_lock_params is not None:
+                    self.dec_lock_ref(node_id, ancestor_lock_params)
+                self.dec_host_lock_ref(node_id, host_anchor_params)
             for comp in self._components_tuple:
-                comp.finalize_load_back(req, preps[comp.component_type], success)
+                prep = preps.get(comp.component_type)
+                if prep is not None:
+                    comp.finalize_load_back(load_req, prep, success)
 
     def _load_back_transfers(
         self,
@@ -3035,87 +3145,135 @@ class UnifiedRadixCache(BasePrefixCache):
         result: IncLockRefResult,
         ancestor_lock_params: DecLockRefParams,
         host_anchor_params: DecLockRefParams,
+        ignore_threshold: bool = False,
     ) -> bool:
-        # Build the KV + per-component aux transfers.
-        kv_xfer, comp_xfers = self.tree_core.build_load_back_spec(node_id, req=req)
-        kv_tokens = len(kv_xfer.host_indices)
-        sidecar_xfers = self._build_sidecar_transfers(
-            CacheTransferPhase.LOAD_BACK, kv_xfer, comp_xfers
-        )
-
-        # Skip if there is nothing to load, or if the Full-KV transfer is too
-        # small / exceeds memory quota. Aux transfers should still run even
-        # when the Full-KV load is skipped by thresholding. max(1, ...): an
-        # entirely empty spec (e.g. foreign-pin rejection) must never report
-        # success, even at load_back_threshold <= 0.
-        if (kv_tokens < max(1, self.load_back_threshold) and not comp_xfers) or (
-            mem_quota is not None and kv_tokens + result.delta > mem_quota
-        ):
-            self.dec_lock_ref(node_id, ancestor_lock_params)
-            self.dec_host_lock_ref(node_id, host_anchor_params)
-            return False
-
-        c128_allocator = getattr(
-            self.token_to_kv_pool_allocator, "c128_attn_allocator", None
-        )
-        if c128_allocator is not None:
-            c128_num_pages = _c128_transfer_num_pages(
-                comp_xfers.get(self.slot_id(TREE_BLOCK), ()),
-                c128_allocator.page_size,
+        ancestor_released = False
+        host_handed_off = False
+        controller_loaded = False
+        device_indices: Optional[torch.Tensor] = None
+        committed_to_tree = False
+        loaded_node_ids: tuple[NodeId, ...] = ()
+        stop_ancestor_id: Optional[NodeId] = None
+        try:
+            # Build the KV + per-component aux transfers.
+            kv_xfer, comp_xfers = self.tree_core.build_load_back_spec(node_id, req=req)
+            kv_tokens = len(kv_xfer.host_indices)
+            sidecar_xfers = self._build_sidecar_transfers(
+                CacheTransferPhase.LOAD_BACK, kv_xfer, comp_xfers
             )
-            if not self.token_to_kv_pool_allocator.ensure_c128_capacity(
-                self, c128_num_pages
+
+            # Skip if there is nothing to load, or if the Full-KV transfer is too
+            # small / exceeds memory quota. Aux transfers should still run even
+            # when the Full-KV load is skipped by thresholding. max(1, ...): an
+            # entirely empty spec (e.g. foreign-pin rejection) must never report
+            # success, even at load_back_threshold <= 0.
+            min_kv_tokens = 1 if ignore_threshold else max(1, self.load_back_threshold)
+            if (kv_tokens < min_kv_tokens and not comp_xfers) or (
+                mem_quota is not None and kv_tokens + result.delta > mem_quota
             ):
-                self.dec_lock_ref(node_id, ancestor_lock_params)
-                self.dec_host_lock_ref(node_id, host_anchor_params)
                 return False
 
-        token_slot = self.slot_id(TREE_TOKEN)
-        if not owner_rows_ready(
-            self,
-            self.token_to_kv_pool_allocator,
-            kv_tokens,
-            lambda: self._pool_available(token_slot),
-        ):
+            c128_allocator = getattr(
+                self.token_to_kv_pool_allocator, "c128_attn_allocator", None
+            )
+            if c128_allocator is not None:
+                c128_num_pages = _c128_transfer_num_pages(
+                    comp_xfers.get(self.slot_id(TREE_BLOCK), ()),
+                    c128_allocator.page_size,
+                )
+                if not self.token_to_kv_pool_allocator.ensure_c128_capacity(
+                    self, c128_num_pages
+                ):
+                    return False
+
+            token_slot = self.slot_id(TREE_TOKEN)
+            if not owner_rows_ready(
+                self,
+                self.token_to_kv_pool_allocator,
+                kv_tokens,
+                lambda: self._pool_available(token_slot),
+            ):
+                return False
+
+            # Load H→D
+            aux_xfers = [x for xfers in comp_xfers.values() for x in xfers]
+            aux_xfers.extend(sidecar_xfers)
+            device_indices = self.cache_controller.load(
+                host_indices=kv_xfer.host_indices,
+                node_id=node_id,
+                extra_pools=aux_xfers or None,
+            )
+
             self.dec_lock_ref(node_id, ancestor_lock_params)
-            self.dec_host_lock_ref(node_id, host_anchor_params)
-            return False
+            ancestor_released = True
+            if device_indices is None:
+                return False
+            controller_loaded = True
 
-        # Load H→D
-        aux_xfers = [x for xfers in comp_xfers.values() for x in xfers]
-        aux_xfers.extend(sidecar_xfers)
-        device_indices = self.cache_controller.load(
-            host_indices=kv_xfer.host_indices,
-            node_id=node_id,
-            extra_pools=aux_xfers or None,
-        )
+            loaded_node_ids = tuple(kv_xfer.nodes_to_load or ())
+            if loaded_node_ids:
+                top_path = self.tree_core.collect_path_info([loaded_node_ids[0]])[0]
+                if top_path:
+                    stop_ancestor_id = top_path[-1].parent_id
 
-        self.dec_lock_ref(node_id, ancestor_lock_params)
-        if device_indices is None:
-            self.dec_host_lock_ref(node_id, host_anchor_params)
-            return False
+            # Commit the loaded KV back onto the node + apply its emitted actions.
+            self._commit_load_back(node_id, device_indices, kv_xfer, comp_xfers)
+            committed_to_tree = True
+            self.name_loaded_window_rows_by_owner(aux_xfers)
 
-        # Commit the loaded KV back onto the node + apply its emitted actions.
-        self._commit_load_back(node_id, device_indices, kv_xfer, comp_xfers)
-        self.name_loaded_window_rows_by_owner(aux_xfers)
-
-        receipt = _OngoingLoadBack(
-            node_id,
-            self.inc_lock_ref(node_id).to_dec_params(),
-            host_anchor_params,
-        )
-        # A host-only checkpoint stays off the device, so a second request can
-        # load the same anchor before the first ack. Keep every receipt.
-        if self._mamba_host_only_checkpoint():
-            pending = self.ongoing_load_back.get(node_id)
-            if pending is None:
-                self.ongoing_load_back[node_id] = [receipt]
+            receipt = _OngoingLoadBack(
+                node_id,
+                self.inc_lock_ref(node_id).to_dec_params(),
+                host_anchor_params,
+            )
+            # A host-only checkpoint stays off the device, so a second request can
+            # load the same anchor before the first ack. Keep every receipt.
+            if self._mamba_host_only_checkpoint():
+                pending = self.ongoing_load_back.get(node_id)
+                if pending is None:
+                    self.ongoing_load_back[node_id] = [receipt]
+                else:
+                    pending.append(receipt)
             else:
-                pending.append(receipt)
-        else:
-            self.ongoing_load_back[node_id] = receipt
+                self.ongoing_load_back[node_id] = receipt
+            self._load_back_meta.setdefault(node_id, []).append(
+                (loaded_node_ids, stop_ancestor_id)
+            )
+            self._pending_load_back_nodes.append(node_id)
+            host_handed_off = True
 
-        return True
+            return True
+        finally:
+            if not ancestor_released:
+                self.dec_lock_ref(node_id, ancestor_lock_params)
+            if not host_handed_off:
+                if controller_loaded:
+                    self._remove_nodes_from_load_queue({node_id})
+                if device_indices is not None and not committed_to_tree:
+                    if device_indices.numel() > 0:
+                        kv_storage = getattr(self.cache_controller, "kv_storage", None)
+                        if kv_storage is not None and hasattr(
+                            kv_storage, "owner_load_alloc"
+                        ):
+                            _, give_back = kv_storage.owner_load_alloc()
+                            give_back(device_indices)
+                            if hasattr(kv_storage, "end_load_reservations"):
+                                kv_storage.end_load_reservations()
+                        else:
+                            full_allocator = getattr(
+                                self.token_to_kv_pool_allocator,
+                                "full_attn_allocator",
+                                self.token_to_kv_pool_allocator,
+                            )
+                            full_allocator.free(device_indices)
+                elif committed_to_tree:
+                    self.tree_core.finish_load_back(node_id)
+                    if loaded_node_ids:
+                        self.taint_device_node_span(
+                            node_id, stop_ancestor_id, quarantine=False
+                        )
+                        self._reclaim_tainted_device_nodes()
+                self.dec_host_lock_ref(node_id, host_anchor_params)
 
     def _commit_load_back(
         self,
@@ -3316,11 +3474,7 @@ class UnifiedRadixCache(BasePrefixCache):
         media_identity: MediaPrefixIdentity = MediaPrefixIdentity(),
     ) -> int:
         """Probe L3 with the request namespace."""
-        if (
-            not self.enable_storage
-            or self.cache_controller is None
-            or self.cache_controller.prefetch_rate_limited()
-        ):
+        if not self.enable_storage or self.cache_controller is None:
             return 0
 
         prefetch_key = RadixKey(
@@ -3336,16 +3490,28 @@ class UnifiedRadixCache(BasePrefixCache):
         if len(prefetch_key) < self.prefetch_threshold:
             return 0
 
-        operation = PrefetchOperation(
-            CacheRequestHandle("__storage_hit_query__", 0),
-            prefetch_key,
-            last_hash,
-            prefix_keys,
-            storage_read_metadata=self._storage_read_metadata(
-                kv_hints, prefetch_key, matched_prefix_tokens, last_hash, media_identity
-            ),
-        )
-        _, storage_hit_count = self.cache_controller._storage_hit_query(operation)
+        storage_hit_count = 0
+        if not self.cache_controller.prefetch_rate_limited():
+            operation = PrefetchOperation(
+                CacheRequestHandle("__storage_hit_query__", 0),
+                prefetch_key,
+                last_hash,
+                prefix_keys,
+                storage_read_metadata=self._storage_read_metadata(
+                    kv_hints,
+                    prefetch_key,
+                    matched_prefix_tokens,
+                    last_hash,
+                    media_identity,
+                ),
+            )
+            try:
+                _, storage_hit_count = self.cache_controller._storage_hit_query(
+                    operation
+                )
+            except Exception as e:
+                logger.warning("HiCache storage hit query failed: %s", e)
+                storage_hit_count = 0
         storage_hit_count_tensor = torch.tensor(storage_hit_count, dtype=torch.int)
         self._all_reduce_attn_groups(
             storage_hit_count_tensor, torch.distributed.ReduceOp.MIN
@@ -3377,193 +3543,277 @@ class UnifiedRadixCache(BasePrefixCache):
         req_id = request.rid
         self.storage_prefetch_retries.cancel(req_id)
         wait = self._storage_prefetch_wait.get(request)
-        if wait is not None and wait.expired:
-            return
-        submission = self.cache_controller.get_prefetch_submission(req_id)
-        if submission is not None:
+        wait_expired = wait is not None and wait.expired
+        has_collectives = self._has_attn_collective_groups()
+        if not has_collectives:
+            if wait_expired:
+                return
+        submission = (
+            None
+            if wait_expired
+            else self.cache_controller.get_prefetch_submission(req_id)
+        )
+        if not has_collectives and submission is not None:
             return submission.decision
 
-        buffer_mode = self.host_memory_mode == "buffer_only"
-        if request in self.ongoing_prefetch or (
+        buffer_mode = getattr(self, "host_memory_mode", "cache") == "buffer_only"
+        already_active = request in self.ongoing_prefetch or (
             self.buffer_pipeline is not None
             and (
                 self.buffer_pipeline.has_staged(request)
                 or self.buffer_pipeline.has_active_stream(request)
             )
-        ):
-            return
-        # Prefix-covered writes justify extending a known hit to the left,
-        # never beyond its confirmed right endpoint (including the SWA window).
-        storage_start = len(matched_prefix_tokens or [])
-        boundary_tokens = int(self.tree_core.is_eagle)
-        assume_stored = (
-            storage_hit_end is not None
-            and storage_start
-            < storage_hit_end
-            <= storage_start + len(new_input_tokens) - boundary_tokens
         )
-        if assume_stored:
-            new_input_tokens = new_input_tokens[
-                : storage_hit_end - storage_start + boundary_tokens
-            ]
-        # Key the span by the request's namespace, not the anchor's (a root
-        # anchor has none): a span published under the wrong namespace gets
-        # re-owned by the request's own insert (double free).
-        anchor_extra_key, anchor_cache_salt = self.tree_core.prefetch_anchor_info(
-            last_host_node_id
-        )
-        assert (anchor_extra_key is None or anchor_extra_key == extra_key) and (
-            anchor_cache_salt is None or anchor_cache_salt == cache_salt
-        ), (
-            f"prefetch anchor namespace {(anchor_extra_key, anchor_cache_salt)} "
-            f"!= request namespace {(extra_key, cache_salt)}"
-        )
-        prefetch_key = RadixKey(
-            new_input_tokens,
-            extra_key=extra_key,
-            is_bigram=self.tree_core.is_eagle,
-            cache_salt=cache_salt,
-            media_identity=media_identity.slice(
-                storage_start, storage_start + len(new_input_tokens)
-            ),
-            request_cache_salt=request_cache_salt,
-        ).page_aligned(self.page_size)
-        assume_stored = (
-            assume_stored and storage_start + len(prefetch_key) == storage_hit_end
-        )
-        prefetch_length = len(prefetch_key)
-        stats = self._prefetch_outcome_stats
-        if prefetch_length > 0:
-            stats["attempts"] += 1
-        if prefetch_length < self.prefetch_threshold:
-            if prefetch_length > 0:
-                stats["declined_too_short"] += 1
-            # No lookup was issued, so no retry is armed: polling here would
-            # spend the re-issue budget the admission-time device-hit-loss
-            # re-query needs once the device match evicts while queued.
-            return
-        if not buffer_mode and self.cache_controller.prefetch_rate_limited():
-            stats["declined_rate_limited"] += 1
-            # Paced: the limiter clears as transfers finish, not on the next pass.
-            self.storage_prefetch_retries.poll_miss(req_id, storage_hit_end)
+        if not has_collectives and already_active:
             return
 
-        # Buffer mode holds no tree state during the fetch: buffers are
-        # operation-owned, so the anchor needs no pin.
-        anchor_lock_params = (
-            None
-            if buffer_mode
-            else self.inc_host_lock_ref(last_host_node_id).to_dec_params()
-        )
+        local_ready = 1
+        rate_limited = False
+        anchor_lock_params = None
+        handed_off = False
         comp_xfers: dict[ComponentType, list[PoolTransfer]] = {}
-        for ct in self.tree_components:
-            if ct == BASE_COMPONENT_TYPE:
-                continue
-            # Size the component's staging now; it is allocated at hit time,
-            # next to the KV staging, so the query holds no host memory.
-            prep = self.components[ct].prepare_prefetch(
-                last_host_node_id, prefetch_tokens=len(prefetch_key)
-            )
-            if prep.staging_tokens == 0:
-                continue
-            transfers = self.tree_core.build_hicache_transfers(
-                ct,
-                last_host_node_id,
-                CacheTransferPhase.PREFETCH,
-                token_ids=prefetch_key.token_ids,
-                prefetch_tokens=len(prefetch_key),
-                staging_tokens=prep.staging_tokens,
-                last_hash=last_hash,
-            )
-            if transfers:
-                comp_xfers[ct] = transfers
-        if buffer_mode and self.slot_id(TREE_TOKEN) is not None:
-            transfers = self.component_of(TREE_TOKEN).build_hicache_transfers(
-                None,
-                CacheTransferPhase.PREFETCH,
-                prefix_key=RadixKey(
-                    array("q", matched_prefix_tokens or ()),
-                    extra_key=extra_key,
-                    is_bigram=self.tree_core.is_eagle,
-                    cache_salt=cache_salt,
-                    media_identity=media_identity.slice(0, storage_start),
-                ),
-            )
-            if transfers:
-                comp_xfers[self.slot_id(TREE_TOKEN)] = transfers
-        kv_xfer = PoolTransfer(name=PoolName.KV, host_indices=None)
-        sidecar_xfers = self._build_sidecar_transfers(
-            CacheTransferPhase.PREFETCH, kv_xfer, comp_xfers
-        )
+        aux_xfers: list[PoolTransfer] = []
+        prefetch_key = None
+        prefetch_length = 0
+        storage_start = len(matched_prefix_tokens or [])
+        assume_stored = False
+        stats = getattr(self, "_prefetch_outcome_stats", None)
 
-        aux_xfers = [x for xfers in comp_xfers.values() for x in xfers]
-        aux_xfers.extend(sidecar_xfers)
-        # Built after the hit query, from its hit page keys; passed only when
-        # this shard publishes, keeping every other call shape.
-        event_kwargs = {}
-        if self.builds_storage_kv_event_metadata:
-            recorder, page_size = self.tree_core.kv_events, self.page_size
-            event_kwargs["kv_event_metadata_builder"] = lambda keys: (
-                recorder.prefetch_storage_metadata(
-                    prefetch_key[: len(keys) * page_size],
+        if wait_expired or submission is not None or already_active:
+            local_ready = 0
+        else:
+            # Prefix-covered writes justify extending a known hit to the left,
+            # never beyond its confirmed right endpoint (including the SWA window).
+            boundary_tokens = int(self.tree_core.is_eagle)
+            assume_stored = (
+                storage_hit_end is not None
+                and storage_start
+                < storage_hit_end
+                <= storage_start + len(new_input_tokens) - boundary_tokens
+            )
+            effective_tokens = (
+                new_input_tokens[: storage_hit_end - storage_start + boundary_tokens]
+                if assume_stored
+                else new_input_tokens
+            )
+            # Key the span by the request's namespace, not the anchor's (a root
+            # anchor has none): a span published under the wrong namespace gets
+            # re-owned by the request's own insert (double free).
+            anchor_extra_key, anchor_cache_salt = self.tree_core.prefetch_anchor_info(
+                last_host_node_id
+            )
+            assert (anchor_extra_key is None or anchor_extra_key == extra_key) and (
+                anchor_cache_salt is None or anchor_cache_salt == cache_salt
+            ), (
+                f"prefetch anchor namespace {(anchor_extra_key, anchor_cache_salt)} "
+                f"!= request namespace {(extra_key, cache_salt)}"
+            )
+            prefetch_key = RadixKey(
+                effective_tokens,
+                extra_key=extra_key,
+                is_bigram=self.tree_core.is_eagle,
+                cache_salt=cache_salt,
+                media_identity=media_identity.slice(
+                    storage_start, storage_start + len(effective_tokens)
+                ),
+                request_cache_salt=request_cache_salt,
+            ).page_aligned(self.page_size)
+            assume_stored = (
+                assume_stored and storage_start + len(prefetch_key) == storage_hit_end
+            )
+            prefetch_length = len(prefetch_key)
+            if stats is not None and prefetch_length > 0:
+                stats["attempts"] += 1
+            if prefetch_length < self.prefetch_threshold:
+                if stats is not None and prefetch_length > 0:
+                    stats["declined_too_short"] += 1
+                # No lookup was issued, so no retry is armed: polling here would
+                # spend the re-issue budget the admission-time device-hit-loss
+                # re-query needs once the device match evicts while queued.
+                local_ready = 0
+            elif not buffer_mode and self.cache_controller.prefetch_rate_limited():
+                if stats is not None:
+                    stats["declined_rate_limited"] += 1
+                rate_limited = True
+                local_ready = 0
+
+        try:
+            if local_ready == 1:
+                # Buffer mode holds no tree state during the fetch: buffers are
+                # operation-owned, so the anchor needs no pin.
+                if not buffer_mode:
+                    anchor_lock_params = self.inc_host_lock_ref(
+                        last_host_node_id
+                    ).to_dec_params()
+                try:
+                    for ct in self.tree_components:
+                        if ct == BASE_COMPONENT_TYPE:
+                            continue
+                        # Size the component's staging now; it is allocated at hit time,
+                        # next to the KV staging, so the query holds no host memory.
+                        prep = self.components[ct].prepare_prefetch(
+                            last_host_node_id, prefetch_tokens=len(prefetch_key)
+                        )
+                        if prep.staging_tokens == 0:
+                            continue
+                        transfers = self.tree_core.build_hicache_transfers(
+                            ct,
+                            last_host_node_id,
+                            CacheTransferPhase.PREFETCH,
+                            token_ids=prefetch_key.token_ids,
+                            prefetch_tokens=len(prefetch_key),
+                            staging_tokens=prep.staging_tokens,
+                            last_hash=last_hash,
+                        )
+                        if transfers:
+                            comp_xfers[ct] = transfers
+                    if buffer_mode and self.slot_id(TREE_TOKEN) is not None:
+                        transfers = self.component_of(
+                            TREE_TOKEN
+                        ).build_hicache_transfers(
+                            None,
+                            CacheTransferPhase.PREFETCH,
+                            prefix_key=RadixKey(
+                                array("q", matched_prefix_tokens or ()),
+                                extra_key=extra_key,
+                                is_bigram=self.tree_core.is_eagle,
+                                cache_salt=cache_salt,
+                                media_identity=media_identity.slice(0, storage_start),
+                            ),
+                        )
+                        if transfers:
+                            comp_xfers[self.slot_id(TREE_TOKEN)] = transfers
+                    kv_xfer = PoolTransfer(name=PoolName.KV, host_indices=None)
+                    sidecar_xfers = self._build_sidecar_transfers(
+                        CacheTransferPhase.PREFETCH, kv_xfer, comp_xfers
+                    )
+                    aux_xfers = [x for xfers in comp_xfers.values() for x in xfers]
+                    aux_xfers.extend(sidecar_xfers)
+                except Exception as e:
+                    logger.warning(
+                        "HiCache prefetch preparation failed for rid=%s: %s",
+                        req_id,
+                        e,
+                    )
+                    local_ready = 0
+
+            if has_collectives:
+                # Reduce readiness, rate-limit decline, wait expiration, and
+                # ticket decision (distinguishing None / False / True) across
+                # intra-stage ranks so submit_prefetch and
+                # storage_prefetch_retries stay 100% identical on every rank.
+                sub_has_bool = (
+                    submission is not None and submission.decision is not None
+                )
+                sync_vec = torch.tensor(
+                    [
+                        local_ready,
+                        -int(rate_limited),
+                        -int(wait_expired),
+                        -int(submission is not None),
+                        -int(sub_has_bool),
+                        int(bool(submission.decision)) if sub_has_bool else 1,
+                    ],
+                    dtype=torch.int,
+                )
+                self._all_reduce_attn_groups(sync_vec, torch.distributed.ReduceOp.MIN)
+                agreed_ready = int(sync_vec[0].item())
+                agreed_rate_limited = int(-sync_vec[1].item()) == 1
+                any_wait_expired = int(-sync_vec[2].item()) == 1
+                any_submission = int(-sync_vec[3].item()) == 1
+                any_sub_bool = int(-sync_vec[4].item()) == 1
+                agreed_sub_bool = bool(sync_vec[5].item())
+                if any_wait_expired:
+                    return None
+                if any_submission:
+                    return agreed_sub_bool if any_sub_bool else None
+            else:
+                agreed_ready = local_ready
+                agreed_rate_limited = rate_limited
+
+            if agreed_ready == 0:
+                if agreed_rate_limited:
+                    # Paced: the limiter clears as transfers finish, not on the next pass.
+                    self.storage_prefetch_retries.poll_miss(req_id, storage_hit_end)
+                return
+
+            # Built after the hit query, from its hit page keys; passed only when
+            # this shard publishes, keeping every other call shape.
+            event_kwargs = {}
+            if getattr(self, "builds_storage_kv_event_metadata", False):
+                recorder, page_size = self.tree_core.kv_events, self.page_size
+                event_kwargs["kv_event_metadata_builder"] = lambda keys: (
+                    recorder.prefetch_storage_metadata(
+                        prefetch_key[: len(keys) * page_size],
+                        matched_prefix_tokens,
+                        last_hash,
+                        storage_keys=keys,
+                        media_identity=media_identity,
+                    )
+                )
+            submission = self.cache_controller.submit_prefetch(
+                request,
+                prefetch_key,
+                last_hash,
+                prefix_keys,
+                matched_prefix_tokens,
+                aux_xfers or None,
+                assume_stored=assume_stored,
+                media_identity=media_identity,
+                storage_read_metadata=self._storage_read_metadata(
+                    kv_hints,
+                    prefetch_key,
                     matched_prefix_tokens,
                     last_hash,
-                    storage_keys=keys,
+                    media_identity,
+                ),
+                **event_kwargs,
+            )
+            operation = submission.operation
+            if operation is None:
+                assert submission.decision is not None
+                self.cache_controller.append_host_mem_release(
+                    extra_pools=aux_xfers or None
+                )
+                return submission.decision
+
+            if stats is not None:
+                stats["issued"] += 1
+                if operation.assume_stored:
+                    stats["issued_assumed_stored"] += 1
+            # Keep the requested span stable for the wait budget and miss accounting;
+            # the hit hash chain can shrink as device coverage changes.
+            operation.stats_requested_tokens = prefetch_length
+            operation.storage_start = storage_start
+            if submission.decision is not None:
+                return submission.decision
+
+            self.ongoing_prefetch[request] = _OngoingPrefetch(
+                last_host_node_id,
+                prefetch_key,
+                None,
+                operation,
+                anchor_lock_params,
+                comp_xfers,
+            )
+            handed_off = True
+            if buffer_mode:
+                # The query reads no tree state; pinning across it would hold the
+                # anchor cap for a storage round trip, so the pin waits for IO commit.
+                self.buffer_pipeline.set_prefix_ctx(
+                    request,
+                    matched_prefix_tokens,
+                    extra_key=extra_key,
+                    cache_salt=cache_salt,
                     media_identity=media_identity,
                 )
-            )
-        submission = self.cache_controller.submit_prefetch(
-            request,
-            prefetch_key,
-            last_hash,
-            prefix_keys,
-            matched_prefix_tokens,
-            aux_xfers or None,
-            assume_stored=assume_stored,
-            media_identity=media_identity,
-            storage_read_metadata=self._storage_read_metadata(
-                kv_hints, prefetch_key, matched_prefix_tokens, last_hash, media_identity
-            ),
-            **event_kwargs,
-        )
-        operation = submission.operation
-        if operation is None:
-            assert submission.decision is not None
-            self.cache_controller.append_host_mem_release(extra_pools=aux_xfers or None)
-            return submission.decision
-
-        stats["issued"] += 1
-        if operation.assume_stored:
-            stats["issued_assumed_stored"] += 1
-        # Keep the requested span stable for the wait budget and miss accounting;
-        # the hit hash chain can shrink as device coverage changes.
-        operation.stats_requested_tokens = prefetch_length
-        operation.storage_start = storage_start
-        if submission.decision is not None:
-            return submission.decision
-
-        self.ongoing_prefetch[request] = _OngoingPrefetch(
-            last_host_node_id,
-            prefetch_key,
-            None,
-            operation,
-            anchor_lock_params,
-            comp_xfers,
-        )
-        if buffer_mode:
-            # The query reads no tree state; pinning across it would hold the
-            # anchor cap for a storage round trip, so the pin waits for IO commit.
-            self.buffer_pipeline.set_prefix_ctx(
-                request,
-                matched_prefix_tokens,
-                extra_key=extra_key,
-                cache_salt=cache_salt,
-                media_identity=media_identity,
-            )
-        else:
-            # Cache mode reserves the requested span up front; buffer mode
-            # grants occupancy later at hit-alloc time, sized to the hit.
-            self.cache_controller.prefetch_tokens_occupied += len(prefetch_key)
+            else:
+                # Cache mode reserves the requested span up front; buffer mode
+                # grants occupancy later at hit-alloc time, sized to the hit.
+                self.cache_controller.prefetch_tokens_occupied += len(prefetch_key)
+        finally:
+            if not handed_off and anchor_lock_params is not None:
+                self.dec_host_lock_ref(last_host_node_id, anchor_lock_params)
 
     def _start_storage_prefetch_wait(
         self, request: CacheRequestHandle, requested_tokens: int
@@ -5061,9 +5311,44 @@ class UnifiedRadixCache(BasePrefixCache):
     # ---- HiCache: Async Event Management ----
 
     def _count_ready_acks(self, ack_queue) -> int:
+        ack_meta_map = getattr(self, "_ack_load_meta", None)
+        cc = getattr(self, "cache_controller", None)
+        counter = getattr(cc, "layer_done_counter", None) if cc is not None else None
+        counter_events = getattr(counter, "events", None)
+        failed_gens = getattr(self, "_failed_load_back_gens", None)
         ready_count = 0
         for ack in ack_queue:
-            if not ack.finish_event.query():
+            meta = ack_meta_map.get(id(ack)) if ack_meta_map else None
+            consumer_idx = meta[0] if meta is not None else -1
+            load_gen = meta[1] if meta is not None else 0
+            if failed_gens and load_gen > 0 and load_gen in failed_gens:
+                ready_count += 1
+                continue
+            counter_ev = (
+                getattr(counter_events[consumer_idx], "finish_event", None)
+                if counter_events is not None
+                and 0 <= consumer_idx < len(counter_events)
+                else None
+            )
+            if getattr(ack.finish_event, "failed", False) or (
+                counter_ev is not None and getattr(counter_ev, "failed", False)
+            ):
+                ready_count += 1
+                continue
+            try:
+                done = bool(ack.finish_event.query())
+                if (
+                    done
+                    and counter_ev is not None
+                    and counter_ev is not ack.finish_event
+                ):
+                    done = bool(counter_ev.query())
+            except Exception:
+                # Treat an errored event as terminal so loading_check drains
+                # and rolls back its nodes instead of wedging the ack queue.
+                ready_count += 1
+                continue
+            if not done:
                 break
             ready_count += 1
         return ready_count
@@ -5485,6 +5770,362 @@ class UnifiedRadixCache(BasePrefixCache):
             duration_ms = ack.start_event.elapsed_time(ack.finish_event)
             self.metrics_collector.observe_backup_duration(duration_ms / 1000.0)
 
+    def _remove_nodes_from_load_queue(self, node_id_set: set[NodeId]) -> None:
+        cc = getattr(self, "cache_controller", None)
+        if cc is None or not hasattr(cc, "load_queue") or not node_id_set:
+            return
+        kept = []
+        for op in cc.load_queue:
+            op_nids = getattr(op, "node_ids", None)
+            if op_nids is None:
+                if op not in node_id_set:
+                    kept.append(op)
+            elif not (set(op_nids) & node_id_set):
+                kept.append(op)
+        cc.load_queue[:] = kept
+
+    def _refresh_tainted_nodes(self) -> None:
+        """Expand active tainted spans so split fragments stay tainted."""
+        spans = getattr(self, "_tainted_spans", None)
+        if not spans:
+            return
+        tainted = self._tainted_device_nodes
+        quarantined = self._quarantined_nodes
+        live_spans: list[tuple[NodeId, Optional[NodeId], bool]] = []
+        for anchor_id, stop_ancestor_id, is_quarantine in spans:
+            try:
+                path = self.tree_core.collect_path_info([anchor_id])[0]
+            except Exception:
+                continue
+            if not path:
+                continue
+            has_live = False
+            for info in reversed(path):
+                if stop_ancestor_id is not None and info.node_id == stop_ancestor_id:
+                    break
+                if not self.tree_core.is_full_device_evicted(info.node_id):
+                    tainted.add(info.node_id)
+                    if is_quarantine:
+                        quarantined.add(info.node_id)
+                    has_live = True
+            if has_live:
+                live_spans.append((anchor_id, stop_ancestor_id, is_quarantine))
+        self._tainted_spans = live_spans
+
+    def taint_device_node_span(
+        self,
+        anchor_node_id: NodeId,
+        stop_ancestor_id: Optional[NodeId] = None,
+        *,
+        quarantine: bool = False,
+    ) -> None:
+        """Mark all device-resident nodes on ``(stop_ancestor_id, anchor_node_id]``
+        as tainted so no request can match or reuse them in L1."""
+        self._tainted_spans.append((anchor_node_id, stop_ancestor_id, quarantine))
+        self._refresh_tainted_nodes()
+
+    def has_tainted_ancestor(self, node_id: Optional[NodeId]) -> bool:
+        """Return True if ``node_id`` or any ancestor on its root path is tainted."""
+        if node_id is None:
+            return False
+        if not getattr(self, "_tainted_spans", None) and not getattr(
+            self, "_tainted_device_nodes", None
+        ):
+            return False
+        self._refresh_tainted_nodes()
+        tainted = self._tainted_device_nodes
+        if not tainted:
+            return False
+        if node_id in tainted:
+            return True
+        try:
+            path = self.tree_core.collect_path_info([node_id])[0]
+        except Exception:
+            return False
+        return any(info.node_id in tainted for info in path)
+
+    def _earliest_tainted_offset(self, result: MatchResult) -> Optional[int]:
+        """Return the earliest token offset of any tainted node along
+        ``best_match_node`` or ``last_device_node`` (None if clean)."""
+        self._refresh_tainted_nodes()
+        tainted = self._tainted_device_nodes
+        if not tainted:
+            return None
+        earliest: Optional[int] = None
+        seen_nodes: set[NodeId] = set()
+        for endpoint in (
+            result.best_match_node,
+            result.last_device_node,
+            getattr(result, "last_visited_node_id", None),
+        ):
+            if endpoint is None or endpoint in seen_nodes:
+                continue
+            seen_nodes.add(endpoint)
+            try:
+                path = self.tree_core.collect_path_info([endpoint])[0]
+            except Exception:
+                continue
+            for info in path:
+                if info.node_id in tainted:
+                    if earliest is None or info.path_start < earliest:
+                        earliest = info.path_start
+                    break
+        return earliest
+
+    def _key_overlaps_tainted_nodes(self, key: RadixKey) -> bool:
+        """Return True if ``key`` traverses any still-resident tainted node."""
+        if not self._tainted_device_nodes and not self._tainted_spans:
+            return False
+        probe = self.tree_core.match_prefix(MatchPrefixParams(key=key))
+        self._apply_cache_actions(probe.cache_actions)
+        return self._earliest_tainted_offset(probe) is not None
+
+    def _reclaim_tainted_device_nodes(self) -> None:
+        """Demote unlocked tainted device nodes strictly leaf-to-root via
+        TreeCore's backend-neutral evictable D-leaf walk (100% compatible with
+        both PythonUnifiedTreeCore and RustTreeCore)."""
+        if getattr(self, "_in_tainted_reclaim", False):
+            return
+        if not getattr(self, "_tainted_spans", None) and not getattr(
+            self, "_tainted_device_nodes", None
+        ):
+            return
+        self._in_tainted_reclaim = True
+        try:
+            self._refresh_tainted_nodes()
+            tainted = self._tainted_device_nodes
+            if not tainted:
+                self._tainted_spans.clear()
+                return
+
+            while tainted:
+                made_progress = False
+                for nid in list(tainted):
+                    try:
+                        if self.tree_core.is_full_device_evicted(nid):
+                            tainted.discard(nid)
+                            self._quarantined_nodes.discard(nid)
+                    except Exception:
+                        tainted.discard(nid)
+                        self._quarantined_nodes.discard(nid)
+                if not tainted:
+                    break
+
+                budget = self.tree_core.full_evictable_size()
+                if budget <= 0:
+                    break
+
+                # Enumerate all currently unlocked, device-resident D-leaves
+                # (zero device-resident children, regardless of host-only
+                # children or unrelated locked branches).
+                d_leaves: list[NodeId] = []
+                self.tree_core.evict_device_start(BASE_COMPONENT_TYPE, budget)
+                try:
+                    zero_tracker = {BASE_COMPONENT_TYPE: 0}
+                    while True:
+                        step = self.tree_core.evict_device_next_node(
+                            BASE_COMPONENT_TYPE, zero_tracker
+                        )
+                        if step.device_frees or step.host_frees or step.cache_actions:
+                            self._apply_eviction_result_maybe_quarantined(
+                                step, quarantine=False
+                            )
+                        if step.node_id is None and not step.made_progress:
+                            break
+                        if step.node_id is not None:
+                            d_leaves.append(step.node_id)
+                finally:
+                    self.tree_core.evict_device_end(BASE_COMPONENT_TYPE)
+
+                if not d_leaves:
+                    break
+
+                for leaf_id in d_leaves:
+                    if leaf_id in self.ongoing_load_back:
+                        continue
+                    try:
+                        if self.tree_core.is_full_device_evicted(leaf_id):
+                            tainted.discard(leaf_id)
+                            self._quarantined_nodes.discard(leaf_id)
+                            continue
+                        path = self.tree_core.collect_path_info([leaf_id])[0]
+                    except Exception:
+                        tainted.discard(leaf_id)
+                        self._quarantined_nodes.discard(leaf_id)
+                        continue
+
+                    if not any(info.node_id in tainted for info in path):
+                        continue
+
+                    quarantine = leaf_id in self._quarantined_nodes
+                    parent_id = path[-1].parent_id if path else None
+                    if self.tree_core.is_backuped(leaf_id):
+                        result = self.tree_core.demote(leaf_id)
+                        self._apply_eviction_result_maybe_quarantined(
+                            result, quarantine=quarantine
+                        )
+                        try:
+                            reclaimed = self.tree_core.is_full_device_evicted(leaf_id)
+                        except KeyError:
+                            reclaimed = True
+                    else:
+                        drop_res = self.tree_core.drop_subtree_no_host(leaf_id)
+                        self._apply_eviction_result_maybe_quarantined(
+                            drop_res, quarantine=quarantine
+                        )
+                        reclaimed = bool(drop_res.is_dropped)
+                    if not reclaimed:
+                        continue
+
+                    tainted.discard(leaf_id)
+                    self._quarantined_nodes.discard(leaf_id)
+                    # Advance any span whose anchor was just demoted so
+                    # remaining split ancestors stay tracked until demoted too.
+                    if parent_id is not None and self._tainted_spans:
+                        updated_spans: list[tuple[NodeId, Optional[NodeId], bool]] = []
+                        for anchor_id, stop_id, is_q in self._tainted_spans:
+                            if anchor_id == leaf_id:
+                                if parent_id != stop_id and not self.tree_core.is_root(
+                                    parent_id
+                                ):
+                                    updated_spans.append((parent_id, stop_id, is_q))
+                            else:
+                                updated_spans.append((anchor_id, stop_id, is_q))
+                        self._tainted_spans = updated_spans
+                    made_progress = True
+
+                if not made_progress:
+                    break
+
+            self._refresh_tainted_nodes()
+        finally:
+            self._in_tainted_reclaim = False
+
+    def _taint_batch_nodes(
+        self, node_ids: Sequence[NodeId], *, quarantine: bool = False
+    ) -> None:
+        meta_map = getattr(self, "_load_back_meta", None) or {}
+        for ack_id in node_ids:
+            entries = meta_map.get(ack_id)
+            if entries:
+                loaded_node_ids, stop_ancestor_id = entries[0]
+                if loaded_node_ids:
+                    self.taint_device_node_span(
+                        ack_id, stop_ancestor_id, quarantine=quarantine
+                    )
+            else:
+                try:
+                    if not self.tree_core.is_full_device_evicted(ack_id):
+                        path = self.tree_core.collect_path_info([ack_id])[0]
+                        parent_id = path[-1].parent_id if path else None
+                        self.taint_device_node_span(
+                            ack_id, parent_id, quarantine=quarantine
+                        )
+                except Exception:
+                    pass
+
+    def rollback_load_back(
+        self,
+        node_ids: Sequence[NodeId],
+        *,
+        quarantine_device_slots: bool = False,
+        remove_from_load_queue: bool = False,
+    ) -> None:
+        """Roll back committed-but-failed load-back nodes back to host-only state.
+
+        Releases ongoing_load_back locks/pins, taints every device node loaded
+        by the failed operation so subsequent requests never match unwritten or
+        corrupted KV in L1, and demotes unlocked leaves leaf-to-root. When
+        ``quarantine_device_slots`` is True (unquiesced async DMA fault),
+        detached device slots are retired instead of being freed back to the
+        allocator.
+        """
+        if remove_from_load_queue:
+            self._remove_nodes_from_load_queue(set(node_ids))
+
+        meta_map = getattr(self, "_load_back_meta", None)
+        pending_nodes = getattr(self, "_pending_load_back_nodes", None)
+        for ack_id in node_ids:
+            if pending_nodes is not None and ack_id in pending_nodes:
+                pending_nodes.remove(ack_id)
+            if (
+                self.buffer_pipeline is not None
+                and self.buffer_pipeline.try_finish_load_back(ack_id)
+            ):
+                continue
+            if self._mamba_host_only_checkpoint():
+                entry = self.ongoing_load_back.get(ack_id)
+                if not entry:
+                    continue
+                receipt = entry.pop(0)
+                if not entry:
+                    del self.ongoing_load_back[ack_id]
+            else:
+                receipt = self.ongoing_load_back.pop(ack_id, None)
+                if receipt is None:
+                    continue
+
+            loaded_node_ids: tuple[NodeId, ...] = ()
+            stop_ancestor_id: Optional[NodeId] = None
+            if meta_map is not None:
+                meta_list = meta_map.get(ack_id)
+                if meta_list:
+                    loaded_node_ids, stop_ancestor_id = meta_list.pop(0)
+                    if not meta_list:
+                        del meta_map[ack_id]
+
+            node, lock_params, host_lock_params = receipt
+            if loaded_node_ids:
+                self.taint_device_node_span(
+                    node, stop_ancestor_id, quarantine=quarantine_device_slots
+                )
+            self.tree_core.finish_load_back(node)
+            self.dec_lock_ref(node, lock_params)
+            self.dec_host_lock_ref(node, host_lock_params)
+
+        self._reclaim_tainted_device_nodes()
+
+    def abort_started_load_back(
+        self,
+        consumer_index: int,
+        load_gen: int,
+        pending_nodes: Sequence[NodeId],
+    ) -> None:
+        """Undo a locally-started load-back batch when a peer TP rank failed
+        in ``start_loading()``, keeping ``ack_load_queue`` and L1 symmetric."""
+        if load_gen > 0:
+            self._failed_load_back_gens.add(load_gen)
+        if consumer_index >= 0:
+            self._failed_load_back_events.add(consumer_index)
+
+        cc = getattr(self, "cache_controller", None)
+        ack_nodes: Sequence[NodeId] = pending_nodes
+        quiesced = False
+        if cc is not None and hasattr(cc, "ack_load_queue"):
+            matched_idx = None
+            for idx in range(len(cc.ack_load_queue) - 1, -1, -1):
+                ack = cc.ack_load_queue[idx]
+                meta = self._ack_load_meta.get(id(ack))
+                if meta is not None and meta[1] == load_gen:
+                    matched_idx = idx
+                    break
+            if matched_idx is not None:
+                ack = cc.ack_load_queue.pop(matched_idx)
+                self._ack_load_meta.pop(id(ack), None)
+                ack_nodes = tuple(getattr(ack, "node_ids", ())) or pending_nodes
+                try:
+                    quiesced = bool(ack.finish_event.query()) and not getattr(
+                        ack.finish_event, "failed", False
+                    )
+                except Exception:
+                    quiesced = False
+        if ack_nodes:
+            self.rollback_load_back(
+                ack_nodes,
+                quarantine_device_slots=not quiesced,
+                remove_from_load_queue=False,
+            )
+
     def loading_check(self, finish_count: Optional[int] = None) -> None:
         """Poll load-back completions."""
         cc = self.cache_controller
@@ -5508,15 +6149,118 @@ class UnifiedRadixCache(BasePrefixCache):
                 "write_back duplicate-reclaim victims diverged across TP ranks"
             )
 
-        while finish_count > 0:
-            ack = cc.ack_load_queue.pop(0)
-            ack.finish_event.synchronize()
+        if finish_count <= 0:
+            return
+
+        acks = [cc.ack_load_queue.pop(0) for _ in range(finish_count)]
+        ack_meta_map = getattr(self, "_ack_load_meta", None)
+        failed_gens = getattr(self, "_failed_load_back_gens", None)
+        completed_gens = getattr(self, "_completed_load_back_gens", None)
+        failed_events = getattr(self, "_failed_load_back_events", None)
+        load_back_meta = getattr(self, "_load_back_meta", None)
+        counter = getattr(cc, "layer_done_counter", None)
+        counter_events = getattr(counter, "events", None)
+
+        local_failed: list[int] = []
+        local_unquiesced: list[bool] = []
+        ack_metas: list[tuple[int, int]] = []
+        for ack in acks:
+            meta = ack_meta_map.pop(id(ack), None) if ack_meta_map is not None else None
+            consumer_idx = meta[0] if meta is not None else -1
+            load_gen = meta[1] if meta is not None else 0
+            ack_metas.append((consumer_idx, load_gen))
+
+            failed = bool(getattr(ack.finish_event, "failed", False)) or (
+                failed_gens is not None and load_gen > 0 and load_gen in failed_gens
+            )
+            unquiesced = getattr(ack.finish_event, "quiesced", None) is False
+            try:
+                ack.finish_event.synchronize()
+            except Exception as e:
+                logger.warning(
+                    "HiCache load-back finish_event.synchronize() failed for nodes=%s: %s",
+                    ack.node_ids,
+                    e,
+                )
+                failed = True
+                unquiesced = True
+            else:
+                if failed and getattr(ack.finish_event, "quiesced", None) is None:
+                    try:
+                        if not ack.finish_event.query():
+                            unquiesced = True
+                    except Exception:
+                        unquiesced = True
+
+            # Also validate the separate layer_done_counter finish_event when
+            # distinct from ack.finish_event.
+            if counter_events is not None and 0 <= consumer_idx < len(counter_events):
+                counter_ev = getattr(counter_events[consumer_idx], "finish_event", None)
+                if counter_ev is not None and counter_ev is not ack.finish_event:
+                    if getattr(counter_ev, "failed", False):
+                        failed = True
+                        if getattr(counter_ev, "quiesced", None) is False:
+                            unquiesced = True
+                    try:
+                        counter_ev.synchronize()
+                    except Exception as e:
+                        logger.warning(
+                            "HiCache layer_done_counter event synchronize() failed "
+                            "for consumer_index=%d nodes=%s: %s",
+                            consumer_idx,
+                            ack.node_ids,
+                            e,
+                        )
+                        failed = True
+                        unquiesced = True
+                    else:
+                        if failed and getattr(counter_ev, "quiesced", None) is None:
+                            try:
+                                if not counter_ev.query():
+                                    unquiesced = True
+                            except Exception:
+                                unquiesced = True
+
+            local_failed.append(int(failed))
+            local_unquiesced.append(unquiesced)
+
+        failed_tensor = torch.tensor(local_failed, dtype=torch.int64, device="cpu")
+        if getattr(self, "pp_size", 1) > 1 and hasattr(self, "_all_reduce_attn_groups"):
+            self._all_reduce_attn_groups(failed_tensor, torch.distributed.ReduceOp.MAX)
+        else:
+            self._all_reduce(failed_tensor, torch.distributed.ReduceOp.MAX)
+        agreed_failed = [bool(v) for v in failed_tensor.tolist()]
+
+        for ack, (consumer_idx, load_gen), is_failed, is_unquiesced in zip(
+            acks, ack_metas, agreed_failed, local_unquiesced
+        ):
+            if is_failed:
+                if failed_gens is not None and load_gen > 0:
+                    failed_gens.add(load_gen)
+                if failed_events is not None and consumer_idx >= 0:
+                    failed_events.add(consumer_idx)
+                self.rollback_load_back(
+                    ack.node_ids,
+                    quarantine_device_slots=is_unquiesced,
+                    remove_from_load_queue=False,
+                )
+                continue
+
+            if completed_gens is not None and load_gen > 0:
+                completed_gens.add(load_gen)
+
             for ack_id in ack.node_ids:
                 if (
                     self.buffer_pipeline is not None
                     and self.buffer_pipeline.try_finish_load_back(ack_id)
                 ):
                     continue
+                if load_back_meta is not None:
+                    meta_list = load_back_meta.get(ack_id)
+                    if meta_list:
+                        meta_list.pop(0)
+                        if not meta_list:
+                            del load_back_meta[ack_id]
                 if self._mamba_host_only_checkpoint():
                     entry = self.ongoing_load_back[ack_id]
                     node, lock_params, host_lock_params = entry.pop(0)
@@ -5544,7 +6288,6 @@ class UnifiedRadixCache(BasePrefixCache):
                     self.metrics_collector.observe_load_back_duration(
                         duration_ms / 1000.0
                     )
-            finish_count -= 1
 
     def _mamba_host_only_checkpoint(self) -> bool:
         comp = self.components.get(ComponentType.MAMBA)
@@ -5611,7 +6354,8 @@ class UnifiedRadixCache(BasePrefixCache):
             # A state-only fetch may go beside it: its H->D fills only the request's
             # own slot, and the load stream orders it after the anchor's.
             beside_inflight = (
-                self._mamba_host_only_checkpoint()
+                not params.skip_req_mamba_restore
+                and self._mamba_host_only_checkpoint()
                 and best_match_node_id in self.ongoing_load_back
             )
             if beside_inflight and not (
@@ -5620,7 +6364,13 @@ class UnifiedRadixCache(BasePrefixCache):
                 and not self.tree_core.is_full_device_evicted(best_match_node_id)
             ):
                 return None
-            if self.load_back(best_match_node_id, mem_quota, req=req):
+            if self.load_back(
+                best_match_node_id,
+                mem_quota,
+                req=req,
+                ignore_threshold=params.ignore_threshold,
+                skip_req_mamba_restore=params.skip_req_mamba_restore,
+            ):
                 req.load_back_refusals = 0
                 new_indices = self.tree_core.collect_full_device_indices(
                     best_match_node_id, last_best_match_device_node_id
@@ -5933,18 +6683,205 @@ class UnifiedRadixCache(BasePrefixCache):
         if self.linker is not None:
             return self.linker.start_layer_wise_loading()
         if self.cache_controller is not None:
-            return self.cache_controller.start_loading()
+            pending_nodes = list(self._pending_load_back_nodes)
+            ack_queue = getattr(self.cache_controller, "ack_load_queue", None)
+            ack_len_before = len(ack_queue) if ack_queue is not None else 0
+            try:
+                consumer_index = self.cache_controller.start_loading()
+            except Exception:
+                self._next_load_back_gen += 1
+                self._failed_load_back_gens.add(self._next_load_back_gen)
+                self._pending_load_back_nodes.clear()
+                if hasattr(self.cache_controller, "load_queue"):
+                    self.cache_controller.load_queue.clear()
+                if ack_queue is not None and len(ack_queue) > ack_len_before:
+                    del ack_queue[ack_len_before:]
+                kv_storage = getattr(self.cache_controller, "kv_storage", None)
+                if kv_storage is not None and hasattr(
+                    kv_storage, "end_load_reservations"
+                ):
+                    kv_storage.end_load_reservations()
+                if pending_nodes:
+                    self.rollback_load_back(
+                        pending_nodes,
+                        quarantine_device_slots=False,
+                        remove_from_load_queue=False,
+                    )
+                raise
+            self._pending_load_back_nodes.clear()
+            if consumer_index >= 0:
+                self._next_load_back_gen += 1
+                load_gen = self._next_load_back_gen
+                self._failed_load_back_events.discard(consumer_index)
+                self._latest_load_back_token = (consumer_index, load_gen)
+                if ack_queue is not None and len(ack_queue) > ack_len_before:
+                    for ack in ack_queue[ack_len_before:]:
+                        ack_nodes = tuple(getattr(ack, "node_ids", ())) or tuple(
+                            pending_nodes
+                        )
+                        self._ack_load_meta[id(ack)] = (
+                            consumer_index,
+                            load_gen,
+                            ack_nodes,
+                        )
+            return consumer_index
         return 0
 
-    def is_load_back_event_done(self, consumer_index: int) -> bool:
-        """Return True after this rank's load-back event is complete."""
-        if consumer_index < 0 or self.cache_controller is None:
-            return True
+    def latest_load_back_token(self) -> tuple[int, int]:
+        """Return ``(consumer_index, load_gen)`` of the most recently started load."""
+        return getattr(self, "_latest_load_back_token", (-1, 0))
 
-        finish_event = self.cache_controller.layer_done_counter.events[
-            consumer_index
-        ].finish_event
-        return finish_event.query()
+    def active_load_back_tokens(self) -> tuple[tuple[int, int], ...]:
+        """Return all ``(consumer_index, load_gen)`` batches currently pending
+        in ``ack_load_queue`` (preserving submission order)."""
+        cc = getattr(self, "cache_controller", None)
+        if cc is None:
+            return ()
+        ack_queue = getattr(cc, "ack_load_queue", None)
+        ack_meta_map = getattr(self, "_ack_load_meta", None)
+        tokens: list[tuple[int, int]] = []
+        seen: set[tuple[int, int]] = set()
+        if ack_queue and ack_meta_map:
+            for ack in ack_queue:
+                meta = ack_meta_map.get(id(ack))
+                if meta is not None:
+                    tok = (meta[0], meta[1])
+                    if tok not in seen:
+                        seen.add(tok)
+                        tokens.append(tok)
+        if tokens:
+            return tuple(tokens)
+        counter = getattr(cc, "layer_done_counter", None)
+        prod_idx = getattr(counter, "producer_index", -1)
+        if prod_idx >= 0:
+            latest_idx, latest_gen = self.latest_load_back_token()
+            if latest_idx == prod_idx and latest_gen > 0:
+                return ((latest_idx, latest_gen),)
+            return ((prod_idx, 0),)
+        return ()
+
+    def load_back_token_has_tracked_nodes(self, load_gen: int) -> bool:
+        """Return True if ``load_gen`` is mapped to explicit batch node IDs."""
+        if load_gen <= 0:
+            return False
+        _, batch_nodes = self._find_pending_ack_for_gen(load_gen)
+        return bool(batch_nodes)
+
+    def _find_pending_ack_for_gen(
+        self, load_gen: int
+    ) -> tuple[Optional[Any], tuple[NodeId, ...]]:
+        if load_gen <= 0 or self.cache_controller is None:
+            return None, ()
+        ack_queue = getattr(self.cache_controller, "ack_load_queue", None)
+        ack_meta_map = getattr(self, "_ack_load_meta", None)
+        if not ack_queue or not ack_meta_map:
+            return None, ()
+        for ack in ack_queue:
+            meta = ack_meta_map.get(id(ack))
+            if meta is not None and meta[1] == load_gen:
+                return ack, meta[2]
+        return None, ()
+
+    def poll_load_back_token(self, consumer_index: int, load_gen: int = 0) -> str:
+        """Poll a ``(consumer_index, load_gen)`` load-back batch.
+
+        Returns ``"ready"``, ``"pending"``, or ``"failed"``. Checks BOTH the
+        ``layer_done_counter`` event and the separate ``HiCacheAck.finish_event``
+        so a fault on either event is never missed and ring-buffer slot reuse
+        cannot clobber an earlier generation's verdict.
+        """
+        if load_gen > 0:
+            if load_gen in self._failed_load_back_gens:
+                return "failed"
+            if load_gen in self._completed_load_back_gens:
+                return "ready"
+        if consumer_index < 0 or self.cache_controller is None:
+            return "ready"
+        if load_gen == 0 and consumer_index in self._failed_load_back_events:
+            return "failed"
+
+        ack, batch_nodes = self._find_pending_ack_for_gen(load_gen)
+
+        def _mark_failed() -> str:
+            if load_gen > 0:
+                self._failed_load_back_gens.add(load_gen)
+            if consumer_index >= 0:
+                self._failed_load_back_events.add(consumer_index)
+            if batch_nodes:
+                self._taint_batch_nodes(batch_nodes, quarantine=True)
+            return "failed"
+
+        counter = getattr(self.cache_controller, "layer_done_counter", None)
+        events = getattr(counter, "events", None)
+        counter_done = True
+        counter_ev = None
+        if events is not None and 0 <= consumer_index < len(events):
+            counter_ev = getattr(events[consumer_index], "finish_event", None)
+            if counter_ev is not None:
+                if getattr(counter_ev, "failed", False):
+                    return _mark_failed()
+                try:
+                    counter_done = bool(counter_ev.query())
+                except Exception as e:
+                    logger.warning(
+                        "HiCache load-back counter event query() failed for "
+                        "consumer_index=%d load_gen=%d: %s",
+                        consumer_index,
+                        load_gen,
+                        e,
+                    )
+                    return _mark_failed()
+
+        ack_done = True
+        if ack is not None:
+            ack_ev = getattr(ack, "finish_event", None)
+            if ack_ev is not None and ack_ev is not counter_ev:
+                if getattr(ack_ev, "failed", False):
+                    return _mark_failed()
+                try:
+                    ack_done = bool(ack_ev.query())
+                except Exception as e:
+                    logger.warning(
+                        "HiCache load-back ack finish_event query() failed for "
+                        "consumer_index=%d load_gen=%d: %s",
+                        consumer_index,
+                        load_gen,
+                        e,
+                    )
+                    return _mark_failed()
+
+        return "ready" if (counter_done and ack_done) else "pending"
+
+    def is_load_back_event_failed(self, consumer_index: int, load_gen: int = 0) -> bool:
+        """Return True if this rank's load-back event failed or errored."""
+        if load_gen > 0:
+            if load_gen in self._failed_load_back_gens:
+                return True
+            if load_gen in self._completed_load_back_gens:
+                return False
+        if consumer_index < 0:
+            return False
+        if load_gen == 0 and consumer_index in self._failed_load_back_events:
+            return True
+        cc = self.cache_controller
+        if cc is None:
+            return False
+        counter = getattr(cc, "layer_done_counter", None)
+        events = getattr(counter, "events", None)
+        if events is not None and 0 <= consumer_index < len(events):
+            finish_event = getattr(events[consumer_index], "finish_event", None)
+            if getattr(finish_event, "failed", False):
+                return True
+        ack, _ = self._find_pending_ack_for_gen(load_gen)
+        if ack is not None and getattr(
+            getattr(ack, "finish_event", None), "failed", False
+        ):
+            return True
+        return False
+
+    def is_load_back_event_done(self, consumer_index: int, load_gen: int = 0) -> bool:
+        """Return True after this rank's load-back event is complete."""
+        return self.poll_load_back_token(consumer_index, load_gen) == "ready"
 
     def has_free_load_back_slot(self) -> bool:
         """Acks are reaped in lockstep, so every rank agrees on this."""
