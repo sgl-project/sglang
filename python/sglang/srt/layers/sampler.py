@@ -471,15 +471,15 @@ class Sampler(nn.Module):
                         # tie, and joint-support semantics so captured positive
                         # support exactly describes the sampler's action space.
                         capture_probs = select_capture_rows(probs)
-                        capture_top_ks = select_capture_rows(sampling_info.top_ks)
-                        capture_top_ps = select_capture_rows(sampling_info.top_ps)
                         capture_tokens = select_capture_rows(batch_next_token_ids)
                         filtered_probs = capture_probs
                         if sampling_info.facts.need_top_k:
+                            capture_top_ks = select_capture_rows(sampling_info.top_ks)
                             filtered_probs = top_k_renorm_prob(
                                 capture_probs, capture_top_ks
                             )
                         if sampling_info.facts.need_top_p:
+                            capture_top_ps = select_capture_rows(sampling_info.top_ps)
                             top_p_probs = request_top_p_renorm(
                                 capture_probs,
                                 capture_top_ps,
