@@ -428,8 +428,11 @@ class Fp8Config(QuantizationConfig):
             if is_npu() and self.use_mxfp8:
                 from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
                     NPUMXFP8LinearMethod,
+                    NPUSerializedMXFP8LinearMethod,
                 )
 
+                if self.is_checkpoint_fp8_serialized and is_npu_arch35():
+                    return NPUSerializedMXFP8LinearMethod(self)
                 return NPUMXFP8LinearMethod(self)
             return Fp8LinearMethod(self)
         elif isinstance(layer, FusedMoE):

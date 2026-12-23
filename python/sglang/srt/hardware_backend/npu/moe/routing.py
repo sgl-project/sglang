@@ -69,8 +69,11 @@ def normalize_mxfp_scale(scale: Optional[torch.Tensor]) -> Optional[torch.Tensor
     pair-split scales pass through untouched, so the reshape is idempotent
     and safe on op outputs of either form.
     """
-    if scale is None or scale.ndim != 2:
+    if scale is None or (scale.ndim == 3 and scale.shape[-1] == 2):
         return scale
+    if scale.ndim != 2 or scale.shape[1] % 2:
+        raise RuntimeError(f"Invalid MXFP MoE scale shape: {tuple(scale.shape)}")
+    # Spell out the width so zero-token receives are unambiguous.
     return scale.reshape(scale.shape[0], scale.shape[1] // 2, 2)
 
 

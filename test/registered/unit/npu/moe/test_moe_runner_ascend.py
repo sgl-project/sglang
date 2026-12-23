@@ -1,5 +1,7 @@
 """Unit tests for sglang.srt.layers.moe.moe_runner.ascend."""
 
+import sys
+import types
 import unittest
 from types import SimpleNamespace
 from typing import Any
@@ -19,6 +21,7 @@ maybe_stub_npu()
 
 import sglang.srt.layers.quantization  # noqa: F401,E402  (circular import guard)
 from sglang.srt.layers.moe.moe_runner import ascend as ma  # noqa: E402
+from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig  # noqa: E402
 from sglang.srt.layers.moe.token_dispatcher.ascend_ops import (  # noqa: E402
     _AllGatherState,
     _AllToAllVState,
@@ -31,19 +34,72 @@ def _ns(**attrs: Any) -> Any:
     return SimpleNamespace(**attrs)
 
 
-class TestReshapeReceivedScale(CustomTestCase):
+class TestNormalizeMxfpScale(CustomTestCase):
     def test_3d_passthrough(self):
         scale = torch.zeros(2, 3, 2)
-        self.assertIs(ma._reshape_received_scale(scale), scale)
+        self.assertIs(ma.normalize_mxfp_scale(scale), scale)
 
     def test_2d_reshaped(self):
-        scale = torch.zeros(2, 6)
-        out = ma._reshape_received_scale(scale)
-        self.assertEqual(out.shape, (2, 3, 2))
+        for rows in (0, 2):
+            scale = torch.arange(rows * 6).reshape(rows, 6)
+            out = ma.normalize_mxfp_scale(scale)
+            self.assertEqual(out.shape, (rows, 3, 2))
+            self.assertTrue(torch.equal(out.flatten(1), scale))
 
     def test_invalid_raises(self):
-        with self.assertRaises(RuntimeError):
-            ma._reshape_received_scale(torch.zeros(2, 3))
+        for shape in ((2, 3), (0, 3), (2,), (2, 3, 1), (2, 1, 3, 2)):
+            with self.subTest(shape=shape), self.assertRaises(RuntimeError):
+                ma.normalize_mxfp_scale(torch.zeros(shape))
+
+
+class TestMXOAISelection(CustomTestCase):
+    @staticmethod
+    def _config(**overrides):
+        values = dict(
+            activation="silu",
+            is_gated=True,
+            gate_up_interleaved=False,
+            gemm1_alpha=1.702,
+            gemm1_beta=1.0,
+            gemm1_clamp_limit=7.0,
+            swiglu_limit=None,
+        )
+        values.update(overrides)
+        return MoeRunnerConfig(**values)
+
+    def test_other_silu_configs_keep_existing_fusion(self):
+        for method in (ma.NPUMXFP8MoEMethod, ma.NPUW4A8MXFP4MoEMethod):
+            kernel = method(weight_prefix="w13")
+            for override in (
+                {"gate_up_interleaved": True},
+                {"gemm1_alpha": None},
+                {"gemm1_beta": None},
+                {"gemm1_clamp_limit": None},
+            ):
+                with self.subTest(method=method.__name__, override=override):
+                    config = self._config(**override)
+                    self.assertTrue(ma._uses_fused_gmm1(kernel, config))
+
+    def test_split_oai_disables_plain_fusion_and_selects_mxfp8_activation(self):
+        torch_npu = types.ModuleType("torch_npu")
+        torch_npu.npu_swiglu_mx_quant = MagicMock()
+        for method in (ma.NPUMXFP8MoEMethod, ma.NPUW4A8MXFP4MoEMethod):
+            layer = _ns(
+                w13_kernel=method(weight_prefix="w13"),
+                w2_kernel=method(weight_prefix="w2"),
+            )
+            config = self._config(layer=layer)
+            with (
+                self.subTest(method=method.__name__),
+                patch.dict(sys.modules, {"torch_npu": torch_npu}),
+                patch.object(ma, "is_npu_arch35", return_value=True),
+            ):
+                self.assertFalse(ma._uses_fused_gmm1(layer.w13_kernel, config))
+                runner = ma.AscendRunnerCore(config)
+                self.assertIsInstance(runner.activation, ma.NPUSwigluOAIMxfp8Quant)
+                self.assertEqual(runner.activation.alpha, config.gemm1_alpha)
+                self.assertEqual(runner.activation.beta, config.gemm1_beta)
+                self.assertEqual(runner.activation.limit, config.gemm1_clamp_limit)
 
 
 class TestRunnerIO(CustomTestCase):
@@ -189,7 +245,7 @@ class TestPrePermuteAllToAllV(CustomTestCase):
             expanded_row_idx="eri",
             scale="s",
         )
-        # quant_mode=3 (MXFP8) exercises both _reshape_received_scale and quant_mode_dtype.
+        # quant_mode=3 (MXFP8) exercises both normalize_mxfp_scale and quant_mode_dtype.
         dispatch = self._dispatch(
             torch.tensor([[2, 2]]), quant_mode=3, scale=torch.ones(4, 4)
         )
@@ -291,9 +347,7 @@ class TestPrePermuteDeepep(CustomTestCase):
         self.assertEqual(state["topk_ids"], "topk_ids")
 
     def test_ll(self):
-        from sglang.srt.layers.moe.token_dispatcher.deepep import (
-            DeepEPLLDispatchOutput,
-        )
+        from sglang.srt.layers.moe.token_dispatcher.deepep import DeepEPLLDispatchOutput
 
         dispatch: Any = DeepEPLLDispatchOutput(
             "hs",

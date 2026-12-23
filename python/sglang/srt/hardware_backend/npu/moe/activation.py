@@ -4,9 +4,8 @@ from typing import Optional, Tuple
 import torch
 import torch.nn.functional as F
 
-from sglang.srt.distributed.communication_op import (
-    tensor_model_parallel_all_gather,
-)
+from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
+from sglang.srt.hardware_backend.npu.moe.routing import normalize_mxfp_scale
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils.device import is_npu
 
@@ -331,6 +330,51 @@ class NPUSwigluMxfp8Quant(BaseActivation):
             clamp_value=self._limit,
         )
         return out, scale
+
+
+class NPUSwigluOAIMxfp8Quant(BaseActivation):
+    """Non-interleaved SwiGLU-OAI with grouped MXFP8 requantization."""
+
+    def __init__(self, *, alpha: float, beta: float, limit: float):
+        import torch_npu
+
+        self._kernel = torch_npu.npu_swiglu_mx_quant
+        self.alpha = float(alpha)
+        self.beta = float(beta)
+        self.limit = float(limit)
+
+    @staticmethod
+    def _as_counts(group_list: torch.Tensor, group_list_type: int) -> torch.Tensor:
+        if group_list_type == 1:
+            counts = group_list
+        elif group_list_type == 0:
+            counts = torch.diff(group_list, prepend=group_list.new_zeros(1))
+        else:
+            raise ValueError(
+                "npu_swiglu_mx_quant requires a cumulative (0) or counts (1) "
+                f"group list, got group_list_type={group_list_type}"
+            )
+        return counts.contiguous()
+
+    def _apply_activation(
+        self,
+        hidden_states: torch.Tensor,
+        group_list: torch.Tensor,
+        group_list_type: int,
+    ):
+        counts = self._as_counts(group_list, group_list_type)
+        out, scale = self._kernel(
+            hidden_states,
+            group_index=counts,
+            group_mode=0,
+            activate_left=True,
+            swiglu_mode=2,
+            clamp_limit=self.limit,
+            glu_alpha=self.alpha,
+            glu_bias=self.beta,
+            dst_type=torch.float8_e4m3fn,
+        )
+        return out, normalize_mxfp_scale(scale)
 
 
 # =============================================================================

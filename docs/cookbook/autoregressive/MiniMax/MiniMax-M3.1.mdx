@@ -1,6 +1,6 @@
 ---
 title: MiniMax-M3.1
-description: "Deploy MiniMax-M3.1-Flash with SGLang — the static-NVFP4 build of MiniMax's sparse-attention Mixture-of-Experts reasoning model, with its bundled DSpark draft or RadixArk's DFlash2 draft for speculative decoding, on NVIDIA and AMD."
+description: "Deploy MiniMax-M3.1-Flash with SGLang — the static-NVFP4 build of MiniMax's sparse-attention Mixture-of-Experts reasoning model, with its bundled DSpark draft or RadixArk's DFlash2 draft for speculative decoding, on NVIDIA, AMD and Ascend arch35."
 tag: NEW
 modalities: [text]
 capabilities: [vlm, mllm, vqa, video-understanding, moe, reasoning, tool-calling]
@@ -76,6 +76,41 @@ import { Deployment } from "/src/snippets/_deployment.jsx";
 import { config }     from "/src/snippets/configs/MiniMaxAI/minimax-m3.1.jsx";
 
 <Deployment config={config} agenticLink="agentic-long-context-deployment" />
+
+### Ascend arch35
+
+For text generation on eight arch35 devices, point `MODEL` at the original
+[MiniMax-M3.1-Flash checkpoint](https://huggingface.co/MiniMaxAI/MiniMax-M3.1-Flash)
+with its bundled `dspark/` directory. Follow the [Ascend installation guide](../../../docs/hardware-platforms/ascend-npus/getting-started/installation)
+and use a build of `sgl-kernel-npu` that includes the
+[cached prefill](https://github.com/sgl-project/sgl-kernel-npu/pull/1208) and
+[decode TopK](https://github.com/sgl-project/sgl-kernel-npu/pull/1209) fixes.
+
+The target and draft share the embedding and LM head. Both load MXFP8 projections
+directly. At startup, the loader requantizes each TP shard of the packed NVFP4
+routed experts to MXFP4. The experts use MXFP8 activations (W4A8).
+
+```bash
+export MODEL=/path/to/MiniMax-M3.1-Flash
+export SGLANG_RAGGED_VERIFY_MODE=static
+export SGLANG_DSPARK_ENABLE_MULTI_STREAM=0
+export SGLANG_DSPARK_FOLDED_PROPOSAL=1
+export SGLANG_DSPARK_EMBED_IN_GRAPH=1
+
+sglang serve --model-path "$MODEL" --language-model-only --trust-remote-code \
+  --device npu --tp-size 8 --dtype bfloat16 --kv-cache-dtype bf16 \
+  --attention-backend ascend --page-size 128 \
+  --context-length 16384 --max-total-tokens 65536 --chunked-prefill-size 1024 \
+  --max-running-requests 64 --mem-fraction-static 0.82 \
+  --disable-prefill-cuda-graph --cuda-graph-backend-decode full --cuda-graph-bs-decode 1 64 \
+  --reasoning-parser minimax-m3 --tool-call-parser minimax-m3 \
+  --speculative-algorithm DSPARK --speculative-draft-model-path "$MODEL/dspark" \
+  --speculative-dspark-block-size 7 --speculative-num-draft-tokens 8
+```
+
+Let SGLang detect quantization from the checkpoint. The target needs the
+`minimax_m3_nvfp4` loader for its mixed formats. The draft uses `mxfp8`
+and a BF16 KV cache by default.
 
 ## Playground
 
