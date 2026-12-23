@@ -21,6 +21,10 @@ DEVICE = "cpu"
 POOL = "sglang.srt.sampling.sampling_params_pool"
 
 
+def _make_pool():
+    return SamplingParamsPool(num_rows=NUM_ROWS, vocab_size=VOCAB_SIZE, device=DEVICE)
+
+
 def _req(
     slot,
     temperature=1.0,
@@ -89,10 +93,15 @@ class _PoolTestCase(CustomTestCase):
 
 
 class TestSamplerParams(_PoolTestCase):
+    def test_write_caps_top_k_past_int32(self):
+        """A top_k past int32 that skipped SamplingParams must not raise
+        OverflowError in write() (that killed the scheduler)."""
+        pool = _make_pool()
+        pool.write([_req(3, top_k=2**31)])
+        self.assertEqual(_gather(pool, [3]).top_ks.flatten().tolist(), [TOP_K_ALL])
+
     def test_gather_reads_each_slot_in_batch_order(self):
-        pool = SamplingParamsPool(
-            num_rows=NUM_ROWS, vocab_size=VOCAB_SIZE, device=DEVICE
-        )
+        pool = _make_pool()
         pool.write(
             [
                 _req(5, temperature=0.7, top_p=0.9, top_k=20, min_p=0.05),
@@ -120,9 +129,7 @@ class TestSamplerParams(_PoolTestCase):
     def test_padding_slot_is_greedy(self):
         """A graph's padded rows read slot 0, which drafts greedily; an unwritten
         request slot keeps the whole vocabulary."""
-        table = SamplingParamsPool(
-            num_rows=NUM_ROWS, vocab_size=VOCAB_SIZE, device=DEVICE
-        ).table
+        table = _make_pool().table
         slots = torch.tensor([0, 1])
 
         self.assertEqual(table.top_ks(slots).tolist(), [1, TOP_K_ALL])
@@ -131,9 +138,7 @@ class TestSamplerParams(_PoolTestCase):
     def test_rewritten_slot_reads_the_new_request(self):
         """A freed slot that a later admission reuses holds the new request's
         params, host flags included."""
-        pool = SamplingParamsPool(
-            num_rows=NUM_ROWS, vocab_size=VOCAB_SIZE, device=DEVICE
-        )
+        pool = _make_pool()
         pool.write([_req(3, temperature=0.5, top_p=0.8, top_k=1, min_p=0.2)])
         pool.write([_req(3, temperature=1.1)])
 
@@ -158,9 +163,7 @@ class TestSamplerParams(_PoolTestCase):
         )
         for top_ks, all_greedy, any_greedy, need_top_k, npu, max_top_k in cases:
             with self.subTest(top_ks=top_ks):
-                pool = SamplingParamsPool(
-                    num_rows=NUM_ROWS, vocab_size=VOCAB_SIZE, device=DEVICE
-                )
+                pool = _make_pool()
                 slots = list(range(1, len(top_ks) + 1))
                 pool.write([_req(s, top_k=k) for s, k in zip(slots, top_ks)])
 
@@ -180,9 +183,7 @@ class TestSamplerParams(_PoolTestCase):
     def test_flags_drop_when_the_last_row_using_them_leaves(self):
         """Each gather derives need_top_p and need_min_p from
         its own rows, so they go off once the last top-p or min-p row leaves."""
-        pool = SamplingParamsPool(
-            num_rows=NUM_ROWS, vocab_size=VOCAB_SIZE, device=DEVICE
-        )
+        pool = _make_pool()
         pool.write([_req(1, top_p=0.9, min_p=0.1, top_k=1), _req(2, top_k=20)])
 
         both = _gather(pool, [1, 2])
@@ -196,7 +197,7 @@ class TestSamplerParams(_PoolTestCase):
         self.assertEqual(rest.facts.max_top_k, 20)
 
     def test_rows_fields_are_sampling_batch_info_fields(self):
-        """set_step_state sets the rows by name and copy_for_forward copies only
+        """set_launch_state sets the rows by name and copy_for_forward copies only
         dataclass fields, so a SamplingRows field SamplingBatchInfo does not
         declare would not reach the forward."""
         fields = {f.name for f in dataclasses.fields(SamplingBatchInfo)}
@@ -207,35 +208,29 @@ class TestSeeds(_PoolTestCase):
     def test_deterministic_mode_seeds_every_row(self):
         """An explicit seed is kept and a missing one defaults to 42."""
         self.exec_ns = _exec(deterministic=True)
-        pool = SamplingParamsPool(
-            num_rows=NUM_ROWS, vocab_size=VOCAB_SIZE, device=DEVICE
-        )
+        pool = _make_pool()
         pool.write([_req(1, seed=123), _req(2)])
 
-        self.assertEqual(_gather(pool, [1, 2]).sampling_seed.tolist(), [123, 42])
+        self.assertEqual(_gather(pool, [1, 2]).sampling_seeds.tolist(), [123, 42])
         # An idle batch still seeds, with no rows.
-        self.assertEqual(_gather(pool, []).sampling_seed.tolist(), [])
+        self.assertEqual(_gather(pool, []).sampling_seeds.tolist(), [])
 
     def test_seed_without_deterministic_inference(self):
         """A non-greedy request's seed applies; a greedy seed, or speculative
         decoding, leaves the batch unseeded."""
-        pool = SamplingParamsPool(
-            num_rows=NUM_ROWS, vocab_size=VOCAB_SIZE, device=DEVICE
-        )
+        pool = _make_pool()
         pool.write([_req(1, seed=123, top_k=50), _req(2, seed=123, top_k=1)])
 
-        self.assertEqual(_gather(pool, [1]).sampling_seed.tolist(), [123])
-        self.assertIsNone(_gather(pool, [2]).sampling_seed)
-        self.assertIsNone(_gather(pool, []).sampling_seed)
+        self.assertEqual(_gather(pool, [1]).sampling_seeds.tolist(), [123])
+        self.assertIsNone(_gather(pool, [2]).sampling_seeds)
+        self.assertIsNone(_gather(pool, []).sampling_seeds)
         self.spec_ns.speculative_algorithm = "EAGLE"
-        self.assertIsNone(_gather(pool, [1]).sampling_seed)
+        self.assertIsNone(_gather(pool, [1]).sampling_seeds)
 
     def test_unseeded_row_samples_with_its_filler_seed(self):
         """An unseeded request samples with its own filler seed in every seeded
         step, wherever its row is, and unseeded once no seeded row is left."""
-        pool = SamplingParamsPool(
-            num_rows=NUM_ROWS, vocab_size=VOCAB_SIZE, device=DEVICE
-        )
+        pool = _make_pool()
         pool.write(
             [
                 _req(1, seed=123, top_k=50),
@@ -244,82 +239,74 @@ class TestSeeds(_PoolTestCase):
             ]
         )
 
-        self.assertEqual(_gather(pool, [1, 2]).sampling_seed.tolist(), [123, 456])
+        self.assertEqual(_gather(pool, [1, 2]).sampling_seeds.tolist(), [123, 456])
         self.assertEqual(
-            _gather(pool, [3, 2, 1]).sampling_seed.tolist(), [789, 456, 123]
+            _gather(pool, [3, 2, 1]).sampling_seeds.tolist(), [789, 456, 123]
         )
-        self.assertIsNone(_gather(pool, [3, 2]).sampling_seed)
+        self.assertIsNone(_gather(pool, [3, 2]).sampling_seeds)
 
     def test_every_int64_seed_reads_back_exactly(self):
         """Seeds are kept as two int32 halves; the gather rebuilds the int64."""
         seeds = [-(2**63), -1, 0, 2**31, 2**63 - 1]
-        pool = SamplingParamsPool(
-            num_rows=NUM_ROWS, vocab_size=VOCAB_SIZE, device=DEVICE
-        )
+        pool = _make_pool()
         pool.write([_req(i, seed=seed, top_k=50) for i, seed in enumerate(seeds)])
 
         rows = _gather(pool, list(range(len(seeds))))
 
-        self.assertEqual(rows.sampling_seed.dtype, torch.int64)
-        self.assertEqual(rows.sampling_seed.tolist(), seeds)
+        self.assertEqual(rows.sampling_seeds.dtype, torch.int64)
+        self.assertEqual(rows.sampling_seeds.tolist(), seeds)
 
 
 class TestPenaltyIndices(_PoolTestCase):
-    def test_step_penalties_take_the_rows_with_an_index(self):
-        """The gather gives StepPenalties the penalized rows in batch order and
+    def test_penalty_rows_take_the_rows_with_an_index(self):
+        """The gather gives PenaltyRows the penalized rows in batch order and
         their indices, from the gathered field alone."""
-        pool = SamplingParamsPool(
-            num_rows=NUM_ROWS, vocab_size=VOCAB_SIZE, device=DEVICE
-        )
-        pool.penalty_status_pool = SimpleNamespace(kinds=[1, 0, 0, 4])
+        pool = _make_pool()
+        pool.penalty_state_pool = SimpleNamespace(kinds=[1, 0, 0, 4])
         pool.write(
             [_req(1), _req(2, penalty_index=3), _req(4), _req(5, penalty_index=0)]
         )
 
-        step = _gather(pool, [1, 2, 4, 5]).step_penalties
+        step = _gather(pool, [1, 2, 4, 5]).penalties
 
         self.assertEqual(step.batch_size, 4)
-        self.assertEqual(step.batch_indices.tolist(), [1, 3])
+        self.assertEqual(step.rows.tolist(), [1, 3])
         self.assertEqual(step.penalty_indices.tolist(), [3, 0])
         self.assertEqual(step.penalty_indices.dtype, torch.int64)
         self.assertEqual(step.kinds, 5)
-        self.assertIsNone(_gather(pool, [1, 4]).step_penalties)
+        self.assertIsNone(_gather(pool, [1, 4]).penalties)
 
 
 class TestSlotLifecycle(_PoolTestCase):
     def test_readmission_after_retraction_keeps_the_penalty_index(self):
         """A retraction frees the slot and keeps the penalty index; the
         re-admission writes both to the request's new slot."""
-        pool = SamplingParamsPool(
-            num_rows=NUM_ROWS, vocab_size=VOCAB_SIZE, device=DEVICE
-        )
+        pool = _make_pool()
         req = _req(1, seed=7, top_k=20, penalty_index=2)
         pool.write([req])
         req.kv.req_pool_idx = 6
         pool.write([req])
-        pool.penalty_status_pool = SimpleNamespace(kinds=[0, 0, 1])
+        pool.penalty_state_pool = SimpleNamespace(kinds=[0, 0, 1])
 
         rows = _gather(pool, [6])
 
-        self.assertEqual(rows.step_penalties.penalty_indices.tolist(), [2])
-        self.assertEqual(rows.sampling_seed.tolist(), [7])
+        self.assertEqual(rows.penalties.penalty_indices.tolist(), [2])
+        self.assertEqual(rows.sampling_seeds.tolist(), [7])
         self.assertEqual(rows.top_ks.tolist(), [20])
 
     def test_reused_slot_reads_only_the_new_request(self):
         """A finished request leaves its entry behind; the next admission to the
         slot overwrites every field, host copies included."""
         self.exec_ns = _exec(watermark_algorithm="synthid")
-        pool = SamplingParamsPool(
-            num_rows=NUM_ROWS, vocab_size=VOCAB_SIZE, device=DEVICE
-        )
+        pool = _make_pool()
         pool.write([_req(3, seed=5, top_k=50, penalty_index=1)])
         pool.write([_req(3, top_k=1, filler_seed=11)])
-        pool.penalty_status_pool = SimpleNamespace(kinds=[0, 1])
+        pool.penalty_state_pool = SimpleNamespace(kinds=[0, 1])
 
         rows = _gather(pool, [3])
 
-        self.assertIsNone(rows.step_penalties)
-        self.assertIsNone(rows.sampling_seed)
+        self.assertIsNone(rows.penalties)
+        self.assertIsNone(rows.sampling_seeds)
         self.assertIsNone(rows.watermark)
         self.assertEqual(pool.table.values[pool.table.PENALTY_INDEX, 3].item(), -1)
         self.assertEqual(pool.table.values[pool.table.WATERMARK, 3].item(), 0)
@@ -345,9 +332,7 @@ def _dense(*row_biases) -> torch.Tensor:
 
 class TestLogitBias(_PoolTestCase):
     def test_gather_reads_each_rows_entries_in_batch_order(self):
-        pool = SamplingParamsPool(
-            num_rows=NUM_ROWS, vocab_size=VOCAB_SIZE, device=DEVICE
-        )
+        pool = _make_pool()
         a, c = {"1": 2.0, "15": -1.5}, {"0": -100.0, "7": 0.25, "8": 3.0}
         pool.write([_req(5, logit_bias=a), _req(2), _req(4, logit_bias=c)])
 
@@ -358,9 +343,7 @@ class TestLogitBias(_PoolTestCase):
     def test_compaction_keeps_every_live_run(self):
         """Admissions of one to three requests past the store's capacity compact
         and grow it; every slot still reads its latest request's entries."""
-        pool = SamplingParamsPool(
-            num_rows=NUM_ROWS, vocab_size=VOCAB_SIZE, device=DEVICE
-        )
+        pool = _make_pool()
         generator = torch.Generator().manual_seed(0)
         latest = [{} for _ in range(NUM_ROWS)]
         for _ in range(40):
@@ -398,9 +381,7 @@ class TestWatermarkFields(_PoolTestCase):
         self.exec_ns = _exec(watermark_algorithm="gumbel")
         disabled = SimpleNamespace(enabled=False, key=None, context_window=None)
         own_key = SimpleNamespace(enabled=True, key="0x1234", context_window=2)
-        pool = SamplingParamsPool(
-            num_rows=NUM_ROWS, vocab_size=VOCAB_SIZE, device=DEVICE
-        )
+        pool = _make_pool()
         pool.write(
             [
                 _req(1, top_k=50),

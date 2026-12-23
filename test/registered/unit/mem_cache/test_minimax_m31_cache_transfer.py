@@ -35,8 +35,9 @@ from sglang.srt.mem_cache.pool_host.minimax_m3_nvfp4 import (
 from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.mooncake_utils import attach_mooncake_transport, engine_writes
+from sglang.test.test_utils import published_topology
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=8, suite="base-a-test-cpu")
 
 
 def token_mapping(pages, length):
@@ -406,6 +407,54 @@ def cpu_host_allocation(monkeypatch):
             transfer_layer_id_max=kwargs["transfer_layer_id_max"],
         ),
     )
+
+
+def test_minimax_nvfp4_rejects_direct_io_on_hip():
+    """ROCm must reject CUDA-only direct copies before allocating the host pool."""
+    target = make_pool()
+    with (
+        published_topology(device="cpu", hicache_io_backend="direct"),
+        patch("sglang.srt.utils.is_hip", return_value=True),
+        patch.object(
+            MiniMaxM3Nvfp4MainKVPoolHost,
+            "__init__",
+            side_effect=AssertionError("unexpected host pool allocation"),
+        ),
+        pytest.raises(ValueError, match="hicache-io-backend kernel"),
+    ):
+        build_stack(CacheInitParams(False, None, None, target.page_size), target)
+
+
+def test_page_row_host_table_uses_device_aliases(monkeypatch):
+    """ROCm maps registered host memory at a distinct device address, so the
+    page-row kernel's host table must hold each layer's device alias."""
+    from sglang.kernels.ops.kvcache import nvfp4_hicache
+    from sglang.srt.mem_cache.pool_host import common
+    from sglang.srt.mem_cache.pool_host import minimax_m3_nvfp4 as module
+
+    alias_offset = 1 << 40
+    monkeypatch.setattr(module, "_is_hip", True)
+    monkeypatch.setattr(nvfp4_hicache, "warmup_page_row_transfer", lambda: None)
+    monkeypatch.setattr(
+        common,
+        "_resolve_device_accessible_ptr_fn",
+        lambda: lambda tensor, device_index: tensor.data_ptr() + alias_offset,
+    )
+    tensor = torch.tensor
+    monkeypatch.setattr(
+        torch, "tensor", lambda data, *, dtype, device: tensor(data, dtype=dtype)
+    )
+    pool = object.__new__(MiniMaxM3Nvfp4IndexKPoolHost)
+    pool.layout, pool.pin_memory, pool.layer_num = "page_first", True, 2
+    pool.kv_buffer = torch.empty((3, 2, 1, 128), dtype=torch.uint8)
+    device_rows = SimpleNamespace(device=torch.device("cuda", 0), data_ptr=lambda: 0)
+    pool.device_rows = [device_rows] * 2
+
+    pool._init_page_row_transfer()
+
+    assert pool._page_row_tables[0].tolist() == [
+        pool._host_layer_pages(i).data_ptr() + alias_offset for i in range(2)
+    ]
 
 
 if __name__ == "__main__":
