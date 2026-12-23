@@ -12,7 +12,11 @@ sglang-api-types = "0.2"
 ```
 
 The gRPC client lives at
-`sglang_api_types::api::v1::sglang_service_client::SglangServiceClient`.
+`sglang_api_types::api::v1::sglang_service_client::SglangServiceClient`, and
+the client of the scheduler's KV cache event stream at
+`sglang_api_types::api::v1::kv_events_client::KvEventsClient`; raise its
+receive limit above tonic's default 4 MiB, since a long prompt's batch is
+one message.
 The public API uses tonic 0.14 and prost 0.14 types.
 
 ## Releases and versions
