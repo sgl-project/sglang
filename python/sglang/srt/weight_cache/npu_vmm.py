@@ -7,7 +7,7 @@ import ctypes
 import logging
 import socket
 import time
-from collections.abc import MutableMapping, Sequence
+from collections.abc import Mapping, MutableMapping, Sequence
 from functools import lru_cache
 from typing import Any
 
@@ -20,6 +20,7 @@ from .transport import (
     _prefix_offsets,
 )
 from .vmm_layout import (
+    VmmPackPlan,
     VmmSlot,
     _is_int,
     parse_dtype,
@@ -161,8 +162,32 @@ def _npu_tensor_from_pointer(
     return _npu_view_from_storage(storage, torch.uint8, (nbytes,), (1,))
 
 
+def _record_npu_formats(
+    state_tensors: Mapping[str, tuple[torch.Tensor, bool]], plan: VmmPackPlan
+) -> None:
+    """Record non-ND NPU storage formats (e.g. FRACTAL_NZ) on the wire.
+
+    ``_NPU_FORMAT_ND`` is the default format omitted from wire metadata to keep
+    entries compact. Weights already stored in private NPU formats have their
+    format recorded here so clients restore the original format zero-copy
+    without an ``NZ -> ND -> NZ`` conversion.
+    """
+    import torch_npu
+
+    for name, (tensor, _) in state_tensors.items():
+        fmt = int(torch_npu.get_npu_format(tensor))
+        if fmt != _NPU_FORMAT_ND:
+            plan.entries[name]["npu_format"] = fmt
+
+
 def _pack_npu_slot(slot: VmmSlot, dst: torch.Tensor) -> None:
-    """Copy ``slot``'s NPU or staged host sources into ``dst``, then clear them."""
+    """Copy ``slot``'s NPU or staged host sources into ``dst``, then clear them.
+
+    A ``VmmSlot`` describes one packed weight/buffer storage slice inside a VMM
+    allocation. ``dst`` is a 1-D ``torch.uint8`` raw-byte view covering that
+    slot so storages of any dtype or private NPU format copy verbatim before
+    clients reconstruct typed views in :meth:`NpuVmmTransportBackend.import_tensor`.
+    """
     if (
         dst.dtype != torch.uint8
         or dst.storage_offset() != 0
@@ -262,6 +287,11 @@ class NpuVmmDriver:
         return int(shareable.value)
 
     def set_pid_whitelist(self, shareable_handle: int, client_tgid: int) -> None:
+        """Authorize a local-host process bare TGID to import ``shareable_handle``.
+
+        ``client_tgid`` comes from ``aclrtDeviceGetBareTgid``, which returns the
+        driver-level TGID unique across containers on the same host.
+        """
         pid_arr = (ctypes.c_int32 * 1)(int(client_tgid))
         _check_acl(
             self.lib.aclrtMemSetPidToShareableHandle(int(shareable_handle), pid_arr, 1),
@@ -401,12 +431,7 @@ class NpuVmmTransportBackend(VmmFdTransportBackend):
             max_alloc_bytes=self._max_alloc_bytes,
         )
         if state_tensors:
-            import torch_npu
-
-            for name, (tensor, _) in state_tensors.items():
-                fmt = int(torch_npu.get_npu_format(tensor))
-                if fmt != _NPU_FORMAT_ND:
-                    plan.entries[name]["npu_format"] = fmt
+            _record_npu_formats(state_tensors, plan)
         state_tensors.clear()
         if not plan.alloc_sizes:
             return plan.entries
@@ -464,6 +489,8 @@ class NpuVmmTransportBackend(VmmFdTransportBackend):
             raise RuntimeError(
                 "[weight_cache] NPU vmm_fd requires client_tgid in fetch_state"
             )
+        # Fetches arrive over an AF_UNIX socket, so the client is on this host
+        # and its TGID uniquely identifies it.
         for shareable_handle in self._shareable_handles:
             self._driver.set_pid_whitelist(shareable_handle, int(client_tgid))
         send_msg(

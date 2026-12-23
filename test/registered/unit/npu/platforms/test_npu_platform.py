@@ -57,9 +57,7 @@ class TestDeviceMixin(CustomTestCase):
     def test_device_uuid(self):
         with (
             patch.object(torch, "npu", _npu_ns(), create=True),
-            patch(
-                "sglang.srt.platforms.npu._get_npu_phy_id", side_effect=[None, 2]
-            ),
+            patch("sglang.srt.platforms.npu._get_npu_phy_id", side_effect=[None, 2]),
         ):
             self.assertEqual(NPUDeviceMixin().get_device_uuid(0), "uuid-0")
             self.assertEqual(NPUDeviceMixin().get_device_uuid(0), "uuid-0-phy2")
