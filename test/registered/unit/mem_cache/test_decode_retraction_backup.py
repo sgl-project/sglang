@@ -994,6 +994,8 @@ class TestDecodeRetractionBackup(CustomTestCase):
             env.req_to_token_pool,
             env.allocator,
             0,
+            tree_cache=queue.tree_cache,
+            full_counters=hybrid_swa,
             bind_window_tails=binds_window_tails(env.target_pool, env.allocator),
         )
         with (
@@ -1445,7 +1447,6 @@ class TestDecodeRetractionBackup(CustomTestCase):
             queue.retracted_queue = IndexedReqList(ListKind.PD_RETRACTED)
             move([req], queue.retracted_queue)
             with (
-                patch.object(queue, "_uses_swa_reservation", return_value=False),
                 patch.object(queue, "_admission_budget"),
                 patch.object(queue.preallocator, "required", return_value=(0, {})),
                 patch.object(queue, "_admit_preallocation", return_value=True),

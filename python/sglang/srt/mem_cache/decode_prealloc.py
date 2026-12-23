@@ -2,8 +2,18 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Callable, Dict, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, Dict, Iterable, Optional, Sequence, Tuple
 
+import msgspec
+
+from sglang.srt.mem_cache.allocator.swa import is_swa_req_ring
+from sglang.srt.mem_cache.base_prefix_cache import evictable_by_sub_pool
+from sglang.srt.mem_cache.capacity import (
+    capacity_decision,
+    create_prefill_budget,
+    shares_memory,
+    windows_share_owner_memory,
+)
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.kv.alloc.demand import (
     DEMAND_RULES,
@@ -19,7 +29,9 @@ from sglang.srt.utils import ceil_align
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
+    from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
     from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+    from sglang.srt.mem_cache.prefill_budget import ChainPrefillBudget
 
 
 def pre_alloc_fill_len(req: Req) -> int:
@@ -38,6 +50,48 @@ def binds_window_tails(pool, allocator) -> bool:
     ) and supports_paged_window_tail(allocator)
 
 
+class _SeparatePoolPreallocBudget(msgspec.Struct, frozen=True):
+    allocator: BaseTokenToKVPoolAllocator
+    tree_cache: BasePrefixCache
+    full_tokens: int
+    window_tokens: Optional[Dict[str, int]]
+
+    def admits(self, demand: KVDemand) -> bool:
+        return self.allocator.prealloc_fits(
+            demand,
+            evictable=evictable_by_sub_pool(self.tree_cache, self.allocator),
+            full_budget_tokens=self.full_tokens,
+            window_budget_tokens=self.window_tokens,
+        )
+
+
+if TYPE_CHECKING:
+    PreallocBudget = ChainPrefillBudget | _SeparatePoolPreallocBudget
+
+
+class RunningCredit(msgspec.Struct, frozen=True):
+    full: int
+    windows: Optional[Dict[str, int]]
+
+
+class DecodeLoad(msgspec.Struct, kw_only=True):
+    """Queue membership and stable request costs for a budget read.
+
+    Only landed host transfers reuse this view. Their active count advances
+    after each promotion. Pool availability and eviction credit stay live.
+    """
+
+    active: int
+    prebuilt: int
+    running: Sequence[Req]
+    retracted: Iterable[Req]
+    credit: Optional[RunningCredit]
+    restore_tokens: int
+    single: Optional[int] = None
+    single_windows: Optional[Dict[str, int]] = None
+    backlog: Optional[Tuple[int, Dict[str, int]]] = None
+
+
 class DecodePreallocator:
     """Price a decode request against its own pools and retained windows."""
 
@@ -48,12 +102,18 @@ class DecodePreallocator:
         reserve: int,
         *,
         bind_window_tails: bool,
+        tree_cache: Optional[BasePrefixCache] = None,
+        full_counters: bool = False,
+        hisparse: bool = False,
         logical_capacity: Optional[Callable[[], int]] = None,
     ):
         self.requests = requests
         self.allocator = allocator
         self.reserve = reserve
         self.bind_window_tails = bind_window_tails
+        self.tree_cache = tree_cache
+        self.full_counters = full_counters
+        self.hisparse = hisparse
         self.logical_capacity = logical_capacity
 
     def input_capacity(self, full: int, window: Optional[int]) -> int:
@@ -90,7 +150,7 @@ class DecodePreallocator:
         names = self.allocator.window_pool_names()
         if not self.bind_window_tails:
             return {name: max(seq_len, 0) for name in names}
-        tails = kv_storage_of(self.requests, self.allocator).window_tails(
+        tails = self.storage().window_tails(
             seq_len,
             keep_insert_boundary=get_disagg().disaggregation_decode_enable_radix_cache,
         )
@@ -178,3 +238,211 @@ class DecodePreallocator:
                             f"for decode preallocation: {required} > {limit}"
                         )
         return None
+
+    @property
+    def prices_windows(self) -> bool:
+        return self.bind_window_tails or windows_share_owner_memory(self.allocator)
+
+    @property
+    def price_after_lock(self) -> bool:
+        # Shared non-tail budgets read live eviction credit when asked.
+        return self.bind_window_tails or not shares_memory(self.allocator)
+
+    def storage(self):
+        return kv_storage_of(self.requests, self.allocator)
+
+    def full_available(self) -> int:
+        if self.full_counters:
+            return self.allocator.full_available_size()
+        return self.allocator.available_size()
+
+    def full_evictable(self) -> int:
+        if self.full_counters:
+            return self.tree_cache.full_evictable_size()
+        return self.tree_cache.evictable_size()
+
+    def full_protected(self) -> int:
+        if self.full_counters:
+            return self.tree_cache.full_protected_size()
+        return self.tree_cache.protected_size()
+
+    def window_available_sizes(self) -> Dict[str, int]:
+        """Each window pool's free tokens, by name."""
+        allocator = self.allocator
+        return {
+            name: allocator.window_available_size(name)
+            for name in allocator.window_pool_names()
+        }
+
+    def window_evictable_sizes(self) -> Dict[str, int]:
+        """Each window pool's evictable tokens, by name."""
+        return {
+            name: self.tree_cache.window_evictable_size(name)
+            for name in self.allocator.window_pool_names()
+        }
+
+    def _window_evictable_size(self, name: str) -> int:
+        # Evicting cached prefixes frees no space in per-request rings.
+        if is_swa_req_ring(self.allocator):
+            return 0
+        return self.tree_cache.window_evictable_size(name)
+
+    def _separate_pool_full_capacity(self) -> int:
+        allocator = self.allocator
+        if self.hisparse:
+            logical = allocator.logical_attn_allocator
+            if self.bind_window_tails and hasattr(logical, "full_available_size"):
+                return logical.full_available_size()
+            return logical.available_size()
+
+        available = (
+            allocator.full_available_size()
+            if self.prices_windows
+            else allocator.available_size()
+        )
+        if get_disagg().disaggregation_decode_enable_radix_cache:
+            available += self.full_evictable()
+        return available
+
+    def _window_decode_reservations(
+        self,
+        window_size: int,
+        used: int,
+        n_active: int,
+        reserved_tokens: int,
+        prebuilt_n: int,
+    ) -> Tuple[int, int]:
+        # A request stops growing its window once it reaches the retained length.
+        reserved = min(reserved_tokens, max(0, n_active * window_size - used))
+        prebuilt_reserved = min(
+            self.reserve * prebuilt_n,
+            max(0, prebuilt_n * window_size - used),
+        )
+        return reserved, prebuilt_reserved
+
+    def _window_retractable_lens(self, req: Req) -> Dict[str, int]:
+        """What retracting ``req`` frees in each window sub-pool, by name."""
+        if not self.bind_window_tails:
+            held = len(req.origin_input_ids) + len(req.output_ids)
+            return dict.fromkeys(self.allocator.window_pool_names(), held)
+        return {
+            name: tail + len(req.output_ids)
+            for name, tail in self.window_tails(len(req.origin_input_ids)).items()
+        }
+
+    def _retracted_token_counts(
+        self, retracted: Iterable[Req]
+    ) -> Tuple[int, Dict[str, int]]:
+        """What the retracted requests' preallocations need: the owner's
+        tokens, and each window sub-pool's by name."""
+        full_tokens = 0
+        window_tokens: Dict[str, int] = {}
+        for req in retracted:
+            full_required, window_required = self.required(req)
+            full_tokens += full_required
+            for name, tokens in window_required.items():
+                window_tokens[name] = window_tokens.get(name, 0) + tokens
+        return full_tokens, window_tokens
+
+    def running_credit(self, running: Sequence[Req]) -> RunningCredit:
+        full = sum(len(req.origin_input_ids) + len(req.output_ids) for req in running)
+        windows = None
+        if self.prices_windows:
+            windows = dict.fromkeys(self.allocator.window_pool_names(), 0)
+            for req in running:
+                for name, tokens in self._window_retractable_lens(req).items():
+                    windows[name] += tokens
+        return RunningCredit(full, windows)
+
+    def _single(self, load: DecodeLoad, clip: int) -> int:
+        if load.credit is None or not load.running:
+            return 0
+        return (
+            max(
+                len(r.origin_input_ids) + min(r.sampling_params.max_new_tokens, clip)
+                for r in load.running
+            )
+            - load.credit.full
+        )
+
+    def _single_windows(self, load: DecodeLoad, clip: int) -> Dict[str, int]:
+        names = self.allocator.window_pool_names()
+        if load.credit is None or load.credit.windows is None or not load.running:
+            return dict.fromkeys(names, load.single)
+        largest = {}
+        for r in load.running:
+            growth = min(r.sampling_params.max_new_tokens, clip)
+            for name, tail in self.window_tails(len(r.origin_input_ids)).items():
+                largest[name] = max(largest.get(name, tail + growth), tail + growth)
+        return {name: largest[name] - load.credit.windows[name] for name in names}
+
+    def _pending_reservations(
+        self,
+        used_windows: Dict[str, int],
+        load: DecodeLoad,
+        clip: int,
+    ) -> Tuple[int, Dict[str, int]]:
+        n_active, prebuilt_n = load.active, load.prebuilt
+        active = self.reserve * n_active
+        if load.single is None:
+            load.single = self._single(load, clip)
+        if load.backlog is None:
+            load.backlog = self._retracted_token_counts(load.retracted)
+        retracted, retracted_windows = load.backlog
+        # Transfers cannot retract. Leave room for one running request to finish.
+        pending = (
+            max(active, load.single)
+            + self.reserve * prebuilt_n
+            + retracted
+            + load.restore_tokens
+        )
+        pending_windows = {}
+        if used_windows:
+            if load.single_windows is None:
+                load.single_windows = self._single_windows(load, clip)
+            retained = self.storage().retained_window_lengths()
+            for name, used in used_windows.items():
+                reserved, prebuilt = self._window_decode_reservations(
+                    retained.get(name) or 0, used, n_active, active, prebuilt_n
+                )
+                pending_windows[name] = (
+                    max(reserved, load.single_windows[name])
+                    + prebuilt
+                    + retracted_windows.get(name, 0)
+                )
+        return pending, pending_windows
+
+    @capacity_decision
+    def budget(self, load: DecodeLoad, *, clip: int) -> PreallocBudget:
+        allocator = self.allocator
+        shared = shares_memory(self.allocator)
+        used_windows = {}
+        available_windows = {}
+        if self.prices_windows:
+            for name in allocator.window_pool_names():
+                evictable = self._window_evictable_size(name)
+                if shared:
+                    held = allocator.held_units(name)
+                else:
+                    total, available = allocator.window_capacity_and_available(name)
+                    held = total - available
+                    available_windows[name] = available + evictable
+                used_windows[name] = held - evictable
+
+        pending, pending_windows = self._pending_reservations(used_windows, load, clip)
+        if shared:
+            # Floor the sum so a negative hold cannot discount the next request.
+            budget = create_prefill_budget(allocator, self.tree_cache)
+            budget.hold_at_least(pending, pending_windows)
+            return budget
+
+        return _SeparatePoolPreallocBudget(
+            allocator,
+            self.tree_cache,
+            self._separate_pool_full_capacity() - pending,
+            {
+                name: available - pending_windows[name]
+                for name, available in available_windows.items()
+            }
+            or None,
+        )

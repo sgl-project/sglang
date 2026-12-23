@@ -332,6 +332,7 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
             queue.req_to_token_pool,
             queue.token_to_kv_pool_allocator,
             0,
+            tree_cache=queue.tree_cache,
             bind_window_tails=False,
         )
         return queue
@@ -349,6 +350,7 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
                 queue = self._new_queue(reqs)
                 queue.scheduler.enable_priority_scheduling = False
                 queue.scheduler.enable_hisparse = True
+                queue.preallocator.hisparse = True
                 queue.scheduler.enable_decode_hicache = False
                 queue.scheduler.hisparse_coordinator = SimpleNamespace(
                     padded_buffer_size=4160,
@@ -370,7 +372,6 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
                         for _ in range(pending)
                     ],
                 )
-                queue._uses_swa_reservation = MagicMock(return_value=False)
                 queue._send_kv_metadata = MagicMock()
 
                 preallocated, failed = queue.move_preallocated(
