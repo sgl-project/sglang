@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+from http import HTTPStatus
 from typing import TYPE_CHECKING, Iterator, Optional, Sequence
 
 import msgspec
@@ -98,7 +99,13 @@ class RoutedExpertsForcing:
         directory: Optional[str] = None,
     ):
         self.layout = layout
-        self.store = HeldRoutesStore(max_tokens, directory=directory)
+        self._file_backed = directory is not None
+        cpu_group = None
+        if self._file_backed and get_parallel().tp_size > 1:
+            cpu_group = get_parallel().tp_group.cpu_group
+        self.store = HeldRoutesStore(
+            max_tokens, directory=directory, cpu_group=cpu_group
+        )
         self.layer_ordinals = {
             layer_id: i for i, layer_id in enumerate(layout.moe_layer_ids)
         }
@@ -210,13 +217,40 @@ class RoutedExpertsForcing:
                 held_end=end,
                 force_len=state.force_len,
             )
-        return build_forcing_batch(
+        failed = [False] * len(reqs) if self._file_backed else None
+        batch = build_forcing_batch(
             held=held,
             prefix_lens=prefix_lens,
             extend_lens=extend_lens,
             layout=self.layout,
             pin_memory=self._pin_memory,
+            failed_reads=failed,
         )
+        if batch is not None and failed is not None:
+            # One agreement per batch, including ranks whose reads all succeeded.
+            offset = 0
+            for req, length, bad in zip(
+                reqs, extend_lens, self.store.sync_failures(failed), strict=True
+            ):
+                if bad:
+                    batch.mask[offset : offset + length] = False
+                    batch.routes[offset : offset + length].zero_()
+                    self._abort_storage(req, finished=False)
+                offset += length
+        return batch
+
+    def _abort_storage(self, req: Req, *, finished: bool) -> None:
+        from sglang.srt.managers.req_types import FINISH_ABORT
+
+        self.store.invalidate(req.routed_experts_forcing_state.key)
+        reason = FINISH_ABORT(
+            "Routed-experts storage failed", HTTPStatus.SERVICE_UNAVAILABLE
+        )
+        if finished:
+            req.finish_outside_step(reason)
+        else:
+            req.skip_radix_cache_insert = True
+            req.request_discard(reason)
 
     def snapshot_on_retract(self, req: Req, *, req_to_token: torch.Tensor) -> None:
         """Hold the rows a retracted request computed past its held rows.
@@ -236,17 +270,22 @@ class RoutedExpertsForcing:
             return
         slots = req_to_token[req.kv.req_pool_idx, start:end].to("cpu", torch.int64)
         rows = self.layout.narrow(self._host_table[slots].numpy())
-        state.held = state.held.extended(
-            RouteSegment(start=start, routes=self.store.keep(rows))
-        )
+        try:
+            with self.store.synchronized_io():
+                kept = self.store.keep(rows)
+        except OSError:
+            logger.exception("Failed to save held routes on retract for %s", req.rid)
+            self._abort_storage(req, finished=False)
+            return
+        state.held = state.held.extended(RouteSegment(start=start, routes=kept))
         state.retract_snapshots += 1
 
     def commit_on_finish(self, req: Req) -> None:
         """Commit the session's rows: held rows below the force length, then this
         request's collected routed experts.
 
-        A commit that cannot apply drops the key's rows instead of raising in the
-        result loop, so the session's next turn is refused.
+        A rejected commit invalidates the key for the next turn. Storage failures
+        also abort the current turn on every TP rank.
         """
         state = req.routed_experts_forcing_state
         if state is None:
@@ -272,6 +311,9 @@ class RoutedExpertsForcing:
             ):
                 return
             reason = "the key's rows changed after it was admitted"
+        except OSError as error:
+            self._abort_storage(req, finished=True)
+            reason = str(error)
         except ValueError as error:
             self.store.invalidate(state.key)
             reason = str(error)

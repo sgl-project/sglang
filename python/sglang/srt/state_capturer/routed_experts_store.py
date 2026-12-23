@@ -6,17 +6,21 @@ produced token ``i + 1``, so ``n`` tokens have ``n - 1`` rows.
 
 from __future__ import annotations
 
+import logging
 import os
 import shutil
 import tempfile
 import weakref
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from typing import Optional, Union
 
 import msgspec
 import numpy as np
 import torch
+
+logger = logging.getLogger(__name__)
 
 _TORCH_DTYPES = {np.dtype(np.uint8): torch.uint8, np.dtype(np.int16): torch.int16}
 
@@ -47,8 +51,12 @@ class _RowsFile:
 
     def __init__(self, path: str, rows: np.ndarray):
         # Not rows.tofile, which drops the error of a failed write below 4 KiB.
-        with open(path, "wb") as f:
-            f.write(np.ascontiguousarray(rows))
+        try:
+            with open(path, "wb") as f:
+                f.write(np.ascontiguousarray(rows))
+        except OSError:
+            _remove(path)
+            raise
         self.path = path
         self.dtype = rows.dtype
         self.shape = rows.shape
@@ -86,12 +94,18 @@ class FileRows:
     def __array__(self, dtype=None, copy=None) -> np.ndarray:
         file = self._file
         row_items = file.shape[1] * file.shape[2]
+        count = len(self) * row_items
         rows = np.fromfile(
             file.path,
             dtype=file.dtype,
-            count=len(self) * row_items,
+            count=count,
             offset=self._start * row_items * file.dtype.itemsize,
-        ).reshape(self.shape)
+        )
+        if rows.size != count:
+            raise OSError(
+                f"Short read of {file.path}: got {rows.size} of {count} items"
+            )
+        rows = rows.reshape(self.shape)
         return rows if dtype is None else rows.astype(dtype, copy=False)
 
 
@@ -192,10 +206,12 @@ class HeldRoutesStore:
         *,
         max_evicted_keys: int = 1 << 16,
         directory: Optional[str] = None,
+        cpu_group: Optional[torch.distributed.ProcessGroup] = None,
     ):
         if max_tokens <= 0:
             raise ValueError(f"max_tokens must be positive, got {max_tokens}")
         self.max_tokens = max_tokens
+        self._cpu_group = cpu_group
         self._directory = None
         if directory is not None:
             os.makedirs(directory, exist_ok=True)
@@ -211,6 +227,28 @@ class HeldRoutesStore:
         self._evicted: OrderedDict[str, int] = OrderedDict()
         self._max_evicted_keys = max_evicted_keys
         self._forgotten_through = 0
+
+    def sync_failures(self, failed: list[bool]) -> list[bool]:
+        if self._cpu_group is None:
+            return failed
+        flags = torch.tensor(failed, dtype=torch.int32, device="cpu")
+        torch.distributed.all_reduce(
+            flags, op=torch.distributed.ReduceOp.MAX, group=self._cpu_group
+        )
+        return flags.bool().tolist()
+
+    @contextmanager
+    def synchronized_io(self) -> Iterator[None]:
+        """Agree before publishing rows or evicting any other session."""
+        error = None
+        try:
+            yield
+        except OSError as exc:
+            error = exc
+        if self.sync_failures([error is not None])[0]:
+            if error is not None:
+                raise error
+            raise OSError("Held-route I/O failed on a TP peer")
 
     def keep(self, rows: np.ndarray) -> Rows:
         """``rows`` where the store keeps rows: a file of its directory, if it has one."""
@@ -252,6 +290,9 @@ class HeldRoutesStore:
         if self._last_change(key) > admission.generation:
             self.invalidate(key)
             return False
+        if rows.end <= self.max_tokens:
+            with self.synchronized_io():
+                rows = self._owning(rows)
         self._discard(key)
         self._generation += 1
         if rows.end > self.max_tokens:
@@ -260,7 +301,7 @@ class HeldRoutesStore:
             return True
         self._entries[key] = _Entry(
             tokens=np.array(token_ids, dtype=np.int64),
-            rows=self._owning(rows),
+            rows=rows,
             generation=self._generation,
         )
         self._total_tokens += rows.end
@@ -357,6 +398,7 @@ def build_forcing_batch(
     extend_lens: Sequence[int],
     layout: RouteLayout,
     pin_memory: bool = False,
+    failed_reads: Optional[list[bool]] = None,
 ) -> Optional[ForcingBatch]:
     """The forced rows of an extend forward, or None if it recomputes no held row.
 
@@ -366,8 +408,8 @@ def build_forcing_batch(
     num_tokens = sum(extend_lens)
     mask = routes = None
     offset = 0
-    for held_routes, prefix_len, extend_len in zip(
-        held, prefix_lens, extend_lens, strict=True
+    for i, (held_routes, prefix_len, extend_len) in enumerate(
+        zip(held, prefix_lens, extend_lens, strict=True)
     ):
         stop = min(prefix_len + extend_len, held_routes.end)
         if stop > prefix_len:
@@ -380,9 +422,15 @@ def build_forcing_batch(
                 )
             n = stop - prefix_len
             mask[offset : offset + n] = True
-            held_routes.copy_rows(
-                prefix_len, stop, out=routes.numpy()[offset : offset + n]
-            )
+            try:
+                held_routes.copy_rows(
+                    prefix_len, stop, out=routes.numpy()[offset : offset + n]
+                )
+            except OSError:
+                if failed_reads is None:
+                    raise
+                logger.exception("Failed to read held routes for batch row %d", i)
+                failed_reads[i] = True
         offset += extend_len
     return None if mask is None else ForcingBatch(mask=mask, routes=routes)
 
