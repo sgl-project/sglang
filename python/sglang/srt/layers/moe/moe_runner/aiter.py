@@ -134,6 +134,16 @@ def aiter_swiglu_oai_limit(config: MoeRunnerConfig) -> Optional[float]:
     return float(config.gemm1_clamp_limit)
 
 
+def aiter_silu_limit(config: MoeRunnerConfig) -> float:
+    """The limit AITER gets for gated SiLU experts, 0.0 for none. It clamps before SiLU;
+    gemm1_clamp_limit alone clamps after it, at most L * (1 - sigmoid(L)) apart."""
+    if config.swiglu_limit:
+        return float(config.swiglu_limit)
+    if config.activation != "silu" or config.gemm1_alpha is not None:
+        return 0.0
+    return float(config.gemm1_clamp_limit or 0.0)
+
+
 def _aiter_activation(config: MoeRunnerConfig):
     from aiter import ActivationType
 
@@ -540,6 +550,8 @@ def resolve_aiter_dispatch_format(
             AiterDispatchFormat.BF16, "quant method did not report the runner config"
         )
     swiglu_limit = aiter_swiglu_oai_limit(runner_config) or swiglu_limit or 0.0
+    if quant_type == AiterQuantType.PER_1X32:
+        swiglu_limit = swiglu_limit or aiter_silu_limit(runner_config)
     interleave = (
         bool(swiglu_limit > 0)
         and (not is_gfx95_supported() or runner_config.gate_up_interleaved)

@@ -1159,6 +1159,7 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         from sglang.srt.layers.moe.moe_runner.aiter import (
             AiterMoeQuantInfo,
             AiterQuantType,
+            aiter_silu_limit,
             aiter_swiglu_oai_limit,
         )
 
@@ -1203,9 +1204,7 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             expert_mask=layer.dispatcher.expert_mask_gpu,
             hidden_pad=getattr(layer, "hidden_pad", 0),
             intermediate_pad=intermediate_pad,
-            swiglu_limit=(
-                swiglu_oai_limit or self.moe_runner_config.swiglu_limit or 0.0
-            ),
+            swiglu_limit=swiglu_oai_limit or aiter_silu_limit(self.moe_runner_config),
             fused_moe_kwargs=_fused_moe_kwargs,
         )
         return self.runner.run(dispatch_output, quant_info)
