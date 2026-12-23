@@ -479,7 +479,7 @@ def legacy_native(monkeypatch, adapter):
     config.clear()
     monkeypatch.setattr(ascend_fa.current_platform, "is_npu", lambda: True)
     monkeypatch.setattr(
-        torch, "npu", SimpleNamespace(get_soc_version=lambda: 260), raising=False
+        "sglang.srt.hardware_backend.npu.utils.is_ascend_950", lambda: True
     )
     monkeypatch.setenv("SGLANG_DIFFUSION_ENABLE_MXFP8_ATTENTION", "true")
     monkeypatch.setenv("SGLANG_DIFFUSION_MXFP8_FA_HEAD_CHUNK_SIZE", "4")
@@ -487,12 +487,19 @@ def legacy_native(monkeypatch, adapter):
     quant = Mock(side_effect=lambda tensor, **kw: (tensor, torch.ones(1)))
     native_mx = Mock(side_effect=lambda q, *a, **kw: (torch.zeros_like(q), None))
     native_float = Mock(side_effect=lambda q, *a, **kw: (torch.zeros_like(q), None))
-    monkeypatch.setattr(torch.ops.npu, "npu_dynamic_mx_quant", quant, raising=False)
+    monkeypatch.setattr(torch.ops.npu, "npu_dynamic_mx_quant", object(), raising=False)
     monkeypatch.setattr(
-        torch.ops.npu, "npu_fused_infer_attention_score_v2", native_mx, raising=False
+        torch.ops.npu, "npu_fused_infer_attention_score_v2", object(), raising=False
     )
     monkeypatch.setattr(
-        torch.ops.npu, "npu_fused_infer_attention_score", native_float, raising=False
+        "sglang.srt.hardware_backend.npu.utils.is_npu_op_supported", lambda op: True
+    )
+    monkeypatch.setattr(ascend_fa, "dynamic_mx_quant", quant, raising=False)
+    monkeypatch.setattr(
+        ascend_fa, "fused_infer_attention_score_v2", native_mx, raising=False
+    )
+    monkeypatch.setattr(
+        ascend_fa, "fused_infer_attention_score", native_float, raising=False
     )
     # The packed native entry point checks NPU devices before invoking the op.
     monkeypatch.setattr(
