@@ -10,6 +10,8 @@ import ctypes
 import socket
 from dataclasses import dataclass
 
+from sglang.srt.utils import round_up
+
 
 def _check(ret: int, operation: str) -> None:
     if ret != 0:
@@ -81,8 +83,6 @@ class _Allocation:
     size: int
     pointer: int = 0
     mapped: bool = False
-    data_offset: int = 0
-    nbytes: int = 0
 
 
 class NpuWeightTransport:
@@ -98,9 +98,9 @@ class NpuWeightTransport:
         self.rt = acl.rt
         self.device = device
         self._fabric = _FabricHandleAPI()
-        self._local: dict[tuple[int, str], _Allocation] = {}
+        self.local_allocations: dict[tuple[int, str], _Allocation] = {}
         self._imports: list[_Allocation] = []
-        self._exports: dict[tuple[int, str], bytes] = {}
+        self.exports: dict[tuple[int, str], tuple[bytes, int, int, int]] = {}
         self._peer_shards: dict[tuple[int, int, str], tuple[int, int]] = {}
         self._allocations: list[_Allocation] = []
         self._prop = dict(
@@ -145,16 +145,13 @@ class NpuWeightTransport:
         self.map(ptr, allocation.size, allocation.handle)
         allocation.mapped = True
 
-    def publish(self, key, tensor, peer_pids: list[int], data_offset=0) -> None:
-        """The caller supplies a ready, contiguous ND tensor at setup time."""
-        nbytes = tensor.numel() * tensor.element_size()
-        size = (
-            (data_offset + nbytes + self.granularity - 1)
-            // self.granularity
-            * self.granularity
-        )
+    def publish(self, key, tensor, peer_pids: list[int], data_offset=0):
+        """Publish a contiguous ND shard and return its resident view."""
+        from .buffer import tensor_from_pointer
+
+        nbytes = tensor.nbytes
+        size = round_up(data_offset + nbytes, self.granularity)
         allocation = self.allocate(size)
-        allocation.data_offset, allocation.nbytes = data_offset, nbytes
         self._map(allocation)
         _check(
             self.rt.memcpy(
@@ -166,34 +163,16 @@ class NpuWeightTransport:
             ),
             "copy resident expert shard",
         )
-        self._exports[key] = self._fabric.export_handle(allocation.handle, peer_pids)
-        self._local[key] = allocation
-
-    def local_allocation(self, key) -> _Allocation:
-        return self._local[key]
-
-    def local_tensor(self, key, tensor):
-        from .buffer import tensor_from_pointer
-
-        allocation = self._local[key]
+        share = self._fabric.export_handle(allocation.handle, peer_pids)
+        self.exports[key] = (share, size, data_offset, nbytes)
+        self.local_allocations[key] = allocation
         return tensor_from_pointer(
-            allocation.pointer + allocation.data_offset,
-            allocation.nbytes,
+            allocation.pointer + data_offset,
+            nbytes,
             shape=tuple(tensor.shape),
             dtype=tensor.dtype,
             device=self.device,
         )
-
-    def export_metadata(self) -> dict:
-        return {
-            key: (
-                self._exports[key],
-                allocation.size,
-                allocation.data_offset,
-                allocation.nbytes,
-            )
-            for key, allocation in self._local.items()
-        }
 
     def import_peers(self, metadata: list[dict], rank: int, identities: list) -> None:
         host, device_id, _ = identities[rank]
@@ -225,11 +204,8 @@ class NpuWeightTransport:
         self, rank: int, peer: int, key, destination: int, nbytes: int, stream
     ):
         if peer == rank:
-            allocation = self._local[key]
-            source = allocation.pointer + allocation.data_offset
-            capacity = allocation.nbytes
-        else:
-            source, capacity = self._peer_shards[peer, *key]
+            raise ValueError("NPU DWDP must not prefetch a resident shard")
+        source, capacity = self._peer_shards[peer, *key]
         if not 0 < nbytes <= capacity:
             raise ValueError("NPU DWDP: expert copy exceeds the published shard")
         # A native ACL D2D copy is submitted to this exact NPU stream. Recording
@@ -246,13 +222,10 @@ class NpuWeightTransport:
         while allocations:
             allocation = allocations[-1]
             if allocation.mapped:
-                _check(self.rt.unmap_mem(allocation.pointer), "unmap expert shard")
+                self.unmap(allocation.pointer)
                 allocation.mapped = False
             if allocation.pointer:
-                _check(
-                    self.rt.release_mem_address(allocation.pointer),
-                    "release expert address",
-                )
+                self.release_address(allocation.pointer)
                 allocation.pointer = 0
             _check(self.rt.free_physical(allocation.handle), "free expert handle")
             allocations.pop()
@@ -264,5 +237,5 @@ class NpuWeightTransport:
     def close(self) -> None:
         self.close_imports()
         self._release(self._allocations)
-        self._local.clear()
-        self._exports.clear()
+        self.local_allocations.clear()
+        self.exports.clear()

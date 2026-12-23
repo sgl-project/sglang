@@ -36,45 +36,44 @@ def tensor_from_pointer(pointer, nbytes, *, shape, dtype, device):
 
 
 class NpuWeightBuffer:
-    def __init__(self, specs, transport, world_size, rank):
+    def __init__(self, specs, transport, rank):
         self.layer_indices = sorted(specs)
         self._slots = {li: i % 2 for i, li in enumerate(self.layer_indices)}
         self._transport = transport
-        self._tensors = {}
+        self.tensors = {li: {} for li in specs}
         self._reservations, self._mappings = [], []
-        self.layouts = {}
+        layouts = {}
         page_size = 8 * transport.granularity
         slot_sizes = [0, 0]
         for li, weights in specs.items():
             total = 0
             for name, spec in weights.items():
-                experts = spec.shape[0]
-                local = experts // world_size
+                local = spec.local_experts
                 layout = PageAlignedLayout.compute(
-                    expert_bytes=spec.nbytes // experts,
-                    num_experts=experts,
+                    expert_bytes=spec.expert_bytes,
+                    num_experts=spec.num_experts,
                     local_start=rank * local,
                     local_end=(rank + 1) * local,
                     granularity=transport.granularity,
                     pool_granularity=page_size,
-                    handle_phys_size=transport.local_allocation((li, name)).size,
+                    handle_phys_size=transport.local_allocations[li, name].size,
                 )
-                self.layouts[li, name] = layout
+                layouts[li, name] = layout
                 total += layout.pre_size + layout.post_size
             slot = self._slots[li]
             slot_sizes[slot] = max(slot_sizes[slot], total)
         # Physical pages belong to the transport; all composite mappings are
         # removed before it frees either pool pages or resident source handles.
         self.slot_sizes = slot_sizes
-        self._pool = [
+        pool = [
             [transport.allocate(page_size) for _ in range(size // page_size)]
             for size in slot_sizes
         ]
         try:
             for li, weights in specs.items():
-                page_offset = 0
+                pages = iter(pool[self._slots[li]])
                 for name, spec in weights.items():
-                    layout = self.layouts[li, name]
+                    layout = layouts[li, name]
                     pointer = transport.reserve(layout.total_size)
                     self._reservations.append(pointer)
                     for offset, size in (
@@ -83,18 +82,17 @@ class NpuWeightBuffer:
                     ):
                         for page in range(size // page_size):
                             address = pointer + offset + page * page_size
-                            allocation = self._pool[self._slots[li]][page_offset]
+                            allocation = next(pages)
                             transport.map(address, page_size, allocation.handle)
                             self._mappings.append(address)
-                            page_offset += 1
                     address = pointer + layout.pre_size
-                    allocation = transport.local_allocation((li, name))
+                    allocation = transport.local_allocations[li, name]
                     transport.map(address, layout.mnnvl_size, allocation.handle)
                     self._mappings.append(address)
-                    self._tensors[li, name] = tensor_from_pointer(
+                    self.tensors[li][name] = tensor_from_pointer(
                         pointer + layout.pre_padding,
-                        spec.nbytes,
-                        shape=spec.shape,
+                        layout.expert_bytes * layout.num_experts,
+                        shape=spec.full_shape,
                         dtype=spec.dtype,
                         device=transport.device,
                     )
@@ -105,11 +103,8 @@ class NpuWeightBuffer:
     def buffer_index_for_layer(self, layer):
         return self._slots[layer]
 
-    def get_full_tensor(self, layer, name):
-        return self._tensors[layer, name]
-
     def release(self):
-        self._tensors.clear()
+        self.tensors.clear()
         while self._mappings:
             self._transport.unmap(self._mappings[-1])
             self._mappings.pop()

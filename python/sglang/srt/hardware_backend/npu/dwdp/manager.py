@@ -8,8 +8,6 @@ from __future__ import annotations
 
 import bisect
 import logging
-import math
-from dataclasses import dataclass
 
 import torch
 import torch.distributed as dist
@@ -20,17 +18,6 @@ from sglang.srt.runtime_context import get_parallel
 logger = logging.getLogger(__name__)
 _WEIGHTS = ("w13_weight", "w2_weight")
 _DTYPES = (torch.bfloat16, torch.float16, torch.int8)
-
-
-@dataclass(frozen=True)
-class _WeightSpec:
-    shape: tuple[int, ...]
-    dtype: torch.dtype
-    element_size: int
-
-    @property
-    def nbytes(self) -> int:
-        return math.prod(self.shape) * self.element_size
 
 
 class NpuDwdpManager:
@@ -64,6 +51,8 @@ class NpuDwdpManager:
         return moe_layers
 
     def _collect_weight_specs(self, model):
+        from sglang.srt.layers.moe.dwdp.layout import build_layer_weight_specs
+
         layers = self._collect_moe_layers(model)
         if not layers:
             raise ValueError("NPU DWDP found no FusedMoE layers")
@@ -72,9 +61,8 @@ class NpuDwdpManager:
             raise ValueError("NPU DWDP requires uniform experts divisible by dwdp_size")
         self.num_experts = counts.pop()
         self._local_experts = self.num_experts // self.dwdp_size
-        specs = {}
+        params = {}
         for li, experts in layers:
-            specs[li] = {}
             for name in _WEIGHTS:
                 weight = getattr(experts, name)
                 if weight.dtype not in _DTYPES:
@@ -89,12 +77,9 @@ class NpuDwdpManager:
                     raise ValueError(
                         f"NPU DWDP invalid {name} shard: {weight.shape} on {weight.device}"
                     )
-                specs[li][name] = _WeightSpec(
-                    (self.num_experts, *weight.shape[1:]),
-                    weight.dtype,
-                    weight.element_size(),
-                )
-        self._moe_layers, self._specs = layers, specs
+                params[li, name] = weight
+        self._moe_layers = layers
+        self._specs = build_layer_weight_specs(params, self.num_experts)
 
     def _setup_stage(self, operation, function):
         value, error = None, None
@@ -134,7 +119,7 @@ class NpuDwdpManager:
                 "weight publication", lambda: self._publish_weights(peer_pids)
             )
             self._setup_stage("composite buffer mapping", self._bind_weights)
-            metadata = self._group.all_gather_object(self._transport.export_metadata())
+            metadata = self._group.all_gather_object(self._transport.exports)
             self._imports_started = True
             self._setup_stage(
                 "peer import",
@@ -143,7 +128,7 @@ class NpuDwdpManager:
                 ),
             )
             self._allgather_small_params()
-            self._layer_indices = sorted(self._specs)
+            self._layer_indices = self._weight_buffer.layer_indices
             self._copy_stream = torch.npu.Stream(device=self.device)
             self._ready = [torch.npu.Event() for _ in range(2)]
             self._consumed = [torch.npu.Event() for _ in range(2)]
@@ -171,28 +156,20 @@ class NpuDwdpManager:
                 # require a separate, format-aware implementation.
                 data = torch.ops.npu.npu_format_cast(weight.data, 2).contiguous()
                 torch.npu.current_stream(self.device).synchronize()
-                shard_bytes = data.numel() * data.element_size()
-                offset = self.dwdp_rank * shard_bytes % self._transport.granularity
-                self._transport.publish((li, name), data, peer_pids, offset)
+                offset = self.dwdp_rank * data.nbytes % self._transport.granularity
+                local = self._transport.publish((li, name), data, peer_pids, offset)
                 # Drop loader storage one weight at a time. This temporary
                 # view aliases the resident shard until full views are bound.
-                experts.replace_expert_tensor(
-                    name, self._transport.local_tensor((li, name), data)
-                )
+                experts.replace_expert_tensor(name, local)
 
     def _bind_weights(self):
         from sglang.srt.hardware_backend.npu.dwdp.buffer import NpuWeightBuffer
 
         self._weight_buffer = NpuWeightBuffer(
-            self._specs, self._transport, self.dwdp_size, self.dwdp_rank
+            self._specs, self._transport, self.dwdp_rank
         )
         for li, experts in self._moe_layers:
-            experts.bind_full_expert_weights(
-                {
-                    name: self._weight_buffer.get_full_tensor(li, name)
-                    for name in _WEIGHTS
-                }
-            )
+            experts.bind_full_expert_weights(self._weight_buffer.tensors[li])
 
     def _allgather_small_params(self) -> None:
         for _, experts in self._moe_layers:
@@ -212,9 +189,8 @@ class NpuDwdpManager:
         slot = self._weight_buffer.buffer_index_for_layer(layer)
         with torch.npu.stream(self._copy_stream):
             self._copy_stream.wait_event(self._consumed[slot])
-            for name, spec in self._specs[layer].items():
-                full = self._weight_buffer.get_full_tensor(layer, name)
-                shard_bytes = spec.nbytes // self.dwdp_size
+            for name, full in self._weight_buffer.tensors[layer].items():
+                shard_bytes = full.nbytes // self.dwdp_size
                 for peer in range(self.dwdp_size):
                     if peer == self.dwdp_rank:
                         continue
