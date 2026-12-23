@@ -18,6 +18,7 @@ are not gated here: they mount at every quality level behind their own
 first-sight verification. Install is all-or-nothing per layer and fail-closed.
 """
 
+import functools
 from types import MethodType
 
 import torch
@@ -87,6 +88,59 @@ def _fused_qknorm_rope(self, query, key, rotary_pos_emb) -> bool:
     return True
 
 
+# Below 2048 total tokens (e.g., a single short tile), FA3 launch overhead
+# outweighs its throughput advantage over cuDNN SDPA on Hopper SM90.
+_HOPPER_FA3_MIN_TOKENS = 2048
+
+
+@functools.lru_cache(maxsize=8)
+def _get_hopper_fa3_attention_fn(device_index: int):
+    """Return Hopper SM90 FA3 callable when available on ``device_index``, else None."""
+    if torch.version.hip is not None or not torch.cuda.is_available():
+        return None
+    try:
+        if torch.cuda.get_device_capability(device_index)[0] != 9:
+            return None
+    except Exception:
+        return None
+    try:
+        from sglang.kernels.ops.attention.flash_attention import (
+            flash_attn_varlen_func,
+        )
+        from sglang.multimodal_gen.runtime.layers.attention.backends.flash_attn import (
+            fa_ver,
+        )
+    except Exception:
+        return None
+    if fa_ver != 3:
+        return None
+    return flash_attn_varlen_func
+
+
+def _can_use_hopper_fa3(
+    query: torch.Tensor, key: torch.Tensor, value: torch.Tensor
+) -> bool:
+    if (
+        not query.is_cuda
+        or query.dim() != 4
+        or query.shape != key.shape
+        or query.shape != value.shape
+        or query.dtype not in (torch.float16, torch.bfloat16)
+        or query.dtype != key.dtype
+        or query.dtype != value.dtype
+    ):
+        return False
+    batch_size, seq_len, _, head_dim = query.shape
+    return (
+        batch_size * seq_len >= _HOPPER_FA3_MIN_TOKENS
+        and 0 < head_dim <= 256
+        and head_dim % 8 == 0
+        and query.stride(-1) == 1
+        and key.stride(-1) == 1
+        and value.stride(-1) == 1
+    )
+
+
 def _cudnn_attention(self, query, key, value):
     if not self._sgl_cudnn_failed:
         try:
@@ -102,6 +156,38 @@ def _cudnn_attention(self, query, key, value):
             )
             self._sgl_cudnn_failed = True
     return self.attn(query, key, value)
+
+
+def _fast_attention(self, query, key, value):
+    if not getattr(self, "_sgl_fa3_failed", False) and _can_use_hopper_fa3(
+        query, key, value
+    ):
+        fa3 = _get_hopper_fa3_attention_fn(query.device.index or 0)
+        if fa3 is not None:
+            try:
+                out = fa3(
+                    q=query,
+                    k=key,
+                    v=value,
+                    cu_seqlens_q=None,
+                    cu_seqlens_k=None,
+                    max_seqlen_q=query.shape[1],
+                    max_seqlen_k=key.shape[1],
+                    softmax_scale=query.shape[-1] ** -0.5,
+                    causal=False,
+                    window_size=(-1, -1),
+                    return_softmax_lse=False,
+                    ver=3,
+                )
+                return out[0] if isinstance(out, tuple) else out
+            except RuntimeError as e:
+                logger.warning(
+                    "MiniMax-H3 VAE: Hopper FA3 failed (%s); falling back to "
+                    "cuDNN SDPA.",
+                    e,
+                )
+                self._sgl_fa3_failed = True
+    return _cudnn_attention(self, query, key, value)
 
 
 def _attn_fast_forward(self, hidden_states, rotary_pos_emb=None):
@@ -124,7 +210,7 @@ def _attn_fast_forward(self, hidden_states, rotary_pos_emb=None):
         query, key = apply_rotary_pos_emb_qk(query, key, rotary_pos_emb)
 
     if self.attn is not None and query.dtype in (torch.float16, torch.bfloat16):
-        hidden_states = _cudnn_attention(self, query, key, value)
+        hidden_states = _fast_attention(self, query, key, value)
     else:
         hidden_states = _sdpa_attention(query, key, value)
 
@@ -152,6 +238,7 @@ def _install_fast_attention(
         attn._sgl_gate = gate
         attn._sgl_unit_weight = None
         attn._sgl_cudnn_failed = False
+        attn._sgl_fa3_failed = False
         attn.forward = MethodType(_attn_fast_forward, attn)
 
 
