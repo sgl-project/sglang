@@ -10,11 +10,11 @@ from sglang.srt.layers.dp_attention import (
     DpPaddingMode,
     _DpGatheredBufferWrapper,
     dp_scatter,
-    memcpy_cpu,
     get_dp_global_num_tokens,
     get_global_dp_buffer_len,
     get_local_dp_buffer_len,
     is_dp_max_padding,
+    memcpy_cpu,
     set_dp_buffer_len,
     set_dp_buffer_len_from_batch,
 )
@@ -91,11 +91,12 @@ class TestSetDpBufferLenFromBatch(unittest.TestCase):
         self.assertEqual(get_local_dp_buffer_len(), 0)
 
 
-
 class TestDpScatterFusedZeroTail(unittest.TestCase):
     """Regression tests for fused tail zeroing in dp_scatter without full fill_(0)."""
 
-    def _run_scatter(self, local_tokens, global_tokens, batch, cp_shard_counts=None, **par):
+    def _run_scatter(
+        self, local_tokens, global_tokens, batch, cp_shard_counts=None, **par
+    ):
         fill_calls = []
         orig_fill = torch.Tensor.fill_
 
@@ -105,10 +106,12 @@ class TestDpScatterFusedZeroTail(unittest.TestCase):
 
         with (
             get_parallel().override(**par),
-            patch("sglang.srt.layers.dp_attention.memcpy", memcpy_cpu),
+            patch("sglang.srt.layers.dp_attention.memcpy_func", memcpy_cpu),
             patch.object(torch.Tensor, "fill_", spy_fill),
         ):
-            dp_scatter(local_tokens, global_tokens, batch, cp_shard_counts=cp_shard_counts)
+            dp_scatter(
+                local_tokens, global_tokens, batch, cp_shard_counts=cp_shard_counts
+            )
         return fill_calls
 
     def test_unpadded_scatter_skips_fill_and_overwrites_all_rows(self):
