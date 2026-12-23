@@ -497,5 +497,271 @@ def test_nvfp4_reload_reaches_captured_cuda_graph(monkeypatch):
     assert torch.equal(captured.view(torch.uint8), expected.view(torch.uint8))
 
 
+def _unswizzle_nvfp4_scales(x_scales, offsets, width):
+    """Extract active routed rows' [lo:hi, width // 16] scales from SFA layout."""
+    scale_k = width // 16
+    lo, hi = int(offsets[0]), int(offsets[-1])
+    out = x_scales.new_empty((hi - lo, scale_k))
+    cols = torch.arange(scale_k, device=x_scales.device)
+    for e in range(offsets.numel() - 1):
+        start, end = int(offsets[e]), int(offsets[e + 1])
+        if start == end:
+            continue
+        base = ((start - lo + e * 127) // 128 * 128) * scale_k
+        local = torch.arange(end - start, device=x_scales.device)[:, None]
+        off = (
+            ((local // 128) * (scale_k // 4) + cols[None, :] // 4) * 512
+            + (local % 32) * 16
+            + ((local // 32) % 4) * 4
+            + cols[None, :] % 4
+        )
+        out[start - lo : end - lo] = x_scales[base + off]
+    return out
+
+
+def _triton_capped_swiglu_bf16(gate_up_bf16, gammas, gate_cap, up_cap):
+    """Reference BF16 capped SwiGLU using the canonical Triton _capped_swiglu."""
+    import triton
+    import triton.language as tl
+
+    from sglang.kernels.ops.moe.inkling2_moe import _capped_swiglu as triton_swiglu
+
+    @triton.jit
+    def _kernel(
+        X,
+        Gammas,
+        Y,
+        N: tl.constexpr,
+        GATE_CAP: tl.constexpr,
+        UP_CAP: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+        mask = cols < N
+        base = row.to(tl.int64) * (2 * N) + cols * 2
+        gate = tl.load(X + base, mask, other=0.0).to(tl.float32)
+        up = tl.load(X + base + 1, mask, other=0.0).to(tl.float32)
+        gamma = tl.load(Gammas + row).to(tl.float32)
+        y = triton_swiglu(gate, up, gamma, GATE_CAP, UP_CAP).to(tl.bfloat16)
+        tl.store(Y + row.to(tl.int64) * N + cols, y, mask)
+
+    rows, width = gate_up_bf16.shape[0], gate_up_bf16.shape[1] // 2
+    out = torch.empty((rows, width), dtype=torch.bfloat16, device=gate_up_bf16.device)
+    if rows:
+        _kernel[(rows, triton.cdiv(width, 256))](
+            gate_up_bf16, gammas, out, width, gate_cap, up_cap, 256
+        )
+    return out
+
+
+@sm100_or_sm103
+@pytest.mark.parametrize("width", [128, 2304, 4608])
+@pytest.mark.parametrize("empty_rank", [False, True])
+def test_routed_nvfp4_quantize_matches_reference_and_poisoned_tails(width, empty_rank):
+    """quantize_routed matches the 4over6 reference on active rows, handles empty
+    ranks, and leaves 128-row scale tails unzeroed safely for routed_swap_matmul."""
+    from sglang.kernels.ops.gemm.inkling2_cute_grouped_nvfp4 import routed_swap_matmul
+    from sglang.kernels.ops.moe.inkling2_moe import _sm_count, routed_quant_module
+    from sglang.kernels.ops.moe.inkling2_route import route_metadata
+
+    tokens = 24
+    g = torch.Generator(device="cuda").manual_seed(width + int(empty_rank))
+    ids = torch.stack(
+        [
+            torch.randperm(EXPERTS, device="cuda", generator=g)[:TOP_K]
+            for _ in range(tokens)
+        ]
+    ).int()
+    if empty_rank:
+        ids = (ids % LOCAL).int()
+    weights = torch.rand(tokens, TOP_K, device="cuda", generator=g)
+    _, dst2src, _, counts, offsets, _, schedule, _ = route_metadata(
+        ids.flatten(), weights.flatten(), LOCAL, LOCAL, EXPERTS
+    )
+    rows = tokens * TOP_K
+    lo, hi = int(offsets[0]), int(offsets[-1])
+    x = torch.randn(tokens, width, device="cuda", generator=g).bfloat16()
+    scale_rows = (rows + 127 * LOCAL + 127) // 128 * 128
+    values = torch.full((rows, width // 2), 0xFF, dtype=torch.uint8, device="cuda")
+    x_scales = torch.full(
+        (scale_rows * (width // 16),), 0x7F, dtype=torch.uint8, device="cuda"
+    )
+    amax = torch.full((rows,), float("nan"), dtype=torch.float32, device="cuda")
+    routed_quant_module(width).quantize(
+        x, dst2src, values, x_scales, amax, offsets, TOP_K, _sm_count(x.device)
+    )
+    if empty_rank:
+        assert lo == hi
+        return
+    ref_values, ref_scales, ref_amax = _quantize_reference(x)
+    source = dst2src.long() // TOP_K
+    assert torch.equal(amax[lo:hi], ref_amax[source[lo:hi]])
+    actual_scales = _unswizzle_nvfp4_scales(x_scales, offsets, width)
+    actual_deq = _dequantize_nvfp4(
+        values[lo:hi], actual_scales.view(torch.float8_e4m3fn)
+    )
+    ref_deq = _dequantize_nvfp4(ref_values[source[lo:hi]], ref_scales[source[lo:hi]])
+    _assert_relative_error(actual_deq, ref_deq, 1e-4)
+
+    if width == 4608:
+        n = 256
+        weight = torch.randint(
+            0, 256, (LOCAL, n, width // 2), device="cuda", generator=g
+        ).to(torch.uint8)
+        weight_scales = (
+            torch.rand(LOCAL, n, width // 16, device="cuda", generator=g) * 2 + 0.25
+        ).to(torch.float8_e4m3fn)
+        scales = swizzle_blockscale(weight_scales).flatten(1)
+        x_scales_zero = torch.zeros_like(x_scales)
+        values_zero = torch.zeros_like(values)
+        amax_zero = torch.zeros_like(amax)
+        routed_quant_module(width).quantize(
+            x,
+            dst2src,
+            values_zero,
+            x_scales_zero,
+            amax_zero,
+            offsets,
+            TOP_K,
+            _sm_count(x.device),
+        )
+        for max_expert_rows in (tokens, None):
+            out_poison = torch.empty((rows, n), dtype=torch.float32, device="cuda")
+            out_zero = torch.empty_like(out_poison)
+            routed_swap_matmul(
+                values,
+                x_scales,
+                weight,
+                scales,
+                counts,
+                offsets,
+                schedule,
+                out_poison,
+                max_expert_rows=max_expert_rows,
+            )
+            routed_swap_matmul(
+                values_zero,
+                x_scales_zero,
+                weight,
+                scales,
+                counts,
+                offsets,
+                schedule,
+                out_zero,
+                max_expert_rows=max_expert_rows,
+            )
+            assert not torch.isnan(out_poison[lo:hi]).any()
+            assert torch.equal(out_poison[lo:hi], out_zero[lo:hi])
+
+
+@sm100_or_sm103
+@pytest.mark.parametrize("width", [256, 2304])
+@pytest.mark.parametrize(
+    "gate_cap,up_cap", [(4.0, 25.0), (0.0, 0.0), (3.14159265, 0.3)]
+)
+def test_routed_swiglu_quantize_caps_and_mxfp8_exact(width, gate_cap, up_cap):
+    """Both NVFP4 and MXFP8 routed SwiGLU quantizers match canonical Triton
+    _capped_swiglu across power-of-2, BF16-exact, uncapped, and fallback caps."""
+    from sglang.kernels.ops.moe.inkling2_moe import (
+        _sm_count,
+        mxfp8_quantize,
+        routed_quant_module,
+    )
+    from sglang.kernels.ops.moe.inkling2_route import route_metadata
+
+    tokens = 24
+    g = torch.Generator(device="cuda").manual_seed(width + int(gate_cap * 100))
+    ids = torch.stack(
+        [
+            torch.randperm(EXPERTS, device="cuda", generator=g)[:TOP_K]
+            for _ in range(tokens)
+        ]
+    ).int()
+    weights = torch.rand(tokens, TOP_K, device="cuda", generator=g)
+    _, _, gammas, _, offsets, _, _, _ = route_metadata(
+        ids.flatten(), weights.flatten(), LOCAL, LOCAL, EXPERTS
+    )
+    rows = tokens * TOP_K
+    lo, hi = int(offsets[0]), int(offsets[-1])
+    assert hi > lo
+    sm_count = _sm_count(offsets.device)
+    mod = routed_quant_module(width)
+
+    # 1) MXFP8 routed SwiGLU matches Triton _capped_swiglu + mxfp8_quantize bit-for-bit.
+    gate_up = torch.randn(rows, 2 * width, device="cuda", generator=g).bfloat16()
+    mx_vals = torch.empty((rows, width), dtype=torch.uint8, device="cuda")
+    mx_exps = torch.empty((rows, width // 32), dtype=torch.uint8, device="cuda")
+    mod.mxfp8_swiglu_quantize(
+        gate_up, gammas, mx_vals, mx_exps, offsets, gate_cap, up_cap, sm_count
+    )
+    ref_act = _triton_capped_swiglu_bf16(gate_up, gammas, gate_cap, up_cap)
+    ref_mx_vals, ref_mx_exps = mxfp8_quantize(ref_act)
+    assert torch.equal(mx_vals[lo:hi], ref_mx_vals.view(torch.uint8)[lo:hi])
+    assert torch.equal(mx_exps[lo:hi], ref_mx_exps[lo:hi])
+
+    # 2) NVFP4 routed SwiGLU matches scaled-BF16 Triton _capped_swiglu + 4over6 reference.
+    acc = torch.randn(rows, 2 * width, device="cuda", generator=g, dtype=torch.float32)
+    acc_amax = torch.rand(rows, device="cuda", generator=g) + 0.1
+    w_amax = torch.rand(LOCAL, device="cuda", generator=g) + 0.1
+    w_denom = torch.tensor([2688.0], device="cuda", dtype=torch.float32)
+    scale_rows = (rows + 127 * LOCAL + 127) // 128 * 128
+    nv_vals = torch.full((rows, width // 2), 0xFF, dtype=torch.uint8, device="cuda")
+    nv_scales = torch.full(
+        (scale_rows * (width // 16),), 0x7F, dtype=torch.uint8, device="cuda"
+    )
+    nv_amax = torch.full((rows,), float("nan"), dtype=torch.float32, device="cuda")
+    mod.swiglu_quantize(
+        acc,
+        acc_amax,
+        w_amax,
+        w_denom,
+        gammas,
+        nv_vals,
+        nv_scales,
+        nv_amax,
+        offsets,
+        gate_cap,
+        up_cap,
+        sm_count,
+    )
+    row_scales = torch.zeros(rows, device="cuda", dtype=torch.float32)
+    rcp = 1.0 / (1536.0 * float(w_denom.item()))
+    for e in range(LOCAL):
+        s, t = int(offsets[e]), int(offsets[e + 1])
+        if t > s:
+            row_scales[s:t] = (acc_amax[s:t] * w_amax[e]) * rcp
+    scaled_bf16 = (acc * row_scales[:, None]).bfloat16()
+    ref_nv_act = _triton_capped_swiglu_bf16(scaled_bf16, gammas, gate_cap, up_cap)
+    ref_nv_vals, ref_nv_scales, ref_nv_amax = _quantize_reference(ref_nv_act)
+    assert torch.equal(nv_amax[lo:hi], ref_nv_amax[lo:hi])
+    actual_nv_scales = _unswizzle_nvfp4_scales(nv_scales, offsets, width)
+    actual_deq = _dequantize_nvfp4(
+        nv_vals[lo:hi], actual_nv_scales.view(torch.float8_e4m3fn)
+    )
+    ref_deq = _dequantize_nvfp4(ref_nv_vals[lo:hi], ref_nv_scales[lo:hi])
+    _assert_relative_error(actual_deq, ref_deq, 1e-4)
+
+    # 3) Empty local slice exits cleanly without touching outputs.
+    empty_offsets = torch.zeros_like(offsets)
+    mod.mxfp8_swiglu_quantize(
+        gate_up, gammas, mx_vals, mx_exps, empty_offsets, gate_cap, up_cap, sm_count
+    )
+    mod.swiglu_quantize(
+        acc,
+        acc_amax,
+        w_amax,
+        w_denom,
+        gammas,
+        nv_vals,
+        nv_scales,
+        nv_amax,
+        empty_offsets,
+        gate_cap,
+        up_cap,
+        sm_count,
+    )
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
