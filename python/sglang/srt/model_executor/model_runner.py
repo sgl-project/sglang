@@ -845,6 +845,22 @@ class ModelRunner:
     def init_kv_cache_configurator(
         self, draft_parallel_layout: DraftParallelLayout | None = None
     ):
+        if _is_npu and not self.is_draft_worker:
+            from sglang.srt.hardware_backend.npu.moe.mega_moe import (
+                configure_arch35_prefill_capacity,
+            )
+
+            configure_arch35_prefill_capacity(
+                self.model,
+                model_type=self.model_config.hf_text_config.model_type,
+                eager_prefill=(
+                    self.server_args.disable_prefill_cuda_graph
+                    and self.spec_algorithm.is_none()
+                    and not self.server_args.enable_two_batch_overlap
+                    and not get_exec().moe.is_ep_offset_joiner
+                ),
+            )
+
         # The replica count that shares this KV budget is the deployment's, not
         # the one a draft scope reports; the pool is allocated outside any scope,
         # so the PP width comes from the runner's own group.
@@ -3228,6 +3244,7 @@ def _gather_block_fp8_linear(layer: torch.nn.Module, group) -> torch.nn.Module:
     replica.orig_dtype = getattr(layer, "orig_dtype", None)
     replica.deepgemm_mxfp8_input = getattr(layer, "deepgemm_mxfp8_input", False)
     replica.keep_plain_weight_layout = getattr(layer, "keep_plain_weight_layout", False)
+    replica.cpu_w8a16_only = layer.cpu_w8a16_only
     replica.prefix = f"{getattr(layer, 'prefix', 'q_b_proj')}.dcp_replica"
     replica.quant_method = layer.quant_method
     layer.quant_method.process_weights_after_loading(replica)
