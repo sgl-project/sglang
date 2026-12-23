@@ -28,7 +28,7 @@ def _device_module_stub():
     )
 
 
-def _make_backend(runner=None):
+def _make_backend(runner=None, *, attn_dp_enabled=False):
     # The backend holds its runner from construction (no bind hook): pass
     # a white-box runner to exercise a specific replay() branch.
     if runner is None:
@@ -37,7 +37,8 @@ def _make_backend(runner=None):
         )
     with (
         get_parallel().override(
-            tp_group=SimpleNamespace(world_size=1, barrier=mock.Mock())
+            tp_group=SimpleNamespace(world_size=1, barrier=mock.Mock()),
+            attn_dp_enabled=attn_dp_enabled,
         ),
         mock.patch.object(mod.TorchMemorySaverAdapter, "create", return_value=None),
     ):
@@ -116,6 +117,118 @@ class TestNPUCudaGraphBackend(CustomTestCase):
                 mock.call.replay(),  # new graph
             ],
         )
+
+    def test_rebind_waits_on_the_next_graphs_update_stream(self):
+        for dp_attention in (False, True):
+            with self.subTest(dp_attention=dp_attention):
+                backend, runner = _make_backend(attn_dp_enabled=dp_attention)
+                self.addCleanup(backend.cleanup)
+                first, second = ShapeKey(size=1), ShapeKey(size=2)
+                first_graph, second_graph = mock.Mock(), mock.Mock()
+                backend._graphs.update({first: first_graph, second: second_graph})
+                backend._outputs.update({first: "first", second: "second"})
+                first_done, second_done = mock.Mock(), mock.Mock()
+                runner.device_module.Event.side_effect = [first_done, second_done]
+
+                backend.replay_with_input_update(first, [256], "actual_seq_lengths_kv")
+                first_done.record.assert_called_once_with()
+                first_graph.graph_dispatch_mode.update_stream.wait_event.assert_not_called()
+
+                order = mock.Mock()
+                order.attach_mock(
+                    second_graph.graph_dispatch_mode.update_stream.wait_event, "wait"
+                )
+                order.attach_mock(second_graph.update, "update")
+                payload = [{"actual_seq_lengths_kv": [257, 1]}]
+                output = backend.replay_with_input_update(
+                    second, None, cpu_update_input=payload
+                )
+
+                self.assertEqual(
+                    order.mock_calls,
+                    [
+                        mock.call.wait(first_done),
+                        mock.call.update(cpu_update_input=payload),
+                    ],
+                )
+                first_done.synchronize.assert_not_called()
+                second_graph.replay.assert_called_once_with()
+                second_done.record.assert_called_once_with()
+                self.assertIs(backend._rebind_fence, second_done)
+                self.assertEqual(output, "second")
+
+    def test_rebind_keeps_host_fence_without_an_update_stream(self):
+        backend, _ = _make_backend()
+        graph = mock.Mock(spec=["update", "replay"])
+        self.addCleanup(backend.cleanup)
+        shape = ShapeKey(size=1)
+        backend._graphs[shape] = graph
+        backend._outputs[shape] = "output"
+        previous = mock.Mock()
+        backend._rebind_fence = previous
+
+        def check_fence(*args, **kwargs):
+            previous.synchronize.assert_called_once_with()
+
+        graph.replay.side_effect = check_fence
+        graph.update.side_effect = check_fence
+        backend.replay_with_input_update(shape, [257], "actual_seq_lengths_kv")
+        graph.update.assert_called_once_with(
+            cpu_update_input=[{"actual_seq_lengths_kv": [257]}]
+        )
+        graph.replay.assert_called_once_with()
+
+    def test_first_replay_and_stream_fence_across_graph_buckets(self):
+        backend, runner = _make_backend()
+        self.addCleanup(backend.cleanup)
+        first, second = ShapeKey(size=1), ShapeKey(size=2)
+        order = mock.Mock()
+        first_graph, second_graph = mock.Mock(), mock.Mock()
+        backend._graphs.update({first: first_graph, second: second_graph})
+        backend._outputs.update({first: "first", second: "second"})
+        first_done, second_done, third_done = mock.Mock(), mock.Mock(), mock.Mock()
+        runner.device_module.Event.side_effect = [first_done, second_done, third_done]
+        order.attach_mock(
+            first_graph.graph_dispatch_mode.update_stream.wait_event, "wait_first"
+        )
+        order.attach_mock(
+            second_graph.graph_dispatch_mode.update_stream.wait_event, "wait_second"
+        )
+        order.attach_mock(first_graph.update, "update_first")
+        order.attach_mock(second_graph.update, "update_second")
+        order.attach_mock(first_graph.replay, "replay_first")
+        order.attach_mock(second_graph.replay, "replay_second")
+
+        # Run the worker function synchronously to make the ordering of
+        # graph submission and joining the host update deterministic.
+        def submit(fn):
+            fn()
+            return SimpleNamespace(result=order.join)
+
+        with mock.patch.object(backend._update_executor, "submit", side_effect=submit):
+            backend.replay_with_input_update(first, [1], "seq_lens")
+            backend.replay_with_input_update(second, [1, 2], "seq_lens")
+            backend.replay_with_input_update(first, [3], "seq_lens")
+
+        self.assertEqual(
+            order.mock_calls,
+            [
+                mock.call.update_first(cpu_update_input=[{"seq_lens": [1]}]),
+                mock.call.join(),
+                mock.call.replay_first(),
+                mock.call.wait_second(first_done),
+                mock.call.update_second(cpu_update_input=[{"seq_lens": [1, 2]}]),
+                mock.call.join(),
+                mock.call.replay_second(),
+                mock.call.wait_first(second_done),
+                mock.call.update_first(cpu_update_input=[{"seq_lens": [3]}]),
+                mock.call.replay_first(),
+                mock.call.join(),
+            ],
+        )
+        first_done.synchronize.assert_not_called()
+        second_done.synchronize.assert_not_called()
+        self.assertIs(backend._rebind_fence, third_done)
 
     def test_replay_update_converts_legacy_sequence_lengths_to_int32_tensor(self):
         backend, runner = _make_backend()
