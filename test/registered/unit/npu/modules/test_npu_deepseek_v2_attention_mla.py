@@ -116,7 +116,10 @@ def _module(**attrs) -> Any:
 
 def _forward_batch(**attrs) -> Any:
     batch = SimpleNamespace(
-        forward_mode=SimpleNamespace(is_extend_or_draft_extend_or_mixed=lambda: False),
+        forward_mode=SimpleNamespace(
+            is_extend_or_draft_extend_or_mixed=lambda: False,
+            is_decode=lambda: True,
+        ),
         out_cache_loc=torch.arange(_TOKENS, dtype=torch.int64),
         attn_dcp_metadata=None,
     )
@@ -745,6 +748,36 @@ class TestForwardMlaCore(CustomTestCase):
         self.assertEqual(tuple(out.shape), (_TOKENS, 6))
 
 
+class TestLongcatMLADecode(CustomTestCase):
+    def test_pack_preserves_fp8_bytes_and_reuses_graph_addresses(self):
+        from sglang.srt.hardware_backend.npu.modules import longcat_mla
+
+        def proj(rows):
+            return SimpleNamespace(
+                weight=torch.randint(256, (rows, 8192), dtype=torch.uint8).view(
+                    torch.float8_e4m3fn
+                ),
+                weight_scale_inv=torch.randn((rows + 127) // 128, 64),
+            )
+
+        wk, qkv = proj(128), proj(2112)
+        with patch.object(longcat_mla, "get_stream"):
+            plan = longcat_mla.LongcatMLADecode()
+        plan.pack(wk, qkv)
+        weight, scale = plan.weight, plan.scale
+        wk.weight.view(torch.uint8).zero_()
+        qkv.weight_scale_inv.fill_(3)
+        plan.pack(wk, qkv)
+        self.assertIs(weight, plan.weight)
+        self.assertIs(scale, plan.scale)
+        for part, source in ((weight[:128], wk), (weight[128:], qkv)):
+            self.assertTrue(
+                torch.equal(part.view(torch.uint8), source.weight.view(torch.uint8))
+            )
+        self.assertTrue(torch.equal(scale[:1], wk.weight_scale_inv))
+        self.assertTrue(torch.equal(scale[1:], qkv.weight_scale_inv))
+
+
 class TestForwardDsaPrepare(CustomTestCase):
     def _run(self, m, prev_topk: Any = None):
         with (
@@ -806,6 +839,22 @@ class TestForwardDsaPrepare(CustomTestCase):
         self.assertEqual(zero_allocator, "zero")
         self.assertFalse(mla_preprocess_used)
         m.indexer.assert_called_once()
+
+    def test_longcat_early_write_skips_backend_store(self):
+        m = _module(longcat_mla=MagicMock())
+        m.longcat_mla.prepare.return_value = (1, 2, 3, 4, "indices")
+        with patch.object(mod, "get_token_to_kv_pool"):
+            result = self._run(m)
+        self.assertEqual(result[:5], (1, 2, 3, 4, "indices"))
+        self.assertTrue(result[-1])
+
+    def test_longcat_unsupported_cache_keeps_regular_store(self):
+        m = _module(longcat_mla=MagicMock(), skip_topk=True)
+        m.longcat_mla.prepare.return_value = None
+        with patch.object(mod, "get_token_to_kv_pool"):
+            result = self._run(m, prev_topk="previous-topk")
+        self.assertEqual(result[4], "previous-topk")
+        self.assertFalse(result[-1])
 
     def test_skip_topk_reuses_previous_indices(self):
         m = _module(skip_topk=True)

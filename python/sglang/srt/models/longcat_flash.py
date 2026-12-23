@@ -760,6 +760,16 @@ class LongcatFlashForCausalLM(nn.Module):
         )
 
     def post_load_weights(self, weight_names=None):
+        if _is_npu and envs.SGLANG_NPU_LONGCAT_MLA_DECODE.get():
+            from sglang.srt.hardware_backend.npu.modules.longcat_mla import (
+                prepare_longcat_weights,
+            )
+
+            # Partial updates may include WK or QKV_A without KV_B.
+            for block in self.model.layers:
+                for attn in block.self_attn:
+                    prepare_longcat_weights(attn)
+
         # Perform post-processing after loading weights
         if weight_names is None:
             layer_ids = range(self.config.num_hidden_layers)
@@ -884,13 +894,15 @@ class LongcatFlashForCausalLM(nn.Module):
                     0, (-1, self_attn.qk_nope_head_dim + self_attn.v_head_dim)
                 ).split([self_attn.qk_nope_head_dim, self_attn.v_head_dim], dim=1)
                 if not use_deep_gemm_bmm:
-                    self_attn.w_kc = bind_or_assign(
-                        self_attn.w_kc,
-                        w_kc.transpose(1, 2).contiguous().transpose(1, 2),
-                    )
-                    self_attn.w_vc = bind_or_assign(
-                        self_attn.w_vc, w_vc.contiguous().transpose(1, 2)
-                    )
+                    if _is_npu and getattr(self_attn, "longcat_mla", None) is not None:
+                        # Match the two NPU BMM operands without per-step packing.
+                        w_kc = w_kc.contiguous()
+                        w_vc = w_vc.transpose(1, 2).contiguous()
+                    else:
+                        w_kc = w_kc.transpose(1, 2).contiguous().transpose(1, 2)
+                        w_vc = w_vc.contiguous().transpose(1, 2)
+                    self_attn.w_kc = bind_or_assign(self_attn.w_kc, w_kc)
+                    self_attn.w_vc = bind_or_assign(self_attn.w_vc, w_vc)
                     if (
                         hasattr(self_attn.kv_b_proj, "weight_scale")
                         and self_attn.w_scale is None

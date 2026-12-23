@@ -43,6 +43,11 @@ This document provides a list of commonly used environment variables and aims to
       <td><code>false</code></td>
     </tr>
     <tr>
+      <td><code>SGLANG_NPU_LONGCAT_MLA_DECODE</code></td>
+      <td>On Ascend 950, set this flag and <code>SGLANG_NPU_USE_MULTI_STREAM</code> to <code>1</code> for LongCat 2.0 target decode and verification with native Block FP8 weights and separate BF16 caches. The optimized path overlaps indexing and KV writes with MLA. It requires the Triton MLA implementation of <code>reshape_and_cache</code> in <code>sgl-kernel-npu</code>. Packed projections add about 17.5 MiB per local indexer. Unsupported configurations keep the standard path.</td>
+      <td><code>false</code></td>
+    </tr>
+    <tr>
       <td><code>SGLANG_NPU_FUSED_INDEXER_PREP</code></td>
       <td>Enables Triton-Ascend fused Q/K preprocessing (partial RoPE, 128-point Hadamard transform, and per-row INT8 dynamic quantization) with early TP query sharding for the DSA Lightning Indexer. Set to <code>1</code> to enable; defaults to separate CANN operators.</td>
       <td><code>false</code></td>

@@ -728,6 +728,8 @@ class DSANPUIndexerMixin:
         layer_id: int,
         input_on_attn_tp_slices: bool = False,
         dynamic_scale: torch.Tensor = None,
+        *,
+        indexer_k: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         # DSA prefill CP metadata is Ascend-local and is first consumed by this
         # indexer (before the attention backend's forward_extend), so prepare it
@@ -774,7 +776,7 @@ class DSANPUIndexerMixin:
         k_fused = False
         q_rope_event = None
         weights_event = None
-        can_try_fuse = not (
+        can_try_fuse = indexer_k is None and not (
             (_use_ag_after_qlora and input_on_attn_tp_slices)
             or (is_prefill and uses_prefill_cp)
         )
@@ -858,7 +860,7 @@ class DSANPUIndexerMixin:
                 (shard.take(sin), shard.take(cos)) if q_sliced_early else (sin, cos)
             )
 
-            if self.alt_stream is not None:
+            if indexer_k is None and self.alt_stream is not None:
                 self.alt_stream.wait_stream(torch.npu.current_stream())
                 with torch.npu.stream(self.alt_stream):
                     q_lora = (
@@ -898,7 +900,7 @@ class DSANPUIndexerMixin:
                 )  # [rows, n, d]
                 q = torch.cat([q_pe, q_nope], dim=-1)
 
-            if envs.SGLANG_NPU_USE_MULTI_STREAM.get():
+            if indexer_k is None and envs.SGLANG_NPU_USE_MULTI_STREAM.get():
                 indexer_weight_stream = get_indexer_weight_stream()
                 indexer_weight_stream.wait_stream(torch.npu.current_stream())
                 with torch.npu.stream(indexer_weight_stream):
@@ -909,7 +911,7 @@ class DSANPUIndexerMixin:
                 x = x.view(-1, self.hidden_size)
                 weights = self.weights_proj(x.to(self.weights_proj.weight.dtype))[0]
 
-            k_proj = self.wk(x)[0]  # [b, s, 7168] @ [7168, 128] = [b, s, 128]
+            k_proj = self.wk(x)[0] if indexer_k is None else indexer_k
             k = self.k_norm(k_proj)
             if _use_ag_after_qlora and input_on_attn_tp_slices:
                 k = scattered_to_tp_attn_full(k, forward_batch)
@@ -926,7 +928,7 @@ class DSANPUIndexerMixin:
             k = torch.cat([k_pe, k_nope.unsqueeze(1)], dim=-1)  # [bs, 1, 128]
 
         else:
-            if envs.SGLANG_NPU_USE_MULTI_STREAM.get():
+            if indexer_k is None and envs.SGLANG_NPU_USE_MULTI_STREAM.get():
                 indexer_weight_stream = get_indexer_weight_stream()
                 indexer_weight_stream.wait_stream(torch.npu.current_stream())
                 with torch.npu.stream(indexer_weight_stream):
@@ -946,7 +948,7 @@ class DSANPUIndexerMixin:
                 dim=-1,
             )  # [bs, 64, 64 + 64]
 
-            k_proj = self.wk(x)[0]  # [b, s, 7168] @ [7168, 128] = [b, s, 128]
+            k_proj = self.wk(x)[0] if indexer_k is None else indexer_k
             k = self.k_norm(k_proj)
             k_pe, k_nope = torch.split(
                 k,
