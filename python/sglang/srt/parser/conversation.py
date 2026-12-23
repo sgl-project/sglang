@@ -1051,6 +1051,20 @@ register_conv_template(
     )
 )
 
+register_conv_template(
+    Conversation(
+        name="minicpmo-4.5",
+        system_template="<|im_start|>system\n{system_message}",
+        roles=("<|im_start|>user", "<|im_start|>assistant"),
+        sep="<|im_end|>\n",
+        sep_style=SeparatorStyle.ADD_NEW_LINE_SINGLE,
+        stop_str=("<|im_end|>", "<|endoftext|>"),
+        image_token="(<image>./</image>)",
+        audio_token="(<audio>./</audio>)",
+        enable_thinking_suffix={True: "<think>\n", False: "<think>\n\n</think>\n\n"},
+    )
+)
+
 # Reference: https://huggingface.co/moonshotai/Kimi-VL-A3B-Instruct/blob/main/chat_template.jinja
 register_conv_template(
     Conversation(
@@ -1132,7 +1146,6 @@ MODEL_TYPE_TO_TEMPLATE = {
     "deepseek_vl_v2": "deepseek-vl2",
     "multi_modality": "janus-pro",
     "phi4mm": "phi-4-mm",
-    "minicpmo": "minicpmo",
     "moss_vl": "moss-vl",
     "deepseek-ocr": "deepseek-ocr",
     "unlimited-ocr": "unlimited-ocr",
@@ -1230,11 +1243,15 @@ def match_minicpm(model_path: str):
         r"minicpm-v-4[._]5", model_path, re.IGNORECASE
     ):
         return "minicpmv-4.5"
+    if (model_type == "minicpmo" and str(config.get("version")) == "4.5") or re.search(
+        r"minicpm-o-4[._]5", model_path, re.IGNORECASE
+    ):
+        return "minicpmo-4.5"
     match = re.search(r"minicpm-(v|o)", model_path, re.IGNORECASE)
     if match:
         return f"minicpm{match.group(1).lower()}"
-    if model_type == "minicpmv":
-        return "minicpmv"
+    if model_type in ("minicpmv", "minicpmo"):
+        return model_type
     return MODEL_TYPE_TO_TEMPLATE.get(model_type)
 
 

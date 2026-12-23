@@ -604,6 +604,41 @@ class TestTemplateRegistry(CustomTestCase):
         result = get_conv_template_by_model_path("openbmb/MiniCPM-o-2_6")
         self.assertEqual(result, "minicpmo")
 
+    def test_get_conv_template_by_model_path_minicpm_o_4_5(self):
+        self.assertEqual(
+            get_conv_template_by_model_path("openbmb/MiniCPM-o-4_5"), "minicpmo-4.5"
+        )
+        self.assertEqual(
+            get_conv_template_by_model_path("openbmb/MiniCPM-o-4.5"), "minicpmo-4.5"
+        )
+        for version, expected in (
+            ("4.5", "minicpmo-4.5"),
+            (4.5, "minicpmo-4.5"),
+            (2.6, "minicpmo"),
+        ):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                with open(
+                    os.path.join(tmpdir, "config.json"), "w", encoding="utf-8"
+                ) as f:
+                    json.dump({"model_type": "minicpmo", "version": version}, f)
+                self.assertEqual(get_conv_template_by_model_path(tmpdir), expected)
+
+    def test_minicpm_o_4_5_template_prompt_format(self):
+        conv = chat_templates["minicpmo-4.5"].copy()
+        conv.append_message(conv.roles[0], "(<audio>./</audio>)\nTranscribe this.")
+        conv.append_message(conv.roles[1], None)
+        self.assertEqual(
+            conv.get_prompt(),
+            "<|im_start|>user\n(<audio>./</audio>)\nTranscribe this.<|im_end|>\n<|im_start|>assistant\n",
+        )
+        self.assertEqual(conv.audio_token, "(<audio>./</audio>)")
+        self.assertEqual(conv.image_token, "(<image>./</image>)")
+        self.assertEqual(
+            conv.enable_thinking_suffix,
+            {True: "<think>\n", False: "<think>\n\n</think>\n\n"},
+        )
+        self.assertIsNone(chat_templates["minicpmo"].enable_thinking_suffix)
+
 
 class TestGenerateEmbeddingConvs(CustomTestCase):
     def test_text_only(self):

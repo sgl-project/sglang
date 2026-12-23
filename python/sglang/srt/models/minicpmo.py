@@ -49,6 +49,7 @@ from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.idefics2 import Idefics2VisionTransformer
 from sglang.srt.models.minicpmv import MiniCPMBaseModel
 from sglang.srt.models.qwen2 import Qwen2ForCausalLM
+from sglang.srt.models.qwen3 import Qwen3ForCausalLM
 from sglang.srt.utils import flatten_nested_list, logger
 
 try:
@@ -1324,17 +1325,6 @@ class MiniCPMO(MiniCPMBaseModel):
     ) -> None:
         super().__init__(config=config, quant_config=quant_config)
 
-        self.llm = self.init_llm(config=config, quant_config=quant_config)
-
-        self.embed_dim = self.llm.config.hidden_size
-
-        # init vision module
-        if self.config.init_vision:
-            # print("vision-understanding enabled")
-            self.vpm = self.init_vision_module(config=config, quant_config=quant_config)
-            self.vision_dim = self.vpm.embed_dim
-            self.resampler = self.init_resampler(self.embed_dim, self.vision_dim)
-
         # init audio module
         self.config.init_audio = True
         if self.config.init_audio:
@@ -1373,7 +1363,8 @@ class MiniCPMO(MiniCPMBaseModel):
         quant_config: Optional[QuantizationConfig] = None,
         prefix: str = "",
     ) -> nn.Module:
-        return Qwen2ForCausalLM(config=config, quant_config=quant_config, prefix=prefix)
+        llm_cls = Qwen3ForCausalLM if self.version == (4, 5) else Qwen2ForCausalLM
+        return llm_cls(config=config, quant_config=quant_config, prefix=prefix)
 
     def init_vision_module(
         self,
