@@ -2469,6 +2469,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
 
         static_forward_batch = ForwardBatch(
             forward_mode=pcg_forward_mode,
+            # Eager breaks need the logical mode before DP's dummy EXTEND relabel.
+            _original_forward_mode=forward_batch._original_forward_mode,
             batch_size=bs,
             retained_recurrent_state=getattr(
                 forward_batch, "retained_recurrent_state", None
@@ -2836,6 +2838,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             input_top_logprobs_val=output.input_top_logprobs_val,
             input_top_logprobs_idx=output.input_top_logprobs_idx,
             input_top_logprobs_weights=output.input_top_logprobs_weights,
+            input_logprob_columns=output.input_logprob_columns,
             input_token_ids_logprobs_val=output.input_token_ids_logprobs_val,
             input_token_ids_logprobs_idx=output.input_token_ids_logprobs_idx,
             input_logprobs_copy_done=output.input_logprobs_copy_done,
