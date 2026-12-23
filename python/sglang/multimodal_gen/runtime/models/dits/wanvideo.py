@@ -28,6 +28,9 @@ from sglang.multimodal_gen.runtime.distributed import (
     get_tp_world_size,
     sequence_model_parallel_all_gather,
 )
+from sglang.multimodal_gen.runtime.distributed.pipeline_parallel import (
+    run_stage_blocks,
+)
 from sglang.multimodal_gen.runtime.layers.attention import (
     MinimalA2AAttnOp,
     UlyssesAttention_VSA,
@@ -49,6 +52,9 @@ from sglang.multimodal_gen.runtime.layers.linear import (
     pack_rows_into_one_buffer,
     rows_of_one_buffer,
 )
+from sglang.multimodal_gen.runtime.layers.lora.linear import (
+    ColumnParallelLinearWithLoRA,
+)
 from sglang.multimodal_gen.runtime.layers.mlp import MLP
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
     QuantizationConfig,
@@ -58,7 +64,7 @@ from sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant import (
 )
 from sglang.multimodal_gen.runtime.layers.rotary_embedding import (
     NDRotaryEmbedding,
-    _apply_rotary_emb,
+    RotaryEmbedding,
     apply_flashinfer_rope_qk_inplace,
 )
 from sglang.multimodal_gen.runtime.layers.visual_embedding import (
@@ -83,6 +89,9 @@ from sglang.multimodal_gen.runtime.platforms.aiter import USE_AITER
 from sglang.multimodal_gen.runtime.server_args import get_global_server_args
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.srt.layers.utils.common import add_prefix
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+    is_in_breakable_cuda_graph,
+)
 from sglang.srt.utils import is_device_stream_capturing
 
 logger = init_logger(__name__)
@@ -258,6 +267,7 @@ class WanSelfAttention(nn.Module):
         # Scaled dot product attention
         self.attn = USPAttention(
             num_heads=self.local_num_heads,
+            global_num_heads=num_heads,
             head_size=self.head_dim,
             dropout_rate=0,
             softmax_scale=None,
@@ -418,6 +428,15 @@ def _eager_temb_table_slices(
     return tuple(part.squeeze(2) for part in parts)
 
 
+def _framewise_temb(temb: torch.Tensor, num_frames: int) -> torch.Tensor:
+    """Keep one projected row per frame only when every spatial row has the same bits."""
+    frames = temb.unflatten(1, (num_frames, -1))
+    bits = frames.view(torch.int16)
+    if torch.equal(bits, bits[:, :, :1].expand_as(bits)):
+        return frames[:, :, :1].float()
+    return temb
+
+
 def _wan_temb_table_slices(
     table: torch.Tensor, temb: torch.Tensor
 ) -> tuple[torch.Tensor, ...]:
@@ -430,18 +449,47 @@ def _wan_temb_table_slices(
     verifies ``torch.equal`` and falls back permanently on mismatch.
     """
 
+    framewise = temb.ndim == 5
+    if framewise:
+        temb = temb.squeeze(2)
+
     def fused():
         buf = fused_temb_table_slices(table, temb)
         return tuple(buf[j] for j in range(6))
 
     if _is_cuda and temb.is_cuda:
-        return _WAN_TEMB_SLICES.run(
+        slices = _WAN_TEMB_SLICES.run(
             fused,
             lambda: _eager_temb_table_slices(table, temb),
             equal=tensors_equal,
             logger=logger,
         )
-    return _eager_temb_table_slices(table, temb)
+    else:
+        slices = _eager_temb_table_slices(table, temb)
+    # Keep the spatial broadcast dimension without copying any frame rows.
+    return tuple(part.unsqueeze(2) for part in slices) if framewise else slices
+
+
+# Online per-channel FP8 `sgl_kernel.fp8_scaled_mm` on SM100 (Blackwell)
+# regresses on tall wide packed [M, 3*N] QKV matrices (measured on B200 at
+# M=75600 / 37800, local N=5120 -> 15360: 27% slower than 3x [75600, 5120]),
+# whereas sharing 1x activation quantization across the 3 projections is faster
+# and bit-exact. Scope the cutoff strictly to SM100 and full-width local N>=5120
+# so Hopper (H100/H200) and TP-sharded projections keep using the 1x fused GEMM.
+_FP8_FUSED_QKV_MAX_TOKENS = 24576
+_FP8_FUSED_QKV_MIN_LOCAL_N = 5120
+
+
+@lru_cache(maxsize=None)
+def _is_sm100_cuda_index(device_index: int) -> bool:
+    return _is_cuda and torch.cuda.get_device_capability(device_index)[0] == 10
+
+
+def _is_sm100_device(device: torch.device) -> bool:
+    if device.type != "cuda" or not _is_cuda:
+        return False
+    idx = 0 if device.index is None else device.index
+    return _is_sm100_cuda_index(idx)
 
 
 class WanTransformerBlock(nn.Module):
@@ -463,11 +511,15 @@ class WanTransformerBlock(nn.Module):
         super().__init__()
 
         # 1. Self-attention
+        # FlyDSL lowers FP32 modulation operands to BF16, so the denoising
+        # stage enables these sites only for quality="high" requests.
+        # SGLANG_USE_ROCM_FLYDSL=1 opts in; the quality gate still applies.
         self.norm1 = LayerNormScaleShift(
             dim,
             eps=eps,
             elementwise_affine=False,
             dtype=torch.float32,
+            rocm_flydsl_high_only=True,
         )
         self.to_q = ColumnParallelLinear(
             dim,
@@ -556,6 +608,7 @@ class WanTransformerBlock(nn.Module):
 
             self.attn1 = USPAttention(
                 num_heads=self.local_num_heads,
+                global_num_heads=num_heads,
                 head_size=dim // num_heads,
                 causal=False,
                 supported_attention_backends=self_attn_backends,
@@ -589,6 +642,14 @@ class WanTransformerBlock(nn.Module):
             eps=eps,
             elementwise_affine=True,
             dtype=torch.float32,
+            rocm_flydsl_high_only=True,
+        )
+
+        self.rotary_emb = RotaryEmbedding(
+            head_size=self.dim_head,
+            rotary_dim=self.dim_head,
+            is_neox_style=False,
+            use_precomputed_cache=False,
         )
 
         # 2. Cross-attention
@@ -622,6 +683,7 @@ class WanTransformerBlock(nn.Module):
             eps=eps,
             elementwise_affine=False,
             dtype=torch.float32,
+            rocm_flydsl_high_only=True,
         )
 
         # 3. Feed-forward
@@ -638,41 +700,138 @@ class WanTransformerBlock(nn.Module):
             eps=eps,
             elementwise_affine=False,
             dtype=torch.float32,
+            rocm_flydsl_high_only=True,
         )
 
         self.scale_shift_table = nn.Parameter(torch.randn(1, 6, dim) / dim**0.5)
-        # set by fuse_qkv_weights: to_q / to_k / to_v are plain unquantized linears
+        # set by fuse_qkv_weights: to_q / to_k / to_v share packed buffers
         self.qkv_fusable = False
+        self._qkv_fusion_kind: str | None = None
         # exchange-block addresses -> (q, k) destination tables of _attend_qk_filled
         self._qk_tables: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
 
-    def fuse_qkv_weights(self) -> None:
-        """Move to_q / to_k / to_v into consecutive rows of one weight and one bias, so a
-        single GEMM projects all three (``_fused_qkv``)"""
-        layers = (self.to_q, self.to_k, self.to_v)
-        self.qkv_fusable = all(
+    @staticmethod
+    def _qkv_fusion_mode(
+        layers: tuple[nn.Module, nn.Module, nn.Module],
+    ) -> str | None:
+        if not all(
             type(layer) is ColumnParallelLinear
-            and isinstance(layer.quant_method, UnquantizedLinearMethod)
             and layer.bias is not None
             and not layer.skip_bias_add
             and not layer.gather_output
             for layer in layers
+        ):
+            return None
+        if all(
+            isinstance(layer.quant_method, UnquantizedLinearMethod) for layer in layers
+        ):
+            return "unquantized"
+
+        from sglang.multimodal_gen.runtime.layers.quantization.fp8 import (
+            Fp8LinearMethod,
         )
-        if not self.qkv_fusable:
+        from sglang.multimodal_gen.runtime.layers.quantization.mxfp8_online import (
+            MXFP8OnlineLinearMethod,
+        )
+
+        # MXFP8OnlineLinearMethod subclasses Fp8LinearMethod: check MXFP8 first.
+        # Swizzled MXFP8 scale tiles are 128 output rows high, so concatenating
+        # three weight_scale buffers is exact iff each projection's N % 128 == 0.
+        if all(
+            isinstance(layer.quant_method, MXFP8OnlineLinearMethod)
+            and getattr(layer, "mxfp8", False)
+            and layer.weight.ndim == 2
+            and layer.weight.shape == layers[0].weight.shape
+            and layer.weight.shape[0] % 128 == 0
+            and getattr(layer, "weight_scale", None) is not None
+            and layer.weight_scale.ndim == 1
+            and layer.weight_scale.shape == layers[0].weight_scale.shape
+            for layer in layers
+        ):
+            return "mxfp8"
+
+        # Online per-channel FP8 (and MXFP8 layers that fell back to channelwise
+        # FP8) store weight as a column-major [K, N] view of contiguous [N, K]
+        # with a [1, N] or [N] FP32 channel scale and dynamic activation scaling.
+        if all(
+            isinstance(layer.quant_method, Fp8LinearMethod)
+            and not getattr(layer, "mxfp8", False)
+            and not layer.quant_method.block_quant
+            and not layer.quant_method.use_marlin
+            and not layer.quant_method.use_gfx1250_triton_fp8
+            and layer.quant_method.cutlass_fp8_supported
+            and getattr(layer, "input_scale", None) is None
+            and getattr(layer, "weight_scale", None) is not None
+            and layer.weight.ndim == 2
+            and layer.weight.dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
+            and layer.weight.shape == layers[0].weight.shape
+            and layer.weight.shape[0] % 16 == 0
+            and layer.weight.shape[1] % 16 == 0
+            and layer.weight_scale.numel() == layer.weight.shape[1]
+            and layer.weight_scale.shape == layers[0].weight_scale.shape
+            and layer.weight_scale.shape
+            in ((layer.weight.shape[1],), (1, layer.weight.shape[1]))
+            for layer in layers
+        ):
+            return "fp8"
+        return None
+
+    def fuse_qkv_weights(self) -> None:
+        """Move to_q / to_k / to_v into consecutive rows of one weight (plus scale
+        for FP8 / MXFP8) and one bias, so a single GEMM projects all three
+        (``_fused_qkv`` / ``_fused_qkv_quantized``)."""
+        layers = (self.to_q, self.to_k, self.to_v)
+        mode = self._qkv_fusion_mode(layers)
+        self.qkv_fusable = mode is not None
+        self._qkv_fusion_kind = mode
+        if mode is None:
             return
-        pack_rows_into_one_buffer([layer.weight for layer in layers])
-        pack_rows_into_one_buffer([layer.bias for layer in layers])
+        if mode == "unquantized":
+            pack_rows_into_one_buffer([layer.weight for layer in layers])
+            pack_rows_into_one_buffer([layer.bias for layer in layers])
+            return
+        if mode == "mxfp8":
+            pack_rows_into_one_buffer([layer.weight for layer in layers])
+            pack_rows_into_one_buffer([layer.weight_scale for layer in layers])
+            pack_rows_into_one_buffer([layer.bias for layer in layers])
+            return
+        if mode == "fp8":
+            # layer.weight is [K, N] transposed from contiguous [N, K]; pack the
+            # [N, K] rows so each layer keeps its column-major [K, N] view and
+            # the combined buffer's transpose is a single column-major [K, 3*N].
+            with torch.no_grad():
+                packed_nk = torch.cat(
+                    [layer.weight.data.t().contiguous() for layer in layers], dim=0
+                )
+            offset = 0
+            for layer in layers:
+                n = layer.weight.shape[1]
+                layer.weight.data = packed_nk[offset : offset + n].t()
+                offset += n
+            scale_is_2d = layers[0].weight_scale.ndim == 2
+            with torch.no_grad():
+                packed_scale = torch.cat(
+                    [layer.weight_scale.data.reshape(-1) for layer in layers], dim=0
+                )
+            offset = 0
+            for layer in layers:
+                n = layer.weight.shape[1]
+                chunk = packed_scale[offset : offset + n]
+                layer.weight_scale.data = chunk.view(1, n) if scale_is_2d else chunk
+                offset += n
+            pack_rows_into_one_buffer([layer.bias for layer in layers])
 
     def _fused_qkv(
         self, device: torch.device
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
-        """The [3 * dim, dim] weight and [3 * dim] bias of ``fuse_qkv_weights``, read back
-        from the layers while they still share them on ``device``. Only the layers hold
-        the shared buffers, so moving the module or offloading or swapping a layer's
-        weight frees them."""
+        """The [3 * dim, dim] weight and [3 * dim] bias of ``fuse_qkv_weights``
+        for unquantized layers, read back while they still share them on
+        ``device``. Only the layers hold the shared buffers, so moving the module
+        or offloading or swapping a layer's weight frees them."""
         layers = (self.to_q, self.to_k, self.to_v)
         if (
             not self.qkv_fusable
+            or self._qkv_fusion_kind != "unquantized"
             or torch.compiler.is_compiling()
             or not all(type(layer) is ColumnParallelLinear for layer in layers)
             or self.to_q.weight.device != device
@@ -683,6 +842,54 @@ class WanTransformerBlock(nn.Module):
         if weight is None or bias is None:
             return None
         return weight, bias
+
+    def _fused_qkv_quantized(
+        self, device: torch.device
+    ) -> tuple[str, torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        """The packed (kind, weight, weight_scale, bias) of ``fuse_qkv_weights``
+        for online FP8 / MXFP8 layers while they still share them on ``device``."""
+        kind = self._qkv_fusion_kind
+        layers = (self.to_q, self.to_k, self.to_v)
+        if (
+            not self.qkv_fusable
+            or kind not in ("fp8", "mxfp8")
+            or torch.compiler.is_compiling()
+            or not all(type(layer) is ColumnParallelLinear for layer in layers)
+            or self.to_q.weight.device != device
+        ):
+            return None
+        bias = rows_of_one_buffer([layer.bias for layer in layers])
+        if bias is None:
+            return None
+        if kind == "mxfp8":
+            if not all(getattr(layer, "mxfp8", False) for layer in layers):
+                return None
+            weight = rows_of_one_buffer([layer.weight for layer in layers])
+            weight_scale = rows_of_one_buffer([layer.weight_scale for layer in layers])
+            if weight is None or weight_scale is None:
+                return None
+            return kind, weight, weight_scale, bias
+        # kind == "fp8"
+        if any(
+            getattr(layer, "input_scale", None) is not None
+            or not layer.weight_scale.is_contiguous()
+            for layer in layers
+        ):
+            return None
+        weight_nk = rows_of_one_buffer([layer.weight.t() for layer in layers])
+        scale_1d = rows_of_one_buffer([layer.weight_scale.view(-1) for layer in layers])
+        if weight_nk is None or scale_1d is None:
+            return None
+        weight_scale = (
+            scale_1d.view(1, -1) if layers[0].weight_scale.ndim == 2 else scale_1d
+        )
+        return kind, weight_nk.t(), weight_scale, bias
+
+    def _has_fused_qkv(self, device: torch.device) -> bool:
+        return (
+            self._fused_qkv(device) is not None
+            or self._fused_qkv_quantized(device) is not None
+        )
 
     def _qkv(
         self, norm_hidden_states: torch.Tensor, local_heads: int
@@ -701,23 +908,149 @@ class WanTransformerBlock(nn.Module):
             *self._project_qkv(norm_hidden_states), local_heads, rope_cos_sin_cache
         )
 
+    def _project_qkv_unfused(
+        self, norm_hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Fallback when fused QKV GEMM cannot run: still share one activation
+        quantization pass across to_q / to_k / to_v whenever all three accept the
+        same prequantized FP8 or MXFP8 input (bit-exact to quantizing 3x)."""
+        layers = (self.to_q, self.to_k, self.to_v)
+        if all(type(layer) is ColumnParallelLinear for layer in layers):
+            if all(
+                hasattr(layer.quant_method, "accepts_mxfp8_input")
+                and layer.quant_method.accepts_mxfp8_input(layer)
+                for layer in layers
+            ):
+                from sglang.kernels.ops.quantization.mxfp8_swizzled_triton import (
+                    can_use_mxfp8_swizzled,
+                    mxfp8_quantize_swizzled,
+                )
+
+                x_2d = norm_hidden_states.reshape(
+                    -1, norm_hidden_states.shape[-1]
+                ).contiguous()
+                if can_use_mxfp8_swizzled(x_2d):
+                    a, a_scale = mxfp8_quantize_swizzled(x_2d)
+                    prequant = (
+                        a.view(norm_hidden_states.shape),
+                        a_scale,
+                        norm_hidden_states.dtype,
+                    )
+                    query, _ = self.to_q(prequant)
+                    key, _ = self.to_k(prequant)
+                    value, _ = self.to_v(prequant)
+                    return query, key, value
+            else:
+                from sglang.multimodal_gen.runtime.layers.quantization.fp8 import (
+                    Fp8LinearMethod,
+                    online_fp8_takes_prequant,
+                )
+
+                if norm_hidden_states.is_cuda and all(
+                    isinstance(layer.quant_method, Fp8LinearMethod)
+                    and not getattr(layer, "mxfp8", False)
+                    and online_fp8_takes_prequant(layer.quant_method, layer)
+                    for layer in layers
+                ):
+                    from sglang.kernels.ops.quantization.fp8_kernel import (
+                        sglang_per_token_quant_fp8,
+                    )
+
+                    x_2d = norm_hidden_states.reshape(
+                        -1, norm_hidden_states.shape[-1]
+                    ).contiguous()
+                    qx, sx = sglang_per_token_quant_fp8(x_2d)
+                    prequant = (
+                        qx.view(norm_hidden_states.shape),
+                        sx,
+                        norm_hidden_states.dtype,
+                    )
+                    query, _ = self.to_q(prequant)
+                    key, _ = self.to_k(prequant)
+                    value, _ = self.to_v(prequant)
+                    return query, key, value
+
+        query, _ = self.to_q(norm_hidden_states)
+        key, _ = self.to_k(norm_hidden_states)
+        value, _ = self.to_v(norm_hidden_states)
+        return query, key, value
+
+    def _should_skip_fused_fp8_qkv(self, norm_hidden_states: torch.Tensor) -> bool:
+        if self._qkv_fusion_kind != "fp8" or not _is_sm100_device(
+            norm_hidden_states.device
+        ):
+            return False
+        num_tokens = norm_hidden_states.numel() // norm_hidden_states.shape[-1]
+        if num_tokens <= _FP8_FUSED_QKV_MAX_TOKENS:
+            return False
+        weight = getattr(self.to_q, "weight", None)
+        return (
+            weight is not None
+            and weight.ndim == 2
+            and weight.shape[1] >= _FP8_FUSED_QKV_MIN_LOCAL_N
+        )
+
     def _project_qkv(
         self, norm_hidden_states: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         # one GEMM over the packed rows rounds apart from the three projections
         # at some shapes (cuBLAS split-K at small token counts)
-        fused = (
-            self._fused_qkv(norm_hidden_states.device)
-            if request_allows_lossless()
-            else None
-        )
-        if fused is not None:
-            qkv = apply_unquantized_linear(norm_hidden_states, *fused)
-            return qkv.split(self.to_q.weight.shape[0], dim=-1)
-        query, _ = self.to_q(norm_hidden_states)
-        key, _ = self.to_k(norm_hidden_states)
-        value, _ = self.to_v(norm_hidden_states)
-        return query, key, value
+        if request_allows_lossless():
+            fused = self._fused_qkv(norm_hidden_states.device)
+            if fused is not None:
+                qkv = apply_unquantized_linear(norm_hidden_states, *fused)
+                return qkv.split(self.to_q.weight.shape[0], dim=-1)
+            if not self._should_skip_fused_fp8_qkv(norm_hidden_states):
+                fused_q = self._fused_qkv_quantized(norm_hidden_states.device)
+                if fused_q is not None:
+                    kind, weight, weight_scale, bias = fused_q
+                    if kind == "fp8":
+                        from sglang.srt.layers.quantization.fp8_utils import (
+                            apply_fp8_linear,
+                        )
+
+                        x = (
+                            norm_hidden_states
+                            if norm_hidden_states.is_contiguous()
+                            else norm_hidden_states.contiguous()
+                        )
+                        qkv = apply_fp8_linear(
+                            input=x,
+                            weight=weight,
+                            weight_scale=weight_scale,
+                            input_scale=None,
+                            bias=bias,
+                            cutlass_fp8_supported=self.to_q.quant_method.cutlass_fp8_supported,
+                            use_per_token_if_dynamic=self.to_q.quant_method.per_channel_serialized,
+                        )
+                        return qkv.split(self.to_q.weight.shape[1], dim=-1)
+                    if kind == "mxfp8":
+                        from sglang.kernels.ops.quantization.mxfp8_swizzled_triton import (
+                            mxfp8_quantize_swizzled,
+                        )
+                        from sglang.multimodal_gen.runtime.layers.quantization.mxfp8_online import (
+                            mxfp8_scaled_mm,
+                        )
+
+                        lead, output_dtype = (
+                            norm_hidden_states.shape[:-1],
+                            norm_hidden_states.dtype,
+                        )
+                        a, a_scale = mxfp8_quantize_swizzled(
+                            norm_hidden_states.reshape(
+                                -1, norm_hidden_states.shape[-1]
+                            ).contiguous()
+                        )
+                        qkv = mxfp8_scaled_mm(
+                            a,
+                            a_scale.view(torch.float8_e8m0fnu),
+                            weight,
+                            weight_scale,
+                            bias=bias,
+                            output_dtype=output_dtype,
+                        ).view(*lead, weight.shape[0])
+                        return qkv.split(self.to_q.weight.shape[0], dim=-1)
+        return self._project_qkv_unfused(norm_hidden_states)
 
     def _fuses_qk_norm_rope(
         self,
@@ -974,6 +1307,8 @@ class WanTransformerBlock(nn.Module):
         ffn_residual: tuple[torch.Tensor, torch.Tensor] | None = None,
         defer_ffn_residual: bool = False,
         text_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+        *,
+        complex_freqs: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
         """``ffn_residual`` is the previous block's (ff_output, gate), still to be added
         to ``hidden_states``; ``defer_ffn_residual`` hands this block's back the same way.
@@ -982,27 +1317,11 @@ class WanTransformerBlock(nn.Module):
             hidden_states = hidden_states.squeeze(1)
         bs, seq_length, _ = hidden_states.shape
         orig_dtype = hidden_states.dtype
-        if temb.dim() == 4:
-            # temb: batch_size, seq_len, 6, inner_dim (wan2.2 ti2v)
-            (
-                shift_msa,
-                scale_msa,
-                gate_msa,
-                c_shift_msa,
-                c_scale_msa,
-                c_gate_msa,
-            ) = _wan_temb_table_slices(self.scale_shift_table, temb)
+        if temb.dim() in (4, 5):
+            slices = _wan_temb_table_slices(self.scale_shift_table, temb)
         else:
-            # temb: batch_size, 6, inner_dim (wan2.1/wan2.2 14B)
-            e = self.scale_shift_table + temb.float()
-            (
-                shift_msa,
-                scale_msa,
-                gate_msa,
-                c_shift_msa,
-                c_scale_msa,
-                c_gate_msa,
-            ) = e.chunk(6, dim=1)
+            slices = (self.scale_shift_table + temb.float()).chunk(6, dim=1)
+        shift_msa, scale_msa, gate_msa, c_shift_msa, c_scale_msa, c_gate_msa = slices
 
         assert shift_msa.dtype == torch.float32
 
@@ -1018,7 +1337,12 @@ class WanTransformerBlock(nn.Module):
         attn_output = self._attend_qk_filled(query, key, value, rope_cos_sin_cache)
         if attn_output is None:
             attn_output = self._self_attention(
-                query, key, value, freqs_cis, rope_cos_sin_cache
+                query,
+                key,
+                value,
+                freqs_cis,
+                rope_cos_sin_cache,
+                complex_freqs=complex_freqs,
             )
         attn_output = attn_output.flatten(2)
         return self._cross_and_ffn(
@@ -1041,6 +1365,8 @@ class WanTransformerBlock(nn.Module):
         value: torch.Tensor,
         freqs_cis: tuple[torch.Tensor, torch.Tensor],
         rope_cos_sin_cache: torch.Tensor | None,
+        *,
+        complex_freqs: torch.Tensor | None = None,
     ) -> torch.Tensor:
         query, key, value, roped = self._norm_qk(
             query, key, value, self.local_num_heads, rope_cos_sin_cache
@@ -1050,21 +1376,6 @@ class WanTransformerBlock(nn.Module):
         cos, sin = freqs_cis
         if roped:
             pass
-        elif _is_cuda and query.shape == key.shape:
-            # The concatenated cache only depends on freqs_cis, which is fixed
-            # for the whole forward; the transformer builds it once per call.
-            cos_sin_cache = rope_cos_sin_cache
-            if cos_sin_cache is None:
-                cos_sin_cache = torch.cat(
-                    [
-                        cos.to(dtype=torch.float32).contiguous(),
-                        sin.to(dtype=torch.float32).contiguous(),
-                    ],
-                    dim=-1,
-                )
-            query, key = apply_flashinfer_rope_qk_inplace(
-                query, key, cos_sin_cache, is_neox=False
-            )
         elif USE_AITER:
             query_shape = query.shape
             key_shape = key.shape
@@ -1085,9 +1396,13 @@ class WanTransformerBlock(nn.Module):
             query = q_sbhd.view(query_shape)
             key = k_sbhd.view(key_shape)
         else:
-            query, key = (
-                _apply_rotary_emb(query, cos, sin, is_neox_style=False),
-                _apply_rotary_emb(key, cos, sin, is_neox_style=False),
+            query, key = self.rotary_emb(
+                query=query,
+                key=key,
+                complex_freqs=complex_freqs,
+                cos=cos,
+                sin=sin,
+                cos_sin_cache=rope_cos_sin_cache,
             )
 
         if (
@@ -1200,6 +1515,12 @@ class WanTransformerBlock_VSA(nn.Module):
             dtype=torch.float32,
         )
 
+        self.rotary_emb = RotaryEmbedding(
+            head_size=dim_head,
+            rotary_dim=dim_head,
+            is_neox_style=False,
+            use_precomputed_cache=False,
+        )
         # 2. Cross-attention
         cross_attn_backends = {
             b for b in supported_attention_backends if not b.is_sparse
@@ -1251,6 +1572,8 @@ class WanTransformerBlock_VSA(nn.Module):
         temb: torch.Tensor,
         freqs_cis: tuple[torch.Tensor, torch.Tensor],
         rope_cos_sin_cache: torch.Tensor | None = None,
+        *,
+        complex_freqs: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if hidden_states.dim() == 4:
             hidden_states = hidden_states.squeeze(1)
@@ -1284,22 +1607,7 @@ class WanTransformerBlock_VSA(nn.Module):
 
         # Apply rotary embeddings
         cos, sin = freqs_cis
-        if _is_cuda and query.shape == key.shape:
-            # The concatenated cache only depends on freqs_cis, which is fixed
-            # for the whole forward; the transformer builds it once per call.
-            cos_sin_cache = rope_cos_sin_cache
-            if cos_sin_cache is None:
-                cos_sin_cache = torch.cat(
-                    [
-                        cos.to(dtype=torch.float32).contiguous(),
-                        sin.to(dtype=torch.float32).contiguous(),
-                    ],
-                    dim=-1,
-                )
-            query, key = apply_flashinfer_rope_qk_inplace(
-                query, key, cos_sin_cache, is_neox=False
-            )
-        elif USE_AITER:
+        if USE_AITER:
             query_shape = query.shape
             key_shape = key.shape
             num_tokens = query.shape[:-2].numel()
@@ -1319,9 +1627,13 @@ class WanTransformerBlock_VSA(nn.Module):
             query = q_sbhd.view(query_shape)
             key = k_sbhd.view(key_shape)
         else:
-            query, key = (
-                _apply_rotary_emb(query, cos, sin, is_neox_style=False),
-                _apply_rotary_emb(key, cos, sin, is_neox_style=False),
+            query, key = self.rotary_emb(
+                query=query,
+                key=key,
+                complex_freqs=complex_freqs,
+                cos=cos,
+                sin=sin,
+                cos_sin_cache=rope_cos_sin_cache,
             )
 
         attn_output = self.attn1(query, key, value, gate_compress=gate_compress)
@@ -1365,6 +1677,7 @@ _TEXT_KV_STATE = "wan_text_kv"
 class WanTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
     _fsdp_shard_conditions = [is_block]
     _compile_conditions = [is_block]
+    _pp_layers = "blocks"
     param_names_mapping = WanVideoConfig().param_names_mapping
     reverse_param_names_mapping = WanVideoConfig().reverse_param_names_mapping
     lora_param_names_mapping = WanVideoConfig().lora_param_names_mapping
@@ -1416,6 +1729,12 @@ class WanTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             eps=config.eps,
             elementwise_affine=False,
             dtype=torch.float32,
+            # norm_out is shared with the VSA block, which has not been validated
+            # with FlyDSL; keep its previous default until that path is tested.
+            rocm_flydsl_high_only=(
+                (get_global_server_args().attention_backend or "").lower()
+                != "video_sparse_attn"
+            ),
         )
         self.proj_out = ColumnParallelLinear(
             inner_dim,
@@ -1459,13 +1778,14 @@ class WanTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         """Every block's cross-attention (K, V) of ``context``, the embedding of ``source``.
 
         The denoising stage hands the same prompt tensor to every step of a loop, so the
-        K/V are projected once per (model, prompt tensor) and kept in the request's
+        K/V are projected once per (model, prompt tensor, LoRA scale) and kept in the request's
         DENOISING_LOOP_STATE, which the stage drops when the loop ends; the module holds
         none of them. Holding the tensor keeps its id from being reused while cached.
-        Off when the projections could differ step to step (LoRA wrappers, offloaded
-        weights) or would be captured.
+        The adapter set is fixed for a denoising loop, but its runtime scale may
+        change between steps. Never reuse projections across those changes.
         """
         req = get_forward_context().forward_batch
+        projections = (ColumnParallelLinear, ColumnParallelLinearWithLoRA)
         if (
             req is None
             or not isinstance(source, torch.Tensor)
@@ -1475,17 +1795,16 @@ class WanTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             or not self._plain_blocks()
             or not all(
                 type(block.attn2) is WanT2VCrossAttention
-                and type(block.attn2.to_k) is ColumnParallelLinear
-                and type(block.attn2.to_v) is ColumnParallelLinear
+                and type(block.attn2.to_k) in projections
+                and type(block.attn2.to_v) in projections
                 for block in self.blocks
             )
         ):
             return None
-        # (id(model), id(prompt tensor)) -> (that tensor, every block's K/V)
         cached = req.extra.setdefault(DENOISING_LOOP_STATE, {}).setdefault(
             _TEXT_KV_STATE, {}
         )
-        key = (id(self), id(source))
+        key = (id(self), id(source), req.runtime_lora_scale)
         entry = cached.pop(key, None)
         if (
             entry is not None
@@ -1522,9 +1841,11 @@ class WanTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         for block in self.blocks:
             if isinstance(block, WanTransformerBlock):
                 block.fuse_qkv_weights()
+        # A quantized to_q may hold no ``weight`` (GGUF registers ``qweight``).
         fused = sum(
             isinstance(block, WanTransformerBlock)
-            and block._fused_qkv(block.to_q.weight.device) is not None
+            and block.qkv_fusable
+            and block._has_fused_qkv(block.to_q.weight.device)
             for block in self.blocks
         )
         logger.info(
@@ -1633,6 +1954,11 @@ class WanTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
                 if freqs_cos is not None
                 else None
             )
+            complex_freqs = (
+                torch.complex(freqs_cos.float(), freqs_sin.float()).unsqueeze(-2)
+                if freqs_cos is not None
+                else None
+            )
 
         # token-major straight from the patchify GEMM, no [B, C, T, H, W] round trip
         hidden_states = self.patch_embedding(hidden_states, tokens=True).contiguous()
@@ -1665,6 +1991,9 @@ class WanTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
                 hidden_states.device,
             )
             freqs_cis = (freqs_cos.float(), freqs_sin.float())
+            complex_freqs = torch.complex(
+                freqs_cos.float(), freqs_sin.float()
+            ).unsqueeze(-2)
 
         # timestep shape: batch_size, or batch_size, seq_len (wan 2.2 ti2v)
         if timestep.dim() == 2:
@@ -1745,6 +2074,27 @@ class WanTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             # cast once for every block's fp32 add (the TI2V table stays bf16)
             if timestep_proj.dim() == 3:
                 timestep_proj = timestep_proj.float()
+            elif (
+                _is_cuda
+                and timestep_proj.is_cuda
+                and timestep_proj.dtype == torch.bfloat16
+                and self.sp_size == 1
+                and post_patch_num_frames > 0
+                and timestep_proj.shape[1] == seq_len_orig
+                and post_patch_height * post_patch_width > 1
+                and not torch.is_grad_enabled()
+                and not torch.compiler.is_compiling()
+                and not is_in_breakable_cuda_graph()
+                and not is_device_stream_capturing(timestep_proj.device)
+                and not self.layerwise_offload_managers
+                and self._plain_blocks()
+                and not any(
+                    b._forward_pre_hooks or b._forward_hooks for b in self.blocks
+                )
+            ):
+                # Preserve the projection GEMMs. Masked I2V timesteps can still use
+                # per-frame modulation in every block after one exact comparison.
+                timestep_proj = _framewise_temb(timestep_proj, post_patch_num_frames)
             rope_cos_sin_cache = None
             if _is_cuda and freqs_cis is not None:
                 cos, sin = freqs_cis
@@ -1772,6 +2122,7 @@ class WanTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
                         rope_cos_sin_cache=rope_cos_sin_cache,
                         ffn_residual=ffn_residual,
                         defer_ffn_residual=True,
+                        complex_freqs=complex_freqs,
                         **kv_kwargs,
                     )
                 hidden_states = self.blocks[-1](
@@ -1781,18 +2132,24 @@ class WanTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
                     freqs_cis,
                     rope_cos_sin_cache=rope_cos_sin_cache,
                     ffn_residual=ffn_residual,
+                    complex_freqs=complex_freqs,
                     **text_kv_kwargs[-1],
                 )
             else:
-                for block, kv_kwargs in zip(self.blocks, text_kv_kwargs):
-                    hidden_states = block(
-                        hidden_states,
+                hidden_states = run_stage_blocks(
+                    self,
+                    self.blocks,
+                    hidden_states,
+                    lambda index, block, hidden: block(
+                        hidden,
                         encoder_hidden_states,
                         timestep_proj,
                         freqs_cis,
                         rope_cos_sin_cache=rope_cos_sin_cache,
-                        **kv_kwargs,
-                    )
+                        complex_freqs=complex_freqs,
+                        **text_kv_kwargs[index],
+                    ),
+                )
             # if teacache is enabled, we need to cache the original hidden states
             if self.enable_teacache:
                 self.maybe_cache_states(hidden_states, original_hidden_states)

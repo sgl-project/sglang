@@ -3,6 +3,8 @@ from __future__ import annotations
 import dataclasses
 import time
 from abc import ABC, abstractmethod
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from enum import Enum, auto
 from types import MappingProxyType
 from typing import (
@@ -23,12 +25,21 @@ import torch
 from sglang.srt.layers.cp.base import is_cp_sharded_padded
 from sglang.srt.layers.cp.utils import from_cp_sharded
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
+from sglang.srt.mem_cache.capacity import shares_memory
 from sglang.srt.mem_cache.events import KVCacheEventRecorder
+from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+from sglang.srt.mem_cache.prefill_match import (
+    MatchScope,
+    PrefillScan,
+    PrefixMatchMode,
+)
+from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.observability.metrics_collector import (
     STAT_LOGGER_ROLE_RADIX_CACHE,
     RadixCacheMetricsCollector,
+    StorageMetricsCollector,
     radix_cache_metric_labels,
     resolve_collector_class,
 )
@@ -36,14 +47,17 @@ from sglang.srt.runtime_context import get_observability, get_parallel
 
 if TYPE_CHECKING:
     from sglang.srt.managers.cache_controller import HiCacheController
-    from sglang.srt.managers.schedule_batch import Req, ReqKvInfo
+    from sglang.srt.managers.kv_hints import KvHintsEnvelope
+    from sglang.srt.managers.req import Req, ReqKvInfo
     from sglang.srt.mem_cache.buffer_mode.pipeline import BufferModePipeline
+    from sglang.srt.mem_cache.prefill_budget import PrefillBudget
     from sglang.srt.mem_cache.radix_cache import RadixKey
     from sglang.srt.mem_cache.storage_prefetch import StoragePrefetchRetries
     from sglang.srt.mem_cache.unified_cache.cache_action import (
         CacheAction,
         ComponentAction,
     )
+    from sglang.srt.session.streaming_session import StreamingSession
 
 
 @dataclasses.dataclass(frozen=True)
@@ -74,7 +88,12 @@ class MatchPrefixParams:
 
     # Mamba specific
     cow_mamba: bool = False
+    # With cow_mamba, take no working state slot: the copy is staged from the
+    # matched state, and the slot is bound with the request's row.
+    defer_cow_slot: bool = False
     req: Optional[Req] = None
+    # Whether a match with a req also probes the external KV store (linker).
+    probe_external: bool = True
 
 
 @dataclasses.dataclass
@@ -97,6 +116,14 @@ class InsertParams:
     allow_missing_mamba: bool = False
     # The ping-pong slot prepare picked; cleanup keeps that same slot.
     mamba_keep_idx: Optional[int] = None
+    # Prepare held the running request's state back from the tree; the request
+    # keeps its tracked checkpoint for a later insert.
+    mamba_checkpoint_deferred: bool = False
+    # Prepare found no free state slot to publish the running request's
+    # checkpoint: the tree takes nothing, and retirement measures from the
+    # request's own frontier. Cleanup then clears the request's checkpoint
+    # (`mamba_last_track_seqlen`), as it does after a publication.
+    mamba_checkpoint_dropped: bool = False
 
     # DSV4 NPU C128 sidecar pages, one page id per physical C128 page group.
     c128_value: Optional[torch.Tensor] = None
@@ -172,7 +199,6 @@ def retained_target_window(
     retained length), or None for a model without a sliding window."""
     if sliding_window_size is None:
         return None
-    from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 
     return (
         kv_storage_of(req_to_token_pool, allocator)
@@ -182,11 +208,12 @@ def retained_target_window(
 
 
 def window_sub_pool_of(allocator) -> str:
-    """The sub-pool the model's sliding-window layers write: a unified
-    pool's target window, else the static pools' window pool."""
-    storage = getattr(allocator, "storage", None)
-    window = None if storage is None else storage.plan.primary_window()
-    return "swa" if window is None else window.name
+    """The window pool a reader that sizes one window by reads
+    (`target_window_pool`), or the static window pools' name for a pool that
+    keeps none."""
+    from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
+
+    return allocator.target_window_pool() or BaseSWAKVPool.WINDOW_SUB_POOL
 
 
 @dataclasses.dataclass
@@ -197,6 +224,22 @@ class EvictParams:
     num_tokens: int = 0
     mamba_num: int = 0
     window_num_tokens: dict[str, int] = dataclasses.field(default_factory=dict)
+
+
+def evictable_by_sub_pool(tree_cache, allocator=None) -> dict[str, int]:
+    """What ``tree_cache`` could evict per sub-pool of ``allocator`` (by
+    default its own): tokens, or slots for the state sub-pool."""
+    if allocator is None:
+        allocator = tree_cache.token_to_kv_pool_allocator
+    owner, windows, state = allocator.sub_pool_roles()
+    evictable = {owner: tree_cache.full_evictable_size()}
+    for name in windows:
+        evictable[name] = tree_cache.window_evictable_size(name)
+    if state is not None:
+        evictable[state] = (
+            tree_cache.mamba_evictable_size() if tree_cache.supports_mamba() else 0
+        )
+    return evictable
 
 
 @dataclasses.dataclass
@@ -455,12 +498,23 @@ def _dfs_weight_order(
 class BasePrefixCache(ABC, PrefixCacheTrait):
     """Cache can be indexed by either rid or key."""
 
+    supports_media_prefix = False
+    # Whether every write into a newly allocated KV slot is ordered behind the
+    # forward stream; release then frees a slot the in-flight forward still writes.
+    fences_loads_behind_forward = True
+
     metrics_collector: Optional[RadixCacheMetricsCollector] = (
         None  # metrics collector for the cache
     )
     cache_controller: Optional[HiCacheController] = None
+    # Whether an attached storage backend publishes its own residency as KV
+    # events (HiCacheStorage.publishes_kv_events) through this cache.
+    storage_kv_events_enabled: bool = False
     buffer_pipeline: Optional[BufferModePipeline] = None
+    session: Optional[StreamingSession] = None
     storage_prefetch_retries: Optional[StoragePrefetchRetries] = None
+    # Set by caches with an L3 storage backend and storage metrics enabled.
+    storage_metrics_collector: Optional[StorageMetricsCollector] = None
     # Set by caches that publish KV placement events; None means they don't.
     kv_events: Optional[KVCacheEventRecorder] = None
 
@@ -508,7 +562,49 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
     def match_prefix(self, params: MatchPrefixParams) -> MatchResult:
         pass
 
+    @contextmanager
+    def prefill_scan(
+        self, budget: PrefillBudget, *, num_candidates: int
+    ) -> Iterator[PrefillScan]:
+        """Group eager slot allocations until all candidates and aborts are handled."""
+        allocator = self.token_to_kv_pool_allocator
+        slots = allocator.state_slots
+        # Admission prices a deferred destination before taking it.
+        defer_slot = budget.has_state_slots or shares_memory(allocator)
+        mode = (
+            PrefixMatchMode.PREFILL_DEFERRED_SLOT
+            if defer_slot
+            else PrefixMatchMode.PREFILL
+        )
+        group = None if defer_slot else slots
+        if group is not None:
+            group.alloc_group_begin(num_candidates)
+        try:
+            yield PrefillScan(cache=self, mode=mode, track_state=slots is not None)
+        finally:
+            if group is not None:
+                group.alloc_group_end()
+
+    def discard_prefill_match(self, req: Req, scope: MatchScope) -> None:
+        """Drop the staged copy and release only a destination taken by this match."""
+        kv = req.kv
+        if kv is not scope.previous_kv:
+            return
+        # A retry can already hold the session's record at entry.
+        if self.is_session_owned(req):
+            return
+        kv.mamba_cow_src_index = None
+        kv.mamba_needs_clear = False
+        if kv.holds_mamba and not scope.had_state_slot:
+            kv_storage_of(
+                self.req_to_token_pool, self.token_to_kv_pool_allocator
+            ).release_state_slot(req)
+
     def supports_fast_match_prefix(self) -> bool:
+        return False
+
+    def probes_external_store(self) -> bool:
+        """Whether a match with a req looks up an external KV store."""
         return False
 
     def touch_prefix(self, key: RadixKey) -> None:
@@ -556,9 +652,22 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         slot: ``release_kv_cache`` frees ``[cache_protected_len, up_to)`` and
         everything after, and unpins."""
 
-    def free_kv_row(self, kv: Any, ranges: list[tuple[int, int]]) -> None:
+    def lease_checkpoint_state_slots(self, reqs: Sequence[Req]):
+        """A context in which checkpointing the unfinished ``reqs`` takes the
+        state slots it needs from one take made ahead; nothing here."""
+        return nullcontext()
+
+    def free_kv_row(
+        self,
+        kv: Any,
+        ranges: list[tuple[int, int]],
+        *,
+        rotation_base: Optional[int] = None,
+    ) -> None:
         """Give back ascending, disjoint, half-open row-position ranges
         of the ``kv`` record's row; one call keeps a shared page freed once.
+        ``rotation_base`` is the row's rotation base under logical-page KV
+        sharding; with it the allocator frees the pages without a host sync.
         """
         from sglang.srt.mem_cache.common import free_kv_row_segments
         from sglang.srt.mem_cache.kv.advance import coalesce_ranges
@@ -573,33 +682,72 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
             [(row[start:end], start) for start, end in coalesce_ranges(ranges)],
             window_evicted_seqlen=kv.get_evicted_seqlen(window_sub_pool_of(allocator)),
             window_dead_lo=kv.window_dead_lo(global_page_size),
+            rotation_base=rotation_base,
         )
 
     @abstractmethod
     def evict(self, params: EvictParams) -> EvictResult:
         pass
 
-    def evict_for_alloc(
-        self,
-        params: EvictParams,
-        *,
-        allocation_reclaim_satisfied: Optional[Callable[[], bool]] = None,
+    def evict_for_alloc(self, demand: KVDemand) -> EvictResult:
+        """Evict so that an allocation of ``demand`` (what it will take, not
+        what to evict) can be served, by the pool's reclaim discipline
+        (`mem_cache/capacity.py`)."""
+        from sglang.srt.mem_cache.capacity import evict_for_alloc
+
+        return evict_for_alloc(self, demand)
+
+    def reclaim_jointly(
+        self, demand: KVDemand, *, windows_first: bool = False
     ) -> EvictResult:
-        """Evict for allocation using shortfalls or joint-reclaim quotas.
+        """Evict until the allocator can take all of ``demand`` at once from
+        its shared memory, window entries before token entries when
+        ``windows_first``. A cache keeping no window slots evicts token entries,
+        which hold rows in every sub-pool, until the demand fits."""
+        allocator = self.token_to_kv_pool_allocator
+        demands = {
+            name: pages
+            for name, pages in allocator.page_demands(
+                demand.completed(allocator.window_pool_names())
+            ).items()
+            if pages > 0
+        }
+        result = EvictResult()
+        # Doubling bounds the walks at the cost of evicting up to twice the need.
+        tokens = allocator.page_size
+        while not allocator.fits_after_frees(demands):
+            evicted = self.evict(EvictParams(num_tokens=tokens))
+            if not evicted.num_tokens_evicted:
+                break
+            result.add(evicted)
+            tokens *= 2
+        return result
 
-        Without ``allocation_reclaim_satisfied``, callers pass component
-        shortfalls in ``params``. The default implementation forwards these
-        counts to :meth:`evict`; multi-component caches may stop earlier when
-        collateral frees satisfy the requested allocation.
-
-        With ``allocation_reclaim_satisfied``, ``params`` instead contains
-        cumulative reclaim quotas. Supporting caches may stop at the pure
-        predicate before reaching those quotas. The allocator still owns
-        preparation and the actual capacity check after the walk.
-        """
-        if allocation_reclaim_satisfied is not None:
-            raise NotImplementedError("This cache does not support joint reclaim")
-        return self.evict(params)
+    def evict_pool_shortfalls(self, demand: KVDemand) -> EvictResult:
+        """Evict each pool's shortfall for ``demand``, as counts. A cache that
+        keeps no window sub-pools of its own keeps a single pool, which serves
+        the demand's tokens and windows alike."""
+        allocator = self.token_to_kv_pool_allocator
+        shortfall = EvictParams(mamba_num=demand.state_slots)
+        if demand.full_tokens > 0:
+            shortfall.num_tokens = max(
+                0, demand.full_tokens - allocator.owner_available_size()
+            )
+        if self.window_sub_pools():
+            for name, tokens in demand.window_tokens.items():
+                if tokens > 0:
+                    short = max(0, tokens - self.window_available_size(name))
+                    if short:
+                        shortfall.window_num_tokens[name] = short
+        elif any(t > 0 for t in demand.window_tokens.values()):
+            name, tokens = max(demand.window_tokens.items(), key=lambda kv: kv[1])
+            available = allocator.window_available_size(name)
+            shortfall.num_tokens = max(shortfall.num_tokens, tokens - available)
+        if not (
+            shortfall.num_tokens or shortfall.window_num_tokens or shortfall.mamba_num
+        ):
+            return EvictResult()
+        return self.evict(shortfall)
 
     def window_available_size(self, sub_pool: str) -> int:
         """What window sub-pool ``sub_pool`` can serve now."""
@@ -617,6 +765,19 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         """Each window sub-pool this cache keeps a slot for, with the history
         it retains (what a request is charged at most in it)."""
         return ()
+
+    def reclaim(self, units: dict[str, int]) -> bool:
+        """Evict cached entries until the allocator can take ``units`` (pages
+        per sub-pool, slots for state); return whether it can."""
+        raise NotImplementedError("This cache does not reclaim a joint demand")
+
+    def evict_until(
+        self, params: EvictParams, satisfied: Callable[[], bool]
+    ) -> EvictResult:
+        """Evict up to ``params`` per component, stopping once ``satisfied``
+        holds; only caches whose allocator reclaims one joint demand over
+        shared memory support it."""
+        raise NotImplementedError("This cache does not support joint reclaim")
 
     @abstractmethod
     def inc_lock_ref(self, node: Any) -> IncLockRefResult:
@@ -636,6 +797,14 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         if lock is not None:
             self.dec_lock_ref(lock.node, lock.receipt)
 
+    def path_token_lens(
+        self, nodes: Sequence[Any]
+    ) -> list[tuple[tuple[Any, int], ...]]:
+        """For each of ``nodes``, the tree nodes a lock on it holds, root
+        first, each as (node, tokens). Empty here: a tree that shows no path
+        leaves every locked prefix held."""
+        return [() for _ in nodes]
+
     def path_device_indices(self, node: Any) -> torch.Tensor:
         """Device KV indices on the path from the root to ``node``; valid until
         the next allocation or eviction unless the path is locked."""
@@ -651,6 +820,10 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
     def maybe_hand_to_session(self, req: Req) -> None:
         """A cache that keeps records across requests (a streaming session) takes
         the just-allocated row and the request's tree lock; the request borrows it."""
+
+    def is_session_owned(self, req: Req) -> bool:
+        """Whether the request borrows a session's KV record."""
+        return self.session is not None and self.session.borrowed_slot(req) is not None
 
     def claim_kv_row(self, req: Req) -> bool:
         """A streaming session keeps the request's kv row for the next turn.
@@ -730,6 +903,16 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         """Pop L3-loaded tokens and their absolute prefix start, if known."""
         return self.pop_prefetch_loaded_tokens(handle), None
 
+    def staged_storage_prefix_end(self, handle: CacheRequestHandle) -> int:
+        """Absolute end of a completed storage prefetch held outside the tree
+        until admission, or 0 when nothing is staged."""
+        return 0
+
+    def can_poll_prefetch_progress(self) -> bool:
+        """Whether poll_prefetch_progress may run before admission without
+        cutting a storage prefetch short."""
+        return False
+
     def ready_to_load_host_cache(self) -> Any:
         """
         Notify the cache controller to start the KV cache loading
@@ -741,6 +924,11 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         Check HiCache related activities to update radix tree and synchronize across TP workers if needed
         """
         raise NotImplementedError()
+
+    def transfers_in_flight(self) -> bool:
+        """Whether host copies this cache started still hold device entries
+        they release when they end (a backup, a load-back, a prefetch)."""
+        return False
 
     def flush_pending_backups(self) -> None:
         """
@@ -776,6 +964,11 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         # the last checkpoint. Those caches override this. Everyone else has
         # nothing deeper than the tail to protect.
         return None
+
+    def window_checkpoint_interval(self) -> int:
+        """Interval of the state checkpoints `swa_retain_floor` keeps a window
+        behind (decode holds up to this less a row past it); 0 without them."""
+        return 0
 
     def window_lengths(self) -> tuple[tuple[str, int], ...]:
         """Each window sub-pool and the history a running request keeps
@@ -833,9 +1026,33 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         share, including after the request finishes."""
         return True
 
+    def forwards_kv_hints(self) -> bool:
+        """Whether request ``kv_hints`` reach an attached storage backend."""
+        return False
+
+    def storage_kv_hint_sources(self) -> list[dict]:
+        """The attached storage backend's router source on this rank, if any.
+
+        See HiCacheStorage.get_kv_hint_source.
+        """
+        cc = self.cache_controller
+        backend = cc.storage_backend if cc is not None else None
+        source = backend.get_kv_hint_source() if backend is not None else None
+        return [source] if source is not None else []
+
+    def forwards_kv_hint_actions(self, kv_hints: Optional[KvHintsEnvelope]) -> bool:
+        """Whether this request's ``kv_hints`` would reach the storage backend."""
+        return (
+            kv_hints is not None and bool(kv_hints.actions) and self.forwards_kv_hints()
+        )
+
     def available_and_evictable_str(self) -> str:
         available_size = self.token_to_kv_pool_allocator.available_size()
         if is_cp_sharded_padded():
             available_size = from_cp_sharded(available_size)
         evictable_size = self.evictable_size()
         return f"Available tokens: {available_size + evictable_size} ({available_size=} + {evictable_size=})\n"
+
+    def gpu_cache_eviction_age_s(self) -> Optional[float]:
+        """Seconds since the most recently evicted GPU KV page was last accessed."""
+        return None
