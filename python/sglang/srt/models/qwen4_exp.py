@@ -52,7 +52,6 @@ from sglang.srt.layers.hyperconnection import (
     GatedResidual,
     GroupedGemmaRMSNorm,
     HyperConnectionConfig,
-    try_npu_grouped_gemma_rmsnorm,
 )
 from sglang.srt.layers.layer_boundary import (
     GatedResidualState,
@@ -683,11 +682,13 @@ class Qwen4ExpPLEGroupedNorm(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if _is_npu:
-            normed = try_npu_grouped_gemma_rmsnorm(
-                x, self.weight, self.group_size, self.eps
+            from sgl_kernel_npu.operators.norm import (
+                can_use_grouped_gemma_rmsnorm,
+                grouped_gemma_rmsnorm,
             )
-            if normed is not None:
-                return normed
+
+            if can_use_grouped_gemma_rmsnorm(x, self.weight, self.group_size):
+                return grouped_gemma_rmsnorm(x, self.weight, self.group_size, self.eps)
         if (
             not _is_npu
             and x.is_cuda
