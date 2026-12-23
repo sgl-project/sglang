@@ -225,6 +225,10 @@ class GraphRegistry:
         try:
             with contextlib.ExitStack() as stack:
                 if outer:
+                    # GC may have unloaded a private JIT module since the last
+                    # capture. A recycled CUfunction can have a different name
+                    # and argument layout even before prepare_operator runs.
+                    driver.forget_functions()
                     stack.enter_context(observe_launches(self._record_triton))
                     hooks = None
                     if operators and hasattr(sys, "monitoring"):
