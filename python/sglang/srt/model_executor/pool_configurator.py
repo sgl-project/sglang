@@ -985,6 +985,15 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             self._kvc.sparse_kv_budget_plan = budget
         return config
 
+    def kv_bytes_for_tokens(self, num_tokens: int, page_size: int) -> int | None:
+        """Return the KV cost only when the pool has a fixed per-token cost."""
+        if self._fused_sparse_kv or not self._cell_size:
+            return None
+        return (
+            self._fixed_overhead_bytes
+            + ceil_align(num_tokens, page_size) * self._cell_size
+        )
+
     def _build_sparse_kv_budget(self, pool_bytes: int, page_size: int) -> BudgetPlan:
         from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.config import (
             build_sparse_kv_budget_options,

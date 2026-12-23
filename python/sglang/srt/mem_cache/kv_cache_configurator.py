@@ -5,7 +5,7 @@ import logging
 import math
 from dataclasses import dataclass, field
 from functools import partial
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
 import msgspec
 import torch
@@ -54,6 +54,9 @@ from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
     resolve_kv_cache_quant,
 )
 from sglang.srt.mem_cache.allocation_sizing import (
+    fit_mamba_requests,
+    full_context_kv_tokens,
+    get_decode_ahead,
     get_mamba_tracking_slots,
     get_req_to_token_row_width,
 )
@@ -129,6 +132,7 @@ from sglang.srt.runtime_context import (
     get_spec,
     is_pure_pd_decode,
     mamba_cache_chunk_size,
+    mamba_ratio_uses_fallback,
     max_speculative_num_draft_tokens,
     pre_capture_activation_reserve_mb,
 )
@@ -3411,7 +3415,14 @@ class KVCacheConfigurator:
         )
         return token_to_kv_pool
 
-    def _dflash_draft_kv_ring_bytes(self) -> int:
+    def _draft_buffer_bytes(self, max_num_reqs: int | None = None) -> int:
+        if max_num_reqs is None:
+            return self._dflash_draft_kv_ring_bytes() + self._hyv4_dfly_buffer_bytes()
+        return self._dflash_draft_kv_ring_bytes(
+            max_num_reqs
+        ) + self._hyv4_dfly_buffer_bytes(max_num_reqs)
+
+    def _dflash_draft_kv_ring_bytes(self, max_num_reqs: int | None = None) -> int:
         # Only the last PP stage builds the draft.
         if (
             self.is_draft_worker
@@ -3423,7 +3434,11 @@ class KVCacheConfigurator:
             draft_kv_ring_pool_rows_from_config,
         )
 
-        max_num_reqs = max(1, get_schedule().max_running_requests // self.attn_dp_size)
+        profiling = max_num_reqs is None
+        if profiling:
+            max_num_reqs = max(
+                1, get_schedule().max_running_requests // self.attn_dp_size
+            )
         page_size = get_schedule().page_size * self.dflash_draft_loc_space_scale
         rows = draft_kv_ring_pool_rows_from_config(
             self.spec_aux_config.draft_model_config.hf_config,
@@ -3435,14 +3450,15 @@ class KVCacheConfigurator:
         )
         # The pool adds one padding page.
         ring_bytes = (rows + page_size) * int(self.dflash_draft_cell_size_per_token)
-        logger.info(
-            "DFLASH draft KV ring: %d rows, %.2f GB charged to the KV budget.",
-            rows,
-            ring_bytes / (1 << 30),
-        )
+        if profiling:
+            logger.info(
+                "DFLASH draft KV ring: %d rows, %.2f GB charged to the KV budget.",
+                rows,
+                ring_bytes / (1 << 30),
+            )
         return ring_bytes
 
-    def _hyv4_dfly_buffer_bytes(self) -> int:
+    def _hyv4_dfly_buffer_bytes(self, max_num_reqs: int | None = None) -> int:
         if self.is_draft_worker or not self.spec_algorithm.is_dfly():
             return 0
         from sglang.srt.configs.hy_v4 import HYV4VLConfig
@@ -3456,7 +3472,11 @@ class KVCacheConfigurator:
         text_config = (
             hf_config.text_config if isinstance(hf_config, HYV4VLConfig) else hf_config
         )
-        max_num_reqs = max(1, get_schedule().max_running_requests // self.attn_dp_size)
+        profiling = max_num_reqs is None
+        if profiling:
+            max_num_reqs = max(
+                1, get_schedule().max_running_requests // self.attn_dp_size
+            )
         num_request_rows = (
             self._req_pool_rows(max_num_reqs) + self._req_pool_pre_alloc_size() + 1
         )
@@ -3469,12 +3489,13 @@ class KVCacheConfigurator:
             hidden_dtype=self.model_dtype,
             num_request_rows=num_request_rows,
         )
-        logger.info(
-            "DFLY request state and verify buffers: %d request rows, %.2f GB "
-            "charged to the KV budget.",
-            num_request_rows,
-            nbytes / (1 << 30),
-        )
+        if profiling:
+            logger.info(
+                "DFLY request state and verify buffers: %d request rows, %.2f GB "
+                "charged to the KV budget.",
+                num_request_rows,
+                nbytes / (1 << 30),
+            )
         return nbytes
 
     def _hybrid_full_attention_pool_class(
@@ -3891,19 +3912,20 @@ class KVCacheConfigurator:
         )
         rest_memory = available_gpu_memory - slack_gb - mm_reservation_gb
         if self.mambaish_config is not None and not get_memory().enable_unified_memory:
-            rest_memory = self._handle_max_mamba_cache(rest_memory)
+            rest_memory = self._handle_max_mamba_cache(
+                rest_memory, draft_bytes_for_requests=self._draft_buffer_bytes
+            )
             # The KV pool is backed after capture; keep the slack in its bound.
             rest_memory += mamba_slack_raise_gb
-        draft_kv_ring_gb = self._dflash_draft_kv_ring_bytes() / (1 << 30)
-        hyv4_dfly_buffer_gb = self._hyv4_dfly_buffer_bytes() / (1 << 30)
-        rest_memory -= draft_kv_ring_gb + hyv4_dfly_buffer_gb
+        else:
+            rest_memory -= self._draft_buffer_bytes() / (1 << 30)
 
         # Loaded weights (target + draft) can exceed the static budget
         if rest_memory <= 0:
             # The multimodal reservation, draft KV ring, and DFLY buffers come
             # out of the budget at any fraction, so the fraction has to leave
             # room for them as well as for the weights.
-            reserved_gb = mm_reservation_gb + draft_kv_ring_gb + hyv4_dfly_buffer_gb
+            reserved_gb = mm_reservation_gb + self._draft_buffer_bytes() / (1 << 30)
             minimum_mem_fraction_static = (
                 1 - (available_gpu_memory - reserved_gb) / pre_model_load_memory
             )
@@ -4392,7 +4414,99 @@ class KVCacheConfigurator:
                 low = mid + 1
         return low * alignment
 
-    def _handle_max_mamba_cache(self, total_rest_memory):
+    def _can_fit_mamba_requests(self, replayssm_active: bool) -> bool:
+        """Only a static, aggregated pool with the generic ratio may opt in."""
+        disagg = get_disagg()
+        schedule = get_schedule()
+        mamba = get_exec().mamba
+        return (
+            schedule.max_running_requests is not None
+            and schedule.max_running_requests > 0
+            and disagg.disaggregation_mode == "null"
+            and not disagg.enable_pd_role_switch
+            and self.pp_size == 1
+            and get_parallel().attn_dcp_size == 1
+            and self.kv_shard_size == 1
+            and not self.post_capture_kv_active
+            and not self.is_draft_worker
+            and not self.is_hybrid_swa
+            and not get_memory().disable_radix_cache
+            and not mamba.decode_state_free_radix
+            # These pools grow with the slot count outside the costs below.
+            and not mamba.enable_int8_mamba_checkpoint
+            and not (mamba.enable_linear_replayssm and not replayssm_active)
+            and not getattr(self.mambaish_config, "ple_layer_ids", None)
+            and mamba_ratio_uses_fallback()
+        )
+
+    def _fit_mamba_cache_requests(
+        self,
+        available_bytes: int,
+        *,
+        state_bytes_per_slot: int,
+        row_bytes: int,
+        draft_bytes_for_requests: Callable[[int | None], int] | None,
+    ) -> tuple[int, int] | None:
+        """Return the slot count and request-scoped bytes, or keep ratio sizing."""
+        from sglang.srt.model_executor.pool_configurator import (
+            DefaultPoolConfigurator,
+            create_memory_pool_configurator,
+        )
+
+        schedule = get_schedule()
+        pool = create_memory_pool_configurator(self)
+        if not isinstance(pool, DefaultPoolConfigurator):
+            return None
+
+        requested = max(1, schedule.max_running_requests // self.attn_dp_size)
+        max_requests = requested
+        context_tokens = full_context_kv_tokens(
+            self.model_config.context_len,
+            self.page_size,
+            get_decode_ahead(),
+            envs.SGLANG_DECODE_PROJECTION_HEADROOM.get(),
+        )
+        if schedule.max_total_tokens is not None:
+            token_cap = schedule.max_total_tokens // self.page_size * self.page_size
+            context_tokens = min(context_tokens, token_cap)
+            max_requests = min(max_requests, token_cap // 2)
+
+        # Aggregated serving has no PD pre-allocation. Both pools have one
+        # padding row, and verify scratch follows the fitted request count.
+        ratio = self._calculate_mamba_ratio()
+        effective = fit_mamba_requests(
+            max_requests,
+            available_bytes=available_bytes,
+            context_tokens=context_tokens,
+            state_bytes_per_request=ratio * state_bytes_per_slot + row_bytes,
+            fixed_state_bytes=state_bytes_per_slot + row_bytes,
+            draft_bytes_for_requests=draft_bytes_for_requests,
+            kv_bytes_for_tokens=partial(
+                pool.kv_bytes_for_tokens, page_size=self.page_size
+            ),
+        )
+        if not effective:
+            return None
+
+        slots = effective * ratio
+        logger.info(
+            "Sized Mamba state cache to %d slots for %d requested, %d fitted "
+            "requests per DP worker.",
+            slots,
+            requested,
+            effective,
+        )
+        request_bytes = (effective + 1) * row_bytes
+        if draft_bytes_for_requests is not None:
+            request_bytes += draft_bytes_for_requests(effective)
+        return slots, request_bytes
+
+    def _handle_max_mamba_cache(
+        self,
+        total_rest_memory,
+        *,
+        draft_bytes_for_requests: Callable[[int | None], int] | None = None,
+    ):
         config = self.mambaish_config
         assert config is not None
 
@@ -4496,17 +4610,18 @@ class KVCacheConfigurator:
         extra_per_slot = replayssm_ring_per_slot + int(
             self.extra_mamba_cache_bytes_per_req * pp_layer_scale
         )
+        extra_request_row_bytes = int(
+            self.extra_mamba_cache_bytes_per_request_row * pp_layer_scale
+        )
         fixed_state_bytes = replayssm_fixed_bytes
-        if self.extra_mamba_cache_bytes_per_request_row:
+        if extra_request_row_bytes:
             # live requests, the padding row and a PD decode's pre-allocated rows
             request_rows = (
                 max(1, get_schedule().max_running_requests // self.attn_dp_size)
                 + 1
                 + self._req_pool_pre_alloc_size()
             )
-            fixed_state_bytes += request_rows * int(
-                self.extra_mamba_cache_bytes_per_request_row * pp_layer_scale
-            )
+            fixed_state_bytes += request_rows * extra_request_row_bytes
         reserves_spec_state = (
             has_spec_dec
             and not replayssm_active
@@ -4544,7 +4659,56 @@ class KVCacheConfigurator:
         else:
             decode_slots_per_req = 1
 
-        if get_schedule().max_mamba_cache_size is not None:
+        schedule = get_schedule()
+        fit = None
+        if (
+            schedule.max_mamba_cache_size is None
+            and schedule._max_running_requests_explicitly_set
+            and self._can_fit_mamba_requests(replayssm_active)
+        ):
+            row_bytes = extra_request_row_bytes
+            if request_scoped:
+                row_bytes += replayssm_ring_per_req
+            params = config.mamba2_cache_params
+            draft_tokens = max_speculative_num_draft_tokens() if has_spec_dec else None
+            if draft_tokens:
+                # Snapshot and tuple verify can share overlapping convolution
+                # windows. Replay and external SSM still need those windows.
+                row_bytes += spec_intermediate_bytes_per_req(
+                    params,
+                    draft_tokens,
+                    speculative_eagle_topk=get_spec().speculative_eagle_topk,
+                    enable_linear_lossless_verify=self._linear_lossless_verify_enabled(),
+                    allocate_intermediate_ssm=reserves_spec_state,
+                )
+            # _init_npu_conv_state widens the persistent window only. Keep
+            # verify rows at their original width and include the padding slot.
+            widening = 0
+            if self.device == "npu" and draft_tokens:
+                channels = sum(
+                    shape[1 if params.is_kda else 0] for shape in params.shape.conv
+                )
+                widening = (
+                    (draft_tokens - 1)
+                    * channels
+                    * params.dtype.conv.itemsize
+                    * len(params.layers)
+                )
+            fit = self._fit_mamba_cache_requests(
+                int(total_rest_memory * (1 << 30)),
+                draft_bytes_for_requests=draft_bytes_for_requests,
+                state_bytes_per_slot=stage_per_req + extra_per_slot + widening,
+                row_bytes=row_bytes,
+            )
+            if fit is not None:
+                extra_per_slot += widening
+
+        if fit is not None:
+            slots, fixed_state_bytes = fit
+            get_context().override(
+                "mamba_pool.from_request_limit", max_mamba_cache_size=slots
+            )
+        elif schedule.max_mamba_cache_size is not None:
             # Use explicitly set max_mamba_cache_size
             get_context().override(
                 "mamba_pool.per_dp_shard",
@@ -4611,6 +4775,8 @@ class KVCacheConfigurator:
                 reserved_slots,
                 per_slot / (1 << 20),
             )
+            if draft_bytes_for_requests is not None:
+                fixed_state_bytes += draft_bytes_for_requests(None)
             return total_rest_memory - fixed_state_bytes / (1 << 30)
         else:
             # Use ratio-based calculation to auto-fit available memory
@@ -4727,6 +4893,8 @@ class KVCacheConfigurator:
                 (max(1, decode_req_bound) + decode_pre_alloc_size)
                 * decode_slots_per_req,
             )
+        if fit is None and draft_bytes_for_requests is not None:
+            fixed_state_bytes += draft_bytes_for_requests(None)
         mamba_state_memory = (
             (main_slots + 1) * (stage_per_req + extra_per_slot) + fixed_state_bytes
         ) / (1 << 30)

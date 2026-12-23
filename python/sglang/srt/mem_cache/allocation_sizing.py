@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from sglang.srt.runtime_context import (
     get_parallel,
     get_schedule,
@@ -7,8 +9,49 @@ from sglang.srt.runtime_context import (
     max_speculative_num_draft_tokens,
 )
 
-# "ahead" is a count of tokens past kv_committed_len; *_lens and row_width are
-# positions in the req_to_token row.
+IGNORE_EOS_RESERVE_TOKENS = 1
+
+
+def full_context_kv_tokens(
+    context_len: int, page_size: int, decode_ahead: int, decode_headroom: float
+) -> int:
+    """Fixed-pool capacity to admit and finish one full-context request."""
+    # PrefillAdder rounds the prompt up, then charges one more page. With
+    # ignore_eos, PrefillBudget requires the projected decode plus its reserve
+    # to fit *strictly* below capacity. A one-token prompt maximizes both
+    # rounding loss and the decode charge for headroom >= 1.
+    decode = (context_len - 1 + IGNORE_EOS_RESERVE_TOKENS) * max(1.0, decode_headroom)
+    admission = 2 * page_size + int(decode) + 1
+    # The fixed-cost pool rounds the larger requirement up to a page.
+    return max(admission, context_len + decode_ahead)
+
+
+def fit_mamba_requests(
+    max_requests: int,
+    *,
+    available_bytes: int,
+    context_tokens: int,
+    state_bytes_per_request: int,
+    fixed_state_bytes: int,
+    kv_bytes_for_tokens: Callable[[int], int | None],
+    draft_bytes_for_requests: Callable[[int], int] | None = None,
+) -> int:
+    """Fit a requested concurrency while reserving one full-context KV request."""
+    low, high = 0, max_requests
+    while low < high:
+        candidate = (low + high + 1) // 2
+        # The scheduler also caps concurrent requests at half the KV capacity.
+        kv_bytes = kv_bytes_for_tokens(max(context_tokens, 2 * candidate))
+        if kv_bytes is None:
+            return 0
+        if draft_bytes_for_requests is not None:
+            kv_bytes += draft_bytes_for_requests(candidate)
+        state_bytes = fixed_state_bytes + candidate * state_bytes_per_request
+        if state_bytes + kv_bytes <= available_bytes:
+            low = candidate
+        else:
+            high = candidate - 1
+    return low
 
 
 def get_mamba_tracking_slots(
@@ -35,6 +78,8 @@ def get_alloc_page_size() -> int:
     return get_schedule().page_size * get_parallel().attn_dcp_size
 
 
+# "ahead" is a count of tokens past kv_committed_len; *_lens and row_width are
+# positions in the req_to_token row.
 def get_decode_ahead() -> int:
     """Tokens a decode allocation runs ahead of kv_committed_len, before page
     rounding: one for a non-speculative step, twice one step's write for a
