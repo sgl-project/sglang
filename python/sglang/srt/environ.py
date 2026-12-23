@@ -1531,9 +1531,6 @@ class Envs:
     # ===================================================================
     SGLANG_IS_FLASHINFER_AVAILABLE = EnvBool(True)
     SGLANG_FLASHINFER_USE_PAGED = EnvBool(False)
-    # Force FlashInfer decode on (1) or off (0) tensor cores; unset picks from
-    # the KV cache dtype and the GQA group size.
-    SGLANG_FLASHINFER_USE_TENSOR_CORE = EnvBool(None)
     # Default to the pick from flashinfer
     SGLANG_FLASHINFER_WORKSPACE_SIZE = EnvInt(384 * 1024 * 1024)
     # Per-rank dispatch capacity of the FlashInfer MoE A2A dispatcher. Unset
@@ -1832,7 +1829,6 @@ class Envs:
     SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK = EnvInt(128)
     # 0 lets ElasticBuffer select its theoretical communication SM/QP counts.
     SGLANG_DEEPEP_V2_NUM_SMS = EnvInt(0)
-    SGLANG_DEEPEP_V2_ENABLE_PREFILL_EXPAND = EnvBool(None)
     SGLANG_DEEPEP_LL_COMBINE_SEND_NUM_SMS = EnvInt(32)
     SGLANG_BLACKWELL_OVERLAP_SHARED_EXPERTS_OUTSIDE_SBO = EnvBool(False)
 
@@ -2896,6 +2892,7 @@ _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
             "SGLANG_AITER_SYNC_FREE_VERIFY_LENS",
             "SGLANG_AITER_UNIFIED_DRAFT_EXTEND",
             "SGLANG_AITER_UNIFIED_VERIFY",
+            "SGLANG_DEEPEP_V2_ENABLE_PREFILL_EXPAND",
             "SGLANG_DISABLE_AITER_FUSED_FP8_DSA_INDEXER",
             "SGLANG_DISABLE_DFLASH2_FUSED_SELECT",
             "SGLANG_DISABLE_DFLASH_COMPACT_SWA_WINDOW",
@@ -2921,6 +2918,7 @@ _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
             "SGLANG_ENABLE_SINGLE_CG_DRAFT",
             "SGLANG_ENABLE_SM103_MHC_MIX",
             "SGLANG_ENABLE_WAITING_PREFIX_REFRESH",
+            "SGLANG_FLASHINFER_USE_TENSOR_CORE",
             "SGLANG_FUSED_ROPE_KV_TILED",
             "SGLANG_HIP_DSPARK_DRAFT_RAW_METADATA",
             "SGLANG_HIP_FOLD_ENCODER_SWA_REPLAY",
