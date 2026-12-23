@@ -33,6 +33,7 @@ from sglang.kernels import spec
 from sglang.kernels.registry import register_op
 from sglang.kernels.spec import CapabilityRequirement, KernelBackend
 
+_CUDA_SM80_ONLY = frozenset({CapabilityRequirement.cuda(min_sm=(8, 0), max_sm=(8, 0))})
 _CPU = frozenset({CapabilityRequirement.CPU})
 
 # ---------------------------------------------------------------------------
@@ -40,6 +41,10 @@ _CPU = frozenset({CapabilityRequirement.CPU})
 # then symbol. The registry and lazy imports share these module paths.
 # ---------------------------------------------------------------------------
 _EXPORTS: dict[str, str] = {
+    "pi05_split_k": "gemm.pi05_split_k_triton",
+    "pi05_gelu_quant": "activation.pi05_gelu_quant_triton",
+    "pi05_append_kv": "layout.pi05_append_kv_triton",
+    "pi05_adarms_quant": "norm.pi05_adarms_quant_triton",
     "can_use_fused_packed_swiglu_fp8_rowwise": "quantization.swiglu_fp8_rowwise_triton",
     "fused_packed_swiglu_fp8_rowwise": "quantization.swiglu_fp8_rowwise_triton",
     "apply_matrix_rope": "rope.matrix_rope",
@@ -367,6 +372,13 @@ def _register(
 
 
 # Registry order is explicit. Callers select the backend for multi-backend ops.
+for _symbol in (
+    "pi05_adarms_quant",
+    "pi05_append_kv",
+    "pi05_gelu_quant",
+    "pi05_split_k",
+):
+    _register(_symbol, KernelBackend.TRITON, _CUDA_SM80_ONLY)
 for _symbol in (
     "lingbot_vla_rmsnorm",
     "vidu_refiner_residual_and_norm",

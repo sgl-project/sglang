@@ -69,9 +69,22 @@ class VLADensePrefixCache:
         """update the cache with fresh kv from each layer, return the appended prefix kv"""
         if self.read_only:
             prefix_keys, prefix_values = self.get_prefix(layer_idx)
+            # Avoid the extra Python dispatch cost on every eager denoise step.
+            if (
+                key_states.is_cuda
+                and torch.version.cuda is not None
+                and torch.cuda.is_current_stream_capturing()
+            ):
+                from sglang.kernels.ops.diffusion import pi05_append_kv
+
+                result = pi05_append_kv(
+                    prefix_keys, prefix_values, key_states, value_states
+                )
+                if result is not None:
+                    return result
             return (
-                torch.cat([prefix_keys, key_states], dim=-2),
-                torch.cat([prefix_values, value_states], dim=-2),
+                torch.cat((prefix_keys, key_states), -2),
+                torch.cat((prefix_values, value_states), -2),
             )
 
         if layer_idx == len(self.layers):

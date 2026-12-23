@@ -214,6 +214,7 @@ Every kernel here only moves values (plus zero fill, plus at most one same-order
 
 | Operator | Backend | Replaces |
 | --- | --- | --- |
+| `pi05_append_kv` | Triton | Two concatenations for a read-only dense VLA prefix cache on SM80, preserving the stored prefix |
 | `usp_merge_heads` | JIT CUDA | USP all-to-all output head merge (`permute` + `contiguous`) |
 | `pack_qkv_destination_major` | Triton | Ulysses destination-major QKV pack |
 | `varlen_pack_qkv`, `varlen_scatter_to_padded` | Triton | varlen gather/scatter around the masked attention path |
@@ -246,6 +247,8 @@ These kernels preserve the quantized checkpoint path's selected reference operat
 
 | Operator | Backend | Replaces |
 | --- | --- | --- |
+| `pi05_gelu_quant` | Triton | Packed GELU and multiply followed by per-token INT8 quantization on SM80 |
+| `pi05_adarms_quant` | Triton | Pi0.5 action AdaRMSNorm, modulation and per-token INT8 quantization on SM80 |
 | `flux2_layernorm_modulate_fp8_quant` | KDA (Triton) | FLUX.2 LayerNorm plus adaLN modulation directly into static FP8 output |
 | `flux2_token_cat_fp8` | KDA (Triton) | FLUX.2 single-block attention/MLP concatenation plus static FP8 quantization |
 | `flux2_token_cat_nvfp4` | JIT CUDA | FLUX.2 single-block attention/MLP concatenation plus NVFP4 quantization |
@@ -256,6 +259,7 @@ Kernels are written against a specific eager chain in a specific model, so cover
 
 | Model | Fused paths |
 | --- | --- |
+| Pi0.5 | SM80 CUDA graphs: fused W8A8 input quantization, split-K action projections and read-only K/V concatenation |
 | Vidu S3 | Packed BF16 SwiGLU in the dense MLP. The CUDA kernel evaluates SiLU and the gate product in FP32, then rounds the output to BF16. Each projected width is checked against PyTorch on first use per device. For 4096-wide BF16 refiner rows, the RMSNorm kernel follows the FP32 PyTorch reduction, reads the shared or per-token scale, and rounds to BF16 before adding the optional residual. The first use of each row count and modulation mode is checked against the eager result. The 128-channel Q/K head kernel normalizes packed BF16 projections and applies learned weights in FP32, preserving the token-major strides consumed by rotary embedding. Each supported device, shape and head stride is checked against eager on first use. |
 | FLUX.1 | LN+modulate, modulate, residual-gate add, linear+GELU |
 | FLUX.2 | LN+modulate, fused LN+modulate-to-FP8, packed SwiGLU, gated residual/norm, residual-gate add, QK RMSNorm+RoPE+joint QKV packing, FP8/NVFP4 token-cat producers |

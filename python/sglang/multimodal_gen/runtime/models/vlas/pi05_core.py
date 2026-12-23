@@ -15,6 +15,7 @@ from transformers.modeling_outputs import BaseModelOutputWithPooling
 from transformers.models.auto import CONFIG_MAPPING
 from transformers.models.gemma.configuration_gemma import GemmaConfig
 
+from sglang.kernels.ops.diffusion import BitExactFusionGate
 from sglang.multimodal_gen.configs.pipeline_configs.pi05 import Pi05PipelineConfig
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_ring_parallel_world_size,
@@ -42,6 +43,10 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload im
 from sglang.multimodal_gen.runtime.platforms import (
     AttentionBackendEnum,
     current_platform,
+)
+from sglang.multimodal_gen.runtime.vla.pi05_int8 import (
+    Pi05Int8Linear,
+    Pi05QuantizedInput,
 )
 from sglang.multimodal_gen.runtime.vla.pi05_ragged import VLARaggedPrefixCache
 from sglang.multimodal_gen.runtime.vla.prefix_cache import VLADensePrefixCache
@@ -203,6 +208,23 @@ class PiGemmaMLP(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         gate_up = linear_forward(self.gate_up_proj, x)
+        # Online FP8 inherits from Pi05Int8Linear but uses different scales.
+        if (
+            type(self.down_proj) is Pi05Int8Linear
+            and Pi05Int8Linear.use_sm80(gate_up)
+            and not gate_up.is_neg()
+            and not self.act_fn._forward_hooks
+            and not self.act_fn._forward_pre_hooks
+            and not self.down_proj._forward_pre_hooks
+            and not self.down_proj._forward_hooks
+            and gate_up.dtype == torch.bfloat16
+            and gate_up.is_contiguous()
+            and gate_up.shape[-1] == 2 * self.down_proj.in_features
+            and gate_up.shape[-1] in (8192, 32768)
+            and 0 < gate_up.numel() < 2**31
+        ):
+            output = self.down_proj(gate_up, fuse_gelu_mul=True)
+            return output[0] if isinstance(output, tuple) else output
         return linear_forward(self.down_proj, self.act_fn(gate_up))
 
 
@@ -496,6 +518,68 @@ class PiGemmaAttention(nn.Module):
         return linear_forward(self.o_proj, attn_output), None
 
 
+_ADARMS_QUANT_GATE = BitExactFusionGate("pi05_adarms_quant", per_signature=True)
+
+
+def _norm_for_projection(norm, x, cond, projection, consumer):
+    gate = _ADARMS_QUANT_GATE
+    if (
+        type(projection) is not Pi05Int8Linear
+        or type(norm) is not PiGemmaRMSNorm
+        or gate.disabled
+    ):
+        return norm(x, cond=cond)
+    sig = (x.device, norm.eps)
+    if gate.is_verified(sig) and not Pi05Int8Linear.use_sm80(x):
+        return norm(x, cond=cond)
+
+    # Only the exact online INT8 wrapper can consume prequantized activations.
+    if (
+        cond is not None
+        and x.shape == (1, 50, 1024)
+        and x.dtype == torch.bfloat16
+        and x.is_contiguous()
+        and not x.is_neg()
+        and x.is_cuda
+        and torch.version.cuda is not None
+        and not torch.is_grad_enabled()
+        and torch.cuda.get_device_capability(x.device) == (8, 0)
+        and projection.in_features == 1024
+        and projection.out_features in (2560, 8192)
+        and type(norm.dense) is nn.Linear
+        and norm.dense.weight.dtype == torch.float32
+        and norm.dense.out_features == 3072
+        and cond.shape == (1, norm.dense.in_features)
+        and not torch.is_autocast_enabled("cuda")
+        and not any(
+            m._forward_hooks or m._forward_pre_hooks
+            for m in (norm, norm.dense, projection, consumer)
+        )
+        and gate.can_attempt(sig)
+    ):
+        from sglang.kernels.ops.diffusion import pi05_adarms_quant
+
+        modulation = norm.dense(cond.float())
+        if not gate.is_verified(sig):
+            # Verify outside capture. Keep the ordinary tensor interface in eager mode.
+            from sglang.kernels.ops.quantization.int8_kernel import per_token_quant_int8
+
+            y, ref_gate = norm(x, cond=cond)
+            ref_q, ref_scales = per_token_quant_int8(y.view(-1, 1024))
+            gate.run(
+                lambda: pi05_adarms_quant(x, modulation, norm.eps),
+                lambda: (ref_q, ref_scales, ref_gate),
+                sig=sig,
+                equal=lambda a, b: all(
+                    torch.equal(u, v) for u, v in zip(a, b, strict=True)
+                ),
+            )
+            return y, ref_gate
+        q, scales, output_gate = pi05_adarms_quant(x, modulation, norm.eps)
+        return Pi05QuantizedInput(q, scales, x.shape), output_gate
+    return norm(x, cond=cond)
+
+
 class PiGemmaDecoderLayer(nn.Module):
     def __init__(
         self,
@@ -534,7 +618,13 @@ class PiGemmaDecoderLayer(nn.Module):
         **kwargs,
     ) -> torch.Tensor:
         residual = hidden_states
-        hidden_states, gate = self.input_layernorm(hidden_states, cond=adarms_cond)
+        hidden_states, gate = _norm_for_projection(
+            self.input_layernorm,
+            hidden_states,
+            adarms_cond,
+            self.self_attn.qkv_proj,
+            self.self_attn,
+        )
         hidden_states, _ = self.self_attn(
             hidden_states,
             attention_mask=attention_mask,
@@ -545,8 +635,12 @@ class PiGemmaDecoderLayer(nn.Module):
         hidden_states = gated_residual(residual, hidden_states, gate)
 
         residual = hidden_states
-        hidden_states, gate = self.post_attention_layernorm(
-            hidden_states, cond=adarms_cond
+        hidden_states, gate = _norm_for_projection(
+            self.post_attention_layernorm,
+            hidden_states,
+            adarms_cond,
+            self.mlp.gate_up_proj,
+            self.mlp,
         )
         hidden_states = self.mlp(hidden_states)
         hidden_states = gated_residual(residual, hidden_states, gate)

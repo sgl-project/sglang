@@ -473,6 +473,42 @@ def test_flux_fused_ln_modulate_rejects_unsupported_hidden():
     assert _flux_fused_ln_modulate(norm, x, scale, shift) is None
 
 
+@unittest.skipUnless(
+    torch.version.cuda
+    and torch.cuda.is_available()
+    and torch.cuda.get_device_capability() == (8, 0),
+    "Requires CUDA SM80",
+)
+class TestPi05PrefixCacheSM80(CustomTestCase):
+    @torch.no_grad()
+    def test_capture_layout_dispatch(self):
+        from sglang.kernels.ops import diffusion
+        from sglang.multimodal_gen.runtime.vla.prefix_cache import VLADensePrefixCache
+
+        def sample(n, stride):
+            return torch.randn(
+                1, 1, n, 256 * stride, device="cuda", dtype=torch.bfloat16
+            )[..., ::stride]
+
+        for stride in (1, 2):
+            pk, pv = sample(918, 1), sample(918, 1)
+            k, v = sample(50, stride), sample(50, stride)
+            cache = VLADensePrefixCache([(pk, pv, None)], read_only=True)
+            append = diffusion.pi05_append_kv
+            self.assertEqual(append(pk, pv, k, v) is not None, stride == 1)
+            cache.update(k, v, 0)
+            graph = torch.cuda.CUDAGraph()
+            with patch.object(diffusion, "pi05_append_kv", wraps=append) as dispatch:
+                with torch.cuda.graph(graph):
+                    keys, values = cache.update(k, v, 0)
+                dispatch.assert_called_once()
+            k.normal_()
+            v.normal_()
+            graph.replay()
+            self.assertTrue(torch.equal(keys, torch.cat([pk, k], -2)))
+            self.assertTrue(torch.equal(values, torch.cat([pv, v], -2)))
+
+
 # -------------------------------------------------------------------------
 # FLUX.2 -- packed norm+modulate and packed SwiGLU views
 # -------------------------------------------------------------------------
@@ -3148,6 +3184,134 @@ def test_hidream_rope_dispatch_and_fallback(monkeypatch, mode):
     )
     assert gate.verified == (mode == "fused")
     assert gate.disabled == (mode == "mismatch")
+
+
+@unittest.skipUnless(
+    torch.version.cuda
+    and torch.cuda.is_available()
+    and torch.cuda.get_device_capability() == (8, 0),
+    "Requires CUDA SM80",
+)
+class TestPi05MlpSM80(CustomTestCase):
+    @torch.no_grad()
+    def test_mlp_dispatch(self):
+        from sglang.kernels.ops import diffusion
+        from sglang.multimodal_gen.runtime.models.vlas.pi05_core import PiGemmaMLP
+        from sglang.multimodal_gen.runtime.vla.pi05_int8 import (
+            Pi05Fp8OnlineLinear,
+            Pi05Int8Linear,
+        )
+        from sglang.srt.layers.activation import GeluAndMul
+
+        x = torch.randn(50, 8192, device="cuda", dtype=torch.bfloat16)
+        layer = torch.nn.Linear(
+            4096, 1024, bias=False, device="cuda", dtype=torch.bfloat16
+        )
+        mlp = SimpleNamespace(
+            gate_up_proj=torch.nn.Identity(),
+            act_fn=GeluAndMul(approximate="tanh"),
+            down_proj=Pi05Int8Linear.from_module(layer),
+        )
+        with patch.object(
+            diffusion, "pi05_gelu_quant", wraps=diffusion.pi05_gelu_quant
+        ) as fused:
+            PiGemmaMLP.forward(mlp, x)
+            fused.assert_not_called()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                y = PiGemmaMLP.forward(mlp, x)
+            fused.assert_called_once()
+        x.normal_()
+        graph.replay()
+        self.assertTrue(torch.equal(y, mlp.down_proj(mlp.act_fn(x))))
+        # Simulate the FP8 interface without launching unsupported FP8 math on SM80.
+        mlp.down_proj = Pi05Fp8OnlineLinear.from_module(layer)
+        with patch.object(mlp.down_proj, "forward", side_effect=lambda value: value):
+            self.assertTrue(torch.equal(PiGemmaMLP.forward(mlp, x), mlp.act_fn(x)))
+            fp8_graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(fp8_graph):
+                out = PiGemmaMLP.forward(mlp, x)
+            x.normal_()
+            fp8_graph.replay()
+            self.assertTrue(torch.equal(out, mlp.act_fn(x)))
+
+    @torch.no_grad()
+    def test_adarms_mismatch_disables_capture(self):
+        from sglang.kernels.ops import diffusion
+        from sglang.multimodal_gen.runtime.models.vlas import pi05_core
+        from sglang.multimodal_gen.runtime.vla.pi05_int8 import Pi05Int8Linear
+
+        consumer = torch.nn.Identity()
+        norm = pi05_core.PiGemmaRMSNorm(1024, cond_dim=1024).cuda()
+        x = torch.randn(1, 50, 1024, device="cuda", dtype=torch.bfloat16)
+        cond = torch.randn(1, 1024, device="cuda")
+        proj = Pi05Int8Linear.from_module(
+            torch.nn.Linear(1024, 2560, bias=False, device="cuda", dtype=x.dtype)
+        )
+        guard = diffusion.BitExactFusionGate("test", per_signature=True)
+        ref, _ = norm(x, cond)
+        with (
+            patch.object(pi05_core, "_ADARMS_QUANT_GATE", guard),
+            patch.object(
+                diffusion, "pi05_adarms_quant", return_value=(x, x, x)
+            ) as fused,
+        ):
+            for verified in (False, True):
+                if verified:
+                    y, _ = pi05_core._norm_for_projection(norm, x, cond, proj, consumer)
+                    self.assertTrue(torch.equal(y, ref))
+                    self.assertTrue(guard.disabled)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    out, _ = pi05_core._norm_for_projection(
+                        norm, x, cond, proj, consumer
+                    )
+                graph.replay()
+                self.assertTrue(torch.equal(out, ref))
+                self.assertEqual(fused.call_count, int(verified))
+
+    @torch.no_grad()
+    def test_adarms_projection_graph(self):
+        from sglang.multimodal_gen.runtime.models.vlas.pi05_core import (
+            PiGemmaRMSNorm,
+            _norm_for_projection,
+        )
+        from sglang.multimodal_gen.runtime.vla.pi05_int8 import (
+            Pi05Int8Linear,
+            Pi05QuantizedInput,
+        )
+
+        consumer = torch.nn.Identity()
+        hooked = torch.nn.Identity()
+        hooked.register_forward_pre_hook(lambda module, inputs: None)
+        norm = PiGemmaRMSNorm(1024, cond_dim=1024).cuda()
+        norm.dense.weight.normal_(std=0.02)
+        x = torch.randn(1, 50, 1024, device="cuda", dtype=torch.bfloat16)
+        cond = torch.randn(1, 1024, device="cuda")
+        for width in (2560, 8192):
+            linear = torch.nn.Linear(
+                1024, width, bias=False, device="cuda", dtype=x.dtype
+            )
+            proj = Pi05Int8Linear.from_module(linear)
+            eager, _ = _norm_for_projection(norm, x, cond, proj, consumer)
+            self.assertIsInstance(eager, torch.Tensor)
+            proj(eager)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                packed, gate = _norm_for_projection(norm, x, cond, proj, consumer)
+                out = proj(packed)
+                fallback, _ = _norm_for_projection(norm, x, cond, linear, consumer)
+                observed, _ = _norm_for_projection(norm, x, cond, proj, hooked)
+            self.assertIsInstance(packed, Pi05QuantizedInput)
+            self.assertIsInstance(fallback, torch.Tensor)
+            x.normal_()
+            cond.normal_()
+            graph.replay()
+            ref, ref_gate = norm(x, cond)
+            self.assertTrue(torch.equal(fallback, ref))
+            self.assertTrue(torch.equal(observed, ref))
+            self.assertTrue(torch.equal(out, proj(ref)))
+            self.assertTrue(torch.equal(gate, ref_gate))
 
 
 if __name__ == "__main__":

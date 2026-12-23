@@ -462,6 +462,8 @@ The ModelOpt FP8 path needs sm89+. On Ampere GPUs (A100, A6000, RTX 30xx), `int8
 - Use all four components. Quantizing `action_expert` alone measured lower on LIBERO-10 (−1.6 pp) and saves little time.
 - INT8 changes action numerics. Validate closed-loop success on your own checkpoint before deploying.
 
+On SM80 GPUs such as A100 and A800, CUDA graph capture automatically selects fused Triton paths for compatible W8A8 projections. At batch size 1 with 50 action tokens and hidden size 1024, the action expert can quantize the output of adaptive RMSNorm directly for the next INT8 projection. No additional flag is needed. Eager execution and unsupported shapes keep the existing projection path.
+
 ### 6.7 FP8 Projections on sm89+
 
 On Ada, Hopper and Blackwell GPUs, `fp8_components` applies the same online W8A8 contract with FP8 (E4M3) instead of INT8. The INT8 GEMM has no sm120 kernel, so this is the option for RTX 5090 and RTX PRO 6000 workstations. Quantize the prefix only:
