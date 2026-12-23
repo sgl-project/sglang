@@ -265,12 +265,19 @@ class ActionFleetSchedulerMixin:
     ) -> None:
         if not self._fleet_scheduler_enabled() or not items:
             return
-        if not isinstance(handler_result, OutputBatch):
+        if isinstance(handler_result, OutputBatch):
+            outputs = [handler_result]
+        elif (
+            isinstance(handler_result, list)
+            and len(handler_result) == len(items)
+            and all(isinstance(out, OutputBatch) for out in handler_result)
+        ):
+            outputs = handler_result
+        else:
             return
-        if (
-            handler_result.error is not None
-            or handler_result.cancelled
-            or handler_result.deadline_expired
+        if any(
+            out.error is not None or out.cancelled or out.deadline_expired
+            for out in outputs
         ):
             return
         reqs = [req for _, req in items if self._is_fleet_action_request(req)]

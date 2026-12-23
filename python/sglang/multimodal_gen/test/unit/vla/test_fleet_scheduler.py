@@ -487,37 +487,36 @@ def test_mixin_excludes_stateful_sessions_and_ignores_failed_timings() -> None:
     sched._observe_fleet_batch_time([(b"c", req)], 32.0, OutputBatch())
     assert sched._fleet_predictor.bucket_count(1, 4) == 1
 
+    # Multi-item dynamic batches return list[OutputBatch] from _dispatch_items.
+    req2 = FakeActionReq("r2", steps=4)
+    sched._observe_fleet_batch_time(
+        [(b"c", req), (b"c", req2)], 44.0, [OutputBatch(), OutputBatch()]
+    )
+    assert sched._fleet_predictor.bucket_count(2, 4) == 1
+    sched._observe_fleet_batch_time(
+        [(b"c", req), (b"c", req2)],
+        5.0,
+        [OutputBatch(), OutputBatch(error="boom")],
+    )
+    assert sched._fleet_predictor.bucket_count(2, 4) == 1
+
     # Default fifo skips predictor updates entirely.
     fifo_sched = FakeFleetScheduler([], policy="fifo", max_batch_size=1)
     fifo_sched._observe_fleet_batch_time([(b"c", req)], 32.0, OutputBatch())
     assert fifo_sched._fleet_predictor.bucket_count(1, 4) == 0
 
+    # Direct wiring check through ProductionScheduler.get_next_batch_to_run.
+    sched._pi05_segments_enabled = lambda: False  # type: ignore[attr-defined]
+    wired = ProductionScheduler.get_next_batch_to_run(sched)
+    assert [r.request_id for _, r in wired] == ["urgent"]
+
 
 def test_buffer_aware_batch_growth_protects_candidate_slack() -> None:
     pred = GpuTimePredictor(initial_ms=50.0, batch_slope=0.5)
     pred.observe(1, 10, 50.0)
-    # Batch size 2 with 10 steps predicts 75ms.
-    # Head has 120ms buffer (slack 70ms -> survives 75ms batch),
-    # Candidate has 60ms buffer (feasible alone at 50ms, but underruns at 75ms).
-    cands = [
-        FleetCandidate(
-            0,
-            arrival_s=10.0,
-            sequence=0,
-            num_inference_steps=10,
-            buffer_remaining_ms=60.0,
-        ),
-        FleetCandidate(
-            1,
-            arrival_s=10.0,
-            sequence=1,
-            num_inference_steps=10,
-            buffer_remaining_ms=120.0,
-        ),
-    ]
-    # Note: cand 0 has tighter slack (10ms) so it is head; let's make head feasible at 75ms
-    # and cand 1 feasible at 50ms (2-step = 10ms) but pushed into underrun by 10-step batch (75ms)!
     pred.observe(1, 2, 10.0)
+    # Batch size 2 with 10 steps predicts 75ms. Head (rem=80ms) survives 75ms,
+    # but cand 1 (rem=45ms, feasible alone at 10ms) would underrun in the 75ms batch.
     cands = [
         FleetCandidate(
             0,
@@ -543,7 +542,6 @@ def test_buffer_aware_batch_growth_protects_candidate_slack() -> None:
         max_batch_size=4,
         can_batch=lambda i, j: True,
     )
-    # Head (0, slack=30ms) runs alone rather than pulling cand 1 (rem=45ms < 75ms batch) into underrun.
     assert dec.selected_indices == (0,)
 
 

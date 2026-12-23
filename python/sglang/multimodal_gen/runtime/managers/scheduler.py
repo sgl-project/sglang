@@ -420,11 +420,9 @@ class Scheduler(
                     outputs = [outputs]
                 live_outputs = iter(outputs)
                 restored = (
-                    (
-                        OutputBatch(error=str(error), cancelled=True)
-                        if error is not None
-                        else next(live_outputs)
-                    )
+                    OutputBatch(error=str(error), cancelled=True)
+                    if error is not None
+                    else next(live_outputs)
                     for error in errors
                 )
                 return (
