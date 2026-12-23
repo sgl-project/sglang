@@ -1770,7 +1770,7 @@ class TestHybridSWADefaultFloor(CustomTestCase):
     def test_explicit_ratio_and_override_skip_floor(self):
         from sglang.srt.runtime_context import (
             get_context,
-            is_config_caller_supplied,
+            is_swa_ratio_caller_supplied,
         )
 
         for ratio, expected_full, expected_swa in (
@@ -1779,7 +1779,7 @@ class TestHybridSWADefaultFloor(CustomTestCase):
         ):
             with self.subTest(ratio=ratio):
                 mr = self._make_inkling_runner(explicit_ratio=ratio)
-                self.assertTrue(is_config_caller_supplied("swa_full_tokens_ratio"))
+                self.assertTrue(is_swa_ratio_caller_supplied())
                 with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
                     config = _make_configurator(mr).calculate_pool_sizes(
                         self.BUDGET_5090, 128
@@ -1788,9 +1788,9 @@ class TestHybridSWADefaultFloor(CustomTestCase):
                 self.assertEqual(config.swa_max_total_num_tokens, expected_swa)
 
         mr_default = self._make_inkling_runner(explicit_ratio=None)
-        self.assertFalse(is_config_caller_supplied("swa_full_tokens_ratio"))
+        self.assertFalse(is_swa_ratio_caller_supplied())
         get_context().override("test", swa_full_tokens_ratio=0.1)
-        self.assertTrue(is_config_caller_supplied("swa_full_tokens_ratio"))
+        self.assertTrue(is_swa_ratio_caller_supplied())
         with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
             perm = _make_configurator(mr_default).calculate_pool_sizes(
                 self.BUDGET_5090, 128

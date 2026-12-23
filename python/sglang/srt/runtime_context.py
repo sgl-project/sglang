@@ -2190,9 +2190,11 @@ def published_quantization() -> Optional[str]:
     return resolution_result(get_server_args(), "quantization")
 
 
-def is_config_caller_supplied(field: str) -> bool:
+def is_swa_ratio_caller_supplied() -> bool:
+    """Whether ``swa_full_tokens_ratio`` was set by CLI, ServerArgs, or override."""
     from sglang.srt.arg_groups.overrides import caller_supplied
 
+    field = "swa_full_tokens_ratio"
     server_args = _CONTEXT._server_args
     if server_args is None:
         return False
