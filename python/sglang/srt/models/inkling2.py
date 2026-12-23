@@ -70,6 +70,7 @@ from sglang.srt.runtime_context import (
 )
 
 VERIFY_ROUTED_EPILOGUE_MAX_TOKENS = 32
+_LOOP_PRECOMPUTE_MAX_TOKENS = 64
 
 
 class Inkling2DecoderLayer(nn.Module):
@@ -449,6 +450,11 @@ class Inkling2CausalLLM(nn.Module):
                 torch.zeros(shape, dtype=torch.float32)
             )
         self.loop_scaled_queries = None
+        self.loop_message_streams = None
+        self.loop_message_starts = None
+        self.loop_message_dones = None
+        self._loop_captured_message_refs = []
+        self._loop_eager_message_ref = None
         self.norm = RMSNorm(
             config.hidden_size,
             config.rms_norm_eps,
@@ -556,6 +562,38 @@ class Inkling2CausalLLM(nn.Module):
         for layer in self.layers:
             if layer.controllers is not None and layer.controller_weights is None:
                 layer.controller_weights = stack_controller_weights(layer.controllers)
+        if self.loop_message_streams is None:
+            n_core = len(self.config.loop_core_layers)
+            device = next(self.parameters()).device
+            if n_core and device.type == "cuda":
+                self.loop_message_streams = [
+                    torch.cuda.Stream(device=device) for _ in range(n_core)
+                ]
+                self.loop_message_starts = [torch.cuda.Event() for _ in range(n_core)]
+                self.loop_message_dones = [torch.cuda.Event() for _ in range(n_core)]
+
+    def _precompute_loop_messages(self, bank: LoopMessageBank, tokens: int) -> None:
+        # SM120 fuses the loop controllers into its pre-norm and reads the raw
+        # bank, so precomputed messages would only be wasted work there.
+        if (
+            self.loop_message_streams is None
+            or tokens > _LOOP_PRECOMPUTE_MAX_TOKENS
+            or get_platform().is_sm120
+        ):
+            return
+        bank.precompute(
+            self.loop_message_streams,
+            self.loop_message_starts,
+            self.loop_message_dones,
+        )
+        if bank.precomputed is None:
+            return
+        # Keep captured buffers alive across graph replays; eager calls only
+        # need the current forward's buffers.
+        if torch.cuda.is_current_stream_capturing():
+            self._loop_captured_message_refs.append(bank.precomputed)
+        else:
+            self._loop_eager_message_ref = bank.precomputed
 
     def _capture(self, captures, visit, state):
         if captures is not None and visit in self.layers_to_capture:
@@ -578,6 +616,7 @@ class Inkling2CausalLLM(nn.Module):
             if pass_idx:
                 bank = (*state.blocks[len(prelude_blocks) + 1 :], state.partial)
                 messages = LoopMessageBank(bank, self.loop_scaled_queries)
+                self._precompute_loop_messages(messages, prelude_partial.shape[0])
                 state = Inkling2AttnResState(
                     self.attn_res, prelude_partial, list(prelude_blocks)
                 )
@@ -949,6 +988,7 @@ class Inkling2ForConditionalGeneration(nn.Module):
     def post_load_weights(self) -> None:
         for module in self.modules():
             if isinstance(module, Inkling2Experts):
+                module.dequantize_experts_to_bf16()
                 module.swizzle_nvfp4_scales()
                 module.prepare_mxfp8_cutlass_scales()
                 module.prepare_mega_moe()
