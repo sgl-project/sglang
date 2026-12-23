@@ -2757,25 +2757,19 @@ class MHATokenToKVPool(KVCache, MHAKVView):
         )
 
         if fixed_fabric_pool:
-            unsupported = (
-                (
-                    type(self) is not MHATokenToKVPool,
-                    f"MHATokenToKVPool subclass {type(self).__name__}",
-                ),
-                (post_capture_active, "post-capture KV sizing"),
-                (self.is_quantized_kv_cache, "quantized KV cache"),
-                (enable_memory_saver, "memory saver"),
-                (self.enable_custom_mem_pool, "custom memory pool"),
-                (
-                    self.use_hnd or self.kv_cache_layout != "nhd",
-                    f"{self.kv_cache_layout} layout",
-                ),
+            from sglang.srt.mem_cache.storage.supernode.fixed_fabric_pool import (
+                validate_mha_fabric_layout,
             )
-            reasons = [desc for bad, desc in unsupported if bad]
-            if reasons:
-                raise ValueError(
-                    "fixed FABRIC backing does not support " + ", ".join(reasons)
-                )
+
+            validate_mha_fabric_layout(
+                pool_type=type(self),
+                post_capture_active=post_capture_active,
+                is_quantized_kv_cache=self.is_quantized_kv_cache,
+                enable_memory_saver=enable_memory_saver,
+                enable_custom_mem_pool=self.enable_custom_mem_pool,
+                use_hnd=self.use_hnd,
+                kv_cache_layout=self.kv_cache_layout,
+            )
         self.fixed_fabric_pool = bool(fixed_fabric_pool)
         self._fixed_fabric_owner = None
 
@@ -3079,6 +3073,39 @@ class MHATokenToKVPool(KVCache, MHAKVView):
         )
 
     def _create_buffers_normal(self):
+        if self.fixed_fabric_pool:
+            from sglang.srt.mem_cache.storage.supernode.fixed_fabric_pool import (
+                alloc_fixed_fabric_buffers,
+            )
+
+            k_shape, v_shape = self._kv_buffer_shapes()
+            if (
+                k_shape == v_shape
+                and not _is_hip
+                and not get_flags().capture.enable_torch_compile
+            ):
+                rows = k_shape[0]
+                padded = ceil_align(rows, self.page_size)
+                fused = alloc_fixed_fabric_buffers(
+                    self,
+                    device=self.device,
+                    dtype=self.store_dtype,
+                    shapes=[(2, padded, *k_shape[1:])] * self.layer_num,
+                )
+                self.k_buffer = [buf[0, :rows] for buf in fused]
+                self.v_buffer = [buf[1, :rows] for buf in fused]
+                self._kv_fused = fused
+                self._kv_rows = rows
+            else:
+                buffers = alloc_fixed_fabric_buffers(
+                    self,
+                    device=self.device,
+                    dtype=self.store_dtype,
+                    shapes=[k_shape] * self.layer_num + [v_shape] * self.layer_num,
+                )
+                self.k_buffer = buffers[: self.layer_num]
+                self.v_buffer = buffers[self.layer_num :]
+            return
         with self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
             with (
                 torch.cuda.use_mem_pool(self.custom_mem_pool)
@@ -3149,40 +3176,16 @@ class MHATokenToKVPool(KVCache, MHAKVView):
                         padded = (
                             rows if self.use_hnd else ceil_align(rows, self.page_size)
                         )
-                        fused = (
-                            self._alloc_fixed_fabric_buffers(
-                                [(2, padded, *k_shape[1:])] * self.layer_num
-                            )
-                            if self.fixed_fabric_pool
-                            else [
-                                _zeros((2, padded, *k_shape[1:]))
-                                for _ in range(self.layer_num)
-                            ]
-                        )
+                        fused = [
+                            _zeros((2, padded, *k_shape[1:]))
+                            for _ in range(self.layer_num)
+                        ]
                         self.k_buffer = [buf[0, :rows] for buf in fused]
                         self.v_buffer = [buf[1, :rows] for buf in fused]
                         self._kv_fused, self._kv_rows = fused, rows
-                    elif self.fixed_fabric_pool:
-                        buffers = self._alloc_fixed_fabric_buffers(
-                            [k_shape] * self.layer_num + [v_shape] * self.layer_num
-                        )
-                        self.k_buffer = buffers[: self.layer_num]
-                        self.v_buffer = buffers[self.layer_num :]
                     else:
                         self.k_buffer = [_zeros(k_shape) for _ in range(self.layer_num)]
                         self.v_buffer = [_zeros(v_shape) for _ in range(self.layer_num)]
-
-    def _alloc_fixed_fabric_buffers(self, shapes):
-        from sglang.srt.mem_cache.storage.supernode.fixed_fabric_pool import (
-            FixedFabricBufferOwner,
-        )
-
-        self._fixed_fabric_owner = FixedFabricBufferOwner(
-            device=self.device,
-            dtype=self.store_dtype,
-            shapes=shapes,
-        )
-        return list(self._fixed_fabric_owner.tensors)
 
     # -- post-capture VA backing (opt-in; overridable per layout) --------------
 
@@ -5442,6 +5445,8 @@ class MLATokenToKVPool(KVCache, MLAKVView):
             Tuple[KvVmmBufferOwner, Callable[[int], int]]
         ] = []
 
+        if fixed_fabric_pool and self.custom_mem_pool is not None:
+            raise ValueError("fixed FABRIC backing cannot use a custom memory pool")
         self.fixed_fabric_pool = fixed_fabric_pool
         self._fixed_fabric_owner = None
         self.kv_lora_rank = kv_lora_rank
@@ -5605,12 +5610,11 @@ class MLATokenToKVPool(KVCache, MLAKVView):
     def _create_buffers(self):
         if self.fixed_fabric_pool:
             from sglang.srt.mem_cache.storage.supernode.fixed_fabric_pool import (
-                FixedFabricBufferOwner,
+                alloc_fixed_fabric_buffers,
             )
 
-            if self.custom_mem_pool is not None:
-                raise ValueError("fixed FABRIC backing cannot use a custom memory pool")
-            self._fixed_fabric_owner = FixedFabricBufferOwner(
+            self.kv_buffer = alloc_fixed_fabric_buffers(
+                self,
                 device=self.device,
                 dtype=self.store_dtype,
                 shapes=[
@@ -5618,7 +5622,6 @@ class MLATokenToKVPool(KVCache, MLAKVView):
                     for i in range(self.layer_num)
                 ],
             )
-            self.kv_buffer = list(self._fixed_fabric_owner.tensors)
             return
         if self.post_capture_active:
             self.kv_buffer = self._create_post_capture_owner_buffers(

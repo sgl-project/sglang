@@ -95,7 +95,8 @@ def needs_fixed_fabric_pool(memory_config) -> bool:
 
 
 def _plan_buffers(shapes, itemsize):
-    slices, end = [], 0
+    slices = []
+    end = 0
     for shape in shapes:
         nbytes = prod(shape) * itemsize
         if nbytes == 0:
@@ -115,7 +116,9 @@ def validate_fixed_fabric_launch(
     post_capture_active: bool,
 ) -> None:
     """Reject launch features that resize, shard, or hook fixed FABRIC allocations."""
-    parallel, memory, exec_config = get_parallel(), get_memory(), get_exec()
+    parallel = get_parallel()
+    memory = get_memory()
+    exec_config = get_exec()
     unsupported = (
         (speculative_enabled, "speculative decoding"),
         (
@@ -152,6 +155,34 @@ def validate_fixed_fabric_pool(pool) -> None:
             "Fixed FABRIC KV pool supports only built-in DSA and plain NHD MHA pools, "
             f"got {type(pool).__name__}"
         )
+
+
+def validate_mha_fabric_layout(
+    pool_type: type,
+    post_capture_active: bool,
+    is_quantized_kv_cache: bool,
+    enable_memory_saver: bool,
+    enable_custom_mem_pool: bool,
+    use_hnd: bool,
+    kv_cache_layout: str,
+) -> None:
+    """Fail before allocating any tensor for unsupported MHA physical layouts."""
+    from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+
+    unsupported = (
+        (
+            pool_type is not MHATokenToKVPool,
+            f"MHATokenToKVPool subclass {pool_type.__name__}",
+        ),
+        (post_capture_active, "post-capture KV sizing"),
+        (is_quantized_kv_cache, "quantized KV cache"),
+        (enable_memory_saver, "memory saver"),
+        (enable_custom_mem_pool, "custom memory pool"),
+        (use_hnd or kv_cache_layout != "nhd", f"{kv_cache_layout} layout"),
+    )
+    reasons = [desc for bad, desc in unsupported if bad]
+    if reasons:
+        raise ValueError("fixed FABRIC backing does not support " + ", ".join(reasons))
 
 
 def validate_dsa_fabric_layout(
@@ -199,14 +230,15 @@ class _FabricAllocation:
             raise ValueError(
                 f"fixed FABRIC allocation requires nbytes > 0, got {nbytes}"
             )
-        self.device_id, self.nbytes = device_id, nbytes
+        self.device_id = device_id
+        self.nbytes = nbytes
         with torch.cuda.device(device_id):
             drv = vmm._get_cuda_driver()
             fabric = drv.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC
             # Explicit: unlike the ordinary VMM allocator, never probe POSIX/NONE
             # and never omit RDMA registration capability for the existing P->D path.
             prop = vmm.make_device_allocation_prop(
-                device_id, handle_types=fabric, gpu_direct_rdma=True
+                device_id=device_id, handle_types=fabric, gpu_direct_rdma=True
             )
             self.granularity = vmm.get_allocation_granularity(prop)
             self.size = vmm.align_up(nbytes, self.granularity)
@@ -251,5 +283,12 @@ class FixedFabricBufferOwner:
         root = torch.as_tensor(self.allocation, device=f"cuda:{self.device_id}")
         self.tensors = [
             root.narrow(0, offset, nbytes).view(dtype).reshape(shape).zero_()
-            for shape, (offset, nbytes) in zip(shapes, self.buffer_slices)
+            for shape, (offset, nbytes) in zip(shapes, self.buffer_slices, strict=True)
         ]
+
+
+def alloc_fixed_fabric_buffers(holder, device, dtype, shapes) -> list[torch.Tensor]:
+    """Allocate fixed FABRIC buffers and attach their owner to ``holder``."""
+    owner = FixedFabricBufferOwner(device=device, dtype=dtype, shapes=shapes)
+    holder._fixed_fabric_owner = owner
+    return list(owner.tensors)

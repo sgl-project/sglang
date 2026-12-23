@@ -672,19 +672,21 @@ class KVCacheConfigurator:
 
     def configure(self, *, pre_model_load_memory: int) -> KVCacheConfigResult:
         """Apply a resolved MemoryPoolConfig and initialize pools."""
-        from sglang.srt.mem_cache.storage.supernode.fixed_fabric_pool import (
-            needs_fixed_fabric_pool,
-            validate_fixed_fabric_launch,
-        )
-
-        if needs_fixed_fabric_pool(get_memory()):
-            validate_fixed_fabric_launch(
-                speculative_enabled=(
-                    not self.spec_algorithm.is_none() or self.is_draft_worker
-                ),
-                kv_sharded=self.kv_shard_rank is not None,
-                post_capture_active=self.post_capture_kv_active,
+        memory = get_memory()
+        if memory.enable_unified_cache_external_linker:
+            from sglang.srt.mem_cache.storage.supernode.fixed_fabric_pool import (
+                needs_fixed_fabric_pool,
+                validate_fixed_fabric_launch,
             )
+
+            if needs_fixed_fabric_pool(memory):
+                validate_fixed_fabric_launch(
+                    speculative_enabled=(
+                        not self.spec_algorithm.is_none() or self.is_draft_worker
+                    ),
+                    kv_sharded=self.kv_shard_rank is not None,
+                    post_capture_active=self.post_capture_kv_active,
+                )
         if current_platform.is_cpu() and self.kv_cache_dtype == torch.float8_e4m3fn:
             if self.use_mla_backend:
                 raise ValueError("CPU FP8 KV cache is only supported for MHA.")
@@ -1068,13 +1070,15 @@ class KVCacheConfigurator:
                 "Post-capture KV sizing is planned, but the "
                 f"{type(token_to_kv_pool).__name__} pool allocates eagerly."
             )
-        from sglang.srt.mem_cache.storage.supernode.fixed_fabric_pool import (
-            needs_fixed_fabric_pool,
-            validate_fixed_fabric_pool,
-        )
+        memory = get_memory()
+        if memory.enable_unified_cache_external_linker:
+            from sglang.srt.mem_cache.storage.supernode.fixed_fabric_pool import (
+                needs_fixed_fabric_pool,
+                validate_fixed_fabric_pool,
+            )
 
-        if needs_fixed_fabric_pool(get_memory()):
-            validate_fixed_fabric_pool(token_to_kv_pool)
+            if needs_fixed_fabric_pool(memory):
+                validate_fixed_fabric_pool(token_to_kv_pool)
 
         budget = self.sparse_kv_budget_plan
         if budget is not None and not self.is_draft_worker:
@@ -2951,12 +2955,14 @@ class KVCacheConfigurator:
             pool_kwargs["layer_shard_size"] = dsa_cp_layer_shard_size
         else:
             PoolCls = dsa_pool_class
-        from sglang.srt.mem_cache.storage.supernode.fixed_fabric_pool import (
-            needs_fixed_fabric_pool,
-        )
+        memory = get_memory()
+        if memory.enable_unified_cache_external_linker:
+            from sglang.srt.mem_cache.storage.supernode.fixed_fabric_pool import (
+                needs_fixed_fabric_pool,
+            )
 
-        if needs_fixed_fabric_pool(get_memory()):
-            pool_kwargs["fixed_fabric_pool"] = True
+            if needs_fixed_fabric_pool(memory):
+                pool_kwargs["fixed_fabric_pool"] = True
         if self.loc_space_scale > 1:
             pool_kwargs["dcp_replicated"] = True
         if _should_elide_dsa_index_k(is_draft_worker=self.is_draft_worker):
@@ -3588,17 +3594,19 @@ class KVCacheConfigurator:
             pool_kwargs["quant_method"] = quant_method
         else:
             pool_kwargs["post_capture_active"] = self.post_capture_kv_active
-        from sglang.srt.mem_cache.storage.supernode.fixed_fabric_pool import (
-            needs_fixed_fabric_pool,
-        )
+        memory = get_memory()
+        if memory.enable_unified_cache_external_linker:
+            from sglang.srt.mem_cache.storage.supernode.fixed_fabric_pool import (
+                needs_fixed_fabric_pool,
+            )
 
-        if needs_fixed_fabric_pool(get_memory()):
-            if pool_cls is not MHATokenToKVPool:
-                raise ValueError(
-                    "Fixed FABRIC KV pool requires the built-in "
-                    f"MHATokenToKVPool, got {pool_cls.__name__}"
-                )
-            pool_kwargs["fixed_fabric_pool"] = True
+            if needs_fixed_fabric_pool(memory):
+                if pool_cls is not MHATokenToKVPool:
+                    raise ValueError(
+                        "Fixed FABRIC KV pool requires the built-in "
+                        f"MHATokenToKVPool, got {pool_cls.__name__}"
+                    )
+                pool_kwargs["fixed_fabric_pool"] = True
         if self.kv_shard_rank is not None:
             # The striped pool subclasses the plain per-layer MHA pool; the
             # mxfp8 / NoOp / page-major variants have incompatible buffer
