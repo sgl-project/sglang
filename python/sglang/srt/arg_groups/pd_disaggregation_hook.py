@@ -207,11 +207,9 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
         if cfg.enable_pd_role_switch:
             view = resolved_view(server_args)
             unsupported = []
-            from sglang.srt.disaggregation import role_shape
-
             # An engine that keeps what it needs for the other role keeps its draft model through the
             # switch (disaggregation/role_shape.py): speculative decoding is no reason to refuse.
-            keeps_draft = role_shape.enabled()
+            keeps_draft = envs.SGLANG_PD_ROLE_SWITCH_DUAL_SHAPE.get()
             if view.ep_size > 1:
                 unsupported.append(f"expert parallelism (--ep-size {view.ep_size})")
             if view.moe_a2a_backend != "none":
