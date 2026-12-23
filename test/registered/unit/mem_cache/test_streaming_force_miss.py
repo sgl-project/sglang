@@ -1,5 +1,6 @@
 """Streaming admission with the radix cache's forced-miss debug setting."""
 
+import sys
 from array import array
 from types import SimpleNamespace
 
@@ -57,6 +58,4 @@ def test_force_miss_changes_reported_prefix_but_keeps_the_private_row(eviction):
 
 
 if __name__ == "__main__":
-    import sys
-
     sys.exit(pytest.main([__file__, "-v"]))

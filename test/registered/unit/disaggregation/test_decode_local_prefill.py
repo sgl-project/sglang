@@ -503,15 +503,8 @@ class TestDecodeLocalPrefillMemory(CustomTestCase):
     def _prealloc_queue(self, local_prefill: bool) -> DecodePreallocQueue:
         queue = _PreallocQueueStub()
         queue.local_prefill = local_prefill
-        queue.num_reserved_decode_tokens = 0
         queue.retracted_queue = []
         queue.transfer_queue = SimpleNamespace(queue=SimpleNamespace(items=lambda: []))
-        queue.token_to_kv_pool_allocator = MagicMock()
-        queue.token_to_kv_pool_allocator.available_size.return_value = 1000
-        queue._uses_swa_reservation = lambda: False
-        queue._budgets_count_from_zero = lambda: False
-        queue._need_space_for_single_req = lambda *_: 0
-        queue._host_staged_admission_stats = None
         queue.scheduler = SimpleNamespace(
             enable_hisparse=False,
             running_batch=SimpleNamespace(reqs=[]),
@@ -556,9 +549,9 @@ class TestDecodeLocalPrefillMemory(CustomTestCase):
         )
         queue.scheduler.chunked_req = None
         # 1 transferred prebuilt request + 3 rows parked in the MIXED batch.
-        self.assertEqual(queue._active_req_count(), 4)
+        self.assertEqual(queue._decode_load(credit=None).active, 4)
         queue.scheduler.last_batch = None
-        self.assertEqual(queue._active_req_count(), 1)
+        self.assertEqual(queue._decode_load(credit=None).active, 1)
 
     def test_prealloc_budget_reserves_remaining_local_chunks(self):
         """Transferred requests admitted while a local prefill is mid-chunk must
@@ -568,26 +561,26 @@ class TestDecodeLocalPrefillMemory(CustomTestCase):
         chunked.refresh_fill_ids()
         chunked.extend_end = 200
 
-        def pending_full_tokens() -> int:
-            pending, _ = queue._pending_reservations(
-                {},
-                count_retracted=True,
-                retractable_tokens=None,
-                retractable_window_tokens=None,
-                extra_reserved_reqs=0,
-                restore_tokens=0,
-            )
-            return pending
-
-        self.assertEqual(pending_full_tokens(), 0)
+        self.assertEqual(queue._decode_load(credit=None).local_chunk_tokens, 0)
         queue.scheduler.chunked_req = chunked
-        self.assertEqual(pending_full_tokens(), 400)
+        load = queue._decode_load(credit=None)
+        self.assertEqual(load.local_chunk_tokens, 400)
+
+        # The budget charges those tokens against the full pool.
+        from sglang.srt.mem_cache.decode_prealloc import DecodePreallocator
+
+        preallocator = DecodePreallocator.__new__(DecodePreallocator)
+        preallocator.reserve = 0
+        load.single = 0
+        load.backlog = (0, {})
+        pending, _ = preallocator._pending_reservations({}, load, clip=1)
+        self.assertEqual(pending, 400)
 
     def test_prealloc_counts_prebuilt_requests_only_with_local_prefill(self):
         for local_prefill, active in ((True, 1), (False, 0)):
             with self.subTest(local_prefill=local_prefill):
                 queue = self._prealloc_queue(local_prefill)
-                self.assertEqual(queue._active_req_count(), active)
+                self.assertEqual(queue._decode_load(credit=None).active, active)
 
     def test_load_counts_local_requests_as_pending_prefill(self):
         """Transferred requests already hold their KV; only the local request
