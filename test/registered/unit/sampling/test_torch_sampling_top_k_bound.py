@@ -17,10 +17,9 @@ from sglang.srt.layers.sampler import (
     top_k_top_p_min_p_filter_sorted_probs_torch,
     top_k_top_p_min_p_sampling_from_probs_torch,
 )
-from sglang.srt.runtime_context import get_parallel
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
-from sglang.test.test_utils import CustomTestCase, enter_scope, published_topology
+from sglang.test.test_utils import CustomTestCase
 
 VOCAB_SIZE = 4096
 BATCH_SIZE = 8
@@ -286,52 +285,6 @@ class TestSamplingTokenIdGather(CustomTestCase):
         self.assertEqual(plain.dtype, torch.int32)
         self.assertEqual(filtered.dtype, torch.int32)
         self.assertTrue(torch.equal(plain, filtered))
-
-
-class TestSamplingMaskTopKBounds(CustomTestCase):
-    def test_capture_never_renorms_with_the_unset_top_k_sentinel(self):
-        """A finite-k peer sets need_top_k for rows that hold TOP_K_ALL."""
-        enter_scope(self, published_topology())
-        enter_scope(
-            self,
-            get_parallel().override(tp_group=SimpleNamespace(device_group=None)),
-        )
-        sampler = Sampler()
-        probs = torch.tensor([[0.4, 0.3, 0.2, 0.1], [0.1, 0.2, 0.3, 0.4]])
-        flashinfer = SimpleNamespace(
-            kernel=SimpleNamespace(sampling_backend="flashinfer")
-        )
-
-        # Capture renorms its own row; min-p renorms the whole batch.
-        for min_p, expected_top_ks in ((0.0, [4]), (0.1, [4, 2])):
-            info = SimpleNamespace(
-                sampling_mask_batch_indices=torch.tensor([0]),
-                sampling_seeds=None,
-                top_ks=torch.tensor([TOP_K_ALL, 2], dtype=torch.int32),
-                top_ps=torch.tensor([0.7, 0.8]),
-                min_ps=torch.tensor([0.0, min_p]),
-                facts=SamplingFacts.from_top_ks(
-                    2, TOP_K_ALL, need_top_p=True, need_min_p=min_p > 0
-                ),
-            )
-            renorm = mock.Mock(side_effect=lambda values, top_ks: values)
-            with (
-                self.subTest(min_p=min_p),
-                mock.patch.multiple(
-                    sampler_module,
-                    create=True,
-                    get_exec=lambda: flashinfer,
-                    top_k_renorm_prob=renorm,
-                    top_p_renorm_prob=lambda values, top_ps: values,
-                    top_k_top_p_sampling_from_probs=lambda v, *a, **kw: v.argmax(-1),
-                    min_p_sampling_from_probs=lambda v, *a, **kw: v.argmax(-1),
-                ),
-            ):
-                sampler._sample_from_probs(
-                    probs.clone(), info, torch.zeros(2, dtype=torch.int64), False
-                )
-                renorm.assert_called_once()
-                self.assertEqual(renorm.call_args.args[1].tolist(), expected_top_ks)
 
 
 if __name__ == "__main__":

@@ -26,6 +26,7 @@ from sglang.srt.sampling.sampling_batch_info import (
     SamplingBatchInfo,
     SamplingFacts,
 )
+from sglang.srt.sampling.sampling_params import TOP_K_ALL
 from sglang.srt.sampling.sampling_pipeline import _adjust_after_watermark
 from sglang.srt.utils import is_hip
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
@@ -91,15 +92,16 @@ class TestSamplingMaskCapture(CustomTestCase):
         batch_size = len(probs)
         if requested_rows is None:
             requested_rows = range(batch_size)
+        top_ks = [top_k] * batch_size if isinstance(top_k, int) else top_k
         sampling_info = SimpleNamespace(
             sampling_seeds=None,
-            facts=SamplingFacts(
-                need_top_k=True,
+            facts=SamplingFacts.from_top_ks(
+                min(top_ks),
+                max(top_ks),
                 need_top_p=top_p < 1.0,
                 need_min_p=min_p > 0.0,
-                max_top_k=top_k,
             ),
-            top_ks=torch.full((batch_size,), top_k, dtype=torch.int32, device="cuda"),
+            top_ks=torch.tensor(top_ks, dtype=torch.int32, device="cuda"),
             top_ps=torch.full((batch_size,), top_p, device="cuda"),
             min_ps=torch.full((batch_size,), min_p, device="cuda"),
             sampling_mask_batch_indices=torch.tensor(requested_rows, device="cuda"),
@@ -194,6 +196,32 @@ class TestSamplingMaskCapture(CustomTestCase):
                 torch.testing.assert_close(
                     output.support_logprobs[0, :4], expected_probs.log()
                 )
+
+    def test_unset_top_k_row_keeps_its_nucleus_beside_a_finite_k_row(self):
+        """A finite-k peer sends every row, TOP_K_ALL included, to top-k renorm."""
+        # A production-sized vocabulary selects FlashInfer's multi-CTA kernel.
+        probs = torch.zeros((2, 128 * 1024), device="cuda")
+        probs[:, :4] = torch.tensor([0.4, 0.3, 0.2, 0.1], device="cuda")
+        backends = ("pytorch",) if is_hip() else ("pytorch", "flashinfer")
+        for backend in backends:
+            for min_p in (0.0, 0.1):
+                with self.subTest(backend=backend, min_p=min_p):
+                    sampled, capture = self._sample(
+                        probs.clone(),
+                        backend,
+                        top_k=[TOP_K_ALL, 2],
+                        top_p=0.85,
+                        min_p=min_p,
+                    )
+                    output = self.sampler._build_sampling_mask_output(
+                        sampled, capture, support_capture_indices=None
+                    )
+                    self.assertEqual(
+                        output.statuses.tolist(), [SamplingMaskStatus.OK] * 2
+                    )
+                    self.assertEqual(output.lengths.tolist(), [3, 2])
+                    self.assertEqual(set(output.token_ids[0, :3].tolist()), {0, 1, 2})
+                    self.assertEqual(set(output.token_ids[1, :2].tolist()), {0, 1})
 
     def test_hard_exclusion_replay_in_mixed_batch(self):
         backends = ["pytorch"] if is_hip() else ["pytorch", "flashinfer"]
