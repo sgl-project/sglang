@@ -1647,7 +1647,8 @@ class ZImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             and len(blocks) > 1
             and not torch.compiler.is_compiling()
             and all(
-                getattr(block, "modulation", False)
+                isinstance(block, ZImageTransformerBlock)
+                and getattr(block, "modulation", False)
                 and getattr(block, "enable_zimage_native_norm_fusion", False)
                 and not block._forward_pre_hooks
                 and not block._forward_hooks
@@ -1945,23 +1946,35 @@ class ZImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         pending_nr = None
         last_nr = len(self.noise_refiner) - 1
         for layer_id, layer in enumerate(self.noise_refiner):
-            defer_here = defer_nr and layer_id < last_nr
-            out_nr = layer(
-                x,
-                x_freqs_cis,
-                adaln_input,
-                rope_cos_sin_cache=x_rope_cos_sin_cache,
-                rope_positions=x_rope_positions,
-                attn_mask=x_attn_mask,
-                attn_mask_meta=x_attn_mask_meta,
-                rope_freqs_complex=x_rope_freqs_complex,
-                pending_ffn=pending_nr,
-                defer_ffn_residual=defer_here,
-            )
-            if defer_here:
-                x, pending_nr = out_nr
+            if defer_nr:
+                defer_here = layer_id < last_nr
+                out_nr = layer(
+                    x,
+                    x_freqs_cis,
+                    adaln_input,
+                    rope_cos_sin_cache=x_rope_cos_sin_cache,
+                    rope_positions=x_rope_positions,
+                    attn_mask=x_attn_mask,
+                    attn_mask_meta=x_attn_mask_meta,
+                    rope_freqs_complex=x_rope_freqs_complex,
+                    pending_ffn=pending_nr,
+                    defer_ffn_residual=defer_here,
+                )
+                if defer_here:
+                    x, pending_nr = out_nr
+                else:
+                    x, pending_nr = out_nr, None
             else:
-                x, pending_nr = out_nr, None
+                x = layer(
+                    x,
+                    x_freqs_cis,
+                    adaln_input,
+                    rope_cos_sin_cache=x_rope_cos_sin_cache,
+                    rope_positions=x_rope_positions,
+                    attn_mask=x_attn_mask,
+                    attn_mask_meta=x_attn_mask_meta,
+                    rope_freqs_complex=x_rope_freqs_complex,
+                )
 
         if joint_sp:
             x = gather_seq(x, x_length)
@@ -2060,24 +2073,37 @@ class ZImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         pending_layer = None
         last_layer = len(self.layers) - 1
         for layer_id, layer in enumerate(self.layers):
-            defer_here = defer_layers and layer_id < last_layer
-            out_layer = layer(
-                unified,
-                unified_freqs_cis,
-                adaln_input,
-                rope_cos_sin_cache=unified_rope_cos_sin_cache,
-                rope_positions=unified_rope_positions,
-                attn_mask=unified_attn_mask,
-                attn_mask_meta=unified_attn_mask_meta,
-                num_replicated_suffix=num_replicated_suffix,
-                rope_freqs_complex=unified_rope_freqs_complex,
-                pending_ffn=pending_layer,
-                defer_ffn_residual=defer_here,
-            )
-            if defer_here:
-                unified, pending_layer = out_layer
+            if defer_layers:
+                defer_here = layer_id < last_layer
+                out_layer = layer(
+                    unified,
+                    unified_freqs_cis,
+                    adaln_input,
+                    rope_cos_sin_cache=unified_rope_cos_sin_cache,
+                    rope_positions=unified_rope_positions,
+                    attn_mask=unified_attn_mask,
+                    attn_mask_meta=unified_attn_mask_meta,
+                    num_replicated_suffix=num_replicated_suffix,
+                    rope_freqs_complex=unified_rope_freqs_complex,
+                    pending_ffn=pending_layer,
+                    defer_ffn_residual=defer_here,
+                )
+                if defer_here:
+                    unified, pending_layer = out_layer
+                else:
+                    unified, pending_layer = out_layer, None
             else:
-                unified, pending_layer = out_layer, None
+                unified = layer(
+                    unified,
+                    unified_freqs_cis,
+                    adaln_input,
+                    rope_cos_sin_cache=unified_rope_cos_sin_cache,
+                    rope_positions=unified_rope_positions,
+                    attn_mask=unified_attn_mask,
+                    attn_mask_meta=unified_attn_mask_meta,
+                    num_replicated_suffix=num_replicated_suffix,
+                    rope_freqs_complex=unified_rope_freqs_complex,
+                )
 
         if shard_unified:
             unified = self._take_image_shard(
