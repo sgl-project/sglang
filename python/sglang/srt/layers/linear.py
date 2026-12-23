@@ -1204,6 +1204,17 @@ class QKVParallelLinear(ColumnParallelLinear):
         }
         return shard_size_mapping.get(loaded_shard_id)
 
+    @staticmethod
+    def _load_presharded_qkv(param: Parameter, loaded_weight: torch.Tensor):
+        # A fused, pre-sharded checkpoint already contains the local Q, K
+        # and V rows, including any replicated KV heads.
+        if param.shape != loaded_weight.shape:
+            raise ValueError(
+                f"Expected pre-sharded QKV shape {tuple(param.shape)}, "
+                f"got {tuple(loaded_weight.shape)}"
+            )
+        param.data.copy_(loaded_weight)
+
     def _load_fused_module_from_checkpoint(
         self, param: BasevLLMParameter, loaded_weight: torch.Tensor
     ):
@@ -1243,10 +1254,9 @@ class QKVParallelLinear(ColumnParallelLinear):
                     shard_size=shard_size, shard_offset=shard_offset
                 )
 
-            if not self.use_presharded_weights:
-                loaded_weight_shard = loaded_weight.narrow(
-                    param.output_dim, shard_offset, shard_size
-                )
+            loaded_weight_shard = loaded_weight.narrow(
+                param.output_dim, shard_offset, shard_size
+            )
             self.weight_loader_v2(param, loaded_weight_shard, shard_id)
 
     def _load_qkv_block_scale(
@@ -1304,6 +1314,9 @@ class QKVParallelLinear(ColumnParallelLinear):
                 return
             elif type(param) in (RowvLLMParameter, BasevLLMParameter):
                 param.load_qkv_weight(loaded_weight=loaded_weight)
+                return
+            elif self.use_presharded_weights:
+                self._load_presharded_qkv(param, loaded_weight)
                 return
             elif isinstance(param, BlockQuantScaleParameter):
                 self._load_qkv_block_scale(param, loaded_weight)
@@ -1389,6 +1402,9 @@ class QKVParallelLinear(ColumnParallelLinear):
                 assert param_data.shape == loaded_weight.shape
                 param_data.copy_(loaded_weight)
                 return
+            if self.use_presharded_weights:
+                self._load_presharded_qkv(param, loaded_weight)
+                return
             shard_offsets = [
                 # (shard_id, shard_offset, shard_size)
                 ("q", 0, self.total_num_heads * self.head_size),
@@ -1448,10 +1464,9 @@ class QKVParallelLinear(ColumnParallelLinear):
                         param, orig_qkv_offsets, shard_id
                     )
 
-                if not self.use_presharded_weights:
-                    loaded_weight_shard = loaded_weight.narrow(
-                        output_dim, shard_offset, shard_size
-                    )
+                loaded_weight_shard = loaded_weight.narrow(
+                    output_dim, shard_offset, shard_size
+                )
                 self.weight_loader(param, loaded_weight_shard, shard_id)
             return
 

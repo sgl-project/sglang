@@ -828,10 +828,14 @@ class Grok1ForCausalLM(nn.Module):
             if "rotary_emb.inv_freq" in name:
                 continue
 
+            # A fused qkv_proj already has its destination name. Matching
+            # v_proj as a substring would turn it into qkqkv_proj.
+            parts = name.split(".")
             for param_name, weight_name, shard_id in stacked_params_mapping:
-                if weight_name not in name:
+                if weight_name not in parts:
                     continue
-                name = name.replace(weight_name, param_name)
+                parts[parts.index(weight_name)] = param_name
+                name = ".".join(parts)
                 # Skip loading extra bias for GPTQ models.
                 if name.endswith(".bias") and name not in params_dict:
                     continue

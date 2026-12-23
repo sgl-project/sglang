@@ -93,6 +93,20 @@ class TestLinearParallelGroups(CustomTestCase):
                         qkv.weight.weight_loader(qkv.weight, weight + 1, name)
                 torch.testing.assert_close(qkv.weight, expected + 1)
 
+    def test_grok_fused_qkv_name_reaches_presharded_loader(self):
+        from sglang.srt.models.grok import Grok1ForCausalLM
+
+        layer = QKVParallelLinear(8, 2, 8, 2, bias=False, load_presharded_attn=True)
+        key = "model.layers.0.self_attn.qkv_proj.weight"
+        model = SimpleNamespace(
+            config=SimpleNamespace(num_local_experts=0),
+            loaded_param_names=set(),
+            named_parameters=lambda: [(key, layer.weight)],
+        )
+        hits = Grok1ForCausalLM.load_weights(model, [(key, self.weight)])
+        self.assertEqual(hits, {key})
+        torch.testing.assert_close(layer.weight, self.weight)
+
     def test_model_qkv_reload_keeps_attention_shards_and_replicated_kv(self):
         from sglang.srt.models.qwen2_moe import Qwen2MoeAttention
 
