@@ -75,11 +75,15 @@ class SWAKVPool(BaseSWAKVPool):
         full_kv_pool_kwargs: Optional[dict] = None,
         swa_kv_pool_kwargs: Optional[dict] = None,
         enable_memory_saver: bool = False,
+        swa_dtype: Optional[torch.dtype] = None,
         **kwargs,
     ):
         self.size = size
         self.size_swa = size_swa
+        # ``dtype`` is the full-attention sub-pool's; ``swa_dtype`` overrides it
+        # for the sliding-window sub-pool (--kv-cache-dtype-skip-layers).
         self.dtype = dtype
+        self.swa_dtype = swa_dtype if swa_dtype is not None else dtype
         self.head_num = head_num
         self.head_dim = head_dim
         self.device = device
@@ -136,7 +140,7 @@ class SWAKVPool(BaseSWAKVPool):
         )
         self.swa_kv_pool = swa_kv_pool_class(
             size=size_swa,
-            dtype=dtype,
+            dtype=swa_dtype if swa_dtype is not None else dtype,
             layer_num=self.swa_layer_nums,
             **swa_kv_pool_kwargs,
         )
@@ -182,6 +186,10 @@ class SWAKVPool(BaseSWAKVPool):
             self.full_kv_pool.post_capture_backed_bytes
             + self.swa_kv_pool.post_capture_backed_bytes
         )
+
+    def ensure_backed_tokens(self, num_tokens: int) -> None:
+        self.full_kv_pool.ensure_backed_tokens(num_tokens)
+        self.swa_kv_pool.ensure_backed_tokens(num_tokens)
 
     def finalize_backing(self, config) -> None:
         """Back both sub-pools to their post-capture final sizes and record them."""
@@ -293,10 +301,6 @@ class SWAKVPool(BaseSWAKVPool):
         else:
             return self.full_kv_pool.get_kv_scale_buffer(layer_id_pool)
 
-    def get_raw_kv_buffer(self, layer_id: int):
-        kv = self.layer_router.read(layer_id)
-        return kv.view.get_raw_kv_buffer(kv.view_layer_id)
-
     def translate_loc_from_full_to_swa(self, kv_indices: torch.Tensor) -> torch.Tensor:
         assert self.full_to_swa_index_mapping is not None
         # -1 in kv_indices maps to -1 via the sentinel appended to the mapping.
@@ -315,8 +319,8 @@ class SWAKVPool(BaseSWAKVPool):
         loc_info,
         cache_k: torch.Tensor,
         cache_v: torch.Tensor,
-        k_scale: float = 1.0,
-        v_scale: float = 1.0,
+        k_scale: Optional[float] = None,
+        v_scale: Optional[float] = None,
     ):
         # loc_info bundles the full loc and the pre-translated window locs.
         loc, window_locs, _ = unwrap_write_loc(loc_info)
