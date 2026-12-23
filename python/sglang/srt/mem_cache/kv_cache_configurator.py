@@ -4744,7 +4744,7 @@ def calculate_mla_kv_cache_dim(
     from sglang.srt.layers.attention.dsa_backend import uses_raw_fp8_dsa_kv_layout
 
     disaggregation_mode = get_disagg().disaggregation_mode
-    if disaggregation_mode == "decode" and is_decode_only(get_disagg()):
+    if is_decode_only(get_disagg()):
         uses_raw_fp8_kv_layout = uses_raw_fp8_dsa_kv_layout(
             get_exec().kernel.dsa_decode_backend
         )

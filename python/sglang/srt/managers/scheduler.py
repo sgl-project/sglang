@@ -83,6 +83,7 @@ except ImportError:
     initialize_mamba_selective_state_update_backend = None
 import traceback
 
+from sglang.srt.arg_groups.model_override_base import is_decode_only
 from sglang.srt.beam_search.batch_tail import is_beam_only_batch
 from sglang.srt.beam_search.coordinator import BeamCoordinator
 from sglang.srt.configs.hybrid_arch import tracks_exact_state_depth
@@ -2301,10 +2302,7 @@ class Scheduler(
         chunk = self.chunked_prefill_size
         if align is None or chunk is None or chunk >= align:
             return
-        if (
-            self.disaggregation_mode == DisaggregationMode.DECODE
-            and not get_disagg().disaggregation_decode_enable_local_prefill
-        ):
+        if is_decode_only(get_disagg()):
             # A decode server without local prefill never prefills a prompt.
             return
         attn_dp_size = get_parallel().attn_dp_size
@@ -6408,7 +6406,6 @@ class Scheduler(
         if (
             not result_processed
             and self.inflight_steps
-            and self.disaggregation_mode == DisaggregationMode.DECODE
             and self.disagg_decode_prebuilt_queue is not None
         ):
             # A decode server that prefills locally reaches here through the
