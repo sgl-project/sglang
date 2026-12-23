@@ -1403,32 +1403,49 @@ class DFlashWorkerV2(BaseSpecWorker):
                         available_mem,
                     )
             if capture_decode_cuda_graph:
-                # Must run before capture so the draft graph folds it in.
+                # Must run before capture so the draft graph folds the head in.
+                # Recapture re-enters this path: replace the previous hooks so no
+                # stale sampler keeps capturing.
+                tail_hooks = self.draft_model_runner.capture_tail_hooks
+                head_hooks = self.draft_model_runner.capture_head_hooks
+                previous_tail = getattr(self, "_draft_sampler_hook", None)
+                previous_head = getattr(self, "_draft_sampler_head_hook", None)
+                if previous_tail is not None and previous_tail in tail_hooks:
+                    tail_hooks.remove(previous_tail)
+                if previous_head is not None and previous_head in head_hooks:
+                    head_hooks.remove(previous_head)
                 self._draft_sampler = self._maybe_build_draft_sampler()
+                self._draft_sampler_hook = None
+                self._draft_sampler_head_hook = None
                 if self._draft_sampler is not None:
-                    self.draft_model_runner.capture_tail_hooks.append(
-                        self._draft_sampler.capture_hook
-                        if self.corrector is not None
-                        else make_draft_sampler_capture_hook(self._draft_sampler)
-                    )
                     if self.corrector is not None:
-                        self.draft_model_runner.capture_head_hooks.append(
+                        self._draft_sampler_hook = self._draft_sampler.capture_hook
+                        self._draft_sampler_head_hook = (
                             self._draft_sampler.capture_head_hook
                         )
+                    else:
+                        self._draft_sampler_hook = make_draft_sampler_capture_hook(
+                            self._draft_sampler
+                        )
+                    tail_hooks.append(self._draft_sampler_hook)
+                    if self._draft_sampler_head_hook is not None:
+                        head_hooks.append(self._draft_sampler_head_hook)
                 elif getattr(
                     self.draft_model, "requires_draft_sampler_for_graph", False
                 ):
                     # DSpine publishes refinement tensors during forward. A replay
                     # cannot refresh that Python state for an out-of-graph sampler.
                     capture_decode_cuda_graph = False
-            if capture_decode_cuda_graph:
-                runtime = self._megakernel_dflash_runtime
-                if runtime is not None and runtime.draft_graph_tail_hook is not None:
-                    self.draft_model_runner.capture_tail_hooks.append(
-                        runtime.draft_graph_tail_hook
-                    )
-                if is_cuda() and envs.SGLANG_OPT_DFLASH_DRAFT_L2_PREFETCH.get():
-                    self._install_draft_l2_prefetch()
+                if capture_decode_cuda_graph:
+                    runtime = self._megakernel_dflash_runtime
+                    if (
+                        runtime is not None
+                        and runtime.draft_graph_tail_hook is not None
+                        and runtime.draft_graph_tail_hook not in tail_hooks
+                    ):
+                        tail_hooks.append(runtime.draft_graph_tail_hook)
+                    if is_cuda() and envs.SGLANG_OPT_DFLASH_DRAFT_L2_PREFETCH.get():
+                        self._install_draft_l2_prefetch()
             self._draft_worker.init_cuda_graphs(
                 capture_decode_cuda_graph=capture_decode_cuda_graph
             )
