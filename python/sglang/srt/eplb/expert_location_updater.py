@@ -582,11 +582,20 @@ def update_expert_weights_single_layer(
         if len(p2p_ops) == 0:
             return
 
-        # Submit P2P ops in batches to prevent NCCL/RCCL GPU-side accumulation
-        # hangs on large rebalances. All ranks use the same expert_id ranges
-        # (based on num_physical_experts) so matching send/recv pairs land in
-        # the same batch. Set batch_chunk_size >= num_physical_experts to disable.
+        # Submit P2P ops in batches to prevent NCCL/RCCL/HCCL device-side
+        # accumulation hangs on large rebalances. All ranks use the same
+        # expert_id ranges (based on num_physical_experts) so matching
+        # send/recv pairs land in the same batch. Set batch_chunk_size >=
+        # num_physical_experts to disable.
+        # On Ascend NPU (HCCL), coalescing multiple experts with large
+        # tensors into one batch_isend_irecv can deadlock across multi-node
+        # EP groups due to cyclic peer dependencies; defaulting to
+        # chunk_size=1 restricts each batch to a cycle-free 1-to-N bipartite
+        # exchange per logical expert, and synchronizing after each chunk
+        # prevents HCCL async queue accumulation across deep MoE models.
         batch_chunk_size = envs.SGLANG_EPLB_P2P_BATCH_CHUNK_SIZE.get()
+        if _is_npu and not envs.SGLANG_EPLB_P2P_BATCH_CHUNK_SIZE.is_set():
+            batch_chunk_size = 1
         ops_by_expert = {eid: ops for eid, ops in sorted_infos}
         for start in range(0, num_physical_experts, batch_chunk_size):
             batch_ops = []
@@ -599,6 +608,8 @@ def update_expert_weights_single_layer(
                 reqs = torch.distributed.batch_isend_irecv(batch_ops)
                 for req in reqs:
                     req.wait()
+                if _is_npu:
+                    torch.npu.synchronize()
 
     def _execute_buffer2weight_copies(buffer2weight_copy_infos):
         for (
