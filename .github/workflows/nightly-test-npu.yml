@@ -684,9 +684,8 @@ jobs:
             "${{ needs.nightly-perf-test-4-npu-a3.result }}" \
             "${{ needs.nightly-perf-test-16-npu-a3.result }}" \
             "${{ needs.nightly-acc-test-2-npu-a3.result }}" \
-            "${{ needs.nightly-acc-test-16-npu-a3.result }}"; do
-            # TEMP: A5 power maintenance - line below disabled; when restoring, move '; do' back onto the a5 line
-            # "${{ needs.nightly-acc-test-4-npu-a5.result }}"; do
+            "${{ needs.nightly-acc-test-16-npu-a3.result }}" \
+            "${{ needs.nightly-acc-test-4-npu-a5.result }}"; do
             if [ "${r}" != "success" ] && [ "${r}" != "skipped" ]; then
               single_result="failure"
             fi
@@ -716,9 +715,8 @@ jobs:
             "nightly-perf-test-4-npu-a3:${{ needs.nightly-perf-test-4-npu-a3.result }}" \
             "nightly-perf-test-16-npu-a3:${{ needs.nightly-perf-test-16-npu-a3.result }}" \
             "nightly-acc-test-2-npu-a3:${{ needs.nightly-acc-test-2-npu-a3.result }}" \
-            "nightly-acc-test-16-npu-a3:${{ needs.nightly-acc-test-16-npu-a3.result }}"; do
-            # TEMP: A5 power maintenance - line below disabled; when restoring, move '; do' back onto the a5 line
-            # "nightly-acc-test-4-npu-a5:${{ needs.nightly-acc-test-4-npu-a5.result }}"; do
+            "nightly-acc-test-16-npu-a3:${{ needs.nightly-acc-test-16-npu-a3.result }}" \
+            "nightly-acc-test-4-npu-a5:${{ needs.nightly-acc-test-4-npu-a5.result }}"; do
             suite="${entry%%:*}"
             r="${entry##*:}"
             echo "| ${suite} | $(group_icon ${r}) ${r} |" >> $GITHUB_STEP_SUMMARY
