@@ -370,6 +370,7 @@ class TestPPUShellScripts(unittest.TestCase):
             "group: ppu-ci-runners",
             "labels: ppu-linux-cluster",
             "log_dir: ${{ steps.runtime.outputs.log_dir }}",
+            "subpath: sglang/logs/sglang",
             "PPU_CI_ARTIFACT_DIR=$(mktemp -d)",
             "board: [ZW-M890P, OAM-810E]",
             "namespace: ppu-sglang",
@@ -383,10 +384,15 @@ class TestPPUShellScripts(unittest.TestCase):
             r"uses:\s+t-head/ci-infra/cluster-run@[0-9a-f]{40}\b",
         )
         self.assertRegex(
+            workflow,
+            r"uses:\s+t-head/ci-infra/archive-logs@[0-9a-f]{40}\b",
+        )
+        self.assertRegex(
             workflow, r"ghcr.io/actions/actions-runner@sha256:[0-9a-f]{64}\b"
         )
         self.assertNotIn("PPU_CI_JIT_CACHE_CONTAINER_DIR", workflow)
         self.assertNotIn("/wl_nas/", workflow)
+        self.assertNotIn("PPU_CI_PRIVATE_RESULTS_ROOT", workflow)
 
     def test_platform_regex(self):
         source = Path(__file__).with_name("build_and_test.sh").read_text()

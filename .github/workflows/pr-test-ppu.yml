@@ -342,6 +342,13 @@ jobs:
             export PPU_CI_ARTIFACT_DIR PPU_CI_WHEEL_DIR="$SOURCE_DIR/ppu-wheels"
             exec bash "$SOURCE_DIR/scripts/ci/ppu/build_and_test.sh" test
 
+      - name: Archive private cluster logs
+        if: always() && steps.runtime.outputs.log_dir != ''
+        uses: t-head/ci-infra/archive-logs@ba98a604774ac1d5c5bcbf69fcb5694fd91f3d51 # main
+        with:
+          log_dir: ${{ steps.runtime.outputs.log_dir }}
+          subpath: sglang/logs/sglang
+
       - name: Collect public test summary
         if: always() && steps.runtime.outputs.log_dir != ''
         env:
