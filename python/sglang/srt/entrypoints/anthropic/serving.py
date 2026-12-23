@@ -1107,15 +1107,23 @@ class AnthropicServing:
     def _convert_to_chat_completion_request(
         self, anthropic_request: AnthropicMessagesRequest
     ) -> ChatCompletionRequest:
+        # Guarded lookups: minimal test stubs (e.g. _FakeNonStreamingErrorOpenAI) omit
+        # optional reasoning/tool-loading hooks when unused by the request.
         return convert_to_chat_completion_request(
             anthropic_request,
             merge_inline_system=self._merge_inline_system,
-            wrap_reasoning_history=self.openai_serving_chat.wrap_reasoning_history,
-            supports_native_reasoning_history=(
-                self.openai_serving_chat.supports_native_reasoning_history
+            wrap_reasoning_history=getattr(
+                self.openai_serving_chat, "wrap_reasoning_history", None
             ),
-            apply_reasoning_enabled=self.openai_serving_chat.apply_reasoning_enabled,
-            native_tool_loading=self.openai_serving_chat.native_tool_loading,
+            supports_native_reasoning_history=getattr(
+                self.openai_serving_chat, "supports_native_reasoning_history", None
+            ),
+            apply_reasoning_enabled=getattr(
+                self.openai_serving_chat, "apply_reasoning_enabled", None
+            ),
+            native_tool_loading=getattr(
+                self.openai_serving_chat, "native_tool_loading", False
+            ),
             encoding_adapter=getattr(
                 self.openai_serving_chat, "encoding_adapter", None
             ),

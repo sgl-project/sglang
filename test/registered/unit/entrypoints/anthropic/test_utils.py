@@ -252,7 +252,10 @@ class TestRequestGoldens(unittest.TestCase):
         payload = _REQUEST_CASES["system_blocks_and_inline_system"]
         merged = _convert(payload, merge_inline_system=True)
         self.assertEqual(
-            merged["messages"][0], {"role": "system", "content": "s1\ns2\ninline"}
+            merged["messages"][0], {"role": "system", "content": "s1\ns2"}
+        )
+        self.assertEqual(
+            merged["messages"][1], {"role": "user", "content": "q\n\ninline"}
         )
         self.assertEqual([m["role"] for m in merged["messages"]], ["system", "user"])
 
