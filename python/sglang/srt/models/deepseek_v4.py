@@ -5673,6 +5673,10 @@ class DeepseekV4ForCausalLM(
                 self_attn.indexer.compressor.apply_ape_hotfix()
             self_attn.refresh_attn_sink_cache()
             layer.refresh_mhc_norm_weight_cache()
+        for layer in self.model.layers:
+            engram = getattr(layer, "engram", None)
+            if engram is not None:
+                engram.reset_fused_gate_weight()
         layers = self.model.layers
         for i, layer in enumerate(layers):
             if isinstance(layer, DeepseekV4PlatformDecoderLayer):
@@ -5706,6 +5710,15 @@ class DeepseekV4ForCausalLM(
             _hip.prepare_fused_wo_b(
                 [m.wo_b for m in self.modules() if isinstance(m, MQALayer)]
             )
+
+        if _is_npu:
+            # Resolve the cached gate weights and compile the TileLang gate
+            # kernel before graph capture.
+            for module in self.modules():
+                engram = getattr(module, "engram", None)
+                if engram is not None:
+                    engram.fused_gate_weight()
+                    engram.prewarm_tilelang_gate()
 
     def _prewarm_mhc_kernels(self) -> None:
         """One-shot MHC JIT prewarm at load time, synced across ranks.

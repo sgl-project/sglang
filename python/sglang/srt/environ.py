@@ -1493,6 +1493,9 @@ class Envs:
     # routed front / DeepEP dispatch / routed GEMMs, respectively.
     SGLANG_NPU_FINE_GRAINED_MOE_DUAL_STREAM = EnvBool(False)
     SGLANG_NPU_USE_MLAPO = EnvBool(False)
+    # Allow the Ascend 950 Engram gate/weight path to use the sgl-kernel-npu
+    # TileLang operators. Set to false to force the PyTorch reference fallback.
+    SGLANG_NPU_ENGRAM_TILELANG = EnvBool(True)
     SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT = EnvBool(False)
     SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD = EnvBool(False)
     # Resident KV tokens per request (0 defaults to max query width * model TopK).

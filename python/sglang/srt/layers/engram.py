@@ -2061,6 +2061,8 @@ def engram_gate(
     input_ids: Optional[torch.Tensor] = None,
     image_token_id: Optional[int] = None,
     gate_basis: torch.Tensor | None = None,
+    *,
+    weight_fused: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """x [T, hc_mult, dim]; kv [T, (hc_mult + 1) * dim] holds one key per hc copy
     followed by the shared value. Adds the gated value to every copy, except in rows
@@ -2080,10 +2082,37 @@ def engram_gate(
         return fused_engram_gate(
             x, kv, q_weight, k_weight, eps, clamp_value, input_ids, image_token_id
         )
+    model_ops = _get_model_ops()
+    if model_ops is not None and (
+        gate_op := getattr(model_ops, "try_engram_gate_fwd", None)
+    ):
+        if weight_fused is None:
+            fused_weight_op = getattr(model_ops, "try_engram_fused_weight", None)
+            weight_fused = (
+                None
+                if fused_weight_op is None
+                else fused_weight_op(q_weight, k_weight)
+            )
+            if weight_fused is None:
+                weight_fused = q_weight.float() * k_weight.float()
+        result = gate_op(
+            x,
+            kv,
+            weight_fused,
+            eps,
+            clamp_value,
+            input_ids,
+            image_token_id,
+            gate_basis,
+        )
+        if result is not None:
+            return result
     hc_mult, dim = x.shape[-2:]
     key, value = kv.split([hc_mult * dim, dim], dim=-1)
     key = key.float().unflatten(-1, (hc_mult, dim))
-    weight = q_weight.float() * k_weight.float()
+    weight = None if weight_fused is None else weight_fused.float()
+    if weight is None:
+        weight = q_weight.float() * k_weight.float()
     residual = x.float()
     # When the value projection already uses the rotated basis, only the
     # gate query needs to be expressed in the original key/gate basis.
@@ -2095,7 +2124,6 @@ def engram_gate(
     dot = (h * weight * key).sum(-1) * rstd * dim**-0.5
     # Signed square root before the sigmoid, matching the training kernel.
     magnitude = dot.abs().clamp_min(clamp_value).sqrt()
-    model_ops = _get_model_ops()
     signed_root = (
         torch.copysign(magnitude, dot)
         if model_ops is None
@@ -2148,6 +2176,33 @@ class Engram(nn.Module):
         )
         self.q_weight = nn.Parameter(torch.ones(hc_mult, dim), requires_grad=False)
         self.k_weight = nn.Parameter(torch.ones(hc_mult, dim), requires_grad=False)
+        self._weight_fused: Optional[torch.Tensor] = None
+
+    def reset_fused_gate_weight(self) -> None:
+        """Drop the cached FP32 gate-weight product after a weight update."""
+        self._weight_fused = None
+
+    def fused_gate_weight(self) -> torch.Tensor:
+        """Return the cached FP32 ``q_weight * k_weight`` product."""
+        q_weight, k_weight = self.q_weight.data, self.k_weight.data
+        if self._weight_fused is not None and (
+            self._weight_fused.shape != q_weight.shape
+            or self._weight_fused.dtype != torch.float32
+            or self._weight_fused.device != q_weight.device
+        ):
+            self._weight_fused = None
+        if self._weight_fused is None:
+            model_ops = _get_model_ops()
+            op = (
+                None
+                if model_ops is None
+                else getattr(model_ops, "try_engram_fused_weight", None)
+            )
+            if op is not None:
+                self._weight_fused = op(q_weight, k_weight)
+            if self._weight_fused is None:
+                self._weight_fused = q_weight.float() * k_weight.float()
+        return self._weight_fused
 
     def forward(
         self,
@@ -2199,6 +2254,7 @@ class Engram(nn.Module):
         gate_basis: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         image_ids = input_ids if self.image_token_id is not None else None
+        weight_fused = self.fused_gate_weight() if x.device.type == "npu" else None
         return engram_gate(
             x,
             kv,
@@ -2209,6 +2265,40 @@ class Engram(nn.Module):
             image_ids,
             self.image_token_id,
             gate_basis,
+            weight_fused=weight_fused,
+        )
+
+    def prewarm_tilelang_gate(self) -> None:
+        """Compile the arch35 Engram gate kernel before graph capture."""
+        model_ops = _get_model_ops()
+        prewarm = (
+            None
+            if model_ops is None
+            else getattr(model_ops, "try_engram_gate_fwd", None)
+        )
+        if prewarm is None:
+            return
+        device = self.q_weight.device
+        if device.type != "npu":
+            return
+        dim = self.q_weight.shape[-1]
+        hidden = torch.zeros(
+            (1, 4, dim), dtype=torch.bfloat16, device=device
+        )
+        kv = torch.zeros((1, 5 * dim), dtype=torch.bfloat16, device=device)
+        if self.image_token_id is not None:
+            input_ids = torch.zeros(1, dtype=torch.int32, device=device)
+        else:
+            input_ids = None
+        prewarm(
+            hidden,
+            kv,
+            self.fused_gate_weight(),
+            self.eps,
+            self.clamp_value,
+            input_ids,
+            self.image_token_id,
+            None,
         )
 
     def embed_rows(
