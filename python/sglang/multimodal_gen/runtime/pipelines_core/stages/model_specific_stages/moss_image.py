@@ -73,13 +73,6 @@ class MOSSImageDenoisingStage(DenoisingStage):
     def _has_extra_slg(params: MOSSImageSamplingParams) -> bool:
         return bool(params.slg_layers) and params.slg_scale > 0.0
 
-    @classmethod
-    def _has_dynamic_guidance(cls, params: MOSSImageSamplingParams) -> bool:
-        return cls._has_extra_slg(params) or (
-            bool(resolve_uncond_skip_layers(params))
-            and (params.slg_start != 0.0 or params.slg_stop != 1.0)
-        )
-
     @staticmethod
     def _with_uncond_skip_layers(
         cfg_policy: CFGPolicy, skip_layers: tuple[int, ...]
@@ -171,6 +164,13 @@ class MOSSImageDenoisingStage(DenoisingStage):
             2 * rows * (8 * model.config.dim + 4 * model.config.ffn_dim)
         )
 
+    @staticmethod
+    def _cfg_branch_topology(cfg_policy) -> tuple[tuple[int, ...], ...]:
+        return tuple(
+            tuple(branch.kwargs.get("skip_layers", ()))
+            for branch in cfg_policy.branches
+        )
+
     def _predict_noise_with_cfg(
         self,
         current_model,
@@ -224,10 +224,6 @@ class MOSSImageDenoisingStage(DenoisingStage):
                 config,
             )
         cfg_policy = self._with_uncond_skip_layers(cfg_policy, uncond_layers)
-        # A cached CFG delta represents the old branch topology. Keep the
-        # reference's actual forwards when guidance changes within a request.
-        if self._has_dynamic_guidance(params):
-            cfg_gate_state = None
         if not (active and self._has_extra_slg(params)):
             return super()._predict_noise_with_cfg(
                 current_model=current_model,
@@ -246,6 +242,15 @@ class MOSSImageDenoisingStage(DenoisingStage):
             )
 
         config = server_args.pipeline_config
+        if (
+            cfg_gate_state is not None
+            and cfg_gate_state.get("active", False)
+            and cfg_gate_state["delta"] is not None
+        ):
+            # The three-branch SLG path does not consume or update the generic
+            # two-branch delta. Force a fresh negative branch when returning.
+            cfg_gate_state["delta"] = None
+            cfg_gate_state["invalidations"] += 1
 
         def predict(branch):
             branch.configure_batch(batch)
