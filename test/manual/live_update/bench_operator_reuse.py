@@ -80,7 +80,7 @@ def replay_us(graph):
     return events[0].elapsed_time(events[1]) * 10
 
 
-def run(fn, candidate, cycles, tolerance=None):
+def run(fn, candidate, cycles, tolerance=None, *, capture_repeats=1):
     op = Operator.from_function(fn)
     registry = get_registry()
     step = GraphStep()
@@ -99,7 +99,7 @@ def run(fn, candidate, cycles, tolerance=None):
         x = torch.randn(rows, 1024, dtype=torch.float16, device="cuda")
         args = (x, torch.randn_like(x[0])) if fn is rms else (x,)
         fn(*args)
-        for enabled in (False, True, True, False):
+        for enabled in (False, True, True, False) * capture_repeats:
             control = torch.cuda.CUDAGraph()
             started = time.perf_counter()
             with (
@@ -155,6 +155,8 @@ def run(fn, candidate, cycles, tolerance=None):
     for g, _, _ in captures:
         g.reset()
     registry.entries()
+    off_ms = statistics.median(capture_costs[False])
+    on_ms = statistics.median(capture_costs[True])
     print(
         "VERIFIED",
         fn.__name__,
@@ -167,13 +169,14 @@ def run(fn, candidate, cycles, tolerance=None):
         statistics.median(prepares),
         "median_apply_ms",
         statistics.median(applies),
+        "captures_per_arm",
+        len(capture_costs[True]),
+        "capture_off_us",
+        1000 * off_ms,
+        "capture_on_us",
+        1000 * on_ms,
         "capture_delta_pct",
-        100
-        * (
-            statistics.median(capture_costs[True])
-            / statistics.median(capture_costs[False])
-            - 1
-        ),
+        100 * (on_ms / off_ms - 1),
         "replay_delta_pct",
         100 * (statistics.median(patched) / statistics.median(forced) - 1),
         "original_us",
@@ -191,9 +194,18 @@ def run(fn, candidate, cycles, tolerance=None):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--cycles", type=int, default=1)
+    parser.add_argument(
+        "--capture-repeats",
+        type=int,
+        default=1,
+        help="Repeat the off/on/on/off sequence per shape without changing update cycles",
+    )
     options = parser.parse_args()
-    run(negative, triton_neg, options.cycles)
-    run(fused, triton_abs, 1)
-    run(triton_input, torch_neg, 1)
+    repeats = options.capture_repeats
+    if repeats < 1 or options.cycles < 1:
+        parser.error("cycles and capture repeats must be positive")
+    run(negative, triton_neg, options.cycles, capture_repeats=repeats)
+    run(fused, triton_abs, 1, capture_repeats=repeats)
+    run(triton_input, torch_neg, 1, capture_repeats=repeats)
     # FP16 rounding of the reciprocal norm can differ by a few ulps.
-    run(rms, flash_rms, 1, tolerance=(1e-3, 3e-3))
+    run(rms, flash_rms, 1, tolerance=(1e-3, 3e-3), capture_repeats=repeats)

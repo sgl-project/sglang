@@ -4,7 +4,8 @@ Compare a verified, explicitly recorded stage against full operator recapture
 and a fresh interpreter. This is not a measurement of automatic source support;
 use check_moe_dispatch_service.py for the server decision on these same edits.
 Add --automatic to discover calls and generate canaries from captured metadata.
-Add --stress to repeat private module turnover and ABI changes in one process.
+Add --stress to repeat private module turnover and ABI changes in one process,
+including device cache eviction while the patched graph and undo are live.
 """
 
 import gc
@@ -202,7 +203,24 @@ def fresh(path):
     )
 
 
-def exercise(path, base, automatic):
+def evict_compiled(*generations):
+    """Drop JIT owners, not the autotuner's chosen config for each shape."""
+    seen = set()
+    for bindings in generations:
+        for name, wrapper in bindings.items():
+            jit = wrapper if hasattr(wrapper, "device_caches") else wrapper.fn
+            if id(jit) not in seen:
+                assert jit.device_caches, name
+                jit.device_caches.clear()
+                seen.add(id(jit))
+
+
+def signature(nodes):
+    """Fresh compilation may change CUfunction addresses, not the launch ABI."""
+    return [(name, launch, driver.param_layout(func)) for name, func, launch in nodes]
+
+
+def exercise(path, base, automatic, *, evict=False):
     case = path.stem
     inputs = buffers()
     old = base.moe_sum_reduce_triton
@@ -214,6 +232,9 @@ def exercise(path, base, automatic):
     before = launches(live, recorded=True)
     original = "preloaded" if case in CONTROLS else "baseline"
     check_dispatch(original, before, choices(base, original))
+    if evict:
+        # Commit rebinds the live module's symbols to staged definitions.
+        original_bindings = {name: getattr(base, name) for name, _, _ in before}
     baseline = replay(live, inputs)
     step = GraphStep()
     if automatic:
@@ -264,6 +285,15 @@ def exercise(path, base, automatic):
         assert receipt.graphs == receipt.nodes == len(SHAPES)
         changed = sum(a != b for a, b in zip(before, after, strict=True))
         assert changed > 0
+        if evict:
+            # Only capture and transaction owners should keep both generations
+            # alive. Check the patched graph and undo before any recompilation.
+            expected_launches = signature(after)
+            evict_compiled(
+                original_bindings, {name: getattr(module, name) for name, _, _ in after}
+            )
+            gc.collect()
+            assert launches(live, recorded=True) == after
         patched = replay(live, inputs)
     finally:
         _, undo_ms = timed(transaction.rollback if automatic else step.undo)
@@ -274,11 +304,15 @@ def exercise(path, base, automatic):
     for graph in live:
         graph.reset()
     get_registry().entries()
-    # Force a second capture with independent tensors and the same warm cache.
+    # Rewarm after eviction before capturing with independent tensors.
     ref_inputs = buffers()
     _, rewarm_ms = timed(lambda: warm(new, ref_inputs))
     forced, recapture_ms = timed(lambda: capture(new, ref_inputs))
-    assert launches(forced, recorded=False) == after
+    forced_nodes = launches(forced, recorded=False)
+    if evict:
+        assert signature(forced_nodes) == expected_launches
+    else:
+        assert forced_nodes == after
     reference = json.loads(path.with_suffix(".json").read_text())
     assert replay(forced, ref_inputs) == patched == reference.pop("digest") == baseline
     assert choices(module, case) == tuned
@@ -288,6 +322,7 @@ def exercise(path, base, automatic):
         receipt.action.value,
         dict(
             shapes=len(SHAPES),
+            evicted=evict,
             changed=changed,
             warps=list(tuned.values()),
             warm_ms=warm_ms,
@@ -337,7 +372,7 @@ def main():
             for _ in range(5):
                 for case in cases:
                     gc.collect()
-                    exercise(Path(tmp) / (case + ".py"), base, True)
+                    exercise(Path(tmp) / (case + ".py"), base, True, evict=True)
 
 
 if __name__ == "__main__":

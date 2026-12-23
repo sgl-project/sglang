@@ -208,7 +208,7 @@ def _stream():
 
 @dataclass(slots=True)
 class OperatorHooks:
-    codes: dict
+    codes: tuple
     keys: dict
     begin: Callable
     finish: Callable
@@ -218,25 +218,41 @@ class OperatorHooks:
 
 def operator_hooks(registry, operators):
     """Callbacks for the capture's existing PY_START/PY_RETURN observer."""
-    selected = {op.fn.__code__: op for op in operators}
-    keys = {op.key: (op.fn, op.fn.__code__, op.output) for op in operators}
-    if len(selected) != len(operators) or len(keys) != len(operators):
-        raise ValueError("ambiguous operator registration")
+    # Code hashing walks bytecode and constants. Keep the original codes alive
+    # in keys and use identity. The serving path normally enrolls one launcher.
+    if len(operators) == 1:
+        (op,) = operators
+        code = op.fn.__code__
+        codes = (code,)
+        keys = {op.key: (op.fn, code, op.output)}
+        single = op, code.co_varnames[: code.co_argcount]
+    else:
+        single = None
+        keys, selected = {}, {}
+        for op in operators:
+            code = op.fn.__code__
+            keys[op.key] = (op.fn, code, op.output)
+            selected[id(code)] = op, code.co_varnames[: code.co_argcount]
+        if len(selected) != len(operators) or len(keys) != len(operators):
+            raise ValueError("ambiguous operator registration")
+        codes = tuple(binding[1] for binding in keys.values())
     probe = native.load_boundary()
     boundary = probe.boundary if probe else _boundary
     get_stream = _raw_stream if _device and probe else None
     pending = {}
+    observing = registry.observing_operators
+    recording = registry.recording
 
     def start(code, frame):
-        if not registry.observing_operators():
+        if not observing():
             return
         stream = get_stream(_device()) if get_stream else _stream()
         info = boundary(stream)
         if info is None:
             return
         raw, count, frontier = info
-        op = selected[code]
-        calls = registry.recording(raw).calls
+        op, names = single or selected[id(code)]
+        calls = recording(raw).calls
         try:
             if (
                 code is not op.fn.__code__
@@ -245,14 +261,15 @@ def operator_hooks(registry, operators):
             ):
                 raise GraphUpdateRefused("unbound operator globals or closure")
             local = frame.f_locals
-            if code.co_argcount == 1:
-                value = local[code.co_varnames[0]]
+            if len(names) == 1:
+                value = local[names[0]]
                 args = (value,)
                 frozen = (_snapshot(value),)
             else:
-                args = tuple([local[k] for k in code.co_varnames[: code.co_argcount]])
+                args = tuple(map(local.__getitem__, names))
                 frozen = tuple(map(_snapshot, args))
-            call = OperatorCall(op, frontier, frozen, probe=probe)
+            call = OperatorCall(op, frontier, frozen)
+            call.probe = probe
             calls.append(call)
             pending[id(frame)] = raw, stream, count, args, call
         except (GraphUpdateRefused, ValueError, KeyError) as exc:
@@ -272,9 +289,12 @@ def operator_hooks(registry, operators):
                 or info[0] != raw
             ):
                 raise GraphUpdateRefused("capture or operator layout changed")
-            for index, arg in enumerate(args):
-                if _snapshot(arg) != call.args[index]:
-                    raise GraphUpdateRefused("capture or operator layout changed")
+            if len(args) == 1:
+                unchanged = _snapshot(args[0]) == call.args[0]
+            else:
+                unchanged = tuple(map(_snapshot, args)) == call.args
+            if not unchanged:
+                raise GraphUpdateRefused("capture or operator layout changed")
             count = info[1] - before
             frontier = info[2]
             if (
@@ -294,4 +314,4 @@ def operator_hooks(registry, operators):
         except (GraphUpdateRefused, ValueError) as exc:
             registry.reject_operator(raw, op.key, str(exc) or "unsupported result")
 
-    return OperatorHooks(selected, keys, start, finish, pending.clear, probe)
+    return OperatorHooks(codes, keys, start, finish, pending.clear, probe)

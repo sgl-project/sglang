@@ -66,14 +66,20 @@ def observe_returns(
     owner = threading.get_ident()
     selected = {}
     handlers = {}
-    enrolled = {}
+    begin = operators.begin if operators else None
+    finish = operators.finish if operators else None
+    single = None
 
     def start(code, offset):
         if threading.get_ident() != owner:
             return
-        if id(code) in selected:
-            if id(code) in enrolled:
-                operators.begin(code, sys._getframe(1))
+        if code is single:
+            begin(code, sys._getframe(1))
+            return
+        hit = selected.get(id(code))
+        if hit is not None:
+            if hit[3]:
+                begin(code, sys._getframe(1))
             return
         if not code.co_filename.startswith(_ROOT):
             return
@@ -81,7 +87,7 @@ def observe_returns(
         producer = producers.get(key) if producers else None
         if producer is None and not select(key, code):
             return
-        selected[id(code)] = (code, key, producer)
+        selected[id(code)] = (code, key, producer, False)
         events = mon.events.PY_RETURN
         if calls is not None and producer is None:
             for pos, handler in calls(key, code).items():
@@ -97,9 +103,12 @@ def observe_returns(
     def on_return(code, offset, value):
         if threading.get_ident() != owner:
             return
-        _, key, producer = selected[id(code)]
-        if id(code) in enrolled:
-            operators.finish(sys._getframe(1), value)
+        if code is single:
+            finish(sys._getframe(1), value)
+            return
+        _, key, producer, enrolled = selected[id(code)]
+        if enrolled:
+            finish(sys._getframe(1), value)
             if key is None:
                 return
         if producer is None:
@@ -114,21 +123,28 @@ def observe_returns(
     try:
         dispatch = start
         if operators:
-            for code in operators.codes:
+            codes = operators.codes
+            for code in codes:
                 # A launcher may also be an observed forward. Keep both
                 # callbacks and its local CALL events in that case.
                 if select is not None and code.co_filename.startswith(_ROOT):
                     start(code, 0)
-                if id(code) not in selected:
-                    selected[id(code)] = (code, None, None)
+                hit = selected.get(id(code))
+                if hit is None:
+                    # A non-shared launcher needs no forward or producer
+                    # dispatch. Only take this shortcut after selection.
+                    if len(codes) == 1:
+                        single = code
+                    selected[id(code)] = (code, None, None, True)
                     events = mon.events.PY_RETURN
                     if select is None:
                         events |= mon.events.PY_START
                     mon.set_local_events(tid, code, events)
-                enrolled[id(code)] = code
+                else:
+                    selected[id(code)] = (code, hit[1], hit[2], True)
             if operators.probe and select is not None:
                 dispatch = operators.probe.make_start(
-                    _paths(roots, tuple(producers or ())), tuple(operators.codes), start
+                    _paths(roots, tuple(producers or ())), codes, start
                 )
         mon.register_callback(tid, mon.events.PY_START, dispatch)
         mon.register_callback(tid, mon.events.PY_RETURN, on_return)
@@ -140,7 +156,7 @@ def observe_returns(
         mon.set_events(tid, 0)
         if operators:
             operators.clear()
-        for code, _, _ in selected.values():
+        for code, _, _, _ in selected.values():
             mon.set_local_events(tid, code, 0)
         for event in (mon.events.PY_START, mon.events.PY_RETURN, mon.events.CALL):
             mon.register_callback(tid, event, None)

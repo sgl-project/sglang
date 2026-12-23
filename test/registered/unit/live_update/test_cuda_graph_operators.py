@@ -155,7 +155,7 @@ class TestCaptureBoundaries(CustomTestCase):
             return nullcontext(True)
 
         hooks = operators.OperatorHooks(
-            {torch_region.__code__: None}, {}, Mock(), Mock(), Mock(), None
+            (torch_region.__code__,), {}, Mock(), Mock(), Mock(), None
         )
         with observer.observe_returns(
             None, None, operators=hooks, service=service
@@ -174,6 +174,66 @@ class TestCaptureBoundaries(CustomTestCase):
             None, None, operators=Mock(), service=service
         ) as active:
             self.assertFalse(active)
+
+    def test_registration_uses_identity_not_structural_equality(self):
+        op = Operator("region", torch_region)
+        alias = FunctionType(torch_region.__code__, globals())
+        other = FunctionType(torch_region.__code__.replace(), globals())
+        registry = GraphRegistry()
+        with patch.object(operators.native, "load_boundary", return_value=None):
+            for duplicate in (Operator("other", alias), Operator("region", other)):
+                with self.assertRaisesRegex(ValueError, "ambiguous"):
+                    operators.operator_hooks(registry, (op, duplicate))
+            hooks = operators.operator_hooks(registry, (op, Operator("other", other)))
+            self.assertIs(hooks.codes[0], torch_region.__code__)
+            self.assertIs(hooks.codes[1], other.__code__)
+
+    def test_capture_refreshes_recycled_function_before_preparation(self):
+        registry = GraphRegistry()
+        registry._hook = object()
+        cu = Mock()
+        cu.cuFuncGetName.side_effect = [(0, b"old"), (0, b"new")]
+        cu.cuFuncGetParamInfo.side_effect = [
+            (0, 0, 8),
+            (1,),
+            (0, 0, 4),
+            (0, 4, 4),
+            (1,),
+        ]
+        driver.forget_functions()
+        self.addCleanup(driver.forget_functions)
+        with patch.object(driver, "cu", cu):
+            self.assertEqual(driver.func_name(7), "old")
+            self.assertEqual(driver.param_layout(7), ((0, 8),))
+            with registry.scope("graphs", operators=()):
+                self.assertEqual(driver.func_name(7), "new")
+                self.assertEqual(driver.param_layout(7), ((0, 4), (4, 4)))
+                with registry.scope("decode"):
+                    self.assertEqual(driver.func_name(7), "new")
+                    self.assertEqual(driver.param_layout(7), ((0, 4), (4, 4)))
+
+    def test_reject_metadata_changes_on_return(self):
+        for op in (Operator("single", torch_region), Operator("pair", stage, 1)):
+            reg = GraphRegistry()
+            code = op.fn.__code__
+            frame = SimpleNamespace(f_globals=globals(), f_locals={"x": 1, "out": 2})
+            with (
+                self.subTest(op=op.key),
+                patch.object(operators.native, "load_boundary", return_value=None),
+                patch.object(operators, "_stream", return_value=123),
+                patch.object(
+                    operators, "_boundary", side_effect=[(7, 0, ()), (7, 1, (1,))]
+                ),
+                patch.object(
+                    operators, "_snapshot", side_effect=lambda x: x
+                ) as snapshot,
+            ):
+                hooks = operators.operator_hooks(reg, (op,))
+                hooks.begin(code, frame)
+                snapshot.side_effect = lambda x: x + 1 if x == code.co_argcount else x
+                hooks.finish(frame, None)
+                self.assertIn("layout changed", reg._pending_errors[7][op.key])
+                self.assertIsNone(reg.recording(7).calls[0].last)
 
 
 def torch_region(x):
