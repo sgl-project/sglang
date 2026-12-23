@@ -675,9 +675,6 @@ class Envs:
     # Run the Mistral Large 4 DSpark draft's BF16 projections as block-FP8 copies
     # built at load (SM100 DeepGEMM UE8M0).
     SGLANG_DSPARK_DRAFT_FP8 = EnvBool(True)
-    # Mistral Large 4 DSpark with the draft KV ring: static verify epilogue, fused
-    # accept tail and sampling accept graph.
-    SGLANG_ML4_DSPARK_STATIC_RUNTIME = EnvBool(True)
     # Walk a vanilla rank-256 markov head with the fused int8 kernel in the folded
     # draft graph (sm_90, graph buckets bs <= 64); near-tie draft tokens can differ
     # from the bf16 walk.
@@ -758,7 +755,6 @@ class Envs:
     # ===================================================================
     # Scheduler token budgeting and admission
     # ===================================================================
-    SGLANG_ENABLE_WAITING_PREFIX_REFRESH = EnvBool(True)
     # PD prefill: bootstrap-queued requests each refresh also touches; 0 skips them.
     SGLANG_WAITING_PREFIX_REFRESH_BOOTSTRAP_MAX = EnvInt(512)
     SGLANG_INIT_NEW_TOKEN_RATIO = EnvFloat(0.7)
@@ -1369,9 +1365,6 @@ class Envs:
     SGLANG_ROCM_FUSED_DECODE_MLA = EnvBool(False)
     # Apply RoPE inside the ROCm fused MLA decode kernel instead of before it.
     SGLANG_FUSED_MLA_ENABLE_ROPE_FUSION = EnvBool(True)
-    # Send Qwen3.8's 512-expert softmax router back to aiter `fused_topk`
-    # instead of `topk_gating`.
-    SGLANG_ROCM_DISABLE_AITER_TOPK_GATING = EnvBool(False)
     # Set this to 1 to stop sglang from clearing an inherited
     # ROCPROFILER_REGISTER_LIBRARY.
     SGLANG_ROCM_KEEP_INHERITED_ROCPROFILER_REGISTER = EnvBool(False)
@@ -1438,10 +1431,6 @@ class Envs:
 
     # DSV4 Aiter flags
     SGLANG_OPT_USE_AITER_SILU_MUL = EnvBool(False)
-    # Unified KV wired the fused qk-norm-rope kernel to decode only, so MTP
-    # target-verify kept running the norm+RoPE as separate kernels. Set to 0 to
-    # go back to the unfused chain on the verify path.
-    SGLANG_OPT_FUSED_QK_NORM_ROPE_VERIFY = EnvBool(True)
     # Pooled prefill-logits budget of the HIP FP4 indexer, in MiB.
     SGLANG_DSV4_FP4_LOGITS_BUDGET_MB = EnvInt(2048)
     # Split-K for HCA streams in the HIP unified-KV paged decode; 0 keeps the heuristic.
@@ -2702,10 +2691,6 @@ class Envs:
     # faster at equal GSM8K; a level already set (the ROCm images export INT8) stays, and 0
     # leaves an unset level unset
     SGLANG_ENABLE_MINIMAX_M3_AMD_QUICK_REDUCE_INT4 = EnvBool(True)
-    # MiniMax M3 NPU prefill MAIN-attention: route the sparse main attention through
-    # the native Ascend FA op `torch.ops.npu.npu_fused_infer_attention_score` (FIA)
-    # with a per-query CUSTOM block_table
-    SGLANG_MINIMAX_NPU_PREFILL_FIA = EnvBool(True)
     # MiniMax-M3 NPU sparse INDEXER (decode + verify topk block selection): route
     # through the native AscendC packed indexer op instead of the Triton indexer.
     SGLANG_MINIMAX_NPU_NATIVE_INDEXER = EnvBool(False)

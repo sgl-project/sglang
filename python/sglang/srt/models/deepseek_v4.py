@@ -2387,10 +2387,7 @@ class MQALayer(MqaAttentionBase):
         # a verify batch carrying several draft tokens per request is a shape it
         # already handles. Only the cache store differs between decode and
         # verify, and under fp8 that store takes the packed pair instead of bf16.
-        fuse_verify = (
-            envs.SGLANG_OPT_FUSED_QK_NORM_ROPE_VERIFY.get()
-            and forward_batch.forward_mode.is_target_verify()
-        )
+        fuse_verify = forward_batch.forward_mode.is_target_verify()
         # fp8 verify stores like decode: the kernel writes each token's ring row
         # (swa_loc) before attention, so no packed pair, kv copy or backend
         # scatter. Keyed off the caller's buffers the same way fuse_prefill is.
@@ -2908,16 +2905,6 @@ class MQALayer(MqaAttentionBase):
             and not forward_batch.forward_mode.is_decode_or_idle()
             and not forward_batch.forward_mode.is_target_verify()
         )
-        if unified_fp8_verify and not envs.SGLANG_OPT_FUSED_QK_NORM_ROPE_VERIFY.get():
-            # The packed pair is produced by the fused norm+RoPE store; with that
-            # off the unfused arm hands the backend bf16 kv and the ring scatter
-            # dies on a dtype assert that says nothing about MTP.
-            raise NotImplementedError(
-                "fp8 two-pool unified_kv needs the fused verify store for "
-                "speculative decoding: set "
-                "SGLANG_OPT_FUSED_QK_NORM_ROPE_VERIFY=1, or run with "
-                "SGLANG_DSV4_UNIFIED_KV_FP8=0."
-            )
 
         tp_slice, q_padded, q_out, q_rope = slice(None), None, None, None
         k_nope, k_rope = None, None
