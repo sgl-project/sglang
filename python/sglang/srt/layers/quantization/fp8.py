@@ -3757,11 +3757,23 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                     "--moe-runner-backend flashinfer_batch_invariant cannot serve "
                     f"this FP8 MoE layer: {reason}"
                 )
-            if self.use_mxfp8 and not _is_hip:
+            non_bi_triton = (
+                self.is_fp4_expert
+                or (self.use_mxfp8 and not _is_hip)
+                or (
+                    bi_mode == "fp8_per_tensor"
+                    and (
+                        not self.quant_config.is_checkpoint_fp8_serialized
+                        or self.quant_config.activation_scheme != "static"
+                    )
+                )
+            )
+            if non_bi_triton:
                 raise ValueError(
                     "Deterministic inference selected flashinfer_batch_invariant, "
-                    f"which cannot serve this MXFP8 MoE layer ({reason}); no other "
-                    "batch-invariant MXFP8 MoE runner is available on CUDA. Set "
+                    f"which cannot serve this FP8 MoE layer ({reason}); no other "
+                    "batch-invariant MoE runner is available on CUDA for this layer "
+                    "configuration. Set "
                     "SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_KERNELS=0 or choose "
                     "a non-deterministic --moe-runner-backend."
                 )

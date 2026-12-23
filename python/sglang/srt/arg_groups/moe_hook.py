@@ -217,6 +217,7 @@ def handle_moe_kernel_config(server_args: Any):
             _effective_moe_quantization,
             _flashinfer_bi_moe_platform_reason,
             _flashinfer_bi_moe_unsupported_arch,
+            _has_mixed_fp4_experts,
             _lora_targets_moe_experts,
         )
 
@@ -224,6 +225,12 @@ def handle_moe_kernel_config(server_args: Any):
             raise ValueError(
                 "--moe-runner-backend flashinfer_batch_invariant requires "
                 "--enable-deterministic-inference."
+            )
+        if _has_mixed_fp4_experts(view):
+            raise ValueError(
+                "--moe-runner-backend flashinfer_batch_invariant does not support "
+                "mixed FP8 checkpoints with MXFP4-packed routed experts "
+                "(is_fp4_experts=True)."
             )
         effective_quant = _effective_moe_quantization(view)
         if effective_quant not in _SUPPORTED_BI_MOE_QUANTIZATIONS:

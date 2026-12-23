@@ -1969,14 +1969,11 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                     f"this MXFP4 MoE layer: {reason}"
                 )
             else:
-                from sglang.srt.utils.log_utils import print_warning_once
-
-                print_warning_once(
-                    "FlashInfer batch-invariant MoE does not support this MXFP4 "
-                    f"layer ({reason}); falling back to the triton MoE runner."
+                raise RuntimeError(
+                    "Mxfp4MoEMethod allocated unpadded FlashInfer batch-invariant "
+                    "weights in create_weights, but create_moe_runner later rejected "
+                    f"the layer ({reason}); refusing to run Triton on unpadded weights."
                 )
-                self.use_flashinfer_batch_invariant = False
-                self.runner = MoeRunner(MoeRunnerBackend.TRITON, moe_runner_config)
         elif moe_runner_backend.is_flashinfer_prims_ts():
             from sglang.srt.layers.moe.moe_runner.flashinfer_prims_ts_plans import (
                 validate_prims_ts_capabilities,

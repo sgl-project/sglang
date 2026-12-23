@@ -926,30 +926,45 @@ class TestFlashInferBatchInvariantMoE(CustomTestCase):
                     with_bias=False,
                 ).cuda()
 
-        # 3. Auto-selected fallbacks:
-        #    - online dynamic FP8 falls back to Triton cleanly;
+        # 3. Auto-selected fallbacks & contract checks:
+        #    - online dynamic FP8 raises ValueError (Triton dynamic per-tensor FP8 is
+        #      not batch-invariant);
         #    - biased MXFP4 with intermediate_size % 64 != 0 resolves fallback in
         #      create_weights so Triton's 64-element intermediate padding is applied;
-        #    - unsupported MXFP8 under auto deterministic raises ValueError rather than
-        #      falling back to non-deterministic flashinfer_trtllm.
+        #    - MXFP8 accepts 32-aligned intermediate_size=192 (% 128 != 0) and raises
+        #      on unsupported bias/unaligned shapes;
+        #    - _check_static_shape_078 accepts all modes across SM100/103/107
+        #      (including SM107 mxfp4w8a_k64);
+        #    - W4A16_NVFP4 (`is_w4a16=True`) selects `nvfp4_per_token`.
+        from sglang.srt.layers.moe.moe_runner.flashinfer_batch_invariant import (
+            SUPPORTED_BI_MOE_MODES,
+            _check_static_shape_078,
+        )
+        from sglang.srt.layers.quantization.modelopt_quant import ModelOptFp4Config
+
+        for arch in (100, 103, 107):
+            for bi_m in SUPPORTED_BI_MOE_MODES:
+                _check_static_shape_078(bi_m, arch, e, topk, hidden, inter, True)
+
         with get_flags().moe.override(
             runner_backend=MoeRunnerBackend.FLASHINFER_BATCH_INVARIANT,
             runner_backend_explicit=False,
         ):
-            online_fp8 = FusedMoE(
-                num_experts=e,
-                top_k=topk,
-                hidden_size=hidden,
-                intermediate_size=inter,
-                layer_id=0,
-                params_dtype=torch.bfloat16,
-                quant_config=Fp8Config(
-                    is_checkpoint_fp8_serialized=False,
-                    activation_scheme="dynamic",
-                ),
-            ).cuda()
-            self.assertEqual(online_fp8.runner_backend, MoeRunnerBackend.TRITON)
-            online_fp8.quant_method.process_weights_after_loading(online_fp8)
+            with self.assertRaisesRegex(
+                ValueError, "no other batch-invariant MoE runner"
+            ):
+                FusedMoE(
+                    num_experts=e,
+                    top_k=topk,
+                    hidden_size=hidden,
+                    intermediate_size=inter,
+                    layer_id=0,
+                    params_dtype=torch.bfloat16,
+                    quant_config=Fp8Config(
+                        is_checkpoint_fp8_serialized=False,
+                        activation_scheme="dynamic",
+                    ),
+                ).cuda()
 
             biased_mxfp4 = FusedMoE(
                 num_experts=e,
@@ -965,12 +980,31 @@ class TestFlashInferBatchInvariantMoE(CustomTestCase):
             # 96 rounded up to Triton's 64-alignment -> 128, so 2 * 128 = 256 rows.
             self.assertEqual(biased_mxfp4.w13_weight.shape[1], 256)
 
-            with self.assertRaisesRegex(ValueError, "no other batch-invariant MXFP8"):
+            mxfp8_192 = FusedMoE(
+                num_experts=e,
+                top_k=topk,
+                hidden_size=hidden,
+                intermediate_size=192,
+                layer_id=0,
+                params_dtype=torch.bfloat16,
+                quant_config=Fp8Config(
+                    is_checkpoint_fp8_serialized=True,
+                    activation_scheme="dynamic",
+                    use_mxfp8=True,
+                ),
+            ).cuda()
+            self.assertEqual(
+                mxfp8_192.runner_backend, MoeRunnerBackend.FLASHINFER_BATCH_INVARIANT
+            )
+
+            with self.assertRaisesRegex(
+                ValueError, "no other batch-invariant MoE runner"
+            ):
                 FusedMoE(
                     num_experts=e,
                     top_k=topk,
                     hidden_size=hidden,
-                    intermediate_size=96,
+                    intermediate_size=80,
                     layer_id=0,
                     params_dtype=torch.bfloat16,
                     quant_config=Fp8Config(
@@ -979,6 +1013,26 @@ class TestFlashInferBatchInvariantMoE(CustomTestCase):
                         use_mxfp8=True,
                     ),
                 ).cuda()
+
+            nvfp4a16_cfg = ModelOptFp4Config(
+                is_checkpoint_nvfp4_serialized=True,
+                kv_cache_quant_algo=None,
+                group_size=16,
+                use_per_token_activation=False,
+            )
+            nvfp4a16_cfg.is_w4a16 = True
+            nvfp4a16_layer = FusedMoE(
+                num_experts=e,
+                top_k=topk,
+                hidden_size=hidden,
+                intermediate_size=inter,
+                layer_id=0,
+                params_dtype=torch.bfloat16,
+                quant_config=nvfp4a16_cfg,
+            ).cuda()
+            self.assertEqual(
+                nvfp4a16_layer.quant_method._bi_state.mode, "nvfp4_per_token"
+            )
 
         # 4. NVFP4 with untied [gate, up] global scales (g1_gate != g1_up) must not
         #    mutate w13_weight_scale in-place across partial w13_weight-only reloads.

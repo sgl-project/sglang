@@ -3570,6 +3570,7 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                 "nvfp4_per_token"
                 if (
                     self.quant_config.use_per_token_activation
+                    or self.quant_config.is_w4a16
                     or self.quant_config.get_name() == "nvfp4_online"
                 )
                 else "nvfp4_static"

@@ -288,11 +288,6 @@ def _check_static_shape_078(
         from flashinfer.fused_moe.batch_invariant.api_mxfp8 import check_shape_mxfp8
 
         check_shape_mxfp8(hidden_size, inter_size, num_experts, top_k, gated=gated)
-        if arch != 107 and (hidden_size % 128 != 0 or inter_size % 128 != 0):
-            raise ValueError(
-                "MXFP8 batch-invariant MoE on SM100/SM103 requires hidden_size and "
-                f"intermediate_size multiples of 128, got ({hidden_size}, {inter_size})"
-            )
         return
     from flashinfer.fused_moe.batch_invariant.api_fp4 import (
         MXFP4,
@@ -307,7 +302,7 @@ def _check_static_shape_078(
         check_shape_fp4(MXFP4, hidden_size, inter_size, num_experts, top_k, gated=gated)
     else:
         assert mode == "mxfp4_mxfp8", mode
-        in_fmt = "mxfp8_k64" if arch == 107 else "mxfp4w8a"
+        in_fmt = "mxfp4w8a_k64" if arch == 107 else "mxfp4w8a"
         check_shape_fp4(
             MXFP4W8A,
             hidden_size,
