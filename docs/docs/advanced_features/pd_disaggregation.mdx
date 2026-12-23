@@ -20,6 +20,62 @@ For the design details, please refer to [link](https://docs.google.com/document/
 
 The transfer engine is selected with `--disaggregation-transfer-backend`: `mooncake` (default), `mooncake_tcp`, `nixl`, `mori`, or `ascend`.
 
+## Runtime PD role switching
+
+Enable `--enable-pd-role-switch` on both instances to change their PD roles
+between prefill and decode at runtime. Start one instance in each role and use
+matching model, parallelism, and transfer settings.
+
+### Parallelism configuration
+
+Runtime role switching supports tensor parallelism (TP), attention data
+parallelism (DP), and expert parallelism (EP). For EP, use a fixed topology
+with DeepEP in `auto` mode or MegaMoE. Run the example with `ROLE=prefill` on
+one instance and `ROLE=decode` on the other.
+
+```bash
+python -m sglang.launch_server \
+  --model-path "$MODEL_PATH" --host 0.0.0.0 --port 30000 \
+  --tp-size 4 --ep-size 4 --attn-dp-size 4 \
+  --moe-a2a-backend deepep --deepep-mode auto \
+  --moe-runner-backend deep_gemm \
+  --disaggregation-mode "$ROLE" --disaggregation-transfer-backend mooncake \
+  --enable-pd-role-switch
+```
+
+The example combines TP, attention DP, and fixed EP. For MegaMoE, use
+`--moe-a2a-backend megamoe` and omit `--deepep-mode auto`. MegaMoE reserves at
+least one request per attention-DP worker.
+
+### Switch roles
+
+Pause routing and drain both instances before switching. Send `POST /pd_role_switch`
+to each instance with `new_role` set to the target role. Use `prepare_only: true`
+to check readiness without changing roles. Resume routing after both switches
+succeed. If a switch fails after teardown starts, restart that instance before
+routing traffic to it again. The request checks all DP workers before teardown,
+and EP ranks agree on the graph capture plan.
+
+### Decode CUDA Graphs
+
+When switching to decode, the server captures CUDA Graphs automatically if
+capture is enabled and graphs have not been captured yet. The capture happens
+during the role switch. For the first capture, the `POST /pd_role_switch`
+control request must include `decode_cuda_graph_memory_gb` in its JSON body.
+This is a role-switch request, not an inference request. Get the value from the
+target decode instance's `/server_info` response, using the largest value in
+`internal_states`. `decode_cuda_graph_bs` is optional. If omitted, the server
+uses its configured batch sizes. The server checks available memory before
+switching. Later switches reuse captured graphs. Explicitly disabled decode
+graphs stay disabled.
+
+### Limitations
+
+Role switching does not support pipeline parallelism, decode context
+parallelism, speculative decoding, or DP attention local control broadcast.
+EP requires a fixed topology and DeepEP `auto` or MegaMoE. Elastic EP, attention
+context parallelism, batch overlap, NIXL, and staging buffers are unsupported.
+
 ## Decode allocation policy
 
 By default, decode reserves each request's destination KV slots before prefill

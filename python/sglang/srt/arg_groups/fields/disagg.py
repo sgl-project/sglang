@@ -148,7 +148,7 @@ class Disagg(msgspec.Struct):
     ] = 1
     enable_pd_role_switch: A[
         bool,
-        "Allow runtime prefill<->decode role switch via /pd_role_switch (PD mode).",
+        "Allow runtime prefill<->decode role switch via /pd_role_switch (PD mode). Support TP、EP and DP parallelism.",
     ] = False
     optimistic_prefill_attempts: A[
         int, "Number of optimistic prefill forward passes that skip the bootstrap wait."

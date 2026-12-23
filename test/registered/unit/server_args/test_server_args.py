@@ -1063,6 +1063,24 @@ class TestPrepareServerArgs(CustomTestCase):
             ):
                 validate_mega_moe_token_budget(None, "DeepseekV4ForCausalLM")
 
+    def test_megamoe_request_budget_has_one_request_per_dp_worker(self):
+        from sglang.srt.arg_groups.mega_moe_hook import mega_moe_decode_tokens_per_rank
+
+        for switchable in (False, True):
+            for tp, aligned in ((4, 1), (8, 2)):
+                with self.subTest(switchable=switchable, tp=tp):
+                    args = ServerArgs(
+                        model_path="dummy",
+                        moe_a2a_backend="megamoe",
+                        disaggregation_mode="decode",
+                        enable_pd_role_switch=switchable,
+                        tp_size=tp,
+                        attn_dp_size=4,
+                        max_running_requests=3,
+                        cuda_graph_config=CudaGraphConfig(decode=PhaseConfig(max_bs=8)),
+                    )
+                    self.assertEqual(mega_moe_decode_tokens_per_rank(args), aligned)
+
     def test_megamoe_role_switch_validates_both_phases(self):
         from sglang.srt.arg_groups.mega_moe_hook import validate_mega_moe_token_budget
 

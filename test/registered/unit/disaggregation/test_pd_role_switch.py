@@ -54,6 +54,8 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
         )
         rc.get_context().set_server_args(sa)
         s.server_args = sa
+        s.max_running_requests = 8
+        s.require_mlp_sync = False
         s.is_fully_idle = MagicMock(return_value=idle)
         s.request_lists = MagicMock(return_value={})
         teardown_patcher = patch.object(role_switch, "teardown_disaggregation")
@@ -196,6 +198,51 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
                         worker, [512]
                     )
                 self.assertEqual(buckets, [expected])
+
+    def test_deepep_eager_decode_capacity_is_independent_of_graph_capture(self):
+        s = self._scheduler(DisaggregationMode.PREFILL)
+        s.device = "cuda"
+        s.require_mlp_sync = True
+        group = MagicMock()
+        group.all_gather_object.side_effect = lambda record: [record, record]
+        request = PdRoleSwitchReqInput(
+            new_role="decode",
+            prepare_only=True,
+            decode_cuda_graph_bs=[2],
+            decode_cuda_graph_memory_gb=1.0,
+        )
+        with (
+            rc.get_context().override_server_args(
+                disaggregation_mode="prefill", moe_a2a_backend="deepep"
+            ),
+            patch.object(
+                role_switch,
+                "get_parallel",
+                return_value=SimpleNamespace(
+                    moe_ep_size=2, tp_group=group, attn_tp_size=2
+                ),
+            ),
+            envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(9),
+            patch.object(role_switch, "get_available_gpu_memory", return_value=2.0),
+        ):
+            needs_capture = s.tp_worker.needs_decode_cuda_graph_capture
+            for capture in (True, False):
+                needs_capture.return_value = capture
+                with self.subTest(capture=capture):
+                    s.max_running_requests = 9
+                    result = Scheduler.handle_pd_role_switch(s, request)
+                    self.assertFalse(result.success)
+                    self.assertTrue(result.safe_to_restore)
+                    self.assertIn("required=10, capacity=9", result.message)
+                    needs_capture.assert_not_called()
+
+                    s.max_running_requests = 7
+                    result = Scheduler.handle_pd_role_switch(s, request)
+                    self.assertTrue(result.success, result.message)
+                    needs_capture.assert_called_once()
+                    needs_capture.reset_mock()
+        s.teardown_disaggregation.assert_not_called()
+        s.init_disaggregation.assert_not_called()
 
     def test_ep_capture_error_is_fatal(self):
         self._check_ep_capture_failure(RuntimeError("capture failed"), "capture failed")
@@ -458,6 +505,8 @@ class TestPdRoleSwitchAcrossEpRanks(unittest.TestCase):
                 server_args=ServerArgs(model_path="dummy", enable_pd_role_switch=True),
                 device="cuda",
                 disaggregation_mode=DisaggregationMode.PREFILL,
+                max_running_requests=8,
+                require_mlp_sync=False,
                 _pd_role_switch_unhealthy=False,
                 _pd_role_switch_in_progress=False,
                 is_fully_idle=MagicMock(),

@@ -15,6 +15,7 @@ import torch
 
 from sglang.srt.disaggregation.common.conn import CommonKVReceiver
 from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import PdRoleSwitchReqInput, PdRoleSwitchReqOutput
 from sglang.srt.managers.scheduler_components.request_list import (
     PD_KINDS,
@@ -29,6 +30,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
 )
 from sglang.srt.utils import get_available_gpu_memory
+from sglang.srt.utils.common import ceil_align
 
 if TYPE_CHECKING:
     from sglang.srt.distributed.parallel_state import GroupCoordinator
@@ -232,8 +234,26 @@ def _check_rank_can_switch(
             "a retract pause holds requests; resume generation and drain them before switching",
             True,
         ), None
+    if new_role != "decode":
+        return None, None
+
+    if get_exec().moe.moe_a2a_backend == "deepep":
+        # The runtime admission cap can be lifted after the switch.
+        eager_rows = scheduler.max_running_requests
+        if scheduler.require_mlp_sync:
+            eager_rows = ceil_align(eager_rows, get_parallel().attn_tp_size)
+        capacity = envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()
+        if eager_rows > capacity:
+            return (
+                "DeepEP eager decode dispatch exceeds per-rank capacity: "
+                f"required={eager_rows}, capacity={capacity}. Lower "
+                "--max-running-requests or raise "
+                "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.",
+                True,
+            ), None
+
     worker = scheduler.tp_worker
-    if new_role != "decode" or not worker.needs_decode_cuda_graph_capture():
+    if not worker.needs_decode_cuda_graph_capture():
         return None, None
     capture_bs = tuple(req.decode_cuda_graph_bs or ())
     if any(bs <= 0 for bs in capture_bs):
