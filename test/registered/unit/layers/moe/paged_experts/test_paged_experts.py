@@ -641,7 +641,7 @@ class TestNextnCompat(CustomTestCase):
             enable_memory_saver=flags.get("enable_memory_saver", False)
         )
         kernel = SimpleNamespace(
-            enable_nvidia_megakernel=flags.get("enable_nvidia_megakernel", False)
+            enable_megakernel=flags.get("enable_megakernel", False)
         )
         lora = SimpleNamespace(enable_lora=flags.get("enable_lora", False))
         layer = SimpleNamespace(

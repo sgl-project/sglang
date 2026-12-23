@@ -2083,7 +2083,7 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                 qsa_indexer_dtype=None,
                 kv_cache_dtype="auto",
                 attn_cp_size=1,
-                enable_nvidia_megakernel=False,
+                enable_megakernel=False,
                 enable_hierarchical_cache=False,
                 enable_lmcache=False,
                 prefill_only_disable_kv_cache=False,
@@ -2163,7 +2163,7 @@ class TestGoldenModelOverrides(_IsolatedPublish):
 
         for feature in (
             dict(attn_cp_size=2),
-            dict(enable_nvidia_megakernel=True),
+            dict(enable_megakernel=True),
             dict(disaggregation_mode="prefill"),
             dict(enable_hierarchical_cache=True),
             dict(enable_lmcache=True),
