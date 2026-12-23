@@ -1977,6 +1977,23 @@ class Envs:
     # residency margin so every cluster can launch beside other streams.
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS = EnvInt(2)
     SGLANG_OPT_DEEPGEMM_MEGA_GATE = EnvBool(False)
+
+    # ===================================================================
+    # Multi-level topology-aware placement & hierarchical EPLB
+    # ===================================================================
+    # Opt-in env fallback for `--enable-topology-aware-placement`: probes L0-L3
+    # hardware coordinates (NVLink domain -> Node -> NUMA -> PCIe RDMA rail)
+    # from sysfs/NVML and combines them with explicit L4 ToR/SU declarations.
+    SGLANG_TOR_AWARE_PLACEMENT = EnvBool(False)
+    # Env fallback for `--tor-id` (e.g. injected via K8s Downward API from
+    # rack/leaf node labels). L4 switch topology is intentionally NOT
+    # auto-detected from NIC GIDs because external switches lie outside Linux
+    # sysfs/proc; supply `--tor-id`, `--node-tor-ids`, `SGLANG_TOR_ID`, or
+    # `SLURM_TOPOLOGY_ADDR`.
+    SGLANG_TOR_ID = EnvStr("")
+    # Env fallback for `--nvlink-domain-id` (e.g. NVL72 domain label). When
+    # empty, L2 NVLink domain is auto-detected via NVML fabric info.
+    SGLANG_NVLINK_DOMAIN_ID = EnvStr("")
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE = EnvBool(False)
 
     # ===================================================================

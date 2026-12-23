@@ -1,0 +1,87 @@
+# Reference Kubernetes / Kueue Topology-Aware Scheduling (TAS) manifest for
+# co-locating a multi-node wide-EP serving group within a single Top-of-Rack
+# (ToR) or InfiniBand Scalable Unit (SU) leaf switch block.
+#
+# Adjust `topologyKey` for your cluster scheduler / provider:
+#   - Bare-metal InfiniBand / generic rack label: topology.kubernetes.io/rack
+#   - Cloud RoCEv2 / EFA leaf-switch label:       <provider-tor-or-leaf-label>
+#
+# Pair with `SGLANG_TOR_AWARE_PLACEMENT=1` inside the container:
+#   - When all nodes of an EP/TP group land under one ToR/SU, SGLang verifies
+#     num_tors=1 (zero spine hops for inter-node dispatch/combine).
+#   - When a wide EP/TP group spans multiple ToRs/SUs, SGLang automatically
+#     groups same-ToR nodes contiguously in TP/EP/CP/PP rank space, aligns
+#     cross-node strided groups on identical RDMA rail IDs, and feeds the
+#     discovered hierarchy tree to K-level EPLB (`deepseek_tor_hierarchical`).
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: sglang-ep32-headless
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app: sglang-ep32
+  ports:
+    - name: dist
+      port: 31396
+    - name: http
+      port: 31302
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: sglang-ep32
+  annotations:
+    # Optional Kueue Topology-Aware Scheduling (TAS): uncomment if Kueue is installed.
+    # kueue.x-k8s.io/podset-required-topology: topology.kubernetes.io/rack
+spec:
+  serviceName: sglang-ep32-headless
+  podManagementPolicy: Parallel
+  replicas: 4
+  selector:
+    matchLabels:
+      app: sglang-ep32
+      pd-role: decode
+  template:
+    metadata:
+      labels:
+        app: sglang-ep32
+        pd-role: decode
+        ep-group: decode-0
+    spec:
+      affinity:
+        # Co-locate every node in this EP group under the same ToR / SU leaf block.
+        podAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app: sglang-ep32
+                  ep-group: decode-0
+              topologyKey: topology.kubernetes.io/rack
+        # One 8-GPU pod per physical host.
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app: sglang-ep32
+              topologyKey: kubernetes.io/hostname
+      containers:
+        - name: sglang-decode
+          image: lmsysorg/sglang:latest
+          env:
+            # Runtime multi-level topology alignment (ToR/SU -> NVLink -> Node -> NUMA -> Rail).
+            # Equivalent to passing --enable-topology-aware-placement and --tor-id on the CLI.
+            - name: SGLANG_TOR_AWARE_PLACEMENT
+              value: "1"
+            # Explicit ToR / IB SU label (external switches are not auto-detected from inside
+            # containers). Inject via Kubernetes Downward API or pass --tor-id / --node-tor-ids:
+            # - name: SGLANG_TOR_ID
+            #   value: "<tor-or-ib-su-id>"
+            # Optional NVLink domain override (auto-detected via NVML when unset):
+            # - name: SGLANG_NVLINK_DOMAIN_ID
+            #   value: "<nvl72-domain-id>"
+          resources:
+            limits:
+              nvidia.com/gpu: "8"

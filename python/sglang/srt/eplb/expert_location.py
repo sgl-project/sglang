@@ -220,7 +220,21 @@ class ExpertLocationMetadata:
         num_groups = model_config_for_expert_location.num_groups
         num_nodes = 1 if use_flat_topology else get_parallel().nnodes
 
+        from sglang.srt.distributed.tor_topology import get_tor_topology
         from sglang.srt.eplb import eplb_algorithms
+
+        tor_topo = None if use_flat_topology else get_tor_topology()
+        valid_tor = (
+            tor_topo is not None
+            and tor_topo.world_size == common["ep_size"]
+            and tor_topo.num_nodes == num_nodes
+        )
+        num_tors = tor_topo.num_tors if valid_tor else 1
+        hierarchy_fanouts = (
+            tor_topo.hierarchy_fanouts
+            if valid_tor and tor_topo.hierarchy_fanouts
+            else None
+        )
 
         physical_to_logical_map, logical_to_all_physical_map, expert_count = (
             eplb_algorithms.rebalance_experts(
@@ -234,6 +248,8 @@ class ExpertLocationMetadata:
                     num_groups=num_groups,
                     num_nodes=num_nodes,
                 ),
+                num_tors=num_tors,
+                hierarchy_fanouts=hierarchy_fanouts,
             )
         )
 

@@ -8,7 +8,12 @@ import unittest
 
 import torch
 
-from sglang.srt.eplb.eplb_algorithms.deepseek import balanced_packing
+from sglang.srt.eplb import eplb_algorithms
+from sglang.srt.eplb.eplb_algorithms.deepseek import (
+    balanced_packing,
+    rebalance_experts_tor_hierarchical,
+    rebalance_experts_tree_hierarchical,
+)
 from sglang.test.test_utils import CustomTestCase
 
 
@@ -93,6 +98,94 @@ class TestBalancedPacking(CustomTestCase):
                     actual = balanced_packing(weight, num_packs)
                     self.assertTrue(torch.equal(actual[0], expected[0]))
                     self.assertTrue(torch.equal(actual[1], expected[1]))
+
+
+class TestTorHierarchicalEplb(CustomTestCase):
+    def _assert_valid_mapping(
+        self, phy2log, log2phy, logcnt, num_logical, num_replicas
+    ):
+        num_layers = phy2log.shape[0]
+        self.assertEqual(phy2log.shape, (num_layers, num_replicas))
+        self.assertEqual(logcnt.shape, (num_layers, num_logical))
+        self.assertTrue(torch.all(logcnt >= 1))
+        self.assertTrue(torch.all(logcnt.sum(dim=1) == num_replicas))
+        for layer in range(num_layers):
+            counts = torch.bincount(phy2log[layer], minlength=num_logical)
+            self.assertTrue(torch.equal(counts, logcnt[layer]))
+            for e in range(num_logical):
+                c = int(logcnt[layer, e].item())
+                slots = log2phy[layer, e, :c].tolist()
+                self.assertEqual(len(set(slots)), c)
+                for s in slots:
+                    self.assertEqual(int(phy2log[layer, s].item()), e)
+
+    def test_grouped_three_level_tor_node_gpu_packing(self):
+        """Grouped experts must stay intact inside nodes while balancing across ToRs."""
+        gen = torch.Generator().manual_seed(7)
+        # 2 layers, 32 logical experts in 8 groups of 4, 2 ToRs x 2 nodes/ToR x 2 GPUs/node = 8 GPUs.
+        w = torch.rand((2, 32), generator=gen) * 100.0
+        p2l, l2p, cnt = rebalance_experts_tor_hierarchical(
+            weight=w,
+            num_replicas=40,
+            num_groups=8,
+            num_tors=2,
+            num_nodes=4,
+            num_gpus=8,
+        )
+        self._assert_valid_mapping(p2l, l2p, cnt, num_logical=32, num_replicas=40)
+        # Every expert group of 4 must stay completely within a single node (10 phy slots/node).
+        for layer in range(2):
+            for g in range(8):
+                group_experts = range(g * 4, (g + 1) * 4)
+                nodes_touched = set()
+                for e in group_experts:
+                    for s in l2p[layer, e, : int(cnt[layer, e].item())].tolist():
+                        nodes_touched.add(s // 10)
+                self.assertEqual(len(nodes_touched), 1)
+
+    def test_ungrouped_per_tor_hot_expert_replication(self):
+        """Ungrouped R>0 must replicate hottest experts into every ToR for local hit rate."""
+        # 2 layers, 32 logical experts, 40 physical slots (R=8) across 2 ToRs x 2 nodes x 2 GPUs.
+        # Top-8 hottest experts (e=0..7) should each have a replica in BOTH ToR 0 and ToR 1.
+        w = torch.ones((2, 32), dtype=torch.float32)
+        w[:, :8] = 500.0
+        p2l, l2p, cnt = eplb_algorithms.rebalance_experts(
+            tokens_per_expert=w.unsqueeze(0),
+            num_physical_experts=40,
+            num_local_physical_experts=5,
+            num_groups=None,
+            num_nodes=4,
+            algorithm=eplb_algorithms.EplbAlgorithm.deepseek_tor_hierarchical,
+            num_tors=2,
+        )
+        self._assert_valid_mapping(p2l, l2p, cnt, num_logical=32, num_replicas=40)
+        phy_per_tor = 20
+        for layer in range(2):
+            tor0_experts = set(p2l[layer, :phy_per_tor].tolist())
+            tor1_experts = set(p2l[layer, phy_per_tor:].tolist())
+            for hot_e in range(8):
+                self.assertIn(hot_e, tor0_experts)
+                self.assertIn(hot_e, tor1_experts)
+                self.assertEqual(int(cnt[layer, hot_e].item()), 2)
+
+    def test_four_level_tree_hierarchical_tor_nvlink_node_gpu(self):
+        """4-level tree EPLB (2 ToRs x 2 NVLink cliques x 2 nodes x 4 GPUs = 32 GPUs)."""
+        num_layers, num_logical, num_replicas = 2, 128, 160
+        weights = torch.ones((num_layers, num_logical), dtype=torch.float32)
+        weights[:, :16] = 200.0
+        phy2log, log2phy, logcnt = rebalance_experts_tree_hierarchical(
+            weight=weights,
+            num_replicas=num_replicas,
+            level_fanouts=(2, 2, 2, 4),
+        )
+        self.assertEqual(tuple(phy2log.shape), (num_layers, num_replicas))
+        self.assertEqual(int(logcnt.sum(dim=-1)[0]), num_replicas)
+        for layer in range(num_layers):
+            tor0 = set(phy2log[layer, :80].tolist())
+            tor1 = set(phy2log[layer, 80:].tolist())
+            for hot_e in range(16):
+                self.assertIn(hot_e, tor0)
+                self.assertIn(hot_e, tor1)
 
 
 def _reference_balanced_packing(weight, num_packs):

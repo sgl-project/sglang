@@ -1,5 +1,5 @@
 from enum import Enum, auto
-from typing import Optional
+from typing import Optional, Sequence
 
 import torch
 
@@ -9,6 +9,7 @@ from sglang.srt.eplb.eplb_algorithms import deepseek, deepseek_vec, elasticity_a
 class EplbAlgorithm(Enum):
     deepseek = auto()
     deepseek_hierarchical = auto()
+    deepseek_tor_hierarchical = auto()
     deepseek_vec = auto()
     deepseek_vec_hierarchical = auto()
     elasticity_aware = auto()
@@ -23,6 +24,9 @@ def rebalance_experts(
     num_groups: Optional[int],
     num_nodes: int,
     algorithm: EplbAlgorithm,
+    *,
+    num_tors: int = 1,
+    hierarchy_fanouts: Optional[Sequence[int]] = None,
 ):
     if algorithm in [EplbAlgorithm.deepseek, EplbAlgorithm.deepseek_hierarchical]:
         return deepseek.rebalance_experts(
@@ -32,6 +36,17 @@ def rebalance_experts(
             num_nodes=num_nodes,
             num_gpus=num_physical_experts // num_local_physical_experts,
             enable_hierarchical=algorithm == EplbAlgorithm.deepseek_hierarchical,
+        )
+
+    if algorithm == EplbAlgorithm.deepseek_tor_hierarchical:
+        return deepseek.rebalance_experts_tor_hierarchical(
+            weight=tokens_per_expert.sum(dim=0),
+            num_replicas=num_physical_experts,
+            num_groups=num_groups if num_groups is not None else 1,
+            num_tors=num_tors,
+            num_nodes=num_nodes,
+            num_gpus=num_physical_experts // num_local_physical_experts,
+            hierarchy_fanouts=hierarchy_fanouts,
         )
 
     if algorithm in [
