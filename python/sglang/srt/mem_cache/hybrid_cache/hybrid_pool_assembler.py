@@ -2000,6 +2000,11 @@ def _build_sdsa_indexer_host_pool(
         )
     return SdsaIndexerPoolHost(
         info,
+        pool_name=(
+            "sdsa_indexer_scale"
+            if config.pool_name is PoolName.INDEXER_SCALE
+            else "sdsa_indexer"
+        ),
         num_host_pages=root_host_pool.page_num,
         layout=root_host_pool.layout,
         device=root_host_pool.device,

@@ -707,6 +707,16 @@ class HiCacheController:
         """
         if self.enable_storage:
             raise RuntimeError("Storage backend already attached.")
+        from sglang.srt.mem_cache.device_pool_info import KVScaleLayout
+        from sglang.srt.mem_cache.pool_host.mha_mxfp8 import MHATokenToKVPoolMXFP8Host
+
+        if (
+            isinstance(self.storage_host_pool, MHATokenToKVPoolMXFP8Host)
+            and self.storage_host_pool.scale_layout == KVScaleLayout.NVFP4_NATIVE
+        ):
+            raise NotImplementedError(
+                "The native NVFP4 host pool does not support a storage backend."
+            )
         key_scheme = get_memory().hicache_storage_key_scheme
         if key_scheme != "unified" and self.storage_host_pool.layout == "page_unified":
             raise ValueError(
