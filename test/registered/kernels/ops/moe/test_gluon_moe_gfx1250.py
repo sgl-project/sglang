@@ -198,10 +198,20 @@ class TestGluonMoeGfx1250(CustomTestCase):
         self.assertTrue(torch.isfinite(actual).all().item(), name)
         rms = expected.square().mean().sqrt().item()
         self.assertGreater(rms, 0, name)
-        relative_rmse = (actual - expected).square().mean().sqrt().item() / rms
-        print(f"NUMERICS {name}: relative_rmse={relative_rmse:.6g}")
-        self.assertLess(relative_rmse, 0.02, name)
-        torch.testing.assert_close(actual, expected, rtol=0.05, atol=0.05 * rms)
+        err = (actual - expected).abs()
+        relative_rmse = err.square().mean().sqrt().item() / rms
+        relative_max = err.max().item() / rms
+        outliers = (err > 0.05 * rms + 0.05 * expected.abs()).float().mean().item()
+        print(
+            f"NUMERICS {name}: relative_rmse={relative_rmse:.6g} "
+            f"relative_max={relative_max:.6g} outlier_fraction={outliers:.3g}"
+        )
+        # Measured on MI455X: rmse <= 0.0087, max <= 0.075 rms, outliers <= 3e-6.
+        # A per-element bound alone is flaky: an intermediate value that rounds to
+        # the adjacent FP8 step in the kernel but not the reference moves a few outputs.
+        self.assertLess(relative_rmse, 0.015, name)
+        self.assertLess(relative_max, 0.15, name)
+        self.assertLess(outliers, 1e-4, name)
 
 
 if __name__ == "__main__":
