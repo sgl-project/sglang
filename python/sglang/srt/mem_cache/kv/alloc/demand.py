@@ -274,6 +274,16 @@ def _decode_window_rows(
     return own + min(written, 2 * retained - page_size)
 
 
+def prefill_decode_ahead(max_new_tokens: int, ahead: int) -> int:
+    """A single output comes from prefill, so keep only the ordinary window lag."""
+    return ahead if max_new_tokens > 1 else min(ahead, 1)
+
+
+def decode_reserve(ahead: int) -> int:
+    """Rows beyond the output budget. The final token is never stored."""
+    return max(0, ahead - 1)
+
+
 def request_demand(
     input_tokens: int,
     max_new_tokens: int,
@@ -415,7 +425,7 @@ def request_demand(
     return KVDemand(
         -(-input_tokens // page_size) * page_size
         + max_new_tokens
-        + max(0, ahead - 1)
+        + decode_reserve(ahead)
         + page_size
         + extra_tokens,
         {name: window_bound(name, window) for name, window in windows.items()},

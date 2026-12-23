@@ -18,6 +18,7 @@ from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
     PrefillAdder,
 )
+from sglang.srt.mem_cache.allocator.swa import PureSWATokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator
 from sglang.srt.mem_cache.kv.alloc.demand import WindowRetirement
 from sglang.srt.mem_cache.radix_cache import RadixCache
@@ -130,13 +131,57 @@ class TestSchedulerInitReqMaxNewTokens(CustomTestCase):
     ):
         return SimpleNamespace(
             rid="test-req",
+            beam_group=None,
             bootstrap_host=bootstrap_host,
             origin_input_ids=[0] * input_len,
             bidir_prefix_len=-1,
             sampling_params=SimpleNamespace(
-                max_new_tokens=max_new_tokens, min_new_tokens=min_new_tokens
+                max_new_tokens=max_new_tokens,
+                min_new_tokens=min_new_tokens,
+                ignore_eos=False,
             ),
         )
+
+    def test_speculative_decode_reserve(self):
+        scheduler = self._new_scheduler(max_req_len=8192, max_total_num_tokens=4096)
+        with patch(
+            "sglang.srt.managers.scheduler.window_retirement",
+            return_value=WindowRetirement(0, 32, 1),
+        ):
+            for prompt, requested, headroom, expected in (
+                (4076, 17, 1.0, 1),
+                (4076, 1, 1.0, 1),
+                (4046, 100, 1.0, 17),
+                (4000, 100, 2.0, 16),
+            ):
+                with (
+                    self.subTest(prompt=prompt, requested=requested),
+                    envs.SGLANG_DECODE_PROJECTION_HEADROOM.override(headroom),
+                ):
+                    req = self._new_req(requested, input_len=prompt)
+                    req.sampling_params.ignore_eos = True
+                    scheduler.init_req_max_new_tokens(req)
+                    self.assertEqual(req.sampling_params.max_new_tokens, expected)
+
+    def test_no_projection_headroom_on_pd_decode(self):
+        scheduler = self._new_scheduler(max_req_len=4096, max_total_num_tokens=4096)
+        get_context().override("test", disaggregation_mode="decode")
+        with envs.SGLANG_DECODE_PROJECTION_HEADROOM.override(2.0):
+            req = self._new_req(768, input_len=3072)
+            req.sampling_params.ignore_eos = True
+            scheduler.init_req_max_new_tokens(req)
+            self.assertEqual(req.sampling_params.max_new_tokens, 768)
+
+    def test_no_projection_headroom_on_pure_swa(self):
+        scheduler = self._new_scheduler(max_req_len=4096, max_total_num_tokens=4096)
+        allocator = PureSWATokenToKVPoolAllocator.__new__(PureSWATokenToKVPoolAllocator)
+        allocator.page_size = 1
+        scheduler.token_to_kv_pool_allocator = allocator
+        with envs.SGLANG_DECODE_PROJECTION_HEADROOM.override(2.0):
+            req = self._new_req(768, input_len=3072)
+            req.sampling_params.ignore_eos = True
+            scheduler.init_req_max_new_tokens(req)
+            self.assertEqual(req.sampling_params.max_new_tokens, 768)
 
     def _init_and_check(self, scheduler, req) -> int:
         """Run init_req_max_new_tokens, then assert all admission rules hold
@@ -208,7 +253,16 @@ class TestSchedulerInitReqMaxNewTokens(CustomTestCase):
                 max_total_num_tokens - paged_input_len - page_size - 1,
             )
 
-    def _dllm_request(self, scheduler, prompt, requested, *, block=256, separate=True):
+    def _dllm_request(
+        self,
+        scheduler,
+        prompt,
+        requested,
+        *,
+        block=256,
+        separate=True,
+        ignore_eos=False,
+    ):
         scheduler.dllm_config = DllmConfig(
             "NemotronFastDiffuser" if separate else "LowConfidence",
             {},
@@ -222,13 +276,25 @@ class TestSchedulerInitReqMaxNewTokens(CustomTestCase):
             rid="dllm",
             origin_input_text="",
             origin_input_ids=array("q", [2] * prompt),
-            sampling_params=SamplingParams(max_new_tokens=requested, temperature=0),
+            sampling_params=SamplingParams(
+                max_new_tokens=requested, temperature=0, ignore_eos=ignore_eos
+            ),
             vocab_size=16,
             dllm_config=scheduler.dllm_config,
         )
         req.sampling_params.normalize(None)
         scheduler.init_req_max_new_tokens(req)
         return req
+
+    def test_no_projection_headroom_on_dllm_blocks(self):
+        scheduler = self._new_scheduler(
+            max_req_len=8192, max_total_num_tokens=4096, page_size=32
+        )
+        with envs.SGLANG_DECODE_PROJECTION_HEADROOM.override(2.0):
+            # The unaligned prompt, guard page and one block leave one row.
+            req = self._dllm_request(scheduler, 4031, 32, block=32, ignore_eos=True)
+        self.assertIsNone(req.to_finish)
+        self.assertEqual(req.sampling_params.max_new_tokens, 32)
 
     def test_dllm_limit_leaves_room_for_the_final_block(self):
         for capacity, prompt, block, separate, requested, expected in (
@@ -495,6 +561,20 @@ class TestSchedulerInitReqMaxNewTokens(CustomTestCase):
         scheduler.init_req_max_new_tokens(req)
         self.assertEqual(req.sampling_params.max_new_tokens, 1)
         self.assertEqual(req.sampling_params.min_new_tokens, 0)
+
+    def test_speculative_pd_handoff_fits_without_decode_space(self):
+        scheduler = self._new_scheduler(max_total_num_tokens=32)
+        get_context().override("test", disaggregation_mode="prefill")
+        req = self._new_req(17, input_len=28, bootstrap_host="10.0.0.1")
+        req.sampling_params.ignore_eos = True
+        # A bidirectional prompt goes through the memory clip even on prefill.
+        req.bidir_prefix_len = 28
+        with patch(
+            "sglang.srt.managers.scheduler.window_retirement",
+            return_value=WindowRetirement(0, 32, 1),
+        ):
+            scheduler.init_req_max_new_tokens(req)
+        self.assertEqual(req.sampling_params.max_new_tokens, 1)
 
     def test_pd_prefill_keeps_budget_of_request_it_answers_alone(self):
         """A hostless request on a real-backend prefill server has no decode

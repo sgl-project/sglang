@@ -38,7 +38,7 @@ budgets. Nothing here depends on the schedule policy."""
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from enum import Enum, auto
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from typing import (
     TYPE_CHECKING,
     Dict,
@@ -56,12 +56,14 @@ from sglang.srt.managers.schedule_batch import (
     retract_victim,
     split_cached_prefix_by_tier,
 )
+from sglang.srt.mem_cache.allocation_sizing import get_decode_ahead
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.base_prefix_cache import (
     BasePrefixCache,
     InitLoadBackParams,
 )
 from sglang.srt.mem_cache.capacity import capacity_decision, create_prefill_budget
+from sglang.srt.mem_cache.kv.alloc.demand import decode_reserve
 from sglang.srt.mem_cache.prefill_budget import DecodeProjection, DecodingRequest
 from sglang.srt.mem_cache.prefill_plan import PrefillCuts
 from sglang.srt.mem_cache.radix_cache import TreeNode
@@ -94,7 +96,6 @@ def _use_exact_chunk_fill() -> bool:
     return is_gfx95_supported()
 
 
-IGNORE_EOS_RESERVE_TOKENS = 1
 # AMD/HIP-only: the prefill tile-budget admission control is part of the AMD
 # compact extend-attention work and is gated on HIP (see _check_prefill_tile_budget),
 # so non-AMD vendors keep the exact legacy scheduler behavior.
@@ -257,6 +258,9 @@ class PrefillAdder:
         self.preempt_list = []
         # `_decode_bound`'s share of the running batch, read once a pass.
         self._running_decode_tokens: Optional[float] = None
+        # Fixed pools keep a spare row even without speculation. Shared
+        # pools already price the exact FULL demand in request_demand.
+        self._decode_reserve = 0 if token_to_kv_pool_allocator.pools_share_memory else 1
         self._decode_headroom = max(1.0, envs.SGLANG_DECODE_PROJECTION_HEADROOM.get())
         self.new_chunked_req = None
         # The unfinished chunked request could not run this pass; only one is
@@ -409,7 +413,7 @@ class PrefillAdder:
     ) -> tuple[bool, Optional[int]]:
         """Whether ``req`` is admitted, and the chunk limit it is priced at; a
         whole-request budget may admit at a smaller limit than ``chunk_limit``.
-        A request of an exact length (`_exact_length`) on a budget that
+        A non-block request of an exact length on a budget that
         `projects_decodes` runs the exact decodes to their ends, fewest left
         first, instead of charging them all at once."""
 
@@ -434,7 +438,11 @@ class PrefillAdder:
                 ),
             )
 
-        if not (self._exact_length(req) and self.memory_budget.projects_decodes):
+        if (
+            block is not None
+            or not self.memory_budget.projects_decodes
+            or not self.exact_length(req)
+        ):
             return check(None)
         # Charging every decode at once bounds the projection's peak from above:
         # what the bound admits, the projection admits at the same limit.
@@ -833,7 +841,7 @@ class PrefillAdder:
         return DecodeProjection(
             requests=self._decoding_requests([*running, *admitted]),
             paged_input=self._paged_input(req),
-            reserve_tokens=IGNORE_EOS_RESERVE_TOKENS,
+            reserve_tokens=self._decode_reserve,
             upfront_tokens=self._estimated_tokens(running, running=True)
             + self._estimated_tokens(admitted, running=False),
             headroom=self._decode_headroom,
@@ -851,7 +859,7 @@ class PrefillAdder:
             + self._exact_tokens(admitted)
             + self._estimated_tokens(admitted, running=False),
             paged_input=self._paged_input(req),
-            reserve_tokens=IGNORE_EOS_RESERVE_TOKENS,
+            reserve_tokens=self._decode_reserve,
             headroom=self._decode_headroom,
         )
 
@@ -865,8 +873,19 @@ class PrefillAdder:
             if (rest := len(r.full_untruncated_fill_ids) - r.extend_end) > 0
         )
         prompt_tokens = len(req.full_untruncated_fill_ids) - req.prefix_len
+        paged = self._storage_tokens(prompt_tokens, prefix_tokens=0)
+        if req.retracted_stain and req.output_ids:
+            # Replayed output is already part of the original decode budget.
+            # Its last page can take more output before we need another page.
+            # Keep the original prompt rounding and the per-request spare page.
+            replayed = min(prompt_tokens, len(req.output_ids))
+            paged = min(
+                paged,
+                self._storage_tokens(prompt_tokens - replayed, prefix_tokens=0)
+                + replayed,
+            )
         return (
-            self._storage_tokens(prompt_tokens, prefix_tokens=0)
+            paged
             + self.per_req_token_overhead
             + self.memory_budget.request_slot_reserve(req)
             + rests
@@ -887,14 +906,10 @@ class PrefillAdder:
             return []
         return [r for r in self.running_batch.reqs if not r.finished()]
 
-    def _exact_length(self, req: Req) -> bool:
-        """Whether ``req`` decodes exactly its ``max_new_tokens``, one token a
-        step: a beam group's rows grow and finish as a group."""
-        return (
-            self.rem_block_tokens is None
-            and req.sampling_params.ignore_eos
-            and req.beam_group is None
-        )
+    @staticmethod
+    def exact_length(req: Req) -> bool:
+        """Whether a non-block request has a known output length. Beam rows finish as a group."""
+        return req.sampling_params.ignore_eos and req.beam_group is None
 
     def _tokens_left(self, req: Req) -> int:
         return req.sampling_params.max_new_tokens - len(req.output_ids)
@@ -902,8 +917,27 @@ class PrefillAdder:
     def _exact_tokens(self, reqs: List[Req]) -> float:
         """What the exact-length ``reqs`` decode to their ends, with the
         reserve of each."""
-        tokens_left = (self._tokens_left(r) for r in reqs if self._exact_length(r))
-        return sum(t + IGNORE_EOS_RESERVE_TOKENS for t in tokens_left if t > 0)
+        return sum(
+            t + self._decode_reserve + self._extra_reserve(r)
+            for r in reqs
+            if self.exact_length(r) and (t := self._tokens_left(r)) > 0
+        )
+
+    @cached_property
+    def _spec_reserve(self) -> int:
+        # Only the first projected decode in this pass needs the lookup.
+        # Shared pools already sampled the same value for window retirement.
+        ahead = (
+            self.memory_budget.retirement.decode_retire_lag
+            if self.memory_budget.prices_by_demand
+            else get_decode_ahead()
+        )
+        return max(0, decode_reserve(ahead) - self._decode_reserve)
+
+    def _extra_reserve(self, req: Req) -> int:
+        # A running decode with one token left still takes a step. A fresh
+        # one-token request (including a PD handoff) finishes in prefill.
+        return self._spec_reserve if req.sampling_params.max_new_tokens > 1 else 0
 
     def _estimated_tokens(self, reqs: List[Req], *, running: bool) -> float:
         """What the other ``reqs`` may decode, as the total budget charges
@@ -915,7 +949,7 @@ class PrefillAdder:
                 else self._admitted_decode_tokens(r)
             )
             for r in reqs
-            if not self._exact_length(r)
+            if not self.exact_length(r)
         )
 
     def _decoding_requests(self, reqs: List[Req]) -> List[DecodingRequest]:
@@ -936,13 +970,15 @@ class PrefillAdder:
                 if shares_prefixes
                 else 0
             )
+            tokens_left = self._tokens_left(r) if self.exact_length(r) else 0
             requests.append(
                 DecodingRequest(
-                    tokens_left=(self._tokens_left(r) if self._exact_length(r) else 0),
+                    tokens_left=tokens_left,
                     private_tokens=len(r.origin_input_ids)
                     + len(r.output_ids)
                     - tree_tokens,
                     prefix_path=path,
+                    extra_reserve=self._extra_reserve(r) if tokens_left > 0 else 0,
                 )
             )
         return requests

@@ -224,7 +224,10 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         from sglang.srt.mem_cache.prefill_budget import SWAPrefillBudget
 
         return SWAPrefillBudget(
-            self, tree_cache, num_mixed_decode_tokens=num_mixed_decode_tokens
+            self,
+            tree_cache,
+            num_mixed_decode_tokens=num_mixed_decode_tokens,
+            all_swa=not self.supports_decode_projection,
         )
 
     def window_pool_names(self):
@@ -801,6 +804,8 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
 class PureSWATokenToKVPoolAllocator(SWATokenToKVPoolAllocator):
     """Single-pool allocator for models whose every layer is sliding-window attention."""
 
+    supports_decode_projection = False
+
     def __init__(
         self,
         size_swa: int,
@@ -845,16 +850,6 @@ class PureSWATokenToKVPoolAllocator(SWATokenToKVPoolAllocator):
 
     def available_size(self):
         return self.swa_attn_allocator.available_size()
-
-    def create_prefill_budget(self, tree_cache, *, num_mixed_decode_tokens=0):
-        from sglang.srt.mem_cache.prefill_budget import SWAPrefillBudget
-
-        return SWAPrefillBudget(
-            self,
-            tree_cache,
-            num_mixed_decode_tokens=num_mixed_decode_tokens,
-            all_swa=True,
-        )
 
     def owner_available_size(self):
         """What the token pool can serve now: its full-attention side."""

@@ -52,6 +52,7 @@ from sglang.srt.mem_cache.kv.alloc.demand import (
     chunk_granule,
     demand_inputs,
     largest_fitting_chunk,
+    prefill_decode_ahead,
     running_window_pricing,
     window_retirement,
 )
@@ -103,6 +104,8 @@ class DecodingRequest(NamedTuple):
     # The tree nodes its lock holds, (node, tokens), root first. A node several
     # requests hold is counted once and freed when its last user finishes.
     prefix_path: Tuple[Tuple[Hashable, int], ...] = ()
+    # Additional rows held until this request finishes its speculative steps.
+    extra_reserve: int = 0
 
 
 class DecodeProjection(NamedTuple):
@@ -158,11 +161,13 @@ class DecodeProjection(NamedTuple):
         released = [0] * len(finishes)
         for i, tokens in last_user.values():
             released[i] += tokens
+        extra = sum(r.extra_reserve for r in finishes)
         peak, freed = 0, 0
         for i, r in enumerate(finishes):
             # tokens_left is conservative: the last token is never stored.
             num_decoding = len(finishes) - i
-            stage = (r.tokens_left + self.reserve_tokens) * num_decoding - freed
+            stage = (r.tokens_left + self.reserve_tokens) * num_decoding + extra - freed
+            extra -= r.extra_reserve
             peak = max(peak, stage)
             freed += r.private_tokens + released[i]
         return self.headroom * (self.upfront_tokens + peak)
@@ -942,7 +947,13 @@ class ChainPrefillBudget(PrefillBudget):
                 page_size=self.page_size,
                 chunk_limit=chunk_limit,
                 prefill_retire_lag=self.retirement.prefill_retire_lag,
-                decode_retire_lag=self.retirement.decode_retire_lag,
+                decode_retire_lag=(
+                    prefill_decode_ahead(
+                        max_new_tokens, self.retirement.decode_retire_lag
+                    )
+                    if purpose is DemandPurpose.ADMIT
+                    else self.retirement.decode_retire_lag
+                ),
                 eviction_interval=self.retirement.eviction_interval,
                 checkpoint_interval=self.checkpoint_interval,
                 reprefill_tail_tokens=self.reprefill_tail_tokens,

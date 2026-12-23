@@ -3693,6 +3693,13 @@ class Scheduler(
             chunk_size=None if req.bidir_prefix_len >= 0 else self.chunked_prefill_size,
             prefill_retire_lag=retirement.prefill_retire_lag,
             decode_retire_lag=retirement.decode_retire_lag,
+            projection_headroom=(
+                max(1.0, envs.SGLANG_DECODE_PROJECTION_HEADROOM.get())
+                if self.disaggregation_mode != DisaggregationMode.DECODE
+                and blocks is None
+                and PrefillAdder.exact_length(req)
+                else None
+            ),
             eviction_interval=retirement.eviction_interval,
             checkpoint_interval=self.tree_cache.window_checkpoint_interval(),
             reprefill_tail_tokens=self.tree_cache.window_reprefill_tail_tokens(),
