@@ -649,8 +649,9 @@ def test_packed_ue8m0_padded_layer_restore_and_partial_update():
         ),
     )
 
-    def _stub_requant_ue8m0(weight, scale, block_size):
-        del block_size
+    def _stub_requant_ue8m0(weight, weight_scale_inv, weight_block_size):
+        assert weight_scale_inv.dtype == torch.float32
+        assert weight_block_size == [128, 128]
         tag = int(weight.float().abs().sum().item() * 100) % 1000
         packed_s = torch.full(
             (weight.shape[0], weight.shape[1], 1),
@@ -673,12 +674,8 @@ def test_packed_ue8m0_padded_layer_restore_and_partial_update():
         packed_w2_s = torch.arange(
             e_cnt * layer.w2_weight.shape[1], dtype=torch.int32, device="cuda"
         ).reshape(e_cnt, layer.w2_weight.shape[1], 1)
-        layer.w13_weight_scale_inv = torch.nn.Parameter(
-            packed_w13_s.clone(), requires_grad=False
-        )
-        layer.w2_weight_scale_inv = torch.nn.Parameter(
-            packed_w2_s.clone(), requires_grad=False
-        )
+        layer.w13_weight_scale_inv.data = packed_w13_s.clone()
+        layer.w2_weight_scale_inv.data = packed_w2_s.clone()
         layer.w13_weight_scale_inv.format_ue8m0 = True
         layer.w2_weight_scale_inv.format_ue8m0 = True
         w13_orig = layer.w13_weight.data.clone()
@@ -693,7 +690,9 @@ def test_packed_ue8m0_padded_layer_restore_and_partial_update():
         assert torch.equal(layer.w2_weight_scale_inv.data, packed_w2_s)
 
         # Partial update of expert 1 only repacks slot 1 and leaves 0, 2, 3 untouched.
-        with patch.object(fp8_module, "requant_weight_ue8m0", _stub_requant_ue8m0):
+        with patch.object(
+            fp8_module, "requant_weight_ue8m0", autospec=True, side_effect=_stub_requant_ue8m0
+        ):
             layer.quant_method.restore_weights_before_loading(layer)
             _load_single_expert(layer, 1, *ckpt_b)
             layer.quant_method.process_weights_after_loading_block_quant(layer)

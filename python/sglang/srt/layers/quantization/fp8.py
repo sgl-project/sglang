@@ -2714,7 +2714,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                         )
                     elif w13_ue8m0:
                         w13_w, w13_s = requant_weight_ue8m0(
-                            weight_dequant=w13_w,
+                            weight=w13_w,
                             weight_scale_inv=w13_s,
                             weight_block_size=self.weight_block_size,
                         )
@@ -2759,7 +2759,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                         )
                     elif w2_ue8m0:
                         w2_w, w2_s = requant_weight_ue8m0(
-                            weight_dequant=w2_w,
+                            weight=w2_w,
                             weight_scale_inv=w2_s,
                             weight_block_size=(
                                 self.w2_weight_block_size or self.weight_block_size
