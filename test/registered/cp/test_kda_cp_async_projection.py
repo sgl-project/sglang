@@ -20,7 +20,11 @@ register_cuda_ci(est_time=60, stage="base-b", runner_config="2-gpu-large")
 def _check_interleaved_forward(rank, parallel):
     from sglang.kernels.ops.attention.fla.kda import chunk_kda
     from sglang.srt.layers.cp import async_projection as ap
-    from sglang.srt.layers.cp import interleave
+    from sglang.srt.layers.cp import base, interleave
+    from sglang.srt.mem_cache.page_interleave import (
+        PageInterleavePlacement,
+        PageShardSpec,
+    )
     from sglang.srt.model_executor.forward_mode import ForwardMode
     from sglang.srt.models import glm5_next as glm
 
@@ -35,7 +39,18 @@ def _check_interleaved_forward(rank, parallel):
     torch.manual_seed(176)
     rows = torch.randn(tokens + 1, width, device="cuda", dtype=torch.bfloat16)
     rows[-1].zero_()
-    shard = rows[rank::2].contiguous()
+    # KV placement and CP activation placement are independent. Exercise the
+    # actual CP splitter, including the last rank's single padding row.
+    metadata = batch.attn_cp_metadata
+    local_rows = rows.shape[0] // 2
+    metadata.per_rank_actual_token = [local_rows] * 2
+    metadata.per_rank_logical_token = [local_rows, local_rows - 1]
+    parallel.attn_cp_rank = rank
+    parallel.enable_kv_cache_sharding = True
+    with patch.object(base, "get_parallel", return_value=parallel):
+        shard = interleave.InterleaveCPStrategy(2).shard_hidden_states(rows, batch)
+    torch.testing.assert_close(shard, rows[rank::2], rtol=0, atol=0)
+
     layer = glm.Glm5NextLinearAttention.__new__(glm.Glm5NextLinearAttention)
     torch.nn.Module.__init__(layer)
     layer.hidden_size, layer.head_dim = width, dim
@@ -95,11 +110,42 @@ def _check_interleaved_forward(rank, parallel):
         ) as fused:
             actual = layer(shard, batch)
             fused.assert_called_once()
+
+        # Also simulate activations packed by KV page ownership. This tests
+        # the explicit permutation contract, not a sharded DSA server launch.
+        page_size = 64
+        placement = PageInterleavePlacement(
+            PageShardSpec(rank, 2, page_size, 0, tokens + 1)
+        )
+        loc = torch.arange(tokens + 1, device=rows.device)
+        owner = placement.owner_of(loc)
+        page_shard = rows[owner == rank]
+        page_index = owner * local_rows + placement.local_index(loc)
+        packed = ordinary_gather(page_shard)
+        # A token-strided inverse must fail on this fixture.
+        wrong = interleave.cp_interleave_to_sequence_order(packed, batch)
+        assert not torch.equal(wrong, rows[:tokens])
+        metadata.gather_index = page_index[:tokens]
+        restored = interleave.cp_interleave_to_sequence_order(packed, batch)
+        torch.testing.assert_close(restored, rows[:tokens], rtol=0, atol=0)
+        with patch.object(
+            glm, "try_kda_cp_async_projection", side_effect=require_async
+        ) as fused:
+            page_output = layer(page_shard, batch)
+            fused.assert_called_once()
+
+    # Compare all rows in sequence order, including the zero padding row.
+    reference_seq = reference.view(2, local_rows, -1).transpose(0, 1).flatten(0, 1)
+    torch.testing.assert_close(
+        page_output.index_select(0, page_index), reference_seq, rtol=0, atol=0
+    )
     assert actual.shape == reference.shape == (tokens + 1, heads * dim)
     torch.testing.assert_close(actual, reference, rtol=0, atol=0)
     assert actual[-1].count_nonzero().item() == 0
-    for observed, expected in zip(seen[1], seen[0], strict=True):
-        torch.testing.assert_close(observed, expected, rtol=0, atol=0)
+    assert len(seen) == 3
+    for inputs in seen[1:]:
+        for observed, expected in zip(inputs, seen[0], strict=True):
+            torch.testing.assert_close(observed, expected, rtol=0, atol=0)
 
 
 def _worker(rank, store, isolated, unsafe_ipc=False, forward_only=False):
