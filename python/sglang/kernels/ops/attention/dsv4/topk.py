@@ -45,7 +45,12 @@ def _jit_topk_v2_module(
         extra_cuda_cflags.append("-Xptxas=--split-compile=0")
     # Enable each cluster path only when its occupancy probe reports capacity.
     if arch.cuda is not None and arch.cuda.supports_cluster:
-        for cluster_size, occupancy in ((8, 2), (16, 1)):
+        probes = [(8, 2), (16, 1)]
+        # The sm_103 small-batch split asks whether its C8 launch fits at one CTA per SM;
+        # elsewhere SGL_TOPK_V2_MAX_C8_OCC1 keeps its zero default.
+        if arch.cuda.is_sm(10, 3):
+            probes.insert(0, (8, 1))
+        for cluster_size, occupancy in probes:
             try:
                 max_active_clusters = get_max_active_clusters(
                     cluster_size=cluster_size,
@@ -59,6 +64,10 @@ def _jit_topk_v2_module(
         # The B200 plan policy follows the device: a family build also runs on sm_103.
         extra_cuda_cflags.append(
             f"-DSGL_TOPK_V2_DEVICE_SM100={int(arch.cuda.is_sm(10, 0))}"
+        )
+        # The small-batch Register4 cutoff is measured on sm_103 only.
+        extra_cuda_cflags.append(
+            f"-DSGL_TOPK_V2_DEVICE_SM103={int(arch.cuda.is_sm(10, 3))}"
         )
     args = make_cpp_args(arch.cuda is not None and arch.supports_pdl)
     kernel = f"TopKKernel<{args}>"

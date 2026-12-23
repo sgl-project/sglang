@@ -138,6 +138,7 @@ struct TopKPagedParams {
   const int32_t* __restrict__ out_offsets;
   uint32_t pool_bits;
   uint32_t out_cols;
+  uint32_t small_batch_reg4_max_seq_len = kReg4MaxSeqLen;  // small-batch kernel: rows up to this run Register4
 
   SGL_DEVICE const GlobalMetadata& global() const {
     return *reinterpret_cast<const GlobalMetadata*>(metadata);
@@ -676,6 +677,17 @@ TOPK_KERNEL void topk_main_kernel(const __grid_constant__ TopKPagedParams params
 #define SGL_TOPK_V2_DEVICE_SM100 0
 #endif
 
+#ifndef SGL_TOPK_V2_MAX_C8_OCC1
+// C8 clusters co-resident at one CTA per SM (driver query, sm_103 only); 0 (not probed, or no capacity) disables
+// the small-batch split below.
+#define SGL_TOPK_V2_MAX_C8_OCC1 0
+#endif
+
+#ifndef SGL_TOPK_V2_DEVICE_SM103
+// The device itself is sm_103 (from the device capability, not the build arch).
+#define SGL_TOPK_V2_DEVICE_SM103 0
+#endif
+
 constexpr uint32_t kNumPersistentClusters = SGL_TOPK_V2_MAX_C8_OCC2;
 constexpr uint32_t kMaxCluster16BatchSize = SGL_TOPK_V2_MAX_C16_OCC1;
 constexpr uint32_t kClusterMaxBatch = 512;
@@ -739,10 +751,10 @@ CLUSTER_TOPK_KERNEL void topk_small_batch_cluster_kernel(const __grid_constant__
     problem.out = s_topk_indices;  // write into stage buffer in smem first
   }
   // for small batch, we will fuse in the cluster case
-  if (problem.seq_len <= kReg4MaxSeqLen) {
+  if (problem.seq_len <= params.small_batch_reg4_max_seq_len) {
     if (by != worker_rank) return;
     Register4::forward<kPDL>(problem, &smem);
-  } else if (problem.seq_len <= params.static_cluster_floor) {
+  } else if (problem.seq_len > kReg4MaxSeqLen && problem.seq_len <= params.static_cluster_floor) {
     if (by != worker_rank) return;
     Streaming::forward<kPDL>(problem, &smem);
   } else {
@@ -1439,6 +1451,25 @@ struct TopKKernel {
     }
   }
 
+#if SUPPORT_CLUSTER
+  // Measured on B300 (sm_103) only: rows up to this stay on Register4, longer ones split over the cluster.
+  // With 8-14 rows, rows of 10K-12K columns lose split and rows from 12800 win.
+  static constexpr uint32_t kSmallBatchReg4Cutoff = 12 * 1024;
+
+  // The host knows the score width, not the longest row: a narrow width (eager decode, extend) usually
+  // follows the batch's longest row, while CUDA-graph decode passes the full buffer and keeps the default.
+  static TopKPagedParams small_batch_params(TopKPagedParams params, uint32_t max_seq_len) {
+    const uint32_t narrow_width_max = params.static_cluster_floor + kReg2MaxSeqLen;
+    // A split row gains little per CTA (B300, 12.8K columns: ~6.8K cycles per rank vs ~8.9K on one CTA), and
+    // ranks that share an SM lose it. Split only when the launch's clusters can fit at one CTA per SM; that is a
+    // capacity bound, not a guarantee of exclusive placement under concurrent work.
+    if (SGL_TOPK_V2_DEVICE_SM103 && max_seq_len <= narrow_width_max && params.batch_size <= SGL_TOPK_V2_MAX_C8_OCC1) {
+      params.small_batch_reg4_max_seq_len = kSmallBatchReg4Cutoff;
+    }
+    return params;
+  }
+#endif
+
   template <TopKMode kMode>
   static void launch(const TopKPagedParams& params, const uint32_t max_seq_len, const DLDevice device) {
     using namespace host;
@@ -1462,7 +1493,7 @@ struct TopKKernel {
           });
           return LaunchKernel({batch_size, kClusterSize}, kBlockSize, device, kMaxTopK * sizeof(int32_t))
               .config({.use_pdl = kUsePDL, .cluster_dim = dim3{1, kClusterSize}})
-              .launch(kernel, params);
+              .launch(kernel, small_batch_params(params, max_seq_len));
         }
       }
 
@@ -1480,7 +1511,7 @@ struct TopKKernel {
           });
           return LaunchKernel({batch_size, kClusterSize}, kBlockSize, device, kMaxTopK * sizeof(int32_t))
               .config({.use_pdl = kUsePDL, .cluster_dim = dim3{1, kClusterSize}})
-              .launch(kernel8, params);
+              .launch(kernel8, small_batch_params(params, max_seq_len));
         } else {
           // TODO(perf): one C8 launch could also run two TopKCluster<4> halves per cluster when the
           // pool has many items (a per-call width bit from the plan). Measured (B300): C4 is
