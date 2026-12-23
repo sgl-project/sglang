@@ -621,6 +621,15 @@ class GroupCoordinator:
 
         self.ca_comm: Optional[Any] = None
         self.qr_comm: Optional[QuickAllReduce] = None
+        # AITER QuantReduceScatter for the DP2 MoE combine
+        # (SGLANG_DP_COMBINE_QUANT_REDUCE_SCATTER, read once here; gfx95 only):
+        # built on the first eligible eager call, None until then or if unavailable.
+        self._quant_rs_enabled = (
+            self.world_size == 2
+            and is_gfx95_supported()
+            and envs.SGLANG_DP_COMBINE_QUANT_REDUCE_SCATTER.get()
+        )
+        self.quant_rs_comm: Optional[Any] = None
 
         self.pcie_ipc_comm: Optional[Any] = None
         from sglang.srt.distributed.device_communicators.pcie_ipc_ar import (
@@ -1463,7 +1472,12 @@ class GroupCoordinator:
         input_: torch.Tensor,
         output: Optional[torch.Tensor] = None,
         sizes: Optional[List[int]] = None,
+        allow_quantized: bool = False,
     ) -> torch.Tensor:
+        """allow_quantized: the caller accepts a lossy FP6 combine
+        (SGLANG_DP_COMBINE_QUANT_REDUCE_SCATTER) and calls on the stream that
+        runs the group's custom all-reduces; only the synchronous DP MoE
+        combine passes it."""
         world_size = self.world_size
 
         if envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.get():
@@ -1483,6 +1497,13 @@ class GroupCoordinator:
         else:
             assert output.shape == output_shape
 
+        if (
+            allow_quantized
+            and self._quant_rs_enabled
+            and self._quant_reduce_scatterv(output, input_, sizes)
+        ):
+            return output
+
         pynccl_comm = (
             self.require_pynccl_comm("reduce_scatterv")
             if self.pynccl_comm is not None
@@ -1496,6 +1517,81 @@ class GroupCoordinator:
         else:
             reg_reduce_scatterv(output, input_, sizes, self.unique_name)
         return output
+
+    def _quant_reduce_scatterv(
+        self,
+        output: torch.Tensor,
+        input_: torch.Tensor,
+        sizes: Optional[List[int]],
+    ) -> bool:
+        # The DP2 MoE combine through AITER's QuantReduceScatter: one kernel on
+        # the custom all-reduce's IPC buffers, no host collective, so it runs
+        # the same eager, in CUDA-graph warmup and under capture (warmup
+        # computes real sums). Every rank sees the same sizes and shapes; the
+        # per-rank checks in supports() (contiguity, 16-B alignment, no
+        # input/output overlap) hold on every rank for the DP combine's buffers
+        # (separate allocations), so all ranks take the same branch. Not under
+        # torch.compile tracing. Returns False to leave the call to NCCL.
+        if (
+            (sizes is not None and sizes[0] != sizes[1])
+            or input_.dim() != 2
+            or torch.compiler.is_compiling()
+        ):
+            return False
+        qrs = self.quant_rs_comm
+        if qrs is None:
+            # Built once, eagerly: it allocates and exchanges IPC buffers.
+            if torch.cuda.is_current_stream_capturing():
+                return False
+            qrs = self.quant_rs_comm = self._init_quant_reduce_scatter()
+            if qrs is None:
+                return False
+        if not qrs.supports(input_, output):
+            return False
+        qrs(input_, output)
+        return True
+
+    def _init_quant_reduce_scatter(self) -> Optional[Any]:
+        qrs, error = None, ""
+        try:
+            from aiter.dist.device_communicators.custom_all_reduce import (
+                CustomAllreduce as AiterCustomAllreduce,
+            )
+            from aiter.dist.device_communicators.quant_reduce_scatter import (
+                QuantReduceScatter,
+            )
+
+            if not isinstance(self.ca_comm, AiterCustomAllreduce):
+                raise RuntimeError("needs the AITER custom all-reduce")
+            # staging for 1024 rows of the widest hidden size (8192): any width
+            # the kernel takes fits, whatever the first call's
+            qrs = QuantReduceScatter(self.ca_comm, hidden=8192, max_rows=1024)
+        except Exception as e:  # noqa: BLE001
+            error = str(e)
+        # use it only if every rank built it, so no rank waits alone in its
+        # barrier. Not covered: a rank failing inside the constructor's own IPC
+        # handle exchange (e.g. out of memory on one GPU) leaves the peer in
+        # that exchange, which can hang or raise at startup; and AITER builds
+        # and loads the op's module on the first qrs() call, after this
+        # agreement, so a failed build or load raises from that forward pass
+        # (on one rank only, the peer waits in the kernel's barrier).
+        ok = torch.tensor([int(qrs is not None)], dtype=torch.int32)
+        torch.distributed.all_reduce(
+            ok, op=torch.distributed.ReduceOp.MIN, group=self.cpu_group
+        )
+        if not ok.item():
+            self._quant_rs_enabled = False
+            logger.warning(
+                "SGLANG_DP_COMBINE_QUANT_REDUCE_SCATTER: AITER QuantReduceScatter "
+                f"unavailable on a rank ({error or 'peer failed'}); using NCCL."
+            )
+            return None
+        if self.rank_in_group == 0:
+            logger.info(
+                f"DP combine reduce_scatterv: AITER QuantReduceScatter ({qrs.codec}, "
+                f"up to {qrs.max_units * 1024} values a rank)"
+            )
+        return qrs
 
     def _all_gather_into_tensor(self, output: torch.Tensor, input: torch.Tensor):
         # Custom all-gather (ROCm): AITER's, or carv2's on gfx1250 SPX TP2/TP4
