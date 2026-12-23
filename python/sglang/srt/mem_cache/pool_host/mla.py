@@ -184,6 +184,21 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
             self._transfer_device = buffer_info.device
             self._device_layer_num = buffer_info.device_layer_num
             self._target_layer_indices = buffer_info.layer_indices
+            if (
+                not layer_shard_enabled
+                and len(self._target_layer_indices) != target_layer_num
+            ):
+                raise ValueError(
+                    f"MLA host pool expects target_layer_num={len(self._target_layer_indices)} "
+                    f"for active layers {self._target_layer_indices}, got {target_layer_num}"
+                )
+            if (
+                not layer_shard_enabled
+                and len(self._target_layer_indices) < self._device_layer_num
+            ):
+                self.storage_format_tag = (
+                    f"mla-compact-L{len(self._target_layer_indices)}"
+                )
             self._draft_layer_num = len(draft_buffer_infos)
             slots = (
                 *buffer_info.layer_indices,
@@ -630,23 +645,39 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
             )
         self.index_k_buffer = None
         if native.index_k is not None:
-            self.index_k_buffer = alloc_func(
-                (*indexer_dims, native.index_width),
-                dtype=native.index_k.dtype,
-                device=self.device,
-                pin_memory=self.pin_memory,
-                allocator=self.allocator,
-            )
+            if native.index_k.numel() == 0:
+                # Layer split can leave a rank with no indexer layer: keep the
+                # zero-element shape instead of mmap-ing 0 bytes (EINVAL).
+                self.index_k_buffer = torch.empty(
+                    (*indexer_dims, native.index_width),
+                    dtype=native.index_k.dtype,
+                    device=self.device,
+                )
+            else:
+                self.index_k_buffer = alloc_func(
+                    (*indexer_dims, native.index_width),
+                    dtype=native.index_k.dtype,
+                    device=self.device,
+                    pin_memory=self.pin_memory,
+                    allocator=self.allocator,
+                )
         # Host-side mirror of the NPU quantized-Indexer scale cache.
         self.index_k_scale_buffer = None
         if native.index_scales is not None:
-            self.index_k_scale_buffer = alloc_func(
-                (*indexer_dims, 1),
-                dtype=native.index_scales.dtype,
-                device=self.device,
-                pin_memory=self.pin_memory,
-                allocator=self.allocator,
-            )
+            if native.index_scales.numel() == 0:
+                self.index_k_scale_buffer = torch.empty(
+                    (*indexer_dims, 1),
+                    dtype=native.index_scales.dtype,
+                    device=self.device,
+                )
+            else:
+                self.index_k_scale_buffer = alloc_func(
+                    (*indexer_dims, 1),
+                    dtype=native.index_scales.dtype,
+                    device=self.device,
+                    pin_memory=self.pin_memory,
+                    allocator=self.allocator,
+                )
         # Return k_buffer to preserve kv_buffer/data_refs init logic.
         return self.k_buffer
 

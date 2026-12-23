@@ -563,6 +563,39 @@ class _FlashInferFA2BackendResolver(_CudaAttentionBackendResolver):
         return "sglang.multimodal_gen.runtime.layers.attention.backends.flashinfer_fa2.FlashInferFA2Backend"
 
 
+class _FlashInferCuteDSLBackendResolver(_CudaAttentionBackendResolver):
+    backend = AttentionBackendEnum.FLASHINFER_CUTE_DSL
+    supported_capabilities = {(10, 0), (10, 3)}
+
+    @classmethod
+    def resolve(cls, platform) -> str:
+        device_id = 0
+        if torch.cuda.is_available():
+            try:
+                device_id = torch.cuda.current_device()
+            except (RuntimeError, AssertionError):
+                device_id = 0
+        capability = platform.get_device_capability(device_id)
+        capability_tuple = (
+            (capability.major, capability.minor) if capability is not None else None
+        )
+        if capability_tuple not in cls.supported_capabilities:
+            found = capability.as_version_str() if capability else "unknown"
+            raise ValueError(
+                "FlashInfer cute-dsl attention requires Blackwell compute capability "
+                f"10.0 (B200/GB200) or 10.3 (B300/GB300); found {found}."
+            )
+        try:
+            from flashinfer.prefill import (  # noqa: F401
+                BatchPrefillWithRaggedKVCacheWrapper,
+            )
+        except ImportError as error:
+            raise ValueError(
+                "FlashInfer cute-dsl attention requires flashinfer-python."
+            ) from error
+        return "sglang.multimodal_gen.runtime.layers.attention.backends.flashinfer_cute_dsl.FlashInferCuteDSLBackend"
+
+
 class _FlashAttentionBackendResolver(_CudaAttentionBackendResolver):
     backend = AttentionBackendEnum.FA
 
@@ -627,6 +660,7 @@ _CUDA_ATTENTION_BACKEND_RESOLVERS = {
         _SubBlockSparseAttentionBackendResolver,
         _FlashAttention2BackendResolver,
         _FlashInferFA2BackendResolver,
+        _FlashInferCuteDSLBackendResolver,
         _FlashAttentionBackendResolver,
         _FP8FlashAttentionSM120BackendResolver,
     )
@@ -861,6 +895,13 @@ class CudaPlatformBase(Platform):
             torch.bfloat16,
         ):
             raise ValueError("FlashInfer FA2 requires float16 or bfloat16 inputs.")
+        if (
+            selected_backend == AttentionBackendEnum.FLASHINFER_CUTE_DSL
+            and dtype not in (torch.float16, torch.bfloat16)
+        ):
+            raise ValueError(
+                "FlashInfer cute-dsl attention requires float16 or bfloat16 inputs."
+            )
         if selected_backend is None:
             target_backend = cls._resolve_default_attn_backend()
             if (
@@ -899,6 +940,14 @@ class CudaPlatformBase(Platform):
                         raise ValueError(
                             f"SageAttention 2 does not support head size {head_size}; "
                             "supported head sizes are 1 through 128"
+                        )
+                if selected_backend == AttentionBackendEnum.FLASHINFER_CUTE_DSL:
+                    backend_cls = resolve_name(resolved_backend)
+                    if head_size not in backend_cls.get_supported_head_sizes():
+                        raise ValueError(
+                            f"FlashInfer cute-dsl attention does not support head size "
+                            f"{head_size}; supported head sizes are "
+                            f"{backend_cls.get_supported_head_sizes()}"
                         )
                 return resolved_backend
             target_backend = resolved_backend
@@ -1007,14 +1056,13 @@ class NvmlCudaPlatform(CudaPlatformBase):
         except pynvml.NVMLError_NotSupported:
             return int(torch.cuda.get_device_properties(device_id).total_memory)
 
-    @classmethod
-    def get_available_gpu_memory_without_context(cls, device_id: int = 0) -> float:
+    def get_available_gpu_memory_without_context(self, device_id: int = 0) -> float:
         # NVML reads the driver's count, so asking creates no CUDA context
         # (about 0.5 GiB per GPU) in this process. Integrated GPUs share host
         # memory and MIG slices are not the whole GPU; both keep the CUDA query.
         if not _device_is_integrated(device_id):
             try:
-                free_bytes = cls._get_nvml_free_memory(device_id)
+                free_bytes = self._get_nvml_free_memory(device_id)
             except pynvml.NVMLError:
                 free_bytes = None
             if free_bytes is not None:
