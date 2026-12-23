@@ -102,6 +102,15 @@ class AbortNotification(_Message):
         return AckTarget(self.decode_ip, self.decode_port, self.generation)
 
 
+class AbortNotificationV2(AbortNotification):
+    """``keep``: the decode rank gives the room up and the request stays, for
+    the room's next receiver (a hand-over between decode engines). Its own
+    body because any added field, set or not, is one more array element,
+    which a rank that knows AbortNotification only refuses."""
+
+    keep: Optional[bool] = None
+
+
 class AbortAck(_Message):
     """Prefill rank -> decode rank: the aborted room's transfer drained."""
 

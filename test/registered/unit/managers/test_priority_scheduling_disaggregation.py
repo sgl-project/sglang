@@ -92,6 +92,7 @@ class TestOptimisticPrefillCacheOwnership(unittest.TestCase):
             attn_tp_cpu_group=None,
             tree_cache=cache,
             processed_tokens_counter=0,
+            rearm_detached=lambda req: None,
         )
         queue.ensure_metadata_buffer = MagicMock(return_value=True)
         req = FakeReq(

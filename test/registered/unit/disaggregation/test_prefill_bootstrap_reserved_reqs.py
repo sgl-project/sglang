@@ -29,7 +29,10 @@ def bootstrap_queue(polls, free_buffers):
     queue.pp_size = 1
     queue.room_waiters = IndexedReqList(ListKind.PD_ROOM_WAITERS)
     queue.scheduler = SimpleNamespace(
-        attn_cp_cpu_group=None, attn_tp_cpu_group=None, processed_tokens_counter=0
+        attn_cp_cpu_group=None,
+        attn_tp_cpu_group=None,
+        processed_tokens_counter=0,
+        rearm_detached=lambda req: None,
     )
     buffers = [free_buffers]
 

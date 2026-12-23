@@ -440,9 +440,15 @@ class Engine:
             )
             return
         resume = body.get("pd_migrate_resume_ids") if self.patched else None
-        if resume is not None:
+        adopt = body.get("pd_migrate_adopt") if self.patched else None
+        if resume is not None or adopt:
             migrate.check_request(
-                NS(pd_migrate_resume_ids=resume, is_single=True, session_params=None),
+                NS(
+                    pd_migrate_resume_ids=resume,
+                    pd_migrate_adopt=adopt,
+                    is_single=True,
+                    session_params=None,
+                ),
                 VOCAB,
             )
         params = SamplingParams(
@@ -461,6 +467,8 @@ class Engine:
         )
         if resume is not None:
             req.pd_migrate_resume_ids = resume  # Scheduler.handle_generate_request
+        if adopt:
+            req.pd_migrate_adopt = True
         self.admit(req)
         told = 0
         while True:
@@ -1567,7 +1575,12 @@ class EngineB(Case):
         )
 
     def test_the_front_end_refuses_resumed_tokens_it_cannot_honour(self):
-        ok = dict(pd_migrate_resume_ids=[1, 2], is_single=True, session_params=None)
+        ok = dict(
+            pd_migrate_resume_ids=[1, 2],
+            pd_migrate_adopt=None,
+            is_single=True,
+            session_params=None,
+        )
         migrate.check_request(NS(**ok), VOCAB)
         for bad in (
             dict(is_single=False),

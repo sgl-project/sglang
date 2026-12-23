@@ -114,6 +114,7 @@ class TestLateTransferInfo(CustomTestCase):
             )
         if manager_class is self.mori_manager_class:
             mgr.transfer_lock = threading.Lock()
+            mgr._retarget_unarmed, mgr._parked_infos = set(), {}
         return mgr
 
     @staticmethod
