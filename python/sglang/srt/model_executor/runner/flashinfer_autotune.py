@@ -281,8 +281,9 @@ def _rank_key() -> str:
 
 
 # FlashInfer's managed store is selected only where its lifecycle was validated
-# end to end: SM90 and SM100-family GPUs.
-_MANAGED_AUTOTUNE_CACHE_SM_MAJORS = (9, 10)
+# end to end: SM90, SM100-family, SM110 and SM120-family GPUs. Below SM90 nothing
+# autotunes. On SM110 / SM12x the multi-rank layouts are validated on SM9x / SM10x.
+_MANAGED_AUTOTUNE_CACHE_SM_MAJORS = (9, 10, 11, 12)
 
 
 def uses_flashinfer_managed_autotune_cache() -> bool:
