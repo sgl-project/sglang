@@ -23,6 +23,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 # The int8 GPU decode path is covered end-to-end by
 # test_int8_mamba_checkpoint_e2e (now in the extra stage).
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
+register_cpu_ci(est_time=4, stage="nightly", runner_config="cpu-intel-ut")
 
 H, V, K = 32, 128, 128
 L = 4

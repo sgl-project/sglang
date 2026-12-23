@@ -11,6 +11,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=6, suite="base-a-test-cpu")
+register_cpu_ci(est_time=7, stage="nightly", runner_config="cpu-intel-ut")
 
 _DEVICE = torch.device("cpu")
 _GRID = [8, 16, 24, 32, 64]

@@ -19,9 +19,10 @@ from sglang.srt.utils.tensor_bridge import (
     mlx_to_torch,
     torch_to_mlx,
 )
-from sglang.test.ci.ci_register import register_mlx_ci
+from sglang.test.ci.ci_register import register_cpu_ci, register_mlx_ci
 
 register_mlx_ci(est_time=2, suite="extra-unit-test-mlx")
+register_cpu_ci(est_time=8, stage="nightly", runner_config="cpu-intel-ut")
 
 
 def _has_stable_version_at_least(distribution: str, minimum: Version) -> bool:

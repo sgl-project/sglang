@@ -57,6 +57,7 @@ from sglang.test.comparator_test_utils import make_stats as _make_stats
 from sglang.test.comparator_test_utils import make_tensor_info as _make_tensor_info
 
 register_cpu_ci(est_time=10, stage="weekly", runner_config="cpu")
+register_cpu_ci(est_time=1, stage="nightly", runner_config="cpu-intel-ut")
 
 _DEFAULT_PERCENTILE_LINES: list[str] = [
     "      [blue]p1        [/]    -1.8000      -1.8000   [dim]+0.00e+00[/]",

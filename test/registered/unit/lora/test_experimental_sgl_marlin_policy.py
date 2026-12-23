@@ -12,6 +12,7 @@ from sglang.srt.lora.marlin_lora_temp.policy import (
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=7, stage="weekly", runner_config="cpu")
+register_cpu_ci(est_time=4, stage="nightly", runner_config="cpu-intel-ut")
 
 
 # Both spellings of "this server serves adapters". The validator must apply the

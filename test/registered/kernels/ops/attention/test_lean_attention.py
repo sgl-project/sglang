@@ -32,13 +32,14 @@ from sglang.kernels.ops.attention.decode_attention import (
     lean_capture_policy,
     lean_decode_seqlen_gate,
 )
-from sglang.test.ci.ci_register import register_amd_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 # Lean lives in the ROCm/AMD Triton backend and is tuned for gfx950 (MI35x),
 # so gate it on the per-commit MI35x single-GPU suite. Correctness (not perf) is
 # what this test asserts, which holds regardless of the triton build.
 register_amd_ci(est_time=60, suite="base-b-test-1-gpu-small-amd-mi35x")
+register_cpu_ci(est_time=7, stage="nightly", runner_config="cpu-intel-ut")
 
 # (name, H_Q, H_KV, head_dim) — the two GQA shapes validated in the PR benchmarks.
 GQA_SHAPES = [

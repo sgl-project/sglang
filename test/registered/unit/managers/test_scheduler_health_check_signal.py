@@ -43,6 +43,7 @@ from sglang.test.scheduler_test_utils import (  # noqa: E402
 )
 
 register_cpu_ci(est_time=7, suite="base-a-test-cpu")
+register_cpu_ci(est_time=10, stage="nightly", runner_config="cpu-intel-ut")
 
 
 class TestHealthCheckSignal(CustomTestCase):

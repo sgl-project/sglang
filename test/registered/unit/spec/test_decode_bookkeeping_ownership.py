@@ -21,6 +21,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=18, suite="base-a-test-cpu")
+register_cpu_ci(est_time=15, stage="nightly", runner_config="cpu-intel-ut")
 
 _REPO_ROOT = Path(__file__).resolve().parents[4]
 _SRT_DIR = _REPO_ROOT / "python" / "sglang" / "srt"

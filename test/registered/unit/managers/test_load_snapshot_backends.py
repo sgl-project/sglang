@@ -30,6 +30,7 @@ maybe_stub_sgl_kernel()
 
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+register_cpu_ci(est_time=8, stage="nightly", runner_config="cpu-intel-ut")
 
 
 def _temp_path() -> str:

@@ -9,6 +9,7 @@ from sglang.srt.function_call.utils import strip_structural_tag_excludes
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(1.0, "base-a-test-cpu")
+register_cpu_ci(est_time=5, stage="nightly", runner_config="cpu-intel-ut")
 
 THINK_TOKENS = ("<think>", "</think>")
 

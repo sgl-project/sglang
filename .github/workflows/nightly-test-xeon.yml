@@ -1,8 +1,7 @@
 name: Nightly Test (Xeon)
 
-# Nightly accuracy + performance benchmark for CPU (Xeon) models, plus a full
-# re-run of the per-commit UT suites. Unlike PR Test (Xeon) this runs the large
-# models (8B-35B) that are too slow for per-commit CI, and uses
+# Xeon per-commit suites, nightly-only tests and large-model benchmarks.
+# The models (8B-35B) are too slow for per-commit CI. Use
 # --continue-on-error so one failing model does not mask the rest.
 
 on:
@@ -120,15 +119,17 @@ jobs:
           docker exec -e SGLANG_IS_IN_CI=true -w /sglang-checkout/ ci_sglang_${{ matrix.name }} \
             bash -c "source /opt/.venv/bin/activate && python3 -c 'import torch; import sgl_kernel; assert torch.cpu._is_amx_tile_supported(); assert hasattr(torch.ops.sgl_kernel, \"convert_weight_packed\"); '"
 
-      # Phase 1: the current Xeon PR suites (non-TP + TP), partitioned
-      # across the 2 GNR boxes by est_time. Small models -> partitioning safe.
+      - name: Install nightly visualization test dependency
+        run: docker exec ci_sglang_${{ matrix.name }} uv pip install --python /opt/.venv/bin/python matplotlib
+
+      # Phase 1: balance the PR suites and nightly-only UTs together across both GNRs.
       - name: Run unit test suites
         id: unit_tests
         timeout-minutes: 240
         run: |
           set -o pipefail
           docker exec -e SGLANG_IS_IN_CI=true -e SGLANG_XEON_NIGHTLY=true -e PYTHONUNBUFFERED=1 -w /sglang-checkout/ ci_sglang_${{ matrix.name }} \
-            bash -c "source /opt/.venv/bin/activate && cd ./test && python3 run_suite.py --hw cpu --suite extra-test-cpu-intel,extra-tp-test-cpu-intel --auto-partition-id ${{ matrix.part_id }} --auto-partition-size ${{ matrix.part_size }} --timeout-from-est-time $CONTINUE_ON_ERROR_FLAG" \
+            bash -c "source /opt/.venv/bin/activate && cd ./test && python3 run_suite.py --hw cpu --suite extra-test-cpu-intel,extra-tp-test-cpu-intel,nightly-test-cpu-intel-ut --auto-partition-id ${{ matrix.part_id }} --auto-partition-size ${{ matrix.part_size }} --timeout-from-est-time $CONTINUE_ON_ERROR_FLAG" \
             2>&1 | tee "$REPORT_DIR/unit-tests.log"
 
       # Report-only host telemetry (CPU frequency, throttling, reclaim and

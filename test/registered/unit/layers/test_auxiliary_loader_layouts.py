@@ -13,11 +13,12 @@ from sglang.srt.models.kimi_k3 import KimiK3DeltaAttention
 from sglang.srt.models.minimax_m3 import MultiHeadRMSNorm
 from sglang.srt.runtime_context import SpawnRanks, get_parallel, reset_context
 from sglang.srt.server_args import ServerArgs
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 from sglang.test.parallel_groups import loading_scope, publish
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=20, stage="nightly", runner_config="1-gpu-small")
+register_cpu_ci(est_time=9, stage="nightly", runner_config="cpu-intel-ut")
 
 KINDS = (
     "scaled",

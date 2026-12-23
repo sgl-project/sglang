@@ -21,6 +21,7 @@ from sglang.test.communicator_patch import patch_communicator
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_cpu_ci(est_time=9, stage="nightly", runner_config="cpu-intel-ut")
 
 KERNELS = (
     "fused_rms_mxfp4_quant",

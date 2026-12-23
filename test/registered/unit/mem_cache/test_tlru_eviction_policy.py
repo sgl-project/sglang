@@ -24,6 +24,7 @@ except ImportError:  # standalone run without an sglang install; CI parses the
 
 
 register_cpu_ci(est_time=6, suite="base-a-test-cpu")
+register_cpu_ci(est_time=1, stage="nightly", runner_config="cpu-intel-ut")
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _EVICT_POLICY = os.path.normpath(

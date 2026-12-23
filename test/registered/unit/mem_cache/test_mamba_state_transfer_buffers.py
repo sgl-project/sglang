@@ -6,6 +6,7 @@ from sglang.srt.mem_cache.memory_pool import MambaPool
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
+register_cpu_ci(est_time=8, stage="nightly", runner_config="cpu-intel-ut")
 
 NUM_LAYERS = 2
 NUM_SLOTS = 3

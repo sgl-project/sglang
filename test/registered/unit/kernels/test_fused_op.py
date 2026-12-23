@@ -24,6 +24,7 @@ def _reset_global_state():
 
 
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
+register_cpu_ci(est_time=4, stage="nightly", runner_config="cpu-intel-ut")
 
 
 class _ToyAdd(BaseFusedOp):

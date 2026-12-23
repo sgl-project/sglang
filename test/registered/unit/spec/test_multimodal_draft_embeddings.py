@@ -12,6 +12,7 @@ from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_cpu_ci(est_time=7, stage="nightly", runner_config="cpu-intel-ut")
 
 
 class _MutatingLanguageModel:

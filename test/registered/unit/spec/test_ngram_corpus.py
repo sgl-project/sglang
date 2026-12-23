@@ -19,6 +19,7 @@ register_xpu_ci(
     suite="extra-test-1-gpu-xpu",
     disabled="XPU image lacks apache-tvm-ffi (NgramCorpus JIT dependency)",
 )
+register_cpu_ci(est_time=8, stage="nightly", runner_config="cpu-intel-ut")
 
 
 def _make_corpus(match_type="BFS", **kwargs):

@@ -22,6 +22,7 @@ from sglang.kernels.ops.attention.dsv4.unified_kv_kernels.paged_decode import ( 
 from sglang.test.ci.ci_register import register_cpu_ci  # noqa: E402
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_cpu_ci(est_time=5, stage="nightly", runner_config="cpu-intel-ut")
 
 # MI355X. Passed explicitly so the tests are device-independent and run on CPU.
 NUM_CU = 256

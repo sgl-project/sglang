@@ -28,11 +28,12 @@ from sglang.srt.environ import envs
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DSV4_FP8_NOPE_ROW_BYTES
 from sglang.srt.models.deepseek_common.amd import deepseek_v4_wo_a_fp8 as wo_a_fp8
 from sglang.srt.utils import is_gfx95_supported, is_hip
-from sglang.test.ci.ci_register import register_amd_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 # the asm shader is only shipped for gfx950
 register_amd_ci(est_time=180, suite="base-b-test-1-gpu-small-amd-mi35x")
+register_cpu_ci(est_time=8, stage="nightly", runner_config="cpu-intel-ut")
 
 DEVICE = torch.device("cuda")
 

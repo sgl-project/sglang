@@ -28,7 +28,11 @@ from sglang.srt.kv_canary.perturb.utils import (
     pick_target_group,
 )
 from sglang.srt.mem_cache.unified_cache.components import ComponentType
-from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
+from sglang.test.ci.ci_register import (
+    register_amd_ci,
+    register_cpu_ci,
+    register_cuda_ci,
+)
 from sglang.test.kv_canary.fixtures import (
     DEFAULT_DEVICE,
     add_unified_child,
@@ -45,6 +49,7 @@ if TYPE_CHECKING:
 
 register_cuda_ci(est_time=14, stage="extra-a", runner_config="1-gpu-small")
 register_amd_ci(est_time=10, suite="extra-a-test-1-gpu-small-amd")
+register_cpu_ci(est_time=9, stage="nightly", runner_config="cpu-intel-ut")
 
 
 class TestParseTargetGroupKind(CustomTestCase):

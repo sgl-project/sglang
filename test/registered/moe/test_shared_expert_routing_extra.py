@@ -14,10 +14,11 @@ from sglang.srt.layers.moe.topk import (
 )
 from sglang.srt.runtime_context import get_context, get_model, get_parallel
 from sglang.srt.utils import get_device, is_cuda
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=18, stage="extra-a", runner_config="1-gpu-small")
+register_cpu_ci(est_time=9, stage="nightly", runner_config="cpu-intel-ut")
 
 
 @unittest.skipUnless(is_cuda(), "covers the CUDA routers")

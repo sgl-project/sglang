@@ -10,10 +10,11 @@ from sglang.kernels.ops.diffusion import (
     fp8_rowwise,
     fused_packed_swiglu_fp8_rowwise,
 )
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
+register_cpu_ci(est_time=7, stage="nightly", runner_config="cpu-intel-ut")
 
 
 def reference(x, alignment=16):

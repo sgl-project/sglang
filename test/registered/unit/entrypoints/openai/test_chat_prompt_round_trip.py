@@ -13,6 +13,7 @@ from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_cpu_ci(est_time=8, stage="nightly", runner_config="cpu-intel-ut")
 
 probe = OpenAIServingChat._probe_prompt_text_round_trip
 engine_prompt = OpenAIServingChat._engine_prompt

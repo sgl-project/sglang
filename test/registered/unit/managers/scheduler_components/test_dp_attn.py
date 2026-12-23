@@ -26,6 +26,7 @@ from sglang.srt.model_executor.forward_mode import ForwardMode  # noqa: E402
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm  # noqa: E402
 
 register_cpu_ci(est_time=76, suite="base-a-test-cpu")
+register_cpu_ci(est_time=20, stage="nightly", runner_config="cpu-intel-ut")
 
 # The TP group's two process groups, told apart by identity.
 _DEVICE_GROUP = object()
