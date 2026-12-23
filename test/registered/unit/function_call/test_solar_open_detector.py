@@ -105,6 +105,32 @@ class TestSolarOpenParsers(CustomTestCase):
             self._parse(list("<|think|>unfinished")), ("unfinished", "", [])
         )
 
+    def test_answer_or_tool_header_implicitly_ends_reasoning(self):
+        # The public Solar parser recognizes the next content or tool-call
+        # header as a boundary even when the model omits <|end|>.
+        call = _call("a1b2c3d4e5", {"city": "Seoul"})
+        wire_calls = "<|tool_calls|>" + call + "<|calls|>"
+        _, expected_calls = FunctionCallParser([TOOL], "solar_open").parse_non_stream(
+            wire_calls
+        )
+        for assistant in ("", "<|begin|>assistant"):
+            for tail, expected in (
+                ("<|content|>Answer.<|end|>", ("Plan.", "Answer.", [])),
+                (wire_calls, ("Plan.", "", expected_calls)),
+            ):
+                text = "<|think|>Plan." + assistant + tail
+                reasoning, normal = ReasoningParser("solar_open").parse_non_stream(text)
+                normal, calls = FunctionCallParser(
+                    [TOOL], "solar_open"
+                ).parse_non_stream(normal)
+                self.assertEqual((reasoning, normal, calls), expected)
+                for index in range(len(text) + 1):
+                    with self.subTest(index=index, assistant=assistant, tail=tail):
+                        self.assertEqual(
+                            self._parse([text[:index], text[index:]]), expected
+                        )
+                self.assertEqual(self._parse(list(text)), expected)
+
     def test_bare_calls_without_group_opener(self):
         wire = (
             _call("a1b2c3d4e5", {"city": "Seoul"})
