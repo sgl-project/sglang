@@ -2174,13 +2174,9 @@ class Envs:
     SGLANG_ENABLE_UOCR_DOC_PREFETCH = EnvBool(True)
     # GPU memory for early-encoded follow-up pages; past it they encode at prefill.
     SGLANG_UOCR_DOC_PREFETCH_MAX_MB = EnvInt(1024)
-    # Stage Unlimited-OCR crops in pinned host memory ahead of the forward.
-    SGLANG_ENABLE_UOCR_CROP_PREFETCH = EnvBool(True)
-    # Pinned host memory for prefetched crops; past it crops stage inline.
+    # Pinned memory cap for prefetched crops in MiB. Zero stages all crops inline.
     SGLANG_UOCR_CROP_PREFETCH_MAX_MB = EnvInt(1024)
-    # Materialize multimodal SHM segments off the scheduler thread.
-    SGLANG_ENABLE_UOCR_ASYNC_SHM_MATERIALIZATION = EnvBool(True)
-    # SHM bytes materializing at once; past it a request materializes inline.
+    # SHM materialization cap in MiB. Zero keeps all requests on the scheduler thread.
     SGLANG_UOCR_ASYNC_SHM_MAX_MB = EnvInt(4096)
     # Send processor-owned model_specific_data tensors (crops) through SHM.
     SGLANG_ENABLE_UOCR_SHM_WRAP_MODEL_DATA = EnvBool(True)
