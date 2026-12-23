@@ -712,8 +712,6 @@ class PrefillAdder:
                 self.chunked_req_unschedulable = (
                     self.memory_budget.continuation_never_fits(
                         req,
-                        extend_input_len=rest,
-                        max_new_tokens=self._remaining_decode_tokens(req),
                         min_chunk=min(rest, truncation_align_size or self.page_size),
                     )
                 )

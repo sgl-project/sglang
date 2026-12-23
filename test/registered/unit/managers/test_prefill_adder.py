@@ -749,15 +749,41 @@ class TestPrefillAdder(CustomTestCase):
     def test_continuation_no_holder_can_make_room_for_is_unschedulable(self):
         # With overlap the second chunk retires nothing. Beside the 8,192 rows
         # the first chunk holds, no 4,096-token chunk fits a 12,288-row window
-        # pool, so waiting cannot help. Rows another request holds come back.
-        window, align, prompt, chunk = 1024, 4096, 65536, 8192
-        for pool, others, unschedulable in ((12288, 0, True), (20480, 8192, False)):
-            with self.subTest(pool=pool, others=others):
+        # pool, so waiting cannot help. Rows another request holds come back:
+        # then one unit and a page are enough, also below the window's length.
+        prompt, chunk = 65536, 8192
+        for pool, window, align, overlap, others, unschedulable in (
+            (12288, 1024, 4096, True, 0, True),
+            (20480, 1024, 4096, True, 8192, False),
+            (12289, 1024, 4096, True, 1, False),
+            (16384, 8192, 4096, False, 8192, False),
+            (16384, 8192, None, False, 8192, False),
+            (12288, 1024, 8192, False, 4096, False),  # 1,024 rows left after retiring
+        ):
+            with self.subTest(pool=pool, window=window, align=align, others=others):
                 cuts, verdict = self._run_lone_window_prompt(
-                    pool, chunk, align, window, prompt, True, others=others
+                    pool, chunk, align, window, prompt, overlap, others=others
                 )
                 self.assertEqual(cuts, [chunk])
                 self.assertEqual(verdict, unschedulable)
+
+    def test_waiting_continuation_of_a_prefix_cache_is_not_unschedulable(self):
+        # Its published rows become evictable, so the rows it holds now do not
+        # show that waiting cannot help.
+        self.mock_token_allocator.swa_available_size.return_value = 64
+        self.mock_token_allocator.full_available_size.return_value = 100_000
+        self.mock_token_allocator.available_size.return_value = 100_000
+        self.mock_token_allocator.size_swa = 128
+        self.mock_tree_cache.supports_prefix_sharing.return_value = True
+        self.mock_tree_cache.sliding_window_size = 128
+        req = self.create_mock_req("chunked", priority=0, max_new_tokens=16)
+        req.full_untruncated_fill_ids = list(range(500))
+        req.kv.set_row_len(64)
+        req.prefix_len = 64
+        adder = self._swa_budget_adder(page_size=64, rem_chunk_tokens=128)
+        adder.add_chunked_req(req, adder.chunk_budget(req))
+        self.assertTrue(adder.chunked_req_waits)
+        self.assertFalse(adder.chunked_req_unschedulable)
 
     def _run_lone_window_prompt(
         self, pool, chunk, align, window, prompt, overlap, *, others=0

@@ -249,6 +249,7 @@ class TestHeldRowAdmission(CustomTestCase):
                     self.assertIs(s._pending_chunked_abort_req, chunked)
                     reason = s._pending_chunked_abort_reason
                     self.assertIn("sliding-window KV pool", reason.message)
+                    self.assertEqual(reason.status_code, 503)
                 else:
                     self.assertIsNone(s._pending_chunked_abort_req)
 
