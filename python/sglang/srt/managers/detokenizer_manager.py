@@ -138,9 +138,16 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
         self.tool_close_token_ids = tool_close_token_ids(
             get_serving().tool_call_parser, self.tokenizer
         )
-        self.is_tool_call_parser_apertus2509 = (
+        if (
             get_serving().tool_call_parser == "apertus2509"
-        )
+            and self.tokenizer is not None
+        ):
+            # The Apertus tool closer also serves as an EOS token.
+            suffix_ids = self.tokenizer.encode(
+                "<|tools_suffix|>", add_special_tokens=False
+            )
+            if len(suffix_ids) == 1:
+                self.tool_close_token_ids |= {suffix_ids[0]}
 
         self.soft_watchdog = Watchdog.create(
             debug_name="DetokenizerManager",
@@ -215,10 +222,8 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
         if isinstance(matched, int) and isinstance(output, list):
             if no_stop_trim:
                 return output
-            # These tool-call delimiters are also EOS tokens and must reach their parsers.
-            if (output[-1] == 200012 and self.is_tool_call_parser_gpt_oss) or (
-                output[-1] == 72 and self.is_tool_call_parser_apertus2509
-            ):
+            # 200012 <|call|> is the tool call token and one of eos tokens for gpt-oss model
+            if output[-1] == 200012 and self.is_tool_call_parser_gpt_oss:
                 return output
             if output[-1] in self.tool_close_token_ids:
                 return output
