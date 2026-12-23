@@ -27,7 +27,12 @@ from typing import TYPE_CHECKING, Any, Callable, NamedTuple, Optional, Sequence
 import msgspec
 import torch
 
-from sglang.srt.disaggregation.kv_events import StorageMedium
+from sglang.srt.disaggregation.kv_events import (
+    KV_COMPONENT_FULL,
+    KV_COMPONENT_MAMBA,
+    KV_COMPONENT_SWA,
+    StorageMedium,
+)
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.base_prefix_cache import (
     DecLockRefParams,
@@ -45,7 +50,7 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolTransfer,
     PoolTransferResult,
 )
-from sglang.srt.mem_cache.kv.plan import TREE_STATE, TREE_WINDOW
+from sglang.srt.mem_cache.kv.plan import TREE_STATE, TREE_TOKEN, TREE_WINDOW
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.cache_action import (
     BackupKV,
@@ -475,6 +480,11 @@ class _InsertWalkState(msgspec.Struct):
     overlap_prefix_len: int = 0
     # Emitted actions awaiting the next barrier flush (or the final step).
     pending_actions: list[CacheAction | ComponentAction] = []
+    # Nodes that gained a GPU component this insert, flushed root-first in TAIL.
+    pending_store_event_nodes: list[UnifiedTreeNode] = []
+    # Deferred (node_id, trailing_only) CPU restates queued during insert,
+    # flushed root-first in TAIL after GPU store events settle.
+    pending_cpu_restate_events: list[tuple[NodeId, bool]] = []
     # The node the walk's last queued backup ended on; later chains stop there.
     backup_chain_tail: Optional[NodeId] = None
 
@@ -541,16 +551,26 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             self.slot_id(TREE_WINDOW) if self._keeps_joint_lru else None
         )
 
+        self._emit_component_placement = (
+            params.enable_kv_cache_events
+            and params.enable_kv_events_component_types
+            and len(self.component_types) > 1
+        )
         self.kv_events = KVCacheEventRecorder(
             enabled=params.enable_kv_cache_events,
             page_size=self.page_size,
             dynamo_format=params.dynamo_kv_event_format,
             lora_names=params.kv_event_lora_names,
+            component_types_for_page=self._component_types_for_page,
         )
 
         self.reset()
 
     # ==== Tree API ====
+
+    def take_events(self) -> list:
+        self._flush_pending_host_store_events()
+        return super().take_events()
 
     def _session_lru_predicate(self, ct: ComponentType):
         if not self.enable_session_radix_cache or ct is BASE_COMPONENT_TYPE:
@@ -575,6 +595,9 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
 
         # The single in-flight resumable insert, if suspended at a barrier.
         self._ongoing_insert_walk_state: Optional[_InsertWalkState] = None
+        # Host nodes filled by insert_host / prefetch awaiting auxiliary commits.
+        self._pending_host_store_nodes: set[NodeId] = set()
+        self._pending_host_trailing_store_nodes: set[NodeId] = set()
         self._tracked_unbacked_tokens = 0
         self._is_tracking_unbacked_tokens = False
         self._write_back_queued_count = 0
@@ -1671,6 +1694,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 self._insert_backup_action(state, state.target_node)
             )
 
+        self._flush_insert_store_events(state)
+
     def _split_node(
         self, key: RadixKey, child: UnifiedTreeNode, split_len: int
     ) -> tuple[UnifiedTreeNode, Optional[CacheAction | ComponentAction]]:
@@ -1741,7 +1766,286 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         self._update_evictable_leaf_sets(child)
         # Only the new fragment needs qualifying; the child keeps its id.
         self._update_duplicate_tracking(new_node)
+        if child.id in self._pending_host_store_nodes:
+            self._pending_host_store_nodes.add(new_node.id)
+        if self._ongoing_insert_walk_state is not None:
+            ws = self._ongoing_insert_walk_state
+            if any(n.id == child.id for n in ws.pending_store_event_nodes):
+                ws.pending_store_event_nodes.append(new_node)
+            for cid, trailing_only in list(ws.pending_cpu_restate_events):
+                if cid == child.id and not trailing_only:
+                    ws.pending_cpu_restate_events.append((new_node.id, False))
         return new_node, action
+
+    # ==== Component-placement KV events ====
+
+    _FAMILY_TO_WIRE = (
+        (TREE_TOKEN, KV_COMPONENT_FULL),
+        (TREE_WINDOW, KV_COMPONENT_SWA),
+        (TREE_STATE, KV_COMPONENT_MAMBA),
+    )
+
+    def _component_types_for_page(
+        self,
+        node: UnifiedTreeNode,
+        medium: StorageMedium,
+        page_index: int,
+        num_pages: int,
+    ) -> Optional[list[str]]:
+        """Components resident on ``node`` at ``medium`` for ``page_index``
+        (REPLACE snapshot), or ``None`` when component-level reporting is off.
+
+        Presence is read live off ``node`` (GPU -> ``value``, CPU ->
+        ``host_value``). Recurrent state (``TREE_STATE`` / Mamba) is one
+        per-node checkpoint anchored to the node's last page.
+        """
+        if not self._emit_component_placement:
+            return None
+
+        is_device = medium == StorageMedium.GPU
+        names: list[str] = []
+        for family, wire_name in self._FAMILY_TO_WIRE:
+            if family == TREE_STATE and page_index != num_pages - 1:
+                continue
+            family_comps = [c for c in self.components if c.family == family]
+            if not family_comps:
+                continue
+            if all(
+                (
+                    node.component_data[c.component_type].value is not None
+                    if is_device
+                    else node.component_data[c.component_type].host_value is not None
+                )
+                for c in family_comps
+            ):
+                names.append(wire_name)
+        return names
+
+    def _note_insert_store_node(self, node: UnifiedTreeNode) -> None:
+        """Queue ``node`` for a single root-first GPU ``BlockStored`` in TAIL,
+        once all auxiliary barrier commits have settled."""
+        if not self._emit_component_placement:
+            return
+        ws = self._ongoing_insert_walk_state
+        if ws is not None:
+            ws.pending_store_event_nodes.append(node)
+
+    def _flush_insert_store_events(self, state: _InsertWalkState) -> None:
+        """Emit deferred GPU ``BlockStored`` snapshots and any insert-time CPU
+        component restates (e.g. host-only Mamba checkpoints) in root-first order."""
+        if not self._emit_component_placement:
+            return
+
+        pending = {n.id for n in state.pending_store_event_nodes}
+        if state.is_new_leaf:
+            cur = state.target_node
+            while (
+                cur is not None and cur is not state.node and cur is not self.root_node
+            ):
+                pending.add(cur.id)
+                cur = cur.parent
+        pending.discard(self.root_node.id)
+        if pending:
+            self._record_store_events_root_first(
+                state.target_node,
+                pending,
+                StorageMedium.GPU,
+                session_id=state.params.session_id,
+            )
+
+        if not state.pending_cpu_restate_events:
+            return
+        merged_cpu: dict[NodeId, bool] = {}
+        for nid, trailing_only in state.pending_cpu_restate_events:
+            merged_cpu[nid] = merged_cpu.get(nid, True) and trailing_only
+        ordered_cpu: list[tuple[int, UnifiedTreeNode, bool]] = []
+        for nid, trailing_only in merged_cpu.items():
+            node = self._node_arena.get(nid)
+            if node is not None and node is not self.root_node:
+                ordered_cpu.append((self._depth_from_root(node), node, trailing_only))
+        ordered_cpu.sort(key=lambda item: item[0])
+        for _, node, trailing_only in ordered_cpu:
+            self._emit_component_placement_restate(
+                node, StorageMedium.CPU, trailing_only=trailing_only
+            )
+
+    def _record_store_events_root_first(
+        self,
+        tail: Optional[UnifiedTreeNode],
+        node_ids: set[NodeId],
+        medium: StorageMedium,
+        *,
+        session_id: Optional[str] = None,
+    ) -> None:
+        """Record ``BlockStored`` for ``node_ids`` along ``root -> tail``."""
+        chain: list[UnifiedTreeNode] = []
+        node = tail
+        while node is not None and node is not self.root_node:
+            if node.id in node_ids:
+                chain.append(node)
+            node = node.parent
+        assert len(chain) == len(node_ids), (
+            f"{len(node_ids) - len(chain)} store-event node(s) are not on the "
+            f"root -> {None if tail is None else tail.id} path"
+        )
+        for node in reversed(chain):
+            self.kv_events.record_store(node, medium=medium, session_id=session_id)
+
+    def _wire_family_presence(
+        self, node: UnifiedTreeNode, medium: StorageMedium
+    ) -> tuple[bool, bool, bool]:
+        """Return ``(has_token, has_window, has_state)`` resident at ``medium``."""
+        is_device = medium == StorageMedium.GPU
+
+        def _present(family: str) -> bool:
+            comps = [c for c in self.components if c.family == family]
+            return bool(comps) and all(
+                (
+                    node.component_data[c.component_type].value is not None
+                    if is_device
+                    else node.component_data[c.component_type].host_value is not None
+                )
+                for c in comps
+            )
+
+        return _present(TREE_TOKEN), _present(TREE_WINDOW), _present(TREE_STATE)
+
+    def _has_any_wire_component(
+        self, node: UnifiedTreeNode, medium: StorageMedium
+    ) -> bool:
+        return any(self._wire_family_presence(node, medium))
+
+    def _record_host_aux_only_remove(self, node: UnifiedTreeNode) -> None:
+        """Emit ``BlockRemoved(CPU)`` for any pages of a Full-unbacked node that
+        still held auxiliary host components right before whole-node deletion."""
+        if not self._emit_component_placement:
+            return
+        has_token, has_window, has_state = self._wire_family_presence(
+            node, StorageMedium.CPU
+        )
+        if has_token or (not has_window and not has_state):
+            return
+        if has_window:
+            self.kv_events.record_remove(node, medium=StorageMedium.CPU)
+        else:
+            num_pages = -(-len(node.key) // self.page_size)
+            if num_pages > 0:
+                self.kv_events.record_remove(
+                    node,
+                    medium=StorageMedium.CPU,
+                    start_page=num_pages - 1,
+                    end_page=num_pages,
+                )
+
+    def _restate_component_placement(
+        self,
+        node: UnifiedTreeNode,
+        medium: StorageMedium,
+        *,
+        trailing_only: bool = False,
+    ) -> None:
+        """Synchronize ``node``'s placement events at ``medium`` after a
+        component addition or partial eviction.
+
+        Pages still holding at least one component emit ``BlockStored`` (e.g.
+        ``["full"]``, ``["mamba"]``, ``["swa"]``); touched pages whose last
+        component left ``medium`` emit ``BlockRemoved``.
+        """
+        if not self._emit_component_placement:
+            return
+        ws = self._ongoing_insert_walk_state
+        if ws is not None:
+            if medium == StorageMedium.GPU and any(
+                n.id == node.id for n in ws.pending_store_event_nodes
+            ):
+                return
+            if medium == StorageMedium.CPU:
+                ws.pending_cpu_restate_events.append((node.id, trailing_only))
+                return
+        self._emit_component_placement_restate(
+            node, medium, trailing_only=trailing_only
+        )
+
+    def _emit_component_placement_restate(
+        self,
+        node: UnifiedTreeNode,
+        medium: StorageMedium,
+        *,
+        trailing_only: bool = False,
+    ) -> None:
+        num_pages = -(-len(node.key) // self.page_size)
+        if num_pages <= 0:
+            return
+        has_token, has_window, has_state = self._wire_family_presence(node, medium)
+        last_page = num_pages - 1
+        if trailing_only:
+            if has_token or has_window or has_state:
+                self.kv_events.record_store(node, medium=medium, start_page=last_page)
+            else:
+                self.kv_events.record_remove(
+                    node, medium=medium, start_page=last_page, end_page=num_pages
+                )
+            return
+        if has_token or has_window:
+            self.kv_events.record_store(node, medium=medium)
+        elif has_state:
+            if last_page > 0:
+                self.kv_events.record_remove(
+                    node, medium=medium, start_page=0, end_page=last_page
+                )
+            self.kv_events.record_store(node, medium=medium, start_page=last_page)
+        else:
+            self.kv_events.record_remove(node, medium=medium)
+
+    def _note_host_prefetch_store_node(
+        self, node: UnifiedTreeNode, *, trailing_only: bool = False
+    ) -> None:
+        """Queue ``node`` for a deferred CPU ``BlockStored`` snapshot once all
+        L3 -> host prefetch component commits have settled."""
+        if not self._emit_component_placement:
+            return
+        if trailing_only:
+            self._pending_host_trailing_store_nodes.add(node.id)
+        else:
+            self._pending_host_store_nodes.add(node.id)
+
+    def _flush_pending_host_store_events(self) -> None:
+        """Emit deferred CPU ``BlockStored`` snapshots in root-first order."""
+        if (
+            not self._pending_host_store_nodes
+            and not self._pending_host_trailing_store_nodes
+        ):
+            return
+        full_ids = self._pending_host_store_nodes
+        trailing_ids = self._pending_host_trailing_store_nodes - full_ids
+        self._pending_host_store_nodes = set()
+        self._pending_host_trailing_store_nodes = set()
+
+        ordered: list[tuple[int, bool, UnifiedTreeNode]] = []
+        for nid in full_ids:
+            node = self._node_arena.get(nid)
+            if (
+                node is not None
+                and node is not self.root_node
+                and self._has_any_wire_component(node, StorageMedium.CPU)
+            ):
+                ordered.append((self._depth_from_root(node), False, node))
+        for nid in trailing_ids:
+            node = self._node_arena.get(nid)
+            if (
+                node is not None
+                and node is not self.root_node
+                and self._has_any_wire_component(node, StorageMedium.CPU)
+            ):
+                ordered.append((self._depth_from_root(node), True, node))
+        ordered.sort(key=lambda item: item[0])
+        for _, trailing_only, node in ordered:
+            start_page = (
+                max(0, -(-len(node.key) // self.page_size) - 1) if trailing_only else 0
+            )
+            self.kv_events.record_store(
+                node, medium=StorageMedium.CPU, start_page=start_page
+            )
 
     def _add_new_node(
         self,
@@ -1772,7 +2076,10 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
 
         self._update_evictable_leaf_sets(new_node)
         self._update_evictable_leaf_sets(parent)
-        self.kv_events.record_store(new_node, session_id=session_id)
+        if self._emit_component_placement:
+            self._note_insert_store_node(new_node)
+        else:
+            self.kv_events.record_store(new_node, session_id=session_id)
         return new_node
 
     def _unevict_node_on_insert(
@@ -1797,11 +2104,14 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         self._update_duplicate_tracking(node)
         if node.parent is not None:
             self._update_evictable_leaf_sets(node.parent)
-        self.kv_events.record_store(
-            node,
-            medium=StorageMedium.GPU,
-            session_id=session_id,
-        )
+        if self._emit_component_placement:
+            self._note_insert_store_node(node)
+        else:
+            self.kv_events.record_store(
+                node,
+                medium=StorageMedium.GPU,
+                session_id=session_id,
+            )
 
     def _update_evictable_leaf_sets(self, node: UnifiedTreeNode) -> None:
         """Update both device and host leaf sets for a node."""
@@ -2071,6 +2381,11 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 host_frees=result.host_frees,
                 cache_actions=result.cache_actions,
             )
+            self._restate_component_placement(
+                node,
+                StorageMedium.GPU,
+                trailing_only=(component.family == TREE_STATE),
+            )
         finally:
             result.unbacked_tokens = self._finish_tracking_unbacked_tokens()
         if enabled:
@@ -2239,6 +2554,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         cache_actions: list[CacheAction | ComponentAction],
     ) -> None:
         """Delete a device leaf that has no host backup, freeing all layers."""
+        self._record_host_aux_only_remove(node)
         self._release_all_component_layers(
             node,
             StorageMedium.GPU,
@@ -2264,6 +2580,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         """Evict a component's host-side resources; no-op if absent. Under
         write_back, FULL pressure reclaims redundant Full host copies first
         (skipped if SGLANG_HICACHE_SKIP_HOST_DUPLICATE_RECLAIM=1)."""
+        self._flush_pending_host_store_events()
         result = DriveHostEvictionResult()
         comp = self.components_by_type.get(component_type)
         if comp is not None:
@@ -2362,7 +2679,6 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         """Free only the Full host layer; aux host slices stay under their own
         pools' LRU (a host-only aux slice may be a sole copy)."""
         assert self._can_reclaim_full_host_duplicate(node)
-        self.kv_events.record_remove(node, medium=StorageMedium.CPU)
         self._evict_component_and_detach_lru(
             node,
             self.components_by_type[BASE_COMPONENT_TYPE],
@@ -2372,6 +2688,10 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             host_frees=host_frees,
             cache_actions=cache_actions,
         )
+        if self._emit_component_placement:
+            self._restate_component_placement(node, StorageMedium.CPU)
+        else:
+            self.kv_events.record_remove(node, medium=StorageMedium.CPU)
         self.write_back_duplicate_reclaim_digest = (
             self.write_back_duplicate_reclaim_digest * 1000003 + node.id + 1
         ) & _RECLAIM_DIGEST_MASK
@@ -2678,6 +2998,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 break
 
             # Full absent on both layers — evict remaining host data, delete.
+            self._record_host_aux_only_remove(cur)
             for comp in self.components_by_type.values():
                 if comp.node_has_component_data(cur, target=EvictLayer.HOST):
                     self._evict_component_and_detach_lru(
@@ -2839,7 +3160,10 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                     full_data.host_value = matched_host_value.clone()
                     if node.hash_value is None:
                         node.hash_value = list(matched_hash_value)
-                    self.kv_events.record_store(node, medium=StorageMedium.CPU)
+                    if self._emit_component_placement:
+                        self._note_host_prefetch_store_node(node)
+                    else:
+                        self.kv_events.record_store(node, medium=StorageMedium.CPU)
                     self._update_evictable_leaf_sets(node)
                     if node.parent is not None:
                         self._update_evictable_leaf_sets(node.parent)
@@ -2870,6 +3194,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
 
         # Drop the refill only under write-through (a non-write-back policy).
         if node is not self.root_node and not node.backuped and not self.is_write_back:
+            self._flush_pending_host_store_events()
             logger.info(
                 "HiCache prefetch dropped %d-token refill under un-backed-up node %d",
                 len(host_value),
@@ -2890,7 +3215,10 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         self._update_evictable_leaf_sets(new_node)
         self._update_evictable_leaf_sets(node)
         result.inserted_host_node = new_node.id
-        self.kv_events.record_store(new_node, medium=StorageMedium.CPU)
+        if self._emit_component_placement:
+            self._note_host_prefetch_store_node(new_node)
+        else:
+            self.kv_events.record_store(new_node, medium=StorageMedium.CPU)
         return result
 
     def build_backup_spec(self, node_id: NodeId):
@@ -3082,6 +3410,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 insert_result=insert_result,
                 pool_storage_result=pool_storage_result,
             )
+        if phase == CacheTransferPhase.PREFETCH:
+            self._flush_pending_host_store_events()
 
     def commit_backup(
         self,
@@ -3118,6 +3448,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
     ) -> list[CacheAction | ComponentAction]:
         """Commit a successful H->D load-back onto the node; the SWA full->swa mapping
         rebuild is deferred to the orchestration layer."""
+        self._flush_pending_host_store_events()
         node = self.node_by_id(node_id)
         cache_actions: list[CacheAction | ComponentAction] = []
         if self.is_write_back:
@@ -3138,8 +3469,6 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             [kv_xfer],
             cache_actions=cache_actions,
         )
-        for nid in kv_xfer.nodes_to_load or ():
-            self.kv_events.record_store(self.node_by_id(nid), medium=StorageMedium.GPU)
         for ct, xfers in comp_xfers.items():
             self.components_by_type[ct].commit_hicache_transfer(
                 node,
@@ -3147,6 +3476,20 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 xfers,
                 cache_actions=cache_actions,
             )
+        if self._emit_component_placement:
+            restored_ids = set(kv_xfer.nodes_to_load or ())
+            for xfers in comp_xfers.values():
+                for xfer in xfers:
+                    restored_ids.update(xfer.nodes_to_load or ())
+            if restored_ids:
+                self._record_store_events_root_first(
+                    node, restored_ids, StorageMedium.GPU
+                )
+        else:
+            for nid in kv_xfer.nodes_to_load or ():
+                self.kv_events.record_store(
+                    self.node_by_id(nid), medium=StorageMedium.GPU
+                )
         self._update_evictable_leaf_sets(node)
         return cache_actions
 
@@ -3272,8 +3615,13 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                     # The backed-up copy becomes a tracked duplicate only now.
                     self._update_duplicate_tracking(node)
             # A queued SWA backup can cover an ancestor whose settled Full
-            # host copy was reclaimed before this ack. Do not republish it.
-            if node.backuped:
+            # host copy was reclaimed before this ack. Do not republish it in
+            # legacy whole-block mode; in component mode, publish any remaining
+            # host components accurately.
+            if node.backuped or (
+                self._emit_component_placement
+                and self._has_any_wire_component(node, StorageMedium.CPU)
+            ):
                 self.kv_events.record_store(node, medium=StorageMedium.CPU)
 
     def _walk_span(self, key: RadixKey, end: int):
@@ -3382,6 +3730,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 actions.append(action)
             target = fragment
         self.set_component_device_value(target.id, component_type, values.clone())
+        if self._emit_component_placement and self._ongoing_insert_walk_state is None:
+            self._restate_component_placement(target, StorageMedium.GPU)
 
     def set_component_device_value(
         self, node_id: NodeId, component_type: ComponentType, value: torch.Tensor
@@ -3405,6 +3755,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             self.component_protected_size_[component_type] += ledger
         else:
             self.component_evictable_size_[component_type] += ledger
+        self._note_insert_store_node(node)
 
     def adjust_component_size(
         self, node_id: NodeId, component_type: ComponentType, delta: int

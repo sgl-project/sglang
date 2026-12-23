@@ -1769,6 +1769,10 @@ pub struct BlockStored {
     /// the blocks names itself. Skip events whose owner you do not know.
     #[prost(string, optional, tag = "14")]
     pub ownership: ::core::option::Option<::prost::alloc::string::String>,
+    /// Resident cache components ("full", "swa", "mamba") when component-level
+    /// reporting is enabled; empty in legacy whole-block mode.
+    #[prost(string, repeated, tag = "15")]
+    pub component_types: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     /// flat across all blocks in the event
     #[prost(oneof = "block_stored::TokenIds", tags = "3, 4")]
     pub token_ids: ::core::option::Option<block_stored::TokenIds>,

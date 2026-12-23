@@ -162,6 +162,7 @@ def _kv_event_from_tagged(
                 event[9] if dynamo_format and event[10] else msgspec.UNSET
             ),
             session_id=event[7],
+            component_types=event[11] if len(event) > 11 else None,
             lora_name=lora_name,
             mm_routing_spans=(
                 mm_routing_spans(event[3], event[4], len(event[1]))
@@ -643,6 +644,7 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
                 swa_sliding_window_size=window,
                 swa_req_ring=not params.swa_gates_prefix_match,
                 enable_kv_cache_events=params.enable_kv_cache_events,
+                enable_kv_events_component_types=params.enable_kv_events_component_types,
                 dynamo_kv_event_format=params.dynamo_kv_event_format,
                 mamba_cache_chunk_size=(
                     numbers[TREE_STATE].checkpoint_interval if has_mamba else None

@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING, Callable, Optional, Sequence
 
 import torch
 
+from sglang.srt.disaggregation.kv_events import StorageMedium
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.base_prefix_cache import (
     DecLockRefParams,
@@ -801,6 +802,7 @@ class SWAComponent(TreeComponent):
             host_frees=host_frees,
             cache_actions=cache_actions,
         )
+        self.tree_core._restate_component_placement(x, StorageMedium.GPU)
         if enabled:
             self._evict_device_cursor = lru.cursor_next()
         return None
@@ -957,6 +959,7 @@ class SWAComponent(TreeComponent):
                         host_frees=host_frees,
                         cache_actions=cache_actions,
                     )
+                    self.tree_core._restate_component_placement(cur, StorageMedium.GPU)
 
             if swa_uuid_for_lock and cd.metadata.get("uuid") == swa_uuid_for_lock:
                 break
@@ -1356,6 +1359,7 @@ class SWAComponent(TreeComponent):
         self.tree_core._update_evictable_leaf_sets(node)
         if node.parent:
             self.tree_core._update_evictable_leaf_sets(node.parent)
+        self.tree_core._note_host_prefetch_store_node(node)
 
     def _commit_prefetch(
         self,
@@ -1484,6 +1488,7 @@ class SWAComponent(TreeComponent):
                     target=EvictLayer.HOST,
                     cache_actions=cache_actions,
                 )
+                self.tree_core._restate_component_placement(x, StorageMedium.CPU)
             if enabled:
                 x = host_lru.cursor_next(host_lock=True)
             else:

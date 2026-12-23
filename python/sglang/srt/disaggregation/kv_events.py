@@ -290,6 +290,12 @@ class StorageMedium(str, enum.Enum):
     EXTERNAL = "EXTERNAL"  # L4: shared / remote pool (e.g. Mooncake)
 
 
+# Canonical on-wire component names for ``BlockStored.component_types``.
+KV_COMPONENT_FULL = "full"
+KV_COMPONENT_SWA = "swa"
+KV_COMPONENT_MAMBA = "mamba"
+
+
 class BlockStored(KVCacheEvent):
     block_hashes: list[int]
     parent_block_hash: Optional[int]
@@ -316,6 +322,9 @@ class BlockStored(KVCacheEvent):
     # None is the framework's own GPU/host memory; a publishing storage backend
     # names itself. Consumers that do not know the owner must skip the event.
     ownership: Optional[str] = None
+    # Resident cache components (``full``, ``swa``, ``mamba``) for these blocks
+    # at ``medium`` when ``--enable-kv-events-component-types`` is active.
+    component_types: Optional[list[str]] = None
 
 
 class BlockRemoved(KVCacheEvent):
@@ -670,7 +679,8 @@ class KVCacheShadow:
     when it falls inside, splits it); only then are the run's tokens decoded,
     and they are encoded again at the next export. ``AllBlocksCleared`` drops
     everything. A removal without a medium applies to every medium. A block
-    stored again in the same medium before its removal is held once per
+    stored with component_types replaces the placement for that block and
+    medium. A legacy store before removal is held once per
     store, and each removal takes one copy: the engine publishes a store per
     cached copy (radix nodes that differ only in a non-LoRA ``extra_key``),
     and a subscriber that counts stores keeps the block until the last copy
@@ -687,7 +697,7 @@ class KVCacheShadow:
     def __init__(self) -> None:
         # run id -> [hashes, parent, encoded or None, attrs, tokens or None, spans]
         # attrs: (block_size, lora_id, medium as published, cache_salt,
-        #         lora_name, medium key, request_cache_salt)
+        #         lora_name, medium key, request_cache_salt, component_types)
         self._runs: dict[int, list] = {}
         # medium key -> block hash -> run id
         self._where: dict[str, dict[int, int]] = {}
@@ -731,19 +741,16 @@ class KVCacheShadow:
             if event.session_id is not None:
                 # session_id is attribution for the request, not block state.
                 encoded = self._pack.encode(
-                    BlockStored(
-                        block_hashes=event.block_hashes,
-                        parent_block_hash=event.parent_block_hash,
-                        token_ids=event.token_ids,
-                        block_size=event.block_size,
-                        lora_id=event.lora_id,
-                        medium=event.medium,
-                        cache_salt=event.cache_salt,
-                        lora_name=event.lora_name,
-                        mm_routing_spans=spans,
-                        request_cache_salt=event.request_cache_salt,
-                    )
+                    msgspec.structs.replace(event, session_id=None)
                 )
+            if event.component_types is not None:
+                # Placement updates supersede earlier snapshots in this tier.
+                # Trim runs from the tail to avoid repeatedly splitting them.
+                for block_hash in reversed(event.block_hashes):
+                    old = where.pop(block_hash, None)
+                    if old is not None:
+                        self._drop(rid=old, block_hash=block_hash, key=key)
+                        self._blocks -= 1
             attrs = (
                 event.block_size,
                 event.lora_id,
@@ -752,6 +759,7 @@ class KVCacheShadow:
                 event.lora_name,
                 key,
                 event.request_cache_salt,
+                event.component_types,
             )
             rid = self._next
             self._next += 1
@@ -847,7 +855,7 @@ class KVCacheShadow:
         encoded again, and keeps the bytes in place of its tokens."""
         run = self._runs[rid]
         if run[2] is None:
-            size, lora_id, medium, salt, lora_name, _, request_salt = run[3]
+            size, lora_id, medium, salt, lora_name, _, request_salt, components = run[3]
             run[2] = self._pack.encode(
                 BlockStored(
                     block_hashes=run[0],
@@ -860,6 +868,7 @@ class KVCacheShadow:
                     lora_name=lora_name,
                     mm_routing_spans=run[5],
                     request_cache_salt=request_salt,
+                    component_types=components,
                 )
             )
             run[4] = None

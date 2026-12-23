@@ -127,6 +127,7 @@ struct BlockStored {
     #[serde(default, deserialize_with = "present")]
     request_cache_salt: Option<Option<String>>,
     ownership: Option<String>,
+    component_types: Option<Vec<String>>,
 }
 
 /// Wraps a present value, nil included, so `#[serde(default)]` alone means
@@ -269,6 +270,7 @@ impl BlockStored {
             request_cache_salt,
             request_unsalted,
             ownership: self.ownership,
+            component_types: self.component_types.unwrap_or_default(),
             mm_routing_spans: mm_routing_spans
                 .map(|spans| pb::BlockMmRoutingSpans {
                     spans: spans

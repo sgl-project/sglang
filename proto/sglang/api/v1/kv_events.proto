@@ -50,6 +50,9 @@ message BlockStored {
   // Unset for the server's own GPU/host memory; a storage backend that owns
   // the blocks names itself. Skip events whose owner you do not know.
   optional string ownership = 14;
+  // Resident cache components ("full", "swa", "mamba") when component-level
+  // reporting is enabled; empty in legacy whole-block mode.
+  repeated string component_types = 15;
 }
 message TokenIdList { repeated uint64 token_ids = 1; }
 // [token, next token] pairs flattened: token_ids[2i], token_ids[2i + 1].
