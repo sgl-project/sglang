@@ -41,7 +41,6 @@ class MLUMHABackend(MLUAttentionBackend):
         validate_attention(layer, kwargs.get("sinks"))
         return_lse = kwargs.get("return_lse", False)
         forward_metadata = self.forward_metadata
-        q = q.view(-1, layer.tp_q_head_num, layer.qk_head_dim)
         if save_kv_cache:
             self.token_to_kv_pool.set_kv_buffer(
                 layer,
@@ -50,11 +49,19 @@ class MLUMHABackend(MLUAttentionBackend):
                 v.view(-1, layer.tp_v_head_num, layer.v_head_dim),
             )
         out = forward_batch._attn_output
-        if forward_metadata.mixed_prefill_reqs == 0:
+        num_prefill_reqs = forward_metadata.mixed_prefill_reqs
+        mode = forward_batch.forward_mode
+        if (
+            mode.is_target_verify()
+            or mode.is_draft_extend_v2()
+            or num_prefill_reqs == 0  # MIXED batch with only decode requests.
+        ):
             return self._forward_decode(
                 q, layer, forward_metadata, out=out, return_lse=return_lse
             )
-        if 0 < forward_metadata.mixed_prefill_reqs < forward_batch.batch_size:
+
+        q = q.view(-1, layer.tp_q_head_num, layer.qk_head_dim)
+        if 0 < num_prefill_reqs < forward_batch.batch_size:
             if out is None:
                 out = q.new_empty((q.shape[0], layer.tp_q_head_num * layer.v_head_dim))
             split = forward_metadata.mixed_prefill_tokens
@@ -70,7 +77,7 @@ class MLUMHABackend(MLUAttentionBackend):
                 q[split:],
                 layer,
                 forward_metadata,
-                forward_metadata.mixed_prefill_reqs,
+                num_prefill_reqs,
                 out=out[split:],
                 return_lse=return_lse,
             )
@@ -177,11 +184,15 @@ class MLUMHABackend(MLUAttentionBackend):
         out: torch.Tensor | None = None,
         return_lse: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        q = q.view(-1, 1, layer.tp_q_head_num, layer.qk_head_dim)
+        block_tables = forward_metadata.block_tables[start_req:]
+        q = q.view(block_tables.shape[0], -1, layer.tp_q_head_num, layer.qk_head_dim)
+        if out is not None:
+            out = out.view(*q.shape[:-1], layer.v_head_dim)
         window = layer.sliding_window_size
         k_scale, v_scale = None, None
         kv_cache_quant_bit_size = -1
-        max_context_len = self.max_context_len
+        # Include speculative headroom, including on draft decode steps.
+        max_context_len = forward_metadata.block_tables.shape[1] * self.page_size
         if self.kv_cache_dtype == torch.int8:
             k_scale, v_scale = self.token_to_kv_pool.get_kv_scale_buffer(layer.layer_id)
             kv_cache_quant_bit_size = 8
@@ -193,12 +204,8 @@ class MLUMHABackend(MLUAttentionBackend):
             q=q,
             k_cache=self.token_to_kv_pool.get_key_buffer(layer.layer_id),
             v_cache=self.token_to_kv_pool.get_value_buffer(layer.layer_id),
-            out=(
-                out.view(-1, 1, layer.tp_q_head_num, layer.v_head_dim)
-                if out is not None
-                else q.new_empty((q.shape[0], 1, layer.tp_q_head_num, layer.v_head_dim))
-            ),
-            block_tables=forward_metadata.block_tables[start_req:],
+            out=out,
+            block_tables=block_tables,
             context_lens=forward_metadata.seq_lens[start_req:],
             k_cache_quant_scale=k_scale,
             v_cache_quant_scale=v_scale,
@@ -216,6 +223,7 @@ class MLUMHABackend(MLUAttentionBackend):
         )
         if return_lse:
             out, lse = out
-            # Each request has one query: [batch_size, num_heads, 1] -> [batch_size, num_heads].
-            return out.reshape(q.shape[0], -1), lse.squeeze(-1)
+            # Convert LSE from [rows, heads, query_width] to [tokens, heads].
+            lse = lse.transpose(1, 2).reshape(-1, layer.tp_q_head_num)
+            return out.reshape(-1, layer.tp_q_head_num * layer.v_head_dim), lse
         return out.view(-1, layer.tp_q_head_num * layer.v_head_dim)

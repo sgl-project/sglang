@@ -172,7 +172,7 @@ class TestServerArgsPositionalOrder(CustomTestCase):
             (524, "grpc_response_timeout_secs"),
             (525, "enable_paged_experts"),
             (526, "paged_experts_num_resident"),
-            (527, "enable_nvidia_megakernel"),
+            (527, "enable_megakernel"),
             (528, "enable_megamoe_for_layernorm_sp"),
         ):
             with self.subTest(index=index):
@@ -607,14 +607,14 @@ class TestPrepareServerArgs(CustomTestCase):
                 self.assertEqual(prepare_server_args(argv).elastic_ep_backend, expected)
 
     def test_monokernel_flags_in_config_and_cli(self):
-        """--enable-amd-monokernel and --enable-nvidia-megakernel parse the same
+        """--enable-amd-monokernel and --enable-megakernel parse the same
         from the command line and from a config file."""
         cases = (
             ("enable-amd-monokernel: true\n", [], (True, False)),
             ("enable-amd-monokernel: false\n", [], (False, False)),
-            ("enable-nvidia-megakernel: true\n", [], (False, True)),
+            ("enable-megakernel: true\n", [], (False, True)),
             (None, ["--enable-amd-monokernel"], (True, False)),
-            (None, ["--enable-nvidia-megakernel"], (False, True)),
+            (None, ["--enable-megakernel"], (False, True)),
         )
         for config, cli, expected in cases:
             with self.subTest(config=config, cli=cli):
@@ -628,7 +628,7 @@ class TestPrepareServerArgs(CustomTestCase):
                     argv += ["--config", f.name]
                 args = prepare_server_args(argv)
                 self.assertEqual(
-                    (args.enable_amd_monokernel, args.enable_nvidia_megakernel),
+                    (args.enable_amd_monokernel, args.enable_megakernel),
                     expected,
                 )
 
