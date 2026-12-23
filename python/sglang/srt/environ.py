@@ -1561,6 +1561,9 @@ class Envs:
     # Packed DCP gather (#52616): 1 = monolithic; 8 is the upstream default.
     SGLANG_NPU_DCP_GATHER_CHUNKS = EnvInt(8)
     SGLANG_NPU_DCP_GATHER_PREFETCH = EnvBool(True)
+    # Opt-in A5 attention collective and eager DSA length-cache optimizations.
+    SGLANG_NPU_DSA_OPTIMIZE_REDUCE_SCATTER = EnvBool(False)
+    SGLANG_NPU_DSA_CACHE_QUERY_LENS = EnvBool(False)
     SGLANG_NPU_DCP_REUSE_GATHER_SEND = EnvBool(False)
     # Reuse a single packed output slot after sparse attention completes.
     SGLANG_NPU_DCP_SINGLE_GATHER_BUFFER = EnvBool(False)
