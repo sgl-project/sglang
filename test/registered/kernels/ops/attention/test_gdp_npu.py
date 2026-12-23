@@ -65,6 +65,11 @@ class TestGDPAscend(CustomTestCase):
         layer = SimpleNamespace(
             A_log=torch.randn(H).npu(), dt_bias=torch.randn(H).npu() - 2
         )
+        if not prefill:
+            # On head 0, 1 + exp(-20) rounds to 1 in FP32, but alpha is ~1/e.
+            a[:, 0].fill_(-20)
+            layer.dt_bias[0] = 0
+            layer.A_log[0] = 20
         alpha, beta = self.gdp.gdp_gates(
             A_log=layer.A_log, dt_bias=layer.dt_bias, a=a, b=b, num_householder=n
         )

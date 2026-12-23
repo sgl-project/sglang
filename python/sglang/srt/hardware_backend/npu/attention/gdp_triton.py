@@ -7,6 +7,15 @@ import triton.language as tl
 
 
 @triton.jit
+def _softplus(x):
+    z = tl.exp(-tl.abs(x))
+    # On Ascend, even log1p can lose small tails amplified by exp(A_log).
+    # Below 1/32 the fourth-order series has absolute error at most z**5 / 5.
+    tail = z * (1.0 + z * (-0.5 + z * (1.0 / 3.0 - 0.25 * z)))
+    return tl.maximum(x, 0.0) + tl.where(z < 0.03125, tail, tl.log(1.0 + z))
+
+
+@triton.jit
 def _normalize(x):
     return x * tl.rsqrt(tl.sum(x * x, axis=0) + 1e-6)
 
@@ -88,7 +97,7 @@ def _gdp_kernel(
         alpha = tl.load(A + t * sat + h * sah).to(tl.float32)
         if Cu is None:
             x = alpha + bias
-            softplus = tl.where(x > 20.0, x, tl.log(1.0 + tl.exp(x)))
+            softplus = _softplus(x)
             alpha = tl.exp(decay * softplus)
         s = s * alpha
         for j in range(N):
