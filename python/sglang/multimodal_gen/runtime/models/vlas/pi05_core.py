@@ -1184,6 +1184,10 @@ class Pi05CoreModel(nn.Module):
             runtime_role=runtime_role,
             prefix_tensor_parallel=prefix_tensor_parallel,
         )
+        if config.enable_subtask_decoding and runtime_role in ("all", "prefix"):
+            self.paligemma_with_expert.paligemma.lm_head = nn.Linear(
+                vlm_config.width, PALIGEMMA_VOCAB_SIZE, bias=False
+            )
         if runtime_role in ("all", "action"):
             self.action_in_proj = nn.Linear(config.action_dim, action_config.width)
             self.action_out_proj = nn.Linear(action_config.width, config.action_dim)

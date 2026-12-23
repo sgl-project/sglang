@@ -8,6 +8,7 @@ PIPELINES_BY_MODULE = {
     "cosmos3_simulation": ["CosmosDreamsPipeline", "Cosmos3NanoSimBimanualPipeline", "CosmosDreamsRealtimePipeline", "Cosmos3NanoSimTransferPipeline", "Cosmos3MultiviewPipeline", "Cosmos3NanoSimAutoPipeline"],
     "diffusers_pipeline": ["DiffusersPipeline"],
     "ernie_image": ["ErnieImagePipeline"],
+    "fineart_vla": ["FineARTVLAPipeline"],
     "flux": ["FluxPipeline"],
     "flux3_action": ["Flux3ActionPipeline"],
     "flux3_image": ["Flux3ImagePipeline"],
