@@ -624,6 +624,7 @@ POSITIONAL_FIELD_ORDER = (
     "speculative_token_map_record_path",
     "mscclpp_mode",
     "mscclpp_ep_layout",
+    "disable_flash_rebalance",
     "moe_topk_norm_calibration",
     "moe_k_train",
 )
