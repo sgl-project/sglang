@@ -2489,6 +2489,9 @@ class ModelRunner:
         err = getattr(getattr(self, "model", None), "_weights_invalid_error", None)
         if isinstance(err, str):
             raise RuntimeError(err)
+        if pp_proxy_tensors is not None:
+            pp_proxy_tensors = pp_proxy_tensors.unpack_mm_input_embeds(forward_batch)
+
         # The model's hooks must see this model's values.
         prepare = getattr(self.model, "prepare_for_forward", None)
         if prepare is not None:

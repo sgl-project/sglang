@@ -2726,6 +2726,28 @@ class PPProxyTensors:
         # a string, and we will lose the information about the source file.
         self.tensors = tensors
 
+    def unpack_mm_input_embeds(self, batch: ForwardBatch) -> PPProxyTensors:
+        """Restore draft inputs before padding and keep them out of the model proxy."""
+        if "mm_input_embeds" not in self.tensors:
+            return self
+        tensors = self.tensors.copy()
+        batch.mm_input_embeds = tensors.pop("mm_input_embeds")
+        return PPProxyTensors(tensors)
+
+    def with_mm_input_embeds(self, batch: ForwardBatch) -> PPProxyTensors:
+        """Carry the first stage's merged embeddings to the last stage's draft."""
+        if (
+            batch.mm_input_embeds is None
+            or batch.spec_algorithm is None
+            or not batch.spec_algorithm.is_eagle()
+            or not batch.forward_mode.is_extend_without_speculative()
+        ):
+            return self
+        # Graph replay can return the same proxy for a later text-only batch.
+        return PPProxyTensors(
+            {**self.tensors, "mm_input_embeds": batch.mm_input_embeds}
+        )
+
     def __getitem__(self, key: Union[str, slice]):
         if isinstance(key, str):
             return self.tensors[key]
