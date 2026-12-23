@@ -48,6 +48,7 @@ from sglang.srt.managers.mm_utils import (
 )
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_loader.auto_loader import STANDARD_STACKED_MAPPING
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
@@ -600,14 +601,7 @@ class DiffusionGemmaForBlockDiffusion(PreTrainedModel):
         )
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
-        stacked_params_mapping = [
-            # (param_name, shard_name, shard_id)
-            ("qkv_proj", "q_proj", "q"),
-            ("qkv_proj", "k_proj", "k"),
-            ("qkv_proj", "v_proj", "v"),
-            ("gate_up_proj", "gate_proj", 0),
-            ("gate_up_proj", "up_proj", 1),
-        ]
+        stacked_params_mapping = STANDARD_STACKED_MAPPING.mappings
         fused_expert_params_mapping = [
             # (param_name, ckpt_weight_name, shard_ids). gate_up_proj is [E, 2*I, H]
             ("moe.experts.w13_weight", "moe.experts.gate_up_proj", ("w1", "w3")),

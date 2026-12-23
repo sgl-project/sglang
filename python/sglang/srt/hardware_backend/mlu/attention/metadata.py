@@ -42,6 +42,9 @@ class ForwardMetadata:
     # Decode/speculative metadata uses the request-table capacity as an upper bound.
     max_seq_len_kv: int = 0
 
+    # Total KV tokens in the prefill requests, including cached prefixes.
+    num_prefill_kv_tokens: int = 0
+
     # Whether the prefill requests can read the current K/V directly.
     is_uncached_prefill: bool = False
 
@@ -191,6 +194,9 @@ def _build_prefill_metadata(
             )
     query_lens_cpu = forward_batch.extend_seq_lens_cpu[:num_prefill_reqs]
     prefix_lens_cpu = forward_batch.extend_prefix_lens_cpu[:num_prefill_reqs]
+    kv_lens_cpu = [
+        prefix + query for prefix, query in zip(prefix_lens_cpu, query_lens_cpu)
+    ]
     metadata = metadata_cls(
         block_tables=block_tables,
         seq_lens=seq_lens,
@@ -207,9 +213,9 @@ def _build_prefill_metadata(
             (1, 0),
         ),
         max_seq_len_q=max(query_lens_cpu, default=0),
-        max_seq_len_kv=max(
-            (prefix + query for prefix, query in zip(prefix_lens_cpu, query_lens_cpu)),
-            default=0,
+        max_seq_len_kv=max(kv_lens_cpu, default=0),
+        num_prefill_kv_tokens=(
+            sum(kv_lens_cpu) if is_mixed else forward_batch.seq_lens_sum
         ),
         is_uncached_prefill=not any(prefix_lens_cpu),
     )

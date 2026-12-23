@@ -46,12 +46,13 @@ class TestMLUMHABackend(CustomTestCase):
         mixed_prefill_reqs=None,
         context_len=128,
         *,
+        page_size=16,
         num_q_heads=8,
         is_draft_worker=False,
     ):
         pool = MLUMHATokenToKVPool(
             size=256,
-            page_size=16,
+            page_size=page_size,
             dtype=torch.bfloat16,
             head_num=2,
             head_dim=128,
@@ -60,6 +61,7 @@ class TestMLUMHABackend(CustomTestCase):
             enable_memory_saver=False,
         )
         req_to_token = torch.zeros(2, 128, device="mlu", dtype=torch.int32)
+        # Keep the same non-contiguous 16-token spans for both page sizes.
         for i, pages in enumerate(((1, 5), (3, 7, 10))):
             req_to_token[i, : 16 * len(pages)] = torch.cat(
                 [torch.arange(p * 16, (p + 1) * 16, device="mlu") for p in pages]
@@ -77,7 +79,7 @@ class TestMLUMHABackend(CustomTestCase):
                 device="mlu",
                 is_draft_worker=is_draft_worker,
                 model=layer,
-                page_size=16,
+                page_size=page_size,
                 model_config=NS(context_len=context_len),
                 req_to_token_pool=NS(req_to_token=req_to_token),
                 token_to_kv_pool=pool,
@@ -105,6 +107,7 @@ class TestMLUMHABackend(CustomTestCase):
             req_pool_indices=torch.arange(2, device="mlu"),
             seq_lens=torch.tensor(kv_lens, device="mlu"),
             seq_lens_cpu=torch.tensor(kv_lens),
+            seq_lens_sum=sum(kv_lens),
             extend_seq_lens=torch.tensor(query_lens, device="mlu"),
             extend_seq_lens_cpu=query_lens,
             extend_prefix_lens_cpu=[
@@ -150,11 +153,17 @@ class TestMLUMHABackend(CustomTestCase):
         window=-1,
         context_len=48,
         *,
+        page_size=16,
         num_q_heads=8,
     ):
         # Create the backend, batch, and input tensors.
         fixture = self._create_fixture(
-            mode, query_lens, mixed_prefill_reqs, context_len, num_q_heads=num_q_heads
+            mode,
+            query_lens,
+            mixed_prefill_reqs,
+            context_len,
+            page_size=page_size,
+            num_q_heads=num_q_heads,
         )
         fixture.layer.sliding_window_size = window
 
@@ -278,6 +287,15 @@ class TestMLUMHABackend(CustomTestCase):
         ):
             with self.subTest(mode=mode, query_lens=query_lens, count=count):
                 self._check_attention(mode, query_lens, count)
+
+    def test_cached_prefill_with_single_token_pages(self):
+        """Verify cached prefill with single-token pages in extend and mixed batches."""
+        for mode, query_lens, count in (
+            (ForwardMode.EXTEND, [2, 3], None),
+            (ForwardMode.MIXED, [2, 1], 1),
+        ):
+            with self.subTest(mode=mode):
+                self._check_attention(mode, query_lens, count, page_size=1)
 
     def test_sliding_window(self):
         """Each query must include its own left window boundary."""

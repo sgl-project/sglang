@@ -20,6 +20,10 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
 
+# Page sizes supported by torch_mlu_ops.flash_attention with paged K/V.
+_FLASH_ATTN_SUPPORTED_PAGE_SIZES = (4, 8, 16, 32, 64, 128)
+
+
 class MLUMHABackend(MLUAttentionBackend):
     def forward_extend(
         self,
@@ -105,6 +109,23 @@ class MLUMHABackend(MLUAttentionBackend):
                 if count >= 0
                 else forward_metadata.block_tables
             )
+            if self.page_size not in _FLASH_ATTN_SUPPORTED_PAGE_SIZES:
+                # Pack only prefill requests, including their cached prefixes.
+                num_prefill_reqs = block_tables.shape[0]
+                num_kv_tokens = forward_metadata.num_prefill_kv_tokens
+                k_dense = k.new_empty((num_kv_tokens, k.shape[1], k.shape[-1]))
+                v_dense = v.new_empty((num_kv_tokens, v.shape[1], v.shape[-1]))
+                torch_mlu_ops.reshape_from_cache(
+                    key=k_dense,
+                    value=v_dense,
+                    key_cache=k,
+                    value_cache=v,
+                    context_lengths=forward_metadata.seq_lens[:num_prefill_reqs],
+                    max_context_len=forward_metadata.max_seq_len_kv,
+                    block_tables=block_tables,
+                )
+                k, v = k_dense, v_dense
+                block_tables = None
         window = layer.sliding_window_size
         out = torch_mlu_ops.flash_attention(
             q=q,

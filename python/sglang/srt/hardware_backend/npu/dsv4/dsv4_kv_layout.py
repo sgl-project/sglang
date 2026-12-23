@@ -15,6 +15,11 @@ import enum
 import torch
 
 
+def pa_nd_num_pages(size: int, page_size: int) -> int:
+    """Physical pages including the reserved page in a PA_ND pool."""
+    return (size + page_size + 1) // page_size
+
+
 def get_a3_c2_state_bank_count(num_req_slots: int) -> int:
     from sglang.srt.layers.dp_attention import get_eager_max_batch_size
 
@@ -106,6 +111,11 @@ class NPUDSV4KVLayout(str, enum.Enum):
             torch.uint8 if self is NPUDSV4KVLayout.V41_CMP_FP4 else torch.float8_e4m3fn
         )
         return -(-raw // align) * align, dtype
+
+    def page_bytes(self, page_size: int, nope_dim: int, rope_dim: int) -> int:
+        """Bytes in one PA_ND page, including any per-row alignment."""
+        dim, dtype = self.kv_info(nope_dim, rope_dim)
+        return page_size * dim * dtype.itemsize
 
     def indexer_kv_info(self, head_dim: int) -> tuple:
         """(k_dim, scale_dim, k_dtype, scale_dtype) of the indexer K / K-scale

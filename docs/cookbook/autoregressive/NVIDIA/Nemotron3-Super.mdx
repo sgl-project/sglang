@@ -8,7 +8,8 @@ capabilities: [moe, reasoning, tool-calling]
 
 <div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=reasoning">Reasoning</a><a href="/cookbook/browse/by-modality?tag=tool-calling">Tool Calling</a></div>
 
-import { Nemotron3SuperDeployment } from '/src/snippets/autoregressive/nemotron3-super-deployment.jsx';
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config } from "/src/snippets/configs/nvidia/nemotron3-super.jsx";
 
 ## 1. Model Introduction
 
@@ -45,7 +46,7 @@ This section provides a progressive guide from quick deployment to performance t
 
 **Interactive Command Generator**: select hardware, tensor parallelism, and common knobs to generate a launch command.
 
-<Nemotron3SuperDeployment />
+<Deployment config={config} />
 
 ### 3.2 Configuration Tips
 
