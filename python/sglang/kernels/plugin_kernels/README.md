@@ -75,8 +75,11 @@ resolved launch settings. Without the flag, SGLang uses the ordinary model
 path. An explicit request fails at startup if there is no exact match. The
 launcher records the selection so a model worker can verify it against the
 registrations loaded at startup.
-Installation in an out-of-tree model worker requires the platform execution
-lifecycle.
+After loading weights, SGLang
+builds the provider and asks the platform for its whole-step dispatch. An
+optional model-scoped layout selects KV and recurrent-state pool classes before
+allocation. The dispatch can prepare once those pools and attention backends
+exist. It owns input staging when called from the eager runner.
 
 ## Operators
 
