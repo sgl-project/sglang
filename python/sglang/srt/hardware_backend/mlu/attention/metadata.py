@@ -42,12 +42,14 @@ class ForwardMetadata:
     # Set to the context limit for decode, where this field is not consumed.
     max_seq_len_kv: int = 0
 
+    # Total KV tokens in the prefill requests, including cached prefixes.
+    num_prefill_kv_tokens: int = 0
+
     # Whether all prefill requests have zero prefix length.
     is_uncached_prefill: bool = False
 
     mixed_prefill_reqs: int = -1
     mixed_prefill_tokens: int = 0
-    prefill_kv_tokens: int = 0
 
     # Query slices and per-group metadata when prefill KV exceeds the workspace.
     prefill_groups: list[tuple[slice, "ForwardMetadata"]] | None = None
@@ -60,7 +62,7 @@ class ForwardMetadata:
         self, query_lens: list[int], kv_lens: list[int], workspace_size: int
     ) -> None:
         """Pack whole requests into groups that fit the dequantization workspace."""
-        if self.prefill_kv_tokens <= workspace_size:
+        if self.num_prefill_kv_tokens <= workspace_size:
             return
         self.prefill_groups = []
         req_start = q_start = kv_start = 0
@@ -83,7 +85,7 @@ class ForwardMetadata:
                 cu_seqlens_kv=self.cu_seqlens_kv[cu_slice] - kv_start,
                 max_seq_len_q=max(query_lens[req_slice]),
                 max_seq_len_kv=max(kv_lens[req_slice]),
-                prefill_kv_tokens=num_kv_tokens,
+                num_prefill_kv_tokens=num_kv_tokens,
                 is_uncached_prefill=num_kv_tokens == q_end - q_start,
             )
             self.prefill_groups.append((slice(q_start, q_end), group))
@@ -164,7 +166,9 @@ def build_forward_metadata(
             ),
             max_seq_len_q=max(query_lens, default=0),
             max_seq_len_kv=max(kv_lens, default=0),
-            prefill_kv_tokens=sum(kv_lens),
+            num_prefill_kv_tokens=(
+                fb.seq_lens_sum if prefill_count == fb.batch_size else sum(kv_lens)
+            ),
             is_uncached_prefill=not any(fb.extend_prefix_lens_cpu[:prefill_count]),
         )
         if dequant_workspace_size is not None:

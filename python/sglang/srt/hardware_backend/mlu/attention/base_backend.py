@@ -110,7 +110,7 @@ class MLUAttentionBackend(AttentionBackend):
             k_scale, v_scale = kv_layer.kv_scales()
 
         # FP16 and BF16 use the same storage. The operator overwrites every row.
-        num_tokens = forward_metadata.prefill_kv_tokens
+        num_tokens = forward_metadata.num_prefill_kv_tokens
         k_out = k_out[:num_tokens].view(dst_dtype)
         if v_out is not None:
             v_out = v_out[:num_tokens].view(dst_dtype)

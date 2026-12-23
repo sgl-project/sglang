@@ -39,6 +39,13 @@ def handle_hardware_runtime_validation(server_args: Any):
     # flag unset, use_mlx() remains lazy and does not import MLX.
     use_mlx()
 
+    if not envs.SGLANG_OPT_USE_TOPK_V2.get() and get_platform().is_cuda:
+        logger.warning(
+            "SGLANG_OPT_USE_TOPK_V2=0 is ignored on CUDA because top-k v1 "
+            "has been removed. Using top-k v2. You can unset this variable."
+        )
+        envs.SGLANG_OPT_USE_TOPK_V2.set(True)
+
 
 def handle_npu_backends(server_args: Any):
     cfg = resolving_view(server_args)
@@ -273,19 +280,10 @@ def handle_xpu_backends(server_args: Any):
         elif cfg.cuda_graph_config.decode.backend not in (
             Backend.DISABLED,
             Backend.FULL,
-            Backend.BREAKABLE,
         ):
-            logger.warning(
-                "XPU platform only supports decode backends 'full' and 'breakable'; "
-                "disabling unsupported decode backend '%s'.",
-                cfg.cuda_graph_config.decode.backend,
-            )
-            declare_resolution(
-                server_args,
-                "_handle_xpu_backends",
-                cuda_graph_config=with_phase(
-                    cfg.cuda_graph_config, Phase.DECODE, backend=Backend.DISABLED
-                ),
+            raise ValueError(
+                "XPU decode graph only supports 'full', got "
+                f"'{cfg.cuda_graph_config.decode.backend}'"
             )
 
         # Prefill graph is also opt-in on XPU unless explicitly configured.

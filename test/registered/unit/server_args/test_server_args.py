@@ -402,8 +402,10 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
                     tempfile.TemporaryDirectory() as folder,
                     patch.dict(os.environ),
                 ):
-                    # Either one set by the caller's shell would change the KV sizing decision.
+                    # The hook only defaults these when unset, and any of them set by
+                    # the caller's shell would turn post-capture sizing off.
                     os.environ.pop("SGLANG_ENABLE_POST_CAPTURE_KV_SIZING", None)
+                    os.environ.pop("SGLANG_CUSTOM_MEM_POOL", None)
                     os.environ.pop("SGLANG_MOONCAKE_CUSTOM_MEM_POOL", None)
                     target, draft = Path(folder) / "target", Path(folder) / "draft"
                     self._write_nvfp4_checkpoint(target, standalone_quant_config)
@@ -768,7 +770,7 @@ class TestPrepareServerArgs(CustomTestCase):
 
     @staticmethod
     def _check_with_custom_mem_pool(device: str, pool: str) -> None:
-        with patch.dict(os.environ, {"SGLANG_MOONCAKE_CUSTOM_MEM_POOL": pool}):
+        with patch.dict(os.environ, {"SGLANG_CUSTOM_MEM_POOL": pool}):
             ServerArgs(
                 model_path="dummy",
                 served_model_name="dummy",
@@ -782,7 +784,7 @@ class TestPrepareServerArgs(CustomTestCase):
             with (
                 self.subTest(pool=pool),
                 self.assertRaisesRegex(
-                    ValueError, "SGLANG_MOONCAKE_CUSTOM_MEM_POOL is not supported"
+                    ValueError, "SGLANG_CUSTOM_MEM_POOL is not supported"
                 ),
             ):
                 self._check_with_custom_mem_pool("xpu", pool)

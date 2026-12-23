@@ -82,9 +82,9 @@ on:
         description: 'Accuracy dataset injected into pods as NPU_ACCURACY_DATASET (gsm8k on weekdays, gpqa_diamond on weekends)'
       use_image_sglang:
         required: false
-        type: string
-        default: ''
-        description: "If 'true', pods import sglang from the image's site-packages instead of the checkout mounted at /root/sglang/python. Empty/false uses the checkout (nightly default)."
+        type: boolean
+        default: false
+        description: 'If true, pods import sglang from the image''s site-packages instead of the checkout mounted at /root/sglang/python (requires a ref whose e2e harness supports image mode). False uses the checkout (nightly default).'
       sgl_router_artifact:
         required: false
         type: string
@@ -125,6 +125,23 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref || github.sha }}
+
+      # The image-mode overlay and the --use-image-sglang flag live in the
+      # checked-out e2e harness, so an older ref would silently run a stale
+      # harness (no benchmark sync, or a missing CLI flag). Fail fast instead.
+      - name: Check image-mode harness compatibility
+        if: inputs.use_image_sglang
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! grep -q -- '--use-image-sglang' python/sglang/test/ascend/e2e/run_npu_e2e_test.py; then
+            echo "::error::Checked-out ref's run_npu_e2e_test.py does not support --use-image-sglang; use_image_sglang requires a ref that includes the image-mode harness."
+            exit 1
+          fi
+          if ! grep -q 'benchmark' python/sglang/test/ascend/e2e/run_npu_testcase.sh; then
+            echo "::error::Checked-out ref's run_npu_testcase.sh does not sync sglang/benchmark in image mode; use_image_sglang requires a ref that includes the image-mode harness."
+            exit 1
+          fi
 
       # continue-on-error: the artifact expires in a day, and the router pod falls
       # back to the image's sgl-router.
@@ -340,13 +357,8 @@ jobs:
             CMD="${CMD} --accuracy-dataset ${accuracy_dataset}"
           fi
 
-          use_image_sglang="${{ inputs.use_image_sglang }}"
-          case "${use_image_sglang}" in
-            ""|true|false) ;;
-            *) echo "Unsupported use_image_sglang: ${use_image_sglang}"; exit 1 ;;
-          esac
-          if [ -n "${use_image_sglang}" ]; then
-            CMD="${CMD} --use-image-sglang ${use_image_sglang}"
+          if [ "${{ inputs.use_image_sglang }}" = "true" ]; then
+            CMD="${CMD} --use-image-sglang true"
           fi
 
           # Restrict the run to one unittest method inside test_case. The value
@@ -378,7 +390,9 @@ jobs:
             CMD="${CMD} --sglang-is-in-ci"
           fi
 
-          echo "commit id: ${{ github.sha }}" > "$(dirname "${sglang_test_results_output_path}")/commit_id"
+          # Record the commit actually checked out (may differ from github.sha
+          # when a ref input is given).
+          echo "commit id: $(git rev-parse HEAD)" > "$(dirname "${sglang_test_results_output_path}")/commit_id"
 
           if [ "$transformers_version" != "" ];then
             CMD="${CMD} --transformers-version ${transformers_version}"

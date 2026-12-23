@@ -43,7 +43,6 @@ _KV_WATERMARK_METHODS = (
     "commit_prealloc",
     "commit_decode",
     "commit_finished",
-    "truncate_committed",
     "truncate",
 )
 _COUNTED_NAMES = (*_TRACKED_ATTRS, _EVICT_METHOD, *_KV_WATERMARK_METHODS)
@@ -151,8 +150,6 @@ _OWNER_SITES = {
     (_SS, "StreamingSession._trim_overshoot", "truncate"): 1,
     # Inherit the authoritative finished length (not the lagging req clock).
     (_SS, "StreamingSession.try_cache_finished_req", "commit_finished"): 1,
-    # NPU page-boundary clamp on the shared req/slot clock.
-    (_SS, "StreamingSession.try_match_prefix", "truncate_committed"): 1,
 }
 
 
