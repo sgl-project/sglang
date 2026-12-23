@@ -2803,8 +2803,7 @@ class DeepseekV4HipRadixBackend(
             4: win + self.index_topk,
             128: win + ctx // 128,
         }
-        if envs.SGLANG_DSV4_FP8_DECODE_SPLIT_MODEL.get():
-            runtime.fp8_decode_split_table(self.device)
+        runtime.fp8_decode_split_table(self.device)
         if runtime.prepare_fp8_hca_persist(self.device, self._fp8_decode_num_heads):
             logger.info(
                 "DSV4 fp8 decode: HCA layers on the persistent asm kernel "

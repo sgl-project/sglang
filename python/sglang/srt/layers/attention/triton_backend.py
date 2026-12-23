@@ -2852,12 +2852,19 @@ class TritonAttnBackend(AttentionBackend):
         # signals (batch, head-tiles, is_mla) via lean_capture_policy -- Lean's fixed persistent
         # grid still adapts to raggedness on-device at replay. In eager decode, real seq_lens
         # are known, so lean_decode_seqlen_gate uses them. Deterministic inference requires
-        # the batch-invariant standard path. Otherwise honor the explicit kernel setting.
+        # the batch-invariant standard path; the SGLANG_DISABLE_LEAN_ATTENTION kill-switch
+        # also forces that path. Otherwise, an explicit True/False override is respected.
+        from sglang.srt.environ import envs
         from sglang.srt.model_executor.runner_utils.capture_mode import (
             get_is_capture_mode,
         )
 
-        if self.enable_deterministic or return_lse or gate_sink is not None:
+        if (
+            self.enable_deterministic
+            or envs.SGLANG_DISABLE_LEAN_ATTENTION.get()
+            or return_lse
+            or gate_sink is not None
+        ):
             enable_lean = False
         else:
             enable_lean = self.enable_lean_attention

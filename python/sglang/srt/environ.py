@@ -1672,6 +1672,10 @@ class Envs:
     # ===================================================================
     SGLANG_TRITON_DECODE_ATTN_STATIC_KV_SPLITS = EnvBool(False)
     SGLANG_USE_CUSTOM_TRITON_KERNEL_CACHE = EnvBool(False)
+    # A-B kill-switch for Work-Centric (Lean) Attention. When True, forces the
+    # standard Triton decode kernel even if --enable-lean-attention or the auto-gate
+    # would select Lean. Used to isolate the Lean kernel in benchmarks.
+    SGLANG_DISABLE_LEAN_ATTENTION = EnvBool(False)
     # Persistent-grid size multiplier for the Lean decode kernel:
     # total_programs = round(device_CU_count * this). Default 1.0 (one CTA per CU), which
     # maximizes KV work-tiles per CTA and minimizes the cross-CTA combine/atomic reduction.
@@ -2371,30 +2375,20 @@ class Envs:
     # whitelist of shapes that win in the microbench, "all" = every shape).
     SGLANG_DSV4_DENSE_MXSCALE = EnvBool(False)
     SGLANG_DSV4_DENSE_MXSCALE_SHAPES = EnvStr("")
-    # fp8 unified_kv decode/verify on aiter's FlyDSL v4 nm decode when the
-    # installed aiter ships it; 0 keeps the asm kernel.
-    SGLANG_DSV4_FLYDSL_DECODE = EnvBool(True)
-    # ... which copy: "auto" = aiter's when the installed aiter ships it, else
+    # FP8 unified KV decode. "auto" uses the installed AITER FlyDSL kernel, else
     # sglang's in-tree copy; "aiter" = aiter's only (asm without it); "intree" =
     # the in-tree copy only.
     # TODO(aiter#5882): remove once ROCm/aiter#5882 is in the aiter pin
     SGLANG_DSV4_FLYDSL_DECODE_SOURCE = EnvStr("auto")
-    # ... also with 128 local heads (DP attention). Off: there the asm path
+    # Also use FlyDSL with 128 local heads (DP attention). By default the asm path
     # below (split plan + HCA persistent, ROCm/aiter#6126) measured the same
     # DP8 DSpark decode step on MI355X without depending on FlyDSL.
     SGLANG_DSV4_FLYDSL_DECODE_H128 = EnvBool(False)
-    # fp8 unified_kv asm decode (when FlyDSL is off or absent): pick the KV
-    # split count from aiter's v4 nm latency model (ROCm/aiter#6126; ported
-    # when aiter predates it) with a constant split_indptr, per stream kind.
-    SGLANG_DSV4_FP8_DECODE_SPLIT_MODEL = EnvBool(True)
     # context the HCA split plan is sized for, capped at the server context
     # length (0: the server context length). Sizing for 1M over-splits HCA at
     # AgentX lengths (32k-200k).
     SGLANG_DSV4_FP8_DECODE_SPLIT_CTX = EnvInt(200_000)
-    # fp8 unified_kv asm decode: HCA layers with 128 local heads (DP attention)
-    # take aiter's persistent mla_decode_fwd_v4_nm_ps (in-kernel split + merge)
-    # for MIN_ROWS..32768 rows; needs aiter >= ROCm/aiter#6126.
-    SGLANG_DSV4_FP8_HCA_PERSIST = EnvBool(True)
+    # Minimum rows for the gfx950 persistent HCA kernel with 128 local heads.
     SGLANG_DSV4_FP8_HCA_PERSIST_MIN_ROWS = EnvInt(15)
 
     SGLANG_OPT_ENGRAM_EXTEND_HASH = EnvBool(False)
@@ -2425,7 +2419,6 @@ class Envs:
     # floor can differ there. Also shard SM120 ratio-1 verify candidates
     # with static verification, deterministic top-k v2 and overlap disabled.
     SGLANG_OPT_DSV4_INDEXER_TP_SHARD = EnvBool(False)
-    SGLANG_OPT_DSV4_NONPAGED_INDEXER = EnvBool(True)
     # Per-rank local query rows (after DP-attention sharding when enabled),
     # not request ISL.
     SGLANG_OPT_DSV4_NONPAGED_INDEXER_MIN_QUERY_TOKENS = EnvInt(8192)
@@ -2721,8 +2714,6 @@ class Envs:
     SGLANG_DISABLE_M3_FP8_ATTN_GEMM = EnvBool(False)
     # Vision tokens per block in the ViT MLP and projector; <= 0 runs all at once.
     SGLANG_MINIMAX_VIT_TOKEN_BLOCK = EnvInt(32768)
-    # MiniMax-M3 sparse decode indexer: single JIT radix-select kernel replaces the 2-stage split-K Triton topk.
-    SGLANG_OPT_USE_MINIMAX_DECODE_TOPK_RADIX = EnvBool(True)
     # MiniMax-M3 MXFP8 MoE experimental fusion toggles (default off; A/B only).
     SGLANG_MINIMAX_M3_FUSED_SWIGLU_MXFP8 = EnvBool(False)
     SGLANG_MINIMAX_M3_FUSED_MOE_COMBINE = EnvBool(False)
