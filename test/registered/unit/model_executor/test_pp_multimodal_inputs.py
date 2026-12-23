@@ -1,6 +1,7 @@
 """PP prefill must carry merged embeddings to the draft without changing graph state."""
 
 import unittest
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import torch
@@ -8,6 +9,7 @@ import torch
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
+    PrefillCudaGraphRunner,
     _slice_output_rows,
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
@@ -58,6 +60,34 @@ class TestPPMultimodalInputs(CustomTestCase):
                 self.assertNotIn("mm_input_embeds", output.tensors)
             else:
                 torch.testing.assert_close(output["mm_input_embeds"], embeds[:3])
+
+    def test_full_graph_wrapper_exports_embeddings_from_its_unpadded_copy(self):
+        live = _batch()
+        live.input_ids = live.positions = torch.arange(3)
+        static = _batch()
+        static.attn_tp_sequence_sharded = False
+        proxy = PPProxyTensors({"hidden_states": torch.zeros(4, 8)})
+        embeds = torch.ones(3, 4)
+
+        def forward(input_ids, positions, batch):
+            self.assertIsNot(batch, live)
+            self.assertIsNot(batch, static)
+            batch.mm_input_embeds = embeds
+            return proxy
+
+        runner = SimpleNamespace(
+            _is_full_backend=True,
+            _use_draft_input_embeds=False,
+            layer_model=SimpleNamespace(forward=None),
+            model_runner=SimpleNamespace(model=SimpleNamespace(forward=forward)),
+            _prefill_forward_context=lambda *args, **kwargs: nullcontext(),
+        )
+        output = PrefillCudaGraphRunner._execute_body_capture(
+            runner, live, static, static_num_tokens=4, raw_num_tokens=3, shape_key=None
+        )
+        self.assertIsNone(live.mm_input_embeds)
+        self.assertIs(output.with_mm_input_embeds(static)["mm_input_embeds"], embeds)
+        self.assertNotIn("mm_input_embeds", proxy.tensors)
 
     def test_no_extra_payload_outside_speculative_prefill(self):
         proxy = PPProxyTensors({"hidden_states": torch.zeros(3, 4)})
