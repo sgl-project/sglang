@@ -2,7 +2,9 @@
 
 import socket
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from threading import Barrier
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -753,6 +755,120 @@ def test_partial_requant_incomplete_expert_raises_without_mutating_untouched():
     assert torch.equal(layer.w13_weight_scale_inv.data, w13_s_orig)
     assert torch.equal(layer.w2_weight.data, w2_orig)
     assert torch.equal(layer.w2_weight_scale_inv.data, w2_s_orig)
+
+
+def test_concurrent_gate_up_staging():
+    """Concurrent gate and up loads must populate both halves of the same expert."""
+    param = torch.nn.Parameter(torch.zeros(1, 256, 1), requires_grad=False)
+    layer = SimpleNamespace(w13_weight=param)
+    with _moe_runtime(MoeRunnerBackend.TRITON, tp_size=8, tp_rank=1):
+        method = Fp8MoEMethod(
+            Fp8Config(
+                is_checkpoint_fp8_serialized=True,
+                activation_scheme="dynamic",
+                weight_block_size=[128, 128],
+            )
+        )
+    method.weights_padded_for_block_quant = True
+    method._block_quant_pad_state = (96, 128, 0, False, (1, 4, 1), (1, 1, 2), True, 1)
+    allocated = Barrier(2, timeout=10)
+
+    def allocate(**kwargs):
+        data = torch.zeros(1, 192, 1)
+        allocated.wait()
+        return data
+
+    def load(half):
+        staged = method._stage_padded_expert_param(
+            layer=layer, param=param, local_expert_id=0, shard_id=("w1", "w3")[half]
+        )
+        staged.data.chunk(2, dim=1)[half].fill_(half + 1)
+
+    with (
+        patch.object(method, "_init_staged_expert_tensor", side_effect=allocate),
+        ThreadPoolExecutor(max_workers=2) as pool,
+    ):
+        list(pool.map(load, (0, 1)))
+
+    gate, up = method._pending_padded_expert_loads[0]["w13_weight"].chunk(2, dim=1)
+    assert torch.all(gate == 1)
+    assert torch.all(up == 2)
+
+
+def _reload_checkpoint():
+    def quantize(rows, cols):
+        return _quantize_block_fp8(
+            torch.randn((2, rows, cols), dtype=torch.bfloat16, device="cuda") * 0.02
+        )
+
+    return (*quantize(768, 256), *quantize(768, 256), *quantize(256, 768))
+
+
+@pytest.mark.parametrize("tp_size", [4, 8])
+def test_fnuz_padded_expert_reload(tp_size):
+    """FNUZ conversion must keep loader metadata and normalize each reload exactly once."""
+    checkpoint = _reload_checkpoint()
+    with (
+        _moe_runtime(MoeRunnerBackend.TRITON, tp_size=tp_size, tp_rank=1),
+        patch.object(fp8_module, "_tp_refined_moe_block_sizes", return_value=None),
+        patch.object(fp8_module, "_is_fp8_fnuz", True),
+    ):
+        layer = _build_and_load_layer(tp_size, 2, 256, 768, 1, *checkpoint)
+        for scale in (layer.w13_weight_scale_inv, layer.w2_weight_scale_inv):
+            assert not scale.format_ue8m0
+            assert callable(scale.weight_loader)
+        before = {
+            name: param.data.view(torch.uint8).clone()
+            for name, param in layer.named_parameters()
+        }
+        method = layer.quant_method
+        method.restore_weights_before_loading(layer)
+        _load_single_expert(layer, 1, *checkpoint)
+        method.process_weights_after_loading(layer)
+        if tp_size == 4:
+            method.restore_weights_before_loading(layer)
+            layer.weight_loader(
+                param=layer.w13_weight,
+                loaded_weight=checkpoint[0][1],
+                weight_name="experts.1.gate_proj.weight",
+                shard_id="w1",
+                expert_id=1,
+            )
+            method.process_weights_after_loading(layer)
+
+    for name, param in layer.named_parameters():
+        assert torch.equal(param.data.view(torch.uint8), before[name]), name
+
+
+@pytest.mark.parametrize("shard_id", ["w1", "w3"])
+def test_partial_requant_bias_preserves_other_half(shard_id):
+    """Replacing one bias on a requantized shard must preserve its sibling and padding."""
+    bias = (
+        torch.full((2, 96), 1.0, device="cuda"),
+        torch.full((2, 96), 2.0, device="cuda"),
+        torch.zeros((2, 256), device="cuda"),
+    )
+    with (
+        _moe_runtime(MoeRunnerBackend.TRITON, tp_size=8, tp_rank=1),
+        patch.object(fp8_module, "_tp_refined_moe_block_sizes", return_value=None),
+    ):
+        layer = _build_and_load_layer(
+            8, 2, 256, 768, 1, *_reload_checkpoint(), bias=bias
+        )
+        expected = layer.w13_weight_bias.data.clone()
+        start = 0 if shard_id == "w1" else 128
+        expected[1, start : start + 96] = 3.0
+        layer.quant_method.restore_weights_before_loading(layer)
+        layer.weight_loader(
+            param=layer.w13_weight_bias,
+            loaded_weight=torch.full((768,), 3.0, device="cuda"),
+            weight_name="experts.w13_weight_bias",
+            shard_id=shard_id,
+            expert_id=1,
+        )
+        layer.quant_method.process_weights_after_loading(layer)
+
+    assert torch.equal(layer.w13_weight_bias.data, expected)
 
 
 def test_weight_checker_rejects_padded_block_fp8_moe():

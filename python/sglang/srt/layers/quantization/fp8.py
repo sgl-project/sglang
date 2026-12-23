@@ -2433,6 +2433,9 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         lead_pad: int,
         dim: int,
     ) -> torch.Tensor:
+        # FNUZ normalization reinterprets the checkpoint bytes and doubles scales.
+        if tensor.dtype == torch.float8_e4m3fnuz:
+            tensor = tensor.view(torch.float8_e4m3fn)
         if dim == 1:
             return torch.cat(
                 [
@@ -2446,6 +2449,11 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 dim=1,
             ).contiguous()
         return tensor[:, :, lead_pad : lead_pad + unpadded_n].contiguous()
+
+    @staticmethod
+    def _checkpoint_expert_scale(scale: torch.Tensor, expert_id: int) -> torch.Tensor:
+        data = scale.data[expert_id : expert_id + 1]
+        return data * 0.5 if _is_fp8_fnuz else data.clone()
 
     def _init_staged_expert_tensor(
         self,
@@ -2480,7 +2488,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 )
             return torch.zeros(
                 (1, num_shards * unpadded_n, hidden_size),
-                dtype=layer.w13_weight.dtype,
+                dtype=torch.float8_e4m3fn,
                 device=layer.w13_weight.device,
             )
         if key == "w13_weight_scale_inv":
@@ -2488,9 +2496,9 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 can_preserve_w13
                 and tuple(layer.w13_weight_scale_inv.shape[1:]) == w13_scale_shape[1:]
             ):
-                return layer.w13_weight_scale_inv.data[
-                    local_expert_id : local_expert_id + 1
-                ].clone()
+                return self._checkpoint_expert_scale(
+                    scale=layer.w13_weight_scale_inv, expert_id=local_expert_id
+                )
             return torch.ones(
                 (1, *w13_scale_shape[1:]),
                 dtype=torch.float32,
@@ -2508,7 +2516,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 )
             return torch.zeros(
                 (1, hidden_size, unpadded_n),
-                dtype=layer.w2_weight.dtype,
+                dtype=torch.float8_e4m3fn,
                 device=layer.w2_weight.device,
             )
         if key == "w2_weight_scale_inv":
@@ -2516,29 +2524,22 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 can_preserve_w2
                 and tuple(layer.w2_weight_scale_inv.shape[1:]) == w2_scale_shape[1:]
             ):
-                return layer.w2_weight_scale_inv.data[
-                    local_expert_id : local_expert_id + 1
-                ].clone()
+                return self._checkpoint_expert_scale(
+                    scale=layer.w2_weight_scale_inv, expert_id=local_expert_id
+                )
             return torch.ones(
                 (1, *w2_scale_shape[1:]),
                 dtype=torch.float32,
                 device=layer.w2_weight_scale_inv.device,
             )
-        if can_shift_pad:
-            return self._unpad_expert_slice(
-                tensor=layer.w13_weight_bias.data[
-                    local_expert_id : local_expert_id + 1
-                ],
-                num_shards=num_shards,
-                aligned_n=aligned_n,
-                unpadded_n=unpadded_n,
-                lead_pad=lead_pad,
-                dim=1,
-            )
-        return torch.zeros(
-            (1, num_shards * unpadded_n),
-            dtype=layer.w13_weight_bias.dtype,
-            device=layer.w13_weight_bias.device,
+        # Bias is only padded, even when the corresponding weights are requantized.
+        return self._unpad_expert_slice(
+            tensor=layer.w13_weight_bias.data[local_expert_id : local_expert_id + 1],
+            num_shards=num_shards,
+            aligned_n=aligned_n,
+            unpadded_n=unpadded_n,
+            lead_pad=lead_pad,
+            dim=1,
         )
 
     def _stage_padded_expert_param(
@@ -2597,7 +2598,9 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             for attr in ("quant_method", "is_transposed", "load_full_w2"):
                 if hasattr(param, attr):
                     setattr(staged, attr, getattr(param, attr))
-            entry[key] = staged
+            # Allocation releases the GIL. Concurrent gate and up loaders must
+            # both write to the first fully initialized parameter published here.
+            entry.setdefault(key, staged)
 
         entry["written"].add((key, shard_id))
         return entry[key]
@@ -2661,11 +2664,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             num_shards = 2 if is_gated else 1
             g0 = tp_rank * unpadded_n
             g1 = g0 + unpadded_n
-            q_max = (
-                float(fp8_max)
-                if layer.w13_weight.dtype == fp8_dtype
-                else float(torch.finfo(layer.w13_weight.dtype).max)
-            )
+            q_max = float(torch.finfo(torch.float8_e4m3fn).max)
             w13_ue8m0 = layer.w13_weight_scale_inv.format_ue8m0
             w2_ue8m0 = layer.w2_weight_scale_inv.format_ue8m0
             self._validate_pending_padded_expert_loads(
@@ -2692,7 +2691,9 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                     w13_s = (
                         entry["w13_weight_scale_inv"].data
                         if "w13_weight_scale_inv" in entry
-                        else layer.w13_weight_scale_inv.data[expert_id : expert_id + 1]
+                        else self._checkpoint_expert_scale(
+                            scale=layer.w13_weight_scale_inv, expert_id=expert_id
+                        )
                     )
                     w13_w, w13_s = _align_fp8_moe_tensor(
                         weight=w13_w,
@@ -2737,7 +2738,9 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                     w2_s = (
                         entry["w2_weight_scale_inv"].data
                         if "w2_weight_scale_inv" in entry
-                        else layer.w2_weight_scale_inv.data[expert_id : expert_id + 1]
+                        else self._checkpoint_expert_scale(
+                            scale=layer.w2_weight_scale_inv, expert_id=expert_id
+                        )
                     )
                     w2_w, w2_s = _align_fp8_moe_tensor(
                         weight=w2_w,
@@ -3142,16 +3145,12 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 weight_scale=layer.w2_weight_scale_inv,
                 input_scale=None,
             )
-            # Reset the parameter
-            layer.w13_weight = torch.nn.Parameter(w13_weight, requires_grad=False)
-            layer.w13_weight_scale_inv = torch.nn.Parameter(
-                w13_weight_scale, requires_grad=False
-            )
+            # Preserve loader metadata and format_ue8m0 across normalization.
+            layer.w13_weight.data = w13_weight
+            layer.w13_weight_scale_inv.data = w13_weight_scale
             layer.w13_input_scale = None
-            layer.w2_weight = torch.nn.Parameter(w2_weight, requires_grad=False)
-            layer.w2_weight_scale_inv = torch.nn.Parameter(
-                w2_weight_scale, requires_grad=False
-            )
+            layer.w2_weight.data = w2_weight
+            layer.w2_weight_scale_inv.data = w2_weight_scale
             layer.w2_input_scale = None
             if _use_aiter and runner_is_aiter:
                 layer.w13_weight.data = shuffle_weight(
