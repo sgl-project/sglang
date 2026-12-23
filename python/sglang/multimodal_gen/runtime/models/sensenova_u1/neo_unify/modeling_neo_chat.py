@@ -13,6 +13,7 @@ from transformers.utils import logging
 
 from .configuration_neo_chat import NEOChatConfig, NEOMoELLMConfig
 from .conversation import get_conv_template
+from .generation_graph import generation_graph
 from .modeling_fm_modules import (
     ConvDecoder,
     FlowMatchingHead,
@@ -507,7 +508,14 @@ class NEOChatModel(PreTrainedModel):
         w_image = idx % token_w
         return torch.stack([t_image, h_image, w_image], dim=0)
 
-    def _t2i_prefix_forward(self, input_ids, indexes, attention_mask):
+    def _t2i_prefix_forward(self, input_ids, indexes, attention_mask, *, graph):
+        if (
+            graph is not None
+            and getattr(self, "_layer_offload_phase_callback", None) is None
+            and graph[0].supports_prefix
+        ):
+            runner, warmup = graph
+            return runner.prefill(input_ids, indexes, attention_mask, warmup)
         out = self.language_model.model(
             input_ids=input_ids,
             indexes=indexes,
@@ -617,31 +625,36 @@ class NEOChatModel(PreTrainedModel):
         image_token_num,
         timestep_embeddings=None,
         image_size=None,
+        decoder_output=None,
     ):
         B, L = z.shape[0], z.shape[1]
 
-        outputs = self.language_model.model(
-            inputs_embeds=input_embeds,
-            image_gen_indicators=torch.ones(
-                (input_embeds.shape[0], input_embeds.shape[1]),
-                dtype=torch.bool,
-                device=input_embeds.device,
-            ),
-            indexes=indexes_image,
-            attention_mask=attn_mask,
-            past_key_values=past_key_values,
-            update_cache=False,
-            use_cache=True,
-        )
+        if decoder_output is None:
+            hidden_states = self.language_model.model(
+                inputs_embeds=input_embeds,
+                image_gen_indicators=torch.ones(
+                    (input_embeds.shape[0], input_embeds.shape[1]),
+                    dtype=torch.bool,
+                    device=input_embeds.device,
+                ),
+                indexes=indexes_image,
+                attention_mask=attn_mask,
+                past_key_values=past_key_values,
+                update_cache=False,
+                use_cache=True,
+            ).last_hidden_state
+        else:
+            decoder = self.language_model.model
+            decoder.current_index = indexes_image[0].max()
+            hidden_states = decoder.norm_mot_gen(decoder_output)
 
+        hidden_states = hidden_states[:, -image_token_num:]
         if self.use_pixel_head:
             merge_size = int(1 / self.downsample_ratio)
             token_h = image_size[1] // (self.patch_size * merge_size)
             token_w = image_size[0] // (self.patch_size * merge_size)
 
-            img_reshaped = outputs.last_hidden_state[:, -image_token_num:].view(
-                B, token_h, token_w, -1
-            )
+            img_reshaped = hidden_states.view(B, token_h, token_w, -1)
             img_2d = torch.einsum("b h w c -> b c h w", img_reshaped)
             img_2d = img_2d.contiguous().view(B, -1, token_h, token_w)
 
@@ -665,13 +678,13 @@ class NEOChatModel(PreTrainedModel):
         else:
             if self.use_deep_fm_head:
                 x_pred = self.fm_modules["fm_head"](
-                    outputs.last_hidden_state[:, -image_token_num:].view(B * L, -1),
+                    hidden_states.view(B * L, -1),
                     t.repeat(B * L),
                 ).view(B, L, -1)
             else:
-                x_pred = self.fm_modules["fm_head"](
-                    outputs.last_hidden_state[:, -image_token_num:].view(B, L, -1)
-                ).view(B, L, -1)
+                x_pred = self.fm_modules["fm_head"](hidden_states.view(B, L, -1)).view(
+                    B, L, -1
+                )
 
         v_pred = (x_pred - z) / (1 - t).clamp_min(self.config.t_eps)
         return v_pred
@@ -696,6 +709,7 @@ class NEOChatModel(PreTrainedModel):
         t_eps=0.02,
         think_mode=False,
         seed=0,
+        cfg_graph=None,
     ):
         assert self.concat_time_token_num == 0
         assert cfg_norm in ["cfg_zero_star", "global", "none", "channel"]
@@ -713,6 +727,7 @@ class NEOChatModel(PreTrainedModel):
                 "batched SenseNova-U1 generation does not support think_mode"
             )
         self._notify_layer_offload_phase("prefix")
+        prefix_graph = generation_graph.get() if batch_size == 1 else None
         merge_size = int(1 / self.downsample_ratio)
 
         self.config.t_eps = t_eps
@@ -812,7 +827,10 @@ class NEOChatModel(PreTrainedModel):
             del outputs_condition
         else:
             past_key_values_condition, prefix_hidden_states = self._t2i_prefix_forward(
-                input_ids_condition, indexes_condition, attention_mask_condition_prefix
+                input_ids_condition,
+                indexes_condition,
+                attention_mask_condition_prefix,
+                graph=prefix_graph,
             )
             device = prefix_hidden_states.device
             dtype = prefix_hidden_states.dtype
@@ -823,6 +841,7 @@ class NEOChatModel(PreTrainedModel):
                 input_ids_uncondition,
                 indexes_uncondition,
                 attention_mask_uncondition_prefix,
+                graph=prefix_graph,
             )
 
         del input_ids_condition, indexes_condition, attention_mask_condition_prefix
@@ -962,6 +981,18 @@ class NEOChatModel(PreTrainedModel):
                     ).view(batch_size, token_h * token_w, -1)
             image_embeds = image_embeds + timestep_embeddings
 
+            use_cfg = needs_cfg and cfg_window[step_i]
+            paired = None
+            if use_cfg and cfg_graph is not None:
+                runner, warmup = cfg_graph
+                paired = runner.predict_cfg(
+                    image_embeds,
+                    indexes_image_condition,
+                    indexes_image_uncondition,
+                    (past_key_values_condition, past_key_values_uncondition),
+                    warmup,
+                )
+
             v_pred_condition = self._t2i_predict_v(
                 image_embeds,
                 indexes_image_condition,
@@ -972,9 +1003,10 @@ class NEOChatModel(PreTrainedModel):
                 image_token_num=token_h * token_w,
                 timestep_embeddings=timestep_embeddings,
                 image_size=image_size,
+                decoder_output=paired[0] if paired is not None else None,
             )
 
-            if cfg_window[step_i] and cfg_scale > 1:
+            if use_cfg:
                 v_pred_uncondition = self._t2i_predict_v(
                     image_embeds,
                     indexes_image_uncondition,
@@ -985,6 +1017,7 @@ class NEOChatModel(PreTrainedModel):
                     image_token_num=token_h * token_w,
                     timestep_embeddings=timestep_embeddings,
                     image_size=image_size,
+                    decoder_output=paired[1] if paired is not None else None,
                 )
                 if cfg_norm == "cfg_zero_star":
                     positive_flat = v_pred_condition.view(batch_size, -1)
