@@ -574,6 +574,21 @@ class TestROPE(CustomTestCase):
                 if k is not None:
                     torch.testing.assert_close(k, k_ref, atol=atol, rtol=rtol)
 
+    def test_apply_rotary_emb_cpu_empty_freqs_raises(self):
+        q = torch.randn(2, 1, 64, dtype=torch.bfloat16)
+        positions_int64 = torch.tensor([0, 1], dtype=torch.int64)
+        positions_int32 = positions_int64.to(torch.int32)
+        freqs_empty = torch.empty(0, 64, dtype=torch.float32)
+
+        for positions in (positions_int64, positions_int32):
+            with self.subTest(pos_dtype=positions.dtype):
+                with self.assertRaisesRegex(
+                    RuntimeError, "position 0 out of range for freqs_cis"
+                ):
+                    torch.ops.sgl_kernel.apply_rotary_emb_cpu(
+                        q, None, freqs_empty, positions, False
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()
