@@ -248,13 +248,16 @@ class TestRequestGoldens(unittest.TestCase):
             },
         )
 
-    def test_system_blocks_and_inline_system_merge(self):
+    def test_inline_system_stays_after_the_user_message(self):
         payload = _REQUEST_CASES["system_blocks_and_inline_system"]
         merged = _convert(payload, merge_inline_system=True)
         self.assertEqual(
-            merged["messages"][0], {"role": "system", "content": "s1\ns2\ninline"}
+            merged["messages"],
+            [
+                {"role": "system", "content": "s1\ns2"},
+                {"role": "user", "content": "q\n\n<system>inline</system>"},
+            ],
         )
-        self.assertEqual([m["role"] for m in merged["messages"]], ["system", "user"])
 
         unmerged = _convert(payload, merge_inline_system=False)
         self.assertEqual(

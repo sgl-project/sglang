@@ -58,13 +58,11 @@ class _FakeOpenAIServingChat:
         return f"<think>\n{text}\n</think>"
 
 
-class _FakeNonStreamingErrorOpenAI:
+class _FakeNonStreamingErrorOpenAI(_FakeOpenAIServingChat):
     """Returns an error response or raises an exception from the OpenAI handler."""
 
-    supports_inline_system = False
-    native_tool_loading = False
-
     def __init__(self, status_code=400, body=None, content=None, exception=None):
+        super().__init__()
         self._status_code = status_code
         self._body = body
         self._content = content
