@@ -701,7 +701,7 @@ class _ScriptedAdder(PrefillAdder):
         type(self).rejection_hook_reqs.append(req.rid)
         return True
 
-    def add_one_req(self, req, has_chunked_req, truncation_align_size):
+    def add_one_req(self, req, has_chunked_req, truncation_align_size, *, match=None):
         type(self).offered.append(req.rid)
         verdict = self.verdicts.get(req.rid, AddReqResult.NO_TOKEN)
         result, admit = verdict if isinstance(verdict, tuple) else (verdict, False)
