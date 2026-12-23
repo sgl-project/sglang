@@ -299,17 +299,15 @@ class TestSamplingMaskTopKBounds(CustomTestCase):
         sampler = Sampler()
         probs = torch.tensor([[0.4, 0.3, 0.2, 0.1], [0.1, 0.2, 0.3, 0.4]])
 
-        def bounded_renorm(values, top_ks):
-            self.assertTrue(
-                bool(((top_ks >= 1) & (top_ks <= values.shape[-1])).all()),
-                "renorm received a top-k outside vocabulary bounds",
-            )
-            # This boundary checks kernel arguments; native distribution
-            # equivalence remains covered by TestSamplingMaskCapture.
-            return values
-
-        for need_min_p in (False, True):
+        # Capture renorms its own row; min-p renorms the whole batch.
+        for need_min_p, expected_top_ks in ((False, [4]), (True, [4, 2])):
             with self.subTest(need_min_p=need_min_p):
+                seen_top_ks = []
+
+                def record_renorm(values, top_ks):
+                    seen_top_ks.append(top_ks.tolist())
+                    return values
+
                 info = SimpleNamespace(
                     sampling_mask_batch_indices=torch.tensor([0]),
                     sampling_seeds=None,
@@ -331,7 +329,7 @@ class TestSamplingMaskTopKBounds(CustomTestCase):
                     mock.patch.object(
                         sampler_module,
                         "top_k_renorm_prob",
-                        side_effect=bounded_renorm,
+                        side_effect=record_renorm,
                         create=True,
                     ),
                     mock.patch.object(
@@ -356,6 +354,7 @@ class TestSamplingMaskTopKBounds(CustomTestCase):
                     _, capture = sampler._sample_from_probs(
                         probs.clone(), info, torch.zeros(2, dtype=torch.int64), False
                     )
+                self.assertEqual(seen_top_ks, [expected_top_ks])
                 self.assertEqual(info.top_ks.tolist(), [TOP_K_ALL, 2])
                 self.assertEqual(capture.weights.shape, (1, probs.shape[-1]))
 

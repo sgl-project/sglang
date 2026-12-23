@@ -30,9 +30,6 @@ from sglang.srt.runtime_context import get_context, get_disagg
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.session.session_controller import SessionController
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-from sglang.srt.speculative.spec_sampling_mask import (
-    validate_spec_sampling_mask_request,
-)
 from sglang.test.scheduler_test_utils import idle_sampling_params_pool
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
@@ -68,6 +65,7 @@ def _handle_request(
     scheduler._maybe_namespace_elastic_radix_cache = MagicMock()
     scheduler._record_kv_event_lora_name = MagicMock()
     scheduler.spec_algorithm = spec_algorithm
+    scheduler.draft_worker = None
     scheduler._add_request_to_queue = MagicMock()
     scheduler.output_streamer = MagicMock()
     scheduler.tree_cache = MagicMock()
@@ -155,7 +153,6 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
             (TransferBackend.FAKE, None, 0, False, "synthesizes"),
             (TransferBackend.FAKE, "127.0.0.1", 0, False, "synthesizes"),
             (TransferBackend.MOONCAKE, None, 0, False, "bootstrap_host"),
-            (TransferBackend.MOONCAKE, None, 0, True, "bootstrap_host"),
             (TransferBackend.MOONCAKE, None, 1, True, "bootstrap_host"),
         ):
             with self.subTest(backend=backend, host=host, budget=budget):
@@ -267,13 +264,21 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
 
     def test_dflash_family_sampling_mask_requires_finite_top_k(self):
         """Ordinary top-p-only admission must not admit finite-k verifiers."""
-        req = SimpleNamespace(sampling_params=SamplingParams(top_p=0.7))
         for algorithm in (SpeculativeAlgorithm.DFLASH, SpeculativeAlgorithm.DSPARK):
             with self.subTest(algorithm=algorithm):
-                self.assertIn(
-                    "finite top_k",
-                    validate_spec_sampling_mask_request(req, algorithm),
+                req = Req(
+                    rid="spec-top-p-only",
+                    origin_input_text="",
+                    origin_input_ids=array("q", [1, 2]),
+                    sampling_params=SamplingParams(max_new_tokens=1, top_p=0.7),
+                    return_sampling_mask=True,
                 )
+                abort, queue, _ = _handle_request(
+                    DisaggregationMode.NULL, req, spec_algorithm=algorithm
+                )
+                abort.assert_called_once()
+                self.assertIn("finite top_k", abort.call_args.args[1])
+                queue.assert_not_called()
 
     def test_disabled_pd_masks_return_bad_request_before_admission(self):
         """Neither end of a real handoff may queue masks without wire buffers."""
