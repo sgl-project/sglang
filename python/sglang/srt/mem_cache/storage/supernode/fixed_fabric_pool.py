@@ -9,6 +9,9 @@ from math import prod
 
 import torch
 
+from sglang.srt.environ import envs
+from sglang.srt.runtime_context import get_exec, get_memory, get_parallel
+
 _FABRIC_TRANSPORTS = frozenset({"fabric", "nvlink_fabric"})
 
 
@@ -104,6 +107,51 @@ def _plan_buffers(shapes, itemsize):
         slices.append((offset, nbytes))
         end = offset + nbytes
     return slices, end
+
+
+def validate_fixed_fabric_launch(
+    speculative_enabled: bool,
+    kv_sharded: bool,
+    post_capture_active: bool,
+) -> None:
+    """Reject launch features that resize, shard, or hook fixed FABRIC allocations."""
+    parallel, memory, exec_config = get_parallel(), get_memory(), get_exec()
+    unsupported = (
+        (speculative_enabled, "speculative decoding"),
+        (
+            parallel.attn_cp_size != 1 or parallel.attn_dcp_size != 1,
+            "context parallelism",
+        ),
+        (parallel.pp_size != 1, "pipeline parallelism"),
+        (kv_sharded, "KV cache sharding"),
+        (memory.enable_unified_memory, "unified memory"),
+        (memory.enable_page_major_kv_layout, "the page-major KV layout"),
+        (envs.SGLANG_USE_HND_KVCACHE.get(), "the HND KV layout"),
+        (memory.enable_hisparse, "HiSparse"),
+        (exec_config.features.enable_memory_saver, "the memory saver"),
+        (
+            exec_config.graph.cuda_graph_persistence is not None,
+            "CUDA graph persistence",
+        ),
+        (post_capture_active, "post-capture KV sizing"),
+    )
+    found = [name for hit, name in unsupported if hit]
+    if found:
+        raise ValueError("Fixed FABRIC KV pool does not support " + ", ".join(found))
+
+
+def validate_fixed_fabric_pool(pool) -> None:
+    """Whitelist check: only built-in DSA and plain NHD MHA pools support fixed FABRIC."""
+    from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool, MHATokenToKVPool
+
+    if (
+        type(pool) not in (DSATokenToKVPool, MHATokenToKVPool)
+        or not pool.fixed_fabric_pool
+    ):
+        raise ValueError(
+            "Fixed FABRIC KV pool supports only built-in DSA and plain NHD MHA pools, "
+            f"got {type(pool).__name__}"
+        )
 
 
 def validate_dsa_fabric_layout(
