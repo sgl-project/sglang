@@ -1310,7 +1310,30 @@ class FusedMoE(torch.nn.Module):
     ) -> None:
         fp8_method = _effective_fp8_moe_method(self)
         if fp8_method is not None and fp8_method.weights_padded_for_block_quant:
-            fp8_method.restore_weights_before_loading(self)
+            for local_expert_id in self._weight_loader_expert_ids(param, expert_id):
+                staged_param = fp8_method.stage_padded_expert_param(
+                    layer=self,
+                    param=param,
+                    local_expert_id=local_expert_id,
+                    shard_id=shard_id,
+                )
+                if staged_param is not None:
+                    self._weight_loader_impl(
+                        param=staged_param,
+                        loaded_weight=loaded_weight,
+                        weight_name=weight_name,
+                        shard_id=shard_id,
+                        expert_id=0,
+                    )
+                else:
+                    self._weight_loader_impl(
+                        param=param,
+                        loaded_weight=loaded_weight,
+                        weight_name=weight_name,
+                        shard_id=shard_id,
+                        expert_id=local_expert_id,
+                    )
+            return
 
         # if expert_id is None, then
         # all the experts are loaded at the same time
@@ -1768,6 +1791,32 @@ class FusedMoE(torch.nn.Module):
 
         # Case model weights
         if "weight" in weight_name:
+            fp8_method = _effective_fp8_moe_method(self)
+            if fp8_method is not None and fp8_method.weights_padded_for_block_quant:
+                for local_expert_id in range(param.shape[0]):
+                    staged_param = fp8_method.stage_padded_expert_param(
+                        layer=self,
+                        param=param,
+                        local_expert_id=local_expert_id,
+                        shard_id=shard_id,
+                    )
+                    if staged_param is not None:
+                        self._load_model_weight_or_group_weight_scale(
+                            shard_id=shard_id,
+                            shard_dim=shard_dim - 1,
+                            loaded_weight=loaded_weight[local_expert_id],
+                            expert_data=staged_param.data[0],
+                            is_bias=staged_param.data[0].dim() == 1,
+                        )
+                    else:
+                        self._load_model_weight_or_group_weight_scale(
+                            shard_id=shard_id,
+                            shard_dim=shard_dim,
+                            loaded_weight=loaded_weight[local_expert_id : local_expert_id + 1],
+                            expert_data=param.data[local_expert_id : local_expert_id + 1],
+                            is_bias=is_bias,
+                        )
+                return
             self._load_model_weight_or_group_weight_scale(
                 shard_id=shard_id,
                 shard_dim=shard_dim,

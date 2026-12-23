@@ -26,6 +26,9 @@ from sglang.srt.layers.quantization.fp8 import (
     _compute_block_quant_alignment,
 )
 from sglang.srt.layers.quantization.fp8_utils import block_quant_dequant
+from sglang.srt.model_executor.model_runner_components.weight_updater import (
+    WeightUpdater,
+)
 from sglang.srt.runtime_context import get_context, get_flags, get_lora, get_parallel
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.layer_ut_utils import init_single_process_dist
@@ -370,6 +373,7 @@ def test_already_packed_ue8m0_scales_skipped_on_partial_update():
         with patch.object(
             fp8_module, "requant_block_scale_ue8m0_for_deepgemm", return_value=False
         ):
+            method.restore_weights_before_loading(layer)
             method.process_weights_after_loading_block_quant(layer)
 
     assert layer.w13_weight_scale_inv.shape == (2, 1536, 2)
@@ -476,6 +480,264 @@ def test_reload_padded_layer_restores_layout(
     assert torch.equal(layer.w13_weight_scale_inv.data, w13_s_first)
     assert torch.equal(layer.w2_weight.data, w2_first)
     assert torch.equal(layer.w2_weight_scale_inv.data, w2_s_first)
+
+
+def _load_single_expert(layer, e, gq, gs, uq, us, dq, ds):
+    for param, src, wtype, sid in (
+        (layer.w13_weight, gq[e], f"experts.{e}.gate_proj.weight", "w1"),
+        (
+            layer.w13_weight_scale_inv,
+            gs[e],
+            f"experts.{e}.gate_proj.weight_scale_inv",
+            "w1",
+        ),
+        (layer.w13_weight, uq[e], f"experts.{e}.up_proj.weight", "w3"),
+        (
+            layer.w13_weight_scale_inv,
+            us[e],
+            f"experts.{e}.up_proj.weight_scale_inv",
+            "w3",
+        ),
+        (layer.w2_weight, dq[e], f"experts.{e}.down_proj.weight", "w2"),
+        (
+            layer.w2_weight_scale_inv,
+            ds[e],
+            f"experts.{e}.down_proj.weight_scale_inv",
+            "w2",
+        ),
+    ):
+        layer.weight_loader(param, src, wtype, sid, e)
+
+
+def _make_weight_updater(model):
+    return WeightUpdater(
+        tp_rank=0,
+        device="cuda",
+        gpu_id=0,
+        model_config=None,
+        custom_weight_loaders={},
+        get_model=lambda: model,
+        update_model_fields=None,
+        recapture_cuda_graph=None,
+        get_model_runner=None,
+    )
+
+
+@pytest.mark.parametrize("tp_size,tp_rank,global_inter", [(4, 1, 768), (8, 1, 768)])
+def test_partial_update_preserves_untouched_experts(tp_size, tp_rank, global_inter):
+    e_cnt, topk, h = 4, 2, 256
+    torch.manual_seed(11)
+    ckpt_a = (
+        *_quantize_block_fp8(
+            torch.randn((e_cnt, global_inter, h), dtype=torch.bfloat16, device="cuda") * 0.02
+        ),
+        *_quantize_block_fp8(
+            torch.randn((e_cnt, global_inter, h), dtype=torch.bfloat16, device="cuda") * 0.02
+        ),
+        *_quantize_block_fp8(
+            torch.randn((e_cnt, h, global_inter), dtype=torch.bfloat16, device="cuda") * 0.02
+        ),
+    )
+    torch.manual_seed(29)
+    ckpt_b = (
+        *_quantize_block_fp8(
+            torch.randn((e_cnt, global_inter, h), dtype=torch.bfloat16, device="cuda") * 0.02
+        ),
+        *_quantize_block_fp8(
+            torch.randn((e_cnt, global_inter, h), dtype=torch.bfloat16, device="cuda") * 0.02
+        ),
+        *_quantize_block_fp8(
+            torch.randn((e_cnt, h, global_inter), dtype=torch.bfloat16, device="cuda") * 0.02
+        ),
+    )
+
+    with (
+        _moe_runtime(MoeRunnerBackend.TRITON, tp_size=tp_size, tp_rank=tp_rank),
+        patch.object(fp8_module, "_tp_refined_moe_block_sizes", return_value=None),
+    ):
+        model = torch.nn.Module()
+        model.experts = _build_and_load_layer(
+            tp_size, e_cnt, h, global_inter, topk, *ckpt_a
+        )
+        cold_b = _build_and_load_layer(tp_size, e_cnt, h, global_inter, topk, *ckpt_b)
+        updater = _make_weight_updater(model)
+        ptrs = {n: p.data_ptr() for n, p in model.named_parameters()}
+
+        orig = {
+            "w13": model.experts.w13_weight.data.clone(),
+            "w13_s": model.experts.w13_weight_scale_inv.data.clone(),
+            "w2": model.experts.w2_weight.data.clone(),
+            "w2_s": model.experts.w2_weight_scale_inv.data.clone(),
+        }
+
+        # 0-expert session must preserve all experts and pointers bit-for-bit.
+        updater.begin_weight_update()
+        assert updater.end_weight_update(run_post_load=False) is None
+        assert torch.equal(model.experts.w13_weight.data, orig["w13"])
+        assert torch.equal(model.experts.w13_weight_scale_inv.data, orig["w13_s"])
+        assert torch.equal(model.experts.w2_weight.data, orig["w2"])
+        assert torch.equal(model.experts.w2_weight_scale_inv.data, orig["w2_s"])
+        assert {n: p.data_ptr() for n, p in model.named_parameters()} == ptrs
+
+        # Partial update of expert 1 only must keep experts 0, 2, 3 untouched.
+        updater.begin_weight_update()
+        _load_single_expert(model.experts, 1, *ckpt_b)
+        assert updater.end_weight_update(run_post_load=False) is None
+
+    for untouched in (0, 2, 3):
+        assert torch.equal(
+            model.experts.w13_weight.data[untouched], orig["w13"][untouched]
+        )
+        assert torch.equal(
+            model.experts.w13_weight_scale_inv.data[untouched], orig["w13_s"][untouched]
+        )
+        assert torch.equal(
+            model.experts.w2_weight.data[untouched], orig["w2"][untouched]
+        )
+        assert torch.equal(
+            model.experts.w2_weight_scale_inv.data[untouched], orig["w2_s"][untouched]
+        )
+
+    assert torch.equal(model.experts.w13_weight.data[1], cold_b.w13_weight.data[1])
+    assert torch.equal(
+        model.experts.w13_weight_scale_inv.data[1],
+        cold_b.w13_weight_scale_inv.data[1],
+    )
+    assert torch.equal(model.experts.w2_weight.data[1], cold_b.w2_weight.data[1])
+    assert torch.equal(
+        model.experts.w2_weight_scale_inv.data[1],
+        cold_b.w2_weight_scale_inv.data[1],
+    )
+    assert {n: p.data_ptr() for n, p in model.named_parameters()} == ptrs
+
+
+def test_packed_ue8m0_padded_layer_restore_and_partial_update():
+    e_cnt, topk, h, tp_size, tp_rank, global_inter = 4, 2, 256, 4, 1, 768
+    torch.manual_seed(17)
+    ckpt_a = (
+        *_quantize_block_fp8(
+            torch.randn((e_cnt, global_inter, h), dtype=torch.bfloat16, device="cuda") * 0.02
+        ),
+        *_quantize_block_fp8(
+            torch.randn((e_cnt, global_inter, h), dtype=torch.bfloat16, device="cuda") * 0.02
+        ),
+        *_quantize_block_fp8(
+            torch.randn((e_cnt, h, global_inter), dtype=torch.bfloat16, device="cuda") * 0.02
+        ),
+    )
+    torch.manual_seed(31)
+    ckpt_b = (
+        *_quantize_block_fp8(
+            torch.randn((e_cnt, global_inter, h), dtype=torch.bfloat16, device="cuda") * 0.02
+        ),
+        *_quantize_block_fp8(
+            torch.randn((e_cnt, global_inter, h), dtype=torch.bfloat16, device="cuda") * 0.02
+        ),
+        *_quantize_block_fp8(
+            torch.randn((e_cnt, h, global_inter), dtype=torch.bfloat16, device="cuda") * 0.02
+        ),
+    )
+
+    def _stub_requant_ue8m0(weight, scale, block_size):
+        del block_size
+        tag = int(weight.float().abs().sum().item() * 100) % 1000
+        packed_s = torch.full(
+            (weight.shape[0], weight.shape[1], 1),
+            tag,
+            dtype=torch.int32,
+            device=weight.device,
+        )
+        return weight.clone(), packed_s
+
+    with (
+        _moe_runtime(MoeRunnerBackend.TRITON, tp_size=tp_size, tp_rank=tp_rank),
+        patch.object(fp8_module, "_tp_refined_moe_block_sizes", return_value=None),
+    ):
+        layer = _build_and_load_layer(
+            tp_size, e_cnt, h, global_inter, topk, *ckpt_a
+        )
+        packed_w13_s = torch.arange(
+            e_cnt * layer.w13_weight.shape[1], dtype=torch.int32, device="cuda"
+        ).reshape(e_cnt, layer.w13_weight.shape[1], 1)
+        packed_w2_s = torch.arange(
+            e_cnt * layer.w2_weight.shape[1], dtype=torch.int32, device="cuda"
+        ).reshape(e_cnt, layer.w2_weight.shape[1], 1)
+        layer.w13_weight_scale_inv = torch.nn.Parameter(
+            packed_w13_s.clone(), requires_grad=False
+        )
+        layer.w2_weight_scale_inv = torch.nn.Parameter(
+            packed_w2_s.clone(), requires_grad=False
+        )
+        layer.w13_weight_scale_inv.format_ue8m0 = True
+        layer.w2_weight_scale_inv.format_ue8m0 = True
+        w13_orig = layer.w13_weight.data.clone()
+        w2_orig = layer.w2_weight.data.clone()
+
+        # 0-expert restore + post-load must keep packed UE8M0 scales and weights intact.
+        layer.quant_method.restore_weights_before_loading(layer)
+        layer.quant_method.process_weights_after_loading_block_quant(layer)
+        assert torch.equal(layer.w13_weight.data, w13_orig)
+        assert torch.equal(layer.w2_weight.data, w2_orig)
+        assert torch.equal(layer.w13_weight_scale_inv.data, packed_w13_s)
+        assert torch.equal(layer.w2_weight_scale_inv.data, packed_w2_s)
+
+        # Partial update of expert 1 only repacks slot 1 and leaves 0, 2, 3 untouched.
+        with patch.object(fp8_module, "requant_weight_ue8m0", _stub_requant_ue8m0):
+            layer.quant_method.restore_weights_before_loading(layer)
+            _load_single_expert(layer, 1, *ckpt_b)
+            layer.quant_method.process_weights_after_loading_block_quant(layer)
+
+    for untouched in (0, 2, 3):
+        assert torch.equal(layer.w13_weight.data[untouched], w13_orig[untouched])
+        assert torch.equal(layer.w2_weight.data[untouched], w2_orig[untouched])
+        assert torch.equal(
+            layer.w13_weight_scale_inv.data[untouched], packed_w13_s[untouched]
+        )
+        assert torch.equal(
+            layer.w2_weight_scale_inv.data[untouched], packed_w2_s[untouched]
+        )
+    assert not torch.equal(layer.w13_weight.data[1], w13_orig[1])
+    assert not torch.equal(layer.w2_weight.data[1], w2_orig[1])
+    assert not torch.equal(layer.w13_weight_scale_inv.data[1], packed_w13_s[1])
+    assert not torch.equal(layer.w2_weight_scale_inv.data[1], packed_w2_s[1])
+
+
+def test_partial_requant_incomplete_expert_raises_without_mutating_untouched():
+    e_cnt, topk, h, tp_size, tp_rank, global_inter = 4, 2, 256, 8, 1, 768
+    torch.manual_seed(23)
+    ckpt_a = (
+        *_quantize_block_fp8(
+            torch.randn((e_cnt, global_inter, h), dtype=torch.bfloat16, device="cuda") * 0.02
+        ),
+        *_quantize_block_fp8(
+            torch.randn((e_cnt, global_inter, h), dtype=torch.bfloat16, device="cuda") * 0.02
+        ),
+        *_quantize_block_fp8(
+            torch.randn((e_cnt, h, global_inter), dtype=torch.bfloat16, device="cuda") * 0.02
+        ),
+    )
+
+    with (
+        _moe_runtime(MoeRunnerBackend.TRITON, tp_size=tp_size, tp_rank=tp_rank),
+        patch.object(fp8_module, "_tp_refined_moe_block_sizes", return_value=None),
+    ):
+        layer = _build_and_load_layer(tp_size, e_cnt, h, global_inter, topk, *ckpt_a)
+        w13_orig = layer.w13_weight.data.clone()
+        w13_s_orig = layer.w13_weight_scale_inv.data.clone()
+        w2_orig = layer.w2_weight.data.clone()
+        w2_s_orig = layer.w2_weight_scale_inv.data.clone()
+
+        layer.quant_method.restore_weights_before_loading(layer)
+        layer.weight_loader(
+            layer.w13_weight, ckpt_a[0][1], "experts.1.gate_proj.weight", "w1", 1
+        )
+        with pytest.raises(ValueError, match="Incomplete partial block-FP8 MoE update"):
+            layer.quant_method.process_weights_after_loading(layer)
+
+    assert torch.equal(layer.w13_weight.data, w13_orig)
+    assert torch.equal(layer.w13_weight_scale_inv.data, w13_s_orig)
+    assert torch.equal(layer.w2_weight.data, w2_orig)
+    assert torch.equal(layer.w2_weight_scale_inv.data, w2_s_orig)
 
 
 if __name__ == "__main__":
