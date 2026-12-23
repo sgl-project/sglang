@@ -229,14 +229,21 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
         draft = SimpleNamespace(
             architectures=[draft_arch], dflash_config={"block_size": 16}
         )
+        cap = {
+            "blackwell": (10, 3),
+            "sm107": (10, 7),
+            "hopper": (9, 0),
+        }.get(platform, (None, None))
+        is_sm100 = platform in ("blackwell", "sm107")
         with (
             patch.dict(os.environ),
             override_platform(
                 is_cuda=platform != "amd",
                 is_hip=platform == "amd",
-                is_sm100=platform == "blackwell",
+                is_sm100=is_sm100,
                 is_sm90=platform == "hopper",
-                is_blackwell=platform == "blackwell",
+                is_blackwell=is_sm100,
+                device_capability=cap,
             ),
             patch(
                 "sglang.srt.arg_groups.muse_spark_hook.get_config",
@@ -251,6 +258,7 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
     def test_nvfp4_hardware_defaults_and_explicit_overrides(self):
         for platform, runner, fraction in (
             ("blackwell", "flashinfer_trtllm", 0.8),
+            ("sm107", "flashinfer_trtllm", 0.8),
             ("hopper", "marlin", 0.85),
         ):
             with self.subTest(platform=platform):
@@ -275,6 +283,46 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
                     ),
                     ("quark_mxfp4", "triton", 0.72, False),
                 )
+
+    def test_sm107_prims_ts_auto_selection_guards(self):
+        # Static activation scales + localized MoE + no A2A -> prims_ts.
+        with patch.dict(
+            os.environ,
+            {"SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION": "0"},
+        ):
+            os.environ.pop("SGLANG_OPT_MUSE_SPARK_LOCALIZED_MOE", None)
+            self.assertEqual(
+                self.resolve(platform="sm107").moe_runner_backend,
+                "flashinfer_prims_ts",
+            )
+            self.assertEqual(
+                self.resolve(
+                    platform="sm107", enable_layernorm_sp=False
+                ).moe_runner_backend,
+                "flashinfer_prims_ts",
+            )
+            # One-sided A2A (required by SP without MegaMoE) -> trtllm.
+            self.assertEqual(
+                self.resolve(
+                    platform="sm107",
+                    moe_a2a_backend="flashinfer_nvlink_one_sided",
+                ).moe_runner_backend,
+                "flashinfer_trtllm",
+            )
+            # Localized MoE explicitly disabled -> trtllm.
+            os.environ["SGLANG_OPT_MUSE_SPARK_LOCALIZED_MOE"] = "0"
+            self.assertEqual(
+                self.resolve(platform="sm107").moe_runner_backend,
+                "flashinfer_trtllm",
+            )
+        # Default per-token activation (unset -> True) skips FP4 localization -> trtllm.
+        with patch.dict(os.environ):
+            os.environ.pop("SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION", None)
+            os.environ.pop("SGLANG_OPT_MUSE_SPARK_LOCALIZED_MOE", None)
+            self.assertEqual(
+                self.resolve(platform="sm107").moe_runner_backend,
+                "flashinfer_trtllm",
+            )
 
     def test_megamoe_conditions_and_opt_out(self):
         self.assertTrue(self.resolve().enable_megamoe_for_layernorm_sp)

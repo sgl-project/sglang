@@ -74,6 +74,11 @@ _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
 _MARLIN_SHAPE_ALIGNMENT = 64
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
+# Below MIN the localized TRT-LLM MoE's domain fork/join cancels the local
+# weight reads; above MAX compute dominates (flashinfer_prims_ts runs every
+# call partitioned).
+_LOCALIZED_TRTLLM_MOE_MIN_TOKENS = 16
+_LOCALIZED_TRTLLM_MOE_MAX_TOKENS = 512
 
 # Measured range: decode up to c = 128 with 8 draft tokens.
 _ROUTING_METADATA_MAX_TOKENS = 1024
@@ -225,12 +230,23 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         self.register_buffer("_expert_map", expert_map, persistent=False)
 
-        if not self.use_marlin and not self.quant_method.enable_flashinfer_trtllm_moe:
+        # prims_ts reads the same TRT-LLM weight layout.
+        self.use_prims_ts = self.moe_runner_backend.is_flashinfer_prims_ts()
+        if self.use_prims_ts and capability not in ((10, 0), (10, 3), (10, 7)):
+            raise ValueError(
+                "--moe-runner-backend flashinfer_prims_ts needs an SM100, SM103 or "
+                f"SM107 device, got {capability}."
+            )
+        if (
+            not self.use_marlin
+            and not self.use_prims_ts
+            and not self.quant_method.enable_flashinfer_trtllm_moe
+        ):
             raise ValueError(
                 "Packed NVFP4 experts need the FlashInfer TRT-LLM MoE backend, "
                 "which prepares the shuffled FP4 weights this forward reads, or "
-                "Marlin. Launch with --moe-runner-backend flashinfer_trtllm on "
-                "SM100-family GPUs, or marlin."
+                "Marlin. Launch with --moe-runner-backend flashinfer_trtllm or "
+                "flashinfer_prims_ts on SM100-family GPUs, or marlin."
             )
         self.quant_method.create_weights(
             layer=self,
@@ -689,12 +705,78 @@ class MuseSpark1xFp4Experts(nn.Module):
             slot_expert_ids=local_topk_ids,
         )
 
+    def _localized_moe_kwargs(self, num_tokens: int) -> dict:
+        """FlashInfer's localized-MoE arguments when this call runs localized."""
+        shards = getattr(self, "localized_moe_weights", None)
+        if (
+            self.use_prims_ts
+            or shards is None
+            or not (
+                _LOCALIZED_TRTLLM_MOE_MIN_TOKENS
+                <= num_tokens
+                <= _LOCALIZED_TRTLLM_MOE_MAX_TOKENS
+            )
+        ):
+            return {}
+        return dict(
+            localized_weights=shards,
+            localized_streams=self.localized_moe_streams,
+            localized_sm_count=self.localized_moe_sm_count,
+        )
+
+    def _routed_moe_op(self):
+        """The FlashInfer routed MoE op; each takes the TRT-LLM arguments."""
+        if self.use_prims_ts:
+            # Localized layers run every call partitioned over the two domains.
+            if hasattr(self, "prims_ts_resources"):
+                return self._prims_ts_partitioned_moe
+            from flashinfer.fused_moe import prims_ts_fp4_block_scale_routed_moe
+
+            return prims_ts_fp4_block_scale_routed_moe
+        from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe
+
+        return trtllm_fp4_block_scale_routed_moe
+
+    def _prims_ts_partitioned_moe(
+        self,
+        *,
+        topk_ids,
+        gemm1_weights,
+        gemm1_weights_scale,
+        gemm1_bias,
+        gemm2_weights,
+        gemm2_weights_scale,
+        gemm2_bias,
+        **kwargs,
+    ):
+        """prims_ts split over the two SM107 locality domains, on this layer's
+        localized shards instead of the full weights."""
+        from flashinfer.fused_moe import prims_ts_fp4_block_scale_moe_partitioned
+
+        topk_ids, topk_weights = (
+            topk_ids if isinstance(topk_ids, tuple) else (topk_ids, None)
+        )
+        w13, sf13, w2, sf2 = self.prims_ts_shards
+        return prims_ts_fp4_block_scale_moe_partitioned(
+            routing_logits=None,
+            topk_ids=topk_ids,
+            topk_weights=topk_weights,
+            gemm1_weights=w13,
+            gemm1_weights_scale=sf13,
+            gemm2_weights=w2,
+            gemm2_weights_scale=sf2,
+            partition_resources=self.prims_ts_resources,
+            partition_strategy="tp_n_tp_n",
+            **kwargs,
+        )
+
     def populate_routing_metadata(
         self, packed_topk_ids: torch.Tensor, *, tp_size: int
     ) -> Optional[TrtllmMoERoutingMetadataSlot]:
-        """Build trtllm_fp4_block_scale_routed_moe's routing_metadata on the current router stream.
-        Returns None, keeping the fused routing, outside the measured (GPU, TP, token count) range
-        and while FlashInfer autotunes (the tuner explores tiles)."""
+        """Build the routed MoE's routing_metadata (trtllm-gen, prims_ts, or
+        partitioned prims_ts) on the current router stream. Returns None, keeping
+        the fused routing, outside the measured (GPU, TP, token count) range and
+        while FlashInfer autotunes (the tuner explores tiles)."""
         from flashinfer.autotuner import AutoTuner
 
         num_tokens, top_k = packed_topk_ids.shape
@@ -713,6 +795,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         from flashinfer.fused_moe import (
             RoutingInputMode,
             populate_trtllm_moe_routing_metadata_,
+            prims_ts_fp4_block_scale_moe_routing_tile_n,
             trtllm_fp4_block_scale_moe_routing_tile_n,
             trtllm_moe_allocate_routing_metadata_multi_tile,
         )
@@ -720,12 +803,25 @@ class MuseSpark1xFp4Experts(nn.Module):
         # The tile forward's routed call runs: the tuned one if any, else the default.
         # Activations are quantized later, so only their shapes and dtypes are passed.
         hs_fp4, hs_scale, per_token_scale = self._prepared_input_meta(num_tokens)
-        tile_n = trtllm_fp4_block_scale_moe_routing_tile_n(
+        routing_tile_n = trtllm_fp4_block_scale_moe_routing_tile_n
+        gemm1_weights = self.gate_up_proj
+        gemm1_weights_scale = self.gate_up_proj_weight_scale.view(torch.float8_e4m3fn)
+        extra_kwargs: dict = {}
+        if self.use_prims_ts:
+            routing_tile_n = prims_ts_fp4_block_scale_moe_routing_tile_n
+            if hasattr(self, "prims_ts_resources"):
+                gemm1_weights, gemm1_weights_scale, w2, _ = self.prims_ts_shards
+                extra_kwargs = dict(
+                    gemm2_weights=w2,
+                    partition_resources=self.prims_ts_resources,
+                    partition_strategy="tp_n_tp_n",
+                )
+        tile_n = routing_tile_n(
             packed_topk_ids,
             hs_fp4,
             hs_scale,
-            self.gate_up_proj,
-            self.gate_up_proj_weight_scale.view(torch.float8_e4m3fn),
+            gemm1_weights,
+            gemm1_weights_scale,
             self.global_num_experts,
             top_k,
             self.intermediate_size_per_partition,
@@ -733,6 +829,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             do_finalize=False,
             activation_type=3,  # SwiGLU
             per_token_scale=per_token_scale,
+            **extra_kwargs,
         )
         if tile_n is None:  # No tile can run; the fused routing raises the error.
             return None
@@ -870,8 +967,6 @@ class MuseSpark1xFp4Experts(nn.Module):
                 pre_expert_norm=pre_expert_norm,
             )
 
-        from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe
-
         num_tokens = hidden_states.shape[0]
         if num_tokens == 0:
             return hidden_states.new_zeros((0, self.hidden_size))
@@ -887,8 +982,9 @@ class MuseSpark1xFp4Experts(nn.Module):
                 topk_scores.to(torch.float32).contiguous(),
             )
 
+        routed_fp4_block_scale_moe = self._routed_moe_op()
         gemm2_out, expert_weights, expanded_idx_to_permuted_idx = (
-            trtllm_fp4_block_scale_routed_moe(
+            routed_fp4_block_scale_moe(
                 topk_ids=routing,
                 routing_bias=None,
                 hidden_states=hs_fp4,
@@ -925,6 +1021,7 @@ class MuseSpark1xFp4Experts(nn.Module):
                 activation_type=3,  # SwiGLU
                 # Built on the router stream; the call then runs only the expert GEMMs.
                 routing_metadata=routing_metadata,
+                **self._localized_moe_kwargs(num_tokens),
             )[:3]
         )
 
