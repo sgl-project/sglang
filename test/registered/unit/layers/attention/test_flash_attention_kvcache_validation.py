@@ -50,9 +50,7 @@ class TestFlashAttentionKVCacheValidation(CustomTestCase):
         q = torch.randn(1, 4, 2, 8, dtype=torch.bfloat16)
         v_cache = torch.randn(NUM_BLOCKS, PAGE_SIZE, 2, 8, dtype=torch.bfloat16)
         k_cache = (
-            torch.randn(*k_cache_shape, dtype=torch.bfloat16)
-            if with_k_cache
-            else None
+            torch.randn(*k_cache_shape, dtype=torch.bfloat16) if with_k_cache else None
         )
         kwargs = dict(
             q=q,
