@@ -179,6 +179,8 @@ class TestServerInfoTransportParity(CustomTestCase):
                     "frontend",
                     "supports_inline_system",
                     "supports_mistral_common_thinking",
+                    "supports_pd_decode_image_sizes",
+                    "mm_processor_fingerprint",
                 ):
                     self.assertIn(field, http_info)
                     http_info.pop(field)

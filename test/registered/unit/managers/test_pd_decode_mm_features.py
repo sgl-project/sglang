@@ -319,6 +319,103 @@ class TestPDDecodeMMFeatures(CustomTestCase):
         with po(*fa, side_effect=TypeError("b")), self.assertRaises(TypeError):
             self._dispatch(self._output(), **ea)
 
+    def test_decode_image_sizes_dispatch_and_fail_closed(self):
+        from sglang.srt.multimodal.image_size_uri import (
+            build_decode_image_metadata_item,
+        )
+
+        class _SizeProc(_Processor):
+            supports_image_size_only_decode = True
+
+            def __init__(self):
+                super().__init__()
+                self.full_calls = 0
+                self.size_calls = 0
+
+            async def process_mm_data_async(self, **kwargs):
+                self.full_calls += 1
+                raise AssertionError("full process_mm_data_async must not run")
+
+            async def process_mm_data_from_image_sizes_async(
+                self, image_sizes, input_text, request_obj, **kwargs
+            ):
+                self.size_calls += 1
+                item = build_decode_image_metadata_item(
+                    spec=image_sizes[0],
+                    offsets=[(1, 2)],
+                    model_specific_data={"image_grid_thw": torch.tensor([[1, 2, 2]])},
+                )
+                return _OUT(input_ids=[1, 10, 10, 2], mm_items=[item], im_token_id=10)
+
+        mgr = self._mgr
+        proc = _SizeProc()
+        self.addCleanup(proc.hash_executor.shutdown)
+        mgr.mm_processor = proc
+        mc = mgr.model_config
+        mc.hf_config = mc.hf_text_config = NS(architectures=[_TARGET])
+        mc.model_impl = _MI.SGLANG
+        mgr.rid_to_state = {
+            "r1": NS(time_stats=APIServerReqTimeStats(), abort_sent=False)
+        }
+        uri = f"sglang-image-size://640x480#sha256={'a' * 64}"
+
+        with get_context().override_server_args(**_CFG) as mgr.server_args:
+            mgr.init_pd_decode_mm_feature_support()
+            self.assertTrue(mgr.supports_pd_decode_image_sizes)
+            r = io_struct.GenerateReqInput(
+                rid="r1",
+                input_ids=[1, 10, 2],
+                image_data=[uri],
+                bootstrap_host="10.0.0.1",
+                bootstrap_room=42,
+                sampling_params={"max_new_tokens": 1},
+            )
+            r.normalize_batch_and_arguments()
+            tok = asyncio.run(mgr._tokenize_one_request(r))
+            self.assertEqual(proc.size_calls, 1)
+            self.assertEqual(proc.full_calls, 0)
+            self.assertEqual(list(tok.input_ids), [1, 10, 10, 2])
+            self.assertIsNone(tok.mm_inputs.mm_items[0].feature)
+            self.assertIsNotNone(tok.mm_inputs.mm_items[0].identity)
+
+            # Fail closed on fake bootstrap, session_id, or video_data.
+            for bad_extra in (
+                {"bootstrap_host": FAKE_BOOTSTRAP_HOST, "bootstrap_room": 42},
+                {
+                    "bootstrap_host": "10.0.0.1",
+                    "bootstrap_room": 42,
+                    "session_id": "s1",
+                },
+                {
+                    "bootstrap_host": "10.0.0.1",
+                    "bootstrap_room": 42,
+                    "video_data": ["v.mp4"],
+                },
+            ):
+                bad = io_struct.GenerateReqInput(
+                    rid="r1", input_ids=[1, 10, 2], image_data=[uri], **bad_extra
+                )
+                bad.normalize_batch_and_arguments()
+                with self.assertRaises(ValueError):
+                    asyncio.run(mgr._tokenize_one_request(bad))
+
+        # Fail closed on prefill.
+        with get_context().override_server_args(
+            disaggregation_mode="prefill", disaggregation_transfer_backend="mooncake"
+        ) as mgr.server_args:
+            mgr.init_pd_decode_mm_feature_support()
+            self.assertFalse(mgr.supports_pd_decode_image_sizes)
+            bad_p = io_struct.GenerateReqInput(
+                rid="r1",
+                input_ids=[1, 10, 2],
+                image_data=[uri],
+                bootstrap_host="10.0.0.1",
+                bootstrap_room=42,
+            )
+            bad_p.normalize_batch_and_arguments()
+            with self.assertRaises(ValueError):
+                asyncio.run(mgr._tokenize_one_request(bad_p))
+
 
 if __name__ == "__main__":
     unittest.main()

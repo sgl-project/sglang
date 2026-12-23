@@ -1786,6 +1786,26 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
                 **kwargs,
             )
 
+    supports_image_size_only_decode: bool = False
+
+    async def process_mm_data_from_image_sizes_async(
+        self,
+        image_sizes: List[Any],
+        input_text: Union[str, List[int]],
+        request_obj: Any,
+        **kwargs,
+    ) -> MultimodalProcessorOutput:
+        """Build metadata-only PD decode ``MultimodalProcessorOutput`` from image sizes.
+
+        Subclasses that set ``supports_image_size_only_decode = True`` override
+        this method to expand visual placeholder tokens (and compute MRoPE
+        positions when applicable) from ``ImageSizeSpec`` dimensions without
+        decoding image pixels.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} does not support image-size-only PD decode"
+        )
+
     @classmethod
     def _inputs_are_preprocessed(cls, base_output: BaseMultiModalProcessorOutput):
         items = [

@@ -90,6 +90,7 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
     encoder_media_processor_config = EncoderMediaProcessorConfig(
         preserve_media_metadata=True, preprocess_off_event_loop=True
     )
+    supports_pd_decode_metadata_only_mm_inputs = True
 
     def __init__(
         self,

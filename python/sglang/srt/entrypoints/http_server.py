@@ -968,6 +968,8 @@ async def server_info(request: Request):
                 # sgl-router's /v1/messages reads it to place inline system turns.
                 "supports_inline_system": chat.supports_inline_system,
                 "supports_mistral_common_thinking": chat.supports_mistral_common_thinking,
+                "supports_pd_decode_image_sizes": _global_state.tokenizer_manager.supports_pd_decode_image_sizes,
+                "mm_processor_fingerprint": _global_state.tokenizer_manager.mm_processor_fingerprint,
             }
         )
     )

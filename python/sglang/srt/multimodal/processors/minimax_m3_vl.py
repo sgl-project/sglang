@@ -18,6 +18,10 @@ from torchvision.transforms import InterpolationMode
 from sglang.srt.arg_groups.model_override_base import model_config_of
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.models.minimax_m3_vl import MiniMaxM3SparseForConditionalGeneration
+from sglang.srt.multimodal.image_size_uri import (
+    ImageSizeSpec,
+    build_decode_image_metadata_item,
+)
 from sglang.srt.multimodal.media_io import ImageData, VideoData
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import (
@@ -564,6 +568,14 @@ class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
 
     preserve_processor_input_ids = True
 
+    @property
+    def supports_image_size_only_decode(self) -> bool:
+        cfg = self.image_config or {}
+        if cfg.get("do_resize") is False:
+            return False
+        allowed = {"max_pixels", "do_resize"}
+        return set(cfg.keys()).issubset(allowed)
+
     @cached_property
     def feature_dtype(self) -> torch.dtype:
         return model_config_of(self.server_args).dtype
@@ -748,6 +760,94 @@ class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
 
         return MultimodalProcessorOutput(
             input_ids=input_ids.tolist() if hasattr(input_ids, "tolist") else input_ids,
+            mm_items=mm_items,
+            im_start_id=self.IM_START_TOKEN_ID,
+            im_end_id=self.IM_END_TOKEN_ID,
+            im_token_id=self.IM_TOKEN_ID,
+            video_token_id=self.VIDEO_TOKEN_ID,
+        )
+
+    def _compute_image_grid_thw_from_sizes(
+        self, image_sizes: List[ImageSizeSpec]
+    ) -> List[Tuple[int, int, int]]:
+        image_processor = self._processor.image_processor
+        patch_size = int(image_processor.patch_size)
+        factor = patch_size * int(image_processor.merge_size)
+        max_pixels = self.image_config.get("max_pixels")
+        grids: List[Tuple[int, int, int]] = []
+        for spec in image_sizes:
+            limit = _check_max_long_side_pixel(
+                _max_long_side_pixel(spec.raw_item), factor
+            )
+            if limit is None and max_pixels is not None:
+                new_h, new_w = smart_resize(
+                    height=spec.height,
+                    width=spec.width,
+                    factor=factor,
+                    max_pixels=max_pixels,
+                )
+            else:
+                new_h, new_w = _compute_aligned_size(
+                    spec.height,
+                    spec.width,
+                    factor,
+                    DEFAULT_IMAGE_LONG_SIDE if limit is None else limit,
+                )
+                if new_h * new_w > MAX_IMAGE_PIXELS:
+                    raise ValueError(
+                        f"image pixels exceed {MAX_IMAGE_PIXELS}, got {new_h * new_w} "
+                        f"({new_w}x{new_h})"
+                    )
+            grids.append((1, new_h // patch_size, new_w // patch_size))
+        return grids
+
+    async def process_mm_data_from_image_sizes_async(
+        self,
+        image_sizes: List[ImageSizeSpec],
+        input_text: str | list[int],
+        request_obj,
+        **kwargs,
+    ) -> MultimodalProcessorOutput:
+        grids = self._compute_image_grid_thw_from_sizes(image_sizes)
+        ids = (
+            list(input_text)
+            if isinstance(input_text, list)
+            else self._processor.tokenizer.encode(input_text, add_special_tokens=False)
+        )
+        replacements = {
+            self.IM_TOKEN_ID: [
+                self._encode_media_text(self._image_placeholder_text(grid))
+                for grid in grids
+            ]
+        }
+        expanded_ids = expand_media_tokens(
+            ids, replacements, im_start_id=self.IM_START_TOKEN_ID
+        )
+        runs = _media_token_runs(expanded_ids, self.IM_TOKEN_ID)
+        if len(runs) != len(image_sizes):
+            raise ValueError(
+                f"expanded image runs ({len(runs)}) do not match "
+                f"image_sizes ({len(image_sizes)})"
+            )
+        cfg_key = ",".join(
+            f"{k}={v!r}" for k, v in sorted((self.image_config or {}).items())
+        )
+        mm_items = [
+            build_decode_image_metadata_item(
+                spec=spec,
+                offsets=[run],
+                model_specific_data={
+                    "image_grid_thw": torch.tensor([list(grid)], dtype=torch.long)
+                },
+                preprocess_key=(
+                    f"max_long_side_pixel={_max_long_side_pixel(spec.raw_item)!r};"
+                    f"cfg={cfg_key}"
+                ),
+            )
+            for spec, grid, run in zip(image_sizes, grids, runs)
+        ]
+        return MultimodalProcessorOutput(
+            input_ids=expanded_ids,
             mm_items=mm_items,
             im_start_id=self.IM_START_TOKEN_ID,
             im_end_id=self.IM_END_TOKEN_ID,

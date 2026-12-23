@@ -16,6 +16,10 @@ from sglang.srt.models.glm4v_moe import Glm4vMoeForConditionalGeneration
 from sglang.srt.multimodal.exact_gpu_image_preprocess import (
     with_exact_gpu_image_preprocess,
 )
+from sglang.srt.multimodal.image_size_uri import (
+    ImageSizeSpec,
+    build_decode_image_metadata_item,
+)
 from sglang.srt.multimodal.media_budget import cpu_only_media_tasks
 from sglang.srt.multimodal.media_io import GLM_MEDIA_CONFIG_KEYS
 from sglang.srt.multimodal.modality import Modality
@@ -528,6 +532,36 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
     smart_rgb_conversion = True
     generates_input_ids_from_raw_prompt = True
     video_preprocessing_device = "cpu"
+    _DECODE_IMAGE_SIZE_SUPPORTED_CONFIG_KEYS = frozenset(
+        {
+            "max_image_tokens",
+            "min_image_tokens",
+            "size",
+            "do_resize",
+        }
+    )
+
+    @property
+    def supports_image_size_only_decode(self) -> bool:
+        cfg = self.image_config or {}
+        if cfg.get("do_resize") is False:
+            return False
+        if not set(cfg.keys()).issubset(self._DECODE_IMAGE_SIZE_SUPPORTED_CONFIG_KEYS):
+            return False
+        ip = getattr(self._processor, "image_processor", None)
+        if ip is None:
+            return False
+        if cfg.get("do_resize", getattr(ip, "do_resize", True)) is False:
+            return False
+        if cfg.get("max_image_tokens") or getattr(ip, "max_image_tokens", None):
+            return True
+        size = cfg.get("size", getattr(ip, "size", None))
+        if isinstance(size, dict):
+            return bool(size.get("shortest_edge") and size.get("longest_edge"))
+        return bool(
+            getattr(size, "shortest_edge", None) and getattr(size, "longest_edge", None)
+        )
+
     models = [
         m
         for m in [
@@ -813,6 +847,188 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
 
         return MultimodalProcessorOutput(
             input_ids=input_ids.tolist(),
+            mm_items=mm_items,
+            im_token_id=self.mm_tokens.image_token_id,
+            video_token_id=self.mm_tokens.video_token_id,
+            mrope_positions=mrope_positions,
+            mrope_position_delta=mrope_position_delta,
+        )
+
+    def _resolve_decode_image_params(self) -> dict:
+        ip = self._processor.image_processor
+        cfg = self.image_config or {}
+        return {
+            "patch_size": int(ip.patch_size),
+            "merge_size": int(ip.merge_size),
+            "temporal": int(getattr(ip, "temporal_patch_size", 2) or 2),
+            "expand_factor": int(getattr(ip, "patch_expand_factor", 1) or 1),
+            "max_image_tokens": cfg.get(
+                "max_image_tokens", getattr(ip, "max_image_tokens", None)
+            ),
+            "min_image_tokens": cfg.get(
+                "min_image_tokens", getattr(ip, "min_image_tokens", 0) or 0
+            ),
+            "size": cfg.get("size", getattr(ip, "size", None)),
+        }
+
+    def _compute_image_grid_thw_from_sizes(
+        self, image_sizes: List[ImageSizeSpec]
+    ) -> List[Tuple[int, int, int]]:
+        ip = self._processor.image_processor
+        params = self._resolve_decode_image_params()
+        patch_size = params["patch_size"]
+        merge_size = params["merge_size"]
+        temporal = params["temporal"]
+        max_image_tokens = params["max_image_tokens"]
+
+        grids: List[Tuple[int, int, int]] = []
+        if max_image_tokens:
+            factor = patch_size * merge_size * params["expand_factor"]
+            min_tokens = int(params["min_image_tokens"] or 0)
+            try:
+                from transformers.models.glm5_next import (
+                    image_processing_glm5_next as glm5_next_ip,
+                )
+
+                smart_resize_fn = glm5_next_ip.smart_resize
+            except ImportError:
+                smart_resize_fn = None
+
+            for spec in image_sizes:
+                if smart_resize_fn is not None:
+                    canvas_h, canvas_w = smart_resize_fn(
+                        num_frames=temporal,
+                        height=spec.height,
+                        width=spec.width,
+                        temporal_factor=temporal,
+                        factor=factor,
+                        min_pixels=min_tokens,
+                        max_pixels=int(max_image_tokens),
+                    )
+                else:
+                    canvas_h, canvas_w = _vendor_smart_resize_canvas(
+                        temporal,
+                        spec.height,
+                        spec.width,
+                        temporal_factor=temporal,
+                        factor=factor,
+                        min_pixels=min_tokens
+                        * temporal
+                        * (patch_size * merge_size) ** 2,
+                        max_pixels=int(max_image_tokens)
+                        * temporal
+                        * (patch_size * merge_size) ** 2,
+                    )
+                grids.append((1, canvas_h // patch_size, canvas_w // patch_size))
+            return grids
+
+        size = params["size"]
+        if isinstance(size, dict):
+            min_pixels = size.get("shortest_edge")
+            max_pixels = size.get("longest_edge")
+        else:
+            min_pixels = getattr(size, "shortest_edge", None)
+            max_pixels = getattr(size, "longest_edge", None)
+        if not min_pixels or not max_pixels:
+            raise ValueError(
+                "GLM image processor size lacks shortest_edge/longest_edge for "
+                "image-size-only PD decode"
+            )
+        cls_name = type(ip).__name__.lower()
+        if "46v" in cls_name:
+            from transformers.models.glm46v import image_processing_glm46v as glm_ip_mod
+        else:
+            from transformers.models.glm4v import image_processing_glm4v as glm_ip_mod
+        factor = patch_size * merge_size
+        for spec in image_sizes:
+            resized_h, resized_w = glm_ip_mod.smart_resize(
+                num_frames=temporal,
+                height=spec.height,
+                width=spec.width,
+                temporal_factor=temporal,
+                factor=factor,
+                min_pixels=int(min_pixels),
+                max_pixels=int(max_pixels),
+            )
+            grids.append((1, resized_h // patch_size, resized_w // patch_size))
+        return grids
+
+    async def process_mm_data_from_image_sizes_async(
+        self,
+        image_sizes: List[ImageSizeSpec],
+        input_text,
+        request_obj,
+        *args,
+        **kwargs,
+    ) -> MultimodalProcessorOutput:
+        params = self._resolve_decode_image_params()
+        grids = self._compute_image_grid_thw_from_sizes(image_sizes)
+        merge_size = params["merge_size"]
+        counts = [(t * h * w) // (merge_size**2) for t, h, w in grids]
+
+        if isinstance(input_text, list):
+            original_ids = list(input_text)
+        else:
+            original_ids = (
+                self._processor.tokenizer(input_text, return_tensors="pt")
+                .input_ids[0]
+                .tolist()
+            )
+
+        placeholder_id = self.mm_tokens.image_token_id
+        num_placeholders = sum(1 for tid in original_ids if tid == placeholder_id)
+        if num_placeholders != len(counts):
+            raise ValueError(
+                f"prompt has {num_placeholders} image placeholder token(s) but "
+                f"{len(counts)} image(s) were provided"
+            )
+
+        expanded_ids: List[int] = []
+        offsets_per_image: List[Tuple[int, int]] = []
+        next_idx = 0
+        for tid in original_ids:
+            if tid == placeholder_id:
+                start = len(expanded_ids)
+                count = counts[next_idx]
+                expanded_ids.extend([placeholder_id] * count)
+                offsets_per_image.append((start, start + count - 1))
+                next_idx += 1
+            else:
+                expanded_ids.append(tid)
+
+        if _glm4v_uses_mrope(self.hf_config):
+            input_ids_tensor = torch.tensor(expanded_ids, dtype=torch.long)
+            image_grid_thw = torch.tensor(grids, dtype=torch.long)
+            mrope_positions, mrope_position_delta = (
+                MRotaryEmbedding.get_rope_index_glm4v(
+                    input_ids=input_ids_tensor.unsqueeze(0),
+                    hf_config=self.hf_config,
+                    image_grid_thw=image_grid_thw,
+                    video_grid_thw=None,
+                    attention_mask=torch.ones((1, len(expanded_ids)), dtype=torch.long),
+                )
+            )
+            mrope_positions = mrope_positions.squeeze(1)
+        else:
+            mrope_positions, mrope_position_delta = None, None
+
+        cfg_key = ",".join(
+            f"{k}={v!r}" for k, v in sorted((self.image_config or {}).items())
+        )
+        mm_items = [
+            build_decode_image_metadata_item(
+                spec=spec,
+                offsets=[offset],
+                model_specific_data={
+                    "image_grid_thw": torch.tensor([list(grid)], dtype=torch.long)
+                },
+                preprocess_key=f"cfg={cfg_key}",
+            )
+            for spec, grid, offset in zip(image_sizes, grids, offsets_per_image)
+        ]
+
+        return MultimodalProcessorOutput(
+            input_ids=expanded_ids,
             mm_items=mm_items,
             im_token_id=self.mm_tokens.image_token_id,
             video_token_id=self.mm_tokens.video_token_id,
