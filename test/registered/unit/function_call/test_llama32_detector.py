@@ -125,6 +125,37 @@ class TestLlama32Detector(CustomTestCase):
         self.assertEqual(result.normal_text, "Let me check the weather. ")
         self.assertEqual(len(result.calls), 0)
 
+    def test_streaming_json_answer_with_name_key_is_preserved(self):
+        # Ordinary JSON (e.g. a package.json example) streamed with tools
+        # present: the "{" starting a chunk must not turn it into a tool
+        # call, and the held text must not be dropped when its "name"
+        # value is not one of the request's tools.
+        detector = Llama32Detector()
+        chunks = [
+            "```json\n",
+            "{\n",
+            '  "name": "weather-api",\n',
+            '  "version": "1.0.0",\n',
+            '  "scripts": {"start": "node index.js"}\n',
+            "}\n```",
+        ]
+        all_normal_text = ""
+        all_calls = []
+        for chunk in chunks:
+            result = detector.parse_streaming_increment(chunk, self.tools)
+            all_normal_text += result.normal_text
+            all_calls.extend(result.calls)
+        self.assertEqual(all_normal_text, "".join(chunks))
+        self.assertEqual(all_calls, [])
+
+    def test_streaming_unknown_tagged_tool_still_dropped(self):
+        detector = Llama32Detector()
+        result = detector.parse_streaming_increment(
+            '<|python_tag|>{"name": "nope", "arguments": {}}', self.tools
+        )
+        self.assertEqual(result.normal_text, "")
+        self.assertEqual(result.calls, [])
+
     def test_streaming_text_then_tool_call(self):
         detector = Llama32Detector()
         chunks = [
