@@ -251,11 +251,22 @@ class PipelineConfig:
         del server_args
         return ()
 
+    def resident_component_gb(self, server_args: Any) -> dict[str, float]:
+        """GiB per GPU of auxiliary components the automatic memory policy keeps
+        resident once keep_resident_min_available_gb plus that much is free."""
+        del server_args
+        return {}
+
     def unloaded_checkpoint_components(self, server_args: Any) -> tuple[str, ...]:
         """model_index.json components this deployment does not load, for the
         automatic memory policy."""
         del server_args
         return ()
+
+    def checkpoint_subfolder(self, server_args: Any) -> str | None:
+        """Repository subfolder holding the model_index.json this deployment
+        loads, for sizing the checkpoint before the pipeline resolves it."""
+        return server_args.model_subfolder
 
     def get_supported_task_types(self) -> tuple[ModelTaskType, ...]:
         """Return the tasks implemented by this configured pipeline.
@@ -1160,16 +1171,13 @@ class PipelineConfig:
                 )
                 if model_info is None:
                     from sglang.multimodal_gen.registry import (
-                        _PIPELINE_CONFIG_REGISTRY,
-                        _discover_and_register_pipelines,
+                        get_declared_pipeline_names,
                     )
 
-                    _discover_and_register_pipelines()
-                    available_pipelines = list(_PIPELINE_CONFIG_REGISTRY.keys())
                     raise ValueError(
                         f"Could not get model info for '{model_path}'. "
                         f"If using a safetensors file, please specify a valid pipeline_class_name. "
-                        f"Available pipelines with config classes: {available_pipelines}"
+                        f"Known pipelines: {get_declared_pipeline_names()}"
                     )
                 pipeline_config_cls = model_info.pipeline_config_cls
         else:

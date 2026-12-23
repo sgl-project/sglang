@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import functools
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Callable, NamedTuple, Optional
 
 import torch
 
@@ -141,6 +141,17 @@ def _forward_splitkv_policy(
     return prefill_num_splits, None
 
 
+class FlashAttentionKernels(NamedTuple):
+    """Kernels ``FlashAttentionBackend`` calls in place of an FA build. Each call
+    gets the arguments of ``flash_attn_varlen_func`` / ``flash_attn_with_kvcache``
+    of the FA version the layer is routed to: ``flash_attention_v3`` for
+    version 3, ``flash_attention_v4`` for version 4 (in
+    ``sglang.kernels.ops.attention``)."""
+
+    varlen_func: Callable
+    with_kvcache_func: Callable
+
+
 @dataclass
 class FlashAttentionMetadata:
     """Metadata to be init once in the model forward pass,
@@ -165,6 +176,9 @@ class FlashAttentionMetadata:
     fa_skip_max_seqlen_q: int = None
     # Packed absolute image ranges for Gemma4 prefill; None for text/decode.
     image_token_ranges: torch.Tensor = None
+    # Gemma 4 image masks apply only to sliding-window layers; DiffusionGemma
+    # opts out (False) so full-attention layers also attend bidirectionally.
+    image_mask_sliding_layers_only: bool = False
     # Window size (typically used by Gemma)
     window_size: tuple = (-1, -1)
     # Page table, the index of KV Cache Tables/Blocks
@@ -238,6 +252,7 @@ class FlashAttentionBackend(AttentionBackend):
         topk=0,
         speculative_num_steps=0,
         fa_impl_ver=3,
+        kernels: Optional[FlashAttentionKernels] = None,
     ):
         super().__init__()
 
@@ -396,7 +411,13 @@ class FlashAttentionBackend(AttentionBackend):
                 f"the fa3 backend runs head_dim {model_head_dim} layers on FA4. "
                 "Use a BF16 or fp8_e4m3 KV cache."
             )
-        self._init_flash_attention_functions(device_capability)
+        if kernels is None:
+            self._init_flash_attention_functions(device_capability)
+        else:
+            # The FA3 scheduler metadata and FA4 runtime policy are the FA builds'.
+            self._get_scheduler_metadata = None
+            self._get_fa_runtime_policy = None
+            self._fa_kernels = dict.fromkeys((3, 4), kernels)
 
         # Store head info for precomputing FA3 scheduler metadata
         self.head_dim = model_runner.model_config.head_dim
@@ -1997,9 +2018,13 @@ class FlashAttentionBackend(AttentionBackend):
         rel_bias_decode_epilogue=None,
         rel_bias_presheared: bool = False,
     ):
-        ver = self._ver_for(
-            layer, needs_fa4=self.forward_metadata.image_token_ranges is not None
+        use_image_mask = self.forward_metadata.image_token_ranges is not None and (
+            not self.forward_metadata.image_mask_sliding_layers_only
+            or (
+                layer.sliding_window_size is not None and layer.sliding_window_size >= 0
+            )
         )
+        ver = self._ver_for(layer, needs_fa4=use_image_mask)
         if score_mod is not None and ver != 4:
             raise RuntimeError("score_mod is only supported by the FA4 backend.")
         if return_lse and self.use_mla:
@@ -2113,7 +2138,7 @@ class FlashAttentionBackend(AttentionBackend):
         if score_mod is not None:
             kwargs["score_mod"] = score_mod
             kwargs["aux_tensors"] = aux_tensors
-        if metadata.image_token_ranges is not None:
+        if use_image_mask:
             if (
                 ver != 4
                 or cp_active

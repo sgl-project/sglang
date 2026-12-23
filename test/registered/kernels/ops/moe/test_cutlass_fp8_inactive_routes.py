@@ -19,7 +19,50 @@ from sglang.test.test_utils import CustomTestCase
 register_cuda_ci(est_time=180, stage="base-b-kernel-unit", runner_config="1-gpu-large")
 
 
+def _route_buffers(ids, experts):
+    offsets = torch.full((experts + 1,), -999, device="cuda", dtype=torch.int32)
+    sizes1 = torch.full((experts, 3), -999, device="cuda", dtype=torch.int32)
+    sizes2 = torch.full_like(sizes1, -999)
+    a_map = torch.full((ids.numel(),), -999, device="cuda", dtype=torch.int32)
+    c_map = torch.full_like(a_map, -999)
+    return offsets, sizes1, sizes2, a_map, c_map
+
+
+def _assert_unchanged(tensors, saved):
+    for tensor, before in zip(tensors, saved):
+        torch.testing.assert_close(tensor, before, rtol=0, atol=0, equal_nan=True)
+
+
+def _run_score_cast_pair(inputs, mapping, weights, output, reference):
+    shuffle_weighted_sum(inputs, reference, mapping, weights.to(inputs.dtype))
+    shuffle_weighted_sum(
+        inputs, output, mapping, weights, cast_weights_to_input_dtype=True
+    )
+
+
 class TestCutlassFp8InactiveRoutes(CustomTestCase):
+    def _check_destinations(self, c_map, live_mask, live):
+        torch.testing.assert_close(
+            c_map[live_mask].sort().values,
+            torch.arange(live, device="cuda", dtype=torch.int32),
+            rtol=0,
+            atol=0,
+        )
+        self.assertTrue(bool((c_map[~live_mask] == -1).all()))
+
+    def _check_sources(self, a_map, c_map, live_mask, live, ids, topk):
+        routes = torch.arange(ids.numel(), device="cuda")[live_mask]
+        torch.testing.assert_close(
+            a_map[c_map[live_mask].long()], (routes // topk).int(), rtol=0, atol=0
+        )
+        self.assertTrue(bool((a_map[live:] == 0).all()))
+
+    def _check_expert_bounds(self, c_map, flat_ids, offsets, experts):
+        for expert in range(experts):
+            destinations = c_map[flat_ids == expert]
+            self.assertTrue(bool((destinations >= offsets[expert]).all()))
+            self.assertTrue(bool((destinations < offsets[expert + 1]).all()))
+
     def test_prepare_completes_maps_across_route_changes(self):
         """Every live route is gathered once; inactive and unused capacity is defined."""
         experts, tokens, topk, n, k = 3, 265, 2, 96, 160
@@ -39,11 +82,7 @@ class TestCutlassFp8InactiveRoutes(CustomTestCase):
             for pattern in patterns
         ]
         ids = states[0].clone()
-        offsets = torch.full((experts + 1,), -999, device="cuda", dtype=torch.int32)
-        sizes1 = torch.full((experts, 3), -999, device="cuda", dtype=torch.int32)
-        sizes2 = torch.full_like(sizes1, -999)
-        a_map = torch.full((ids.numel(),), -999, device="cuda", dtype=torch.int32)
-        c_map = torch.full_like(a_map, -999)
+        offsets, sizes1, sizes2, a_map, c_map = _route_buffers(ids, experts)
         block_offsets = torch.full_like(offsets, -999)
 
         def prepare(blocks):
@@ -57,49 +96,20 @@ class TestCutlassFp8InactiveRoutes(CustomTestCase):
             counts = torch.bincount(flat_ids[live_mask], minlength=experts)
             expected_offsets = torch.cat((counts.new_zeros(1), counts.cumsum(0)))
             torch.testing.assert_close(offsets, expected_offsets.int(), rtol=0, atol=0)
-            torch.testing.assert_close(
-                sizes1,
-                torch.stack(
+            for actual, width, depth in ((sizes1, 2 * n, k), (sizes2, k, n)):
+                expected = torch.stack(
                     (
                         counts,
-                        counts.new_full((experts,), 2 * n),
-                        counts.new_full((experts,), k),
+                        counts.new_full((experts,), width),
+                        counts.new_full((experts,), depth),
                     ),
                     dim=1,
-                ).int(),
-                rtol=0,
-                atol=0,
-            )
-            torch.testing.assert_close(
-                sizes2,
-                torch.stack(
-                    (
-                        counts,
-                        counts.new_full((experts,), k),
-                        counts.new_full((experts,), n),
-                    ),
-                    dim=1,
-                ).int(),
-                rtol=0,
-                atol=0,
-            )
+                )
+                torch.testing.assert_close(actual, expected.int(), rtol=0, atol=0)
             live = int(expected_offsets[-1])
-            torch.testing.assert_close(
-                c_map[live_mask].sort().values,
-                torch.arange(live, device="cuda", dtype=torch.int32),
-                rtol=0,
-                atol=0,
-            )
-            self.assertTrue(bool((c_map[~live_mask] == -1).all()))
-            routes = torch.arange(ids.numel(), device="cuda")[live_mask]
-            torch.testing.assert_close(
-                a_map[c_map[live_mask].long()], (routes // topk).int(), rtol=0, atol=0
-            )
-            self.assertTrue(bool((a_map[live:] == 0).all()))
-            for expert in range(experts):
-                destinations = c_map[flat_ids == expert]
-                self.assertTrue(bool((destinations >= offsets[expert]).all()))
-                self.assertTrue(bool((destinations < offsets[expert + 1]).all()))
+            self._check_destinations(c_map, live_mask, live)
+            self._check_sources(a_map, c_map, live_mask, live, ids, topk)
+            self._check_expert_bounds(c_map, flat_ids, offsets, experts)
             return counts
 
         for blocks in (None, block_offsets):
@@ -110,11 +120,8 @@ class TestCutlassFp8InactiveRoutes(CustomTestCase):
                     prepare(blocks)
                 for state in (*states, states[0]):
                     ids.copy_(state)
-                    a_map.fill_(-999)
-                    c_map.fill_(-999)
-                    offsets.fill_(-999)
-                    sizes1.fill_(-999)
-                    sizes2.fill_(-999)
+                    for value in (a_map, c_map, offsets, sizes1, sizes2):
+                        value.fill_(-999)
                     if blocks is not None:
                         blocks.fill_(-999)
                     graph.replay()
@@ -192,11 +199,7 @@ class TestCutlassFp8InactiveRoutes(CustomTestCase):
             for pattern in patterns
         ]
         ids = states[0].clone()
-        offsets = torch.full((experts + 1,), -999, device="cuda", dtype=torch.int32)
-        sizes1 = torch.full((experts, 3), -999, device="cuda", dtype=torch.int32)
-        sizes2 = torch.full_like(sizes1, -999)
-        a_map = torch.full((ids.numel(),), -999, device="cuda", dtype=torch.int32)
-        c_map = torch.full_like(a_map, -999)
+        offsets, sizes1, sizes2, a_map, c_map = _route_buffers(ids, experts)
         native_offsets = offsets.clone()
         native_sizes1 = sizes1.clone()
         native_sizes2 = sizes2.clone()
@@ -247,25 +250,9 @@ class TestCutlassFp8InactiveRoutes(CustomTestCase):
                 flat = ids.flatten()
                 local = (flat >= 0) & (flat < experts)
                 live = int(offsets[-1])
-                torch.testing.assert_close(
-                    c_map[local].sort().values,
-                    torch.arange(live, device="cuda", dtype=torch.int32),
-                    rtol=0,
-                    atol=0,
-                )
-                self.assertTrue(bool((c_map[~local] == -1).all()))
-                for expert in range(experts):
-                    rows = c_map[flat == expert]
-                    self.assertTrue(bool((rows >= offsets[expert]).all()))
-                    self.assertTrue(bool((rows < offsets[expert + 1]).all()))
-                routes = torch.arange(ids.numel(), device="cuda")[local]
-                torch.testing.assert_close(
-                    a_map[c_map[local].long()],
-                    (routes // ids.shape[1]).int(),
-                    rtol=0,
-                    atol=0,
-                )
-                self.assertTrue(bool((a_map[live:] == 0).all()))
+                self._check_destinations(c_map, local, live)
+                self._check_expert_bounds(c_map, flat, offsets, experts)
+                self._check_sources(a_map, c_map, local, live, ids, ids.shape[1])
                 torch.testing.assert_close(ids, state, rtol=0, atol=0)
 
         def prepare_and_consume():
@@ -273,9 +260,8 @@ class TestCutlassFp8InactiveRoutes(CustomTestCase):
             return offsets + 1
 
         compiled = torch.compile(prepare_and_consume, fullgraph=True)
-        offsets.fill_(-999)
-        sizes1.fill_(-999)
-        sizes2.fill_(-999)
+        for value in (offsets, sizes1, sizes2):
+            value.fill_(-999)
         result = compiled()
         torch.testing.assert_close(result, native_offsets + 1, rtol=0, atol=0)
         torch.testing.assert_close(sizes1, native_sizes1, rtol=0, atol=0)
@@ -477,14 +463,8 @@ class TestCutlassFp8InactiveRoutes(CustomTestCase):
                         ref_storage = out_storage.clone()
                         output = out_storage[1 : tokens + 1, 4 : width + 4]
                         reference = ref_storage[1 : tokens + 1, 4 : width + 4]
-                        saved = [
-                            value.clone()
-                            for value in (
-                                inputs_storage,
-                                mapping_storage,
-                                score_storage,
-                            )
-                        ]
+                        borrowed = (inputs_storage, mapping_storage, score_storage)
+                        saved = [tensor.clone() for tensor in borrowed]
                         _shuffle_weighted_sum_triton(
                             inputs, reference, mapping, weights
                         )
@@ -495,12 +475,7 @@ class TestCutlassFp8InactiveRoutes(CustomTestCase):
                             rtol=0,
                             atol=0,
                         )
-                        for value, before in zip(
-                            (inputs_storage, mapping_storage, score_storage), saved
-                        ):
-                            torch.testing.assert_close(
-                                value, before, rtol=0, atol=0, equal_nan=True
-                            )
+                        _assert_unchanged(borrowed, saved)
                         self.assertEqual(int(torch.count_nonzero(output[2])), 0)
 
     def test_cuda_reduction_preserves_fma_denormals_and_slot_order(self):
@@ -754,17 +729,9 @@ class TestCutlassFp8InactiveRoutes(CustomTestCase):
                     output = torch.empty((tokens, width), device="cuda", dtype=dtype)
                     reference = torch.empty_like(output)
                     triton_output = torch.empty_like(output)
-                    saved = [x.clone() for x in (input_storage, mapping, score_storage)]
-                    shuffle_weighted_sum(
-                        inputs, reference, mapping, weights.to(inputs.dtype)
-                    )
-                    shuffle_weighted_sum(
-                        inputs,
-                        output,
-                        mapping,
-                        weights,
-                        cast_weights_to_input_dtype=True,
-                    )
+                    borrowed = (input_storage, mapping, score_storage)
+                    saved = [tensor.clone() for tensor in borrowed]
+                    _run_score_cast_pair(inputs, mapping, weights, output, reference)
                     _shuffle_weighted_sum_triton(
                         inputs,
                         triton_output,
@@ -783,26 +750,11 @@ class TestCutlassFp8InactiveRoutes(CustomTestCase):
                         # A wider output must still round scores to the input dtype.
                         wide_output = output.float()
                         wide_reference = reference.float()
-                        shuffle_weighted_sum(
-                            inputs,
-                            wide_reference,
-                            mapping,
-                            weights.to(inputs.dtype),
-                        )
-                        shuffle_weighted_sum(
-                            inputs,
-                            wide_output,
-                            mapping,
-                            weights,
-                            cast_weights_to_input_dtype=True,
+                        _run_score_cast_pair(
+                            inputs, mapping, weights, wide_output, wide_reference
                         )
                         self._assert_reduction_bits_equal(wide_output, wide_reference)
-                    for tensor, before in zip(
-                        (input_storage, mapping, score_storage), saved
-                    ):
-                        torch.testing.assert_close(
-                            tensor, before, rtol=0, atol=0, equal_nan=True
-                        )
+                    _assert_unchanged(borrowed, saved)
             for weight_dtype in (torch.float64, torch.int64):
                 with self.subTest(dtype=dtype, weight_dtype=weight_dtype):
                     inputs = torch.ones((1, width), device="cuda", dtype=dtype)
@@ -812,16 +764,7 @@ class TestCutlassFp8InactiveRoutes(CustomTestCase):
                     )
                     output = torch.empty_like(inputs)
                     reference = torch.empty_like(inputs)
-                    shuffle_weighted_sum(
-                        inputs, reference, mapping, weights.to(inputs.dtype)
-                    )
-                    shuffle_weighted_sum(
-                        inputs,
-                        output,
-                        mapping,
-                        weights,
-                        cast_weights_to_input_dtype=True,
-                    )
+                    _run_score_cast_pair(inputs, mapping, weights, output, reference)
                     self._assert_reduction_bits_equal(output, reference)
 
     def test_reduction_score_cast_survives_graph_and_compile(self):
@@ -881,17 +824,15 @@ class TestCutlassFp8InactiveRoutes(CustomTestCase):
                         mapping.fill_(-1)
                         inputs.fill_(float("nan"))
                         weights.fill_(float("nan"))
-                    saved = [x.clone() for x in (inputs, mapping, scores)]
+                    borrowed = (inputs, mapping, scores)
+                    saved = [tensor.clone() for tensor in borrowed]
                     shuffle_weighted_sum(
                         inputs, reference, mapping, weights.to(inputs.dtype)
                     )
                     output.fill_(float("nan"))
                     graph.replay()
                     self._assert_reduction_bits_equal(output, reference)
-                    for tensor, before in zip((inputs, mapping, scores), saved):
-                        torch.testing.assert_close(
-                            tensor, before, rtol=0, atol=0, equal_nan=True
-                        )
+                    _assert_unchanged(borrowed, saved)
                 if dtype == torch.bfloat16:
                     compiled = torch.compile(run, fullgraph=True)
                     with torch.no_grad():

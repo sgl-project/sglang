@@ -34,7 +34,7 @@ fn make_intake_with_abort(
     flume::Sender<TmEvent>,
     flume::Receiver<Request>,
 ) {
-    make_intake_inner(test_limits(), abort_rx)
+    make_intake_inner(test_limits(), abort_rx, None)
 }
 
 fn make_intake_with(
@@ -48,12 +48,29 @@ fn make_intake_with(
 ) {
     let (abort_tx, abort_rx) = flume::unbounded::<AbortSource>();
     std::mem::forget(abort_tx); // keep the lane open; tests end by dropping tm_tx
-    make_intake_inner(limits, abort_rx)
+    make_intake_inner(limits, abort_rx, None)
+}
+
+/// [`make_intake`] with an mm queue that has room for `capacity` requests
+/// and no worker draining it.
+fn make_intake_with_mm_capacity(
+    capacity: usize,
+) -> (
+    Intake,
+    flume::Receiver<DetokMsg>,
+    ToSchedulerRx,
+    flume::Sender<TmEvent>,
+    flume::Receiver<Request>,
+) {
+    let (abort_tx, abort_rx) = flume::unbounded::<AbortSource>();
+    std::mem::forget(abort_tx);
+    make_intake_inner(test_limits(), abort_rx, Some(capacity))
 }
 
 fn make_intake_inner(
     limits: Limits,
     abort_rx: flume::Receiver<AbortSource>,
+    mm_capacity: Option<usize>,
 ) -> (
     Intake,
     flume::Receiver<DetokMsg>,
@@ -71,7 +88,7 @@ fn make_intake_inner(
     };
     let (to_scheduler_tx, consumer) = to_scheduler(16);
     let (tm_tx, tm_rx) = flume::unbounded();
-    let (mm_tx, mm_rx) = flume::unbounded();
+    let (mm_tx, mm_rx) = mm_capacity.map_or_else(flume::unbounded, flume::bounded);
     // Keep the shutdown sender alive (leak) so its branch never fires — tests
     // end `run` by dropping `tm_tx`, not by shutdown.
     let (sd_tx, sd_rx) = flume::unbounded::<()>();
@@ -1410,26 +1427,100 @@ fn full_mm_pool_and_request_ring_name_their_stage() {
         test_mm(mm_tx, true),
         sd_rx,
     );
-    let refused_at = |intake: &mut Intake, mut req: Request| {
-        let (tx, mut rx) = mpsc::channel(8);
-        req.sink = ResponseSink::Local(tx);
-        intake.drive(req);
-        match rx.try_recv() {
-            Ok(ResponseItem::Error(Error::QueueFull(stage))) => Some(stage),
-            _ => None,
-        }
-    };
     let generate = |id| generate_req(id, SamplingParams::default());
     assert_eq!(
-        refused_at(&mut intake, mm_pretokenized_req("mm")),
+        queue_refusal(&mut intake, mm_pretokenized_req("mm")),
         Some(QueueStage::Mm)
     );
-    assert_eq!(refused_at(&mut intake, generate(1)), None);
+    assert_eq!(queue_refusal(&mut intake, generate(1)), None);
     assert_eq!(
-        refused_at(&mut intake, generate(2)),
+        queue_refusal(&mut intake, generate(2)),
         Some(QueueStage::Scheduler)
     );
     assert_eq!(consumer.drain(4).len(), 1, "only the first fit the ring");
+}
+
+/// A pre-tokenized request for the image at `source`; intake hands it
+/// straight to the mm pool.
+fn mm_image_req(rid: &str, source: &str) -> Request {
+    let mut req = mm_pretokenized_req(rid);
+    if let RequestKind::Generate(g) = &mut req.kind {
+        g.mm.as_mut().expect("mm").image_data =
+            vec![crate::message::multimodal::MmItem::Source(source.into())];
+    }
+    req
+}
+
+/// The stage whose full queue refused `req` (`MmFamily`: family admission
+/// turned it away above the mm queue's high-water mark), or `None` when
+/// intake took it.
+fn queue_refusal(intake: &mut Intake, mut req: Request) -> Option<QueueStage> {
+    let (tx, mut rx) = mpsc::channel(8);
+    req.sink = ResponseSink::Local(tx);
+    intake.drive(req);
+    match rx.try_recv() {
+        Ok(ResponseItem::Error(Error::QueueFull(stage))) => Some(stage),
+        Ok(ResponseItem::Error(Error::MmFamilyShed)) => Some(QueueStage::MmFamily),
+        _ => None,
+    }
+}
+
+/// Family admission keeps the top of the mm queue for media already in
+/// progress: below the high-water mark the queue takes any request; from the
+/// mark up it takes only siblings of admitted media and turns new media away
+/// with its own error (a 429); a full queue refuses as before (`QueueFull`).
+/// A multimodal processing's media count as a generation's: remembered when
+/// admitted, and a sibling above the mark.
+#[test]
+fn family_admission_keeps_the_top_of_the_mm_queue_for_siblings() {
+    let (intake, _detok_rx, _consumer, _tm_tx, mm_rx) = make_intake_with_mm_capacity(4);
+    let mut intake = intake.with_family_admission(0.5); // the mark: 2 of 4
+    let (a, b, c) = (
+        "https://cdn/a.jpg",
+        "https://cdn/b.jpg",
+        "https://cdn/c.jpg",
+    );
+    let mut refusal = |req: Request| queue_refusal(&mut intake, req);
+    let processing = |rid: &str, source: &str| as_processing(mm_image_req(rid, source));
+    assert_eq!(refusal(mm_image_req("a1", a)), None); // below the mark
+    assert_eq!(refusal(processing("b1", b)), None); // below the mark
+    // New media at the mark.
+    assert_eq!(refusal(mm_image_req("c1", c)), Some(QueueStage::MmFamily));
+    assert_eq!(refusal(processing("a2", a)), None); // a sibling
+    assert_eq!(refusal(mm_image_req("b2", b)), None); // a sibling, in the last slot
+    // Full: the queue's refusal.
+    assert_eq!(refusal(mm_image_req("a3", a)), Some(QueueStage::Mm));
+    assert_eq!(refusal(mm_image_req("c2", c)), Some(QueueStage::Mm));
+    let queued: Vec<String> = mm_rx
+        .drain()
+        .map(|req| req.rid.client_facing().to_string())
+        .collect();
+    assert_eq!(queued, ["a1", "b1", "a2", "b2"]);
+    // Drained, the queue takes new media again: c was never admitted.
+    assert_eq!(refusal(mm_image_req("c3", c)), None);
+    assert_eq!(mm_rx.len(), 1);
+}
+
+/// Off by default, and with a zero mark: the queue takes new media until it
+/// is full.
+#[test]
+fn family_admission_is_off_by_default() {
+    for family in [None, Some(0.0)] {
+        let (mut intake, _detok_rx, _consumer, _tm_tx, mm_rx) = make_intake_with_mm_capacity(2);
+        if let Some(high_water) = family {
+            intake = intake.with_family_admission(high_water);
+        }
+        assert!(intake.family.is_none(), "{family:?}");
+        for (rid, refused) in [("a", None), ("b", None), ("c", Some(QueueStage::Mm))] {
+            let source = format!("https://cdn/{rid}.jpg");
+            assert_eq!(
+                queue_refusal(&mut intake, mm_image_req(rid, &source)),
+                refused,
+                "{family:?} {rid}"
+            );
+        }
+        assert_eq!(mm_rx.len(), 2);
+    }
 }
 
 /// Build a generate request carrying an image and a text prompt.
@@ -1510,12 +1601,86 @@ fn encode_like_worker(req: &mut Request, input_ids: Vec<i64>, buffers: Vec<Buffe
         "{:?}",
         req.state
     );
-    if let RequestKind::Generate(g) = &mut req.kind {
+    if let Some(g) = req.kind.generate_mut() {
         g.mm = None;
         g.input_ids = Some(input_ids);
         g.mm_buffers = buffers;
     }
     req.state.apply(Event::EncodeDone).unwrap();
+}
+
+/// `req`'s generate request as a multimodal processing.
+fn as_processing(req: Request) -> Request {
+    let RequestKind::Generate(request) = req.kind else {
+        panic!("a generate request");
+    };
+    Request {
+        kind: RequestKind::ProcessMultimodal { request },
+        ..req
+    }
+}
+
+/// A multimodal processing walks a generate request's states through the mm
+/// pool without registering with a detok shard, and intake answers its own
+/// sink with the expanded ids and buffers instead of pushing it to the
+/// scheduler; the buffers are the caller's to release. One without ids, or
+/// without media, is refused at intake.
+#[test]
+fn multimodal_processing_answers_its_sink_not_the_scheduler() {
+    let (mut intake, detok_rx, consumer, _tm_tx, mm_rx) = make_intake();
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut req = as_processing(mm_pretokenized_req("mm-process"));
+    req.sink = ResponseSink::Local(tx);
+    intake.drive(req);
+    let mut req = mm_rx.try_recv().expect("sent to the mm pool");
+    assert!(detok_rx.try_recv().is_err(), "never registered");
+    let segment = unique_name("test");
+    let buffers = vec![
+        Buffer::shm(
+            "mm.feature.0",
+            segment.clone(),
+            vec![1],
+            &BufferData::F32(vec![1.0]),
+        )
+        .unwrap(),
+    ];
+    encode_like_worker(&mut req, vec![5, 6, 7], buffers);
+    intake.drive(req);
+    assert!(consumer.drain(16).is_empty(), "never reaches the scheduler");
+    let Ok(ResponseItem::Processed {
+        input_ids, buffers, ..
+    }) = rx.try_recv()
+    else {
+        panic!("answered with the processed result");
+    };
+    assert_eq!(input_ids, vec![5, 6, 7]);
+    assert_eq!(buffers.len(), 1);
+    assert!(shm_path(&segment).exists(), "kept for the caller");
+    drop(buffers);
+    assert!(!shm_path(&segment).exists(), "released with the result");
+    assert!(detok_rx.try_recv().is_err());
+
+    for (req, refusal) in [
+        (
+            as_processing(mm_generate_req("mm-text")),
+            "multimodal processing takes input_ids, not text",
+        ),
+        (
+            as_processing(generate_req(9, SamplingParams::default())),
+            "no multimodal data to process for this request",
+        ),
+    ] {
+        let (tx, mut rx) = mpsc::channel(8);
+        intake.drive(Request {
+            sink: ResponseSink::Local(tx),
+            ..req
+        });
+        assert!(
+            matches!(rx.try_recv(), Ok(ResponseItem::Error(Error::Validation(m))) if m == refusal)
+        );
+        assert!(mm_rx.try_recv().is_err() && consumer.drain(16).is_empty());
+        assert!(detok_rx.try_recv().is_err(), "nothing to deregister");
+    }
 }
 
 /// An abort while the request is out in the mm pool cancels it: the sink is
