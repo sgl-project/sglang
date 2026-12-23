@@ -2808,6 +2808,13 @@ class SolarOpenReasoningDetector(BaseReasoningFormatDetector):
         ids = tokenizer.encode(self.think_start_token, add_special_tokens=False)
         return ids[0] if len(ids) == 1 else None
 
+    def get_think_implicit_end_tokens(self) -> tuple[tuple[str, bool], ...]:
+        return (
+            (self._ASSISTANT, True),
+            (self._CONTENT, True),
+            *((marker, False) for marker in self._TOOLS),
+        )
+
     def _feed(self, new_text: str, *, finished: bool = False) -> StreamingParseResult:
         self._buffer += new_text
         reasoning: list[str] = []
@@ -2859,24 +2866,36 @@ class SolarOpenReasoningDetector(BaseReasoningFormatDetector):
                 self._phase = "content"
                 continue
 
-            # A reason or answer ends at <|end|>. Holding only its partial
-            # suffix avoids losing text when markers straddle detokenization.
-            marker = self.think_end_token
-            destination = reasoning if self._phase == "reasoning" else content
-            end = self._buffer.find(marker)
-            if end >= 0:
+            # The reference parser also closes reasoning at the next answer or
+            # tool header when the model omits <|end|>. Hold partial boundaries
+            # so the choice is identical across detokenization chunk splits.
+            in_reasoning = self._phase == "reasoning"
+            destination = reasoning if in_reasoning else content
+            markers = [self.think_end_token]
+            if in_reasoning:
+                markers.extend(
+                    marker for marker, _ in self.get_think_implicit_end_tokens()
+                )
+            else:
+                markers.append(self._FLUSH)
+            boundary = min(
+                (
+                    (pos, marker)
+                    for marker in markers
+                    if (pos := self._buffer.find(marker)) >= 0
+                ),
+                default=None,
+            )
+            if boundary is not None:
+                end, marker = boundary
                 destination.append(self._buffer[:end])
-                self._buffer = self._buffer[end + len(marker) :]
-                self._phase = "answer_header" if self._phase == "reasoning" else "done"
+                # Leave an implicit header for answer_header to consume, or
+                # pass through to the tool parser when it is a tool opener.
+                if not in_reasoning or marker == self.think_end_token:
+                    end += len(marker)
+                self._buffer = self._buffer[end:]
+                self._phase = "answer_header" if in_reasoning else "done"
                 self._in_reasoning = False
-                continue
-            # A flush may be the decoded EOS even if <|end|> was absent.
-            markers = [marker, self._FLUSH] if self._phase == "content" else [marker]
-            if self._phase == "content" and self._FLUSH in self._buffer:
-                end = self._buffer.find(self._FLUSH)
-                destination.append(self._buffer[:end])
-                self._buffer = self._buffer[end + len(self._FLUSH) :]
-                self._phase = "done"
                 continue
             hold = 0 if finished else partial_suffix_len(self._buffer, markers)
             end = len(self._buffer) - hold
