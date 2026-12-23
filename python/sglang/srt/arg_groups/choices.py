@@ -81,6 +81,7 @@ BUILT_IN_KV_CACHE_DTYPES = (
     "int8",
     "nvfp4",
     "fp4_mx_block16",
+    "fp4_e4m3_block16",
 )
 KV_CACHE_DTYPE_CHOICES = list(BUILT_IN_KV_CACHE_DTYPES)
 
@@ -210,7 +211,9 @@ MOE_RUNNER_BACKEND_CHOICES = [
     "flashinfer_cutlass",
     "flashinfer_mxfp4",
     "flashinfer_cutedsl",
+    "flashinfer_batch_invariant",
     "flashinfer_megamoe",
+    "flashinfer_prims_ts",
     "cutlass",
     "aiter",
     "marlin",
@@ -219,7 +222,7 @@ MOE_RUNNER_BACKEND_CHOICES = [
     "lora_cutedsl",
     "lora_triton",
     "lora_marlin",
-    "hpc_ops",  # HPC-Ops (https://github.com/Tencent/hpc-ops), FP8 MoE on Hopper (SM90) only
+    "hpc_ops",  # HPC-Ops (https://github.com/Tencent/hpc-ops): SM90 FP8, SM120 W8A8/W4A8
     "gluon",
     "megamoe",
     "intel_xpu",
@@ -230,8 +233,10 @@ MXFP8_MOE_RUNNER_BACKEND_CHOICES = [
     "deep_gemm",
     "flashinfer_cutedsl",
     "flashinfer_megamoe",
+    "flashinfer_prims_ts",
     "flashinfer_trtllm",
     "flashinfer_trtllm_routed",
+    "hpc_ops",
 ]
 
 FP8_GEMM_RUNNER_BACKEND_CHOICES = [

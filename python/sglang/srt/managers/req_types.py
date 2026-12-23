@@ -12,6 +12,7 @@ import logging
 from array import array
 from functools import lru_cache
 from typing import (
+    Any,
     Callable,
     ClassVar,
     Dict,
@@ -344,6 +345,25 @@ class MultimodalDataItem(msgspec.Struct, kw_only=True, dict=True, array_like=Tru
             )
         )
 
+    def set_embedding_pool_lease(self, lease: Any) -> None:
+        """Attach a non-serialized EmbeddingPool slot lease outside model_specific_data."""
+        self.__dict__["_embedding_pool_lease"] = lease
+
+    def get_embedding_pool_lease(self) -> Any:
+        """Return the attached EmbeddingPool slot lease, if any."""
+        return self.__dict__.get("_embedding_pool_lease")
+
+    def clear_embedding_pool_lease(self) -> bool:
+        """Drop this item's reference to any EmbeddingPool slot lease."""
+        return self.__dict__.pop("_embedding_pool_lease", None) is not None
+
+    def __copy__(self) -> MultimodalDataItem:
+        copied = msgspec.structs.replace(self)
+        lease = self.get_embedding_pool_lease()
+        if lease is not None:
+            copied.set_embedding_pool_lease(lease)
+        return copied
+
     def release_transport_proxies(self, consumer_count: int = 1) -> None:
         """Best-effort release of proxies left by an abandoned request."""
         retained_proxy = self.model_specific_data.pop(
@@ -363,6 +383,9 @@ class MultimodalDataItem(msgspec.Struct, kw_only=True, dict=True, array_like=Tru
                     "Failed to release an abandoned multimodal transport proxy",
                     exc_info=True,
                 )
+        if self.clear_embedding_pool_lease():
+            # Drop the zero-copy view so a recycled pool segment cannot be read later.
+            self.precomputed_embeddings = None
 
     @staticmethod
     def _resolve_transport_consumer_count(proxy, requested_count: int) -> int:
@@ -373,6 +396,45 @@ class MultimodalDataItem(msgspec.Struct, kw_only=True, dict=True, array_like=Tru
             getattr(proxy, "consumer_count", requested_count),
         )
         return min(requested_count, proxy_count)
+
+
+def set_mm_item_pad_values(
+    items: Sequence[MultimodalDataItem],
+    *,
+    preprocess_cache_enabled: Optional[bool] = None,
+) -> None:
+    """Populate identity and pad sentinels across items with one batched GPU hash sync."""
+    pending: list[tuple[MultimodalDataItem, Optional[int]]] = []
+    for item in items:
+        if item.identity is not None:
+            if item.pad_value is None:
+                item.set_identity(item.identity)
+            continue
+        pending.append((item, item.hash))
+    if not pending:
+        return
+
+    from sglang.srt.multimodal.cache.identity import resolve_multimodal_item_identities
+
+    identities = resolve_multimodal_item_identities(
+        [
+            {
+                "existing_hash": hash_hint,
+                "feature": item.feature,
+                "precomputed_embeddings": item.precomputed_embeddings,
+                "modality": item.modality.name,
+                "input_format": item.format.name,
+                "metadata": item.model_specific_data,
+                "namespace": item.processor_fingerprint,
+            }
+            for item, hash_hint in pending
+        ],
+        preprocess_cache_enabled=preprocess_cache_enabled,
+    )
+    for (item, hash_hint), identity in zip(pending, identities):
+        item.set_identity(identity)
+        if hash_hint is not None:
+            item.hash = hash_hint
 
 
 def _padding_binds_item(*, ids: np.ndarray, item: MultimodalDataItem) -> bool:
@@ -523,8 +585,9 @@ class MultimodalProcessorOutput(
         if new_values is values:
             return self
         new_values = iter(new_values)
-        mm_items = [
-            msgspec.structs.replace(
+        mm_items = []
+        for item in self.mm_items:
+            new_item = msgspec.structs.replace(
                 item,
                 feature=next(new_values),
                 precomputed_embeddings=next(new_values),
@@ -532,9 +595,15 @@ class MultimodalProcessorOutput(
                     key: next(new_values) for key in item.model_specific_data
                 },
             )
-            for item in self.mm_items
-        ]
-        return msgspec.structs.replace(self, mm_items=mm_items)
+            lease = item.get_embedding_pool_lease()
+            if lease is not None:
+                new_item.set_embedding_pool_lease(lease)
+            mm_items.append(new_item)
+        new_output = msgspec.structs.replace(self, mm_items=mm_items)
+        wrapper_lease = self.__dict__.get("_embedding_pool_lease")
+        if wrapper_lease is not None:
+            new_output.__dict__["_embedding_pool_lease"] = wrapper_lease
+        return new_output
 
     @staticmethod
     def build_padded_input_ids(input_ids, mm_items: List[MultimodalDataItem]):
@@ -583,6 +652,18 @@ class MultimodalProcessorOutput(
                 covered[start : end + 1] = b"\x01" * (end - start + 1)
 
 
+class InitialReasoningState:
+    """Single-source 3-state initial reasoning boundary computed at serving ingress."""
+
+    CLOSED = "closed"
+    OPEN = "open"
+    SELF_OPENED = "self_opened"
+    ALL = (CLOSED, OPEN, SELF_OPENED)
+
+
+InitialReasoningStateType: TypeAlias = Literal["closed", "open", "self_opened"]
+
+
 class BaseFinishReason:
     def to_json(self):
         raise NotImplementedError()
@@ -601,27 +682,43 @@ class FINISH_MATCHED_TOKEN(BaseFinishReason):
 
 
 class FINISH_MATCHED_STR(BaseFinishReason):
-    def __init__(self, matched: str):
+    def __init__(self, matched: str, trim_suffix_len: Optional[int] = None):
         super().__init__()
         self.matched = matched
+        self.trim_suffix_len = trim_suffix_len
 
     def to_json(self):
-        return {
+        data: Dict[str, Any] = {
             "type": "stop",  # to match OpenAI API's return value
             "matched": self.matched,
         }
+        if self.trim_suffix_len is not None:
+            data["_trim_suffix_len"] = self.trim_suffix_len
+        return data
 
 
 class FINISHED_MATCHED_REGEX(BaseFinishReason):
-    def __init__(self, matched: str):
+    def __init__(
+        self,
+        matched: str,
+        matched_text: Optional[str] = None,
+        trim_suffix_len: Optional[int] = None,
+    ):
         super().__init__()
         self.matched = matched
+        self.matched_text = matched_text
+        self.trim_suffix_len = trim_suffix_len
 
     def to_json(self):
-        return {
+        data: Dict[str, Any] = {
             "type": "stop",  # to match OpenAI API's return value
             "matched": self.matched,
         }
+        if self.matched_text is not None:
+            data["_trim_str"] = self.matched_text
+        if self.trim_suffix_len is not None:
+            data["_trim_suffix_len"] = self.trim_suffix_len
+        return data
 
 
 class FINISH_LENGTH(BaseFinishReason):
@@ -738,6 +835,18 @@ class MultimodalInputs:
             finally:
                 item.feature = None
 
+    def offload_embedding_pool_views(self) -> None:
+        """Copy pool-backed embeddings to host and free their EmbeddingPool slots."""
+        for item in self.mm_items:
+            if item.get_embedding_pool_lease() is None:
+                continue
+            precomputed = item.precomputed_embeddings
+            if isinstance(precomputed, torch.Tensor):
+                # Synchronous copy, so the slot is freed only after the bytes left it.
+                item.precomputed_embeddings = precomputed.to("cpu", copy=True)
+            item.keep_device_embedding = False
+            item.clear_embedding_pool_lease()
+
     @staticmethod
     def from_processor_output(
         obj: MultimodalProcessorOutput, *, requires_mm_token_modalities: bool = False
@@ -787,8 +896,7 @@ class MultimodalInputs:
         if requires_mm_token_modalities:
             MultimodalProcessorOutput.check_token_offsets(obj.input_ids, mm_items)
 
-        for item in mm_items:
-            item.set_pad_value()
+        set_mm_item_pad_values(mm_items)
 
         from sglang.srt.mem_cache.events import register_mm_routing_labels
 
