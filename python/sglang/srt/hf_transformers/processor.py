@@ -25,6 +25,7 @@ from transformers import (
 )
 from transformers.utils import cached_file
 
+from sglang.srt.configs.jina_ocr import JinaOCRConfig, is_jina_ocr_config
 from sglang.srt.multimodal.customized_mm_processor_utils import _CUSTOMIZED_MM_PROCESSOR
 from sglang.srt.utils import logger
 
@@ -131,7 +132,10 @@ def _build_processor_manually(
     """
     import transformers
     from transformers import AutoImageProcessor, AutoTokenizer
-    from transformers.dynamic_module_utils import get_class_from_dynamic_module
+    from transformers.dynamic_module_utils import (
+        get_class_from_dynamic_module,
+        resolve_trust_remote_code,
+    )
 
     # Resolve processor class from auto_map -- check both the model config
     # and the preprocessor_config.json (some models like MiniCPM-o only
@@ -156,6 +160,13 @@ def _build_processor_manually(
     if not proc_ref:
         raise ValueError(f"Cannot determine processor class for {model_path}")
 
+    # AutoProcessor skips its trust check when processor_class names a
+    # built-in class, and that class failing is what brings us here. Importing
+    # the auto_map module runs its code, and get_class_from_dynamic_module
+    # never checks trust_remote_code.
+    resolve_trust_remote_code(
+        trust_remote_code, model_path, has_local_code=False, has_remote_code=True
+    )
     proc_cls = get_class_from_dynamic_module(
         proc_ref, model_path, code_revision=revision
     )
@@ -420,7 +431,9 @@ def _get_processor(
         )
     is_ocr2 = _is_deepseek_ocr2_model(config)
     if _is_deepseek_ocr_model(config) or is_ocr2:
-        config.model_type = "deepseek-ocr"
+        config.model_type = (
+            JinaOCRConfig.model_type if is_jina_ocr_config(config) else "deepseek-ocr"
+        )
         config.update({"architectures": ["DeepseekOCRForCausalLM"]})
         if is_ocr2:
             _override_v_head_dim_if_zero(config)
