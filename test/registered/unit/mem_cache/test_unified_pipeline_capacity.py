@@ -2,6 +2,7 @@ import unittest
 from datetime import timedelta
 
 from sglang.srt.mem_cache.capacity import create_prefill_budget
+from sglang.srt.mem_cache.kv.alloc.demand import PrefillWrite
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -182,14 +183,18 @@ def _admission(allocator, input_tokens, max_requests):
         if not fits or not budget.state_slots_fit(1):
             break
         if not budget.can_allocate_prefill(
-            paged_input=budget.ceil_paged_tokens(input_tokens),
-            extend_input_len=input_tokens,
-            max_new_tokens=1,
-            chunk_limit=None,
-            state_slots=1,
+            budget.price(
+                PrefillWrite(
+                    extra_tokens=-budget.page_size,
+                    extend_input_len=input_tokens,
+                    max_new_tokens=1,
+                    chunk_limit=None,
+                    state_slots=1,
+                )
+            )
         ):
             break
-        budget.reserve(input_tokens, 1, state_slots=1)
+        budget.reserve(budget.price(PrefillWrite(input_tokens, 1, state_slots=1)))
         admitted += 1
     assert admitted > 0
     slots = allocator.alloc_state_slots(admitted)

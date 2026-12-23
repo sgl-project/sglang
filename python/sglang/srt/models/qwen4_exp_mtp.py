@@ -46,6 +46,7 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
         nn.Module.__init__(self)
         quant_config = self.own_quant_config(config, quant_config)
 
+        self.is_mrope_enabled = self._is_mrope_enabled(config)
         self.is_multimodal = hasattr(config, "text_config")
         if self.is_multimodal:
             config = config.text_config
@@ -210,6 +211,8 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
         input_embeds: Optional[torch.Tensor] = None,
         **kwargs,
     ):
+        if self.is_mrope_enabled and forward_batch.mrope_positions is not None:
+            positions = forward_batch.mrope_positions
         selected_rows = self._selected_layer_rows(forward_batch)
         if selected_rows is not None:
             return self._forward_selected_rows(

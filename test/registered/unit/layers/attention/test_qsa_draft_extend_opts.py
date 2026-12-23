@@ -156,11 +156,13 @@ class TestQSADraftExtendOpts(CustomTestCase):
         torch.testing.assert_close(cached, expected)
 
     def test_forward_selected_rows_slices_2d_mrope_positions(self):
+        """The selected-row draft extend takes M-RoPE positions, like the full one."""
+        kv_positions = []
         seen_positions = []
 
         class FakeModel:
             def forward_kv_only(self, positions, forward_batch, hidden_states):
-                pass
+                kv_positions.append(positions)
 
             def __call__(self, ids, positions, forward_batch, hidden_states):
                 seen_positions.append(positions.clone())
@@ -180,7 +182,10 @@ class TestQSADraftExtendOpts(CustomTestCase):
         batch = SimpleNamespace(
             forward_mode=ForwardMode.DRAFT_EXTEND_V2,
             spec_info=spec_info,
+            mrope_positions=positions_2d,
         )
+        mtp.is_mrope_enabled = True
+        mtp._selected_layer_rows = lambda forward_batch: select_idx
         with (
             patch(
                 "sglang.srt.models.qwen4_exp_mtp.LogitsMetadata.from_forward_batch",
@@ -191,7 +196,8 @@ class TestQSADraftExtendOpts(CustomTestCase):
                 return_value=SimpleNamespace(disable_this_region=lambda: nullcontext()),
             ),
         ):
-            mtp._forward_selected_rows(torch.arange(5), positions_2d, batch, select_idx)
+            mtp.forward(torch.arange(5), torch.arange(5), batch)
+        self.assertIs(kv_positions[0], positions_2d)
         self.assertEqual(seen_positions[0].shape, (3, 2))
         torch.testing.assert_close(seen_positions[0], positions_2d[:, select_idx])
 
