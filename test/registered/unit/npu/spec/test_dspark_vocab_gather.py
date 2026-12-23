@@ -2,14 +2,13 @@
 
 import json
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import pytest
 import torch
 from safetensors.torch import save_file
 from torch import nn
 
-from sglang.srt.distributed.device_communicators import vocab_gather as vg
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu import draft_quarot, dspark_quarot
 from sglang.srt.layers import vocab_parallel_embedding as vocab
@@ -18,29 +17,6 @@ from sglang.srt.models.dspark import DSparkDraftMixin
 from sglang.test.ci.ci_register import register_npu_ci
 
 register_npu_ci(est_time=3, suite="extra-a-test-npu")
-
-
-@pytest.mark.parametrize(
-    "device, prefer_nvlink", [("npu", True), ("npu", False), ("cuda", False)]
-)
-def test_vocab_gather_skips_nvlink_probe(device, prefer_nvlink):
-    group = SimpleNamespace(
-        world_size=8, device=SimpleNamespace(type=device), all_gather=Mock()
-    )
-    with patch.object(vg, "_nvlink_lease") as lease:
-        gather = vg.make_vocab_gather(group, local_width=4, prefer_nvlink=prefer_nvlink)
-    lease.assert_not_called()
-    local = torch.empty(2, 4)
-    assert gather(local) is group.all_gather.return_value
-    group.all_gather.assert_called_once_with(local, dim=-1)
-
-
-def test_cuda_vocab_gather_probes_nvlink():
-    group = SimpleNamespace(world_size=8, device=torch.device("cuda"))
-    with patch.object(vg, "_nvlink_lease", return_value=None) as lease:
-        gather = vg.make_vocab_gather(group, local_width=4, symm_rows=0)
-    lease.assert_called_once()
-    assert isinstance(gather, vg.NcclVocabGather)
 
 
 def _quarot_args(tmp_path):

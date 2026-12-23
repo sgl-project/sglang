@@ -250,14 +250,14 @@ def make_vocab_gather(
 ) -> VocabGather:
     """The gather for ``group``: local for a group of one, NVLink when the
     group's symmetric workspace has multicast (and ``prefer_nvlink``),
-    the group's all-gather otherwise. ``symm_rows`` is the row capacity of the NVLink
+    the NCCL ring otherwise. ``symm_rows`` is the row capacity of the NVLink
     gather's symmetric-memory output for slices past the push slot; None sizes
     it for the server's largest batch, 0 leaves those slices to NCCL.
     ``push_slot_bytes`` None takes the push slot of the group's custom all-reduce."""
     if group is None or group.world_size == 1:
         return LocalVocabGather()
     nccl = NcclVocabGather(group)
-    if not prefer_nvlink or group.device.type != "cuda":
+    if not prefer_nvlink:
         return nccl
     if symm_rows is None:
         symm_rows = _default_symm_rows()
