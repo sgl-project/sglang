@@ -1222,20 +1222,6 @@ class Envs:
     # attention boundary in one tlx.ops.all_reduce_norm_residual_norm launch. Needs TLX (uTLX 3.9.0.post8+ or
     # fbtriton).
     SGLANG_USE_TLX_ALL_REDUCE_BOUNDARY = EnvBool(False)
-    # Set by someone bisecting a numerical or performance regression to an
-    # online-FP8 linear on gfx1250, to take the Triton tile out of the picture
-    # without rebuilding. The tile is on by default because hipBLASLt ships no
-    # tuned gfx1250 kernel, so the library GEMM this falls back to is slower
-    # than the BF16 path it replaces and, under torch.compile, fails to lower
-    # torch._scaled_mm at all. That is the part the code cannot tell you: this
-    # is a diagnostic switch, not a supported off-ramp -- to actually stop
-    # serving FP8, drop --quantization fp8.
-    SGLANG_DISABLE_GFX1250_FP8_GEMM = EnvBool(False)
-    # In-tree rows for aiter's GEMM and fused-MoE tuned tables (utils/aiter_tuned_tables.py)
-    # and DeepSeek-V4's in-tree Triton GEMM configs. 0 = use aiter as is.
-    SGLANG_AITER_INTREE_GEMM_TUNE = EnvBool(True)
-    # TODO(aiter#6030): remove once ROCm/aiter#6030 is in the aiter pin
-    SGLANG_AITER_INTREE_MHC_TILE_M16 = EnvBool(True)
     # gfx95 quark DeepSeek-V3/R1: keep the kv_b_proj MLA-absorb weights (w_kc /
     # w_vc) in BF16 instead of re-quantizing them to mxfp4, for accuracy at
     # tight gates (MLPerf DeepSeek-R1 99%). Only applies when the checkpoint
@@ -2418,9 +2404,6 @@ class Envs:
     # gfx950 DeepSeek-V4.1 prefill: attend with aiter's OPUS sparse kernel over a bf16
     # dequant of the chunk's SWA and compressed history, instead of the decode kernel.
     SGLANG_OPT_HIP_OPUS_SPARSE_PREFILL = EnvBool(False)
-    # DSpark draft block on the HIP radix backend: build the attention metadata inside the
-    # draft CUDA graph from the raw inputs instead of eagerly before every replay.
-    SGLANG_HIP_DSPARK_DRAFT_RAW_METADATA = EnvBool(_default_hip)
     # gfx950 aiter MXFP8 dense route: keep the weight (16, 16)-preshuffled and run aiter's FlyDSL MXFP8
     # GEMM (needs aiter with ROCm/aiter#5896) instead of the Triton group32 GEMM on the plain weight.
     SGLANG_ROCM_MXFP8_AITER_PRESHUFFLE = EnvBool(False)
@@ -2931,6 +2914,8 @@ _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
             "MUSE_FUSE_QK_NORM",
             "MUSE_ROUTER_GEMV",
             "SGLANG_AITER_ASM_PREFILL_HD128",
+            "SGLANG_AITER_INTREE_GEMM_TUNE",
+            "SGLANG_AITER_INTREE_MHC_TILE_M16",
             "SGLANG_AITER_MLA_GLUON",
             "SGLANG_AITER_SYNC_FREE_VERIFY_LENS",
             "SGLANG_AITER_UNIFIED_DRAFT_EXTEND",
@@ -2940,6 +2925,7 @@ _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
             "SGLANG_DISABLE_DFLASH_COMPACT_SWA_WINDOW",
             "SGLANG_DISABLE_FUSED_MAMBA_SLOT_OPS",
             "SGLANG_DISABLE_GFX115_KERNELS",
+            "SGLANG_DISABLE_GFX1250_FP8_GEMM",
             "SGLANG_DISABLE_KDA_PREFILL_GRAPH_EXTEND",
             "SGLANG_DISABLE_SILU_FP4_QUANT_FUSION",
             "SGLANG_DISABLE_SM120_HC_BOUNDARY_FUSION",
@@ -2958,6 +2944,7 @@ _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
             "SGLANG_ENABLE_SM103_MHC_MIX",
             "SGLANG_ENABLE_WAITING_PREFIX_REFRESH",
             "SGLANG_FUSED_ROPE_KV_TILED",
+            "SGLANG_HIP_DSPARK_DRAFT_RAW_METADATA",
             "SGLANG_HIP_FOLD_ENCODER_SWA_REPLAY",
             "SGLANG_HIP_REQUEST_WINDOW_DIRECT",
             "SGLANG_INKLING_RS_MM_PREPROCESS",

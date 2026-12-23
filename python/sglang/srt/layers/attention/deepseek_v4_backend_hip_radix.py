@@ -140,7 +140,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_DSPARK_DRAFT_RAW_METADATA = envs.SGLANG_HIP_DSPARK_DRAFT_RAW_METADATA.get()
+_IS_HIP_BUILD = torch.version.hip is not None
 
 SWA_WINDOW = 128
 DEFAULT_INDEX_TOPK = 512
@@ -2061,7 +2061,7 @@ class DeepseekV4HipRadixBackend(
                 mode="constant",
                 value=0,
             )
-            if _DSPARK_DRAFT_RAW_METADATA:
+            if _IS_HIP_BUILD:
                 temp_metadata = DSV4RawDSparkDraftMetadata(
                     req_pool_indices=req_pool_indices,
                     seq_lens=seq_lens,
