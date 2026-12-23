@@ -466,6 +466,7 @@ def _build_action_model_sampling_params(
         "enable_prefix_cache": _runtime_bool(prefix_cache, True),
         "enable_cuda_graph": _runtime_bool(cuda_graph, True),
         "deadline_ms": runtime.get("deadline_ms"),
+        "buffer_remaining_ms": runtime.get("buffer_remaining_ms"),
     }
     # Optional per-request overrides; absent keys keep the model defaults.
     for name in (
@@ -494,12 +495,23 @@ def _build_action_model_sampling_params(
 
 
 def _check_deadline_supported(payload: dict[str, Any], server_args: ServerArgs) -> None:
-    if (payload.get("runtime") or {}).get("deadline_ms") is None:
+    runtime = payload.get("runtime") or {}
+    fleet_policy = getattr(server_args, "action_fleet_scheduling_policy", "fifo")
+    if runtime.get("buffer_remaining_ms") is not None and fleet_policy == "fifo":
+        raise ValueError(
+            "runtime.buffer_remaining_ms requires --action-fleet-scheduling-policy "
+            "set to 'edf' or 'buffer_aware'"
+        )
+    if runtime.get("deadline_ms") is None:
         return
     config = server_args.pipeline_config
-    if not (isinstance(config, Pi05PipelineConfig) and config.enable_segmented_actions):
+    segmented_pi05 = (
+        isinstance(config, Pi05PipelineConfig) and config.enable_segmented_actions
+    )
+    if not segmented_pi05 and fleet_policy == "fifo":
         raise ValueError(
-            "runtime.deadline_ms requires a Pi0.5 server with segmented actions enabled"
+            "runtime.deadline_ms requires a Pi0.5 server with segmented actions enabled "
+            "or --action-fleet-scheduling-policy set to 'edf' or 'buffer_aware'"
         )
 
 

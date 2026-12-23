@@ -38,8 +38,13 @@ class ActionSamplingParams:
     seed: int | list[int] = field(default=42, metadata={"batch_sig_exclude": True})
     generator_device: str | None = None
     num_inference_steps: int = 10
-    # Latency budget from scheduler arrival; used by segmented action scheduling.
+    # Latency budget from scheduler arrival; used by segmented action and fleet scheduling.
     deadline_ms: float | None = field(
+        default=None, metadata={"batch_sig_exclude": True}
+    )
+    # Remaining buffered action duration on the robot at request arrival; used by
+    # buffer-aware fleet scheduling.
+    buffer_remaining_ms: float | None = field(
         default=None, metadata={"batch_sig_exclude": True}
     )
 
@@ -134,6 +139,17 @@ class ActionSamplingParams:
         ):
             raise ValueError(
                 f"deadline_ms must be a positive number, got {self.deadline_ms!r}"
+            )
+
+        if self.buffer_remaining_ms is not None and (
+            isinstance(self.buffer_remaining_ms, bool)
+            or not isinstance(self.buffer_remaining_ms, (int, float))
+            or not math.isfinite(self.buffer_remaining_ms)
+            or self.buffer_remaining_ms <= 0
+        ):
+            raise ValueError(
+                "buffer_remaining_ms must be a positive number, "
+                f"got {self.buffer_remaining_ms!r}"
             )
 
         if self.generator_device not in (None, "cuda", "musa", "cpu"):
