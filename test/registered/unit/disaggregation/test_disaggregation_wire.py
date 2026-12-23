@@ -5564,6 +5564,9 @@ class TestTcpDroppedAuxRow(CustomTestCase):
             aux_item_lens=[8, 8],
             transfer_backend=transfer_backend,
         )
+        receiver = receiver_type(manager, "prefill:8998", 0)
+        other = receiver_type(manager, "prefill:8998", 13)
+        marker_receiver = receiver_type(manager, "prefill:8998", 15)
         manager.request_status = {
             0: KVPoll.Success,
             11: KVPoll.Success,
@@ -5571,9 +5574,6 @@ class TestTcpDroppedAuxRow(CustomTestCase):
             15: KVPoll.Success,
             17: KVPoll.Success,
         }
-        receiver = receiver_type(manager, "prefill:8998", 0)
-        other = receiver_type(manager, "prefill:8998", 13)
-        marker_receiver = receiver_type(manager, "prefill:8998", 15)
         # Cache Success before the dropped TCP rows arrive.
         self.assertEqual(receiver.poll(), KVPoll.Success)
         self.assertEqual(marker_receiver.poll(), KVPoll.Success)
