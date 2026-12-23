@@ -2,7 +2,7 @@
 
 import sys
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -222,6 +222,18 @@ def test_patch_sys_modules_restores_blocked_module():
         assert sys.modules[name] is None
     finally:
         sys.modules.pop(name, None)
+
+
+def test_fp8_kv_manager_preserves_existing_kernel_binding():
+    package = "sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload"
+    with fp8_kv_manager():
+        module = sys.modules[f"{package}.fp8_kv_manager"]
+
+    outer = Mock()
+    with patch.object(module, "unidex_copy_inplace", outer):
+        with fp8_kv_manager():
+            assert module.unidex_copy_inplace is not outer
+        assert module.unidex_copy_inplace is outer
 
 
 if __name__ == "__main__":

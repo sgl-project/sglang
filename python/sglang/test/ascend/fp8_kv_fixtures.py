@@ -108,14 +108,21 @@ def fp8_kv_manager(*, page_size=4, resident_rows=4, query_heads=1):
     )
     with patch_sys_modules(kernels):
         package = "sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload"
-        fp8 = import_module(f"{package}.fp8_kv_manager")
-        fused_manager = import_module(f"{package}.fused_manager")
-        # Both modules bind unidex_copy_inplace at import time. Park them on the
-        # real kernel (or a raising placeholder) so the cached module never keeps
-        # a mock after exit, then bind this call's stub for the fixture lifetime.
+        fp8_name = f"{package}.fp8_kv_manager"
+        fused_manager_name = f"{package}.fused_manager"
+        fp8_was_loaded = fp8_name in sys.modules
+        fused_manager_was_loaded = fused_manager_name in sys.modules
+        fp8 = import_module(fp8_name)
+        fused_manager = import_module(fused_manager_name)
+        # Both modules bind unidex_copy_inplace at import time. For modules first
+        # imported here, park the attribute on the real kernel (or a raising
+        # placeholder) so the cached module never keeps a mock after exit; modules
+        # that were already cached keep their binding for patch.object to restore.
         fallback = real_unidex_copy_inplace or _unavailable_unidex_copy_inplace
-        fp8.unidex_copy_inplace = fallback
-        fused_manager.unidex_copy_inplace = fallback
+        if not fp8_was_loaded:
+            fp8.unidex_copy_inplace = fallback
+        if not fused_manager_was_loaded:
+            fused_manager.unidex_copy_inplace = fallback
         unidex_copy_inplace = kernels[
             "sgl_kernel_npu.sparsity_driven_kv_offload"
         ].unidex_copy_inplace
