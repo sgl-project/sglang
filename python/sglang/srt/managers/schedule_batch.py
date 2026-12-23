@@ -204,12 +204,13 @@ def retract_all(
         if not request_retirer.retract(
             req, evict_for_req_count=len(reqs) - idx, offload_kv=False
         ):
-            req.request_finish(
-                FINISH_ABORT(
-                    unresumable_abort_message(is_bidir=req.bidir_prefix_len >= 0),
-                    status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+            if not isinstance(req.to_finish, FINISH_ABORT):
+                req.request_finish(
+                    FINISH_ABORT(
+                        unresumable_abort_message(is_bidir=req.bidir_prefix_len >= 0),
+                        status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+                    )
                 )
-            )
             reqs_to_abort.append(req)
     return reqs_to_abort
 
@@ -238,6 +239,8 @@ def retract_victim(
         req, evict_for_req_count=evict_for_req_count, offload_kv=True
     ):
         return True
+    if isinstance(req.to_finish, FINISH_ABORT):
+        return False
     # No backup or rebuild exists and the device KV is already freed.
     if get_disagg().disaggregation_mode != "decode":
         message = unresumable_abort_message()
@@ -1203,9 +1206,10 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.prefix_lens = self.prefix_lens + running_prefix_lens
         self.extend_lens = self.extend_lens + [1] * running_bs
         self.extend_num_tokens = self.extend_num_tokens + running_bs
-        # TODO (lianmin): Revisit this. It should be seq_len - 1
+        # A decode row's input token is the previous output token, whose logprob was
+        # returned with it: start its logprobs at its extend length (none).
         self.extend_logprob_start_lens = (
-            self.extend_logprob_start_lens + [0] * running_bs
+            self.extend_logprob_start_lens + [1] * running_bs
         )
         self.is_prefill_only = False
 
