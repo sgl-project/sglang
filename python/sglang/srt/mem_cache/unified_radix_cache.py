@@ -678,7 +678,15 @@ class UnifiedRadixCache(BasePrefixCache):
             and not self.is_mamba_enabled
             and len(self.window_slots()) == 1
         )
-        if self.host_memory_mode == "buffer_only":
+        if self.host_memory_mode == "hybrid" and set(self.tree_components) != {
+            ComponentType.FULL
+        }:
+            raise ValueError(
+                "Hybrid host caching currently supports FULL KV with ALL_PAGES "
+                "sidecars (including DSA); window and recurrent-state pools "
+                "require cache or buffer_only."
+            )
+        if self.host_memory_mode in ("buffer_only", "hybrid"):
             supported = {ComponentType.FULL, ComponentType.MAMBA, *self.window_slots()}
             if not set(self.tree_components) <= supported:
                 raise ValueError(
@@ -729,13 +737,18 @@ class UnifiedRadixCache(BasePrefixCache):
         )
         self._init_storage_kv_events()
         # Tag HiCache enablement on the TreeCore.
+        if self.host_memory_mode == "hybrid" and any(
+            spec.hit_policy != PoolHitPolicy.ALL_PAGES
+            for spec in self.sidecar_pool_specs
+        ):
+            raise ValueError("Hybrid host caching requires ALL_PAGES sidecar pools")
         if self.cache_controller is not None:
             self.tree_core.set_hicache_enabled()
             if self.supports_swa():
                 swa = self.component_of(TREE_WINDOW)
                 self.tree_core.has_swa_host_pool = swa._swa_kv_pool_host is not None
 
-        if self.host_memory_mode == "buffer_only":
+        if self.host_memory_mode in ("buffer_only", "hybrid"):
             self.tree_core.set_host_memory_buffer_only()
             swa = self.component_of(TREE_WINDOW)
             further_windows = tuple(
@@ -824,6 +837,11 @@ class UnifiedRadixCache(BasePrefixCache):
     def register_sidecar_pool(
         self, spec: SidecarPoolSpec, entry: Optional[PoolEntry] = None
     ) -> None:
+        if (
+            self.host_memory_mode == "hybrid"
+            and spec.hit_policy != PoolHitPolicy.ALL_PAGES
+        ):
+            raise ValueError("Hybrid host caching requires ALL_PAGES sidecar pools")
         if entry is not None:
             if self.cache_controller is None:
                 raise RuntimeError("HiCache controller is not attached.")
@@ -2308,7 +2326,7 @@ class UnifiedRadixCache(BasePrefixCache):
         self, num_tokens: int, component_type: ComponentType = BASE_COMPONENT_TYPE
     ) -> int:
         """Evict host resources for a specific component to free host pool space."""
-        if self.host_memory_mode == "buffer_only":
+        if self.host_memory_mode in ("buffer_only", "hybrid"):
             # The tree never holds host values in buffer mode, and staging
             # is operation-owned (freed at each ack): nothing is evictable.
             return 0
@@ -3352,7 +3370,7 @@ class UnifiedRadixCache(BasePrefixCache):
         if submission is not None:
             return submission.decision
 
-        buffer_mode = self.host_memory_mode == "buffer_only"
+        buffer_mode = self.host_memory_mode in ("buffer_only", "hybrid")
         if request in self.ongoing_prefetch or (
             self.buffer_pipeline is not None
             and (
@@ -4286,7 +4304,10 @@ class UnifiedRadixCache(BasePrefixCache):
         """Heal each pool's beliefs beyond its rank-agreed boundary (a
         chain-page pool also learns presence up to it); a pool without a
         verdict heals from the folded cut."""
-        if self.host_memory_mode != "buffer_only" or operation.deadline_expired:
+        if (
+            self.host_memory_mode not in ("buffer_only", "hybrid")
+            or operation.deadline_expired
+        ):
             # A cut query's agreed hit may be a MIN over skipped lookups, not a verdict.
             return
         chain = operation.all_hash_values
@@ -4384,7 +4405,7 @@ class UnifiedRadixCache(BasePrefixCache):
         """Occupancy units held by a prefetch: cache mode reserves the
         requested span at enqueue; buffer mode grants at hit-alloc, sized
         to the allocation (0 while still querying / parked)."""
-        if self.host_memory_mode == "buffer_only":
+        if self.host_memory_mode in ("buffer_only", "hybrid"):
             if (
                 operation is not None
                 and operation.buffer_host_occupied_units is not None
@@ -4499,7 +4520,10 @@ class UnifiedRadixCache(BasePrefixCache):
         # Every revoke path runs before the bounce alloc, so buffer mode
         # holds no occupancy here; post-alloc aborts go through
         # _abandon_attempt instead.
-        assert info.host_indices is None or self.host_memory_mode != "buffer_only"
+        assert info.host_indices is None or self.host_memory_mode not in (
+            "buffer_only",
+            "hybrid",
+        )
         self._retire_ongoing_prefetch(
             request, None, [x for xfers in info.comp_xfers.values() for x in xfers]
         )
@@ -4535,7 +4559,7 @@ class UnifiedRadixCache(BasePrefixCache):
                     item = q.get()
                     yield item
 
-        buffer_mode = self.host_memory_mode == "buffer_only"
+        buffer_mode = self.host_memory_mode in ("buffer_only", "hybrid")
 
         def _try_alloc_storage_hit(
             operation, info: Optional[_OngoingPrefetch] = None
@@ -4843,7 +4867,7 @@ class UnifiedRadixCache(BasePrefixCache):
         runs in lockstep, as _sync_hicache_ready_counts reduces the counts:
         every TP rank of each PP stage in buffer_only mode (each stage drains
         its own completions), else PP0's TP verdict propagated along PP."""
-        if self.host_memory_mode == "buffer_only" and self.pp_size > 1:
+        if self.host_memory_mode in ("buffer_only", "hybrid") and self.pp_size > 1:
             self._all_reduce_attn_groups(data, torch.distributed.ReduceOp.MIN)
         else:
             self._all_reduce(data, torch.distributed.ReduceOp.MIN)
@@ -5158,7 +5182,9 @@ class UnifiedRadixCache(BasePrefixCache):
         cc = self.cache_controller
         extra_release_queues = getattr(cc, "extra_host_mem_release_queues", {})
         extra_pool_names = tuple(extra_release_queues) if self.enable_storage else ()
-        if cc is None or (self.pp_rank > 0 and self.host_memory_mode != "buffer_only"):
+        if cc is None or (
+            self.pp_rank > 0 and self.host_memory_mode not in ("buffer_only", "hybrid")
+        ):
             write_acks = 0
             load_acks = 0
             # Zero placeholders shaped like PP0's slots: _pp_sync hands the
@@ -5233,7 +5259,7 @@ class UnifiedRadixCache(BasePrefixCache):
             dtype=torch.int64,
             device="cpu",
         )
-        if self.host_memory_mode == "buffer_only" and self.pp_size > 1:
+        if self.host_memory_mode in ("buffer_only", "hybrid") and self.pp_size > 1:
             self._all_reduce_attn_groups(ready_counts, torch.distributed.ReduceOp.MIN)
         else:
             self._all_reduce(ready_counts, torch.distributed.ReduceOp.MIN)
@@ -5537,7 +5563,7 @@ class UnifiedRadixCache(BasePrefixCache):
         if (
             cap < 0
             or comp._mamba_pool_host is None
-            or self.host_memory_mode == "buffer_only"
+            or self.host_memory_mode in ("buffer_only", "hybrid")
         ):
             return
         self.tree_core.set_mamba_path_cap_counts_host(True)

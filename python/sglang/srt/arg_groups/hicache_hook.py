@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from typing import Any
 
 from sglang.srt.arg_groups.model_override_base import resolving_view, use_mla_backend
@@ -164,15 +165,36 @@ def handle_hicache_ratio_default(server_args: Any):
     """
     resolve_hicache_host_memory_mode(server_args)
     cfg = resolving_view(server_args)
+    hybrid = cfg.hicache_host_memory_mode == "hybrid"
+    if cfg.hicache_cache_ratio is not None and not hybrid:
+        raise ValueError(
+            "--hicache-cache-ratio requires --hicache-host-memory-mode hybrid"
+        )
+    for name, value in (
+        ("hicache-ratio", cfg.hicache_ratio),
+        ("hicache-cache-ratio", cfg.hicache_cache_ratio),
+    ):
+        if value is not None and (not math.isfinite(value) or value <= 0):
+            raise ValueError(f"--{name} must be finite and positive")
+    if hybrid and cfg.hicache_size > 0:
+        raise ValueError(
+            "hybrid uses --hicache-buffer-ratio and --hicache-cache-ratio; --hicache-size is not supported"
+        )
     fraction = cfg.hicache_host_memory_fraction
     if fraction is not None and not 0 < fraction <= 1:
         raise ValueError("--hicache-host-memory-fraction must be in (0, 1].")
     fields = {}
+    if hybrid and cfg.hicache_cache_ratio is None:
+        fields["hicache_cache_ratio"] = 1.0
     if cfg.hicache_ratio is None and cfg.disaggregation_mode != "decode":
         fields["hicache_ratio"] = (
-            1.2 if cfg.hicache_host_memory_mode == "buffer_only" else 2.0
+            1.2 if cfg.hicache_host_memory_mode in ("buffer_only", "hybrid") else 2.0
         )
-    if cfg.hicache_ratio is not None or cfg.hicache_size > 0:
+    if (
+        cfg.hicache_ratio is not None
+        or cfg.hicache_size > 0
+        or cfg.hicache_cache_ratio is not None
+    ):
         fields["hicache_host_memory_fraction"] = None
     if fields:
         declare_resolution(server_args, "_handle_hicache_ratio_default", **fields)
@@ -231,12 +253,12 @@ def resolve_hicache_dcp_compatibility(server_args: Any):
     cfg = resolving_view(server_args)
     if cfg.dcp_size <= 1 or not cfg.enable_hierarchical_cache:
         return
-    if (
-        cfg.hicache_storage_backend is not None
-        and cfg.hicache_host_memory_mode == "buffer_only"
+    if cfg.hicache_storage_backend is not None and cfg.hicache_host_memory_mode in (
+        "buffer_only",
+        "hybrid",
     ):
         raise NotImplementedError(
-            "HiCache L3 with DCP does not support buffer_only host memory."
+            "HiCache L3 with DCP does not support buffer_only or hybrid host memory."
         )
     draft_supported = cfg.speculative_algorithm in (None, "DSPARK", "DFLASH")
     if not draft_supported and not _dsa_mtp_packs_into_dcp_host(server_args):
@@ -455,9 +477,9 @@ def resolve_unified_memory_layout_io(server_args: Any):
 
 def validate_hicache_host_memory_mode(server_args: Any):
     cfg = resolving_view(server_args)
-    if cfg.hicache_host_memory_mode not in ("cache", "buffer_only"):
+    if cfg.hicache_host_memory_mode not in ("cache", "buffer_only", "hybrid"):
         raise ValueError(
-            "hicache_host_memory_mode must be 'cache' or 'buffer_only', "
+            "hicache_host_memory_mode must be 'cache', 'buffer_only' or 'hybrid', "
             f"got {cfg.hicache_host_memory_mode!r}"
         )
 
@@ -478,11 +500,19 @@ def validate_hicache_host_memory_mode(server_args: Any):
     if cfg.hicache_host_memory_mode == "cache":
         return
 
+    if cfg.hicache_host_memory_mode == "hybrid" and cfg.hicache_storage_backend not in (
+        "mooncake",
+        "file",
+        None,
+    ):
+        raise ValueError(
+            "Hybrid host caching currently supports mooncake and file storage"
+        )
+
     if cfg.hicache_storage_backend is None:
         raise ValueError(
-            "--hicache-host-memory-mode buffer_only requires a storage backend "
-            "(--hicache-storage-backend): host memory is only a staging buffer "
-            "and all cached data lives in storage."
+            f"--hicache-host-memory-mode {cfg.hicache_host_memory_mode} requires "
+            "a storage backend (--hicache-storage-backend)."
         )
     if cfg.hicache_write_policy == "write_back":
         # buffer_only has no host tier to write back to; pages go to storage.
@@ -492,12 +522,13 @@ def validate_hicache_host_memory_mode(server_args: Any):
             hicache_write_policy="write_through",
         )
         logger.info(
-            "--hicache-host-memory-mode buffer_only resolves "
-            "--hicache-write-policy write_back to write_through"
+            "--hicache-host-memory-mode %s resolves "
+            "--hicache-write-policy write_back to write_through",
+            cfg.hicache_host_memory_mode,
         )
     if cfg.disaggregation_mode == "decode":
         raise ValueError(
-            "--hicache-host-memory-mode buffer_only is not supported on "
+            f"--hicache-host-memory-mode {cfg.hicache_host_memory_mode} is not supported on "
             "decode instances: the decode-side prefetch and offload paths "
             "bypass the buffer-mode pipeline, fetching without its prefix "
             "context and never consuming its staged holds. Prefill "

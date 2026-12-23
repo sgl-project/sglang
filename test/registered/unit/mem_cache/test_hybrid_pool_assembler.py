@@ -11,7 +11,7 @@ import msgspec
 import torch
 
 from sglang.srt.mem_cache.base_prefix_cache import CacheRequestHandle
-from sglang.srt.mem_cache.device_pool_info import IndexKeyLayout
+from sglang.srt.mem_cache.device_pool_info import IndexKeyBufferInfo, IndexKeyLayout
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
     PoolName,
@@ -30,6 +30,7 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler import (
     _check_device_pools_present,
     _KvStrategy,
     _require_single_row_dsv4_swa_pages,
+    build_full_draft_pools,
     build_host_pool_group,
     build_hybrid_swa_group,
     build_unified_host_stack,
@@ -296,6 +297,11 @@ class TestDeclaredStackStructure(CustomTestCase):
 
     def setUp(self):
         # Structural CPU tests allocate pageable memory, without CUDA registration.
+        from sglang.srt.mem_cache.pool_host import base
+
+        self.enterContext(
+            patch.object(base, "available_host_memory_bytes", return_value=64 * 1024**3)
+        )
         self.enterContext(
             patch.object(
                 hybrid_pool_assembler,
@@ -369,6 +375,90 @@ class TestDeclaredStackStructure(CustomTestCase):
         indexer = stack.host_pool_group.get_pool(PoolName.INDEXER)
         self.assertFalse(indexer._is_dummy)
         self.assertIsNotNone(indexer.index_k_with_scale_buffer)
+
+    def test_hybrid_packed_and_late_draft_share_page_lifetimes(self):
+        """All native sidecars must follow KV leases, including late draft attach.
+
+        Missing a builder's wrapper/follow wiring either loses the retained
+        bytes on reuse or leaks operation pages after the anchor is freed.
+        """
+        from sglang.srt.mem_cache.pool_host.hybrid import HybridHostPool
+        from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
+        from sglang.srt.runtime_context import get_context
+
+        with (
+            get_context().override_server_args(
+                hicache_host_memory_mode="hybrid",
+                hicache_ratio=0.5,
+                hicache_cache_ratio=1.0,
+                hicache_mem_layout="page_first",
+                hicache_size=0,
+            ),
+            patch.object(
+                hybrid_pool_assembler,
+                "MLATokenToKVPoolHost",
+                partial(MLATokenToKVPoolHost, pin_memory=False),
+            ),
+            patch.object(
+                hybrid_pool_assembler, "_get_allocator_type", return_value="default"
+            ),
+        ):
+            for packed in (True, False):
+                with self.subTest(packed=packed):
+                    target = _dsa_pool_stub(layer_num=2, size=128)
+                    draft = _dsa_pool_stub(layer_num=1, size=128)
+                    config = prepare_host_pool_config(
+                        root=target,
+                        full_layer_mapping={0: 0, 1: 1},
+                        transfer_layer_id_max=2,
+                        transfer_page_size=64,
+                        packed_draft_device_pools=(draft,) if packed else (),
+                    )
+                    group = build_host_pool_group(config=config)
+                    self.addCleanup(group.destroy)
+                    ids = group.alloc(64)
+                    if not packed:
+                        _, entries = build_full_draft_pools(
+                            draft_kv_pool=draft,
+                            tree_cache=SimpleNamespace(
+                                cache_controller=SimpleNamespace(
+                                    mem_pool_host=group,
+                                    page_size=64,
+                                    transfer_layer_id_max=2,
+                                )
+                            ),
+                        )
+                        for entry in entries:
+                            group.add_entry(entry)
+                    saved = []
+                    for value, entry in enumerate(group.entries, start=1):
+                        host = entry.host_pool
+                        self.assertIsInstance(host, HybridHostPool)
+                        data = host.get_dummy_flat_data_page().fill_(value)
+                        host.set_from_flat_data_page(ids[0], data)
+                        host.resident_cache.insert_from("a", host, int(ids[0]))
+                        saved.append((host.physical_indices(ids), data))
+                    group.free(ids)
+                    restored = group.alloc(64)
+                    for entry, (physical, data) in zip(group.entries, saved):
+                        host = entry.host_pool
+                        self.assertTrue(
+                            host.resident_cache.copy_into("a", host, int(restored[0]))
+                        )
+                        torch.testing.assert_close(
+                            host.physical_indices(restored), physical
+                        )
+                        torch.testing.assert_close(
+                            host.get_data_page(restored[0]), data
+                        )
+                    group.free(restored)
+                    for entry in group.entries:
+                        host = entry.host_pool
+                        host.resident_cache.clear()
+                        self.assertEqual(host.available_size(), host.size)
+                        self.assertEqual(
+                            len(host.free_physical), host.backing_pool.page_num
+                        )
 
 
 class TestPackedDraftPairing(CustomTestCase):
@@ -508,6 +598,60 @@ class TestKeyRowSidecarHosts(CustomTestCase):
             )
             qsa.assert_called_once()
 
+    def test_hybrid_key_rows_survive_staging_page_reuse(self):
+        """Both SDSA and QSA must retain index keys when KV reuses a staging ID."""
+        from sglang.srt.mem_cache.pool_host.hybrid import HybridHostPool
+
+        for ratio in (1, 4):
+            with self.subTest(compress_ratio=ratio):
+                root = HybridHostPool(
+                    SimpleNamespace(
+                        page_size=64,
+                        page_num=2,
+                        logical_size=128,
+                        size_per_token=8,
+                        layout="page_first",
+                        device="cpu",
+                        pin_memory=False,
+                    ),
+                    buffer_tokens=64,
+                )
+                config = self._config(ratio)
+                config.buffer_info = IndexKeyBufferInfo(
+                    key_layout=IndexKeyLayout.KEY_ROWS,
+                    compress_ratio=ratio,
+                    page_size=64,
+                    buffers=(torch.zeros(64, 1, 8, dtype=torch.uint8),),
+                )
+                with (
+                    patch.object(
+                        hybrid_pool_assembler,
+                        "_get_allocator_type",
+                        return_value="default",
+                    ),
+                    patch(
+                        "sglang.srt.mem_cache.pool_host.base.available_host_memory_bytes",
+                        return_value=64 * 1024**3,
+                    ),
+                ):
+                    host = hybrid_pool_assembler._build_sidecar_host_pool(
+                        config=config, root=None, root_host_pool=root
+                    )
+                self.addCleanup(host.destroy)
+                first = root.alloc(64)
+                saved = host.get_dummy_flat_data_page().fill_(7)
+                host.set_from_flat_data_page(first[0], saved)
+                host.resident_cache.insert_from("a", host, int(first[0]))
+                root.free(first)
+                second = root.alloc(64)
+                host.set_from_flat_data_page(second[0], torch.zeros_like(saved))
+                self.assertTrue(
+                    host.resident_cache.copy_into("a", host, int(second[0]))
+                )
+                torch.testing.assert_close(host.get_data_page(second[0]), saved)
+                root.free(second)
+                host.resident_cache.clear()
+
     def test_qsa_host_rejects_uncompressed_rows(self):
         with self.assertRaisesRegex(ValueError, "QSA indexer host"):
             hybrid_pool_assembler._build_qsa_indexer_host_pool(
@@ -591,6 +735,7 @@ class TestKvHostPoolRow(CustomTestCase):
                     hicache_size=0,
                     hicache_io_backend="kernel",
                     hicache_mem_layout="page_first",
+                    hicache_host_memory_mode="cache",
                 ),
             ),
             patch.object(
@@ -1178,6 +1323,7 @@ class TestMtpMhaPhysicalConstruction(CustomTestCase):
                                 hicache_size=0,
                                 hicache_io_backend="kernel",
                                 hicache_mem_layout=layout,
+                                hicache_host_memory_mode="cache",
                             ),
                         ),
                         patch.object(

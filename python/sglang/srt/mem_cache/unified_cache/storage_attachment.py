@@ -72,9 +72,9 @@ class StorageAttachment:
         )
         if invalid is not None:
             return False, invalid
-        if (
-            hicache_write_policy == "write_back"
-            and cache.host_memory_mode == "buffer_only"
+        if hicache_write_policy == "write_back" and cache.host_memory_mode in (
+            "buffer_only",
+            "hybrid",
         ):
             # Startup resolves write_back to write_through in buffer_only mode:
             # there is no host tier to write back to, so an eviction would only
@@ -82,7 +82,7 @@ class StorageAttachment:
             return (
                 False,
                 "hicache_write_policy write_back is not supported with "
-                "--hicache-host-memory-mode buffer_only: host memory is only a "
+                "--hicache-host-memory-mode buffer_only/hybrid: writes use a "
                 "staging buffer. Use write_through.",
             )
 
@@ -100,7 +100,7 @@ class StorageAttachment:
         # policy, including on the same-backend update and re-attach paths.
         if (
             cache.is_write_back
-            and cache.host_memory_mode != "buffer_only"
+            and cache.host_memory_mode not in ("buffer_only", "hybrid")
             and hicache_write_policy in ("write_through", "write_through_selective")
             and not cache.tree_core.is_write_through_compatible()
         ):
@@ -154,7 +154,7 @@ class StorageAttachment:
             cache.is_write_back,
         )
         try:
-            if cache.host_memory_mode == "buffer_only":
+            if cache.host_memory_mode in ("buffer_only", "hybrid"):
                 validate_buffer_only_stack(
                     sidecar_pool_specs=cache.sidecar_pool_specs,
                     host_pool_group=cache.host_pool_group,
