@@ -876,7 +876,7 @@ def test_takes_ua_only_at_tested_geometry(monkeypatch, change, takes, hybrid):
     bf16 KV cache, a window of at most 1023 keys behind the query, which a config
     sliding_window_size of 1024 gives, 128-token pages on global layers), and when its kernel
     imports; also through a hybrid backend's full-attention backend."""
-    from types import SimpleNamespace
+    from types import MethodType, SimpleNamespace
 
     from sglang.srt.layers.attention import triton_backend_hip
     from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
@@ -903,8 +903,9 @@ def test_takes_ua_only_at_tested_geometry(monkeypatch, change, takes, hybrid):
                                       "custom_mask", "block_boundaries", "dllm_attention")}
     )  # fmt: skip
     if hybrid:
-        wrapper = object.__new__(HybridLinearAttnBackend)
-        wrapper.full_attn_backend = backend
+        # the hybrid backend's own resolve, which hands takes_ua its full-attention side
+        wrapper = SimpleNamespace(full_attn_backend=backend)
+        wrapper.resolve = MethodType(HybridLinearAttnBackend.resolve, wrapper)
         backend = wrapper
     monkeypatch.setattr(inkling2_attn_hip, "get_attn_backend", lambda: backend)
     sliding_window_size = values.pop("sliding_window_size")
