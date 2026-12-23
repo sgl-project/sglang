@@ -36,6 +36,9 @@ from sglang.srt.eplb.expert_distribution import (
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.layers import layernorm_sp
 from sglang.srt.layers.attention import vision_utils
+from sglang.srt.layers.attention.dsa.utils import (
+    maybe_prefetch_next_full_attention_kv,
+)
 from sglang.srt.layers.attention.vision import VisionAttention
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
 from sglang.srt.layers.conv import Conv2dLayer
@@ -1044,6 +1047,9 @@ class Glm5NextDecoderLayer(nn.Module):
         self.layer_id = layer_id
         self.is_nextn = is_nextn
         self.is_linear_attn = config.is_kda_layer(layer_id)
+        # DSA layer-split KV prefetch: global id of the next local
+        # full-attention layer, wired by the model after make_pp_layers.
+        self.next_full_attention_layer_id: Optional[int] = None
 
         if self.is_linear_attn:
             self.self_attn = Glm5NextLinearAttention(
@@ -1405,6 +1411,17 @@ class Glm5NextDecoderLayer(nn.Module):
         return (hidden_states, topk_indices)
 
     def _run_attn(self, **kwargs):
+        forward_batch = kwargs.get("forward_batch")
+        # Layer-split prefetch: linear-attention layers kick the next
+        # full-attention layer's owner-broadcast before their own attention, so
+        # the HCCL transfer overlaps this layer and the following ones.
+        # Full-attention layers must NOT kick: the broadcast would overwrite the
+        # single remote scratch they are about to read (the next linear layer
+        # picks their target up, always 1-3 layers ahead).
+        if forward_batch is not None and getattr(self, "is_linear_attn", False):
+            maybe_prefetch_next_full_attention_kv(
+                forward_batch, self.next_full_attention_layer_id
+            )
         output = self.self_attn(**kwargs)
         if isinstance(output, tuple):
             return output
@@ -1504,6 +1521,21 @@ class Glm5NextModel(nn.Module):
                 config, idx, cp_moe_fp8_transport=cp_moe_fp8_transport
             ),
         )
+        # Layer split: each KDA layer kicks the next full-attention layer's
+        # owner-broadcast; the full-attention layers themselves must not (it would
+        # overwrite the scratch they are about to read). Each full layer's
+        # preceding KDA run shares the same target (idempotent via the pending check).
+        local_full_layers = [
+            i
+            for i in config.full_attention_layer_ids
+            if self.start_layer <= i < self.end_layer
+        ]
+        for f_idx, full_layer_id in enumerate(local_full_layers):
+            kick_start = (
+                local_full_layers[f_idx - 1] + 1 if f_idx > 0 else self.start_layer
+            )
+            for i in range(kick_start, full_layer_id):
+                self.layers[i].next_full_attention_layer_id = full_layer_id
         if self.pp_group.is_last_rank:
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         else:
