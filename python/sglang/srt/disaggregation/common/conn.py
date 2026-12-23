@@ -2424,6 +2424,11 @@ class CommonKVManager(BaseKVManager):
         its prefill ranks left since. Drop them; their rooms bind again at the next poll."""
         generation = _prefill_generation_of(headers)
         info = self.prefill_info_table.get(bootstrap_addr)
+        # Not an ordered comparison: a server that restarts counts from 0 again. The
+        # price: a late GET /route reply of the old generation, read after the heartbeat
+        # that saw the new one, sets it back, and rows of ranks that left are cached
+        # again until the next heartbeat drops them; their rooms are bound again at the
+        # poll after it.
         if generation is None or info is None or generation == info.generation:
             return
         with self.connection_lock:
