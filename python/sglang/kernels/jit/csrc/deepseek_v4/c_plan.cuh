@@ -291,6 +291,16 @@ __global__ void plan_compress_prefill_kernel_1(const Prefill1Params params) {
 __global__ void plan_compress_decode_kernel(const DecodeParams params) {
   const auto idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (idx >= params.batch_size) return;
+  const auto seq_len = static_cast<int32_t>(params.seq_ptr[idx]);
+  if (seq_len <= 0) {
+    params.plan_d[idx] = {
+        .seq_len = 0,
+        .write_loc = -1,
+        .read_page_0 = -1,
+        .read_page_1 = -1,
+    };
+    return;
+  }
   const auto rid = params.rid_ptr[idx];
   const auto mapping = params.r2t_ptr + rid * params.stride_r2t;
   const auto compute_loc = [&](int32_t swa_loc) {
@@ -301,7 +311,6 @@ __global__ void plan_compress_decode_kernel(const DecodeParams params) {
   const auto compute_req_ring_loc = [&](int64_t rid, int32_t position) {
     return static_cast<int32_t>(rid * params.ring_size + position % params.ring_size);
   };
-  const auto seq_len = static_cast<int32_t>(params.seq_ptr[idx]);
   const auto position_1 = static_cast<int32_t>(seq_len - 1);
   const auto position_0 = max(position_1 - params.compress_ratio, 0);
   int32_t write_loc;

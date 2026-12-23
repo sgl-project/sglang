@@ -304,6 +304,7 @@ C128_KERNEL void flash_c128_decode(const __grid_constant__ Compress128DecodePara
   const auto kv_dst = kv_buffer + plan.write_loc * Trait::kElementSize;
 
   PDLWaitPrimary<kUsePDL>();
+  if (plan.seq_len == 0 || plan.write_loc < 0) return;
   // the write warp must match the load warp in the following `c128_forward`
   if (warp_id == Trait::kNumWarps - 1) {
     c128_write_decode<Trait, BufferFloat, InputFloat>(kv_dst, kv_src);
