@@ -533,6 +533,15 @@ class HiCacheController:
         self.ack_write_queue: List[HiCacheAck] = []
 
         self.l2_transfer_engine = L2TransferEngine(io_backend)
+        self._restore_probe = None
+        if (
+            os.getenv("SGLANG_M31_RESTORE_TIMING") == "1"
+            and device_module is torch.cuda
+            and get_parallel().attn_tp_rank == 0
+        ):
+            from sglang.srt.mem_cache.restore_probe import RestoreProbe
+
+            self._restore_probe = RestoreProbe(device_module)
 
         # If a storage backend is provided at startup, treat it as an implicit attach,
         # so init/runtime share the same lifecycle semantics and code paths.
@@ -1403,6 +1412,13 @@ class HiCacheController:
         producer_event = self.layer_done_counter.events[producer_id]
         producer_event.start_event.record()
 
+        probe = getattr(self, "_restore_probe", None)
+        sample = None
+        if probe is not None and not self.l2_transfer_engine._h2d_on_current_stream:
+            sample = probe.begin(
+                self.l2_transfer_engine.host_to_device_stream, len(op.device_indices)
+            )
+        fence = "none"
         if self.load_fence_stream is not None and (
             not _M31_V17_FREE_PAGE_NO_FENCE or needs_fence
         ):
@@ -1412,6 +1428,7 @@ class HiCacheController:
             self.l2_transfer_engine.host_to_device_stream.wait_stream(
                 self.load_fence_stream
             )
+            fence = "forward"
         elif (
             _M31_V17_FREE_PAGE_NO_FENCE
             and self._last_write_finish_event is not None
@@ -1421,16 +1438,23 @@ class HiCacheController:
             self.l2_transfer_engine.host_to_device_stream.wait_event(
                 self._last_write_finish_event
             )
+            fence = "write"
 
+        on_layer_done = producer_event.complete
+        if sample is not None:
+            sample.mark_wait(fence)
+            on_layer_done = sample.wrap(on_layer_done)
         transfers = self._l2_load_transfers(
             host_indices, device_indices, pool_transfers
         )
         completion = self.l2_transfer_engine.submit_host_to_device(
             transfers,
             start_event=producer_event.start_event,
-            on_layer_done=producer_event.complete,
+            on_layer_done=on_layer_done,
             transfer_layer_id_max=self.transfer_layer_id_max,
         )
+        if sample is not None:
+            probe.finish(sample, completion)
 
         if self.kv_storage is not None:
             self.kv_storage.record_host_transfer(
