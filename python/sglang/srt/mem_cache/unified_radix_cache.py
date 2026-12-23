@@ -396,6 +396,19 @@ class UnifiedRadixCache(BasePrefixCache):
         self.enable_mamba_extra_buffer = (
             params.enable_mamba_extra_buffer if self.is_mamba_enabled else False
         )
+        self.kpool_checkpoint_alignment = 1
+        if (
+            self.enable_mamba_extra_buffer
+            and self.token_to_kv_pool_allocator is not None
+        ):
+            pool = self.token_to_kv_pool_allocator.get_kvcache()
+            pool = getattr(pool, "full_kv_pool", pool)
+            alignment = getattr(pool, "kpool_checkpoint_alignment", 1)
+            if params.page_size % alignment or self.logical_page_size % alignment:
+                raise ValueError(
+                    "Recurrent checkpoints require complete compressed index pages"
+                )
+            self.kpool_checkpoint_alignment = alignment
         self.decoder_swa_bounded_replay = params.decoder_swa_bounded_replay
         # The TreeCore owns the tree member-var state (structure, LRUs, sizes,
         # evictable leaves) and drives the components' tree-level hooks.

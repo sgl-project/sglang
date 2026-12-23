@@ -1067,6 +1067,12 @@ class ModelRunner:
         if get_exec().deterministic.enable_deterministic_inference:
             from sglang.srt.batch_invariant_ops import enable_batch_invariant_mode
 
+            if _is_npu:
+                from sglang.srt.hardware_backend.npu import get_torch_npu
+                from sglang.srt.hardware_backend.npu.glm5_next import use_glm5_next_bi
+
+                if use_glm5_next_bi():
+                    get_torch_npu().npu.set_deterministic_level(3)
             enable_batch_invariant_mode()
 
     def get_pp_proxy_dspark_hidden_size(self) -> int:

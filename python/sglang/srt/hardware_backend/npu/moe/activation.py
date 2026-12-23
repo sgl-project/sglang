@@ -7,6 +7,7 @@ import torch.nn.functional as F
 from sglang.srt.distributed.communication_op import (
     tensor_model_parallel_all_gather,
 )
+from sglang.srt.hardware_backend.npu.glm5_next import clipped_swiglu, use_glm5_next_bi
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils.device import is_npu
 
@@ -39,6 +40,12 @@ class NPUSwigluWithLimit(BaseActivation):
         self.limit = float(limit)
 
     def _apply_activation(self, hidden_states: torch.Tensor):
+        if (
+            hidden_states.dtype == torch.bfloat16
+            and hidden_states.device.type == "npu"
+            and use_glm5_next_bi()
+        ):
+            return clipped_swiglu(hidden_states, self.limit), None
         return (
             torch.ops.npu.npu_clipped_swiglu(
                 hidden_states,

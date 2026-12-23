@@ -126,8 +126,15 @@ register_op(
     spec.CUDA_ONLY,
     module="sconv_tracking",
 )
-for _fn in ("kda_track_conv_window", "kda_track_ssm_state"):
-    register_op(
-        f"mamba.{_fn}", KernelBackend.TRITON, spec.CUDA_ONLY, module="kda_prefill_track"
-    )
-del _fn
+register_op(
+    "mamba.kda_track_conv_window",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY | {spec.CapabilityRequirement.NPU},
+    module="kda_prefill_track",
+)
+register_op(
+    "mamba.kda_track_ssm_state",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY,
+    module="kda_prefill_track",
+)

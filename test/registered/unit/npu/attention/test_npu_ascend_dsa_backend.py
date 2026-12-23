@@ -649,6 +649,24 @@ class TestInitializeDsaMetadata(CustomTestCase):
             )
         self.assertTrue(build.call_args.kwargs["is_v2"])
 
+    def test_decode_with_single_token_ring_replays_current_positions(self):
+        backend = _make_backend(kpool=4, page_size=4)
+        backend.token_to_kv_pool.kpool_checkpoint_alignment = 256
+        backend.forward_metadata = AscendDSAForwardMetadata(page_size=4)
+        batch = _make_forward_batch(ForwardMode.DECODE)
+        with (
+            patch.object(dsa_mod, "init_kpool_write_plan_capture") as init,
+            patch.object(dsa_mod, "update_kpool_write_plan") as update,
+        ):
+            backend._initialize_dsa_metadata(batch)
+            self.assertEqual(init.call_args.kwargs["num_draft_tokens"], 1)
+            self.assertEqual(update.call_args.kwargs["write_start"].tolist(), [3, 4])
+            batch.seq_lens = torch.tensor([3, 0], dtype=torch.int32)
+            backend._replay_dsa_metadata(batch)
+        self.assertEqual(update.call_count, 2)
+        self.assertEqual(update.call_args.kwargs["num_draft_tokens"], 1)
+        self.assertEqual(update.call_args.kwargs["write_start"].tolist(), [2, 0])
+
     def test_decode_with_kpool_skips_write_plans(self):
         backend = _make_backend(kpool=4, page_size=4)
         backend.forward_metadata = AscendDSAForwardMetadata(page_size=4)

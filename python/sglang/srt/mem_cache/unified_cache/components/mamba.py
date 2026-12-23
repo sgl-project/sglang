@@ -1089,6 +1089,8 @@ class MambaComponent(TreeComponent):
                 if checkpoint is None:
                     return 0
                 cache_len, keep_idx = checkpoint
+                if cache_len % getattr(self.cache, "kpool_checkpoint_alignment", 1):
+                    return 0
                 if not self._mamba_host_only_checkpoint():
                     insert_params.mamba_keep_idx = keep_idx
                 active_value = (
@@ -1105,7 +1107,9 @@ class MambaComponent(TreeComponent):
                 insert_params.mamba_value = active_value
             return cache_len
         else:
-            if cache_len is None:
+            if cache_len is None or cache_len % getattr(
+                self.cache, "kpool_checkpoint_alignment", 1
+            ):
                 return 0
             if req.bidir_prefix_len >= 0 and cache_len > token_ids_len:
                 insert_params.mamba_checkpoint_deferred = True

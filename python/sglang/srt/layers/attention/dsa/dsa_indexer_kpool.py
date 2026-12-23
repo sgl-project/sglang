@@ -9,6 +9,11 @@ import torch.nn.functional as F
 from einops import rearrange
 from transformers import PretrainedConfig
 
+from sglang.srt.hardware_backend.npu.glm5_next import (
+    project_head_weights,
+    project_rows,
+    use_glm5_next_bi,
+)
 from sglang.srt.layers.attention.dsa.dsa_indexer import (
     DUAL_STREAM_TOKEN_THRESHOLD,
     rotate_activation,
@@ -2047,10 +2052,23 @@ class IndexerKPool(MultiPlatformOp):
                 device=x.device,
             )
 
-        key, _ = self.wk(x)
-        key = self.k_norm(key)
-        gate_score = F.linear(x, self.index_kpool_compress_gate)
-        query, _ = self.wq_b(q_lora)  # [T,H*D]
+        invariant = x.dtype == torch.bfloat16 and self.skip_rope and use_glm5_next_bi()
+        if invariant:
+            key = project_rows(x, self.wk.weight)
+            key = F.layer_norm(
+                key.float(),
+                (self.head_dim,),
+                self.k_norm.weight.float(),
+                self.k_norm.bias.float(),
+                self.k_norm.variance_epsilon,
+            ).to(key.dtype)
+            gate_score = project_rows(x, self.index_kpool_compress_gate)
+            query = project_rows(q_lora, self.wq_b.weight)
+        else:
+            key, _ = self.wk(x)
+            key = self.k_norm(key)
+            gate_score = F.linear(x, self.index_kpool_compress_gate)
+            query, _ = self.wq_b(q_lora)  # [T,H*D]
         query = rearrange(query, "l (h d) -> l h d", d=self.head_dim)  # [T,H,D]
         if self.rope_head_dim > 0 and not self.skip_rope:  # with RoPE
             q_rope = query[..., : self.rope_head_dim]
@@ -2081,8 +2099,11 @@ class IndexerKPool(MultiPlatformOp):
 
         # --- Read Phase ---
         # Get model weights. Here only apply 1/sqrt(H). PoolKeyIndexer will apply 1/sqrt(D)
-        weights, _ = self.weights_proj(x.float())  # [T,H]
-        weights = (weights * self.n_heads**-0.5).contiguous()  # Keep FP32 here
+        if invariant:
+            weights = project_head_weights(x, self.weights_proj.weight, self.n_heads)
+        else:
+            weights, _ = self.weights_proj(x.float())  # [T,H]
+            weights = (weights * self.n_heads**-0.5).contiguous()  # Keep FP32 here
         return _get_topk_npu(
             layer_id=layer_id,
             query=query,

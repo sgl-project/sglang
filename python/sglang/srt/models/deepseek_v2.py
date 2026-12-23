@@ -70,6 +70,7 @@ from sglang.srt.distributed import divide
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
+from sglang.srt.hardware_backend.npu.glm5_next import clipped_swiglu, use_glm5_next_bi
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.amx_utils import PackWeightMethod
@@ -581,6 +582,8 @@ class DeepseekV2MLP(nn.Module):
         elif self.swiglu_limit is not None:
             if _is_hip:
                 x = _hip_act.silu_and_mul_clamp(self, gate_up)
+            elif _is_npu and gate_up.dtype == torch.bfloat16 and use_glm5_next_bi():
+                x = clipped_swiglu(gate_up, self.swiglu_limit)
             elif _is_npu:
                 x = torch.ops.npu.npu_clipped_swiglu(
                     gate_up,
@@ -688,6 +691,13 @@ class MoEGate(nn.Module):
         if get_exec().deterministic.enable_deterministic_inference:
             if _is_cuda or _is_hip:
                 return torch.mm(hidden_states, self.weight.t(), out_dtype=torch.float32)
+            if (
+                _is_npu
+                and hidden_states.dtype == self.weight.dtype == torch.bfloat16
+                and use_glm5_next_bi()
+            ):
+                # Round at the same point as the BF16 training router.
+                return F.linear(hidden_states, self.weight).float()
             return F.linear(hidden_states.float(), self.weight.float(), None)
 
         if hidden_states.shape[0] <= self.tiny_router_gemm_max_tokens:
@@ -756,6 +766,9 @@ def _scale_routed_and_add_shared(
     if shared is not None:
         if fused_in_topk:
             return shared.add_(routed)
+        if _is_npu and routed.dtype == torch.bfloat16 and use_glm5_next_bi():
+            # Round the scale before adding the shared expert contribution.
+            return routed * routed_scaling_factor + shared
         return shared.add_(routed, alpha=routed_scaling_factor)
     if not fused_in_topk:
         routed *= routed_scaling_factor

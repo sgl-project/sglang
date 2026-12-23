@@ -276,9 +276,7 @@ class Sampler(nn.Module):
                     # being mathematically equivalent, which breaks bitwise
                     # prefill/decode logprob alignment.
                     if need_log_softmax:
-                        logprobs_via_logsoftmax_kernel = (
-                            torch.nn.functional.log_softmax(logits, dim=-1)
-                        )
+                        logprobs_via_logsoftmax_kernel = self._sampling_logprobs(logits)
                     logits[:] = torch.softmax(logits, dim=-1)
                 else:
                     if need_log_softmax:
@@ -733,8 +731,18 @@ class Sampler(nn.Module):
             )
         logprobs = None
         if return_logprob and not SGLANG_RETURN_ORIGINAL_LOGPROB:
-            logprobs = torch.log_softmax(logits, dim=-1)
+            logprobs = self._sampling_logprobs(logits)
         return batch_next_token_ids, logprobs, sampling_mask_capture
+
+    @staticmethod
+    def _sampling_logprobs(logits: torch.Tensor) -> torch.Tensor:
+        if logits.device.type == "npu" and logits.dtype == torch.bfloat16:
+            from sglang.srt.hardware_backend.npu.glm5_next import use_glm5_next_bi
+
+            if use_glm5_next_bi():
+                # Score in the trainer's dtype. Keep the draw and RNG untouched.
+                logits = logits.float()
+        return torch.nn.functional.log_softmax(logits, dim=-1)
 
     def _build_ascend_sampling_mask_capture(
         self,

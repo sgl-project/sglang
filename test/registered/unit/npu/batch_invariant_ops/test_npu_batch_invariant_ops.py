@@ -71,16 +71,23 @@ class TestSimpleDelegates(CustomTestCase):
 
 
 class TestMean(CustomTestCase):
-    def test_single_dim_delegates(self):
-        with patch.object(
-            bio,
-            "reduce_mean_batch_invariant",
-            side_effect=lambda x, dim, keepdim=False: ("mean", x, dim, keepdim),
-        ):
-            self.assertEqual(
-                bio.npu_mean_batch_invariant("x", [1], keepdim=True),
-                ("mean", "x", 1, True),
-            )
+    def test_mhc_mean_is_independent_of_batch_layout(self):
+        def last_dim_mean(rows, dim, keepdim):
+            self.assertTrue(rows.is_contiguous())
+            self.assertEqual(dim, rows.ndim - 1)
+            return rows.mean(dim, keepdim=keepdim)
+
+        x = torch.arange(120, dtype=torch.float32).view(3, 10, 4).transpose(1, 2)
+        with patch.object(bio, "reduce_mean_batch_invariant", last_dim_mean):
+            for dim in (1, -2, -1):
+                for keepdim in (False, True):
+                    with self.subTest(dim=dim, keepdim=keepdim):
+                        result = bio.npu_mean_batch_invariant(x, [dim], keepdim)
+                        torch.testing.assert_close(result, x.mean(dim, keepdim=keepdim))
+                        single = bio.npu_mean_batch_invariant(x[1:2], [dim], keepdim)
+                        self.assertTrue(torch.equal(result[1:2], single))
+            with self.assertRaises(IndexError):
+                bio.npu_mean_batch_invariant(x, [-4])
 
     def test_multi_dim_uses_torch_mean(self):
         x = torch.arange(24, dtype=torch.float32).reshape(2, 3, 4)

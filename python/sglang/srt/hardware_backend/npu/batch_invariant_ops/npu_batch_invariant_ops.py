@@ -28,7 +28,14 @@ def npu_mean_batch_invariant(
 ):
     assert dtype is None or dtype == torch.float32, f"unsupported dtype: {dtype}"
     if len(dim) == 1:
-        return reduce_mean_batch_invariant(input, dim[0], keepdim=keepdim)
+        # mHC contracts the stream axis (-2). Keep a row contiguous so
+        # neighbouring tokens cannot affect the reduction tiling.
+        axis = dim[0]
+        if input.ndim == 0:
+            return reduce_mean_batch_invariant(input, axis, keepdim=keepdim)
+        rows = input.movedim(axis, -1).contiguous()
+        result = reduce_mean_batch_invariant(rows, rows.ndim - 1, keepdim=keepdim)
+        return result.movedim(-1, axis) if keepdim else result
     else:
         assert input.dtype in {
             torch.float16,

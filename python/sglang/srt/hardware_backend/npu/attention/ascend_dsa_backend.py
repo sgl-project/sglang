@@ -255,14 +255,18 @@ class AscendDSAAttnBackend(AscendAttnBackend):
                 )
                 metadata.kpool_extend_plan = plan.kpool_extend_plan
             elif (
-                mode.is_target_verify() or mode.is_draft_extend_v2()
-            ):  # target_verify, draft_extend_v2
+                mode.is_target_verify()
+                or mode.is_draft_extend_v2()
+                or (mode.is_decode_or_idle() and self._uses_single_token_ring())
+            ):
                 plan = init_kpool_write_plan_capture(
                     metadata,
                     max_bs=batch,
                     kpool=ratio,
                     physical_page_size=self.page_size,
-                    num_draft_tokens=self.speculative_num_draft_tokens,
+                    num_draft_tokens=1
+                    if mode.is_decode_or_idle()
+                    else self.speculative_num_draft_tokens,
                     device=device,
                     is_verify=False,
                     index_page_size=self.token_to_kv_pool.index_page_size,
@@ -357,17 +361,30 @@ class AscendDSAAttnBackend(AscendAttnBackend):
 
             # --- update compress_write_npu metadata ---
             mode = forward_batch.forward_mode
-            if mode.is_target_verify() or mode.is_draft_extend_v2():
+            if (
+                mode.is_target_verify()
+                or mode.is_draft_extend_v2()
+                or (mode.is_decode_or_idle() and metadata.kpool_write_plan is not None)
+            ):
                 self._mtp_update_metadata(forward_batch)
 
+    def _uses_single_token_ring(self) -> bool:
+        pool = getattr(self.token_to_kv_pool, "full_kv_pool", self.token_to_kv_pool)
+        return getattr(pool, "kpool_checkpoint_alignment", 1) > 1
+
     def _mtp_update_metadata(self, forward_batch: ForwardBatch):
-        """Refresh the shared MTP plan."""
+        """Refresh the shared write plan once per batch, including graph replay."""
         batch = forward_batch.batch_size
         mode = forward_batch.forward_mode
-        num_draft_tokens = self.speculative_num_draft_tokens
+        num_draft_tokens = (
+            1 if mode.is_decode_or_idle() else self.speculative_num_draft_tokens
+        )
 
         write_start = forward_batch.seq_lens[:batch].to(torch.int32)
-        if mode.is_draft_extend_v2():  # seq_len already includes draft_len
+        if mode.is_decode_or_idle():
+            # Decode includes the current token. Padded rows have out_cache_loc == 0.
+            write_start = (write_start - 1).clamp_min_(0)
+        elif mode.is_draft_extend_v2():  # seq_len already includes draft_len
             write_start = write_start - num_draft_tokens
         effective_n = None  # commit length
         if mode.is_draft_extend_v2():
@@ -548,7 +565,14 @@ def _compress_write_npu(
     index_kpool: int,
 ) -> None:
     mode = forward_batch.forward_mode
-    if mode.is_target_verify() or mode.is_draft_extend_v2():
+    if (
+        mode.is_target_verify()
+        or mode.is_draft_extend_v2()
+        or (
+            mode.is_decode_or_idle()
+            and metadata.attn_metadata.kpool_write_plan is not None
+        )
+    ):
         _compress_write_mtp_npu(
             key=key,
             gate_score=gate_score,

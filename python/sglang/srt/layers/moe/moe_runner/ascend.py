@@ -507,10 +507,29 @@ def pre_permute_standard_to_ascend(
 
     quant_mode, tp_all_gather, group_list_type = ascend_dispatch.get_routing(layer)
 
+    # StandardDispatcher has already remapped remote routes to -1. The
+    # group list must index the same expert range as the rank-local weights.
+    expert_count = runner_config.num_experts
+    if getattr(runner_config, "num_local_experts", expert_count) != expert_count:
+        from sglang.srt.hardware_backend.npu.glm5_next import (
+            supports_local_experts,
+            use_glm5_next_bi,
+        )
+
+        if supports_local_experts(runner_config, get_parallel()) and use_glm5_next_bi():
+            if (
+                hidden_states.dtype != torch.bfloat16
+                or quant_mode != -1
+                or tp_all_gather
+            ):
+                raise ValueError(
+                    "Local Ascend routing requires unquantized BF16 without TP all-gather"
+                )
+            expert_count = runner_config.num_local_experts
     routed = npu_moe_init_routing(
         hidden_states,
         topk_ids,
-        runner_config.num_experts,
+        expert_count,
         quant_mode=quant_mode,
         active_num=topk_ids.numel(),
     )

@@ -410,6 +410,18 @@ class ExitPolicy:
         if steps.output.transform is not None:
             hidden_states = steps.output.transform.apply(hidden_states)
         if steps.returns_over_dp:
+            if (
+                hidden_states.device.type == "npu"
+                and hidden_states.dtype == torch.bfloat16
+                and dp_step in (dp_reduce_scatter, dp_reduce_scatterv)
+                and steps.output.update.applied_at_exit
+                and not steps.output.update.is_plain_add
+            ):
+                from sglang.srt.hardware_backend.npu.glm5_next import ordered_dp_step
+
+                dp_step = ordered_dp_step(
+                    dp_step, variable=dp_step is dp_reduce_scatterv
+                )
             hidden_states = return_to_dp_local(hidden_states, forward_batch, dp_step)
         else:
             hidden_states, residual = output_move(

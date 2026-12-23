@@ -5,6 +5,7 @@ import torch
 
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.environ import envs
+from sglang.srt.hardware_backend.npu.glm5_next import use_glm5_next_bi
 from sglang.srt.hardware_backend.npu.kv_capability import (
     DSA_KV_QUANT_BLOCK_SIZE,
     PackedQuantKvCapability,
@@ -1046,6 +1047,16 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
 
         self.index_kpool = index_kpool
         self.index_kpool_compress = index_kpool_compress
+        # Use the same write-before-compress ring as a one-token verify.
+        # A partial pooled page cannot be reused as a recurrent checkpoint.
+        self.kpool_checkpoint_alignment = 1
+        if (
+            self.kpool_use_compress
+            and self.index_k_store_dtype == torch.bfloat16
+            and use_glm5_next_bi()
+        ):
+            tail_extra_slots = 1
+            self.kpool_checkpoint_alignment = self.index_page_size * index_kpool
         self.tail_extra_slots = tail_extra_slots
         self.skip_topk_layers = (
             list(skip_topk_layers)

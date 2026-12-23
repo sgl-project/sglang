@@ -9,6 +9,7 @@ from sgl_kernel_npu.operators.attention.kda import (
 from sgl_kernel_npu.operators.mamba import causal_conv1d
 
 from sglang.kernels.ops.attention.fla.l2norm import l2norm_fwd
+from sglang.srt.hardware_backend.npu.glm5_next import use_glm5_next_bi
 from sglang.srt.layers.attention.linear.kda_backend import (
     KDAAttnBackend,
     ragged_verify_dense_scatter_indices,
@@ -144,6 +145,24 @@ class AscendKDAAttnBackend(KDAAttnBackend):
             layer._conv_weights_t = w
         return w
 
+    @staticmethod
+    def _invariant_kda(layer, x, cache):
+        if (
+            layer.lower_bound is None
+            or x.dtype != torch.bfloat16
+            or not use_glm5_next_bi()
+        ):
+            return False
+        if (
+            cache.temporal.dtype != torch.float32
+            or cache.conv[0].dtype != x.dtype
+            or cache.conv[0].shape[1] != layer.conv_weights.shape[-1] - 1
+        ):
+            raise ValueError(
+                "Invariant KDA needs BF16 convolution history and FP32 recurrent states"
+            )
+        return True
+
     def forward_decode(
         self,
         layer: RadixLinearAttention,
@@ -161,20 +180,26 @@ class AscendKDAAttnBackend(KDAAttnBackend):
         query_start_loc = self.forward_metadata.query_start_loc
         cache_indices = self.forward_metadata.mamba_cache_indices
 
-        # setting activation_mode to 1 means using SiLU activation after conv.
-        qkv = causal_conv1d(
-            mixed_qkv.contiguous(),
-            self._get_conv_weights_t(layer, mixed_qkv.dtype),
-            conv_states=conv_states,
-            bias=layer.bias,
-            query_start_loc=query_start_loc,
-            cache_indices=cache_indices,
-            activation_mode=1,
-            pad_slot_id=-1,
-            run_mode=1,
-        )
+        invariant = self._invariant_kda(layer, mixed_qkv, layer_cache)
+        if invariant:
+            from .invariant_kda import decode_conv
 
-        if self.kernel_dispatcher.supports_packed_decode:
+            qkv = decode_conv(layer, mixed_qkv, conv_states, cache_indices)
+        else:
+            # setting activation_mode to 1 means using SiLU activation after conv.
+            qkv = causal_conv1d(
+                mixed_qkv.contiguous(),
+                self._get_conv_weights_t(layer, mixed_qkv.dtype),
+                conv_states=conv_states,
+                bias=layer.bias,
+                query_start_loc=query_start_loc,
+                cache_indices=cache_indices,
+                activation_mode=1,
+                pad_slot_id=-1,
+                run_mode=1,
+            )
+
+        if not invariant and self.kernel_dispatcher.supports_packed_decode:
             assert qkv.shape[0] == cache_indices.shape[0], (
                 "KDA packed decode requires one token per sequence (T=1): "
                 f"got {qkv.shape[0]} tokens for {cache_indices.shape[0]} requests."
@@ -253,6 +278,26 @@ class AscendKDAAttnBackend(KDAAttnBackend):
             raise RuntimeError(
                 "extend_prefix_lens cannot be None in non-TARGET_VERIFY mode."
             )
+        if self._invariant_kda(layer, mixed_qkv, cache):
+            from .invariant_kda import prefill_kda
+
+            track = (
+                self._prefill_graph_track_rows(forward_batch)
+                if self.forward_metadata.has_mamba_track_mask
+                else None
+            )
+            return prefill_kda(
+                layer,
+                forward_batch,
+                cache,
+                cache_indices,
+                mixed_qkv,
+                a,
+                b,
+                track,
+                self.kernel_dispatcher.decode,
+            )
+
         has_initial_state = forward_batch.extend_prefix_lens > 0
 
         if self.forward_metadata.has_mamba_track_mask:

@@ -219,20 +219,25 @@ def _get_deepep_comm_group(a2a_backend):
     return group
 
 
-def _validate_ascend_no_a2a_layout(moe_runner_config: MoeRunnerConfig) -> None:
-    """Reject the one layout the Ascend no-A2A routing cannot express.
-
-    The routing op indexes the checkpoint's full expert space, and the grouped
-    matmuls consume that same range, so every rank must hold all experts.
-    With ``ep_size > 1`` the community dispatcher rewrites the top-k ids to
-    rank-local ones while the Ascend kernels would still index the global
-    range; route that configuration to a backend that implements EP instead of
-    silently mismatching experts.
-    """
+def _validate_ascend_no_a2a_layout(
+    moe_runner_config: MoeRunnerConfig, quant_method: FusedMoEMethodBase | None = None
+) -> None:
+    """Require full weights unless the runner handles rank-local expert IDs."""
     if get_parallel().dwdp_size > 1:
         # DWDP collapses the EP view onto full weights after construction.
         return
     if moe_runner_config.num_local_experts == moe_runner_config.num_experts:
+        return
+    from sglang.srt.hardware_backend.npu.glm5_next import (
+        supports_local_experts,
+        use_glm5_next_bi,
+    )
+
+    if (
+        isinstance(quant_method, UnquantizedFusedMoEMethod)
+        and supports_local_experts(moe_runner_config, get_parallel())
+        and use_glm5_next_bi()
+    ):
         return
     raise ValueError(
         "Expert parallelism (ep_size > 1) is not supported on Ascend NPU with "
@@ -266,7 +271,7 @@ def create_moe_dispatcher(
         # weighted unpermute) runs in the MoE runner's permute hooks, see
         # moe_runner/ascend.py.
         if _is_npu and a2a_backend.is_none():
-            _validate_ascend_no_a2a_layout(moe_runner_config)
+            _validate_ascend_no_a2a_layout(moe_runner_config, quant_method)
         return StandardDispatcher(moe_runner_config)
     elif (
         a2a_backend.is_deepep()
