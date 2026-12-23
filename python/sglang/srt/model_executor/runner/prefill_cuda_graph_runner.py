@@ -2355,7 +2355,6 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                     "Prefill CUDA graph replay was admitted without a fitting bucket"
                 )
         self.raw_num_tokens = num_tokens
-        self.padded_num_tokens = static_num_tokens
 
         if self.max_context_size is not None:
             batch_max_context_len = self._batch_max_context_len(forward_batch)
@@ -2889,6 +2888,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 forward_batch, **kwargs
             )
             static_num_tokens = len(static_forward_batch.input_ids)
+            self.padded_num_tokens = static_num_tokens
             raw_num_tokens = self.raw_num_tokens
             shape_key = self._shape_key(static_num_tokens, forward_batch)
             # The only variants this runner records are chunked-prefix ones.
