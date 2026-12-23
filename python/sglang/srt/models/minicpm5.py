@@ -63,7 +63,10 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.runner import get_is_capture_mode
-from sglang.srt.model_loader.weight_utils import default_weight_loader
+from sglang.srt.model_loader.weight_utils import (
+    default_weight_loader,
+    resolve_expert_param_name,
+)
 from sglang.srt.models.glm4_moe import Glm4MoeMLP
 from sglang.srt.runtime_context import get_exec, get_lora, get_parallel, get_stream
 from sglang.srt.utils import is_cuda, is_hip, is_npu
@@ -681,6 +684,7 @@ class MiniCPM5ForCausalLM(nn.Module):
                 if mapped is not None:
                     fused_prefix, expert_id, shard_id = mapped
                     name = f"{prefix}.mlp.{fused_prefix}{tensor_name}"
+                    name = resolve_expert_param_name(name, params) or name
             else:
                 for source, destination, shard in stacked_projections:
                     if source in name:

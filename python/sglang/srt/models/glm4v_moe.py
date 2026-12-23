@@ -16,7 +16,10 @@ from sglang.srt.layers.utils import PPMissingLayer
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
 from sglang.srt.model_loader.auto_loader import STANDARD_STACKED_MAPPING, WeightsMapper
-from sglang.srt.model_loader.weight_utils import default_weight_loader
+from sglang.srt.model_loader.weight_utils import (
+    default_weight_loader,
+    resolve_expert_param_name,
+)
 from sglang.srt.models.glm4_moe import Glm4MoeModel
 from sglang.srt.models.glm4v import Glm4vForConditionalGeneration, Glm4vVisionModel
 from sglang.srt.runtime_context import (
@@ -203,10 +206,13 @@ class Glm4vMoeForConditionalGeneration(Glm4vForConditionalGeneration):
                     # Mark as expert weight regardless of whether we can process it
                     is_expert_weight = True
 
-                    name = name.replace(weight_name, param_name)
-                    if name not in params_dict:
+                    resolved_name = resolve_expert_param_name(
+                        name.replace(weight_name, param_name), params_dict
+                    )
+                    if resolved_name is None:
                         # Expert weight not on this rank, will be skipped below
                         continue
+                    name = resolved_name
 
                     param = params_dict[name]
                     weight_loader = param.weight_loader
