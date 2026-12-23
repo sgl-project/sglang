@@ -89,6 +89,9 @@ def _sigmoid_gate_topk_renorm_kernel(
         ).to(tl.float32)
         sel = tl.sigmoid(raw)
         sel += tl.load(bias_ptr + offs_n).to(tl.float32)[None, :]
+        # same here: a negative NaN would lose to the first tile's -inf padding
+        is_nan = (sel.to(tl.uint32, bitcast=True) & 0x7FFFFFFF) > 0x7F800000
+        sel = tl.where(~is_nan, sel, float("-inf"))
         key = fpval_to_key(sel.to(tl.uint32, bitcast=True))
         x = (key.to(tl.uint64) << 16) | indx_to_key(offs_n, N_PAD)[None, :]
         acc = tl.maximum(acc, tl.topk(x, K_POW2, dim=1))

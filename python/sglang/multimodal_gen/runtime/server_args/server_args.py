@@ -39,14 +39,8 @@ from sglang.multimodal_gen.runtime.layers.quantization.configs.nunchaku_config i
     NunchakuConfig,
 )
 from sglang.multimodal_gen.runtime.loader.utils import BYTES_PER_GB
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
-    COMPONENT_OFFLOAD,
-    LAYERWISE_OFFLOAD,
-    RESIDENT,
-    SNAPSHOT_OFFLOAD,
-    normalize_component_residency,
-    resolve_component_residency_mode,
-    resolve_diffusers_pipeline_offload,
+from sglang.multimodal_gen.runtime.loader.weights.source import (
+    is_explicit_weight_file_reference,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload_components import (
     LAYERWISE_OFFLOAD_ALL_COMPONENTS,
@@ -69,6 +63,15 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload_co
     layerwise_component_matches_any_selection,
     normalize_cpu_offload_components,
     normalize_layerwise_offload_components,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
+    COMPONENT_OFFLOAD,
+    LAYERWISE_OFFLOAD,
+    RESIDENT,
+    SNAPSHOT_OFFLOAD,
+    normalize_component_residency,
+    resolve_component_residency_mode,
+    resolve_diffusers_pipeline_offload,
 )
 from sglang.multimodal_gen.runtime.managers.scheduler_components.request_watchdog import (
     parse_request_time_limits,
@@ -96,9 +99,6 @@ from sglang.multimodal_gen.runtime.utils.common import (
 )
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.precision_types import PRECISION_TO_TYPE
-from sglang.multimodal_gen.runtime.weights.source import (
-    is_explicit_weight_file_reference,
-)
 from sglang.srt.environ import envs as srt_envs
 from sglang.srt.environ import validate_env_values
 from sglang.srt.multimodal.media_io import configure_media_url_security
@@ -107,7 +107,7 @@ from sglang.srt.utils.network import is_valid_ipv6_address
 logger = init_logger(__name__)
 
 if TYPE_CHECKING:
-    from sglang.multimodal_gen.runtime.managers.memory_managers.host_memory_budget import (
+    from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
         HostPinBudget,
     )
 
@@ -2107,7 +2107,7 @@ class ServerArgs(DisaggServerArgsMixin):
         Kept out of the dataclass fields so serialization and logging of
         ServerArgs stay unchanged.
         """
-        from sglang.multimodal_gen.runtime.managers.memory_managers.host_memory_budget import (
+        from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
             HostPinBudget,
         )
 
