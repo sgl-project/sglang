@@ -242,7 +242,9 @@ class TestMambaCapacity(unittest.TestCase):
         )
         queue.retracted_queue = IndexedReqList(ListKind.PD_RETRACTED)
         queue.req_to_token_pool = pool
-        queue.token_to_kv_pool_allocator = SimpleNamespace(state=pool.state)
+        queue.token_to_kv_pool_allocator = SimpleNamespace(
+            state=pool.state, pools_share_memory=False, window_pool_names=lambda: ()
+        )
         queue.req_to_metadata_buffer_idx_allocator = SimpleNamespace(
             available_size=lambda: 1
         )
@@ -259,10 +261,9 @@ class TestMambaCapacity(unittest.TestCase):
             queue.req_to_token_pool,
             queue.token_to_kv_pool_allocator,
             0,
+            tree_cache=queue.tree_cache,
             bind_window_tails=False,
         )
-        queue._uses_swa_reservation = MagicMock(return_value=False)
-        queue._admits_on_prefill_budget = MagicMock(return_value=False)
         queue._admission_budget = MagicMock()
         queue._hicache_pending_restore_tokens = MagicMock(return_value=0)
         queue._match_prefix_and_lock = MagicMock()
@@ -285,7 +286,9 @@ class TestMambaCapacity(unittest.TestCase):
 
         move([req], queue.retracted_queue)
         queue._admit_preallocation = MagicMock(return_value=True)
-        queue.token_to_kv_pool_allocator = SimpleNamespace(state=pool.state)
+        queue.token_to_kv_pool_allocator = SimpleNamespace(
+            state=pool.state, pools_share_memory=False, window_pool_names=lambda: ()
+        )
         with patch(
             "sglang.srt.disaggregation.decode.get_disagg",
             return_value=SimpleNamespace(

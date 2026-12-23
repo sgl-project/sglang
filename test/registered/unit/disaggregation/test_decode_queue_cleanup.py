@@ -494,6 +494,7 @@ def _deferring_queue(decode_reqs):
         queue.req_to_token_pool,
         queue.token_to_kv_pool_allocator,
         0,
+        tree_cache=queue.tree_cache,
         bind_window_tails=False,
     )
     return queue
@@ -540,6 +541,7 @@ class TestDeferredDestinationPublish(CustomTestCase):
             queue.req_to_token_pool,
             queue.token_to_kv_pool_allocator,
             -2,
+            tree_cache=queue.tree_cache,
             bind_window_tails=False,
         )
         queue.num_reserved_decode_tokens = -2
@@ -547,6 +549,7 @@ class TestDeferredDestinationPublish(CustomTestCase):
             reqs=[object()], forward_mode=SimpleNamespace(is_prebuilt=lambda: True)
         )
         queue.tree_cache.window_evictable_size.return_value = 0
+        queue.preallocator.storage = lambda: self.storage
         self.storage.retained_window_lengths = lambda: {
             allocator.target_window_pool(): 8
         }
@@ -581,6 +584,7 @@ class TestDeferredDestinationPublish(CustomTestCase):
             queue.req_to_token_pool,
             queue.token_to_kv_pool_allocator,
             2,
+            tree_cache=queue.tree_cache,
             bind_window_tails=False,
         )
         queue.tree_cache.evictable_size.return_value = 0
@@ -1002,7 +1006,6 @@ class TestDecodePreallocReclaim(CustomTestCase):
                 queue.tree_cache = tree_cache
                 queue.draft_kv_ring = None
                 queue.corrector_context = None
-                queue._uses_swa_reservation = MagicMock(return_value=False)
                 queue.scheduler = SimpleNamespace(
                     running_batch=SimpleNamespace(reqs=[]),
                     waiting_queue=[],
@@ -1019,6 +1022,7 @@ class TestDecodePreallocReclaim(CustomTestCase):
                     queue.req_to_token_pool,
                     queue.token_to_kv_pool_allocator,
                     0,
+                    tree_cache=queue.tree_cache,
                     bind_window_tails=False,
                 )
                 queue._pre_alloc = MagicMock(
@@ -1083,7 +1087,9 @@ class TestDecodePreallocReclaim(CustomTestCase):
                 queue = _deferring_queue([])
                 queue.token_to_kv_pool_allocator = allocator
                 queue.scheduler.enable_hisparse = True
-                budget = queue._admission_budget(count_retracted=False)
+                queue.preallocator.hisparse = True
+                queue.preallocator.allocator = allocator
+                budget = queue._admission_budget(credit=None)
                 demand = KVDemand(full_tokens=32)
                 self.assertEqual(budget.admits(demand), ready)
                 shortfall = allocator.reclaim_for_prealloc(None, demand)
