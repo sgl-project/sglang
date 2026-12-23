@@ -598,7 +598,7 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         kv = req.kv
         if kv is not scope.previous_kv:
             return
-        # A retry can already hold the session's record at entry.
+        # A borrowed record and its state belong to the session.
         if self.is_session_owned(req):
             return
         kv.mamba_cow_src_index = None
