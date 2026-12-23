@@ -344,6 +344,8 @@ def test_dflash_eviction_verify_accept_clamps_at_max_tokens_and_stop():
         count = 0
 
         def accept_token(self, token):
+            if self.is_terminated():
+                return
             self.current_token = token
             self.count += 1
 
@@ -359,6 +361,12 @@ def test_dflash_eviction_verify_accept_clamps_at_max_tokens_and_stop():
         assert guarded.accept_lens.tolist() == [kept, 2, 1, 1, 7]
         assert guarded.new_seq_lens[0].item() == 100 + kept
         assert grammar.count == 0 and grammar.current_token == 10
+
+    # A terminated matcher ignores accepts. Rolling one back would erase a real token.
+    grammar.end = grammar.count = 1
+    with patch.object(grammar, "rollback") as rollback:
+        assert DFlashWorkerV2._eviction_clamped_accept_len(reqs[0], row) == 1
+        rollback.assert_not_called()
 
     _dt = lambda fn: NS(decode=fn, eos_token_id=None, additional_stop_token_ids=None)
     sp_a = SP(max_new_tokens=10, stop_regex="^2")

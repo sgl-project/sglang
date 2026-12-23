@@ -175,7 +175,7 @@ def grammar_commit_limit(grammar: BaseGrammarObject, tokens: List[int]) -> int:
     """
     if type(grammar).is_terminated is BaseGrammarObject.is_terminated:
         return len(tokens)
-    if type(grammar).rollback is BaseGrammarObject.rollback:
+    if grammar.is_terminated() or type(grammar).rollback is BaseGrammarObject.rollback:
         return 1
     previous = grammar.current_token
     accepted = 0
