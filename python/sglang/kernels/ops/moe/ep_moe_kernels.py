@@ -960,14 +960,11 @@ def silu_and_mul_masked_post_quant_fwd_sail(
         num_warps = 1
         NUM_STAGES = 6
 
-    if not use_int8:
-        hidden_dim_split_block_num = triton.cdiv(size_n, BLOCK_N)
-    else:
-        hidden_dim_split_block_num = 1
+    hidden_dim_split_block_num = triton.cdiv(size_n, BLOCK_N)
     assert BLOCK_N % quant_group_size == 0
 
     if not use_mxfp4:
-        # The alpha branch writes N_GROUPS scales per hidden block; insufficient
+        # Both activations write N_GROUPS scales per hidden block; insufficient
         # capacity would overwrite a neighboring token/expert. MXFP4 uses its own
         # transposed scale-pair layout.
         n_groups = BLOCK_N // quant_group_size

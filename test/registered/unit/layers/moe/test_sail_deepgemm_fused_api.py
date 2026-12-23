@@ -585,12 +585,13 @@ class TestDeepGemmMaskedActivationContract(CustomTestCase):
                         block_n * 4 * 2 * (launch["NUM_STAGE"] - 1), 256 * 1024
                     )
 
-    def test_plain_silu_fp8_writes_one_scale_per_quant_group(self):
+    def test_plain_silu_writes_one_scale_per_quant_group(self):
         """Plain SiLU (gemm1_alpha == 0) must store one scale per quant group.
 
         With four groups per hidden block the kernel used to reduce the whole
         block into one scale, write it to the first slot, and leave the other
         three scale slots untouched and all four groups sharing one scale.
+        INT8 launches one group per block and must cover all hidden blocks.
         The real kernel is replayed under Triton's CPU interpreter so the scale
         values are asserted without needing an accelerator.
         """
@@ -616,24 +617,25 @@ inp = torch.ones((E, M, 2 * size_n), dtype=torch.float32)
 for g, mag in enumerate((1.0, 10.0, 100.0, 1000.0)):
     inp[:, :, g * group : (g + 1) * group] = mag
     inp[:, :, size_n + g * group : size_n + (g + 1) * group] = 1.0
-out = torch.empty((E, M, size_n), dtype=torch.float32)
-# Sentinel-filled scale buffer: every active per-group slot must be written.
-out_scale = torch.full((E, M, size_n // group), -999.0, dtype=torch.float32)
 masked_m = torch.tensor([M, M], dtype=torch.int32)
-kernels.silu_and_mul_masked_post_quant_fwd_sail(
-    inp, out, out_scale, group, masked_m, use_fp8=True, gemm1_alpha=0.0
-)
-assert not (out_scale == -999.0).any(), f"unwritten scale slots: {out_scale}"
-
-fp8_max = torch.finfo(torch.float8_e4m3fn).max
 gate = inp[:, :, :size_n] / (1.0 + torch.exp(-inp[:, :, :size_n]))
 gate_up = (inp[:, :, size_n:] * gate).reshape(E, M, size_n // group, group)
-expected_scale = gate_up.abs().amax(dim=-1) / fp8_max
-torch.testing.assert_close(out_scale, expected_scale, rtol=1e-5, atol=1e-4)
-expected_q = torch.clamp(
-    gate_up / expected_scale.unsqueeze(-1), -fp8_max, fp8_max
-).reshape(E, M, size_n)
-torch.testing.assert_close(out, expected_q, rtol=1e-5, atol=1e-4)
+for use_int8 in (False, True):
+    # Compare pre-cast values to isolate scheduling from device-specific casts.
+    out = torch.full((E, M, size_n), -999.0, dtype=torch.float32)
+    out_scale = torch.full((E, M, size_n // group), -999.0, dtype=torch.float32)
+    kernels.silu_and_mul_masked_post_quant_fwd_sail(
+        inp, out, out_scale, group, masked_m,
+        use_fp8=not use_int8, use_int8=use_int8, gemm1_alpha=0.0,
+    )
+    assert not (out_scale == -999.0).any(), f"unwritten scale slots: {out_scale}"
+    info = torch.iinfo(torch.int8) if use_int8 else torch.finfo(torch.float8_e4m3fn)
+    expected_scale = gate_up.abs().amax(dim=-1) / info.max
+    torch.testing.assert_close(out_scale, expected_scale, rtol=1e-5, atol=1e-4)
+    expected_q = torch.clamp(
+        gate_up / expected_scale.unsqueeze(-1), info.min, info.max
+    ).reshape(E, M, size_n)
+    torch.testing.assert_close(out, expected_q, rtol=1e-5, atol=1e-4)
 """
 
 
