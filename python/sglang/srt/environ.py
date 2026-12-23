@@ -1520,6 +1520,7 @@ class Envs:
     SGLANG_NVFP4_CKPT_FP8_NEXTN_MOE = EnvBool(False)
     # Kill switch for fusing dense-MLP SiLU*mul with the NVFP4 down_proj input quant.
     SGLANG_DISABLE_SILU_FP4_QUANT_FUSION = EnvBool(False)
+    SGLANG_OPT_GLIMMER_SILU_NVFP4 = EnvBool(False)
     # GLM NextN (MTP): cast the draft layer's bf16 fused MoE to per-channel FP8
     # on load. Unrelated to the NVFP4 block-FP8 NextN path above.
     SGLANG_GLM_NEXTN_MOE_PTPC = EnvBool(False)
@@ -2708,6 +2709,11 @@ class Envs:
     # "cuda" = the hand-written SM90 WGMMA kernel (bitwise identical to the
     # Triton two_dot variant, 1.16-1.38x faster across GLM/DS shapes).
     SGLANG_OPT_Q8KV8_QPREP_VARIANT = EnvStr("auto")
+
+    # ===================================================================
+    # Muse Glimmer
+    # ===================================================================
+    SGLANG_OPT_GLIMMER_SANDWICH = EnvBool(False)
 
     # ===================================================================
     # Muse Spark

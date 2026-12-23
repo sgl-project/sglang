@@ -14,6 +14,7 @@
 
 import logging
 import math
+import os
 from array import array
 from typing import Iterable, List, Optional, Tuple
 
@@ -26,6 +27,8 @@ from transformers.vision_utils import (
     get_vision_window_index,
 )
 
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.environ import envs
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.attention.vision import (
     VisionAttention,
@@ -62,7 +65,12 @@ from sglang.srt.model_loader.weight_utils import (
     maybe_remap_kv_scale_name,
 )
 from sglang.srt.models.utils import permute_inv
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import (
+    get_exec,
+    get_lora,
+    get_parallel,
+    get_platform,
+)
 from sglang.srt.utils import is_cpu, is_cuda
 
 _is_cuda = is_cuda()
@@ -151,10 +159,66 @@ class MuseGlimmerMLP(nn.Module):
                 f"Muse Glimmer expects hidden_act=silu, got {config.hidden_act}"
             )
         self.act_fn = SiluAndMul()
+        self._enable_silu_fp4_quant_fusion = False
+        if _is_cuda and envs.SGLANG_OPT_GLIMMER_SILU_NVFP4.get():
+            self._configure_silu_nvfp4()
+
+    def _configure_silu_nvfp4(self):
+        try:
+            import flashinfer
+        except ImportError:
+            return
+
+        from sglang.srt.layers.quantization.fp4_utils import get_fp4_gemm_runner_backend
+        from sglang.srt.layers.quantization.modelopt_quant import (
+            ModelOptFp4LinearMethod,
+        )
+        from sglang.srt.utils.device import get_cuda_version
+
+        method = self.down_proj.quant_method
+        if (
+            isinstance(method, ModelOptFp4LinearMethod)
+            and method.quant_mode == "w4a4"
+            and not method.quant_config.is_awq
+            and self.down_proj.params_dtype == torch.bfloat16
+            and self.down_proj.input_size_per_partition == 19968
+            and get_fp4_gemm_runner_backend().is_flashinfer_cutlass()
+            and get_platform().is_sm120
+            and get_cuda_version() >= (12, 9)
+            and get_parallel().tp_size == 1
+            and not (get_lora().enable_lora or get_lora().lora_paths)
+            and not get_exec().deterministic.enable_deterministic_inference
+            and not is_batch_invariant_mode_enabled()
+            and not envs.SGLANG_DISABLE_SILU_FP4_QUANT_FUSION.get()
+            and not envs.FLASHINFER_NVFP4_4OVER6.get()
+            and not os.getenv("FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH")
+            and not os.getenv("TRTLLM_DISABLE_FP4_QUANT_FAST_MATH")
+            and getattr(flashinfer, "__version__", None) == "0.7.7"
+        ):
+            self.down_proj._accepts_prequantized_fp4 = True
+            self._enable_silu_fp4_quant_fusion = True
+            logger.info_once("Enabled Glimmer SiLU and NVFP4 quantization")
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         gate_up, _ = self.gate_up_proj(x)
-        x = self.act_fn(gate_up)
+        if (
+            self._enable_silu_fp4_quant_fusion
+            and not torch.compiler.is_dynamo_compiling()
+            and 0 < gate_up.shape[0] <= 65536
+            and gate_up.is_contiguous()
+            and gate_up.data_ptr() % 32 == 0
+        ):
+            from sglang.kernels.ops.activation.silu_nvfp4 import silu_nvfp4
+            from sglang.srt.layers.quantization.silu_fp4_quant_fusion import (
+                can_run_silu_fp4_quant_fusion,
+            )
+
+            if can_run_silu_fp4_quant_fusion(self, gate_up):
+                x = silu_nvfp4(gate_up, self.down_proj.input_scale_inv)
+            else:
+                x = self.act_fn(gate_up)
+        else:
+            x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)
         return x
 
@@ -404,6 +468,39 @@ class MuseGlimmerModel(nn.Module):
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
         self.layers_to_capture: List[int] = []
+        self.fuse_sandwich = (
+            envs.SGLANG_OPT_GLIMMER_SANDWICH.get()
+            and _is_cuda
+            and get_platform().is_sm120
+            and config.hidden_size == 6656
+            and get_parallel().tp_size == 1
+            and not get_exec().deterministic.enable_deterministic_inference
+            and not is_batch_invariant_mode_enabled()
+            and not (get_lora().enable_lora or get_lora().lora_paths)
+            and len(self.layers) > 0
+            and self.norm.weight.dtype == torch.bfloat16
+            and all(
+                norm.weight.dtype == torch.bfloat16
+                for layer in self.layers
+                for norm in (
+                    layer.input_layernorm,
+                    layer.post_attn_norm,
+                    layer.post_attention_layernorm,
+                    layer.post_ffn_norm,
+                )
+            )
+        )
+        if self.fuse_sandwich:
+            try:
+                import cutlass  # noqa: F401
+                from flashinfer.norm.utils import (  # noqa: F401
+                    predicate_k,
+                    row_reduce_sum_multirow,
+                )
+            except (ImportError, AttributeError):
+                self.fuse_sandwich = False
+        if self.fuse_sandwich:
+            logger.info("Enabling fused Glimmer sandwich RMSNorm")
 
     def get_input_embeddings(self) -> nn.Module:
         return self.embed_tokens
@@ -422,12 +519,40 @@ class MuseGlimmerModel(nn.Module):
             hidden_states = self.embed_norm(hidden_states)
 
         aux_hidden_states = []
-        for i, layer in enumerate(self.layers):
-            if i in self.layers_to_capture:
-                aux_hidden_states.append(hidden_states)
-            hidden_states = layer(positions, hidden_states, forward_batch)
+        if (
+            self.fuse_sandwich
+            and not torch.compiler.is_dynamo_compiling()
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.is_cuda
+            and hidden_states.ndim == 2
+            and hidden_states.is_contiguous()
+            and hidden_states.data_ptr() % 16 == 0
+        ):
+            from sglang.kernels.ops.layernorm.glimmer_sandwich import norm_pair
 
-        hidden_states = self.norm(hidden_states)
+            residual = hidden_states
+            hidden_states = self.layers[0].input_layernorm(residual)
+            for i, layer in enumerate(self.layers):
+                if i in self.layers_to_capture:
+                    aux_hidden_states.append(residual)
+                attn = layer.self_attn(positions, hidden_states, forward_batch)
+                residual, mlp_input = norm_pair(
+                    attn, residual, layer.post_attn_norm, layer.post_attention_layernorm
+                )
+                next_norm = (
+                    self.layers[i + 1].input_layernorm
+                    if i + 1 < len(self.layers)
+                    else self.norm
+                )
+                residual, hidden_states = norm_pair(
+                    layer.mlp(mlp_input), residual, layer.post_ffn_norm, next_norm
+                )
+        else:
+            for i, layer in enumerate(self.layers):
+                if i in self.layers_to_capture:
+                    aux_hidden_states.append(hidden_states)
+                hidden_states = layer(positions, hidden_states, forward_batch)
+            hidden_states = self.norm(hidden_states)
         if aux_hidden_states:
             return hidden_states, aux_hidden_states
         return hidden_states
