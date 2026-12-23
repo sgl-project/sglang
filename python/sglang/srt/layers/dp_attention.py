@@ -681,9 +681,18 @@ def get_dp_local_slice_cpu(
         local_start_pos = dp_rank * cuda_graph_batch
     else:
         local_start_pos = sum(global_num_tokens[:dp_rank])
-    original = forward_batch.original_global_num_tokens_cpu
-    counts = original if original is not None else global_num_tokens
-    return local_start_pos, counts[dp_rank]
+    original = getattr(forward_batch, "original_global_num_tokens_cpu", None)
+    if original is None:
+        return local_start_pos, global_num_tokens[dp_rank]
+    # original_global_num_tokens_cpu holds raw pre-scale request counts on
+    # uncoordinated speculative forwards; mirror init_mlp_sync_metadata scaling.
+    local_num_tokens = original[dp_rank]
+    if (
+        forward_batch.spec_info is not None
+        and not forward_batch.dp_spec_prefill_coordination_applied
+    ):
+        local_num_tokens *= forward_batch.spec_info.num_tokens_per_req
+    return local_start_pos, local_num_tokens
 
 
 from sglang.kernels.ops.memory.memcpy_triton import memcpy_triton

@@ -11,6 +11,11 @@ from sglang.srt.lora.lora_config import (
     DSV41_ATTN_LORA_NAMES,
     DSV41_COMPRESSOR_LORA_NAMES,
     DSV41_MAIN_ATTN_LORA_NAMES,
+)
+from sglang.srt.lora.lora_config import (
+    LORA_FUSED_MEMBER_SLOTS as LORA_FUSED_MEMBER_SLOTS,
+)
+from sglang.srt.lora.lora_config import (
     LORA_FUSED_MEMBERS,
     PRESERVED_LORA_TARGET_NAMES,
     get_normalized_target_modules,
@@ -170,6 +175,20 @@ def copy_weight_into_buffer(
         weight = weight.to(device=buffer_view.device, non_blocking=True)
 
     buffer_view.copy_(weight.to(dtype=buffer_view.dtype), non_blocking=True)
+
+
+def get_lora_layer_slots(
+    base_model: Optional[torch.nn.Module], layer_id: int
+) -> Tuple[int, ...]:
+    """The engine layers an adapter weight of checkpoint layer ``layer_id`` acts on.
+
+    A model whose engine layers are not its checkpoint layers one to one (e.g. a
+    looped model running one layer in several slots) defines
+    ``get_lora_layer_slots``; otherwise the two coincide.
+    """
+    if base_model is not None and hasattr(base_model, "get_lora_layer_slots"):
+        return base_model.get_lora_layer_slots(layer_id)
+    return (layer_id,)
 
 
 def get_hidden_dim(

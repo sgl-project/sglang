@@ -706,7 +706,7 @@ class TestSchedulerFlowGRPOStepAlignmentUnit(unittest.TestCase):
             )
             for i in range(3):
                 current_rollout_controller.record_trajectory_step(
-                    latents=lat, timestep_value=ts, step_index=i
+                    latents=lat, timestep_value=torch.tensor(3.0 - i), step_index=i
                 )
             current_rollout_controller.record_trajectory_step(
                 latents=lat, timestep_value=torch.zeros(()), step_index=3

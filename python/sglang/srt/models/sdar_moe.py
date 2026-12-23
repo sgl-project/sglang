@@ -55,7 +55,6 @@ from sglang.srt.models.sdar import SDARAttention
 from sglang.srt.runtime_context import get_exec, get_parallel, get_stream
 from sglang.srt.true_on_policy import (
     get_on_policy_rms_norm_kwargs,
-    should_force_bfloat16_dense_tensor_math,
 )
 from sglang.srt.utils import LazyValue, is_cuda
 

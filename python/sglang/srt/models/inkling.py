@@ -1372,6 +1372,8 @@ class InklingForConditionalGeneration(nn.Module):
         if target is None:
             return False
         moe = self.get_submodule(target.rsplit(".", 1)[0])
+        # A LoRA wrapper aliases the experts' parameters at its own path.
+        moe = getattr(moe, "base_layer", moe)
         if getattr(moe, "use_flashinfer_trtllm_moe", False) or getattr(
             getattr(moe, "quant_method", None), "use_flashinfer_trtllm_moe", False
         ):

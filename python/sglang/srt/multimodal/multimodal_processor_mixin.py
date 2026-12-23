@@ -21,6 +21,7 @@ from sglang.srt.multimodal.media_io import (
     load_audio,
     load_image,
     load_video,
+    smart_to_rgb,
     to_rgb,
 )
 from sglang.srt.multimodal.modality import Modality, MultimodalInputFormat

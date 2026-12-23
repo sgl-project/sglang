@@ -226,14 +226,18 @@ def test_lora_cutedsl_swizzles_nvfp4_scales_in_place(monkeypatch):
         monkeypatch.setattr(
             loader_mod,
             "get_remote_instance_transfer_engine_info_per_rank",
-            lambda *_, info=seed_info: ("sess", info),
+            lambda *_, info=seed_info: {
+                "transport": "mooncake",
+                "session_id": "sess",
+                "weights_info_dict": info,
+            },
         )
         recv, _ = _cutedsl_nvfp4_layer(**kwargs)
         for name in names:
             getattr(recv, f"{name}_weight_scale").data.zero_()
         bind_swizzled_blockscales_on_receiver(recv)
         assert te_loader.load_model_from_remote_instance_by_transfer_engine(
-            recv, te, "http://seed:30000", tp_rank=0
+            recv, te, "http://seed:30000", tp_rank=0, role="target"
         )
         assert [k for k, _ in recv.named_parameters()] == list(seed_info)
 

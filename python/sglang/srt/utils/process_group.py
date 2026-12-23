@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import pickle
 from contextlib import contextmanager
-from typing import Any, List, Optional
+from typing import Any, Optional
 
 import numpy as np
 import torch

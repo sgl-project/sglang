@@ -4,6 +4,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import numpy as np
 import torch
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
@@ -136,7 +137,9 @@ class TestPDDecodeRoutedExperts(CustomTestCase):
 
                 self.assertEqual(p_req.routed_experts.shape[0], prompt_len - start_len)
                 self.assertEqual(d_req.routed_experts.shape[0], output_len - 1)
-                merged = torch.cat([p_req.routed_experts, d_req.routed_experts], dim=0)
+                merged = torch.from_numpy(
+                    np.concatenate([p_req.routed_experts, d_req.routed_experts])
+                )
                 torch.testing.assert_close(merged, truth[start_len : seqlen - 1])
 
     def test_decode_single_output_token_returns_empty_rows_without_warning(self):

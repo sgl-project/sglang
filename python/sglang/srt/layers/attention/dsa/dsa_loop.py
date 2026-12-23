@@ -290,7 +290,7 @@ _FLASHMLA_DECODE_MARKERS = {
 @functools.cache
 def _flashmla_has_sparse_decode(kv_dtype: torch.dtype) -> bool:
     try:
-        import flash_mla
+        from sglang.kernels.ops.attention.flash_mla_interface import flash_mla
     except ImportError:
         return False
     marker = _FLASHMLA_DECODE_MARKERS.get(kv_dtype)
@@ -1751,7 +1751,7 @@ FUSED_EXTRA_KV_PREFILL_WIDTH_GRANULARITY = 64
 @functools.cache
 def _flashmla_has_extra_kv_prefill() -> bool:
     try:
-        import flash_mla
+        from sglang.kernels.ops.attention.flash_mla_interface import flash_mla
     except ImportError:
         return False
     probe = getattr(flash_mla, "has_sparse_prefill_extra_kv", None)
@@ -1808,7 +1808,7 @@ def _forward_fused_extra_kv_prefill(
     window its in-range count. A padding row gets no keys in either bank, so its
     output is zero.
     """
-    import flash_mla
+    from sglang.kernels.ops.attention.flash_mla_interface import flash_mla
 
     num_rows = q_all.shape[0]
     heads = layer.tp_q_head_num

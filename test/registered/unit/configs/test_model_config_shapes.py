@@ -4,7 +4,6 @@ from types import SimpleNamespace
 from sglang.srt.configs.model_config import (
     AttentionArch,
     ModelConfig,
-    _quant_config_to_dict,
     _routed_experts_quant_method,
 )
 from sglang.test.ci.ci_register import register_cpu_ci

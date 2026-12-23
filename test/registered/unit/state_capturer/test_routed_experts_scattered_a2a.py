@@ -293,6 +293,7 @@ class TestOutputRankHostCache(CustomTestCase):
                     features=SimpleNamespace(
                         routed_experts_encoding="base64_int32",
                         enable_routed_experts_forcing=forcing,
+                        enable_return_routed_experts=True,
                     )
                 ),
             ),
@@ -469,6 +470,101 @@ class TestOutputRankHostCache(CustomTestCase):
         self.assertTrue(torch.equal(relayed, topk))
         self.assertFalse(later_stage.has_host_cache)
         self.assertEqual(int(first_stage.host_cache.buffer.count_nonzero()), 0)
+
+
+class TestGetDpLocalSliceCpu(CustomTestCase):
+    def test_speculative_verify_scales_original_request_counts(self):
+        from sglang.srt.layers import dp_attention as dp_mod
+
+        fb = SimpleNamespace(
+            global_num_tokens_cpu=[8, 12],
+            original_global_num_tokens_cpu=[2, 3],
+            spec_info=SimpleNamespace(num_tokens_per_req=4),
+            dp_spec_prefill_coordination_applied=False,
+        )
+        with mock.patch.object(dp_mod, "dp_slot_in", return_value=1):
+            self.assertEqual(
+                dp_mod.get_dp_local_slice_cpu(
+                    fb, can_run_graph=True, cuda_graph_batch=16
+                ),
+                (16, 12),
+            )
+            # Eager MAX_LEN padding overwrites global_num_tokens_cpu while
+            # original_global_num_tokens_cpu keeps the unpadded request counts.
+            fb.global_num_tokens_cpu = [12, 12]
+            self.assertEqual(
+                dp_mod.get_dp_local_slice_cpu(
+                    fb, can_run_graph=False, cuda_graph_batch=None
+                ),
+                (12, 12),
+            )
+
+    def test_coordinated_spec_prefill_keeps_token_counts_unscaled(self):
+        from sglang.srt.layers import dp_attention as dp_mod
+
+        fb = SimpleNamespace(
+            global_num_tokens_cpu=[320, 320],
+            original_global_num_tokens_cpu=[300, 8],
+            spec_info=SimpleNamespace(num_tokens_per_req=4),
+            dp_spec_prefill_coordination_applied=True,
+        )
+        with mock.patch.object(dp_mod, "dp_slot_in", return_value=1):
+            self.assertEqual(
+                dp_mod.get_dp_local_slice_cpu(
+                    fb, can_run_graph=False, cuda_graph_batch=None
+                ),
+                (320, 8),
+            )
+
+    def test_device_cache_sizes_for_speculative_verify_tokens(self):
+        hf_text_config = SimpleNamespace(num_hidden_layers=2, num_experts_per_tok=4)
+        with (
+            get_parallel().override(
+                num_dp_ranks=2,
+                pp_rank=0,
+                pp_size=1,
+                attn_tp_rank=0,
+                attn_tp_size=1,
+                attn_cp_rank=0,
+            ),
+            mock.patch.object(
+                re_mod,
+                "get_schedule",
+                return_value=SimpleNamespace(
+                    chunked_prefill_size=8, launches_before_result=False
+                ),
+            ),
+            mock.patch.object(
+                re_mod, "get_moe_a2a_backend", return_value=MoeA2ABackend("none")
+            ),
+            mock.patch.object(re_mod, "is_dp_attention_enabled", return_value=True),
+            mock.patch.object(
+                re_mod,
+                "get_exec",
+                return_value=SimpleNamespace(
+                    features=SimpleNamespace(
+                        routed_experts_encoding="base64_int32",
+                        enable_routed_experts_forcing=False,
+                    )
+                ),
+            ),
+            mock.patch.dict(
+                base_mod.ALLOC_MEMORY_FUNCS,
+                {"cpu": lambda dims, dtype, **_: torch.empty(dims, dtype=dtype)},
+            ),
+        ):
+            cap = re_mod.RoutedExpertsCapturer(
+                SimpleNamespace(hf_text_config=hf_text_config),
+                num_tokens=16,
+                max_running_requests=4,
+                num_shared_columns=0,
+                stage_start_layer=0,
+                stage_end_layer=2,
+                device="cpu",
+                max_decode_tokens=4 * 4,
+            )
+        # 4 reqs * 4 verify tokens * 2 DP ranks = 32 > chunked_prefill_size (8) * 2
+        self.assertEqual(cap.device_cache.buffer.shape[0], 32)
 
 
 if __name__ == "__main__":

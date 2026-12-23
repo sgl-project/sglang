@@ -462,7 +462,7 @@ class TestLenientAdapterLoad(unittest.TestCase):
         pool.pin_memory_available = False
         pool.enable_lora_overlap_loading = False
         pool.max_rank_spaced_layout = False
-        pool.base_model = object()
+        pool.base_model = torch.nn.Module()
         pool.base_hf_config.vocab_size = 16
         a = torch.ones(2, 3)
         b = torch.ones(5, 2)

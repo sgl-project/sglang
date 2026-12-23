@@ -121,6 +121,7 @@ def load_per_expert(model, routed, *, changed=False, contiguous=False, offset=0)
         else torch.stack((gate, up), dim=2).flatten(1, 2)
     )
     expected_w2 = torch.stack(downs)
+    # A LoRA wrapper aliases the experts' parameters at its own path.
     assert loaded == {
         "llm.layers.0.mlp.experts.w13_weight",
         "llm.layers.0.mlp.experts.w2_weight",

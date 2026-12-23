@@ -78,9 +78,9 @@ from sglang.srt.model_executor.runner_utils.pool import (
 )
 from sglang.srt.model_executor.weight_checker import overall_checksum
 from sglang.srt.platforms import current_platform
-from sglang.srt.runtime_context import get_model, get_parallel
-from sglang.srt.weight_sync.tensor_bucket import FlattenedTensorBucket
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.weight_cache.utils import assert_weight_cache_inactive
+from sglang.srt.weight_sync.tensor_bucket import FlattenedTensorBucket
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -286,6 +286,7 @@ class SchedulerWeightUpdaterManager:
                 source_dir=recv_req.source_dir,
                 target_version=recv_req.target_version,
                 pre_read_hook=server_args.custom_pull_weights_pre_read_hook,
+                stream_id=recv_req.stream_id,
             )
             success, message = True, "Success."
         except Exception:
@@ -477,11 +478,15 @@ class SchedulerWeightUpdaterManager:
                         flattened_tensor=named_tensors["flattened_tensor"],
                         metadata=named_tensors["metadata"],
                     ).reconstruct_tensors()
-                    base_tensors, lora_tensors = _split_lora_named_tensors(reconstructed)
+                    base_tensors, lora_tensors = _split_lora_named_tensors(
+                        reconstructed
+                    )
                     if lora_tensors:
                         named_tensors, load_format = base_tensors, None
                 else:
-                    base_tensors, lora_tensors = _split_lora_named_tensors(named_tensors)
+                    base_tensors, lora_tensors = _split_lora_named_tensors(
+                        named_tensors
+                    )
                     named_tensors = base_tensors
                 self._stash_lora_tensors(lora_tensors, copy_tensors=True)
                 success, message = True, "Success"
@@ -490,9 +495,11 @@ class SchedulerWeightUpdaterManager:
                         "base tensors arrived in a sync_base=False weight-update session"
                     )
                     for _, runner in runners:
-                        success, message = runner.weight_updater.update_weights_from_tensor(
-                            named_tensors=named_tensors,
-                            load_format=load_format,
+                        success, message = (
+                            runner.weight_updater.update_weights_from_tensor(
+                                named_tensors=named_tensors,
+                                load_format=load_format,
+                            )
                         )
                         if not success:
                             break
@@ -553,7 +560,9 @@ class SchedulerWeightUpdaterManager:
                 "call end_weight_update() first",
             )
         if recv_req.sync_base:
-            if error := self._weight_update_error("begin_weight_update", recv_req.selector):
+            if error := self._weight_update_error(
+                "begin_weight_update", recv_req.selector
+            ):
                 return BeginWeightUpdateReqOutput(success=False, message=error)
         runners = self._select_runners(recv_req.selector)
         self._lora_stash = {}
@@ -582,7 +591,9 @@ class SchedulerWeightUpdaterManager:
         if self._session.sync_base:
             run_post_load = not self._session.loaded_weights
             for role, runner in self._select_runners(self._session.selector):
-                error = runner.weight_updater.end_weight_update(run_post_load=run_post_load)
+                error = runner.weight_updater.end_weight_update(
+                    run_post_load=run_post_load
+                )
                 if error is not None:
                     errors.append(f"{role}: {error}")
         if recv_req.abort or errors:
@@ -596,7 +607,9 @@ class SchedulerWeightUpdaterManager:
         # Session writes (tensor, distributed, plugin) all land before this point.
         self._refresh_draft_weight_copies()
         error = " | ".join(errors) or None
-        group_errors = [e for e in control_request_all_gather_object(error) if e is not None]
+        group_errors = [
+            e for e in control_request_all_gather_object(error) if e is not None
+        ]
         if not group_errors and not recv_req.abort:
             self.record_weight_version_after_update(pending_version)
         return EndWeightUpdateReqOutput(

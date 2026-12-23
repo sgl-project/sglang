@@ -65,7 +65,7 @@ def _make_manager(*, lora_no_cpu_backup=False) -> LoRAManager:
     manager.num_pinned_loras = 0
     manager.lora_no_cpu_backup = lora_no_cpu_backup
     manager.attn_dp_enabled = False
-    manager.max_loras_per_batch = 4
+    manager.max_device_loras = 4
     manager.base_hf_config = MagicMock(vocab_size=32000)
     manager.lora_modules = []
     manager.embed_tokens_module = None
@@ -444,7 +444,7 @@ class TestUpsertPinnedAccounting(CustomTestCase):
         """Refreshing a pinned adapter adds no pinned slot; rejecting it would
         freeze RL serving on the step-1 weights."""
         manager = _make_manager()
-        manager.max_loras_per_batch = 2
+        manager.max_device_loras = 2
         ref = LoRARef(lora_name="a", lora_path="__stream__", pinned=True)
         manager.load_lora_adapter_from_tensors(ref, {}, CONFIG_DICT)
         self.assertEqual(manager.num_pinned_loras, 1)
@@ -458,7 +458,7 @@ class TestUpsertPinnedAccounting(CustomTestCase):
 
     def test_fresh_pinned_load_still_rejected_at_pin_limit(self):
         manager = _make_manager()
-        manager.max_loras_per_batch = 2
+        manager.max_device_loras = 2
         manager.load_lora_adapter_from_tensors(
             LoRARef(lora_name="a", lora_path="__stream__", pinned=True),
             {},
@@ -539,7 +539,7 @@ def _load(registry, *, backend_success=True, pp_size=1):
     obj = LoadLoRAAdapterReqInput(lora_name="a", lora_path="/v2", upsert=True)
     with patch.multiple(
         "sglang.srt.managers.tokenizer_control_mixin",
-        get_lora=lambda: SimpleNamespace(enable_lora=True, max_loaded_loras=None),
+        get_lora=lambda: SimpleNamespace(enable_lora=True, max_host_loras=None),
         get_parallel=lambda: SimpleNamespace(dp_size=1, pp_size=pp_size),
         get_serving=lambda: SimpleNamespace(tokenizer_worker_num=1),
     ):

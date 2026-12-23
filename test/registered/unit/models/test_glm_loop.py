@@ -29,6 +29,9 @@ from sglang.srt.layers.cp.interleave import (
 )
 from sglang.srt.layers.quantization.modelopt_quant import ModelOptMixedPrecisionConfig
 from sglang.srt.layers.rotary_embedding.mrope import MRotaryEmbedding
+from sglang.srt.lora.lora import LoRAAdapter
+from sglang.srt.lora.lora_config import LoRAConfig
+from sglang.srt.lora.utils import get_hidden_dim, get_lora_layer_slots
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, unwrap_write_loc
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -84,22 +87,30 @@ def test_vision_swiglu_respects_optional_clamp(limit):
     )
 
 
-def make_config(cycles=CYCLES, indexer_types=None, quantization_config=None):
+def make_config(
+    cycles=CYCLES,
+    indexer_types=None,
+    prelude=PRELUDE,
+    loop=LOOP,
+    coda=CODA,
+    quantization_config=None,
+):
+    physical = prelude + loop + coda
     return GlmLoopTextConfig(
         architectures=["GlmLoopForConditionalGeneration"],
-        num_hidden_layers=PHYSICAL,
+        num_hidden_layers=physical,
         hidden_size=8,
         index_topk=2048,
         index_head_dim=128,
         index_n_heads=32,
         qk_rope_head_dim=8,
-        loop_prelude_layers=PRELUDE,
-        loop_layers=LOOP,
+        loop_prelude_layers=prelude,
+        loop_layers=loop,
         loop_cycles=cycles,
-        loop_coda_layers=CODA,
+        loop_coda_layers=coda,
         loop_swa_window=128,
-        layer_types=["indexed_attention"] * PHYSICAL,
-        mlp_layer_types=["dense"] * 2 + ["sparse"] * (PHYSICAL - 2),
+        layer_types=["indexed_attention"] * physical,
+        mlp_layer_types=["dense"] * 2 + ["sparse"] * (physical - 2),
         indexer_types=indexer_types,
         # Three MRoPE pair counts covering qk_rope_head_dim / 2.
         rope_parameters={
@@ -1830,6 +1841,166 @@ class TestInGraphStaticSwaWindowLocs(CustomTestCase):
         with patch("torch.cuda.is_current_stream_capturing", return_value=True):
             backend.init_forward_metadata_in_graph(fb)
             self.assertIsNone(backend.forward_metadata.window_locs)
+
+
+class TestLoopWeightUpdateBuckets(CustomTestCase):
+    """An online weight update reaches load_weights as several buckets."""
+
+    GATES = [
+        (f"loop_region_gate_1_{cycle}.{param}", None)
+        for cycle in range(CYCLES)
+        for param in ("weight", "bias")
+    ]
+    LAYER = [("model.layers.0.mlp.gate.weight", None)]
+
+    def _model(self):
+        model = object.__new__(GlmLoopForConditionalGeneration)
+        nn.Module.__init__(model)
+        model.loop_layout = make_layout()
+        model.pp_group = SimpleNamespace(world_size=1)
+        model._damp_gate_names = set()
+        model.model = SimpleNamespace(
+            shared_slots=SimpleNamespace(snapshot_sources=lambda: None)
+        )
+        return model
+
+    @staticmethod
+    def _consume(self, weights, is_nextn=False):
+        for _ in weights:
+            pass
+
+    def test_an_update_bucket_without_the_damp_gates_loads(self):
+        """A trainer pushes new weights in buckets, and most buckets carry no
+        damp gate. Such a bucket must load on a server whose gates the
+        checkpoint already supplied, instead of failing the update with
+        'damp gates incomplete'."""
+        model = self._model()
+        with patch.object(
+            Glm5NextForConditionalGeneration, "load_weights", self._consume
+        ):
+            model.load_weights(self.GATES + self.LAYER)
+            model.load_weights(self.LAYER)
+
+    def test_a_checkpoint_without_the_damp_gates_is_rejected(self):
+        model = self._model()
+        with patch.object(
+            Glm5NextForConditionalGeneration, "load_weights", self._consume
+        ):
+            with self.assertRaises(RuntimeError):
+                model.load_weights(self.LAYER)
+
+
+class TestLoopLoraLayerSlots(CustomTestCase):
+    """Adapters name checkpoint (physical) layers; the engine runs effective slots.
+
+    Layout of the tiny test checkpoint: prelude 4, loop 4 x 2 cycles, coda 4,
+    so slot -> physical is [0..7, 4..7, 8..11].
+    """
+
+    def setUp(self):
+        self.config = make_config(prelude=4, loop=4, coda=4)
+        self.model = object.__new__(GlmLoopForConditionalGeneration)
+        nn.Module.__init__(self.model)
+        self.model.config = self.config
+        self.model.loop_layout = resolve_glm_loop_layout(self.config)
+
+    def test_a_checkpoint_layer_maps_to_every_slot_that_runs_it(self):
+        self.assertEqual(get_lora_layer_slots(self.model, 2), (2,))
+        self.assertEqual(get_lora_layer_slots(self.model, 5), (5, 9))
+        self.assertEqual(get_lora_layer_slots(self.model, 9), (13,))
+        with self.assertRaises(ValueError):
+            get_lora_layer_slots(self.model, 12)
+        # A model without the hook keeps the checkpoint's numbering.
+        self.assertEqual(get_lora_layer_slots(nn.Module(), 9), (9,))
+
+    def test_adapter_weights_land_in_slots_under_their_own_names(self):
+        """Indexing adapter weights by the number in their name would give the
+        coda's slot 13 nothing and slot 9 the coda's layer-9 adapter; each must
+        reach every slot of its checkpoint layer, still named physically."""
+        names = {
+            p: f"model.language_model.layers.{p}.self_attn.q_b_proj.lora_A.weight"
+            for p in (2, 5, 9)
+        }
+        tensors = {name: torch.full((2, 8), float(p)) for p, name in names.items()}
+        # Stacked into gate_up_proj at load; stacking twice would double lora_A's rows.
+        shared = "model.language_model.layers.5.mlp.shared_experts"
+        tensors[f"{shared}.gate_proj.lora_A.weight"] = torch.ones(2, 8)
+        tensors[f"{shared}.up_proj.lora_A.weight"] = torch.zeros(2, 8)
+        adapter = LoRAAdapter(
+            uid="loop",
+            config=LoRAConfig.from_dict(
+                dict(peft_type="LORA", r=2, lora_alpha=4, target_modules=["q_b_proj"])
+            ),
+            base_hf_config=SimpleNamespace(
+                num_hidden_layers=self.model.loop_layout.effective_layers
+            ),
+            load_config=None,
+            lora_backend=None,
+            base_model=self.model,
+        )
+        adapter.initialize_weights_from_tensors(tensors)
+
+        gate_up = f"{shared}.gate_up_proj.lora_A.weight"
+        expected = {
+            2: {names[2]},
+            5: {names[5], gate_up},
+            9: {names[5], gate_up},
+            13: {names[9]},
+        }
+        for slot, layer in enumerate(adapter.layers):
+            self.assertEqual(
+                set(layer.weights), expected.get(slot, set()), f"slot {slot}"
+            )
+        for p, slot in ((2, 2), (5, 5), (5, 9), (9, 13)):
+            torch.testing.assert_close(
+                adapter.layers[slot].weights[names[p]], tensors[names[p]]
+            )
+        # Both cycles read one layer: its tensors are staged and normalized once.
+        self.assertIs(adapter.layers[9], adapter.layers[5])
+        self.assertEqual(tuple(adapter.layers[9].weights[gate_up].shape), (4, 8))
+
+    def test_wrapped_down_projection_receives_dense_activations(self):
+        from sglang.srt.lora.layers import RowParallelLinearWithLoRA
+        from sglang.srt.models import deepseek_v2
+
+        wrapper = RowParallelLinearWithLoRA(nn.Identity(), None)
+        mlp = SimpleNamespace(
+            is_replicated=True,
+            gate_up_proj=lambda x: (x, None),
+            down_proj=wrapper,
+            swiglu_limit=None,
+            _enable_silu_fp8_down_fusion=False,
+            use_fused_clamp_act_mul=False,
+            act_fn=torch.nn.functional.silu,
+        )
+        x = torch.ones(2, 4)
+        with (
+            patch.object(deepseek_v2, "_is_cuda", True),
+            patch.object(
+                deepseek_v2,
+                "get_forward",
+                return_value=SimpleNamespace(sp_active=False),
+            ),
+            patch.object(wrapper, "forward", side_effect=lambda x: (x, None)),
+        ):
+            actual = deepseek_v2.DeepseekV2MLP.forward(mlp, x)
+        torch.testing.assert_close(actual, mlp.act_fn(x))
+
+    def test_lora_dims_follow_each_slots_mlp_kind(self):
+        """A later-cycle slot or a renumbered coda slot must get the buffer of
+        its own MLP kind: the dense MLP or the MoE layer's shared experts."""
+        config = self.config
+        shared = config.moe_intermediate_size * config.n_shared_experts
+        for slot, kind in enumerate(config.mlp_layer_types):
+            inter = config.intermediate_size if kind == "dense" else shared
+            self.assertEqual(
+                get_hidden_dim("gate_up_proj", config, self.model, slot),
+                (config.hidden_size, inter * 2),
+            )
+            self.assertEqual(
+                get_hidden_dim("down_proj", config, self.model, slot),
+                (inter, config.hidden_size),
+            )
 
 
 if __name__ == "__main__":

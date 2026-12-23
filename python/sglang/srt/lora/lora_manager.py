@@ -1109,7 +1109,8 @@ class LoRAManager:
             base_model=self.base_model,
         )
         lora_adapter.initialize_weights()
-        self._register_lora_weights(lora_ref, lora_adapter)
+        self._validate_lora_weights(lora_ref, lora_adapter)
+        self.loras[lora_ref.lora_id] = lora_adapter
 
     def load_lora_weights_from_tensors(
         self, lora_ref: LoRARef, tensors: Dict[str, torch.Tensor]
@@ -1136,9 +1137,12 @@ class LoRAManager:
             keep_weights_on_device=self.lora_no_cpu_backup,
         )
         lora_adapter.initialize_weights_from_tensors(tensors)
-        self._register_lora_weights(lora_ref, lora_adapter)
+        self._validate_lora_weights(lora_ref, lora_adapter)
+        return lora_adapter
 
-    def _register_lora_weights(self, lora_ref: LoRARef, lora_adapter: LoRAAdapter):
+    def _validate_lora_weights(
+        self, lora_ref: LoRARef, lora_adapter: LoRAAdapter
+    ) -> None:
         # Config alone cannot distinguish shared from per-expert outer factors.
         pool = getattr(self, "memory_pool", None)
         if pool is not None:
@@ -1150,7 +1154,6 @@ class LoRAManager:
             embedding_layer_names=lora_adapter.embedding_layers.keys(),
             speculative_algorithm=self.speculative_algorithm,
         )
-        return lora_adapter
 
     def register_lora_adapter(
         self, lora_ref: LoRARef, config_dict: Dict
@@ -1249,7 +1252,6 @@ class LoRAManager:
                 lora_ref, new_config, tensors
             )
         except Exception as e:
-            self.configs.pop(lora_ref.lora_id, None)
             return self.create_lora_update_result(
                 success=False,
                 error_message=str(e),

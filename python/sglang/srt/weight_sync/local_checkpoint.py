@@ -56,8 +56,15 @@ def pull(
     source_dir: str,
     target_version: int,
     pre_read_hook: Optional[str] = None,
+    stream_id: Optional[str] = None,
 ) -> None:
     """Bring the host-local checkpoint up to ``target_version``.
+
+    Version numbers are only comparable within one publisher's stream.
+    ``stream_id`` names the stream the target belongs to; a local checkpoint
+    left by another stream is discarded and re-seeded, whatever version it had
+    reached. Without a ``stream_id`` the caller vouches that ``source_dir``
+    has only ever held one stream.
 
     Seeds from the newest full checkpoint at or below the target — the engine's
     own base (``base_dir``) for a pure-delta stream, a published full version
@@ -72,6 +79,10 @@ def pull(
     if target_version > 0 and pre_read_hook:
         _load_hook(pre_read_hook)(source_dir, target_version)
     with _pull_lock(local_checkpoint_dir):
+        if stream_id is not None and _read_stream_id(local_checkpoint_dir) != stream_id:
+            # forget the version before naming the new stream: a crash in between re-seeds
+            _forget_applied_version(local_checkpoint_dir)
+            _write_stream_id(local_checkpoint_dir, stream_id)
         applied = _read_applied_version(local_checkpoint_dir)  # None on a fresh host
         # Scan back from the target for the newest full version. Stop at the
         # local state — below it a reset can never be needed (or, on a fresh
@@ -161,6 +172,31 @@ def _read_applied_version(local_checkpoint_dir: str) -> Optional[int]:
             return int(json.load(f)["version"])
     except FileNotFoundError:
         return None
+
+
+def _forget_applied_version(local_checkpoint_dir: str) -> None:
+    try:
+        os.remove(os.path.join(local_checkpoint_dir, SYNC_DIR, "state.json"))
+    except FileNotFoundError:
+        pass
+
+
+def _read_stream_id(local_checkpoint_dir: str) -> Optional[str]:
+    try:
+        with open(os.path.join(local_checkpoint_dir, SYNC_DIR, "stream_id")) as f:
+            return f.read()
+    except FileNotFoundError:
+        return None
+
+
+def _write_stream_id(local_checkpoint_dir: str, stream_id: str) -> None:
+    path = os.path.join(local_checkpoint_dir, SYNC_DIR, "stream_id")
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(stream_id)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
 
 
 def _write_applied_version(local_checkpoint_dir: str, version: int) -> None:

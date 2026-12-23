@@ -41,7 +41,6 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
-import torch  # noqa: E402
 import zmq.asyncio  # noqa: E402
 from zmq.utils.monitor import recv_monitor_message  # noqa: E402
 
@@ -68,12 +67,12 @@ from sglang.srt.managers.load_snapshot import (  # noqa: E402
 from sglang.srt.managers.multi_tokenizer_mixin import (  # noqa: E402
     MultiTokenizerRouter,
 )
+from sglang.srt.managers.output_store import TokenOutputCollector  # noqa: E402
 from sglang.srt.managers.pending_abort_table import PendingAbortTable  # noqa: E402
 from sglang.srt.managers.req_types import (  # noqa: E402
     MultimodalDataItem,
     MultimodalProcessorOutput,
 )
-from sglang.srt.managers.output_store import TokenOutputCollector  # noqa: E402
 from sglang.srt.managers.tokenizer_manager import (  # noqa: E402
     ReqState,
     TokenizerManager,
@@ -92,11 +91,11 @@ from sglang.srt.observability.request_logger import RequestLogger  # noqa: E402
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_mask import SamplingMaskChunk  # noqa: E402
 from sglang.srt.sampling.sampling_params import SamplingParams  # noqa: E402
-from sglang.srt.utils.aio_rwlock import RWLock  # noqa: E402
 from sglang.srt.state_capturer.routed_experts_codec import (  # noqa: E402
     BASE64_INT32,
     RoutedExpertsEncoder,
 )
+from sglang.srt.utils.aio_rwlock import RWLock  # noqa: E402
 from sglang.srt.utils.weight_versions import WeightVersionSpan  # noqa: E402
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")

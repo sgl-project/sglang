@@ -50,6 +50,7 @@ from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.linear import LinearBase
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.modelopt_quant import ModelOptMixedPrecisionConfig
+from sglang.srt.lora.utils import get_default_hidden_dim
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.models.glm5_next import (
     Glm5NextDecoderLayer,
@@ -1038,11 +1039,22 @@ class GlmLoopForConditionalGeneration(Glm5NextForConditionalGeneration):
             )
         self._mla_weight_names = None
         quant_config = expand_glm_loop_quantization(quant_config, self.loop_layout)
+        # Accumulated over load_weights calls: an online weight update arrives
+        # in buckets, and most of them carry no gate.
+        self._damp_gate_names: set = set()
         serve_block_fp8_experts_as_mxfp8(quant_config)
         super().__init__(config, quant_config=quant_config, prefix=prefix)
 
     def _build_model(self, text_config, quant_config, prefix: str) -> nn.Module:
         return GlmLoopModel(text_config, quant_config, prefix=prefix)
+
+    def get_hidden_dim(self, module_name: str, layer_idx: int) -> Tuple[int, int]:
+        # LoopLM uses DSA throughout. The parent's KDA projections do not exist here.
+        return get_default_hidden_dim(module_name, self.config, layer_idx)
+
+    def get_lora_layer_slots(self, layer_id: int) -> Tuple[int, ...]:
+        """Adapters name checkpoint layers; a loop layer's acts in every cycle."""
+        return self.loop_layout.slots_of_physical(layer_id)
 
     def post_load_weights(self, is_nextn: bool = False, weight_names=None) -> None:
         # Recorded so the quantization postprocess can re-derive the MLA
@@ -1076,7 +1088,7 @@ class GlmLoopForConditionalGeneration(Glm5NextForConditionalGeneration):
                 "GLM LoopLM NextN weights load through "
                 "GlmLoopForConditionalGenerationNextN"
             )
-        gate_names: set = set()
+        gate_names = self._damp_gate_names
 
         def remapped():
             # Streamed: the checkpoint's tensors must not all be held at once.

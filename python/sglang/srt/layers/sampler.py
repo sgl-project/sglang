@@ -281,7 +281,9 @@ class Sampler(nn.Module):
                     logits[:] = torch.softmax(logits, dim=-1)
                 else:
                     if need_log_softmax:
-                        logprobs_via_logsoftmax_kernel = torch.log_softmax(logits, dim=-1)
+                        logprobs_via_logsoftmax_kernel = torch.log_softmax(
+                            logits, dim=-1
+                        )
                     # Temperature is applied before branch dispatch; the probs
                     # overwrite the logits in place.
                     sampler_softmax(logits, out=logits)

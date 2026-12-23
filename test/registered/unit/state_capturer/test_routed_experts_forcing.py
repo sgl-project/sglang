@@ -40,7 +40,7 @@ register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 LAYOUT = RouteLayout(moe_layer_ids=(1, 2), top_k=2, num_logical_experts=8)
 GATE = TopKConfig(top_k=2, renormalize=True, scoring_func="softmax")
 # The gate itself, run eagerly: its torch.compile wrapper needs a C++ compiler.
-_biased_topk = biased_topk_impl._torchdynamo_orig_callable
+_biased_topk = biased_topk_impl.eager
 
 
 class _Engine:

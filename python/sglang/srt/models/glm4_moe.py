@@ -1142,7 +1142,6 @@ class Glm4MoeForCausalLM(nn.Module):
             params_dict = dict(self.named_parameters())
 
         for name, loaded_weight in weights:
-
             if not is_nextn:
                 if hasattr(self.config, "num_nextn_predict_layers"):
                     num_nextn_layers = self.config.num_nextn_predict_layers

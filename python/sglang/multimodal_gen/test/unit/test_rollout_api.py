@@ -406,6 +406,10 @@ class TestRolloutRequestFields(unittest.TestCase):
         """A dropped key runs the rollout on the default it was meant to replace."""
         from pydantic import ValidationError
 
+        from sglang.multimodal_gen.runtime.entrypoints.post_training.io_struct import (
+            RolloutRequest,
+        )
+
         with self.assertRaises(ValidationError) as raised:
             RolloutRequest(prompt="x", rollout_noise_levle=0.5)
         self.assertIn("rollout_noise_levle", str(raised.exception))

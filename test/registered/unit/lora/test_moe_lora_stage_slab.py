@@ -286,7 +286,9 @@ def test_lora_manager_sets_one_graph_workspace_mode_for_dense_and_moe(monkeypatc
     manager.max_device_loras = 2
     manager.max_bs_in_decode_cuda_graph = 4
     manager.memory_pool = SimpleNamespace(
-        uid_to_buffer_id={None: 0}, get_buffer_id=lambda _uid: 0
+        uid_to_buffer_id={None: 0},
+        get_buffer_id=lambda _uid: 0,
+        check_valid=lambda: None,
     )
     manager.loras = {}
 

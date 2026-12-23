@@ -225,7 +225,11 @@ class BaseTpWorker(ABC):
         callers ship plain CPU tensors, which carry no per-rank IPC handles, so
         they need not send a copy per rank."""
         monkey_patch_torch_reductions()
-        index = engine_world_rank(get_parallel()) if len(serialized_named_tensors) > 1 else 0
+        index = (
+            engine_world_rank(get_parallel())
+            if len(serialized_named_tensors) > 1
+            else 0
+        )
         return MultiprocessingSerializer.deserialize(serialized_named_tensors[index])
 
     def get_weights_by_name(self, recv_req: GetWeightsByNameReqInput):

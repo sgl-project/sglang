@@ -568,6 +568,19 @@ class GlmLoopLayout(msgspec.Struct, frozen=True):
     def is_loop_slot(self, slot: int) -> bool:
         return self.first_cycle_start <= slot < self.first_coda_slot
 
+    def slots_of_physical(self, physical: int) -> Tuple[int, ...]:
+        """The effective slots that run checkpoint layer ``physical``."""
+        if not 0 <= physical < self.physical_layers:
+            raise ValueError(
+                f"checkpoint layer {physical} is outside the "
+                f"{self.physical_layers} physical layers"
+            )
+        return tuple(
+            slot
+            for slot, source in enumerate(self.effective_to_physical)
+            if source == physical
+        )
+
 
 def resolve_glm_loop_layout(config) -> Optional[GlmLoopLayout]:
     """Build the frozen layout from config fields, mutating nothing."""
@@ -709,11 +722,7 @@ def _expand_exclusion_name(name: str, layout: GlmLoopLayout) -> List[str]:
     if physical >= layout.physical_layers:
         # The MTP/NextN head keeps its physical id; the draft is not expanded.
         return [name]
-    return [
-        f"model.layers.{slot}{tail}"
-        for slot, source in enumerate(layout.effective_to_physical)
-        if source == physical
-    ]
+    return [f"model.layers.{slot}{tail}" for slot in layout.slots_of_physical(physical)]
 
 
 def normalize_glm_loop_weight_name(name: str) -> str:

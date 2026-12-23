@@ -380,7 +380,7 @@ class TestOnPolicyHelpers(unittest.TestCase):
                 self.assertTrue(should_use_tp_invariant_tree_all_reduce())
 
     def test_attention_handoff_tree_reduce_uses_attention_tp_group(self):
-        from sglang.srt.layers.layer_boundary.prepare import _mlp_input_without_dp
+        from sglang.srt.layers.layer_boundary.prepare import _reduce_update_read
         from sglang.srt.model_executor.forward_mode import ForwardMode
 
         hidden_states = torch.ones(2, 4)
@@ -394,11 +394,11 @@ class TestOnPolicyHelpers(unittest.TestCase):
             "sglang.srt.layers.layer_boundary.ops.attention_tensor_model_parallel_all_reduce",
             side_effect=lambda x: x + 10.0,
         ) as attn_tree_reduce:
-            output, output_residual = _mlp_input_without_dp(
+            output, output_residual = _reduce_update_read(
                 hidden_states,
                 residual,
                 forward_batch=SimpleNamespace(forward_mode=ForwardMode.DECODE),
-                layernorm=FakeNorm(),
+                norm=FakeNorm(),
                 gathers_residual=False,
                 fusions=(),
             )

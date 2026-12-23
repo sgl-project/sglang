@@ -205,6 +205,7 @@ def test_lora_uses_quant_method_contract_for_registered_backend(
     base_layer.moe_ep_rank = 0
     base_layer.intermediate_size_per_partition = 8
     base_layer.runner = SimpleNamespace(runner_backend=backend)
+    base_layer.runner_backend = backend
     lora_backend = SimpleNamespace(name="triton", is_moe_lora=False)
     created_runners = []
     monkeypatch.setattr(
@@ -217,6 +218,7 @@ def test_lora_uses_quant_method_contract_for_registered_backend(
 
     wrapper = FusedMoEWithLoRA(base_layer, lora_backend)
 
+    assert wrapper.runner_backend is backend
     assert wrapper._quant_info is quant_info
     assert quant_calls == [(base_layer, backend)]
     assert created_runners == [(backend, base_layer.moe_runner_config, True)]

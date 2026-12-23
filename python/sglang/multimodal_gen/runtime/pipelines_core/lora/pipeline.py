@@ -277,7 +277,7 @@ def map_lora_state_dict_to_dit(
             else:
                 continue
 
-        weight = _swap_peft_swiglu_fc1_lora_b(name, target_name, weight)
+        weight = swap_peft_swiglu_fc1_lora_b(name, target_name, weight)
         weight = _swap_diffusers_flux3_norm_out_lora_b(source_name, target_name, weight)
         if target_name in new_adapter:
             raise ValueError(

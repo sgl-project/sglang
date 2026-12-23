@@ -17,6 +17,8 @@ if _is_cuda:
     from sgl_kernel import moe_sum_reduce
 
     from sglang.kernels.ops.activation.activation import (
+        gelu_and_mul,
+        gelu_tanh_and_mul,
         silu_and_mul,
         silu_and_mul_with_activation_rounding,
     )
@@ -329,6 +331,10 @@ def gated_marlin_activation(
         swiglu_limit_func(output, gate_up, clamp_limit)
     elif activation == "silu":
         silu_and_mul(gate_up, output)
+    elif activation == "gelu":
+        gelu_and_mul(gate_up, output)
+    elif activation == "gelu_tanh":
+        gelu_tanh_and_mul(gate_up, output)
     elif activation == "situ":
         situ_and_mul(
             output,
@@ -725,7 +731,16 @@ def fused_marlin_moe(
         paged_expert_info=w1_info,
     )
 
-    if is_gated:
+    if activation == "situ" and is_gated and skip_inactive_ep:
+        situ_and_mul_active(
+            intermediate_cache2,
+            intermediate_cache1.view(-1, gemm1_n),
+            sorted_token_ids,
+            num_tokens_post_padded,
+            situ_beta=gemm1_alpha if gemm1_alpha is not None else 4.0,
+            linear_beta=clamp_limit,
+        )
+    elif is_gated:
         gated_marlin_activation(
             activation,
             gemm1_alpha,

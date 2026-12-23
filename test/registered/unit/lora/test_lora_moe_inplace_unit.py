@@ -48,6 +48,7 @@ def _make_base_layer() -> types.SimpleNamespace:
         moe_ep_rank=1,
         intermediate_size_per_partition=32,
         runner=None,
+        runner_backend=None,
         named_parameters=lambda recurse=True: iter(()),
     )
 
@@ -71,6 +72,21 @@ class FusedMoEWithLoRAInplaceTest(CustomTestCase):
         base_layer = _make_base_layer()
         layer = FusedMoEWithLoRA(base_layer, types.SimpleNamespace(name="triton"))
         self.assertIs(layer.runner, base_layer.runner)
+        self.assertIsNone(layer.runner_backend)
+
+    def test_the_wrapper_never_defers_finalize(self):
+        """DeepseekV2MoE asks the experts module whether to defer the finalize on
+        every forward with an unfused shared expert; the LoRA wrapper must answer
+        (it crashed GLM-5 LoRA with the attribute missing) and answer no, since the
+        deferred path skips the LoRA deltas."""
+        from sglang.srt.lora.layers import FusedMoEWithLoRA
+
+        base_layer = _make_base_layer()
+        base_layer.supports_deferred_finalize = True
+        base_layer.supports_routed_deferred_finalize = True
+        layer = FusedMoEWithLoRA(base_layer, types.SimpleNamespace(name="triton"))
+        self.assertFalse(layer.supports_deferred_finalize)
+        self.assertFalse(layer.supports_routed_deferred_finalize)
 
     def test_online_weight_updates_follow_the_provider_cache(self):
         from sglang.srt.layers.moe.utils import MoeRunnerBackend

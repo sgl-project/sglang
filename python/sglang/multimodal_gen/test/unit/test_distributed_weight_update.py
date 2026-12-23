@@ -7,9 +7,11 @@ import pytest
 from sglang.multimodal_gen.runtime.entrypoints.post_training.io_struct import (
     InitWeightsUpdateGroupReqInput,
 )
+from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
+    AsyncSchedulerClient,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch
 from sglang.multimodal_gen.runtime.post_training import scheduler_post_training_mixin
-from sglang.multimodal_gen.runtime.scheduler_client import AsyncSchedulerClient
 
 
 def test_collective_request_reaches_dp_replicas_concurrently():

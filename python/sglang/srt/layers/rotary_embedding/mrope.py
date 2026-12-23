@@ -116,6 +116,7 @@ class MRotaryEmbedding(RotaryEmbedding):
                 torch.arange(self.rotary_dim, device=self.axis_map.device),
                 persistent=False,
             )
+            # Derived from axis_map, so equally not weights.
             self._row_axes._skip_weight_check = True
             self._row_lanes._skip_weight_check = True
         if self._force_native:

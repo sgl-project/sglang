@@ -15,8 +15,10 @@ from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
 )
 from sglang.srt.layers.moe import get_moe_a2a_backend
-from sglang.srt.layers.moe.utils import current_shared_experts
-from sglang.srt.layers.moe.utils import is_moe_input_scattered_across_dp_ranks
+from sglang.srt.layers.moe.utils import (
+    current_shared_experts,
+    is_moe_input_scattered_across_dp_ranks,
+)
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import (
     get_forward_context,
@@ -30,12 +32,12 @@ from sglang.srt.runtime_context import (
     is_scheduler_io_rank,
 )
 from sglang.srt.state_capturer.base import BaseTopkCapturer, TopkCaptureOutput
-from sglang.srt.utils.common import ceil_align
 from sglang.srt.state_capturer.routed_experts_codec import (
     ZSTD,
     decode_routed_experts,
     is_zstd_routed_experts,
 )
+from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.device import async_d2h
 
 # Key of the routed-expert rows in the tensor dicts pipeline stages exchange.

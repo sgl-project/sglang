@@ -34,6 +34,7 @@ from sglang.srt.lora.lora_config import (
     get_normalized_target_modules,
     is_dsv41_lora_config,
 )
+from sglang.srt.lora.utils import get_lora_layer_slots
 from sglang.srt.model_loader.loader import DefaultModelLoader
 
 # Matches both per-expert keys ("...experts.0.<module>...") and shared-outer
@@ -148,7 +149,9 @@ class LoRAAdapter(nn.Module):
         layer_id = get_layer_id(weight_name)
         if layer_id is None:
             return False
-        return self._moe_is_gated_by_layer.get(layer_id) is False
+        # The map is keyed by the slot the model runs; the name carries the checkpoint layer.
+        slot = get_lora_layer_slots(self.base_model, layer_id)[0]
+        return self._moe_is_gated_by_layer.get(slot) is False
 
     def initialize_weights(self):
         model_path = self.config.path
@@ -198,7 +201,12 @@ class LoRAAdapter(nn.Module):
 
         layer_id = get_layer_id(name)
         if layer_id is not None:
-            self.layers[layer_id].weights[name] = self._stage_weight(loaded_weight)
+            slots = get_lora_layer_slots(self.base_model, layer_id)
+            # One LoRALayer serves every slot that runs the checkpoint layer, so its
+            # tensors are staged, normalized and pinned once and keep their own names.
+            for slot in slots[1:]:
+                self.layers[slot] = self.layers[slots[0]]
+            self.layers[slots[0]].weights[name] = self._stage_weight(loaded_weight)
         elif "embed_tokens" in name or "lm_head" in name:
             # Check if this module is declared in target_modules before loading.
             # When normalized_target_modules is {"all"} (e.g. target_modules was
@@ -226,7 +234,8 @@ class LoRAAdapter(nn.Module):
         dsv41 = is_dsv41_lora_config(self.base_hf_config)
         # qkv / qkvr / MLA qkv_a / dense gate_up stay per member: the memory pool writes each
         # member into its slot of the fused buffer (LORA_FUSED_MEMBERS).
-        for layer in self.layers:
+        # A layer shared by several slots is normalized once (gate_up stacking is not idempotent).
+        for layer in {id(layer): layer for layer in self.layers}.values():
             weight_names = list(layer.weights.keys())
             if dsv41:
                 # Check split pairs before C2 fusion can mask a missing factor.

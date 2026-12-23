@@ -13,11 +13,14 @@
 # ==============================================================================
 
 import unittest
+from copy import deepcopy
 from types import SimpleNamespace
 from unittest import mock
 
 import torch
 
+from sglang.srt.layers.linear import ReplicatedLinear
+from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
@@ -159,6 +162,7 @@ class TestAllPPLoras(CustomTestCase):
             min_free_slots_delayer=None,
             is_mixed_chunk=False,
             dllm_config=None,
+            enable_hisparse=False,
             grammar_manager=SimpleNamespace(has_waiting_grammars=lambda: False),
             schedule_planner=mock.Mock(
                 spec=SchedulePlanner,
@@ -363,7 +367,7 @@ class TestStagePool(CustomTestCase):
             ):
                 pool = LoRAMemoryPool(
                     base_hf_config=config,
-                    max_loras_per_batch=1,
+                    max_device_loras=1,
                     dtype=torch.float32,
                     max_lora_rank=2,
                     target_modules={

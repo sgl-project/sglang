@@ -201,19 +201,6 @@ def _resolve_layer_weight_block_size(
     return getattr(selected_quant_config, "weight_block_size", None)
 
 
-def _dequant_fused_indexer_shard(
-    weight: torch.Tensor,
-    scale: torch.Tensor,
-    quant_config: Optional[QuantizationConfig],
-) -> torch.Tensor:
-    # mxfp8 scales are UE8M0 exponents stored as uint8, not fp32 multipliers
-    if scale.dtype == torch.uint8:
-        return dequant_mxfp8_2d_to_bf16(weight, scale)
-    return block_quant_dequant(
-        weight, scale, _get_indexer_weight_block_size(quant_config), torch.bfloat16
-    )
-
-
 def _load_fused_indexer_wk(
     name: str,
     loaded_weight: torch.Tensor,

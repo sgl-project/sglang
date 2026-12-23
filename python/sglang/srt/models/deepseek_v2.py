@@ -613,9 +613,9 @@ class DeepseekV2MLP(nn.Module):
             if (
                 _is_cuda
                 and not get_forward().sp_active
-                and self.down_proj.input_is_parallel
                 and gate_up.shape[0] > 0
                 and accepts_mxfp8_swizzled_input(self.down_proj)
+                and self.down_proj.input_is_parallel
                 and can_use_silu_mul_mxfp8_cuda(gate_up)
             ):
                 x = Mxfp8SwizzledInput(*silu_mul_mxfp8_cuda(gate_up))

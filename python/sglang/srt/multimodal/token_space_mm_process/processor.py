@@ -166,7 +166,9 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
             image_device = video_device = self._video_preprocessing_device
         request_options = dict(image_device=image_device, video_device=video_device)
         media_items = self._list_media_items(sources, video_metadata)
-        item_features = await self._get_item_features(media_items, request_options, gpu_image_decode=gpu_image_decode)
+        item_features = await self._get_item_features(
+            media_items, request_options, gpu_image_decode=gpu_image_decode
+        )
         return await self._run_mm_processor(
             self._build_output,
             media_items=media_items,
@@ -187,23 +189,28 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
         audio_sample_rate,
         discard_alpha_channel,
         video_decode_device=None,
+        gpu_image_decode=None,
     ):
         return [
             (
                 modality,
                 index,
                 self.io_executor.submit(
-                    self._load_item, data, modality, video_decode_device
+                    self._load_item,
+                    data,
+                    modality,
+                    video_decode_device,
+                    gpu_image_decode,
                 ),
             )
             for index, data in enumerate(data_list or ())
         ]
 
-    def _load_item(self, data, modality, video_decode_device):
+    def _load_item(self, data, modality, video_decode_device, gpu_image_decode):
         """One source through the strategy's loader; a failure classifies as the mixin's."""
         with media_load_errors(data):
             if modality == Modality.IMAGE:
-                return self.strategy.load_image(data)
+                return self.strategy.load_image(data, gpu_image_decode=gpu_image_decode)
             if modality == Modality.VIDEO:
                 return self.strategy.load_video(
                     data, video_decode_device=video_decode_device
@@ -243,7 +250,9 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
                 media_items.append((modality, source, preprocess_kwargs, item_kwargs))
         return media_items
 
-    async def _get_item_features(self, media_items, request_options, *, gpu_image_decode=None):
+    async def _get_item_features(
+        self, media_items, request_options, *, gpu_image_decode=None
+    ):
         """Each item's features, from the item feature cache or by loading and processing it.
 
         A key is the item's source before loading with everything else its features

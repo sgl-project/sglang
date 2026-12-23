@@ -668,6 +668,8 @@ def _add_sampling_mask_to_meta_info(
             masks, logprobs = chunk.to_lists(support_logprobs=support_logprobs)
             state.output_token_sampling_mask.extend(masks)
             state.output_token_sampling_logprobs.extend(logprobs)
+    if collector is not None:
+        return
     if not flat:
         meta_info["output_token_sampling_mask"] = state.output_token_sampling_mask
         meta_info["output_token_sampling_logprobs"] = (

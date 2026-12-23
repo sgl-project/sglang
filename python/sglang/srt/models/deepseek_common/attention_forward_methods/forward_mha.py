@@ -33,6 +33,7 @@ from sglang.srt.models.deepseek_common.utils import (
     _is_npu,
 )
 from sglang.srt.runtime_context import get_exec, get_parallel, get_schedule
+from sglang.srt.state_capturer.indexer_topk import get_global_indexer_capturer
 from sglang.srt.utils import BumpAllocator, next_power_of_2
 from sglang.srt.utils.aiter import use_aiter_gfx95
 
@@ -80,15 +81,19 @@ def forward_dsa_indexer_for_mha(
     positions: torch.Tensor,
     forward_batch: ForwardBatch,
 ) -> None:
-    """Fill the indexer K cache and publish an MTP seed when requested."""
+    """Fill the indexer K cache, capture its top-k for rollout replay, and
+    publish an MTP seed when requested."""
     spec_info = forward_batch.spec_info
     seed_buf = spec_info.dsa_seed_topk_capture if spec_info is not None else None
+    # Dense attention reads no top-k, but the indexer captures one for rollout
+    # replay only when it returns indices.
+    capture = get_global_indexer_capturer() is not None
     topk_indices = run_indexer(
         hidden_states=hidden_states,
         q_lora=q_lora,
         positions=positions,
         forward_batch=forward_batch,
-        return_indices=seed_buf is not None,
+        return_indices=seed_buf is not None or capture,
     )
     if seed_buf is None:
         return

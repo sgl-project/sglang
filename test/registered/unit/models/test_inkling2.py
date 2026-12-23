@@ -1295,10 +1295,14 @@ def test_kvqr_raw_loaders_fail_fast_on_mixed_keys_and_nccl_uses_canonical_wire(
                 monkeypatch.setattr(
                     loader_mod,
                     "get_remote_instance_transfer_engine_info_per_rank",
-                    lambda *_, info=legacy_te_info: ("sess", info),
+                    lambda *_, info=legacy_te_info: {
+                        "transport": "mooncake",
+                        "session_id": "sess",
+                        "weights_info_dict": info,
+                    },
                 )
                 assert not te_loader.load_model_from_remote_instance_by_transfer_engine(
-                    seed_model, _FakeTE(), "http://seed:30000", tp_rank
+                    seed_model, _FakeTE(), "http://seed:30000", tp_rank, "target"
                 )
                 assert not rdma_called
 
@@ -1310,13 +1314,18 @@ def test_kvqr_raw_loaders_fail_fast_on_mixed_keys_and_nccl_uses_canonical_wire(
                 monkeypatch.setattr(
                     loader_mod,
                     "get_remote_instance_transfer_engine_info_per_rank",
-                    lambda *_, info=new_te_info: ("sess", info),
+                    lambda *_, info=new_te_info: {
+                        "transport": "mooncake",
+                        "session_id": "sess",
+                        "weights_info_dict": info,
+                    },
                 )
                 assert not te_loader.load_model_from_remote_instance_by_transfer_engine(
                     _legacy_key_model(canonical_state),
                     _FakeTE(),
                     "http://seed:30000",
                     tp_rank,
+                    "target",
                 )
                 assert not rdma_called
 

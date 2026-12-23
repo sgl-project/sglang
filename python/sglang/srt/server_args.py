@@ -1045,7 +1045,9 @@ class PortArgs:
 
             # Ordinary peer nodes connect to the head's TCP endpoints. Checking
             # those port numbers on the peer can conflict with unrelated services.
-            check_local_ports = (server_args.node_rank == 0 or is_joiner) and not reuses_primary_ports
+            check_local_ports = (
+                server_args.node_rank == 0 or is_joiner
+            ) and not reuses_primary_ports
             # Under SGLANG_DISTRIBUTED_INIT_METHOD_OVERRIDE, SGLang never binds
             # dist_init_port / nccl_port (rendezvous uses the externally-managed
             # store; see distributed/bootstrap.py:_resolve_dist_init_method), so

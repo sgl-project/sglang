@@ -2120,16 +2120,6 @@ class Glm5NextForConditionalGeneration(nn.Module):
         image_decode_mode=True, smart_rgb_conversion=True
     )
 
-    def get_hidden_dim(self, module_name: str, layer_idx: int):
-        if self.config.is_kda_layer(layer_idx):
-            linear = self.config.linear_attn_config
-            width = linear["num_heads"] * linear["head_dim"]
-            if module_name == "qkv_proj":
-                return self.config.hidden_size, 3 * width
-            if module_name == "o_proj":
-                return width, self.config.hidden_size
-        return get_default_hidden_dim(module_name, self.config, layer_idx)
-
     def __init__(
         self,
         config: Glm5NextConfig,

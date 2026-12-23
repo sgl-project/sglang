@@ -26,7 +26,7 @@ Apart from the OpenAI compatible APIs, the SGLang Runtime also provides its nati
 
 We mainly use `requests` to test these APIs in the following examples. You can also use `curl`.
 
-Admin endpoints such as `/update_weights_from_disk` and the `/*_expert_distribution_record` APIs answer HTTP 403 unless the server is launched with `SGLANG_ADMIN_API_KEY=<key>` set (or `--admin-api-key <key>`) and the request carries `Authorization: Bearer <key>` (`--api-key` does not unlock them). Once an admin key is set, `/flush_cache` requires it as well.
+Admin endpoints such as `/update_weights_from_disk` and the `/*_expert_distribution_record` APIs require `Authorization: Bearer <key>` once the server is launched with `SGLANG_ADMIN_API_KEY=<key>` set (or `--admin-api-key <key>`); `--api-key` does not unlock them then. Without an admin key, sglang-miles serves them like `/flush_cache` (open, or `--api-key` if set) where upstream SGLang answers HTTP 403. Once an admin key is set, `/flush_cache` requires it as well.
 
 ## Launch A Server
 

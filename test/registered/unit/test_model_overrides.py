@@ -43,6 +43,19 @@ from sglang.test.test_utils import CustomTestCase
 
 
 @dataclasses.dataclass
+def _hf(quant_method=None, **kw):
+    """An hf config that states its own quantization.
+
+    `get_quantization_config(hf_config)` just reads
+    `hf_config.quantization_config["quant_method"]`, so a test says what the
+    checkpoint is by handing over a config that says it -- rather than stubbing
+    the reader in one module and hoping that is the module doing the reading.
+    """
+    if quant_method is not None:
+        kw["quantization_config"] = {"quant_method": quant_method}
+    return SimpleNamespace(**kw)
+
+
 class _FakeArgs:
     plain: A[int, "help text only"] = 0
     resolved_by_model: A[str, Arg(help="x", resolvable=True)] = "auto"

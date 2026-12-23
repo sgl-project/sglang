@@ -27,7 +27,6 @@ import numpy as np
 import torch
 from PIL import Image
 
-from sglang.srt.entrypoints.grpc_bridge import _media_input_features
 from sglang.srt.hf_transformers import get_config, get_processor
 from sglang.srt.managers.io_struct import GenerateReqInput
 from sglang.srt.managers.multimodal_processor import get_mm_processor
@@ -169,9 +168,9 @@ class TestGlm5NextTokenSpace(CustomTestCase):
             self.assertEqual(
                 getattr(native.mm_tokens, name), getattr(legacy.mm_tokens, name), name
             )
-        # Video requests fail, so the gRPC bridge must not advertise video inputs.
+        self.assertTrue(native.mm_tokens.image_token)
         self.assertIsNone(native.mm_tokens.video_token)
-        self.assertEqual(_media_input_features(native), ["image_inputs"])
+        self.assertIsNone(native.mm_tokens.audio_token)
 
     def test_batch_feature_matches_hf_processor(self):
         images = [Image.open(path) for path in self.image_paths]

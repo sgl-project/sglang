@@ -12,7 +12,7 @@ negative, which hangs it just the same (it waits for exactly zero). Covers:
     instead of touching a deleted counter
   * LoRARegistry.lru_lora_name never picks non-reloadable (wire-loaded) refs
   * explicit unload drops the lora_ref_cache entry (DELETE) while the locked
-    helper alone (the max_loaded_loras EVICT path) keeps it
+    helper alone (the max_host_loras EVICT path) keeps it
 """
 
 import asyncio
@@ -201,7 +201,7 @@ class TestUnloadRefCacheCleanup(CustomTestCase):
         self.assertIn("a", tm.lora_ref_cache)
 
     def test_locked_helper_alone_keeps_ref_cache_entry(self):
-        # The max_loaded_loras LRU loop calls _unload_lora_adapter_locked
+        # The max_host_loras LRU loop calls _unload_lora_adapter_locked
         # directly — an EVICT — and a disk-backed adapter must keep its
         # reload-catalog entry or it can never be implicitly reloaded.
         tm = TokenizerManager.__new__(TokenizerManager)

@@ -46,6 +46,7 @@ get_mm_processor -> TokenSpaceSGLangProcessor
 
 import asyncio
 import base64
+import contextlib
 import io
 import random
 import tempfile
@@ -63,12 +64,17 @@ from transformers import PretrainedConfig, PreTrainedTokenizerFast
 from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
 from sglang.srt.entrypoints.openai.serving_chat import _collect_message_media
 from sglang.srt.managers.io_struct import GenerateReqInput
+from sglang.srt.managers.multimodal_processor import (
+    PROCESSOR_MAPPING,
+    import_processors,
+)
 from sglang.srt.multimodal.cache import DiskPreprocessCache, MultimodalPreprocessCache
 from sglang.srt.multimodal.media_io import (
     configure_media_url_security,
     media_url_security_config,
 )
 from sglang.srt.multimodal.modality import Modality
+from sglang.srt.multimodal.processors.base_processor import BaseMultimodalProcessor
 from sglang.srt.multimodal.processors.processor_config import MultimodalProcessorConfig
 from sglang.srt.multimodal.token_space_mm_process import processor as processor_module
 from sglang.srt.multimodal.token_space_mm_process.expansion import (
@@ -79,6 +85,11 @@ from sglang.srt.multimodal.token_space_mm_process.process_strategy import (
 )
 from sglang.srt.multimodal.token_space_mm_process.processor import (
     TokenSpaceProcessor,
+)
+from sglang.srt.multimodal.token_space_mm_process.registry import (
+    TOKEN_SPACE_STRATEGY_MAPPING,
+    register_token_space_models,
+    serving_spec_for,
 )
 from sglang.srt.multimodal.token_space_mm_process.serving_processor import (
     TokenSpaceSGLangProcessor,
@@ -599,6 +610,7 @@ _MODEL_TYPES_BY_ARCH = {
     "Qwen3OmniMoeForConditionalGeneration": ("qwen3_omni_moe",),
     "Qwen4ExpForConditionalGeneration": ("qwen4_exp",),
     "Glm5NextForConditionalGeneration": ("glm5_next",),
+    "GlmLoopForConditionalGeneration": ("glm_loop",),
     "InklingForConditionalGeneration": ("inkling_mm_model",),
 }
 
@@ -891,7 +903,7 @@ class TestStrategyLoaders(CustomTestCase):
         Image.new("RGB", (3, 1)).save(png, format="PNG")
 
         class _ReversedImageStrategy(_ImageWidthStrategy):
-            def load_image(self, source):
+            def load_image(self, source, *, gpu_image_decode=None):
                 return Image.open(io.BytesIO(source)).transpose(Image.ROTATE_90)
 
         # Default: the shared loader decodes the bytes; override: the strategy's own decode.
@@ -914,7 +926,7 @@ class TestStrategyLoaders(CustomTestCase):
         """
 
         class _FailingStrategy(_ImageWidthStrategy):
-            def load_image(self, source):
+            def load_image(self, source, *, gpu_image_decode=None):
                 raise {"bad": UnidentifiedImageError, "io": OSError}[source](
                     "cannot decode"
                 )

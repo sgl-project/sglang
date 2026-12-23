@@ -40,7 +40,7 @@ def _reply(success=True):
 
 def _manager():
     tm = TokenizerManager.__new__(TokenizerManager)
-    tm.server_args = SimpleNamespace(max_loaded_loras=None)
+    tm.server_args = SimpleNamespace(max_host_loras=None)
     tm.elastic_worker_count = 1
     tm.init_weight_update()
     tm.auto_create_handle_loop = Mock()

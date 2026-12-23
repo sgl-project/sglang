@@ -120,7 +120,7 @@ class InklingTokenSpaceProcessStrategy(TokenSpaceProcessStrategy):
         }
 
     # Both Inkling processors decode the media themselves, from the bytes.
-    def load_image(self, source):
+    def load_image(self, source, *, gpu_image_decode=None):
         if self._image_processor is None:
             raise ValueError(
                 "This checkpoint has no vision tower, so image input is not supported"

@@ -24,7 +24,11 @@ def _init_lora_shapes(
     targets, *, disable_chunked_prefix_cache, prefill_backend="trtllm_mla"
 ):
     manager = SimpleNamespace(
-        base_model=None, configs={}, lora_refs={}, lora_added_tokens_size=0
+        base_model=None,
+        base_hf_config=None,
+        configs={},
+        lora_refs={},
+        lora_added_tokens_size=0,
     )
     with (
         patch.object(

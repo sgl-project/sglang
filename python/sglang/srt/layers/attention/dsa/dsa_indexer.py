@@ -1927,7 +1927,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         q_fp8: torch.Tensor,
         weights: torch.Tensor,
         metadata: BaseIndexerMetadata,
-    ) -> torch.Tensor:
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         if TYPE_CHECKING:
             assert isinstance(get_token_to_kv_pool(), DSATokenToKVPool)
         if self.fp4_index_k:
@@ -2064,7 +2064,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             ), None
 
         capture = get_global_indexer_capturer() is not None
-        if not capture and self._dcp_split_paged_rows(forward_batch, metadata, q_fp8.shape[0]):
+        if not capture and self._dcp_split_paged_rows(
+            forward_batch, metadata, q_fp8.shape[0]
+        ):
             return self._get_topk_paged_dcp_split(
                 q_fp8, kv_cache_fp8, weights, metadata, max_seq_len, block_kv
             ), None
@@ -2314,7 +2316,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             # NOTE(dark): logits should be cleaned in topk_transform
             lengths_chunk = seqlens_32[row_start:row_end] if is_chunked else seqlens_32
             self._mask_init_and_local_tokens(logits_chunk, lengths_chunk)
-            kwargs = dict(ke_offset=lengths_chunk, row_slice=slice(row_start, row_end)) if is_chunked else {}
+            kwargs = (
+                dict(ke_offset=lengths_chunk, row_slice=slice(row_start, row_end))
+                if is_chunked
+                else {}
+            )
             if capture:
                 transformed, raw = metadata.topk_transform(
                     logits_chunk, self.index_topk, return_raw_indices=True, **kwargs
@@ -2323,7 +2329,16 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 return transformed
             return metadata.topk_transform(logits_chunk, self.index_topk, **kwargs)
 
-        raw_result = torch.full((q_fp8.shape[0], self.index_topk), -1, dtype=torch.int32, device=q_fp8.device) if capture else None
+        raw_result = (
+            torch.full(
+                (q_fp8.shape[0], self.index_topk),
+                -1,
+                dtype=torch.int32,
+                device=q_fp8.device,
+            )
+            if capture
+            else None
+        )
         if chunk_units is None:
             logits = _compute_paged_logits_chunk(0, num_units, is_chunked=False)
             topk_result = _select_paged_topk_chunk(
@@ -2475,7 +2490,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         metadata: BaseIndexerMetadata,
         topk_result: Optional[torch.Tensor] = None,
         x: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         if TYPE_CHECKING:
             assert isinstance(get_token_to_kv_pool(), DSATokenToKVPool)
 
@@ -3225,7 +3240,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         *,
         num_tokens: Optional[int] = None,
         topk_result: Optional[torch.Tensor] = None,
-    ) -> Optional[torch.Tensor]:
+    ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
         # Shared by the eager path and the graph DSA split-op dispatch. The two
         # keyword args carry the graph contract and default to the eager behavior:
         #   - num_tokens: slice key/out_cache_loc to the unpadded count (the graph
@@ -3566,7 +3581,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             )
 
         # Optimization: fast path when skipping topk computation
-        if skip_logits_computation and (not self.dsa_enable_prefill_cp):
+        if skip_logits_computation:
             topk_result, raw_result = self._forward_cuda_k_only(
                 x,
                 positions,
@@ -3673,10 +3688,10 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 x_s=x_parts[1] if len(x_parts) > 1 else None,
                 x_bf16=x_parts[2] if len(x_parts) > 2 else None,
             )
-            result = _broadcast_indexer_topk_from_rank0(
+            # The split op captures the sequence-relative top-k itself.
+            return _broadcast_indexer_topk_from_rank0(
                 topk_result if return_indices else None
             )
-            return maybe_capture_indexer_topk(layer_id, result)
 
         elif (
             self.fp4_index_k

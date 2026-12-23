@@ -1160,6 +1160,7 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
         # inner FusedMoE get processed there, not here.
         self.quant_method = base_layer.quant_method
         self.runner = base_layer.runner
+        self.runner_backend = base_layer.runner_backend
         self.moe_runner_config = base_layer.moe_runner_config
         # Don't let the MoE runner overwrite hidden_states with its output:
         # dual-stream forwards (e.g. DeepseekV2MoE.forward_normal_dual_stream)

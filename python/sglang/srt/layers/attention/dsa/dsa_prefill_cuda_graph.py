@@ -18,6 +18,7 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
     get_tc_piecewise_forward_context,
     is_in_tc_piecewise_cuda_graph,
 )
+from sglang.srt.state_capturer.indexer_topk import maybe_capture_indexer_topk
 from sglang.srt.utils import is_cuda, is_gfx1250_supported, is_hip
 from sglang.srt.utils.custom_op import register_custom_op
 
@@ -60,6 +61,9 @@ def pcg_dsa_indexer_prefill_split(
     #
     # A quantized activation tuple (x, x_s[, x_bf16]) cannot cross the custom-op
     # schema, so the call site passes its parts separately.
+    #
+    # topk_result holds the KV-coordinate indices the attention kernel reads;
+    # rollout replay needs sequence positions, so the raw top-k is captured here.
     assert _is_cuda or _is_hip, (
         "Internal error: DSA graph dispatch is only supported on CUDA and ROCm"
     )
@@ -86,7 +90,7 @@ def pcg_dsa_indexer_prefill_split(
     # The K-only path stores the local K without the CP all-gather, so a
     # top-k-reuse layer under CP takes the gathered store below instead.
     if k_only and not in_cp:
-        indexer._forward_cuda_k_only(
+        _, raw_result = indexer._forward_cuda_k_only(
             x,
             positions,
             forward_batch,
@@ -97,6 +101,7 @@ def pcg_dsa_indexer_prefill_split(
             num_tokens=extend_num_tokens,
             topk_result=topk_result,
         )
+        maybe_capture_indexer_topk(layer_id, raw_result)
         return
 
     # Same fused Q/K writer as the eager ROCm path, sliced to the unpadded count.
@@ -109,7 +114,7 @@ def pcg_dsa_indexer_prefill_split(
             layer_id,
             num_tokens=extend_num_tokens,
         )
-        indexer._get_topk_ragged(
+        _, raw_result = indexer._get_topk_ragged(
             forward_batch,
             layer_id,
             q_fp8,
@@ -118,6 +123,7 @@ def pcg_dsa_indexer_prefill_split(
             topk_result,
             x=x,
         )
+        maybe_capture_indexer_topk(layer_id, raw_result)
         return
 
     # Fused path stores K and computes q_fp8 + head gate in the
@@ -135,7 +141,7 @@ def pcg_dsa_indexer_prefill_split(
             num_tokens=extend_num_tokens,
             enable_dual_stream=False,
         )
-        indexer._get_topk_ragged(
+        _, raw_result = indexer._get_topk_ragged(
             forward_batch,
             layer_id,
             q_fp8,
@@ -144,6 +150,7 @@ def pcg_dsa_indexer_prefill_split(
             topk_result,
             x=x,
         )
+        maybe_capture_indexer_topk(layer_id, raw_result)
         return
 
     query, key, weights_raw = indexer._get_q_k_bf16(
@@ -202,7 +209,7 @@ def pcg_dsa_indexer_prefill_split(
     )
     if not return_indices:
         return
-    indexer._get_topk_ragged(
+    _, raw_result = indexer._get_topk_ragged(
         forward_batch,
         layer_id,
         q_fp8 if in_cp else q_fp8[:extend_num_tokens],
@@ -218,6 +225,9 @@ def pcg_dsa_indexer_prefill_split(
 
         _, logical_tokens = cp_interleave_indexer_rows(forward_batch)
         topk_result[logical_tokens:].fill_(-1)
+        if raw_result is not None:
+            raw_result[logical_tokens:].fill_(-1)
+    maybe_capture_indexer_topk(layer_id, raw_result)
 
 
 def _dsa_indexer_prefill_on_capture(

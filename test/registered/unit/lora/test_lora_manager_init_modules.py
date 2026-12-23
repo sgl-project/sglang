@@ -18,10 +18,12 @@ import sys
 import types
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
+from sglang.srt.layers.linear import ReplicatedLinear
+from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.lora import lora_manager as lora_manager_module
 from sglang.srt.lora.lora import LoRAAdapter
@@ -377,6 +379,7 @@ class TestTargetValidation(CustomTestCase):
         manager = LoRAManager.__new__(LoRAManager)
         modules = [("model.layers.0.experts", FusedMoE.__new__(FusedMoE))]
         manager.base_model = SimpleNamespace(named_modules=lambda: modules)
+        manager.base_hf_config = None
         manager.configs = {}
         if adapter_targets is not None:
             manager.configs["adapter"] = LoRAConfig.from_dict(

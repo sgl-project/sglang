@@ -28,6 +28,7 @@ import torch
 
 # Loaded before the patch.dict stub below, which unloads every module first
 # imported inside it while their torch op registrations stay.
+import sglang.srt.layers.linear  # noqa: F401
 import sglang.srt.lora.utils  # noqa: F401
 from sglang.srt.lora.eviction_policy import get_eviction_policy
 
@@ -63,6 +64,7 @@ with mock.patch.dict(
         "sglang.srt.lora.lora": _LORA_ADAPTER_STUB,
     },
 ):
+    import sglang.srt.lora.mem_pool as mem_pool_module
     from sglang.srt.lora.mem_pool import (
         EMPTY_SLOT,
         LoRAMemoryPool,
@@ -413,7 +415,7 @@ class TestStreamedInstall(unittest.TestCase):
         pool.num_layer = 2
         pool.tp_rank = 0
         pool.max_lora_rank = 2
-        pool.max_loras_per_batch = 1
+        pool.max_device_loras = 1
         pool.target_modules = {"down_proj"}
         pool.experts_shared_outer_loras = False
         pool.strict_loading = True
@@ -1051,6 +1053,10 @@ class TestMaxRankSpacedDenseLoad(unittest.TestCase):
         torch.testing.assert_close(pool.B_buffer["qkv_proj"][0][0], expected_b)
 
 
+@mock.patch.dict(
+    "sys.modules",
+    {"sglang.srt.layers.moe.fused_moe_triton.layer": _FUSED_MOE_STUB},
+)
 class TestHasMoeModuleAfterWrapping(unittest.TestCase):
     """Experts already wrapped for LoRA must still get per-expert buffers when the
     model's `should_apply_lora` pattern names `mlp.experts` (gpt-oss, MiMo-V2)."""
@@ -1123,7 +1129,7 @@ class TestRoutedExpertBufferAllocation(unittest.TestCase):
         pool.lora_layer_ids = set(range(pool.num_layer))
         pool.dtype = torch.bfloat16
         pool.max_lora_rank = self.RANK
-        pool.max_loras_per_batch = self.SLOTS
+        pool.max_device_loras = self.SLOTS
         pool.tp_size = self.TP
         pool.tp_rank = 0
         pool.attn_tp_size = self.TP

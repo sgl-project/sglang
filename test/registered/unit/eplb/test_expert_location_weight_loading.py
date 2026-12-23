@@ -261,6 +261,7 @@ class TestSharedLayerPlacement(CustomTestCase):
             switched.append(update_layer_ids)
         )
         with (
+            get_context().override_server_args(weight_cache_mode="off"),
             mock.patch.object(
                 expert_location_updater,
                 "_update_expert_weights",

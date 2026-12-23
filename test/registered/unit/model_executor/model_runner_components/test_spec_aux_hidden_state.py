@@ -13,8 +13,8 @@ from sglang.srt.mem_cache.draft_kv_budget import resolve_dflash_draft_cell_size
 from sglang.srt.model_executor.model_runner_components import spec_aux_hidden_state
 from sglang.srt.model_executor.model_runner_components.spec_aux_hidden_state import (
     SpecAuxHiddenStateConfig,
-    _resolve_eagle_aux_hidden_state,
     _check_dflash_target_hidden_size,
+    _resolve_eagle_aux_hidden_state,
 )
 from sglang.srt.speculative.draft_parallel import legacy_draft_attn_tp_size
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm

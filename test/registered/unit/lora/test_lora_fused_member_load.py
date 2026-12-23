@@ -12,6 +12,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from sglang.kernels.ops.gemm.fused_a_gemm import fused_a_gemm_weight_eligible
+from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.lora.layers import (
     InklingQKVRLinearWithLoRA,
     MergedColumnParallelLinearWithLoRA,
@@ -391,6 +393,17 @@ def test_the_adapter_keeps_dense_projections_per_member():
     assert sorted(adapter.layers[0].weights) == sorted(
         names[:3] + [f"{_PREFIX}mlp.experts.0.gate_up_proj.lora_A.weight"]
     )
+
+
+def test_a_wrapped_bias_free_qkv_a_answers_the_fused_a_gemm_check():
+    """MLA's prepare_qkv_latent asks fused_a_gemm_weight_eligible for layer.bias of the
+    LoRA-wrapped fused_qkv_a_proj_with_mqa; the wrapper must answer like its bias-free base
+    layer, or LoRA on q_a_proj / kv_a_proj_with_mqa crashes the engine at startup."""
+    base = ReplicatedLinear(16, 32, bias=False, params_dtype=torch.bfloat16)
+    wrapper = ReplicatedLinearWithLoRA(base, SimpleNamespace())
+
+    assert wrapper.bias is None
+    assert fused_a_gemm_weight_eligible(wrapper) == fused_a_gemm_weight_eligible(base)
 
 
 if __name__ == "__main__":

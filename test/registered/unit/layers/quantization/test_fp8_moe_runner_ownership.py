@@ -27,7 +27,7 @@ from sglang.srt.layers.moe.utils import (
 from sglang.srt.layers.quantization import fp8 as fp8_module
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
 from sglang.srt.layers.quantization.fp8_utils import can_use_xpu_fp8_moe
-from sglang.srt.runtime_context import get_flags
+from sglang.srt.layers.quantization.mxfp4_marlin_moe import Mxfp4MarlinMoEMethod
 from sglang.srt.managers.scheduler_components.weight_updater import (
     _export_static_state,
     _import_static_state,
@@ -126,7 +126,6 @@ class TestMxfp4RoutedScale(CustomTestCase):
         from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
             maybe_fuse_routed_scale_and_shared_add,
         )
-        from sglang.srt.layers.quantization.mxfp4_marlin_moe import Mxfp4MarlinMoEMethod
 
         marlin = Mxfp4MarlinMoEMethod(None, "")
         for method, backend, folded_in_topk, routed in (

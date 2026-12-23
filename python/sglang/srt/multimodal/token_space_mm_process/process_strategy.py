@@ -129,11 +129,13 @@ class TokenSpaceProcessStrategy:
     # Media loading, one source per call. The IO threads share this instance: these read
     # class attributes and __init__ state and never write `self`. Override to decode as
     # the model's own processor does.
-    def load_image(self, source):
+    def load_image(self, source, *, gpu_image_decode=None):
         """The decoded image of one source: a PIL image, or a GPU tensor when nvJPEG decoded it."""
         return load_image_item(
             source,
-            gpu_image_decode=self.gpu_image_decode,
+            gpu_image_decode=self.gpu_image_decode
+            if gpu_image_decode is None
+            else gpu_image_decode,
             discard_alpha_channel=self.discard_alpha_channel,
             rgb_conversion=self.rgb_conversion,
         )
