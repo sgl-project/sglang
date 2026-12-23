@@ -121,6 +121,7 @@ def _scheduler(buckets, *, requires_graph=True, radix=False):
         runner.scala_runtime = SimpleNamespace(requires_prefill_graph=requires_graph)
         runner.prefill_cuda_graph_runner = _graph(buckets) if requires_graph else None
     s.tp_worker = SimpleNamespace(model_runner=runner)
+    s.device = "cpu"
     s.page_size = 4
     s.max_prefill_tokens = 16384
     s.max_running_requests = 8
