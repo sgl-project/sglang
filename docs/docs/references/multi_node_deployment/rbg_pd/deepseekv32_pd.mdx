@@ -501,7 +501,7 @@ spec:
                     fieldPath: metadata.namespace
               - name: SGLANG_ROUTER_MAX_BODY_BYTES
                 value: "2147483648"
-***
+---
 # sgl-router discovers workers through EndpointSlices, which carry their Service's labels
 apiVersion: v1
 kind: Service
@@ -519,7 +519,7 @@ spec:
   selector:
     rolebasedgroup.workloads.x-k8s.io/name: deepseek-rbg-32exp
     pd_role: prefill
-***
+---
 apiVersion: v1
 kind: Service
 metadata:
@@ -536,7 +536,7 @@ spec:
   selector:
     rolebasedgroup.workloads.x-k8s.io/name: deepseek-rbg-32exp
     pd_role: decode
-***
+---
 apiVersion: v1
 kind: Service
 metadata:
