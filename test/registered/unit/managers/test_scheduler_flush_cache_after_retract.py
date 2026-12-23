@@ -116,13 +116,10 @@ class TestSchedulerFlushCacheAfterRetract(unittest.TestCase):
         scheduler.running_batch.reqs = []
         scheduler.enable_hierarchical_cache = True
         tree_cache = scheduler.tree_cache
-        tree_cache.enable_storage = False
-        tree_cache.ongoing_write_through = {1: "backup"}
-        tree_cache.ongoing_load_back = {2: "load-back"}
+        tree_cache.transfers_in_flight.return_value = True
 
         def drain():
-            tree_cache.ongoing_write_through.clear()
-            tree_cache.ongoing_load_back.clear()
+            tree_cache.transfers_in_flight.return_value = False
 
         tree_cache.drain_host_transfers.side_effect = drain
 

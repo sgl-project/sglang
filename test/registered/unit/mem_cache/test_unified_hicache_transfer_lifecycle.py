@@ -889,7 +889,7 @@ class TestLoadBackAdmission(_LoadBackCase):
         self.cache.ready_to_load_host_cache()
         self._insert(list(range(100, 108)), 200)
         self.assertTrue(self.cache.ongoing_load_back)
-        self.assertTrue(self.cache.ongoing_write_through)
+        self.assertTrue(self.cache.queued_backups)
 
         self.cache.drain_host_transfers()
 
