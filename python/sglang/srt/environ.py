@@ -709,9 +709,6 @@ class Envs:
     # Memory pools and KV-cache sizing
     # ===================================================================
     SGLANG_NATIVE_MOVE_KV_CACHE = EnvBool(False)
-    # Must stay unset: the unified memory pool compacts only lazily, and
-    # startup refuses --enable-unified-memory with it set.
-    SGLANG_DISABLE_LAZY_COMPACTION = EnvBool(False)
     # Periodically log lazy-compaction stats per sub-pool (observability only).
     SGLANG_LOG_LAZY_COMPACTION_STATS = EnvBool(False)
     SGLANG_LOG_LAZY_COMPACTION_STATS_INTERVAL_SEC = EnvInt(30)
@@ -3010,6 +3007,9 @@ _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
             "SGLANG_VIT_ENABLE_VECTORIZED_POS_EMBED",
         )
     },
+    "SGLANG_DISABLE_LAZY_COMPACTION": _DeprecatedEnv(
+        note="Unified memory always uses lazy compaction to protect in-flight pages."
+    ),
     "SGLANG_DSV4_Q8KV8_PREFILL": _DeprecatedEnv(
         note="Select flashmla_sparse_q8 or flashmla_sparse with --dsv4-prefill-backend."
     ),
