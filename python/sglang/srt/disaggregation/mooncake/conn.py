@@ -3842,8 +3842,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             break
 
                         if kv_chunk.is_last_chunk:
+                            state_peer_only = (
+                                self.kv_shard_state_peer_only
+                                or get_parallel().enable_dsa_cache_layer_split
+                            )
                             is_request_peer = (
-                                not self.kv_shard_state_peer_only
+                                not state_peer_only
                                 or self._is_request_peer(
                                     target_rank_registration_info.dst_tp_rank
                                 )

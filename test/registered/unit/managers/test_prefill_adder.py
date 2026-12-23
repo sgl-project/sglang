@@ -18,6 +18,7 @@ from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
 from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
+    BlockConstraint,
     PrefillAdder,
 )
 from sglang.srt.mem_cache.allocator.page_interleave import PageInterleavePoolAllocator
@@ -1818,6 +1819,7 @@ class TestPrefillAdder(CustomTestCase):
             to_finish=None,
             shares_history=False,
             eviction_request=None,
+            prefix_match_alignment=1,
         )
         self.assertIsNotNone(
             session.try_match_prefix(SimpleNamespace(req=next_turn, key=list(range(4))))
@@ -2031,11 +2033,7 @@ class TestPrefillAdder(CustomTestCase):
         """After a load-back the request is admitted once, from the end of what
         was loaded to the end of the selected shape, continuing from the
         restored node, and is the chunked request exactly when chunked."""
-        dllm = SimpleNamespace(
-            block_size=4,
-            max_running_requests=2,
-            requires_separate_context_encoding=False,
-        )
+        block = BlockConstraint(width=4, input_tokens=28, output_tokens=4)
         cases = (
             ("full", 0, 24, None, None, 8),
             ("full_unaligned", 0, 24, None, None, 7),
@@ -2044,10 +2042,10 @@ class TestPrefillAdder(CustomTestCase):
             ("overdelivery_full", 0, 24, None, None, 8),
             ("overdelivery_chunk", 0, 24, 4, None, 4),
             ("overdelivery_chunk_end", 0, 24, 8, None, 8),
-            ("dllm", 0, 24, None, dllm, 4),
-            ("overdelivery_dllm", 0, 24, None, dllm, 4),
+            ("dllm", 0, 24, None, block, 4),
+            ("overdelivery_dllm", 0, 24, None, block, 4),
         )
-        for name, prefix_len, host_hit, chunk, dllm_config, extend in cases:
+        for name, prefix_len, host_hit, chunk, constraint, extend in cases:
             with self.subTest(mode=name):
                 self.mock_tree_cache.reset_mock()
                 adder = self._create_delayer_adder(
@@ -2055,12 +2053,12 @@ class TestPrefillAdder(CustomTestCase):
                     delayer=None,
                     page_size=2,
                     rem_chunk_tokens=chunk,
-                    dllm_config=dllm_config,
+                    block_tokens=8 if constraint is not None else None,
                 )
                 req = self._create_host_hit_req(
                     prefix_len=prefix_len,
                     host_hit=host_hit,
-                    tail=extend if chunk is None and dllm_config is None else 8,
+                    tail=extend if chunk is None and constraint is None else 8,
                 )
                 if name.startswith("overdelivery"):
                     req.host_hit_length -= 4
@@ -2072,7 +2070,12 @@ class TestPrefillAdder(CustomTestCase):
                     restored_node,
                 )
 
-                _add_req(adder, req)
+                adder.add_one_req(
+                    req,
+                    has_chunked_req=False,
+                    truncation_align_size=None,
+                    block=constraint,
+                )
 
                 self.assertEqual(adder.can_run_list, [req])
                 self.assertEqual((req.prefix_len, req.extend_end), (24, 24 + extend))

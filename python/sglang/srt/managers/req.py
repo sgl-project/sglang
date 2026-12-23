@@ -140,6 +140,7 @@ class ReqLogprob:
     # float32 [rows, k] weights of an input candidate selector's candidates:
     # one row per non-null entry of input_top_logprobs_val.
     input_top_logprobs_weights: Optional[np.ndarray] = None
+    input_logprob_columns: Optional[dict[str, np.ndarray]] = None
     input_token_ids_logprobs_val: Optional[List[List[float]]] = None
     input_token_ids_logprobs_idx: Optional[List[List[int]]] = None
     output_token_logprobs_val: Optional[list] = None
@@ -422,7 +423,6 @@ class Req(ReqDllmMixin):
         self.full_untruncated_fill_ids = array("q")
         # This round extends fill ids [prefix_len, extend_end).
         self.extend_end: Optional[int] = None
-        self.dllm_initialized: bool = False
 
         self.session = session
         # SessionParams.share_history, unless the turn left its session's key
@@ -654,6 +654,7 @@ class Req(ReqDllmMixin):
         self.temp_input_top_logprobs_val: Optional[List[torch.Tensor]] = None
         self.temp_input_top_logprobs_idx: Optional[List[int]] = None
         self.temp_input_top_logprobs_weights: Optional[List] = None
+        self.temp_input_logprob_columns: Optional[dict[str, list]] = None
         self.temp_input_token_ids_logprobs_val: Optional[List[float]] = None
         self.temp_input_token_ids_logprobs_idx: Optional[List[int]] = None
 
@@ -1228,10 +1229,9 @@ class Req(ReqDllmMixin):
             if result.cache_protected_len is None:
                 self.kv.protect_prefix(self.prefix_len)
 
-            if self.is_dllm():
-                self._update_block_offset_for_dllm()
-
-        if self.is_dllm():
+        elif self.is_dllm():
+            # A continuing block already owns its KV. A fresh match can still
+            # be rejected, so incoming requests advance only on admission.
             self.determine_dllm_phase()
 
         if (
@@ -1257,26 +1257,19 @@ class Req(ReqDllmMixin):
     def _compute_max_prefix_len(self, input_len: int) -> int:
         # NOTE: the matched length is at most 1 less than the input length to enable logprob computation
         max_prefix_len = input_len - 1
-        if (
-            self.dllm_config is not None
-            and self.dllm_config.requires_separate_context_encoding
-        ):
-            max_prefix_len = min(max_prefix_len, self.dllm_block_offset)
         if self.return_logprob and self.logprob_start_len >= 0:
             max_prefix_len = min(max_prefix_len, self.logprob_start_len)
         if self.bidir_prefix_len >= 0:
             # Question tokens attend to each other; only the state block is reusable.
             max_prefix_len = min(max_prefix_len, self.bidir_prefix_len)
         if self.is_dllm():
-            # Appended masks and a partial prompt/output block are not reusable
-            # KV: bidirectional attention depends on the rest of that block.
-            # Bound the lookup by real tokens, even if another cached prompt
-            # happens to contain the same token IDs as our synthetic masks.
-            block_size = self.dllm_config.block_size
-            committed_len = len(self.origin_input_ids) + len(self.output_ids)
-            max_prefix_len = min(max_prefix_len, committed_len)
-            max_prefix_len = max_prefix_len // block_size * block_size
+            max_prefix_len = self.dllm_match_limit(max_prefix_len)
         return max(max_prefix_len, 0)
+
+    @property
+    def prefix_match_alignment(self) -> int:
+        """Granularity of a reusable hit when a session ends before the key."""
+        return self.dllm_config.block_size if self.is_dllm() else 1
 
     def take_detokenize_header_due(self) -> bool:
         """Whether this output carries the DetokenizeHeader: only the first does."""
@@ -1799,6 +1792,7 @@ class Req(ReqDllmMixin):
         self.temp_input_top_logprobs_val = None
         self.temp_input_top_logprobs_idx = None
         self.temp_input_top_logprobs_weights = None
+        self.temp_input_logprob_columns = None
         self.temp_input_token_ids_logprobs_val = None
         self.temp_input_token_ids_logprobs_idx = None
         self.mamba_branching_seqlen = None

@@ -137,6 +137,7 @@ from sglang.srt.distributed.parallel_state import (
     abort_distributed_environment,
     close_custom_all_reduce,
 )
+from sglang.srt.dllm.blocks import OutputBlocks
 from sglang.srt.dllm.mixin.scheduler import SchedulerDllmMixin
 from sglang.srt.dllm.overlap import (
     admit_continuing_batch,
@@ -3403,6 +3404,7 @@ class Scheduler(
             get_max_running_requests=self.get_max_running_requests,
             max_total_num_tokens=self.max_total_num_tokens,
             get_stats=lambda: self.metrics_reporter.stats,
+            metrics_collector=self.metrics_collector,
             local_relay=self._hosts_rust_server()
             and get_serving().grpc_port is not None,
         )
@@ -3664,22 +3666,28 @@ class Scheduler(
             self.max_total_num_tokens * self.kv_shard_widening
             - self.page_size * (self.kv_shard_widening - 1)
         )
+        # An allocator may own a wider logical page across DCP ranks.
+        # Leave ordinary prompt rounding to that allocator.
+        prompt_alignment = None
         if is_cp_sharded_padded():
             token_capacity = from_cp_sharded(token_capacity)
-            # (-input_len) % size is padding to the next multiple of size.
-            # Replace physical-page padding and decode headroom with a CP group.
-            group_size = self.logical_page_size
-            group_padding = (-input_len) % group_size
-            page_padding = (-input_len) % self.page_size
-            extra_padding = group_padding - page_padding
-            extra_headroom = group_size - self.page_size
-            token_capacity -= extra_padding + extra_headroom
+            # Reserve one logical page across the CP group.
+            prompt_alignment = self.logical_page_size
+            token_capacity -= self.logical_page_size - self.page_size
         retirement = window_retirement(
             shares_prefixes=self.tree_cache.supports_prefix_sharing()
         )
+        requested = 1 if prefill_handoff else max_new_tokens
+        # Price the full output before admission caps its estimate.
+        blocks = (
+            OutputBlocks.at_input(self.dllm_config, input_len)
+            if self.dllm_config is not None
+            else None
+        )
         max_new_tokens = self.token_to_kv_pool_allocator.max_new_tokens_for_memory(
             input_tokens=input_len,
-            max_new_tokens=1 if prefill_handoff else max_new_tokens,
+            max_new_tokens=blocks.span(requested) if blocks else requested,
+            prompt_alignment=1 if blocks else prompt_alignment,
             token_capacity=token_capacity,
             sliding_window_size=self.sliding_window_size,
             # Admission never splits a block-bidirectional prompt: price it whole.
@@ -3693,9 +3701,13 @@ class Scheduler(
             chunk_align=self.truncation_align_size,
             shares_prefixes=retirement.shares_prefixes,
         )
+        if blocks is not None and max_new_tokens is not None:
+            max_new_tokens = blocks.clip(requested=requested, available=max_new_tokens)
         if max_new_tokens is None or (prefill_handoff and max_new_tokens < 1):
             req.set_finish_with_abort(
-                f"Request prompt exceeds the KV memory budget: input_len={input_len}."
+                f"Request prompt and first dLLM block exceed the KV memory budget: input_len={input_len}."
+                if blocks is not None
+                else f"Request prompt exceeds the KV memory budget: input_len={input_len}."
             )
             max_new_tokens = 0
 
@@ -4099,7 +4111,6 @@ class Scheduler(
                 req.session_generation = self.tree_cache.ensure_session_generation(
                     session_id
                 )
-            # TODO: set trace context
             if self.metrics_reporter.enable_metrics:
                 req.time_stats.set_metrics_collector(self.metrics_collector)
             # A turn the session rejected keeps a one-token stub for its ids, so
@@ -4371,8 +4382,9 @@ class Scheduler(
                 self._reject_bad_request(req, str(error))
                 return
 
-        # initialize before returning
-        self.init_req_max_new_tokens(req)
+        # A dLLM block depends on the prompt length after any truncation.
+        if self.dllm_config is None:
+            self.init_req_max_new_tokens(req)
 
         # Validate prompt length (never auto-truncate eviction appends whose
         # explicit MRoPE positions and session reservation are fixed to input_ids).
@@ -4388,8 +4400,17 @@ class Scheduler(
                 self._reject_bad_request(req, error_msg)
                 return
             req.set_finish_with_abort(error_msg)
-            self._add_request_to_queue(req)
+            if self.dllm_config is None:
+                self._add_request_to_queue(req)
+            else:
+                self.request_retirer.retire_unadmitted(req)
             return
+        if self.dllm_config is not None:
+            self.init_req_max_new_tokens(req)
+            if isinstance(req.to_finish, FINISH_ABORT):
+                # Even a queued abort would have to run a denoising block.
+                self.request_retirer.retire_unadmitted(req)
+                return
         if req.eviction_request is not None:
             max_pos_emb = int(
                 vars(self.model_config.hf_text_config).get("max_position_embeddings", 0)
@@ -5740,7 +5761,6 @@ class Scheduler(
             max_running_requests=self.get_max_running_requests(),
             prefill_max_requests=get_schedule().prefill_max_requests,
             prefill_delayer_single_pass=prefill_delayer_single_pass,
-            dllm_config=self.dllm_config,
             waiting_queue_len=len(self.waiting_queue),
             prefill_tile_block_m=prefill_tile_block_m,
             kv_awaiting_transfer=bool(self.disagg_prefill_transfer_queue),
@@ -6364,27 +6384,10 @@ class Scheduler(
                 else None
             )
 
-            self.metrics_reporter.num_retracted_reqs = len(retracted_reqs)
-            if self.metrics_reporter.enable_metrics and len(retracted_reqs) > 0:
-                self.metrics_reporter.metrics_collector.increment_retracted_reqs(
-                    num_retracted_reqs=len(retracted_reqs),
-                    num_retracted_input_tokens=sum(
-                        len(r.origin_input_ids) for r in retracted_reqs
-                    ),
-                    num_retracted_output_tokens=sum(
-                        len(r.output_ids) for r in retracted_reqs
-                    ),
-                )
-            self.new_token_ratio_tracker.current = new_token_ratio
-            # 503: nothing resumes the request (no KV backup, no recompute).
-            num_unresumable = sum(
-                req.to_finish.status_code == HTTPStatus.SERVICE_UNAVAILABLE
-                for req in reqs_to_abort
+            self.metrics_reporter.record_retractions(
+                retracted_reqs, aborted=reqs_to_abort
             )
-            if self.metrics_reporter.enable_metrics and num_unresumable:
-                self.metrics_reporter.metrics_collector.increment_retraction_aborts(
-                    num_unresumable
-                )
+            self.new_token_ratio_tracker.current = new_token_ratio
             for req in reqs_to_abort:
                 # retract_decode recorded the reason and freed any member rows.
                 self.request_retirer.abort_retracted(req, reason=req.to_finish)

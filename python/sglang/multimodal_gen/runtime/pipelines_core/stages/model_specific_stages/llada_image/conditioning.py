@@ -11,15 +11,15 @@ import torch
 from sglang.multimodal_gen.runtime.distributed import (
     get_local_torch_device,
 )
+from sglang.multimodal_gen.runtime.loader.weights.hub import (
+    prepare_diffusers_component_path_for_loading,
+)
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     ComponentUse,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.base import PipelineStage
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
-from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
-    prepare_diffusers_component_path_for_loading,
-)
 
 # srt group globals the diffusion runtime mirrors from its own TP group. srt's
 # initialize_model_parallel refuses to run while any of them is set.
@@ -328,7 +328,6 @@ class LLaDAImageTextEncoderRunner:
             self.server_args.max_prefill_tokens,
             chunked_prefill_size,
             prefill_max_requests=len(reqs),
-            dllm_config=None,
         )
         with self.tree_cache.prefill_scan(
             adder.memory_budget, num_candidates=len(reqs)
