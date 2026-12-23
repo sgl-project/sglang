@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import ctypes
 import socket
+from functools import lru_cache
+from pathlib import Path
 
 import torch
 
@@ -69,11 +71,30 @@ def _host_group(parent):
     return _NodeLocalGroup(local_ranks, parent.ranks[parent.rank_in_group], parent)
 
 
-class HostKVPool:
-    """Own the MF allocations; non-owner ranks only wrap broadcast GVAs.
+@lru_cache(maxsize=1)
+def _gva_to_va():
+    import memfabric_hybrid
 
-    Each payload component has its own allocation. Every exported base is
-    2 MiB aligned so PD registration cannot include another allocation's pages.
+    lib = Path(memfabric_hybrid.__file__).parent / "lib" / "libmf_hybm_core.so"
+    func = ctypes.CDLL(str(lib)).hybm_gva_to_va
+    func.argtypes = [ctypes.c_uint64, ctypes.c_int, ctypes.POINTER(ctypes.c_uint64)]
+    func.restype = ctypes.c_int32
+    return func
+
+
+def _local_host_address(gva):
+    hva = ctypes.c_uint64()
+    # HYBM_MEM_TYPE_HOST from hybm_def.h. Imported host VAs are rank-local.
+    rc = _gva_to_va()(gva, 1 << 1, ctypes.byref(hva))
+    if rc or not hva.value:
+        raise RuntimeError(f"MF could not resolve the imported host address: {rc}")
+    return hva.value
+
+
+class HostKVPool:
+    """Own the MF allocations; non-owner ranks wrap the imported host mappings.
+
+    Layer buffers are 2 MiB aligned. Split host/device mappings share one slab.
     """
 
     alignment = 2 * 1024 * 1024
@@ -87,11 +108,14 @@ class HostKVPool:
         self.group = _host_group(group)
         self.rank = self.group.rank_in_group
         self._allocations = []
+        self._device_offsets = {}
         sizes = [tokens * head_num * width * dtype.itemsize for width in widths]
-        reserved = layers * sum(
-            ((size + self.alignment - 1) // self.alignment + 1) * self.alignment
+        strides = [
+            (size + self.alignment - 1) // self.alignment * self.alignment
             for size in sizes
-        )
+        ]
+        # MF needs the capacity before its address mapping can be queried.
+        reserved = layers * sum(stride + self.alignment for stride in strides)
         port = None
         if self.rank == 0:
             with socket.socket() as listener:
@@ -110,35 +134,73 @@ class HostKVPool:
         if result != 0:
             raise RuntimeError(f"Sparse KV MF initialization failed: {result}")
         self.group.barrier()
+        self.pd_registration_region = None
+        slab = None
+        if self._has_split_mapping():
+            slab = self._allocate_region(layers * sum(strides), mapped=True)
+            self.pd_registration_region = (slab.data_ptr(), slab.numel())
+
+        cursor = 0
         self.buffers = []
-        for width, size in zip(widths, sizes):
+        for width, size, stride in zip(widths, sizes, strides):
             component = []
             for _ in range(layers):
-                if self.rank == 0:
-                    chunks = (size + self.alignment - 1) // self.alignment
-                    raw = offload.empty(
-                        [(chunks + 1) * self.alignment],
-                        dtype=torch.int8,
-                        pin_memory=True,
-                    )
-                    self._allocations.append(raw)
-                    offset = (-raw.data_ptr()) % self.alignment
-                    tensor = (
-                        raw[offset : offset + size]
-                        .view(dtype)
-                        .view(-1, page_size, head_num, width)
-                    )
-                    self.group.broadcast_object(tensor.data_ptr())
+                if slab is None:
+                    region = self._allocate_region(stride)
                 else:
-                    address = self.group.broadcast_object(None)
-                    # MF SHARED provides the same GVA on every participant.
-                    storage = (ctypes.c_uint8 * size).from_address(address)
-                    tensor = torch.frombuffer(storage, dtype=dtype).view(
-                        -1, page_size, head_num, width
-                    )
-                component.append(tensor)
+                    region = slab[cursor : cursor + stride]
+                    cursor += stride
+                component.append(
+                    region[:size].view(dtype).view(-1, page_size, head_num, width)
+                )
             self.buffers.append(component)
         self._publish_fence = torch.zeros(1, dtype=torch.int32, device=device)
+
+    def _has_split_mapping(self):
+        # The mapping is a property of the MF pool. Probe before choosing the
+        # size of the first KV allocation and release the probe immediately.
+        addresses = None
+        if self.rank == 0:
+            host = self.offload.malloc(1)
+            device = 0
+            if host:
+                try:
+                    device = self.offload.get_dva(host)
+                finally:
+                    self.offload.free(host)
+            addresses = (host, device)
+        host, device = self.group.broadcast_object(addresses)
+        if not device:
+            raise RuntimeError("MF could not resolve the sparse KV pool mapping")
+        return host != device
+
+    def _allocate_region(self, size, *, mapped=False):
+        capacity = size + self.alignment
+        gva = None
+        if self.rank == 0:
+            raw = self.offload.empty([capacity], dtype=torch.int8, pin_memory=True)
+            gva = raw.data_ptr()
+            self._allocations.append(raw)
+        gva = self.group.broadcast_object(gva)
+        if self.rank != 0:
+            address = _local_host_address(gva) if mapped else gva
+            storage = (ctypes.c_uint8 * capacity).from_address(address)
+            raw = torch.frombuffer(storage, dtype=torch.int8)
+        if mapped:
+            device = self.offload.get_dva(gva)
+            if not device:
+                raise RuntimeError(f"MF returned no device mapping on rank {self.rank}")
+            self._device_offsets[raw.data_ptr()] = device - raw.data_ptr()
+        offset = (-gva) % self.alignment
+        return raw[offset : offset + size]
+
+    def device_address(self, buffer):
+        if not self._device_offsets:
+            return buffer.data_ptr()
+        return (
+            buffer.data_ptr()
+            + self._device_offsets[buffer.untyped_storage().data_ptr()]
+        )
 
     def publish(self):
         # A device collective establishes stream ordering after TP0's D2H,
@@ -156,6 +218,17 @@ class HostKVPool:
         src, dst, lengths, count = copy_rows_metadata(
             sources, destinations, source_rows, destination_rows, valid
         )
+        if self._device_offsets:
+            # Descriptors already include each row's byte offset.
+            for buffers, pointers in ((sources, src), (destinations, dst)):
+                for index, buffer in enumerate(buffers):
+                    if buffer.is_cpu:
+                        delta = self._device_offsets.get(
+                            buffer.untyped_storage().data_ptr(), 0
+                        )
+                        if delta:
+                            start = index * valid.numel()
+                            pointers[start : start + valid.numel()].add_(delta)
         result = self.offload.sparse_copy(src, dst, lengths, count, source_rows.device)
         if result not in (None, 0):
             raise RuntimeError(f"Sparse KV MF sparse_copy failed: {result}")

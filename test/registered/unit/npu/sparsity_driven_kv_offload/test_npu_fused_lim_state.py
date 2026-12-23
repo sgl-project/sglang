@@ -377,6 +377,7 @@ class TestLIMState(CustomTestCase):
             *, tokens, layers, page_size, head_num, widths, dtype, device, group
         ):
             return SimpleNamespace(
+                device_address=lambda buffer: buffer.data_ptr(),
                 buffers=[
                     [
                         torch.empty(
@@ -386,7 +387,7 @@ class TestLIMState(CustomTestCase):
                         for _ in range(layers)
                     ]
                     for width in widths
-                ]
+                ],
             )
 
         with (
