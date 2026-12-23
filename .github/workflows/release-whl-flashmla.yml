@@ -31,7 +31,9 @@ env:
   # The wheel pins this; it is also what the test jobs install.
   # The extensions use PyTorch's stable C++ ABI and would load against any 2.10+,
   # but a release is tested against one version.
-  TORCH_VER: "2.14.1"
+  TORCH_VER: "2.15.0"
+  # PyTorch CUDA channel the wheel is built against, tested on and indexed under.
+  CU_TAG: cu134
 
 jobs:
   build:
@@ -141,10 +143,13 @@ jobs:
           merge-multiple: true
           pattern: flashmla-wheel-${{ matrix.wheel_arch }}
 
+      - name: Set up Python 3.12 venv
+        uses: ./.github/actions/setup-test-venv
+
       - name: Install wheel and deps
         run: |
           python3 -m pip install --upgrade pip
-          python3 -m pip install "torch==${TORCH_VER}" --index-url https://download.pytorch.org/whl/cu130 --force-reinstall
+          python3 -m pip install "torch==${TORCH_VER}" --index-url "https://download.pytorch.org/whl/${CU_TAG}" --force-reinstall
           python3 -m pip install numpy einops rich pytest
           # --force-reinstall: a base image may already carry this version, in
           # which case pip skips the wheel and the job tests a stale extension.
@@ -240,7 +245,7 @@ jobs:
           WHL_TOKEN: ${{ secrets.GH_PAT_FOR_WHL_RELEASE }}
 
       - name: Update wheel index
-        run: python3 scripts/update_flashmla_whl_index.py --cuda 130
+        run: python3 scripts/update_flashmla_whl_index.py --cuda 134
 
       - name: Push wheel index
         run: |
