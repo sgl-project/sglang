@@ -311,7 +311,7 @@ def _make_server_args(
         "enable_prefill_cp": False,
         "cp_strategy": None,
         "enable_dsa_cache_layer_split": False,
-        "enable_cp_decode_attn_tp": False,
+        "cp_decode_attn_mode": None,
         "enable_two_batch_overlap": False,
         "enable_single_batch_overlap": False,
         "enable_deterministic_inference": False,
