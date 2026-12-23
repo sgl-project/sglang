@@ -3,6 +3,7 @@ DynamicNTK, DynamicNTKAlpha."""
 
 from __future__ import annotations
 
+import logging
 import math
 from typing import List, Optional, Tuple, Union
 
@@ -33,6 +34,8 @@ from sglang.srt.utils import (
 )
 from sglang.srt.utils.aiter import use_aiter
 
+logger = logging.getLogger(__name__)
+
 _use_aiter = use_aiter()
 _is_hip = is_hip()
 _is_npu = is_npu()
@@ -62,6 +65,7 @@ class Phi3LongRoPEScaledRotaryEmbedding(nn.Module):
         long_factor: List[float],
         short_mscale: Optional[float] = None,
         long_mscale: Optional[float] = None,
+        context_length: Optional[int] = None,
     ):
         super().__init__()
 
@@ -93,23 +97,28 @@ class Phi3LongRoPEScaledRotaryEmbedding(nn.Module):
         self.short_mscale = short_mscale
         self.long_mscale = long_mscale
 
-        short_cache = self._compute_cos_sin_cache(
-            original_max_position_embeddings, short_factor, short_mscale
-        )
-        short_cache = short_cache.to(dtype)
-        self.register_buffer("short_cos_sin_cache", short_cache, persistent=False)
-
-        long_cache = self._compute_cos_sin_cache(
-            max_position_embeddings, long_factor, long_mscale
-        )
-        long_cache = long_cache.to(dtype)
-        self.register_buffer("long_cos_sin_cache", long_cache, persistent=False)
-
-        long_short_cache = torch.cat(
-            [self.short_cos_sin_cache, self.long_cos_sin_cache], dim=0
-        )
+        # One set of factors for every request. Choosing by the positions of a
+        # batch would mix both sets in the KV cache of a request, through its
+        # chunks, its neighbours or a cached prefix.
+        served_length = context_length or max_position_embeddings
+        if served_length > original_max_position_embeddings:
+            logger.info(
+                "LongRoPE: using the long factors for all requests, as the context "
+                "length is %d. If %d tokens are enough, --context-length %d selects "
+                "the short factors, which suit short sequences better.",
+                served_length,
+                original_max_position_embeddings,
+                original_max_position_embeddings,
+            )
+            cache = self._compute_cos_sin_cache(
+                max_position_embeddings, long_factor, long_mscale
+            )
+        else:
+            cache = self._compute_cos_sin_cache(
+                original_max_position_embeddings, short_factor, short_mscale
+            )
         self.register_buffer(
-            "long_short_cos_sin_cache", long_short_cache, persistent=False
+            "longrope_cos_sin_cache", cache.to(dtype), persistent=False
         )
 
     def _compute_inv_freq(self, rescale_factors: List[float]) -> torch.Tensor:
@@ -153,20 +162,11 @@ class Phi3LongRoPEScaledRotaryEmbedding(nn.Module):
         query = query.unflatten(1, (-1, self.head_size))
         key = key.unflatten(1, (-1, self.head_size))
 
-        k = self.original_max_position_embeddings
-        long_prompt_offset = (
-            torch.any(positions > k).float() * torch.full_like(positions, k)
-        ).long()
-        idx = (
-            torch.add(positions, long_prompt_offset)
-            if long_prompt_offset is not None
-            else positions
-        )
-        self.long_short_cos_sin_cache: torch.Tensor = self.long_short_cos_sin_cache.to(
+        idx = torch.add(positions, offsets) if offsets is not None else positions
+        self.longrope_cos_sin_cache: torch.Tensor = self.longrope_cos_sin_cache.to(
             idx.device
         )
-        idx = torch.add(idx, offsets) if offsets is not None else idx
-        cos_sin = torch.index_select(self.long_short_cos_sin_cache, 0, idx)
+        cos_sin = torch.index_select(self.longrope_cos_sin_cache, 0, idx)
 
         cos, sin = cos_sin.chunk(2, dim=-1)
         cos = cos.repeat(1, 2).unsqueeze(-2)
