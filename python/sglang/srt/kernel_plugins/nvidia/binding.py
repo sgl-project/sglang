@@ -58,10 +58,10 @@ from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.amd.binding import msa_serves
 from sglang.srt.kernel_plugins.megakernel import (
     InstalledMegakernel,
+    MegakernelBuild,
     _gather_tp,
     _local_phase,
     apply_provider_hooks,
-    install_provider,
     installed_megakernel,
     megakernel_state,
 )
@@ -1369,15 +1369,16 @@ def _kimi_build_widths(
     return widths
 
 
-def install_megakernel(
-    *,
-    model: torch.nn.Module,
-    hf_config: PretrainedConfig,
-    capture_tail_hooks: list[Callable[..., None]],
-    is_draft: bool,
-    launch_provider: tuple[str, str, int] | None = None,
-) -> None:
-    """Build the model's spec and install its forward; runs before KV cache sizing."""
+def plan_megakernel_build(
+    model_runner: ModelRunner,
+) -> MegakernelBuild[_InstalledMegakernel] | None:
+    """Validate the CUDA worker and describe how to bind the selected provider."""
+    model = model_runner.model
+    hf_config = model_runner.model_config.hf_config
+    is_draft = model_runner.is_draft_worker
+    launch_provider = getattr(
+        model_runner.server_args, "_nvidia_megakernel_provider", None
+    )
     if not megakernel_enabled() or msa_serves(hf_config.architectures):
         return
     spec = _find_spec_on_every_rank(
@@ -1508,13 +1509,11 @@ def install_megakernel(
             if prefill is not None:
                 prefill()
             if capture is not None:
-                capture_tail_hooks.append(capture)
+                model_runner.capture_tail_hooks.append(capture)
 
         return publish
 
-    install_provider(
-        model=model,
-        hf_config=hf_config,
+    return MegakernelBuild(
         spec=spec,
         context=context,
         bind=bind,

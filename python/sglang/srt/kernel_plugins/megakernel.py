@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Callable, TypeVar
+from typing import TYPE_CHECKING, Any, Callable, Generic, TypeVar
 
 import msgspec
 import torch.distributed as dist
@@ -353,33 +353,49 @@ def _local_phase(name: str, run: Callable[[], _T]) -> _T:
 _Installation = TypeVar("_Installation", bound=InstalledMegakernel)
 
 
-def install_provider(
-    *,
-    model,
-    hf_config,
-    spec: MegakernelSpec,
-    context: BuildContext,
-    bind: Callable[[BuiltMegakernel], _Installation],
-    stage_dispatch: Callable[[_Installation], Callable[[], None] | None],
-    build_override: Callable[[], BuiltMegakernel] | None = None,
-) -> None:
-    """Build locally, agree on every rank, then stage and publish dispatch.
+@dataclass(frozen=True, kw_only=True)
+class MegakernelBuild(Generic[_Installation]):
+    """Worker preflight result. Dispatch is staged only after TP build agreement."""
 
-    Binding-specific checks and signature construction are rank-local. Dispatch
-    staging may enter collectives only after every peer has finished the build.
-    The optional final callback commits already validated forward replacements.
-    """
+    spec: MegakernelSpec
+    context: BuildContext
+    bind: Callable[[BuiltMegakernel], _Installation]
+    stage_dispatch: Callable[[_Installation], Callable[[], None] | None]
+    build_override: Callable[[], BuiltMegakernel] | None = None
+
+
+def install_megakernel(model_runner: ModelRunner) -> None:
+    """Install the selected provider after weight transforms and before KV sizing."""
+    from sglang.srt.platforms import current_platform
+
+    selection = get_oot_megakernel_selection(model_runner.server_args)
+    if selection is not None:
+        if model_runner.is_draft_worker:
+            return
+        plan = _platform_build(model_runner, selection)
+    elif current_platform.is_cuda():
+        from sglang.srt.kernel_plugins.nvidia.binding import plan_megakernel_build
+
+        plan = plan_megakernel_build(model_runner)
+        if plan is None:
+            return
+    else:
+        return
+
+    model = model_runner.model
+    hf_config = model_runner.model_config.hf_config
+    spec, context = plan.spec, plan.context
 
     def build():
         built = (
             spec.build(model, hf_config, context)
-            if build_override is None
-            else build_override()
+            if plan.build_override is None
+            else plan.build_override()
         )
         widths = tuple(built.widths)
         if spec.max_rows > 0 and not widths:
             raise ValueError(f"{spec.name} built no widths from {context.widths}")
-        installed = bind(built)
+        installed = plan.bind(built)
         installed.mlp_sync_cohort_metadata = spec.mlp_sync_cohort_metadata
         signature = {
             "provider": spec.name,
@@ -396,7 +412,9 @@ def install_provider(
         raise ValueError(
             f"ranks disagree on megakernel build for {spec.name}: {reports}"
         )
-    publish = _local_phase("dispatch installation", lambda: stage_dispatch(installed))
+    publish = _local_phase(
+        "dispatch installation", lambda: plan.stage_dispatch(installed)
+    )
     if publish is not None:
         publish()
     # Keep plugin resources outside the module and state-dict trees.
@@ -404,28 +422,10 @@ def install_provider(
     model._derived_weight_cache_error = f"Online weight updates are not supported with --enable-megakernel ({spec.name})"
 
 
-def install_megakernel(model_runner: ModelRunner) -> None:
-    """Install the selected provider after weight transforms and before KV sizing."""
+def _platform_build(
+    model_runner: ModelRunner, selection: MegakernelSelection
+) -> MegakernelBuild[_PlatformMegakernel]:
     from sglang.srt.platforms import current_platform
-
-    selection = get_oot_megakernel_selection(model_runner.server_args)
-    if selection is None:
-        if current_platform.is_cuda():
-            # Muse Spark wraps this binding entry point at plugin registration.
-            from sglang.srt.kernel_plugins.nvidia import binding
-
-            binding.install_megakernel(
-                model=model_runner.model,
-                hf_config=model_runner.model_config.hf_config,
-                capture_tail_hooks=model_runner.capture_tail_hooks,
-                is_draft=model_runner.is_draft_worker,
-                launch_provider=getattr(
-                    model_runner.server_args, "_nvidia_megakernel_provider", None
-                ),
-            )
-        return
-    if model_runner.is_draft_worker:
-        return
 
     model = model_runner.model
     hf_config = model_runner.model_config.hf_config
@@ -478,9 +478,7 @@ def install_megakernel(model_runner: ModelRunner) -> None:
             raise TypeError("the platform must return a whole-step megakernel callable")
         installed.dispatch = dispatch
 
-    install_provider(
-        model=model,
-        hf_config=hf_config,
+    return MegakernelBuild(
         spec=spec,
         context=context,
         bind=bind,

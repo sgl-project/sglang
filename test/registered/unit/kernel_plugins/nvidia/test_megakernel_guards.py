@@ -15,6 +15,7 @@ from msgspec.structs import replace
 from sglang.kernels.plugin_kernels.megakernel import spec as registry
 from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.environ import envs
+from sglang.srt.kernel_plugins.megakernel import install_megakernel
 from sglang.srt.kernel_plugins.megakernel_validation import (
     megakernel_launch_disable_reasons,
 )
@@ -52,9 +53,17 @@ class TestMegakernelGuards(CustomTestCase):
         plugin.assert_not_called()
         model = SimpleNamespace()  # any attribute read would raise
         with patch.object(binding, "megakernel_enabled", return_value=False):
-            binding.install_megakernel(
-                model=model, hf_config=None, capture_tail_hooks=[], is_draft=False
+            runner = SimpleNamespace(
+                model=model,
+                model_config=SimpleNamespace(hf_config=None),
+                server_args=SimpleNamespace(),
+                capture_tail_hooks=[],
+                is_draft_worker=False,
             )
+            with patch(
+                "sglang.srt.platforms.current_platform.is_cuda", return_value=True
+            ):
+                install_megakernel(runner)
         self.assertEqual(vars(model), {})
 
     def test_cuda_rejects_provider_missing_grid_requirements(self):

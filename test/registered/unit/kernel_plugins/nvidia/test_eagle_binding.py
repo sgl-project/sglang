@@ -16,6 +16,7 @@ import torch
 from sglang.kernels.plugin_kernels.megakernel import spec
 from sglang.kernels.plugin_kernels.megakernel.spec import Step
 from sglang.srt.environ import envs
+from sglang.srt.kernel_plugins.megakernel import install_megakernel
 from sglang.srt.kernel_plugins.nvidia import binding as runtime
 from sglang.srt.kernel_plugins.nvidia import eagle_binding as eb
 from sglang.srt.kernel_plugins.nvidia import speculative_runtime
@@ -662,14 +663,22 @@ class TestEagleEntries(CustomTestCase):
                     ),
                     refused,
                 ):
-                    runtime.install_megakernel(
+                    runner = SimpleNamespace(
                         model=model,
-                        hf_config=SimpleNamespace(
-                            architectures=["Qwen3_5MoeForCausalLM"]
+                        model_config=SimpleNamespace(
+                            hf_config=SimpleNamespace(
+                                architectures=["Qwen3_5MoeForCausalLM"]
+                            )
                         ),
+                        server_args=SimpleNamespace(),
                         capture_tail_hooks=hooks,
-                        is_draft=False,
+                        is_draft_worker=False,
                     )
+                    with patch(
+                        "sglang.srt.platforms.current_platform.is_cuda",
+                        return_value=True,
+                    ):
+                        install_megakernel(runner)
                 if unified:
                     target_spec.build.assert_not_called()
                     self.assertEqual(model.forward, original)

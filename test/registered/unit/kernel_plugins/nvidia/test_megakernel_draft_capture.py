@@ -16,6 +16,7 @@ from msgspec.structs import replace
 
 from sglang.kernels.plugin_kernels.megakernel import spec as registry
 from sglang.kernels.plugin_kernels.megakernel.spec import Step
+from sglang.srt.kernel_plugins.megakernel import install_megakernel
 from sglang.srt.kernel_plugins.nvidia import binding
 from sglang.srt.kernel_plugins.nvidia.binding import MegakernelBinding
 from sglang.srt.model_executor.forward_context import get_attn_backend
@@ -109,12 +110,17 @@ def capture_draft_graphs(spec, capture_bs, steps=2):
         patch.object(torch.cuda, "get_device_properties", return_value=gpu),
         patch.object(torch.cuda, "mem_get_info", return_value=(0, 0)),
     ):
-        binding.install_megakernel(
+        runner = SimpleNamespace(
             model=lm,
-            hf_config=SimpleNamespace(architectures=[ARCH]),
+            model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(architectures=[ARCH])
+            ),
+            server_args=SimpleNamespace(),
             capture_tail_hooks=hooks,
-            is_draft=True,
+            is_draft_worker=True,
         )
+        with patch("sglang.srt.platforms.current_platform.is_cuda", return_value=True):
+            install_megakernel(runner)
     runner = draft_decode_runner(hooks, capture_bs)
     with patch.object(torch.cuda, "is_current_stream_capturing", return_value=True):
         for bs in capture_bs:
