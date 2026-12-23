@@ -18,6 +18,7 @@ SGLang provides several speculative decoding options, including EAGLE-2/EAGLE-3,
 - [Multi Token Prediction](#multi-token-prediction)
 - [UNO decoding](#uno-decoding)
 - [DFlash Decoding](#dflash-decoding)
+  - [XPress refinement](#xpress-refinement)
 - [Standalone Speculative Decoding (Small Draft Model)](#standalone-speculative-decoding-small-draft-model)
 - [Speculative Decoding V2 (Overlap Scheduler)](#speculative-decoding-v2-overlap-scheduler)
 - [Ngram Speculative Decoding](#ngram-speculative-decoding)
@@ -35,6 +36,7 @@ SGLang provides several speculative decoding options, including EAGLE-2/EAGLE-3,
 - **Model is MTP-enabled**: Use **MTP via speculative decoding** (often with small `speculative_num_steps/topk/num_draft_tokens`, see the example section).
 - **You have a UNO adapter for the target model**: Use **UNO** with `--speculative-algorithm UNO` and `--uno-lora-path ...`.
 - **You have a DFlash draft checkpoint**: Use **DFLASH** with `--speculative-algorithm DFLASH` and `--speculative-draft-model-path ...`.
+- **You have an XPress draft checkpoint**: Use the DFLASH algorithm with that checkpoint; its refiner runs automatically.
 - **You have a smaller draft LLM**: Use **STANDALONE** (`--speculative-algorithm STANDALONE`).
 - **No extra model available**: Use **NGRAM** (`--speculative-algorithm NGRAM`, CUDA, CPU, XPU, or Ascend NPU).
 
@@ -376,6 +378,22 @@ print(response.choices[0].message.content)
 
 ---
 
+#### Generating the token map from served traffic
+
+A published table was counted over someone else's corpus. To make one from what your model actually generates on your traffic, run a profiling server with recording on, serve representative traffic (or a benchmark), and stop it:
+
+```bash Command
+python3 -m sglang.launch_server ... --speculative-token-map-record \
+    --speculative-token-map-record-path /data/token_map.pt --speculative-token-map-size 32768
+# ... serve representative traffic, then stop it (Ctrl-C, or SIGTERM) ...
+```
+
+On shutdown it writes `/data/token_map.pt`, a list in the same format `--speculative-token-map` already takes (every special token, then the most frequent generated ids), and the raw counts beside it in `/data/token_map.counts.pt`. Any later server, independently, can then use the list with `--speculative-token-map /data/token_map.pt`; choosing a list that fits that server (the same tokenizer, at least `--speculative-eagle-topk` ids) is up to you. If `--speculative-token-map-size` covers the whole vocabulary, no list is written (only the counts): a full list only adds work to every draft step, so serve without `--speculative-token-map`.
+
+The profiling server turns on its existing request dumps once it is up, so its warm-up request is left out, into a folder of its own under `<path>.dumps/`. On shutdown it counts them. It skips health checks, aborted requests, and beam groups that returned nothing (beam search otherwise counts every returned sequence), and outputs streamed with `--incremental-streaming-output`, which are incomplete in the dumps. If a dump fails to write, it writes no list rather than a partial one. If the server is killed without a graceful shutdown, the dumps stay and the offline tool below builds the list from them. Recording needs a single tokenizer worker and the tokenizer (not `--skip-tokenizer-init`), and is not available with `SGLANG_RUST_SERVER=1`. It adds nothing to the request path.
+
+To combine several servers, change the size, or count traffic logged without recording (request dumps from `/configure_logging` with `dump_requests_folder`, or JSON request logs from `--log-requests --log-requests-level 3 --log-requests-format json`), use the offline tool: `python -m sglang.srt.speculative.token_frequency --model-path <model> --request-dumps <folder> --request-logs <files> --counts <a.counts.pt> --size 32768 --output token_map.pt`, optionally with `--prior corpus.counts.pt --prior-weight 0.5` to blend in counts from a corpus. Counts from a different tokenizer are rejected when merging.
+
 ### EAGLE-3 Decoding
 
 You can enable EAGLE-3 decoding by setting `--speculative-algorithm EAGLE3` and choosing an appropriate model.
@@ -675,6 +693,29 @@ MHA drafts require matching prefill/decode attention TP sizes and do not support
 attention DP or DCP; CP is supported only on a CP-TP group-sharing PD prefill,
 whose draft runs plain TP. Do not combine the ring with
 `--speculative-draft-window-size`, unified memory, or host KV receive.
+
+### XPress refinement
+
+XPress adds a causal refiner to a DFlash draft. SGLang selects it when the draft
+config declares `Qwen3XPressModel` or `DFlashQwen3XPressModel`. Use the published
+Qwen3-8B checkpoint with its matching target on NVIDIA CUDA and tensor parallel
+size 1:
+
+```bash
+python3 -m sglang.launch_server \
+    --model-path Qwen/Qwen3-8B \
+    --tp 1 \
+    --speculative-algorithm DFLASH \
+    --speculative-draft-model-path UIUC-SSAIL/Qwen3-8B-XPress-b16 \
+    --speculative-num-draft-tokens 16
+```
+
+The checkpoint sets the number of Jacobi passes and the top-C candidate count;
+the defaults are six passes and 512 candidates. Set `xpress_topc: 0` in the
+draft config for full-vocabulary scoring. The refiner requires a dense target
+LM head, the same vocabulary size as the target, and the checkpoint's block
+size. It does not support ROCm, NPU, XPU or tensor parallel size above 1.
+As with DFlash, the target verifies the proposed tokens before committing them.
 
 ### DFlash and DFlash2 with DP attention
 
@@ -1050,7 +1091,7 @@ Notes:
 - Ngram speculative decoding supports CUDA, CPU, XPU, and Ascend NPU.
 - It currently **does not support** DP attention (`--attn-dp-size` > 1).
 - It disables mixed chunked prefill. CPU and NPU also disable overlap scheduling.
-- If `--speculative-ngram-max-bfs-breadth > 1` (thus `speculative_eagle_topk > 1`) and `page_size > 1`, use `--attention-backend flashinfer` on CUDA or `--attention-backend ascend` on NPU.
+- If `--speculative-ngram-max-bfs-breadth > 1` (thus `speculative_eagle_topk > 1`) and `page_size > 1`, use `--attention-backend flashinfer` on CUDA, `--attention-backend ascend` on NPU, or `--attention-backend intel_xpu` on XPU.
 - BFS breadth bounds must satisfy `1 <= min <= max`. `PROB` uses the maximum as per-node top-k and ignores the minimum. A breadth of one can still produce branches when several suffix matches are merged.
 
 Ascend NPU verifies irregular trees with paged full-mask attention, follows child/sibling pointers during greedy verification, and compacts the accepted KV rows before the next iteration. It requires an updated `sgl-kernel-npu` providing the public NGRAM attention-mask, tree reconstruction, greedy verification, and KV relocation operators. NPU execution uses synchronous scheduling. Full-attention MHA/GQA and dense MLA models with FP16/BF16 KV caches are supported. MHA/GQA uses BSH attention. NPU graphs can run target verification for both attention families. MLA graph replay has known numerical differences from eager execution. Pass `--disable-decode-cuda-graph` for eager execution. Prefill always runs eagerly. The graph path updates a fixed-address mask buffer and KV lengths before replay. CPU corpus lookup and acceptance processing stay outside the graph. MLA uses latent+RoPE TND attention and supports both ND and NZ KV layouts. Sliding-window/linear attention, sparse indexed MLA, attention sinks, ALiBi, logit capping, pipeline/context parallelism, and chain rejection sampling are unsupported.

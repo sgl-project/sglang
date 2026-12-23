@@ -919,6 +919,28 @@ def local_worker_gpu_id(
     )
 
 
+def local_worker_rank_ranges(
+    nnodes: int, node_rank: int, pp_size: int, tp_size: int
+) -> Tuple[range, range, int, int]:
+    """The PP and TP ranks the launcher places on `node_rank`, as
+    (pp_rank_range, tp_rank_range, pp_size_per_node, tp_size_per_node)."""
+    pp_size_per_node = max(pp_size // nnodes, 1)
+    nnodes_per_pp_rank = max(nnodes // pp_size, 1)
+    pp_rank_range = range(
+        pp_size_per_node * (node_rank // nnodes_per_pp_rank),
+        pp_size_per_node * (node_rank // nnodes_per_pp_rank + 1),
+    )
+
+    nnodes_per_tp_group = nnodes_per_pp_rank
+    tp_size_per_node = tp_size // nnodes_per_tp_group
+    tp_rank_range = range(
+        tp_size_per_node * (node_rank % nnodes_per_tp_group),
+        tp_size_per_node * (node_rank % nnodes_per_tp_group + 1),
+    )
+
+    return pp_rank_range, tp_rank_range, pp_size_per_node, tp_size_per_node
+
+
 def get_device_sm(device_id: Optional[int] = None):
     if torch.cuda.is_available() or is_musa():
         # Called at import time (e.g. by the DeepGEMM configurer): initializing
