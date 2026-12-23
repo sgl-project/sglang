@@ -316,7 +316,9 @@ class Inkling2DecoderLayer(nn.Module):
         rows = (
             None
             if forward_batch.forward_mode.is_target_verify() or messages is not None
-            else self.mlp.local_input_rows(tokens, combine=not routed)
+            else self.mlp.local_input_rows(
+                tokens, combine=not routed, forward_batch=forward_batch
+            )
         )
         if fused_norms:
             mlp_input = inkling2_hip.mlp_input(self, state, attention)
@@ -961,6 +963,26 @@ class Inkling2ForConditionalGeneration(nn.Module):
                 module.scale_queries()
             elif isinstance(module, Inkling2CausalLLM):
                 module.prepare_loop()
+
+    def extra_decode_cuda_graph_bs(
+        self, capture_bs: list[int], req_width: int
+    ) -> list[int]:
+        """Keep one routed graph right below MegaMoE's min_batch_size when a
+        sub-threshold live batch would otherwise pad up into a MegaMoE graph."""
+        if not capture_bs:
+            return []
+        captured = set(capture_bs)
+        extra: set[int] = set()
+        for module in self.modules():
+            if not isinstance(module, Inkling2Experts) or module.mega is None:
+                continue
+            min_bs = module.mega.min_batch_size
+            if min_bs <= 1 or (min_bs - 1) in captured:
+                continue
+            first_ge = min((bs for bs in captured if bs >= min_bs), default=None)
+            if first_ge is not None and first_ge * req_width >= module.mega.min_tokens:
+                extra.add(min_bs - 1)
+        return sorted(extra)
 
     def _kvqr_attention_module(self, param_name: str) -> Inkling2Attention | None:
         if ".attn.kvqr." not in param_name or not param_name.endswith(
