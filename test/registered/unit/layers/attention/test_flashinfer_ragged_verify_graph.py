@@ -130,6 +130,42 @@ class TestFlashInferRaggedVerifyGraph(unittest.TestCase):
                 # The worker's spec input is left as it was.
                 self.assertIs(batch.spec_info.ragged_verify_layout, live)
 
+    def test_added_tokens_read_the_sink_not_past_the_request_row(self):
+        """The tier's leftover tokens widen the last row's keys. Near the context
+        limit those keys lie past its req_to_token row, i.e. in the next
+        request's row or outside the table, so they must read the sink (id 0)."""
+        row_width = 12
+        req_to_token = torch.arange(1, 2 * row_width + 1).view(2, row_width)
+
+        def pack_read_stream(plan, *, req_pool_indices, seq_lens, indptr, out, **_):
+            for row, n, start in zip(
+                req_pool_indices.tolist(), seq_lens.tolist(), indptr.tolist()
+            ):
+                self.assertLessEqual(n, row_width)
+                out[start : start + n] = req_to_token[row, :n]
+
+        backend = _backend()
+        # Two live rows of 10 cached + 2 verify tokens fill their table rows;
+        # the 8-token tier adds 4 tokens to the last one.
+        backend.init_forward_metadata_out_graph(
+            _verify_batch(2, _layout([4, 4]), num_tokens=8), in_capture=True
+        )
+        live = RaggedVerifyLayout.from_verify_lens_device(
+            verify_lens=torch.tensor([2, 2]), graph_num_tokens=8
+        )
+        backend.init_forward_metadata_out_graph(_verify_batch(2, live, num_tokens=8))
+        _, spec_info = _planned(backend)
+        kv_indices, kv_indptr, qo_indptr, _ = spec_info.generate_attn_arg_prefill(
+            req_pool_indices=torch.arange(2),
+            paged_kernel_lens=torch.tensor([10, 10]),
+            paged_kernel_lens_sum=20,
+            runner_ids=SimpleNamespace(pack_read_stream=pack_read_stream),
+            plan=None,
+        )
+        self.assertEqual(qo_indptr.tolist(), [0, 2, 8])
+        self.assertEqual(kv_indptr.tolist(), [0, 12, 28])
+        self.assertEqual(kv_indices.tolist(), req_to_token.flatten().tolist() + [0] * 4)
+
     def test_ragged_wrappers_keep_the_device_plan(self):
         backend = _backend()
         batch = _verify_batch(4, _layout([2, 2, 2, 2]), num_tokens=8)

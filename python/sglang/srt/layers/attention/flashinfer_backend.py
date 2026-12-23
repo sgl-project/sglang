@@ -210,16 +210,6 @@ def _verify_plan_uniform_q_len(spec_info) -> Optional[int]:
     return int(spec_info.num_tokens_per_req)
 
 
-def _verify_graph_key(
-    bs: int, ragged_layout: Optional[RaggedVerifyLayout]
-) -> Union[int, tuple]:
-    """Batch size for uniform verify graphs, token tier for ragged ones: tiers
-    can share a slot count, but each graph replays its own wrappers."""
-    if ragged_layout is None:
-        return bs
-    return ("ragged", ragged_layout.graph_num_tokens)
-
-
 def fast_prefill_plan(
     self,
     qo_indptr: torch.Tensor,
@@ -692,7 +682,8 @@ class FlashInferAttnBackend(AttentionBackend):
         tokens), which also gives device-built layouts the host token total
         ``generate_attn_arg_prefill`` sizes its indices with. A real row
         attends to the same keys either way: the causal mask aligns the
-        queries to the end of the keys.
+        queries to the end of the keys. The keys of the added tokens come from
+        the sink, since the request's row may end before them.
         """
         if not self.supports_ragged_verify_graph:
             raise NotImplementedError(
@@ -708,6 +699,9 @@ class FlashInferAttnBackend(AttentionBackend):
         # The spec input is shared with the worker: plan from a copy.
         spec_info = copy.copy(spec_info)
         spec_info.ragged_verify_layout = layout.padded_to_bucket(padded_bs=bs)
+        spec_info.ragged_read_lens = torch.nn.functional.pad(
+            layout.verify_lens, (0, bs - layout.bs)
+        )
         return spec_info
 
     def prefill_cp_unsupported_reason(self) -> Optional[str]:
@@ -979,11 +973,13 @@ class FlashInferAttnBackend(AttentionBackend):
             if forward_mode.is_target_verify()
             else None
         )
+        verify_key = bs
         if ragged_layout is not None:
             spec_info = self._ragged_verify_graph_spec_info(
                 spec_info, ragged_layout, bs
             )
-        verify_key = _verify_graph_key(bs, ragged_layout)
+            # Tiers can share a slot count, but each graph replays its own wrappers.
+            verify_key = ("ragged", ragged_layout.graph_num_tokens)
 
         if in_capture:
             num_tokens = forward_batch.positions.numel()

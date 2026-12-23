@@ -47,6 +47,9 @@ class DFlashVerifyInput(SpecInput):
     # Seed for ForwardBatch.ragged_verify_layout (handed over in
     # prepare_for_verify); set at construction, never reassigned after.
     ragged_verify_layout: Optional[RaggedVerifyLayout] = None
+    # [bs], set with a layout padded to a graph tier: the verify tokens each row
+    # reads from its request. The rest of the row reads the padding sink.
+    ragged_read_lens: Optional[torch.Tensor] = None
     # Committed/live lengths before the verify caller temporarily expands
     # batch.seq_lens_cpu to the target-attention KV lengths.
     live_seq_lens_cpu: Optional[torch.Tensor] = None
@@ -182,6 +185,9 @@ class DFlashVerifyInput(SpecInput):
             kv_indices_extra = layout.total_verify_tokens
 
         cum_kv_seq_len = torch.zeros((bs + 1,), dtype=torch.int32, device=device)
+        read_lens = paged_kernel_lens + (
+            verify_lens if self.ragged_read_lens is None else self.ragged_read_lens
+        )
         paged_kernel_lens = paged_kernel_lens + verify_lens
         cum_kv_seq_len[1:] = torch.cumsum(paged_kernel_lens, dim=0)
 
@@ -192,7 +198,11 @@ class DFlashVerifyInput(SpecInput):
             # device-to-device refresh copy.
             kv_indices = kv_indices_buf
         else:
-            kv_indices = torch.empty(
+            # Id 0 is the padding sink, for the entries the gather leaves.
+            new_kv_indices = (
+                torch.empty if self.ragged_read_lens is None else torch.zeros
+            )
+            kv_indices = new_kv_indices(
                 paged_kernel_lens_sum + kv_indices_extra,
                 dtype=torch.int32,
                 device=device,
@@ -200,7 +210,7 @@ class DFlashVerifyInput(SpecInput):
         runner_ids.pack_read_stream(
             plan,
             req_pool_indices=req_pool_indices,
-            seq_lens=paged_kernel_lens,
+            seq_lens=read_lens,
             indptr=cum_kv_seq_len,
             out=kv_indices,
             kv_start_idx=None if window is None else window.start,

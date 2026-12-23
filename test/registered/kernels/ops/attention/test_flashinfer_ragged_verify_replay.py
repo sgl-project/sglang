@@ -53,15 +53,22 @@ class TestFlashInferRaggedVerifyReplay(CustomTestCase):
         )
         self.last_page_len = torch.ones(SLOTS, dtype=torch.int32, device="cuda")
 
-    def _plan(self, wrapper, layout, prefix_lens):
-        """The CSR args DFlashVerifyInput.generate_attn_arg_prefill builds."""
+    def _plan(self, wrapper, layout, prefix_lens, read_lens=None):
+        """The CSR args DFlashVerifyInput.generate_attn_arg_prefill builds.
+        ``read_lens`` are the verify tokens each row of a padded layout reads
+        from its request; the rest of the row reads the sink, page 0."""
         bs = layout.bs
         kv_lens = prefix_lens[:bs] + layout.verify_lens
         kv_indptr = torch.zeros(bs + 1, dtype=torch.int32, device="cuda")
         kv_indptr[1:] = torch.cumsum(kv_lens, 0)
-        kv_indices = torch.cat(
-            [self.req_to_token[i, : int(kv_lens[i])] for i in range(bs)]
-        )
+        if read_lens is None:
+            read_lens = layout.verify_lens
+        kv_indices = torch.zeros(int(kv_indptr[-1]), dtype=torch.int32, device="cuda")
+        for i in range(bs):
+            n = int(prefix_lens[i] + read_lens[i])
+            self.assertLessEqual(n, MAX_LEN)
+            start = int(kv_indptr[i])
+            kv_indices[start : start + n] = self.req_to_token[i, :n]
         wrapper.plan(
             layout.qo_indptr_device,
             kv_indptr,
@@ -82,8 +89,12 @@ class TestFlashInferRaggedVerifyReplay(CustomTestCase):
         )
 
     def test_replay_matches_eager_plan_of_live_layout(self):
+        # With every slot live, the last row fills its request's table row, so
+        # the tier's leftover tokens have no pages of their own to read.
         prefix_lens = torch.tensor(
-            [37, 5, 300, 64, 129, 1, 250, 17], dtype=torch.int32, device="cuda"
+            [37, 5, 300, 64, 129, 1, 250, MAX_LEN - 1],
+            dtype=torch.int32,
+            device="cuda",
         )
         graph_wrapper = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
             self.workspace,
@@ -101,7 +112,12 @@ class TestFlashInferRaggedVerifyReplay(CustomTestCase):
             )
         )
         self.assertEqual(capture.graph_num_tokens, TIER)
-        self._plan(graph_wrapper, capture, prefix_lens)
+        self._plan(
+            graph_wrapper,
+            capture,
+            prefix_lens,
+            read_lens=torch.ones_like(capture.verify_lens),
+        )
         q_buf = torch.zeros(TIER, HEADS, DIM, device="cuda", dtype=torch.bfloat16)
         graph_wrapper.run(q_buf, self.kv_cache)  # warm up outside capture
         graph = torch.cuda.CUDAGraph()
@@ -123,7 +139,10 @@ class TestFlashInferRaggedVerifyReplay(CustomTestCase):
 
                 padded = live.padded_to_bucket(padded_bs=SLOTS)
                 self.assertEqual(int(padded.qo_indptr_device[-1]), TIER)
-                self._plan(graph_wrapper, padded, prefix_lens)
+                read_lens = torch.nn.functional.pad(
+                    live.verify_lens, (0, SLOTS - live.bs)
+                )
+                self._plan(graph_wrapper, padded, prefix_lens, read_lens=read_lens)
                 q_buf.zero_()
                 q_buf[:total].copy_(q)
                 graph.replay()
