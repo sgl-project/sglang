@@ -1,0 +1,71 @@
+import unittest
+
+import torch
+
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
+
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+maybe_stub_sgl_kernel()
+
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
+from sglang.srt.speculative.multi_layer_eagle_worker_v2 import (
+    _rotate_mm_input_embeds,
+    draft_step_capture_mode,
+)
+
+
+class TestMultiLayerEagleCaptureMode(CustomTestCase):
+    def test_last_chain_depth_captures_nothing(self):
+        modes = [
+            draft_step_capture_mode(
+                chain_mtp_hidden_states=True,
+                step=step,
+                num_steps=3,
+                mode=CaptureHiddenMode.FULL,
+            )
+            for step in range(3)
+        ]
+        self.assertEqual(
+            modes,
+            [CaptureHiddenMode.FULL, CaptureHiddenMode.FULL, CaptureHiddenMode.NULL],
+        )
+
+    def test_non_chain_depths_keep_their_mode(self):
+        self.assertEqual(
+            draft_step_capture_mode(
+                chain_mtp_hidden_states=False,
+                step=2,
+                num_steps=3,
+                mode=CaptureHiddenMode.LAST,
+            ),
+            CaptureHiddenMode.LAST,
+        )
+
+    def test_rotate_mm_input_embeds_multi_request_and_padded_tail(self):
+        embeds = torch.arange(20, dtype=torch.float32).view(5, 4)
+        start_loc = torch.tensor([0, 3])
+        seq_lens = torch.tensor([3, 2])
+        seq_lens_cpu = [3, 2]
+
+        rotated_cpu = _rotate_mm_input_embeds(embeds, start_loc, seq_lens, seq_lens_cpu)
+        rotated_fallback = _rotate_mm_input_embeds(embeds, start_loc, seq_lens)
+
+        torch.testing.assert_close(rotated_cpu[:2], embeds[1:3])
+        torch.testing.assert_close(rotated_cpu[3:4], embeds[4:5])
+        torch.testing.assert_close(rotated_fallback[:2], embeds[1:3])
+        torch.testing.assert_close(rotated_fallback[3:4], embeds[4:5])
+
+        padded = torch.cat([rotated_cpu, torch.zeros(3, 4)], dim=0)
+        padded[2] = torch.full((4,), 100.0)
+        padded[4] = torch.full((4,), 200.0)
+        next_rotated = _rotate_mm_input_embeds(
+            padded[: embeds.shape[0]], start_loc, seq_lens, seq_lens_cpu
+        )
+        torch.testing.assert_close(next_rotated[0], embeds[2])
+        torch.testing.assert_close(next_rotated[1], torch.full((4,), 100.0))
+        torch.testing.assert_close(next_rotated[3], torch.full((4,), 200.0))
+
+
+if __name__ == "__main__":
+    unittest.main()

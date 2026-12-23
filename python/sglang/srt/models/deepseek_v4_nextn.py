@@ -48,6 +48,7 @@ from sglang.srt.models.deepseek_common.utils import _is_cuda, _is_npu
 from sglang.srt.models.deepseek_v4 import (
     DeepseekV4DecoderLayer,
     DeepseekV4ForCausalLM,
+    _DeepSeekV4QuantTargetMapper,
     wo_a_fp8_gemm_enabled,
 )
 from sglang.srt.runtime_context import get_context, get_parallel
@@ -244,19 +245,22 @@ class DeepseekV4ModelNextN(nn.Module):
 
 
 class DeepseekV4ForCausalLMNextN(DeepseekV4ForCausalLM):
+    vision_weight_prefixes = ()
+
     @classmethod
     def get_hf_to_sglang_mapper(cls, config) -> Optional[WeightsMapper]:
         mapper = super().get_hf_to_sglang_mapper(config)
         if mapper is None:
             return None
         # The draft builds mtp.0 as model.decoder, with e_proj/h_proj beside it.
-        return mapper | WeightsMapper(
-            orig_to_new_prefix={
-                "mtp.0.e_proj": "model.e_proj",
-                "mtp.0.h_proj": "model.h_proj",
-                "mtp.0.": "model.decoder.",
-            }
-        )
+        prefixes = {
+            "mtp.0.e_proj": "model.e_proj",
+            "mtp.0.h_proj": "model.h_proj",
+            "mtp.0.": "model.decoder.",
+        }
+        if isinstance(mapper, _DeepSeekV4QuantTargetMapper):
+            return _DeepSeekV4QuantTargetMapper(orig_to_new_prefix=prefixes)
+        return mapper | WeightsMapper(orig_to_new_prefix=prefixes)
 
     def __init__(
         self,
@@ -272,6 +276,7 @@ class DeepseekV4ForCausalLMNextN(DeepseekV4ForCausalLM):
         self.wo_a_fp8 = wo_a_fp8_gemm_enabled(quant_config)
         self.use_npu_arch35_mxfp8_wo_a = use_npu_arch35_mxfp8_wo_a(quant_config)
         self.num_fused_shared_experts = get_num_fused_shared_experts()
+        self.vision = None
 
         self.model = DeepseekV4ModelNextN(
             config, quant_config, prefix=add_prefix("model", prefix)
