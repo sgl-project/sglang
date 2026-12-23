@@ -240,6 +240,13 @@ register_op(
     spec.HIP_ONLY,
     target="sglang.kernels.ops.moe.tlx_moe:moe",
 )
+# Muse Spark: the fused split-K router/pooler on the TLX main loop, beside the Triton kernel below.
+register_op(
+    "moe.joint_router_pooler_topk",
+    KernelBackend.TLX,
+    spec.HIP_ONLY,
+    target="sglang.kernels.ops.moe.joint_router_pooler_topk_fused:joint_router_pooler_topk_fused_tlx",
+)
 for _fn in ("moe_routing", "moe_router_topk_align", "tpmoe_mxfp4"):
     register_op(
         f"moe.tlx_{_fn}",
