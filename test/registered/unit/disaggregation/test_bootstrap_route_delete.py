@@ -73,15 +73,6 @@ class Http:
     delete = functools.partialmethod(send, "DELETE")
 
 
-def prefill_rank(**attrs):
-    """A prefill rank's KV manager, as far as registering and deregistering go."""
-    km = object.__new__(conn.CommonKVManager)
-    km.bootstrap_host, km.bootstrap_port, km.dist_init_addr = "0.0.0.0", 8998, None
-    km._registered_generation = None
-    km.__dict__.update(attrs)
-    return km
-
-
 def row(dp_rank, rank_port, **more):
     """What a rank of a prefill engine of two DP ranks registers."""
     return dict(
@@ -107,6 +98,9 @@ class Engine(unittest.TestCase):
     """A prefill engine of two DP ranks and its bootstrap server, with ``requests`` wired to the server."""
 
     def setUp(self):
+        reset_context()
+        self.addCleanup(reset_context)
+        publish(ServerArgs(model_path="dummy"), role="tokenizer")
         with mock.patch.object(conn.CommonKVBootstrapServer, "run"):  # no listener
             self.server = conn.CommonKVBootstrapServer("127.0.0.1", 8998)
         self.http = Http(self.server)
@@ -119,9 +113,40 @@ class Engine(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
+    def kv_manager(self, mode, **attrs):
+        """A rank's KV manager from its constructor, which binds no socket and registers no row here."""
+        kv_args = NS(
+            # what the constructor reads and try_ensure_parallel_info compares with the prefill engine's
+            page_size=1,
+            engine_rank=0,
+            watermark_policy=None,
+            kv_cache_dtype_str="auto",
+            kv_layout=None,
+            kv_item_lens=[],
+            state_types=[],
+            system_dp_rank=0,
+            pp_rank=0,
+        )
+        rank = dict(attn_tp_rank=0, attn_cp_rank=0, attn_dcp_rank=0, attn_dp_rank=0)
+        with (
+            get_context().parallel.override(pp_rank=0, pp_group=None, **rank),
+            mock.patch.object(conn, "get_local_ip_auto", return_value="127.0.0.1"),
+            mock.patch.object(conn, "get_zmq_socket_on_host", return_value=(0, None)),
+            mock.patch.object(conn.CommonKVManager, "register_to_bootstrap"),
+        ):
+            km = conn.CommonKVManager(kv_args, mode, get_context().server_args)
+        self.addCleanup(km._zmq_ctx.term)
+        km.__dict__.update(attrs)
+        return km
+
+    def prefill_rank(self, **attrs):
+        """A prefill rank's KV manager, as far as registering and deregistering go."""
+        attrs = {"bootstrap_host": "0.0.0.0", **attrs}  # the engine's --host
+        return self.kv_manager(DisaggregationMode.PREFILL, **attrs)
+
     def become_prefill(self, **more):
         """Every rank builds a KV manager, which binds a new port and registers it. Returns the ports."""
-        self.ranks, ports = [prefill_rank(), prefill_rank()], []
+        self.ranks, ports = [self.prefill_rank(), self.prefill_rank()], []
         for dp_rank, km in enumerate(self.ranks):
             ports.append(next(self.ports))
             km._register_topology_row(ROUTE, row(dp_rank, ports[-1], **more))
@@ -184,9 +209,6 @@ class Decode(Engine):
 
     def setUp(self):
         super().setUp()
-        reset_context()
-        self.addCleanup(reset_context)
-        publish(ServerArgs(model_path="dummy"), role="tokenizer")
         self.sent = []  # (port of the prefill rank, kind) of every message a receiver sent
 
         def connect(info):
@@ -199,40 +221,9 @@ class Decode(Engine):
         self.patch(
             conn.CommonKVReceiver, "_connect_to_bootstrap_server", staticmethod(connect)
         )
-        self.manager = object.__new__(conn.CommonKVManager)
-        self.manager.__dict__.update(
-            connection_pool={},
-            connection_lock=threading.Lock(),
-            prefill_info_table={},
-            heartbeat_failures={},
-            heartbeat_interval=0,
-            max_failures=2,
+        self.manager = self.kv_manager(
+            DisaggregationMode.DECODE,
             session_pool=defaultdict(lambda: self.http),
-            session_pool_lock=threading.Lock(),
-            addr_to_rooms_tracker=defaultdict(set),
-            request_status={},
-            failure_records={},
-            failure_lock=threading.Lock(),
-            prefill_response_tracker={},
-            required_prefill_response_num_table={},
-            _staging_outstanding={},
-            _deferred_ack_targets={},
-            _deferred_ack_poisoned_rooms=set(),
-            enable_staging=False,
-            customized_info_enabled=False,
-            exchange_aux_item_lens=False,
-            decode_enable_radix_cache=False,
-            waiting_timeout=300,
-            # what try_ensure_parallel_info compares with the prefill engine's
-            kv_args=NS(page_size=1, engine_rank=0, watermark_policy=None),
-            kv_cache_dtype_str="auto",
-            attn_tp_size=1,
-            attn_cp_size=1,
-            attn_cp_rank=0,
-            pp_size=1,
-            pp_rank=0,
-            dcp_size=1,
-            is_mla_backend=False,
             build_registration_frames=lambda *, version: [b"REGISTER"],
             build_transfer_frames=lambda *, version, **fields: [b"TRANSFER"],
         )
@@ -365,13 +356,13 @@ class Deregister(Engine):
         with mock.patch.object(conn.requests, "delete") as delete:
             delete.return_value = NS(status_code=200)
             # no generation (the Rust registry, which has no DELETE): nothing is sent
-            prefill_rank().deregister_from_bootstrap()
+            self.prefill_rank().deregister_from_bootstrap()
             for attrs in (
                 {},
                 {"dist_init_addr": "10.0.0.5:5000"},
                 {"bootstrap_host": "10.0.0.7"},
             ):
-                km = prefill_rank(_registered_generation=3, **attrs)
+                km = self.prefill_rank(_registered_generation=3, **attrs)
                 km.deregister_from_bootstrap()
         self.assertEqual(
             [(c.args[0], c.kwargs) for c in delete.call_args_list],
