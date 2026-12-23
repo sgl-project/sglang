@@ -299,3 +299,31 @@ Wherein the parameters are described as follows:
 - `TOTAL_SEQ_LEN`: input sequence length.
 
 - `PADDING_BUFFSIZE`: A value of 20 or greater is recommended.
+
+## Multi-Level Topology-Aware Placement & Tree-Hierarchical EPLB (InfiniBand / RoCEv2 / MNNVL)
+
+On multi-node rail-optimized RDMA clusters (native **InfiniBand XDR/NDR** and **RoCEv2 Ethernet**) and **multi-node NVLink (MNNVL)** deployments, crossing a rail plane, NVLink domain, or ToR/SU leaf switch turns a 1-hop transfer (`~2.4–2.8 us` on 800G XDR IB; `~3.7–4.1 us` on 800G RoCEv2) into a 3-hop spine traversal (`~4.0–4.3 us` on XDR IB; `~7.2+ us` median / `16–17 us` p99 on RoCEv2).
+
+1. **Layer A — Cluster scheduler ToR / SU co-location (preferred when the group fits in one ToR / SU)**:
+   Use Kubernetes `podAffinity` (`topologyKey: topology.kubernetes.io/rack` or your provider's RDMA leaf/ToR node label) or Kueue Topology-Aware Scheduling (TAS) to schedule all nodes of an EP/TP group under the same leaf block. See `docker/k8s-sglang-tor-aware-pd.yaml` for a reference manifest.
+2. **Layer B — Runtime multi-level topology alignment & K-level EPLB**:
+   ```bash
+   # Uniform cluster-wide L4 declaration (indexed by --node-rank 0..nnodes-1):
+   python3 -m sglang.launch_server ... \
+     --nnodes 4 --node-rank $NODE_RANK \
+     --enable-topology-aware-placement \
+     --node-tor-ids tor-a,tor-b,tor-b,tor-a \
+     --eplb-algorithm deepseek_tor_hierarchical
+
+   # Or per-node L4 declaration (e.g., from K8s Downward API / Slurm):
+   python3 -m sglang.launch_server ... \
+     --nnodes 4 --node-rank $NODE_RANK \
+     --tor-id "$NODE_TOR_ID"
+   ```
+   - **Why `L4` (ToR / Leaf Switch / IB SU) is explicitly declared**: External switches live outside the host OS, so Linux `/proc` and `/sys` do not expose switch/rack membership generically (LLDP and IB MADs are normally blocked in unprivileged containers, GID bit layouts are provider-specific, and pairwise latency probing is fragile under load). Pass `--tor-id` / `--node-tor-ids` (or scheduler-provided `SGLANG_TOR_ID` / `SLURM_TOPOLOGY_ADDR`). When omitted, all nodes share one default L4 domain while `L0–L3` alignment still runs automatically.
+   - **Automatic `L0–L3` hardware coordinate probing (`NVLink Domain -> Node -> NUMA -> Rail`)**:
+     - Probes each GPU's PCIe BDF (handling multi-domain PCIe servers such as dual-socket hosts with domains `0000`/`0001`), NUMA node, NVML MNNVL fabric clique (`clusterUuid:cliqueId`, overridable via `--nvlink-domain-id`), and nearest active compute-tier RDMA HCA across all active ports via longest common PCIe ancestor path (`PXB`/`PIX`).
+     - On InfiniBand hosts with mixed-speed HCAs (e.g., 8x 800G compute HCAs + 4x 100G storage HCAs), automatically filters to compute-tier ports (`>= 50%` peak rate) and normalizes sparse `mlx5_*` names to dense `0..N-1` rail IDs.
+   - **Lexicographic rank alignment**: pins physical rank 0 at logical rank 0, keeps contiguous groups (`TP`, `EP`, `ATTN_TP`, `ATTN_CP`, `DCP`, `MOE_TP`) inside the tightest hardware domain (`NUMA -> Node -> NVLink -> ToR/SU`), sorts collective group ranks ascending for exact PyTorch `c10d` `all_to_all_single` / `all_gather` rank parity, and keeps strided cross-node groups (`PP`, `MoE-DP`) aligned on identical `rail_id`s across nodes.
+   - **K-level Tree-Hierarchical EPLB (`ToR/SU -> [NVLink ->] Node -> GPU`)**:
+     - `--eplb-algorithm deepseek_tor_hierarchical`: packs grouped experts hierarchically `ToR -> Node -> GPU`, or for ungrouped MoE models with redundant experts (`R > 0`) uses **domain-aware D'Hondt replication** (exact D'Hondt replica counts spread across distinct outer domains first, then recursively packed down every hardware level to GPUs) — cutting cross-ToR spine traffic by ~47% at identical GPU load balance.

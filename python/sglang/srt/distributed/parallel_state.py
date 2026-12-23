@@ -61,6 +61,7 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
 )
 from sglang.srt.platforms.device_mixin import _DEVICE_TO_DISTRIBUTED_BACKEND
 from sglang.srt.runtime_context import (
+    derive_attention_ranks,
     derive_parallel_widths,
     get_exec,
     get_flags,
@@ -2986,6 +2987,69 @@ def initialize_model_parallel(
             f"decode_context_parallel_size ({decode_context_parallel_size})"
         )
 
+    # Optional topology-aware rank remapping: groups same-ToR/NVLink nodes
+    # contiguously and aligns cross-node RDMA rails. L4 ToR/SU structure is
+    # declared explicitly via CLI (--tor-id / --node-tor-ids) or scheduler env
+    # vars (SGLANG_TOR_ID / SLURM_TOPOLOGY_ADDR); L0-L3 come from sysfs/NVML.
+    tor_topology = None
+    cli_tor_id = getattr(parallel, "tor_id", None)
+    cli_node_tor_ids = getattr(parallel, "node_tor_ids", None)
+    cli_nvlink_domain_id = getattr(parallel, "nvlink_domain_id", None)
+    tor_placement_enabled = (
+        bool(getattr(parallel, "enable_topology_aware_placement", False))
+        or envs.SGLANG_TOR_AWARE_PLACEMENT.get()
+        or bool(cli_tor_id)
+        or bool(cli_node_tor_ids)
+    )
+    if tor_placement_enabled and not recovered_rank and rank_offset == 0:
+        from sglang.srt.distributed.tor_topology import (
+            gather_cluster_tor_topology,
+            set_tor_topology,
+        )
+
+        gpus_per_node = (
+            world_size // parallel.nnodes
+            if parallel.nnodes > 1 and world_size % parallel.nnodes == 0
+            else world_size
+        )
+        tor_topology = gather_cluster_tor_topology(
+            cpu_group=get_world_group().cpu_group,
+            world_size=world_size,
+            gpus_per_node=gpus_per_node,
+            local_rank=get_world_group().local_rank,
+            physical_rank=get_world_group().rank,
+            local_tor_id=cli_tor_id,
+            node_tor_ids=cli_node_tor_ids,
+            node_rank=getattr(parallel, "node_rank", 0),
+            nnodes=parallel.nnodes,
+            nvlink_domain_id=cli_nvlink_domain_id,
+        )
+        set_tor_topology(tor_topology)
+        if tor_topology is not None and get_world_group().rank == 0:
+            logger.info(
+                "Topology-aware placement enabled: %d nodes across %d ToRs, "
+                "%d NVLink domains (nodes_per_tor=%s, fanouts=%s, needs_remap=%s, "
+                "logical_to_physical_node=%s)",
+                tor_topology.num_nodes,
+                tor_topology.num_tors,
+                tor_topology.num_nvlink_domains,
+                tor_topology.nodes_per_tor,
+                tor_topology.hierarchy_fanouts,
+                tor_topology.needs_remap,
+                tor_topology.logical_to_physical_node,
+            )
+
+    def _map_ranks(
+        groups: list[list[int]], *, sort_ranks: bool = True
+    ) -> list[list[int]]:
+        if tor_topology is None or not tor_topology.needs_remap:
+            return groups
+        from sglang.srt.distributed.tor_topology import remap_group_ranks
+
+        return remap_group_ranks(
+            group_ranks=groups, topology=tor_topology, sort_ranks=sort_ranks
+        )
+
     # Build the tensor model-parallel groups.
     num_tensor_model_parallel_groups: int = world_size // tensor_model_parallel_size
     global _TP
@@ -3002,7 +3066,7 @@ def initialize_model_parallel(
 
     # message queue broadcaster is only used in tensor model parallel group
     _TP = init_model_parallel_group(
-        group_ranks,
+        _map_ranks(group_ranks),
         get_world_group().local_rank,
         backend,
         use_message_queue_broadcaster=_use_message_queue_broadcaster(),
@@ -3038,7 +3102,7 @@ def initialize_model_parallel(
             _DCP = _TP
         else:
             _DCP = init_model_parallel_group(
-                dcp_group_ranks,
+                _map_ranks(dcp_group_ranks),
                 get_world_group().local_rank,
                 backend,
                 # A quantized QR regime would round DCP's bf16 MHA-merge all-reduce,
@@ -3094,7 +3158,7 @@ def initialize_model_parallel(
                     ranks = list(range(st, en, attn_tp_size))
                     group_ranks.append(ranks)
         _ATTN_CP = init_model_parallel_group(
-            group_ranks,
+            _map_ranks(group_ranks),
             get_world_group().local_rank,
             backend,
             use_message_queue_broadcaster=_use_message_queue_broadcaster(),
@@ -3126,7 +3190,7 @@ def initialize_model_parallel(
                 group_ranks.append(ranks)
 
         _ATTN_TP = init_model_parallel_group(
-            group_ranks,
+            _map_ranks(group_ranks),
             get_world_group().local_rank,
             backend,
             # Attention TP can be a derived subgroup of the full TP group.
@@ -3151,10 +3215,12 @@ def initialize_model_parallel(
     elif lm_head_vp_size > 1:
         # Contiguous ranks: the size divides TP, so groups never cross PP stages.
         _LM_HEAD_VP = init_model_parallel_group(
-            [
-                list(range(start, start + lm_head_vp_size))
-                for start in range(0, world_size, lm_head_vp_size)
-            ],
+            _map_ranks(
+                [
+                    list(range(start, start + lm_head_vp_size))
+                    for start in range(0, world_size, lm_head_vp_size)
+                ]
+            ),
             get_world_group().local_rank,
             backend,
             use_custom_allreduce=False,
@@ -3183,7 +3249,7 @@ def initialize_model_parallel(
                 for start in range(0, world_size, shared_size)
             ]
             _SHARED_EXPERTS_TP = init_model_parallel_group(
-                shared_group_ranks,
+                _map_ranks(shared_group_ranks),
                 get_world_group().local_rank,
                 backend,
                 use_custom_allreduce=False,
@@ -3218,7 +3284,7 @@ def initialize_model_parallel(
                 ranks = list(range(st, en, moe_tp_size * moe_ep_size))
                 group_ranks.append(ranks)
         _MOE_DP = init_model_parallel_group(
-            group_ranks,
+            _map_ranks(group_ranks),
             get_world_group().local_rank,
             backend,
             group_name="moe_dp",
@@ -3246,7 +3312,7 @@ def initialize_model_parallel(
                     ranks = list(range(st, en, moe_tp_size))
                     group_ranks.append(ranks)
         _MOE_EP = init_model_parallel_group(
-            group_ranks,
+            _map_ranks(group_ranks),
             get_world_group().local_rank,
             backend,
             use_pynccl=False,
@@ -3276,7 +3342,7 @@ def initialize_model_parallel(
                 ranks = list(range(st, en))
                 group_ranks.append(ranks)
         _MOE_TP = init_model_parallel_group(
-            group_ranks,
+            _map_ranks(group_ranks),
             get_world_group().local_rank,
             backend,
             use_pynccl=False,
@@ -3297,11 +3363,16 @@ def initialize_model_parallel(
             range(pp_group_idx, world_size, num_pipeline_model_parallel_groups)
         )
         group_ranks.append(ranks)
-    # pipeline parallel does not need custom allreduce
+    # pipeline parallel does not need custom allreduce; preserve stage order
+    # so every rank in PP stage s has pp_rank == s even when ToR remapping
+    # places a higher-numbered physical node in an earlier stage.
+    pp_group_ranks = _map_ranks(group_ranks, sort_ranks=False)
+    pp_is_sorted = all(g == sorted(g) for g in pp_group_ranks)
     _PP = init_model_parallel_group(
-        group_ranks,
+        pp_group_ranks,
         get_world_group().local_rank,
         backend,
+        use_pynccl=pp_is_sorted,
         use_custom_allreduce=False,
         group_name="pp",
         recovered_rank=recovered_rank,
@@ -3339,9 +3410,34 @@ def initialize_model_parallel(
         "dcp_group": _DCP,
         "lm_head_vp_group": _LM_HEAD_VP,
     }
-    get_parallel().override_permanently(
-        **{name: group for name, group in built.items() if group is not None}
-    )
+    overrides: dict[str, Any] = {
+        name: group for name, group in built.items() if group is not None
+    }
+    if tor_topology is not None and tor_topology.needs_remap:
+        # Stamp ranks directly from the constructed GroupCoordinators so every
+        # `get_parallel().*_rank` matches both `GroupCoordinator.rank_in_group`
+        # and PyTorch `c10d`'s sorted-rank `device_group` numbering.
+        tp_rank_eff = _TP.rank_in_group
+        _, attn_dp_rank = derive_attention_ranks(
+            tp_rank=tp_rank_eff,
+            attn_tp_size=attn_tp_size,
+            attn_cp_size=attn_cp_size,
+        )
+        remapped: dict[str, int] = {
+            "tp_rank": tp_rank_eff,
+            "pp_rank": _PP.rank_in_group,
+            "attn_cp_rank": _ATTN_CP.rank_in_group,
+            "attn_tp_rank": _ATTN_TP.rank_in_group,
+            "attn_dp_rank": attn_dp_rank,
+            "moe_dp_rank": _MOE_DP.rank_in_group,
+            "moe_ep_rank": _MOE_EP.rank_in_group,
+            "moe_tp_rank": _MOE_TP.rank_in_group,
+            "attn_dcp_rank": _DCP.rank_in_group if _DCP is not None else 0,
+        }
+        if _DCP is not None:
+            remapped["dcp_rank"] = _DCP.rank_in_group
+        overrides.update(remapped)
+    get_parallel().override_permanently(**overrides)
 
 
 def create_custom_parallel_group(
@@ -3618,6 +3714,9 @@ def destroy_model_parallel():
     current_platform.on_destroy_model_parallel()
     vocab_gather_for.cache_clear()
     reset_parallel_initialised()
+    from sglang.srt.distributed.tor_topology import reset_tor_topology
+
+    reset_tor_topology()
     get_parallel().clear_stamp()
     get_resources().attn_tp_push_comm = None
     dwdp_mgr = get_global_dwdp_manager()
