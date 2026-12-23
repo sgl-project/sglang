@@ -110,7 +110,7 @@ class TestSamplingParamsVerify(CustomTestCase):
         for params, admitted in (
             ({"top_k": 1}, True),
             ({"top_k": 64, "top_p": 0.9, "min_p": 0.2}, True),
-            ({"top_k": 65}, False),
+            ({"top_k": 65, "top_p": 0.7}, False),
             ({"top_p": 0.7}, True),
             ({"top_p": 1.0}, False),
             ({"top_p": 0.7, "min_p": 0.1}, False),
