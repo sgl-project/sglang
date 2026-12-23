@@ -103,6 +103,19 @@ class CudaDeviceMixin(DeviceMixin):
 class CudaSRTPlatform(CudaDeviceMixin, SRTPlatform):
     """Default in-tree CUDA SRT platform."""
 
+    _supported_speculative_algorithms = frozenset(
+        {
+            "EAGLE",
+            "EAGLE3",
+            "STANDALONE",
+            "FROZEN_KV_MTP",
+            "NGRAM",
+            "DFLASH",
+            "DSPARK",
+            "DFLY",
+            "UNO",
+        }
+    )
     capabilities = PlatformCapabilities(
         supports_triton=True,
         graph_capture=True,
@@ -111,6 +124,3 @@ class CudaSRTPlatform(CudaDeviceMixin, SRTPlatform):
         supports_pynccl=True,
         supports_flashinfer=True,
     )
-
-    def supports_speculative_algorithm(self, algorithm: str) -> bool:
-        return algorithm == "DSPARK"

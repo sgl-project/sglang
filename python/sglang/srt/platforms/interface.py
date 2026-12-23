@@ -103,6 +103,7 @@ class SRTPlatform(DeviceMixin):
 
     # SRT-specific class-level attributes
     supported_quantization: list[str] = []
+    _supported_speculative_algorithms: frozenset[str] = frozenset()
     capabilities: PlatformCapabilities = PlatformCapabilities()
 
     # ------------------------------------------------------------------
@@ -317,8 +318,12 @@ class SRTPlatform(DeviceMixin):
     # ------------------------------------------------------------------
 
     def supports_speculative_algorithm(self, algorithm: str) -> bool:
-        """Whether this platform supports the named speculative algorithm."""
-        return False
+        """Check a built-in algorithm after alias resolution (e.g. NEXTN -> EAGLE).
+
+        Model and configuration checks still apply. Platforms whose answer
+        depends on the launch can override this method.
+        """
+        return algorithm.upper() in self._supported_speculative_algorithms
 
     def supports_speculative_draft_attention_backend(
         self, algorithm: str, backend: str

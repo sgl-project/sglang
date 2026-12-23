@@ -9,15 +9,54 @@ from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.platforms.cpu import CpuSRTPlatform
 from sglang.srt.platforms.cuda import CudaSRTPlatform
 from sglang.srt.platforms.interface import PlatformEnum, SRTPlatform
+from sglang.srt.platforms.mlu import MluSRTPlatform
+from sglang.srt.platforms.mps import MpsSRTPlatform
+from sglang.srt.platforms.musa import MusaSRTPlatform
 from sglang.srt.platforms.npu import NPUSRTPlatform
 from sglang.srt.platforms.rocm import RocmSRTPlatform
 from sglang.srt.platforms.sail import SailSRTPlatform
 from sglang.srt.platforms.xpu import XpuSRTPlatform
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.dspark_components import dspark_config
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=1, stage="base-a", runner_config="cpu")
+
+
+# Group by the workers available on each platform. Aliases are resolved
+# before the platform is queried, and custom algorithms own their validation.
+_EAGLE = {"EAGLE", "EAGLE3", "STANDALONE"}
+_WITH_FROZEN_KV = _EAGLE | {"FROZEN_KV_MTP"}
+_WITH_NGRAM = _WITH_FROZEN_KV | {"NGRAM"}
+_WITH_BLOCK_DRAFT = _WITH_NGRAM | {"DFLASH", "DSPARK"}
+
+
+@pytest.mark.parametrize(
+    ("platform_cls", "expected"),
+    [
+        (CudaSRTPlatform, _WITH_BLOCK_DRAFT | {"DFLY", "UNO"}),
+        (RocmSRTPlatform, _WITH_BLOCK_DRAFT),
+        (SailSRTPlatform, _WITH_BLOCK_DRAFT),
+        (NPUSRTPlatform, _WITH_BLOCK_DRAFT),
+        (XpuSRTPlatform, _WITH_BLOCK_DRAFT),
+        (CpuSRTPlatform, _WITH_NGRAM),
+        (MusaSRTPlatform, _WITH_FROZEN_KV),
+        (MluSRTPlatform, _EAGLE),
+        (MpsSRTPlatform, set()),
+        (SRTPlatform, set()),
+    ],
+)
+def test_platform_speculative_algorithms(platform_cls, expected):
+    platform = platform_cls()
+    assert {
+        algo.name
+        for algo in SpeculativeAlgorithm
+        if platform.supports_speculative_algorithm(algo.name)
+    } == expected
+    assert not platform.supports_speculative_algorithm("UNKNOWN")
+    for name in expected:
+        assert platform.supports_speculative_algorithm(name.lower())
 
 
 class ExternalPlatform(SRTPlatform):
