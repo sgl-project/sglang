@@ -199,19 +199,16 @@ def test_async_tp_checks_all_ranks_before_ipc(
 ):
     world = SimpleNamespace(world_size=2, cpu_group=object())
     monkeypatch.setattr(gpu_worker_module, "get_world_group", lambda: world)
-    monkeypatch.setattr(
-        gpu_worker_module, "current_platform", SimpleNamespace(is_cuda=lambda: True)
-    )
+    monkeypatch.setattr(gpu_worker_module.current_platform, "is_cuda", lambda: True)
     monkeypatch.setenv("SGLANG_DIFFUSION_TP_PEER_PARTIALS", "1")
-    # The Python wheel and the loaded CUDA extension can be out of sync.
-    wheel = SimpleNamespace(fp8_scaled_mm=Mock())
-    ops = SimpleNamespace()
-    if wrapper:
-        wheel.fp8_scaled_mm_out = Mock()
-    if extension:
-        ops.fp8_scaled_mm_out = Mock()
-    monkeypatch.setitem(sys.modules, "sgl_kernel", wheel)
-    monkeypatch.setattr(torch.ops, "sgl_kernel", ops)
+    # The installed Python wrapper and the loaded extension can be out of sync.
+    available = SimpleNamespace(fp8_scaled_mm_out=Mock())
+    monkeypatch.setitem(
+        sys.modules, "sgl_kernel", available if wrapper else SimpleNamespace()
+    )
+    monkeypatch.setattr(
+        torch.ops, "sgl_kernel", available if extension else SimpleNamespace()
+    )
 
     def gather(devices, local, group):
         assert group is world.cpu_group
@@ -224,11 +221,22 @@ def test_async_tp_checks_all_ranks_before_ipc(
         with pytest.raises(ValueError, match=error):
             gpu_worker_module._init_async_tp(mode)
         ready.assert_not_called()
-    else:
-        monkeypatch.setattr(gpu_worker_module, "get_tp_group", lambda: world)
-        monkeypatch.setattr(torch.distributed, "all_reduce", Mock())
+        return
+
+    def reject_peer(local, *, op, group):
+        assert group is world.cpu_group and op == torch.distributed.ReduceOp.MIN
+        assert local.item() == 1
+        local.zero_()
+
+    monkeypatch.setattr(gpu_worker_module, "get_tp_group", lambda: world)
+    vote = Mock()
+    monkeypatch.setattr(torch.distributed, "all_reduce", vote)
+    gpu_worker_module._init_async_tp(mode)
+    ready.assert_called_once_with(world)
+    # Only the remote group failed to establish IPC.
+    vote.side_effect = reject_peer
+    with pytest.raises(RuntimeError, match="P2P and IPC"):
         gpu_worker_module._init_async_tp(mode)
-        ready.assert_called_once_with(world)
 
 
 @pytest.mark.parametrize("grouped", [False, True])
