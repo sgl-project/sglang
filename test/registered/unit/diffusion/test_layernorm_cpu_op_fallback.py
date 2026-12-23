@@ -151,6 +151,7 @@ def _make_layout_input(dtype, hidden_size, layout):
 
 @pytest.fixture
 def single_process_model_parallel():
+    pytest.importorskip("diffusers")
     from sglang.multimodal_gen.runtime.distributed.parallel_state import (
         cleanup_dist_env_and_memory,
         maybe_init_distributed_environment_and_model_parallel,
@@ -304,6 +305,7 @@ def test_cpu_residual_norm_accepts_noncontiguous_inputs(
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_patch_embed_tokens_true_is_contiguous_and_bit_exact(dtype):
+    pytest.importorskip("diffusers")
     from sglang.multimodal_gen.runtime.layers.visual_embedding import PatchEmbed
 
     torch.manual_seed(42)
