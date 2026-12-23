@@ -172,13 +172,38 @@ def test_gpu_time_predictor_ewma_and_affine_interpolation() -> None:
 
 
 def test_gpu_time_predictor_clamps_and_recovers_from_capture_spike() -> None:
-    pred = GpuTimePredictor(initial_ms=45.0, ema_alpha=0.25, max_step_up_ratio=2.0)
+    pred = GpuTimePredictor(
+        initial_ms=45.0, ema_alpha=0.25, batch_slope=0.35, max_step_up_ratio=2.0
+    )
     # Lazy CUDA graph capture spike must not poison estimates and trigger false 504 drops.
     pred.observe(1, 2, 6500.0)
     assert pred.predict_ms(1, 2) == pytest.approx(90.0)
     # First steady-state sample replaces the clamped cold-start placeholder in one step.
     pred.observe(1, 2, 30.0)
     assert pred.predict_ms(1, 2) == pytest.approx(30.0)
+
+    # Once steady-state buckets exist, a one-shot per-shape capture spike (e.g. lazy
+    # bs=2 ragged denoise CUDA graph capture) must not poison bs=2 or extrapolate to bs=3.
+    baseline_bs2 = pred.predict_ms(2, 2)
+    baseline_bs3 = pred.predict_ms(3, 2)
+    pred.observe(2, 2, 635.0)
+    assert pred.predict_ms(2, 2) == pytest.approx(baseline_bs2)
+    assert pred.predict_ms(3, 2) == pytest.approx(baseline_bs3)
+    pred.observe(2, 2, 48.0)
+    assert pred.predict_ms(2, 2) == pytest.approx(48.0)
+
+    # Two consecutive slow samples for a new shape confirm it is genuinely slow.
+    pred.observe(4, 2, 220.0)
+    assert pred.predict_ms(4, 2) < 150.0
+    pred.observe(4, 2, 210.0)
+    assert pred.predict_ms(4, 2) == pytest.approx(210.0)
+
+    # Two consecutive slow samples on the very first bucket converge immediately.
+    slow_pred = GpuTimePredictor(initial_ms=45.0, max_step_up_ratio=2.0)
+    slow_pred.observe(1, 10, 300.0)
+    assert slow_pred.predict_ms(1, 10) == pytest.approx(90.0)
+    slow_pred.observe(1, 10, 290.0)
+    assert slow_pred.predict_ms(1, 10) == pytest.approx(290.0)
 
 
 def test_buffer_aware_moore_hodgson_evicts_heavy_bottleneck_under_overload() -> None:

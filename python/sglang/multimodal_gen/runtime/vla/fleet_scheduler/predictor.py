@@ -60,9 +60,31 @@ class GpuTimePredictor:
         self._estimates: dict[tuple[int, int], float] = {}
         self._counts: dict[tuple[int, int], int] = {}
         self._clamped_first: set[tuple[int, int]] = set()
+        self._pending_spikes: dict[tuple[int, int], float] = {}
 
     def _batch_scale(self, batch_size: int) -> float:
         return 1.0 + self.batch_slope * (batch_size - 1)
+
+    def _has_steady_estimates(self) -> bool:
+        return any(k not in self._clamped_first for k in self._estimates)
+
+    def _steady_estimates(self) -> dict[tuple[int, int], float]:
+        steady = {
+            k: v for k, v in self._estimates.items() if k not in self._clamped_first
+        }
+        return steady if steady else self._estimates
+
+    def _store_new_bucket(
+        self, key: tuple[int, int], value: float, *, count: int = 1
+    ) -> None:
+        if len(self._estimates) >= self.max_buckets:
+            oldest = next(iter(self._estimates))
+            self._estimates.pop(oldest, None)
+            self._counts.pop(oldest, None)
+            self._clamped_first.discard(oldest)
+            self._pending_spikes.pop(oldest, None)
+        self._estimates[key] = value
+        self._counts[key] = count
 
     def observe(self, batch_size: int, num_steps: int, elapsed_ms: float) -> None:
         """Record one completed action batch duration in milliseconds."""
@@ -74,31 +96,45 @@ class GpuTimePredictor:
         ):
             return
         key = (int(batch_size), int(num_steps))
+        elapsed = float(elapsed_ms)
         prev = self._estimates.get(key)
         if prev is None:
-            # Clamp single-batch cold-start spikes such as lazy CUDA graph capture.
             baseline = self.predict_ms(batch_size, num_steps)
             cap = baseline * self.max_step_up_ratio
-            clamped = float(elapsed_ms) > cap
-            sample = cap if clamped else float(elapsed_ms)
-            if len(self._estimates) >= self.max_buckets:
-                oldest = next(iter(self._estimates))
-                self._estimates.pop(oldest, None)
-                self._counts.pop(oldest, None)
-                self._clamped_first.discard(oldest)
-            self._estimates[key] = sample
-            self._counts[key] = 1
+            clamped = elapsed > cap
+            if clamped and self._has_steady_estimates():
+                # Avoid poisoning a newly seen shape (e.g. lazy bs>=2 CUDA graph
+                # capture) with 2x baseline; accept only if confirmed on a 2nd run.
+                prev_spike = self._pending_spikes.pop(key, None)
+                if prev_spike is None:
+                    if len(self._pending_spikes) >= self.max_buckets:
+                        self._pending_spikes.pop(next(iter(self._pending_spikes)), None)
+                    self._pending_spikes[key] = elapsed
+                    return
+                self._store_new_bucket(key, min(prev_spike, elapsed), count=2)
+                return
+            self._pending_spikes.pop(key, None)
+            sample = cap if clamped else elapsed
+            self._store_new_bucket(key, sample, count=1)
             if clamped:
                 self._clamped_first.add(key)
+                self._pending_spikes[key] = elapsed
         else:
             cap = prev * self.max_step_up_ratio
-            clamped = float(elapsed_ms) > cap
-            sample = cap if clamped else float(elapsed_ms)
-            if key in self._clamped_first and not clamped:
-                # Replace the cold-start placeholder immediately on the first steady sample.
-                self._estimates[key] = sample
+            clamped = elapsed > cap
+            if key in self._clamped_first:
+                prev_spike = self._pending_spikes.pop(key, None)
                 self._clamped_first.discard(key)
+                if not clamped:
+                    # Replace cold-start placeholder immediately on first steady sample.
+                    self._estimates[key] = elapsed
+                else:
+                    # Two consecutive slow samples confirm a genuinely slow model.
+                    self._estimates[key] = (
+                        min(prev_spike, elapsed) if prev_spike is not None else elapsed
+                    )
             else:
+                sample = cap if clamped else elapsed
                 self._estimates[key] = (
                     self.ema_alpha * sample + (1.0 - self.ema_alpha) * prev
                 )
@@ -107,7 +143,7 @@ class GpuTimePredictor:
     def _fit_affine_step_model(self) -> tuple[float, float] | None:
         """Fit batch-1 ``(prefix_ms, step_ms)`` across distinct observed step counts."""
         by_steps: dict[int, list[float]] = {}
-        for (bs, s), ms in self._estimates.items():
+        for (bs, s), ms in self._steady_estimates().items():
             # Prefer exact batch-1 observations; otherwise normalize by batch scale.
             by_steps.setdefault(s, []).append(ms / self._batch_scale(bs))
         if len(by_steps) < 2:
@@ -136,11 +172,12 @@ class GpuTimePredictor:
         if not self._estimates:
             return self.initial_ms * self._batch_scale(bs)
 
+        source = self._steady_estimates()
         # If this exact step count was observed at another batch size, scale by batch size.
-        same_step_keys = [k for k in self._estimates if k[1] == steps]
+        same_step_keys = [k for k in source if k[1] == steps]
         if same_step_keys:
             ref_bs, _ = min(same_step_keys, key=lambda k: abs(k[0] - bs))
-            ref_ms = self._estimates[(ref_bs, steps)]
+            ref_ms = source[(ref_bs, steps)]
             bs_ratio = self._batch_scale(bs) / self._batch_scale(ref_bs)
             return max(1e-3, ref_ms * bs_ratio)
 
@@ -152,7 +189,7 @@ class GpuTimePredictor:
 
         # Single observed step count: damped affine scaling preserves fixed vision/prefix cost.
         best_key = min(
-            self._estimates,
+            source,
             key=lambda k: (
                 abs(math.log(steps / k[1])) + 0.5 * abs(math.log(bs / k[0])),
                 abs(k[0] - bs),
@@ -160,7 +197,7 @@ class GpuTimePredictor:
             ),
         )
         ref_bs, ref_steps = best_key
-        ref_ms = self._estimates[best_key]
+        ref_ms = source[best_key]
         step_ratio = self.fixed_overhead_fraction + (
             1.0 - self.fixed_overhead_fraction
         ) * (steps / ref_steps)
