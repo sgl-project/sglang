@@ -190,13 +190,20 @@ jobs:
         id: disagg-runners
         env:
           AMD_ARCH: ${{ inputs.runner_arch }}
+          ROCM_VERSION: ${{ inputs.rocm_version }}
           SCHEDULE: ${{ github.event.schedule }}
         run: |
           mi35x='"linux-mi35x-gpu-8.fabric"'
           mi325='"linux-mi325-gpu-8.fabric"'
           runners=$mi35x
           if [[ "$AMD_ARCH" == "mi325" ]]; then
-            runners=$mi325
+            # MI325 has only run rocm10. On its mlx5 NIC the job turns HIP dmabuf
+            # back on, which the test step below ties to rocm720 failures.
+            if [[ -z "$ROCM_VERSION" || "$ROCM_VERSION" == "rocm10" ]]; then
+              runners=$mi325
+            else
+              echo "MI325 runs the disaggregation job on rocm10 only; using MI35x for $ROCM_VERSION."
+            fi
           elif [[ -z "$AMD_ARCH" && "$SCHEDULE" == "0 1,13 * * *" ]]; then
             runners="$mi35x,$mi325"
           elif [[ -z "$AMD_ARCH" && "$GITHUB_EVENT_NAME" == "pull_request" ]] && (( GITHUB_RUN_ID % 3 != 0 )); then
