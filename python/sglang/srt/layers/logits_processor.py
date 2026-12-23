@@ -2396,6 +2396,10 @@ def should_apply_lm_head_quant_method(lm_head, quant_method) -> bool:
             ),
         )
     if method_name == "ModelOptNvFp4A16LinearMethod":
+        if getattr(lm_head, "_humming", None) is not None:
+            return lm_head.weight.dtype == torch.int32 and _has_lm_head_runtime_attrs(
+                lm_head, ("humming_metas", "weight_scale", "weight_scale_2", "locks")
+            )
         return lm_head.weight.dtype == torch.int32 and _has_lm_head_runtime_attrs(
             lm_head,
             (

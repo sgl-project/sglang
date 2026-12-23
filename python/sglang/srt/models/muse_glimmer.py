@@ -159,6 +159,77 @@ class MuseGlimmerMLP(nn.Module):
         return x
 
 
+_QKVG_SHARDS = ("q_proj", "k_proj", "v_proj", "output_gate_proj")
+
+
+def _can_pack_qkvg(quant_config: Optional[QuantizationConfig], prefix: str) -> bool:
+    if quant_config is None:
+        return False
+
+    from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+    from sglang.srt.environ import envs
+    from sglang.srt.layers.quantization.utils import is_layer_skipped
+    from sglang.srt.runtime_context import (
+        get_exec,
+        get_lora,
+        get_model,
+        get_parallel,
+        get_platform,
+    )
+
+    if not (
+        envs.SGLANG_OPT_MUSE_GLIMMER_PACK_QKVG.get()
+        and _is_cuda
+        and get_platform().is_sm120
+        and get_parallel().tp_size == 1
+        and get_parallel().pp_size == 1
+        and not get_exec().deterministic.enable_deterministic_inference
+        and not is_batch_invariant_mode_enabled()
+        and not (get_lora().enable_lora or get_lora().lora_paths)
+        and quant_config.get_name() == "modelopt_mixed"
+    ):
+        return False
+
+    # Only the ordinary HF loader fills all four logical shards before
+    # quantization. Processed shards and remote state keep their original names.
+    model = get_model()
+    if (
+        model.load_format not in ("auto", "safetensors", "pt")
+        or model.startup_weight_load_mode != "serial"
+        or model.weight_cache_mode != "off"
+        or model.custom_weight_loader
+        or model.checkpoint_engine_wait_weights_before_ready
+        or model.remote_instance_weight_loader_start_seed_via_transfer_engine
+    ):
+        return False
+
+    for name in _QKVG_SHARDS:
+        shard = add_prefix(name, prefix)
+        if (
+            quant_config.resolve_quant_algo(shard) != "W4A16_NVFP4"
+            or quant_config.is_layer_excluded(shard)
+            or is_layer_skipped(shard, quant_config.exclude_modules)
+        ):
+            return False
+    return True
+
+
+def _mark_humming_w4a16(*modules: nn.Module) -> None:
+    from sglang.srt.environ import envs
+
+    if not envs.SGLANG_NVFP4_W4A16_HUMMING.get():
+        return
+    from sglang.srt.layers.quantization.modelopt_quant import (
+        ModelOptNvFp4A16LinearMethod,
+    )
+
+    for root in modules:
+        for sub in root.modules():
+            qm = getattr(sub, "quant_method", None)
+            if isinstance(qm, ModelOptNvFp4A16LinearMethod):
+                qm._allow_humming_nvfp4_w4a16 = True
+
+
 class MuseGlimmerAttention(nn.Module):
     def __init__(
         self,
@@ -194,9 +265,26 @@ class MuseGlimmerAttention(nn.Module):
         self.use_qk_norm = config.use_qk_norm
         self.use_output_gate = config.use_attn_output_gate
 
-        # Split q/k/v; one module holds one quant format.
         self.unfused_qkv = quant_config is not None
-        if self.unfused_qkv:
+        self.qkvg_proj = None
+        if (
+            self.unfused_qkv
+            and self.use_output_gate
+            and _can_pack_qkvg(quant_config, prefix)
+        ):
+            self.qkvg_proj = MergedColumnParallelLinear(
+                config.hidden_size,
+                [self.q_size, self.kv_size, self.kv_size, self.q_size],
+                bias=False,
+                quant_config=quant_config.nvfp4a16_config,
+                prefix=add_prefix("qkvg_proj", prefix),
+            )
+            self.qkvg_proj._derived_weight_cache_error = (
+                "Online weight updates cannot replace the packed Muse Glimmer "
+                "projections in captured graphs. Restart with "
+                "SGLANG_OPT_MUSE_GLIMMER_PACK_QKVG=0 for online weight updates."
+            )
+        elif self.unfused_qkv:
             if self.total_num_kv_heads < tp_size:
                 raise ValueError(
                     "Muse Glimmer unfused q/k/v needs num_key_value_heads >= tp_size "
@@ -242,7 +330,7 @@ class MuseGlimmerAttention(nn.Module):
             quant_config=quant_config,
             prefix=add_prefix("o_proj", prefix),
         )
-        if self.use_output_gate:
+        if self.use_output_gate and self.qkvg_proj is None:
             self.output_gate_proj = ColumnParallelLinear(
                 config.hidden_size,
                 self.total_num_heads * self.head_dim,
@@ -287,13 +375,49 @@ class MuseGlimmerAttention(nn.Module):
             prefix=add_prefix("attn", prefix),
         )
 
+    def finalize_qkvg(self) -> bool:
+        packed = self.qkvg_proj
+        if packed is None:
+            return False
+
+        # W4A16 takes one global scale. Compare before rounding to BF16.
+        scales = packed.weight_scale_2
+        if torch.equal(scales, scales[0].expand_as(scales)):
+            return True
+
+        # Preserve independently calibrated projections as separate GEMMs.
+        start = 0
+        with torch.device(packed.weight.device):
+            for i, name in enumerate(_QKVG_SHARDS):
+                size = packed.output_sizes[i]
+                shard = ColumnParallelLinear(
+                    self.hidden_size,
+                    size,
+                    bias=False,
+                    params_dtype=packed.params_dtype,
+                    quant_config=packed.quant_method.quant_config,
+                    prefix=packed.prefix.replace("qkvg_proj", name),
+                )
+                shard.weight.copy_(packed.weight[start : start + size])
+                shard.weight_scale.copy_(packed.weight_scale[start : start + size])
+                shard.weight_scale_2.copy_(scales[i : i + 1])
+                if getattr(packed.quant_method, "_allow_humming_nvfp4_w4a16", False):
+                    shard.quant_method._allow_humming_nvfp4_w4a16 = True
+                setattr(self, name, shard)
+                start += size
+        self.qkvg_proj = None
+        return False
+
     def forward(
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
-        if self.unfused_qkv:
+        if self.qkvg_proj is not None:
+            qkvg, _ = self.qkvg_proj(hidden_states)
+            q, k, v, gate = qkvg.split(self.qkvg_proj.output_sizes, dim=-1)
+        elif self.unfused_qkv:
             q, _ = self.q_proj(hidden_states)
             k, _ = self.k_proj(hidden_states)
             v, _ = self.v_proj(hidden_states)
@@ -316,7 +440,8 @@ class MuseGlimmerAttention(nn.Module):
         attn_out = self.attn(q, k, v, forward_batch)
 
         if self.use_output_gate:
-            gate, _ = self.output_gate_proj(hidden_states)
+            if self.qkvg_proj is None:
+                gate, _ = self.output_gate_proj(hidden_states)
             if _is_cuda or _is_cpu:
                 attn_out = fused_sigmoid_mul(attn_out, gate, inplace=True)
             else:
@@ -929,6 +1054,7 @@ class MuseGlimmerForCausalLM(nn.Module):
             quant_config=quant_config,
             prefix=add_prefix("lm_head", prefix),
         )
+        _mark_humming_w4a16(self.model, self.lm_head)
         self.logits_processor = LogitsProcessor(
             config, logit_scale=config.output_multiplier
         )
@@ -974,8 +1100,16 @@ class MuseGlimmerForCausalLM(nn.Module):
         self.model.layers_to_capture = list(layer_ids)
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
+        has_packed_qkvg = any(
+            layer.self_attn.qkvg_proj is not None for layer in self.model.layers
+        )
         stacked_params_mapping = [
             # (param_name, shard_name, shard_id)
+            *(
+                (("qkvg_proj", name, i) for i, name in enumerate(_QKVG_SHARDS))
+                if has_packed_qkvg
+                else ()
+            ),
             ("qkv_proj", "q_proj", "q"),
             ("qkv_proj", "k_proj", "k"),
             ("qkv_proj", "v_proj", "v"),
@@ -1011,11 +1145,18 @@ class MuseGlimmerForCausalLM(nn.Module):
                 name = remapped
 
             for param_name, weight_name, shard_id in stacked_params_mapping:
-                if weight_name not in name:
-                    continue
-                if "output_gate_proj" in name:
-                    continue
-                mapped = name.replace(weight_name, param_name)
+                if has_packed_qkvg and param_name == "qkvg_proj":
+                    # Match the whole module name so the MLP gate cannot absorb
+                    # an attention output_gate_proj tensor.
+                    if f".{weight_name}." not in name:
+                        continue
+                    mapped = name.replace(f".{weight_name}.", f".{param_name}.")
+                else:
+                    if weight_name not in name:
+                        continue
+                    if "output_gate_proj" in name:
+                        continue
+                    mapped = name.replace(weight_name, param_name)
                 if mapped not in params_dict:
                     continue
                 param = params_dict[mapped]
@@ -1034,6 +1175,9 @@ class MuseGlimmerForCausalLM(nn.Module):
                 loaded += 1
 
         logger.info("Muse Glimmer: loaded %d weight tensors", loaded)
+        if has_packed_qkvg:
+            count = sum(layer.self_attn.finalize_qkvg() for layer in self.model.layers)
+            logger.info("Muse Glimmer: packed QKVG in %d layers", count)
 
 
 class MuseGlimmerForConditionalGeneration(MuseGlimmerForCausalLM):
