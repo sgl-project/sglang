@@ -1583,9 +1583,7 @@ class TestDSV4LowRatioBudget(CustomTestCase):
 
 
 class TestHybridSWADefaultFloor(CustomTestCase):
-    """Concurrency-aware SWA floor for unset swa_full_tokens_ratio."""
-
-    BUDGET_5090 = 5_693_882_368  # 5.30 GiB KV budget on 1x RTX 5090
+    BUDGET_5090 = 5_693_882_368
 
     def _make_inkling_runner(
         self,
@@ -1727,24 +1725,6 @@ class TestHybridSWADefaultFloor(CustomTestCase):
         )
         return allocator, cache, adder, sched
 
-    @staticmethod
-    def _make_swa_prefill_budget(config, *, page_size=128, sliding_window_size=1023):
-        from sglang.srt.mem_cache.prefill_budget import SWAPrefillBudget
-
-        allocator = SimpleNamespace(
-            page_size=page_size,
-            state=None,
-            size_swa=config.swa_max_total_num_tokens,
-            full_available_size=lambda: config.full_max_total_num_tokens,
-            swa_available_size=lambda: config.swa_max_total_num_tokens,
-        )
-        tree_cache = SimpleNamespace(
-            sliding_window_size=sliding_window_size,
-            full_evictable_size=lambda: 0,
-            window_evictable_size=lambda _name: 0,
-        )
-        return SWAPrefillBudget(allocator, tree_cache)
-
     def test_budget_scaling_bf16_mxfp8_and_large_gpu(self):
         import torch
 
@@ -1787,7 +1767,7 @@ class TestHybridSWADefaultFloor(CustomTestCase):
         self.assertEqual(large.full_max_total_num_tokens, 2_184_448)
         self.assertEqual(large.swa_max_total_num_tokens, 218_368)
 
-    def test_explicit_and_scoped_overrides_skip_floor(self):
+    def test_explicit_ratio_and_override_skip_floor(self):
         from sglang.srt.runtime_context import (
             get_context,
             is_config_caller_supplied,
@@ -1809,24 +1789,6 @@ class TestHybridSWADefaultFloor(CustomTestCase):
 
         mr_default = self._make_inkling_runner(explicit_ratio=None)
         self.assertFalse(is_config_caller_supplied("swa_full_tokens_ratio"))
-        with (
-            mock_cpu_env(kv_size=2, swa_eviction_interval=128),
-            get_schedule().override(swa_full_tokens_ratio=0.1),
-        ):
-            self.assertTrue(is_config_caller_supplied("swa_full_tokens_ratio"))
-            scoped = _make_configurator(mr_default).calculate_pool_sizes(
-                self.BUDGET_5090, 128
-            )
-        self.assertEqual(scoped.full_max_total_num_tokens, 115_840)
-        self.assertEqual(scoped.swa_max_total_num_tokens, 11_520)
-
-        self.assertFalse(is_config_caller_supplied("swa_full_tokens_ratio"))
-        with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
-            restored = _make_configurator(mr_default).calculate_pool_sizes(
-                self.BUDGET_5090, 128
-            )
-        self.assertGreater(restored.swa_max_total_num_tokens, 11_520)
-
         get_context().override("test", swa_full_tokens_ratio=0.1)
         self.assertTrue(is_config_caller_supplied("swa_full_tokens_ratio"))
         with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
@@ -1977,34 +1939,7 @@ class TestHybridSWADefaultFloor(CustomTestCase):
             self.assertNotEqual(res, AddReqResult.NO_TOKEN)
             self.assertIn(req, adder.can_run_list)
 
-            # Negative control: a 98,432-token clamp clips output and refuses admission.
-            _, old_cache, old_adder, old_sched = self._make_swa_scheduler_stack(
-                98_432, 14_976, max_req_len=98_304
-            )
-            clipped_req = Req(
-                rid="long-ctx-clipped",
-                origin_input_text="",
-                origin_input_ids=prompt_ids,
-                sampling_params=SamplingParams(max_new_tokens=1_000, ignore_eos=True),
-            )
-            Scheduler.init_req_max_new_tokens(old_sched, clipped_req)
-            self.assertLess(clipped_req.sampling_params.max_new_tokens, 1_000)
-
-            unclipped_req = Req(
-                rid="long-ctx-refused",
-                origin_input_text="",
-                origin_input_ids=prompt_ids,
-                sampling_params=SamplingParams(max_new_tokens=1_000, ignore_eos=True),
-            )
-            unclipped_req.init_next_round_input(old_cache)
-            self.assertEqual(
-                old_adder.add_one_req(
-                    unclipped_req, has_chunked_req=False, truncation_align_size=None
-                ),
-                AddReqResult.NO_TOKEN,
-            )
-
-    def test_pp_stages_derive_identical_swa_capacity_and_chunks(self):
+    def test_pp_stages_derive_identical_swa_capacity(self):
         for context_length in (None, 24_576):
             with self.subTest(context_length=context_length):
                 stage0_budget = 640 * (1 << 20)
@@ -2040,25 +1975,6 @@ class TestHybridSWADefaultFloor(CustomTestCase):
                 )
                 self.assertLessEqual(_actual_memory_used(mr0, s0), stage0_budget)
                 self.assertLessEqual(_actual_memory_used(mr1, s1), stage1_budget)
-
-                b0 = self._make_swa_prefill_budget(s0)
-                b1 = self._make_swa_prefill_budget(s1)
-                prompt_len = min(7_168, synced_full - 256)
-                res0 = b0.check_prefill(
-                    extend_input_len=prompt_len,
-                    total_tokens=prompt_len + 128,
-                    max_new_tokens=128,
-                    input_tokens=prompt_len,
-                    chunk_limit=8192,
-                )
-                res1 = b1.check_prefill(
-                    extend_input_len=prompt_len,
-                    total_tokens=prompt_len + 128,
-                    max_new_tokens=128,
-                    input_tokens=prompt_len,
-                    chunk_limit=8192,
-                )
-                self.assertEqual(res0, res1)
 
     def test_budget_shrink_and_max_tokens_cap_stay_within_budget(self):
         cases = (

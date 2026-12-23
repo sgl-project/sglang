@@ -878,7 +878,6 @@ class _ConfigBag:
         object.__setattr__(self, "_path", path)
         object.__setattr__(self, "_fields", {})  # {leaf: value}
         object.__setattr__(self, "_subs", {})  # {subname: _ConfigBag}
-        object.__setattr__(self, "_scoped_overrides", [])  # [{leaf: value}, ...]
 
     def __getattr__(self, name: str) -> Any:
         # Fallback only: real leaves/sub-bags resolve via __dict__ before this
@@ -924,14 +923,11 @@ class _ConfigBag:
             path = object.__getattribute__(self, "_path")
             raise ValueError(f"unknown config leaf for {path!r}: {sorted(unknown)}")
         saved = {name: fields[name] for name in kwargs}
-        scoped = object.__getattribute__(self, "_scoped_overrides")
-        scoped.append(dict(kwargs))
         for name, value in kwargs.items():
             self._set(name, value)
         try:
             yield self
         finally:
-            scoped.pop()
             for name, value in saved.items():
                 self._set(name, value)
 
@@ -2195,29 +2191,11 @@ def published_quantization() -> Optional[str]:
 
 
 def is_config_caller_supplied(field: str) -> bool:
-    """Return True if ``field`` came from CLI, ServerArgs, or an explicit override."""
-    from sglang.srt.arg_groups.arg_utils import namespace_of
     from sglang.srt.arg_groups.overrides import caller_supplied
 
     server_args = _CONTEXT._server_args
     if server_args is None:
         return False
-    bags = _CONTEXT._config_bags
-    if bags:
-        path = namespace_of(type(server_args)).get(field)
-        if path is not None:
-            parts = path.split(".")
-            bag = bags.get(parts[0])
-            for seg in parts[1:]:
-                if bag is None:
-                    break
-                bag = object.__getattribute__(bag, "_subs").get(seg)
-            if bag is not None:
-                for frame in reversed(
-                    object.__getattribute__(bag, "_scoped_overrides")
-                ):
-                    if field in frame:
-                        return frame[field] is not None
     for _source, fields in reversed(_CONTEXT._overrides_log):
         if field in fields:
             return fields[field] is not None

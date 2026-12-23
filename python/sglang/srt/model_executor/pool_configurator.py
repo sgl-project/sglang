@@ -1280,8 +1280,10 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                 + self._swa_full_tokens_ratio * self._swa_cell_bytes()
             )
 
+    def _base_swa_tokens(self, full_tokens: int, page_size: int) -> int:
+        return (int(full_tokens * self._swa_full_tokens_ratio) // page_size) * page_size
+
     def _should_apply_swa_concurrency_floor(self) -> bool:
-        # Skip explicit --context-length so full-KV headroom stays untouched.
         return (
             self._full_layers_num > 0
             and not self._enable_unified_memory
@@ -1292,7 +1294,6 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
         )
 
     def _swa_concurrency_floor_tokens(self, full_tokens: int, page_size: int) -> int:
-        """Minimum SWA tokens for concurrent windows, radix tails, and prefill."""
         if full_tokens <= 0:
             return 0
         window = int(self._sliding_window_size)
@@ -1329,7 +1330,7 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
             math.ceil(active_reqs * per_req_swa) + inflight_extra, page_size
         )
         if radix_enabled and get_disagg().disaggregation_mode != "decode" and chunk > 0:
-            # Leave room for a locked split-node prefix match plus one prefill chunk.
+            # Split-node prefix lock + one prefill chunk.
             prefix_lock_bound = max(kept, 2 * kept - page_size)
             floor_swa = max(
                 floor_swa,
@@ -1337,11 +1338,13 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
             )
         return floor_swa
 
-    def _swa_tokens_for_full(self, full_tokens: int, page_size: int) -> int:
-        base_swa = (
-            int(full_tokens * self._swa_full_tokens_ratio) // page_size
-        ) * page_size
-        if not self._should_apply_swa_concurrency_floor():
+    def _swa_tokens_for_full(
+        self, full_tokens: int, page_size: int, *, apply_floor: Optional[bool] = None
+    ) -> int:
+        base_swa = self._base_swa_tokens(full_tokens, page_size)
+        if apply_floor is None:
+            apply_floor = self._should_apply_swa_concurrency_floor()
+        if not apply_floor:
             return base_swa
         floor_swa = self._swa_concurrency_floor_tokens(full_tokens, page_size)
         return min(full_tokens, max(base_swa, floor_swa))
@@ -1483,9 +1486,7 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
 
         base_max_tokens = int(available_bytes // self._cell_size)
         base_full = (base_max_tokens // page_size) * page_size
-        base_swa = (
-            int(base_full * self._swa_full_tokens_ratio) // page_size
-        ) * page_size
+        base_swa = self._base_swa_tokens(base_full, page_size)
         full_row_bytes = self._full_row_bytes()
         swa_row_bytes = self._swa_cell_bytes()
         if (
@@ -1499,21 +1500,18 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
 
         def allocation_bytes(full_pages: int) -> int:
             ft = full_pages * page_size
-            st = self._swa_tokens_for_full(ft, page_size)
+            st = self._swa_tokens_for_full(ft, page_size, apply_floor=True)
             return ft * full_row_bytes + st * swa_row_bytes
 
-        # Cap at base_full so both pools stay monotone in available_bytes.
         max_pages = base_full // page_size
         full_pages = (
             bisect_right(range(max_pages + 1), available_bytes, key=allocation_bytes)
             - 1
         )
         full_tokens = max(full_pages, 0) * page_size
-        swa_tokens = self._swa_tokens_for_full(full_tokens, page_size)
+        swa_tokens = self._swa_tokens_for_full(full_tokens, page_size, apply_floor=True)
 
-        recomputed_base_swa = (
-            int(full_tokens * self._swa_full_tokens_ratio) // page_size
-        ) * page_size
+        recomputed_base_swa = self._base_swa_tokens(full_tokens, page_size)
         if swa_tokens > recomputed_base_swa and full_tokens > 0:
             logger.info(
                 "Raised SWA KV pool from %d to %d tokens "
