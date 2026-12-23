@@ -11,12 +11,16 @@ from sglang.srt.layers.attn_residual import AttnResidual, aggregate_stream
 from sglang.srt.layers.layer_boundary.residual.attn_bank import _bank_rows
 from sglang.srt.layers.layer_boundary.residual.attn_bank_hip import gather_row_shards
 from sglang.srt.layers.layernorm import RMSNorm
-from sglang.srt.layers.linear import ReplicatedLinear
+from sglang.srt.layers.linear import ReplicatedLinear, RowParallelLinear
+from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.quantization.unquant_hip import (
     a16w16_into,
+    a16w16_linear,
     a16w16_tgemm,
     a16w16_tuned,
 )
+from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils.common import cdiv
 
 
 def k3_bf16_gemm_hip(
@@ -71,3 +75,28 @@ def aggregate_stream_hip(
         return mixed
     # the draft reads every row
     return gather_row_shards(mixed, bank.block_residual.shape[0])
+
+
+def sp_o_proj_full_weight_hip(o_proj: RowParallelLinear) -> Optional[torch.Tensor]:
+    """Every rank's o_proj columns in rank order, or None for a quantized o_proj."""
+    if not isinstance(o_proj.quant_method, UnquantizedLinearMethod):
+        return None
+    return get_parallel().tp_group.all_gather(o_proj.weight.data, dim=1)
+
+
+def sp_o_proj_rows_hip(
+    *, heads: torch.Tensor, full_weight: torch.Tensor
+) -> torch.Tensor:
+    """o_proj's full output on this rank's padded rows, by an all-to-all of the heads."""
+    group = get_parallel().tp_group
+    world = group.world_size
+    rows = cdiv(heads.shape[0], world)
+    if heads.shape[0] < rows * world:
+        heads = torch.nn.functional.pad(heads, (0, 0, 0, rows * world - heads.shape[0]))
+    heads = heads.contiguous()
+    received = torch.empty_like(heads)
+    # flat: under graph capture PyNccl splits dim 0 by element count
+    group.all_to_all_single(received.view(-1), heads.view(-1))
+    # [rank, row, width] -> [row, rank * width]
+    heads = received.view(world, rows, -1).transpose(0, 1).reshape(rows, -1)
+    return a16w16_linear(heads, full_weight)
