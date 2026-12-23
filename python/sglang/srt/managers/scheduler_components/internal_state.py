@@ -284,9 +284,11 @@ class SchedulerInternalStateController:
                 f"Updating {key} is rejected because {algorithm.name} watermarking requires "
                 "acceptance thresholds of 1."
             )
-        if algorithm.is_dflash() and self._has_active_sampling_mask_request():
+        if (
+            algorithm.is_dflash() or algorithm.is_ngram() or algorithm.is_eagle()
+        ) and self._has_active_sampling_mask_request():
             raise UpdateRejected(
-                f"Updating {key} is rejected while DFlash sampling-mask "
+                f"Updating {key} is rejected while {algorithm.name} sampling-mask "
                 "requests are active."
             )
 

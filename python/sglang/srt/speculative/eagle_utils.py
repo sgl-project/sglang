@@ -864,6 +864,33 @@ def eagle_sample(
     )
 
 
+def _tree_tp_group():
+    from sglang.srt.layers.dp_attention import is_dp_attention_enabled
+    from sglang.srt.runtime_context import get_parallel
+
+    parallel = get_parallel()
+    return parallel.attn_tp_group if is_dp_attention_enabled() else parallel.tp_group
+
+
+def sync_tree_sampling_mask_status(statuses: torch.Tensor) -> None:
+    """Make the same abort decision on every replica of a request."""
+    from sglang.srt.layers.dp_attention import is_dp_attention_enabled
+    from sglang.srt.runtime_context import get_parallel
+
+    parallel = get_parallel()
+    if is_dp_attention_enabled():
+        groups = [parallel.attn_tp_group]
+        if parallel.attn_cp_size > 1:
+            groups.append(parallel.attn_cp_group)
+    else:
+        groups = [parallel.tp_group]
+    for group in groups:
+        if group.world_size > 1:
+            torch.distributed.all_reduce(
+                statuses, op=torch.distributed.ReduceOp.MAX, group=group.device_group
+            )
+
+
 def _tree_accept(
     *,
     verify_input: EagleVerifyInput,
@@ -881,10 +908,6 @@ def _tree_accept(
     local_keys: Optional[LocalKeysFn],
 ):
     """A gather it still needs is published to ``logits_output``."""
-    from sglang.srt.layers.dp_attention import (
-        is_dp_attention_enabled,
-    )
-    from sglang.srt.runtime_context import get_parallel
     from sglang.srt.speculative.spec_utils import (
         SIMULATE_ACC_LEN,
         SIMULATE_ACC_TOKEN_MODE,
@@ -949,6 +972,9 @@ def _tree_accept(
     )
 
     # Sample tokens
+    mask_rows = batch.sampling_info.sampling_mask_batch_indices
+    mask_target_probs = None
+    mask_target_ids = None
     target_predict = None
     accept_lens = None
     if greedy:
@@ -990,11 +1016,7 @@ def _tree_accept(
             # different number of drafts, desynchronize the committed seq_lens, and
             # deadlock the next TP collective. Broadcast from rank 0 to ensure
             # consistency, the same way the sampling branch below does.
-            tp_group = (
-                get_parallel().attn_tp_group
-                if is_dp_attention_enabled()
-                else get_parallel().tp_group
-            )
+            tp_group = _tree_tp_group()
             if tp_group.world_size > 1:
                 tp_group.broadcast(predict, src=0)
                 tp_group.broadcast(accept_index, src=0)
@@ -1032,13 +1054,16 @@ def _tree_accept(
             sample_uno_tree_target_tokens,
         )
 
-        target_predict = sample_uno_tree_target_tokens(
+        target_predict, support_ids, support_probs = sample_uno_tree_target_tokens(
             next_token_logits=next_token_logits,
             sampling_info=sampling_info,
             batch_size=bs,
             verify_width=verify_input.draft_token_num,
             max_top_k=uno_target_max_top_k,
         )
+        if mask_rows is not None:
+            mask_target_ids = support_ids
+            mask_target_probs = support_probs
         if fused_verify:
             _chain_accept(
                 predict=predict,
@@ -1064,11 +1089,7 @@ def _tree_accept(
                 target_predict=target_predict,
             )
 
-        tp_group = (
-            get_parallel().attn_tp_group
-            if is_dp_attention_enabled()
-            else get_parallel().tp_group
-        )
+        tp_group = _tree_tp_group()
         if tp_group.world_size > 1:
             if verify_out is not None:
                 tp_group.broadcast(verify_out, src=0)
@@ -1152,6 +1173,8 @@ def _tree_accept(
             threshold_acc=get_spec().speculative_accept_threshold_acc,
             deterministic=True,
         )
+        if mask_rows is not None:
+            mask_target_probs = target_probs
         del (
             target_probs,
             draft_probs,
@@ -1163,11 +1186,7 @@ def _tree_accept(
         # produce slightly different target_probs due to floating-point
         # non-determinism in softmax/top_k/top_p, causing different
         # sampled tokens. Broadcast from rank 0 to ensure consistency.
-        tp_group = (
-            get_parallel().attn_tp_group
-            if is_dp_attention_enabled()
-            else get_parallel().tp_group
-        )
+        tp_group = _tree_tp_group()
         if tp_group.world_size > 1:
             if verify_out is not None:
                 tp_group.broadcast(verify_out, src=0)
@@ -1253,6 +1272,26 @@ def _tree_accept(
     # name no longer flips semantics mid-function (naming doc C2).
     if accept_lens is None:
         accept_lens = num_correct_drafts + 1
+    if mask_rows is not None:
+        from sglang.srt.runtime_context import get_exec
+        from sglang.srt.speculative.spec_sampling_mask import build_tree_sampling_mask
+
+        # The accepted tokens must refer to the dense target actually passed to
+        # the verifier. Never synthesize a singleton for a stochastic row.
+        if not greedy and mask_target_probs is None:
+            raise RuntimeError(
+                "Missing target probabilities for the tree sampling mask."
+            )
+        logits_output.sampling_mask_output = build_tree_sampling_mask(
+            batch.sampling_info,
+            mask_target_probs,
+            predict,
+            accept_index,
+            accept_lens,
+            get_exec().features.sampling_mask_max_tokens,
+            target_ids=mask_target_ids,
+        )
+        sync_tree_sampling_mask_status(logits_output.sampling_mask_output.statuses)
     return predict, accept_lens, accept_index
 
 

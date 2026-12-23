@@ -50,6 +50,7 @@ class TestGraphPoolBorrow(CustomTestCase):
             facts=SamplingFacts(),
             temperatures=torch.ones((1, 1)),
             sampling_seeds=None,
+            sampling_mask_batch_indices=None,
         )
         batch = SimpleNamespace(
             device="cpu",
