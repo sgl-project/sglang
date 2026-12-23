@@ -668,7 +668,9 @@ def _dcp_lse_combine_kernel(
             + d_offsets * recv_output_stride_D
         )
         partial_out = tl.load(recv_output_ptr + o_offsets).to(tl.float32)
-        acc += partial_out * w
+        # An empty shard (lse = -inf) has weight 0, but NaN * 0 is NaN: skip its
+        # contribution so empty shards stay neutral while valid shards keep NaN.
+        acc += tl.where(lse_i != -float("inf"), partial_out * w, 0.0)
 
     acc = acc / tl.maximum(weight_sum, 1.0)
 
