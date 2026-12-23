@@ -684,15 +684,18 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
         # Host-side mirror of the NPU quantized-Indexer scale cache.
         self.index_k_scale_buffer = None
         if native.index_scales is not None:
+            scale_tail = (
+                native.index_scales.shape[4:] if native.index_scales.ndim >= 6 else (1,)
+            )
             if native.index_scales.numel() == 0:
                 self.index_k_scale_buffer = torch.empty(
-                    (*indexer_dims, *native.index_scales.shape[4:]),
+                    (*indexer_dims, *scale_tail),
                     dtype=native.index_scales.dtype,
                     device=self.device,
                 )
             else:
                 self.index_k_scale_buffer = alloc_func(
-                    (*indexer_dims, *native.index_scales.shape[4:]),
+                    (*indexer_dims, *scale_tail),
                     dtype=native.index_scales.dtype,
                     device=self.device,
                     pin_memory=self.pin_memory,
