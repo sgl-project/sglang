@@ -460,8 +460,8 @@ class Sampler(nn.Module):
                         capture_tokens = select_capture_rows(batch_next_token_ids)
                         filtered_probs = capture_probs
                         if sampling_info.facts.need_top_k:
-                            # A finite-k peer makes need_top_k true for the batch.
-                            # Never send TOP_K_ALL's large sentinel to a renorm kernel.
+                            # A finite-k peer sets need_top_k for the whole batch,
+                            # so a capture row here can still hold TOP_K_ALL.
                             capture_top_ks = select_capture_rows(sampling_info.top_ks)
                             max_top_k = sampling_info.facts.max_top_k
                             if max_top_k is None or max_top_k > probs.shape[-1]:
