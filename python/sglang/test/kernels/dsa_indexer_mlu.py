@@ -161,6 +161,7 @@ def create_forward_batch(*, prefill, short=False, lengths=None, page_size=64):
         req_pool_indices=torch.arange(requests, device="mlu"),
         seq_lens_cpu=torch.tensor(lengths),
         seq_lens=torch.tensor(lengths, device="mlu"),
+        seq_lens_sum=sum(lengths),
         extend_seq_lens_cpu=queries,
         extend_seq_lens=qlens,
         extend_prefix_lens_cpu=prefix_lens,

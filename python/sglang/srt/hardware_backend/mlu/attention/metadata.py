@@ -41,6 +41,9 @@ class ForwardMetadata(msgspec.Struct):
     # Dense decode uses the context limit; DSA records the actual batch maximum.
     max_seq_len_kv: int = 0
 
+    # Total KV tokens in the prefill requests, including cached prefixes.
+    num_prefill_kv_tokens: int = 0
+
     # Whether the prefill requests can read the current K/V directly.
     is_uncached_prefill: bool = False
 
@@ -106,6 +109,7 @@ def build_forward_metadata(
                     "MLU mixed attention currently requires one query token per decode request."
                 )
         query_lens = fb.extend_seq_lens_cpu[:prefill_count]
+        kv_lens = seq_lens_cpu[:prefill_count].tolist()
         forward_metadata = metadata_cls(
             block_tables=tables,
             seq_lens=seq_lens,
@@ -120,7 +124,10 @@ def build_forward_metadata(
                 (1, 0),
             ),
             max_seq_len_q=max(query_lens, default=0),
-            max_seq_len_kv=max(seq_lens_cpu[:prefill_count].tolist(), default=0),
+            max_seq_len_kv=max(kv_lens, default=0),
+            num_prefill_kv_tokens=(
+                fb.seq_lens_sum if prefill_count == fb.batch_size else sum(kv_lens)
+            ),
             is_uncached_prefill=not any(fb.extend_prefix_lens_cpu[:prefill_count]),
             **metadata_kwargs,
         )

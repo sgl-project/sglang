@@ -53,6 +53,7 @@ class TestDSAIndexerMLU(CustomTestCase):
             for start, end in ((0, 1), (1, 3)):
                 batch.seq_lens_cpu.fill_(prefix + end)
                 batch.seq_lens.fill_(prefix + end)
+                batch.seq_lens_sum = prefix + end
                 batch.extend_prefix_lens_cpu = [prefix + start]
                 batch.extend_seq_lens_cpu = [end - start]
                 batch.extend_seq_lens.fill_(end - start)

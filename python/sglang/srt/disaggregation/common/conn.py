@@ -185,6 +185,7 @@ class PrefillServerInfo:
     kv_cache_dtype: Optional[str]
     follow_bootstrap_room: bool
     enable_dsa_cache_layer_split: bool = False
+    enable_cp_tp_group_sharing: bool = False
     dsv41_spec_layout: Optional[dict] = None
     spec_kv_layout: Optional[dict] = None
     kv_layout: Optional[str] = None
@@ -233,6 +234,7 @@ class PrefillServerInfo:
         )
         self.follow_bootstrap_room = bool(self.follow_bootstrap_room)
         self.enable_dsa_cache_layer_split = bool(self.enable_dsa_cache_layer_split)
+        self.enable_cp_tp_group_sharing = bool(self.enable_cp_tp_group_sharing)
         self.stores_to_linker = bool(self.stores_to_linker)
         self.prefill_http_port = (
             int(self.prefill_http_port) if self.prefill_http_port is not None else None
@@ -648,12 +650,25 @@ class CommonKVManager(BaseKVManager):
         with the bootstrap server, which decode maps its own ranks onto."""
         attn_tp = (self.attn_tp_size, self.attn_tp_rank)
         attn_cp = (self.attn_cp_size, self.attn_cp_rank)
-        if get_parallel().enable_cp_tp_group_sharing:
-            # Decode pairs its TP rank r with this CP rank r (see __init__).
-            attn_tp, attn_cp = attn_cp, (1, 0)
+        parallel = get_parallel()
+        if parallel.enable_cp_tp_group_sharing:
+            if parallel.enable_dsa_cache_layer_split:
+                # Cache layer split: keep the TP disguise but report the real CP
+                # dims, so decode pulls from every CP rank, not one paired rank.
+                attn_tp = (self.attn_cp_size, self.attn_cp_rank)
+            else:
+                attn_tp, attn_cp = attn_cp, (1, 0)
         return attn_tp, attn_cp
 
     def _resolve_aux_writer_tp(self) -> Optional[Tuple[int, int]]:
+        parallel = get_parallel()
+        if (
+            parallel.enable_cp_tp_group_sharing
+            and parallel.enable_dsa_cache_layer_split
+        ):
+            # Layer split + CP-TP sharing: every CP rank is the sole aux writer
+            # for its paired decode TP rank, so real CP dims must not disqualify it.
+            return self._registered_attn_tp_cp()[0]
         attn_tp, (_, attn_cp_rank) = self._registered_attn_tp_cp()
         # Decode always pulls from CP rank 0, alone or with the other CP ranks.
         return attn_tp if attn_cp_rank == 0 else None
@@ -2301,6 +2316,10 @@ class CommonKVManager(BaseKVManager):
             required_dst_info_num = 1
             required_prefill_response_num = 1
             target_tp_ranks = [target_tp_rank]
+            if info.enable_dsa_cache_layer_split:
+                # Cache layer split: every decode rank needs all prefill CP ranks'
+                # layers.
+                required_dst_info_num = self.attn_tp_size
         elif self.attn_tp_size > info.attn_tp_size:
             if not self.is_mla_backend and not self.is_hybrid_mla_backend:
                 logger.warning_once(
@@ -2445,6 +2464,7 @@ class CommonKVManager(BaseKVManager):
             "spec_kv_layout": self.spec_kv_layout or None,
             "load_balance_method": get_parallel().load_balance_method,
             "enable_dsa_cache_layer_split": get_parallel().enable_dsa_cache_layer_split,
+            "enable_cp_tp_group_sharing": get_parallel().enable_cp_tp_group_sharing,
             "enable_kv_cache_sharding": get_parallel().enable_kv_cache_sharding,
             "stores_to_linker": get_memory().enable_unified_cache_external_linker,
             # Self-register the HTTP API port so the decode can derive the PD
@@ -3662,15 +3682,25 @@ class CommonKVReceiver(BaseKVReceiver):
     def _setup_bootstrap_infos(self):
         all_bootstrap_infos = []
         # NOTE: key distinguished by bootstrap_addr, prefill_dp_rank, prefill_cp_rank, and target_tp_rank
+        # CP-TP sharing + layer split: prefill CP rank c registers as
+        # (cp=c, tp=c), so pair the TP rank with the CP rank here.
+        _pinfo = getattr(self, "prefill_info", None)
+        cp_paired_tp = bool(
+            _pinfo is not None
+            and _pinfo.enable_cp_tp_group_sharing
+            and _pinfo.enable_dsa_cache_layer_split
+        )
         for target_cp_rank in self.target_cp_ranks:
-            bootstrap_key = f"{self.bootstrap_addr}_{self.prefill_dp_rank}_{target_cp_rank}_{self.target_tp_rank}"
+            key_tp_rank = target_cp_rank if cp_paired_tp else self.target_tp_rank
+            bootstrap_key = f"{self.bootstrap_addr}_{self.prefill_dp_rank}_{target_cp_rank}_{key_tp_rank}"
 
             with self.kv_mgr.connection_lock:
                 cached_bootstrap_infos = self.kv_mgr.connection_pool.get(bootstrap_key)
 
             if cached_bootstrap_infos is None:
                 bootstrap_infos = []
-                for target_tp_rank in self.target_tp_ranks:
+                cp_tp_ranks = [target_cp_rank] if cp_paired_tp else self.target_tp_ranks
+                for target_tp_rank in cp_tp_ranks:
                     # Enable higher PP ranks to be bootstrapped earlier to make PP PD requests bootstrap more robust
                     for target_pp_rank in reversed(self.target_pp_ranks):
                         bootstrap_info = self._get_bootstrap_info_from_server(
@@ -3680,7 +3710,12 @@ class CommonKVReceiver(BaseKVReceiver):
                             target_pp_rank,
                         )
                         if bootstrap_info is not None:
-                            if self.kv_mgr.is_mla_backend:
+                            if cp_paired_tp:
+                                # Layer split: every CP rank owns a real layer
+                                # shard, so every CP-paired connection must
+                                # transfer KV; none is dummy.
+                                bootstrap_info["is_dummy"] = False
+                            elif self.kv_mgr.is_mla_backend:
                                 # For MLA: target_tp_rank is the selected real rank, others are dummy ranks
                                 bootstrap_info["is_dummy"] = not bool(
                                     target_tp_rank == self.target_tp_rank
@@ -4114,6 +4149,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         self.aux_item_lens: Optional[List[int]] = None
         self.follow_bootstrap_room: Optional[bool] = None
         self.enable_dsa_cache_layer_split: Optional[bool] = None
+        self.enable_cp_tp_group_sharing: Optional[bool] = None
         self.enable_kv_cache_sharding: Optional[bool] = None
         self.stores_to_linker: Optional[bool] = None
         self.prefill_http_port: Optional[int] = None
@@ -4144,7 +4180,13 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
             or self.dp_size is None
         ):
             return False
-        expected = self.dp_size * self.attn_cp_size * self.attn_tp_size * self.pp_size
+        if self.enable_cp_tp_group_sharing:
+            # CP ranks register with their CP rank as the TP rank, so one
+            # registration per TP rank covers every CP rank (not tp*cp).
+            tp_span = max(self.attn_tp_size, self.attn_cp_size)
+        else:
+            tp_span = self.attn_cp_size * self.attn_tp_size
+        expected = self.dp_size * tp_span * self.pp_size
         logger.debug(
             f"Expected {expected} prefill servers to be registered, {self._registered_count} registered so far"
         )
@@ -4306,6 +4348,11 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 data.get("enable_dsa_cache_layer_split", False)
             )
 
+        if self.enable_cp_tp_group_sharing is None:
+            self.enable_cp_tp_group_sharing = bool(
+                data.get("enable_cp_tp_group_sharing", False)
+            )
+
         if self.enable_kv_cache_sharding is None:
             self.enable_kv_cache_sharding = bool(
                 data.get("enable_kv_cache_sharding", False)
@@ -4332,7 +4379,13 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 rank_port=rank_port,
             )
 
-        expected = self.dp_size * self.attn_cp_size * self.attn_tp_size * self.pp_size
+        if self.enable_cp_tp_group_sharing:
+            # CP ranks register with their CP rank as the TP rank, so one
+            # registration per TP rank covers every CP rank (not tp*cp).
+            tp_span = max(self.attn_tp_size, self.attn_cp_size)
+        else:
+            tp_span = self.attn_cp_size * self.attn_tp_size
+        expected = self.dp_size * tp_span * self.pp_size
         logger.debug(
             f"Register prefill bootstrap: DP{dp_group} CP{attn_cp_rank} TP{attn_tp_rank} PP{pp_rank} with rank_ip: {rank_ip} and rank_port: {rank_port}"
             f" ({self._registered_count}/{expected} registered)"
@@ -4388,6 +4441,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                     else True
                 ),
                 enable_dsa_cache_layer_split=bool(self.enable_dsa_cache_layer_split),
+                enable_cp_tp_group_sharing=bool(self.enable_cp_tp_group_sharing),
                 enable_kv_cache_sharding=bool(self.enable_kv_cache_sharding),
                 stores_to_linker=bool(self.stores_to_linker),
                 prefill_http_port=self.prefill_http_port,
