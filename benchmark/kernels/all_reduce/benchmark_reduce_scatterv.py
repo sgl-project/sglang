@@ -26,18 +26,25 @@ from sglang.srt.distributed.device_communicators.pynccl import PyNcclCommunicato
 OPS = ("all_gather", "reduce_scatter_grouped", "reduce_scatter_single")
 
 
+def _positive_int(value: str) -> int:
+    parsed = int(value)
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError(f"{value!r} is not a positive integer")
+    return parsed
+
+
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--hidden", type=int, required=True)
+    parser.add_argument("--hidden", type=_positive_int, required=True)
     parser.add_argument(
         "--rows-per-rank",
-        type=int,
+        type=_positive_int,
         nargs="+",
         # Decode verify (~28 rows) through a 4096-token prefill chunk per rank.
         default=[4, 8, 16, 28, 32, 64, 128, 512, 1024, 2048, 4096],
     )
-    parser.add_argument("--iters", type=int, default=200)
-    parser.add_argument("--graph-calls", type=int, default=20)
+    parser.add_argument("--iters", type=_positive_int, default=200)
+    parser.add_argument("--graph-calls", type=_positive_int, default=20)
     return parser.parse_args()
 
 
@@ -167,6 +174,25 @@ def main() -> None:
                 _time_graph_us(op, inp, args.graph_calls, replays=20),
             )
         errors = _max_abs_error_vs_fp32(comm, full, rows, rank)
+        # Timings are this rank's CUDA events and errors its own shard; the
+        # printed row reports the slowest rank, so reduce the scalars with
+        # MAX before constructing it (the threshold checks above are
+        # per-rank).
+        scalars = torch.tensor(
+            [value for name in OPS for value in timings[name]]
+            + list(errors.values()),
+            dtype=torch.float64,
+        )
+        dist.all_reduce(scalars, op=dist.ReduceOp.MAX)
+        timings = {
+            name: (float(scalars[2 * i]), float(scalars[2 * i + 1]))
+            for i, name in enumerate(OPS)
+        }
+        error_names = ("reduce_scatter_grouped", "reduce_scatter_single")
+        errors = {
+            name: float(scalars[2 * len(OPS) + i])
+            for i, name in enumerate(error_names)
+        }
         payload_kib = world * rows * args.hidden * 2 / 1024
         grouped_graph = timings["reduce_scatter_grouped"][1]
         single_graph = timings["reduce_scatter_single"][1]
