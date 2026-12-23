@@ -1957,6 +1957,11 @@ class Glm5NextForConditionalGeneration(nn.Module):
                         "HIP shared experts fusion requires routed and shared "
                         "experts to use the same block-FP8 layout."
                     )
+        if quant_config is not None and not quant_config.can_fuse_shared_expert():
+            return (
+                "Shared and routed experts use different quantization precisions "
+                "or schemes, so shared experts fusion is disabled."
+            )
         return None
 
     @staticmethod

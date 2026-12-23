@@ -562,5 +562,76 @@ class TestDeclaredFusedMappingSweep(CustomTestCase):
                 mixed.get_scheme_dict(linear, layer)
 
 
+class TestAllowlistMixedPrecisionMxfp4Fp8Block(CustomTestCase):
+    """Allowlist-only regex compressed-tensors configs (e.g. GLM-5.3-Flash-MXFP4xFP8)."""
+
+    @staticmethod
+    def _glm53_mxfp4_fp8_config() -> CompressedTensorsConfig:
+        cfg = {
+            "quant_method": "compressed-tensors",
+            "format": "mixed-precision",
+            "ignore": [],
+            "config_groups": {
+                "dense": {
+                    "format": "float-quantized",
+                    "targets": [
+                        r"re:.*mlp\.shared_experts\.(gate|up|down)_proj$",
+                        r"re:.*layers\.(0|1|2)\.mlp\.(gate|up|down)_proj$",
+                    ],
+                    "weights": {
+                        "num_bits": 8,
+                        "type": "float",
+                        "strategy": "block",
+                        "block_structure": [128, 128],
+                        "symmetric": True,
+                        "dynamic": False,
+                    },
+                    "input_activations": {
+                        "num_bits": 8,
+                        "type": "float",
+                        "strategy": "group",
+                        "group_size": 128,
+                        "symmetric": True,
+                        "dynamic": True,
+                    },
+                },
+                "experts": {
+                    "format": "mxfp4-pack-quantized",
+                    "targets": [
+                        r"re:.*mlp\.experts\.\d+\.(gate|up|down)_proj$",
+                    ],
+                    "weights": {
+                        "num_bits": 4,
+                        "type": "float",
+                        "strategy": "group",
+                        "group_size": 32,
+                        "symmetric": True,
+                        "dynamic": False,
+                    },
+                },
+            },
+        }
+        return CompressedTensorsConfig.from_config(cfg)
+
+    def test_unmatched_layers_fall_back_to_unquantized(self):
+        quant_config = self._glm53_mxfp4_fp8_config()
+        self.assertTrue(quant_config.ignore_unmatched_layers)
+        dummy = torch.nn.Linear(16, 16)
+        self.assertIsNone(
+            quant_config.get_scheme_dict(
+                dummy, "model.layers.0.linear_attn.in_proj_qkv"
+            )
+        )
+        self.assertIsNotNone(
+            quant_config.get_scheme_dict(
+                dummy, "model.layers.3.mlp.shared_experts.down_proj"
+            )
+        )
+
+    def test_can_fuse_shared_expert_false_for_mixed_scheme_targets(self):
+        quant_config = self._glm53_mxfp4_fp8_config()
+        self.assertFalse(quant_config.can_fuse_shared_expert())
+
+
 if __name__ == "__main__":
     unittest.main()
