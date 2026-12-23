@@ -19,7 +19,11 @@ from sglang.srt.model_loader.auto_loader import STANDARD_STACKED_MAPPING
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.glm4_moe import Glm4MoeModel
 from sglang.srt.models.glm4v import Glm4vForConditionalGeneration, Glm4vVisionModel
-from sglang.srt.runtime_context import get_mm, get_parallel
+from sglang.srt.runtime_context import (
+    get_mm,
+    get_parallel,
+    should_skip_vision_tower,
+)
 from sglang.srt.utils import get_device_sm, is_cuda, log_info_on_rank0
 
 _is_cuda = is_cuda()
@@ -41,6 +45,7 @@ class Glm4vMoeForConditionalGeneration(Glm4vForConditionalGeneration):
         self.config = config
         self.use_data_parallel = get_mm().mm_enable_dp_encoder
         vision_utils.update_vit_attn_dummy_heads_config(self.config)
+        vision_utils.update_vit_mlp_dummy_neurons_config(self.config)
         self.quant_config = quant_config
         # The weight loader reads this after the build.
         self.num_fused_shared_experts = get_num_fused_shared_experts()
@@ -52,12 +57,15 @@ class Glm4vMoeForConditionalGeneration(Glm4vForConditionalGeneration):
             quant_config,
             prefix=add_prefix("language_model", prefix),
         )
-        self.visual = Glm4vVisionModel(
-            config.vision_config,
-            quant_config=quant_config,
-            prefix=add_prefix("visual", prefix),
-            use_data_parallel=self.use_data_parallel,
-        )
+        if should_skip_vision_tower(config):
+            self.visual = None
+        else:
+            self.visual = Glm4vVisionModel(
+                config.vision_config,
+                quant_config=quant_config,
+                prefix=add_prefix("visual", prefix),
+                use_data_parallel=self.use_data_parallel,
+            )
 
         if self.pp_group.is_last_rank:
             if self.pp_group.world_size == 1 and self.config.tie_word_embeddings:
@@ -117,6 +125,8 @@ class Glm4vMoeForConditionalGeneration(Glm4vForConditionalGeneration):
 
         params_dict = dict(self.named_parameters())
         for name, loaded_weight in weights:
+            if "visual" in name and self.visual is None:
+                continue
             if "language_model." in name:
                 name = name.replace("language_model.", "")
             if "model.visual." in name:
