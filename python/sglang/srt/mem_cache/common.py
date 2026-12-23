@@ -185,12 +185,9 @@ def storage_prefetch_end(
 ) -> int:
     """Raw-token end of the L3 prefetch span for ``req`` (before page alignment).
 
-    The span must stop where the match key stops. :func:`_req_radix_key` caps
-    the key at ``len - swa_reprefill_tail_tokens()``: a prefetch commits its
-    only SWA host window to the span's last page, so a span reaching past that
-    cap puts the window beyond the boundary the matcher may consume. The
-    boundary node then carries no SWA host value and admission drops the whole
-    transfer, after the L3 read has already been paid for.
+    Even when a private match can use a longer key, stop at the shared
+    replay limit so the last prefetched page carries the SWA window
+    that admission can consume.
 
     ``prefetch_from_storage`` still floors the result to ``page_size``.
     """
