@@ -20,7 +20,12 @@ from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.attention.metadata import q8kv8_topk_length_from_indices
 from sglang.kernels.ops.quantization.dsa_quant_k_cache import fp8_ds_mla_row_width
 from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz
-from sglang.srt.utils import get_device_core_count, is_gfx95_supported, print_info_once
+from sglang.srt.utils import (
+    get_device_core_count,
+    is_gfx95_supported,
+    print_info_once,
+    print_warning_once,
+)
 
 _ASYNC_COPY_OFF_ARCHES = frozenset({"gfx950"})
 _IS_FNUZ = is_fp8_fnuz()
@@ -1044,7 +1049,7 @@ def _gluon_prefill_importable() -> bool:
 # The JIT only reaches mfma_scaled, the cdna4 async copies and the schedule_hint launch
 # argument when it compiles, which a probe cannot see, so the first launch is guarded
 # and one failure sends every later call to the Triton h64 kernel.
-_GLUON_PREFILL_STATE = {"launched": False, "disabled": False}
+_GLUON_PREFILL_STATE = {"launched": False, "disabled": False, "error": None}
 
 
 def _run_gluon_sparse_mla_prefill(
@@ -1061,7 +1066,12 @@ def _run_gluon_sparse_mla_prefill(
         if _GLUON_PREFILL_STATE["launched"]:
             raise
         _GLUON_PREFILL_STATE["disabled"] = True
-        print_info_once(f"Gluon sparse MLA prefill did not compile, using Triton: {e}")
+        _GLUON_PREFILL_STATE["error"] = f"{type(e).__name__}: {e}"
+        # a default-on kernel that turns itself off is worth more than a log line
+        # nobody reads, and the reason is the only clue the next reader gets
+        print_warning_once(
+            f"Gluon sparse MLA prefill did not compile, using Triton: {e}"
+        )
         return None
     _GLUON_PREFILL_STATE["launched"] = True
     return res
