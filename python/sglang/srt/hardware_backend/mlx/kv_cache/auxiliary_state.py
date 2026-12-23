@@ -96,8 +96,8 @@ class MlxAuxiliaryStatePool:
         self.device = device
         self.mamba_cache = None
         self.mem_usage = 0
-        # No speculative ReplaySSM cursors: `StateStorage.reset_request_rows`
-        # skips a pool whose cursors are None.
+        # No outstanding ReplaySSM updates in native snapshots.
+        self.replayssm_write_pos = None
         self.replayssm_spec_write_pos = None
         self.replayssm_cache_base = None
         self.replayssm_is_flush = None
@@ -247,14 +247,14 @@ class MlxAuxiliaryStateReqToTokenPool(ReqToTokenPool):
         self,
         *,
         size: int,
-        max_context_len: int,
+        row_width: int,
         device: str,
         enable_memory_saver: bool,
         auxiliary_state_size: int,
     ):
         super().__init__(
             size=size,
-            max_context_len=max_context_len,
+            row_width=row_width,
             device=device,
             enable_memory_saver=enable_memory_saver,
         )

@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import enum
-import importlib
-import importlib.util
 import logging
 import time
 from typing import List
@@ -118,36 +116,6 @@ def get_remote_instance_transfer_engine_info_per_rank(seed_url: str, rank: int):
 
 
 def register_memory_region(model, transfer_engine):
-    if importlib.util.find_spec("torch") is None:
-        return register_memory_region_v1(model, transfer_engine)
-    else:
-        return register_memory_region_v2(model, transfer_engine)
-
-
-def register_memory_region_v1(model, transfer_engine):
-    start_tic = time.time()
-
-    weight_mr_dict = {}
-    for name, weight in model.named_parameters():
-        ret = transfer_engine.register_memory(
-            weight.data_ptr(), weight.numel() * weight.element_size()
-        )
-        if ret != 0:
-            raise RuntimeError(
-                f"register memory failed for weight {name}, error: {ret}"
-            )
-        weight_mr_dict[name] = (
-            weight.data_ptr(),
-            weight.numel(),
-            weight.element_size(),
-        )
-
-    end_tic = time.time()
-    logger.debug(f"Register memory region time: {(end_tic - start_tic):.4f}s")
-    return weight_mr_dict
-
-
-def register_memory_region_v2(model, transfer_engine):
     start_tic = time.time()
 
     weight_mr_dict = {}
@@ -160,9 +128,9 @@ def register_memory_region_v2(model, transfer_engine):
         )
         weight_addr_set.add(weight.data_ptr())
 
-    import torch
+    from sglang.srt.utils.device import get_device_module
 
-    memory_snapshot = torch.cuda.memory.memory_snapshot()
+    memory_snapshot = get_device_module().memory_snapshot()
     weight_blocks_for_reg_mr = []
     # Blocks in each segment have continuous physical addresses,
     # so they can be merged for memory registration.
@@ -190,6 +158,13 @@ def register_memory_region_v2(model, transfer_engine):
                         current_weight_block = (address, size)
         if current_weight_block is not None:
             weight_blocks_for_reg_mr.append(current_weight_block)
+
+    if weight_addr_set and not weight_blocks_for_reg_mr:
+        raise RuntimeError(
+            f"{get_device_module().__name__}.memory_snapshot() reported no "
+            f"active_allocated block for any of the {len(weight_addr_set)} weight "
+            "tensors, so no memory region can be registered."
+        )
 
     # Register merged memory blocks that hold weights.
     for weight_block in weight_blocks_for_reg_mr:

@@ -14,7 +14,7 @@ import json
 import math
 from collections import deque
 from collections.abc import Iterator
-from contextlib import closing
+from contextlib import closing, contextmanager
 from fractions import Fraction
 from itertools import islice
 from typing import Any
@@ -26,7 +26,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from sglang.kernels import get_kernel
-from sglang.multimodal_gen.configs.sample.sampling_params import quality_allows
+from sglang.multimodal_gen import envs as diffusion_envs
 from sglang.multimodal_gen.configs.task_type import DataType
 from sglang.multimodal_gen.runtime.cache.conditioning import (
     _inference_cache,
@@ -51,8 +51,9 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager im
     ComponentUse,
 )
 from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
-    use_vae_fast_path,
+    use_vae_decode_quality,
 )
+from sglang.multimodal_gen.runtime.observability.profiler import SGLDiffusionProfiler
 from sglang.multimodal_gen.runtime.pipelines_core.request_utils import (
     expand_request_outputs,
 )
@@ -98,13 +99,18 @@ from sglang.multimodal_gen.runtime.post_training.rollout_scheduler import (
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-from sglang.multimodal_gen.runtime.utils.profiler import SGLDiffusionProfiler
 from sglang.multimodal_gen.runtime.utils.vision import (
     load_image,
     load_video,
+    open_video_source,
     preprocess_image,
 )
 from sglang.srt.environ import envs
+from sglang.srt.multimodal.media_budget import (
+    MAX_DECODED_BYTES,
+    ByteBudget,
+    check_decoded_bytes,
+)
 from sglang.srt.utils.device import get_compiler_backend
 
 logger = init_logger(__name__)
@@ -256,13 +262,24 @@ def _iter_video_frames_pyav(
     if keep not in ("first", "last"):
         raise ValueError("keep must be 'first' or 'last'")
 
-    with av.open(video_path) as container:
+    with (
+        open_video_source(video_path) as source,
+        av.open(source, options={"protocol_whitelist": "data"}) as container,
+    ):
         if not container.streams.video:
-            raise ValueError(f"No video stream in {video_path!r}")
+            raise ValueError("Input media has no video stream.")
         stream = container.streams.video[0]
         stream.codec_context.thread_type = "SLICE"
         stream.codec_context.thread_count = 1
 
+        # The tail path holds up to num_frames decoder-owned frames before RGB conversion.
+        if keep == "last":
+            check_decoded_bytes(
+                stream.codec_context.width
+                * stream.codec_context.height
+                * 3
+                * num_frames
+            )
         if keep == "first":
             frames = islice(container.decode(stream), num_frames)
         else:
@@ -284,7 +301,9 @@ def _iter_video_frames_pyav(
             else:
                 frames = deque(container.decode(stream), maxlen=num_frames)
 
+        budget = ByteBudget(MAX_DECODED_BYTES)
         for frame in frames:
+            budget.charge(frame.width * frame.height * 3)
             yield frame.to_ndarray(format="rgb24")
 
 
@@ -292,7 +311,7 @@ def _preprocess_video_frames_gpu(
     frames: Iterator[np.ndarray], height: int, width: int
 ) -> list[torch.Tensor]:
     """Resize/crop/normalize batches of up to eight RGB frames on CUDA."""
-    lanczos_resize = get_kernel("mm.lanczos_resize")
+    resize_rgb = get_kernel("mm.resize_rgb")
     processed = []
     while batch := list(islice(frames, 8)):
         pixels = torch.from_numpy(np.stack(batch)).pin_memory().cuda(non_blocking=True)
@@ -300,10 +319,12 @@ def _preprocess_video_frames_gpu(
         scale = max(width / source_w, height / source_h)
         resized_h = math.ceil(scale * source_h)
         resized_w = math.ceil(scale * source_w)
-        output = lanczos_resize(
+        output = resize_rgb(
             pixels,
             resized_h,
             resized_w,
+            filter="lanczos",
+            reference="pillow",
             crop=(
                 (resized_h - height) // 2,
                 (resized_w - width) // 2,
@@ -341,7 +362,7 @@ class Cosmos3ImagePreprocessStage(PipelineStage):
         """Load transfer media as CPU ``uint8 [1, 3, T, H, W]``."""
         frames = load_video(control_path, max_frames=max_frames)
         if not frames:
-            raise ValueError(f"No frames decoded from transfer video: {control_path!r}")
+            raise ValueError("No frames decoded from transfer video.")
         frames = frames[:max_frames]
         frames_cthw = torch.stack(
             [_pil_to_uint8_tensor(frame.convert("RGB")) for frame in frames],
@@ -571,7 +592,7 @@ class Cosmos3ImagePreprocessStage(PipelineStage):
                 else:
                     processed = _preprocess_video_frames_gpu(frames, target_h, target_w)
             if not processed:
-                raise ValueError(f"No frames decoded from video: {video_path!r}")
+                raise ValueError("No frames decoded from input video.")
             # Pad CUDA frames after conversion to the VAE dtype instead.
             if force_cpu:
                 if len(processed) < num_source_frames:
@@ -1264,6 +1285,9 @@ class Cosmos3TimestepPreparationStage(PipelineStage):
         return batch
 
 
+_BATCHED_CFG_MARGIN_BYTES = 1 * 1024**3
+
+
 class Cosmos3DenoisingStage(PipelineStage):
     """Cosmos3 denoise loop, including CFG and the parallelism modes.
 
@@ -1302,6 +1326,9 @@ class Cosmos3DenoisingStage(PipelineStage):
         # ``batch.extra["transformer_extra_kwargs"]`` (e.g. the Cosmos3
         # multiview attention layout and temporal wrap period).
         self._extra_transformer_kwargs: dict[str, Any] = {}
+        # The request being denoised; bound only for one denoising loop so the
+        # stage never keeps a finished request (and its tensors) alive.
+        self._request_batch: Req | None = None
 
         # Apply torch.compile if enabled
         if server_args is not None:
@@ -1384,8 +1411,8 @@ class Cosmos3DenoisingStage(PipelineStage):
         self,
         latents: torch.Tensor,
         timestep: torch.Tensor,
-        text_ids: torch.Tensor,
-        text_mask: torch.Tensor,
+        text_ids: torch.Tensor | None,
+        text_mask: torch.Tensor | None,
         video_shape: tuple[int, int, int],
         fps: float,
         cache_key: str = "default",
@@ -1399,6 +1426,9 @@ class Cosmos3DenoisingStage(PipelineStage):
         action_fps: float | None = None,
         action_start_frame_offset: int = 1,
         control_latents: list[torch.Tensor] | None = None,
+        cfg_text_branches: (
+            tuple[tuple[str, torch.Tensor, torch.Tensor, int | None], ...] | None
+        ) = None,
     ) -> torch.Tensor | tuple[torch.Tensor, ...]:
         """Run transformer forward pass.
 
@@ -1415,7 +1445,14 @@ class Cosmos3DenoisingStage(PipelineStage):
         """
         if current_timestep is None:
             current_timestep = int(timestep.flatten()[0].item())
-        with set_forward_context(current_timestep=current_timestep, attn_metadata=None):
+        extra_kwargs = dict(self._extra_transformer_kwargs)
+        if cfg_text_branches is not None:
+            extra_kwargs["cfg_text_branches"] = cfg_text_branches
+        with set_forward_context(
+            current_timestep=current_timestep,
+            attn_metadata=None,
+            forward_batch=self._request_batch,
+        ):
             return self.transformer(
                 hidden_states=latents,
                 encoder_hidden_states=None,  # Not used by Cosmos3
@@ -1436,8 +1473,148 @@ class Cosmos3DenoisingStage(PipelineStage):
                 transfer_share_vision_temporal_positions=getattr(
                     self, "_share_vision_temporal_positions", True
                 ),
-                **self._extra_transformer_kwargs,
+                **extra_kwargs,
             )
+
+    def _estimate_batched_cfg_activation_bytes(
+        self,
+        *,
+        video_shape: tuple[int, int, int],
+        sound_latents: torch.Tensor | None,
+        action_latents: torch.Tensor | None,
+        branch_batch: int,
+        cond_text_seq_len: int,
+        uncond_text_seq_len: int,
+        dtype: torch.dtype,
+    ) -> int:
+        """Estimate live GEN activations plus uncached UND KV caches for B=2 CFG."""
+        T, H, W = video_shape
+        p = max(1, int(getattr(self.transformer, "latent_patch_size", 1)))
+        Hp = (H + p - 1) // p
+        Wp = (W + p - 1) // p
+        gen_tokens = T * Hp * Wp
+        if sound_latents is not None:
+            gen_tokens += sound_latents.shape[-1]
+        if action_latents is not None:
+            gen_tokens += action_latents.shape[1]
+        hidden = int(getattr(self.transformer, "hidden_size", 0))
+        intermediate = int(getattr(self.transformer, "intermediate_size", 0))
+        if gen_tokens <= 0 or hidden <= 0 or intermediate <= 0:
+            return 0
+        # Live GEN-layer peak per row: SwiGLU gate_up (2 * intermediate) +
+        # SwiGLU output (intermediate) + hidden/residual/norm buffers (~4 * hidden).
+        gen_bytes = (
+            2
+            * max(1, branch_batch)
+            * gen_tokens
+            * (3 * intermediate + 4 * hidden)
+            * dtype.itemsize
+        )
+        # Include UND K/V caches that will be allocated and retained across all
+        # layers for any text branch not yet cached on the transformer.
+        cached_kv = getattr(self.transformer, "cached_kv", None)
+        uncached_text_tokens = 0
+        for key, seq_len in (
+            ("uncond", uncond_text_seq_len),
+            ("cond", cond_text_seq_len),
+        ):
+            if seq_len > 0 and (
+                not isinstance(cached_kv, dict) or key not in cached_kv
+            ):
+                uncached_text_tokens += seq_len
+        num_layers = int(getattr(self.transformer, "num_hidden_layers", 0))
+        num_attn_heads = int(getattr(self.transformer, "num_attention_heads", 0))
+        num_kv_heads = int(getattr(self.transformer, "num_key_value_heads", 0))
+        head_dim = int(getattr(self.transformer, "head_dim", 0))
+        # Each cached UND V is a slice of the full QKV projection
+        # (num_attn_heads + 2 * num_kv_heads) while K_gen is a separate
+        # num_kv_heads tensor, so caching (K_gen, V) retains
+        # num_attn_heads + 3 * num_kv_heads heads per layer.
+        retained_und_heads = (
+            num_attn_heads + 3 * num_kv_heads
+            if num_attn_heads > 0
+            else 2 * num_kv_heads
+        )
+        und_kv_bytes = (
+            num_layers
+            * max(1, branch_batch)
+            * uncached_text_tokens
+            * retained_und_heads
+            * head_dim
+            * dtype.itemsize
+        )
+        return gen_bytes + und_kv_bytes
+
+    @staticmethod
+    def _batched_cfg_fits(need_bytes: int, device: torch.device) -> bool:
+        """Return whether free device memory covers batched CFG activations plus margin."""
+        if need_bytes <= 0 or device.type in ("cpu", "meta"):
+            return True
+        try:
+            free_bytes = int(
+                current_platform.get_available_gpu_memory(
+                    device_id=device.index or 0, empty_cache=False
+                )
+                * 1024**3
+            )
+        except NotImplementedError:
+            return True
+        if device.type == "cuda":
+            # Unused cached blocks from earlier stages are reusable by the B=2 forward.
+            free_bytes += torch.cuda.memory_reserved(
+                device
+            ) - torch.cuda.memory_allocated(device)
+        if need_bytes + _BATCHED_CFG_MARGIN_BYTES <= free_bytes:
+            return True
+        logger.info_once(
+            "Running ragged Cosmos3 CFG branches serially: batching them needs about "
+            "%.2f GiB (estimate plus margin) and %.2f GiB is free.",
+            (need_bytes + _BATCHED_CFG_MARGIN_BYTES) / 1024**3,
+            free_bytes / 1024**3,
+        )
+        return False
+
+    def _can_batch_ragged_text_cfg(
+        self,
+        *,
+        batch: Req,
+        server_args: ServerArgs,
+        video_shape: tuple[int, int, int],
+        sound_latents: torch.Tensor | None,
+        action_latents: torch.Tensor | None,
+        latents: torch.Tensor,
+        cond_text_seq_len: int = 0,
+        uncond_text_seq_len: int = 0,
+    ) -> bool:
+        """Gate ragged B=2 text CFG by quality tier, parallelism, and VRAM budget."""
+        # Batching changes reduction order and can switch B200 cross-attention from
+        # cuDNN to FA4, so the bit-exact tier stays on the serial path.
+        if getattr(batch.sampling_params, "quality", None) == "exact":
+            return False
+        if self._extra_transformer_kwargs:
+            return False
+        if not getattr(self.transformer, "supports_ragged_cfg_batching", False):
+            return False
+        # Per-rank free-VRAM checks could diverge across FSDP ranks and deadlock.
+        if bool(getattr(server_args, "use_fsdp_inference", False)) and (
+            get_world_size() > 1
+        ):
+            return False
+        branch_batch = (
+            int(latents.shape[0])
+            if hasattr(latents, "shape") and len(latents.shape) > 0
+            else 1
+        )
+        need_bytes = self._estimate_batched_cfg_activation_bytes(
+            video_shape=video_shape,
+            sound_latents=sound_latents,
+            action_latents=action_latents,
+            branch_batch=branch_batch,
+            cond_text_seq_len=cond_text_seq_len,
+            uncond_text_seq_len=uncond_text_seq_len,
+            dtype=latents.dtype,
+        )
+        return self._batched_cfg_fits(need_bytes, latents.device)
 
     @staticmethod
     def _cfg_active_at(t: float, interval: tuple[float, float] | None) -> bool:
@@ -1616,10 +1793,13 @@ class Cosmos3DenoisingStage(PipelineStage):
                 batch.num_inference_steps, device=batch.latents.device
             )
             batch.timesteps = self.scheduler.timesteps
-            with self.use_declared_component(
-                component_name="transformer",
-                module=self.transformer,
-                phase="denoise",
+            with (
+                self.use_declared_component(
+                    component_name="transformer",
+                    module=self.transformer,
+                    phase="denoise",
+                ),
+                self._bind_request(batch),
             ):
                 self._denoise_once(batch, server_args, generator=generator)
             with self.use_declared_component(
@@ -1795,6 +1975,9 @@ class Cosmos3DenoisingStage(PipelineStage):
         timestep_values = timesteps.tolist()
         # UND cache keys of the branches the previous step split across CFG ranks.
         prev_step_cfg_split: tuple[str, ...] | None = None
+        # Evaluated at most once per request so per-rank free VRAM is queried
+        # before step 0 allocates activations and cannot flap mid-request.
+        ragged_text_cfg_allowed: bool | None = None
 
         for i, t in progress_bar:
             # Precision is chosen once per step, before any transformer call,
@@ -1873,8 +2056,27 @@ class Cosmos3DenoisingStage(PipelineStage):
                 cond_text_seq_len = batch.extra["cond_text_seq_len"]
                 uncond_text_seq_len = batch.extra["uncond_text_seq_len"]
                 text_seq_lens_differ = cond_text_seq_len != uncond_text_seq_len
+                single_cfg_rank_control_free = (
+                    cfg_world_size == 1 and control_latents is None
+                )
+                if single_cfg_rank_control_free and text_seq_lens_differ:
+                    if ragged_text_cfg_allowed is None:
+                        ragged_text_cfg_allowed = self._can_batch_ragged_text_cfg(
+                            batch=batch,
+                            server_args=server_args,
+                            video_shape=video_shape,
+                            sound_latents=sound_latents,
+                            action_latents=action_latents,
+                            latents=latents,
+                            cond_text_seq_len=cond_text_seq_len,
+                            uncond_text_seq_len=uncond_text_seq_len,
+                        )
+                    can_batch_ragged_text_cfg = ragged_text_cfg_allowed
+                else:
+                    can_batch_ragged_text_cfg = False
                 if (
                     text_seq_lens_differ
+                    and not can_batch_ragged_text_cfg
                     and not self._logged_cfg_split
                     and not self._current_batch_is_warmup
                 ):
@@ -1885,11 +2087,8 @@ class Cosmos3DenoisingStage(PipelineStage):
                         "the CFG branches in separate forwards to keep padding "
                         "out of the cross-attention"
                     )
-                single_cfg_rank_control_free = (
-                    cfg_world_size == 1 and control_latents is None
-                )
-                can_batch_text_cfg = (
-                    single_cfg_rank_control_free and not text_seq_lens_differ
+                can_batch_text_cfg = single_cfg_rank_control_free and (
+                    not text_seq_lens_differ or can_batch_ragged_text_cfg
                 )
                 if can_batch_text_cfg:
                     # Single-CFG-rank, control-free text CFG: one batched forward
@@ -1906,6 +2105,8 @@ class Cosmos3DenoisingStage(PipelineStage):
                         guidance_scale=effective_scale,
                         noisy_frame_mask=velocity_mask,
                         max_text_seq_len=cond_text_seq_len,
+                        cond_text_seq_len=cond_text_seq_len,
+                        uncond_text_seq_len=uncond_text_seq_len,
                         current_timestep=i,
                         sound_latents=sound_latents,
                         action_latents=action_latents,
@@ -2091,12 +2292,23 @@ class Cosmos3DenoisingStage(PipelineStage):
     def forward(self, batch: Req, server_args: ServerArgs) -> Req:
         if batch.extra.get("transfer_plan") is not None:
             return self._forward_transfer(batch, server_args)
-        with self.use_declared_component(
-            component_name="transformer",
-            module=self.transformer,
-            phase="denoise",
+        with (
+            self.use_declared_component(
+                component_name="transformer",
+                module=self.transformer,
+                phase="denoise",
+            ),
+            self._bind_request(batch),
         ):
             return self._denoise_once(batch, server_args)
+
+    @contextmanager
+    def _bind_request(self, batch: Req):
+        self._request_batch = batch
+        try:
+            yield
+        finally:
+            self._request_batch = None
 
     def _predict_noise_cfg(
         self,
@@ -2316,6 +2528,8 @@ class Cosmos3DenoisingStage(PipelineStage):
         guidance_scale: float,
         noisy_frame_mask: torch.Tensor | None = None,
         max_text_seq_len: int | None = None,
+        cond_text_seq_len: int | None = None,
+        uncond_text_seq_len: int | None = None,
         current_timestep: int | None = None,
         sound_latents: torch.Tensor | None = None,
         action_latents: torch.Tensor | None = None,
@@ -2328,14 +2542,33 @@ class Cosmos3DenoisingStage(PipelineStage):
 
         Kept only for the non-parallel, control-free text path: one batched
         forward has lower kernel-launch overhead than two serial ones, and
-        doubling the GEN tokens is cheap here. The caller does not route control
-        through this (batching the larger control-in forwards risks OOM on big
-        models — that path uses ``_predict_noise_cfg`` instead) and CFG parallel
-        splits branches across ranks rather than batching.
+        doubling the GEN tokens is cheap here. When prompt and negative prompt
+        tokenize to different lengths, each branch runs its UND pass at its own
+        native length and GEN cross-attends against the ragged prefixes without
+        padding. The caller does not route control through this (batching the
+        larger control-in forwards risks OOM on big models — that path uses
+        ``_predict_noise_cfg`` instead) and CFG parallel splits branches across
+        ranks rather than batching.
         """
         latents_b = torch.cat([latents, latents], dim=0)
-        text_ids_b = torch.cat([uncond_text_ids, cond_text_ids], dim=0)
-        text_mask_b = torch.cat([uncond_text_mask, cond_text_mask], dim=0)
+        is_ragged = (
+            cond_text_seq_len is not None
+            and uncond_text_seq_len is not None
+            and cond_text_seq_len != uncond_text_seq_len
+        )
+        if is_ragged:
+            text_ids_b = None
+            text_mask_b = None
+            cfg_text_branches = (
+                ("uncond", uncond_text_ids, uncond_text_mask, uncond_text_seq_len),
+                ("cond", cond_text_ids, cond_text_mask, cond_text_seq_len),
+            )
+            cache_key = "cfg_batched_ragged"
+        else:
+            text_ids_b = torch.cat([uncond_text_ids, cond_text_ids], dim=0)
+            text_mask_b = torch.cat([uncond_text_mask, cond_text_mask], dim=0)
+            cfg_text_branches = None
+            cache_key = "cfg_batched"
         timestep_b = torch.cat([timestep, timestep], dim=0)
         mask_b = (
             torch.cat([noisy_frame_mask, noisy_frame_mask], dim=0)
@@ -2363,16 +2596,16 @@ class Cosmos3DenoisingStage(PipelineStage):
             else None
         )
 
-        out = self._run_transformer(
+        run_kwargs = dict(
             latents=latents_b,
             timestep=timestep_b,
             text_ids=text_ids_b,
             text_mask=text_mask_b,
             video_shape=video_shape,
             fps=fps,
-            cache_key="cfg_batched",
+            cache_key=cache_key,
             noisy_frame_mask=mask_b,
-            max_text_seq_len=max_text_seq_len,
+            max_text_seq_len=None if is_ragged else max_text_seq_len,
             current_timestep=current_timestep,
             sound_latents=sound_b,
             action_latents=action_b,
@@ -2382,6 +2615,9 @@ class Cosmos3DenoisingStage(PipelineStage):
             action_start_frame_offset=action_start_frame_offset,
             control_latents=None,
         )
+        if cfg_text_branches is not None:
+            run_kwargs["cfg_text_branches"] = cfg_text_branches
+        out = self._run_transformer(**run_kwargs)
 
         def _combine(o: torch.Tensor) -> torch.Tensor:
             uncond, cond = o.chunk(2, dim=0)
@@ -2628,32 +2864,72 @@ class Cosmos3DecodingStage(PipelineStage):
     def _postprocess_tensor(decoded: torch.Tensor) -> torch.Tensor:
         return decoded.mul_(0.5).add_(0.5).clamp_(0, 1).float()
 
+    @staticmethod
+    def _postprocess_streamed_chunk(decoded: torch.Tensor) -> torch.Tensor:
+        return decoded.mul(0.5).add_(0.5).clamp_(0, 1).float()
+
+    def _streams_frames(self, batch: Req) -> bool:
+        return not (
+            not self.vae.supports_decode_on_frames
+            or (self._guardrails and batch.use_guardrails is not False)
+            or batch.action_latents is not None
+            or self._transfer_display_is_composed(batch)
+        )
+
     def _encode_while_decoding(
         self, batch: Req, server_args: ServerArgs
     ) -> EncodeWhileDecoding | None:
-        """An encoder fed by the decode, if the plain video frames go straight to the MP4."""
-        if (
-            not self.vae.supports_decode_on_frames
-            or (self._guardrails and batch.use_guardrails is not False)
-            or (self.sound_tokenizer is not None and batch.audio_latents is not None)
-            or batch.action_latents is not None
-            or batch.extra.get("transfer_plan") is not None
-        ):
+        if not self._streams_frames(batch):
             return None
         save_file_path = streamed_video_output_path(
             batch, server_args, int(batch.latents.shape[0])
         )
         if save_file_path is None:
             return None
+        has_audio = self.sound_tokenizer is not None and batch.audio_latents is not None
+        if has_audio:
+            if not diffusion_envs.SGLANG_USE_NVENC:
+                return None
+            from sglang.multimodal_gen.runtime.postprocess.nvenc_video_encoder import (
+                supports_nvenc,
+            )
+
+            if not supports_nvenc(batch.latents.device):
+                return None
         return EncodeWhileDecoding(
-            save_file_path, batch, finish_frames=self._postprocess_tensor
+            save_file_path,
+            batch,
+            finish_frames=self._postprocess_streamed_chunk,
+            use_nvenc=diffusion_envs.SGLANG_USE_NVENC,
         )
+
+    def _decode_audio(self, batch: Req, device: torch.device):
+        if self.sound_tokenizer is None or batch.audio_latents is None:
+            return None, None
+        with self.use_declared_component(
+            component_name="sound_tokenizer", module=self.sound_tokenizer
+        ) as sound_tokenizer:
+            assert sound_tokenizer is not None
+            with torch.no_grad():
+                decoded_audio = sound_tokenizer.decode(batch.audio_latents.to(device))
+        audio = decoded_audio.float().cpu()
+        audio_sample_rate = sound_tokenizer.sample_rate
+        self.log_debug(
+            "Decoded audio tensor shape: %s @ %s Hz",
+            tuple(audio.shape),
+            audio_sample_rate,
+        )
+        return audio, audio_sample_rate
 
     @staticmethod
     def _postprocess_video_np(video: torch.Tensor, is_image_gen: bool) -> np.ndarray:
         if is_image_gen:
             return video.squeeze(2).permute(0, 2, 3, 1).cpu().numpy()
         return video.permute(0, 2, 3, 4, 1).cpu().numpy()
+
+    @staticmethod
+    def _transfer_display_is_composed(batch: Req) -> bool:
+        return batch.extra.get("transfer_plan") is not None
 
     @staticmethod
     def _compose_transfer_display(output: torch.Tensor, batch: Req) -> torch.Tensor:
@@ -2740,6 +3016,17 @@ class Cosmos3DecodingStage(PipelineStage):
                 **action_metadata,
             )
 
+        pre_encoded_paths = batch.extra.pop("streamed_video_output_file_paths", None)
+        if pre_encoded_paths is not None:
+            return OutputBatch(
+                output=None,
+                output_file_paths=pre_encoded_paths,
+                action_pred=action_pred,
+                metrics=batch.metrics,
+                rollout_trajectory_data=batch.rollout_trajectory_data,
+                **action_metadata,
+            )
+
         is_image_gen = batch.data_type == DataType.IMAGE
         self.log_info(
             "Decoding latents to image..."
@@ -2755,10 +3042,7 @@ class Cosmos3DecodingStage(PipelineStage):
             with self.use_declared_component(component_name="vae", module=self.vae):
                 with (
                     torch.no_grad(),
-                    use_vae_fast_path(
-                        self.vae,
-                        quality_allows(batch.sampling_params.quality, "lossless"),
-                    ),
+                    use_vae_decode_quality(self.vae, batch.sampling_params.quality),
                 ):
                     try:
                         decoded = self._decode_latents(batch.latents, on_frames=stream)
@@ -2769,9 +3053,24 @@ class Cosmos3DecodingStage(PipelineStage):
                             stream.abort()
                         raise
             if output_file_paths is not None:
+                audio, audio_sample_rate = self._decode_audio(batch, device)
+                if audio is not None:
+                    from sglang.multimodal_gen.runtime.entrypoints.utils import (
+                        _maybe_mux_audio_into_mp4,
+                    )
+
+                    _maybe_mux_audio_into_mp4(
+                        save_file_path=output_file_paths[0],
+                        audio=audio,
+                        frames=range(int(decoded.shape[2])),
+                        fps=batch.fps,
+                        audio_sample_rate=audio_sample_rate,
+                    )
                 return OutputBatch(
                     output=None,
                     output_file_paths=output_file_paths,
+                    audio=audio,
+                    audio_sample_rate=audio_sample_rate,
                     metrics=batch.metrics,
                     rollout_trajectory_data=batch.rollout_trajectory_data,
                     **action_metadata,
@@ -2795,24 +3094,7 @@ class Cosmos3DecodingStage(PipelineStage):
         elif not is_image_gen:
             self.log_debug("Postprocessed video tensor shape: %s", output.shape)
 
-        audio = None
-        audio_sample_rate = None
-        if self.sound_tokenizer is not None and batch.audio_latents is not None:
-            with self.use_declared_component(
-                component_name="sound_tokenizer", module=self.sound_tokenizer
-            ) as sound_tokenizer:
-                assert sound_tokenizer is not None
-                with torch.no_grad():
-                    decoded_audio = sound_tokenizer.decode(
-                        batch.audio_latents.to(device)
-                    )
-            audio = decoded_audio.float().cpu()
-            audio_sample_rate = sound_tokenizer.sample_rate
-            self.log_debug(
-                "Decoded audio tensor shape: %s @ %s Hz",
-                tuple(audio.shape),
-                audio_sample_rate,
-            )
+        audio, audio_sample_rate = self._decode_audio(batch, device)
 
         return OutputBatch(
             output=output,
