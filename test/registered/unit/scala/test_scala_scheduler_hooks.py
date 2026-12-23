@@ -244,9 +244,7 @@ class TestScheduleBatchScalaMembership(CustomTestCase):
                 multimodal_inputs=None,
                 retracted_stain=True,
                 is_retracted=False,
-                kv=SimpleNamespace(
-                    holds_mamba=True,
-                    mamba_cow_src_index=None,
+                kv=ReqKvInfo(
                     mamba_needs_clear=True,
                     mamba_pool_idx=torch.tensor(prefix_len),
                 ),
@@ -333,6 +331,29 @@ class TestScheduleBatchScalaMembership(CustomTestCase):
         ledger.extend_snapshot.assert_called_once_with(
             batch, track_mask=[], track_positions=[]
         )
+
+    def test_extend_snapshot_sees_cow_before_handoff_for_reused_row(self):
+        sources = []
+
+        def extend_snapshot(batch, **kwargs):
+            sources.append(batch.reqs[1].kv.mamba_cow_src_index.item())
+
+        ledger = SimpleNamespace(extend_snapshot=extend_snapshot)
+        batch = self._extend_batch(_ScalaAllocator(ledger=ledger))
+        reused = batch.reqs[1].kv
+        reused.req_pool_idx = 1
+        reused.mamba_cow_src_index = torch.tensor([3])
+        reused.mamba_needs_clear = False
+
+        self._prepare_for_extend(batch, extra_buffer=False)
+
+        self.assertEqual(sources, [3])
+        self.assertIsNone(reused.mamba_cow_src_index)
+        pending = batch.pending_state_init
+        self.assertEqual(pending.cow_rows, (1,))
+        self.assertEqual(pending.cow_sources.tolist(), [3])
+        self.assertEqual(pending.cow_destinations.tolist(), [4])
+        self.assertEqual(pending.clear_indices.tolist(), [0])
 
     def test_extend_takes_no_snapshot_without_a_scala_allocator(self):
         for allocator in _non_scala_allocators():
