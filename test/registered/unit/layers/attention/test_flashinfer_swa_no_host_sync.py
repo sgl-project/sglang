@@ -19,6 +19,7 @@ from sglang.srt.mem_cache.kv.alloc.id_space import window_read
 from sglang.srt.mem_cache.kv.alloc.iteration_ids import IterationIds
 from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.speculative.eagle_info import EagleVerifyInput
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
@@ -39,9 +40,18 @@ def _make_static_swa_fixtures(bs: int = 3, max_seq: int = 32):
     mapping = (torch.arange(full_size, dtype=torch.int64, device=device) * 3 + 7) % 1000
     mapping[-1] = -1
 
-    swa_pool = SWAKVPool.__new__(SWAKVPool)
-    swa_pool.full_to_swa_index_mapping = mapping
-    swa_pool.request_window = None
+    swa_pool = SWAKVPool(
+        size=8,
+        size_swa=8,
+        page_size=1,
+        dtype=torch.bfloat16,
+        head_num=1,
+        head_dim=8,
+        swa_attention_layer_ids=[0],
+        full_attention_layer_ids=[1],
+        device="cuda",
+    )
+    swa_pool.register_mapping(mapping)
 
     allocator = SimpleNamespace(hands_out_virtual_ids=False)
     runner_ids = RunnerIds(
@@ -64,6 +74,35 @@ def _make_static_swa_fixtures(bs: int = 3, max_seq: int = 32):
 
     swa_space = SimpleNamespace(ids=_forbid_post_translate)
     return req_to_token, mapping, swa_pool, runner_ids, plan, swa_space
+
+
+def _make_updater(
+    updater_cls, *, window: int, runner_ids=None, swa_pool=None, swa_space=None
+):
+    """Build an indices updater from the runner / backend facts its constructor reads."""
+    model_runner = SimpleNamespace(
+        model_config=SimpleNamespace(
+            get_max_num_attention_heads=lambda: 8,
+            get_num_kv_heads=lambda tp_size, dcp_size: 2,
+            head_dim=128,
+        ),
+        dtype=torch.bfloat16,
+        sliding_window_size=window,
+    )
+    attn_backend = SimpleNamespace(
+        flashinfer_kv_cache_dtype=torch.bfloat16,
+        dispatch_reason=fb.WrapperDispatch.SLIDING_WINDOW,
+        kv_indptr=[],
+        qo_indptr=[],
+        kv_last_page_len=torch.ones(4, dtype=torch.int32, device="cuda"),
+        prefill_wrappers_ragged=[],
+        dq_paged_kernel_lens=None,
+        runner_ids=runner_ids,
+        _swa_kv_pool=swa_pool,
+        _swa_space=swa_space,
+    )
+    with get_parallel().override(attn_tp_size=1, attn_dcp_size=1):
+        return updater_cls(model_runner, attn_backend)
 
 
 class _StubWrapper:
@@ -89,19 +128,13 @@ class TestFlashInferSWANoHostSync(CustomTestCase):
         req_to_token, mapping, swa_pool, runner_ids, plan, swa_space = (
             _make_static_swa_fixtures()
         )
-        updater = fb.FlashInferIndicesUpdaterDecode.__new__(
-            fb.FlashInferIndicesUpdaterDecode
+        updater = _make_updater(
+            fb.FlashInferIndicesUpdaterDecode,
+            window=8,
+            runner_ids=runner_ids,
+            swa_pool=swa_pool,
+            swa_space=swa_space,
         )
-        updater.num_qo_heads = 8
-        updater.num_kv_heads = 2
-        updater.head_dim = 128
-        updater.data_type = torch.bfloat16
-        updater.q_data_type = torch.bfloat16
-        updater.sliding_window_size = 8
-        updater.attn_backend = SimpleNamespace(runner_ids=runner_ids)
-        updater.kv_last_page_len = torch.ones(4, dtype=torch.int32, device="cuda")
-        updater._swa_kv_pool = swa_pool
-        updater._swa_space = swa_space
 
         req_pool_indices = torch.tensor([0, 1, 2], dtype=torch.int32, device="cuda")
         seq_lens_cpu = torch.tensor([5, 9, 9], dtype=torch.int32)
@@ -145,21 +178,13 @@ class TestFlashInferSWANoHostSync(CustomTestCase):
         req_to_token, mapping, swa_pool, runner_ids, plan, swa_space = (
             _make_static_swa_fixtures()
         )
-        updater = fb.FlashInferIndicesUpdaterPrefill.__new__(
-            fb.FlashInferIndicesUpdaterPrefill
+        updater = _make_updater(
+            fb.FlashInferIndicesUpdaterPrefill,
+            window=8,
+            runner_ids=runner_ids,
+            swa_pool=swa_pool,
+            swa_space=swa_space,
         )
-        updater.num_qo_heads = 8
-        updater.num_kv_heads = 2
-        updater.head_dim = 128
-        updater.data_type = torch.bfloat16
-        updater.q_data_type = torch.bfloat16
-        updater.sliding_window_size = 8
-        updater.attn_backend = SimpleNamespace(
-            runner_ids=runner_ids, dq_paged_kernel_lens=None
-        )
-        updater.kv_last_page_len = torch.ones(4, dtype=torch.int32, device="cuda")
-        updater._swa_kv_pool = swa_pool
-        updater._swa_space = swa_space
 
         req_pool_indices = torch.tensor([0, 1, 2], dtype=torch.int32, device="cuda")
         prefix_lens = torch.tensor([4, 12, 0], dtype=torch.int32, device="cuda")
@@ -210,21 +235,13 @@ class TestFlashInferSWANoHostSync(CustomTestCase):
         req_to_token, mapping, swa_pool, runner_ids, plan, swa_space = (
             _make_static_swa_fixtures()
         )
-        updater = fb.FlashInferIndicesUpdaterPrefill.__new__(
-            fb.FlashInferIndicesUpdaterPrefill
+        updater = _make_updater(
+            fb.FlashInferIndicesUpdaterPrefill,
+            window=8,
+            runner_ids=runner_ids,
+            swa_pool=swa_pool,
+            swa_space=swa_space,
         )
-        updater.num_qo_heads = 8
-        updater.num_kv_heads = 2
-        updater.head_dim = 128
-        updater.data_type = torch.bfloat16
-        updater.q_data_type = torch.bfloat16
-        updater.sliding_window_size = 8
-        updater.attn_backend = SimpleNamespace(
-            runner_ids=runner_ids, dq_paged_kernel_lens=None
-        )
-        updater.kv_last_page_len = torch.ones(4, dtype=torch.int32, device="cuda")
-        updater._swa_kv_pool = swa_pool
-        updater._swa_space = swa_space
 
         draft_token_num = 3
         req_pool_indices = torch.tensor([0, 1], dtype=torch.int32, device="cuda")
@@ -240,10 +257,12 @@ class TestFlashInferSWANoHostSync(CustomTestCase):
             ]
         ).to(torch.int32)
 
-        spec_info = EagleVerifyInput.__new__(EagleVerifyInput)
-        spec_info.spec_input_type = fb.SpecInputType.EAGLE_VERIFY
-        spec_info.draft_token_num = draft_token_num
-        spec_info.num_tokens_per_req = draft_token_num
+        spec_info = EagleVerifyInput.create_idle_input(
+            topk=1,
+            spec_steps=draft_token_num - 1,
+            num_verify_tokens=draft_token_num,
+            device="cuda",
+        )
         spec_info.custom_mask = torch.ones(512, dtype=torch.bool, device="cuda")
 
         wrapper_ragged = _StubWrapper()
@@ -279,11 +298,8 @@ class TestFlashInferSWANoHostSync(CustomTestCase):
     def test_ragged_swa_prefix_custom_mask_no_host_sync_and_exact_parity(self):
         """Ragged SWA prefix mask uses host lengths and an analytical boundary
         check with zero CUDA syncs, matching the dense reference bit for bit."""
-        updater = fb.FlashInferIndicesUpdaterPrefill.__new__(
-            fb.FlashInferIndicesUpdaterPrefill
-        )
         window = 4
-        updater.sliding_window_size = window
+        updater = _make_updater(fb.FlashInferIndicesUpdaterPrefill, window=window)
 
         cases = (
             # All queries within window (exact boundary: kv_start == p + e - 1 - w).
