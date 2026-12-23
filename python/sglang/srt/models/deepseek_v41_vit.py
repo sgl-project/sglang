@@ -81,13 +81,22 @@ class Attention(VisionAttention):
 
 class MLP(nn.Module):
     def __init__(self, args):
+        from sglang.srt.layers.activation import SiluAndMul
+
         super().__init__()
         self.w1 = nn.Linear(args.vision_dim, 2 * args.vision_inter_dim, bias=False)
+        self.act = SiluAndMul()
         self.w2 = nn.Linear(args.vision_inter_dim, args.vision_dim, bias=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        gate, up = self.w1(x).chunk(2, dim=-1)
-        return self.w2(F.silu(gate) * up)
+        proj = self.w1(x)
+        if (
+            proj.is_cuda
+            and proj.numel() > 0
+            and proj.dtype in (torch.float16, torch.bfloat16)
+        ):
+            return self.w2(self.act(proj))
+        return self.w2(self.act.forward_native(proj))
 
 
 class Block(nn.Module):
@@ -145,7 +154,19 @@ class Aligner(nn.Module):
 
     def forward(self, x: torch.Tensor, n_h: int, n_w: int) -> torch.Tensor:
         r = self.downsample_ratio
-        x = x.view(n_h, n_w, -1).permute(2, 0, 1)
-        x = F.pad(x, (0, -n_w % r, 0, -n_h % r))
-        x = F.unfold(x.unsqueeze(0), r, stride=r).squeeze(0).transpose(0, 1)
+        c = x.shape[-1]
+        x = x.view(n_h, n_w, c)
+        pad_h = -n_h % r
+        pad_w = -n_w % r
+        if pad_h or pad_w:
+            x = F.pad(x, (0, 0, 0, pad_w, 0, pad_h))
+        # Match unfold order within each patch: channel, row, column.
+        h_out = (n_h + pad_h) // r
+        w_out = (n_w + pad_w) // r
+        x = (
+            x.view(h_out, r, w_out, r, c)
+            .permute(0, 2, 4, 1, 3)
+            .contiguous()
+            .view(h_out * w_out, c * r * r)
+        )
         return self.w2(F.gelu(self.w1(x)))
