@@ -309,13 +309,17 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 self.hot_token_id is not None
                 and self.hot_token_id.shape[0] != self.target_vocab_size
             ):
-                if get_disagg().disaggregation_mode == "decode":
+                # An engine that can change role is a decode server later, with this draft worker.
+                if (
+                    get_disagg().disaggregation_mode == "decode"
+                    or get_disagg().enable_pd_role_switch
+                ):
                     # pd_first_draft_proposal builds a request's first q at the
                     # target vocabulary width, not the draft width q travels at.
                     raise ValueError(
                         "--speculative-use-rejection-sampling with a reduced draft "
                         "vocabulary is not supported on a PD-disaggregation decode "
-                        "server."
+                        "server, or one --enable-pd-role-switch can make one."
                     )
                 logger.info(
                     "Rejection sampling with a reduced draft vocabulary "
