@@ -75,6 +75,7 @@ def _model_config(
     quantization=None,
     dtype=torch.float32,
     is_draft_model=False,
+    is_multimodal=False,
 ):
     return SimpleNamespace(
         hf_config=PretrainedConfig() if hf_config is None else hf_config,
@@ -83,6 +84,7 @@ def _model_config(
         quantization=quantization,
         dtype=dtype,
         is_draft_model=is_draft_model,
+        is_multimodal=is_multimodal,
     )
 
 
@@ -202,7 +204,7 @@ class TestLoadSpec(CustomTestCase):
                 # Model config.
                 *("checkpoint_id", "model_arch", "model_class", "hf_config_hash"),
                 "dtype",
-                *("role", "draft_model_idx"),
+                *("role", "draft_model_idx", "skip_vision_tower"),
                 # Quantization config.
                 *("quant_method", "quant_config_hash", "quant_files_hash"),
                 "weight_files",
@@ -291,7 +293,7 @@ class TestLoadSpec(CustomTestCase):
 
     def test_every_model_and_quantization_field_changes_both_digests(self):
         class OtherModel:
-            pass
+            vision_weight_prefixes = ("visual.",)
 
         self.enterContext(
             mock.patch(
@@ -315,9 +317,11 @@ class TestLoadSpec(CustomTestCase):
                 dtype=torch.bfloat16,
                 quantization="fp8",
                 is_draft_model=True,
+                is_multimodal=True,
             ),
             checkpoint_id="rev2",
             draft_model_idx=1,
+            disaggregation_mode="decode",
         )
         self.assertEqual(other.role, "draft")
         self.assertTrue(other.model_class.endswith(".OtherModel"))
@@ -326,6 +330,7 @@ class TestLoadSpec(CustomTestCase):
         self.assertEqual(other.quant_method, "fp8")
         self.assertEqual(other.quant_config_hash, hash_quant_config(quant_config))
         self.assertEqual(other.draft_model_idx, 1)
+        self.assertTrue(other.skip_vision_tower)
         # Change each field in isolation. Several inputs change the HF hash too.
         fields = LoadSpec.__struct_fields__
         for field in fields[: fields.index("tp_size")]:  # model and quantization
