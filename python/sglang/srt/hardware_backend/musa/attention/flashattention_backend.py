@@ -1441,6 +1441,30 @@ class MusaFlashAttentionBackend(FlashAttentionBackend):
         self._init_scheduler_metadata(forward_batch_for_init)
         self._copy_fresh_metadata_to_graph_tensors(bs, forward_mode, spec_info)
 
+    @staticmethod
+    def _validate_dllm_inputs(
+        forward_batch: ForwardBatch,
+        cache_leftpad: Optional[torch.Tensor],
+        *,
+        in_capture: bool = False,
+    ) -> None:
+        if cache_leftpad is not None and (
+            cache_leftpad.shape != (forward_batch.batch_size,)
+            or cache_leftpad.dtype != torch.int32
+        ):
+            raise ValueError(
+                "dLLM cache_leftpad must be int32 with shape (batch_size,)."
+            )
+        # Replay has no prefix list. Each padded row adds one block to both Q and KV.
+        if (
+            not in_capture
+            and get_exec().deterministic.enable_deterministic_inference
+            and forward_batch.seq_lens_sum != forward_batch.positions.numel()
+        ):
+            raise NotImplementedError(
+                "MUSA FA3 deterministic dLLM requires a known empty KV prefix."
+            )
+
     def init_forward_metadata(
         self,
         forward_batch: ForwardBatch,
@@ -1463,6 +1487,7 @@ class MusaFlashAttentionBackend(FlashAttentionBackend):
             # of silently reusing another batch's plan.
             return
         if forward_batch.forward_mode.is_dllm_extend():
+            self._validate_dllm_inputs(forward_batch, cache_leftpad)
             self.forward_metadata.cache_leftpad = cache_leftpad
         self._init_scheduler_metadata_for_batch(forward_batch)
 
@@ -1477,6 +1502,9 @@ class MusaFlashAttentionBackend(FlashAttentionBackend):
         super().init_forward_metadata_out_graph(forward_batch, in_capture)
         self._ensure_metadata_types()
         if forward_batch.forward_mode.is_dllm_extend():
+            self._validate_dllm_inputs(
+                forward_batch, cache_leftpad, in_capture=in_capture
+            )
             metadata = self.forward_metadata
             if in_capture:
                 metadata.cache_leftpad = cache_leftpad
@@ -1898,12 +1926,12 @@ class MusaFlashAttentionBackend(FlashAttentionBackend):
 
             deterministic_cached_prefix = (
                 get_exec().deterministic.enable_deterministic_inference
+                and not forward_batch.forward_mode.is_dllm_extend()
                 and forward_batch.extend_prefix_lens_cpu is not None
                 and any(forward_batch.extend_prefix_lens_cpu)
             )
             if deterministic_cached_prefix and (
                 not forward_batch.forward_mode.is_extend()
-                or forward_batch.forward_mode.is_dllm_extend()
                 or forward_batch.forward_mode.is_target_verify()
                 or forward_batch.forward_mode.is_draft_extend_v2()
                 or layer.is_cross_attention

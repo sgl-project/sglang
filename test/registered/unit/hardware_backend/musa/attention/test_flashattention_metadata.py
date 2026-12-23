@@ -487,6 +487,8 @@ class TestMusaFlashAttentionMetadata(unittest.TestCase):
         batch.attn_cp_metadata = None
         batch.req_pool_indices = torch.tensor([0])
         batch.extend_seq_lens_cpu = [4]
+        batch.positions = torch.arange(4)
+        batch.seq_lens_sum = 4
         batch.seq_lens = batch.seq_lens_cpu = torch.tensor([4], dtype=torch.int32)
         pads = torch.tensor([1], dtype=torch.int32)
         layer = fa_backend.RadixAttention(8, 64, 0.125, 2, 0)
@@ -504,13 +506,14 @@ class TestMusaFlashAttentionMetadata(unittest.TestCase):
             patch.object(fa_backend, "get_scheduler_metadata") as plan,
             patch.object(fa_backend, "get_exec") as execution,
         ):
-            execution.return_value.deterministic.enable_deterministic_inference = False
+            execution.return_value.deterministic.enable_deterministic_inference = True
             backend.init_forward_metadata(batch, cache_leftpad=pads)
             output, actual_lse = backend.forward_extend(
                 q, None, None, layer, batch, return_lse=True
             )
             call = kernel.call_args.kwargs
             planned = plan.call_args.kwargs
+            execution.return_value.deterministic.enable_deterministic_inference = False
             batch.forward_mode = ForwardMode.EXTEND
             batch.extend_prefix_lens_cpu = [1]
             batch.extend_seq_lens_cpu = [3]
@@ -533,6 +536,66 @@ class TestMusaFlashAttentionMetadata(unittest.TestCase):
         self.assertTrue(call["return_softmax_lse"])
         self.assertTrue(torch.equal(output, q.flatten(1)))
         self.assertTrue(torch.equal(actual_lse, lse.T))
+
+    def test_dllm_graph_leftpad_matches_captured_batch(self):
+        backend = self._backend()
+        backend.forward_metadata = fa_backend.MusaFlashAttentionMetadata()
+        backend.decode_cuda_graph_metadata = {}
+        batch = self._forward_batch(batch_size=2)
+        batch.forward_mode = ForwardMode.DLLM_EXTEND
+        batch.positions = torch.arange(8)
+        batch.seq_lens_sum = 8
+        pads = torch.zeros(2, dtype=torch.int32)
+        with (
+            patch.object(
+                parent_backend.FlashAttentionBackend, "init_forward_metadata_out_graph"
+            ),
+            patch.object(backend, "_prepare_graph_capture_scheduler_metadata"),
+            patch.object(backend, "_prepare_graph_replay_scheduler_metadata"),
+            patch.object(fa_backend, "get_exec") as execution,
+        ):
+            execution.return_value.deterministic.enable_deterministic_inference = True
+            init = backend.init_forward_metadata_out_graph
+            init(batch, in_capture=True, cache_leftpad=pads)
+            for invalid in (
+                torch.tensor([3], dtype=torch.int32),
+                torch.tensor([1.5, 0.9]),
+                None,
+            ):
+                with (
+                    self.subTest(invalid=invalid),
+                    self.assertRaisesRegex(ValueError, "cache_leftpad"),
+                ):
+                    init(batch, cache_leftpad=invalid)
+                self.assertEqual(pads.tolist(), [0, 0])
+            init(batch, cache_leftpad=torch.tensor([3, 0], dtype=torch.int32))
+            self.assertIs(backend.forward_metadata.cache_leftpad, pads)
+            self.assertEqual(pads.tolist(), [3, 0])
+
+    def test_dllm_deterministic_rejects_cached_or_unknown_prefix(self):
+        backend = self._backend()
+        batch = self._forward_batch(batch_size=2)
+        batch.forward_mode = ForwardMode.DLLM_EXTEND
+        batch.positions = torch.arange(8)
+        with (
+            patch.object(parent_backend.FlashAttentionBackend, "init_forward_metadata"),
+            patch.object(
+                parent_backend.FlashAttentionBackend, "init_forward_metadata_out_graph"
+            ),
+            patch.object(fa_backend, "get_exec") as execution,
+        ):
+            execution.return_value.deterministic.enable_deterministic_inference = True
+            for total in (12, None):
+                batch.seq_lens_sum = total
+                for init in (
+                    backend.init_forward_metadata,
+                    backend.init_forward_metadata_out_graph,
+                ):
+                    with (
+                        self.subTest(total=total, init=init),
+                        self.assertRaisesRegex(NotImplementedError, "deterministic"),
+                    ):
+                        init(batch)
 
     def test_metadata_uses_parent_num_splits_policy(self):
         # No model-specific split tuning: metadata and call sites must both come
