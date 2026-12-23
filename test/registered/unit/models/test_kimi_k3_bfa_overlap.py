@@ -302,6 +302,7 @@ class TestKimiK3BfaOverlap(CustomTestCase):
                 torch.testing.assert_close(owner._bfa_w[4:6], owner.b_proj.weight)
                 self.assertEqual(torch.count_nonzero(owner._bfa_w[6:]).item(), 0)
 
+    @patch("sglang.srt.models.kimi_k3._is_hip", True)
     def test_hip_inproj_reload_preserves_whole_and_tail_views(self):
         """Reload must update captured whole/tail projections and parameter views."""
 
@@ -311,7 +312,12 @@ class TestKimiK3BfaOverlap(CustomTestCase):
             )
 
         owner = SimpleNamespace(
-            _may_fuse_kda_inproj=lambda: True,
+            use_full_rank_gate=True,
+            _qkvgbfa_bs_limit=0,
+            _qkvg_gate_float_shard=False,
+            do_fuse_qkvbfg=True,
+            _bfa_uses_block_fp8=False,
+            _bfa_uses_mxfp8=False,
             _dense_dwdp=None,
             _qkvgbfa_layer=None,
             fused_qkvg_proj=module(8),
@@ -319,6 +325,13 @@ class TestKimiK3BfaOverlap(CustomTestCase):
             b_proj=module(2),
             split_sizes=[2, 2, 2, 2],
         )
+
+        owner._may_fuse_kda_inproj = MethodType(
+            KimiK3DeltaAttention._may_fuse_kda_inproj, owner
+        )
+        self.assertFalse(KimiK3DeltaAttention._merge_kda_inproj_weights_hip(owner))
+        self.assertIsNone(owner._qkvgbfa_layer)
+        owner._qkvgbfa_bs_limit = 1
 
         def update():
             owner.fused_qkvg_proj.weight.add_(1)

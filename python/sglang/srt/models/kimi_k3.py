@@ -2579,9 +2579,7 @@ class KimiK3DeltaAttention(nn.Module):
         plain unquantized 2-D tensors of one dtype and width -- the checkpoint
         keeps attention in bf16, but a quantized variant would carry scales
         that a raw row-cat would silently drop."""
-        if not (_is_hip and envs.SGLANG_ROCM_K3_FUSE_KDA_INPROJ.get()):
-            return False
-        if not self.use_full_rank_gate:
+        if not (_is_hip and self.use_full_rank_gate and self._qkvgbfa_bs_limit > 0):
             return False
         if self._qkvg_gate_float_shard:
             # The BF16 g shard cannot join the int8/quantized merged-GEMM fusion.
@@ -2794,7 +2792,7 @@ class KimiK3DeltaAttention(nn.Module):
                 ):
                     # ROCm only. One GEMM for the whole in-proj: the [f_a|b]
                     # tail rides the wide projection's bandwidth (~30% of the
-                    # in-proj at decode on gfx950, SGLANG_ROCM_K3_FUSE_KDA_INPROJ).
+                    # in-proj at decode on gfx950).
                     fused_states = self.fused_qkvg_proj.quant_method.apply(
                         self._qkvgbfa_layer, hidden_states, None
                     )

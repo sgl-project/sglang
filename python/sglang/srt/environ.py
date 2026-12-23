@@ -1369,10 +1369,8 @@ class Envs:
     # Quark MXFP4 dense linear on gfx95: use AITER's preshuffled ASM/CK FP4 GEMM
     # (shared a4w4 tuned CSVs) instead of the Triton gemm_afp4wfp4 path.
     SGLANG_ROCM_USE_AITER_FP4_ASM_GEMM = EnvBool(False)
-    # Fold the KDA [f_a|b] tail into the wide [q,k,v,g] projection so the whole
-    # in-proj is one GEMM. Decode is bandwidth bound there, so the 144 extra
-    # output columns ride along nearly free.
-    SGLANG_ROCM_K3_FUSE_KDA_INPROJ = EnvBool(True)
+    # K3 decode can fold the KDA [f_a | b] tail into the wide projection.
+    # Zero leaves the weights split even at load time.
     SGLANG_ROCM_K3_FUSE_KDA_INPROJ_MAX_TOKENS = EnvInt(256)
     # On gfx95x with SGLANG_USE_AITER=1, quantize the BF16 GDN in_proj_qkvz and
     # out_proj of a quantized Qwen3.5/3.8 checkpoint (e.g. Quark MXFP4) to MXFP4
@@ -3026,6 +3024,9 @@ _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
     ),
     "SGLANG_OPT_DSPARK_SPLIT_ACCEPT_SAMPLING": _DeprecatedEnv(
         note="Use SGLANG_OPT_DSPARK_SPLIT_ACCEPT_MIN_LOGITS to tune the split threshold."
+    ),
+    "SGLANG_ROCM_K3_FUSE_KDA_INPROJ": _DeprecatedEnv(
+        note="Set SGLANG_ROCM_K3_FUSE_KDA_INPROJ_MAX_TOKENS=0 for split projections."
     ),
     "SGLANG_GRPC_WORKER_THREADS": _DeprecatedEnv(
         note="The Python gRPC bridge was removed; the Rust server sizes its own "
