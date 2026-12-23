@@ -62,6 +62,7 @@ class TestNormInputQuantCompatibility(CustomTestCase):
                 x = torch.randn(2, 16)
                 quantized = (torch.zeros(2, 8, dtype=torch.uint8), torch.ones(128, 4))
                 with (
+                    patch("sglang.srt.models.qwen3_5._is_cuda", True),
                     patch("sglang.srt.models.qwen3_5.get_lora", return_value=lora),
                     patch(
                         "sglang.srt.models.qwen3_5.get_parallel", return_value=parallel
