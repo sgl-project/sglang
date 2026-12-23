@@ -4,7 +4,11 @@ from unittest.mock import Mock
 
 import numpy as np
 
-from sglang.srt.disaggregation.nixl.buffers import BufferKind, NixlBufferKey
+from sglang.srt.disaggregation.nixl.buffers import (
+    BufferKind,
+    NixlBufferDesc,
+    NixlBufferKey,
+)
 from sglang.srt.disaggregation.nixl.packed import (
     PackedKVSender,
     packed_page_indices,
@@ -135,11 +139,14 @@ def _packer(buffer_bytes, transfer_results, failed_handles=()):
     agent = _PackAgent(transfer_results)
     transport = NixlTransport(agent=agent)
     transport.register(_BUFFER_KEY, 0x1000, buffer_bytes, 0)
-    remote = transport.import_registration(
-        agent_name="decode-0",
-        metadata=b"decode-0",
-        bases=dict(zip(_DST_KEYS, (10, 11))),
-        devices=dict.fromkeys(_DST_KEYS, 1),
+    remote = transport.import_buffers(
+        NixlBufferDesc(
+            agent_name="decode-0",
+            metadata=b"decode-0",
+            bases=[10, 11],
+            devices=[1, 1],
+        ),
+        _DST_KEYS,
     )
     packer = object.__new__(PackedKVSender)
     packer.transport = transport

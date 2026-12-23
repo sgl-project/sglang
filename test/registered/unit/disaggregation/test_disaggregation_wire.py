@@ -9,6 +9,7 @@ import struct
 import threading
 import typing
 import unittest
+import weakref
 from collections import defaultdict, deque
 from itertools import product
 from types import SimpleNamespace
@@ -75,11 +76,15 @@ from sglang.srt.disaggregation.mooncake.peer_info import (
 from sglang.srt.disaggregation.mooncake.transport import MooncakeTransport
 from sglang.srt.disaggregation.mooncake.wire import legacy as mooncake_legacy
 from sglang.srt.disaggregation.mooncake.wire import v1 as mooncake_v1
+from sglang.srt.disaggregation.nixl.buffers import BufferKeys as NixlBufferKeys
+from sglang.srt.disaggregation.nixl.buffers import NixlBufferDesc
 from sglang.srt.disaggregation.nixl.conn import NixlKVManager
 from sglang.srt.disaggregation.nixl.peer_info import (
     KVArgsRegisterInfo as NixlKVArgsRegisterInfo,
 )
 from sglang.srt.disaggregation.nixl.peer_info import TransferInfo as NixlTransferInfo
+from sglang.srt.disaggregation.nixl.wire import legacy as nixl_legacy
+from sglang.srt.disaggregation.nixl.wire import v1 as nixl_v1
 from sglang.srt.disaggregation.nixl.wire.v1 import (
     NixlExport,
     NixlUnifiedLayout,
@@ -126,7 +131,7 @@ from sglang.test.mooncake_utils import (
     peer_layout,
 )
 from sglang.test.mori_stub import mori_stub
-from sglang.test.nixl_utils import attach_nixl_transport
+from sglang.test.nixl_utils import attach_nixl_transport, nixl_peer_layout
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=20, suite="base-a-test-cpu")
@@ -2503,19 +2508,22 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
             state=prefill.kv_args.state_data_ptrs,
             peers=("decode",),
             peer_state=[dst_ptrs],
+            peer_layout=nixl_peer_layout(
+                attn_tp_size=decode_tp,
+                tp_rank=dst_rank,
+                state_item_lens=[[item_len] * len(dst_ptrs)],
+                state_dim_per_tensor=[[]],
+                state_layer_ids=[[]],
+            ),
         )
         prefill.enable_kv_packing = False
-        prefill._prepared_state_plans = {}
-        prefill._state_layout_rejections = {}
+        prefill._prepared_state_plans = weakref.WeakKeyDictionary()
+        prefill._state_layout_rejections = weakref.WeakKeyDictionary()
         handles = list(
             prefill.maybe_send_extra(
-                "decode",
+                prefill._peers["decode"],
                 [np.array(src_items, dtype=np.int32)],
-                [dst_ptrs],
                 [dst_items],
-                decode_tp,
-                decode_tp_rank=dst_rank,
-                dst_state_item_lens=[[item_len] * len(dst_ptrs)],
             )
         )
         self.assertEqual(len(handles), 1)
@@ -4292,9 +4300,29 @@ class TestNixlWireHv1Tv1(CustomTestCase):
         manager.exchange_aux_item_lens = True
         manager.local_ip = "10.0.0.2"
         manager.rank_port = 7000
-        manager.transport = SimpleNamespace(
-            agent_name="decode-agent", agent_metadata=b"\x00agent-metadata"
+        agent = Mock(
+            get_agent_metadata=Mock(return_value=b"\x00agent-metadata"),
+            register_memory=Mock(side_effect=lambda descs, kind: descs),
+            get_reg_descs=Mock(side_effect=lambda descs, kind: descs),
+            prep_xfer_dlist=Mock(
+                side_effect=lambda peer_name, array, kind: (
+                    peer_name,
+                    array.copy(),
+                    kind,
+                )
+            ),
         )
+        agent.name = "decode-agent"
+        attach_nixl_transport(
+            manager,
+            agent,
+            gpu_id=3,
+            kv=manager.kv_args.kv_data_ptrs,
+            aux=manager.kv_args.aux_data_ptrs,
+            state=manager.kv_args.state_data_ptrs,
+            staging=[0x9000] if staging else [],
+        )
+        manager.transport.register(manager._local_keys.kv[1], 0x2000, 1, -1)
         manager._peer_agents = {}
         manager.wire_codec = WireCodec(
             transport=TransportId.NIXL,
@@ -4302,6 +4330,34 @@ class TestNixlWireHv1Tv1(CustomTestCase):
             bodies=NixlKVManager.wire_bodies,
         )
         return manager
+
+    def _prefill_manager(self, *, staging: bool = False):
+        manager = self._manager(staging=staging)
+        manager.disaggregation_mode = DisaggregationMode.PREFILL
+        manager.is_mla_backend = False
+        manager.is_hybrid_mla_backend = False
+        manager.pp_size = 1
+        manager._num_slots_src = 64
+        manager._prepared_state_components = frozenset()
+        manager._prepared_state_plans = weakref.WeakKeyDictionary()
+        manager._state_layout_rejections = weakref.WeakKeyDictionary()
+        manager.request_status = {}
+        manager.transfer_infos = {}
+        manager.requires_dcp_relayout = Mock(return_value=False)
+        manager._on_transfer_info_ready_locked = Mock()
+        return manager
+
+    def _transfer(self, manager, version, room):
+        return manager.build_transfer_frames(
+            version=version,
+            bootstrap_room=room,
+            required_dst_info_num=1,
+            kv_indices=np.array([3], dtype=np.int32),
+            aux_index=7,
+            state_indices=[],
+            decode_prefix_len=0,
+            is_dummy=False,
+        )
 
     def test_registration_is_the_same_in_both_versions(self):
         for staging, unified in product((False, True), repeat=2):
@@ -4317,19 +4373,31 @@ class TestNixlWireHv1Tv1(CustomTestCase):
                     )
                     infos.append(info)
                 self.assertEqual(infos[0], infos[1])
-                # An hv1 TRANSFER from this rank resolves to its agent name.
-                self.assertEqual(
-                    manager._peer_agents, {("10.0.0.2", 7000): "decode-agent"}
-                )
                 info = infos[1]
-                self.assertEqual(info.agent_metadata, b"\x00agent-metadata")
-                self.assertEqual(info.dst_kv_mem_kinds, ["VRAM", "DRAM"])
-                self.assertEqual(info.dst_num_slots, 64)
-                self.assertEqual(info.dst_state_data_lens, [[256, 512]])
-                self.assertEqual(info.staging_base_ptr, 0x9000 if staging else 0)
+                self.assertEqual(info.agent_name, "decode-agent")
+                self.assertEqual(info.desc.metadata, b"\x00agent-metadata")
+                self.assertEqual(info.layout.kv_mem_kinds, ["VRAM", "DRAM"])
+                self.assertEqual(info.layout.num_slots, 64)
+                self.assertEqual(info.layout.state_data_lens, [[256, 512]])
+                self.assertEqual(info.has_staging, staging)
+                bases = [0x1000, 0x2000, 0x3000, 0x4000, 0x5000]
+                devices = [3, -1, -1, 3, 3]
+                if staging:
+                    bases.append(0x9000)
+                    devices.append(3)
+                self.assertEqual(info.desc.bases, bases)
+                self.assertEqual(info.desc.devices, devices)
                 self.assertEqual(
-                    info.dst_unified_layout,
+                    info.layout.unified_layout,
                     manager._unified_wire_layout() if unified else None,
+                )
+                manager.requires_dcp_relayout = Mock(return_value=False)
+                peer = manager._import_peer(info)
+                self.assertEqual(
+                    [peer.remote.bases[k] for k in info.export_keys], bases
+                )
+                self.assertEqual(
+                    [peer.remote.devices[k] for k in info.export_keys], devices
                 )
 
         manager.kv_args.dsa_kv_format = "raw_fp8:512:64"
@@ -4339,9 +4407,277 @@ class TestNixlWireHv1Tv1(CustomTestCase):
                     manager.build_registration_frames(version=version)
                 )
                 self.assertEqual(
-                    info.dst_dsa_kv_format,
+                    info.layout.dsa_kv_format,
                     None if version == self.HV1_TV1 else manager.kv_args.dsa_kv_format,
                 )
+
+    def test_unregistered_transfer_fails_and_listener_keeps_serving(self):
+        for version in (LEGACY_WIRE, self.HV1_TV1):
+            with self.subTest(version=version):
+                manager = self._manager()
+                manager.request_status = {}
+                manager.transfer_infos = {}
+                manager.send_kv_status_message = Mock()
+                manager._on_transfer_info_ready_locked = Mock()
+                manager._on_abort_notification = Mock()
+                inbox = deque(
+                    [
+                        self._transfer(manager, version, 42),
+                        manager.encode_shared(
+                            AbortNotification(room=43), version=version
+                        ),
+                    ]
+                )
+
+                def recv():
+                    if inbox:
+                        return inbox.popleft()
+                    manager._stopped = True
+                    return None
+
+                manager._stopped = False
+                manager._serve_control_messages(
+                    recv, manager._parse_prefill_inbound, manager._on_prefill_inbound
+                )
+                manager.send_kv_status_message.assert_called_once()
+                reply = manager.send_kv_status_message.call_args.kwargs
+                self.assertEqual(
+                    reply["targets"], [(manager.local_ip, manager.rank_port)]
+                )
+                self.assertEqual(reply["bootstrap_room"], 42)
+                self.assertEqual(reply["status"], KVPoll.Failed)
+                self.assertFalse(manager.transfer_infos)
+                manager._on_transfer_info_ready_locked.assert_not_called()
+                manager._on_abort_notification.assert_called_once_with(
+                    AbortNotification(room=43)
+                )
+
+    def test_room_keeps_its_registration_across_reregistration(self):
+        for version in (LEGACY_WIRE, self.HV1_TV1):
+            with self.subTest(version=version):
+                decode = self._manager(staging=True)
+                prefill = self._prefill_manager(staging=True)
+
+                def receive(frames):
+                    prefill._on_prefill_inbound(prefill._parse_prefill_inbound(frames))
+
+                receive(decode.build_registration_frames(version=version))
+                receive(self._transfer(decode, version, 1))
+                (old,) = prefill.transfer_infos[1]
+                key = decode._local_keys.kv[0]
+                decode.transport.register(key, 0xA000, 1, 3)
+                receive(decode.build_registration_frames(version=version))
+                receive(self._transfer(decode, version, 1))
+                receive(self._transfer(decode, version, 2))
+                (new,) = prefill.transfer_infos[2]
+                self.assertIsNot(new, old)
+                self.assertEqual(list(prefill.transfer_infos[1]), [old])
+                self.assertEqual(old.remote.bases[key], 0x1000)
+                self.assertEqual(new.remote.bases[key], 0xA000)
+                old_dlist = prefill.transport._layouts[old.remote][
+                    old.kv_xfer_segments[0].dst_layout
+                ].dlist
+                new_dlist = prefill.transport._layouts[new.remote][
+                    new.kv_xfer_segments[0].dst_layout
+                ].dlist
+                self.assertEqual(int(old_dlist[1][0, 0]), 0x1000)
+                self.assertEqual(int(new_dlist[1][0, 0]), 0xA000)
+                prefill.transport._agent.add_remote_agent.assert_called_once()
+                self.assertEqual(
+                    prefill._on_transfer_info_ready_locked.call_args_list,
+                    [call(1), call(2)],
+                )
+                receive(
+                    decode.encode_shared(
+                        StagingRsp(
+                            room=1,
+                            chunk_idx=0,
+                            offset=128,
+                            round=1,
+                            end=256,
+                            session_id=old.agent_name,
+                        ),
+                        version=version,
+                    )
+                )
+                self.assertEqual(prefill.transfer_infos[1][old].staging.offsets, [128])
+                self.assertIsNone(prefill.transfer_infos[2][new].staging)
+
+    def test_staging_watermarks_follow_the_decode_across_reregistration(self):
+        for version in (LEGACY_WIRE, self.HV1_TV1):
+            with self.subTest(version=version):
+                decode = self._manager(staging=True)
+                prefill = self._prefill_manager(staging=True)
+                allocator = prefill._staging_ctx.allocator
+                prefill._staging_ctx = PrefillStagingContext()
+                prefill._staging_ctx.allocator = allocator
+                prefill.kv_buffer_tensors = {"page_size": 1, "slot_layer_ids": [0, 1]}
+                prefill.send_kvcache_staged = Mock(return_value=[])
+
+                def receive(frames):
+                    prefill._on_prefill_inbound(prefill._parse_prefill_inbound(frames))
+
+                def send_chunk(room, peer):
+                    queue = FastQueue()
+                    chunk = TransferKVChunk(
+                        room=room,
+                        prefill_kv_indices=np.array([0], dtype=np.int32),
+                        index_slice=slice(0, 1),
+                        is_last_chunk=True,
+                        prefill_aux_index=None,
+                        state_indices=None,
+                    )
+                    with patch(
+                        "sglang.srt.disaggregation.common.staging_handler.get_schedule",
+                        return_value=SimpleNamespace(chunked_prefill_size=1),
+                    ):
+                        strategy = PrefillStagingStrategy(prefill, staging_buffer=None)
+                    return prefill._do_staging_transfer(
+                        strategy,
+                        chunk,
+                        np.array([0], dtype=np.int32),
+                        prefill.transfer_infos[room][peer],
+                        peer,
+                        queue,
+                    )
+
+                def staging_rsp(room, peer, rnd):
+                    receive(
+                        decode.encode_shared(
+                            StagingRsp(
+                                room=room,
+                                chunk_idx=0,
+                                offset=0,
+                                round=rnd,
+                                end=256,
+                                session_id=peer.agent_name,
+                            ),
+                            version=version,
+                        )
+                    )
+
+                def watermark(rnd, name):
+                    receive(
+                        decode.encode_shared(
+                            Watermark(round=rnd, tail=512, session_id=name),
+                            version=version,
+                        )
+                    )
+
+                receive(decode.build_registration_frames(version=version))
+                receive(self._transfer(decode, version, 1))
+                (old,) = prefill.transfer_infos[1]
+                watermark(4, old.agent_name)
+                staging_rsp(1, old, 6)
+                self.assertEqual(send_chunk(1, old), (None, True, 0))
+
+                # The same decode registers again; its ring and watermark stay.
+                receive(decode.build_registration_frames(version=version))
+                receive(self._transfer(decode, version, 2))
+                (new,) = prefill.transfer_infos[2]
+                self.assertIsNot(new, old)
+                # A room on the new registration sees the watermark sent before it.
+                staging_rsp(2, new, 5)
+                self.assertEqual(send_chunk(2, new), ([], False, 0))
+                # A room still on the old registration sees watermarks sent after.
+                watermark(5, old.agent_name)
+                self.assertEqual(send_chunk(1, old), ([], False, 0))
+
+    def test_encode_register_rejects_mismatched_exported_bases(self):
+        keys = NixlBufferKeys.for_buffers([0, 0], [0], [[0]])
+        for bases in ([1, 2, 3], [1, 2, 3, 4, 5]):
+            with self.assertRaises(ValueError):
+                keys.unflatten(bases)
+
+        cases = [
+            (
+                [0x1000, 0x2000, 0x3000],
+                [0, 0, -1],
+                0,
+                (nixl_legacy.encode_register, nixl_v1.encode_register),
+            ),
+            (
+                [0x1000, 0x2000, 0x3000, 0x4000, 0x9000, 0xA000],
+                [0, 0, -1, 0, 0, 0],
+                0,
+                (nixl_legacy.encode_register, nixl_v1.encode_register),
+            ),
+            (
+                [0x1000, 0x2000, 0x3000, 0x4000, 0x9000],
+                [0, 0, -1, 0, 0],
+                0,
+                (nixl_legacy.encode_register, nixl_v1.encode_register),
+            ),
+            (
+                [0x1000, 0x2000, 0x3000, 0x4000],
+                [0, 0, -1, 0],
+                4096,
+                (nixl_legacy.encode_register, nixl_v1.encode_register),
+            ),
+            (
+                [0x1000, 0x2000, 0x3000, 0x4000, 0x9000],
+                [0, 0, -1, 0, 0],
+                -1,
+                (nixl_legacy.encode_register, nixl_v1.encode_register),
+            ),
+            (
+                [0x1000, 0x2000, 0x3000, 0x4000],
+                [0, 0, -1],
+                0,
+                (nixl_legacy.encode_register, nixl_v1.encode_register),
+            ),
+        ]
+        for bases, devices, staging_size, encoders in cases:
+            info = NixlKVArgsRegisterInfo(
+                endpoint="10.0.0.2",
+                dst_port=7000,
+                gpu_id=0,
+                keys=keys,
+                desc=NixlBufferDesc(
+                    agent_name="decode",
+                    metadata=b"meta",
+                    bases=bases,
+                    devices=devices,
+                ),
+                layout=nixl_peer_layout(
+                    kv_mem_kinds=["VRAM", "VRAM"],
+                    num_slots=1,
+                    staging_total_size=staging_size,
+                ),
+            )
+            for encode in encoders:
+                with self.subTest(
+                    bases=len(bases),
+                    devices=len(devices),
+                    staging_size=staging_size,
+                    encode=encode.__module__,
+                ):
+                    with self.assertRaises(ValueError):
+                        encode(info)
+
+    def test_legacy_reregistration_clears_hv1_address_mapping(self):
+        decode = self._manager()
+        prefill = self._prefill_manager()
+        prefill.send_kv_status_message = Mock()
+
+        def receive(frames):
+            parsed = prefill._parse_prefill_inbound(frames)
+            if parsed is not None:
+                prefill._on_prefill_inbound(parsed)
+
+        address = (decode.local_ip, decode.rank_port)
+        receive(decode.build_registration_frames(version=self.HV1_TV1))
+        self.assertIn(address, prefill._peer_agents)
+
+        receive(decode.build_registration_frames(version=LEGACY_WIRE))
+        self.assertNotIn(address, prefill._peer_agents)
+
+        receive(self._transfer(decode, self.HV1_TV1, 77))
+        prefill.send_kv_status_message.assert_called_once()
+        self.assertEqual(
+            prefill.send_kv_status_message.call_args.kwargs["status"], KVPoll.Failed
+        )
+        self.assertFalse(prefill.transfer_infos)
 
     def test_transfer_is_the_same_in_both_versions(self):
         manager = self._manager()
@@ -4478,8 +4814,10 @@ class TestNixlWireHv1Tv1(CustomTestCase):
         )
         for name, msg in bad.items():
             with self.subTest(name):
-                peer = manager._parse_prefill_inbound(register())
-                manager.decode_kv_args_table = {peer.agent_name: peer}
+                registration = manager._parse_prefill_inbound(register())
+                manager.requires_dcp_relayout = Mock(return_value=False)
+                peer = manager._import_peer(registration)
+                manager._publish_peer(peer)
                 inbox = iter([msg, good])
 
                 def recv():
@@ -4496,9 +4834,11 @@ class TestNixlWireHv1Tv1(CustomTestCase):
                     )
                 self.assertEqual(handled, [AbortNotification(room=2)])
                 if name == "abort_not_utf8":
-                    self.assertIsNone(peer.layout_error)
+                    self.assertIsNone(manager._peers[peer.agent_name].layout_rejection)
                 else:
-                    self.assertIsNotNone(peer.layout_error)
+                    self.assertIsNotNone(
+                        manager._peers[peer.agent_name].layout_rejection
+                    )
                     self.assertEqual(manager._peer_agents, {})
 
     def test_tv1_export_is_frozen(self):

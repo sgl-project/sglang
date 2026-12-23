@@ -23,6 +23,7 @@ from sglang.srt.disaggregation.prefill import (
 )
 from sglang.srt.disaggregation.utils import TransferBackend
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.nixl_utils import nixl_peer_layout
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
@@ -231,7 +232,8 @@ class TestTryDcpPack(CustomTestCase):
         mgr = object.__new__(NixlKVManager)
         mgr.kv_args = SimpleNamespace(kv_data_ptrs=[kv.data_ptr()], num_draft_entries=0)
         dst = SimpleNamespace(
-            dst_dcp_rank=1, dst_dcp_size=2, dcp_token_item_lens=[item_len]
+            layout=nixl_peer_layout(dcp_rank=1, dcp_size=2),
+            dcp_token_item_lens=[item_len],
         )
         with (
             patch(
@@ -243,7 +245,7 @@ class TestTryDcpPack(CustomTestCase):
             ) as copy_mock,
         ):
             packed = mgr._pack_dcp_rank_once(buf, dst, src, {})
-            dst.dst_dcp_size = 4
+            dst.layout = nixl_peer_layout(dcp_rank=1, dcp_size=4)
             overflow = mgr._pack_dcp_rank_once(buf, dst, src, {})
 
         self.assertIsNone(overflow)
