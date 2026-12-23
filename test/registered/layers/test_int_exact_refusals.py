@@ -47,7 +47,9 @@ def _cfg(**overrides):
     return SimpleNamespace(**base)
 
 
-def _model(archs=("Qwen3ForCausalLM",), tied=False, hybrid_swa=False, context_len=40960):
+def _model(
+    archs=("Qwen3ForCausalLM",), tied=False, hybrid_swa=False, context_len=40960
+):
     return SimpleNamespace(
         hf_config=SimpleNamespace(architectures=list(archs)),
         hf_text_config=SimpleNamespace(tie_word_embeddings=tied),
@@ -149,7 +151,9 @@ class TestIntExactRequestProblem(CustomTestCase):
                 args = dict(return_sampling_mask=None, sampling_params={})
                 args.update(kw)
                 problem = request_problem(
-                    args.pop("return_sampling_mask"), args.pop("sampling_params"), **args
+                    args.pop("return_sampling_mask"),
+                    args.pop("sampling_params"),
+                    **args,
                 )
                 self.assertIsNotNone(problem)
                 needle = expected.get(name, name.split(" path")[0])

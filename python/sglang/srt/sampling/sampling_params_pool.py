@@ -209,9 +209,7 @@ class SamplingParamsPool:
         host_values[self.table.TOP_K] = top_ks
         host_floats[self.table.MIN_P] = [p.min_p for p in params]
         host_values[self.table.PENALTY_INDEX] = penalty_indices
-        seeds = np.array(
-            [_seed(r, self.seeds_every_row) for r in reqs], dtype=np.int64
-        )
+        seeds = np.array([_seed(r, self.seeds_every_row) for r in reqs], dtype=np.int64)
         host_values[self.table.SEED_LO : self.table.SEED_HI + 1] = (
             seeds.view(np.int32).reshape(-1, 2).T
         )

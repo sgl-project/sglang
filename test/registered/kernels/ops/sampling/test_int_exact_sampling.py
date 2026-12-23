@@ -48,9 +48,7 @@ class TestIntExactSample(CustomTestCase):
         # Weights 4:3:2:1, top_k=2, top_p=0.5: the mass before token 1 is 0.4 of the
         # whole distribution, so token 1 stays in the support.
         logits = torch.log(torch.tensor([[4.0, 3.0, 2.0, 1.0]]))
-        seen = {
-            _sample(logits, [1.0], [2], [0.5], [pos]).item() for pos in range(200)
-        }
+        seen = {_sample(logits, [1.0], [2], [0.5], [pos]).item() for pos in range(200)}
         self.assertEqual(seen, {0, 1})
 
 
