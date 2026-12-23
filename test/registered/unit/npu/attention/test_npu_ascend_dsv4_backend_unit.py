@@ -3479,6 +3479,64 @@ class TestDs41IndexKStore(CustomTestCase):
 
 
 class TestDs41IndexQ(CustomTestCase):
+    def test_index_q_fusion_uses_projected_q_only_on_decode_and_verify(self):
+        backend = _lr_backend()
+        backend._fuse_decode_index_q = True
+        q = torch.randn(2, 4096, dtype=torch.bfloat16)
+        w = torch.randn(2, 32, dtype=torch.bfloat16)
+        indexer = SimpleNamespace(
+            index_head_dim=128,
+            rope_head_dim=64,
+            n_heads=32,
+            wq_b=lambda x: (q, None),
+            head_weights_raw=lambda x: w,
+            head_weights=lambda x: w * 0.25,
+            head_weight_scale=0.25,
+        )
+        layer = SimpleNamespace(indexer=indexer, freqs_cis=torch.empty(2, 32))
+        table = MagicMock()
+        table.get_cos_sin.return_value = (
+            torch.ones(2, 1, 1, 64, dtype=torch.bfloat16),
+            torch.zeros(2, 1, 1, 64, dtype=torch.bfloat16),
+        )
+        packed = torch.zeros(2, 32, 64, dtype=torch.uint8)
+        scales = torch.zeros(2, 32, 2, 2, dtype=torch.uint8)
+        with (
+            patch.object(dsv4.Dsv4NpuRoPE, "for_freqs", return_value=table),
+            patch.object(dsv4.Dsv4NpuRoPE, "apply_rotary_mul_inplace"),
+            patch.object(dsv4, "is_npu_arch35", return_value=True),
+            patch.object(
+                dsv4.npu_quant_ops, "dynamic_mx_quant", return_value=(packed, scales)
+            ) as quant,
+            patch.object(
+                dsv4.npu_indexer_ops,
+                "fused_index_qw",
+                create=True,
+                return_value=(packed, scales, (w * 0.25).float()),
+            ) as fused,
+        ):
+            for mode in (
+                ForwardMode.EXTEND,
+                ForwardMode.DECODE,
+                ForwardMode.TARGET_VERIFY,
+            ):
+                fused.reset_mock()
+                quant.reset_mock()
+                out = backend._dsv41_index_q(
+                    layer, q, q, None, SimpleNamespace(forward_mode=mode)
+                )
+                self.assertEqual(fused.called, mode != ForwardMode.EXTEND)
+                self.assertEqual(quant.called, mode == ForwardMode.EXTEND)
+                if fused.called:
+                    args = fused.call_args.args
+                    self.assertEqual(args[0].data_ptr(), q.data_ptr())
+                    for coeff in args[1:3]:
+                        self.assertEqual(coeff.shape, (2, 64))
+                        self.assertEqual(coeff.dtype, torch.bfloat16)
+                    self.assertEqual(args[3].data_ptr(), w.data_ptr())
+                    self.assertEqual(args[4], 0.25)
+                torch.testing.assert_close(out[2], (w * 0.25).float())
+
     def test_returns_packed_scales_and_weights(self):
         backend = _lr_backend()
         layer = SimpleNamespace(

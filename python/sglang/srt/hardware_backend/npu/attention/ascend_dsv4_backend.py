@@ -1383,6 +1383,7 @@ class LowRatioCompressAscendBackendMixin:
     # reads it only inside a breakable graph scope.
     low_ratio_prefill_graph = False
     _fuse_compressed_index_rope = False
+    _fuse_decode_index_q = False
     # Set by write_tail_source_kv; forward_low_ratio_sources skips the
     # compressor for this layer inside the tail.
     tail_source_kv_layer_id: Optional[int] = None
@@ -1661,7 +1662,7 @@ class LowRatioCompressAscendBackendMixin:
             storage_mode=0,
         )
 
-    def _dsv41_index_q(self, layer, x, q_lora, pos):
+    def _dsv41_index_q(self, layer, x, q_lora, pos, forward_batch=None):
         """Packed MXFP4 Q, its E8M0 scales and the head weights, for both
         indexers (QLI and QSLI share the same Q side).
         """
@@ -1687,6 +1688,27 @@ class LowRatioCompressAscendBackendMixin:
             allow_build=False,
             cache_dtype=torch.bfloat16,
         )
+        if (
+            self._fuse_decode_index_q
+            and forward_batch is not None
+            and (
+                forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_target_verify()
+            )
+            and t > 0
+            and (indexer.n_heads, indexer.index_head_dim, indexer.rope_head_dim)
+            == (32, 128, 64)
+            and q.dtype == torch.bfloat16
+            and q.stride()[1:] == (128, 1)
+            and q.stride(0) >= 4096
+        ):
+            return npu_indexer_ops.fused_index_qw(
+                q,
+                cos.view(t, 64),
+                sin.view(t, 64),
+                indexer.head_weights_raw(x).view(t, 32),
+                indexer.head_weight_scale,
+            )
         Dsv4NpuRoPE.apply_rotary_mul_inplace(
             q,
             None,
@@ -1719,7 +1741,9 @@ class LowRatioCompressAscendBackendMixin:
         pool = self.token_to_kv_pool
         t = int(q_lora.shape[0])
         packed_dim = indexer.index_head_dim // 2
-        q_packed, descale_q, w = self._dsv41_index_q(layer, x, q_lora, pos)
+        q_packed, descale_q, w = self._dsv41_index_q(
+            layer, x, q_lora, pos, forward_batch
+        )
 
         k = pool.get_index_k(layer.layer_id)
         if not is_npu_arch35():
@@ -1844,7 +1868,9 @@ class LowRatioCompressAscendBackendMixin:
                 "DeepSeek-V4.1 QSLI candidate blocks are stale: "
                 f"{candidate_indices.shape[0]} rows published, {t} needed."
             )
-        q_packed, descale_q, w = self._dsv41_index_q(layer, x, q_lora, pos)
+        q_packed, descale_q, w = self._dsv41_index_q(
+            layer, x, q_lora, pos, forward_batch
+        )
         if not is_npu_arch35():
             indices, _ = _dsv41_a3_ops().sparse_indexer(
                 q_packed,
@@ -3264,6 +3290,17 @@ class DeepseekV4AscendAttnBackend(
                     if not self._fuse_compressed_index_rope:
                         logger.warning(
                             "sgl-kernel-npu lacks compressed_index_rope, using separate RoPE calls"
+                        )
+                if envs.SGLANG_NPU_DSV41_FUSED_DECODE_INDEX_Q.get():
+                    if hasattr(npu_indexer_ops, "fused_index_qw"):
+                        from sgl_kernel_npu.operators.utils.tilelang_utils import (
+                            tilelang_available,
+                        )
+
+                        self._fuse_decode_index_q = tilelang_available()
+                    if not self._fuse_decode_index_q:
+                        logger.warning(
+                            "Index-Q fusion needs an updated sgl-kernel-npu and TileLang-Ascend, using the original Index-Q path"
                         )
                 # MQSMLA fixes N1 = 64 and does not shard query heads over TP.
                 assert self._dsv4_q_head_num == 64, (
