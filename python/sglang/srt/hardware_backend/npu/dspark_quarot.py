@@ -53,16 +53,16 @@ class MiniMaxDSparkQuaRotAdapter(DraftQuaRotAdapter):
     @classmethod
     def _matches_export(cls, description: dict, draft_model_config) -> bool:
         draft = getattr(draft_model_config, "hf_config", None)
-        quant = getattr(draft_model_config, "hf_quant_config", None) or {}
         if (
             getattr(draft, "architectures", None) != ["DSparkMiniMaxDraftModel"]
-            or quant.get("quant_method") != cls.draft_quantization
+            or draft_model_config.hf_quant_config.get("quant_method")
+            != cls.draft_quantization
         ):
             return False
         # MiniMax can export a rotation map without an is_rot_used flag.
         if "is_rot_used" in description:
             return bool(description["is_rot_used"])
-        return "quarot" in (description.get("optional") or {})
+        return "quarot" in description.get("optional", {})
 
     @staticmethod
     def _resolve_original_model_path(draft_model_config) -> Path:

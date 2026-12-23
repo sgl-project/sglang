@@ -64,7 +64,7 @@ def test_minimax_quarot_selection(tmp_path):
     draft.hf_config.architectures = ["OtherDraft"]
     assert build(**args) is None
     draft.hf_config.architectures = ["DSparkMiniMaxDraftModel"]
-    draft.hf_quant_config = None
+    draft.hf_quant_config = {}
     assert build(**args) is None
     draft.hf_quant_config = {"quant_method": "fp8"}
     assert build(**args) is None
