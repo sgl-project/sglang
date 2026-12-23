@@ -6,7 +6,11 @@ from unittest.mock import Mock, patch
 
 import torch
 
-from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList, AuxHiddenStatePacker
+from sglang.srt.layers.aux_hidden_states import (
+    AuxHiddenStateList,
+    AuxHiddenStatePacker,
+    TboChildCapture,
+)
 from sglang.srt.layers.layer_boundary import StageKind
 from sglang.srt.layers.layer_boundary.residual.access import final_norm_pair
 from sglang.srt.layers.layer_boundary.residual.stream import ResidualStream
@@ -15,6 +19,37 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+
+
+class TestTboChildCapture(CustomTestCase):
+    def test_interleaved_children_fill_the_parent_rows(self):
+        """TBO children interleave their layers, so a later capture of one child
+        lands before an earlier one of the other. Each must still end up in its
+        own capture slot and token rows, with parent padding rows zeroed."""
+        ranges, num_rows = ((0, 2), (2, 5)), 6
+        rows = torch.arange(1.0, 13.0).view(2, 6, 1)  # [capture, row, hidden]
+        expected = rows.clone()
+        expected[:, 5:] = 0
+        for parent in (AuxHiddenStateList(), AuxHiddenStatePacker(2)):
+            with self.subTest(parent=type(parent).__name__):
+                slots = []
+                a, b = (
+                    TboChildCapture(
+                        parent, slots, num_rows=num_rows, token_range=r, end_token=5
+                    )
+                    for r in ranges
+                )
+                # Children are padded past their own tokens.
+                pad = torch.full((1, 1), 99.0)
+                for child, capture in ((a, 0), (a, 1), (b, 0), (b, 1)):
+                    start, end = ranges[0] if child is a else ranges[1]
+                    child.capture(torch.cat((rows[capture, start:end], pad)))
+                packed = (
+                    parent.finalize()
+                    if isinstance(parent, AuxHiddenStatePacker)
+                    else torch.cat(parent, dim=-1)
+                )
+                torch.testing.assert_close(packed, torch.cat(tuple(expected), dim=-1))
 
 
 class TestAuxStorage(CustomTestCase):

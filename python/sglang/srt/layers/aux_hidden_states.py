@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Iterable, List, Optional, Union
+from typing import TYPE_CHECKING, Iterable, List, Optional, Sequence, Union
 
 import torch
 
@@ -24,6 +24,12 @@ class AuxHiddenStateList(list):
         are different tensor objects from the source.
         """
         self.append(hidden if owned else hidden.clone())
+
+    def slot(self, like: torch.Tensor, num_rows: int) -> torch.Tensor:
+        """Append an uninitialized capture of ``num_rows`` rows for a producer
+        that writes it in place."""
+        self.append(like.new_empty((num_rows, *like.shape[1:])))
+        return self[-1]
 
 
 class AuxHiddenStatePacker:
@@ -49,13 +55,16 @@ class AuxHiddenStatePacker:
     ) -> AuxHiddenStatePacker:
         return cls(num_captures, out=forward_batch.aux_hidden_states_buffer)
 
-    def slot(self, like: torch.Tensor) -> torch.Tensor:
-        """Take the next capture's view of the packed buffer, shaped like ``like``,
-        for a producer that writes it in place."""
+    def slot(self, like: torch.Tensor, num_rows: Optional[int] = None) -> torch.Tensor:
+        """Take the next capture's view of the packed buffer, shaped like ``like``
+        (with ``num_rows`` rows if given), for a producer that writes it in place."""
         feature_size = int(like.shape[-1])
         if self._feature_size is None:
             self._feature_size = feature_size
-            shape = (*like.shape[:-1], feature_size * self._num_captures)
+            rows = (
+                like.shape[:-1] if num_rows is None else (num_rows, *like.shape[1:-1])
+            )
+            shape = (*rows, feature_size * self._num_captures)
             if self._buffer is None:
                 self._buffer = like.new_empty(shape)
             elif self._buffer.shape != shape or self._buffer.dtype != like.dtype:
@@ -88,6 +97,41 @@ class AuxHiddenStatePacker:
                 f"captured {self._idx} of {self._num_captures} aux hidden states"
             )
         return self._buffer
+
+
+class TboChildCapture:
+    """One TBO child's collector: writes each capture's rows of the parent batch
+    straight into the parent's slot.
+
+    ``slots`` is shared by the two children. Their layers interleave, so
+    whichever reaches a capture first takes its slot from ``parent``.
+    """
+
+    def __init__(
+        self,
+        parent: AuxHiddenStateAccumulator,
+        slots: List[torch.Tensor],
+        *,
+        num_rows: int,
+        token_range: Sequence[int],
+        end_token: int,
+    ) -> None:
+        self._parent = parent
+        self._slots = slots
+        self._num_rows = num_rows
+        self._token_range = token_range
+        self._end_token = end_token
+        self._idx = 0
+
+    def capture(self, hidden: torch.Tensor, *, owned: bool = False) -> None:
+        if self._idx == len(self._slots):
+            slot = self._parent.slot(hidden, num_rows=self._num_rows)
+            # Padding rows belong to neither child.
+            slot[self._end_token :].zero_()
+            self._slots.append(slot)
+        start, end = self._token_range
+        self._slots[self._idx][start:end].copy_(hidden[: end - start])
+        self._idx += 1
 
 
 # Both collectors accept borrowed values through capture; storage belongs to aux.

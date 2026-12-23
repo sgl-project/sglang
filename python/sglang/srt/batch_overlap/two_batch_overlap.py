@@ -18,7 +18,7 @@ from sglang.srt.environ import envs
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.aux_hidden_states import (
     AuxHiddenStateAccumulator,
-    AuxHiddenStateList,
+    TboChildCapture,
 )
 from sglang.srt.layers.layer_boundary import (
     Layout,
@@ -597,6 +597,9 @@ class TboForwardBatchPreparer:
                 child_b=child_b,
                 tbo_split_seq_index=batch.tbo_split_seq_index,
             )
+        elif child_b.extend_start_loc is not None:
+            # Offsets into child_b's own token buffers, which start at the split.
+            child_b.extend_start_loc = child_b.extend_start_loc - tbo_split_token_index
 
         assert batch.tbo_children is None
         batch.tbo_children = [child_a, child_b]
@@ -757,12 +760,6 @@ class TboForwardBatchPreparer:
                 f"{key=} {old_value=} {num_seqs=} {batch=}"
             )
             output_dict[key] = old_value[start_seq_index:end_seq_index]
-
-        # Offsets into the child's token buffers, which start at start_token_index.
-        if output_dict.get("extend_start_loc") is not None:
-            output_dict["extend_start_loc"] = (
-                output_dict["extend_start_loc"] - start_token_index
-            )
 
         spec_info = getattr(batch, "spec_info")
         output_spec_info = split_spec_info(
@@ -986,16 +983,17 @@ def model_forward_stages(
         forward_batch=forward_batch,
         zero_allocator=zero_allocator,
     )
-    capture_layers = [
-        layer
-        for layer in layers
-        if captured_last_layer_outputs is not None
-        and layer.layer_id in capture_layer_ids
-    ]
+    capture_layers = (
+        [layer for layer in layers if layer.layer_id in capture_layer_ids]
+        if captured_last_layer_outputs is not None and capture_layer_ids
+        else []
+    )
     if not enable_tbo:
-        operations = _bind_aux_capture(
-            strategy.operations, capture_layers, captured_last_layer_outputs
-        )
+        operations = strategy.operations
+        if capture_layers:
+            operations = _bind_aux_capture(
+                operations, capture_layers, captured_last_layer_outputs
+            )
         return execute_operations(inputs, operations)["hidden_states"]
 
     stream = residual_batch.stream_of(forward_batch)
@@ -1024,26 +1022,22 @@ def model_forward_stages(
         if _is_hip
         else deep_gemm_wrapper.configure_deep_gemm_num_sms(strategy.deep_gemm_num_sms)
     )
-    # The two children interleave layer ops, so each collects into its own list.
-    child_captures = [AuxHiddenStateList(), AuxHiddenStateList()]
+    operations_arr = [strategy.operations] * 2
+    if capture_layers:
+        operations_arr = _bind_tbo_aux_capture(
+            strategy.operations,
+            capture_layers,
+            captured_last_layer_outputs,
+            token_ranges=[
+                part["forward_batch"].tbo_parent_token_range for part in parts
+            ],
+            num_rows=original_len,
+        )
     with context:
         outputs = execute_overlapped_operations(
             inputs_arr=parts,
-            operations_arr=[
-                _bind_aux_capture(strategy.operations, capture_layers, capture)
-                for capture in child_captures
-            ],
+            operations_arr=operations_arr,
             delta_stages=[0, strategy.tbo_delta_stages],
-        )
-    for capture_a, capture_b in zip(*child_captures, strict=True):
-        captured_last_layer_outputs.capture(
-            _model_forward_tbo_merge_key(
-                dict(aux=capture_a, forward_batch=outputs[0]["forward_batch"]),
-                dict(aux=capture_b, forward_batch=outputs[1]["forward_batch"]),
-                "aux",
-                original_len,
-            ),
-            owned=True,
         )
     for output in outputs:
         output["residual"] = residual_batch.stream_of(output["forward_batch"])
@@ -1053,6 +1047,26 @@ def model_forward_stages(
     for output in outputs:
         output["forward_batch"].residual_stream = None
     return hidden_states
+
+
+def _bind_tbo_aux_capture(
+    operations, capture_layers, parent, *, token_ranges, num_rows
+):
+    slots = []
+    return [
+        _bind_aux_capture(
+            operations,
+            capture_layers,
+            TboChildCapture(
+                parent,
+                slots,
+                num_rows=num_rows,
+                token_range=token_range,
+                end_token=token_ranges[-1][1],
+            ),
+        )
+        for token_range in token_ranges
+    ]
 
 
 def _bind_aux_capture(operations, capture_layers, capture):

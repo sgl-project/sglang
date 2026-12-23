@@ -419,6 +419,14 @@ class MoEGate(nn.Module):
         return logits.to(torch.float32)
 
 
+def _uses_a2a_moe() -> bool:
+    return (
+        is_deepep_class_backend()
+        or get_moe_a2a_backend().is_ascend_ops()
+        or get_moe_a2a_backend().is_ascend_fuseep()
+    )
+
+
 class MiMoV2MoE(nn.Module):
     def __init__(
         self,
@@ -523,11 +531,7 @@ class MiMoV2MoE(nn.Module):
         )
 
         # todo : implement tbo forward needed
-        self._enable_a2a_moe = (
-            is_deepep_class_backend()
-            or get_moe_a2a_backend().is_ascend_ops()
-            or get_moe_a2a_backend().is_ascend_fuseep()
-        )
+        self._enable_a2a_moe = _uses_a2a_moe()
         if self._enable_a2a_moe:
             # TODO: we will support tp < ep in the future
             self.ep_size = get_parallel().moe_ep_size
@@ -1099,6 +1103,8 @@ class MiMoV2Model(nn.Module):
         self.pp_group = get_parallel().pp_group
         self._kv_cache_parallel_layout = resolve_linear_parallel_group("attn_tp")
         self.layers_to_capture = []
+        # The MoE op_* stages dispatch through an a2a backend only.
+        self._supports_staged_moe = _uses_a2a_moe()
 
         if self.pp_group.is_first_rank:
             self.embed_tokens = VocabParallelEmbedding(
@@ -1166,7 +1172,7 @@ class MiMoV2Model(nn.Module):
             )
 
         aux_hidden_states = AuxHiddenStatePacker(len(self.layers_to_capture))
-        if forward_batch.can_run_tbo:
+        if forward_batch.can_run_tbo and self._supports_staged_moe:
             tbo_start_layer = self.start_layer
             tbo_end_layer = self.end_layer
 
