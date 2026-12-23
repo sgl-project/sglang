@@ -9,7 +9,8 @@ from queue import Queue
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
+from sglang.srt.mem_cache.hicache_storage import PoolHitPolicy, PoolName, PoolTransfer
+from sglang.srt.mem_cache.storage.mooncake_store.lease_refresh import LeaseRefresher
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
     MooncakeDirectLinker,
 )
@@ -117,6 +118,197 @@ def load(linker, request_transfers):
     index = linker.layer_done_counter.update_producer()
     linker.load_layer_wise(index, request_transfers)
     return index
+
+
+class TestLeaseRefresh(CustomTestCase):
+    def test_shared_prefix_expiry_and_reset(self):
+        renewed = []
+        worker = LeaseRefresher(120, renewed.append)
+        self.addCleanup(worker.close)
+        with patch("time.monotonic", side_effect=[10, 11, 130, 131]):
+            worker.submit(["a", "b"])
+            worker.submit(["a", "c"])
+            worker.submit(["a", "c"])
+            worker._queue.join()
+            worker.reset()
+            worker.submit(["c"])
+            worker._queue.join()
+        self.assertEqual(renewed, [["a", "b"], ["c"], ["a"], ["c"]])
+
+    def test_reset_discards_backlog_and_waits_for_active_renewal(self):
+        started, release, joining = (
+            threading.Event(),
+            threading.Event(),
+            threading.Event(),
+        )
+        renewed = []
+
+        def renew(pages):
+            if pages == ["active"]:
+                started.set()
+                release.wait(10)
+            renewed.append(pages)
+
+        worker = LeaseRefresher(120, renew)
+        self.addCleanup(worker.close)
+        self.addCleanup(release.set)
+        worker.submit(["active"])
+        self.assertTrue(started.wait(3))
+        worker.submit(["pending"])
+        join = worker._queue.join
+
+        def wait_for_active():
+            joining.set()
+            join()
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with patch.object(worker._queue, "join", wait_for_active):
+                reset = pool.submit(worker.reset)
+                try:
+                    self.assertTrue(joining.wait(3))
+                    self.assertTrue(worker._queue.empty())
+                    self.assertFalse(reset.done())
+                finally:
+                    release.set()
+                reset.result(timeout=3)
+
+        self.assertEqual(renewed, [["active"]])
+        worker.submit(["active", "pending"])
+        worker._queue.join()
+        self.assertEqual(renewed, [["active"], ["active", "pending"]])
+
+    def test_full_queue_drops_work_without_starting_its_cooldown(self):
+        blocked, release = threading.Event(), threading.Event()
+        result = []
+
+        def renew(pages):
+            if pages == ["first"]:
+                blocked.set()
+                release.wait(10)
+            result.extend(pages)
+
+        worker = LeaseRefresher(120, renew)
+        self.addCleanup(worker.close)
+        self.addCleanup(release.set)
+        worker.submit(["first"])
+        self.assertTrue(blocked.wait(3))
+        for i in range(worker._queue.maxsize):
+            worker.submit([str(i)])
+        worker.submit(["dropped"])
+        release.set()
+        worker._queue.join()
+        self.assertNotIn("dropped", result)
+        worker.submit(["dropped"])
+        worker._queue.join()
+        self.assertEqual(result[-1], "dropped")
+
+    def test_store_error_does_not_stop_renewal(self):
+        result = []
+
+        def renew(pages):
+            if pages == ["lost"]:
+                raise OSError("unavailable")
+            result.extend(pages)
+
+        worker = LeaseRefresher(120, renew)
+        self.addCleanup(worker.close)
+        with self.assertLogs(level="WARNING"):
+            worker.submit(["lost"])
+            worker.submit(["alive"])
+            worker._queue.join()
+        self.assertEqual(result, ["alive"])
+
+    def test_hybrid_components_renew_full_and_trailing_tagged_keys(self):
+        linker = make_linker(
+            FakeStore(), num_layers=1, layer_group=1, threads=1, pools={}
+        )
+        self.addCleanup(linker.load_io_executor.shutdown)
+        sources = {
+            PoolName.KV: PoolName.KV,
+            PoolName.SWA: PoolName.SWA,
+            PoolName.DEEPSEEK_V4_C4_STATE: PoolName.SWA,
+            PoolName.MAMBA: PoolName.MAMBA,
+        }
+        linker.offload_pools = {
+            PoolName.KV,
+            PoolName.SWA,
+            PoolName.DEEPSEEK_V4_C4_STATE,
+        }
+
+        def resolve_transfers(
+            transfers, *, allow_partial=False, allow_missing_kv=False
+        ):
+            self.assertTrue(allow_partial)
+            self.assertTrue(allow_missing_kv)
+            by_name = {t.name: t for t in transfers}
+            return [
+                PoolTransfer(name=name, keys=list(by_name[source].keys))
+                for name, source in sources.items()
+                if source in by_name
+            ]
+
+        linker.pool_group = SimpleNamespace(resolve_transfers=resolve_transfers)
+        batches = []
+        linker.storage = SimpleNamespace(
+            _get_hybrid_page_component_keys=lambda hashes, child: (
+                [f"{child.name}:{h}" for h in hashes],
+                1,
+            ),
+            _tag_keys=lambda keys: ["ns/" + k for k in keys],
+            _batch_exist=lambda keys: batches.append(list(keys)),
+        )
+        linker._leases = LeaseRefresher(120, linker._renew_pages)
+        self.addCleanup(linker._leases.close)
+
+        with patch("time.monotonic", side_effect=[10, 11]):
+            linker.refresh_leases(
+                [
+                    PoolTransfer(name=PoolName.KV, keys=["a", "b", "c"]),
+                    PoolTransfer(
+                        name=PoolName.SWA,
+                        keys=["b", "c"],
+                        hit_policy=PoolHitPolicy.TRAILING_PAGES,
+                    ),
+                    PoolTransfer(
+                        name=PoolName.MAMBA,
+                        keys=["c"],
+                        hit_policy=PoolHitPolicy.TRAILING_PAGES,
+                    ),
+                ]
+            )
+            linker._leases._queue.join()
+            # Shorter prefix hit: KV a/b and SWA b are on cooldown, but SWA a
+            # was not in the first prefix's trailing window and must renew.
+            linker.refresh_leases(
+                [
+                    PoolTransfer(name=PoolName.KV, keys=["a", "b"]),
+                    PoolTransfer(
+                        name=PoolName.SWA,
+                        keys=["a", "b"],
+                        hit_policy=PoolHitPolicy.TRAILING_PAGES,
+                    ),
+                ]
+            )
+            linker._leases._queue.join()
+
+        self.assertEqual(
+            batches,
+            [
+                [
+                    "ns/kv:a",
+                    "ns/kv:b",
+                    "ns/kv:c",
+                    "ns/swa:b",
+                    "ns/swa:c",
+                    f"ns/{PoolName.DEEPSEEK_V4_C4_STATE.value}:b",
+                    f"ns/{PoolName.DEEPSEEK_V4_C4_STATE.value}:c",
+                ],
+                [
+                    "ns/swa:a",
+                    f"ns/{PoolName.DEEPSEEK_V4_C4_STATE.value}:a",
+                ],
+            ],
+        )
 
 
 class TestGroupedLoad(CustomTestCase):

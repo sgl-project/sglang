@@ -231,11 +231,16 @@ class UnifiedCacheLinker(ABC):
     total_prefetch_reqs = 0
     prefetch_policy = "timeout"
     prefetch_async_lookup = False
+    refresh_device_hits = False
+
     publishes_inserted_kv = False
     supports_peer_hint = False
     supernode_domain: Optional[str] = None
     # None when the current stream is the only one using the pages.
     forward_stream: Optional[torch.cuda.Stream] = None
+
+    def refresh_leases(self, transfers: list[PoolTransfer]) -> None:
+        """Notify an opt-in backend of resident prefix hits at enqueue."""
 
     def record_transfer_ready(self) -> TransferReady:
         """Record what a transfer waits on before it touches device pages.
@@ -772,6 +777,25 @@ class UnifiedCacheLinkerWrapper:
             for group in (self.cache.attn_cp_group, self.cache.attn_tp_group)
         )
 
+    def _refresh_resident_leases(self, req: Req) -> None:
+        hashes = self.cache.get_prefix_hash_values(
+            req.last_node
+        ) + self.cache.tree_core.get_hash_values(req.last_node)
+        if not hashes:
+            return
+        transfers = [
+            transfer
+            for component in self._components
+            if (
+                transfer := component.build_external_linker_transfer(
+                    LinkerTransferPhase.LOOKUP, None, hashes
+                )
+            )
+            is not None
+        ]
+        if transfers:
+            self.cache_linker.refresh_leases(transfers)
+
     def prefetch(self, req: Req) -> None:
         """Stage a queued request; publish only after all ranks succeed."""
         if self.load_mode != "prefetch":
@@ -793,6 +817,10 @@ class UnifiedCacheLinkerWrapper:
             limit=req._compute_max_prefix_len(len(req.full_untruncated_fill_ids)),
         ).page_aligned(page)
         start = req.prefix_len
+        # Even a full device hit needs a lease refresh. No tail lookup
+        # will touch those objects while this prefix remains resident.
+        if start and self.cache_linker.refresh_device_hits:
+            self._refresh_resident_leases(req)
         last_hash = self.cache.get_last_hash_value(req.last_node)
         if len(key) <= start or (start and last_hash is None):
             return

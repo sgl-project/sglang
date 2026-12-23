@@ -336,6 +336,32 @@ class TestSupernodeLinker(CustomTestCase):
     def test_join_transfers_returns_none_when_all_children_missing(self):
         self.assertIsNone(_join_transfers(None, None))
 
+    def test_forwards_refresh_device_hits_and_leases_to_opt_in_fallbacks(self):
+        idle = _FakeFallbackLinker()
+        active = _FakeFallbackLinker()
+        active.refresh_device_hits = True
+        idle_calls = []
+        active_calls = []
+        idle.refresh_leases = idle_calls.append
+        active.refresh_leases = active_calls.append
+
+        plain, _, _, _ = self._make_linker(fallbacks=(idle,))
+        self.assertFalse(plain.refresh_device_hits)
+
+        linker, _, _, _ = self._make_linker(fallbacks=(idle, active))
+        self.assertTrue(linker.refresh_device_hits)
+        transfers = [
+            PoolTransfer(name=PoolName.KV, keys=["h1", "h2"]),
+            PoolTransfer(
+                name=PoolName.SWA,
+                keys=["h2"],
+                hit_policy=PoolHitPolicy.TRAILING_PAGES,
+            ),
+        ]
+        linker.refresh_leases(transfers)
+        self.assertEqual(idle_calls, [])
+        self.assertEqual(active_calls, [transfers])
+
 
 class TestMooncakeCoverageAndPackedNamespace(CustomTestCase):
     def test_lookup_coverage_handles_gapped_prefix_and_trailing_policy(self):
