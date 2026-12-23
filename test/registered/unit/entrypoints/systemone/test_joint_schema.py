@@ -497,7 +497,9 @@ class TestPplxDecider(unittest.IsolatedAsyncioTestCase):
         # 112x84 yields 4x3 = 12 patches, so marker positions shift by 11.
         self.assertEqual(sent.token_indices_to_pool, [pos + 11 for pos in raw_markers])
         self.assertEqual(len(sent.token_indices_to_pool), 3)
-        self.assertIn(V3_SYSTEM_PROMPT, self.tokenizer.decode(sent.input_ids))
+        decoded = self.tokenizer.decode(sent.input_ids)
+        self.assertIn(V3_SYSTEM_PROMPT, decoded)
+        self.assertLess(decoded.index("<|image_pad|>"), decoded.index("State:\n"))
         self.assertEqual(body["usage"]["input_tokens"], len(sent.input_ids) + 11)
         expected_team = _softmax([0.0, 0.5, 1.0])
         self.assertAlmostEqual(
@@ -543,6 +545,9 @@ class TestPplxDecider(unittest.IsolatedAsyncioTestCase):
             prefixes.append(prompt[: sep_pos + 1])
             decoded_ctx = self.tokenizer.decode(prompt[:sep_pos])
             self.assertIn(V4_SYSTEM_PROMPT, decoded_ctx)
+            self.assertLess(
+                decoded_ctx.index("<|image_pad|>"), decoded_ctx.index("State:\n")
+            )
             self.assertTrue(decoded_ctx.endswith("  "))
         self.assertEqual(prefixes[0], prefixes[1])
         self.assertEqual(prefixes[0], prefixes[2])

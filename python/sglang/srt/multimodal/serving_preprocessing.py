@@ -337,11 +337,8 @@ def _apply_local_image_config(processor, token_kwargs: dict):
         if key == "size" and size_copy is not None:
             continue
         setattr(local_image_processor, key, value)
-    has_custom_get_patches = "get_number_of_image_patches" in image_processor.__dict__
-    orig_get_patches = (
-        image_processor.__dict__["get_number_of_image_patches"]
-        if has_custom_get_patches
-        else getattr(type(image_processor), "get_number_of_image_patches", None)
+    orig_get_patches = getattr(
+        type(image_processor), "get_number_of_image_patches", None
     )
     if callable(orig_get_patches):
         patch_overrides = dict(token_kwargs)
@@ -352,8 +349,6 @@ def _apply_local_image_config(processor, token_kwargs: dict):
         def _get_patches_with_overrides(height, width, images_kwargs=None):
             merged = dict(images_kwargs) if images_kwargs else {}
             merged.update(patch_overrides)
-            if has_custom_get_patches:
-                return orig_get_patches(height, width, merged)
             return orig_get_patches(local_ip_ref(), height, width, merged)
 
         local_image_processor.get_number_of_image_patches = _get_patches_with_overrides
@@ -380,14 +375,11 @@ def _count_image_tokens_from_inputs(
 ) -> Optional[List[int]]:
     if type(image_inputs) is not dict and not isinstance(image_inputs, Mapping):
         return None
+    call_replace = getattr(type(processor), "replace_image_token", None)
+    if not callable(call_replace):
+        return None
     if num_images == 0:
-        if not callable(getattr(processor, "replace_image_token", None)):
-            return None
         return []
-    try:
-        proc_dict = vars(processor)
-    except TypeError:
-        proc_dict = None
     if image_processor is _MISSING:
         image_processor = getattr(processor, "image_processor", None)
     local_image_processor = image_processor
@@ -397,34 +389,14 @@ def _count_image_tokens_from_inputs(
         if saved_merge_size is not _MISSING and saved_merge_size != spatial_merge_size:
             local_image_processor = copy.copy(image_processor)
             local_image_processor.merge_size = spatial_merge_size
-    if proc_dict is not None and "replace_image_token" not in proc_dict:
-        call_replace = getattr(type(processor), "replace_image_token", None)
-        if not callable(call_replace):
-            return None
-        target = _TokenCountProxy(
-            processor, _IMAGE_TOKEN_SENTINEL, local_image_processor
-        )
-        call_with_self = True
-    else:
-        if not callable(getattr(processor, "replace_image_token", None)):
-            return None
-        target = copy.copy(processor)
-        target.image_token = _IMAGE_TOKEN_SENTINEL
-        if local_image_processor is not image_processor:
-            target.image_processor = local_image_processor
-        call_replace = target.replace_image_token
-        call_with_self = False
+    target = _TokenCountProxy(processor, _IMAGE_TOKEN_SENTINEL, local_image_processor)
     has_soft_tokens = "num_soft_tokens_per_image" in image_inputs
     boi = getattr(processor, "boi_token", None) if has_soft_tokens else None
     eoi = getattr(processor, "eoi_token", None) if has_soft_tokens else None
     counts: List[int] = []
     for idx in range(num_images):
         try:
-            rendered = (
-                call_replace(target, image_inputs, idx)
-                if call_with_self
-                else call_replace(image_inputs, idx)
-            )
+            rendered = call_replace(target, image_inputs, idx)
         except (AttributeError, KeyError, IndexError, TypeError, ValueError):
             return None
         if type(rendered) is not str:
@@ -454,10 +426,7 @@ def _resolve_no_resize_header_counts(
 ) -> Optional[List[int]]:
     if not isinstance(image_processor, BaseImageProcessor):
         return None
-    if callable(getattr(type(image_processor), "patchify", None)) or (
-        "patchify" in image_processor.__dict__
-        and callable(image_processor.__dict__["patchify"])
-    ):
+    if callable(getattr(type(image_processor), "patchify", None)):
         patch_size = image_config.get("patch_size") if image_config else None
         if patch_size is None:
             patch_size = getattr(image_processor, "patch_size", None)
