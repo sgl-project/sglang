@@ -2869,7 +2869,7 @@ class SolarOpenReasoningDetector(BaseReasoningFormatDetector):
 
     _ASSISTANT = "<|begin|>assistant"
     _CONTENT = "<|content|>"
-    _TOOLS = "<|tool_calls|>"
+    _TOOLS = ("<|tool_calls|>", "<|tool_call:begin|>")
     _FLUSH = "<|flush|>"
 
     def __init__(self, force_reasoning=False, stream_reasoning=True, **kwargs):
@@ -2882,6 +2882,12 @@ class SolarOpenReasoningDetector(BaseReasoningFormatDetector):
         )
         self._phase = "initial"
         self._reasoning_parts: list[str] = []
+        # Solar Open's normal generation prompt ends at the assistant role.
+        # Thinking is self-opened even when the requested effort is high, so
+        # unframed output (including constrained JSON) is an answer.
+        self._in_reasoning = self.previous_content.rfind(
+            self.think_start_token
+        ) > self.previous_content.rfind(self.think_end_token)
         if self.continue_final_message and self.previous_content:
             self._phase = "reasoning" if self.in_reasoning else "content"
 
@@ -2902,7 +2908,7 @@ class SolarOpenReasoningDetector(BaseReasoningFormatDetector):
                     self._ASSISTANT,
                     self.think_start_token,
                     self._CONTENT,
-                    self._TOOLS,
+                    *self._TOOLS,
                 )
                 if self._buffer.startswith(self.think_start_token):
                     self._buffer = self._buffer[len(self.think_start_token) :]
@@ -2919,16 +2925,13 @@ class SolarOpenReasoningDetector(BaseReasoningFormatDetector):
                     marker.startswith(self._buffer) for marker in markers
                 ):
                     break
-                elif self._phase == "initial" and self.force_reasoning:
-                    self._phase = "reasoning"
-                    self._in_reasoning = True
                 else:
-                    self._phase = "content"
+                    self._phase = "plain"
                     self._in_reasoning = False
                 continue
 
-            if self._phase == "tools":
-                # Preserve all tool framing and JSON string contents verbatim.
+            if self._phase in ("tools", "plain"):
+                # Preserve tool framing and unframed answer/JSON text verbatim.
                 content.append(self._buffer)
                 self._buffer = ""
                 break

@@ -2,7 +2,10 @@ import json
 import unittest
 
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
-from sglang.srt.parser.reasoning_parser import ReasoningParser
+from sglang.srt.parser.reasoning_parser import (
+    ReasoningParser,
+    SolarOpenReasoningDetector,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.function_call_fixtures import function_tool
 from sglang.test.test_utils import CustomTestCase
@@ -102,6 +105,48 @@ class TestSolarOpenParsers(CustomTestCase):
             self._parse(list("<|think|>unfinished")), ("unfinished", "", [])
         )
 
+    def test_bare_calls_without_group_opener(self):
+        wire = (
+            _call("a1b2c3d4e5", {"city": "Seoul"})
+            + _call("f6g7h8i9j0", {"city": "literal <|end|>"})
+            + "<|calls|>"
+        )
+        reasoning, normal = ReasoningParser(
+            "solar_open", force_reasoning=True
+        ).parse_non_stream(wire)
+        self.assertEqual((reasoning, normal), ("", wire))
+        normal, calls = FunctionCallParser([TOOL], "solar_open").parse_non_stream(wire)
+        self.assertEqual(normal, "")
+        self.assertEqual(
+            [call.tool_call_id for call in calls], ["a1b2c3d4e5", "f6g7h8i9j0"]
+        )
+        self.assertEqual(json.loads(calls[-1].parameters), {"city": "literal <|end|>"})
+        for index in range(len(wire) + 1):
+            with self.subTest(index=index):
+                self.assertEqual(
+                    self._parse([wire[:index], wire[index:]], force_reasoning=True),
+                    ("", "", calls),
+                )
+        self.assertEqual(self._parse(list(wire), force_reasoning=True), ("", "", calls))
+
+    def test_unframed_json_answer_does_not_start_reasoning(self):
+        # A high-effort request may enter the JSON constraint without first
+        # emitting <|think|>. Neither the arguments nor marker-like strings
+        # inside them belong to reasoning.
+        raw = '[{"name":"get_weather","parameters":{"city":"literal <|end|>"}}]'
+        self.assertEqual(
+            ReasoningParser("solar_open", force_reasoning=True).parse_non_stream(raw),
+            ("", raw),
+        )
+        self.assertEqual(self._parse(list(raw), force_reasoning=True), ("", raw, []))
+        detector = SolarOpenReasoningDetector(
+            force_reasoning=True,
+            continue_final_message=True,
+            previous_content="<|think|>already ",
+        )
+        ret = detector.parse_streaming_increment("thinking<|end|><|content|>answer")
+        self.assertEqual((ret.reasoning_text, ret.normal_text), ("thinking", "answer"))
+
     def test_malformed_and_undefined_calls(self):
         parser = FunctionCallParser([TOOL], "solar_open")
         normal, calls = parser.parse_non_stream(
@@ -116,6 +161,10 @@ class TestSolarOpenParsers(CustomTestCase):
         self.assertEqual((normal, calls), ("", []))
         parser = FunctionCallParser([TOOL], "solar_open")
         parser.parse_stream_chunk("<|tool_calls|><|tool_call:begin|>a1b2c3d4e5")
+        self.assertEqual(parser.parse_stream_end(), ("", []))
+        self.assertEqual(parser.detector.parse_error.error_type, "incomplete_tool_call")
+        parser = FunctionCallParser([TOOL], "solar_open")
+        parser.parse_stream_chunk("<|tool_call:begin|>a1b2c3d4e5")
         self.assertEqual(parser.parse_stream_end(), ("", []))
         self.assertEqual(parser.detector.parse_error.error_type, "incomplete_tool_call")
 

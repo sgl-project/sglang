@@ -34,7 +34,7 @@ class SolarOpenDetector(BaseFormatDetector):
         self.parse_error: Optional[ToolCallParseError] = None
 
     def has_tool_call(self, text: str) -> bool:
-        return _GROUP_START in text
+        return _GROUP_START in text or _CALL_START in text
 
     def supports_structural_tag(self) -> bool:
         # The checkpoint's native tags have a model-generated ID before the
@@ -64,14 +64,17 @@ class SolarOpenDetector(BaseFormatDetector):
     ) -> StreamingParseResult:
         self._buffer += new_text
         if not self._inside_group:
-            start = self._buffer.find(_GROUP_START)
-            if start == -1:
+            openers = (_GROUP_START, _CALL_START)
+            starts = [self._buffer.find(marker) for marker in openers]
+            start = min((pos for pos in starts if pos >= 0), default=-1)
+            if start < 0:
                 # Hold only the longest suffix that may complete the opener.
                 hold = max(
                     (
                         n
-                        for n in range(1, len(_GROUP_START))
-                        if self._buffer.endswith(_GROUP_START[:n])
+                        for marker in openers
+                        for n in range(1, len(marker))
+                        if self._buffer.endswith(marker[:n])
                     ),
                     default=0,
                 )
@@ -83,10 +86,13 @@ class SolarOpenDetector(BaseFormatDetector):
                 result = StreamingParseResult(normal_text=self._buffer[:start])
                 self._buffer = self._buffer[start:]
                 return result
-            self._buffer = self._buffer[len(_GROUP_START) :]
             self._inside_group = True
             self._group_has_call = False
-            return StreamingParseResult()
+            if self._buffer.startswith(_GROUP_START):
+                self._buffer = self._buffer[len(_GROUP_START) :]
+                return StreamingParseResult()
+            # The checkpoint's tool instructions also describe bare call
+            # blocks; its reference parser accepts them without a group opener.
 
         # Formatting whitespace inside the group is not assistant content.
         self._buffer = self._buffer.lstrip()
