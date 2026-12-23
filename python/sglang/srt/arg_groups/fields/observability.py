@@ -146,6 +146,14 @@ class Observability(msgspec.Struct):
         Optional[str],
         "Config in json format for NVIDIA dynamo KV event publishing. Publishing will be enabled if this flag is used. Runtime-load publishing for load-aware routers is a separate opt-in; see --load-publish-endpoint. Set replay_endpoint (e.g. tcp://*:5558) to let routers re-fetch dropped batches; /server_info advertises its port. With the zmq publisher, the Rust server also streams the same batches on --grpc-port (sglang.api.v1.KvEvents). Set snapshot_endpoint (e.g. tcp://*:5559) to let a router that starts late fetch the current cache state; /server_info advertises its port too. Its exports are at least snapshot_min_interval seconds apart (default 1), and past snapshot_max_blocks cached blocks (default 1000000) it answers FAILED until restart. The snapshot endpoint is experimental.",
     ] = None
+    enable_kv_events_component_types: A[
+        bool,
+        "Report resident components (full, swa, mamba) in BlockStored for hybrid "
+        "unified radix caches with --kv-events-config. Each update replaces the "
+        "component set for that block and medium. BlockRemoved clears the last "
+        "component. Leave this off for consumers that count repeated stores as "
+        "separate copies.",
+    ] = False
     load_publish_endpoint: A[
         Optional[str],
         "Opt in to the runtime-load PUB socket that load-aware routers subscribe to. Off by default (unset or 'off'). Use 'auto' to reserve the dp_size ports packed after the --kv-events-config range, or a wildcard-host TCP address (e.g. tcp://*:6000) to place it explicitly; rank r binds port+r and /server_info advertises the base under the kv_events block. Requires --kv-events-config to describe a publisher (routers discover the base through /server_info); startup fails if this is set without one, is not bindable, or overlaps the KV range. Note: 'auto' reserves 2*dp_size ports from the KV base — space co-hosted engines accordingly. The router-facing update cadence follows --load-snapshot-publish-interval (shared to avoid double-collecting the snapshot), so a large value there also staleness-caps this feed.",

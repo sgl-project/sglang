@@ -84,6 +84,7 @@ where
                 namespace,
                 has_request_cache_salt,
                 session_id,
+                component_types,
             } => (
                 "block_stored",
                 block_hashes,
@@ -100,6 +101,15 @@ where
                     None
                 },
                 has_request_cache_salt,
+                component_types.map(|set| {
+                    set.iter()
+                        .map(|ct| match ct {
+                            FULL => "full",
+                            SWA => "swa",
+                            MAMBA => "mamba",
+                        })
+                        .collect::<Vec<_>>()
+                }),
             )
                 .into_py_any(py)?,
             KvCacheEvent::BlockRemoved {
@@ -507,6 +517,7 @@ pub struct TreeCoreInitParamsBinding {
     pub swa_sliding_window_size: Option<usize>,
     pub swa_req_ring: bool,
     pub enable_kv_cache_events: bool,
+    pub enable_kv_events_component_types: bool,
     pub dynamo_kv_event_format: bool,
     pub mamba_cache_chunk_size: Option<usize>,
     pub mamba_max_states_per_path: Option<usize>,
@@ -539,6 +550,7 @@ impl TreeCoreInitParamsBinding {
             // Wired post-construction via set_has_swa_host_pool.
             has_swa_host_pool: false,
             enable_kv_cache_events: self.enable_kv_cache_events,
+            enable_kv_events_component_types: self.enable_kv_events_component_types,
             dynamo_kv_event_format: self.dynamo_kv_event_format,
             mamba_cache_chunk_size: self.mamba_cache_chunk_size,
             mamba_max_states_per_path: self.mamba_max_states_per_path,
@@ -551,7 +563,7 @@ impl TreeCoreInitParamsBinding {
 #[pymethods]
 impl TreeCoreInitParamsBinding {
     #[new]
-    #[pyo3(signature = (empty_device_indices, eviction_policy = "lru".to_string(), page_size = 1, is_write_back = false, enable_hicache = false, write_through_threshold = 256, swa_sliding_window_size = None, enable_kv_cache_events = false, mamba_cache_chunk_size = None, mamba_max_states_per_path = None, slru_protected_threshold = 2, swa_req_ring = false, tlru_tail_budget = 0, tlru_float_config = None, dynamo_kv_event_format = false, mamba_host_only_checkpoint = false, joint_lru = false, state_cost = None))]
+    #[pyo3(signature = (empty_device_indices, eviction_policy = "lru".to_string(), page_size = 1, is_write_back = false, enable_hicache = false, write_through_threshold = 256, swa_sliding_window_size = None, enable_kv_cache_events = false, mamba_cache_chunk_size = None, mamba_max_states_per_path = None, slru_protected_threshold = 2, swa_req_ring = false, tlru_tail_budget = 0, tlru_float_config = None, dynamo_kv_event_format = false, mamba_host_only_checkpoint = false, joint_lru = false, state_cost = None, enable_kv_events_component_types = false))]
     fn new(
         empty_device_indices: Py<PyAny>,
         eviction_policy: String,
@@ -571,6 +583,7 @@ impl TreeCoreInitParamsBinding {
         mamba_host_only_checkpoint: bool,
         joint_lru: bool,
         state_cost: Option<(f64, f64)>,
+        enable_kv_events_component_types: bool,
     ) -> Self {
         TreeCoreInitParamsBinding {
             eviction_policy,
@@ -586,6 +599,7 @@ impl TreeCoreInitParamsBinding {
             swa_sliding_window_size,
             swa_req_ring,
             enable_kv_cache_events,
+            enable_kv_events_component_types,
             dynamo_kv_event_format,
             mamba_cache_chunk_size,
             mamba_max_states_per_path,

@@ -128,6 +128,7 @@ fn batch_with_every_field() -> (Bytes, pb::KvEventBatch) {
             request_cache_salt: Some("request".into()),
             request_unsalted: false,
             ownership: Some("kvcr".into()),
+            component_types: vec!["full".into(), "mamba".into()],
             mm_routing_spans: vec![
                 pb::BlockMmRoutingSpans { spans: vec![image] },
                 pb::BlockMmRoutingSpans { spans: vec![] },

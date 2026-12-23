@@ -564,6 +564,8 @@ pub struct CacheInitParams {
     pub has_swa_host_pool: bool,
     /// Whether tree mutations emit BlockStored/BlockRemoved events.
     pub enable_kv_cache_events: bool,
+    /// Opt in to per-page component snapshots on hybrid trees.
+    pub enable_kv_events_component_types: bool,
     /// If true, events use the dynamo format: namespaced block hashes and extra_key.
     pub dynamo_kv_event_format: bool,
     /// Chunk alignment for the mamba branching seqlen; None when Mamba is disabled.
@@ -595,6 +597,7 @@ impl Default for CacheInitParams {
             swa_req_ring: false,
             has_swa_host_pool: false,
             enable_kv_cache_events: false,
+            enable_kv_events_component_types: false,
             dynamo_kv_event_format: false,
             mamba_cache_chunk_size: None,
             mamba_max_states_per_path: None,
@@ -681,6 +684,9 @@ pub struct UnifiedTreeCore<K: ChildKeyType> {
     pub(crate) has_swa_host_pool: bool,
     /// Whether tree mutations emit BlockStored/BlockRemoved events.
     pub(crate) enable_kv_cache_events: bool,
+    emit_component_placement: bool,
+    /// Deferred until insert/transfer commits settle. Stable handles survive arena compaction.
+    pending_stores: HashMap<(NodeId, StorageMedium), StoreSpan>,
     /// If true, events use the dynamo format: namespaced block hashes and extra_key.
     pub(crate) dynamo_kv_event_format: bool,
     /// Queued placement events, drained by take_events.
@@ -1075,6 +1081,10 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             enable_external_cache_linker: false,
             has_swa_host_pool: params.has_swa_host_pool,
             enable_kv_cache_events: params.enable_kv_cache_events,
+            emit_component_placement: params.enable_kv_cache_events
+                && params.enable_kv_events_component_types
+                && component_types.len() > 1,
+            pending_stores: HashMap::new(),
             dynamo_kv_event_format: params.dynamo_kv_event_format,
             kv_event_queue: Vec::new(),
             namespaced_event_hashes: HashMap::new(),
@@ -1143,6 +1153,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         self.mamba_cost_heap.clear();
         self.mamba_cost_watermark = 0.0;
         self.namespaced_event_hashes.clear();
+        self.pending_stores.clear();
         self.ongoing_insert_walk_state = None;
         // Like the component walks above, a suspended joint walk ends here.
         self.joint_walk = None;
@@ -2494,6 +2505,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             }
         }
 
+        self.flush_stores_(state.session_id.as_deref());
         if self.should_backup_after_insert_(state, target_node_id) {
             let backup = self.insert_backup_action_(state, target_node_id);
             state.pending_actions.push(Box::new(backup));
@@ -2561,6 +2573,15 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         child.hash_value = child_hash;
         self.arena.node_mut(new_node_id).hash_value = new_node_hash;
         let child_handle = self.arena.node(child_id).id;
+        if self.emit_component_placement {
+            for medium in [StorageMedium::Gpu, StorageMedium::Cpu] {
+                // The checkpoint stays on the suffix. Only whole-span stores split.
+                if self.pending_stores.get(&(child_handle, medium)) == Some(&StoreSpan::Node) {
+                    self.pending_stores
+                        .insert((self.arena.node(new_node_id).id, medium), StoreSpan::Node);
+                }
+            }
+        }
         if let Some(mut parent_event_hashes) = self.namespaced_event_hashes.remove(&child_handle) {
             let child_event_hashes = parent_event_hashes.split_off(split_len / self.page_size);
             parent_event_hashes.shrink_to_fit();
@@ -2719,7 +2740,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
 
         self.update_evictable_leaf_sets_(new_node_id);
         self.update_evictable_leaf_sets_(parent_id);
-        self.record_store_event_(new_node_id, StorageMedium::Gpu, session_id);
+        self.stage_store_(new_node_id, StorageMedium::Gpu, session_id);
         new_node_id
     }
 
@@ -2746,7 +2767,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         if let Some(parent_id) = self.arena.node(node_id).try_parent() {
             self.update_evictable_leaf_sets_(parent_id);
         }
-        self.record_store_event_(node_id, StorageMedium::Gpu, session_id);
+        self.stage_store_(node_id, StorageMedium::Gpu, session_id);
     }
 
     /// Update both device and host leaf sets for a node.
@@ -3321,6 +3342,10 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         cache_actions: &mut CacheActions,
     ) {
         self.record_remove_event_(node_id, medium);
+        if self.emit_component_placement && medium == StorageMedium::Gpu {
+            // An unbacked GPU leaf can still own host-only auxiliary slots.
+            self.record_remove_event_(node_id, StorageMedium::Cpu);
+        }
         for i in 0..self.components.len() {
             let component_type = self.components[i].component_type();
             self.evict_component_and_detach_lru_(
@@ -3383,6 +3408,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         num_tokens: usize,
         skip_full_duplicate_reclaim: bool,
     ) -> EvictionStepResult {
+        self.flush_stores_(None);
         let mut result = EvictionStepResult::default();
         if let Some(component) = self.try_component_by_type_(component_type) {
             // The drive gates on the driven component's entry, so seed it.
@@ -3444,8 +3470,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             self.can_reclaim_coexisting_host_value_(node_id, component_type),
             "cannot reclaim coexisting {component_type:?} host value from node {node_id}"
         );
-        if component_type == BASE_COMPONENT_TYPE {
-            // BlockRemoved tracks Full host residency, not auxiliary slices.
+        if component_type == BASE_COMPONENT_TYPE && !self.emit_component_placement {
             self.record_remove_event_(node_id, StorageMedium::Cpu);
         }
         self.evict_component_and_detach_lru_(
@@ -3457,6 +3482,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             EvictLayer::Host,
             Some(tracker),
         );
+        self.restate_component_(node_id, StorageMedium::Cpu, component_type);
         let victim_id = self.arena.node(node_id).id;
         self.write_back_coexist_reclaim_digest = next_coexist_reclaim_digest(
             self.write_back_coexist_reclaim_digest,
@@ -3644,6 +3670,16 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             );
         }
 
+        // All single-component evictions (including resumed write-back) converge
+        // here. Whole-node demotion emits its own removal once.
+        if trigger_component_type != BASE_COMPONENT_TYPE {
+            let medium = if target == EvictLayer::Device {
+                StorageMedium::Gpu
+            } else {
+                StorageMedium::Cpu
+            };
+            self.restate_component_(node_id, medium, trigger_component_type);
+        }
         // Now that all components (including SWA which depends on Full.value)
         // have been freed, we can safely tombstone Full.value.
         // This is deferred from evict_component because free_swa needs it.
@@ -3845,6 +3881,9 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             }
 
             // Full absent on both layers — evict remaining host data, delete.
+            if self.emit_component_placement {
+                self.record_remove_event_(cur, StorageMedium::Cpu);
+            }
             for i in 0..self.components.len() {
                 let component = Arc::clone(&self.components[i]);
                 if self.arena.has_host_value(cur, component.component_type()) {
@@ -4055,6 +4094,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                     namespace: tail_namespace,
                     has_request_cache_salt: tail_has_request_cache_salt,
                     session_id: tail_session_id,
+                    component_types: tail_components,
                     ..
                 }),
                 KvCacheEvent::BlockStored {
@@ -4066,8 +4106,10 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                     namespace,
                     has_request_cache_salt,
                     session_id,
+                    component_types,
                 },
-            ) if *tail_medium == medium
+            ) if *tail_components == component_types
+                && *tail_medium == medium
                 && *tail_block_size == block_size
                 && *tail_namespace == namespace
                 && *tail_has_request_cache_salt == has_request_cache_salt
@@ -4141,51 +4183,177 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         }
     }
 
-    /// Build one BlockStored per page and coalesce compatible queue neighbors.
-    fn record_store_event_(
+    /// FULL may be installed before auxiliary values, and SWA can split a node
+    /// during a barrier. Publish only the committed placement of each fragment.
+    fn stage_store_(&mut self, idx: NodeIdx_, medium: StorageMedium, session: Option<&str>) {
+        if self.emit_component_placement {
+            self.pending_stores
+                .insert((self.arena.node(idx).id, medium), StoreSpan::Node);
+        } else {
+            self.record_store_event_(idx, medium, session);
+        }
+    }
+
+    pub(crate) fn note_aux_store_(
         &mut self,
-        node_id: NodeIdx_,
+        idx: NodeIdx_,
         medium: StorageMedium,
-        session_id: Option<&str>,
+        span: StoreSpan,
     ) {
-        if !self.enable_kv_cache_events {
+        if !self.emit_component_placement {
             return;
         }
-        for event in self.store_events_(node_id, medium, session_id) {
+        let key = (self.arena.node(idx).id, medium);
+        if span == StoreSpan::LastPage {
+            self.pending_stores
+                .entry(key)
+                .or_insert(StoreSpan::LastPage);
+        } else {
+            self.pending_stores.insert(key, StoreSpan::Node);
+        }
+    }
+
+    fn flush_stores_(&mut self, session: Option<&str>) {
+        if self.pending_stores.is_empty() || self.ongoing_insert_walk_state.is_some() {
+            return;
+        }
+        let mut pending: Vec<_> = self
+            .pending_stores
+            .drain()
+            .filter_map(|((id, medium), span)| {
+                self.arena.resolve(id).ok().map(|idx| (idx, medium, span))
+            })
+            .collect();
+        // Declare GPU ancestors before any host-only checkpoint referring to them.
+        pending.sort_by_cached_key(|&(idx, medium, _)| {
+            (
+                medium == StorageMedium::Cpu,
+                self.depth_from_root_(idx),
+                self.arena.node(idx).id,
+            )
+        });
+        for (idx, medium, span) in pending {
+            let session = if medium == StorageMedium::Gpu {
+                session
+            } else {
+                None
+            };
+            self.emit_store_(idx, medium, session, span, false);
+        }
+    }
+
+    fn record_store_event_(&mut self, idx: NodeIdx_, medium: StorageMedium, session: Option<&str>) {
+        if self.enable_kv_cache_events {
+            self.emit_store_(idx, medium, session, StoreSpan::Node, false);
+        }
+    }
+
+    pub(crate) fn restate_component_(
+        &mut self,
+        idx: NodeIdx_,
+        medium: StorageMedium,
+        component: ComponentType,
+    ) {
+        if !self.emit_component_placement {
+            return;
+        }
+        let span = if component.single_value_per_node() {
+            StoreSpan::LastPage
+        } else {
+            StoreSpan::Node
+        };
+        self.emit_store_(idx, medium, None, span, true);
+    }
+
+    fn emit_store_(
+        &mut self,
+        idx: NodeIdx_,
+        medium: StorageMedium,
+        session: Option<&str>,
+        span: StoreSpan,
+        remove_empty: bool,
+    ) {
+        let components = self.emit_component_placement.then(|| {
+            let node = self.arena.node(idx);
+            self.components
+                .iter()
+                .map(|c| c.component_type())
+                .filter(|&ct| match medium {
+                    StorageMedium::Gpu => node.has_device_value(ct),
+                    StorageMedium::Cpu => node.has_host_value(ct),
+                })
+                .collect::<ComponentSet>()
+        });
+        for event in self.store_events_(idx, medium, session, span, components, remove_empty) {
             self.enqueue_kv_event_(event);
         }
     }
 
-    /// One parent-linked BlockStored per page of `node_id`; hashes lazily if needed.
+    /// Non-publishing ranks can request storage metadata before any ancestor
+    /// has emitted events. Fill the missing stretch from the root down.
+    fn ensure_page_hashes_(&mut self, idx: NodeIdx_) {
+        let mut missing = Vec::new();
+        let mut cur = idx;
+        while !self.arena.node(cur).is_root() && self.arena.node(cur).hash_value.is_none() {
+            missing.push(cur);
+            cur = self.arena.node(cur).parent();
+        }
+        for id in missing.into_iter().rev() {
+            let hashes = self.arena.compute_node_hash_values(id, self.page_size);
+            self.arena.node_mut(id).hash_value = Some(hashes);
+        }
+        if self.arena.node(idx).namespace != KeyNamespace::default() {
+            self.ensure_namespaced_event_hashes_(idx);
+        }
+    }
+
+    fn event_hash_at_(&self, node: &Node<K>, i: usize, seed: Option<&HashDigest>) -> i64 {
+        let hash = if node.namespace != KeyNamespace::default() {
+            crate::node::hash_digest_to_int64(&self.namespaced_event_hashes[&node.id][i])
+        } else {
+            crate::node::hash_str_to_int64(
+                &node.hash_value.as_ref().expect("page hashes initialized")[i],
+            )
+        };
+        namespaced_block_hash(seed, hash)
+    }
+
+    /// Per-page events. The recurrent checkpoint covers only the last page.
+    /// Inventory metadata uses the same hashes but never carries placement.
     fn store_events_(
         &mut self,
         node_id: NodeIdx_,
         medium: StorageMedium,
         session_id: Option<&str>,
+        span: StoreSpan,
+        components: Option<ComponentSet>,
+        remove_empty: bool,
     ) -> Vec<KvCacheEvent<K::Atom>> {
-        if self.arena.node(node_id).hash_value.is_none() {
-            let hash_values = self.arena.compute_node_hash_values(node_id, self.page_size);
-            self.arena.node_mut(node_id).hash_value = Some(hash_values);
-        }
-        let namespace = self.arena.node(node_id).namespace.clone();
+        self.ensure_page_hashes_(node_id);
+        let node = self.arena.node(node_id);
+        let namespace = &node.namespace;
         let has_request_cache_salt = self.dynamo_kv_event_format
             && namespace.as_ref().request_cache_salt() != namespace.cache_salt();
         let session_id: Option<Arc<str>> = session_id.map(Arc::from);
-        let namespaced = self.arena.node(node_id).namespace != KeyNamespace::default();
-        if namespaced {
-            self.ensure_namespaced_event_hashes_(node_id);
-        }
-        let namespace_seed = self.namespace_seed_(node_id);
-        {
-            let node = self.arena.node(node_id);
-            let mut parent_block_hash = node
-                .parent
-                .and_then(|parent_id| {
-                    let parent = self.arena.node(parent_id);
+        let seed = self.namespace_seed_(node_id);
+        let namespaced = *namespace != KeyNamespace::default();
+        let hash_at = |i| self.event_hash_at_(node, i, seed.as_ref());
+        let count = node.key.atom_len().div_ceil(self.page_size);
+        let start = if span == StoreSpan::LastPage {
+            count.saturating_sub(1)
+        } else {
+            0
+        };
+        let mut parent_block_hash = if start > 0 {
+            Some(hash_at(start - 1))
+        } else {
+            node.parent
+                .and_then(|id| {
+                    let parent = self.arena.node(id);
                     if namespaced {
                         self.namespaced_event_hashes
                             .get(&parent.id)
-                            .and_then(|hashes| hashes.last())
+                            .and_then(|h| h.last())
                             .map(crate::node::hash_digest_to_int64)
                     } else {
                         parent
@@ -4193,13 +4361,34 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                             .map(crate::node::hash_str_to_int64)
                     }
                 })
-                .map(|parent| namespaced_block_hash(namespace_seed.as_ref(), parent));
-            let num_pages = node.key.atom_len().div_ceil(self.page_size);
-            let mut events = Vec::with_capacity(num_pages);
-            let mut append_event = |page: &[K::Atom], block_hash| {
-                let block_hash = namespaced_block_hash(namespace_seed.as_ref(), block_hash);
+                .map(|hash| namespaced_block_hash(seed.as_ref(), hash))
+        };
+        let leading = components.map(|set| {
+            set.iter()
+                .filter(|ct| !ct.single_value_per_node())
+                .collect::<ComponentSet>()
+        });
+        let mut events = Vec::with_capacity(count - start);
+        for (i, page) in node
+            .key
+            .as_ref()
+            .chunks(self.page_size)
+            .enumerate()
+            .skip(start)
+        {
+            let component_types = if i + 1 == count { components } else { leading };
+            let hash = hash_at(i);
+            if component_types == Some(ComponentSet::EMPTY) {
+                if remove_empty {
+                    events.push(KvCacheEvent::BlockRemoved {
+                        block_hashes: vec![hash],
+                        medium,
+                        extra_key: namespace.extra_key_arc(),
+                    });
+                }
+            } else {
                 events.push(KvCacheEvent::BlockStored {
-                    block_hashes: vec![block_hash],
+                    block_hashes: vec![hash],
                     parent_block_hash,
                     token_ids: page.to_vec(),
                     block_size: page.len(),
@@ -4207,65 +4396,37 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                     namespace: namespace.clone(),
                     has_request_cache_salt,
                     session_id: session_id.clone(),
+                    component_types,
                 });
-                parent_block_hash = Some(block_hash);
-            };
-            if namespaced {
-                let hashes = &self.namespaced_event_hashes[&node.id];
-                assert!(
-                    hashes.len() >= num_pages,
-                    "store event: {} page hashes for {num_pages} pages",
-                    hashes.len()
-                );
-                for (page, digest) in node.key.as_ref().chunks(self.page_size).zip(hashes) {
-                    append_event(page, crate::node::hash_digest_to_int64(digest));
-                }
-            } else {
-                let hashes = node.hash_value.as_ref().expect("hashed above");
-                assert!(
-                    hashes.len() >= num_pages,
-                    "store event: {} page hashes for {num_pages} pages",
-                    hashes.len()
-                );
-                for (page, hash) in node.key.as_ref().chunks(self.page_size).zip(hashes) {
-                    append_event(page, crate::node::hash_str_to_int64(hash));
-                }
             }
-            events
+            parent_block_hash = Some(hash);
         }
+        events
     }
 
-    /// Queue one BlockRemoved carrying all the node's page hashes; hashes lazily if needed.
     fn record_remove_event_(&mut self, node_id: NodeIdx_, medium: StorageMedium) {
         if !self.enable_kv_cache_events {
             return;
         }
-        if self.arena.node(node_id).hash_value.is_none() {
-            let hash_values = self.arena.compute_node_hash_values(node_id, self.page_size);
-            self.arena.node_mut(node_id).hash_value = Some(hash_values);
-        }
-        let namespaced = self.arena.node(node_id).namespace != KeyNamespace::default();
-        if namespaced {
-            self.ensure_namespaced_event_hashes_(node_id);
-        }
+        self.ensure_page_hashes_(node_id);
         let node = self.arena.node(node_id);
         let num_pages = node.key.atom_len().div_ceil(self.page_size);
-        let block_hashes: Vec<i64> = if namespaced {
-            self.namespaced_event_hashes[&node.id][..num_pages]
-                .iter()
-                .map(crate::node::hash_digest_to_int64)
-                .collect()
+        let seed = self.namespace_seed_(node_id);
+        let start = if self.emit_component_placement
+            && medium == StorageMedium::Cpu
+            && !node.has_host_value(FULL)
+            && !node.has_host_value(SWA)
+        {
+            if !node.has_host_value(MAMBA) {
+                return;
+            }
+            num_pages.saturating_sub(1)
         } else {
-            node.hash_value.as_ref().expect("hashed above")[..num_pages]
-                .iter()
-                .map(|hash| crate::node::hash_str_to_int64(hash))
-                .collect()
+            0
         };
-        let namespace_seed = self.namespace_seed_(node_id);
-        let block_hashes: Vec<i64> = block_hashes
-            .into_iter()
-            .map(|hash| namespaced_block_hash(namespace_seed.as_ref(), hash))
-            .collect();
+        let block_hashes = (start..num_pages)
+            .map(|i| self.event_hash_at_(node, i, seed.as_ref()))
+            .collect::<Vec<_>>();
         if !block_hashes.is_empty() {
             let extra_key = node.namespace.extra_key_arc();
             self.enqueue_kv_event_(KvCacheEvent::BlockRemoved {
@@ -4293,6 +4454,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
 
     /// Take all queued events, leaving the queue empty.
     pub fn take_events(&mut self) -> Vec<KvCacheEvent<K::Atom>> {
+        self.flush_stores_(None);
         std::mem::take(&mut self.kv_event_queue)
     }
 
@@ -4303,7 +4465,8 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         node_id: NodeId,
     ) -> Result<(Vec<String>, Vec<KvCacheEvent<K::Atom>>), NodeAccessError> {
         let node = self.arena.resolve(node_id)?;
-        let events = self.store_events_(node, StorageMedium::Cpu, None);
+        let events =
+            self.store_events_(node, StorageMedium::Cpu, None, StoreSpan::Node, None, false);
         let keys = self.arena.node(node).hash_value.clone().unwrap_or_default();
         Ok((keys, events))
     }
@@ -4448,7 +4611,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                     self.update_evictable_leaf_sets_(parent_id);
                 }
                 self.update_full_coexisting_host_tracking_(node_id);
-                self.record_store_event_(node_id, StorageMedium::Cpu, /* session_id = */ None);
+                self.stage_store_(node_id, StorageMedium::Cpu, /* session_id = */ None);
                 inserted_host_node = Some(self.arena.node(node_id).id);
             }
         }
@@ -4526,7 +4689,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         self.update_evictable_leaf_sets_(new_node_id);
         self.update_evictable_leaf_sets_(node_id);
         result.inserted_host_node = Some(self.arena.node(new_node_id).id);
-        self.record_store_event_(
+        self.stage_store_(
             new_node_id,
             StorageMedium::Cpu,
             /* session_id = */ None,
@@ -5074,6 +5237,9 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                     pool_storage_result,
                 );
         }
+        if phase == CacheTransferPhase::Prefetch || phase == CacheTransferPhase::LoadBack {
+            self.flush_stores_(None);
+        }
         Ok(())
     }
 
@@ -5132,6 +5298,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         mut kv_xfer: PoolTransfer,
         comp_xfers: HashMap<ComponentType, Vec<PoolTransfer>>,
     ) -> Result<CacheActions, NodeAccessError> {
+        self.flush_stores_(None);
         let anchor_id = node_id;
         let node_id = self.arena.resolve(node_id)?;
         let loaded_node_indices = kv_xfer
@@ -5172,7 +5339,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                 /* pool_storage_result = */ None,
             );
         for loaded_idx in loaded_node_indices {
-            self.record_store_event_(loaded_idx, StorageMedium::Gpu, /* session_id = */ None);
+            self.stage_store_(loaded_idx, StorageMedium::Gpu, /* session_id = */ None);
         }
         for (component_type, transfers) in comp_xfers {
             self.component_by_type_(component_type)
@@ -5186,6 +5353,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                     /* pool_storage_result = */ None,
                 );
         }
+        self.flush_stores_(None);
         self.update_evictable_leaf_sets_(node_id);
         Ok(cache_actions)
     }
@@ -5384,7 +5552,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             }
             // A queued SWA backup can cover an ancestor whose settled Full
             // host copy was reclaimed before this ack. Do not republish it.
-            if self.arena.node(node_idx).has_host_value(FULL) {
+            if self.emit_component_placement || self.arena.node(node_idx).has_host_value(FULL) {
                 self.record_store_event_(
                     node_idx,
                     StorageMedium::Cpu,
@@ -5564,6 +5732,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                 )
                 .copy();
             self.set_component_device_value_(target, window, values);
+            self.restate_component_(target, StorageMedium::Gpu, window);
         }
         Ok(actions)
     }
@@ -5579,6 +5748,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         let node_idx = self.arena.resolve(node_id)?;
         self.assert_component_enabled_(component_type);
         self.set_component_device_value_(node_idx, component_type, value);
+        self.note_aux_store_(node_idx, StorageMedium::Gpu, StoreSpan::Node);
         Ok(())
     }
 
@@ -6787,7 +6957,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
 // KV cache placement events.
 
 /// Storage tier of a stored/removed block.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum StorageMedium {
     Gpu,
     Cpu,
@@ -6849,6 +7019,12 @@ pub(crate) fn namespaced_block_hash(seed: Option<&HashDigest>, block_hash: i64) 
     crate::node::hash_digest_to_int64(&digest)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StoreSpan {
+    Node,
+    LastPage,
+}
+
 /// A KV placement event; one stored event may carry multiple same-sized pages.
 #[derive(Clone, Debug)]
 pub enum KvCacheEvent<A> {
@@ -6861,6 +7037,7 @@ pub enum KvCacheEvent<A> {
         namespace: KeyNamespace,
         /// Emit the namespace's request salt, including explicit null.
         has_request_cache_salt: bool,
+        component_types: Option<ComponentSet>,
         session_id: Option<Arc<str>>,
     },
     BlockRemoved {
@@ -6883,6 +7060,7 @@ impl<A: PartialEq> PartialEq for KvCacheEvent<A> {
                     medium: left_medium,
                     namespace: left_namespace,
                     has_request_cache_salt: left_has_salt,
+                    component_types: left_components,
                     session_id: left_session,
                 },
                 Self::BlockStored {
@@ -6893,10 +7071,12 @@ impl<A: PartialEq> PartialEq for KvCacheEvent<A> {
                     medium: right_medium,
                     namespace: right_namespace,
                     has_request_cache_salt: right_has_salt,
+                    component_types: right_components,
                     session_id: right_session,
                 },
             ) => {
-                left_hashes == right_hashes
+                left_components == right_components
+                    && left_hashes == right_hashes
                     && left_parent == right_parent
                     && left_tokens == right_tokens
                     && left_size == right_size

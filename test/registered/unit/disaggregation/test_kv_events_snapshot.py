@@ -220,6 +220,43 @@ class TestKVCacheShadow(CustomTestCase):
             shadow.apply(event=removal, encoded=b"")
         self.assertEqual([s.block_hashes for s in self._export(shadow)], [[7000]])
 
+    def test_component_updates_replace_only_the_affected_medium_and_pages(self):
+        store = BlockStored(
+            block_hashes=[1, 2, 3],
+            parent_block_hash=None,
+            token_ids=[10, 20, 30],
+            block_size=1,
+            lora_id=None,
+            medium=GPU,
+            component_types=["full", "swa"],
+            session_id="request",
+        )
+        host = msgspec.structs.replace(store, medium=CPU)
+        update = msgspec.structs.replace(
+            store,
+            block_hashes=[2],
+            parent_block_hash=1,
+            token_ids=[20],
+            component_types=["full"],
+        )
+        events = [store, host, update, update]
+        shadow = self._fold([KVEventBatch(ts=0.0, events=events)])
+        self.assertEqual(len(shadow), 6)
+        stores = self._export(shadow)
+        self.assertTrue(all(s.session_id is None for s in stores))
+        self.assertEqual(
+            [(s.block_hashes, s.component_types) for s in stores if s.medium == GPU],
+            [([1], ["full", "swa"]), ([2], ["full"]), ([3], ["full", "swa"])],
+        )
+        shadow.apply(event=BlockRemoved(block_hashes=[2], medium=GPU), encoded=b"")
+        stores = self._export(shadow)
+        self.assertEqual(len(shadow), 5)
+        self.assertFalse(any(2 in s.block_hashes for s in stores if s.medium == GPU))
+        self.assertEqual(
+            [s for s in stores if s.medium == CPU],
+            [msgspec.structs.replace(host, session_id=None)],
+        )
+
     def test_events_of_another_owner_are_left_out(self):
         # A storage backend's residency (ownership "kvcr") rides the same
         # stream; its removal must not take the engine's own copy.

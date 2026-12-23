@@ -261,6 +261,7 @@ class TestRustServerDecodedFields(CustomTestCase):
                     "mm_routing_spans",
                     "request_cache_salt",
                     "ownership",
+                    "component_types",
                 ),
                 "BlockRemoved": ("block_hashes", "medium", "ownership"),
                 "AllBlocksCleared": (),
@@ -283,6 +284,7 @@ class TestRustServerDecodedFields(CustomTestCase):
                     mm_routing_spans=[[(0, 1, "image")], []],
                     request_cache_salt="request",
                     ownership="kvcr",
+                    component_types=["full", "mamba"],
                 ),
                 # An EAGLE page: (token, next token) pairs.
                 BlockStored(
@@ -737,6 +739,41 @@ class TestZmqReplayBackpressure(CustomTestCase):
         self._request(client)
         self._close_and_wait_for_release(client)
         self.assertFalse(self.publisher._pending_replays)
+
+
+class TestBlockStoredComponentTypesWire(CustomTestCase):
+    def test_default_none_omits_component_types_key_on_wire(self):
+        event = BlockStored(
+            block_hashes=[101, 102],
+            parent_block_hash=100,
+            token_ids=[1, 2, 3, 4],
+            block_size=2,
+            lora_id=None,
+            medium=StorageMedium.GPU,
+        )
+        raw_map = msgspec.msgpack.decode(msgspec.msgpack.encode(event))
+        self.assertNotIn("component_types", raw_map)
+
+    def test_component_types_round_trips_in_event_batch(self):
+        event = BlockStored(
+            block_hashes=[202],
+            parent_block_hash=201,
+            token_ids=[5, 6],
+            block_size=2,
+            lora_id=None,
+            medium=StorageMedium.GPU,
+            component_types=["full", "mamba"],
+        )
+        payload = msgspec.msgpack.encode(KVEventBatch(ts=1.5, events=[event]))
+        raw_batch = msgspec.msgpack.decode(payload)
+        self.assertEqual(
+            raw_batch[1][0]["component_types"],
+            ["full", "mamba"],
+        )
+        decoded = msgspec.msgpack.decode(payload, type=KVEventBatch)
+        self.assertEqual(len(decoded.events), 1)
+        self.assertIsInstance(decoded.events[0], BlockStored)
+        self.assertEqual(decoded.events[0].component_types, ["full", "mamba"])
 
 
 if __name__ == "__main__":

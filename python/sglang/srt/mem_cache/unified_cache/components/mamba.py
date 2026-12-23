@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Callable, Optional, Sequence
 
 import torch
 
+from sglang.srt.disaggregation.kv_events import StorageMedium
 from sglang.srt.mem_cache.base_prefix_cache import (
     DecLockRefParams,
     EvictParams,
@@ -389,6 +390,10 @@ class MambaComponent(TreeComponent):
             host_lru.insert_mru(node)
         node.last_access_time = get_and_increase_time_counter()
         result.mamba_exist = False
+        if node.write_through_pending_id is None:
+            self.tree_core._restate_component_placement(
+                node, StorageMedium.CPU, trailing_only=True
+            )
         self._emit_excess_path_states_eviction(node, cache_actions)
 
     def commit_insert_component_data(
@@ -528,6 +533,15 @@ class MambaComponent(TreeComponent):
                     host_frees,
                     cache_actions=cache_actions,
                     target=target,
+                )
+                self.tree_core._restate_component_placement(
+                    node,
+                    (
+                        StorageMedium.GPU
+                        if target == EvictLayer.DEVICE
+                        else StorageMedium.CPU
+                    ),
+                    trailing_only=True,
                 )
             excess -= 1
 
@@ -676,6 +690,9 @@ class MambaComponent(TreeComponent):
             device_frees=device_frees,
             host_frees=host_frees,
             cache_actions=cache_actions,
+        )
+        self.tree_core._restate_component_placement(
+            x, StorageMedium.GPU, trailing_only=True
         )
         return None
 
@@ -1542,6 +1559,9 @@ class MambaComponent(TreeComponent):
                 host_lru = self.tree_core.host_lru_lists[ct]
                 if not host_lru.in_list(target_node):
                     host_lru.insert_mru(target_node)
+            self.tree_core._note_host_prefetch_store_node(
+                target_node, trailing_only=True
+            )
             if insert_result is not None:
                 insert_result.mamba_exist = False
 
@@ -1597,6 +1617,9 @@ class MambaComponent(TreeComponent):
                     cache_actions=cache_actions,
                 )
                 self.tree_core._update_evictable_leaf_sets(x)
+                self.tree_core._restate_component_placement(
+                    x, StorageMedium.CPU, trailing_only=True
+                )
             if enabled:
                 x = host_lru.cursor_next(host_lock=True)
             else:

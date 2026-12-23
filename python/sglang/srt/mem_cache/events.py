@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import logging
 from collections import OrderedDict
-from typing import TYPE_CHECKING, Any, Iterable, Iterator, Optional
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Optional
 
 import msgspec
 
@@ -323,6 +323,13 @@ def event_namespace_seed(
     )
 
 
+def _no_component_types(
+    node: Any, medium: StorageMedium, page_index: int, num_pages: int
+) -> Optional[list[str]]:
+    """Default placement hook: omit the component dimension (`None`)."""
+    return None
+
+
 class KVCacheEventRecorder:
     """Collects KV placement events for one cache.
 
@@ -337,6 +344,9 @@ class KVCacheEventRecorder:
         page_size: int,
         dynamo_format: bool = False,
         lora_names: Optional[KvEventLoraNames] = None,
+        component_types_for_page: Optional[
+            Callable[[Any, StorageMedium, int, int], Optional[list[str]]]
+        ] = None,
     ):
         self.enabled = enabled
         if enabled and dynamo_format:
@@ -344,6 +354,7 @@ class KVCacheEventRecorder:
         self.page_size = page_size
         self.dynamo_format = dynamo_format
         self.lora_names = lora_names if lora_names is not None else KvEventLoraNames()
+        self._component_types_for_page = component_types_for_page or _no_component_types
         self._queue: list = []
 
     def enqueue(self, event) -> None:
@@ -371,6 +382,7 @@ class KVCacheEventRecorder:
                     and tail.request_cache_salt == event.request_cache_salt
                     and tail.session_id == event.session_id
                     and tail.lora_name == event.lora_name
+                    and tail.component_types == event.component_types
                     and tail.block_hashes
                     and event.parent_block_hash == tail.block_hashes[-1]
                 ):
@@ -391,7 +403,19 @@ class KVCacheEventRecorder:
     def _node_event_hash_values(self, node: Any) -> list:
         """Hash values to publish for ``node``, computing them if not yet set."""
         if node.hash_value is None:
-            node.hash_value = compute_node_hash_values(node, self.page_size)
+            missing = []
+            cur = node
+            while (
+                cur is not None
+                and cur.parent is not None
+                and cur.hash_value is None
+                and cur.key is not None
+                and len(cur.key) > 0
+            ):
+                missing.append(cur)
+                cur = cur.parent
+            for anc in reversed(missing):
+                anc.hash_value = compute_node_hash_values(anc, self.page_size)
         if node.key.extra_key is None and node.key.cache_salt is None:
             return node.hash_value
         return compute_node_event_hash_values(node, self.page_size)
@@ -426,7 +450,12 @@ class KVCacheEventRecorder:
         return self.namespace_seed(node.key.extra_key, node.key.cache_salt)
 
     def record_store(
-        self, node: Any, medium=None, *, session_id: Optional[str] = None
+        self,
+        node: Any,
+        medium=None,
+        *,
+        session_id: Optional[str] = None,
+        start_page: int = 0,
     ) -> None:
         # ``medium`` defaults to StorageMedium.GPU but callers may override
         # for lower-tier insertions (e.g. StorageMedium.CPU for host/L2 cache).
@@ -437,6 +466,7 @@ class KVCacheEventRecorder:
             medium=StorageMedium.GPU if medium is None else medium,
             session_id=session_id,
             routing_spans=self.dynamo_format,
+            start_page=start_page,
         ):
             self.enqueue(event)
 
@@ -447,15 +477,27 @@ class KVCacheEventRecorder:
         medium: StorageMedium,
         session_id: Optional[str],
         routing_spans: bool,
+        start_page: int = 0,
+        include_component_types: bool = True,
     ) -> Iterator[BlockStored]:
         """One parent-linked BlockStored per ``page_size`` chunk of ``node``."""
         event_hash_values = self._node_event_hash_values(node)
+        logical_len = len(node.key)
+        num_pages = -(-logical_len // self.page_size)
+        if start_page < 0 or start_page >= num_pages:
+            return
         namespace_seed = self._namespace_seed(node)
-        parent_block_hash = self._parent_block_hash(node)
-        if parent_block_hash is not None:
+        if start_page > 0:
             parent_block_hash = namespaced_block_hash(
-                parent_block_hash, namespace_seed=namespace_seed
+                hash_str_to_int64(event_hash_values[start_page - 1]),
+                namespace_seed=namespace_seed,
             )
+        else:
+            parent_block_hash = self._parent_block_hash(node)
+            if parent_block_hash is not None:
+                parent_block_hash = namespaced_block_hash(
+                    parent_block_hash, namespace_seed=namespace_seed
+                )
         lora_name = (
             self.lora_names.resolve(node.key.extra_key)
             if self.dynamo_format
@@ -467,11 +509,10 @@ class KVCacheEventRecorder:
             else msgspec.UNSET
         )
 
-        page_index = 0
-        logical_len = len(node.key)
+        page_index = start_page
         is_bigram = node.key.is_bigram
         raw = node.key.token_ids
-        for start in range(0, logical_len, self.page_size):
+        for start in range(start_page * self.page_size, logical_len, self.page_size):
             end = min(start + self.page_size, logical_len)
             if end <= start:
                 continue
@@ -485,6 +526,16 @@ class KVCacheEventRecorder:
                 hash_str_to_int64(event_hash_values[page_index]),
                 namespace_seed=namespace_seed,
             )
+
+            component_types = (
+                self._component_types_for_page(node, medium, page_index, num_pages)
+                if include_component_types
+                else None
+            )
+            if component_types is not None and len(component_types) == 0:
+                parent_block_hash = block_hash
+                page_index += 1
+                continue
 
             yield BlockStored(
                 block_hashes=[block_hash],
@@ -502,13 +553,21 @@ class KVCacheEventRecorder:
                     if routing_spans and not is_bigram
                     else None
                 ),
+                component_types=component_types,
             )
 
             parent_block_hash = block_hash
             page_index += 1
 
-    def record_remove(self, node: Any, medium=None) -> None:
-        # One BlockRemoved per radix node.
+    def record_remove(
+        self,
+        node: Any,
+        medium=None,
+        *,
+        start_page: int = 0,
+        end_page: Optional[int] = None,
+    ) -> None:
+        # One BlockRemoved per radix node (or page slice when partial).
         # ``medium`` defaults to StorageMedium.GPU but callers may override for
         # lower-tier removals (e.g. StorageMedium.CPU when evicting from host).
         if not self.enabled:
@@ -518,23 +577,25 @@ class KVCacheEventRecorder:
 
         # Hash values must match what was stored.
         event_hash_values = self._node_event_hash_values(node)
+        logical_len = len(node.key)
+        num_pages = -(-logical_len // self.page_size)
+        stop_page = num_pages if end_page is None else min(end_page, num_pages)
+        if start_page < 0 or start_page >= stop_page:
+            return
         namespace_seed = self._namespace_seed(node)
 
         block_hashes = []
-        logical_len = len(node.key)
-        page_index = 0
-        for start in range(0, logical_len, self.page_size):
+        for page_index in range(start_page, stop_page):
+            start = page_index * self.page_size
             end = min(start + self.page_size, logical_len)
             if end <= start:
                 continue
-
             block_hashes.append(
                 namespaced_block_hash(
                     hash_str_to_int64(event_hash_values[page_index]),
                     namespace_seed=namespace_seed,
                 )
             )
-            page_index += 1
 
         if block_hashes:
             self.enqueue(BlockRemoved(block_hashes=block_hashes, medium=medium))
@@ -548,7 +609,11 @@ class KVCacheEventRecorder:
         """
         pages = list(
             self._page_stores(
-                node, medium=StorageMedium.CPU, session_id=None, routing_spans=False
+                node,
+                medium=StorageMedium.CPU,
+                session_id=None,
+                routing_spans=False,
+                include_component_types=False,
             )
         )
         # Read only after the build: _page_stores fills node.hash_value if unset.

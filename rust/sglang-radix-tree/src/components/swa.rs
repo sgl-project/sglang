@@ -20,7 +20,7 @@ use crate::unified_tree_core::{
     CacheActions, CacheInitParams, CacheTransferPhase, DecLockRefParams, EvictLayer,
     IncLockRefResult, InsertCommitParams, InsertParams, InsertResult, LRURefreshPhase,
     MatchPrefixParams, MatchResult, PoolHitPolicy, PoolName, PoolTransfer, PoolTransferResult,
-    UnifiedTreeCore,
+    StorageMedium, StoreSpan, UnifiedTreeCore,
 };
 
 /// SWA component driver; owns the SWA device/host value slots.
@@ -224,6 +224,7 @@ impl SwaComponent {
         let node = tree_core.arena.node_mut(node_id);
         let device_on = node.has_device_value(SWA);
         node.set_host_value(SWA, host_indices.copy());
+        tree_core.note_aux_store_(node_id, StorageMedium::Cpu, StoreSpan::Node);
         let host_lru = tree_core.host_lru_list_mut(SWA);
         if !device_on && !host_lru.in_list(Some(node_id)) {
             host_lru.insert_mru(node_id);
@@ -1147,6 +1148,7 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
                         .expect("load-back transfers must reference live nodes");
                     let n_tokens = tree_core.arena.host_value_len(loaded_idx, SWA) as i64;
                     let swa_chunk = device_indices.narrow(0, offset, n_tokens).copy();
+                    tree_core.note_aux_store_(loaded_idx, StorageMedium::Gpu, StoreSpan::Node);
                     tree_core.set_component_device_value_(
                         loaded_idx,
                         SWA,
@@ -1353,6 +1355,7 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
                         EvictLayer::Device,
                         /* tracker = */ None,
                     );
+                    tree_core.restate_component_(cur, StorageMedium::Gpu, SWA);
                 }
             }
 

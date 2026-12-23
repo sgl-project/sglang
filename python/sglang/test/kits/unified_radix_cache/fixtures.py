@@ -122,6 +122,7 @@ def build_fixture(
     tree_core_backend: Optional[str] = None,
     kv_event_lora_names: Optional[KvEventLoraNames] = None,
     enable_media_prefix: bool = False,
+    enable_kv_events_component_types: bool = False,
 ):
     """Create (tree, allocator, req_to_token_pool) from a CacheConfig.
 
@@ -271,6 +272,7 @@ def build_fixture(
         ),
         enable_mamba_extra_buffer=cfg.enable_mamba_extra_buffer,
         enable_kv_cache_events=enable_kv_cache_events,
+        enable_kv_events_component_types=enable_kv_events_component_types,
         dynamo_kv_event_format=dynamo_kv_event_format,
         kv_event_lora_names=kv_event_lora_names or KvEventLoraNames(),
         enable_session_radix_cache=enable_session_radix_cache,

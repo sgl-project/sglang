@@ -17,7 +17,8 @@ use crate::unified_lru_list::CostPriority;
 use crate::unified_tree_core::{
     CacheActions, CacheInitParams, CacheTransferPhase, DecLockRefParams, EvictLayer,
     IncLockRefResult, InsertCommitParams, InsertResult, LRURefreshPhase, MatchPrefixParams,
-    MatchResult, PoolHitPolicy, PoolName, PoolTransfer, PoolTransferResult, UnifiedTreeCore,
+    MatchResult, PoolHitPolicy, PoolName, PoolTransfer, PoolTransferResult, StorageMedium,
+    StoreSpan, UnifiedTreeCore,
 };
 
 /// Mamba component driver; owns the Mamba device/host value slots.
@@ -320,6 +321,14 @@ impl MambaComponent {
         tree_core
             .arena
             .set_host_value(node_id, MAMBA, host_value.shallow_clone());
+        if tree_core
+            .arena
+            .node(node_id)
+            .write_through_pending_id
+            .is_none()
+        {
+            tree_core.note_aux_store_(node_id, StorageMedium::Cpu, StoreSpan::LastPage);
+        }
         if !tree_core.host_lru_list(MAMBA).in_list(Some(node_id)) {
             tree_core.host_lru_list_mut(MAMBA).insert_mru(node_id);
         }
@@ -458,6 +467,7 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
         }
         if !tree_core.arena.has_device_value(node_id, MAMBA) {
             tree_core.set_component_device_value_(node_id, MAMBA, mamba_value.shallow_clone());
+            tree_core.note_aux_store_(node_id, StorageMedium::Gpu, StoreSpan::Node);
             let tick = tree_core.arena.get_and_bump_access_counter();
             tree_core.arena.node_mut(node_id).last_access_counter = tick;
             self.cost_mark_used_(tree_core, node_id);
@@ -955,6 +965,7 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
                     // The materialization primitive owns the ledger/LRU moves,
                     // including crediting protected when restored under lock.
                     tree_core.set_component_device_value_(node_id, MAMBA, device_indices.copy());
+                    tree_core.note_aux_store_(node_id, StorageMedium::Gpu, StoreSpan::Node);
                     self.cost_mark_used_(tree_core, node_id);
                     self.cost_forget_gains_(tree_core, node_id);
                 }
@@ -1009,6 +1020,7 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
                 tree_core
                     .arena
                     .set_host_value(target, MAMBA, host_indices.copy());
+                tree_core.note_aux_store_(target, StorageMedium::Cpu, StoreSpan::LastPage);
                 if !tree_core.arena.has_device_value(target, MAMBA) {
                     let host_lru = tree_core.host_lru_list_mut(MAMBA);
                     if !host_lru.in_list(Some(target)) {

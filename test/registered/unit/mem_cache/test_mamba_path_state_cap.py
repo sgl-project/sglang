@@ -73,6 +73,11 @@ class _FakeTreeCore:
     ):
         self.cascaded.append(node)
 
+    def _restate_component_placement(
+        self, node, medium, *, trailing_only: bool = False
+    ):
+        pass
+
 
 class _FakeUnifiedCache:
     tree_components = _FakeTreeCore.tree_components
