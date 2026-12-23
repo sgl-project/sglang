@@ -247,16 +247,19 @@ class DSATopKBackend(Enum):
             if logits.shape[0] == 0 or topk == 0 or logits.shape[1] == 0:
                 return logits.new_full((logits.shape[0], topk), -1, dtype=torch.int32)
 
-            lengths_i32 = (
-                lengths.to(dtype=torch.int32, device=logits.device)
-                .clamp_min(0)
-                .contiguous()
-            )
+            lengths_i32 = lengths.to(
+                dtype=torch.int32, device=logits.device
+            ).contiguous()
             row_starts_i32 = (
                 None
                 if row_starts is None
                 else row_starts.to(dtype=torch.int32, device=logits.device).contiguous()
             )
+            deterministic = (
+                envs.SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC.get()
+                or is_batch_invariant_mode_enabled()
+            )
+            tie_break = _flashinfer_tie_break_value()
 
             if topk_transform_method == TopkTransformMethod.PAGED:
                 page_size = attn_metadata.page_size
@@ -294,8 +297,8 @@ class DSATopKBackend(Enum):
                     lengths_i32,
                     topk,
                     row_to_batch=row_to_batch,
-                    deterministic=envs.SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC.get(),
-                    tie_break=_flashinfer_tie_break_value(),
+                    deterministic=deterministic,
+                    tie_break=tie_break,
                     page_size=page_size,
                     dsa_graph_safe=True,
                     row_starts=row_starts_i32,
@@ -315,8 +318,8 @@ class DSATopKBackend(Enum):
                     offsets_i32,
                     lengths_i32,
                     topk,
-                    deterministic=envs.SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC.get(),
-                    tie_break=_flashinfer_tie_break_value(),
+                    deterministic=deterministic,
+                    tie_break=tie_break,
                     dsa_graph_safe=True,
                     row_starts=row_starts_i32,
                 )
@@ -589,11 +592,18 @@ def _build_flashinfer_paged_args(
     device: torch.device,
     num_rows: int,
 ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
-    row_to_batch = (
-        torch.as_tensor(batch_idx_list, dtype=torch.int32, device=device)
-        if batch_idx_list is not None
-        else None
-    )
+    if batch_idx_list is not None:
+        row_to_batch = torch.as_tensor(batch_idx_list, dtype=torch.int32, device=device)
+    elif (
+        row_starts is not None
+        and attn_metadata.token_to_batch_idx is not None
+        and attn_metadata.token_to_batch_idx.shape[0] == num_rows
+    ):
+        row_to_batch = attn_metadata.token_to_batch_idx.to(
+            dtype=torch.int32, device=device
+        )
+    else:
+        row_to_batch = None
 
     # Both dynamic mappings contain one entry per logit row. Supplying the known
     # size avoids synchronizing CUDA to infer the sum of the repeat counts.

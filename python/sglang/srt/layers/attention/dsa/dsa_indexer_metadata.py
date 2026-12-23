@@ -157,7 +157,10 @@ class DSAIndexerMetadata(BaseIndexerMetadata):
         return self.attn_metadata.token_to_batch_idx
 
     def trivial_topk(self, topk: int) -> torch.Tensor:
-        if not (self.topk_backend.is_sgl_kernel() and is_cuda()):
+        if not (
+            (self.topk_backend.is_sgl_kernel() or self.topk_backend.is_flashinfer())
+            and is_cuda()
+        ):
             return super().trivial_topk(topk)
 
         from sglang.kernels.ops.attention.dsa.trivial_topk import trivial_topk_transform
