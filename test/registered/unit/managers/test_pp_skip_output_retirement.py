@@ -23,6 +23,7 @@ from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixi
 from sglang.srt.disaggregation.utils import pp_local_result_key
 from sglang.srt.distributed.utils import get_last_pp_stage_layers
 from sglang.srt.environ import envs
+from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers import scheduler_pp_mixin
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_pp_mixin import PPBatchMetadata, SchedulerPPMixin
@@ -203,16 +204,23 @@ def _local_req(**overrides):
         return_sampling_mask=False,
         bootstrap_host="10.0.0.1",
         disagg_pp_local_result=True,
+        return_logprob=False,
+        logprob_start_len=-1,
+        origin_input_ids=[1, 2, 3, 4],
+        token_indices_to_pool=None,
+        multi_item_delimiter_indices=None,
     )
     return SimpleNamespace(**{**fields, **overrides})
 
 
 def _local_batch(reqs=None, **overrides):
+    reqs = [_local_req()] if reqs is None else reqs
     fields = dict(
         forward_mode=ForwardMode.EXTEND,
-        reqs=[_local_req()] if reqs is None else reqs,
+        reqs=reqs,
         pp_linker_load=False,
-        return_logprob=False,
+        contains_last_prefill_chunk=True,
+        return_logprob=any(req.return_logprob for req in reqs),
         spec_info=object(),
     )
     return SimpleNamespace(**{**fields, **overrides})
@@ -461,6 +469,45 @@ class TestLocalResult(CustomTestCase):
                 self.assertEqual(outputs["next_token_ids"].tolist(), [7])
                 self.assertEqual(outputs["next_token_ids"] is token_ids, not local)
 
+    def test_last_stage_keeps_and_copies_output_logprobs_off_the_ring(self):
+        stage = _local_stage(is_last_rank=True)
+        batch = _local_batch(
+            reqs=[_local_req(return_logprob=True, logprob_start_len=4)],
+            spec_algorithm=SpeculativeAlgorithm.NONE,
+            req_pool_indices=torch.tensor([0]),
+        )
+        token_logprobs = torch.tensor([-0.25])
+        forward_result = GenerationBatchResult(
+            logits_output=LogitsProcessorOutput(
+                next_token_logits=None,
+                next_token_logprobs=token_logprobs,
+                next_token_top_logprobs_val=torch.tensor([[-0.25, -1.0]]),
+                next_token_top_logprobs_idx=torch.tensor([[7, 3]]),
+            ),
+            next_token_ids=torch.tensor([7]),
+            extend_input_len_per_req=[4],
+            extend_logprob_start_len_per_req=[4],
+        )
+        queue = deque()
+        _, meta = _launch(
+            stage, forward_result, batch=batch, is_last_rank=True, comm_queue=queue
+        )
+        self.assertTrue(meta.pd_local_result)
+        # A later forward reuses the original buffer before this result retires.
+        token_logprobs.zero_()
+        stage.future_map = mock.Mock()
+        stage.pp_group.is_first_rank = False
+        _exchange(stage, 1, 0, 1, [batch, None], [meta, None], queue)
+        outputs, result, _, work = _exchange(
+            stage, 1, 1, 0, [batch, None], [meta, None], deque()
+        )
+        self.assertIsNone(outputs)
+        self.assertEqual(work, [])
+        self.assertEqual(result.logits_output.next_token_logprobs.tolist(), [-0.25])
+        self.assertEqual(
+            result.logits_output.next_token_top_logprobs_idx.tolist(), [[7, 3]]
+        )
+
     def test_last_stage_host_waits_for_what_the_forward_queued(self):
         """The last stage sends a micro-batch's last KV chunk from its result.
         What its host synchronizes before that is recorded on the forward's
@@ -701,11 +748,32 @@ class TestLocalResult(CustomTestCase):
                 )
                 self.assertIs(metadata.pd_local_result, eligible)
 
+    def test_only_prompt_logprobs_require_the_ring(self):
+        stage = _local_stage(is_last_rank=False)
+        output = _local_req(return_logprob=True, logprob_start_len=4)
+        for start in (-1, 0, 2, 3, 4):
+            req = _local_req(return_logprob=True, logprob_start_len=start)
+            for reqs in ([req], [_local_req(), output, req]):
+                with self.subTest(start=start, size=len(reqs)):
+                    batch = _local_batch(
+                        reqs=reqs, contains_last_prefill_chunk=len(reqs) > 1
+                    )
+                    self.assertEqual(stage._pp_pd_local_result(batch), start in (-1, 4))
+
     def test_result_another_stage_consumes_keeps_the_ring(self):
         stage = _local_stage(is_last_rank=False)
         self.assertTrue(stage._pp_pd_local_result(_local_batch()))
         for name, batch in (
-            ("logprob", _local_batch(return_logprob=True)),
+            (
+                "position scoring",
+                _local_batch(
+                    reqs=[
+                        _local_req(
+                            return_logprob=True, multi_item_delimiter_indices=[2]
+                        )
+                    ]
+                ),
+            ),
             ("linker load verdict", _local_batch(pp_linker_load=True)),
             (
                 "grammar",
