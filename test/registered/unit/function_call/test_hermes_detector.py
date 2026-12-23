@@ -141,9 +141,7 @@ class TestHermesDetector(CustomTestCase):
         # complete. Batch parsing returns the whole text and no call; streaming
         # must not emit a call or drop the text after the marker.
         tools = [
-            function_tool(
-                name="ping", parameters={"type": "object", "properties": {}}
-            )
+            function_tool(name="ping", parameters={"type": "object", "properties": {}})
         ]
         text = 'Snippet:\n```xml\n<tool_call>{"name": "ping"\n```\nDone.'
         batch = HermesDetector().detect_and_parse(text, tools)
@@ -165,9 +163,7 @@ class TestHermesDetector(CustomTestCase):
 
     def test_streaming_zero_argument_call_matches_batch(self):
         tools = [
-            function_tool(
-                name="ping", parameters={"type": "object", "properties": {}}
-            )
+            function_tool(name="ping", parameters={"type": "object", "properties": {}})
         ]
         text = '<tool_call>{"name": "ping"}</tool_call>'
         batch = HermesDetector().detect_and_parse(text, tools)
