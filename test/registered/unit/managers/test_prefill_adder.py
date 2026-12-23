@@ -843,6 +843,8 @@ class TestPrefillAdder(CustomTestCase):
                 )
                 tree = adder.tree_cache
                 tree.page_size = adder.memory_budget.page_size = 4
+                tree.supports_mamba.return_value = False
+                tree.session_windows_cover.return_value = True
                 tree.session = StreamingSession(tree)
                 slot = SessionSlot(
                     kv=ReqKvInfo(
@@ -1876,6 +1878,7 @@ class TestPrefillAdder(CustomTestCase):
                 page_size=4,
                 logical_page_size=4,
                 supports_mamba=lambda: False,
+                session_windows_cover=lambda *args: True,
                 fences_loads_behind_forward=True,
             )
         )
