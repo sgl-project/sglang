@@ -140,9 +140,11 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
             # A dual-shape engine is a prefill engine later (disaggregation/role_shape.py): it builds the prefix
             # tree now, and with it the external linker to the pool every engine shares, so that it has both
             # after the switch. While its role is decode the tree is out of use (UnifiedRadixCache.disable).
+            # --disable-radix-cache stays in force: no tree in either role, as on an engine launched as prefill.
             keeps_tree = (
                 cfg.enable_pd_role_switch
                 and envs.SGLANG_PD_ROLE_SWITCH_DUAL_SHAPE.get()
+                and not cfg.disable_radix_cache
             )
             declare_resolution(
                 server_args,
