@@ -252,6 +252,16 @@ def test_packed_sdpa_uses_native_varlen_without_changing_values(
         assert torch.equal(actual, expected)
 
 
+@contextmanager
+def _cudnn_sdp(enabled):
+    previous = torch.backends.cuda.cudnn_sdp_enabled()
+    torch.backends.cuda.enable_cudnn_sdp(enabled)
+    try:
+        yield
+    finally:
+        torch.backends.cuda.enable_cudnn_sdp(previous)
+
+
 @pytest.mark.skipif(not is_cuda(), reason="CUDA packed SDPA fallback test")
 def test_packed_sdpa_preserves_training_dropout_and_missing_api_fallbacks():
     attention = sdpa_backend.SDPAImpl(4, 64, causal=True, softmax_scale=64**-0.5)
@@ -281,6 +291,53 @@ def test_packed_sdpa_preserves_training_dropout_and_missing_api_fallbacks():
     ):
         attention.forward_varlen(q, k, v, **kwargs)
     assert forward.call_count == 2
+
+
+@pytest.mark.skipif(not is_cuda(), reason="CUDA packed SDPA fallback test")
+@pytest.mark.parametrize(
+    "lengths",
+    [
+        # Qwen2.5-VL windows of a 1024 px image: 64-token windows, short edges
+        ([64] * 9 + [16]) * 9 + [16] * 9 + [4],
+        [64, 0, 64, 32, 784, 32, 64, 32],
+        [784, 784, 784],
+    ],
+)
+@pytest.mark.parametrize("case", ["sdpa", "sdpa_with_cudnn"])
+def test_packed_sdpa_batches_short_equal_segments_only_without_cudnn(case, lengths):
+    # the dynamic cuDNN impl is covered on B300 in test_model_fast_paths_sm103.py
+    bounds = [0]
+    for length in lengths:
+        bounds.append(bounds[-1] + length)
+    q, k, v = torch.randn(3, bounds[-1], 16, 80, device="cuda", dtype=torch.bfloat16)
+    attention = sdpa_backend.SDPAImpl(16, 80, causal=False, softmax_scale=80**-0.5)
+    with torch.no_grad(), _cudnn_sdp(case == "sdpa_with_cudnn"):
+        expected = torch.cat(
+            [
+                attention.forward(q[a:b][None], k[a:b][None], v[a:b][None], None)[0]
+                for a, b in zip(bounds[:-1], bounds[1:])
+                if a != b
+            ]
+        )
+        with (
+            patch.object(sdpa_backend, "torch_varlen_attn", None),
+            patch.object(attention, "forward", wraps=attention.forward) as forward,
+        ):
+            actual = attention.forward_varlen(
+                q,
+                k,
+                v,
+                cu_seqlens=torch.tensor(bounds, device="cuda", dtype=torch.int32),
+                max_seqlen=max(lengths),
+                cu_seqlens_host=tuple(bounds),
+            )
+    if case == "sdpa":
+        # one call per distinct short length; segments past a key block run alone
+        short = {n for n in lengths if 0 < n <= 128}
+        assert forward.call_count == len(short) + sum(n > 128 for n in lengths)
+    else:
+        assert forward.call_count == sum(n > 0 for n in lengths)
+    assert torch.equal(actual, expected)
 
 
 # -------------------------------------------------------------------------
@@ -2890,6 +2947,34 @@ class _WanTextKVModel(nn.Module):
 
 @requires_inline_ptx
 @torch.no_grad()
+def test_wan_text_kv_respects_dynamic_lora_scale():
+    from sglang.multimodal_gen.runtime.layers.lora.linear import wrap_with_lora_layer
+
+    with _wan_block_env():
+        model = _WanTextKVModel()
+        attn = model.blocks[0].attn2
+        context = torch.randn(1, 64, 1024, device="cuda", dtype=torch.bfloat16)
+        attn.to_k = wrap_with_lora_layer(attn.to_k, lora_rank=4, lora_alpha=4)
+        attn.to_k.set_lora_weights(
+            torch.randn(4, 1024, device="cuda", dtype=context.dtype) * 0.02,
+            torch.randn(1024, 4, device="cuda", dtype=context.dtype) * 0.02,
+            merge_weights=False,
+        )
+        req = Req(sampling_params=SamplingParams(prompt="test"))
+        with set_forward_context(0, None, req):
+            active = model._text_kvs(context, context)
+            assert active is not None and model._text_kvs(context, context) is active
+            assert model._text_kvs(context.clone(), context) is not active
+            req.runtime_lora_scale = 0.0
+            disabled = model._text_kvs(context, context)
+            assert not torch.equal(active[0][0], disabled[0][0])
+            torch.testing.assert_close(
+                disabled[0], attn.project_context_kv(context), atol=0, rtol=0
+            )
+
+
+@requires_inline_ptx
+@torch.no_grad()
 def test_wan_text_kv_lives_for_one_loop_of_one_request():
     """The text K/V projected once per loop live in the request for that loop only:
     the next expert, the end of the loop and the end of the request free them."""
@@ -2918,11 +3003,13 @@ def test_wan_text_kv_lives_for_one_loop_of_one_request():
 
         # another request projects its own; K/V left on another device are projected again
         assert text_kvs(expert, positive, new_req()) is not kvs
-        req.extra[DENOISING_LOOP_STATE][_TEXT_KV_STATE][(id(expert), id(positive))] = (
+        key = (id(expert), id(positive), req.runtime_lora_scale)
+        req.extra[DENOISING_LOOP_STATE][_TEXT_KV_STATE][key] = (
             positive,
             [(k.cpu(), v.cpu()) for k, v in kvs],
         )
         moved = text_kvs(expert, positive, req)
+        assert moved is not kvs
         assert moved[0][0].is_cuda and torch.equal(moved[0][0], kvs[0][0])
 
         # the second expert's first step frees the first expert's K/V
