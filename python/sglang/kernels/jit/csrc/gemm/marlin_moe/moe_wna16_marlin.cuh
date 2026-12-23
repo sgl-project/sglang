@@ -32,9 +32,15 @@ namespace sglang {
 
 namespace device::marlin_moe {
 
+#ifdef SGL_MARLIN_MOE_HOST_COPY
+__global__ void MarlinDefault(MARLIN_KERNEL_PARAMS, MARLIN_PAGED_EXPERT_PARAMS){};
+
+using MarlinFuncPtr = void (*)(MARLIN_KERNEL_PARAMS, MARLIN_PAGED_EXPERT_PARAMS);
+#else
 __global__ void MarlinDefault(MARLIN_KERNEL_PARAMS){};
 
 using MarlinFuncPtr = void (*)(MARLIN_KERNEL_PARAMS);
+#endif
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
 
@@ -309,24 +315,26 @@ bool is_valid_config(
       q_type == W_TYPE && s_type == S_TYPE && thread_m_blocks == THREAD_M_BLOCKS &&                                   \
       thread_n_blocks == THREAD_N_BLOCKS && thread_k_blocks == THREAD_K_BLOCKS && m_block_size_8 == M_BLOCK_SIZE_8 && \
       group_blocks == GROUP_BLOCKS && num_threads == NUM_THREADS && is_zp_float == IS_ZP_FLOAT) {                     \
-    constexpr auto kSType = S_TYPE;                                                                                   \
-    kernel = Marlin<                                                                                                  \
-        scalar_t,                                                                                                     \
-        W_TYPE.id(),                                                                                                  \
-        kSType.id(),                                                                                                  \
-        NUM_THREADS,                                                                                                  \
-        THREAD_M_BLOCKS,                                                                                              \
-        THREAD_N_BLOCKS,                                                                                              \
-        THREAD_K_BLOCKS,                                                                                              \
-        M_BLOCK_SIZE_8,                                                                                               \
-        pipe_stages,                                                                                                  \
-        GROUP_BLOCKS,                                                                                                 \
-        IS_ZP_FLOAT,                                                                                                  \
-        kIsEP,                                                                                                        \
-        kHasBias,                                                                                                     \
-        kExpertIdsAreSorted,                                                                                          \
-        kZeroInactiveOutput,                                                                                          \
-        kHasInactivePrefixCount>;                                                                                     \
+    if constexpr (W_TYPE.id() == kQTypeId) {                                                                          \
+      constexpr auto kSType = S_TYPE;                                                                                 \
+      kernel = Marlin<                                                                                                \
+          scalar_t,                                                                                                   \
+          W_TYPE.id(),                                                                                                \
+          kSType.id(),                                                                                                \
+          NUM_THREADS,                                                                                                \
+          THREAD_M_BLOCKS,                                                                                            \
+          THREAD_N_BLOCKS,                                                                                            \
+          THREAD_K_BLOCKS,                                                                                            \
+          M_BLOCK_SIZE_8,                                                                                             \
+          pipe_stages,                                                                                                \
+          GROUP_BLOCKS,                                                                                               \
+          IS_ZP_FLOAT,                                                                                                \
+          kIsEP,                                                                                                      \
+          kHasBias,                                                                                                   \
+          kExpertIdsAreSorted,                                                                                        \
+          kZeroInactiveOutput,                                                                                        \
+          kHasInactivePrefixCount>;                                                                                   \
+    }                                                                                                                 \
   }
 
 // Default scale type per weight type (the upstream rule).
@@ -504,6 +512,7 @@ bool is_valid_config(
 
 template <
     typename scalar_t,
+    host::ScalarTypeId kQTypeId,
     bool kIsEP,
     bool kHasBias,
     bool kExpertIdsAreSorted,
@@ -526,22 +535,28 @@ MarlinFuncPtr get_marlin_kernel(
   if (false) {
   }
 
+#ifndef SGL_MARLIN_MOE_HOST_COPY
   COMMON_GET_IF(host::kU4)
   COMMON_GET_IF(host::kU4B8)
   COMMON_GET_IF(host::kU8B128)
+#endif
 
   NVFP4_GET_IF(host::kFE2M1f)
 
+#ifndef SGL_MARLIN_MOE_HOST_COPY
   BIGGROUP_GET_IF(host::kFE4M3fn)
   FP8G32_GET_IF(host::kFE4M3fn)
 
   ACT_GET_IF(host::kU4B8)
   ACT_GET_IF(host::kU8B128)
+#endif
   if (std::is_same<scalar_t, nv_bfloat16>::value) {
     if (false) {
     }
     MXFP4_GET_IF(host::kFE2M1f)
+#ifndef SGL_MARLIN_MOE_HOST_COPY
     MXFP8_GET_IF(host::kFE4M3fn)
+#endif
   }
 
   return kernel;
@@ -549,6 +564,7 @@ MarlinFuncPtr get_marlin_kernel(
 
 template <
     typename scalar_t,
+    host::ScalarTypeId kQTypeId,
     bool kIsEP,
     bool kHasBias,
     bool kExpertIdsAreSorted,
@@ -587,7 +603,12 @@ exec_config_t determine_exec_config(
                                                 : sizeof(small_batch_thread_configs) / sizeof(thread_config_t);
 
   int count = 0;
+#ifdef SGL_MARLIN_MOE_HOST_COPY
+  // All 65536 registers of an SM, 4 bytes each: at 128 per thread four 128-thread blocks still fit.
+  constexpr int device_max_reg_size = 256 * 1024;
+#else
   constexpr int device_max_reg_size = 255 * 1024;
+#endif
   for (int i = 0; i < thread_configs_size; i++) {
     thread_config_t th_config = thread_configs[i];
 
@@ -627,19 +648,25 @@ exec_config_t determine_exec_config(
       group_blocks = group_size == -1 ? -1 : (group_size / 16);
     }
 
-    auto kernel =
-        get_marlin_kernel<scalar_t, kIsEP, kHasBias, kExpertIdsAreSorted, kZeroInactiveOutput, kHasInactivePrefixCount>(
-            q_type,
-            s_type,
-            thread_m_blocks,
-            th_config.thread_n / 16,
-            th_config.thread_k / 16,
-            m_block_size_8,
-            has_act_order,
-            has_zp,
-            group_blocks,
-            th_config.num_threads,
-            is_zp_float);
+    auto kernel = get_marlin_kernel<
+        scalar_t,
+        kQTypeId,
+        kIsEP,
+        kHasBias,
+        kExpertIdsAreSorted,
+        kZeroInactiveOutput,
+        kHasInactivePrefixCount>(
+        q_type,
+        s_type,
+        thread_m_blocks,
+        th_config.thread_n / 16,
+        th_config.thread_k / 16,
+        m_block_size_8,
+        has_act_order,
+        has_zp,
+        group_blocks,
+        th_config.num_threads,
+        is_zp_float);
 
     if (kernel == MarlinDefault) continue;
 
@@ -669,6 +696,7 @@ exec_config_t determine_exec_config(
 
 template <
     typename scalar_t,
+    host::ScalarTypeId kQTypeId,
     bool kIsEP,
     bool kHasBias,
     bool kExpertIdsAreSorted,
@@ -713,7 +741,18 @@ void marlin_mm(
     int sms,
     bool use_atomic_add,
     bool use_fp32_reduce,
+#ifdef SGL_MARLIN_MOE_HOST_COPY
+    bool is_zp_float,
+    int64_t B_host_delta,
+    int64_t scales_host_delta,
+    const void* scale2_host,
+    const void* expert_slot,
+    int host_ids_start,
+    const void* missing_expert_count,
+    bool single_token) {
+#else
     bool is_zp_float) {
+#endif
   int thread_m_blocks = div_ceil(moe_block_size, 16);
   bool m_block_size_8 = moe_block_size == 8;
 
@@ -816,6 +855,7 @@ void marlin_mm(
     // Auto config
     exec_cfg = determine_exec_config<
         scalar_t,
+        kQTypeId,
         kIsEP,
         kHasBias,
         kExpertIdsAreSorted,
@@ -844,6 +884,20 @@ void marlin_mm(
   thread_k = thread_tfg.thread_k;
   thread_n = thread_tfg.thread_n;
   int blocks = sms * exec_cfg.blocks_per_sm;
+#ifdef SGL_MARLIN_MOE_HOST_COPY
+  // To reduce global memory writes, round up the number of tiles given to each thread block so that it cleanly
+  // divides the number of tiles per column slice (at most 16).
+  if (single_token) {
+    const int column_tiles = prob_k / thread_k;
+    const int tiles = column_tiles * (prob_n / thread_n) * prob_m * top_k;
+    for (int per_block = div_ceil(tiles, blocks); per_block <= 16 && per_block <= column_tiles; per_block++) {
+      if (column_tiles % per_block == 0) {
+        blocks = tiles / per_block;
+        break;
+      }
+    }
+  }
+#endif
   if (exec_cfg.blocks_per_sm > 1) max_shared_mem = max_shared_mem / exec_cfg.blocks_per_sm - kSharedMemoryLaunchReserve;
 
   int thread_k_blocks = thread_k / 16;
@@ -893,19 +947,25 @@ void marlin_mm(
       ", max_shared_mem = ",
       max_shared_mem);
 
-  auto kernel =
-      get_marlin_kernel<scalar_t, kIsEP, kHasBias, kExpertIdsAreSorted, kZeroInactiveOutput, kHasInactivePrefixCount>(
-          q_type,
-          s_type,
-          thread_m_blocks,
-          thread_n_blocks,
-          thread_k_blocks,
-          m_block_size_8,
-          has_act_order,
-          has_zp,
-          group_blocks,
-          num_threads,
-          is_zp_float);
+  auto kernel = get_marlin_kernel<
+      scalar_t,
+      kQTypeId,
+      kIsEP,
+      kHasBias,
+      kExpertIdsAreSorted,
+      kZeroInactiveOutput,
+      kHasInactivePrefixCount>(
+      q_type,
+      s_type,
+      thread_m_blocks,
+      thread_n_blocks,
+      thread_k_blocks,
+      m_block_size_8,
+      has_act_order,
+      has_zp,
+      group_blocks,
+      num_threads,
+      is_zp_float);
 
   if (kernel == MarlinDefault) {
     host::Panic(
@@ -938,7 +998,13 @@ void marlin_mm(
       A_ptr, B_ptr, C_ptr, C_tmp_ptr, bias_ptr, s_ptr, s2_ptr, zp_ptr, g_idx_ptr,
       sorted_token_ids_ptr, expert_ids_ptr, num_tokens_past_padded_ptr,
       topk_weights_ptr, top_k, mul_topk_weights, is_ep, num_groups, prob_m,
+#ifdef SGL_MARLIN_MOE_HOST_COPY
+      prob_n, prob_k, locks, has_bias, use_atomic_add, use_fp32_reduce, max_shared_mem,
+      B_host_delta, scales_host_delta, (const uint16_t*)scale2_host, (const int32_t*)expert_slot, host_ids_start,
+      (const int32_t*)missing_expert_count);
+#else
       prob_n, prob_k, locks, has_bias, use_atomic_add, use_fp32_reduce, max_shared_mem);
+#endif
   // clang-format on
 }
 
@@ -948,6 +1014,7 @@ void marlin_mm(
 
 template <
     typename scalar_t,
+    host::ScalarTypeId kQTypeId,
     bool kIsEP,
     bool kHasBias,
     bool kExpertIdsAreSorted,
@@ -986,13 +1053,26 @@ void moe_wna16_marlin_gemm(
     int64_t group_size,
     bool use_atomic_add,
     bool use_fp32_reduce,
+#ifdef SGL_MARLIN_MOE_HOST_COPY
+    bool is_zp_float,
+    // Paged experts, fused host copy: the host tables as offsets from the slot tables in 16-byte units,
+    // and device addresses of the other inputs (see marlin_template.h).
+    int64_t b_host_delta,
+    int64_t scales_host_delta,
+    int64_t scale2_host,
+    int64_t expert_slot,
+    int64_t host_ids_start,
+    int64_t missing_expert_count) {
+#else
     bool is_zp_float) {
+#endif
   using namespace host;
 
   static_assert(!kIsEP || !kExpertIdsAreSorted, "Sorted block IDs are specialized only without EP");
   static_assert(!kHasInactivePrefixCount || (kExpertIdsAreSorted && !kIsEP));
   RuntimeCheck(is_ep == kIsEP, "is_ep does not match the compiled Marlin MoE specialization");
   RuntimeCheck(has_bias == kHasBias, "has_bias does not match the compiled Marlin MoE specialization");
+  RuntimeCheck(b_q_type_id == kQTypeId, "b_q_type does not match the compiled Marlin MoE specialization");
 
   ScalarType const b_q_type = ScalarType::from_id(b_q_type_id);
   int pack_factor = 32 / b_q_type.size_bits();
@@ -1215,9 +1295,13 @@ void moe_wna16_marlin_gemm(
 
   // Early return for zero-size M (moved after all validation)
   if (size_m == 0) return;
+#ifdef SGL_MARLIN_MOE_HOST_COPY
+  // Use special tiling when the input is just one token
+  const bool single_token = topk_weights.dim() == 2 && topk_weights.size(0) == 1;
+#endif
 
   device::marlin_moe::
-      marlin_mm<scalar_t, kIsEP, kHasBias, kExpertIdsAreSorted, kZeroInactiveOutput, kHasInactivePrefixCount>(
+      marlin_mm<scalar_t, kQTypeId, kIsEP, kHasBias, kExpertIdsAreSorted, kZeroInactiveOutput, kHasInactivePrefixCount>(
           a.data_ptr(),
           b_q_weight.data_ptr(),
           c.data_ptr(),
@@ -1256,7 +1340,18 @@ void moe_wna16_marlin_gemm(
           sms,
           use_atomic_add,
           use_fp32_reduce,
+#ifdef SGL_MARLIN_MOE_HOST_COPY
+          is_zp_float,
+          b_host_delta,
+          scales_host_delta,
+          reinterpret_cast<const void*>(scale2_host),
+          reinterpret_cast<const void*>(expert_slot),
+          static_cast<int>(host_ids_start),
+          reinterpret_cast<const void*>(missing_expert_count),
+          single_token);
+#else
           is_zp_float);
+#endif
 }
 
 }  // namespace sglang
