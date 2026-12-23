@@ -785,16 +785,18 @@ class TestFastInputLogprobs(CustomTestCase):
 
             lp.input_logprob_processor.enable_fast_input_logprobs = True
             seen_dtypes = []
-            orig_norm = logprob_processor_mod.compute_row_log_normalizer
+            from sglang.srt.layers import logsumexp as logsumexp_mod
 
-            def spy_norm(logits):
+            orig_fused = logsumexp_mod.row_logsumexp_topk
+
+            def spy_fused(logits, k):
                 seen_dtypes.append(logits.dtype)
-                return orig_norm(logits)
+                return orig_fused(logits, k)
 
             with patch.object(
-                logprob_processor_mod,
-                "compute_row_log_normalizer",
-                side_effect=spy_norm,
+                logsumexp_mod,
+                "row_logsumexp_topk",
+                side_effect=spy_fused,
             ):
                 fast_out = lp(input_ids, states, lm_head, meta)
 
