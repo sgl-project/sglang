@@ -667,6 +667,19 @@ def _sparse_gqa_decode_combine(
 _DECODE_SPLIT_TARGET_PROGRAMS = 512
 
 
+@triton.jit
+def _resolve_decode_slots(
+    indices, slots, table, requests, lengths, topk, si_m, st_m, BLOCK: tl.constexpr
+):
+    row = tl.program_id(0).to(tl.int64)
+    req = tl.load(requests + row).to(tl.int64)
+    cols = tl.arange(0, BLOCK)
+    token = tl.load(indices + row * si_m + cols, cols < topk, -1)
+    valid = (token >= 0) & (token < tl.load(lengths + row))
+    slot = tl.load(table + req * st_m + token, valid, -1)
+    tl.store(slots + row * topk + cols, slot, cols < topk)
+
+
 def sparse_gqa_decode_splitk_triton(
     q,
     k_cache,
@@ -677,6 +690,8 @@ def sparse_gqa_decode_splitk_triton(
     seq_lens,
     scale,
     num_splits: Optional[int] = None,
+    *,
+    fp8: bool = False,
 ):
     """Sparse GQA decode / verify over KV-pool slots, split over the selection.
 
@@ -702,47 +717,68 @@ def sparse_gqa_decode_splitk_triton(
     num_splits = max(1, min(num_splits, num_tiles))
     tiles_per_split = triton.cdiv(num_tiles, num_splits)
     num_splits = triton.cdiv(num_tiles, tiles_per_split)
-    part_out = torch.empty(
-        (rows, num_q_heads, num_splits, head_dim),
-        dtype=torch.float32,
-        device=q.device,
-    )
-    part_lse = torch.empty(
-        (rows, num_q_heads, num_splits), dtype=torch.float32, device=q.device
-    )
-    _sparse_gqa_decode_split[(rows, num_kv_heads, num_splits)](
-        q,
-        k_cache,
-        v_cache,
-        req_to_token,
-        row_req_pool_indices,
-        indices,
-        seq_lens,
-        part_out,
-        part_lse,
-        scale,
-        topk,
-        q.stride(0),
-        q.stride(1),
-        k_cache.stride(0),
-        k_cache.stride(1),
-        v_cache.stride(0),
-        v_cache.stride(1),
-        req_to_token.stride(0),
-        indices.stride(0),
-        part_out.stride(0),
-        part_out.stride(1),
-        part_out.stride(2),
-        part_lse.stride(0),
-        part_lse.stride(1),
-        GROUP_SIZE=group_size,
-        BLOCK_M=max(16, triton.next_power_of_2(group_size)),
-        BLOCK_N=block_n,
-        HEAD_DIM=head_dim,
-        SPLIT_LEN=tiles_per_split * block_n,
-        num_warps=4,
-        num_stages=1,
-    )
+    if fp8:
+        from sglang.kernels.ops.attention.qsa_fp8_sm90 import qsa_fp8_attention
+
+        slots = torch.empty((rows, topk), device=q.device, dtype=req_to_token.dtype)
+        _resolve_decode_slots[(rows,)](
+            indices,
+            slots,
+            req_to_token,
+            row_req_pool_indices,
+            seq_lens,
+            topk,
+            indices.stride(0),
+            req_to_token.stride(0),
+            BLOCK=triton.next_power_of_2(topk),
+        )
+        part_out, part_lse = qsa_fp8_attention(
+            q, k_cache, v_cache, slots, scale, num_splits=num_splits
+        )
+        if num_splits == 1:
+            return part_out
+    else:
+        part_out = torch.empty(
+            (rows, num_q_heads, num_splits, head_dim),
+            dtype=torch.float32,
+            device=q.device,
+        )
+        part_lse = torch.empty(
+            (rows, num_q_heads, num_splits), dtype=torch.float32, device=q.device
+        )
+        _sparse_gqa_decode_split[(rows, num_kv_heads, num_splits)](
+            q,
+            k_cache,
+            v_cache,
+            req_to_token,
+            row_req_pool_indices,
+            indices,
+            seq_lens,
+            part_out,
+            part_lse,
+            scale,
+            topk,
+            q.stride(0),
+            q.stride(1),
+            k_cache.stride(0),
+            k_cache.stride(1),
+            v_cache.stride(0),
+            v_cache.stride(1),
+            req_to_token.stride(0),
+            indices.stride(0),
+            part_out.stride(0),
+            part_out.stride(1),
+            part_out.stride(2),
+            part_lse.stride(0),
+            part_lse.stride(1),
+            GROUP_SIZE=group_size,
+            BLOCK_M=max(16, triton.next_power_of_2(group_size)),
+            BLOCK_N=block_n,
+            HEAD_DIM=head_dim,
+            SPLIT_LEN=tiles_per_split * block_n,
+            num_warps=4,
+            num_stages=1,
+        )
     _sparse_gqa_decode_combine[(rows, num_q_heads)](
         part_out,
         part_lse,
@@ -792,7 +828,17 @@ def _resolve_prefill_slots(
 
 
 def sparse_gqa_paged_prefill_triton(
-    q, k_cache, v_cache, slot_table, indices, cu_q, kv_lens, scale, *, max_q
+    q,
+    k_cache,
+    v_cache,
+    slot_table,
+    indices,
+    cu_q,
+    kv_lens,
+    scale,
+    *,
+    max_q,
+    fp8: bool = False,
 ):
     """Chunk-prefill sparse attention that reads K/V in place from the KV pool.
 
@@ -813,9 +859,8 @@ def sparse_gqa_paged_prefill_triton(
     num_kv_heads = k_cache.shape[1]
     group_size = num_q_heads // num_kv_heads
     num_entries = cu_q.shape[0] - 1
-    out = torch.empty_like(q)
     if total_q == 0 or num_entries == 0:
-        return out
+        return torch.empty_like(q)
     indices = indices[:total_q]
     topk = indices.shape[-1]
     assert indices.ndim == 2 and indices.stride(-1) == 1
@@ -834,6 +879,11 @@ def sparse_gqa_paged_prefill_triton(
         BLOCK=triton.next_power_of_2(topk),
         num_warps=4,
     )
+    if fp8:
+        from sglang.kernels.ops.attention.qsa_fp8_sm90 import qsa_fp8_attention
+
+        return qsa_fp8_attention(q, k_cache, v_cache, slots, scale)[0]
+    out = torch.empty_like(q)
     block_m = max(16, triton.next_power_of_2(group_size))
     block_n, warps, stages = _get_best_config(total_q)
     _sparse_gqa_chunk_prefill[(max_q, num_entries * num_kv_heads)](
