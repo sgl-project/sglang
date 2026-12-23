@@ -25,6 +25,9 @@ LOG2_P_SCALE = gl.constexpr(
 )  # log2(448 / 2^LAZY): P lands in fp8 range
 LN2 = gl.constexpr(0.6931471805599453)
 _LOG2E = 1.4426950408889634
+# Triton 3.9 renamed shared_memory_descriptor._reinterpret to reinterpret
+# (triton-lang/triton#11131); 3.8 only has the private name.
+HAS_REINTERPRET = gl.constexpr(hasattr(gl.shared_memory_descriptor, "reinterpret"))
 
 # LDS image of a [64 keys, 512 dims] tile as (key, dim) bases per address bit: 16 B runs of
 # dims, then keys 1..4, dims 32/64, dims 128/256, keys 16/8/32, with a 32 B pad after
@@ -248,7 +251,10 @@ def _sparse_mla_prefill_kernel(
         ids_flat, idx_ptr + t * (TILES * BN) + ii
     )
     gl.amd.cdna4.async_copy.commit_group()
-    ids = ids_flat._reinterpret(gl.int32, [TILES, BN], VEC_SH)
+    if HAS_REINTERPRET:
+        ids = ids_flat.reinterpret(gl.int32, [TILES, BN], VEC_SH)
+    else:
+        ids = ids_flat._reinterpret(gl.int32, [TILES, BN], VEC_SH)
 
     kbuf = gl.allocate_shared_memory(fp8, [STAGES, BN, D], K_SH)
     rbuf = gl.allocate_shared_memory(fp8, [STAGES, BN, DR], ROPE_SH)
