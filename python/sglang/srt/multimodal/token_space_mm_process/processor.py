@@ -1,12 +1,11 @@
 import asyncio
 import functools
 import logging
-import threading
 import traceback
-from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 
 import torch
+import transformers
 from PIL import Image
 
 from sglang.srt.multimodal import media_io
@@ -26,10 +25,26 @@ from sglang.srt.multimodal.token_space_mm_process.expansion import (
 from sglang.srt.multimodal.token_space_mm_process.process_strategy import (
     TokenSpaceProcessStrategy,
 )
-from sglang.srt.multimodal.transport.host_copy import clone_host_tensor, copy_to_host
+from sglang.srt.multimodal.transport.host_copy import clone_host_tensor
 from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 
 logger = logging.getLogger(__name__)
+
+
+def _portable_options(value, name=""):
+    """Ignore rank ordinals in device settings, including per-item overrides."""
+    if isinstance(value, torch.device):
+        return value.type
+    if isinstance(value, dict):
+        return {k: _portable_options(v, k) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return type(value)(_portable_options(v, name) for v in value)
+    if isinstance(name, str) and (name == "device" or name.endswith("_device")):
+        if type(value) is int:
+            return "cuda"
+        if isinstance(value, str) and value.partition(":")[2].isdigit():
+            return value.partition(":")[0]
+    return value
 
 
 class TokenSpaceProcessor(MultimodalProcessorMixin):
@@ -38,6 +53,10 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
     `process` runs a whole request; `_process_item` and `_build_output` are the
     parts that run on a worker thread with that worker's processor copy.
     Build one with `TokenSpaceProcessor.for_strategy(strategy_class)`.
+
+    An optional `item_feature_cache` stores CPU image feature dicts. It must
+    support concurrent `get(key)` (None on a miss) and `store[key] = features`.
+    The caller owns its contents and lifetime.
     """
 
     strategy_class = None
@@ -73,41 +92,44 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
         self.strategy = strategy_class(
             hf_config, processor, mm_process_config=self.mm_process_config
         )
-        if item_feature_cache is not None and item_feature_cache.enabled:
-            # Only serving has a published runtime config for fingerprinting.
-            from sglang.srt.multimodal.cache import build_processor_fingerprint
+        if item_feature_cache is not None:
+            from sglang.srt.multimodal.cache.identity import (
+                _canonical_json,
+                _digest_bytes,
+            )
+            from sglang.srt.multimodal.token_space_mm_process._image_cache import (
+                _ImageCache,
+            )
 
-            self._item_feature_cache = item_feature_cache
-            # At most one four-image burst of staging buffers per processor.
-            self._cache_copy_slots = threading.BoundedSemaphore(4)
-            self._cache_writer = ThreadPoolExecutor(
-                max_workers=1, thread_name_prefix="mm-cache-wb"
-            )
             image_processor = getattr(processor, "image_processor", None)
-            self._image_fingerprint = build_processor_fingerprint(
-                processor,
-                hf_config,
-                extra={
-                    "model": getattr(hf_config, "name_or_path", None),
-                    "strategy": str(type(self.strategy)),
-                    "image_processor": (
-                        image_processor.to_dict()
-                        if image_processor is not None
-                        else None
-                    ),
-                    "defaults": self.strategy.resolve_media_options(processor)[
-                        Modality.IMAGE
-                    ],
-                    "mm_process_config": self.mm_process_config,
-                    "worker_device": str(worker_thread_device),
-                },
+            defaults = self.strategy.resolve_media_options(processor)[Modality.IMAGE]
+            # A trainer has no published runtime config. Version the CPU dict format
+            # separately from the downstream serving cache namespace.
+            payload = {
+                "format": "token-space-image-v1",
+                "transformers": transformers.__version__,
+                "processor_class": str(type(processor)),
+                "model_config": hf_config.to_dict(),
+                "model": getattr(hf_config, "name_or_path", None),
+                "strategy": str(strategy_class),
+                "image_processor_class": str(type(image_processor)),
+                "image_processor": image_processor.to_dict()
+                if image_processor is not None
+                else None,
+                "defaults": defaults,
+                "mm_process_config": self.mm_process_config,
+                "worker_device": worker_thread_device,
+            }
+            self._image_fingerprint = _digest_bytes(
+                _canonical_json(_portable_options(payload))
             )
+            self._item_feature_cache = _ImageCache(item_feature_cache)
 
     def shutdown(self) -> None:
         super().shutdown()
         if self._item_feature_cache is not None:
             # Drain every submitted copy so its waiters and staging slot are released.
-            self._cache_writer.shutdown()
+            self._item_feature_cache.shutdown()
 
     def _worker_thread_initializer(self):
         # Media decodes and preprocesses on device "cuda", which a new thread
@@ -231,11 +253,9 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
     ):
         """One worker task per item; decoders are closed once every task has finished."""
         tasks = (
-            asyncio.shield(
-                self._item_feature_cache.create_background_task(
-                    self._process_cached_image(
-                        item, request_options, gpu_image_decode, image_count
-                    )
+            self._item_feature_cache.background(
+                self._process_cached_image(
+                    item, request_options, gpu_image_decode, image_count
                 )
             )
             if self._item_feature_cache is not None and modality == Modality.IMAGE
@@ -297,49 +317,52 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
     def _image_key(self, snapshot, options, request_options, gpu_image_decode):
         from sglang.srt.multimodal.cache import build_artifact_key
 
-        device = request_options["image_device"]
         return build_artifact_key(
             snapshot.content_digest,
             modality="image",
             processor_fingerprint=self._image_fingerprint,
-            preprocess_kwargs={
-                "source": snapshot.source,
-                "options": options,
-                "image_config": self.strategy.image_config,
-                "backend": self.image_processor_backend,
-                "device": str(device) if isinstance(device, torch.device) else device,
-                "dtype": self._pixel_values_dtype,
-                "host": self._features_go_to_host,
-                "decode": gpu_image_decode,
-                "exif": self.apply_exif_orientation,
-                "discard_alpha": self.strategy.discard_alpha_channel,
-                "smart_rgb": self.smart_rgb_conversion,
-            },
+            preprocess_kwargs=_portable_options(
+                {
+                    "source": snapshot.source,
+                    "options": options,
+                    "image_config": self.strategy.image_config,
+                    "backend": self.image_processor_backend,
+                    "device": request_options["image_device"],
+                    "dtype": self._pixel_values_dtype,
+                    "decode": gpu_image_decode,
+                    "exif": self.apply_exif_orientation,
+                    "discard_alpha": self.strategy.discard_alpha_channel,
+                    "smart_rgb": self.smart_rgb_conversion,
+                }
+            ),
         )
 
     async def _process_cached_image(
         self, source, request_options, gpu_image_decode, image_count
     ):
-        from sglang.srt.multimodal.cache import (
-            CacheLookup,
-            CacheMiss,
-            media_preprocess_kwargs,
-        )
+        from sglang.srt.multimodal.cache import media_preprocess_kwargs
 
         cache = self._item_feature_cache
         options = deepcopy(media_preprocess_kwargs(source, defaults={"detail": "auto"}))
+        preprocess_kwargs = options.get("preprocess_kwargs", {})
         if gpu_image_decode is None:
             gpu_image_decode = self.gpu_image_decode
-        claim = None
-        decode_fallback = False
+        flight = stored = None
+        owner = False
 
         def load():
-            nonlocal claim, decode_fallback
+            nonlocal flight, owner, stored
             snapshot = self._snapshot_image(source)
             key = self._image_key(snapshot, options, request_options, gpu_image_decode)
-            (claim,) = cache.lookup_or_claim_many([key])
-            if isinstance(claim, CacheLookup) or not claim.should_compute:
-                return None
+            flight, owner, stored = cache.lookup(key)
+            if owner:
+                read = cache.read_external(flight)
+                if read is not None:
+                    return snapshot, read
+                return decode(snapshot), None
+            return None, None
+
+        def decode(snapshot):
             with decoding_admitted_media(snapshot.data):
                 image = self._load_single_item(
                     snapshot.data,
@@ -348,7 +371,7 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
                     gpu_image_decode=gpu_image_decode,
                 )
             # PIL and GPU JPEG decoders can produce different pixels.
-            decode_fallback = (
+            flight.retain = not (
                 isinstance(image, Image.Image)
                 and isinstance(snapshot.data, bytes)
                 and (self.apply_exif_orientation or gpu_image_decode == "nvjpeg_fancy")
@@ -357,133 +380,80 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
             return image
 
         def process(*, processor, image):
-            nonlocal claim
+            nonlocal owner
             features = self._process_item(
                 modality=Modality.IMAGE,
                 item=image,
                 processor=processor,
-                preprocess_kwargs=options.get("preprocess_kwargs", {}),
+                preprocess_kwargs=preprocess_kwargs,
                 request_options=request_options,
                 item_kwargs={},
-                image_claim=claim,
-                image_count=image_count,
-                retain=not decode_fallback,
+                image_claim=flight,
             )
-            claim = None  # Already published or handed to the copy worker.
-            return features
+            # Only a default multi-image merge hides all per-image tensors behind cat.
+            concatenated = (
+                image_count > 1
+                and type(self.strategy).merge_media
+                is TokenSpaceProcessStrategy.merge_media
+                and type(self.strategy).merge_image_features
+                is TokenSpaceProcessStrategy.merge_image_features
+            )
+            write = cache.publish(flight, features, concatenated)
+            # Transfer ownership here, even if cancellation discards the worker result.
+            owner = False
+            return features, write
 
-        def restore(*, processor, stored):
-            def restore_tensor(value, device):
+        def restore(*, processor):
+            device = None
+            if not self._features_go_to_host:
+                resolved = self.strategy.resolve_media_options(
+                    processor, **request_options
+                )
+                device = preprocess_kwargs.get(
+                    "device", resolved[Modality.IMAGE].get("device")
+                )
+
+            def restore_field(name, value):
+                if not isinstance(value, torch.Tensor):
+                    return deepcopy(value)
+                # Only an active flight can have a transient CPU fallback.
+                target = device if name in self.FEATURE_NAMES else None
+                if flight is not None and name in flight.devices:
+                    actual = flight.devices[name]
+                    if actual.type == "cpu" or target is None:
+                        target = actual
+                if target is None or torch.device(target).type == "cpu":
+                    return clone_host_tensor(value)
                 return retry_on_cpu_after_gpu_oom(
-                    lambda: value.to(device, copy=True),
+                    lambda: value.to(target, copy=True),
                     lambda: clone_host_tensor(value),
-                    device=device,
+                    device=target,
                     what="Cached image restore",
                 )
 
-            return {
-                name: restore_tensor(value, device)
-                if device is not None
-                else deepcopy(value)
-                for name, (value, device) in stored.items()
-            }
+            return {name: restore_field(name, value) for name, value in stored.items()}
 
         try:
-            image = await self.io_executor.run_to_completion(load)
-            if isinstance(claim, CacheLookup):
-                stored = claim.value
-            elif not claim.should_compute:
-                stored = await cache.wait_for_miss(claim)
-            else:
-                return await self._run_mm_processor(process, image=image)
-            return await self._run_mm_processor(restore, stored=stored)
+            image, read = await self.io_executor.run_to_completion(load)
+            if read is not None:
+                stored = await asyncio.wrap_future(read)
+                if stored is None:
+                    image = await self.io_executor.run_to_completion(decode, image)
+                else:
+                    cache.finish(flight, stored)
+                    owner = False
+            if owner:
+                features, write = await self._run_mm_processor(process, image=image)
+                if write is not None:
+                    await flight.wait()
+                return features
+            if stored is None:
+                stored = await flight.wait()
+            return await self._run_mm_processor(restore)
         except BaseException as exc:
-            if isinstance(claim, CacheMiss) and claim.should_compute:
-                cache.fail_miss(claim, exc)
+            if owner:
+                cache.finish(flight, error=exc)
             raise
-
-    def _publish_image(self, claim, features, image_count, *, retain=True):
-        cache = self._item_feature_cache
-        if not retain and cache.abandon_if_unwaited(claim):
-            return
-        pixels = features.get("pixel_values")
-        if (
-            retain
-            and isinstance(pixels, torch.Tensor)
-            and pixels.is_cuda
-            and pixels.nbytes <= 32 << 20
-            and self._stage_pixels(claim, features, image_count)
-        ):
-            return
-        stored = self._store_features(features, image_count)
-        cache.complete_miss(claim, stored, retain=retain)
-
-    def _store_features(self, features, image_count, *, skip_pixels=False):
-        # Default multi-image merge uses torch.cat, so the request never sees
-        # the per-image tensors. A single-image merge returns the inputs.
-        concatenated = (
-            image_count > 1
-            and type(self.strategy).merge_media is TokenSpaceProcessStrategy.merge_media
-            and type(self.strategy).merge_image_features
-            is TokenSpaceProcessStrategy.merge_image_features
-        )
-        stored = {}
-        for name, value in features.items():
-            if skip_pixels and name == "pixel_values":
-                continue
-            if not isinstance(value, torch.Tensor):
-                stored[name] = deepcopy(value), None
-                continue
-            tensor = value.detach()
-            if tensor.device.type == "cpu":
-                if (
-                    not concatenated
-                    or tensor.untyped_storage().nbytes() != tensor.nbytes
-                ):
-                    tensor = clone_host_tensor(tensor)
-            else:
-                tensor = copy_to_host(tensor)
-            stored[name] = tensor, value.device
-        return stored
-
-    def _stage_pixels(self, claim, features, image_count):
-        cache = self._item_feature_cache
-        # shortcut: shed unshared fills at 4 x 32 MiB saturation, revisit if repeats suffer.
-        if not self._cache_copy_slots.acquire(False):
-            return cache.abandon_if_unwaited(claim)
-        pixels = features["pixel_values"]
-        device = pixels.device
-
-        # Capture only the device and host data, never the source CUDA tensors.
-        def finish():
-            try:
-                ready.synchronize()
-                stored["pixel_values"] = clone_host_tensor(stage), device
-                cache.complete_miss(claim, stored)
-            except BaseException as exc:
-                cache.fail_miss(claim, exc)
-            finally:
-                self._cache_copy_slots.release()
-
-        try:
-            stage = torch.empty_like(pixels, device="cpu", pin_memory=True)
-        except RuntimeError:
-            self._cache_copy_slots.release()
-            return False
-        except BaseException:
-            self._cache_copy_slots.release()
-            raise
-        try:
-            stored = self._store_features(features, image_count, skip_pixels=True)
-            # Order the read before any downstream writes on the producer
-            # stream. Only the copy worker waits for DMA, never the event loop.
-            stage.copy_(pixels.detach(), non_blocking=True)
-            ready = torch.cuda.current_stream(device).record_event()
-            self._cache_writer.submit(finish)
-        except BaseException:
-            self._cache_copy_slots.release()
-            raise
-        return True
 
     def _process_item(
         self,
@@ -495,8 +465,6 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
         item_kwargs,
         processor,
         image_claim=None,
-        image_count=1,
-        retain=True,
     ):
         # On a worker thread `processor` is its own clone; see TokenSpaceProcessStrategy.
         options = {
@@ -524,10 +492,8 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
             ):
                 device = preprocess_kwargs.get("device", options.get("device"))
                 if device is not None and torch.device(device).type != "cpu":
-                    retain = False
+                    image_claim.retain = False
             self._move_processor_output_to_cpu(features)
-        if image_claim is not None:
-            self._publish_image(image_claim, features, image_count, retain=retain)
         return features
 
     def _build_output(

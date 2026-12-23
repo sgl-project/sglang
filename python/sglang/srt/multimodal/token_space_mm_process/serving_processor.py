@@ -148,8 +148,9 @@ class TokenSpaceSGLangProcessor:
         # The configured CPU budget is shared across tokenizer processes.
         cache_mb = max(mm.mm_preprocess_cache_size_mb or 0, 0)
         workers = max(int(get_serving().tokenizer_worker_num), 1)
-        self.mm_preprocess_cache = MultimodalPreprocessCache(
-            max_size_bytes=cache_mb * 1024 * 1024 // workers
+        budget = cache_mb * 1024 * 1024 // workers
+        self.mm_preprocess_cache = (
+            MultimodalPreprocessCache(max_size_bytes=budget) if budget > 0 else None
         )
         self._core = TokenSpaceProcessor.for_strategy(strategy_class)(
             hf_config,
@@ -348,7 +349,8 @@ class TokenSpaceSGLangProcessor:
         return resolve_hf_image_token_counts(self._core._processor, images)
 
     def clear_preprocess_cache(self) -> None:
-        self.mm_preprocess_cache.clear()
+        if self.mm_preprocess_cache is not None:
+            self._core._item_feature_cache.clear_serving_cache(self.mm_preprocess_cache)
 
     def shutdown(self) -> None:
         self.hash_executor.shutdown()
