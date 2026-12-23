@@ -94,11 +94,11 @@ jobs:
           fi
           JOB_FILTER="$(echo "${JOB_FILTER}" | tr -d '[:space:]')"
           # TEMP: pull_request runs carry no inputs, so pin the PR rerun to the
-          # Qwen3.6-27B 1080p single-node perf case in
-          # nightly-perf-test-2-npu-a3; every other test job is disabled in this
+          # two failed nightly cases in nightly-perf-test-2-npu-a3 and
+          # nightly-acc-test-2-npu-a3; every other test job is disabled in this
           # temporary pipeline.
           if [ -z "${JOB_FILTER}" ] && [ "${{ github.event_name }}" = "pull_request" ]; then
-            JOB_FILTER="nightly-perf-test-2-npu-a3"
+            JOB_FILTER="nightly-perf-test-2-npu-a3,nightly-acc-test-2-npu-a3"
           fi
           echo "job_filter=${JOB_FILTER:-all}" | tee -a $GITHUB_OUTPUT
           if [ -z "${{ inputs.image_a3 }}" ]; then
@@ -245,11 +245,11 @@ jobs:
       skip_pr_test_health_check: 'true'
     secrets: inherit
 
-  # Disabled in the temporary PR rerun pipeline: only the two multi-node perf
-  # cases in nightly-poc-multi-node-specified-tests below are enabled.
+  # TEMP: enabled in the temporary PR rerun pipeline for the failed Qwen3.6-35B-A3B
+  # 1P in3k5/out1k5 perf case from nightly-perf-test-2-npu-a3.
   nightly-perf-test-2-npu-a3:
     name: nightly-perf-test-2-npu-a3
-    if: false
+    if: true
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-single-node-test-stage.yml
     with:
@@ -258,7 +258,7 @@ jobs:
       test_type: 'perf'
       test_suite: nightly-perf-test-2-npu-a3
       only_tests: |
-        test/registered/npu/performance/qwen3_6_27b/test_npu_qwen3_6_27b_1p_in1080p_30_out256_50ms.py
+        test/registered/npu/performance/qwen3_6_35b_a3b/test_npu_qwen3_6_35b_a3b_1p_in3k5_out1k5_50ms.py
       is_nightly_pipeline_job: true
       skip_pr_test_health_check: 'true'
       image: ${{ needs.set-image-config.outputs.image_a3 }}
@@ -305,11 +305,11 @@ jobs:
       run_start_metadata: ${{ needs.set-image-config.outputs.run_start_metadata }}
       test_timeout_minutes: '180'
 
-  # Disabled in the temporary PR rerun pipeline so the run only exercises the
-  # GLM-5.3-Flash 1P1D 16P multi-node cases.
+  # TEMP: enabled in the temporary PR rerun pipeline for the failed Qwen3.6-27B
+  # 1P GPQA accuracy case from nightly-acc-test-2-npu-a3.
   nightly-acc-test-2-npu-a3:
     name: nightly-acc-test-2-npu-a3
-    if: false
+    if: true
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-single-node-test-stage.yml
     with:
@@ -318,7 +318,6 @@ jobs:
       test_type: 'accuracy'
       test_suite: nightly-acc-test-2-npu-a3
       only_tests: |
-        test/registered/npu/accuracy/qwen3_6_27b/test_npu_qwen3_6_27b_w8a8_1p_in3k5_out1k5_50ms_gpqa.py
         test/registered/npu/accuracy/qwen3_6_27b/test_npu_qwen3_6_27b_1p_gpqa.py
       is_nightly_pipeline_job: true
       skip_pr_test_health_check: 'true'
@@ -361,9 +360,9 @@ jobs:
        device_type_for_deps: 'a5'
        run_start_metadata: ${{ needs.set-image-config.outputs.run_start_metadata }}
 
-  # Enabled because the multi-node PD cases need the prebuilt router.
+  # Disabled in the temporary PR rerun pipeline: the two single-node cases do not need the router.
   sgl-router-build-aarch64:
-    if: true
+    if: false
     needs: [set-image-config]
     uses: ./.github/workflows/_pr-test-sgl-router-build.yml
     with:
@@ -464,7 +463,7 @@ jobs:
   # this matrix yet.
   nightly-poc-multi-node-specified-tests:
     name: multi-node-poc-specified-tests
-    if: true
+    if: false
     needs: [set-image-config, sgl-router-build-aarch64]
     strategy:
       fail-fast: false
