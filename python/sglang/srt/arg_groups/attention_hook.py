@@ -713,6 +713,17 @@ def handle_deterministic_inference(server_args: Any):
     )
 
     cfg = resolving_view(server_args)
+    if cfg.disable_default_sampling_seed:
+        if not cfg.enable_deterministic_inference:
+            raise ValueError(
+                "--disable-default-sampling-seed requires --enable-deterministic-inference"
+            )
+        if cfg.rl_on_policy_target is not None or cfg.speculative_algorithm is not None:
+            raise ValueError(
+                "--disable-default-sampling-seed is incompatible with "
+                "--rl-on-policy-target and speculative decoding"
+            )
+
     if cfg.rl_on_policy_target is not None:
         logger.warning("Enable deterministic inference because of rl_on_policy_target.")
         declare_resolution(

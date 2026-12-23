@@ -541,6 +541,32 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
 
 
 class TestPrepareServerArgs(CustomTestCase):
+    def test_default_sampling_seed_requires_compatible_deterministic_mode(self):
+        self.assertFalse(ServerArgs(model_path="dummy").disable_default_sampling_seed)
+        args = prepare_server_args(
+            [
+                "--model-path",
+                "dummy",
+                "--enable-deterministic-inference",
+                "--disable-default-sampling-seed",
+            ]
+        )
+        self.assertTrue(args.enable_deterministic_inference)
+        self.assertTrue(args.disable_default_sampling_seed)
+        for options in (
+            {},
+            {"enable_deterministic_inference": True, "rl_on_policy_target": "fsdp"},
+            {"enable_deterministic_inference": True, "speculative_algorithm": "EAGLE"},
+        ):
+            with self.subTest(options=options):
+                args = ServerArgs(
+                    model_path="dummy", disable_default_sampling_seed=True, **options
+                )
+                with self.assertRaisesRegex(
+                    ValueError, "--disable-default-sampling-seed"
+                ):
+                    handle_deterministic_inference(args)
+
     def test_optimistic_prefill_allows_l2_write_through_only(self):
         for policy, expected in (
             ("write_back", 2),

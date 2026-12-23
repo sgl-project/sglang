@@ -62,7 +62,7 @@ class SamplingFacts(msgspec.Struct, frozen=True):
     custom_logit_processor: bool = False
     # The sanitize stage heals NaN and inf on every row (SGLANG_SANITIZE_NAN_LOGITS).
     sanitize: bool = False
-    # Some row samples with its own seed (deterministic mode seeds every row).
+    # At least one row requires seeded sampling.
     seeded: bool = False
 
     @classmethod
@@ -111,7 +111,7 @@ class SamplingBatchInfo:
     top_ps: Optional[torch.Tensor] = None
     top_ks: Optional[torch.Tensor] = None
     min_ps: Optional[torch.Tensor] = None
-    # Per-row seeds, or None to sample unseeded; deterministic mode seeds every row.
+    # Per-row seeds, or None to use the engine RNG.
     sampling_seeds: Optional[torch.Tensor] = None
     penalties: Optional[PenaltyRows] = None
     # Per-row watermark policy, None unless some row is a watermark candidate.

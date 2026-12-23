@@ -63,7 +63,10 @@ def _gather(pool, slots) -> SamplingRows:
 
 def _exec(deterministic=False, watermark_algorithm=None):
     return SimpleNamespace(
-        deterministic=SimpleNamespace(enable_deterministic_inference=deterministic),
+        deterministic=SimpleNamespace(
+            enable_deterministic_inference=deterministic,
+            disable_default_sampling_seed=False,
+        ),
         features=SimpleNamespace(
             enable_watermark=watermark_algorithm is not None,
             watermark_algorithm=watermark_algorithm,
@@ -214,6 +217,18 @@ class TestSeeds(_PoolTestCase):
         self.assertEqual(_gather(pool, [1, 2]).sampling_seeds.tolist(), [123, 42])
         # An idle batch still seeds, with no rows.
         self.assertEqual(_gather(pool, []).sampling_seeds.tolist(), [])
+
+    def test_batch_invariance_without_default_seed(self):
+        self.exec_ns = _exec(deterministic=True)
+        self.exec_ns.deterministic.disable_default_sampling_seed = True
+        pool = _make_pool()
+        pool.write([_req(1, seed=0), _req(2, filler_seed=17), _req(3, seed=7, top_k=1)])
+
+        # An unseeded request uses the engine RNG until mixed with a seeded draw.
+        self.assertIsNone(_gather(pool, [2, 3]).sampling_seeds)
+        self.assertEqual(_gather(pool, [2, 1]).sampling_seeds.tolist(), [17, 0])
+        self.assertIsNone(_gather(pool, [2]).sampling_seeds)
+        self.assertIsNone(_gather(pool, []).sampling_seeds)
 
     def test_seed_without_deterministic_inference(self):
         """A non-greedy request's seed applies; a greedy seed, or speculative

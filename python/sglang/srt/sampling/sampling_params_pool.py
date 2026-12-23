@@ -50,7 +50,7 @@ class SamplingRows(NamedTuple):
     top_ks: torch.Tensor  # [bs] int32
     min_ps: torch.Tensor  # [bs] fp32
     facts: SamplingFacts
-    # [bs] int64 seeds, or None to sample unseeded; deterministic mode seeds every row.
+    # [bs] int64 seeds, or None to use the engine RNG.
     sampling_seeds: Optional[torch.Tensor]
     # The penalized rows, None when no row is penalized.
     penalties: Optional[PenaltyRows]
@@ -75,10 +75,10 @@ class SamplingRows(NamedTuple):
                 npu_top_k_top_p_eligible=True,
                 max_top_k=None,
             ),
-            # A deterministic idle batch still seeds, with no rows.
+            # Match the seed buffer convention even for an idle batch.
             sampling_seeds=(
                 torch.empty(0, dtype=torch.int64, device=device)
-                if _deterministic()
+                if _use_default_seed()
                 else None
             ),
             penalties=None,
@@ -207,8 +207,8 @@ class SamplingParamsPool:
         host_values[self.table.TOP_K] = top_ks
         host_floats[self.table.MIN_P] = [p.min_p for p in params]
         host_values[self.table.PENALTY_INDEX] = penalty_indices
-        deterministic = _deterministic()
-        seeds = np.array([_seed(r, deterministic) for r in reqs], dtype=np.int64)
+        use_default_seed = _use_default_seed()
+        seeds = np.array([_seed(r, use_default_seed) for r in reqs], dtype=np.int64)
         host_values[self.table.SEED_LO : self.table.SEED_HI + 1] = (
             seeds.view(np.int32).reshape(-1, 2).T
         )
@@ -235,7 +235,7 @@ class SamplingParamsPool:
         values = self.table.values.index_select(1, req_pool_indices)
         floats = values.view(torch.float32)
         seeds = None
-        if _deterministic() or _any_row_with_seed(self.has_seed_host[slots], top_ks):
+        if _use_default_seed() or _any_row_with_seed(self.has_seed_host[slots], top_ks):
             seeds = _join_seed_halves(
                 values[self.table.SEED_LO], values[self.table.SEED_HI]
             )
@@ -271,22 +271,22 @@ def _join_seed_halves(lo: torch.Tensor, hi: torch.Tensor) -> torch.Tensor:
     return torch.stack((lo, hi), dim=1).view(torch.int64).view(-1)
 
 
-def _deterministic() -> bool:
-    return get_exec().deterministic.enable_deterministic_inference
+def _use_default_seed() -> bool:
+    cfg = get_exec().deterministic
+    return cfg.enable_deterministic_inference and not cfg.disable_default_sampling_seed
 
 
-def _seed(req: Req, deterministic: bool) -> int:
+def _seed(req: Req, use_default_seed: bool) -> int:
     seed = req.sampling_params.sampling_seed
     if seed is None:
-        # A deterministic run defaults to 42; otherwise the row stays random. A
-        # request built outside the receiver has no filler seed.
-        seed = 42 if deterministic else (req.filler_seed or 0)
+        # Rows with no explicit seed use a filler only in mixed batches.
+        # A request built outside the receiver has no filler seed.
+        seed = 42 if use_default_seed else (req.filler_seed or 0)
     return seed
 
 
 def _any_row_with_seed(has_seed: np.ndarray, top_ks: np.ndarray) -> bool:
-    """Whether some row samples with its request's own seed, when deterministic
-    mode is off (it seeds every row).
+    """Whether any non-greedy row has an explicit seed.
 
     False under speculative decoding, whose draft graphs have seed buffers only in
     deterministic mode. A greedy row never draws, so its seed does not count.

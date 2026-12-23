@@ -1411,6 +1411,13 @@ class ExecDeterministic(msgspec.Struct):
     enable_deterministic_inference: A[
         bool, "Enable deterministic inference mode with batch invariant ops."
     ] = False
+    disable_default_sampling_seed: A[
+        bool,
+        Arg(
+            help="Use the engine RNG for unseeded requests during batch-invariant inference. "
+            "Explicit request seeds still take precedence.",
+        ),
+    ] = False
     rl_on_policy_target: A[
         Optional[str],
         Arg(
