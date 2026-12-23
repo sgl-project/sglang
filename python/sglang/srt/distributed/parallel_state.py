@@ -1727,7 +1727,8 @@ class GroupCoordinator:
         Supports varying sizes per rank and input tensor list.
         `sizes`: a list of len(world_size) with the number of items per rank to gather.
         `output`: optional pre-allocated buffer for a tensor, or a matching
-            list of buffers for a list of tensors.
+            list of buffers for a list of tensors. Output buffers must not
+            overlap. Disjoint contiguous slices of one allocation are allowed.
         Returns a list and falls back to torch.distributed when no PyNccl
         communicator is present. All ranks must supply the same sizes.
         """

@@ -749,6 +749,14 @@ def _run_variable_collectives_gloo(rank, init_method):
                 torch.testing.assert_close(payload, base.byte())
                 torch.testing.assert_close(scales, base[:, :1])
 
+                # Adjacent destinations may share storage without overlapping.
+                first, second = torch.empty((2, *base.shape), dtype=base.dtype).unbind()
+                comm.all_gatherv(
+                    [local, local + 1], sizes=sizes, output=[first, second]
+                )
+                torch.testing.assert_close(first, base)
+                torch.testing.assert_close(second, base + 1)
+
             with pytest.raises(ValueError, match="one output buffer"):
                 comm.all_gatherv([source, source], output=[source])
     finally:
