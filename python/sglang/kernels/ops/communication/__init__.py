@@ -132,12 +132,10 @@ del _fn
 # ROCm row-block reduce-scatter / all-gather over quick reduce's codecs (gfx94x / gfx95x, world size 2, 4 or 8;
 # QuickRsAg checks the arch). A per-group communicator: inventoried through its class methods.
 for _fn in ("reduce_scatter", "all_gather"):
-    register_kernel(
-        KernelSpec(
-            op=f"communication.quick_rs_ag_{_fn}",
-            backend=KernelBackend.JIT,
-            target=f"sglang.kernels.ops.communication.quick_rs_ag_hip:QuickRsAg.{_fn}",
-            capabilities=frozenset({CapabilityRequirement.HIP}),
-        )
+    register_op(
+        f"communication.quick_rs_ag_{_fn}",
+        KernelBackend.JIT,
+        spec.HIP_ONLY,
+        target=f"sglang.kernels.ops.communication.quick_rs_ag_hip:QuickRsAg.{_fn}",
     )
 del _fn
