@@ -40,6 +40,7 @@ import torch.distributed
 
 from sglang.kernels.ops.moe.eplb_map_record import record_physical_counts
 from sglang.srt.environ import envs
+from sglang.srt.eplb import COVARIANCE_ALGORITHMS
 from sglang.srt.eplb.expert_location import get_eplb_group
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -51,6 +52,7 @@ from sglang.srt.observability.metrics_collector import (
 from sglang.srt.runtime_context import get_device as get_device_namespace
 from sglang.srt.runtime_context import (
     get_exec,
+    get_parallel,
     get_platform,
     get_schedule,
     logs_expert_balancedness_to_server_log,
@@ -199,6 +201,12 @@ class ExpertDistributionRecorder(ABC):
     def dump_record(self, output_mode: _OutputMode = "file"):
         self._on_not_implemented()
 
+    def recording_for_batch(self, forward_batch: ForwardBatch) -> bool:
+        return self.recording
+
+    def decoder_tail_counts(self) -> Optional[torch.Tensor]:
+        return None
+
     @property
     def recording(self):
         return False
@@ -214,6 +222,15 @@ class _ExpertDistributionRecorderNoop(ExpertDistributionRecorder):
 
 
 class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
+    _decode_only = False
+    _prefill_only = False
+
+    def snapshot_physical_counts(self):
+        return self._accumulator.snapshot_physical_counts()
+
+    def reset_physical_counts(self):
+        self._accumulator.reset()
+
     def __init__(
         self,
         expert_location_metadata: ExpertLocationMetadata,
@@ -227,6 +244,24 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
         self._current_forward_pass_id = Withable()
         self._current_layer_idx = Withable()
         self._current_debug_name = Withable()
+        covariance = (
+            get_exec().moe.enable_eplb
+            and get_exec().moe.eplb_algorithm in COVARIANCE_ALGORITHMS
+        )
+        self._prefill_only = (
+            covariance and get_exec().moe.moe_a2a_backend == "deepep_v2"
+        )
+        include_prefill = (
+            covariance
+            and not self._prefill_only
+            and (
+                envs.SGLANG_EPLB_COV_INCLUDE_PREFILL.get()
+                or get_parallel().attn_dp_size == 1
+            )
+        )
+        self._decode_only = (
+            covariance and not self._prefill_only and not include_prefill
+        )
         self._accumulator = _Accumulator.init_new(expert_location_metadata, rank)
         self._single_pass_gatherers = {
             k: _SinglePassGatherer.init_new(expert_location_metadata, rank)
@@ -281,11 +316,46 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
         finally:
             self._disable_all = previous_disable_all
 
+    def recording_for_batch(self, forward_batch: ForwardBatch) -> bool:
+        # All ranks must agree, including idle ranks without any local extends.
+        if self._prefill_only:
+            return self.recording and bool(forward_batch.is_extend_in_batch)
+        return self.recording and not (
+            self._decode_only and forward_batch.is_extend_in_batch
+        )
+
+    def decoder_tail_counts(self) -> Optional[torch.Tensor]:
+        # All ranks, even idle DP ranks, must enter the same graph. Only
+        # support the fixed-width CUDA MegaMoE physical count buffer here.
+        if not (
+            envs.SGLANG_EPLB_MEGAMOE_TAIL_REPLAY.get()
+            and self._recording
+            and self._record_current_pass
+            and not self._disable_all
+            and not self._decode_only
+        ):
+            return None
+        moe = get_exec().moe
+        gatherer = self._single_pass_gatherers.get(_SINGLE_PASS_GATHERER_KEY_PRIMARY)
+        if not (
+            moe.enable_eplb
+            and moe.expert_distribution_recorder_mode == "stat"
+            and moe.moe_a2a_backend == "megamoe"
+            and moe.ep_dispatch_algorithm == "static"
+            and moe.elastic_ep_backend is None
+            and len(self._single_pass_gatherers) == 1
+            and isinstance(gatherer, _SelectExpertsSinglePassGatherer)
+            and gatherer._data.is_cuda
+            and gatherer._data.size(1)
+            == self._expert_location_metadata.num_physical_experts
+        ):
+            return None
+        return gatherer._data
+
     def _on_forward_pass_start(self, forward_batch: ForwardBatch):
-        if not self._recording:
-            self._record_current_pass = False
-            return
-        self._record_current_pass = should_record_forward_pass(forward_batch)
+        self._record_current_pass = self.recording_for_batch(
+            forward_batch
+        ) and should_record_forward_pass(forward_batch)
         if not self._record_current_pass:
             return
         for gatherer_key, gatherer in self._single_pass_gatherers.items():
@@ -989,6 +1059,9 @@ class _DetailAccumulator(_UtilizationRateAccumulatorMixin):
 
 
 class _StatAccumulator(_UtilizationRateAccumulatorMixin):
+    def snapshot_physical_counts(self):
+        return self._global_physical_count_of_buffered_step.snapshot_by_layer()
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._global_physical_count_of_buffered_step = _Buffer.init_new(
@@ -1124,6 +1197,18 @@ class _CircularBuffer(_Buffer):
 
     def get_all(self) -> torch.Tensor:
         return self._buffer
+
+    def snapshot_by_layer(self):
+        # The cursor points to the oldest step. Copy into independent,
+        # layer-major storage on the producer stream before the next write.
+        src = self._buffer.transpose(0, 1)
+        dst = torch.empty_like(src, memory_format=torch.contiguous_format)
+        cursor = self._curr_index
+        split = src.shape[1] - cursor
+        dst[:, :split].copy_(src[:, cursor:])
+        if cursor:
+            dst[:, split:].copy_(src[:, :cursor])
+        return dst
 
     def reset(self):
         self._buffer[...] = 0

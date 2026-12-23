@@ -3,6 +3,7 @@ from typing import Optional
 
 import torch
 
+from sglang.srt.eplb import COVARIANCE_ALGORITHMS
 from sglang.srt.eplb.eplb_algorithms import deepseek, deepseek_vec, elasticity_aware
 
 
@@ -77,7 +78,8 @@ def compute_algorithm(
     num_groups: Optional[int],
     num_nodes: int,
 ) -> EplbAlgorithm:
-    if raw_algorithm != "auto":
+    # Online swaps need an installed layout. Keep the default cold start.
+    if raw_algorithm != "auto" and raw_algorithm not in COVARIANCE_ALGORITHMS:
         return EplbAlgorithm[raw_algorithm]
 
     # TODO test on real scenarios and know which ones perform better

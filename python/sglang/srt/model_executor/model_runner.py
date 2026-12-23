@@ -2410,7 +2410,9 @@ class ModelRunner:
 
         # should_advance_eplb_counter is always True on non-hip platform
         if self.eplb_manager is not None and should_advance_eplb_counter(forward_batch):
-            self.eplb_manager.on_forward_pass_end()
+            self.eplb_manager.on_forward_pass_end(
+                is_extend_in_batch=forward_batch.is_extend_in_batch
+            )
 
         if dumper.may_enable:
             dumper.step()

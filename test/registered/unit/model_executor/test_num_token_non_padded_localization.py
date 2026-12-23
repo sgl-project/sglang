@@ -507,6 +507,55 @@ class TestDecoderReplayTailMoeBound(CustomTestCase):
         )
         return batch, tail
 
+    def test_tail_capture_keeps_prefill_and_counts_each_live_replay_once(self):
+        runner = RowBucketGraphRunner(row_step=8, max_rows=16, label="test")
+        counts = torch.tensor([7, 0], dtype=torch.int32)
+        ptr = counts.data_ptr()
+        batch = SimpleNamespace(
+            num_token_non_padded=None,
+            attn_tp_sequence_sharded=False,
+        )
+
+        def capture(*args, **kwargs):
+            # Every missing bucket warms up twice before the real replay.
+            counts[1] += 2
+            return SimpleNamespace(
+                packed_token_counts=None,
+                num_token_non_padded=None,
+                graph=SimpleNamespace(replay=lambda: counts[1].add_(1)),
+                outputs=[torch.zeros(8)],
+            )
+
+        with (
+            patch.object(runner, "_capture", side_effect=capture) as capture_mock,
+            patch(
+                "sglang.srt.model_executor.runner.row_bucket_graph_runner.graph_pool_replay_scope",
+                side_effect=nullcontext,
+            ),
+        ):
+            # Idle peers still participate in the same graph as active peers.
+            for step, rows in enumerate((3, 0, 5), 1):
+                runner.run(
+                    key=(counts,),
+                    live=[torch.ones(rows, 1)],
+                    forward_batch=batch,
+                    body=Mock(),
+                    context=lambda _: nullcontext(),
+                    bucket_from=8,
+                    capture_scope=lambda: replay_tail._preserve_counts(counts),
+                )
+                self.assertEqual(counts.tolist(), [7, step])
+                self.assertEqual(counts.data_ptr(), ptr)
+            self.assertEqual(capture_mock.call_count, 2)
+
+    def test_tail_capture_restores_counts_on_exception(self):
+        counts = torch.tensor([4, 5])
+        with self.assertRaisesRegex(RuntimeError, "abort"):
+            with replay_tail._preserve_counts(counts):
+                counts.zero_()
+                raise RuntimeError("abort")
+        self.assertEqual(counts.tolist(), [4, 5])
+
     def test_eager_prefill_admits_only_owned_moe_count_domains(self):
         for label, sharded, local, glob, alias, expected in self._CASES:
             with (
@@ -529,7 +578,9 @@ class TestDecoderReplayTailMoeBound(CustomTestCase):
                     patch.object(
                         replay_tail,
                         "get_global_expert_distribution_recorder",
-                        return_value=SimpleNamespace(recording=False),
+                        return_value=SimpleNamespace(
+                            recording_for_batch=lambda _: False
+                        ),
                     ),
                     patch(
                         "sglang.srt.layers.attention.dsv4.unified_kv_gate.is_unified_kv_triton",
