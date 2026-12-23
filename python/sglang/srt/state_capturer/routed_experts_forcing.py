@@ -502,16 +502,17 @@ def _forced_routing_weights(
 
     A correction bias affects only which experts are selected, not their weights.
     """
-    logits = router_logits.float()
+    # Only softmax needs all experts. For elementwise gates, gather before
+    # widening to fp32 so long prefills materialize only the routed columns.
+    ids = forced_ids.long()
     if scoring_func == "softmax":
-        scores = torch.softmax(logits, dim=-1)
+        weights = torch.softmax(router_logits.float(), dim=-1).gather(1, ids)
     elif scoring_func == "sigmoid":
-        scores = torch.sigmoid(logits)
+        weights = torch.sigmoid(router_logits.gather(1, ids).float())
     elif scoring_func == "sqrtsoftplus":
-        scores = F.softplus(logits).sqrt()
+        weights = F.softplus(router_logits.gather(1, ids).float()).sqrt()
     else:
         raise ValueError(f"forcing does not mirror scoring_func={scoring_func!r}")
-    weights = scores.gather(1, forced_ids.long())
     if renormalize:
         total = weights.sum(dim=-1, keepdim=True)
         if renormalize_epsilon > 0:
