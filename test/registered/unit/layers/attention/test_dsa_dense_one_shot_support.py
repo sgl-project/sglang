@@ -1,6 +1,8 @@
 import unittest
 from unittest.mock import patch
 
+import torch
+
 from sglang.srt.layers.attention import dsa_backend
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -60,6 +62,42 @@ class TestDSADenseOneShotSupport(CustomTestCase):
                 device_sm=100,
                 return_indexer_topk=True,
                 skip_softmax_prefill_threshold_scale_factor=0.0,
+            )
+        )
+
+    def test_mxfp4_mha_one_shot_requires_zero_prefix(self):
+        supported = dsa_backend._dsa_mha_one_shot_kv_cache_supported
+
+        for prefix_lens, return_indexer_topk, expected in (
+            ([0, 0], False, True),
+            ([0, 0], True, False),
+            ([0, 64], False, False),
+            (None, False, False),
+        ):
+            with self.subTest(
+                prefix_lens=prefix_lens, return_indexer_topk=return_indexer_topk
+            ):
+                self.assertEqual(
+                    supported(
+                        kv_cache_dtype=torch.uint8,
+                        dsa_kv_cache_store_mxfp4=True,
+                        extend_prefix_lens_cpu=prefix_lens,
+                        return_indexer_topk=return_indexer_topk,
+                    ),
+                    expected,
+                )
+        self.assertFalse(
+            supported(
+                kv_cache_dtype=torch.uint8,
+                dsa_kv_cache_store_mxfp4=False,
+                extend_prefix_lens_cpu=[0, 0],
+            )
+        )
+        self.assertTrue(
+            supported(
+                kv_cache_dtype=torch.float8_e4m3fn,
+                dsa_kv_cache_store_mxfp4=False,
+                extend_prefix_lens_cpu=[0, 64],
             )
         )
 
