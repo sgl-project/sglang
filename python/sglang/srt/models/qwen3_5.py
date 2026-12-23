@@ -99,6 +99,12 @@ from sglang.srt.layers.qk_norm import (
     fused_qk_gemma_rmsnorm_with_gate,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.row_fp8_weights import (
+    expand_row_scale_weights,
+    get_row_fp8_precision,
+    reject_unexpanded_row_fp8_weight,
+    should_apply_row_fp8_w8a8_corrections,
+)
 from sglang.srt.layers.quantization.silu_fp4_quant_fusion import (
     maybe_enable_silu_fp4_quant_fusion,
 )
@@ -1758,6 +1764,66 @@ QWEN3_5_KV_SCALE_MAPPER = WeightsMapper(
 )
 
 
+_STACKED_PARAMS_MAPPING = (
+    # (param_name, shard_name, shard_id)
+    ("qkv_proj", "q_proj", "q"),
+    ("qkv_proj", "k_proj", "k"),
+    ("qkv_proj", "v_proj", "v"),
+    ("gate_up_proj", "gate_proj", 0),
+    ("gate_up_proj", "up_proj", 1),
+    # GDN fused projections
+    ("in_proj_qkvz.", "in_proj_qkv.", (0, 1, 2)),
+    ("in_proj_qkvz.", "in_proj_z.", 3),
+    ("in_proj_ba.", "in_proj_b.", 0),
+    ("in_proj_ba.", "in_proj_a.", 1),
+)
+
+
+def _make_expert_mappings(model, num_experts: int):
+    # Ordinary checkpoints use one key per expert, including any fused shared slot.
+    expert_params_mapping = FusedMoE.make_expert_params_mapping(
+        ckpt_gate_proj_name="gate_proj",
+        ckpt_down_proj_name="down_proj",
+        ckpt_up_proj_name="up_proj",
+        num_experts=(
+            num_experts
+            if not model.enable_shared_expert_fusion
+            else num_experts + model.num_fused_shared_experts
+        ),
+    )
+    fused_expert_params_mapping = [
+        ("experts.w13_weight", "experts.gate_up_proj", 0, "w1"),
+        ("experts.w2_weight", "experts.down_proj", 0, "w2"),
+    ]
+    if model.enable_shared_expert_fusion:
+        # The shared slot follows all routed experts. Its gate and up projections
+        # can arrive as a single weight or as two separate weights.
+        fused_expert_params_mapping += [
+            ("experts.w13_", f"experts.{num_experts}.gate_up_proj.", num_experts, "w1"),
+            ("experts.w2_", f"experts.{num_experts}.down_proj.", num_experts, "w2"),
+            ("experts.w13_", f"experts.{num_experts}.gate_proj.", num_experts, "w1"),
+            ("experts.w13_", f"experts.{num_experts}.up_proj.", num_experts, "w3"),
+        ]
+    return expert_params_mapping, fused_expert_params_mapping
+
+
+def _load_fused_expert_weights(
+    name: str,
+    params_dict: dict,
+    loaded_weight: torch.Tensor,
+    shard_id: str,
+):
+    if name not in params_dict:
+        return False
+    FusedMoE.load_stacked_expert_weights(
+        param=params_dict[name],
+        loaded_weight=loaded_weight,
+        weight_name=name,
+        shard_id=shard_id,
+    )
+    return True
+
+
 class Qwen3_5ForCausalLM(nn.Module):
     """Qwen3.5 Model with support for dense variant."""
 
@@ -1842,6 +1908,11 @@ class Qwen3_5ForCausalLM(nn.Module):
     ) -> None:
         super().__init__()
         self.config = config
+        self._ora_precision = get_row_fp8_precision(config)
+        self._apply_row_fp8_w8a8 = should_apply_row_fp8_w8a8_corrections(
+            self._ora_precision,
+            quant_config.get_name() if quant_config is not None else None,
+        )
         self.hidden_size = config.hidden_size
         self.pp_group = get_parallel().pp_group
 
@@ -2057,20 +2128,12 @@ class Qwen3_5ForCausalLM(nn.Module):
         return hidden_states, aux_hidden_states
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
+        if vars(self).get("_ora_precision") in ("fp8", "nvfp4"):
+            weights = expand_row_scale_weights(
+                weights,
+                apply_w8a8_corrections=bool(vars(self).get("_apply_row_fp8_w8a8")),
+            )
         weights = QWEN3_5_KV_SCALE_MAPPER.apply(weights)
-        stacked_params_mapping = [
-            # (param_name, shard_name, shard_id)
-            ("qkv_proj", "q_proj", "q"),
-            ("qkv_proj", "k_proj", "k"),
-            ("qkv_proj", "v_proj", "v"),
-            ("gate_up_proj", "gate_proj", 0),
-            ("gate_up_proj", "up_proj", 1),
-            # GDN
-            ("in_proj_qkvz.", "in_proj_qkv.", (0, 1, 2)),
-            ("in_proj_qkvz.", "in_proj_z.", 3),
-            ("in_proj_ba.", "in_proj_b.", 0),
-            ("in_proj_ba.", "in_proj_a.", 1),
-        ]
 
         loaded_params: Set[str] = set()
         params_dict = dict(self.named_parameters(remove_duplicate=False))
@@ -2095,7 +2158,7 @@ class Qwen3_5ForCausalLM(nn.Module):
             ):
                 continue
 
-            for param_name, weight_name, shard_id in stacked_params_mapping:
+            for param_name, weight_name, shard_id in _STACKED_PARAMS_MAPPING:
                 if weight_name not in name:
                     continue
 
@@ -2114,6 +2177,7 @@ class Qwen3_5ForCausalLM(nn.Module):
                 # if is_pp_missing_parameter(name, self):
                 #     continue
                 if name not in params_dict:
+                    reject_unexpanded_row_fp8_weight(name)
                     continue
                 param = params_dict[name]
                 weight_loader = getattr(param, "weight_loader")
@@ -2125,6 +2189,7 @@ class Qwen3_5ForCausalLM(nn.Module):
                 if name.endswith(".bias") and name not in params_dict:
                     continue
                 if name not in params_dict:
+                    reject_unexpanded_row_fp8_weight(name)
                     logger.warning(f"Parameter {name} not found in params_dict")
                     continue
                 param = params_dict[name]
@@ -2159,34 +2224,17 @@ class Qwen3_5MoeForCausalLM(Qwen3_5ForCausalLM):
         self.enable_shared_expert_fusion = self.num_fused_shared_experts > 0
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
+        if vars(self).get("_ora_precision") in ("fp8", "nvfp4"):
+            weights = expand_row_scale_weights(
+                weights,
+                apply_w8a8_corrections=bool(vars(self).get("_apply_row_fp8_w8a8")),
+            )
         weights = QWEN3_5_KV_SCALE_MAPPER.apply(weights)
-        stacked_params_mapping = [
-            # (param_name, shard_name, shard_id)
-            ("qkv_proj", "q_proj", "q"),
-            ("qkv_proj", "k_proj", "k"),
-            ("qkv_proj", "v_proj", "v"),
-            ("gate_up_proj", "gate_proj", 0),
-            ("gate_up_proj", "up_proj", 1),
-            # GDN
-            ("in_proj_qkvz.", "in_proj_qkv.", (0, 1, 2)),
-            ("in_proj_qkvz.", "in_proj_z.", 3),
-            ("in_proj_ba.", "in_proj_b.", 0),
-            ("in_proj_ba.", "in_proj_a.", 1),
-        ]
 
         num_experts = self.config.num_experts
 
-        # Params for weights, fp8 weight scales, fp8 activation scales
-        # (param_name, weight_name, expert_id, shard_id)
-        expert_params_mapping = FusedMoE.make_expert_params_mapping(
-            ckpt_gate_proj_name="gate_proj",
-            ckpt_down_proj_name="down_proj",
-            ckpt_up_proj_name="up_proj",
-            num_experts=(
-                num_experts
-                if not self.enable_shared_expert_fusion
-                else num_experts + self.num_fused_shared_experts
-            ),
+        expert_params_mapping, fused_expert_params_mapping = _make_expert_mappings(
+            self, num_experts
         )
 
         # Skip loading extra parameters for GPTQ/modelopt models.
@@ -2204,59 +2252,6 @@ class Qwen3_5MoeForCausalLM(Qwen3_5ForCausalLM):
         )
 
         is_fused_expert = False
-        fused_expert_params_mapping = [
-            ("experts.w13_weight", "experts.gate_up_proj", 0, "w1"),
-            ("experts.w2_weight", "experts.down_proj", 0, "w2"),
-        ]
-
-        if self.enable_shared_expert_fusion:
-            # When shared experts are fused, map them to the extra routed slot:
-            #   mlp.shared_expert.gate_up_proj -> experts.{num_experts}.gate_up_proj -> w13, expert_id=num_experts
-            #   mlp.shared_expert.down_proj    -> experts.{num_experts}.down_proj    -> w2,  expert_id=num_experts
-            fused_expert_params_mapping += [
-                (
-                    "experts.w13_",
-                    f"experts.{num_experts}.gate_up_proj.",
-                    num_experts,
-                    "w1",
-                ),
-                (
-                    "experts.w2_",
-                    f"experts.{num_experts}.down_proj.",
-                    num_experts,
-                    "w2",
-                ),
-                ## shared experts may contain gate_proj and up_proj instead of gate_up_proj
-                (
-                    "experts.w13_",
-                    f"experts.{num_experts}.gate_proj.",
-                    num_experts,
-                    "w1",
-                ),
-                (
-                    "experts.w13_",
-                    f"experts.{num_experts}.up_proj.",
-                    num_experts,
-                    "w3",
-                ),
-            ]
-
-        def load_fused_expert_weights(
-            name: str,
-            params_dict: dict,
-            loaded_weight: torch.Tensor,
-            shard_id: str,
-        ):
-            if name not in params_dict:
-                return False
-            FusedMoE.load_stacked_expert_weights(
-                param=params_dict[name],
-                loaded_weight=loaded_weight,
-                weight_name=name,
-                shard_id=shard_id,
-            )
-            return True
-
         loaded_params: Set[str] = set()
         params_dict = dict(self.named_parameters(remove_duplicate=False))
 
@@ -2289,7 +2284,7 @@ class Qwen3_5MoeForCausalLM(Qwen3_5ForCausalLM):
                     f"mlp.experts.{num_experts}.",
                 )
 
-            for param_name, weight_name, shard_id in stacked_params_mapping:
+            for param_name, weight_name, shard_id in _STACKED_PARAMS_MAPPING:
                 if "experts.gate_up_proj" in name or "experts.down_proj" in name:
                     is_fused_expert = True
                     expert_params_mapping = fused_expert_params_mapping
@@ -2313,6 +2308,7 @@ class Qwen3_5MoeForCausalLM(Qwen3_5ForCausalLM):
                     continue
 
                 if name not in params_dict:
+                    reject_unexpanded_row_fp8_weight(name)
                     continue
 
                 param = params_dict[name]
@@ -2339,13 +2335,13 @@ class Qwen3_5MoeForCausalLM(Qwen3_5ForCausalLM):
                         if "experts.gate_up_proj" in name:
                             # experts.gate_up_proj contains all routed experts, excluding shared experts
                             loaded_weight = loaded_weight.chunk(2, dim=-2)
-                            load_fused_expert_weights(
+                            _load_fused_expert_weights(
                                 name_mapped,
                                 params_dict,
                                 loaded_weight[0],
                                 "w1",
                             )
-                            load_fused_expert_weights(
+                            _load_fused_expert_weights(
                                 name_mapped,
                                 params_dict,
                                 loaded_weight[1],
@@ -2353,7 +2349,7 @@ class Qwen3_5MoeForCausalLM(Qwen3_5ForCausalLM):
                             )
                         elif "experts.down_proj" in name:
                             # experts.down_proj contains all routed experts, excluding shared experts
-                            load_fused_expert_weights(
+                            _load_fused_expert_weights(
                                 name_mapped,
                                 params_dict,
                                 loaded_weight,
@@ -2432,6 +2428,7 @@ class Qwen3_5MoeForCausalLM(Qwen3_5ForCausalLM):
                         )
                         weight_loader(param, loaded_weight)
                     else:
+                        reject_unexpanded_row_fp8_weight(name)
                         logger.warning(f"Parameter {name} not found in params_dict")
             loaded_params.add(name)
 
@@ -2455,6 +2452,12 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
         language_model_cls=Qwen3_5ForCausalLM,
     ):
         super().__init__(config, quant_config, prefix, language_model_cls)
+        # Preserve top-level precision tag because super() swaps self.config to text_config.
+        self._ora_precision = get_row_fp8_precision(config)
+        self._apply_row_fp8_w8a8 = should_apply_row_fp8_w8a8_corrections(
+            self._ora_precision,
+            quant_config.get_name() if quant_config is not None else None,
+        )
 
         rope_config = getattr(self.config, "rope_parameters", None) or getattr(
             self.config, "rope_scaling", {}
@@ -2516,26 +2519,20 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
             torch.cuda.synchronize()
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
+        if vars(self).get("_ora_precision") in ("fp8", "nvfp4"):
+            weights = expand_row_scale_weights(
+                weights,
+                apply_w8a8_corrections=bool(vars(self).get("_apply_row_fp8_w8a8")),
+            )
         weights = QWEN3_5_KV_SCALE_MAPPER.apply(weights)
-        stacked_params_mapping = [
-            # (param_name, shard_name, shard_id)
-            ("qkv_proj", "q_proj", "q"),
-            ("qkv_proj", "k_proj", "k"),
-            ("qkv_proj", "v_proj", "v"),
-            ("gate_up_proj", "gate_proj", 0),
-            ("gate_up_proj", "up_proj", 1),
-            # GDN fused projections
-            ("in_proj_qkvz.", "in_proj_qkv.", (0, 1, 2)),
-            ("in_proj_qkvz.", "in_proj_z.", 3),
-            ("in_proj_ba.", "in_proj_b.", 0),
-            ("in_proj_ba.", "in_proj_a.", 1),
-        ]
 
         loaded_params: Set[str] = set()
         params_dict = dict(self.named_parameters(remove_duplicate=False))
         bare_backbone = False
         for name, loaded_weight in weights:
             if self.is_unused_checkpoint_weight(name):
+                continue
+            if "visual" in name and self.visual is None:
                 continue
             if name.startswith("language_model."):
                 # A bare Qwen3_5Model save, which has no LM head of its own.
@@ -2568,7 +2565,7 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
             ):
                 continue
 
-            for param_name, weight_name, shard_id in stacked_params_mapping:
+            for param_name, weight_name, shard_id in _STACKED_PARAMS_MAPPING:
                 if weight_name not in name:
                     continue
 
@@ -2587,6 +2584,7 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 # if is_pp_missing_parameter(name, self):
                 #     continue
                 if name not in params_dict:
+                    reject_unexpanded_row_fp8_weight(name)
                     continue
                 param = params_dict[name]
                 weight_loader = getattr(param, "weight_loader")
@@ -2604,6 +2602,7 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 if name.endswith(".bias") and name not in params_dict:
                     continue
                 if name not in params_dict:
+                    reject_unexpanded_row_fp8_weight(name)
                     logger.warning(f"Parameter {name} not found in params_dict")
                     continue
                 param = params_dict[name]
@@ -2679,6 +2678,12 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
         language_model_cls=Qwen3_5MoeForCausalLM,
     ) -> None:
         super().__init__(config, quant_config, prefix, language_model_cls)
+        # Preserve top-level precision tag because super() swaps self.config to text_config.
+        self._ora_precision = get_row_fp8_precision(config)
+        self._apply_row_fp8_w8a8 = should_apply_row_fp8_w8a8_corrections(
+            self._ora_precision,
+            quant_config.get_name() if quant_config is not None else None,
+        )
         rope_config = getattr(self.config, "rope_parameters", None) or getattr(
             self.config, "rope_scaling", {}
         )
@@ -2725,34 +2730,17 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
             torch.cuda.synchronize()
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
+        if vars(self).get("_ora_precision") in ("fp8", "nvfp4"):
+            weights = expand_row_scale_weights(
+                weights,
+                apply_w8a8_corrections=bool(vars(self).get("_apply_row_fp8_w8a8")),
+            )
         weights = QWEN3_5_KV_SCALE_MAPPER.apply(weights)
-        stacked_params_mapping = [
-            # (param_name, shard_name, shard_id)
-            ("qkv_proj", "q_proj", "q"),
-            ("qkv_proj", "k_proj", "k"),
-            ("qkv_proj", "v_proj", "v"),
-            ("gate_up_proj", "gate_proj", 0),
-            ("gate_up_proj", "up_proj", 1),
-            # GDN fused projections
-            ("in_proj_qkvz.", "in_proj_qkv.", (0, 1, 2)),
-            ("in_proj_qkvz.", "in_proj_z.", 3),
-            ("in_proj_ba.", "in_proj_b.", 0),
-            ("in_proj_ba.", "in_proj_a.", 1),
-        ]
 
         num_experts = self.config.num_experts
 
-        # Params for weights, fp8 weight scales, fp8 activation scales
-        # (param_name, weight_name, expert_id, shard_id)
-        expert_params_mapping = FusedMoE.make_expert_params_mapping(
-            ckpt_gate_proj_name="gate_proj",
-            ckpt_down_proj_name="down_proj",
-            ckpt_up_proj_name="up_proj",
-            num_experts=(
-                num_experts
-                if not self.enable_shared_expert_fusion
-                else num_experts + self.num_fused_shared_experts
-            ),
+        expert_params_mapping, fused_expert_params_mapping = _make_expert_mappings(
+            self, num_experts
         )
 
         # Skip loading extra parameters for GPTQ/modelopt models.
@@ -2768,67 +2756,13 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
         )
 
         is_fused_expert = False
-        fused_expert_params_mapping = [
-            ("experts.w13_weight", "experts.gate_up_proj", 0, "w1"),
-            ("experts.w2_weight", "experts.down_proj", 0, "w2"),
-        ]
-
-        if self.enable_shared_expert_fusion:
-            """
-            When shared experts are fused, we need to map the shared experts to routed experts.
-
-            mlp.share_expert.gate_up_proj.weight  --> experts.512.gate_up_proj.weight -> experts.w13_weight, expert_id = 512
-            mlp.share_expert.down_proj.weight  --> experts.512.down_proj.weight -> experts.w2_weight, expert_id = 512
-            """
-            fused_expert_params_mapping += [
-                (
-                    "experts.w13_",
-                    f"experts.{num_experts}.gate_up_proj.",
-                    num_experts,
-                    "w1",
-                ),
-                (
-                    "experts.w2_",
-                    f"experts.{num_experts}.down_proj.",
-                    num_experts,
-                    "w2",
-                ),
-                ## shared experts may contain gate_proj and up_proj instead of gate_up_proj
-                (
-                    "experts.w13_",
-                    f"experts.{num_experts}.gate_proj.",
-                    num_experts,
-                    "w1",
-                ),
-                (
-                    "experts.w13_",
-                    f"experts.{num_experts}.up_proj.",
-                    num_experts,
-                    "w3",
-                ),
-            ]
-
-        def load_fused_expert_weights(
-            name: str,
-            params_dict: dict,
-            loaded_weight: torch.Tensor,
-            shard_id: str,
-        ):
-            if name not in params_dict:
-                return False
-            FusedMoE.load_stacked_expert_weights(
-                param=params_dict[name],
-                loaded_weight=loaded_weight,
-                weight_name=name,
-                shard_id=shard_id,
-            )
-            return True
-
         loaded_params: Set[str] = set()
         params_dict = dict(self.named_parameters(remove_duplicate=False))
 
         for name, loaded_weight in weights:
             if self.is_unused_checkpoint_weight(name):
+                continue
+            if "visual" in name and self.visual is None:
                 continue
             if "language_model" in name:
                 name = name.replace(r"model.language_model.", r"model.")
@@ -2866,7 +2800,7 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
                         f"mlp.experts.{num_experts}.",
                     )
 
-            for param_name, weight_name, shard_id in stacked_params_mapping:
+            for param_name, weight_name, shard_id in _STACKED_PARAMS_MAPPING:
                 # Substring match: fused expert scales carry a suffix
                 # (e.g. `experts.gate_up_proj_scale_inv`).
                 if "experts.gate_up_proj" in name or "experts.down_proj" in name:
@@ -2894,6 +2828,7 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
                     continue
 
                 if name not in params_dict:
+                    reject_unexpanded_row_fp8_weight(name)
                     continue
 
                 param = params_dict[name]
@@ -2923,13 +2858,13 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
                             # experts.gate_up_proj contains all 512 routed experts, excluding shared experts
                             # split into w1 and w3
                             loaded_weight = loaded_weight.chunk(2, dim=-2)
-                            load_fused_expert_weights(
+                            _load_fused_expert_weights(
                                 name_mapped,
                                 params_dict,
                                 loaded_weight[0],
                                 "w1",
                             )
-                            load_fused_expert_weights(
+                            _load_fused_expert_weights(
                                 name_mapped,
                                 params_dict,
                                 loaded_weight[1],
@@ -2937,7 +2872,7 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
                             )
                         elif "experts.down_proj" in name:
                             # experts.down_proj contains all 512 routed experts, excluding shared experts
-                            load_fused_expert_weights(
+                            _load_fused_expert_weights(
                                 name_mapped,
                                 params_dict,
                                 loaded_weight,
@@ -3022,6 +2957,7 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
                         )
                         weight_loader(param, loaded_weight)
                     else:
+                        reject_unexpanded_row_fp8_weight(name)
                         logger.warning(f"Parameter {name} not found in params_dict")
             loaded_params.add(name)
 
