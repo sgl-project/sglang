@@ -674,7 +674,7 @@ def _pad_dcp_extend_send(shards: torch.Tensor, plan) -> torch.Tensor:
 
 
 class _DcpGatherPrefetcher:
-    """Gather packed prefixes on a side stream into two layer-parity slots."""
+    """Gather packed prefixes on a side stream before attention."""
 
     def __init__(self) -> None:
         self.stream = torch.npu.Stream(priority=0)
@@ -686,10 +686,12 @@ class _DcpGatherPrefetcher:
         if blocking_wait is None:
             blocking_wait = os.getenv("HCCL_BLOCKING_WAIT", "0")
         blocking_wait_enabled = blocking_wait.lower() in ("1", "true", "t", "yes", "y")
-        self.prefetch = not (blocking_wait_enabled or is_tbo_enabled())
+        tbo = is_tbo_enabled()
+        self.single_buffer = not tbo and envs.SGLANG_NPU_DCP_SINGLE_GATHER_BUFFER.get()
+        self.prefetch = not (blocking_wait_enabled or tbo)
 
     def _gather_prefix(self, m, metadata, plan, layer_id):
-        slot = layer_id % 2
+        slot = 0 if self.single_buffer else layer_id % 2
         pool = get_token_to_kv_pool()
         compute_stream = torch.npu.current_stream()
         # The previous reader of this slot and the prefix's pool writes must
@@ -727,7 +729,8 @@ class _DcpGatherPrefetcher:
         pending = metadata.packed_pending
         if pending is None or pending[0] != m.layer_id:
             pending = self._gather_prefix(m, metadata, plan, m.layer_id)
-        metadata.packed_started = True
+        # With one slot, prime again before each layer's QKV work.
+        metadata.packed_started = not self.single_buffer
         metadata.packed_pending = None
         _, out_nope, out_rope, ready = pending
         compute_stream = torch.npu.current_stream()
@@ -738,7 +741,8 @@ class _DcpGatherPrefetcher:
         out_rope.record_stream(compute_stream)
         _write_packed_extend_tail(out_nope, out_rope, k_nope, k_pe, plan)
 
-        if self.prefetch:
+        # A single slot must remain intact until this layer finishes attention.
+        if self.prefetch and not self.single_buffer:
             pool = get_token_to_kv_pool()
             k_buffer = getattr(pool, "k_buffer", None)
             next_layer = m.layer_id + 1

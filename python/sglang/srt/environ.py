@@ -1558,6 +1558,7 @@ class Envs:
     # DCP extend on NPU: rows per prefix-gather collective, capping the scratch.
     # <= 0 gathers the whole prefix in one.
     SGLANG_NPU_DCP_EXTEND_GATHER_PIECE_ROWS = EnvInt(1 << 18)
+    SGLANG_NPU_DCP_SINGLE_GATHER_BUFFER = EnvBool(False)
     # DCP extend on NPU: above this many new tokens the prefix KV is gathered
     # whatever the bytes say, as the query path's fp32 merge grows with them.
     SGLANG_NPU_DCP_EXTEND_QUERY_GATHER_MAX_TOKENS = EnvInt(4096)
@@ -1575,6 +1576,7 @@ class Envs:
     SGLANG_ZBAL_BOOTSTRAP_URL = EnvStr("")
     # Set to 0 to allow AscendAttnBackend to set needs_cpu_seq_lens to False for dsa models.
     SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS = EnvBool(True)
+    SGLANG_NPU_A5_MEGAMOE_SHARED_EXPERT_OPT = EnvBool(False)
 
     # ===================================================================
     # MUSA
