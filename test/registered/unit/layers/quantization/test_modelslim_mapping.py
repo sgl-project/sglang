@@ -1,8 +1,12 @@
 """ModelSlim name resolution and weight dtypes, using small CPU layers."""
 
+import json
 import unittest
 from copy import deepcopy
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -22,17 +26,139 @@ register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 class TestModelSlimMapping(CustomTestCase):
-    def make_linear(self, config, prefix):
-        """Build a small CPU layer: input width 4, output width 6."""
+    def make_linear(self, config, prefix, output_size=6):
+        """Build a small CPU layer with input width 4."""
         with torch.device("cpu"):
             return ReplicatedLinear(
                 4,
-                6,
+                output_size,
                 bias=False,
                 params_dtype=torch.bfloat16,
                 quant_config=config,
                 prefix=prefix,
             )
+
+    def test_sidecar_maps_v4_target_and_draft_only_for_v4(self):
+        from sglang.srt.configs.load_config import LoadConfig
+        from sglang.srt.model_loader.weight_utils import get_quant_config
+
+        raw = "layers.0.ffn.experts.0.w1.weight"
+        target = "model.layers.0.mlp.experts.0.gate_proj.weight"
+        draft = "stages.0.mlp.experts.0.gate_proj.weight"
+        desc = {raw: "W4A8_DYNAMIC", "mtp.0.ffn.experts.0.w1.weight": "W8A8_DYNAMIC"}
+        with (
+            TemporaryDirectory() as path,
+            patch(
+                "sglang.srt.model_loader.weight_utils.get_quantization_config",
+                return_value=ModelSlimConfig,
+            ),
+        ):
+            Path(path, "quant_model_description.json").write_text(json.dumps(desc))
+            model = SimpleNamespace(
+                quantization="modelslim", model_path=path, is_draft_model=False
+            )
+            for arch in ("DeepseekV4ForCausalLM", "DeepseekV4ForCausalLMDSpark"):
+                model.hf_config = {"architectures": [arch]}
+                mapped = get_quant_config(model, LoadConfig(), {}).quant_description
+                self.assertEqual(mapped[target], "W4A8_DYNAMIC")
+                self.assertEqual(mapped[draft], "W8A8_DYNAMIC")
+            model.hf_config = {"architectures": ["OtherModel"]}
+            other = get_quant_config(model, LoadConfig(), {}).quant_description
+            self.assertIn(raw, other)
+            self.assertNotIn(target, other)
+
+    def test_split_int8_wqkv_requires_separate_projections(self):
+        prefix = "model.layers.0.self_attn."
+
+        def desc(parts):
+            return ModelSlimConfig(
+                {
+                    prefix + part + field: "W8A8_DYNAMIC"
+                    for part in parts
+                    for field in (".weight", ".weight_scale")
+                }
+            )
+
+        split = desc(("wq_a", "wkv"))
+        for part in ("wq_a", "wkv"):
+            self.assertEqual(
+                self.make_linear(split, prefix + part).weight.dtype, torch.int8
+            )
+        with self.assertRaisesRegex(ValueError, "SGLANG_OPT_FUSE_WQA_WKV=0"):
+            self.make_linear(split, prefix + "wqkv_a")
+        self.assertEqual(
+            self.make_linear(desc(("wqkv_a",)), prefix + "wqkv_a").weight_scale.shape,
+            (6, 1),
+        )
+
+    def test_v4_loads_float_weights_into_fused_and_split_projections(self):
+        from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
+
+        prefix = "model.layers.0.self_attn."
+        cfg = ModelSlimConfig(
+            {prefix + p + ".weight": "FLOAT" for p in ("wq_a", "wkv")}
+        )
+        q, kv = torch.arange(24, dtype=torch.bfloat16).view(6, 4).split((2, 4))
+        # Load KV first. FLOAT projections have no destination for optional scales.
+        source = [
+            ("layers.0.attn.wkv.weight", kv),
+            ("layers.0.attn.wq_a.weight", q),
+            ("layers.0.attn.wkv.scale", torch.ones(4, 1)),
+            ("layers.0.attn.wq_a.scale", torch.ones(2, 1)),
+        ]
+        for parts in ({"wqkv_a": 6}, {"wq_a": 2, "wkv": 4}):
+            weights = {
+                prefix + p + ".weight": self.make_linear(cfg, prefix + p, rows).weight
+                for p, rows in parts.items()
+            }
+            model = SimpleNamespace(
+                named_parameters=weights.items,
+                config=SimpleNamespace(num_hidden_layers=1, n_routed_experts=0),
+                model=SimpleNamespace(layers=[]),
+                pp_group=SimpleNamespace(is_first_rank=True, is_last_rank=True),
+                quant_config=cfg,
+                wo_a_fp8=False,
+                use_npu_arch35_mxfp8_wo_a=False,
+                num_fused_shared_experts=0,
+                post_load_weights=lambda **_: None,
+                _prewarm_mhc_kernels=lambda: None,
+            )
+            DeepseekV4ForCausalLM.load_weights(model, source)
+            torch.testing.assert_close(
+                torch.cat(list(weights.values())), torch.cat([q, kv])
+            )
+
+    def test_engram_gate_basis_comes_from_weight_snapshot(self):
+        from safetensors.torch import save_file
+
+        from sglang.srt.layers.quantization.modelslim import engram
+        from sglang.srt.runtime_context import get_context
+
+        net = torch.nn.Module()
+        net.layers = [SimpleNamespace(engram=SimpleNamespace(q_weight=torch.ones(2)))]
+        cfg = SimpleNamespace(hidden_size=2, _name_or_path="stale/config/path")
+        cfg.engram_rotation_config = {
+            "value_projection_rotated": True,
+            "value_basis": "quarot_global",
+            "key_and_gate_basis": "original",
+            "runtime_delta_rotation": False,
+        }
+        with (
+            TemporaryDirectory() as snapshot,
+            get_context().override_server_args(model_path="org/model", revision="rev"),
+            patch(
+                "sglang.srt.model_loader.loader.loaded_checkpoint_files",
+                return_value=(snapshot, ()),
+            ) as resolve,
+        ):
+            path = Path(snapshot) / "optional" / "quarot.safetensors"
+            path.parent.mkdir()
+            basis = torch.tensor([[0.0, 1.0], [-1.0, 0.0]])
+            save_file({"global_rotation": basis.bfloat16()}, path)
+            engram.load_gate_basis(cfg, net)
+            resolve.assert_called_once_with("org/model", "rev")
+            torch.testing.assert_close(net.engram_gate_basis, basis)
+            self.assertNotIn("engram_gate_basis", net.state_dict())
 
     def test_qwen_qkvz_uses_model_mapping_and_creates_int8_weights(self):
         """Use qkv + z descriptions to create an INT8 qkvz weight."""

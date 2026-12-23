@@ -1,5 +1,6 @@
 """DSA packed-cache and TileLang kernels must accept GLM's 256+0 geometry without changing 512+64."""
 
+import itertools
 import math
 import unittest
 from unittest import mock
@@ -12,6 +13,7 @@ from sglang.kernels.ops.attention.dsa.dequant_k_cache import (
     dequantize_k_cache_paged_dsa,
 )
 from sglang.kernels.ops.quantization.dsa_quant_k_cache import quantize_k_cache
+from sglang.srt.batch_invariant_ops import set_batch_invariant_mode
 from sglang.srt.utils import is_gfx95_supported, is_hip, is_sm90_supported
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
@@ -137,6 +139,54 @@ class TestTileLangDSAZeroRope(CustomTestCase):
             with self.subTest(use_fp8=use_fp8):
                 self._assert_matches_torch(use_fp8=use_fp8, d_v=512, d_tail=64)
 
+    @unittest.skipUnless(is_sm90_supported(), "SM90 prefill tile")
+    def test_cuda_bf16_eight_head_prefill_tile_matches_stock_bits(self):
+        from sglang.kernels.ops.attention.dsa import tilelang_kernel
+
+        torch.manual_seed(7)
+        tokens, heads, d_v, topk = 1024, 8, 512, 2112
+        q = torch.randn(tokens, heads, d_v, device="cuda", dtype=torch.bfloat16)
+        kv = torch.randn(4096, 1, d_v, device="cuda", dtype=torch.bfloat16)
+        indices = torch.randint(
+            4096, (tokens, 1, topk), device="cuda", dtype=torch.int32
+        )
+        indices[..., 2051:] = -1
+        indices[0, :, 1:] = -1
+        indices[1] = -1
+        indices[2, :, :2048] = -1
+        scale = 256**-0.5
+        factory = tilelang_kernel.sparse_attention_fwd_kernel_v1
+        # With two KV tiles, TileLang can alias the reduction workspace and scores.
+        for rows, width, expected_threads in (
+            (1024, 128, 128),
+            (1023, topk, 256),
+            (1024, topk, 128),
+        ):
+            with self.subTest(rows=rows, topk=width):
+                indices_slice = indices[:rows, :, :width].contiguous()
+                stock = factory(heads, d_v, 0, width, sm_scale=scale)
+                with mock.patch.object(
+                    tilelang_kernel, "sparse_attention_fwd_kernel_v1", wraps=factory
+                ) as dispatch:
+                    result = tilelang_kernel.tilelang_sparse_fwd(
+                        q[:rows], kv, indices_slice, scale
+                    )
+                self.assertEqual(
+                    dispatch.call_args.kwargs.get("threads", 256), expected_threads
+                )
+                expected = stock(q[None, :rows], kv[None], indices_slice[None])
+                # Compare BF16 bits, including masked-row NaNs and signed zeros.
+                torch.testing.assert_close(
+                    result.view(torch.int16), expected.view(torch.int16), atol=0, rtol=0
+                )
+                if rows == tokens and width == topk:
+                    reference = _torch_sparse_attention(
+                        q[::128], kv, indices[::128], scale, d_v
+                    )
+                    torch.testing.assert_close(
+                        result[0, ::128], reference, atol=0.04, rtol=0.04
+                    )
+
     @unittest.skipUnless(is_sm90_supported(), "CUDA BF16 split dispatch is SM90-only")
     def test_cuda_bf16_split_gate_scales_with_heads(self):
         """Split cost grows with tokens * padded heads, so 64/128-head ranks must stop splitting at 16/8 tokens, not 64."""
@@ -199,6 +249,48 @@ class TestTileLangDSAZeroRope(CustomTestCase):
                 graph.replay()
                 torch.cuda.synchronize()
                 torch.testing.assert_close(captured, actual, atol=0, rtol=0)
+
+
+@unittest.skipUnless(
+    torch.cuda.is_available() and is_hip() and is_gfx95_supported(),
+    "the partial/combine TileLang DSA path runs on gfx950",
+)
+class TestTileLangDSABatchInvariant(CustomTestCase):
+    def test_rows_do_not_depend_on_the_batch_token_count(self):
+        """In batch-invariant mode a row's output must not change with the number of tokens in the call:
+        the kernel used to group a row's selected key blocks by the call's token count."""
+        from sglang.kernels.ops.attention.dsa.tilelang_kernel import (
+            FP8_DTYPE,
+            tilelang_sparse_fwd,
+        )
+
+        torch.manual_seed(11)
+        heads, d_v = 64, 256
+        # 2,112 = GLM-5.3-Flash's 2,048 selected keys plus its padded tail columns: 33 blocks.
+        for topk, use_fp8 in itertools.product((2048, 2112), (False, True)):
+            with (
+                self.subTest(topk=topk, use_fp8=use_fp8),
+                set_batch_invariant_mode(True),
+            ):
+                tokens = 4096
+                q = torch.randn(tokens, heads, d_v, device="cuda", dtype=torch.bfloat16)
+                kv = torch.randn(topk, 1, d_v, device="cuda", dtype=torch.bfloat16)
+                if use_fp8:
+                    kv = kv.to(FP8_DTYPE)
+                indices = torch.randperm(topk, device="cuda").to(torch.int32)
+                indices = indices.view(1, 1, topk).expand(tokens, -1, -1).clone()
+                indices[..., topk - 148 :] = -1
+                scale = 1.0 / math.sqrt(d_v)
+                full = tilelang_sparse_fwd(q, kv, indices, scale, d_v=d_v).squeeze(0)
+                for rows in (1, 3, 300):
+                    part = tilelang_sparse_fwd(
+                        q[:rows].contiguous(),
+                        kv,
+                        indices[:rows].contiguous(),
+                        scale,
+                        d_v=d_v,
+                    ).squeeze(0)
+                    self.assertTrue(torch.equal(part, full[:rows]), f"rows={rows}")
 
 
 if __name__ == "__main__":
