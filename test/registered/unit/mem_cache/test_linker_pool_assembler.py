@@ -395,7 +395,10 @@ class TestHybridDevicePoolAssembler(CustomTestCase):
                 pool.index_k_with_scale_buffer[0].data_ptr(): index_bytes,
             }
             pool._post_capture_owners = [
-                SimpleNamespace(get_final_buffer_spans=pool_spans.copy)
+                (
+                    SimpleNamespace(get_final_buffer_spans=pool_spans.copy),
+                    lambda rows: rows,
+                )
             ]
             spans.update(pool_spans)
         group = _build_dsa_device_pool_group(target, 2, (draft,))
