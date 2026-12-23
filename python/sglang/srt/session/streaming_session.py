@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
 from sglang.srt.managers.req import ReqKvInfo
+from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.mem_cache.base_prefix_cache import (
     MatchPrefixParams,
     MatchResult,
@@ -40,9 +41,10 @@ class _VirtualNode:
 
 @dataclass
 class SessionSlot:
-    """A streaming session's KV record and the tree lock on its prefix. The
-    session owns both from its first turn's row allocation until it closes or
-    a turn aborts; every turn runs on the record as a borrower."""
+    """A session's current KV record and prefix lock.
+
+    Aborting or retracting a borrower releases the slot. The logical
+    session can continue with a new slot."""
 
     virtual_node: _VirtualNode = field(default_factory=_VirtualNode)
 
@@ -51,10 +53,10 @@ class SessionSlot:
 
     # Tree lock on the session's tree-owned prefix.
     lock: Optional[TreeLock] = None
-    # Until the first turn finishes or is retracted, its checkpoints publish
-    # the prompt into the tree and move the lock onto the deepest published node.
+    # Only an eligible first turn may publish its prompt. Reallocating a
+    # row for a later turn must keep the accumulated history private.
     publishes_prompt: bool = False
-    tree_namespace: tuple = ()
+    tree_namespace: Optional[tuple] = None
 
 
 def is_virtual_node(node: Any) -> bool:
@@ -62,7 +64,7 @@ def is_virtual_node(node: Any) -> bool:
     return isinstance(node, _VirtualNode)
 
 
-def _tree_namespace(req: Req) -> tuple:
+def tree_namespace(req: Req) -> tuple:
     """What a request's radix keys are scoped by besides their tokens, read off
     `RadixKey.from_req` so it follows the keys the tree stores."""
     key = RadixKey.from_req(req, array("q"))
@@ -76,10 +78,8 @@ def _is_streaming(req: Optional[Req]) -> bool:
 class StreamingSession:
     """Streaming-session KV records, owned by ``UnifiedRadixCache``.
 
-    A session takes its first turn's record and tree lock at row allocation
-    (``take``); every turn then borrows them. The cache calls the ``try_*``
-    entries first; each runs the session body when it applies and tells the
-    cache whether to run its own path.
+    A turn can borrow a retained record or start a new one. The cache
+    calls the ``try_*`` methods before its shared tree operations.
     """
 
     # Set by UnifiedRadixCache.enable_uocr_doc_reuse for Unlimited-OCR v2.
@@ -94,28 +94,15 @@ class StreamingSession:
 
     # -- Try-handle entries (see class docstring) --
 
-    def find_active_slot(self, req: Req) -> Optional[SessionSlot]:
-        """A pre-aborted req (to_finish set) is detached from the session and
-        gets None; the slot stays for the next request."""
-        if not _is_streaming(req):
-            return None
-        if req.to_finish is not None:
-            req.release_mm_inputs_on_abort()
-            req.session.abort_req(req)
-            req.session = None
+    def find_active_slot(self, req: Optional[Req]) -> Optional[SessionSlot]:
+        """A pre-aborted request leaves the previous turn's record untouched."""
+        if not _is_streaming(req) or isinstance(req.to_finish, FINISH_ABORT):
             return None
         slot = self.slots.get(req.session.session_id)
-        if slot is None or not slot.kv.holds_kv:
-            return None
-        return slot
+        return slot if slot is not None and slot.kv.holds_kv else None
 
     def will_lend_record(self, req: Optional[Req]) -> bool:
-        """Whether req has a slot record to borrow. Unlike find_active_slot, it
-        leaves a pre-aborted req attached."""
-        if not _is_streaming(req) or req.to_finish is not None:
-            return False
-        slot = self.slots.get(req.session.session_id)
-        return slot is not None and slot.kv.holds_kv
+        return self.find_active_slot(req) is not None
 
     def try_match_prefix(self, params: MatchPrefixParams) -> Optional[MatchResult]:
         """Returns a MatchResult iff the request hits an active session slot;
@@ -172,7 +159,7 @@ class StreamingSession:
         # Under another key namespace (new media, another cache salt) a second
         # tree path would own the session's pages twice.
         req.shares_history = req.shares_history and (
-            _tree_namespace(req) == slot.tree_namespace
+            tree_namespace(req) == slot.tree_namespace
         )
 
         # Streaming sessions are append-only (session_controller rollback
@@ -201,10 +188,7 @@ class StreamingSession:
         )
 
     def try_cache_finished_req(self, req: Req) -> bool:
-        """Keeps a finished or retracted turn's record in the session slot.
-        An aborted turn gets the record and the tree lock back and is released
-        like any request (returns False); the session re-prefills from its
-        last finished request next turn."""
+        """Park a successful turn. Return a failed or yielded loan for release."""
         if (
             self.uocr_doc_reuse is not None
             and self.uocr_doc_reuse.on_cache_finished_req(req)
@@ -213,16 +197,18 @@ class StreamingSession:
         if not _is_streaming(req):
             return False
 
-        from sglang.srt.managers.req_types import FINISH_ABORT
-
         slot = self.borrowed_slot(req)
-        assert slot is not None, f"streaming {req.rid=} does not run on its slot"
-        if isinstance(req.finished_reason, FINISH_ABORT):
-            # Hand the record and the tree lock back; the caller releases them.
+        if slot is None:
+            # An invalid append may have run its one-token abort stub.
+            assert isinstance(req.finished_reason, FINISH_ABORT) or isinstance(
+                req.to_finish, FINISH_ABORT
+            )
+            return False
+        if req.finished_reason is None or isinstance(req.finished_reason, FINISH_ABORT):
+            # Retraction returns private pages and the lock like an abort, but
+            # keeps the logical turn and any backup on the request for retry.
             del self.slots[req.session.session_id]
             req.lock, slot.lock = slot.lock, None
-            req.release_mm_inputs_on_abort()
-            req.session.abort_req(req)
             return False
 
         finished_len = (
@@ -270,9 +256,6 @@ class StreamingSession:
         # The slot keeps its row until the next turn, with nothing running.
         self._storage().park_row(slot)
 
-        # Update turns to this successfully finished request.
-        req.session.finish_req(req)
-
         return True
 
     def checkpoints_into_tree(self, req: Req) -> bool:
@@ -298,20 +281,31 @@ class StreamingSession:
     # -- Record ownership --
 
     def take(self, req: Req) -> None:
-        """A streaming turn's row allocation: the first turn's record and tree
-        lock move to a new slot it borrows; a later turn unparks its slot's row."""
+        """Unpark a borrowed row or give the session the newly allocated row and lock."""
         if not _is_streaming(req):
             return
         slot = self.borrowed_slot(req)
         if slot is not None:
+            # An allocated loan stays active until retirement, even on abort.
             self._storage().unpark_row(slot)
+            return
+        if isinstance(req.to_finish, FINISH_ABORT):
             return
         session_id = req.session.session_id
         assert session_id not in self.slots, f"{session_id=} already has a slot"
+        history = req.session.history_namespace
+        namespace = tree_namespace(req)
+        if history is not None and namespace != history:
+            req.shares_history = False
+            namespace = None
+        # Reallocating a lost row never grants a later turn permission to
+        # publish private history. A first-turn replay can include output too.
         slot = SessionSlot(
             kv=req.kv,
-            publishes_prompt=(req.eviction_request is None),
-            tree_namespace=_tree_namespace(req),
+            publishes_prompt=(
+                history is None and req.eviction_request is None and not req.output_ids
+            ),
+            tree_namespace=namespace,
         )
         if req.eviction_request is not None and req.kv.cache_protected_len != 0:
             raise RuntimeError(
@@ -426,8 +420,7 @@ class StreamingSession:
             self._free_tail(req.kv, checkpoint_len)
 
     def _free_tail(self, kv: ReqKvInfo, prefix_len: int) -> None:
-        """Free [prefix_len, allocated) before alloc_for_extend overwrites it:
-        spec decoding or a retract retry leaves stale indices there."""
+        """Release the unused tail before the next extend overwrites its indices."""
         self._free_kv_aligned(kv, prefix_len, kv.kv_allocated_len)
         kv.truncate(prefix_len)
 
