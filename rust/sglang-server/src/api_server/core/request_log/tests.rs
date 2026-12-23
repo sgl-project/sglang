@@ -359,7 +359,7 @@ fn out_reports_the_flat_top_logprob_keys() {
         &rid,
         "a",
         &[1],
-        Some(FinishReason::from(FinishKind::Stop { matched: None })),
+        Some(FinishReason::from(FinishKind::stop(None))),
     );
     done.extras = Some(Box::new(crate::message::response::ChunkExtras {
         in_top_val: [-0.5f32, -1.5, -0.25, -2.0][..].into(),
