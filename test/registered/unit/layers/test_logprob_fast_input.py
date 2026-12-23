@@ -768,6 +768,8 @@ class TestFastInputLogprobs(CustomTestCase):
             extend_seq_lens=torch.tensor([rows], device="cuda"),
             extend_seq_lens_cpu=[rows],
             extend_logprob_start_lens_cpu=[0],
+            extend_logprob_pruned_lens_cpu=[rows],
+            extend_input_logprob_token_ids_gpu=torch.roll(input_ids, shifts=-1),
             top_logprobs_nums=[3],
             token_ids_logprobs=[None],
         )
