@@ -5,8 +5,9 @@ from typing import TYPE_CHECKING, Optional, Union
 import torch
 
 from sglang.kernels.arch import current_arch
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
-from sglang.srt.runtime_context import get_exec, get_forward, get_parallel
+from sglang.srt.runtime_context import get_context, get_exec, get_forward, get_parallel
 from sglang.srt.utils import is_cuda
 
 if TYPE_CHECKING:
@@ -18,6 +19,18 @@ if TYPE_CHECKING:
 
 # DualGemm.mode for the SM120 QuACK GEMM; the other modes are the CuteDSL kernel's.
 QUACK_SWIGLU = "quack_swiglu"
+
+
+def _is_dual_gemm_disabled_for_determinism() -> bool:
+    if is_batch_invariant_mode_enabled():
+        return True
+    if not get_context().is_config_namespace_published("exec"):
+        return False
+    deterministic = get_exec().deterministic
+    return (
+        deterministic.enable_deterministic_inference
+        or deterministic.rl_on_policy_target is not None
+    )
 
 
 class DualGemm:
@@ -51,9 +64,8 @@ class DualGemm:
             and envs.SGLANG_USE_QUACK_SWIGLU_GEMM.get()
             and current_arch().is_sm(12, 0)
             # Batch invariance overrides aten::mm, which the fused GEMM never calls.
-            and not get_exec().deterministic.enable_deterministic_inference
             # On-policy RL must match the trainer's unfused bf16 SwiGLU bit for bit.
-            and get_exec().deterministic.rl_on_policy_target is None
+            and not _is_dual_gemm_disabled_for_determinism()
         )
 
     def _select_mode(
@@ -61,7 +73,7 @@ class DualGemm:
         gate_up_proj: "MergedColumnParallelLinear",
         hidden_size: int,
     ) -> Optional["DualGemmQuantMode"]:
-        if not is_cuda():
+        if not is_cuda() or _is_dual_gemm_disabled_for_determinism():
             return None
 
         from sglang.kernels.ops.gemm.cutedsl_dual_gemm import (
@@ -132,6 +144,7 @@ class DualGemm:
             self.mode is None
             or hasattr(gate_up_proj, "base_layer")
             or (self.tp_size > 1 and get_forward().sp_active)
+            or _is_dual_gemm_disabled_for_determinism()
         ):
             return False
         if self.mode == QUACK_SWIGLU:
