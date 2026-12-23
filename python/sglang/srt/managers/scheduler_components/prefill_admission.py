@@ -66,6 +66,7 @@ from sglang.srt.mem_cache.prefill_budget import DecodeProjection, DecodingReques
 from sglang.srt.mem_cache.prefill_plan import PrefillCuts
 from sglang.srt.mem_cache.radix_cache import TreeNode
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+from sglang.srt.mem_cache.window_retirement import retire_continuation_window
 from sglang.srt.model_executor.encoder_swa_replay import prefill_replay_len
 from sglang.srt.observability.req_time_stats import RequestStage
 
@@ -733,6 +734,9 @@ class PrefillAdder:
         """The next chunk's length and the limit admission chose for it; None
         when it finds no room this pass. Past the first memory check it
         negotiates the prefill delayer."""
+        # Its window rows behind the frontier are freed before its extend
+        # allocates; a chunk priced with them held may never fit the pool.
+        retire_continuation_window(req, self.tree_cache)
         _rem_tokens = self.memory_budget.available_chunk_tokens(self.chunk_budget(req))
         if _rem_tokens is None:
             return None

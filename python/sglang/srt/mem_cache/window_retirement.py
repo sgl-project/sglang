@@ -84,18 +84,30 @@ def _retire_prefill_windows(batch: ScheduleBatch) -> None:
     cache = batch.tree_cache
     shared = cache.supports_prefix_sharing()
     retirement = window_retirement(shares_prefixes=shared)
-    for i, req in enumerate(batch.reqs):
-        if shared:
-            # A streaming turn extends its own row. Plain shared chunks
-            # still need their rows for publication until decode starts.
-            if not (
-                req.kv.holds_kv and req.session is not None and req.session.streaming
-            ):
-                continue
-            chunk = get_schedule().chunked_prefill_size or 0
-            lag = max(chunk, 0) if retirement.prefill_waits_for_result else 0
-        else:
-            if retirement.prefill_waits_for_result and req.extend_batch_idx < 2:
-                continue
-            lag = retirement.prefill_retire_lag
-        retire_window(req, batch.prefix_lens[i] - lag, cache)
+    for req, prefix_len in zip(batch.reqs, batch.prefix_lens):
+        _retire_prefill_window(req, prefix_len, cache, shared, retirement)
+
+
+def retire_continuation_window(req, cache) -> None:
+    """Retire now what the next extend of chunked ``req`` retires before it
+    allocates, so admission prices its chunk on the rows it will hold."""
+    if not cache.supports_swa():
+        return
+    shared = cache.supports_prefix_sharing()
+    retirement = window_retirement(shares_prefixes=shared)
+    _retire_prefill_window(req, req.prefix_len, cache, shared, retirement)
+
+
+def _retire_prefill_window(req, prefix_len, cache, shared, retirement) -> None:
+    if shared:
+        # A streaming turn extends its own row. Plain shared chunks
+        # still need their rows for publication until decode starts.
+        if not (req.kv.holds_kv and req.session is not None and req.session.streaming):
+            return
+        chunk = get_schedule().chunked_prefill_size or 0
+        lag = max(chunk, 0) if retirement.prefill_waits_for_result else 0
+    else:
+        if retirement.prefill_waits_for_result and req.extend_batch_idx < 2:
+            return
+        lag = retirement.prefill_retire_lag
+    retire_window(req, prefix_len - lag, cache)

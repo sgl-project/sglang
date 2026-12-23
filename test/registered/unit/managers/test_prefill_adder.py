@@ -32,6 +32,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     IncLockRefResult,
     TreeLock,
 )
+from sglang.srt.mem_cache.kv.advance import retire_window_rows
 from sglang.srt.mem_cache.kv.alloc.demand import WindowRetirement
 from sglang.srt.mem_cache.page_interleave import PageShardSpec
 from sglang.srt.mem_cache.prefill_budget import (
@@ -43,7 +44,9 @@ from sglang.srt.mem_cache.prefill_plan import GridPolicy, PrefillCuts
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+from sglang.srt.mem_cache.window_retirement import retire_batch_windows
 from sglang.srt.model_executor import encoder_swa_replay
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.observability.req_time_stats import RequestStage, SchedulerReqTimeStats
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
@@ -67,6 +70,7 @@ RETIRE_AT_ONCE = dict(prefill_retire_lag=0, eviction_interval=1)
 def setUpModule():
     for target in (
         "sglang.srt.mem_cache.prefill_budget.window_retirement",
+        "sglang.srt.mem_cache.window_retirement.window_retirement",
         "sglang.srt.managers.scheduler.window_retirement",
     ):
         patcher = patch(target, return_value=WindowRetirement(0, 0, 1))
@@ -708,6 +712,110 @@ class TestPrefillAdder(CustomTestCase):
                 else:
                     self.assertEqual(adder.can_run_list, [req])
                     self.assertEqual(req.extend_len, extend)
+
+    def test_lone_prompt_on_a_small_window_pool_finishes_on_the_alignment(self):
+        # Deterministic FlashInfer aligns cuts to 4,096 tokens. A continuation's
+        # extend first retires its window rows behind the frontier; priced with
+        # them held, an aligned chunk never fits a small window pool, and the
+        # lone prompt waits forever.
+        window, align, prompt = 1024, 4096, 65536
+        for pool, chunk, overlap in (
+            (12288, 8192, False),
+            (20480, 8192, True),
+            (36864, 16384, True),
+        ):
+            with self.subTest(pool=pool, chunk=chunk, overlap=overlap):
+                cuts = self._run_lone_window_prompt(
+                    pool, chunk, align, window, prompt, overlap
+                )
+                self.assertEqual(cuts[-1], prompt)
+                self.assertEqual([c % align for c in cuts], [0] * len(cuts))
+
+    def _run_lone_window_prompt(self, pool, chunk, align, window, prompt, overlap):
+        """The cut after each chunk of a lone prompt whose first chunk ran: each
+        pass admits its continuation, which then extends as the scheduler does."""
+        free = {"swa": pool - chunk}
+        allocator = self.mock_token_allocator
+        allocator.swa_available_size.side_effect = lambda: free["swa"]
+        allocator.full_available_size.return_value = 1_000_000
+        allocator.available_size.return_value = 1_000_000
+        allocator.size_swa = pool
+        cache = self.mock_tree_cache
+        cache.supports_swa.return_value = True
+        cache.supports_prefix_sharing.return_value = False
+        cache.sliding_window_size = window
+        cache.window_retention.side_effect = lambda req: (("swa", window, None),)
+        rows = torch.arange(prompt).reshape(1, -1)
+
+        def advance(req, frontier, *, window, window_sub_pool, **kwargs):
+            def release(ids, start_pos):
+                free["swa"] += len(ids)
+
+            retire_window_rows(
+                req,
+                frontier,
+                window_sub_pool=window_sub_pool,
+                sliding_window_size=window,
+                page_size=1,
+                req_to_token_pool=SimpleNamespace(req_to_token=rows),
+                token_to_kv_pool_allocator=None,
+                supports_prefix_sharing=False,
+                retain_floor=kwargs["retain_floor"],
+                eviction_interval=kwargs["eviction_interval"],
+                reprefill_tail_tokens=kwargs["reprefill_tail_tokens"],
+                free_segment=release,
+            )
+
+        cache.token_to_kv_pool_allocator = SimpleNamespace(
+            storage=SimpleNamespace(advance=advance)
+        )
+        req = self.create_mock_req("lone", priority=0, max_new_tokens=16)
+        req.full_untruncated_fill_ids = list(range(prompt))
+        req.kv.req_pool_idx = 0
+        req.kv.set_row_len(chunk)
+        req.prefix_len = chunk
+        req.extend_batch_idx = 1
+        # With overlap the previous chunk may still run: retirement lags a chunk.
+        retirement = WindowRetirement(
+            chunk if overlap else 0,
+            0,
+            1,
+            shares_prefixes=False,
+            prefill_waits_for_result=overlap,
+        )
+        cuts = [chunk]
+        with (
+            patch(
+                "sglang.srt.mem_cache.prefill_budget.window_retirement",
+                return_value=retirement,
+            ),
+            patch(
+                "sglang.srt.mem_cache.window_retirement.window_retirement",
+                return_value=retirement,
+            ),
+        ):
+            while req.prefix_len < prompt:
+                adder = self._swa_budget_adder(page_size=1, rem_chunk_tokens=chunk)
+                adder.add_chunked_req(req, adder.chunk_budget(req), align)
+                if adder.chunked_req_waits:
+                    break
+                # The extend retires window rows, then takes its own.
+                retire_batch_windows(
+                    SimpleNamespace(
+                        tree_cache=cache,
+                        token_to_kv_pool_allocator=allocator,
+                        forward_mode=ForwardMode.EXTEND,
+                        reqs=[req],
+                        prefix_lens=[req.prefix_len],
+                    )
+                )
+                free["swa"] -= req.extend_len
+                self.assertGreaterEqual(free["swa"], 0)
+                req.kv.set_row_len(req.extend_end)
+                req.prefix_len = req.extend_end
+                req.extend_batch_idx += 1
+                cuts.append(req.prefix_len)
+        return cuts
 
     def test_mamba_branch_cut_respects_prefill_alignment(self):
         """A branch below the cut alignment must not admit an empty chunk;

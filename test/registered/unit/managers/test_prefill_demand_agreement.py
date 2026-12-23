@@ -60,6 +60,7 @@ RETIRE_AT_ONCE = dict(prefill_retire_lag=0, eviction_interval=1)
 def setUpModule():
     for target in (
         "sglang.srt.mem_cache.prefill_budget.window_retirement",
+        "sglang.srt.mem_cache.window_retirement.window_retirement",
         "sglang.srt.managers.scheduler.window_retirement",
     ):
         patcher = patch(target, return_value=WindowRetirement(0, 0, 1))
