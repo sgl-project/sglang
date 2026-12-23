@@ -14,7 +14,9 @@ export const config = {
   // TTFT/TPOT were recorded as Mean (no percentile restated in the source runs).
   latencyPercentile: "Mean",
 
-  supportedHardware: ["h100", "h200", "b200"],
+  supportedHardware: ["h100", "h200", "b200", "arc_b"],
+  hardware: [{ id: "arc_b", label: "BMG", vram: "GPU", vendor: "intel" }],
+  runModes: (selection) => selection.hw === "arc_b" ? ["python"] : ["python", "docker"],
 
   variants: [
     { id: "8b-a1b",   label: "8B-A1B",        subtitle: "8.3B MoE · reasoning" },
@@ -59,10 +61,10 @@ export const config = {
 -H 'Content-Type: application/json' \\
 -d '{ "model": "{{MODEL_NAME}}", "messages": [{"role":"user","content":"Hello"}] }'`,
 
-  // Reproduce commands for the Benchmark card's "⚡ Reproduce" modal.
+  // Reproduce commands for the Benchmark card's "Reproduce" modal.
   benchmarkCommands: {
     speed:
-`python3 -m sglang.benchmark.serving \\
+`python3 -m sglang.benchmark.server_traffic \\
   --backend sglang \\
   --host {{CURL_HOST}} --port {{CURL_PORT}} \\
   --model {{MODEL_NAME}} \\
@@ -105,7 +107,7 @@ sgl-eval run aime25 \\
     numPromptsByConc: { 1: 10, 16: 32, 64: 128, 100: 1000, 256: 512 },
   },
 
-  // The eval set rendered in the benchmark card + "⚡ Reproduce" (the engine
+  // The eval set rendered in the benchmark card + "Reproduce" (the engine
   // ships no default — every config declares its own).
   accuracyLabels: [
     ["gpqa_pct",   "GPQA Diamond",   "%"],
@@ -135,9 +137,9 @@ sgl-eval run aime25 \\
   // LFM2.5 support (model classes + the `lfm2` tool-call parser) ships in the
   // SGLang dev image; not yet in a tagged release.
   dockerImages: {
-    h100: "lmsysorg/sglang:dev-cu13",
-    h200: "lmsysorg/sglang:dev-cu13",
-    b200: "lmsysorg/sglang:dev-cu13",
+    h100: "lmsysorg/sglang-nightly:dev",
+    h200: "lmsysorg/sglang-nightly:dev",
+    b200: "lmsysorg/sglang-nightly:dev",
   },
 
   // Pre-selects the issue template's `model` dropdown on "Submit verified cell".
@@ -150,6 +152,7 @@ sgl-eval run aime25 \\
     // exposed for experimentation on the larger checkpoints. No Parsers axis —
     // see the header note (parsers are variant-intrinsic and live in the cells).
     attention: {
+      showWhen: (base) => base.hw !== "arc_b",
       knobs: [
         { id: "tp", label: "TP", values: [null, 1, 2] },
       ],
@@ -157,6 +160,115 @@ sgl-eval run aime25 \\
   },
 
   cells: [
+    {
+      match: { hw: "arc_b", variant: "vl", quant: "bf16", strategy: "default", nodes: "single" },
+      verified: true,
+      env: [],
+      flags: [
+        "--model {{MODEL_NAME}}",
+        "--device xpu",
+        "--attention-backend intel_xpu",
+        "--mem-fraction-static 0.8",
+        "--trust-remote-code",
+        "--tp 1",
+        "--tool-call-parser lfm2",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "arc_b", variant: "8b-a1b", quant: "bf16", strategy: "default", nodes: "single" },
+      verified: true,
+      env: [],
+      flags: [
+        "--model {{MODEL_NAME}}",
+        "--device xpu",
+        "--attention-backend intel_xpu",
+        "--mem-fraction-static 0.8",
+        "--trust-remote-code",
+        "--tp 1",
+        "--reasoning-parser qwen3",
+        "--tool-call-parser lfm2",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "arc_b", variant: "350m", quant: "bf16", strategy: "default", nodes: "single" },
+      verified: true,
+      env: [],
+      flags: [
+        "--model {{MODEL_NAME}}",
+        "--device xpu",
+        "--attention-backend intel_xpu",
+        "--trust-remote-code",
+        "--tp 1",
+        "--tool-call-parser lfm2",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "arc_b", variant: "230m", quant: "bf16", strategy: "default", nodes: "single" },
+      verified: true,
+      env: [],
+      flags: [
+        "--model {{MODEL_NAME}}",
+        "--device xpu",
+        "--attention-backend intel_xpu",
+        "--trust-remote-code",
+        "--tp 1",
+        "--tool-call-parser lfm2",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "arc_b", variant: "thinking", quant: "bf16", strategy: "default", nodes: "single" },
+      verified: true,
+      env: [],
+      flags: [
+        "--model {{MODEL_NAME}}",
+        "--device xpu",
+        "--attention-backend intel_xpu",
+        "--trust-remote-code",
+        "--tp 1",
+        "--reasoning-parser qwen3-thinking",
+        "--tool-call-parser lfm2",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "arc_b", variant: "jp", quant: "bf16", strategy: "default", nodes: "single" },
+      verified: true,
+      env: [],
+      flags: [
+        "--model {{MODEL_NAME}}",
+        "--device xpu",
+        "--attention-backend intel_xpu",
+        "--trust-remote-code",
+        "--tp 1",
+        "--tool-call-parser lfm2",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "arc_b", variant: "instruct", quant: "bf16", strategy: "default", nodes: "single" },
+      verified: true,
+      env: [],
+      flags: [
+        "--model {{MODEL_NAME}}",
+        "--device xpu",
+        "--attention-backend intel_xpu",
+        "--trust-remote-code",
+        "--tp 1",
+        "--tool-call-parser lfm2",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
     // ====================================================================
     // H100 (sm90) — default attention backend; parsers per variant
     // ====================================================================

@@ -10,36 +10,21 @@ reuse :func:`reduce_sharded_token_keys` without owning the collective.
 from __future__ import annotations
 
 import logging
-from importlib import import_module
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
-import msgspec
 import torch
 import triton
 import triton.language as tl
 
-from sglang.srt.environ import envs
-from sglang.srt.sampling.sampling_batch_info import need_truncated_sampling
+from sglang.kernels.plugin_kernels.megakernel.spec import VocabShardView
+
+if TYPE_CHECKING:
+    from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 
 logger = logging.getLogger(__name__)
 
 
-_provider_spec = import_module("sglang.kernels.plugin_kernels.nvidia.spec")
-_provider_vocab_shard = getattr(_provider_spec, "VocabShardView", None)
-if _provider_vocab_shard is None:
-
-    class VocabShard(msgspec.Struct, frozen=True):
-        """Columns [0, valid) are global token ids ``start + column``."""
-
-        start: int
-        valid: int
-        vocab_size: int
-
-else:
-    # When the optional binding contract is installed, expose its one canonical
-    # shard-view type.  Runtime-only builds retain the structurally identical
-    # local type above and never import a binding-only symbol eagerly.
-    VocabShard = _provider_vocab_shard
+VocabShard = VocabShardView
 
 
 def spec_allows_vocab_shards(spec) -> bool:
@@ -52,7 +37,10 @@ def spec_allows_vocab_shards(spec) -> bool:
 
 
 def sampling_allows_vocab_shards(
-    info, *, adjusts_logits: bool, return_logprob: bool, has_local_keys: bool
+    facts: SamplingFacts,
+    *,
+    return_logprob: bool,
+    has_local_keys: bool,
 ) -> bool:
     """Whether a verify batch's sampling parameters can consume vocabulary shards.
 
@@ -60,17 +48,9 @@ def sampling_allows_vocab_shards(
     policy. Anything that reads or edits full logits needs the gathered logits.
     """
     return (
-        # A provider may decline after seeing its local shard.  Sanitizing that
-        # low-precision shard before the decline is not stock-equivalent: stock
-        # gathers to FP32 first, then sanitizes.  This diagnostic mode is rare,
-        # so keep its exact mutation order by entering the gathered path before
-        # invoking any optional local-key policy.
-        not (has_local_keys and envs.SGLANG_SANITIZE_NAN_LOGITS.get())
-        and not return_logprob
-        and not adjusts_logits
-        and (
-            info.is_all_greedy or (has_local_keys and not need_truncated_sampling(info))
-        )
+        not return_logprob
+        and not facts.edits_logits
+        and (facts.all_greedy or (has_local_keys and not facts.truncates))
     )
 
 
@@ -679,19 +659,3 @@ def reduce_sharded_token_keys(
     gathered = torch.empty(world * keys.numel(), dtype=torch.int64, device=keys.device)
     tp_group.all_gather_into_tensor(gathered, keys.view(-1))
     return keys_to_tokens(gathered, world, splits)
-
-
-def gather_full_logits(
-    logits: torch.Tensor, shard: VocabShard, tp_group
-) -> torch.Tensor:
-    """The FP32 [rows, vocab_size] logits the stock verify builds: all-gather, slice
-    to the vocabulary, cast."""
-    tp, rows = tp_group.world_size, logits.shape[0]
-    # all_gather_into_tensor, not all_gather: the latter allocates in symmetric
-    # memory, which the post-verify graph capture cannot record
-    out = torch.empty(
-        (tp,) + tuple(logits.shape), dtype=logits.dtype, device=logits.device
-    )
-    tp_group.all_gather_into_tensor(out.view(-1), logits.contiguous().view(-1))
-    full = out.movedim(0, 1).reshape(rows, -1)
-    return full[:, : shard.vocab_size].float()
