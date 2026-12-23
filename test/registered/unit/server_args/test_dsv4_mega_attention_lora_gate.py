@@ -1,4 +1,4 @@
-"""DeepSeek-V4.1 keeps LoRA off the FlashMLA MegaAttention backend.
+"""DeepSeek-V4.1 feature compatibility for LoRA and routed-experts forcing.
 
 BUG REGRESSION. MegaAttention computes wo_a inside its kernel from a copy of
 the base weight and reads a wo_b attribute that LoRA wrappers do not carry.
@@ -16,6 +16,11 @@ from unittest.mock import patch
 import msgspec
 
 from sglang.srt.arg_groups import deepseek_v4_hook
+from sglang.srt.model_executor.cuda_graph_config import (
+    Backend,
+    CudaGraphConfig,
+    PhaseConfig,
+)
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -45,6 +50,44 @@ def _auto_backend(**fields):
         ),
     ):
         return deepseek_v4_hook._default_dsv4_attention_backend(sa)
+
+
+class TestForcingReplay(unittest.TestCase):
+    def test_forcing_needs_the_full_extend(self):
+        """Decoder replay trims rows and encoder replay prepends them, but the
+        forcing mask covers exactly the original extend."""
+        with (
+            patch(f"{_ENV_GATE}.is_unified_kv_triton", return_value=False),
+            patch.object(deepseek_v4_hook, "get_platform") as platform,
+        ):
+            platform.return_value = SimpleNamespace(is_cuda=True, is_hip=False)
+            graph = CudaGraphConfig(prefill=PhaseConfig(backend=Backend.DISABLED))
+            for forcing in (False, True):
+                sa = _v41_args(
+                    cuda_graph_config=graph, enable_routed_experts_forcing=forcing
+                )
+                deepseek_v4_hook.validate_deepseek_v41_features(sa)
+                self.assertEqual(
+                    deepseek_v4_hook.resolving_view(
+                        sa
+                    ).enable_decoder_swa_bounded_replay,
+                    not forcing,
+                )
+
+            for mode in ("decoder", "encoder"):
+                sa = _v41_args(
+                    cuda_graph_config=graph,
+                    enable_routed_experts_forcing=True,
+                    enable_decoder_swa_bounded_replay=mode == "decoder",
+                    enable_encoder_swa_bounded_replay=mode == "encoder",
+                )
+                with (
+                    self.subTest(mode=mode),
+                    self.assertRaisesRegex(
+                        ValueError, f"{mode}-swa-bounded-replay.*routed-experts-forcing"
+                    ),
+                ):
+                    deepseek_v4_hook.validate_deepseek_v41_features(sa)
 
 
 class TestMegaAttentionLoraGate(unittest.TestCase):

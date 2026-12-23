@@ -369,8 +369,12 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
             "DeepSeek-V4.1 TRT-LLM requires --cuda-graph-backend-prefill "
             "disabled or breakable"
         )
+    # The forcing mask covers the original extend. Encoder replay prepends
+    # cached rows and decoder replay trims the extend in late layers.
+    forcing = ("--enable-routed-experts-forcing", cfg.enable_routed_experts_forcing)
     if cfg.enable_encoder_swa_bounded_replay:
         incompatible = (
+            forcing,
             (
                 "hardware other than CUDA or gfx950",
                 not (
@@ -469,6 +473,7 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
             )
 
     incompatible = (
+        forcing,
         # LoRA's segments cover every row of the extend; the late layers run its tail.
         ("LoRA", _lora_requested(cfg)),
         (
