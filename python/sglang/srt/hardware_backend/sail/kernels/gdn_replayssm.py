@@ -156,9 +156,11 @@ def _bind_entry(shared_fn, pla_fn, supported):
         bound = signature.bind(*args, **kwargs)
         bound.apply_defaults()
         params = bound.arguments
-        # Raw conv indices are a ROCm scatter option outside the PLA ABI.
+        # Raw conv indices (ROCm scatter) and the compensated history read (lazy
+        # fold) are outside the PLA ABI.
         raw_indices = after_verify and params.pop("conv_raw_indices")
-        if raw_indices or not supported(params):
+        compensated = verify and params.pop("compensated_history")
+        if raw_indices or compensated or not supported(params):
             print_info_once(
                 f"Unsupported PPU PLA {entry} config, using the Triton kernel."
             )
