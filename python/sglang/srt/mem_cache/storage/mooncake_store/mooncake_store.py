@@ -1349,6 +1349,11 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 suffixes = [f"_{self.mla_suffix}_k"]
             else:
                 suffixes = [f"_{self.mha_suffix}_k", f"_{self.mha_suffix}_v"]
+        elif pool_name == PoolName.INDEXER and isinstance(
+            getattr(host_pool, "m31_index_suffix", None), str
+        ):
+            # A layer shard has a different byte count from the full index.
+            suffixes = [f"_{host_pool.m31_index_suffix}_{pool_name}"]
         elif pool_name == PoolName.MAMBA:
             # Mamba stores one temporal object plus one object per conv state.
             # conv-only models have no ssm state; drop the 0-element temporal

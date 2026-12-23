@@ -1,0 +1,126 @@
+"""TP4 packed index restore check. Run with torchrun --nproc-per-node=4."""
+
+import argparse
+import datetime
+import os
+import statistics
+
+import torch
+import torch.distributed as dist
+
+from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
+from sglang.srt.mem_cache.pool_host.minimax_m3_index_shards import TP4IndexHost
+from sglang.srt.mem_cache.pool_host.minimax_m3_nvfp4 import (
+    MiniMaxM3Nvfp4IndexKPoolHost,
+)
+from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import MooncakeStore
+
+
+def build(kind, slab, group):
+    # Bypass the production memory budget and allocate only the test pages.
+    p = kind.__new__(kind)
+    p.layout, p.dtype = "page_first", torch.uint8
+    p.page_size, p.row_bytes, p.layer_num = 128, 9216, 60
+    p.pin_memory = slab.is_cuda
+    p.device_rows = slab.unbind(0)
+    p.kv_buffer = torch.empty(
+        (slab.shape[1], 60, 1, 9216), dtype=p.dtype, pin_memory=p.pin_memory
+    )
+    p._init_page_row_transfer()
+    if isinstance(p, TP4IndexHost):
+        p.enable_sharding(group)
+    return p
+
+
+def check_keys(pool, rank):
+    s = MooncakeStore.__new__(MooncakeStore)
+    s.registered_pools = {PoolName.INDEXER: pool}
+    s.unified_suffixes = None
+    s.mla_suffix = ""
+    keys, mult = s._get_hybrid_page_component_keys(
+        ["test"], PoolTransfer(name=PoolName.INDEXER)
+    )
+    assert mult == 1 and keys == [f"test_m31_nvfp4_layers_v1_tp4_r{rank}_indexer"]
+    pages = torch.tensor([2, 0, 1])
+    slots = (pages[:, None] * 128 + torch.arange(128)).reshape(-1)
+    ptrs, sizes = pool.get_page_buffer_meta(slots)
+    assert sizes == [138240] * 3
+    assert ptrs == [
+        pool.kv_buffer.data_ptr() + i * 552960 + rank * 138240 for i in pages.tolist()
+    ]
+
+
+def run(cpu):
+    rank = int(os.environ["LOCAL_RANK"])
+    device = torch.device("cpu" if cpu else f"cuda:{rank}")
+    if not cpu:
+        torch.cuda.set_device(rank)
+    torch.set_num_threads(1)
+    backend = "gloo" if cpu else "nccl"
+    dist.init_process_group(backend, timeout=datetime.timedelta(seconds=150))
+    assert dist.get_world_size() == 4
+    group = dist.new_group(ranks=list(range(4)), backend=backend)
+    slab = torch.empty((60, 260, 9216), device=device, dtype=torch.uint8)
+    full = build(MiniMaxM3Nvfp4IndexKPoolHost, slab, group)
+    part = build(TP4IndexHost, slab, group)
+    check_keys(part, rank)
+    rng = torch.Generator().manual_seed(324)
+    reference = torch.randint(256, (256, 60, 9216), dtype=torch.uint8, generator=rng)
+    hp = torch.randperm(260, generator=torch.Generator().manual_seed(10 + rank))[:256]
+    dp = torch.randperm(260, generator=torch.Generator().manual_seed(30 + rank))[:256]
+    full.kv_buffer[hp, :, 0] = reference
+    part.kv_buffer.fill_(211)
+    layers = slice(15 * rank, 15 * (rank + 1))
+    part.kv_buffer[hp, layers, 0] = reference[:, layers]
+    hp, dp = hp.to(device), dp.to(device)
+
+    def restore(pool, n):
+        for layer in range(60):
+            pool.load_to_device_per_layer_physical(
+                None, hp[:n], dp[:n], layer, "kernel"
+            )
+
+    for n in (1, 33, 256):
+        for pool in (full, part):
+            # Exercise chunk boundaries and non-contiguous local allocations.
+            pool.pages_per_chunk = 32
+            slab.fill_(77)
+            restore(pool, n)
+            rows = slab.index_select(1, dp[:n]).transpose(0, 1).cpu()
+            assert torch.equal(rows, reference[:n]), (rank, n, type(pool))
+            if n < 256:
+                assert (slab[:, dp[n]] == 77).all()
+            pool.pages_per_chunk = 1024
+        if rank == 0:
+            print(f"SHARD_PASS pages={n} layers=60 bytes_per_page=552960", flush=True)
+        if cpu:
+            continue
+        for pool in (full, part):
+            restore(pool, n)
+            torch.cuda.synchronize()
+            dist.barrier()
+            samples = []
+            for _ in range(9):
+                start = torch.cuda.Event(enable_timing=True)
+                end = torch.cuda.Event(enable_timing=True)
+                start.record()
+                restore(pool, n)
+                end.record()
+                end.synchronize()
+                samples.append(start.elapsed_time(end))
+            times = torch.tensor(samples, device=device)
+            dist.all_reduce(times, op=dist.ReduceOp.MAX)
+            if rank == 0:
+                median = statistics.median(times.tolist())
+                print(
+                    f"RESTORE pages={n} pool={type(pool).__name__} median_ms={median:.3f}",
+                    flush=True,
+                )
+    dist.destroy_process_group(group)
+    dist.destroy_process_group()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--cpu", action="store_true")
+    run(parser.parse_args().cpu)
