@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from contextlib import nullcontext
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, List, Optional
 
 import torch
@@ -53,13 +53,12 @@ from sglang.srt.hardware_backend.npu.dcp_extend_gather import (
     build_dcp_extend_gather_plan,
     dcp_packed_kv_lens,
 )
-from sglang.srt.hardware_backend.npu.device_op import get_npu_device_op
 from sglang.srt.hardware_backend.npu.kv_capability import DSA_KV_QUANT_BLOCK_SIZE
 from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.config import (
     get_sparse_kv_offload_mode,
     get_sparsity_driven_kv_offload_sparse_context_len,
 )
-from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+from sglang.srt.hardware_backend.npu.utils import ASCEND_950_SOC_VERSION, is_npu_arch35
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.dsa.dsa_token_shard import (
     dsa_token_shard_cumulative_key_lens,
@@ -113,6 +112,49 @@ import numpy as np
 
 logger = logging.getLogger(__name__)
 FULL_ATTENTION_WINDOW = 2147483647
+
+
+def _fia_mixed_split_enabled() -> bool:
+    if not envs.SGLANG_NPU_FIA_MIXED_SPLIT.get():
+        return False
+    try:
+        return torch_npu.npu.get_soc_version() == ASCEND_950_SOC_VERSION
+    except (AttributeError, RuntimeError):
+        logger.warning("Cannot identify the NPU, disabling FIA mixed split.")
+        return False
+
+
+def _mixed_fia(prefill_reqs: Optional[int], **kwargs):
+    """Run paged TND FIA on the prefill-first batch. This path does not request LSE."""
+    lengths = kwargs["actual_seq_lengths"]
+    if prefill_reqs is None or not 0 < prefill_reqs < len(lengths):
+        with profile_range("ascend.fia_mixed.single"):
+            return fused_infer_attention_score(**kwargs)
+
+    # Slice packed queries by token, but page tables and KV lengths by request.
+    n = prefill_reqs
+    end = int(lengths[n - 1])
+    query = kwargs.pop("query")
+    tables = kwargs.pop("block_table")
+    kv_lens = kwargs.pop("actual_seq_lengths_kv")
+    with profile_range("ascend.fia_mixed.split"):
+        with profile_range("ascend.fia_mixed.prefill"):
+            kwargs["actual_seq_lengths"] = lengths[:n]
+            prefill, _ = fused_infer_attention_score(
+                query=query[:end],
+                block_table=tables[:n],
+                actual_seq_lengths_kv=kv_lens[:n],
+                **kwargs,
+            )
+        with profile_range("ascend.fia_mixed.decode"):
+            kwargs["actual_seq_lengths"] = [int(x) - end for x in lengths[n:]]
+            decode, _ = fused_infer_attention_score(
+                query=query[end:],
+                block_table=tables[n:],
+                actual_seq_lengths_kv=kv_lens[n:],
+                **kwargs,
+            )
+        return torch.cat((prefill, decode)), None
 
 
 def _is_dflash_verify(spec_info: Optional[SpecInput]) -> bool:
@@ -180,10 +222,6 @@ class ForwardMetadata:
     seqused_q: Optional[torch.Tensor] = None  # Valid query counts; padding is 0.
     flash_mla_metadata: Optional[torch.Tensor] = None
     dcp_mtp_attn_mask: Optional[torch.Tensor] = None
-
-    # Boundary of the prefill-first portion in an NPU mixed chunk batch.
-    mixed_num_prefill_reqs: Optional[int] = None
-    mixed_num_prefill_tokens: Optional[int] = None
 
     # Per-request Q length for uniform batches; None for variable-length prefill.
     uniform_query_len: Optional[int] = None
@@ -543,25 +581,14 @@ class AscendAttnBackend(AttentionBackend):
         else:
             self.sparse_kv_manager = None
         self.use_fia = get_bool_env_var("ASCEND_USE_FIA", "False")
-        fia_mixed_split_requested = envs.SGLANG_NPU_FIA_MIXED_SPLIT.get()
-        device_op = get_npu_device_op()
         self.enable_fia_mixed_split = (
-            self.use_fia
-            and fia_mixed_split_requested
-            and not self.use_mla
-            and device_op.fia_splits_mixed_batch
+            self.use_fia and not self.use_mla and _fia_mixed_split_enabled()
         )
         if speculative_step_id == 0:
             logger.info(
-                "Ascend FIA mixed split is %s (ASCEND_USE_FIA=%s, "
-                "SGLANG_NPU_FIA_MIXED_SPLIT=%s, use_mla=%s, device=%s)",
+                "Ascend FIA mixed split is %s",
                 "enabled" if self.enable_fia_mixed_split else "disabled",
-                self.use_fia,
-                fia_mixed_split_requested,
-                self.use_mla,
-                device_op.target,
             )
-
         self.use_fias_v2_bsnd = (
             get_bool_env_var("SGLANG_NPU_USE_FIAS_V2_BSND", "False")
             and model_runner.spec_algorithm.is_dspark()
@@ -714,40 +741,6 @@ class AscendAttnBackend(AttentionBackend):
         d = layer.qk_head_dim
         v = layer.v_head_dim
         return (d == v and d in (128, 192, 256)) or (d == 192 and v == 128)
-
-    def _set_fia_mixed_split_metadata(self, forward_batch: ForwardBatch) -> None:
-        if forward_batch.forward_mode != ForwardMode.MIXED:
-            return
-
-        num_prefill_reqs = forward_batch.mixed_num_prefill_reqs
-        num_prefill_tokens = forward_batch.mixed_num_prefill_tokens
-        if num_prefill_reqs is None and num_prefill_tokens is None:
-            return
-        if num_prefill_reqs is None or num_prefill_tokens is None:
-            raise RuntimeError(
-                "Incomplete FIA mixed-split boundary metadata: both request and "
-                "token counts are required."
-            )
-
-        total_reqs = forward_batch.batch_size
-        total_tokens = forward_batch.extend_num_tokens
-        q_cumulative = self.forward_metadata.seq_lens_list_cumsum
-        if (
-            total_tokens is None
-            or q_cumulative is None
-            or not 0 < num_prefill_reqs < total_reqs
-            or not 0 < num_prefill_tokens < total_tokens
-            or int(q_cumulative[num_prefill_reqs - 1]) != num_prefill_tokens
-        ):
-            raise RuntimeError(
-                "Invalid FIA mixed-split boundary: "
-                f"prefill_reqs={num_prefill_reqs}, "
-                f"prefill_tokens={num_prefill_tokens}, total_reqs={total_reqs}, "
-                f"total_tokens={total_tokens}, q_cumulative={q_cumulative}."
-            )
-
-        self.forward_metadata.mixed_num_prefill_reqs = num_prefill_reqs
-        self.forward_metadata.mixed_num_prefill_tokens = num_prefill_tokens
 
     def uses_dcp_partial_attention(self, forward_batch: ForwardBatch) -> bool:
         """Whether this worker returns partial MLA attention for a DCP merge."""
@@ -949,7 +942,6 @@ class AscendAttnBackend(AttentionBackend):
             and not dense_mla_dcp_partial
             and not self.use_quant_flash_attn
         ):
-            seq_lens_max = forward_batch.seq_lens.max()
             if forward_batch.forward_mode.is_target_verify():
                 if (
                     forward_batch.spec_algorithm is not None
@@ -968,21 +960,26 @@ class AscendAttnBackend(AttentionBackend):
                     seq_lens_max = (
                         forward_batch.seq_lens_cpu.max().item() + spec_tokens_per_req
                     )
-            elif (
-                forward_batch.forward_mode.is_decode_or_idle()
-                and forward_batch.spec_info is not None
-            ):
-                seq_lens_max = forward_batch.seq_lens.max()
-                seq_lens_max += self.speculative_step_id + 1
+            elif forward_batch.forward_mode == ForwardMode.EXTEND:
+                # Prefill publishes the sequence lengths on both devices.
+                # A device scalar used as a slice bound would synchronize.
+                seq_lens_max = forward_batch.seq_lens_cpu.max().item()
             else:
                 seq_lens_max = forward_batch.seq_lens.max()
+                if (
+                    forward_batch.forward_mode.is_decode_or_idle()
+                    and forward_batch.spec_info is not None
+                ):
+                    seq_lens_max += self.speculative_step_id + 1
             self.forward_metadata.block_tables = (
                 self.req_to_token_pool.req_to_token[
                     forward_batch.req_pool_indices, :seq_lens_max
                 ][:, :: self.page_size]
                 // self.page_size
             )
-            if self.is_hybrid_swa:
+            # Encoder replay keeps SWA in the request window, so the paged
+            # full-to-SWA mapping does not exist.
+            if self.is_hybrid_swa and self.full_to_swa_index_mapping is not None:
                 self.forward_metadata.block_tables_swa = (
                     (
                         self.full_to_swa_index_mapping[
@@ -1038,8 +1035,11 @@ class AscendAttnBackend(AttentionBackend):
             )
         if forward_batch.extend_seq_lens is not None:
             self.forward_metadata.extend_seq_lens = forward_batch.extend_seq_lens
+            extend_seq_lens_cpu = forward_batch.extend_seq_lens_cpu
             self.forward_metadata.extend_seq_lens_cpu_int = (
-                forward_batch.extend_seq_lens.cpu().int()
+                torch.tensor(extend_seq_lens_cpu, dtype=torch.int32, device="cpu")
+                if extend_seq_lens_cpu is not None
+                else forward_batch.extend_seq_lens.cpu().int()
             )
         if not dense_mla_dcp_partial:
             if forward_batch.seq_lens is not None:
@@ -1058,8 +1058,6 @@ class AscendAttnBackend(AttentionBackend):
         ):
             seq_lens_list_cumsum = np.cumsum(forward_batch.extend_seq_lens_cpu)
             self.forward_metadata.seq_lens_list_cumsum = seq_lens_list_cumsum
-        if self.enable_fia_mixed_split:
-            self._set_fia_mixed_split_metadata(forward_batch)
 
         if forward_batch.forward_mode.is_target_verify():
             spec_algorithm = forward_batch.spec_algorithm
@@ -1604,7 +1602,7 @@ class AscendAttnBackend(AttentionBackend):
             max_len = attention_kv_lens_cpu.max().item()
             max_seq_pages = (max_len + self.page_size - 1) // self.page_size
 
-            if self.is_hybrid_swa:
+            if self.is_hybrid_swa and self.full_to_swa_index_mapping is not None:
                 full_page_locs = self.req_to_token[
                     req_pool_indices[:bs],
                     0 : max_len : self.page_size,
@@ -3104,16 +3102,41 @@ class AscendAttnBackend(AttentionBackend):
                             data[: forward_batch.global_num_token_non_padded_cpu]
                             for data in [q, k, v]
                         ]
-                    attn_output = self._forward_fia_tnd(
-                        q,
-                        k_cache.view(
+                    fia = fused_infer_attention_score
+                    if forward_batch.forward_mode.is_mixed():
+                        split = (
+                            self.enable_fia_mixed_split
+                            and layer.attn_type == AttentionType.DECODER
+                            and not layer.is_cross_attention
+                            and (
+                                layer.sliding_window_size is None
+                                or layer.sliding_window_size < 0
+                            )
+                            and layer.tp_k_head_num > 0
+                            and layer.tp_q_head_num % layer.tp_k_head_num == 0
+                        )
+                        fia = partial(
+                            _mixed_fia,
+                            forward_batch.mixed_prefill_reqs if split else None,
+                        )
+                    attn_output, _ = fia(
+                        query=q,
+                        key=k_cache.view(
                             -1, self.page_size, layer.tp_k_head_num * layer.qk_head_dim
                         ),
-                        v_cache.view(
+                        value=v_cache.view(
                             -1, self.page_size, layer.tp_v_head_num * layer.v_head_dim
                         ),
-                        layer,
-                        forward_batch.forward_mode,
+                        block_table=self.forward_metadata.block_tables,
+                        block_size=self.page_size,
+                        atten_mask=self.fia_mask,
+                        input_layout="TND",
+                        actual_seq_lengths=self.forward_metadata.seq_lens_list_cumsum,
+                        actual_seq_lengths_kv=self.forward_metadata.seq_lens_cpu_int,
+                        num_key_value_heads=layer.tp_k_head_num,
+                        num_heads=layer.tp_q_head_num,
+                        scale=layer.scaling,
+                        sparse_mode=3,
                     )
                     attn_output = attn_output.view(
                         -1, layer.tp_q_head_num * layer.v_head_dim
@@ -5147,130 +5170,6 @@ class AscendAttnBackend(AttentionBackend):
                     out=attn_output,
                 )
             return attn_output.view(num_tokens, layer.tp_q_head_num * self.kv_lora_rank)
-
-    def _should_split_fia_mixed(
-        self,
-        layer: RadixAttention,
-        topk_indices: Optional[torch.Tensor],
-    ) -> bool:
-        metadata = self.forward_metadata
-        return (
-            self.enable_fia_mixed_split
-            and self.use_fia
-            and not self.use_mla
-            and topk_indices is None
-            and layer.attn_type == AttentionType.DECODER
-            and not layer.is_cross_attention
-            and (layer.sliding_window_size is None or layer.sliding_window_size <= -1)
-            and layer.tp_k_head_num > 0
-            and layer.tp_q_head_num % layer.tp_k_head_num == 0
-            and metadata.mixed_num_prefill_reqs is not None
-            and metadata.mixed_num_prefill_tokens is not None
-        )
-
-    def _forward_fia_tnd(self, query, key, value, layer, forward_mode):
-        mixed = forward_mode.is_mixed()
-        if mixed and self._should_split_fia_mixed(layer, None):
-            with profile_range("ascend.fia_mixed.split"):
-                return self._forward_fia_mixed_split(
-                    query, key, value, layer, self.page_size
-                )
-
-        with profile_range("ascend.fia_mixed.single") if mixed else nullcontext():
-            return self._run_fia_tnd(
-                query,
-                key,
-                value,
-                layer=layer,
-                block_size=self.page_size,
-                block_table=self.forward_metadata.block_tables,
-                actual_seq_lengths=self.forward_metadata.seq_lens_list_cumsum,
-                actual_seq_lengths_kv=self.forward_metadata.seq_lens_cpu_int,
-            )
-
-    def _run_fia_tnd(
-        self,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        *,
-        layer: RadixAttention,
-        block_size: int,
-        block_table: torch.Tensor,
-        actual_seq_lengths,
-        actual_seq_lengths_kv: torch.Tensor,
-    ) -> torch.Tensor:
-        attn_output, _ = fused_infer_attention_score(
-            query,
-            key,
-            value,
-            num_heads=layer.tp_q_head_num,
-            num_key_value_heads=layer.tp_k_head_num,
-            input_layout="TND",
-            block_size=block_size,
-            block_table=block_table,
-            atten_mask=self.fia_mask,
-            sparse_mode=3,
-            actual_seq_lengths=actual_seq_lengths,
-            actual_seq_lengths_kv=actual_seq_lengths_kv,
-            scale=layer.scaling,
-        )
-        return attn_output
-
-    def _forward_fia_mixed_split(
-        self,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        layer: RadixAttention,
-        block_size: int,
-    ) -> torch.Tensor:
-        metadata = self.forward_metadata
-        num_prefill_reqs = metadata.mixed_num_prefill_reqs
-        num_prefill_tokens = metadata.mixed_num_prefill_tokens
-        assert num_prefill_reqs is not None
-        assert num_prefill_tokens is not None
-        num_tokens = query.shape[0]
-
-        output = query.new_empty((num_tokens, layer.tp_q_head_num, layer.v_head_dim))
-
-        with profile_range("ascend.fia_mixed.prefill"):
-            prefill_output = self._run_fia_tnd(
-                query[:num_prefill_tokens],
-                key,
-                value,
-                layer=layer,
-                block_size=block_size,
-                block_table=metadata.block_tables[:num_prefill_reqs],
-                actual_seq_lengths=metadata.seq_lens_list_cumsum[:num_prefill_reqs],
-                actual_seq_lengths_kv=metadata.seq_lens_cpu_int[:num_prefill_reqs],
-            )
-        output[:num_prefill_tokens].copy_(
-            prefill_output.view(
-                num_prefill_tokens, layer.tp_q_head_num, layer.v_head_dim
-            )
-        )
-
-        decode_seq_lens = [
-            int(length) - num_prefill_tokens
-            for length in metadata.seq_lens_list_cumsum[num_prefill_reqs:]
-        ]
-        num_decode_tokens = num_tokens - num_prefill_tokens
-        with profile_range("ascend.fia_mixed.decode"):
-            decode_output = self._run_fia_tnd(
-                query[num_prefill_tokens:],
-                key,
-                value,
-                layer=layer,
-                block_size=block_size,
-                block_table=metadata.block_tables[num_prefill_reqs:],
-                actual_seq_lengths=decode_seq_lens,
-                actual_seq_lengths_kv=metadata.seq_lens_cpu_int[num_prefill_reqs:],
-            )
-        output[num_prefill_tokens:].copy_(
-            decode_output.view(num_decode_tokens, layer.tp_q_head_num, layer.v_head_dim)
-        )
-        return output
 
     def forward_mixed(
         self,

@@ -2,13 +2,11 @@
 Unit tests for the Ascend attention backends.
 """
 
-import os
 import sys
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-import numpy as np
 import torch
 
 from sglang.test.ascend.test_ascend_utils import maybe_stub_npu
@@ -27,24 +25,16 @@ from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
     AscendAttnMaskBuilder,
     ForwardMetadata,
     _expand_dsa_sparse_indices,
+    _fia_mixed_split_enabled,
+    _mixed_fia,
     _reshape_kv_for_fia_nz,
 )
 from sglang.srt.hardware_backend.npu.dcp_extend_gather import (
     NPUDecodeContextParallelMetadata,
 )
-from sglang.srt.hardware_backend.npu.device_op import (
-    Ascend950DeviceOperator,
-    NPUDeviceOperator,
-    get_npu_device_op,
-)
-from sglang.srt.layers.attention import hybrid_linear_attn_backend
-from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
-    HybridLinearAttnBackend,
-)
 from sglang.srt.layers.cp import base as cp_base
 from sglang.srt.layers.cp.interleave import InterleaveCPStrategy
 from sglang.srt.layers.cp.padding import pad_logical_token_to_physical
-from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.model_executor import forward_context as fc
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_parallel
@@ -56,6 +46,49 @@ with (
     from sglang.srt.hardware_backend.npu.modules import (
         deepseek_v2_attention_mla_npu as mla_npu,
     )
+
+
+class TestMixedFia(CustomTestCase):
+    def test_opt_in(self):
+        flag = envs.SGLANG_NPU_FIA_MIXED_SPLIT
+        with (
+            patch.object(
+                sys.modules["torch_npu"].npu, "get_soc_version", return_value=260
+            ) as soc,
+            flag.override("0"),
+        ):
+            self.assertFalse(_fia_mixed_split_enabled())
+            flag.clear()
+            self.assertFalse(_fia_mixed_split_enabled())
+            flag.set("1")
+            self.assertTrue(_fia_mixed_split_enabled())
+            soc.return_value = 220
+            self.assertFalse(_fia_mixed_split_enabled())
+
+    def test_prefill_boundary(self):
+        # The last prefill chunk and both decode rows each contain one token.
+        query = torch.arange(5)
+        tables = torch.arange(4)
+        with patch(
+            f"{AscendAttnBackend.__module__}.fused_infer_attention_score",
+            side_effect=lambda **kw: (kw["query"], None),
+        ) as fia:
+            inputs = dict(
+                query=query,
+                block_table=tables,
+                actual_seq_lengths=[2, 3, 4, 5],
+                actual_seq_lengths_kv=[8, 12, 7, 9],
+            )
+            _mixed_fia(None, **inputs)
+            fia.assert_called_once_with(**inputs)
+            fia.reset_mock()
+            output, _ = _mixed_fia(2, **inputs)
+        prefill, decode = [call.kwargs for call in fia.call_args_list]
+        self.assertEqual(prefill["actual_seq_lengths"], [2, 3])
+        self.assertEqual(decode["actual_seq_lengths"], [1, 2])
+        self.assertEqual(decode["actual_seq_lengths_kv"], [7, 9])
+        self.assertTrue(torch.equal(decode["block_table"], tables[2:]))
+        self.assertTrue(torch.equal(output, query))
 
 
 class TestSparseKVGraphCapacity(CustomTestCase):
@@ -149,440 +182,6 @@ class TestReshapeKvForFiaNz(CustomTestCase):
         self.assertTrue(
             torch.equal(result.flatten().view(torch.uint8), tensor.view(torch.uint8))
         )
-
-
-class TestNPUDeviceOperator(unittest.TestCase):
-    """Resolution of the runtime generation contracts (RFC #35709).
-
-    A SoC the table does not name, and a SoC query that fails outright, must
-    both land on the baseline contracts -- the single-call FIA path that every
-    generation supports -- rather than on the 950 ones.
-    """
-
-    def setUp(self):
-        get_npu_device_op.cache_clear()
-        # The module-level torch_npu stub is installed with setdefault, so on a
-        # host that really has torch_npu this is the genuine module and its
-        # get_soc_version is a plain function. Patch it either way.
-        patcher = patch.object(sys.modules["torch_npu"].npu, "get_soc_version")
-        self.get_soc_version = patcher.start()
-        self.addCleanup(patcher.stop)
-        self.addCleanup(get_npu_device_op.cache_clear)
-
-    def test_ascend950_selects_the_950_contracts(self):
-        self.get_soc_version.return_value = 260
-        device_op = get_npu_device_op()
-        self.assertIsInstance(device_op, Ascend950DeviceOperator)
-        self.assertTrue(device_op.fia_splits_mixed_batch)
-
-    def test_non_ascend950_keeps_the_baseline_contracts(self):
-        self.get_soc_version.return_value = 220
-        device_op = get_npu_device_op()
-        self.assertIs(type(device_op), NPUDeviceOperator)
-        self.assertFalse(device_op.fia_splits_mixed_batch)
-
-    def test_query_failure_keeps_the_baseline_contracts(self):
-        self.get_soc_version.side_effect = RuntimeError("SoC query failed")
-        self.assertIs(type(get_npu_device_op()), NPUDeviceOperator)
-
-
-def _make_mixed_backend():
-    """Construct a dense backend on CPU with NPU allocations stubbed."""
-    module = AscendAttnBackend.__module__
-    runner = MagicMock(
-        device="cpu", page_size=8, is_draft_worker=False, is_hybrid_swa=False
-    )
-    runner.model_config.hf_config = SimpleNamespace(architectures=["Qwen3ForCausalLM"])
-    runner.kv_cache_configurator.modelslim_cache_layout = None
-    runner.spec_algorithm.is_dspark.return_value = False
-    parallel = SimpleNamespace(
-        attn_tp_size=1, attn_cp_size=1, attn_dcp_size=1, attn_dcp_rank=0
-    )
-    with (
-        patch(f"{module}.torch.tensor", return_value=torch.ones(1)),
-        patch(f"{module}.AscendAttnMaskBuilder"),
-        patch(f"{module}.get_parallel", return_value=parallel),
-        patch(f"{module}.get_flags"),
-        patch(f"{module}.get_spec"),
-        patch(f"{module}.get_sparse_kv_offload_mode", return_value=None),
-        patch(f"{module}.get_npu_device_op", return_value=Ascend950DeviceOperator()),
-        patch(f"{module}.DllmConfig.from_server_args", return_value=None),
-    ):
-        return AscendAttnBackend(runner)
-
-
-class TestFiaMixedSplitMetadata(unittest.TestCase):
-    def setUp(self):
-        self.backend = _make_mixed_backend()
-        self.backend.forward_metadata = ForwardMetadata(
-            seq_lens_list_cumsum=np.array([2, 3, 4], dtype=np.int64)
-        )
-
-    @staticmethod
-    def _forward_batch(**overrides):
-        values = {
-            "forward_mode": ForwardMode.MIXED,
-            "mixed_num_prefill_reqs": 2,
-            "mixed_num_prefill_tokens": 3,
-            "batch_size": 3,
-            "extend_num_tokens": 4,
-        }
-        values.update(overrides)
-        return SimpleNamespace(**values)
-
-    def test_sets_prefill_first_boundary_with_one_token_last_chunk(self):
-        self.backend._set_fia_mixed_split_metadata(self._forward_batch())
-        self.assertEqual(self.backend.forward_metadata.mixed_num_prefill_reqs, 2)
-        self.assertEqual(self.backend.forward_metadata.mixed_num_prefill_tokens, 3)
-
-    def test_missing_boundary_keeps_single_call_metadata(self):
-        self.backend._set_fia_mixed_split_metadata(
-            self._forward_batch(
-                mixed_num_prefill_reqs=None,
-                mixed_num_prefill_tokens=None,
-            )
-        )
-        self.assertIsNone(self.backend.forward_metadata.mixed_num_prefill_reqs)
-        self.assertIsNone(self.backend.forward_metadata.mixed_num_prefill_tokens)
-
-    def test_partial_boundary_raises(self):
-        with self.assertRaisesRegex(RuntimeError, "Incomplete"):
-            self.backend._set_fia_mixed_split_metadata(
-                self._forward_batch(mixed_num_prefill_tokens=None)
-            )
-
-    def test_inconsistent_q_boundary_raises(self):
-        with self.assertRaisesRegex(RuntimeError, "Invalid"):
-            self.backend._set_fia_mixed_split_metadata(
-                self._forward_batch(mixed_num_prefill_tokens=2)
-            )
-
-
-def _make_mixed_layer(**overrides):
-    values = {
-        "attn_type": AttentionType.DECODER,
-        "is_cross_attention": False,
-        "sliding_window_size": -1,
-        "tp_q_head_num": 4,
-        "tp_k_head_num": 2,
-        "tp_v_head_num": 2,
-        "qk_head_dim": 2,
-        "v_head_dim": 2,
-        "scaling": 0.5,
-        "layer_id": 0,
-    }
-    values.update(overrides)
-    return SimpleNamespace(**values)
-
-
-class TestFiaMixedSplitOptIn(unittest.TestCase):
-    @patch.dict(os.environ, ASCEND_USE_FIA="1")
-    def test_mixed_dispatch_requires_explicit_opt_in(self):
-        flag = envs.SGLANG_NPU_FIA_MIXED_SPLIT
-        layer = _make_mixed_layer(tp_q_head_num=1, tp_k_head_num=1, tp_v_head_num=1)
-        for value, enabled in ((None, False), ("0", False), ("1", True)):
-            with self.subTest(value=value), flag.override(value):
-                if value is None:
-                    flag.clear()
-                backend = _make_mixed_backend()
-                self.assertEqual(backend.enable_fia_mixed_split, enabled)
-                backend.forward_metadata = ForwardMetadata(
-                    mixed_num_prefill_reqs=1, mixed_num_prefill_tokens=2
-                )
-                with (
-                    patch.object(backend, "_run_fia_tnd") as single,
-                    patch.object(backend, "_forward_fia_mixed_split") as split,
-                ):
-                    backend._forward_fia_tnd(None, None, None, layer, ForwardMode.MIXED)
-                self.assertEqual(single.call_count, int(not enabled))
-                self.assertEqual(split.call_count, int(enabled))
-
-
-class TestFiaMixedSplitGate(unittest.TestCase):
-    def setUp(self):
-        self.backend = _make_mixed_backend()
-        self.backend.enable_fia_mixed_split = True
-        self.backend.use_fia = True
-        self.backend.use_mla = False
-        self.backend.is_hybrid_swa = False
-        self.backend.forward_metadata = ForwardMetadata(
-            mixed_num_prefill_reqs=2,
-            mixed_num_prefill_tokens=3,
-        )
-
-    def test_causal_gqa_mixed_batch_is_enabled(self):
-        self.assertTrue(self.backend._should_split_fia_mixed(_make_mixed_layer(), None))
-
-    def test_causal_mha_mixed_batch_is_enabled(self):
-        self.assertTrue(
-            self.backend._should_split_fia_mixed(
-                _make_mixed_layer(tp_k_head_num=4), None
-            )
-        )
-
-    def test_unsupported_paths_stay_single_call(self):
-        cases = [
-            ("feature disabled", {"enable_fia_mixed_split": False}, {}, None),
-            ("FIA disabled", {"use_fia": False}, {}, None),
-            ("MLA", {"use_mla": True}, {}, None),
-            ("cross attention", {}, {"is_cross_attention": True}, None),
-            (
-                "bidirectional",
-                {},
-                {"attn_type": AttentionType.DECODER_BIDIRECTIONAL},
-                None,
-            ),
-            ("non GQA heads", {}, {"tp_q_head_num": 3}, None),
-            ("DSA topk", {}, {}, torch.tensor([0])),
-        ]
-        for name, backend_values, layer_values, topk_indices in cases:
-            with self.subTest(name=name):
-                backend = _make_mixed_backend()
-                backend.enable_fia_mixed_split = backend_values.get(
-                    "enable_fia_mixed_split", True
-                )
-                backend.use_fia = backend_values.get("use_fia", True)
-                backend.use_mla = backend_values.get("use_mla", False)
-                backend.is_hybrid_swa = False
-                backend.forward_metadata = self.backend.forward_metadata
-                self.assertFalse(
-                    backend._should_split_fia_mixed(
-                        _make_mixed_layer(**layer_values), topk_indices
-                    )
-                )
-
-    def test_swa_and_missing_boundary_stay_single_call(self):
-        self.assertFalse(
-            self.backend._should_split_fia_mixed(
-                _make_mixed_layer(sliding_window_size=128), None
-            )
-        )
-        self.backend.forward_metadata = ForwardMetadata()
-        self.assertFalse(
-            self.backend._should_split_fia_mixed(_make_mixed_layer(), None)
-        )
-
-
-class TestFiaMixedSplitForward(unittest.TestCase):
-    def setUp(self):
-        self.backend = _make_mixed_backend()
-        self.backend.fia_mask = torch.zeros((8, 8), dtype=torch.int8)
-        self.backend.is_dllm_model = False
-        self.backend.is_hybrid_swa = False
-        self.backend.use_quant_flash_attn = False
-        self.backend.runner_ids = None
-        self.backend.forward_metadata = ForwardMetadata(
-            block_tables=torch.tensor([[10], [20], [30], [40]]),
-            seq_lens_list_cumsum=np.array([2, 3, 4, 5], dtype=np.int64),
-            seq_lens_cpu_int=torch.tensor([11, 12, 13, 14], dtype=torch.int32),
-            mixed_num_prefill_reqs=2,
-            mixed_num_prefill_tokens=3,
-        )
-        self.layer = _make_mixed_layer()
-
-    def test_split_slices_and_rebases_prefill_first_metadata(self):
-        query = torch.arange(5 * 4 * 2, dtype=torch.float32).view(5, 4, 2)
-        key = torch.zeros((4, 8, 4))
-        value = torch.ones((4, 8, 4))
-        prefill_output = torch.full((3, 4, 2), 11.0)
-        decode_output = torch.full((2, 4, 2), 22.0)
-        self.backend._run_fia_tnd = MagicMock(
-            side_effect=[prefill_output, decode_output]
-        )
-
-        output = self.backend._forward_fia_mixed_split(
-            query, key, value, self.layer, block_size=8
-        )
-
-        self.assertTrue(torch.equal(output[:3], prefill_output))
-        self.assertTrue(torch.equal(output[3:], decode_output))
-        self.assertEqual(self.backend._run_fia_tnd.call_count, 2)
-
-        prefill_call, decode_call = self.backend._run_fia_tnd.call_args_list
-        self.assertTrue(torch.equal(prefill_call.args[0], query[:3]))
-        self.assertTrue(
-            torch.equal(
-                prefill_call.kwargs["block_table"],
-                self.backend.forward_metadata.block_tables[:2],
-            )
-        )
-        np.testing.assert_array_equal(
-            prefill_call.kwargs["actual_seq_lengths"], np.array([2, 3])
-        )
-        self.assertTrue(
-            torch.equal(
-                prefill_call.kwargs["actual_seq_lengths_kv"],
-                torch.tensor([11, 12], dtype=torch.int32),
-            )
-        )
-
-        self.assertTrue(torch.equal(decode_call.args[0], query[3:]))
-        self.assertTrue(
-            torch.equal(
-                decode_call.kwargs["block_table"],
-                self.backend.forward_metadata.block_tables[2:],
-            )
-        )
-        self.assertEqual(decode_call.kwargs["actual_seq_lengths"], [1, 2])
-        self.assertTrue(
-            torch.equal(
-                decode_call.kwargs["actual_seq_lengths_kv"],
-                torch.tensor([13, 14], dtype=torch.int32),
-            )
-        )
-
-    def test_mixed_tnd_splits_only_unpadded_rows(self):
-        self.backend.use_fia = True
-        self.backend.enable_fia_mixed_split = True
-        layer = _make_mixed_layer(qk_head_dim=128, v_head_dim=128)
-        pool = self.backend.token_to_kv_pool
-        pool.get_key_buffer.return_value = torch.zeros(4, 8, 256)
-        pool.get_value_buffer.return_value = torch.zeros(4, 8, 256)
-        batch = SimpleNamespace(
-            forward_mode=ForwardMode.MIXED,
-            attn_cp_metadata=None,
-            global_num_token_non_padded_cpu=5,
-        )
-        query = torch.ones(8, 512)
-        with patch(
-            f"{AscendAttnBackend.__module__}.fused_infer_attention_score",
-            side_effect=lambda q, k, v, **kwargs: (q, None),
-        ) as fia:
-            output = self.backend.forward_mixed(
-                query,
-                torch.ones(8, 256),
-                torch.ones(8, 256),
-                layer,
-                batch,
-                save_kv_cache=False,
-            )
-        self.assertEqual([call.args[0].shape[0] for call in fia.call_args_list], [3, 2])
-        self.assertTrue(torch.equal(output[:5], query[:5]))
-        self.assertEqual(output[5:].count_nonzero().item(), 0)
-
-    def test_forward_writes_kv_once_and_preserves_output_order(self):
-        self.backend.use_mla = False
-        self.backend.use_fia = True
-        self.backend._can_use_tnd = MagicMock(return_value=True)
-        self.backend.token_to_kv_pool = MagicMock()
-        self.backend.token_to_kv_pool.get_key_buffer.return_value = torch.zeros(
-            (4, 8, 1, 4)
-        )
-        self.backend.token_to_kv_pool.get_value_buffer.return_value = torch.zeros(
-            (4, 8, 1, 4)
-        )
-        self.backend._should_split_fia_mixed = MagicMock(return_value=True)
-        split_output = torch.arange(5 * 4 * 2, dtype=torch.float32).view(5, 4, 2)
-        self.backend._forward_fia_mixed_split = MagicMock(return_value=split_output)
-        forward_batch = SimpleNamespace(
-            forward_mode=ForwardMode.MIXED,
-            attn_cp_metadata=None,
-            global_num_token_non_padded_cpu=5,
-            out_cache_loc=torch.arange(5, dtype=torch.int64),
-        )
-        q = torch.zeros((5, 8))
-        k = torch.zeros((5, 4))
-        v = torch.zeros((5, 4))
-
-        output = self.backend.forward_mixed(q, k, v, self.layer, forward_batch)
-
-        self.backend.token_to_kv_pool.set_kv_buffer.assert_called_once()
-        self.backend._forward_fia_mixed_split.assert_called_once()
-        self.assertTrue(torch.equal(output, split_output.view(5, 8)))
-
-    def test_single_call_fallback_keeps_full_metadata(self):
-        self.backend.use_mla = False
-        self.backend.use_fia = True
-        self.backend._can_use_tnd = MagicMock(return_value=True)
-        self.backend.token_to_kv_pool = MagicMock()
-        self.backend.token_to_kv_pool.get_key_buffer.return_value = torch.zeros(
-            (4, 8, 1, 4)
-        )
-        self.backend.token_to_kv_pool.get_value_buffer.return_value = torch.zeros(
-            (4, 8, 1, 4)
-        )
-        self.backend._should_split_fia_mixed = MagicMock(return_value=False)
-        single_output = torch.ones((5, 4, 2))
-        self.backend._run_fia_tnd = MagicMock(return_value=single_output)
-        forward_batch = SimpleNamespace(
-            forward_mode=ForwardMode.MIXED,
-            attn_cp_metadata=None,
-            global_num_token_non_padded_cpu=5,
-            out_cache_loc=torch.arange(5, dtype=torch.int64),
-        )
-
-        output = self.backend.forward_mixed(
-            torch.zeros((5, 8)),
-            torch.zeros((5, 4)),
-            torch.zeros((5, 4)),
-            self.layer,
-            forward_batch,
-            save_kv_cache=False,
-        )
-
-        self.backend._run_fia_tnd.assert_called_once()
-        call = self.backend._run_fia_tnd.call_args
-        self.assertTrue(torch.equal(call.args[0], torch.zeros((5, 4, 2))))
-        self.assertIs(
-            call.kwargs["block_table"], self.backend.forward_metadata.block_tables
-        )
-        np.testing.assert_array_equal(
-            call.kwargs["actual_seq_lengths"], np.array([2, 3, 4, 5])
-        )
-        self.assertTrue(torch.equal(output, single_output.view(5, 8)))
-
-
-class TestHybridFiaMixedDispatch(unittest.TestCase):
-    def setUp(self):
-        with patch.object(
-            hybrid_linear_attn_backend, "check_cuda_graph_backend", return_value=False
-        ):
-            self.backend = HybridLinearAttnBackend(MagicMock(), MagicMock(), [0])
-        self.batch = SimpleNamespace(
-            forward_mode=ForwardMode.MIXED,
-            logical_forward_mode=ForwardMode.MIXED,
-            _original_forward_mode=None,
-        )
-        self.q = torch.zeros(3, 8)
-
-    def _forward(self, layer_id, *, npu=True):
-        with patch.object(hybrid_linear_attn_backend, "is_npu", return_value=npu):
-            return self.backend.forward(
-                q=self.q,
-                layer=SimpleNamespace(layer_id=layer_id),
-                forward_batch=self.batch,
-            )
-
-    def test_full_attention_keeps_mixed_dispatch(self):
-        output = self._forward(0)
-        child = self.backend.full_attn_backend
-        child.forward_mixed.assert_called_once()
-        child.forward_extend.assert_not_called()
-        self.assertIs(output, child.forward_mixed.return_value)
-
-    def test_linear_attention_keeps_extend_dispatch(self):
-        output = self._forward(1)
-        child = self.backend.linear_attn_backend
-        child.forward_extend.assert_called_once()
-        child.forward_mixed.assert_not_called()
-        self.assertIs(output, child.forward_extend.return_value)
-
-    def test_linear_logical_decode_takes_precedence(self):
-        # DP padding can change the physical mode; preserve upstream's logical
-        # decode dispatch so execution still matches the linear metadata.
-        self.batch.logical_forward_mode = ForwardMode.DECODE
-        output = self._forward(1)
-        child = self.backend.linear_attn_backend
-        child.forward_decode.assert_called_once()
-        child.forward_extend.assert_not_called()
-        self.assertIs(output, child.forward_decode.return_value)
-
-    def test_non_npu_mixed_batch_keeps_extend_dispatch(self):
-        output = self._forward(0, npu=False)
-        child = self.backend.full_attn_backend
-        child.forward_extend.assert_called_once()
-        child.forward_mixed.assert_not_called()
-        self.assertIs(output, child.forward_extend.return_value)
 
 
 class TestGenerateMaskFlag(CustomTestCase):
@@ -1033,6 +632,60 @@ class TestGenerateAlibiBias(CustomTestCase):
             device=torch.device("cpu"),
         )
         self.assertEqual(result.dtype, torch.bfloat16)
+
+
+class TestPrefillMetadata(CustomTestCase):
+    def test_prefill_metadata_uses_host_lengths(self):
+        from sglang.srt.hardware_backend.npu.attention import ascend_backend as mod
+
+        runner = MagicMock(device="cpu", is_draft_worker=True, page_size=64)
+        runner.model_config.attention_arch = mod.AttentionArch.MHA
+        runner.model_config.hf_config = SimpleNamespace(
+            architectures=["LlamaForCausalLM"]
+        )
+        runner.kv_cache_configurator.modelslim_cache_layout = None
+        runner.req_to_token_pool.req_to_token = torch.arange(384).reshape(2, 192)
+        runner.is_hybrid_swa = runner.use_mla_backend = False
+        runner.spec_algorithm.is_dspark.return_value = False
+        parallel = SimpleNamespace(attn_tp_size=1, attn_cp_size=1)
+        # Keep the constructor's NPU-only speculative offset on CPU.
+        offset = torch.tensor(1)
+        with (
+            patch.object(mod.torch, "tensor", return_value=offset),
+            patch.object(mod, "AscendAttnMaskBuilder"),
+            patch.object(mod, "get_parallel", return_value=parallel),
+            patch.object(mod, "get_flags"),
+            patch.object(mod, "get_spec"),
+            patch.object(mod, "get_sparse_kv_offload_mode", return_value=None),
+            patch.object(mod.DllmConfig, "from_server_args", return_value=None),
+        ):
+            backend = AscendAttnBackend(runner)
+
+        lengths = torch.tensor([128, 129], dtype=torch.int32)
+        device_lengths = MagicMock(wraps=lengths.clone())
+        device_lengths.max.side_effect = AssertionError("device scalar read")
+        device_extend_lengths = MagicMock()
+        device_extend_lengths.cpu.side_effect = AssertionError("device copy to host")
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            spec_info=None,
+            seq_lens=device_lengths,
+            seq_lens_cpu=lengths,
+            extend_seq_lens=device_extend_lengths,
+            extend_seq_lens_cpu=[128, 1],  # The second request has 128 cached tokens.
+            req_pool_indices=torch.tensor([1, 0]),
+        )
+
+        backend.init_forward_metadata(batch)
+
+        metadata = backend.forward_metadata
+        torch.testing.assert_close(
+            metadata.block_tables, torch.tensor([[3, 4, 5], [0, 1, 2]])
+        )
+        torch.testing.assert_close(
+            metadata.extend_seq_lens_cpu_int, torch.tensor([128, 1], dtype=torch.int32)
+        )
+        self.assertIs(metadata.extend_seq_lens, device_extend_lengths)
 
 
 class TestMlaPrefixCacheDcp(CustomTestCase):

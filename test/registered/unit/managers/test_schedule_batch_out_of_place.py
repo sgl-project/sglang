@@ -3,7 +3,7 @@ import types
 import unittest
 from array import array
 from itertools import product
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import torch
 
@@ -12,8 +12,6 @@ from sglang.test.test_utils import maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.managers import schedule_batch  # noqa: E402
-from sglang.srt.managers.overlap_utils import resolve_forward_inputs  # noqa: E402
 from sglang.srt.managers.req import Req  # noqa: E402
 from sglang.srt.managers.schedule_batch import (  # noqa: E402
     ScheduleBatch,
@@ -327,7 +325,6 @@ class TestMixWithRunningOutOfPlace(unittest.TestCase):
             sampling_info=MagicMock(),
             return_logprob=False,
             forward_mode=ForwardMode.EXTEND,
-            device="cpu",
             is_prefill_only=True,
             out_cache_loc=torch.arange(6, dtype=torch.int64),
             prefix_lens=[0, 0],
@@ -352,16 +349,10 @@ class TestMixWithRunningOutOfPlace(unittest.TestCase):
         extend_snapshot = _snapshot_mutable_fields(extend_batch)
         running_snapshot = _snapshot_mutable_fields(running_batch)
 
-        settings = types.SimpleNamespace(
-            mamba=types.SimpleNamespace(enable_mamba_extra_buffer_lazy=False)
-        )
-        with patch.object(schedule_batch, "get_exec", return_value=settings):
-            extend_batch.mix_with_running(running_batch)
+        extend_batch.mix_with_running(running_batch)
 
         self.assertEqual(extend_batch.forward_mode, ForwardMode.MIXED)
         self.assertIs(extend_batch.mix_running_indices, running_batch.req_pool_indices)
-        self.assertEqual(extend_batch.mixed_num_prefill_reqs, 2)
-        self.assertEqual(extend_batch.mixed_num_prefill_tokens, 6)
         self.assertEqual([r.rid for r in extend_batch.reqs], ["e1", "e2", "r1"])
         self.assertTrue(
             torch.equal(extend_batch.out_cache_loc, torch.arange(7, dtype=torch.int64))
@@ -370,27 +361,13 @@ class TestMixWithRunningOutOfPlace(unittest.TestCase):
         self.assertEqual(extend_batch.prefix_lens, [0, 0, 5])
         self.assertEqual(extend_batch.extend_lens, [3, 3, 1])
         self.assertEqual(extend_batch.extend_num_tokens, 7)
-        self.assertEqual(extend_batch.extend_logprob_start_lens, [0, 0, 0])
+        # The decode tail returns no input logprobs: it starts at its extend length.
+        self.assertEqual(extend_batch.extend_logprob_start_lens, [0, 0, 1])
         self.assertFalse(extend_batch.is_prefill_only)
         self.assertIsNot(extend_batch.prefix_lens, extend_prefix_before)
         self.assertIsNot(extend_batch.extend_lens, extend_lens_before)
         _assert_snapshot_not_mutated(self, extend_snapshot)
         _assert_snapshot_not_mutated(self, running_snapshot)
-
-        future_map = types.SimpleNamespace(
-            output_tokens_buf=torch.tensor([99], dtype=torch.int64),
-            takes_deferred_relay=lambda batch: True,
-        )
-        resolve_forward_inputs(extend_batch, future_map)
-        self.assertIsNone(extend_batch.mix_running_indices)
-        self.assertEqual(extend_batch.mixed_num_prefill_reqs, 2)
-        self.assertEqual(extend_batch.mixed_num_prefill_tokens, 6)
-        self.assertTrue(
-            torch.equal(
-                extend_batch.input_ids,
-                torch.tensor([0, 1, 99], dtype=torch.int64),
-            )
-        )
 
 
 class TestPrepareEncoderInfoExtendOutOfPlace(unittest.TestCase):
