@@ -91,9 +91,9 @@ class TestNPUQwen3_6_27B_1P_In64k_Out1k_Prefix90_gpqa(TestNpuAccuracyTestCaseBas
     envs = QWEN3_6_27B_64K_PREFIX_ENVS
     other_args = QWEN3_6_27B_64K_PREFIX_OTHER_ARGS
     max_retries = 2
-    # Recalibrated for the ModelScope-recommended thinking-mode sampling config
-    # (temperature=1.0, top_p=0.95, top_k=20), aligned with the w8a8 GPQA case.
-    accuracy = 0.854
+    # Baseline restored to the ModelScope Qwen3.6-27B GPQA Diamond result (87.8)
+    # to validate the recommended sampling config against it.
+    accuracy = 0.878
     datasets = ["gpqa_diamond"]
     few_shot_num = 0
     eval_batch_size = 64
