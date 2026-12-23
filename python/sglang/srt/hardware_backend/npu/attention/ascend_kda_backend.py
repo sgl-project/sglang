@@ -125,7 +125,17 @@ class _AscendKDADecodeKernel:
         lower_bound: Optional[float] = None,
         **kwargs,
     ) -> torch.Tensor:
-        return kda_decode_arch35(
+        # The shared backend feeds the varlen layout [1, total_tokens, H, K]
+        # (per-sequence offsets live in query_start_loc); the dedicated kernel
+        # takes [num_seqs, T=1, H, K]. The flat memory is identical, so a
+        # plain view adapts — see the kernel module docstring and the
+        # upstream regression test (test_npu_kda_state_contig_decode.py).
+        lead = q.shape[:2]
+        if q.dim() == 4 and q.shape[0] == 1 and q.shape[1] != 1:
+            q = q.reshape(q.shape[1], 1, *q.shape[-2:])
+            k = k.reshape(k.shape[1], 1, *k.shape[-2:])
+            v = v.reshape(v.shape[1], 1, *v.shape[-2:])
+        o = kda_decode_arch35(
             q,
             k,
             v,
@@ -139,6 +149,11 @@ class _AscendKDADecodeKernel:
             lower_bound=lower_bound,
             **kwargs,
         )
+        # Mirror the caller's leading layout ([1, total_tokens, HV, V]) — the
+        # same shape the shared Triton decode returns for varlen inputs.
+        if tuple(o.shape[:2]) != tuple(lead):
+            o = o.reshape(*lead, o.shape[-2], o.shape[-1])
+        return o
 
     def target_verify(self, *args, **kwargs):
         raise NotImplementedError(

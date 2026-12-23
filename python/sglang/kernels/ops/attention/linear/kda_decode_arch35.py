@@ -233,9 +233,14 @@ def kda_decode_arch35(
         lower_bound if lower_bound is not None else 0.0,
         B * T,
         a.stride(1) if a.ndim == 4 else a.stride(-2),
-        q.stride()[1],
-        k.stride()[1],
-        v.stride()[1],
+        # T==1 is asserted, so tokens always live on dim 0. A varlen caller
+        # may hand us a [total, 1, H, K] view of a split qkv buffer: PyTorch
+        # then gives the size-1 dim a contiguous-like stride (H*K), NOT the
+        # token stride (the full q_dim+k_dim+v_dim pitch). stride()[1] would
+        # silently read wrong rows for every sequence but the first.
+        q.stride(0),
+        k.stride(0),
+        v.stride(0),
         b.stride()[-2],
         ssm_states.stride(0),
         H=H,
