@@ -4,6 +4,8 @@ on:
   pull_request:
     paths:
       - "scripts/ci/**"
+      - "python/sglang/multimodal_gen/**/*.py"
+      - "python/sglang/srt/models/**/*.py"
       - ".github/workflows/pr-test.yml"
       - ".github/workflows/pr-test-amd.yml"
       - ".github/workflows/_pr-test-check-changes.yml"
@@ -11,6 +13,8 @@ on:
       - ".github/workflows/_pr-test-stage.yml"
       - ".github/workflows/_pr-test-stage-cpu.yml"
       - "python/sglang/test/ci/path_routing.py"
+      - ".github/workflows/pr-test-multimodal-gen.yml"
+      - ".github/workflows/_diffusion-pr-test-stage.yml"
       - ".github/workflows/pr-test-jit-kernel.yml"
       - ".github/workflows/pr-gate.yml"
       - ".github/workflows/ci-scripts-test.yml"

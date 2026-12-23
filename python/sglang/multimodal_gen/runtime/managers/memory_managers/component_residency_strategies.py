@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import traceback
 from itertools import chain
 from typing import TYPE_CHECKING
 
 import torch
 import torch.nn as nn
 from torch.distributed.fsdp import FSDPModule
+from torch.utils._python_dispatch import is_traceable_wrapper_subclass
 
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
 from sglang.multimodal_gen.runtime.loader.utils import MappedRegions
@@ -43,6 +45,14 @@ _PREFETCH_MARGIN_BYTES = 1 * 1024**3
 
 logger = init_logger(__name__)
 
+# (owner, name, parameter, parameter.data) and (owner, name, buffer)
+_ParameterRef = tuple[nn.Module, str, nn.Parameter, torch.Tensor]
+_BufferRef = tuple[nn.Module, str, torch.Tensor]
+# Set while a failed move leaves part of a module on the device, so the one-tensor
+# readiness checks do not take it for loaded. The value is the dtype the failed move
+# was casting to: until a whole move casts again, the module mixes dtypes.
+_PARTIAL_MOVE_ATTR = "_partially_moved_to_device"
+
 if TYPE_CHECKING:
     from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
         ComponentUse,
@@ -55,13 +65,156 @@ def _module_to_local_device(
 ) -> None:
     device = get_local_torch_device()
     tensor = _module_reference_tensor(module)
-    if tensor is not None and tensor.device == device:
+    marked = _PARTIAL_MOVE_ATTR in module.__dict__
+    if tensor is not None and tensor.device == device and not marked:
         if dtype is None or tensor.dtype == dtype:
             return
-    if dtype is None:
-        module.to(device, non_blocking=True)
-    else:
-        module.to(device, dtype=dtype, non_blocking=True)
+    # a failed move points recorded tensors back and marks the module if any stays on
+    # the device; a shared pool records none, since each host tensor frees as it moves
+    original_tensors = None
+    if not current_platform.device_shares_host_memory() and not (
+        # a reference tensor already on the device stays there, so a failure is marked
+        not marked and tensor is not None and _same_device(tensor.device, device)
+    ):
+        original_tensors = _original_tensors(module, device)
+    try:
+        if dtype is None:
+            module.to(device, non_blocking=True)
+        else:
+            module.to(device, dtype=dtype, non_blocking=True)
+    except BaseException as error:
+        _undo_failed_move(
+            module,
+            device=device,
+            dtype=dtype,
+            original_tensors=original_tensors,
+            error=error,
+        )
+        raise
+    if dtype is not None or module.__dict__.get(_PARTIAL_MOVE_ATTR) is None:
+        module.__dict__.pop(_PARTIAL_MOVE_ATTR, None)
+
+
+def _undo_failed_move(
+    module: nn.Module,
+    *,
+    device: torch.device,
+    dtype: torch.dtype | None,
+    original_tensors: tuple[list[_ParameterRef], list[_BufferRef]] | None,
+    error: BaseException,
+) -> None:
+    mark_before = module.__dict__.get(_PARTIAL_MOVE_ATTR)
+    # stays if the wait or the rollback raises; a needless mark only costs a reload
+    _set_partial_move_mark(module, dtype=dtype)
+    # Module._apply's frames would hold a device copy for as long as the error lives
+    traceback.clear_frames(error.__traceback__)
+    try:
+        if current_platform.is_cuda():
+            # copies queued on this stream (the prefetch one when prefetching) still
+            # write the device tensors dropped or read after this
+            torch.get_device_module().current_stream().synchronize()
+    except BaseException:
+        # an asynchronous CUDA error keeps failing every later device call, so only
+        # point back, which touches no device: no copy to the host, no empty_cache
+        if original_tensors is not None:
+            _point_at_original_tensors(*original_tensors)
+        raise
+    if original_tensors is not None:
+        _restore_original_tensors(module, original_tensors)
+    # anything still on the device keeps the mark set above; pointed back whole, the
+    # mark from before the failure returns, and only a pending dtype keeps it
+    if not any(
+        _same_device(tensor.device, device)
+        for tensor in chain(module.parameters(), module.buffers())
+    ):
+        if mark_before is None:
+            module.__dict__.pop(_PARTIAL_MOVE_ATTR)
+        else:
+            module.__dict__[_PARTIAL_MOVE_ATTR] = mark_before
+
+
+def _set_partial_move_mark(module: nn.Module, *, dtype: torch.dtype | None) -> None:
+    # a failure without a dtype keeps the cast an earlier failure left pending
+    if dtype is not None or _PARTIAL_MOVE_ATTR not in module.__dict__:
+        module.__dict__[_PARTIAL_MOVE_ATTR] = dtype
+
+
+def _original_tensors(
+    module: nn.Module, device: torch.device
+) -> tuple[list[_ParameterRef], list[_BufferRef]]:
+    # tensors already on the device are cast in place; holding them would double the peak
+    parameters = [
+        (owner, name, parameter, parameter.data)
+        for owner in module.modules()
+        for name, parameter in owner._parameters.items()
+        if parameter is not None and not _same_device(parameter.device, device)
+    ]
+    buffers = [
+        (owner, name, buffer)
+        for owner in module.modules()
+        for name, buffer in owner._buffers.items()
+        if buffer is not None and not _same_device(buffer.device, device)
+    ]
+    return parameters, buffers
+
+
+def _restore_original_tensors(
+    module: nn.Module,
+    original_tensors: tuple[list[_ParameterRef], list[_BufferRef]],
+) -> None:
+    """Point a partially moved module back at its tensors from before the move, without copies."""
+    if not _point_at_original_tensors(*original_tensors):
+        device_bytes = sum(
+            map(_non_host_nbytes, chain(module.parameters(), module.buffers()))
+        )
+        logger.warning(
+            "Could not point %s back at its original tensors after a failed device "
+            "move; copying the %.2f GiB already on the device back to the host, "
+            "which allocates a new anonymous host copy of it.",
+            type(module).__name__,
+            device_bytes / 1024**3,
+        )
+        module.to("cpu", non_blocking=False)
+    _empty_device_cache()
+
+
+def _non_host_nbytes(tensor: torch.Tensor) -> int:
+    # a wrapper subclass reports its logical size; the copy allocates its inner tensors
+    if is_traceable_wrapper_subclass(tensor):
+        inner_names, _ = tensor.__tensor_flatten__()
+        return sum(_non_host_nbytes(getattr(tensor, name)) for name in inner_names)
+    return 0 if tensor.device.type == "cpu" else tensor.nbytes
+
+
+def _point_at_original_tensors(
+    parameters: list[_ParameterRef], buffers: list[_BufferRef]
+) -> bool:
+    # Module._apply swaps these in place; setting .data back can leave a subclass's
+    # inner tensors on the device without raising
+    if torch.__future__.get_swap_module_params_on_conversion() or any(
+        is_traceable_wrapper_subclass(data) for *_, data in parameters
+    ):
+        return False
+    try:
+        for owner, name, parameter, data in parameters:
+            owner._parameters[name] = parameter
+            parameter.data = data
+    except RuntimeError:
+        return False
+    for owner, name, buffer in buffers:
+        owner._buffers[name] = buffer
+    return True
+
+
+def _same_device(device: torch.device, other: torch.device) -> bool:
+    # get_local_torch_device() is a bare "mps" while MPS tensors report mps:0;
+    # a missing index means the current device of that type
+    if device.type != other.type:
+        return False
+    if device.index is None or other.index is None:
+        index = other.index if device.index is None else device.index
+        return index is None or index == torch.accelerator.current_device_index()
+    return device.index == other.index
 
 
 def _module_reference_tensor(module: nn.Module) -> torch.Tensor | None:
@@ -113,7 +266,10 @@ def _module_ready_on_local_device(
     tensor = _module_reference_tensor(module)
     if tensor is None:
         return True
-    if tensor.device != get_local_torch_device():
+    if (
+        tensor.device != get_local_torch_device()
+        or _PARTIAL_MOVE_ATTR in module.__dict__
+    ):
         return False
     return dtype is None or tensor.dtype == dtype
 
@@ -199,6 +355,10 @@ class ComponentResidencyStrategy:
     # differs from the load dtype runs on copies instead of casting in place.
     keep_load_dtype: bool = False
 
+    def supports_auto_residency(self) -> bool:
+        """Whether runtime placement may change underneath this strategy."""
+        return False
+
     def prepare_for_use(
         self,
         module: nn.Module,
@@ -230,9 +390,11 @@ class ComponentResidencyStrategy:
         state: ResidencyState,
         *,
         preferred: bool,
-    ) -> None:
+    ) -> bool:
         if not preferred:
             self.finish_use(module, use, state)
+            return False
+        return True
 
     def prefetch_for_use(
         self,
@@ -342,10 +504,14 @@ class ComponentOffloadStrategy(ComponentResidencyStrategy):
             self._prefetch_stream = torch.get_device_module().Stream(
                 device=get_local_torch_device()
             )
-        with torch.get_device_module().stream(self._prefetch_stream):
-            self._load_component(module, use)
-            event = torch.get_device_module().Event()
-            event.record(self._prefetch_stream)
+        try:
+            with torch.get_device_module().stream(self._prefetch_stream):
+                self._load_component(module, use)
+                event = torch.get_device_module().Event()
+                event.record(self._prefetch_stream)
+        except BaseException:
+            self._ready_events.pop(use.component_name, None)
+            raise
         self._ready_events[use.component_name] = event
         return True
 
@@ -358,6 +524,7 @@ class ComponentOffloadStrategy(ComponentResidencyStrategy):
         self.wait_for_use(module, use, state)
         leave_use_dtype(module)
         if restore_weight_snapshot(module):
+            module.__dict__.pop(_PARTIAL_MOVE_ATTR, None)
             self._ready_events.pop(use.component_name, None)
             return
         # a failed H2D may leave children on device while the first parameter is on CPU
@@ -374,6 +541,9 @@ class ComponentOffloadStrategy(ComponentResidencyStrategy):
                 "cpu",
                 non_blocking=not current_platform.device_shares_host_memory(),
             )
+        # the module is whole on the host, but a cast it missed is still pending
+        if module.__dict__.get(_PARTIAL_MOVE_ATTR) is None:
+            module.__dict__.pop(_PARTIAL_MOVE_ATTR, None)
         self._ready_events.pop(use.component_name, None)
 
     def finish_request(
@@ -383,11 +553,11 @@ class ComponentOffloadStrategy(ComponentResidencyStrategy):
         state: ResidencyState,
         *,
         preferred: bool,
-    ) -> None:
+    ) -> bool:
         if preferred and state.batch_is_warmup:
             if _module_ready_on_local_device(module, dtype=use.target_dtype):
                 self.wait_for_use(module, use, state)
-                return
+                return True
             required_bytes = _cpu_module_nbytes(module, dtype=use.target_dtype)
             free_bytes = _device_free_bytes()
             if free_bytes is not None and required_bytes > (
@@ -403,7 +573,7 @@ class ComponentOffloadStrategy(ComponentResidencyStrategy):
                 ):
                     self.prepare_for_use(module, use, state)
                     self.wait_for_use(module, use, state)
-                    return
+                    return True
             except RuntimeError as error:
                 if not _is_out_of_memory_error(error):
                     raise
@@ -417,8 +587,9 @@ class ComponentOffloadStrategy(ComponentResidencyStrategy):
             self.finish_use(module, use, state)
             if preload_failed:
                 _empty_device_cache()
-            return
+            return False
         self.finish_use(module, use, state)
+        return False
 
 
 class SnapshotOffloadStrategy(ComponentOffloadStrategy):
@@ -533,8 +704,9 @@ class LayerwiseOffloadStrategy(ComponentResidencyStrategy):
         state: ResidencyState,
         *,
         preferred: bool,
-    ) -> None:
+    ) -> bool:
         if preferred:
             self.prepare_for_use(module, use, state)
-        else:
-            self.finish_use(module, use, state)
+            return True
+        self.finish_use(module, use, state)
+        return False

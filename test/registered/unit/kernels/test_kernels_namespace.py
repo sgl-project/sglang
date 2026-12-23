@@ -287,6 +287,7 @@ def test_reclassified_public_entry_points_are_inventoried():
         "kv_canary.scatter_req_token_ids",
         "mm.process.resize",
         "speculative.row_argmax",
+        "speculative.domino_rollout_fused",
         "sampling.topk",
     )
     for module in modules:
@@ -296,9 +297,9 @@ def test_reclassified_public_entry_points_are_inventoried():
         for node in tree.body:
             if not isinstance(node, ast.FunctionDef):
                 continue
-            if (
-                node.name.startswith(("_", "can_", "is_", "use_"))
-                or node.name == "make_name"
+            if node.name.startswith(("_", "can_", "is_", "use_")) or node.name in (
+                "make_name",
+                "max_width",
             ):
                 continue
             assert f"sglang.kernels.ops.{module}:{node.name}" in targets
@@ -321,6 +322,22 @@ def test_fp8_fused_a_gemm_registered_architecture_boundaries(sm, expected):
     )
     assert K.capabilities_satisfied(spec.capabilities, platform) is expected
     assert not K.capabilities_satisfied(spec.capabilities, _CPU)
+
+
+@pytest.mark.parametrize(
+    "op, module",
+    [
+        ("attention.sparse_gqa_prefill_sm120", "sparse_gqa_prefill_sm120"),
+        ("gemm.hc_norm_mix_sm120", "hc_mix_sm120"),
+        ("gemm.hc_mix_sm120", "hc_mix_sm120"),
+        ("moe.routed_bf16_sm120", "routed_bf16_sm120"),
+    ],
+)
+def test_sm120_jit_registrations(op, module):
+    spec = K.registry.get_backend(op, KernelBackend.JIT)
+    group, name = op.split(".")
+    assert spec.target == f"sglang.kernels.ops.{group}.{module}:{name}"
+    assert spec.capabilities == frozenset({Cap.cuda(min_sm=(12, 0), max_sm=(12, 0))})
 
 
 def test_convrot_int8_specs_match_wrapper_capabilities():

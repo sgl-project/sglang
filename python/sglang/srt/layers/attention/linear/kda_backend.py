@@ -35,6 +35,7 @@ from sglang.srt.layers.attention.linear.utils import (
     LinearAttnKernelBackend,
     bound_linear_attn_backends,
     build_verify_intermediate_state_indices,
+    kda_replayssm_verify_commits_in_place,
     select_verify_intermediate_state_indices,
 )
 from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
@@ -1117,7 +1118,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
 
                 if core_attn_out is not None:
                     layer._k3_onorm_consumed = True
-                    self._track_mamba_state_decode(
+                    self.track_mamba_state_decode(
                         forward_batch,
                         conv_states,
                         ssm_states,
@@ -1187,7 +1188,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
                     lower_bound=layer.lower_bound,
                 )
                 layer._k3_onorm_consumed = True
-                self._track_mamba_state_decode(
+                self.track_mamba_state_decode(
                     forward_batch,
                     conv_states,
                     ssm_states,
@@ -1247,7 +1248,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 replayssm_write_pos=replayssm_write_pos,
                 replayssm_force_flush=replayssm_force_flush,
             )
-            self._track_mamba_state_decode(
+            self.track_mamba_state_decode(
                 forward_batch, conv_states, ssm_states, cache_indices, layer.layer_id
             )
             return core_attn_out
@@ -1271,7 +1272,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
             lower_bound=layer.lower_bound,
         )
 
-        self._track_mamba_state_decode(
+        self.track_mamba_state_decode(
             forward_batch, conv_states, ssm_states, cache_indices, layer.layer_id
         )
 
@@ -1392,14 +1393,11 @@ class KDAAttnBackend(MambaAttnBackendBase):
         mixed_qkv, a, b = _trim_kda_token_padding(mixed_qkv, a, b, logical_num_tokens)
 
         if self.forward_metadata.has_mamba_track_mask:
-            # Snapshot the conv sliding window at the last track-aligned chunk
-            # boundary into the ping-pong track slots (the prefix-cache restore
-            # source). The KDA pool stores conv states as [kernel-1, dim], so
-            # rows of the raw [tokens, dim] pre-conv input index in directly
-            # (GDN needs a transpose here; KDA does not).
-            mamba_cache_params.conv[0][
-                self.forward_metadata.conv_states_mask_indices
-            ] = mixed_qkv[self.forward_metadata.track_conv_indices]
+            # The KDA pool stores conv states as [kernel-1, dim], the layout
+            # track_conv_states_extend expects, so the raw pre-conv inputs index in.
+            self.track_conv_states_extend(
+                forward_batch, mixed_qkv, mamba_cache_params.conv[0]
+            )
 
         q, k, v = self._convolve_prefill(
             layer,
@@ -1590,7 +1588,18 @@ class KDAAttnBackend(MambaAttnBackendBase):
 
         draft_token_num = forward_batch.spec_info.draft_token_num
         ragged_layout = forward_batch.ragged_verify_layout
-        if self._can_run_dspark_cutedsl_mtp(
+        step0_inplace = (
+            replayssm_on
+            and getattr(self.state_pool, "replayssm_spec_fold", False)
+            and kda_replayssm_verify_commits_in_place(draft_token_num)
+        )
+        if step0_inplace:
+            # The commit skips the fold on the same predicate; a ragged layout
+            # would need the ring.
+            assert ragged_layout is None
+            assert isinstance(self.kernel_dispatcher.verify_kernel, TritonKDAKernel)
+            ring_kwargs = {"inplace_single_step": True}
+        if not step0_inplace and self._can_run_dspark_cutedsl_mtp(
             layer=layer,
             mixed_qkv=mixed_qkv,
             a=a,
@@ -1629,7 +1638,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
             # conv1d + transpose-copy + recurrence sequence. Chain (topk==1) only --
             # retrieve_* are None there; the tree path and any unsupported shape keep
             # the reference kernels.
-            fused_ok = self._can_run_fused_chain_verify(
+            fused_ok = not step0_inplace and self._can_run_fused_chain_verify(
                 layer=layer,
                 mixed_qkv=mixed_qkv,
                 a=a,
@@ -1669,7 +1678,11 @@ class KDAAttnBackend(MambaAttnBackendBase):
                     replayssm_on=replayssm_rawv is not None,
                 )
             )
-            if self._hip_chain_verify_fn is not None and not flydsl_first:
+            if (
+                self._hip_chain_verify_fn is not None
+                and not step0_inplace
+                and not flydsl_first
+            ):
                 core_attn_out = self._hip_chain_verify_fn(
                     layer,
                     mixed_qkv=mixed_qkv,
@@ -1772,6 +1785,30 @@ class KDAAttnBackend(MambaAttnBackendBase):
             )
             padded_flat[: batch_size * draft_token_num] = mixed_qkv_flat
             mixed_qkv = padded_flat[dense_token_indices]
+
+        # One token per request, state updated in place: the plain-decode kernel,
+        # with no ring kwargs so it skips the ring write.
+        if (
+            step0_inplace
+            and self.kernel_dispatcher.supports_packed_decode
+            and (
+                layer.lower_bound is None
+                or self.kernel_dispatcher.supports_packed_decode_safe_gate
+            )
+        ):
+            return self.kernel_dispatcher.packed_decode(
+                mixed_qkv=mixed_qkv,
+                a=a,
+                b=b,
+                A_log=layer.A_log,
+                dt_bias=layer.dt_bias,
+                scale=layer.head_k_dim**-0.5,
+                ssm_states=ssm_states,
+                cache_indices=cache_indices[:batch_size],
+                num_v_heads=layer.num_v_heads,
+                head_v_dim=layer.head_v_dim,
+                lower_bound=layer.lower_bound,
+            )
 
         q, k, v = mixed_qkv.split([layer.q_dim, layer.k_dim, layer.v_dim], dim=-1)
         q = q.unflatten(-1, (-1, layer.head_q_dim)).unsqueeze(0)  # n (h d) -> 1 n h d

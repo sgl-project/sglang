@@ -65,7 +65,24 @@ def device_id_to_physical_device_id(device_id: int) -> int:
             )
             raise RuntimeError(msg)
         physical_device_id = device_ids[device_id]
-        return int(physical_device_id)
+        if not physical_device_id.startswith("GPU-"):
+            return int(physical_device_id)
+        pynvml.nvmlInit()
+        try:
+            matches = [
+                i
+                for i in range(pynvml.nvmlDeviceGetCount())
+                if pynvml.nvmlDeviceGetUUID(
+                    pynvml.nvmlDeviceGetHandleByIndex(i)
+                ).startswith(physical_device_id)
+            ]
+        finally:
+            pynvml.nvmlShutdown()
+        if len(matches) != 1:
+            raise ValueError(
+                f"Cannot uniquely resolve CUDA_VISIBLE_DEVICES entry {physical_device_id!r}"
+            )
+        return matches[0]
     else:
         return device_id
 
@@ -80,6 +97,21 @@ def with_nvml_context(fn: Callable[_P, _R]) -> Callable[_P, _R]:
             pynvml.nvmlShutdown()
 
     return wrapper
+
+
+@with_nvml_context
+def query_nvlink_connected(
+    physical_device_id0: int, physical_device_id1: int
+) -> bool | None:
+    """Return whether two physical GPUs have 1-hop NVLink, or None if unknown."""
+    p2p_status = pynvml.nvmlDeviceGetP2PStatus(
+        pynvml.nvmlDeviceGetHandleByIndex(physical_device_id0),
+        pynvml.nvmlDeviceGetHandleByIndex(physical_device_id1),
+        pynvml.NVML_P2P_CAPS_INDEX_NVLINK,
+    )
+    if p2p_status == pynvml.NVML_P2P_STATUS_UNKNOWN:
+        return None
+    return p2p_status == pynvml.NVML_P2P_STATUS_OK
 
 
 class _CudaAttentionBackendResolver:
@@ -974,6 +1006,33 @@ class NvmlCudaPlatform(CudaPlatformBase):
             return int(pynvml.nvmlDeviceGetMemoryInfo(handle).total)
         except pynvml.NVMLError_NotSupported:
             return int(torch.cuda.get_device_properties(device_id).total_memory)
+
+    def get_available_gpu_memory_without_context(self, device_id: int = 0) -> float:
+        # NVML reads the driver's count, so asking creates no CUDA context
+        # (about 0.5 GiB per GPU) in this process. Integrated GPUs share host
+        # memory and MIG slices are not the whole GPU; both keep the CUDA query.
+        if not _device_is_integrated(device_id):
+            try:
+                free_bytes = self._get_nvml_free_memory(device_id)
+            except pynvml.NVMLError:
+                free_bytes = None
+            if free_bytes is not None:
+                return free_bytes / (1 << 30)
+        return super().get_available_gpu_memory_without_context(device_id)
+
+    @classmethod
+    @with_nvml_context
+    def _get_nvml_free_memory(cls, device_id: int) -> int | None:
+        # Match by UUID: CUDA and NVML can number devices differently.
+        uuid = torch.cuda.get_device_properties(device_id).uuid
+        handle = pynvml.nvmlDeviceGetHandleByUUID(f"GPU-{uuid}")
+        try:
+            mig_mode = pynvml.nvmlDeviceGetMigMode(handle)[0]
+        except pynvml.NVMLError_NotSupported:
+            mig_mode = None
+        if mig_mode == pynvml.NVML_DEVICE_MIG_ENABLE:
+            return None
+        return int(pynvml.nvmlDeviceGetMemoryInfo(handle).free)
 
     @classmethod
     @with_nvml_context

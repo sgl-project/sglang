@@ -41,6 +41,35 @@ def _meta_info(stats: rts.SchedulerReqTimeStats) -> dict:
     return _round_trip(stats.to_output_time_stats()).to_meta_info()
 
 
+class TestOutputTimeStatsKeepUnsetStamps(CustomTestCase):
+    def test_unset_stamp_stays_unset(self):
+        stats = rts.SchedulerReqTimeStats(enable_metrics=True)
+        stats.forward_entry_time = 123.456
+        stats.prefill_finished_time = 0.0
+
+        with mock.patch.object(rts, "global_diff_realtime_monotonic", 1_000_000.0):
+            sent = _round_trip(stats.to_output_time_stats())
+
+        self.assertIsNone(sent.prefill_finished_time)
+        self.assertNotIn("prefill_finished_time", sent.to_meta_info())
+        self.assertAlmostEqual(sent.forward_entry_time, 1_000_123.456)
+
+    def test_metrics_disabled_still_sends_time_stats(self):
+        # Scheduler timestamps are recorded for every request, so the output
+        # stats are sent even when Prometheus metrics are off; only stamps
+        # that were never recorded stay None.
+        stats = rts.SchedulerReqTimeStats()
+        stats.forward_entry_time = 123.456
+        stats.prefill_finished_time = 0.0
+
+        with mock.patch.object(rts, "global_diff_realtime_monotonic", 1_000_000.0):
+            sent = _round_trip(stats.to_output_time_stats())
+
+        self.assertAlmostEqual(sent.forward_entry_time, 1_000_123.456)
+        self.assertIsNone(sent.prefill_finished_time)
+        self.assertNotIn("prefill_finished_time", sent.to_meta_info())
+
+
 class TestOutputMetaInfo(CustomTestCase):
     def test_first_token_latency_requires_valid_timestamps(self):
         for created, first, expected in (
@@ -126,6 +155,33 @@ class TestConvertToGenAiSpanAttrs(CustomTestCase):
         self.assertAlmostEqual(
             attrs[SpanAttributes.GEN_AI_LATENCY_TIME_IN_MODEL_INFERENCE], 0.9
         )
+
+
+class TestInitTraceCtx(CustomTestCase):
+    def test_health_checks_are_not_traced(self):
+        """In sync and async tracing alike, a health check gets no trace
+        context and a normal request gets the one of the mode in use."""
+        for async_tracing, matching_name, other_name in (
+            (False, "TraceReqContext", "TraceReqContextAsync"),
+            (True, "TraceReqContextAsync", "TraceReqContext"),
+        ):
+            with (
+                self.subTest(async_tracing=async_tracing),
+                mock.patch.object(
+                    rts, "is_async_tracing_available", return_value=async_tracing
+                ),
+                mock.patch.object(rts, matching_name) as matching,
+                mock.patch.object(rts, other_name) as other,
+            ):
+                stats = rts.APIServerReqTimeStats()
+                stats.init_trace_ctx(rid="HEALTH_CHECK_1f2e", bootstrap_room=None)
+                self.assertIsInstance(stats.trace_ctx, rts.TraceNullContext)
+                matching.assert_not_called()
+                other.assert_not_called()
+
+                stats.init_trace_ctx(rid="req-1", bootstrap_room=None)
+                self.assertIs(stats.trace_ctx, matching.return_value)
+                other.assert_not_called()
 
 
 class TestSetFinishedTimeSpanAttrs(CustomTestCase):

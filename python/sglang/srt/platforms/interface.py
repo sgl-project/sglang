@@ -135,6 +135,10 @@ class SRTPlatform(DeviceMixin):
         """Return the default draft attention backend for an algorithm."""
         raise NotImplementedError
 
+    def get_dsv4_model_ops(self):
+        """Optional DeepSeek V4 model operations; None keeps the native model path."""
+        return None
+
     def get_graph_runner_cls(self) -> Optional[type]:
         """Return the graph runner class, or None for the in-tree default.
 

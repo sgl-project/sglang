@@ -6,13 +6,13 @@ metatags:
 modalities: [video, audio]
 use_cases: [video-generation]
 capabilities: [t2v, i2v]
+highlights: ["T2VA / FL2VA / Ref2VA", "multimodal references", "4–15 seconds", "768p"]
 ---
 
-import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#video">Video</a><a href="/cookbook/browse/by-modality#audio">Audio</a><a href="/cookbook/browse/by-modality?tag=t2v">T2V</a><a href="/cookbook/browse/by-modality?tag=i2v">I2V</a><span>T2VA / FL2VA / Ref2VA</span><span>multimodal references</span><span>4–15 seconds</span><span>768p</span></div>
+
 import { Deployment } from "/src/snippets/_deployment.jsx";
 import { config } from "/src/snippets/configs/MiniMaxAI/minimax-h3.jsx";
-
-<DiffusionModelTags tags={["video + audio", "T2VA / FL2VA / Ref2VA", "multimodal references", "4–15 seconds", "768p"]} />
 
 ## 1. Quick start
 
@@ -2504,7 +2504,7 @@ For a measured lower-count AMD deployment, set both `--num-gpus` and
 BF16 SDPA at cosine similarity `0.9999991655` on MI355X and `0.9999991059` on
 MI300X.
 
-## 10. Run in ComfyUI
+## 12. Run in ComfyUI
 
 import { ComfyUISupport } from '/src/snippets/diffusion/comfyui-support.jsx';
 

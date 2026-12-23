@@ -7,12 +7,28 @@ import torch
 
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
-register_cuda_ci(est_time=100, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_cuda_ci(est_time=100, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 register_amd_ci(est_time=100, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 # =============================================================================
 # Helper Functions
 # =============================================================================
+
+
+def _cu_seqlens(lengths, size, **opts):
+    result = torch.zeros(size + 1, **opts)
+    result[1:] = torch.cumsum(lengths, dim=0)
+    return result
+
+
+def _source_tensors(bs, max_len, size, **opts):
+    cache_seqlens = torch.randint(1, max_len, (bs,), **opts)
+    return {
+        "cache_seqlens": cache_seqlens,
+        "cu_seqlens_k": _cu_seqlens(cache_seqlens, bs, **opts),
+        "page_indices": torch.randint(0, 1000, (bs, max_len), **opts),
+        "dsa_cache_seqlens": torch.randint(1, max_len, (size,), **opts),
+    }
 
 
 def create_test_metadata(
@@ -25,98 +41,34 @@ def create_test_metadata(
     device: str = "cuda",
 ):
     """Create test metadata tensors matching DSA backend structure."""
-    # Basic tensors (always present)
-    cache_seqlens_src = torch.randint(
-        1, max_len, (bs,), dtype=torch.int32, device=device
-    )
-    cu_seqlens_k_src = torch.zeros(bs + 1, dtype=torch.int32, device=device)
-    cu_seqlens_k_src[1:] = torch.cumsum(cache_seqlens_src, dim=0)
-
-    page_indices_src = torch.randint(
-        0, 1000, (bs, max_len), dtype=torch.int32, device=device
-    )
-    dsa_cache_seqlens_src = torch.randint(
-        1, max_len, (seqlens_expanded_size,), dtype=torch.int32, device=device
-    )
-    seqlens_expanded_src = torch.randint(
-        1, max_seqlen_k, (seqlens_expanded_size,), dtype=torch.int32, device=device
-    )
-    dsa_cu_seqlens_k_src = torch.zeros(
-        seqlens_expanded_size + 1, dtype=torch.int32, device=device
-    )
-    dsa_cu_seqlens_k_src[1:] = torch.cumsum(dsa_cache_seqlens_src, dim=0)
-
-    # Destination tensors
-    cache_seqlens_dst = torch.zeros(bs, dtype=torch.int32, device=device)
-    cu_seqlens_k_dst = torch.zeros(bs + 1, dtype=torch.int32, device=device)
-    page_table_1_dst = torch.zeros((bs, max_len + 16), dtype=torch.int32, device=device)
-    dsa_cache_seqlens_dst = torch.zeros(
-        seqlens_expanded_size, dtype=torch.int32, device=device
-    )
-    dsa_seqlens_expanded_dst = torch.zeros(
-        seqlens_expanded_size, dtype=torch.int32, device=device
-    )
-    dsa_cu_seqlens_k_dst = torch.zeros(
-        seqlens_expanded_size + 1, dtype=torch.int32, device=device
-    )
-
-    # Optional tensors
-    real_page_table_src = None
-    real_page_table_dst = None
-    if has_real_page_table:
-        real_page_table_cols = max_len // 2
-        real_page_table_src = torch.randint(
-            0, 1000, (bs, real_page_table_cols), dtype=torch.int32, device=device
-        )
-        real_page_table_dst = torch.zeros(
-            (bs, real_page_table_cols + 8), dtype=torch.int32, device=device
-        )
-
-    flashmla_num_splits_src = None
-    flashmla_num_splits_dst = None
-    flashmla_metadata_src = None
-    flashmla_metadata_dst = None
-    if has_flashmla:
-        flashmla_num_splits_src = torch.randint(
-            1, 10, (seqlens_expanded_size + 1,), dtype=torch.int32, device=device
-        )
-        flashmla_num_splits_dst = torch.zeros(
-            seqlens_expanded_size + 1, dtype=torch.int32, device=device
-        )
-        # FlashMLA metadata is typically (num_sm_parts, TileSchedulerMetaDataSize)
-        # For testing, we use a simplified size
-        flashmla_metadata_size = 128
-        flashmla_metadata_src = torch.randint(
-            0, 100, (flashmla_metadata_size,), dtype=torch.int32, device=device
-        )
-        flashmla_metadata_dst = torch.zeros(
-            flashmla_metadata_size, dtype=torch.int32, device=device
-        )
-
-    return {
-        "src": {
-            "cache_seqlens": cache_seqlens_src,
-            "cu_seqlens_k": cu_seqlens_k_src,
-            "page_indices": page_indices_src,
-            "dsa_cache_seqlens": dsa_cache_seqlens_src,
-            "seqlens_expanded": seqlens_expanded_src,
-            "dsa_cu_seqlens_k": dsa_cu_seqlens_k_src,
-            "real_page_table": real_page_table_src,
-            "flashmla_num_splits": flashmla_num_splits_src,
-            "flashmla_metadata": flashmla_metadata_src,
-        },
-        "dst": {
-            "cache_seqlens": cache_seqlens_dst,
-            "cu_seqlens_k": cu_seqlens_k_dst,
-            "page_table_1": page_table_1_dst,
-            "dsa_cache_seqlens": dsa_cache_seqlens_dst,
-            "dsa_seqlens_expanded": dsa_seqlens_expanded_dst,
-            "dsa_cu_seqlens_k": dsa_cu_seqlens_k_dst,
-            "real_page_table": real_page_table_dst,
-            "flashmla_num_splits": flashmla_num_splits_dst,
-            "flashmla_metadata": flashmla_metadata_dst,
-        },
+    size = seqlens_expanded_size
+    opts = dict(dtype=torch.int32, device=device)
+    src = _source_tensors(bs, max_len, size, **opts)
+    src["seqlens_expanded"] = torch.randint(1, max_seqlen_k, (size,), **opts)
+    src["dsa_cu_seqlens_k"] = _cu_seqlens(src["dsa_cache_seqlens"], size, **opts)
+    dst = {
+        "cache_seqlens": torch.zeros(bs, **opts),
+        "cu_seqlens_k": torch.zeros(bs + 1, **opts),
+        "page_table_1": torch.zeros((bs, max_len + 16), **opts),
+        "dsa_cache_seqlens": torch.zeros(size, **opts),
+        "dsa_seqlens_expanded": torch.zeros(size, **opts),
+        "dsa_cu_seqlens_k": torch.zeros(size + 1, **opts),
     }
+
+    src["real_page_table"] = dst["real_page_table"] = None
+    if has_real_page_table:
+        cols = max_len // 2
+        src["real_page_table"] = torch.randint(0, 1000, (bs, cols), **opts)
+        dst["real_page_table"] = torch.zeros((bs, cols + 8), **opts)
+
+    src["flashmla_num_splits"] = dst["flashmla_num_splits"] = None
+    src["flashmla_metadata"] = dst["flashmla_metadata"] = None
+    if has_flashmla:
+        src["flashmla_num_splits"] = torch.randint(1, 10, (size + 1,), **opts)
+        dst["flashmla_num_splits"] = torch.zeros(size + 1, **opts)
+        src["flashmla_metadata"] = torch.randint(0, 100, (128,), **opts)
+        dst["flashmla_metadata"] = torch.zeros(128, **opts)
+    return {"src": src, "dst": dst}
 
 
 def reference_copy_decode(src, dst, max_len):
@@ -237,101 +189,55 @@ def create_test_metadata_multi(
     device: str = "cuda",
 ):
     """Create test metadata tensors for multi-backend testing."""
-    # Source tensors (precomputed metadata)
-    cache_seqlens_src = torch.randint(
-        1, max_len, (bs,), dtype=torch.int32, device=device
-    )
-    cu_seqlens_k_src = torch.zeros(bs + 1, dtype=torch.int32, device=device)
-    cu_seqlens_k_src[1:] = torch.cumsum(cache_seqlens_src, dim=0)
-
-    page_indices_src = torch.randint(
-        0, 1000, (bs, max_len), dtype=torch.int32, device=device
-    )
-    dsa_cache_seqlens_src = torch.randint(
-        1, max_len, (seqlens_expanded_size,), dtype=torch.int32, device=device
-    )
-    dsa_cu_seqlens_k_src = torch.zeros(
-        seqlens_expanded_size + 1, dtype=torch.int32, device=device
-    )
-    dsa_cu_seqlens_k_src[1:] = torch.cumsum(dsa_cache_seqlens_src, dim=0)
-
-    # Optional tensors
-    real_page_table_src = None
+    size = seqlens_expanded_size
+    opts = dict(dtype=torch.int32, device=device)
+    src = _source_tensors(bs, max_len, size, **opts)
+    src["dsa_cu_seqlens_k"] = _cu_seqlens(src["dsa_cache_seqlens"], size, **opts)
+    src["real_page_table"] = None
     if has_real_page_table:
-        real_page_table_cols = max_len // 2
-        real_page_table_src = torch.randint(
-            0, 1000, (bs, real_page_table_cols), dtype=torch.int32, device=device
-        )
-
-    flashmla_num_splits_src = None
-    flashmla_metadata_src = None
+        src["real_page_table"] = torch.randint(0, 1000, (bs, max_len // 2), **opts)
+    src["flashmla_num_splits"] = src["flashmla_metadata"] = None
     if has_flashmla:
-        flashmla_num_splits_src = torch.randint(
-            1, 10, (seqlens_expanded_size + 1,), dtype=torch.int32, device=device
-        )
-        flashmla_metadata_size = 128
-        flashmla_metadata_src = torch.randint(
-            0, 100, (flashmla_metadata_size,), dtype=torch.int32, device=device
-        )
+        src["flashmla_num_splits"] = torch.randint(1, 10, (size + 1,), **opts)
+        src["flashmla_metadata"] = torch.randint(0, 100, (128,), **opts)
 
-    # Create destination tensors for 3 backends
     def create_dst_tensors():
-        cache_seqlens_dst = torch.zeros(bs, dtype=torch.int32, device=device)
-        cu_seqlens_k_dst = torch.zeros(bs + 1, dtype=torch.int32, device=device)
-        page_table_1_dst = torch.zeros(
-            (bs, max_len + 16), dtype=torch.int32, device=device
-        )
-        dsa_cache_seqlens_dst = torch.zeros(
-            seqlens_expanded_size, dtype=torch.int32, device=device
-        )
-        dsa_cu_seqlens_k_dst = torch.zeros(
-            seqlens_expanded_size + 1, dtype=torch.int32, device=device
-        )
-
-        real_page_table_dst = None
-        if has_real_page_table:
-            real_page_table_cols = max_len // 2
-            real_page_table_dst = torch.zeros(
-                (bs, real_page_table_cols + 8), dtype=torch.int32, device=device
-            )
-
-        flashmla_num_splits_dst = None
-        flashmla_metadata_dst = None
-        if has_flashmla:
-            flashmla_num_splits_dst = torch.zeros(
-                seqlens_expanded_size + 1, dtype=torch.int32, device=device
-            )
-            flashmla_metadata_size = 128
-            flashmla_metadata_dst = torch.zeros(
-                flashmla_metadata_size, dtype=torch.int32, device=device
-            )
-
-        return {
-            "cache_seqlens_int32": cache_seqlens_dst,
-            "cu_seqlens_k": cu_seqlens_k_dst,
-            "page_table_1": page_table_1_dst,
-            "dsa_cache_seqlens_int32": dsa_cache_seqlens_dst,
-            "dsa_cu_seqlens_k": dsa_cu_seqlens_k_dst,
-            "real_page_table": real_page_table_dst,
-            "flashmla_num_splits": flashmla_num_splits_dst,
-            "flashmla_metadata": flashmla_metadata_dst,
+        dst = {
+            "cache_seqlens_int32": torch.zeros(bs, **opts),
+            "cu_seqlens_k": torch.zeros(bs + 1, **opts),
+            "page_table_1": torch.zeros((bs, max_len + 16), **opts),
+            "dsa_cache_seqlens_int32": torch.zeros(size, **opts),
+            "dsa_cu_seqlens_k": torch.zeros(size + 1, **opts),
+            "real_page_table": None,
+            "flashmla_num_splits": None,
+            "flashmla_metadata": None,
         }
+        if has_real_page_table:
+            dst["real_page_table"] = torch.zeros((bs, max_len // 2 + 8), **opts)
+        if has_flashmla:
+            dst["flashmla_num_splits"] = torch.zeros(size + 1, **opts)
+            dst["flashmla_metadata"] = torch.zeros(128, **opts)
+        return dst
 
     return {
-        "src": {
-            "cache_seqlens": cache_seqlens_src,
-            "cu_seqlens_k": cu_seqlens_k_src,
-            "page_indices": page_indices_src,
-            "dsa_cache_seqlens": dsa_cache_seqlens_src,
-            "dsa_cu_seqlens_k": dsa_cu_seqlens_k_src,
-            "real_page_table": real_page_table_src,
-            "flashmla_num_splits": flashmla_num_splits_src,
-            "flashmla_metadata": flashmla_metadata_src,
-        },
+        "src": src,
         "dst0": create_dst_tensors(),
         "dst1": create_dst_tensors(),
         "dst2": create_dst_tensors(),
     }
+
+
+def _backend_tensors(dst):
+    return (
+        dst["cache_seqlens_int32"],
+        dst["cu_seqlens_k"],
+        dst["page_table_1"],
+        dst["dsa_cache_seqlens_int32"],
+        dst["dsa_cu_seqlens_k"],
+        dst["real_page_table"],
+        dst["flashmla_num_splits"],
+        dst["flashmla_metadata"],
+    )
 
 
 def reference_copy_for_loop(src, dst_list, bs, max_len):
@@ -409,33 +315,9 @@ def test_fused_metadata_copy_multi(bs, has_real_page_table, has_flashmla):
         data["src"]["real_page_table"],
         data["src"]["flashmla_num_splits"],
         data["src"]["flashmla_metadata"],
-        # Destination tensors for backend 0
-        dst_fused[0]["cache_seqlens_int32"],
-        dst_fused[0]["cu_seqlens_k"],
-        dst_fused[0]["page_table_1"],
-        dst_fused[0]["dsa_cache_seqlens_int32"],
-        dst_fused[0]["dsa_cu_seqlens_k"],
-        dst_fused[0]["real_page_table"],
-        dst_fused[0]["flashmla_num_splits"],
-        dst_fused[0]["flashmla_metadata"],
-        # Destination tensors for backend 1
-        dst_fused[1]["cache_seqlens_int32"],
-        dst_fused[1]["cu_seqlens_k"],
-        dst_fused[1]["page_table_1"],
-        dst_fused[1]["dsa_cache_seqlens_int32"],
-        dst_fused[1]["dsa_cu_seqlens_k"],
-        dst_fused[1]["real_page_table"],
-        dst_fused[1]["flashmla_num_splits"],
-        dst_fused[1]["flashmla_metadata"],
-        # Destination tensors for backend 2
-        dst_fused[2]["cache_seqlens_int32"],
-        dst_fused[2]["cu_seqlens_k"],
-        dst_fused[2]["page_table_1"],
-        dst_fused[2]["dsa_cache_seqlens_int32"],
-        dst_fused[2]["dsa_cu_seqlens_k"],
-        dst_fused[2]["real_page_table"],
-        dst_fused[2]["flashmla_num_splits"],
-        dst_fused[2]["flashmla_metadata"],
+        *_backend_tensors(dst_fused[0]),
+        *_backend_tensors(dst_fused[1]),
+        *_backend_tensors(dst_fused[2]),
         # Parameters
         bs,
         max_len,

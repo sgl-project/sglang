@@ -26,6 +26,9 @@ from sglang.srt.hardware_backend.npu.dcp_extend_gather import (  # noqa: E402
 from sglang.srt.hardware_backend.npu.modules import (  # noqa: E402
     deepseek_v2_attention_mla_npu as mod,
 )
+from sglang.srt.layers.dcp.metadata import (  # noqa: E402
+    DecodeContextParallelMetadata,
+)
 
 _TOKENS = 2
 _Q_LORA = 4
@@ -265,6 +268,23 @@ class TestInterleavedRope(CustomTestCase):
 
 
 class TestPrepareDcpExtendMetadata(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        self.enterContext(
+            patch.object(
+                mod.forward_context,
+                "get_attn_backend",
+                return_value=SimpleNamespace(page_size=16),
+            )
+        )
+        self.enterContext(
+            patch.object(
+                mod,
+                "get_mla_dcp_backend",
+                return_value=SimpleNamespace(is_draft_worker=False),
+            )
+        )
+
     def _m(self, use_dsa=True):
         return SimpleNamespace(
             use_dsa=use_dsa,
@@ -317,10 +337,11 @@ class TestPrepareDcpExtendMetadata(CustomTestCase):
             patch.object(mod, "dcp_extend_gathers_kv", return_value=True),
             patch.object(mod.runtime_context, "get_parallel", return_value=parallel),
             patch.object(mod.forward_context, "get_attn_backend", return_value=backend),
+            patch.object(mod, "get_dsa_index_topk", return_value=2048),
             patch.object(
                 mod,
                 "prepare_decode_context_parallel_metadata",
-                return_value=NPUDecodeContextParallelMetadata(),
+                return_value=DecodeContextParallelMetadata(),
             ),
         ):
             out = mod.prepare_dcp_extend_metadata_npu(self._m(), torch.bfloat16, 8, [4])
@@ -751,7 +772,8 @@ class TestDcpGatherExtendKv(CustomTestCase):
 
 class TestForwardDsaCore(CustomTestCase):
     def _run(self, m, *, gathers_kv=False, topk: Any = "topk"):
-        metadata = SimpleNamespace()
+        # None selects the piecewise _dcp_gather_extend_kv_npu path.
+        metadata = SimpleNamespace(extend_gather_plan=None)
 
         def _run_attention(*args, **kwargs):
             return _zeros(_TOKENS, _HEADS, _KV_LORA)

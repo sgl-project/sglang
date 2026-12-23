@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import torch
+import torch.distributed as dist
 
 from sglang.srt.layers.dp_attention import require_mlp_sync, require_mlp_tp_gather
 from sglang.srt.managers.req import Req
@@ -16,10 +17,14 @@ from sglang.srt.mem_cache.allocation_sizing import (
     get_spec_decode_headroom,
 )
 from sglang.srt.model_executor.cuda_graph_config import cuda_graph_fully_disabled
+from sglang.srt.model_executor.model_runner import _all_ranks
 from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
     DecodeCudaGraphRunner,
 )
-from sglang.srt.runtime_context import get_disagg, get_schedule
+from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
+    PrefillCudaGraphRunner,
+)
+from sglang.srt.runtime_context import get_disagg, get_parallel, get_schedule
 from sglang.srt.sampling.sampling_params import SamplingParams
 
 if TYPE_CHECKING:
@@ -180,9 +185,35 @@ def measure_post_capture_transient(scheduler: Scheduler) -> None:
     """Record the largest allocator growth of the worst shapes serving reaches, before
     the post-capture KV resize: the largest prefill bucket, then the largest decode
     batch, or one full speculative step at that batch when there is a draft (the
-    target verify replays inside it)."""
+    target verify replays inside it).
+
+    The recorded size is the largest any launch rank measured, so all ranks
+    size the same KV pool."""
     model_runner = scheduler.tp_worker.model_runner
+    # Capture drops batch sizes off the attention alignment, so the largest
+    # graph can be below the configured max_bs.
+    decode_runner = getattr(model_runner, "decode_cuda_graph_runner", None)
+    model_runner.post_capture_decode_max_bs = (
+        decode_runner.max_bs
+        if isinstance(decode_runner, DecodeCudaGraphRunner)
+        else None
+    )
     prefill = _peak_growth(lambda: model_runner.replay_post_capture_shape("prefill"))
+    eager_prefill = 0
+    if get_parallel().attn_dp_size > 1 and isinstance(
+        getattr(model_runner, "prefill_cuda_graph_runner", None),
+        PrefillCudaGraphRunner,
+    ):
+        # Under DP attention a step replays the prefill graph only when every
+        # rank votes for it. A rank whose batch cannot (a decode batch without
+        # the 1-token-extend view: grammar, logprobs, speculative decoding, a2a
+        # MoE, SSM state) makes every rank run that step eagerly, so the eager
+        # chunk is a served shape too.
+        eager_prefill = _peak_growth(
+            lambda: model_runner.replay_post_capture_shape(
+                "prefill", replay_graph=False
+            )
+        )
     if (
         scheduler.draft_worker is not None
         and get_disagg().disaggregation_mode != "prefill"
@@ -191,11 +222,17 @@ def measure_post_capture_transient(scheduler: Scheduler) -> None:
     else:
         decode_label = "decode"
         decode = _peak_growth(lambda: model_runner.replay_post_capture_shape("decode"))
-    model_runner.post_capture_transient_bytes = max(prefill, decode)
+    (model_runner.post_capture_transient_bytes,) = _all_ranks(
+        [max(prefill, eager_prefill, decode)], op=dist.ReduceOp.MAX
+    )
+    eager_note = (
+        f", eager prefill {eager_prefill / (1 << 30):.2f} GB" if eager_prefill else ""
+    )
     logger.info(
-        "Post-capture KV sizing: transient %.2f GB (prefill %.2f GB, %s %.2f GB)",
+        "Post-capture KV sizing: transient %.2f GB (prefill %.2f GB%s, %s %.2f GB)",
         model_runner.post_capture_transient_bytes / (1 << 30),
         prefill / (1 << 30),
+        eager_note,
         decode_label,
         decode / (1 << 30),
     )

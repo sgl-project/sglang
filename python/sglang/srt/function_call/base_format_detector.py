@@ -510,3 +510,33 @@ class BaseFormatDetector(ABC):
         to constrain only the payload after that token.
         """
         return None
+
+    def supports_json_answer_or_tools(self) -> bool:
+        """Whether this detector's tool calls can be combined with a JSON
+        ``response_format`` in an ``OrFormat(json_answer, tool_calls)`` grammar.
+
+        Detectors whose tool syntax collides with bare JSON (e.g. Llama 3.2),
+        use explicit answer channels without a custom override (e.g. Harmony),
+        or use token-ID framing override this to ``False``.
+        """
+        return True
+
+    def get_answer_structural_tag(
+        self,
+        tools: List[Tool],
+        answer_format: Any,
+        *,
+        thinking_mode: bool = False,
+        parallel_tool_calls: bool = True,
+        strict_arguments: bool = False,
+        any_whitespace: bool = True,
+        max_whitespace_cnt: Optional[int] = None,
+    ) -> Optional[StructuralTag]:
+        """Return a model-native structural tag for automatic tool choice that
+        admits either tool calls or a final answer matching ``answer_format``.
+
+        Detectors with explicit answer channels (e.g. Kimi-K3) override this;
+        standard detectors return ``None`` and use generic ``OrFormat``
+        composition in ``FunctionCallParser``.
+        """
+        return None

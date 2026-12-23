@@ -1381,6 +1381,90 @@ def _weighted_route_sum_kernel(
     tl.store(out + tok * H + cols, acc, mask=cmask)
 
 
+@triton.jit
+def _expert_rmsnorm_weighted_sum_indexed_kernel(
+    rows_ptr,
+    route_index_ptr,
+    local_expert_ids_ptr,
+    route_weights_ptr,
+    norm_scales_ptr,
+    output_ptr,
+    eps,
+    hidden_size: tl.constexpr,
+    top_k: tl.constexpr,
+    num_local_experts: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    token = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK_H)
+    col_mask = cols < hidden_size
+    accumulator = tl.zeros((BLOCK_H,), dtype=tl.float32)
+    for slot in range(top_k):
+        route = token * top_k + slot
+        row = tl.load(route_index_ptr + route).to(tl.int64)
+        local_expert = tl.load(local_expert_ids_ptr + route)
+        is_local = (row >= 0) & (local_expert >= 0) & (local_expert < num_local_experts)
+        mask = col_mask & is_local
+        x = tl.load(rows_ptr + row * hidden_size + cols, mask=mask, other=0.0).to(
+            tl.float32
+        )
+        variance = tl.sum(x * x, axis=0) / hidden_size
+        rstd = tl.rsqrt(variance + eps)
+        scale = tl.load(
+            norm_scales_ptr + local_expert * hidden_size + cols, mask=mask, other=0.0
+        ).to(tl.float32)
+        normalized = tl.where(is_local, x * rstd * scale, 0.0)
+        # Rounded to the rows' dtype, as the two-kernel path stores it before weighting.
+        normalized = normalized.to(rows_ptr.dtype.element_ty).to(tl.float32)
+        accumulator += normalized * tl.load(route_weights_ptr + route).to(tl.float32)
+    tl.store(output_ptr + token * hidden_size + cols, accumulator, mask=col_mask)
+
+
+def expert_rmsnorm_weighted_sum_indexed(
+    rows: torch.Tensor,
+    route_index: torch.Tensor,
+    local_expert_ids: torch.Tensor,
+    route_weights: torch.Tensor,
+    norm_scales: torch.Tensor,
+    eps: float,
+) -> torch.Tensor:
+    """Normalize and sum indexed routes; negative row/expert indices are masked."""
+    num_tokens, top_k = route_index.shape
+    hidden_size = rows.shape[-1]
+    if (
+        local_expert_ids.shape != route_index.shape
+        or route_weights.shape != route_index.shape
+    ):
+        raise ValueError(
+            "Route indices, expert IDs, and weights must have matching shapes"
+        )
+    if norm_scales.ndim != 2 or norm_scales.shape[1] != hidden_size:
+        raise ValueError("Expert norm scales must have the same hidden width as rows")
+    if not rows.is_contiguous():
+        raise ValueError("Expert-sorted rows must be contiguous")
+    output = torch.empty(
+        (num_tokens, hidden_size), dtype=rows.dtype, device=rows.device
+    )
+    if num_tokens == 0:
+        return output
+    block_h = triton.next_power_of_2(hidden_size)
+    _expert_rmsnorm_weighted_sum_indexed_kernel[(num_tokens,)](
+        rows,
+        route_index.contiguous(),
+        local_expert_ids.contiguous(),
+        route_weights.contiguous(),
+        norm_scales.contiguous(),
+        output,
+        eps,
+        hidden_size=hidden_size,
+        top_k=top_k,
+        num_local_experts=norm_scales.shape[0],
+        BLOCK_H=block_h,
+        num_warps=16 if block_h >= 4096 else 8,
+    )
+    return output
+
+
 def expert_rmsnorm_weighted_sum(eo, ids, rw, sc, eps: float) -> torch.Tensor:
     nt, topk, h = eo.shape
     assert ids.shape == (nt, topk) == rw.shape and sc.ndim == 2 and sc.shape[1] == h
@@ -2784,33 +2868,22 @@ def moe_ep_deepgemm_preprocess(
             group_size=block_k,
         )
         gateup_input_scale = gateup_input_scale.transpose(1, 2)
-    elif is_fp8:
-        hidden_states, scale = per_token_group_quant_fp8(hidden_states, block_k)
-        gateup_input_scale = torch.empty(
-            (gateup_input.size(0), gateup_input.size(1), scale.size(1)),
-            device=hidden_states.device,
-            dtype=scale.dtype,
-        )
-        fill_gateup_input_triton_kernel[(hidden_states.shape[0],)](
-            hidden_states,
-            scale,
-            gateup_input,
-            gateup_input_scale,
-            src2dst,
-            topk_ids,
-            top_k,
-            hidden_states.size(1),
-            scale.size(1),
-            m_max,
-            scale.stride(0),
-            scale.stride(1),
-            BLOCK_SIZE=1024,
-            IS_FP8=True,
-            SCALE_MN_MAJOR=False,
-        )
     else:
-        scale = None
-        gateup_input_scale = None
+        if is_fp8:
+            hidden_states, scale = per_token_group_quant_fp8(hidden_states, block_k)
+            scale_dim = scale.size(1)
+            gateup_input_scale = torch.empty(
+                (gateup_input.size(0), gateup_input.size(1), scale_dim),
+                device=hidden_states.device,
+                dtype=scale.dtype,
+            )
+            scale_strides = scale.stride()
+        else:
+            scale = None
+            gateup_input_scale = None
+            scale_dim = 0
+            scale_strides = (0, 0)
+
         fill_gateup_input_triton_kernel[(hidden_states.shape[0],)](
             hidden_states,
             scale,
@@ -2820,12 +2893,12 @@ def moe_ep_deepgemm_preprocess(
             topk_ids,
             top_k,
             hidden_states.size(1),
-            0,
+            scale_dim,
             m_max,
-            0,
-            0,
+            scale_strides[0],
+            scale_strides[1],
             BLOCK_SIZE=1024,
-            IS_FP8=False,
+            IS_FP8=is_fp8,
             SCALE_MN_MAJOR=False,
         )
 

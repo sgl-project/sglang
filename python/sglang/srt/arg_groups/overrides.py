@@ -340,6 +340,39 @@ def _muse_spark_overrides(server_args: Any, hf_config: Any) -> dict:
     return overrides
 
 
+@_register_for("ZayaForCausalLM")
+def _zaya_overrides(server_args: Any, hf_config: Any) -> dict:
+    from sglang.srt.configs.zaya import ZayaConfig
+
+    cfg = resolving_view(server_args)
+    if attn_dp_enabled_of(cfg):
+        raise ValueError(
+            "ZayaForCausalLM does not support data-parallel attention "
+            "(--enable-dp-attention). Disable DP attention or use tensor parallelism."
+        )
+    zaya_use_eda = hf_config.zaya_use_eda if isinstance(hf_config, ZayaConfig) else True
+    if cfg.pp_size > 1 and zaya_use_eda:
+        raise ValueError(
+            "ZayaForCausalLM with EDA routing (zaya_use_eda=True) does not "
+            "support pipeline parallelism (--pp-size > 1)."
+        )
+    # Zaya's no-buffer convolution state requires unit pages. The SM100
+    # defaults (TRTLLM MHA and FA4) both force larger pages.
+    if get_platform().is_sm100 and not cfg.disable_radix_cache:
+        if "fa4" in (
+            cfg.attention_backend,
+            cfg.prefill_attention_backend,
+            cfg.decode_attention_backend,
+        ):
+            raise ValueError(
+                "Zaya requires page size 1 with radix caching on SM100. "
+                "Use --attention-backend triton instead of fa4."
+            )
+        if cfg.attention_backend is None:
+            return {"attention_backend": "triton"}
+    return {}
+
+
 @register_model_override_predicate(
     lambda arch: (
         "Step3p5ForCausalLM" in arch or "Step3p7ForConditionalGeneration" in arch
@@ -692,6 +725,7 @@ def _dsa_split_backend_resolution(view: Any) -> dict:
     """
     from sglang.srt.configs.model_config import (
         dsa_shared_kv_providers,
+        get_dsa_index_kpool,
         is_deepseek_dsa,
         is_kimi_k31,
     )
@@ -737,6 +771,13 @@ def _dsa_split_backend_resolution(view: Any) -> dict:
         and not get_platform().is_hip
     )
 
+    hisparse_fp8_kpool = (
+        view.enable_hisparse
+        and kv_cache_dtype == "fp8_e4m3"
+        and not get_platform().is_hip
+        and get_dsa_index_kpool(hf_config) > 1
+    )
+
     if getattr(hf_config, "learnable_sink", False):
         backend = "flashmla_sparse"
         declared = _pin_dsa_backends(
@@ -754,7 +795,7 @@ def _dsa_split_backend_resolution(view: Any) -> dict:
         )
         return declared
 
-    if is_glm_sm12_fp8:
+    if is_glm_sm12_fp8 and not hisparse_fp8_kpool:
         backend = "flashinfer_sparse_mla"
         if not user_set_prefill:
             declared["dsa_prefill_backend"] = backend
@@ -769,22 +810,28 @@ def _dsa_split_backend_resolution(view: Any) -> dict:
     if view.enable_hisparse:
         from sglang.srt.arg_groups.hisparse_hook import _hisparse_default_backend
 
-        backend = _hisparse_default_backend(kv_cache_dtype)
+        # KPool appends tail columns that the packed-FP8 decode paths do not
+        # consume. Use the raw-FP8 TileLang layout for both phases instead.
+        backend = (
+            "tilelang"
+            if hisparse_fp8_kpool
+            else _hisparse_default_backend(kv_cache_dtype)
+        )
         if not user_set_prefill:
             declared["dsa_prefill_backend"] = backend
         if not user_set_decode:
             declared["dsa_decode_backend"] = backend
         prefill = declared.get("dsa_prefill_backend", view.dsa_prefill_backend)
         decode = declared.get("dsa_decode_backend", view.dsa_decode_backend)
-        if (
-            not get_platform().is_hip
-            and kv_cache_dtype == "fp8_e4m3"
-            and "tilelang" in (prefill, decode)
-        ):
-            raise ValueError("CUDA TileLang FP8 KV does not support HiSparse.")
-        # The hisparse allow-list in hisparse_hook is platform- but not
-        # dtype-aware, so an explicitly requested backend still has to clear the
-        # shared backend/kv-cache-dtype rules before this arm returns early.
+        if hisparse_fp8_kpool and (prefill != "tilelang" or decode != "tilelang"):
+            raise ValueError(
+                "CUDA HiSparse with FP8 KV and index_kpool > 1 requires both DSA "
+                "backends to be tilelang: packed-FP8 backends do not support KPool "
+                "tail columns in this path. Use --dsa-prefill-backend tilelang "
+                "--dsa-decode-backend tilelang; "
+                f"got prefill={prefill!r}, decode={decode!r}."
+            )
+        # HiSparse also requires compatible KV layouts on both DSA backends.
         _check_dsa_backend_constraints(
             kv_cache_dtype,
             prefill,
@@ -2146,8 +2193,27 @@ def _dllm_overlap_disable(view: Any) -> dict:
         return {}
     if view.disable_overlap_schedule:
         return {}
+    from sglang.srt.dllm.algorithm import get_algorithm_cls
+    from sglang.srt.dllm.algorithm.base import DeviceStepAlgorithm
+
+    algorithm = get_algorithm_cls(view.dllm_algorithm)
+    supports_overlap = (
+        callable(getattr(algorithm, "run_overlap", None))
+        if algorithm.requires_separate_context_encoding
+        else issubclass(algorithm, DeviceStepAlgorithm)
+    )
+    if (
+        supports_overlap
+        and view.dllm_fdfo
+        and view.device == "cuda"
+        and get_platform().is_cuda
+        and view.speculative_algorithm is None
+        and not attn_dp_enabled_of(view)
+    ):
+        return {}
     logger.warning(
-        "Overlap schedule is disabled because of using diffusion LLM inference"
+        "Disabling overlap scheduling for the current dLLM configuration (%s)",
+        view.dllm_algorithm,
     )
     return {"disable_overlap_schedule": True}
 
@@ -2211,118 +2277,6 @@ def _hrm_text_attention_force(view: Any) -> dict:
 def should_report_expert_balancedness(server_args: Any) -> bool:
     cfg = resolving_view(server_args)
     return cfg.expert_balancedness_report_mode != "off"
-
-
-def record_post_capture_kv_sizing_plan(server_args: Any, planned: bool) -> None:
-    server_args._post_capture_kv_sizing_plan = planned
-
-
-def post_capture_kv_sizing_plan(server_args: Any) -> bool:
-    planned = server_args._post_capture_kv_sizing_plan
-    current = post_capture_kv_sizing_planned(server_args)
-    if planned != current:
-        raise RuntimeError(
-            "Post-capture KV sizing decision changed after mem_fraction_static "
-            f"was derived from it (decided {planned}, now {current}); a hook "
-            "after handle_mem_fraction_static changed its inputs."
-        )
-    return planned
-
-
-def post_capture_kv_sizing_planned(server_args: Any) -> bool:
-    """Whether the mem_fraction heuristic may skip the graph reserve; must be
-    False for any config the runtime won't post-capture-size, else it gets an
-    under-reserved fraction."""
-    cfg = resolving_view(server_args)
-    # Logical-page sharding always runs prefill eagerly. This predicate runs
-    # before the sharding hook disables prefill capture, so gate on the feature
-    # itself to retain eager activation headroom in the memory heuristic.
-    if cfg.enable_kv_cache_sharding:
-        return False
-
-    mla_enabled = use_mla_backend(server_args)
-    if not envs.SGLANG_ENABLE_POST_CAPTURE_KV_SIZING.get():
-        return False
-    if cfg.device != "cuda":
-        return False
-    if cfg.dcp_size != 1 and not cfg.enable_unified_memory:
-        return False
-    if (
-        mla_enabled
-        and not cfg.enable_unified_memory
-        and (
-            cfg.enable_hisparse
-            or cfg.enable_dsa_cache_layer_split
-            or cfg.kv_cache_dtype in ("nvfp4", "fp4_mx_block16")
-        )
-    ):
-        return False
-    if cfg.prefill_only_disable_kv_cache:
-        return False
-    if cfg.enable_memory_saver:
-        return False
-    if envs.SGLANG_MOONCAKE_CUSTOM_MEM_POOL.get() is not None:
-        return False
-    # NIXL registers each unified arena as one region; post-capture VMM backing can
-    # span multiple CUDA allocations, not qualified with our UCX registration.
-    if (
-        cfg.enable_unified_memory
-        and cfg.disaggregation_mode != "null"
-        and cfg.disaggregation_transfer_backend == "nixl"
-    ):
-        return False
-    # Mooncake over EFA cannot register the CUDA VMM allocation used by
-    # post-capture KV sizing. Fall back to the regular cudaMalloc-backed pool.
-    if (
-        cfg.disaggregation_transfer_backend == "mooncake"
-        and envs.MOONCAKE_PROTOCOL.get().lower() == "efa"
-    ):
-        return False
-
-    model_config = model_config_of(server_args)
-
-    if cfg.disaggregation_mode != "prefill":
-        # The headroom measures one speculative step through the worker, which
-        # needs the scheduler relay (PP), a live pool before finalization (not
-        # the unified arena) and idle batches on every DP rank (not UNO).
-        if cfg.speculative_algorithm is not None and (
-            cfg.pp_size > 1
-            or cfg.enable_unified_memory
-            or (cfg.speculative_algorithm == "UNO" and cfg.attn_dp_size > 1)
-        ):
-            return False
-        decode_cfg = cfg.cuda_graph_config.decode
-        if decode_cfg.backend == Backend.DISABLED:
-            return False
-        # Decode batches above the captured sizes run eagerly, outside the measured
-        # headroom; an unset running limit is capped at the captured sizes instead.
-        if cfg.max_running_requests is not None and (
-            cfg.max_running_requests // max(cfg.attn_dp_size, 1) > decode_cfg.max_bs
-        ):
-            return False
-
-    if cfg.disaggregation_mode != "decode":
-        prefill_cfg = cfg.cuda_graph_config.prefill
-        # We can only skip eager activation headroom when the largest
-        # prefill forward batch size is already graph-captured. Otherwise,
-        # an eager forward will need more memory and lead to OOM.
-        if (
-            prefill_cfg.backend == Backend.DISABLED
-            or cfg.chunked_prefill_size <= 0
-            or max_prefill_buffer_tokens(server_args) > max(prefill_cfg.bs or (0,))
-        ):
-            return False
-
-    from sglang.srt.configs.model_config import (
-        is_minimax_sparse,
-        uses_compressed_kv_attention,
-    )
-
-    hf_config = model_config.hf_config
-    if uses_compressed_kv_attention(hf_config) or is_minimax_sparse(hf_config):
-        return False
-
-    return True
 
 
 def max_prefill_buffer_tokens(server_args: Any) -> int:

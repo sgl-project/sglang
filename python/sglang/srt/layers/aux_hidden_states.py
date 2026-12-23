@@ -58,20 +58,25 @@ class AuxHiddenStatePacker:
     def slot(self, like: torch.Tensor, num_rows: Optional[int] = None) -> torch.Tensor:
         """Take the next capture's view of the packed buffer, shaped like ``like``
         (with ``num_rows`` rows if given), for a producer that writes it in place."""
-        feature_size = int(like.shape[-1])
-        if self._feature_size is None:
-            self._feature_size = feature_size
-            rows = (
-                like.shape[:-1] if num_rows is None else (num_rows, *like.shape[1:-1])
+        shape = like.shape if num_rows is None else (num_rows, *like.shape[1:])
+        if self._buffer is None:
+            self._buffer = like.new_empty(
+                (*shape[:-1], int(shape[-1]) * self._num_captures)
             )
-            shape = (*rows, feature_size * self._num_captures)
-            if self._buffer is None:
-                self._buffer = like.new_empty(shape)
-            elif self._buffer.shape != shape or self._buffer.dtype != like.dtype:
+        return self.slot_of(shape, like.dtype)
+
+    def slot_of(self, shape: Sequence[int], dtype: torch.dtype) -> torch.Tensor:
+        """``slot`` for a capture of ``shape`` and ``dtype``; needs the ``out``
+        buffer, for a producer that has no tensor of the capture's dtype."""
+        feature_size = int(shape[-1])
+        if self._feature_size is None:
+            full = (*shape[:-1], feature_size * self._num_captures)
+            if self._buffer.shape != full or self._buffer.dtype != dtype:
                 raise ValueError(
                     f"aux hidden output buffer is {tuple(self._buffer.shape)} "
-                    f"{self._buffer.dtype}, captures need {shape} {like.dtype}"
+                    f"{self._buffer.dtype}, captures need {full} {dtype}"
                 )
+            self._feature_size = feature_size
         start = self._idx * self._feature_size
         self._idx += 1
         return self._buffer[..., start : start + self._feature_size]

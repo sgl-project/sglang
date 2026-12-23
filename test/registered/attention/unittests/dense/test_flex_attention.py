@@ -2,10 +2,9 @@ import unittest
 
 import torch
 
-from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
+from sglang.test.kits.attention_unittest import dense_cases
 from sglang.test.kits.attention_unittest.attention_methods.dense_attention import (
-    DenseAttentionCase,
     make_dense_cases,
     run_dense_attention_case,
 )
@@ -22,34 +21,7 @@ register_amd_ci(est_time=75, stage="base-b", runner_config="1-gpu-small-amd")
 @unittest.skipIf(not torch.cuda.is_available(), "CUDA is required")
 class TestFlexDenseAttentionBackendCorrectness(CustomTestCase):
     CASES = make_dense_cases("flex_attention")
-    SPLIT_OP_CASES = (
-        (
-            DenseAttentionCase(
-                name="runner_split_op_mha_extend_ragged_page_boundary",
-                backend="flex_attention",
-                forward_mode=ForwardMode.EXTEND,
-                num_heads=4,
-                num_kv_heads=4,
-                page_size=16,
-                prefix_lens=(0, 8, 16),
-                extend_lens=(15, 8, 1),
-            ),
-            32,
-        ),
-        (
-            DenseAttentionCase(
-                name="runner_split_op_gqa_extend_cross_page_boundary",
-                backend="flex_attention",
-                forward_mode=ForwardMode.EXTEND,
-                num_heads=4,
-                num_kv_heads=2,
-                page_size=16,
-                prefix_lens=(15,),
-                extend_lens=(2,),
-            ),
-            4,
-        ),
-    )
+    SPLIT_OP_CASES = dense_cases.split_op_cases("flex_attention")
 
     def test_projected_dense_attention_cases(self):
         for case in self.CASES:
@@ -59,27 +31,7 @@ class TestFlexDenseAttentionBackendCorrectness(CustomTestCase):
     # Layout-robustness. See dense/test_triton.py for full rationale.
     # Flex attention uses PyTorch flex_attention which builds the mask
     # from logical positions, so it's robust to all non-tidy layouts.
-    LAYOUT_ROBUSTNESS_CASES = (
-        DenseAttentionCase(
-            name="layout_extend_two_request_ragged",
-            backend="flex_attention",
-            forward_mode=ForwardMode.EXTEND,
-            num_heads=12,
-            num_kv_heads=12,
-            page_size=16,
-            prefix_lens=(8, 16),
-            extend_lens=(8, 16),
-        ),
-        DenseAttentionCase(
-            name="layout_decode_page_boundary",
-            backend="flex_attention",
-            forward_mode=ForwardMode.DECODE,
-            num_heads=12,
-            num_kv_heads=12,
-            page_size=16,
-            prefix_lens=(15, 16, 17),
-        ),
-    )
+    LAYOUT_ROBUSTNESS_CASES = dense_cases.layout_cases("flex_attention")
 
     def test_layout_robustness_cases(self):
         for case in self.LAYOUT_ROBUSTNESS_CASES:

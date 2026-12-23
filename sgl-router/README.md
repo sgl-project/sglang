@@ -195,9 +195,16 @@ when there is no preferred engine or it fails admission. With
 `--affinity-mode prefer` (default) the preferred engine wins whenever it is
 admitted. With `--affinity-mode balanced` the router also samples an
 alternative and switches only when the preferred engine's load exceeds both
-`alternative * --affinity-load-factor` (default 2) and
+`alternative * --affinity-load-factor` (default 4) and
 `alternative + --affinity-load-gap`, measured by `--affinity-balanced-by`
 (`prefill-tokens` by default, or `running-requests`).
+
+Under `prefill-tokens` both sides include this request's own uncached tokens,
+which on the alternative is the whole prompt, so the bar is roughly
+`--affinity-load-factor * (alternative_waiting + prompt_tokens)` and scales with
+prompt length, as does the cost of a wrong move: one full re-prefill.
+Long-prompt, high-reuse traffic wants a higher factor than the default; see the
+tuning section of the [DP/DPA router guide](https://docs.sglang.ai/docs/advanced_features/dp_dpa_router_guide#tuning-balanced-affinity).
 
 Admission flags set per-engine caps; an engine at a cap is skipped:
 
@@ -405,6 +412,11 @@ unset fields inherit the CLI flags. See
   answers a request for at most one token on the prefill engine alone, with no
   decode and no KV transfer; see
   [single-token requests](REFERENCE.md#single-token-requests-on-prefill).
+- **Image prefetch**: the router downloads each http(s) chat image once and
+  sends it inline to every engine, so prefill and decode see the same image;
+  it follows the engines' own media URL policy from `/server_info`, and
+  `--disable-mm-prefetch` turns it off; see
+  [image prefetch](REFERENCE.md#image-prefetch).
 - **Request body size**: inference routes answer `413` past 32 MiB;
   `SGLANG_ROUTER_MAX_BODY_BYTES=<bytes>` raises the cap for large multimodal
   requests, at the cost of more router memory per in-flight request; see

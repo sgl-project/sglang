@@ -1,3 +1,4 @@
+import asyncio
 import os
 import threading
 import unittest
@@ -37,6 +38,9 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
         mm_processor_worker_num=0,
         mm_io_worker_num=0,
         image_processor=None,
+        mm_decode_slots=0,
+        mm_feature_transport="cpu",
+        mm_preprocessing_device="auto",
     ):
         """Create a BaseMultimodalProcessor via the real __init__ with mocked deps."""
         from sglang.srt.multimodal.processors.base_processor import (
@@ -48,10 +52,13 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
             allowed_media_domains=[],
             mm_processor_worker_num=mm_processor_worker_num,
             mm_io_worker_num=mm_io_worker_num,
+            mm_decode_slots=mm_decode_slots,
+            mm_feature_transport=mm_feature_transport,
             mm_preprocess_cache_size_mb=None,
             tokenizer_worker_num=1,
             trust_mm_content_hashes=False,
             media_url_max_file_size_mb=64,
+            mm_preprocessing_device=mm_preprocessing_device,
         )
         override.install()
         self.addCleanup(override.restore)
@@ -66,6 +73,8 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
             allowed_media_domains=[],
             mm_processor_worker_num=mm_processor_worker_num,
             mm_io_worker_num=mm_io_worker_num,
+            mm_decode_slots=mm_decode_slots,
+            mm_feature_transport=mm_feature_transport,
             mm_preprocess_cache_size_mb=None,
             tokenizer_worker_num=1,
             trust_mm_content_hashes=False,
@@ -125,6 +134,104 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
             )
         self.assertEqual(proc.mm_processor_worker_num, 1)
         self.assertIsNone(proc.mm_processor_executor)
+
+    def _decode_slots(self, **kwargs):
+        from transformers import BaseImageProcessor
+
+        with (
+            self._patch_platform(cuda_alike=True, device_type="cuda"),
+            patch(
+                "sglang.srt.multimodal.transport.feature_transport._create_cuda_context"
+            ),
+        ):
+            proc = self._make_processor(
+                {}, image_processor=MagicMock(spec=BaseImageProcessor), **kwargs
+            )
+            proc._init_media_decode_slots()
+        return proc.media_decode_slots._value
+
+    def test_auto_decode_slots_follow_the_feature_transport(self):
+        """A GPU processor call whose temporaries are freed between calls leaves
+        room for one more decoded request; one kept for a GPU transport does not."""
+        for transport, slots in (("cpu", 2), ("cuda_ipc", 1), ("cuda_vmm", 1)):
+            with self.subTest(transport=transport):
+                self.assertEqual(
+                    self._decode_slots(mm_feature_transport=transport), slots
+                )
+
+    def test_auto_decode_slots_add_one_to_explicit_processor_workers(self):
+        from sglang.srt.multimodal.processors.base_processor import (
+            BaseMultimodalProcessor,
+        )
+
+        with patch.object(
+            BaseMultimodalProcessor, "supports_mm_processor_concurrency", True
+        ):
+            self.assertEqual(self._decode_slots(mm_processor_worker_num=3), 4)
+
+    def test_explicit_decode_slots_win(self):
+        for transport in ("cpu", "cuda_ipc"):
+            with self.subTest(transport=transport):
+                self.assertEqual(
+                    self._decode_slots(
+                        mm_decode_slots=5, mm_feature_transport=transport
+                    ),
+                    5,
+                )
+
+    def test_negative_decode_slots_are_rejected(self):
+        from sglang.srt.server_args import ServerArgs
+
+        with self.assertRaisesRegex(AssertionError, "decode slots"):
+            ServerArgs(
+                model_path="dummy",
+                served_model_name="dummy",
+                mm_decode_slots=-1,
+                chunked_prefill_size=-1,
+            ).check_server_args()
+
+    def test_cpu_preprocessing_decodes_on_cpu_and_keeps_two_workers(self):
+        """nvJPEG and torchcodec would allocate on the GPU that CPU
+        preprocessing keeps free, and CPU work no longer contends with the
+        scheduler for that GPU."""
+        from transformers import BaseImageProcessor
+
+        from sglang.srt.multimodal.processors.base_processor import (
+            MultimodalSpecialTokens,
+        )
+
+        tokens = MultimodalSpecialTokens(
+            image_token="<image>", video_token="<video>"
+        ).build(None)
+        image = SimpleNamespace(mode="RGB", load=lambda: None)
+        mixin = "sglang.srt.multimodal.multimodal_processor_mixin"
+        for setting, decode_on_gpu, workers in (("auto", True, 1), ("cpu", False, 2)):
+            with self.subTest(setting=setting):
+                with self._patch_platform(cuda_alike=True, device_type="cuda"):
+                    proc = self._make_processor(
+                        {},
+                        image_processor=MagicMock(spec=BaseImageProcessor),
+                        mm_preprocessing_device=setting,
+                    )
+                self.addCleanup(proc.shutdown)
+                self.assertEqual(proc.mm_processor_worker_num, workers)
+                with (
+                    patch(
+                        f"{mixin}.load_image", return_value=(image, None)
+                    ) as load_image,
+                    patch(f"{mixin}.load_video", return_value="frames") as load_video,
+                ):
+                    asyncio.run(
+                        proc.fast_load_mm_data(
+                            prompt="<image><video>",
+                            multimodal_tokens=tokens,
+                            image_data=["img"],
+                            video_data=["clip"],
+                        )
+                    )
+                load_image.assert_called_once()
+                self.assertEqual(load_image.call_args.args, ("img", decode_on_gpu))
+                load_video.assert_called_once_with("clip", use_gpu=decode_on_gpu)
 
 
 class TestStreamOrderedMmFeaturePool(CustomTestCase):

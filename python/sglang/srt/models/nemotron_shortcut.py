@@ -73,6 +73,11 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 )
 from sglang.srt.managers.mm_utils import general_mm_embed_routine, pad_mm_tokens
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
+from sglang.srt.model_executor.cuda_graph_config import (
+    Backend,
+    Phase,
+    check_cuda_graph_backend,
+)
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.nemotron_shortcut_vision import (
@@ -754,6 +759,10 @@ class NemotronShortcutTextModel(nn.Module):
         return self.norm(self.residual_readout(streams))
 
 
+def _prefill_graph_enabled() -> bool:
+    return check_cuda_graph_backend(Phase.PREFILL, Backend.BREAKABLE)
+
+
 class NemotronShortcutModel(nn.Module):
     """Mirrors the checkpoint's `model.{language_model,vision_tower,
     multi_modal_projector}` nesting; vision_config None builds the text stack only."""
@@ -773,6 +782,34 @@ class NemotronShortcutModel(nn.Module):
             self.multi_modal_projector = NemotronShortcutMultiModalProjector(
                 vision_parent_config
             )
+
+    # Breakable prefill CUDA graph (--cuda-graph-backend-prefill breakable). The
+    # runner captures the module that owns `.layers` and replaces its `forward`
+    # with the replay, so the text stack is exposed through this wrapper.
+    @property
+    def layers(self):
+        if not _prefill_graph_enabled():
+            raise AttributeError("layers")
+        return self.language_model.layers
+
+    @property
+    def supports_hybrid_prefill_graph(self) -> bool:
+        return True
+
+    @property
+    def hybrid_prefill_graph_dense_layers(self) -> frozenset[int]:
+        """Plain MLP blocks: no attention or MoE handler to hand to the graph."""
+        return frozenset(
+            i
+            for i, layer_type in enumerate(self.language_model.config.layer_types)
+            if layer_type == "mlp"
+        )
+
+    def get_input_embeddings(self):
+        return self.language_model.embed_tokens
+
+    def forward(self, input_ids, positions, forward_batch, input_embeds=None):
+        return self.language_model(input_ids, forward_batch, input_embeds)
 
 
 class NemotronShortcutForConditionalGeneration(nn.Module):
@@ -832,7 +869,28 @@ class NemotronShortcutForConditionalGeneration(nn.Module):
         input_embeds: Optional[torch.Tensor] = None,
         **kwargs,
     ):
-        if self.has_vision and input_embeds is None:
+        if _prefill_graph_enabled():
+            # The prefill graph replaces self.model.forward: go through it, not
+            # language_model directly, for text and image batches alike.
+            if (
+                self.has_vision
+                and input_embeds is None
+                and forward_batch.contains_mm_inputs()
+            ):
+                hidden_states = general_mm_embed_routine(
+                    input_ids=input_ids,
+                    forward_batch=forward_batch,
+                    language_model=self.model,
+                    multimodal_model=self,
+                    positions=positions,
+                )
+            else:
+                if input_embeds is None:
+                    input_embeds = self.model.language_model.embed_tokens(input_ids)
+                hidden_states = self.model(
+                    input_ids, positions, forward_batch, input_embeds=input_embeds
+                )
+        elif self.has_vision and input_embeds is None:
             hidden_states = general_mm_embed_routine(
                 input_ids=input_ids,
                 forward_batch=forward_batch,
