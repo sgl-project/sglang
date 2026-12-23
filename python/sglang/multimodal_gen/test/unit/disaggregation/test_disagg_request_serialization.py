@@ -24,8 +24,8 @@ from sglang.multimodal_gen.runtime.disaggregation.transport.request import (
     request_pickle_globals,
 )
 from sglang.multimodal_gen.runtime.distributed.ipc_cuda import CudaIpcRef
+from sglang.multimodal_gen.runtime.observability.perf_logger import RequestMetrics
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
-from sglang.multimodal_gen.runtime.utils.perf_logger import RequestMetrics
 from sglang.srt.observability.trace import TraceReqContext
 from sglang.srt.utils.serialization import safe_pickle_loads
 
