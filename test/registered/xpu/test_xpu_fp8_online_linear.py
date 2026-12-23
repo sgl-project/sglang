@@ -9,7 +9,7 @@ import unittest
 from unittest import mock
 
 import torch
-from transformers import DeepseekV2Config, Qwen2Config
+from transformers import DeepseekV2Config, Gemma4TextConfig, Qwen2Config
 
 from sglang.srt.configs.load_config import LoadConfig
 from sglang.srt.configs.model_config import ModelConfig
@@ -41,6 +41,8 @@ FP8_MODULE = "sglang.srt.layers.quantization.fp8"
 ONLINE_MODULE = "sglang.srt.hardware_backend.xpu.quantization.fp8_online_linear"
 BF16 = torch.bfloat16
 ONLINE = Fp8Config(is_checkpoint_fp8_serialized=False)
+# As the loader sets it for a model class with quantize_while_loading (gemma-4).
+ONLINE.model_quantize_while_loading = True
 
 
 def _rand(*shape, seed=0, mag=0.02):
@@ -318,33 +320,25 @@ class TestXpuOnlineFp8Linear(CustomTestCase):
                 HIDDEN, HIDDEN, bias=False, params_dtype=BF16, quant_config=ONLINE
             )
         self.assertIs(type(off_xpu.quant_method), Fp8LinearMethod)
-        # A model whose post_load_weights reads the checkpoint weights (MLA
-        # kv_b_proj absorption) keeps quantizing after loading.
-        after_load = Fp8Config(is_checkpoint_fp8_serialized=False)
-        after_load.model_post_load_weights = True
+        # Models that do not declare quantize_while_loading (e.g. MLA models, which
+        # absorb kv_b_proj from the checkpoint weight) and layers built off the XPU
+        # keep quantizing after loading.
+        not_declared = Fp8Config(is_checkpoint_fp8_serialized=False)
         with torch.device(DEV):
-            kv_b_proj = ReplicatedLinear(
-                HIDDEN, HIDDEN, bias=False, params_dtype=BF16, quant_config=after_load
+            undeclared = ReplicatedLinear(
+                HIDDEN, HIDDEN, bias=False, params_dtype=BF16, quant_config=not_declared
             )
-        self.assertIs(type(kv_b_proj.quant_method), Fp8LinearMethod)
-        # MLA kv_b_proj is absorbed from the checkpoint weight, in post_load_weights
-        # or (MiniCPM3, the DeepSeek loader) inside load_weights.
-        with torch.device(DEV):
-            mla = ReplicatedLinear(
-                HIDDEN,
-                HIDDEN,
-                bias=False,
-                params_dtype=BF16,
-                quant_config=ONLINE,
-                prefix="model.layers.0.self_attn.kv_b_proj",
+        self.assertIs(type(undeclared.quant_method), Fp8LinearMethod)
+        with torch.device("cpu"):
+            on_cpu = ReplicatedLinear(
+                HIDDEN, HIDDEN, bias=False, params_dtype=BF16, quant_config=ONLINE
             )
-        self.assertIs(type(mla.quant_method), Fp8LinearMethod)
+        self.assertIs(type(on_cpu.quant_method), Fp8LinearMethod)
 
-    def test_loader_flags_models_with_post_load_weights(self):
-        # The loader sets model_post_load_weights from the model class: MLA models
-        # (DeepseekV2 and the models built on it) define post_load_weights.
+    def test_loader_sets_quantize_while_loading_from_the_model_class(self):
         for config_cls, arch, expected in (
-            (DeepseekV2Config, "DeepseekV2ForCausalLM", True),
+            (Gemma4TextConfig, "Gemma4ForCausalLM", True),
+            (DeepseekV2Config, "DeepseekV2ForCausalLM", False),
             (Qwen2Config, "Qwen2ForCausalLM", False),
         ):
             with self.subTest(arch=arch), tempfile.TemporaryDirectory() as path:
@@ -367,7 +361,7 @@ class TestXpuOnlineFp8Linear(CustomTestCase):
                     ModelConfig.from_server_args(server_args), LoadConfig()
                 )
                 self.assertIsInstance(quant_config, Fp8Config)
-                self.assertIs(quant_config.model_post_load_weights, expected)
+                self.assertIs(quant_config.model_quantize_while_loading, expected)
 
 
 if __name__ == "__main__":
