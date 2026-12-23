@@ -13,6 +13,7 @@ from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import replace
 from enum import Enum, auto
+from typing import ClassVar
 
 import torch
 from tqdm.auto import tqdm
@@ -87,6 +88,9 @@ class PipelineStage(StageDedupMixin, ABC):
     # MAIN_RANK_ONLY_AND_SEND_TO_OTHERS: move the received batch's device tensors,
     # unpickled on the sender's device index, to the receiving rank's device.
     relocate_broadcast_batch: bool = False
+    # Opt-in capability flag for terminal decode stages that honor
+    # ``rollout_return_generated_output=False`` without running the decoder.
+    skip_decode_supported: ClassVar[bool] = False
 
     def __init__(self):
         self.server_args = get_global_server_args()
