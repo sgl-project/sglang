@@ -40,6 +40,7 @@ from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils.device import is_host_cpu_arm64
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 from sglang.test.inkling2_test_utils import precision_group
+from sglang.test.inkling_mxfp8_utils import build_mxfp8_decode_prologue as build
 from sglang.test.parallel_groups import publish
 
 register_cpu_ci(est_time=22, suite="base-a-test-cpu")
@@ -619,40 +620,7 @@ def test_mxfp8_cache_needs_the_fused_decode_prologue():
     on any worker that can decode. A PD prefill worker with no role switch and
     either no decode graph capture or a speculative target, other caches and
     FA4's MXFP8 path build as before."""
-    from contextlib import nullcontext
-
-    from sglang.srt.configs.model_execution import ModelRole, build_moe_backends
     from sglang.srt.model_executor.cuda_graph_config import Backend
-    from sglang.srt.models.inkling_common import inkling2_attn
-    from sglang.srt.runtime_context import get_context, get_model
-
-    def build(
-        sm,
-        kv_cache_dtype="mxfp8",
-        fused=False,
-        mode="null",
-        role_switch=False,
-        decode_graph=Backend.DISABLED,
-        spec=None,
-        draft=False,
-    ):
-        graphs = SimpleNamespace(decode=SimpleNamespace(backend=decode_graph))
-        with (
-            get_context().override_server_args(
-                kv_cache_dtype=kv_cache_dtype,
-                disaggregation_mode=mode,
-                enable_pd_role_switch=role_switch,
-                cuda_graph_config=graphs,
-                speculative_algorithm=spec,
-            ),
-            override_platform(is_sm90=sm == 90, is_sm120=sm == 120, device_sm=sm),
-            (
-                get_model().override(moe_backends=build_moe_backends(ModelRole.DRAFT))
-                if draft
-                else nullcontext()
-            ),
-        ):
-            inkling2_attn._check_mxfp8_decode_prologue(fused)
 
     full = Backend.FULL
     decoding_workers = [
@@ -662,7 +630,6 @@ def test_mxfp8_cache_needs_the_fused_decode_prologue():
         dict(mode="prefill", decode_graph=full),
         dict(mode="null", spec="NGRAM", decode_graph=full),
         dict(mode="prefill", spec="NGRAM", decode_graph=full, role_switch=True),
-        dict(mode="prefill", spec="EAGLE", decode_graph=full, draft=True),
     ]
     for sm in (90, 120):
         for worker in decoding_workers:

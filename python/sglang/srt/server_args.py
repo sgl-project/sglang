@@ -386,7 +386,9 @@ class ServerArgs:
         "MuseGlimmerForConditionalGeneration",
         "Cosmos3ForConditionalGeneration",
         "Cosmos3EdgeForConditionalGeneration",
+        "HYV4VLForConditionalGeneration",
         "Gemma4ForConditionalGeneration",
+        "Qwen4ExpForConditionalGeneration",
         "HYV4FlashForConditionalGeneration",
         "KimiK3ForConditionalGeneration",
         "KimiK31ForConditionalGeneration",
@@ -920,8 +922,12 @@ class PortArgs:
         worker_ports: list[int] | None = None,
     ) -> PortArgs:
         cfg = resolving_view(server_args)
+        metrics_server_port = cfg.metrics_server_port if cfg.enable_metrics else None
         if server_args.nccl_port is None:
             # The scheduler child binds this later; keep it out of the ephemeral range.
+            # When --metrics-server-port is set, Engine._launch_subprocesses binds it
+            # before PortArgs.init_new; get_free_port_below_ephemeral probes without
+            # SO_REUSEADDR and skips any bound port.
             nccl_port = get_free_port_below_ephemeral()
         else:
             nccl_port = server_args.nccl_port
@@ -1019,6 +1025,28 @@ class PortArgs:
             dist_init_overridden = bool(
                 envs.SGLANG_DISTRIBUTED_INIT_METHOD_OVERRIDE.get()
             )
+            # Keep this explicit deterministic collision check even though
+            # _launch_subprocesses pre-binds --metrics-server-port: Linux allows
+            # is_port_available()'s SO_REUSEADDR wildcard bind alongside a
+            # specific-IP non-listening SO_REUSEADDR socket, and wait_port_available()
+            # would otherwise sleep 30s before failing with a less clear error.
+            if metrics_server_port is not None and not reuses_primary_ports:
+                internal_ports = [
+                    ("port_base", port_base),
+                    ("detokenizer_port", detokenizer_port),
+                    ("metrics_port", metrics_port),
+                    ("scheduler_input_port", scheduler_input_port),
+                ]
+                if not (is_joiner or dist_init_overridden):
+                    internal_ports.append(("dist_init_port", dist_init_port))
+                if server_args.nnodes > 1:
+                    internal_ports.append(("load_collector_port", load_collector_port))
+                for port_name, internal_port in internal_ports:
+                    if metrics_server_port == internal_port:
+                        raise ValueError(
+                            f"--metrics-server-port ({metrics_server_port}) collides with "
+                            f"internal {port_name} ({internal_port})"
+                        )
             try:
                 if dp_rank is None and not reuses_primary_ports:
                     if not (is_joiner or dist_init_overridden):

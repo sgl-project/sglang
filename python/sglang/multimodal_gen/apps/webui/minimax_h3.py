@@ -9,6 +9,9 @@ from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import (
     PiH3PipelineConfig,
 )
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
+from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
+    sync_scheduler_client,
+)
 from sglang.multimodal_gen.runtime.entrypoints.utils import (
     prepare_request,
     save_outputs,
@@ -21,7 +24,6 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
     MINIMAX_H3_TASK_PARTITIONS,
     minimax_h3_task_profile,
 )
-from sglang.multimodal_gen.runtime.scheduler_client import sync_scheduler_client
 
 if TYPE_CHECKING:
     from sglang.multimodal_gen.runtime.server_args import ServerArgs
