@@ -163,6 +163,7 @@ def _finish_vision_topk(
             layer_id=moe.layer_id,
             topk_config=config,
             packed=packed,
+            renormalize_epsilon=_RENORMALIZE_SUM_EPSILON,
         )
     indices, weights, recorder_ids = _post_process_topk_ids(
         indices,

@@ -385,6 +385,44 @@ class TestRoutedExpertsForcing(CustomTestCase):
                     refusal, f"{REFUSED_ROUTES_MISSING}: held=0 requested=4"
                 )
 
+    def test_invalid_capture_joins_peer_vote(self):
+        group = SimpleNamespace(world_size=2, cpu_group=object())
+        for fault in ("missing", "short", "id", "layers", "retract"):
+            with (
+                self.subTest(fault=fault),
+                tempfile.TemporaryDirectory() as directory,
+                get_parallel().override(
+                    tp_size=2, attn_tp_size=2, moe_tp_size=2, tp_group=group
+                ),
+                patch("torch.distributed.all_reduce") as reduce,
+            ):
+                engine, req = self._file_session(directory)
+                engine.extend(req, 0, 8)
+                req.output_ids.append(9)
+                reduce.reset_mock()
+                if fault == "retract":
+                    engine.host.fill_(LAYOUT.num_logical_experts)
+                    engine.retract(req)
+                    self.assertIsInstance(req.discard_output_reason, FINISH_ABORT)
+                    self.assertEqual(
+                        req.routed_experts_forcing_state.retract_snapshots, 0
+                    )
+                else:
+                    engine.collect(req)
+                    if fault == "missing":
+                        req.routed_experts = None
+                    elif fault == "short":
+                        req.routed_experts = req.routed_experts[:-1]
+                    elif fault == "layers":
+                        req.routed_experts = req.routed_experts[:, :1]
+                    else:
+                        req.routed_experts.fill_(LAYOUT.num_logical_experts)
+                    engine.forcing.commit_on_finish(req)
+                    self.assertIsInstance(req.finished_reason, FINISH_ABORT)
+                reduce.assert_called_once()
+                self.assertEqual(reduce.call_args.args[0].tolist(), [1])
+                self.assertIs(reduce.call_args.kwargs["group"], group.cpu_group)
+
     def test_failed_batch_read_discards_only_the_affected_request(self):
         """A damaged prefix must not poison another session in the batch."""
         with tempfile.TemporaryDirectory() as directory:

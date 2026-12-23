@@ -12,7 +12,7 @@ import shutil
 import tempfile
 import weakref
 from collections import OrderedDict
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from typing import Optional, Union
 
@@ -238,17 +238,17 @@ class HeldRoutesStore:
         return flags.bool().tolist()
 
     @contextmanager
-    def synchronized_io(self) -> Iterator[None]:
+    def synchronized_capture(self) -> Iterator[None]:
         """Agree before publishing rows or evicting any other session."""
         error = None
         try:
             yield
-        except OSError as exc:
+        except (OSError, ValueError, IndexError) as exc:
             error = exc
         if self.sync_failures([error is not None])[0]:
             if error is not None:
                 raise error
-            raise OSError("Held-route I/O failed on a TP peer")
+            raise OSError("Held-route capture or I/O failed on a TP peer")
 
     def keep(self, rows: np.ndarray) -> Rows:
         """``rows`` where the store keeps rows: a file of its directory, if it has one."""
@@ -276,7 +276,7 @@ class HeldRoutesStore:
         key: str,
         *,
         token_ids: Sequence[int],
-        rows: HeldRoutes,
+        rows: HeldRoutes | Callable[[], HeldRoutes],
         admission: Admission,
     ) -> bool:
         """Make ``rows`` the key's rows for ``token_ids``; return whether it applied.
@@ -285,13 +285,17 @@ class HeldRoutesStore:
         rows so the next turn is refused. A late commit may come from a retried
         turn's abandoned attempt, which the store cannot tell from the kept one.
         """
-        if rows.end != len(token_ids) - 1:
-            raise ValueError(f"{rows.end} rows for {len(token_ids)} tokens")
         if self._last_change(key) > admission.generation:
             self.invalidate(key)
             return False
-        if rows.end <= self.max_tokens:
-            with self.synchronized_io():
+        # A rank with missing or invalid capture data must still join the same
+        # vote as peers that successfully staged their rows on disk.
+        with self.synchronized_capture():
+            if callable(rows):
+                rows = rows()
+            if rows.end != len(token_ids) - 1:
+                raise ValueError(f"{rows.end} rows for {len(token_ids)} tokens")
+            if rows.end <= self.max_tokens:
                 rows = self._owning(rows)
         self._discard(key)
         self._generation += 1
