@@ -66,12 +66,11 @@ from sglang.srt.managers.scheduler_components.request_list import (
     assert_empty,
 )
 from sglang.srt.model_executor.model_runner_components.weight_updater import (
-    _unsupported_derived_weight_cache_error,
     unwrap_local_serialized_tensors,
 )
 from sglang.srt.model_executor.weight_checker import overall_checksum
 from sglang.srt.platforms import current_platform
-from sglang.srt.runtime_context import get_exec, get_parallel
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.weight_cache.utils import assert_weight_cache_inactive
 
 if TYPE_CHECKING:
@@ -129,47 +128,6 @@ class _WeightUpdateSession(msgspec.Struct, frozen=True):
     loaded_weights: bool = False
 
 
-def gather_pp_weight_update_rejection(
-    pp_group: Optional[Any],
-    local_reason: Optional[str],
-    tp_group: Optional[Any] = None,
-) -> Optional[str]:
-    """The stage-local refusal, shared with the other pipeline stages.
-
-    A stage holding no expert block cannot see another stage's derived-weight
-    constraint, while every stage answers an update itself. Only markers
-    published by loading are covered, which is what the predicate promises.
-
-    The TP peers of one stage answer the same request, so they agree first: a
-    pipeline group holds one TP position, so its peer would wait at the barrier.
-
-    A bare-fault elastic-EP joiner stays out with its own reason: it attaches to
-    the live group, whose serving ranks gathered at their own startup and never
-    enter this collective again. A scale or offset-recover cohort starts together
-    in a group of its own, so it keeps the consensus.
-    """
-    if get_exec().moe.is_ep_joiner and not get_exec().moe.is_ep_offset_joiner:
-        return local_reason
-    if tp_group is not None and tp_group.world_size > 1:
-        reasons = tp_group.all_gather_object(local_reason)
-        local_reason = next((reason for reason in reasons if reason is not None), None)
-    if pp_group is None or pp_group.world_size == 1:
-        return local_reason
-    reasons = pp_group.all_gather_object(local_reason)
-    return next((reason for reason in reasons if reason is not None), None)
-
-
-def stage_weight_update_rejection(tp_worker: Any) -> Optional[str]:
-    """This stage's derived-weight refusal, or None.
-
-    Only a torch model can carry the marker; MLX runs a bare stub object.
-    """
-    model = getattr(getattr(tp_worker, "model_runner", None), "model", None)
-    if not isinstance(model, torch.nn.Module):
-        return None
-    return _unsupported_derived_weight_cache_error(model)
-
-
 @dataclass(kw_only=True, slots=True)
 class SchedulerWeightUpdaterManager:
     tp_worker: Any
@@ -181,8 +139,6 @@ class SchedulerWeightUpdaterManager:
     metrics_collector: Optional[Any] = None
     offload_tags: set = field(default_factory=set)
     stashed_model_static_state: Any = None
-    # gathered once at startup so every pipeline stage refuses together
-    pp_weight_update_rejection: Optional[str] = None
     # replicated on every TP rank, so a rejected call returns on all ranks before any barrier
     _session: Optional[_WeightUpdateSession] = None
     _plugin_state: Dict[str, Any] = field(default_factory=dict)
@@ -279,8 +235,7 @@ class SchedulerWeightUpdaterManager:
         return runners
 
     def _weight_update_error(self, op: str, selector: str = "all") -> Optional[str]:
-        roles = _parse_runner_selector(selector)
-        if "draft" in roles:
+        if "draft" in _parse_runner_selector(selector):
             error = getattr(self.draft_worker, "_draft_weight_update_error", None)
             if error is not None:
                 return error
@@ -290,10 +245,6 @@ class SchedulerWeightUpdaterManager:
             error = runner.weight_updater.load_rejection(op)
             if error is not None:
                 return error
-        # The shared refusal is derived from the target model, so a request
-        # that excludes the target does not inherit it.
-        if "target" in roles:
-            return self.pp_weight_update_rejection
         return None
 
     def update_weights_from_distributed(
@@ -497,13 +448,6 @@ class SchedulerWeightUpdaterManager:
             rejection = runner.weight_updater.load_rejection("plugin_weight_update")
             if rejection is not None:
                 return PluginWeightUpdateReqOutput(success=False, message=rejection)
-        if (
-            "target" in _parse_runner_selector(recv_req.selector)
-            and self.pp_weight_update_rejection is not None
-        ):
-            return PluginWeightUpdateReqOutput(
-                success=False, message=self.pp_weight_update_rejection
-            )
         context = PluginWeightUpdateContext(
             runners=runners,
             tp_rank=get_parallel().tp_rank,

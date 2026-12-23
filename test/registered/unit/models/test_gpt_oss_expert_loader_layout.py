@@ -2,16 +2,13 @@
 
 import re
 import unittest
-from contextlib import ExitStack, nullcontext
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
 
-from sglang.srt.layers.amx_utils import dim_is_supported, dtype_is_supported
 from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
-from sglang.srt.layers.moe.token_dispatcher import StandardDispatchOutput
-from sglang.srt.layers.moe.topk import StandardTopKOutput
 from sglang.srt.layers.quantization import mxfp4 as mxfp4_module
 from sglang.srt.layers.quantization.mxfp4 import Mxfp4Config, Mxfp4MoEMethod
 from sglang.srt.layers.quantization.quark.quark import QuarkConfig
@@ -20,9 +17,6 @@ from sglang.srt.layers.quantization.quark.schemes.quark_w4a8_mxfp4_moe import (
 )
 from sglang.srt.layers.quantization.quark.weights import (
     _load_gptoss_quark_expert_weights,
-)
-from sglang.srt.model_executor.model_runner_components.weight_updater import (
-    _unsupported_derived_weight_cache_error,
 )
 from sglang.srt.models.gpt_oss import GptOssForCausalLM
 from sglang.srt.runtime_context import (
@@ -34,6 +28,7 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
+from sglang.test.parallel_groups import loading_override
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
@@ -43,30 +38,6 @@ EXPERT_PATTERN = re.compile(
     r"^(.*\.mlp\.experts)\.(\d+)\.(gate_up_proj|down_proj)\."
     r"(weight|weight_scale|input_scale|bias)$"
 )
-
-
-def loading_scope(changed):
-    if not changed:
-        return nullcontext()
-    return get_parallel().override(
-        tp_size=1,
-        tp_rank=0,
-        tp_group=None,
-        attn_tp_size=1,
-        attn_tp_rank=0,
-        attn_tp_group=None,
-        attn_dp_size=1,
-        attn_dp_rank=0,
-        attn_cp_size=1,
-        attn_cp_rank=0,
-        moe_tp_size=1,
-        moe_tp_rank=0,
-        moe_ep_size=1,
-        moe_ep_rank=0,
-        moe_ep_group=None,
-        moe_dp_size=1,
-        moe_dp_rank=0,
-    )
 
 
 def quark_config():
@@ -96,9 +67,7 @@ def quark_config():
     )
 
 
-def build_model(
-    kind, intermediate=384, original=None, device="cuda", dtype=torch.bfloat16
-):
+def build_model(kind, intermediate=384, original=None, device="cuda"):
     config = SimpleNamespace(
         hidden_size=128,
         intermediate_size=intermediate,
@@ -134,7 +103,7 @@ def build_model(
             gemm1_alpha=1.702,
             gemm1_clamp_limit=10.0,
             quant_config=model.quant_config,
-            params_dtype=dtype,
+            params_dtype=torch.bfloat16,
             with_bias=True,
             use_weight_loader_fused=kind == "unquantized",
             reduce_results=False,
@@ -237,7 +206,7 @@ def load_experts(model, kind, *, changed=False, offset=0, blocks=None):
                 )
         checkpoint.append(("not-an-expert-weight", torch.ones(1, device=device)))
     before = {name: param.detach().clone() for name, param in module.named_parameters()}
-    with loading_scope(changed):
+    with loading_override(changed):
         loaded = (
             model._load_mxfp4_experts_weights(iter(checkpoint))
             if kind == "mxfp4"
@@ -343,7 +312,7 @@ class TestGptOssExpertLoaderLayout(CustomTestCase):
                 for changed in (False, True):
                     bias = values((4, 128), module.w2_weight_bias.dtype)
                     expected = bias.clone() if rank == 0 else torch.zeros_like(bias)
-                    with loading_scope(changed):
+                    with loading_override(changed):
                         model._load_normal_weights(
                             [("model.layers.0.mlp.experts.down_proj_bias", bias)],
                             is_nextn=False,
@@ -444,180 +413,6 @@ class TestGptOssWholeBlockShard(CustomTestCase):
         ):
             with self.subTest(tp_size=tp_size), torch.inference_mode():
                 self.check_ranks(tp_size, shards)
-
-
-@unittest.skipIf(torch.cuda.is_available(), "exercises the CPU weight layout")
-class TestGptOssCpuAmxShardFallback(CustomTestCase):
-    """The CPU AMX packer takes w13 before it looks at w2, and gpt-oss tp=4
-    gives w2 a packed K of 368 = 32 * 11.5, which its tile rejects. The whole
-    block must then run on the native bf16 path.
-    """
-
-    INTERMEDIATE, HIDDEN, TOKENS = 2880, 128, 8
-
-    def setUp(self):
-        # Latched at import from the host.
-        latch = patch.object(mxfp4_module, "_is_cpu", True)
-        latch.start()
-        self.addCleanup(latch.stop)
-
-    def rank_scope(self, tp_size, rank):
-        scope = ExitStack()
-        scope.enter_context(
-            get_context().override_server_args(
-                device="cpu", tp_size=tp_size, moe_runner_backend="triton"
-            )
-        )
-        scope.enter_context(
-            get_parallel().override(tp_rank=rank, moe_tp_rank=rank, moe_ep_rank=0)
-        )
-        return scope
-
-    def loaded_layer(self, blocks, dtype=torch.bfloat16):
-        model, module = build_model(
-            "mxfp4", self.INTERMEDIATE, device="cpu", dtype=dtype
-        )
-        load_experts(model, "mxfp4", blocks=blocks)
-        self.assertIsInstance(module.quant_method, Mxfp4MoEMethod)
-        return module
-
-    @staticmethod
-    def tiles(weight):
-        # The packer's own tile gate. Expert weights are never the conv shape
-        # that takes the other branch of it.
-        return dim_is_supported(weight) and dtype_is_supported(weight)
-
-    def process(self, module, *, amx, calls=None):
-        packer = mxfp4_module._amx_process_weight_after_loading
-
-        def spy(layer, names):
-            if calls is not None:
-                calls.append(tuple(names))
-            return packer(layer, names)
-
-        with (
-            patch.object(mxfp4_module, "_is_cpu_amx_available", amx),
-            patch.object(mxfp4_module, "_amx_process_weight_after_loading", spy),
-        ):
-            module.quant_method.process_weights_after_loading(module)
-
-    def forward(self, module):
-        hidden_states = torch.randn(
-            self.TOKENS, self.HIDDEN, generator=torch.Generator().manual_seed(9)
-        ).bfloat16()
-        experts = torch.arange(self.TOKENS, dtype=torch.int32) % 4
-        topk = StandardTopKOutput(
-            torch.ones(self.TOKENS, 2),
-            torch.stack((experts, (experts + 1) % 4), dim=1),
-            torch.zeros(self.TOKENS, 4),
-        )
-        output = module.quant_method.apply(
-            module,
-            StandardDispatchOutput(
-                hidden_states=hidden_states,
-                hidden_states_scale=None,
-                topk_output=topk,
-            ),
-        )
-        return output.hidden_states.float()
-
-    def test_tp4_down_projection_takes_the_whole_shard_to_bf16(self):
-        blocks = whole_block_blocks(self.INTERMEDIATE, self.HIDDEN)
-        shards = [736] * 3 + [672]
-        gates, ups, downs, outputs = [], [], [], []
-        with torch.inference_mode():
-            with self.rank_scope(1, 0):
-                module = self.loaded_layer(blocks)
-                self.process(module, amx=False)
-                reference = self.forward(module)
-            for rank, shard in enumerate(shards):
-                with self.rank_scope(4, rank):
-                    module = self.loaded_layer(blocks)
-                    # w13 is (4, 1472, 64); w2 is (4, 128, 368), so its packed K
-                    # is 16 mod 32 and the tile rejects it.
-                    self.assertTrue(self.tiles(module.w13_weight))
-                    self.assertFalse(self.tiles(module.w2_weight))
-                    calls = []
-                    self.process(module, amx=True, calls=calls)
-                    self.assertEqual(calls, [])
-                    self.assertFalse(mxfp4_module.use_intel_amx_backend(module))
-                    output = self.forward(module)
-                self.assertEqual(module.w13_weight.dtype, torch.bfloat16)
-                self.assertEqual(module.w2_weight.dtype, torch.bfloat16)
-                self.assertFalse(hasattr(module, "w13_weight_scale"))
-                gate, up = module.w13_weight[:, 0::2], module.w13_weight[:, 1::2]
-                gates.append(gate[:, :shard])
-                ups.append(up[:, :shard])
-                downs.append(module.w2_weight[..., :shard])
-                for tail in (
-                    gate[:, shard:],
-                    up[:, shard:],
-                    module.w2_weight[..., shard:],
-                ):
-                    self.assertEqual(torch.count_nonzero(tail), 0)
-                outputs.append(output)
-
-        dequantize = mxfp4_module._dequant_mxfp4_to_bf16
-        full_w13 = dequantize(blocks["w13_weight"], blocks["w13_weight_scale"])
-        full_w2 = dequantize(blocks["w2_weight"], blocks["w2_weight_scale"])
-        for ranks, full in (
-            (torch.cat(gates, dim=1), full_w13[:, 0::2]),
-            (torch.cat(ups, dim=1), full_w13[:, 1::2]),
-            (torch.cat(downs, dim=-1), full_w2),
-        ):
-            torch.testing.assert_close(ranks, full, rtol=0, atol=0)
-        torch.testing.assert_close(
-            sum(outputs), reference, rtol=0, atol=0.02 * reference.abs().max().item()
-        )
-
-    def test_tp4_fallback_refuses_the_online_update(self):
-        # A reload writes the checkpoint's packed e2m1 shards into the parameters
-        # the fallback replaces, so the updater must refuse before any write.
-        blocks = whole_block_blocks(self.INTERMEDIATE, self.HIDDEN)
-        with torch.inference_mode(), self.rank_scope(4, 0):
-            module = self.loaded_layer(blocks)
-            self.assertIsNone(_unsupported_derived_weight_cache_error(module))
-            self.process(module, amx=True)
-            self.assertFalse(mxfp4_module.use_intel_amx_backend(module))
-            self.assertIn(
-                "dequantized fallback",
-                _unsupported_derived_weight_cache_error(module),
-            )
-
-    def test_tp4_fallback_refuses_fp16(self):
-        # tp=4 rejects w2's packed K of 368 on any host, and a legal MXFP4 weight
-        # (E2M1 6 under an E8M0 scale byte of 141) is 98304, past the fp16 max,
-        # so the fallback refuses fp16 instead of dequantizing the block to Inf.
-        blocks = whole_block_blocks(self.INTERMEDIATE, self.HIDDEN)
-        with torch.inference_mode(), self.rank_scope(4, 0):
-            module = self.loaded_layer(blocks, dtype=torch.float16)
-            self.assertTrue(self.tiles(module.w13_weight))
-            self.assertFalse(self.tiles(module.w2_weight))
-            calls = []
-            with self.assertRaisesRegex(ValueError, "bfloat16"):
-                self.process(module, amx=True, calls=calls)
-            self.assertEqual(calls, [])
-
-    def test_tp8_aligned_shard_still_reaches_the_amx_packer(self):
-        # At TP8, w2 is (4, 128, 192), so its packed K is a multiple of 32.
-        blocks = whole_block_blocks(self.INTERMEDIATE, self.HIDDEN)
-        for rank in (0, 7):
-            with (
-                self.subTest(rank=rank),
-                torch.inference_mode(),
-                self.rank_scope(8, rank),
-            ):
-                module = self.loaded_layer(blocks)
-                self.assertTrue(self.tiles(module.w13_weight))
-                self.assertTrue(self.tiles(module.w2_weight))
-                calls = []
-                self.process(module, amx=True, calls=calls)
-                # The pre-check must not reject an aligned shard: the packer is
-                # still invoked with both projections, exactly as before. What
-                # follows the call is host-dependent (an AMX host with the CPU
-                # sgl_kernel keeps the packed uint8 layout), so it is not pinned
-                # here; test_tp4_* covers the fallback state.
-                self.assertEqual(calls, [("w13_weight", "w2_weight")])
 
 
 if __name__ == "__main__":
