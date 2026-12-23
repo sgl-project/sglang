@@ -41,6 +41,10 @@ class TestLlamaMLPBias(CustomTestCase):
     def setUp(self):
         reset_context()
         self.addCleanup(reset_context)
+        # CPU CI does not enable the CPU engine; keep RoPE on the native path.
+        self.enterContext(
+            patch("sglang.srt.layers.rotary_embedding.base._is_cpu", True)
+        )
         publish(
             ServerArgs(model_path="dummy", device="cpu"),
             role="test",
@@ -61,10 +65,10 @@ class TestLlamaMLPBias(CustomTestCase):
                     getattr(model, loader)(
                         [(PREFIX + k, v) for k, v in reference.state_dict().items()]
                     )
+                    mlp = model.model.layers[0].mlp
+                    mlp.act_fn._forward_method = mlp.act_fn.forward_native
                     with torch.no_grad():
-                        torch.testing.assert_close(
-                            model.model.layers[0].mlp(x), reference(x)
-                        )
+                        torch.testing.assert_close(mlp(x), reference(x))
 
     def test_dual_gemm_is_off_with_bias(self):
         # The fused kernels take only the gate/up weight.
