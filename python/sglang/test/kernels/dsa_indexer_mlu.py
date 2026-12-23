@@ -18,6 +18,8 @@ def create_mlu_dsa_backend(*, req_to_token, token_to_kv_pool, page_size=64):
         return MLUDSABackend(
             model_runner=NS(
                 device=req_to_token.device,
+                is_draft_worker=False,
+                model=torch.nn.Module(),
                 page_size=page_size,
                 model_config=NS(
                     context_len=req_to_token.shape[1],

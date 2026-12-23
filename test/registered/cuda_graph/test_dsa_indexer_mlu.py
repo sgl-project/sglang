@@ -41,7 +41,6 @@ class TestDSAIndexerDecodeGraphMLU(CustomTestCase):
         capture_states = []
         attn_backend = case.backend
         attn_backend.device = q.device
-        attn_backend.max_context_len = attn_backend.req_to_token.shape[1]
         attn_backend.indexer_q_dtype = q.dtype
         attn_backend.init_cuda_graph_state(
             max_bs=case.batch.batch_size, max_num_tokens=q.shape[0]

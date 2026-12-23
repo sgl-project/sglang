@@ -119,7 +119,7 @@ class TestMLUDSABackend(CustomTestCase):
         )
         metadata = backend.forward_metadata
         metadata.graph_chunk_size = 2
-        backend.decode_cuda_graph_metadata = {2: metadata}
+        backend.decode_cuda_graph_metadata = {(ForwardMode.DECODE, 2): metadata}
         slots = torch.tensor([[0, 5, -1], [-1, -1, -1]], dtype=torch.int32)
         forward(0, slots)
 

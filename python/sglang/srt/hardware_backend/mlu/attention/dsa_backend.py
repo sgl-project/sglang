@@ -334,6 +334,7 @@ class MLUDSABackend(MLUMLABackend):
     """Prepare DSA metadata while reusing the MLA backend infrastructure."""
 
     metadata_cls = MLUDSAForwardMetadata
+    needs_cpu_seq_lens = True
 
     def __init__(self, model_runner: ModelRunner) -> None:
         super().__init__(model_runner)
@@ -369,16 +370,15 @@ class MLUDSABackend(MLUMLABackend):
         max_seq_len_kv = max(seq_lens_list, default=0)
         metadata = build_forward_metadata(
             forward_batch=forward_batch,
-            req_to_token=self.req_to_token,
+            req_to_token=self.req_to_token[:, :max_seq_len_kv],
             page_size=self.page_size,
-            max_context_len=max_seq_len_kv,
             metadata_cls=MLUDSAForwardMetadata,
-            seq_lens_cpu=seq_lens_cpu,
-            extend_lens_cpu=(
-                forward_batch.extend_seq_lens_cpu
-                if mode.is_extend_without_speculative()
-                else [1] * forward_batch.batch_size
-            ),
+        )
+        metadata.seq_lens_cpu = seq_lens_cpu
+        metadata.extend_lens_cpu = (
+            forward_batch.extend_seq_lens_cpu
+            if mode.is_extend_without_speculative()
+            else [1] * forward_batch.batch_size
         )
         metadata.page_size = self.page_size
         seq_lens = metadata.seq_lens
