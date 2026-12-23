@@ -26,9 +26,13 @@ def pad_time_replicate(x: torch.Tensor, kernel_t: int) -> torch.Tensor:
     if kernel_t == 1:
         return x
     pad = (kernel_t - 1) // 2
-    left = x[:, :, :1].repeat(1, 1, pad, 1, 1)
-    right = x[:, :, -1:].repeat(1, 1, pad, 1, 1)
-    return torch.cat([left, x, right], dim=2)
+    b, c, t, h, w = x.shape
+    # Copy directly into the output to avoid large concatenations and temporary tensors.
+    out = x.new_empty((b, c, t + 2 * pad, h, w))
+    out[:, :, pad : pad + t].copy_(x)
+    out[:, :, :pad].copy_(x[:, :, :1])
+    out[:, :, pad + t :].copy_(x[:, :, -1:])
+    return out
 
 
 def strip_turbo_vae_state_dict_prefix(

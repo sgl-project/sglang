@@ -68,7 +68,8 @@ def _nvfp4_kv_quantize_kernel(
     FOUR_OVER_SIX: tl.constexpr,
     BLOCKS_PER_PROGRAM: tl.constexpr,
 ):
-    pid = tl.program_id(0)
+    # Long prefills can exceed 2**31 input elements while block IDs still fit in int32.
+    pid = tl.program_id(0).to(tl.int64)
     blk = pid * BLOCKS_PER_PROGRAM + tl.arange(0, BLOCKS_PER_PROGRAM)
     mask = blk < num_blocks
     cols = tl.arange(0, 16)

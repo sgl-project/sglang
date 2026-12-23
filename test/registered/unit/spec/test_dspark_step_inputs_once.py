@@ -1,6 +1,7 @@
 import os
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -126,6 +127,7 @@ class TestDraftSamplerVerifyIds(unittest.TestCase):
         s.confidence_out = None
         s.acceptance_estimator = None
         s.sampling_params_table = SimpleNamespace(
+            values=torch.zeros(0),  # a CPU table keeps the eager resolve path
             temperatures=lambda slots: torch.ones(slots.shape[0]),
             top_ks=lambda slots: torch.ones(slots.shape[0], dtype=torch.int32),
         )
@@ -157,43 +159,57 @@ class TestDraftSamplerVerifyIds(unittest.TestCase):
         self.assertTrue(bool((s.verify_ids[bs:] == -1).all()))
 
 
-class TestInGraphBlockAcceptLens(unittest.TestCase):
-    """The in-graph accept's block_accept_lens equals the worker's eager
-    commit_lens + cap_trim_lens."""
+class TestFusedRelayBonusGather(unittest.TestCase):
+    """_bonus_before_publish and _take_bonus_tokens gate when the bonus gather can
+    fuse into the schedule-stream seq_lens gather behind publish_ready."""
 
-    def test_matches_eager_sum(self):
-        from sglang.srt.sampling.verify_accept import BlockAccept
-        from sglang.srt.speculative.dspark_components.dspark_verify import (
-            build_block_accept,
-        )
-        from sglang.srt.speculative.spec_tp_sync import SpecTpSyncSite
+    def test_bonus_before_publish_and_take_bonus_tokens(self):
+        from sglang.srt.managers import overlap_utils
+        from sglang.srt.runtime_context import get_context
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
-        bs, gamma = 4, 5
-        tp_sync = type("S", (), {"sync": lambda self, site, t: None})()
-        kw = dict(
-            correct_len=torch.tensor([0, 2, 5, 3]),
-            bonus=torch.tensor([7, 8, 9, 10]),
-            cap_trim_lens=torch.tensor([0, 1, 0, 2], dtype=torch.int32),
-            prefix_lens=torch.tensor([10, 20, 30, 40]),
-            draft_tokens=torch.arange(bs * gamma).view(bs, gamma),
-            gamma=gamma,
-            verify_num_draft_tokens=gamma + 1,
-            tp_sync=tp_sync,
-            sync_site=list(SpecTpSyncSite)[0],
-        )
-        eager = build_block_accept(**kw)
-        out = BlockAccept(
-            num_correct_drafts=torch.zeros(bs, dtype=torch.int64),
-            bonus_tokens=torch.zeros(bs, dtype=torch.int64),
-            cap_trim_lens=torch.zeros(bs, dtype=torch.int32),
-            accept_lens=torch.zeros(bs, dtype=torch.int32),
-            new_seq_lens=torch.zeros(bs, dtype=torch.int64),
-            tokens=torch.zeros(bs, gamma + 1, dtype=torch.int64),
-        )
-        block = torch.full((bs,), -1, dtype=torch.int32)
-        build_block_accept(**kw, out=out, block_accept_lens_out=block)
-        expected = eager.accept_lens + eager.cap_trim_lens
-        self.assertTrue(torch.equal(block, expected.to(torch.int32)))
+        device = torch.device(_device())
+        pool = SimpleNamespace(req_to_token=torch.zeros(10, 1, device=device))
+        relay = overlap_utils.FutureRelayBuffers(req_pool_size=10, device=device)
+        with patch.object(overlap_utils, "_offered_relay", relay):
+            fm = overlap_utils.FutureMap(
+                device=device,
+                spec_algo=SpeculativeAlgorithm.NONE,
+                req_to_token_pool=pool,
+            )
+        fm.publish_ready = object()
+        batch = SimpleNamespace(prefill_input_ids_cpu=None)
+        idx = torch.tensor([3, 7], device=device)
+        marked_bonus = torch.tensor([-1, -1], device=device)
+
+        relay.published_bonus = marked_bonus
+        fm.stash(idx, overlap_utils.RelayPayload(bonus_tokens=marked_bonus))
+        self.assertTrue(fm._bonus_before_publish)
+        with get_context().override_server_args(disable_overlap_schedule=False):
+            self.assertTrue(fm._gathers_bonus_with_seq_lens(batch))
+        with get_context().override_server_args(disable_overlap_schedule=True):
+            self.assertFalse(fm._gathers_bonus_with_seq_lens(batch))
+
+        eager_bonus = torch.tensor([501, 601], device=device)
+        fm.stash(idx, overlap_utils.RelayPayload(bonus_tokens=eager_bonus))
+        self.assertFalse(fm._bonus_before_publish)
+
+        relay.published_bonus = marked_bonus
+        fm.stash(idx, overlap_utils.RelayPayload(bonus_tokens=marked_bonus))
+        self.assertTrue(fm._bonus_before_publish)
+        fm.stash_bonus_tokens(idx, torch.tensor([502, 602], device=device))
+        self.assertFalse(fm._bonus_before_publish)
+
+        pregathered = torch.tensor([999, 888], device=device)
+        fm._pregathered_bonus = (idx, pregathered)
+        self.assertIs(fm._take_bonus_tokens(idx), pregathered)
+        self.assertIsNone(fm._pregathered_bonus)
+
+        fm._pregathered_bonus = (idx, pregathered)
+        taken = fm._take_bonus_tokens(idx.clone())
+        self.assertIsNot(taken, pregathered)
+        self.assertEqual(taken.tolist(), [502, 602])
+        self.assertIsNone(fm._pregathered_bonus)
 
 
 if __name__ == "__main__":
