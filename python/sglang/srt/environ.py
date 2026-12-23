@@ -1951,7 +1951,7 @@ class Envs:
     # Sanitize NaN logits before sampling kernels and log a throttled warning
     # (see sanitize_nan_logits).
     SGLANG_SANITIZE_NAN_LOGITS = EnvBool(False)
-    SGLANG_ENABLE_LOGPROB_CHUNK = EnvBool(True)
+    # Maximum rows per input logprob and LoRA pass. Zero keeps one pass.
     SGLANG_LOGPROB_CHUNK_SIZE = EnvInt(2048)
 
     # ===================================================================
@@ -3012,6 +3012,9 @@ _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
     },
     "SGLANG_DSV4_Q8KV8_PREFILL": _DeprecatedEnv(
         note="Select flashmla_sparse_q8 or flashmla_sparse with --dsv4-prefill-backend."
+    ),
+    "SGLANG_ENABLE_LOGPROB_CHUNK": _DeprecatedEnv(
+        note="Set SGLANG_LOGPROB_CHUNK_SIZE=0 for a single pass."
     ),
     "SGLANG_ENABLE_UOCR_ASYNC_SHM_MATERIALIZATION": _DeprecatedEnv(
         note="Set SGLANG_UOCR_ASYNC_SHM_MAX_MB=0 to materialize inline."

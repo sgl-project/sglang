@@ -2275,11 +2275,9 @@ class LogitsProcessor(nn.Module):
                 offset += length
             pooled_indices = async_h2d_tensor(torch.cat(pooled), device)
             processor = self.input_logprob_processor
-            chunk_size = (
-                processor.logprobs_chunk_size
-                if processor.enable_logprobs_chunk
-                else total
-            )
+            chunk_size = processor.logprobs_chunk_size
+            if chunk_size <= 0:
+                chunk_size = total
             # LoRA prepares separate routing metadata for each LM head pass.
             use_lora_pass = total > chunk_size and hasattr(lm_head, "set_lm_head_pass")
             for pass_idx, start in enumerate(range(0, total, chunk_size)):
