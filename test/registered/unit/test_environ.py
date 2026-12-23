@@ -136,6 +136,19 @@ class TestEnvField(unittest.TestCase):
         self.assertTrue(envs.SGLANG_TEST_RETRACT.is_set())
         self.assertIsNone(envs.SGLANG_TEST_RETRACT.get())
 
+    def test_k31_dflash_runtime_presets(self):
+        for hip in (False, True):
+            for gb, mi in ((False, False), (False, True), (True, False), (True, True)):
+                with (
+                    self.subTest(hip=hip, gb=gb, mi=mi),
+                    patch.object(environ_module, "_default_hip", return_value=hip),
+                    envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.override(gb),
+                    envs.SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.override(mi),
+                ):
+                    self.assertEqual(
+                        environ_module.k31_dflash_runtime_enabled(), gb or (mi and hip)
+                    )
+
     def test_remaining_nv_mega_children_follow_master(self):
         with patch.dict(os.environ, {name: "" for name in NV_MEGA_RUNTIME_CHILDREN}):
             for enabled in (False, True):

@@ -97,7 +97,7 @@ def _project_candidate_logits(
 def _candidate_ag_ready(group) -> bool:
     # The kernel barriers on k3_ar_fusion's communicator, so only the TP group works.
     return (
-        envs.SGLANG_OPT_DFLASH_FUSED_CANDIDATE_AG.get()
+        envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get()
         and k3_ar_fusion.enabled()
         and group is get_parallel().tp_group
         and _candidate_ag_registered()

@@ -2061,32 +2061,12 @@ class Envs:
     # target's vocab shards instead of the full logits; batches the support
     # cannot reproduce (max top_k > 64, top-p, penalties, ...) keep the dense path.
     SGLANG_OPT_DFLASH_SPARSE_VERIFY = EnvBool(_nv_mega_default)
-    # Gather DFLASH candidate top-k in one multicast all-gather.
-    SGLANG_OPT_DFLASH_FUSED_CANDIDATE_AG = EnvBool(
-        SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get
-    )
-    # Build the DFLASH Mamba commit indices in one kernel on preallocated buffers.
-    SGLANG_OPT_DFLASH_COMMIT_METADATA = EnvBool(
-        _with_amd_k31(SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION)
-    )
-    # Replay the DFLASH aux graph on a side stream over the draft prep.
-    SGLANG_OPT_DFLASH_AUX_OVERLAP = EnvBool(
-        SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get
-    )
     # Defer the TP gather of an unsoftcapped target-verify vocab shard. The DFLASH
     # sampled and megakernel accept paths defer it unless this is set to 0.
     SGLANG_OPT_DFLASH_DEFER_PLAIN_GATHER = EnvBool(False)
     # Split the DFLASH draft's context fc across TP by output columns.
     SGLANG_OPT_DFLASH_TP_AUX_FC = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get
-    )
-    # Prefetch the DFLASH draft's small tensors into L2 in its graph.
-    SGLANG_OPT_DFLASH_DRAFT_L2_PREFETCH = EnvBool(
-        SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get
-    )
-    # Batch DFLASH decode's small device copies into one SM kernel.
-    SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY = EnvBool(
-        _with_amd_k31(SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION)
     )
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
@@ -2809,6 +2789,12 @@ class Envs:
 envs = Envs()
 EnvField._allow_set_name = False
 
+# Both K3.1 presets use the DFLASH copy and Mamba metadata kernels. The MI35x
+# preset only applies on HIP. Keep the platform probe lazy, as for staged inputs.
+k31_dflash_runtime_enabled = _with_amd_k31(
+    envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION
+)
+
 
 def _registered_fields() -> Iterator[EnvField]:
     return (value for value in vars(Envs).values() if isinstance(value, EnvField))
@@ -2945,6 +2931,11 @@ _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
             "SGLANG_MINIMAX_NPU_PREFILL_FIA",
             "SGLANG_ML4_DSPARK_STATIC_RUNTIME",
             "SGLANG_NPU_MOE_SITU_MXFP8_FUSED",
+            "SGLANG_OPT_DFLASH_AUX_OVERLAP",
+            "SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY",
+            "SGLANG_OPT_DFLASH_COMMIT_METADATA",
+            "SGLANG_OPT_DFLASH_DRAFT_L2_PREFETCH",
+            "SGLANG_OPT_DFLASH_FUSED_CANDIDATE_AG",
             "SGLANG_OPT_DSV4_NONPAGED_INDEXER",
             "SGLANG_OPT_FLASHMLA_SPARSE_PREFILL",
             "SGLANG_OPT_FUSED_QK_NORM_ROPE_VERIFY",
