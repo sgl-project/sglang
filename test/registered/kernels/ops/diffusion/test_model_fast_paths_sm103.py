@@ -371,7 +371,7 @@ def test_flux2_high_vae_full_context_attention(monkeypatch):
     gate = VaeFastPathGate()
     attention._sgl_gate = gate
     register_weight_fold(attention)
-    attention._sgl_wide_attention = True
+    attention._sgl_wide_attention = False
     register_vae_fast_path_gate(attention, gate)
     kernel = Mock(wraps=flux2_vae.try_flux2_vae_attention)
     monkeypatch.setattr(flux2_vae, "try_flux2_vae_attention", kernel)
@@ -379,6 +379,8 @@ def test_flux2_high_vae_full_context_attention(monkeypatch):
     x = x.contiguous(memory_format=torch.channels_last)
     with use_vae_fast_path(attention, True):
         reference = _attn_fast_forward(attention, x)
+    kernel.assert_not_called()
+    attention._sgl_wide_attention = True
     with use_vae_fast_path(attention, True, high=True):
         # 32x32 = 1024 tokens is below _MIN_TOKENS=4096 and stays on SDPA.
         _attn_fast_forward(attention, x[:, :, :32, :32])
