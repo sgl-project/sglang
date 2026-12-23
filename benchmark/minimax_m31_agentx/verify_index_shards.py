@@ -22,6 +22,7 @@ def build(kind, slab, group):
     p.layout, p.dtype = "page_first", torch.uint8
     p.page_size, p.row_bytes, p.layer_num = 128, 9216, 60
     p.pin_memory = slab.is_cuda
+    p.device_slab = slab
     p.device_rows = slab.unbind(0)
     p.kv_buffer = torch.empty(
         (slab.shape[1], 60, 1, 9216), dtype=p.dtype, pin_memory=p.pin_memory
@@ -90,7 +91,7 @@ def run(cpu):
             assert torch.equal(rows, reference[:n]), (rank, n, type(pool))
             if n < 256:
                 assert (slab[:, dp[n]] == 77).all()
-            pool.pages_per_chunk = 1024
+            pool.pages_per_chunk = 256
         if rank == 0:
             print(f"SHARD_PASS pages={n} layers=60 bytes_per_page=552960", flush=True)
         if cpu:

@@ -25,7 +25,7 @@ class TP4IndexHost(MiniMaxM3Nvfp4IndexKPoolHost):
     """
 
     layers_per_rank = 15
-    pages_per_chunk = 1024
+    pages_per_chunk = 256
 
     def enable_sharding(self, group):
         if (
@@ -40,7 +40,9 @@ class TP4IndexHost(MiniMaxM3Nvfp4IndexKPoolHost):
             raise ValueError("Expected M3.1 TP4 packed 60-layer page-first index")
         self.shard_group = group
         self.shard_rank = dist.get_rank(group)
-        self.sources = dist.get_process_group_ranks(group)
+        self._packed_indices = torch.arange(
+            self.pages_per_chunk, device=self.device_slab.device, dtype=torch.long
+        )
         self.m31_index_suffix = f"m31_nvfp4_layers_v1_tp4_r{self.shard_rank}"
         logger.info("MiniMax index storage enabled: %s", self.m31_index_suffix)
 
@@ -53,28 +55,56 @@ class TP4IndexHost(MiniMaxM3Nvfp4IndexKPoolHost):
         return [ptr + offset for ptr in ptrs], [size] * len(ptrs)
 
     def load_to_device_per_layer_physical(
-        self, device_pool, host_indices, device_indices, layer_id, io_backend, *, is_draft=False
+        self,
+        device_pool,
+        host_indices,
+        device_indices,
+        layer_id,
+        io_backend,
+        *,
+        is_draft=False,
     ):
         if is_draft or not 0 <= layer_id < self.layer_num:
             raise ValueError("Expected a target index layer")
-        owner = layer_id // self.layers_per_rank
-        if self.shard_rank == owner:
-            super().load_to_device_per_layer_physical(
-                device_pool, host_indices, device_indices, layer_id, io_backend
+        if layer_id or not device_indices.numel():
+            return
+        # Restore all 60 layers before the first readiness event. Each rank
+        # packs its own contiguous slice in logical order. Never reuse a
+        # staging allocation from a different stream or a different request.
+        for pos in range(0, device_indices.numel(), self.pages_per_chunk):
+            end = pos + self.pages_per_chunk
+            src, dst = host_indices[pos:end], device_indices[pos:end]
+            local = self._pack_shard(src)
+            packed = local.new_empty((4 * len(src), self.layers_per_rank, self.row_bytes))
+            dist.all_gather_into_tensor(packed, local, group=self.shard_group)
+            # Device page IDs are rank-local. The common layout is
+            # [rank, logical page, layer within shard, bytes].
+            rows = self.device_slab.view(4, self.layers_per_rank, -1, self.row_bytes)
+            rows.index_copy_(
+                2, dst.long(), packed.view(4, len(src), self.layers_per_rank, -1).transpose(1, 2)
             )
-        # Logical order is shared. Physical slots can differ on every rank.
-        # The layer event is recorded by L2TransferEngine after this returns.
-        rows = self.device_rows[layer_id]
-        for pages in device_indices.split(self.pages_per_chunk):
-            if not pages.numel():
-                continue
-            if self.shard_rank == owner:
-                packed = rows.index_select(0, pages)
-            else:
-                packed = rows.new_empty((pages.numel(), self.row_bytes))
-            dist.broadcast(packed, src=self.sources[owner], group=self.shard_group)
-            if self.shard_rank != owner:
-                rows.index_copy_(0, pages.long(), packed)
+
+    def _pack_shard(self, pages):
+        first = self.shard_rank * self.layers_per_rank
+        if not self.device_slab.is_cuda:
+            return self.kv_buffer[pages, first : first + self.layers_per_rank, 0]
+        from sglang.kernels.ops.kvcache.nvfp4_hicache import transfer_page_rows
+
+        local = self.device_slab.new_empty((len(pages), self.layers_per_rank, self.row_bytes))
+        # page_first contiguous rows allow one wide row copy per page.
+        size = self.layers_per_rank * self.row_bytes
+        ptr = torch.full((1,), local.data_ptr(), dtype=torch.uint64, device=local.device)
+        transfer_page_rows(
+            self._page_row_tables[0][first : first + 1],
+            ptr,
+            pages,
+            self._packed_indices[: len(pages)].to(pages.dtype),
+            host_stride=self._host_stride,
+            device_stride=size,
+            row_bytes=size,
+            load=True,
+        )
+        return local
 
 
 def make_index_group(params, pool, storage_backend):
