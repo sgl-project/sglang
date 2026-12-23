@@ -108,6 +108,7 @@ from sglang.multimodal_gen.runtime.post_training.rl_dataclasses import (
 )
 from sglang.multimodal_gen.runtime.post_training.rollout_hooks import (
     SKIP_DIT_LOAD_UNSUPPORTED_REQUEST_ERROR,
+    SKIP_VAE_DECODER_LOAD_UNSUPPORTED_REQUEST_ERROR,
     SKIP_VAE_LOAD_UNSUPPORTED_REQUEST_ERROR,
 )
 from sglang.multimodal_gen.runtime.realtime.session import RealtimeSessionCache
@@ -301,13 +302,20 @@ def _skip_dit_load_error(batch: list[Req], *, skip_dit_load: bool) -> str | None
     return None
 
 
-def _skip_vae_load_error(batch: list[Req], *, skip_vae_load: bool) -> str | None:
-    """Reject requests that ask for VAE decode when the server skipped loading VAE weights."""
-    if not skip_vae_load:
+def _skip_vae_load_error(
+    batch: list[Req],
+    *,
+    skip_vae_load: bool,
+    skip_vae_decoder_load: bool = False,
+) -> str | None:
+    """Reject requests that ask for VAE decode when VAE or VAE decoder weights were skipped."""
+    if not skip_vae_load and not skip_vae_decoder_load:
         return None
     for req in batch:
         if not req.rollout or req.rollout_return_generated_output:
-            return SKIP_VAE_LOAD_UNSUPPORTED_REQUEST_ERROR
+            if skip_vae_load:
+                return SKIP_VAE_LOAD_UNSUPPORTED_REQUEST_ERROR
+            return SKIP_VAE_DECODER_LOAD_UNSUPPORTED_REQUEST_ERROR
     return None
 
 
@@ -679,7 +687,9 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         if skip_dit_error is not None:
             return OutputBatch(error=skip_dit_error)
         skip_vae_error = _skip_vae_load_error(
-            batch, skip_vae_load=self.server_args.skip_vae_load
+            batch,
+            skip_vae_load=self.server_args.skip_vae_load,
+            skip_vae_decoder_load=self.server_args.skip_vae_decoder_load,
         )
         if skip_vae_error is not None:
             return OutputBatch(error=skip_vae_error)
@@ -741,7 +751,9 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                 yield OutputBatch(error=skip_dit_error)
             return
         skip_vae_error = _skip_vae_load_error(
-            batch, skip_vae_load=self.server_args.skip_vae_load
+            batch,
+            skip_vae_load=self.server_args.skip_vae_load,
+            skip_vae_decoder_load=self.server_args.skip_vae_decoder_load,
         )
         if skip_vae_error is not None:
             for _ in batch:

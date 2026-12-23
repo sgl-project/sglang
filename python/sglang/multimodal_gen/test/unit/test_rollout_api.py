@@ -1581,6 +1581,7 @@ class TestSkipComponentLoad(unittest.TestCase):
         from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
         from sglang.multimodal_gen.runtime.post_training.rollout_hooks import (
             SKIP_DIT_LOAD_UNSUPPORTED_REQUEST_ERROR,
+            SKIP_VAE_DECODER_LOAD_UNSUPPORTED_REQUEST_ERROR,
             SKIP_VAE_LOAD_UNSUPPORTED_REQUEST_ERROR,
         )
 
@@ -1603,6 +1604,16 @@ class TestSkipComponentLoad(unittest.TestCase):
         self.assertIsNone(_skip_dit_load_error([valid_zero_step], skip_dit_load=True))
         self.assertIsNone(_skip_vae_load_error([valid_zero_step], skip_vae_load=True))
         self.assertIsNone(_skip_vae_load_error([valid_no_decode], skip_vae_load=True))
+        self.assertIsNone(
+            _skip_vae_load_error(
+                [valid_zero_step], skip_vae_load=False, skip_vae_decoder_load=True
+            )
+        )
+        self.assertIsNone(
+            _skip_vae_load_error(
+                [valid_no_decode], skip_vae_load=False, skip_vae_decoder_load=True
+            )
+        )
 
         self.assertEqual(
             _skip_dit_load_error([valid_no_decode], skip_dit_load=True),
@@ -1622,6 +1633,12 @@ class TestSkipComponentLoad(unittest.TestCase):
                 _skip_vae_load_error([bad], skip_vae_load=True),
                 SKIP_VAE_LOAD_UNSUPPORTED_REQUEST_ERROR,
             )
+            self.assertEqual(
+                _skip_vae_load_error(
+                    [bad], skip_vae_load=False, skip_vae_decoder_load=True
+                ),
+                SKIP_VAE_DECODER_LOAD_UNSUPPORTED_REQUEST_ERROR,
+            )
             self.assertIsNone(_skip_dit_load_error([bad], skip_dit_load=False))
             self.assertIsNone(_skip_vae_load_error([bad], skip_vae_load=False))
 
@@ -1631,6 +1648,12 @@ class TestSkipComponentLoad(unittest.TestCase):
         )
         self.assertEqual(
             rollout_api._engine_error(SKIP_VAE_LOAD_UNSUPPORTED_REQUEST_ERROR).status_code,
+            400,
+        )
+        self.assertEqual(
+            rollout_api._engine_error(
+                SKIP_VAE_DECODER_LOAD_UNSUPPORTED_REQUEST_ERROR
+            ).status_code,
             400,
         )
         from sglang.multimodal_gen.runtime.post_training.rollout_hooks import (
@@ -1652,11 +1675,27 @@ class TestSkipComponentLoad(unittest.TestCase):
 
         args = ServerArgs(model_path="dummy", skip_dit_load=True, skip_vae_load=True)
         self.assertEqual(args.warmup_mode, "off")
+        args_dec = ServerArgs(
+            model_path="dummy", skip_dit_load=True, skip_vae_decoder_load=True
+        )
+        self.assertEqual(args_dec.warmup_mode, "off")
 
+        with self.assertRaisesRegex(
+            ValueError, "--skip-vae-load.*--skip-vae-decoder-load"
+        ):
+            ServerArgs(
+                model_path="dummy", skip_vae_load=True, skip_vae_decoder_load=True
+            )
         with self.assertRaisesRegex(ValueError, "--skip-dit-load.*--warmup-mode"):
             ServerArgs(model_path="dummy", skip_dit_load=True, warmup_mode="server")
         with self.assertRaisesRegex(ValueError, "--skip-vae-load.*--warmup-mode"):
             ServerArgs(model_path="dummy", skip_vae_load=True, warmup_mode="server")
+        with self.assertRaisesRegex(
+            ValueError, "--skip-vae-decoder-load.*--warmup-mode"
+        ):
+            ServerArgs(
+                model_path="dummy", skip_vae_decoder_load=True, warmup_mode="server"
+            )
         with self.assertRaisesRegex(ValueError, "--skip-dit-load.*--lora-path"):
             ServerArgs(model_path="dummy", skip_dit_load=True, lora_path="/tmp/lora")
         with self.assertRaisesRegex(ValueError, "--skip-dit-load.*--lora-paths"):
@@ -1685,6 +1724,14 @@ class TestSkipComponentLoad(unittest.TestCase):
             ServerArgs(
                 model_path="dummy",
                 skip_vae_load=True,
+                enable_breakable_cuda_graph=True,
+            )
+        with self.assertRaisesRegex(
+            ValueError, "--skip-vae-decoder-load.*--enable-breakable-cuda-graph"
+        ):
+            ServerArgs(
+                model_path="dummy",
+                skip_vae_decoder_load=True,
                 enable_breakable_cuda_graph=True,
             )
 
@@ -1770,6 +1817,57 @@ class TestSkipComponentLoad(unittest.TestCase):
         self.assertIsNone(pipeline.get_module("transformer"))
         self.assertIsNone(pipeline.get_module("vae"))
         self.assertIsNone(pipeline.get_module("audio_vae"))
+
+        # Under --skip-vae-decoder-load, VAE modules stay in required_config_modules
+        # (so encoders load) and validation fails if any loaded VAE still carries a decoder.
+        class _EncoderOnlyVAE:
+            encoder = object()
+            decoder = None
+
+        class _FullVAE:
+            encoder = object()
+            decoder = object()
+
+        class _DecoderSkipPipeline(_SupportedPipeline):
+            def __init__(self, vae_obj, **kwargs):
+                self._vae_obj = vae_obj
+                super().__init__(**kwargs)
+
+            def load_modules(self, server_args, loaded_modules=None):
+                self.loaded_required = list(self.required_config_modules)
+                return {
+                    name: (self._vae_obj if name in ("vae", "audio_vae") else object())
+                    for name in self.required_config_modules
+                }
+
+        args_dec = ServerArgs(
+            model_path="dummy",
+            skip_dit_load=True,
+            skip_vae_decoder_load=True,
+            pipeline_config=QwenImagePipelineConfig(),
+        )
+        with patch(
+            "sglang.multimodal_gen.runtime.pipelines_core.stages.base.get_global_server_args",
+            return_value=args_dec,
+        ):
+            p_dec = _DecoderSkipPipeline(
+                _EncoderOnlyVAE(),
+                model_path="dummy",
+                server_args=args_dec,
+                executor=object(),
+            )
+            self.assertEqual(
+                p_dec.loaded_required,
+                ["text_encoder", "tokenizer", "vae", "audio_vae", "scheduler"],
+            )
+            self.assertIsNotNone(p_dec.get_module("vae"))
+            with self.assertRaisesRegex(ValueError, "decoder module is still loaded"):
+                _DecoderSkipPipeline(
+                    _FullVAE(),
+                    model_path="dummy",
+                    server_args=args_dec,
+                    executor=object(),
+                )
 
     def test_init_skipped_component_configs_dit_and_vae(self):
         from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import (

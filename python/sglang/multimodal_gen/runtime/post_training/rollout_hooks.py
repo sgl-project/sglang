@@ -52,6 +52,11 @@ SKIP_VAE_LOAD_UNSUPPORTED_REQUEST_ERROR = (
     "Server started with --skip-vae-load has no VAE loaded and only supports "
     "rollout requests with rollout=True and rollout_return_generated_output=False"
 )
+SKIP_VAE_DECODER_LOAD_UNSUPPORTED_REQUEST_ERROR = (
+    "Server started with --skip-vae-decoder-load has no VAE decoder loaded and "
+    "only supports rollout requests with rollout=True and "
+    "rollout_return_generated_output=False"
+)
 SKIP_VAE_LOAD_ENCODING_UNSUPPORTED_ERROR = (
     "Server started with --skip-vae-load has no VAE loaded and cannot encode "
     "conditioning or reference media"

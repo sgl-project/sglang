@@ -56,6 +56,7 @@ from sglang.multimodal_gen.runtime.post_training.rl_dataclasses import (
 )
 from sglang.multimodal_gen.runtime.post_training.rollout_hooks import (
     SKIP_DIT_LOAD_UNSUPPORTED_REQUEST_ERROR,
+    SKIP_VAE_DECODER_LOAD_UNSUPPORTED_REQUEST_ERROR,
     SKIP_VAE_LOAD_ENCODING_UNSUPPORTED_ERROR,
     SKIP_VAE_LOAD_UNSUPPORTED_REQUEST_ERROR,
 )
@@ -654,6 +655,7 @@ def _engine_error(error: str) -> HTTPException:
         SKIP_DECODE_UNSUPPORTED_ERROR,
         SKIP_DIT_LOAD_UNSUPPORTED_REQUEST_ERROR,
         SKIP_VAE_LOAD_UNSUPPORTED_REQUEST_ERROR,
+        SKIP_VAE_DECODER_LOAD_UNSUPPORTED_REQUEST_ERROR,
     ) or SKIP_VAE_LOAD_ENCODING_UNSUPPORTED_ERROR in error
     status_code = 400 if is_client_error else 500
     return HTTPException(status_code=status_code, detail=error)

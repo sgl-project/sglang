@@ -34,7 +34,10 @@ from sglang.multimodal_gen.runtime.loader.component_loaders.component_loader imp
     ComponentLoader,
     PipelineComponentLoader,
 )
-from sglang.multimodal_gen.runtime.loader.utils import _normalize_component_type
+from sglang.multimodal_gen.runtime.loader.utils import (
+    VAE_COMPONENT_TYPES,
+    _normalize_component_type,
+)
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_loading_order import (
     ComponentLoadSpec,
     order_component_load_specs,
@@ -224,9 +227,19 @@ class ComposedPipelineBase(ABC):
             skipped = set(original_modules) - set(self._required_config_modules)
             if skipped:
                 logger.info(
-                    "skip_vae_load=True: skipping decoder/VAE modules %s",
+                    "skip_vae_load=True: skipping entire VAE modules (encoder and decoder) %s",
                     sorted(skipped),
                 )
+
+        if (
+            server_args.skip_vae_load or server_args.skip_vae_decoder_load
+        ) and server_args.pipeline_config.light_decoder_path:
+            flag_name = (
+                "--skip-vae-load"
+                if server_args.skip_vae_load
+                else "--skip-vae-decoder-load"
+            )
+            raise ValueError(f"{flag_name} cannot be combined with --light-decoder-path")
 
         # [module_name, gpu memory usage]
         self.memory_usages: dict[str, float] = {}
@@ -257,6 +270,10 @@ class ComposedPipelineBase(ABC):
                 raise ValueError("--skip-dit-load is not supported in ComfyUI mode")
             if self.server_args.skip_vae_load:
                 raise ValueError("--skip-vae-load is not supported in ComfyUI mode")
+            if self.server_args.skip_vae_decoder_load:
+                raise ValueError(
+                    "--skip-vae-decoder-load is not supported in ComfyUI mode"
+                )
             initialize_comfyui_pipeline(self, self.server_args)
             logger.info("Creating ComfyUI pipeline stages...")
             create_comfyui_pipeline_stages(self, self.server_args)
@@ -271,6 +288,8 @@ class ComposedPipelineBase(ABC):
             self.validate_skip_dit_load(self.server_args)
         if self.server_args.skip_vae_load:
             self.validate_skip_vae_load(self.server_args)
+        if self.server_args.skip_vae_decoder_load:
+            self.validate_skip_vae_decoder_load(self.server_args)
         if self.deployment_plan is not None:
             expected = self.deployment_plan.roles[self.server_args.stage_role].stages
             if tuple(self._stage_name_mapping) != expected:
@@ -310,20 +329,21 @@ class ComposedPipelineBase(ABC):
         ):
             raise ValueError(f"{self.pipeline_name} does not support --skip-dit-load")
 
-    def validate_skip_vae_load(self, server_args: ServerArgs) -> None:
-        """Fail fast at startup when a pipeline cannot serve --skip-vae-load."""
+    def _validate_skip_decode_pipeline(
+        self, server_args: ServerArgs, flag_name: str
+    ) -> None:
         if self._disagg_role != RoleType.MONOLITHIC:
             raise ValueError(
-                "--skip-vae-load is only supported in monolithic deployment; "
+                f"{flag_name} is only supported in monolithic deployment; "
                 f"disaggregation role {self._disagg_role.value!r} is not supported"
             )
         if server_args.pipeline_config.light_decoder_path:
             raise ValueError(
-                "--skip-vae-load cannot be combined with --light-decoder-path"
+                f"{flag_name} cannot be combined with --light-decoder-path"
             )
         if not self._stages:
             raise ValueError(
-                f"{self.pipeline_name} has no stages and does not support --skip-vae-load"
+                f"{self.pipeline_name} has no stages and does not support {flag_name}"
             )
         last_stage = self._stages[-1]
         if not (
@@ -331,8 +351,32 @@ class ComposedPipelineBase(ABC):
         ):
             raise ValueError(
                 f"{self.pipeline_name} cannot skip VAE decode and does not support "
-                "--skip-vae-load"
+                f"{flag_name}"
             )
+
+    def validate_skip_vae_load(self, server_args: ServerArgs) -> None:
+        """Fail fast at startup when a pipeline cannot serve --skip-vae-load."""
+        self._validate_skip_decode_pipeline(server_args, "--skip-vae-load")
+
+    def validate_skip_vae_decoder_load(self, server_args: ServerArgs) -> None:
+        """Fail fast at startup when a pipeline cannot serve --skip-vae-decoder-load."""
+        self._validate_skip_decode_pipeline(server_args, "--skip-vae-decoder-load")
+        for name, module in self.modules.items():
+            if module is None:
+                continue
+            structural_name = self._extra_config_module_map.get(name, name)
+            if get_module_role(structural_name) != RoleType.DECODER:
+                continue
+            if _normalize_component_type(structural_name) not in VAE_COMPONENT_TYPES:
+                raise ValueError(
+                    "--skip-vae-decoder-load is not supported for non-VAE "
+                    f"decoder component {name!r} in {self.pipeline_name}"
+                )
+            if getattr(module, "decoder", None) is not None:
+                raise ValueError(
+                    f"--skip-vae-decoder-load failed for component {name!r} "
+                    f"({type(module).__name__}): decoder module is still loaded"
+                )
 
     def _check_light_decoder_support(self) -> None:
         """Refuse a light decoder at startup rather than ignore it per request."""

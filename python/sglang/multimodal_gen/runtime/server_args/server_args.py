@@ -350,8 +350,13 @@ class ServerArgs(DisaggServerArgsMixin):
     output_store_backend_extra_config: str | None = None
     # Skip loading denoiser / DiT weights at startup (for 0-step rollout servers that only emit noise + conditioning).
     skip_dit_load: bool = False
-    # Skip loading decoder / VAE weights at startup (for rollout servers that return trajectories without decoding).
+    # Skip loading entire VAE modules (encoder + decoder) at startup (for rollout
+    # servers that return trajectories without decoding or reference-media encoding).
     skip_vae_load: bool = False
+    # Skip loading VAE decoder weights at startup while keeping VAE encoders loaded
+    # (for rollout servers that still encode reference media, e.g. ref2va/i2v/i2i,
+    # without running VAE decode).
+    skip_vae_decoder_load: bool = False
 
     pipeline_config: PipelineConfig = field(default_factory=PipelineConfig, repr=False)
 
@@ -1672,6 +1677,12 @@ class ServerArgs(DisaggServerArgsMixin):
                     "--skip-dit-load cannot be combined with --enable-breakable-cuda-graph"
                 )
 
+        if self.skip_vae_load and self.skip_vae_decoder_load:
+            raise ValueError(
+                "--skip-vae-load already skips entire VAE modules (encoder and "
+                "decoder) and cannot be combined with --skip-vae-decoder-load"
+            )
+
         if self.skip_vae_load:
             if self.warmup_mode not in (None, "off"):
                 raise ValueError(
@@ -1683,11 +1694,23 @@ class ServerArgs(DisaggServerArgsMixin):
                     "--skip-vae-load cannot be combined with --enable-breakable-cuda-graph"
                 )
 
-        if self.skip_dit_load or self.skip_vae_load:
+        if self.skip_vae_decoder_load:
+            if self.warmup_mode not in (None, "off"):
+                raise ValueError(
+                    "--skip-vae-decoder-load cannot be combined with "
+                    f"--warmup-mode {self.warmup_mode!r}; use --warmup-mode off"
+                )
+            if self.enable_breakable_cuda_graph:
+                raise ValueError(
+                    "--skip-vae-decoder-load cannot be combined with "
+                    "--enable-breakable-cuda-graph"
+                )
+
+        if self.skip_dit_load or self.skip_vae_load or self.skip_vae_decoder_load:
             if self.bcg_extra_warmup_sampling_params:
                 raise ValueError(
                     "--bcg-extra-warmup-sampling-params cannot be combined with "
-                    "--skip-dit-load or --skip-vae-load"
+                    "--skip-dit-load, --skip-vae-load, or --skip-vae-decoder-load"
                 )
             self.warmup_mode = "off"
             return
@@ -2872,9 +2895,21 @@ class ServerArgs(DisaggServerArgsMixin):
             action="store_true",
             default=ServerArgs.skip_vae_load,
             help=(
-                "Skip loading decoder/VAE weights at startup. Only rollout "
-                "requests with rollout=True and rollout_return_generated_output=False "
-                "that need no VAE encoding are accepted."
+                "Skip loading entire VAE modules (both encoder and decoder) at "
+                "startup. Only rollout requests with rollout=True and "
+                "rollout_return_generated_output=False that need no VAE encoding "
+                "are accepted."
+            ),
+        )
+        parser.add_argument(
+            "--skip-vae-decoder-load",
+            action="store_true",
+            default=ServerArgs.skip_vae_decoder_load,
+            help=(
+                "Skip loading VAE decoder weights at startup while keeping VAE "
+                "encoders loaded (e.g. for ref2va/i2v/i2i rollout servers). Only "
+                "rollout requests with rollout=True and "
+                "rollout_return_generated_output=False are accepted."
             ),
         )
 

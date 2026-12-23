@@ -1,6 +1,6 @@
 # Copied and adapted from: https://github.com/hao-ai-lab/FastVideo
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import Optional, Tuple, Union
 
@@ -902,21 +902,39 @@ class AutoencoderKLQwenImage(ParallelTiledVAE):
         self.config = config.arch_config
         self.use_parallel_decode = config.use_parallel_decode
         self._spatial_parallel_decode_enabled = (
-            can_install_spatial_shard_parallel_decode(config)
+            config.load_decoder and can_install_spatial_shard_parallel_decode(config)
         )
 
-        self.encoder = QwenImageEncoder3d(
-            base_dim, z_dim * 2, dim_mult, num_res_blocks, attn_scales, self.temperal_downsample, dropout,
-            input_channels=self.input_channels
-        )
+        if config.load_encoder:
+            self.encoder = QwenImageEncoder3d(
+                base_dim,
+                z_dim * 2,
+                dim_mult,
+                num_res_blocks,
+                attn_scales,
+                self.temperal_downsample,
+                dropout,
+                input_channels=self.input_channels,
+            )
+        else:
+            self.encoder = None
         self.quant_conv = QwenImageCausalConv3d(z_dim * 2, z_dim * 2, 1)
         self.post_quant_conv = QwenImageCausalConv3d(z_dim, z_dim, 1)
 
-        self.decoder = QwenImageDecoder3d(
-            base_dim, z_dim, dim_mult, num_res_blocks, attn_scales, self.temperal_upsample, dropout,
-            input_channels=self.input_channels,
-            use_parallel_decode=self._spatial_parallel_decode_enabled,
-        )
+        if config.load_decoder:
+            self.decoder = QwenImageDecoder3d(
+                base_dim,
+                z_dim,
+                dim_mult,
+                num_res_blocks,
+                attn_scales,
+                self.temperal_upsample,
+                dropout,
+                input_channels=self.input_channels,
+                use_parallel_decode=self._spatial_parallel_decode_enabled,
+            )
+        else:
+            self.decoder = None
 
         # When decoding a batch of video latents at a time, one can save memory by slicing across the batch dimension
         # to perform decoding of a single video latent at a time.
@@ -995,6 +1013,19 @@ class AutoencoderKLQwenImage(ParallelTiledVAE):
         """
         self.use_slicing = False
 
+    @property
+    def checkpoint_key_filter(self) -> Callable[[str], bool] | None:
+        # Both quant convolutions are constructed even for a partial VAE.
+        skipped = tuple(
+            prefix
+            for prefix, enabled in (
+                ("encoder.", self.vae_config.load_encoder),
+                ("decoder.", self.vae_config.load_decoder),
+            )
+            if not enabled
+        )
+        return (lambda name: not name.startswith(skipped)) if skipped else None
+
     def clear_cache(self):
         def _count_conv3d(model):
             count = 0
@@ -1003,13 +1034,23 @@ class AutoencoderKLQwenImage(ParallelTiledVAE):
                     count += 1
             return count
 
-        self._conv_num = _count_conv3d(self.decoder)
-        self._conv_idx = [0]
-        self._feat_map = [None] * self._conv_num
+        if self.decoder is not None:
+            self._conv_num = _count_conv3d(self.decoder)
+            self._conv_idx = [0]
+            self._feat_map = [None] * self._conv_num
+        else:
+            self._conv_num = 0
+            self._conv_idx = [0]
+            self._feat_map = []
         # cache encode
-        self._enc_conv_num = _count_conv3d(self.encoder)
-        self._enc_conv_idx = [0]
-        self._enc_feat_map = [None] * self._enc_conv_num
+        if self.encoder is not None:
+            self._enc_conv_num = _count_conv3d(self.encoder)
+            self._enc_conv_idx = [0]
+            self._enc_feat_map = [None] * self._enc_conv_num
+        else:
+            self._enc_conv_num = 0
+            self._enc_conv_idx = [0]
+            self._enc_feat_map = []
 
     @contextmanager
     def _fresh_feature_cache(self) -> Iterator[None]:
@@ -1021,6 +1062,10 @@ class AutoencoderKLQwenImage(ParallelTiledVAE):
             self.clear_cache()
 
     def _encode(self, x: torch.Tensor):
+        if self.encoder is None:
+            raise RuntimeError(
+                "AutoencoderKLQwenImage encoder is not loaded (load_encoder=False)"
+            )
         _, _, num_frame, height, width = x.shape
 
         if self.use_tiling and (width > self.tile_sample_min_width or height > self.tile_sample_min_height):
@@ -1096,6 +1141,10 @@ class AutoencoderKLQwenImage(ParallelTiledVAE):
         return DecoderOutput(sample=self._decode(z))
 
     def _decode(self, z: torch.Tensor) -> torch.Tensor:
+        if self.decoder is None:
+            raise RuntimeError(
+                "AutoencoderKLQwenImage decoder is not loaded (load_decoder=False)"
+            )
         _, _, num_frame, height, width = z.shape
         tile_latent_min_height = self.tile_sample_min_height // self.spatial_compression_ratio
         tile_latent_min_width = self.tile_sample_min_width // self.spatial_compression_ratio
@@ -1188,6 +1237,10 @@ class AutoencoderKLQwenImage(ParallelTiledVAE):
             `torch.Tensor`:
                 The latent representation of the encoded videos.
         """
+        if self.encoder is None:
+            raise RuntimeError(
+                "AutoencoderKLQwenImage encoder is not loaded (load_encoder=False)"
+            )
         _, _, num_frames, height, width = x.shape
         latent_height = height // self.spatial_compression_ratio
         latent_width = width // self.spatial_compression_ratio
@@ -1258,6 +1311,10 @@ class AutoencoderKLQwenImage(ParallelTiledVAE):
                 If return_dict is True, a [`~models.vae.DecoderOutput`] is returned, otherwise a plain `tuple` is
                 returned.
         """
+        if self.decoder is None:
+            raise RuntimeError(
+                "AutoencoderKLQwenImage decoder is not loaded (load_decoder=False)"
+            )
         _, _, num_frames, height, width = z.shape
         sample_height = height * self.spatial_compression_ratio
         sample_width = width * self.spatial_compression_ratio

@@ -333,6 +333,11 @@ def _hold_decoder_weights_in_decode_dtype(
     component_type = component_type or _normalize_component_type(component_name)
     if component_type not in ("vae", "video_vae"):
         return
+    if (
+        getattr(server_args, "skip_vae_decoder_load", False)
+        or getattr(vae, "decoder", None) is None
+    ):
+        return
     if envs.SGLANG_DIFFUSION_DISABLE_EARLY_VAE_DECODER_CAST:
         return
     prepare = getattr(vae, "prepare_decoder_autocast_weights", None)
@@ -730,7 +735,12 @@ class VAELoader(WeightOverrideComponentLoader):
             if resolved_vae_dtype is not None
             else PRECISION_TO_TYPE[vae_precision]
         )
+        skip_vae_decoder_load = bool(
+            getattr(server_args, "skip_vae_decoder_load", False)
+        )
         vae_config.update_model_arch(config)
+        if skip_vae_decoder_load:
+            vae_config.load_decoder = False
         if hasattr(vae_config, "post_init"):
             # NOTE: some post init logics are only available after updated with config
             vae_config.post_init()
@@ -758,6 +768,11 @@ class VAELoader(WeightOverrideComponentLoader):
                 "consume a weights-only override"
             )
         if auto_model_map and not native_only:
+            if skip_vae_decoder_load:
+                raise ValueError(
+                    "--skip-vae-decoder-load is not supported for custom "
+                    f"auto_map VAE component {component_name!r}"
+                )
             if not server_args.trust_remote_code:
                 raise ComponentCheckpointUnsupportedError(
                     f"{component_name!r} uses custom auto_map code; "
@@ -858,11 +873,20 @@ class VAELoader(WeightOverrideComponentLoader):
             enable_winograd()
         if configure_checkpoint is not None:
             configure_checkpoint(vae)
-        if not stream_checkpoint:
-            vae = vae.to(target_device)
 
         checkpoint_key_filter = getattr(vae, "checkpoint_key_filter", None)
         checkpoint_key_mapper = getattr(vae, "checkpoint_key_mapper", None)
+        if skip_vae_decoder_load and (
+            getattr(vae, "decoder", None) is not None or checkpoint_key_filter is None
+        ):
+            raise ValueError(
+                f"--skip-vae-decoder-load is not supported for VAE class "
+                f"{type(vae).__name__} (component {component_name!r}): the VAE "
+                "must omit its decoder and expose checkpoint_key_filter when "
+                "load_decoder=False"
+            )
+        if not stream_checkpoint:
+            vae = vae.to(target_device)
         if stream_checkpoint:
             adaptations = _assign_direct_gpu_vae_state(
                 vae,

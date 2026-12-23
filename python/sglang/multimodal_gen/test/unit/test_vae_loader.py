@@ -74,6 +74,7 @@ class _FakeServerArgs:
         self.component_quantizations = {}
         self.component_precisions = {}
         self.component_direct_gpu_weight_loading = {}
+        self.skip_vae_decoder_load = False
 
     def resolve_component_attention_backend(self, _component_name):
         return None, None
@@ -647,6 +648,176 @@ class TestVAELoader(unittest.TestCase):
                     "encoder_extra.weight",
                 ):
                     self.assertTrue(keep(key))
+
+    def test_partial_vae_checkpoint_filters_for_h3_and_qwen_image(self):
+        from sglang.multimodal_gen.configs.models.vaes.minimax_h3_audio import (
+            MiniMaxH3AudioVAEConfig,
+        )
+        from sglang.multimodal_gen.configs.models.vaes.minimax_h3_video import (
+            MiniMaxH3VideoVAEConfig,
+        )
+        from sglang.multimodal_gen.configs.models.vaes.qwenimage import (
+            QwenImageVAEConfig,
+        )
+        from sglang.multimodal_gen.runtime.models.vaes.autoencoder_kl_qwenimage import (
+            AutoencoderKLQwenImage,
+        )
+        from sglang.multimodal_gen.runtime.models.vaes.minimax_h3 import (
+            MiniMaxH3AudioVAE,
+            MiniMaxH3ImageVAE,
+            MiniMaxH3VideoVAE,
+        )
+        from sglang.multimodal_gen.runtime.models.vaes.minimax_h3_vae_cuda_opt import (
+            maybe_optimize_minimax_h3_vae,
+        )
+
+        with torch.device("meta"):
+            for cls in (MiniMaxH3VideoVAE, MiniMaxH3ImageVAE):
+                cfg = MiniMaxH3VideoVAEConfig(load_encoder=True, load_decoder=False)
+                vae = cls(cfg)
+                self.assertIsNotNone(vae.encoder)
+                self.assertIsNotNone(vae.quant_conv)
+                self.assertIsNone(vae.decoder)
+                self.assertIsNone(vae.post_quant_conv)
+                self.assertEqual(vae.prepare_decoder_autocast_weights(torch.float16), 0)
+                self.assertIs(maybe_optimize_minimax_h3_vae(vae), vae)
+                keep = vae.checkpoint_key_filter
+                self.assertIsNotNone(keep)
+                self.assertTrue(keep("encoder.down.0.weight"))
+                self.assertTrue(keep("quant_conv.weight"))
+                self.assertFalse(keep("decoder.transformer_blocks.0.weight"))
+                self.assertFalse(keep("post_quant_conv.weight"))
+                with self.assertRaisesRegex(RuntimeError, "decoder is not loaded"):
+                    vae.decode(torch.empty(1, 24, 1, 1, 1, device="meta"))
+
+            audio_cfg = MiniMaxH3AudioVAEConfig(load_encoder=True, load_decoder=False)
+            audio_vae = MiniMaxH3AudioVAE(audio_cfg)
+            self.assertIsNotNone(audio_vae.encoder)
+            self.assertIsNotNone(audio_vae.pre_block)
+            self.assertIsNotNone(audio_vae.mean_proj)
+            self.assertIsNone(audio_vae.decoder)
+            self.assertIsNone(audio_vae.dec_in_proj)
+            audio_keep = audio_vae.checkpoint_key_filter
+            self.assertIsNotNone(audio_keep)
+            self.assertTrue(audio_keep("encoder.block.0.weight"))
+            self.assertTrue(audio_keep("pre_block.proj.weight"))
+            self.assertTrue(audio_keep("mean_proj.weight"))
+            self.assertFalse(audio_keep("decoder.ups.0.weight"))
+            self.assertFalse(audio_keep("dec_in_proj.weight"))
+            with self.assertRaisesRegex(RuntimeError, "decoder is not loaded"):
+                audio_vae.decode(torch.empty(1, 32, 4, device="meta"))
+
+        qwen_cfg = QwenImageVAEConfig(load_encoder=True, load_decoder=False)
+        qwen_cfg.update_model_arch({"latents_mean": [0.0] * 16})
+        with (
+            torch.device("meta"),
+            patch(
+                "sglang.multimodal_gen.runtime.models.vaes.autoencoder_kl_qwenimage.get_local_torch_device",
+                return_value=torch.device("meta"),
+            ),
+        ):
+            qwen_vae = AutoencoderKLQwenImage(qwen_cfg)
+            self.assertIsNotNone(qwen_vae.encoder)
+            self.assertIsNone(qwen_vae.decoder)
+            qwen_vae.clear_cache()
+            self.assertEqual(qwen_vae._conv_num, 0)
+            self.assertGreater(qwen_vae._enc_conv_num, 0)
+            qwen_keep = qwen_vae.checkpoint_key_filter
+            self.assertIsNotNone(qwen_keep)
+            self.assertTrue(qwen_keep("encoder.down_blocks.0.weight"))
+            self.assertTrue(qwen_keep("quant_conv.weight"))
+            self.assertTrue(qwen_keep("post_quant_conv.weight"))
+            self.assertFalse(qwen_keep("decoder.up_blocks.0.weight"))
+            with self.assertRaisesRegex(RuntimeError, "decoder is not loaded"):
+                qwen_vae._decode(torch.empty(1, 16, 1, 2, 2, device="meta"))
+
+    def test_vae_loader_skip_vae_decoder_load_sets_flag_and_rejects_unsupported(self):
+        class _UnsupportedVAE(nn.Module):
+            def __init__(self, config):
+                super().__init__()
+                self.encoder = nn.Linear(2, 2)
+                self.decoder = nn.Linear(2, 2)
+
+        class _SupportedPartialVAE(nn.Module):
+            def __init__(self, config):
+                super().__init__()
+                self.config = config
+                self.encoder = nn.Linear(2, 2)
+                self.decoder = nn.Linear(2, 2) if config.load_decoder else None
+
+            @property
+            def checkpoint_key_filter(self):
+                if self.config.load_decoder:
+                    return None
+                return lambda name: not name.startswith("decoder.")
+
+        loader = vae_loader.VAELoader()
+        server_args = _FakeServerArgs(QwenImagePipelineConfig())
+        server_args.skip_vae_decoder_load = True
+
+        with (
+            patch(
+                "sglang.multimodal_gen.runtime.loader.component_loaders.vae_loader.get_diffusers_component_config",
+                return_value={"_class_name": "DummyVAE"},
+            ),
+            patch(
+                "sglang.multimodal_gen.runtime.loader.component_loaders.vae_loader._list_safetensors_files",
+                return_value=["/tmp/fake.safetensors"],
+            ),
+            patch(
+                "sglang.multimodal_gen.runtime.loader.component_loaders.vae_loader.ModelRegistry.resolve_model_cls",
+                return_value=(_UnsupportedVAE, None),
+            ),
+            patch(
+                "sglang.multimodal_gen.runtime.loader.component_loaders.vae_loader._load_safetensors_file",
+                side_effect=AssertionError("must fail before reading safetensors"),
+            ),
+            self.assertRaisesRegex(ValueError, "--skip-vae-decoder-load"),
+        ):
+            loader.load_customized("/tmp/vae", server_args, "vae")
+
+        self.assertFalse(server_args.pipeline_config.vae_config.load_decoder)
+
+        enc_weight = torch.randn(2, 2, dtype=torch.bfloat16)
+        enc_bias = torch.randn(2, dtype=torch.bfloat16)
+        fake_state = {
+            "encoder.weight": enc_weight,
+            "encoder.bias": enc_bias,
+            "decoder.weight": torch.randn(2, 2, dtype=torch.bfloat16),
+            "decoder.bias": torch.randn(2, dtype=torch.bfloat16),
+        }
+        server_args_ok = _FakeServerArgs(QwenImagePipelineConfig())
+        server_args_ok.skip_vae_decoder_load = True
+        with (
+            patch(
+                "sglang.multimodal_gen.runtime.loader.component_loaders.vae_loader.get_diffusers_component_config",
+                return_value={"_class_name": "DummyVAE"},
+            ),
+            patch(
+                "sglang.multimodal_gen.runtime.loader.component_loaders.vae_loader._list_safetensors_files",
+                return_value=["/tmp/fake.safetensors"],
+            ),
+            patch(
+                "sglang.multimodal_gen.runtime.loader.component_loaders.vae_loader.ModelRegistry.resolve_model_cls",
+                return_value=(_SupportedPartialVAE, None),
+            ),
+            patch.object(loader, "target_device", return_value=torch.device("cpu")),
+            patch.object(loader, "is_native_only_component", return_value=True),
+            patch(
+                "sglang.multimodal_gen.runtime.loader.component_loaders.vae_loader._load_safetensors_file",
+                return_value=dict(fake_state),
+            ),
+            patch.object(
+                vae_loader.current_platform,
+                "optimize_vae",
+                side_effect=lambda v: v,
+            ),
+        ):
+            loaded_vae = loader.load_customized("/tmp/vae", server_args_ok, "vae")
+
+        self.assertIsNone(loaded_vae.decoder)
+        self.assertTrue(torch.equal(loaded_vae.encoder.weight, enc_weight))
+        self.assertTrue(torch.equal(loaded_vae.encoder.bias, enc_bias))
 
     def test_exact_precision_is_admitted_for_every_vae_component(self):
         loader = vae_loader.VAELoader()

@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
+from collections.abc import Callable
+
 import torch
 
 from sglang.multimodal_gen.configs.models.vaes.minimax_h3_audio import (
@@ -80,6 +82,8 @@ class MiniMaxH3VideoVAE(AutoencoderKLLegacy, LayerwiseOffloadableModuleMixin):
             encoder_parallel=False,
             decoder_parallel=False,
             chunk_dim=int(arch.vae_chunk_dim),
+            load_encoder=config.load_encoder,
+            load_decoder=config.load_decoder,
         )
         self.sglang_config = config
         self.use_parallel_decode = config.use_parallel_decode
@@ -89,7 +93,23 @@ class MiniMaxH3VideoVAE(AutoencoderKLLegacy, LayerwiseOffloadableModuleMixin):
         # platforms keep the one-tile-per-forward decode.
         self._sgl_gate = VaeFastPathGate()
 
+    @property
+    def checkpoint_key_filter(self) -> Callable[[str], bool] | None:
+        skipped = tuple(
+            prefix
+            for prefix, enabled in (
+                ("encoder.", self.sglang_config.load_encoder),
+                ("quant_conv.", self.sglang_config.load_encoder),
+                ("decoder.", self.sglang_config.load_decoder),
+                ("post_quant_conv.", self.sglang_config.load_decoder),
+            )
+            if not enabled
+        )
+        return (lambda name: not name.startswith(skipped)) if skipped else None
+
     def prepare_decoder_autocast_weights(self, dtype) -> int:
+        if self.decoder is None:
+            return 0
         return self.decoder.prepare_autocast_linear_weights(dtype)
 
 
@@ -157,6 +177,8 @@ class MiniMaxH3ImageVAE(MiniMaxH3VideoVAE):
         )
 
     def prepare_decoder_autocast_weights(self, dtype) -> int:
+        if self.decoder is None or self.post_quant_conv is None:
+            return 0
         # Cast every decoder-side parameter and floating buffer to ``dtype``,
         # as diffusers from_pretrained(torch_dtype=...) does.
         stale = sum(
@@ -200,8 +222,26 @@ class MiniMaxH3AudioVAE(DacAudioVAE, LayerwiseOffloadableModuleMixin):
             vae_latent_channels=32,
             attn_proj=True,
             decoder_type="bigvgan",
+            load_encoder=config.load_encoder,
+            load_decoder=config.load_decoder,
         )
         self.config = config
+
+    @property
+    def checkpoint_key_filter(self) -> Callable[[str], bool] | None:
+        skipped = tuple(
+            prefix
+            for prefix, enabled in (
+                ("encoder.", self.config.load_encoder),
+                ("pre_block.", self.config.load_encoder),
+                ("mean_proj.", self.config.load_encoder),
+                ("logs_proj.", self.config.load_encoder),
+                ("decoder.", self.config.load_decoder),
+                ("dec_in_proj.", self.config.load_decoder),
+            )
+            if not enabled
+        )
+        return (lambda name: not name.startswith(skipped)) if skipped else None
 
 
 EntryClass = [MiniMaxH3VideoVAE, MiniMaxH3ImageVAE, MiniMaxH3AudioVAE]

@@ -239,6 +239,8 @@ class DacAudioVAE(nn.Module):
         vae_latent_channels: int = 64,
         attn_proj: bool = False,
         decoder_type: str = "bigvgan",
+        load_encoder: bool = True,
+        load_decoder: bool = True,
     ):
         super().__init__()
 
@@ -256,7 +258,6 @@ class DacAudioVAE(nn.Module):
         self.latent_dim = latent_dim
 
         self.hop_length = np.prod(encoder_rates)
-        self.encoder = Encoder(encoder_dim, encoder_rates, latent_dim)
 
         if latent_dim % vae_latent_channels == 0:
             self.attn_proj_dim = vae_latent_channels
@@ -264,50 +265,61 @@ class DacAudioVAE(nn.Module):
             # smallest power of two >= vae_latent_channels
             self.attn_proj_dim = 2 ** int(np.ceil(np.log2(vae_latent_channels)))
 
-        self.mean_proj = nn.Conv1d(self.attn_proj_dim, vae_latent_channels, 1)
-        self.logs_proj = nn.Conv1d(self.attn_proj_dim, vae_latent_channels, 1)
-
-        self.dec_in_proj = nn.Conv1d(vae_latent_channels, latent_dim, 1)
-
-        if self.decoder_type == "bigvgan":
-            if sample_rate == 16000:
-                bigvgan_conf = {
-                    "resblock": "1",
-                    "num_mels": latent_dim,
-                    "upsample_rates": [5, 5, 2, 2, 2, 2],
-                    "upsample_kernel_sizes": [9, 9, 4, 4, 4, 4],
-                    "upsample_initial_channel": decoder_dim,
-                    "resblock_kernel_sizes": [3, 7, 11],
-                    "resblock_dilation_sizes": [[1, 3, 5], [1, 3, 5], [1, 3, 5]],
-                    "use_tanh_at_final": False,
-                    "use_bias_at_final": False,
-                    "activation": "snakebeta",
-                    "snake_logscale": True,
-                }
-            elif sample_rate == 32000:
-                bigvgan_conf = {
-                    "resblock": "1",
-                    "num_mels": latent_dim,
-                    "upsample_rates": [5, 5, 2, 2, 2, 2, 2],
-                    "upsample_kernel_sizes": [9, 9, 4, 4, 4, 4, 4],
-                    "upsample_initial_channel": decoder_dim,
-                    "resblock_kernel_sizes": [3, 7, 11],
-                    "resblock_dilation_sizes": [[1, 3, 5], [1, 3, 5], [1, 3, 5]],
-                    "use_tanh_at_final": False,
-                    "use_bias_at_final": False,
-                    "activation": "snakebeta",
-                    "snake_logscale": True,
-                }
-            else:
-                raise ValueError(f"Invalid sample_rate: {sample_rate}")
-
-            h = AttrDict(**bigvgan_conf)
-            self.decoder = BigVGAN(h)
+        if load_encoder:
+            self.encoder = Encoder(encoder_dim, encoder_rates, latent_dim)
+            self.mean_proj = nn.Conv1d(self.attn_proj_dim, vae_latent_channels, 1)
+            self.logs_proj = nn.Conv1d(self.attn_proj_dim, vae_latent_channels, 1)
         else:
-            raise ValueError(f"Invalid decoder type: {self.decoder_type}")
+            self.encoder = None
+            self.mean_proj = None
+            self.logs_proj = None
 
-        if self.attn_proj:
+        if load_decoder:
+            self.dec_in_proj = nn.Conv1d(vae_latent_channels, latent_dim, 1)
+            if self.decoder_type == "bigvgan":
+                if sample_rate == 16000:
+                    bigvgan_conf = {
+                        "resblock": "1",
+                        "num_mels": latent_dim,
+                        "upsample_rates": [5, 5, 2, 2, 2, 2],
+                        "upsample_kernel_sizes": [9, 9, 4, 4, 4, 4],
+                        "upsample_initial_channel": decoder_dim,
+                        "resblock_kernel_sizes": [3, 7, 11],
+                        "resblock_dilation_sizes": [[1, 3, 5], [1, 3, 5], [1, 3, 5]],
+                        "use_tanh_at_final": False,
+                        "use_bias_at_final": False,
+                        "activation": "snakebeta",
+                        "snake_logscale": True,
+                    }
+                elif sample_rate == 32000:
+                    bigvgan_conf = {
+                        "resblock": "1",
+                        "num_mels": latent_dim,
+                        "upsample_rates": [5, 5, 2, 2, 2, 2, 2],
+                        "upsample_kernel_sizes": [9, 9, 4, 4, 4, 4, 4],
+                        "upsample_initial_channel": decoder_dim,
+                        "resblock_kernel_sizes": [3, 7, 11],
+                        "resblock_dilation_sizes": [[1, 3, 5], [1, 3, 5], [1, 3, 5]],
+                        "use_tanh_at_final": False,
+                        "use_bias_at_final": False,
+                        "activation": "snakebeta",
+                        "snake_logscale": True,
+                    }
+                else:
+                    raise ValueError(f"Invalid sample_rate: {sample_rate}")
+
+                h = AttrDict(**bigvgan_conf)
+                self.decoder = BigVGAN(h)
+            else:
+                raise ValueError(f"Invalid decoder type: {self.decoder_type}")
+        else:
+            self.dec_in_proj = None
+            self.decoder = None
+
+        if self.attn_proj and load_encoder:
             self.pre_block = AttnProjection(latent_dim, self.attn_proj_dim, num_heads=8)
+        elif self.attn_proj:
+            self.pre_block = None
 
         self.sample_rate = sample_rate
 
@@ -335,5 +347,9 @@ class DacAudioVAE(nn.Module):
         Tensor[B x 1 x length]
             Decoded audio data.
         """
+        if self.decoder is None or self.dec_in_proj is None:
+            raise RuntimeError(
+                "DacAudioVAE decoder is not loaded (load_decoder=False)"
+            )
         z = self.dec_in_proj(z)
         return self.decoder(z)
