@@ -54,7 +54,10 @@ from sglang.srt.layers.moe import (
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.topk import TopK, TopKOutputFormat
-from sglang.srt.layers.moe.utils import get_local_expert_weights
+from sglang.srt.layers.moe.utils import (
+    get_local_expert_weights,
+    get_moe_runner_backend,
+)
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.fp8_utils import dequant_mxfp4
 from sglang.srt.layers.radix_attention import RadixAttention
@@ -202,6 +205,7 @@ class GptOssSparseMoeBlock(nn.Module):
     ):
         super().__init__()
         self.moe_a2a_backend = get_moe_a2a_backend()
+        self.moe_runner_backend = get_moe_runner_backend()
         self.layer_id = layer_id
         self.hidden_size = config.hidden_size
         self.activation = config.hidden_act
@@ -264,6 +268,14 @@ class GptOssSparseMoeBlock(nn.Module):
             params_dtype=config.dtype,
         )
 
+        if self.moe_runner_backend.is_gluon():
+            from sglang.srt.layers.moe.gluon_backend import bind_gluon_moe_backend
+            from sglang.srt.layers.moe.gpt_oss_fp8_gluon import (
+                GptOssFp8GluonMoeBackend,
+            )
+
+            bind_gluon_moe_backend(self, GptOssFp8GluonMoeBackend())
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -271,6 +283,22 @@ class GptOssSparseMoeBlock(nn.Module):
     ) -> torch.Tensor:
         if get_parallel().dwdp_size > 1:
             return self.forward_dwdp(hidden_states)
+
+        from sglang.srt.layers.moe.gluon_backend import (
+            forward_gluon_moe,
+            should_use_gluon_moe,
+        )
+
+        if should_use_gluon_moe(self):
+            return forward_gluon_moe(
+                self,
+                hidden_states,
+                num_token_non_padded=(
+                    forward_batch.moe_num_token_non_padded()
+                    if forward_batch is not None
+                    else None
+                ),
+            )
 
         if not self.moe_a2a_backend.is_deepep():
             return self.forward_normal(hidden_states)
