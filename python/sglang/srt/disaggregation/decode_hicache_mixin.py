@@ -157,6 +157,7 @@ class DecodeHiCachePreallocMixin:
                 storage_hit_end=matched_len + prefix_match.l3_storage_hit_length,
                 kv_hints=req.kv_hints,
                 request_cache_salt=req._user_cache_salt,
+                priority=req.priority,
             )
             prefix_match.prefetch_registered = self.tree_cache.has_ongoing_prefetch(
                 req.cache_request_handle
