@@ -360,6 +360,29 @@ class Qwen3Attention(nn.Module):
         # process_weights_after_loading or load_kv_cache_scales.
         self._fused_kv_scales: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
 
+        from sglang.kernels.ops.attention.qknorm_rope_store import (
+            can_use_fused_qknorm_rope_store,
+        )
+
+        self.use_fused_qknorm_rope_store = (
+            _is_cuda
+            and type(self) is Qwen3Attention
+            and not self.use_table_qk_norm_rope
+            and not self.use_prefill_qk_norm_rope
+            and get_exec().kernel.enable_fused_qk_norm_rope is not False
+            and get_exec().deterministic.rl_on_policy_target is None
+            and can_use_fused_qknorm_rope_store(
+                self.head_dim,
+                self.rotary_emb,
+                self.q_norm,
+                self.k_norm,
+                torch.get_default_dtype(),
+            )
+        )
+        if self.use_fused_qknorm_rope_store:
+            self.attn.set_rope(self.rotary_emb)
+            self.attn.set_qk_norm(self.q_norm, self.k_norm)
+
     def _aiter_fused_kv_scales(self) -> Tuple[torch.Tensor, torch.Tensor]:
         """(k_scale, v_scale) for the fused KV write as CPU float32 tensors. The
         kernel reads them on the host at launch, so a device tensor would sync
@@ -512,11 +535,16 @@ class Qwen3Attention(nn.Module):
                 k_cache.dtype in (act_dtype, aiter_dtypes.fp8)
             )
 
+        attn_positions = None
         if use_aiter_fused:
             q, k, v = self.forward_prepare_aiter_fused(
                 positions, hidden_states, forward_batch, k_cache, v_cache
             )
             save_kv_cache = False
+        elif not _is_npu and self.use_fused_qknorm_rope_store and positions.ndim == 1:
+            qkv, _ = self.qkv_proj(hidden_states)
+            q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+            attn_positions = positions
         elif not _is_npu:
             q, k, v = self.forward_prepare_native(
                 positions=positions,
@@ -535,7 +563,14 @@ class Qwen3Attention(nn.Module):
             q = q.to(torch.bfloat16)
             k = k.to(torch.bfloat16)
 
-        attn_output = self.attn(q, k, v, forward_batch, save_kv_cache=save_kv_cache)
+        attn_output = self.attn(
+            q,
+            k,
+            v,
+            forward_batch,
+            save_kv_cache=save_kv_cache,
+            positions=attn_positions,
+        )
         output, _ = self.o_proj(attn_output)
         return output
 

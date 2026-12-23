@@ -107,6 +107,8 @@ class RadixAttention(nn.Module):
         rotary_emb: Optional[nn.Module] = None,
         allow_fused_kv_store: bool = True,
         rope_output_dtype: Optional[torch.dtype] = None,
+        q_norm: Optional[nn.Module] = None,
+        k_norm: Optional[nn.Module] = None,
     ):
         super().__init__()
         self.set_rope(
@@ -114,6 +116,7 @@ class RadixAttention(nn.Module):
             allow_fused_kv_store=allow_fused_kv_store,
             rope_output_dtype=rope_output_dtype,
         )
+        self.set_qk_norm(q_norm, k_norm)
         self.tp_q_head_num = num_heads
         self.tp_k_head_num = num_kv_heads
         self.tp_v_head_num = num_kv_heads
@@ -172,6 +175,18 @@ class RadixAttention(nn.Module):
         self.allow_fused_kv_store = allow_fused_kv_store
         self.rope_output_dtype = rope_output_dtype
 
+    def set_qk_norm(
+        self,
+        q_norm: Optional[nn.Module],
+        k_norm: Optional[nn.Module],
+    ) -> None:
+        """Optional per-head Q/K RMSNorm modules to fuse with RoPE and KV-cache store.
+
+        Unregistered: the owning attention module retains the state_dict entries.
+        """
+        object.__setattr__(self, "q_norm", q_norm)
+        object.__setattr__(self, "k_norm", k_norm)
+
     @property
     def graph_layer_id(self) -> int:
         # Shared KV cache does not make two decoder layers the same graph layer.
@@ -195,11 +210,88 @@ class RadixAttention(nn.Module):
                 enable_fused_set_kv_buffer,
             )
 
-            if (
+            can_fuse_kv = (
                 self.allow_fused_kv_store
+                and save_kv_cache
+                and self.k_scale is None
+                and self.v_scale is None
+                and forward_batch.out_cache_loc is not None
                 and self.rotary_emb.can_fuse_kv_store(self.head_dim)
                 and enable_fused_set_kv_buffer(forward_batch)
-            ):
+            )
+            if self.q_norm is not None and self.k_norm is not None:
+                if (
+                    q.is_cuda
+                    and q.dtype in (torch.bfloat16, torch.float16)
+                    and k.dtype == q.dtype
+                    and self.q_norm.weight.dtype == q.dtype
+                    and self.k_norm.weight.dtype == q.dtype
+                    and positions.ndim == 1
+                ):
+                    from sglang.kernels.ops.attention.qknorm_rope_store import (
+                        apply_qknorm_rope_inplace,
+                        apply_qknorm_rope_inplace_with_kvcache,
+                    )
+
+                    batch_size = positions.size(0)
+                    q_3d = q.view(batch_size, -1, self.head_dim)
+                    k_3d = k.view(batch_size, -1, self.head_dim)
+                    if can_fuse_kv and v is not None and v.dtype == q.dtype:
+                        fused_arg = create_fused_set_kv_buffer_arg(
+                            v, self, forward_batch
+                        )
+                        apply_qknorm_rope_inplace_with_kvcache(
+                            q_3d,
+                            k_3d,
+                            fused_arg.value,
+                            self.q_norm.weight,
+                            self.k_norm.weight,
+                            fused_arg.k_buffer,
+                            fused_arg.v_buffer,
+                            self.rotary_emb.cos_sin_cache,
+                            positions,
+                            fused_arg.cache_loc,
+                            eps=self.q_norm.variance_epsilon,
+                            is_neox=self.rotary_emb.is_neox_style,
+                            head_dim=self.head_dim,
+                            write_k_in_place=not forward_batch.forward_mode.is_decode(),
+                        )
+                        save_kv_cache = False
+                    else:
+                        apply_qknorm_rope_inplace(
+                            q_3d,
+                            k_3d,
+                            self.q_norm.weight,
+                            self.k_norm.weight,
+                            self.rotary_emb.cos_sin_cache,
+                            positions,
+                            eps=self.q_norm.variance_epsilon,
+                            is_neox=self.rotary_emb.is_neox_style,
+                            head_dim=self.head_dim,
+                        )
+                else:
+                    from sglang.srt.layers.qk_norm import apply_qk_norm
+
+                    q, k = apply_qk_norm(
+                        q=q,
+                        k=k,
+                        q_norm=self.q_norm,
+                        k_norm=self.k_norm,
+                        head_dim=self.head_dim,
+                    )
+                    if can_fuse_kv:
+                        q, k = self.rotary_emb(
+                            positions,
+                            q,
+                            k,
+                            fused_set_kv_buffer_arg=create_fused_set_kv_buffer_arg(
+                                v, self, forward_batch
+                            ),
+                        )
+                        save_kv_cache = False
+                    else:
+                        q, k = self.rotary_emb(positions, q, k)
+            elif can_fuse_kv:
                 q, k = self.rotary_emb(
                     positions,
                     q,
