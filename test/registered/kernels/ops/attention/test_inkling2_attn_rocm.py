@@ -963,6 +963,62 @@ def test_prepare_loop_refills_ua_proj_t_in_place(monkeypatch, eligible):
     assert torch.equal(attn.ua_proj_t, proj.data.t())
 
 
+@pytest.mark.parametrize(
+    "kv_cache_dtype, model_dtype, takes",
+    [
+        ("bf16", torch.bfloat16, True),
+        ("bfloat16", torch.bfloat16, True),
+        ("fp8_e4m3", torch.bfloat16, False),
+        ("auto", torch.bfloat16, True),
+        ("auto", torch.float16, False),
+    ],
+)
+def test_ua_eligibility_follows_the_resolved_kv_dtype(
+    monkeypatch, kv_cache_dtype, model_dtype, takes
+):
+    """At load, --kv-cache-dtype counts as the runner will resolve it: bf16 is bfloat16 and
+    auto is the model's dtype. Only a layer on a bf16 KV cache gets the transposed
+    projection, and with it the refusal of direct weight updates."""
+    from types import SimpleNamespace
+
+    from sglang.srt.layers.attention import triton_backend_hip
+    from sglang.srt.model_executor.model_runner_components.weight_updater import (
+        _direct_weight_update_error,
+    )
+    from sglang.srt.models import inkling2
+
+    no_det = SimpleNamespace(enable_deterministic_inference=False)
+    args = SimpleNamespace(kv_cache_dtype=kv_cache_dtype)
+    monkeypatch.setattr(inkling2, "get_model", lambda: args)
+    monkeypatch.setattr(
+        inkling2, "get_exec", lambda: SimpleNamespace(deterministic=no_det)
+    )
+    monkeypatch.setattr(
+        inkling2, "get_schedule", lambda: SimpleNamespace(page_size=128)
+    )
+    monkeypatch.setattr(inkling2, "is_gfx95_supported", lambda: True)
+    monkeypatch.setattr(triton_backend_hip, "ua_available", lambda: True)
+    # a global layer at Inkling2-Small's TP8 geometry
+    attn = torch.nn.Module()
+    attn.attn = SimpleNamespace(sliding_window_size=-1)
+    attn.is_local, attn.num_tp_heads, attn.num_tp_kv_heads = False, H, HKV
+    attn.head_dim, attn.d_rel = D, 16
+    attn.rel_logits_proj = SimpleNamespace(
+        proj=torch.nn.Parameter(torch.empty(16, EXT, dtype=model_dtype))
+    )
+    attn.ua_proj_t = None
+    attn._direct_weight_update_error = None
+    layer = torch.nn.Module()
+    layer.attn = attn
+    model = torch.nn.Module()
+    model.layers = torch.nn.ModuleList([layer])
+    model.config = SimpleNamespace(loop_config=None)
+    assert inkling2.Inkling2CausalLLM._takes_ua_prefill(attn) is takes
+    inkling2.Inkling2CausalLLM.prepare_loop(model)
+    assert (attn.ua_proj_t is not None) is takes
+    assert (_direct_weight_update_error(model) is not None) is takes
+
+
 def test_ua_available_falls_back_when_the_fork_fails_to_compile(monkeypatch):
     """A Gluon that imports but cannot compile the fork is caught at load (the probe), so
     every layer keeps the relative-bias extend kernel instead of failing the first prefill."""

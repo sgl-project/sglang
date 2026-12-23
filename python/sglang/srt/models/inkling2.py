@@ -26,6 +26,7 @@ from sglang.srt.managers.mm_utils import (
     general_mm_embed_routine,
 )
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
+from sglang.srt.mem_cache.kv_cache_dtype import configure_kv_cache_dtype
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models import inkling2_hip
@@ -545,6 +546,17 @@ class Inkling2CausalLLM(nn.Module):
         radix = attention.attn
         if isinstance(radix, nn.ModuleList):
             radix = radix[0]
+        # The runner sets its KV cache dtype only after the weights load, so resolve it
+        # here by the same rules: "auto" is the model's dtype, which the projection is
+        # built in (Inkling2's quant config names no KV cache dtype).
+        _, kv_dtype = configure_kv_cache_dtype(
+            server_args_kv_cache_dtype=get_model().kv_cache_dtype,
+            quant_config=None,
+            model_dtype=attention.rel_logits_proj.proj.dtype,
+            is_draft_worker=False,
+            is_dflash=False,
+            speculative_draft_attention_backend=None,
+        )
         return (
             not get_exec().deterministic.enable_deterministic_inference
             and ua_supports(
@@ -555,11 +567,7 @@ class Inkling2CausalLLM(nn.Module):
                 d_rel=attention.d_rel,
                 window=radix.sliding_window_size,
                 page_size=get_schedule().page_size,
-                kv_dtype=(
-                    torch.bfloat16
-                    if get_model().kv_cache_dtype in ("auto", "bfloat16")
-                    else None
-                ),
+                kv_dtype=kv_dtype,
             )
             and ua_available()
         )
