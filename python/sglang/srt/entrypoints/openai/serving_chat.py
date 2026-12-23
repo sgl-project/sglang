@@ -3699,6 +3699,12 @@ class OpenAIServingChat(OpenAIServingBase):
                 messages, request
             )
 
+            # Tool calls are not parsed under tool_choice="none", so a tool
+            # declared on a message must not reach the prompt either.
+            if request.tool_choice == "none":
+                for msg in messages:
+                    msg.pop("tools", None)
+
             # An empty system message hosts the tools the prompt renders, which
             # a web-search wrap-up turn trims to the ones the model may call.
             # Continuing a lone assistant message leaves no messages at all.
