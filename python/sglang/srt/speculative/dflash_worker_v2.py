@@ -73,6 +73,7 @@ from sglang.srt.runtime_context import (
     get_spec,
     mamba_track_grid,
 )
+from sglang.srt.sampling.grammar_mask import grammar_commit_limit
 from sglang.srt.sampling.host_verify_tree import HostVerifyTree
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.srt.sampling.sampling_params_pool import SamplingParamsTable
@@ -89,6 +90,7 @@ from sglang.srt.speculative.dflash_draft_l2_prefetch import (
 )
 from sglang.srt.speculative.dflash_draft_ring import (
     DFlashDraftKVRing,
+    draft_kv_ring_holds_whole_heads,
     draft_kv_ring_is_paged,
     draft_kv_ring_rows_per_req_from_config,
 )
@@ -292,6 +294,57 @@ class _DflashDraftSampler:
         selected = self.selected_ids[:, :n]
         torch.gather(gathered_ids.view(self.tp_size, n), 0, best_rank, out=selected)
         self.out[:n].copy_(selected.view(-1))
+
+
+class _XPressDraftSampler:
+    """Run the XPress head inside the DFlash draft graph."""
+
+    def __init__(self, *, draft_model, lm_head, block_size, max_bs, device):
+        _validate_xpress_lm_head(lm_head, draft_model.xpress_head, draft_model.config)
+        self.draft_model = draft_model
+        self.weight = lm_head.weight[: int(draft_model.config.vocab_size)]
+        self.logit_scale = float(getattr(draft_model.config, "logit_scale", 1.0))
+        self.block_size = int(block_size)
+        self.out = torch.empty(
+            (int(max_bs) * (self.block_size - 1),),
+            dtype=torch.int64,
+            device=device,
+        )
+
+    def prepare_step(self, *, bs: int, sampling_info: SamplingBatchInfo) -> None:
+        pass
+
+    @in_draft_model_scope
+    def __call__(self, hidden_states, input_ids, req_pool_indices=None):
+        b = self.block_size
+        n = hidden_states.shape[0] // b
+        hidden = hidden_states.view(n, b, -1)
+        base = torch.matmul(hidden.to(self.weight.dtype), self.weight.T)
+        if self.logit_scale != 1.0:
+            base.mul_(self.logit_scale)
+        anchor = input_ids.view(n, b)[:, 0]
+        tokens = self.draft_model.xpress_head.jacobi_refine_greedy(
+            base, hidden, anchor, self.draft_model.num_jacobi_passes
+        )
+        self.out[: n * (b - 1)].copy_(tokens.reshape(-1))
+
+
+def _validate_xpress_lm_head(lm_head, xpress_head, draft_config):
+    weight = getattr(lm_head, "weight", None)
+    if not is_dense_head_weight(weight) or should_apply_lm_head_quant_method(
+        lm_head, getattr(lm_head, "quant_method", None)
+    ):
+        raise ValueError("XPress requires an unquantized, dense target LM head.")
+    if (
+        weight.ndim != 2
+        or weight.shape[0] < xpress_head.vocab_size
+        or weight.shape[1] != int(draft_config.hidden_size)
+    ):
+        raise ValueError(
+            "XPress target LM head shape must match the draft vocabulary and hidden size."
+        )
+    if weight.dtype != xpress_head.w2.weight.dtype:
+        raise ValueError("XPress refiner and target LM head must use the same dtype.")
 
 
 def _resolve_dflash_embedding_module(draft_model, target_model):
@@ -702,6 +755,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             target_worker.model_runner.model_config.hf_config.architectures,
         )
         self._draft_sampler = None
+        self._xpress_eager_sampler = None
         self.draft_model = bundle.draft_model
         if hasattr(self.draft_model, "prepare_refinement"):
             from sglang.srt.arg_groups.model_override_base import resolved_view
@@ -738,6 +792,21 @@ class DFlashWorkerV2(BaseSpecWorker):
                     "DFLASH prefill context projection runs before the target's "
                     "sequence-parallel gather."
                 )
+        self.xpress = getattr(self.draft_model, "xpress_head", None)
+        if self.xpress is not None:
+            if not is_cuda() or is_hip():
+                raise ValueError("XPress currently requires CUDA.")
+            if int(get_parallel().tp_group.world_size) != 1:
+                raise ValueError("XPress currently requires tensor parallel size 1.")
+            target_vocab = int(self.model_runner.model_config.vocab_size)
+            if target_vocab != self.xpress.vocab_size:
+                raise ValueError(
+                    "XPress draft and target vocabularies must have the same size."
+                )
+            target_head = unwrap_lora_layer(
+                getattr(self._target_worker.model_runner.model, "lm_head", None)
+            )
+            _validate_xpress_lm_head(target_head, self.xpress, self.draft_model.config)
         self.selector = self.draft_model.candidate_selector
         # Before the scheduler sizes the KV pools, so they account for the hot head copy.
         self._bind_hot_vocab()
@@ -859,15 +928,18 @@ class DFlashWorkerV2(BaseSpecWorker):
             if model_block_size is None:
                 model_block_size = getattr(self.draft_model, "block_size", None)
             if model_block_size is not None and int(model_block_size) != int(
-                self.block_size
+                self._resolve_draft_block_size()
             ):
                 logger.warning(
                     "DFLASH block size mismatch: using speculative_num_draft_tokens=%s but draft config block_size=%s.",
                     self.block_size,
                     model_block_size,
                 )
+        self.draft_block_size = self._resolve_draft_block_size()
         with draft_model_scope():
-            self.draft_model.set_block_size(self.block_size)
+            self.draft_model.set_block_size(self.draft_block_size)
+        if self.xpress is not None and self.draft_block_size <= 1:
+            raise ValueError("XPress block size must be greater than 1.")
         self.speculative_num_draft_tokens = int(self.block_size)
         if self._is_domino and self.block_size <= 1:
             raise ValueError(
@@ -933,7 +1005,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._selector_sample: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
         self._draft_seq_lens_cpu_buf: Optional[torch.Tensor] = None  # [cap_bs] on CPU
         self._draft_block_spec_info = make_draft_block_spec_info(
-            draft_token_num=int(self.block_size), device=self.device
+            draft_token_num=self.draft_block_size, device=self.device
         )
         self._draft_greedy_gathered_max_buf: Optional[torch.Tensor] = None
         self._draft_greedy_gathered_ids_buf: Optional[torch.Tensor] = None
@@ -1241,6 +1313,9 @@ class DFlashWorkerV2(BaseSpecWorker):
             page_size=(
                 pool.page_size if draft_kv_ring_is_paged(draft_hf_config) else None
             ),
+            whole_heads=draft_kv_ring_holds_whole_heads(
+                pool, self.draft_model_runner.model_config
+            ),
         )
         self.draft_kv_ring.warm_block_locs(req_to_token_rows, self.block_size)
         if parallel.tp_rank == 0:
@@ -1258,6 +1333,9 @@ class DFlashWorkerV2(BaseSpecWorker):
         if self.draft_kv_ring is not None:
             return HiCacheDraftPlan()
         return super()._build_hicache_draft_plan()
+
+    def _resolve_draft_block_size(self) -> int:
+        return int(self.block_size)
 
     def init_attention_backends(self):
         if not self._hosts_draft:
@@ -1540,6 +1618,16 @@ class DFlashWorkerV2(BaseSpecWorker):
         lm_head = self._sampling_lm_head
         if lm_head is None:
             return _eager("no sampling lm_head")
+
+        if self.xpress is not None:
+            return _XPressDraftSampler(
+                draft_model=self.draft_model,
+                lm_head=lm_head,
+                block_size=self.block_size,
+                max_bs=max(get_exec().graph.cuda_graph_config.decode.bs),
+                device=self.device,
+            )
+
         sampling_params_table = self.draft_model_runner.sampling_params_pool.table
 
         # A gate-admitted quantized head is capture-safe: the target's own
@@ -3493,6 +3581,8 @@ class DFlashWorkerV2(BaseSpecWorker):
                     if tok in stop_ids:
                         limit = idx + 1
                         break
+        if req.grammar is not None and limit > 1:
+            return grammar_commit_limit(req.grammar, accepted_tokens[:limit])
         return limit
 
     def _clamp_eviction_verify_accept(
@@ -3844,6 +3934,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
 
         block_size = int(self.block_size)
+        draft_block_size = self.draft_block_size
         self._ensure_draft_block_buffers(bs)
         assert self._draft_block_ids_buf is not None
         assert self._draft_block_positions_buf is not None
@@ -3924,6 +4015,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             verify_out_cache_loc_2d.copy_(verify_out_cache_loc.view(bs, block_size))
         self._fill_draft_block(batch, block_ids)
 
+        draft_ids = block_ids[:, :draft_block_size]
         draft_mask_embedding = getattr(self.draft_model, "mask_embedding", None)
         if draft_mask_embedding is not None:
             anchor_ids = block_ids[:, :1]
@@ -3938,7 +4030,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             mask_embeds = (
                 draft_mask_embedding.to(anchor_embed.dtype)
                 .view(1, 1, -1)
-                .expand(bs, block_size - 1, -1)
+                .expand(bs, draft_block_size - 1, -1)
             )
             noise_embedding = torch.cat((anchor_embed, mask_embeds), dim=1)
         else:
@@ -3946,10 +4038,10 @@ class DFlashWorkerV2(BaseSpecWorker):
                 # A borrowed embedding may use target-wide collectives, while
                 # other DP replicas are idle or looking up different token IDs.
                 noise_embedding = torch.nn.functional.embedding(
-                    block_ids, self._full_embed_gpu
+                    draft_ids, self._full_embed_gpu
                 )
             else:
-                noise_embedding = embed_module(block_ids)
+                noise_embedding = embed_module(draft_ids)
             if self._noise_embed_scale != 1.0:
                 noise_embedding = noise_embedding * self._noise_embed_scale
         input_embeds = self._condition_draft_embeds(
@@ -3999,7 +4091,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             if batch.seq_lens_cpu is not None:
                 # Host bound = committed prefix + one verify block.
                 seq_lens_cpu.copy_(batch.seq_lens_cpu)
-                seq_lens_cpu.add_(block_size)
+                seq_lens_cpu.add_(draft_block_size)
                 draft_seq_lens_sum = int(seq_lens_cpu.sum())
             elif draft_input.nxt_kv_lens_cpu is not None:
                 # GPU-only backend: reserved is a safe over-estimate.
@@ -4014,23 +4106,23 @@ class DFlashWorkerV2(BaseSpecWorker):
         forward_batch = ForwardBatch(
             forward_mode=ForwardMode.TARGET_VERIFY,
             batch_size=bs,
-            input_ids=block_ids.flatten(),
+            input_ids=draft_ids.flatten(),
             req_pool_indices=batch.req_pool_indices,
             seq_lens=draft_seq_lens,
             out_cache_loc=verify_out_cache_loc,
             seq_lens_sum=draft_seq_lens_sum,
             seq_lens_cpu=seq_lens_cpu,
-            positions=positions,
+            positions=positions_2d[:, :draft_block_size].reshape(-1),
             input_embeds=input_embeds,
             spec_algorithm=SpeculativeAlgorithm.DFLASH,
             spec_info=self._draft_block_spec_info,
             capture_hidden_mode=CaptureHiddenMode.NULL,
             num_token_non_padded=(
-                torch.full((), bs * block_size, dtype=torch.int32, device=device)
+                torch.full((), bs * draft_block_size, dtype=torch.int32, device=device)
                 if enable_num_token_non_padded()
                 else None
             ),
-            global_num_token_non_padded_cpu=bs * block_size,
+            global_num_token_non_padded_cpu=bs * draft_block_size,
             can_run_decode_cuda_graph=batch.can_run_decode_cuda_graph,
         )
         # The draft block writes the whole window. A compact draft reads its
@@ -4041,12 +4133,16 @@ class DFlashWorkerV2(BaseSpecWorker):
                 draft_translator,
                 seq_lens=draft_seq_lens,
                 seq_lens_cpu=seq_lens_cpu,
-                read_extent=block_size,
+                read_extent=draft_block_size,
             )
-            if self.use_compact_draft_cache
+            if self.use_compact_draft_cache or draft_block_size != block_size
             else iteration_ids
         )
-        draft_plan.bind(forward_batch, draft_translator)
+        draft_plan.bind(
+            forward_batch,
+            draft_translator,
+            cols=slice(0, draft_block_size) if draft_block_size != block_size else None,
+        )
         if self.draft_kv_ring is not None:
             if ring_block_locs is None:
                 ring_block_locs = self.draft_kv_ring.block_locs(
@@ -4185,6 +4281,34 @@ class DFlashWorkerV2(BaseSpecWorker):
                 self._selector_sample = (
                     self._draft_sampler.candidate_out[:bs],
                     self._draft_sampler.q_out[:bs],
+                )
+        elif self.xpress is not None:
+            draft_hidden = draft_logits_output.hidden_states
+            if draft_hidden is None:
+                raise RuntimeError("XPress draft model returned no hidden states.")
+            with draft_tp_context(self.draft_parallel_layout):
+                sampler = self._draft_sampler
+                if sampler is not None and sampler.out.numel() < bs * (
+                    self.block_size - 1
+                ):
+                    sampler = None
+                if sampler is None:
+                    if (
+                        self._xpress_eager_sampler is None
+                        or self._xpress_eager_sampler.out.numel()
+                        < bs * (self.block_size - 1)
+                    ):
+                        self._xpress_eager_sampler = _XPressDraftSampler(
+                            draft_model=self.draft_model,
+                            lm_head=lm_head,
+                            block_size=self.block_size,
+                            max_bs=bs,
+                            device=self.device,
+                        )
+                    sampler = self._xpress_eager_sampler
+                sampler(draft_hidden, block_ids.reshape(-1))
+                draft_next = sampler.out[: bs * (self.block_size - 1)].view(
+                    bs, self.block_size - 1
                 )
         elif self.selector is not None:
             with draft_tp_context(self.draft_parallel_layout):

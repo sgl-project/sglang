@@ -16,6 +16,7 @@ from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import VaeFastPath
 from sglang.multimodal_gen.runtime.models.vaes.qwen_image21_vae_cuda_opt import (
     FusedUpsample2xConv,
 )
+from sglang.multimodal_gen.runtime.models.vaes.weight_fold import register_weight_fold
 from sglang.test.ci.ci_register import register_cuda_ci
 
 # These tests import diffusion extras and only need a single B300.
@@ -328,7 +329,7 @@ def test_flux2_high_vae_full_context_attention(monkeypatch):
     attention = attention.to(device="cuda", dtype=torch.bfloat16).eval()
     gate = VaeFastPathGate()
     attention._sgl_gate = gate
-    attention._sgl_folded_v = None
+    register_weight_fold(attention)
     attention._sgl_wide_attention = True
     register_vae_fast_path_gate(attention, gate)
     kernel = Mock(wraps=flux2_vae.try_flux2_vae_attention)
