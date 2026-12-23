@@ -7180,6 +7180,20 @@ class TestFlashInferHeadDim32Fallback(CustomTestCase):
                 "page_size": 64,
             },
             {
+                # Breadth 1 still branches across matched suffixes in
+                # Trie::buildRecency, so it is not a chain guarantee.
+                "attention_backend": "flashinfer",
+                "speculative_algorithm": "NGRAM",
+                "speculative_ngram_max_bfs_breadth": 1,
+                "page_size": 1,
+            },
+            {
+                "attention_backend": "flashinfer",
+                "speculative_algorithm": "NGRAM",
+                "speculative_ngram_max_bfs_breadth": 1,
+                "page_size": 64,
+            },
+            {
                 # FA3 prefill + FlashInfer decode with decode-mode verify.
                 "attention_backend": "fa3",
                 "decode_attention_backend": "flashinfer",
@@ -7215,12 +7229,6 @@ class TestFlashInferHeadDim32Fallback(CustomTestCase):
                 "attention_backend": "triton",
                 "speculative_algorithm": "NGRAM",
                 "page_size": 1,
-            },
-            {
-                "attention_backend": "flashinfer",
-                "speculative_algorithm": "NGRAM",
-                "speculative_ngram_max_bfs_breadth": 1,
-                "page_size": 64,
             },
         ):
             with self.subTest(allowed=True, **kwargs):

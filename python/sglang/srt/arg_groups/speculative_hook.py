@@ -1964,18 +1964,18 @@ def _handle_ngram(server_args: ServerArgs) -> None:
             disable_overlap_schedule=True,
         )
         logger.warning("NGRAM on NPU uses synchronous scheduling.")
-    elif (
-        cfg.speculative_eagle_topk > 1
-        and verify_backend == "flashinfer"
-        and use_mla_backend(view)
-    ):
+    # NGRAM drafts can branch even at max_bfs_breadth=1: buildRecency seeds a
+    # fresh BFS from the root for each matching suffix, and PROB/SAM results can
+    # add more root branches. So FlashInfer MLA is never safe for NGRAM.
+    elif verify_backend == "flashinfer" and use_mla_backend(view):
         raise ValueError(
             "FlashInfer's MLA attention backend does not apply the NGRAM tree "
             "verify mask, so a draft candidate can attend to an earlier "
-            "sibling. Use a verify backend that implements the tree mask (for "
-            "example --prefill-attention-backend triton with "
-            "--speculative-attention-mode prefill), or turn off branching "
-            "(--speculative-ngram-max-bfs-breadth 1)."
+            "sibling. NGRAM can branch across matching suffixes even with "
+            "--speculative-ngram-max-bfs-breadth 1. Use a verify backend that "
+            "implements the tree mask (for example "
+            "--prefill-attention-backend triton with "
+            "--speculative-attention-mode prefill)."
         )
     elif (
         cfg.speculative_eagle_topk > 1
