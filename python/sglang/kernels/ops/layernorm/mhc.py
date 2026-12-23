@@ -30,6 +30,8 @@ from sglang.srt.utils.device import (
 
 _is_hip = is_hip()
 _is_cpu = is_cpu() and cpu_has_amx_support()
+if _is_cpu:
+    import sgl_kernel  # noqa: F401
 if _is_hip:
     from sglang.kernels.ops.layernorm.mhc_boundary_hip import (
         hc_mix_reduce_sinkhorn_vec,
@@ -245,11 +247,11 @@ def _use_deep_gemm_hc_prenorm() -> bool:
 
 
 def _use_tilelang_mhc_pre() -> bool:
-    return envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.get() and not is_hip()
+    return envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.get() and not is_hip() and not is_cpu()
 
 
 def _use_tilelang_mhc_post() -> bool:
-    return envs.SGLANG_OPT_USE_TILELANG_MHC_POST.get() and not is_hip()
+    return envs.SGLANG_OPT_USE_TILELANG_MHC_POST.get() and not is_hip() and not is_cpu()
 
 
 FP32 = "float32"
@@ -449,7 +451,7 @@ def hc_split_sinkhorn(
     sinkhorn_iters: int = 20,
     eps: float = 1e-6,
 ):
-    if _is_cpu and mixes.is_cpu and hc_mult == 4:
+    if _is_cpu:
         return torch.ops.sgl_kernel.hc_split_sinkhorn_cpu(
             mixes, hc_scale, hc_base, sinkhorn_iters, eps
         )
@@ -1066,6 +1068,22 @@ def mhc_pre(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """``eps_outside_sqrt`` normalizes by ``1 / (sqrt(mean_sq) + eps)`` instead of
     ``rsqrt(mean_sq + eps)``; set it to the formula the checkpoint was trained with."""
+    if _is_cpu:
+        return torch.ops.sgl_kernel.mhc_pre_cpu(
+            residual,
+            fn,
+            hc_scale,
+            hc_base,
+            rms_eps,
+            hc_pre_eps,
+            hc_sinkhorn_eps,
+            hc_post_mult_value,
+            sinkhorn_repeat,
+            norm_weight,
+            norm_eps,
+            eps_outside_sqrt,
+            n_splits_pre,
+        )
     assert residual.dtype == torch.bfloat16
     assert fn.dtype == torch.float32
     assert hc_scale.dtype == torch.float32
@@ -1332,6 +1350,10 @@ def mhc_post(
     post_layer_mix: torch.Tensor,
     comb_res_mix: torch.Tensor,
 ) -> torch.Tensor:
+    if _is_cpu:
+        return torch.ops.sgl_kernel.mhc_post_cpu(
+            x, residual, post_layer_mix, comb_res_mix
+        )
     if is_dsa_prefill_cp_interleave():
         x = strict_contiguous(x)
         residual = strict_contiguous(residual)
@@ -1635,6 +1657,24 @@ def mhc_fused_post_pre(
         comb_mix_cur: shape (..., hc_mult, hc_mult)
         layer_input_cur: shape (..., hidden_size)
     """
+    if _is_cpu:
+        return torch.ops.sgl_kernel.mhc_fused_post_pre_cpu(
+            x,
+            residual,
+            post_layer_mix,
+            comb_res_mix,
+            fn,
+            hc_scale,
+            hc_base,
+            rms_eps,
+            hc_pre_eps,
+            hc_sinkhorn_eps,
+            hc_post_mult_value,
+            sinkhorn_repeat,
+            norm_weight,
+            norm_eps,
+            False,
+        )
 
     assert residual.dtype == torch.bfloat16
     assert x.dtype == torch.bfloat16
@@ -1946,15 +1986,11 @@ def _mhc_post_torch(
     return out.type_as(x)
 
 
-if _is_cpu:
-    import sgl_kernel  # noqa: F401
-
-    mhc_pre = torch.ops.sgl_kernel.mhc_pre_cpu
-    mhc_post = torch.ops.sgl_kernel.mhc_post_cpu
-    mhc_fused_post_pre = torch.ops.sgl_kernel.mhc_fused_post_pre_cpu
+# CPU ops register fake implementations for torch.compile; keep dispatch traceable on CPU.
+_dynamo_disable = (lambda fn: fn) if _is_cpu else torch._dynamo.disable
 
 
-@torch._dynamo.disable
+@_dynamo_disable
 def _mhc_pre_dispatch(
     residual: torch.Tensor,
     fn: torch.Tensor,
@@ -1970,6 +2006,23 @@ def _mhc_pre_dispatch(
     n_splits_pre: int = 32,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, bool]:
     assert residual.dim() == 3, f"residual must be (s, n, h); got {residual.shape}"
+    if _is_cpu:
+        post_mix, comb_mix, layer_input = mhc_pre(
+            residual=residual,
+            fn=fn,
+            hc_scale=hc_scale,
+            hc_base=hc_base,
+            rms_eps=rms_eps,
+            hc_pre_eps=hc_pre_eps,
+            hc_sinkhorn_eps=hc_sinkhorn_eps,
+            hc_post_mult_value=hc_post_mult_value,
+            sinkhorn_repeat=sinkhorn_repeat,
+            n_splits_pre=n_splits_pre,
+            norm_weight=norm_weight,
+            norm_eps=norm_eps,
+        )
+        return post_mix, comb_mix, layer_input, norm_weight is not None
+
     if _is_hip and is_batch_invariant_mode_enabled():
         # AITER's and the TileLang mhc_pre pick their split-K by token count. Stream
         # counts the Triton kernel cannot take use the (batch-invariant) Torch path.
@@ -2008,12 +2061,7 @@ def _mhc_pre_dispatch(
             post_mix, comb_mix, layer_input = result
             return post_mix, comb_mix, layer_input, norm_weight is not None
 
-    use_kernel = (
-        (residual.is_cpu and residual.shape[1] == 4)
-        if _is_cpu
-        else _use_tilelang_mhc_pre()
-    )
-    if not use_kernel:
+    if not _use_tilelang_mhc_pre():
         post_mix, comb_mix, layer_input = _mhc_pre_torch(
             residual=residual,
             fn=fn,
@@ -2044,7 +2092,7 @@ def _mhc_pre_dispatch(
     return post_mix, comb_mix, layer_input, norm_weight is not None
 
 
-@torch._dynamo.disable
+@_dynamo_disable
 def _mhc_post_dispatch(
     x: torch.Tensor,
     residual: torch.Tensor,
@@ -2053,6 +2101,9 @@ def _mhc_post_dispatch(
 ) -> torch.Tensor:
     assert x.dim() == 2 and residual.dim() == 3
     assert post_layer_mix.dim() == 3 and comb_res_mix.dim() == 3
+    if _is_cpu:
+        return mhc_post(x, residual, post_layer_mix, comb_res_mix)
+
     if _use_aiter_mhc():
         result = _try_aiter_mhc_post(
             x=x,
@@ -2067,12 +2118,7 @@ def _mhc_post_dispatch(
         from sgl_kernel_npu.operators.hyper_conn import mhc_post as npu_mhc_post
 
         return npu_mhc_post(residual, comb_res_mix, x, post_layer_mix.squeeze(-1))
-    use_kernel = (
-        (residual.is_cpu and residual.shape[1] == 4)
-        if _is_cpu
-        else _use_tilelang_mhc_post()
-    )
-    if not use_kernel:
+    if not _use_tilelang_mhc_post():
         return _mhc_post_torch(x, residual, post_layer_mix, comb_res_mix)
     return mhc_post(x, residual, post_layer_mix, comb_res_mix)
 
@@ -2538,7 +2584,7 @@ def hc_mix_stats_sinkhorn(
     The split-K kernel fixes the reduction order; sinkhorn uses the Triton port's
     transcendental lowering, which differs from TileLang.
     """
-    if _is_cpu and x_flat.is_cpu and hc_mult == 4:
+    if _is_cpu:
         return torch.ops.sgl_kernel.hc_mix_stats_sinkhorn_cpu(
             x_flat,
             hc_fn,
@@ -2882,7 +2928,7 @@ def mhc_combine(
     x_flat: torch.Tensor, pre: torch.Tensor, hc: int, out_dtype: torch.dtype
 ) -> torch.Tensor:
     """Fused y[m, h] = sum_k pre[m, k] * x_flat[m, k*H + h]."""
-    if _is_cpu and x_flat.is_cpu and hc == 4:
+    if _is_cpu:
         return torch.ops.sgl_kernel.hc_combine_cpu(x_flat, pre).to(out_dtype)
     assert x_flat.stride(1) == 1
     m = x_flat.shape[0]

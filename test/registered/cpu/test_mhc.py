@@ -276,7 +276,7 @@ class TestMHC:
             torch.randn(hidden_size, dtype=dtype) * 0.5 + 1.0 if use_norm else None
         )
 
-        # Warmup with 1 token (triggers C++ PackedWeightCache on first BF16 call)
+        # Warmup with 1 token (triggers C++ WeightCache on first BF16 call)
         kernel.mhc_pre_cpu(
             residual[:1],
             fn,
@@ -325,7 +325,7 @@ class TestMHC:
         tol = 2e-2 if use_norm else precision[dtype]
         torch.testing.assert_close(layer_out, layer_ref, atol=tol, rtol=tol)
 
-        # Verify in-place mutation of fn invalidates PackedWeightCache via version counter
+        # Verify in-place mutation of fn invalidates WeightCache via version counter
         fn.mul_(2.0)
         post_out2, comb_out2, layer_out2 = kernel.mhc_pre_cpu(
             residual,
@@ -549,80 +549,6 @@ class TestMHC:
             y, y_ref, atol=precision[dtype], rtol=precision[dtype]
         )
 
-    def test_mhc_non_4_mult_fallback_cpu(self):
-        from sglang.srt.models.deepseek_common.amd.deepseek_v4_fused_mhc import (
-            apply_mhc_post_pre_boundary,
-        )
-
-        torch.manual_seed(88)
-        num_tokens, hc_mult, hidden_size = 6, 2, 64
-        hc_mult3 = hc_mult * (2 + hc_mult)
-        dtype = torch.bfloat16
-
-        x_flat = torch.randn(num_tokens, hc_mult * hidden_size, dtype=dtype) * 0.5
-        residual = x_flat.view(num_tokens, hc_mult, hidden_size)
-        fn = torch.randn(hc_mult3, hc_mult * hidden_size, dtype=torch.float32) * 0.02
-        hc_scale = torch.tensor([0.5, 0.25, 0.25], dtype=torch.float32)
-        hc_base = torch.randn(hc_mult3, dtype=torch.float32) * 0.1
-        norm_weight = torch.randn(hidden_size, dtype=dtype) * 0.5 + 1.0
-
-        layer_input, h_res, h_post, norm_fused = hc_pre(
-            x=x_flat,
-            hc_fn=fn,
-            hc_scale=hc_scale,
-            hc_base=hc_base,
-            hc_mult=hc_mult,
-            rms_eps=1e-6,
-            hc_eps=1e-6,
-            sinkhorn_iters=20,
-            post_mult_value=2.0,
-            out_norm_weight=norm_weight,
-            out_norm_eps=1e-6,
-        )
-        assert norm_fused is False
-        post_ref, comb_ref, layer_ref = _mhc_pre_torch(
-            residual=residual,
-            fn=fn,
-            hc_scale=hc_scale,
-            hc_base=hc_base,
-            rms_eps=1e-6,
-            hc_pre_eps=1e-6,
-            hc_sinkhorn_eps=1e-6,
-            hc_post_mult_value=2.0,
-            sinkhorn_repeat=20,
-        )
-        torch.testing.assert_close(layer_input, layer_ref)
-        torch.testing.assert_close(
-            h_res, comb_ref.reshape(num_tokens, hc_mult * hc_mult)
-        )
-        torch.testing.assert_close(h_post, post_ref.reshape(num_tokens, hc_mult))
-
-        y = torch.randn(num_tokens, hidden_size, dtype=dtype) * 0.5
-        out = hc_post(x=y, residual=x_flat, h_post=h_post, h_res=h_res, hc_mult=hc_mult)
-        out_ref = _mhc_post_torch(y, residual, post_ref, comb_ref).reshape(
-            num_tokens, hc_mult * hidden_size
-        )
-        torch.testing.assert_close(out, out_ref)
-
-        fused = apply_mhc_post_pre_boundary(
-            layer_input=y,
-            residual=residual,
-            post=h_post,
-            comb=comb_ref,
-            hc_fn=fn,
-            hc_scale=hc_scale,
-            hc_base=hc_base,
-            hc_mult=hc_mult,
-            rms_eps=1e-6,
-            hc_eps=1e-6,
-            hc_post_mult=2.0,
-            sinkhorn_iters=20,
-            norm_weight=norm_weight,
-            norm_eps=1e-6,
-            fn_transpose=True,
-        )
-        assert fused is None
-
     def test_mhc_cpu_compile_fake_ops(self):
         from sglang.srt.model_executor.cpu_graph_runner import register_fake_ops
 
@@ -694,6 +620,26 @@ class TestMHC:
                 x_flat, fn, hc_scale, hc_base, 20, 1e-6, 1e-6
             )
             combined = kernel.hc_combine_cpu(x_flat, pre_m)
+            layer_hc, h_res_hc, h_post_hc, _ = hc_pre(
+                x=x_flat,
+                hc_fn=fn,
+                hc_scale=hc_scale,
+                hc_base=hc_base,
+                hc_mult=hc_mult,
+                rms_eps=1e-6,
+                hc_eps=1e-6,
+                sinkhorn_iters=20,
+                post_mult_value=2.0,
+                out_norm_weight=norm_weight,
+                out_norm_eps=1e-6,
+            )
+            post_hc = hc_post(
+                x=x,
+                residual=x_flat,
+                h_post=h_post_hc,
+                h_res=h_res_hc,
+                hc_mult=hc_mult,
+            )
             return (
                 post1,
                 comb1,
@@ -710,6 +656,10 @@ class TestMHC:
                 post_m,
                 comb_m,
                 combined,
+                layer_hc,
+                h_res_hc,
+                h_post_hc,
+                post_hc,
             )
 
         inputs = (

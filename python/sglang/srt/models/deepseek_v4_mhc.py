@@ -57,9 +57,15 @@ from sglang.srt.model_executor.runner_utils.prefill_graph import (
 from sglang.srt.models.deepseek_v2 import MoEOutput
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_forward, get_parallel, get_platform
-from sglang.srt.utils import is_cpu, is_gfx95_supported, is_hip, is_xpu
+from sglang.srt.utils import (
+    cpu_has_amx_support,
+    is_cpu,
+    is_gfx95_supported,
+    is_hip,
+    is_xpu,
+)
 
-_is_cpu = is_cpu()
+_is_cpu = is_cpu() and cpu_has_amx_support()
 _is_gfx95_supported = is_gfx95_supported()
 _is_hip = is_hip()
 _model_ops = current_platform.get_dsv4_model_ops()
@@ -422,7 +428,7 @@ def _mix_stats_impl(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
         torch.version.cuda is not None
         and (get_platform().is_blackwell or hopper_fused_stats)
     )
-    if _is_cpu and x.is_cpu and cfg.mult == 4:
+    if _is_cpu:
         return hc_mix_stats_sinkhorn(
             x_flat,
             hc.fn,
@@ -662,17 +668,12 @@ def post(
         if y is not None:
             return y
 
-    if _is_cpu and x.is_cpu and cfg.mult == 4:
-        from sglang.kernels.ops.layernorm.mhc import mhc_post
-
-        return mhc_post(x, residual, post_mix, comb)
-
     if envs.SGLANG_OPT_USE_FLASHINFER_MHC.get():
         from flashinfer.mhc import mhc_post
 
         return mhc_post(x, residual, post_mix, comb)
 
-    if envs.SGLANG_OPT_USE_TILELANG_MHC_POST.get():
+    if _is_cpu or (not is_cpu() and envs.SGLANG_OPT_USE_TILELANG_MHC_POST.get()):
         if (
             cfg.pre_from_prev
             and get_platform().is_sm90

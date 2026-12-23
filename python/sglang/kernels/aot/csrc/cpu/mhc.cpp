@@ -4,6 +4,7 @@
 #include "common.h"
 #include "gemm.h"
 #include "vec.h"
+#include "weight_cache.h"
 #include "workspace.h"
 
 // [NB]: CPU mHC (Manifold-Constrained Hyper-Connections) Kernels
@@ -1159,7 +1160,7 @@ inline const at::BFloat16* resolve_amx_fn_packed(
   if (residual.scalar_type() != at::kBFloat16 || (D % 2 != 0)) {
     return nullptr;
   }
-  static PackedWeightCache fn_packed_cache;
+  static cpu::WeightCache fn_packed_cache;
   packed_storage = fn_packed_cache.get_or_pack(fn, [D](const at::Tensor& w) {
     constexpr int64_t BLOCK_N = block_size_n();
     const int64_t NB = div_up<int64_t>(kHcMult3, BLOCK_N);

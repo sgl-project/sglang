@@ -160,7 +160,9 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import (
+    cpu_has_amx_support,
     get_device_sm,
+    is_cpu,
     is_cuda,
     is_npu,
 )
@@ -169,6 +171,7 @@ from sglang.srt.utils.common import BumpAllocator, LazyValue
 from sglang.srt.utils.device import get_device_capability
 from sglang.srt.utils.log_utils import log_info_on_rank0
 
+_is_cpu = is_cpu() and cpu_has_amx_support()
 _is_cuda = is_cuda()
 _device_sm = get_device_sm()
 _use_aiter_gfx95 = use_aiter_gfx95()
@@ -1266,7 +1269,7 @@ class Glm5NextDecoderLayer(nn.Module):
         # The fused boundary is used only up to a token count, so in batch-invariant
         # mode a token's kernels would follow its batch size.
         if (
-            not hidden_states.is_cpu and num_tokens > _MHC_FUSED_BOUNDARY_MAX_TOKENS
+            not _is_cpu and num_tokens > _MHC_FUSED_BOUNDARY_MAX_TOKENS
         ) or is_batch_invariant_mode_enabled():
             return None
         hc_mult = self.config.hc_mult
