@@ -289,37 +289,53 @@ def dispatch_edit(old, new, host, output):
 
 
 @contextmanager
+def staged_definitions(module, source, tree, *, name, path, kernels, inherit=False):
+    """Execute an already filtered AST. Restore inspection state even on JIT failure."""
+    if name in sys.modules:
+        raise GraphUpdateRefused("private JIT module already running")
+    candidate = ModuleType(name)
+    candidate.__dict__.update(vars(module))
+    candidate.__name__ = name
+    candidate.__file__ = path
+    lines = source.decode().splitlines(True)
+    previous = linecache.cache.get(path)
+    registry = getattr(
+        sys.modules.get("triton.runtime.jit"), "_triton_jit_function_registry", None
+    )
+    keys = tuple(f"{name}:{symbol}" for symbol in kernels)
+    if registry is not None and any(key in registry for key in keys):
+        raise GraphUpdateRefused("private JIT name already registered")
+    sys.modules[name] = candidate
+    linecache.cache[path] = (len(source), None, lines, path)
+    try:
+        exec(compile(tree, path, "exec", dont_inherit=not inherit), vars(candidate))
+        yield candidate
+    finally:
+        sys.modules.pop(name, None)
+        if previous is None:
+            linecache.cache.pop(path, None)
+        else:
+            linecache.cache[path] = previous
+        if registry is not None:
+            for key in keys:
+                registry.pop(key, None)
+
+
+@contextmanager
 def staged_dispatch(module, source, edit):
     """Load only the verified launcher and its JIT definitions in private globals."""
     if isinstance(source, str):
         source = source.encode()
-    digest = hashlib.sha256(source).hexdigest()
-    name = "_sglang_dispatch_" + digest
-    _require(name not in sys.modules)
+    name = "_sglang_dispatch_" + hashlib.sha256(source).hexdigest()
     tree = ast.parse(source)
-    # Keep compiler directives (not arbitrary module imports). Dropping
-    # postponed annotations changes co_flags and breaks eager swap.verify.
+    # Preserve compiler directives, not arbitrary imports or initializers.
     tree.body = [
         fn
         for fn in tree.body
         if (isinstance(fn, ast.ImportFrom) and fn.module == "__future__")
         or (isinstance(fn, ast.FunctionDef) and fn.name in (*edit.kernels, edit.host))
     ]
-    candidate = ModuleType(name)
-    candidate.__dict__.update(vars(module))
-    path = f"{name}.py"
-    candidate.__name__ = name
-    candidate.__file__ = path
-    sys.modules[name] = candidate
-    linecache.cache[path] = (len(source), None, source.decode().splitlines(True), path)
-    try:
-        exec(compile(tree, path, "exec", dont_inherit=True), vars(candidate))
+    with staged_definitions(
+        module, source, tree, name=name, path=f"{name}.py", kernels=edit.kernels
+    ) as candidate:
         yield getattr(candidate, edit.host)
-    finally:
-        sys.modules.pop(name, None)
-        linecache.cache.pop(path, None)
-        registry = getattr(
-            sys.modules.get("triton.runtime.jit"), "_triton_jit_function_registry", {}
-        )
-        for symbol in edit.kernels:
-            registry.pop(f"{name}:{symbol}", None)

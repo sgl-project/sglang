@@ -14,12 +14,15 @@ from unittest.mock import Mock, patch
 import torch
 
 from sglang.srt.live_update.cuda_graph import driver, local_mapping, triton_moe
+from sglang.srt.live_update.cuda_graph.operator_replay import prepare_kernel_operator
 from sglang.srt.live_update.cuda_graph.probe import (
     build_route_warp_swaps,
     build_triton_moe_swaps,
     is_local_route_warp,
 )
+from sglang.srt.live_update.cuda_graph.recording import TensorMeta
 from sglang.srt.live_update.cuda_graph.registry import GraphRegistry, OpSite
+from sglang.srt.live_update.cuda_graph.route_warp import RouteWarpOperator
 from sglang.srt.live_update.cuda_graph.spec import (
     GraphUpdateRefused,
     KernelCommunication,
@@ -67,6 +70,138 @@ def _manifest(**changes):
 
 
 class TestGraphLocalJit(CustomTestCase):
+    def test_jit_registration_collision_and_failure_cleanup(self):
+        src = SOURCE.replace(b"def ", b"@triton.jit\ndef ")
+        live = ModuleType(MOE_MODULE)
+        name = "_sglang_moe_probe_test"
+        path = f"<{name}/moe.py>"
+        key = f"{name}:fused_moe_kernel"
+        sentinel = object()
+        registry = {key: sentinel}
+        jit = SimpleNamespace(_triton_jit_function_registry=registry)
+
+        def register(fn):
+            registry[f"{fn.__module__}:{fn.__name__}"] = fn
+            raise RuntimeError("compile failed")
+
+        live.triton = SimpleNamespace(jit=register)
+        with (
+            patch.dict(sys.modules, {MOE_MODULE: live, "triton.runtime.jit": jit}),
+            patch.dict(linecache.cache, {path: sentinel}),
+        ):
+            with self.assertRaisesRegex(GraphUpdateRefused, "already registered"):
+                with triton_moe.staged_moe_kernels(src, src, "moe.py", "test"):
+                    self.fail()
+            self.assertIs(registry.pop(key), sentinel)
+            with self.assertRaisesRegex(RuntimeError, "compile failed"):
+                with triton_moe.staged_moe_kernels(src, src, "moe.py", "test"):
+                    self.fail()
+            self.assertFalse(registry)
+            self.assertNotIn(name, sys.modules)
+            self.assertIs(linecache.cache[path], sentinel)
+
+    def test_moe_requires_every_template_before_probing(self):
+        cap = TritonCapture()
+        name = "fused_moe_kernel"
+        cap.owners[7] = object()
+        cap.launches[7, GRID, (), ()] = name, ()
+        cap.counts[7, GRID] = 2
+        entries = [SimpleNamespace(template=i, triton=cap) for i in (1, 2)]
+        node = SimpleNamespace(name=name, func=7, launch=LAUNCH)
+        op = triton_moe.TritonMoEOperator(MOE_PATH, SOURCE, SOURCE, None)
+        with (
+            patch.object(
+                driver, "kernel_nodes", side_effect=lambda i: [node] * (2 * i - 1)
+            ),
+            patch.object(op, "probes") as probes,
+        ):
+            # Totals match, but one graph has a surplus and another a deficit.
+            with self.assertRaisesRegex(GraphUpdateRefused, "incomplete"):
+                prepare_kernel_operator(op, entries, communication=LOCAL)
+            probes.assert_not_called()
+        cap.owners.clear()
+        with self.assertRaisesRegex(GraphUpdateRefused, "owner"):
+            prepare_kernel_operator(op, entries, communication=LOCAL)
+
+    def test_route_deduplicates_layout_but_verifies_both_outputs(self):
+        def meta(ptr, cols, dtype):
+            return TensorMeta(ptr, (2, cols), (cols, 1), dtype, 0)
+
+        def run(scores, bias, weights, ids, *rest):
+            weights.fill_(0.5)
+            ids.fill_(3)
+
+        module = SimpleNamespace(run=run)
+        new = _manifest()
+        new.deps = ((new.deps[0][0], "new"),)
+        op = RouteWarpOperator(_manifest(), new, module, module, {4})
+        args = (
+            meta(1024, 128, torch.float32),
+            None,
+            meta(2048, 8, torch.float32),
+            meta(4096, 8, torch.int32),
+            None,
+            None,
+            0,
+            1.0,
+            0.0,
+            True,
+            False,
+            1.0,
+            None,
+            None,
+            None,
+            0,
+            None,
+        )
+        site = OpSite(op=op.key, nodes=(9,), args=args, kwargs={})
+        entry = SimpleNamespace(template=1, sites=[site], record_errors={})
+        old, target = [
+            SimpleNamespace(name="route", func=f, launch=LAUNCH, node=9) for f in (7, 8)
+        ]
+
+        def build():
+            return prepare_kernel_operator(op, [entry, entry], communication=LOCAL)
+
+        with (
+            patch.object(driver, "kernel_nodes", return_value=[old]),
+            patch.object(driver, "func_module", return_value=4),
+            patch.object(driver, "as_graph"),
+            patch.object(
+                TensorMeta,
+                "make_scratch",
+                lambda t: torch.zeros(t.shape, dtype=t.dtype),
+            ),
+            patch.object(
+                local_mapping,
+                "_capture_scratch",
+                side_effect=[(Mock(), old), (Mock(), target)] * 4,
+            ),
+            patch.object(
+                local_mapping, "_replay_matches", side_effect=[True, True, True, False]
+            ) as replay,
+        ):
+            result = build()
+            self.assertEqual(len(result.swaps), 1)
+            self.assertEqual(result.swaps[0].covered_kernel_paths, op.paths)
+            self.assertIs(result.owners[id(module)], module)
+            self.assertEqual(
+                [c.args[-1].dtype for c in replay.call_args_list],
+                [torch.float32, torch.int32],
+            )
+            with self.assertRaisesRegex(GraphUpdateRefused, "differs"):
+                build()
+            entry.sites.append(
+                OpSite(
+                    op=op.key,
+                    nodes=(10,),
+                    args=(*args[:3], args[2], *args[4:]),
+                    kwargs={},
+                )
+            )
+            with self.assertRaisesRegex(GraphUpdateRefused, "aliased"):
+                build()
+
     def test_probe_source_identity_is_independent_of_staging_directory(self):
         src = SOURCE.replace(b"def ", b"@triton.jit\ndef ")
         live = ModuleType(MOE_MODULE)

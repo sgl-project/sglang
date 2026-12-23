@@ -1,14 +1,18 @@
-"""Prepare dense operator replacements without reading live activations."""
+"""Prepare dense and provider-backed operators without reading live activations."""
 
 from __future__ import annotations
 
+import logging
+import time
+from collections import Counter
 from dataclasses import dataclass
-from typing import Callable
+from typing import Callable, Iterable, Protocol
 
 import torch
 
 from sglang.srt.live_update.cuda_graph import driver
 from sglang.srt.live_update.cuda_graph.capture import _require_local, _same_bytes
+from sglang.srt.live_update.cuda_graph.local_mapping import LocalMapping
 from sglang.srt.live_update.cuda_graph.op_swap import verify_stage_swap
 from sglang.srt.live_update.cuda_graph.operators import Operator, dense_layout
 from sglang.srt.live_update.cuda_graph.recording import TensorMeta
@@ -17,6 +21,8 @@ from sglang.srt.live_update.cuda_graph.registry import stage_inventory
 from sglang.srt.live_update.cuda_graph.spec import (
     GraphUpdateRefused,
     KernelCommunication,
+    KernelRef,
+    KernelSwap,
     OpSwap,
     RegionSwap,
 )
@@ -32,6 +38,95 @@ class PreparedOperator:
     # A graph holds CUfunctions, not owning references to compiled Triton
     # objects. Transfer these to the build owner before dropping this result.
     owners: dict
+
+
+@dataclass(frozen=True)
+class KernelProbe:
+    """A provider supplies valid scratch calls for each visible output."""
+
+    old: Callable
+    new: Callable
+    original: KernelRef | None = None
+
+
+class KernelOperator(Protocol):
+    """Trusted, local, unchanged-launcher contract for opaque or indexed inputs."""
+
+    key: str
+    paths: tuple[str, ...]
+
+    def identity(self, node: driver.KernelNode):
+        """Return a graph-local coverage key, or None for unrelated kernels."""
+        ...
+
+    def records(self, entry) -> tuple[Counter, dict]:
+        """Return call multiplicities and a sample per specialization."""
+        ...
+
+    def probes(self, layout, sample, owners: dict) -> Iterable[KernelProbe]:
+        """Generate private probes, retaining any new compiled objects in owners."""
+        ...
+
+
+@dataclass
+class PreparedKernels:
+    key: str
+    swaps: tuple[KernelSwap, ...]
+    owners: dict
+
+
+def prepare_kernel_operator(
+    provider: KernelOperator, entries, *, communication: KernelCommunication
+) -> PreparedKernels:
+    """Validate the whole inventory before launching any provider's scratch work."""
+    if communication is not _LOCAL:
+        raise GraphUpdateRefused("expected a certified local operator")
+    start = time.perf_counter()
+    driver.forget_functions()
+    required, samples, owners = set(), {}, {}
+    for entry in entries:
+        counts, layouts = provider.records(entry)
+        live = Counter()
+        for node in driver.kernel_nodes(entry.template):
+            identity = provider.identity(node)
+            if identity is not None:
+                if identity not in counts:
+                    raise GraphUpdateRefused(
+                        f"{provider.key}: incomplete or missing launch records"
+                    )
+                live[identity] += 1
+                required.add((node.func, node.launch))
+        if live != counts or bool(live) != bool(layouts):
+            raise GraphUpdateRefused(
+                f"{provider.key}: incomplete or missing launch records"
+            )
+        samples.update(layouts)
+
+    mapping = LocalMapping(required)
+    scanned = time.perf_counter()
+    checks_s = 0.0
+    for layout, sample in samples.items():
+        checked = False
+        for probe in provider.probes(layout, sample, owners):
+            check_start = time.perf_counter()
+            mapping.check(probe.old, probe.new, original=probe.original)
+            checks_s += time.perf_counter() - check_start
+            checked = True
+        if not checked:
+            raise GraphUpdateRefused(f"{provider.key}: empty operator probe")
+    swaps = mapping.finish(paths=provider.paths)
+    logging.getLogger(__name__).info(
+        "%s graph probes: samples=%d mappings=%d scan_ms=%.1f setup_ms=%.1f "
+        "target_eager_ms=%.1f other_checks_ms=%.1f",
+        provider.key,
+        len(samples),
+        len(swaps),
+        (scanned - start) * 1e3,
+        (time.perf_counter() - scanned - checks_s) * 1e3,
+        mapping.target_eager_s * 1e3,
+        (checks_s - mapping.target_eager_s) * 1e3,
+    )
+    return PreparedKernels(provider.key, tuple(swaps), owners)
 
 
 def _scratch(args, seed):

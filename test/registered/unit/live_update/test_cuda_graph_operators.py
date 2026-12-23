@@ -2,6 +2,7 @@
 
 import sys
 import unittest
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 from types import CodeType, FunctionType, ModuleType, SimpleNamespace
@@ -27,6 +28,7 @@ from sglang.srt.live_update.cuda_graph.registry import GraphRegistry
 from sglang.srt.live_update.cuda_graph.spec import (
     GraphAction,
     GraphPlan,
+    GraphRollbackError,
     GraphUpdateRefused,
 )
 from sglang.srt.live_update.cuda_graph.step import GraphStep
@@ -78,7 +80,7 @@ class TestCaptureBoundaries(CustomTestCase):
 
         g = Graph()
         registry = GraphRegistry()
-        registry._operator_calls[7] = [
+        registry.recording(7).calls = [
             self.call((), 2),
             self.call((2,), 4),
             self.call((4,), 5, 1),
@@ -143,8 +145,35 @@ class TestCaptureBoundaries(CustomTestCase):
             result = alias(torch.ones(4))
         self.assertEqual(len(returns), 1)
         self.assertIs(returns[0], result)
-        (call,) = registry._operator_calls[7]
+        (call,) = registry.recording(7).calls
         self.assertEqual((call.last, call.count), (2, 2))
+
+    @unittest.skipUnless(hasattr(sys, "monitoring"), "requires Python 3.12")
+    def test_service_preserves_stage_recorder_and_sees_repeated_calls(self):
+        # The service callback only accepts the existing stage-recorder ABI.
+        def service(select, callback, *, producers, calls):
+            return nullcontext(True)
+
+        hooks = operators.OperatorHooks(
+            {torch_region.__code__: None}, {}, Mock(), Mock(), Mock(), None
+        )
+        with observer.observe_returns(
+            None, None, operators=hooks, service=service
+        ) as active:
+            self.assertTrue(active)
+            for _ in range(2):
+                torch_region(torch.ones(1))
+        torch_region(torch.ones(1))
+        self.assertEqual(hooks.begin.call_count, 2)
+        self.assertEqual(hooks.finish.call_count, 2)
+        hooks.clear.assert_called_once()
+
+    def test_service_gap_is_not_coverage(self):
+        service = Mock(return_value=nullcontext(False))
+        with observer.observe_returns(
+            None, None, operators=Mock(), service=service
+        ) as active:
+            self.assertFalse(active)
 
 
 def torch_region(x):
@@ -185,6 +214,26 @@ class TestOperators(CustomTestCase):
         with self.assertRaises(GraphUpdateRefused):
             tx.commit()
 
+    def test_kernel_and_launcher_share_one_receipt(self):
+        dense = self.transaction()
+        kernels = update.PreparedKernels("jit", (Mock(), Mock()), {77: object()})
+        with self.assertRaisesRegex(GraphUpdateRefused, "kernel key"):
+            update.OperatorTransaction(dense.step, Mock(), {"wrong": kernels})
+        tx = update.OperatorTransaction(
+            dense.step, Mock(), {**dense.prepared, "jit": kernels}
+        )
+        receipt = tx.commit()
+        self.assertEqual(
+            tx.step.updater.plan.call_args.kwargs["swaps"],
+            [dense.prepared["p.py::stage"].swap, *kernels.swaps],
+        )
+        self.assertEqual(
+            tx.step.updater.apply.call_args.kwargs["op_impls"], {"p.py::stage": stage}
+        )
+        self.assertIn(kernels.owners[77], receipt._keep)
+        tx.rollback()
+        tx.step.updater.undo.assert_called_once_with(receipt)
+
     def test_undo_order_and_pin(self):
         tx = self.transaction()
         receipt = tx.commit()
@@ -197,6 +246,32 @@ class TestOperators(CustomTestCase):
         tx.step.undo()
         tx.rollback()
         tx.restore.assert_called_once_with()
+        self.assertFalse(tx.step.pending)
+
+    def test_step_compensation_restores_binding_once(self):
+        tx = self.transaction()
+        tx.commit()
+        tx.step.undo()  # rank.agree_apply_results compensates via GraphStep.
+        with self.assertRaises(GraphUpdateRefused):
+            tx.rollback()
+        tx.restore.assert_called_once_with()
+
+    def test_retirement_drops_binding_without_undo(self):
+        tx = self.transaction()
+        tx.commit()
+        self.assertEqual(tx.step.retire(), 1)
+        self.assertFalse(tx.step._restore_bindings)
+        with self.assertRaises(GraphUpdateRefused):
+            tx.rollback()
+        tx.restore.assert_not_called()
+
+    def test_failed_eager_restore_requires_recapture(self):
+        tx = self.transaction()
+        tx.commit()
+        tx.restore.side_effect = RuntimeError("changed binding")
+        with self.assertRaises(GraphRollbackError):
+            tx.rollback()
+        self.assertIs(tx.step.graph_plan.action, GraphAction.RECAPTURE)
         self.assertFalse(tx.step.pending)
 
     def test_recapture_and_stale_vote_do_not_bind(self):

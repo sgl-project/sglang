@@ -236,7 +236,7 @@ def operator_hooks(registry, operators):
             return
         raw, count, frontier = info
         op = selected[code]
-        calls = registry._operator_calls.setdefault(raw, [])
+        calls = registry.recording(raw).calls
         try:
             if (
                 code is not op.fn.__code__

@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import ast
-import linecache
 import logging
 import os
 import sys
 import time
-from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from types import ModuleType
@@ -16,8 +14,11 @@ from typing import Any, Sequence
 
 import torch
 
-from sglang.srt.live_update.cuda_graph import driver
-from sglang.srt.live_update.cuda_graph.local_mapping import LocalMapping
+from sglang.srt.live_update.cuda_graph.operator_replay import (
+    KernelProbe,
+    prepare_kernel_operator,
+)
+from sglang.srt.live_update.cuda_graph.operator_source import staged_definitions
 from sglang.srt.live_update.cuda_graph.recording import TensorMeta, scratch_value
 from sglang.srt.live_update.cuda_graph.registry import GraphEntry
 from sglang.srt.live_update.cuda_graph.spec import (
@@ -26,9 +27,11 @@ from sglang.srt.live_update.cuda_graph.spec import (
     KernelRef,
     KernelSwap,
 )
-from sglang.srt.live_update.cuda_graph.triton_capture import MOE_KERNELS, MOE_MODULE
-
-MOE_PATH = MOE_MODULE.removeprefix("sglang.").replace(".", "/") + ".py"
+from sglang.srt.live_update.cuda_graph.triton_capture import (
+    MOE_KERNELS,
+    MOE_MODULE,
+)
+from sglang.srt.live_update.cuda_graph.triton_capture import MOE_PATH as MOE_PATH
 
 
 def _host_contract(source: bytes) -> str:
@@ -69,33 +72,13 @@ def staged_moe_kernels(old: bytes, new: bytes, path: str, digest: str):
         if [ast.unparse(d) for d in node.decorator_list] != ["triton.jit"]:
             raise GraphUpdateRefused("unsupported MoE JIT decorator")
     name = f"_sglang_moe_probe_{digest}"
-    if name in sys.modules:
-        raise GraphUpdateRefused("MoE probe already running")
     # The staging directory changes on every prepare. Give Triton's source
     # locations a stable identity without sharing any JIT wrapper or GPU handle.
     path = f"<{name}/{os.path.basename(path)}>"
-    candidate = ModuleType(name)
-    candidate.__dict__.update(vars(module))
-    candidate.__name__ = name
-    candidate.__file__ = path
-    registry = getattr(
-        sys.modules.get("triton.runtime.jit"), "_triton_jit_function_registry", None
-    )
-    previous = linecache.cache.get(path)
-    linecache.cache[path] = (len(new), None, new.decode().splitlines(True), path)
-    sys.modules[name] = candidate
-    try:
-        exec(compile(tree, path, "exec"), vars(candidate))
+    with staged_definitions(
+        module, new, tree, name=name, path=path, kernels=MOE_KERNELS, inherit=True
+    ) as candidate:
         yield candidate
-    finally:
-        sys.modules.pop(name, None)
-        if previous is None:
-            linecache.cache.pop(path, None)
-        else:
-            linecache.cache[path] = previous
-        if registry is not None:
-            for kernel in MOE_KERNELS:
-                registry.pop(f"{name}:{kernel}", None)
 
 
 def _check_dispatch(args, options, name):
@@ -236,6 +219,60 @@ def _compiled_call(compiled, jit, grid, args, opts, output):
     return launch
 
 
+class TritonMoEOperator:
+    """The audited module owns fused_moe_kernel and the reduction together."""
+
+    key = MOE_MODULE
+    paths = (MOE_PATH,)
+
+    def __init__(self, path, old_source, new_source, candidate):
+        if path != MOE_PATH or _host_contract(old_source) != _host_contract(new_source):
+            raise GraphUpdateRefused(
+                "Triton MoE change outside supported kernel bodies"
+            )
+        self.candidate = candidate
+
+    def identity(self, node):
+        if node.name in MOE_KERNELS:
+            return node.func, node.launch.grid
+        return None
+
+    def records(self, entry):
+        capture = entry.triton
+        if MOE_MODULE in capture.incomplete:
+            raise GraphUpdateRefused("unrecordable Triton MoE launch")
+        layouts = {}
+        for key, (name, args) in capture.launches.items():
+            func, grid, _, _ = key
+            if (
+                name not in MOE_KERNELS
+                or func not in capture.owners
+                or (func, grid) not in capture.counts
+            ):
+                raise GraphUpdateRefused("missing Triton MoE launch or owner")
+            layouts[key] = name, args, capture.owners[func]
+        if {key[:2] for key in layouts} != set(capture.counts):
+            raise GraphUpdateRefused("missing Triton MoE specialization")
+        return capture.counts, layouts
+
+    def probes(self, layout, sample, owners):
+        func, grid, _, keywords = layout
+        name, args, compiled = sample
+        opts = dict(keywords)
+        jit = getattr(self.candidate, name)
+        old_args, output = _samples(args, opts, name)
+        new_args = list(old_args)
+        new_args[output] = torch.zeros_like(old_args[output])
+        old = _compiled_call(compiled, jit, grid, old_args, opts, output)
+
+        def new():
+            target = jit[grid](*new_args, **opts)
+            owners[int(target.function)] = target
+            return new_args[output]
+
+        yield KernelProbe(old, new, KernelRef(name=name, func=func))
+
+
 def build_triton_moe_swaps(
     *,
     path: str,
@@ -251,56 +288,9 @@ def build_triton_moe_swaps(
     release_builds permits unloading. Neither the module nor the handles go on
     the wire. A helper, launcher, or additional module edit requires recapture.
     """
-    start = time.perf_counter()
-    if path != MOE_PATH or communication is not KernelCommunication.LOCAL:
-        raise GraphUpdateRefused("expected one local Triton MoE build")
-    if _host_contract(old_source) != _host_contract(new_source):
-        raise GraphUpdateRefused("Triton MoE change outside supported kernel bodies")
-
-    samples, owners, required = {}, {}, set()
-    for entry in entries:
-        capture = entry.triton
-        if MOE_MODULE in capture.incomplete:
-            raise GraphUpdateRefused("unrecordable Triton MoE launch")
-        live = Counter()
-        for node in driver.kernel_nodes(entry.template):
-            if node.name in MOE_KERNELS:
-                live[node.func, node.launch.grid] += 1
-                required.add((node.func, node.launch))
-        if live != capture.counts:
-            raise GraphUpdateRefused("stale or missing Triton MoE launch records")
-        samples.update(capture.launches)
-        owners.update(capture.owners)
-
-    mapping = LocalMapping(required)
-    scanned = time.perf_counter()
-    checks_s = 0.0
-    targets = {}
-    for (func, grid, _, keywords), (name, args) in samples.items():
-        opts = dict(keywords)
-        jit = getattr(candidate, name)
-        old_args, output = _samples(args, opts, name)
-        new_args = list(old_args)
-        new_args[output] = torch.zeros_like(old_args[output])
-        old = _compiled_call(owners[func], jit, grid, old_args, opts, output)
-
-        def new():
-            compiled = jit[grid](*new_args, **opts)
-            targets[int(compiled.function)] = compiled
-            return new_args[output]
-
-        check_start = time.perf_counter()
-        mapping.check(old, new, original=KernelRef(name=name, func=func))
-        checks_s += time.perf_counter() - check_start
-    swaps = mapping.finish(paths=(path,))
-    logging.getLogger(__name__).info(
-        "Triton MoE graph probes: samples=%d mappings=%d scan_ms=%.1f "
-        "setup_ms=%.1f target_eager_ms=%.1f other_checks_ms=%.1f",
-        len(samples),
-        len(swaps),
-        (scanned - start) * 1e3,
-        (time.perf_counter() - scanned - checks_s) * 1e3,
-        mapping.target_eager_s * 1e3,
-        (checks_s - mapping.target_eager_s) * 1e3,
+    prepared = prepare_kernel_operator(
+        TritonMoEOperator(path, old_source, new_source, candidate),
+        entries,
+        communication=communication,
     )
-    return swaps, targets
+    return list(prepared.swaps), prepared.owners

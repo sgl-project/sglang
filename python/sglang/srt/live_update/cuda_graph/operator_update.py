@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 from types import CodeType, MappingProxyType
 
 from sglang.srt.live_update.cuda_graph.operator_replay import (
+    PreparedKernels,
     PreparedOperator,
     prepare_operator,
 )
@@ -17,7 +18,13 @@ from sglang.srt.live_update.cuda_graph.operator_source import (
     staged_dispatch,
 )
 from sglang.srt.live_update.cuda_graph.operators import Operator
-from sglang.srt.live_update.cuda_graph.spec import GraphAction, GraphUpdateRefused
+from sglang.srt.live_update.cuda_graph.spec import GraphUpdateRefused
+from sglang.srt.live_update.cuda_graph.triton_capture import (
+    MOE_HOST,
+    MOE_KEY,
+    MOE_MODULE,
+    MOE_PATH,
+)
 
 
 def prepare_source(path, old, new, contracts, entries):
@@ -39,13 +46,8 @@ def prepare_source(path, old, new, contracts, entries):
 
 # Only this existing serving boundary is audited as a dense, stateless stage.
 # Variant names, configs, launch grids and the number of shapes are not inputs.
-MOE_PATH = "kernels/ops/moe/fused_moe_triton_kernels.py"
-MOE_HOST = "moe_sum_reduce_triton"
-MOE_KEY = f"{MOE_PATH}::{MOE_HOST}"
-
-
 def serving_operators():
-    module = sys.modules.get("sglang." + MOE_PATH[:-3].replace("/", "."))
+    module = sys.modules.get(MOE_MODULE)
     fn = getattr(module, MOE_HOST, None)
     return (Operator(MOE_KEY, fn, 1),) if fn is not None else ()
 
@@ -159,14 +161,19 @@ class OperatorTransaction:
         self.activate = activate
         self.restore = restore
         self.prepared = MappingProxyType(dict(prepared))
+        swaps = []
         for key, p in self.prepared.items():
-            if key != getattr(p.swap, "op", getattr(p.swap, "region", None)):
+            if isinstance(p, PreparedKernels):
+                if key != p.key or not p.swaps:
+                    raise GraphUpdateRefused("verified kernel key mismatch")
+                swaps.extend(p.swaps)
+            elif key != getattr(p.swap, "op", getattr(p.swap, "region", None)):
                 raise GraphUpdateRefused("verified launcher key mismatch")
+            else:
+                swaps.append(p.swap)
         self.receipt = None
         self.closed = False
-        self.decision = step.decide(
-            plan=plan, swaps=[p.swap for p in self.prepared.values()]
-        )
+        self.decision = step.decide(plan=plan, swaps=swaps)
 
     @classmethod
     def from_source(cls, step, plan, path, old, new, contracts, **bindings):
@@ -195,33 +202,29 @@ class OperatorTransaction:
         )
 
     def commit(self):
-        if (
-            self.closed
-            or self.receipt is not None
-            or self.step.graph_plan is not self.decision
-        ):
+        if self.closed or self.receipt is not None:
             raise GraphUpdateRefused("stale operator decision")
-        if self.decision.action not in (GraphAction.PATCH, GraphAction.REINSTANTIATE):
-            raise GraphUpdateRefused("operator requires full recapture")
-        if self.activate is not None:
-            self.activate()
         try:
-            self.receipt = self.step.rebuild(
-                op_impls={key: p.launch for key, p in self.prepared.items()}
+            self.receipt = self.step.commit_prepared(
+                self.decision,
+                op_impls={
+                    key: p.launch
+                    for key, p in self.prepared.items()
+                    if not isinstance(p, PreparedKernels)
+                },
+                owners=tuple(
+                    owner for p in self.prepared.values() for owner in p.owners.values()
+                ),
+                activate=self.activate,
+                restore=self.restore,
             )
         except Exception:
             self.closed = True
-            if self.restore is not None:
-                self.restore()
             raise
-        for p in self.prepared.values():
-            self.receipt._keep.extend(p.owners.values())
         return self.receipt
 
     def rollback(self):
-        if self.closed or self.receipt is None or not self.step.is_latest(self.receipt):
+        if self.closed or self.receipt is None:
             raise GraphUpdateRefused("operator undo is not at the top of the stack")
-        self.step.undo()
+        self.step.undo(expected=self.receipt)
         self.closed = True
-        if self.restore is not None:
-            self.restore()

@@ -331,6 +331,10 @@ returns and tensor calls during capture. The standalone observer requires
 Python 3.12 or later and a free monitoring tool ID; it does not replace an
 existing profiler. Call-site matching depends on the Python bytecode layout.
 Missing observations are not evidence that the edit is safe.
+When the service stage recorder is armed, it remains responsible for forward
+observations. Enrolled operators use local start and return events on their
+own code objects and need a free monitoring ID. A recorder gap or unavailable
+ID prevents automatic reuse.
 
 For example, given a single-exit `Layer.forward` in `srt/layers/example.py`
 ending in `y = self.proj(x); return y`, insert `y.mul_(0.5)` before the
@@ -364,6 +368,25 @@ share one `REINSTANTIATE` only with disjoint nodes and sources, full launch
 coverage and unchanged launch settings. Triton MoE warmup compiles recorded
 specializations without running the candidate; it never replaces the
 per-sample eager and replay checks.
+
+### Local kernels with indexed inputs or multiple outputs
+
+`prepare_kernel_operator(provider, entries, communication=...)` in
+`cuda_graph.operator_replay` checks call counts **per graph** before sharing
+probes across identical layouts. For every output it compares the old and new
+eager results and replays the replacement on private storage. Every captured
+function and launch configuration must be covered. This path requires a
+certified local build, an unchanged launcher and equivalent results.
+
+- `TritonMoEOperator` uses the original compiled function and valid padded
+  routing indices for `fused_moe_kernel`. It also covers the reduction.
+- `RouteWarpOperator` checks the CUDA JIT manifest and recorded sites, then
+  verifies both softmax weights and integer expert IDs.
+
+Pass the result as `{prepared.key: prepared}` to `OperatorTransaction`.
+The existing `build_triton_moe_swaps` and `build_route_warp_swaps` entry
+points use the same checks; their build adapters still own module lifetimes.
+Use a dedicated provider for a new input domain, not a dense random probe.
 
 To exercise small-batch dispatch, tile changes, autotuning and expert
 selection on one GPU, run `python test/manual/live_update/bench_moe_dispatch.py`
@@ -403,6 +426,8 @@ Vote on `transaction.decision` before `commit()`. Use `rollback()` in
 reverse order, including on successful peers after a failed rank. For
 other operators the provider owns the eager switch: pass paired atomic
 `activate` and `restore` callbacks, or omit both for graph-only changes.
+`GraphStep` binds the inverse to the receipt: direct `step.undo()` during
+peer compensation restores the eager binding too. Do not restore it twice.
 The rank-local API does not implement transport or start a server.
 
 ```bash

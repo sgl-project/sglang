@@ -24,6 +24,7 @@ from typing import Any, Callable, Iterable, Optional
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.live_update import recorder
 from sglang.srt.live_update.cuda_graph import arguments, driver, topology
 from sglang.srt.live_update.cuda_graph.recording import (
     OpSite,
@@ -98,6 +99,14 @@ _SHADOWED = ("replay", "reset", "raw_cuda_graph_exec")
 _GLOBAL_SUSPENDED = 0
 
 
+@dataclass(slots=True)
+class _CaptureRecord:
+    """One capture generation shared by Python boundaries and launch providers."""
+
+    calls: list = field(default_factory=list)
+    triton: TritonCapture = field(default_factory=TritonCapture)
+
+
 @dataclass(eq=False)
 class GraphEntry:
     graph: weakref.ref  # the torch.cuda.CUDAGraph a runner backend replays
@@ -170,7 +179,7 @@ class GraphRegistry:
         self._pending_errors: dict[int, dict[str, str]] = {}
         self._pending_tables: dict[int, list[torch.Tensor]] = {}
         self._pending_host_buffers: dict[int, list[torch.Tensor]] = {}
-        self._pending_triton: dict[int, TritonCapture] = {}
+        self._recordings = collections.defaultdict(_CaptureRecord)
         self._pending_returns: dict[int, collections.Counter] = {}
         self._unary_starts = {}
         self._gate_inputs = {}
@@ -178,7 +187,6 @@ class GraphRegistry:
         self._observing_returns = False
         self._record_depth = 0
         self._observed_operators = {}
-        self._operator_calls = {}
 
     def arm(self) -> None:
         """Start copying templates; graphs captured before this have no copy and cannot be patched."""
@@ -222,6 +230,10 @@ class GraphRegistry:
                     if operators and hasattr(sys, "monitoring"):
                         hooks = operator_hooks(self, tuple(operators))
                     sites = ForwardSites(self._record_boundary)
+                    service = getattr(recorder, "observe_returns", None)
+                    if service is not None and recorder.get_out_dir() is None:
+                        # Full service installed but never armed (standalone tools).
+                        service = None
                     self._observing_returns = stack.enter_context(
                         observe_returns(
                             sites.select,
@@ -231,6 +243,7 @@ class GraphRegistry:
                             producers={STAGE_PREPARE: sites.prepared},
                             operators=hooks,
                             roots=FORWARD_ROOTS,
+                            service=service,
                             calls=functools.partial(
                                 region_calls,
                                 begin=self._begin_unary,
@@ -246,16 +259,19 @@ class GraphRegistry:
             self._tags.pop()
             if outer:
                 self._observed_operators = {}
-                self._operator_calls.clear()
+                self._recordings.clear()
                 self._observing_returns = False
                 self._pending_returns.clear()
                 self._unary_starts.clear()
                 self._gate_inputs.clear()
                 self._gate_starts.clear()
-                self._pending_triton.clear()
 
     def observing_operators(self):
         return not self._suspended and not _GLOBAL_SUSPENDED
+
+    def recording(self, raw: int) -> _CaptureRecord:
+        """Only for active, unsuspended capture callbacks on the owner thread."""
+        return self._recordings[raw]
 
     def reject_operator(self, raw, key, reason):
         self._pending_errors.setdefault(int(raw), {})[key] = reason
@@ -404,15 +420,12 @@ class GraphRegistry:
         )
 
     def _record_triton(self, jit, compiled, args, kwargs):
-        if self._suspended or _GLOBAL_SUSPENDED:
+        if not self.observing_operators():
             return
         raw = driver.capturing_graph(torch.cuda.current_stream().cuda_stream)
         if raw is None:
             return
-        capture = self._pending_triton.get(int(raw))
-        if capture is None:
-            capture = self._pending_triton[int(raw)] = TritonCapture()
-        capture.record(jit, compiled, args, kwargs)
+        self.recording(int(raw)).triton.record(jit, compiled, args, kwargs)
 
     @contextlib.contextmanager
     def suspended(self):
@@ -606,11 +619,11 @@ class GraphRegistry:
 
     def _register_capture(self, g) -> None:
         handle = int(g.raw_cuda_graph())
-        triton = self._pending_triton.pop(handle, None)
+        recording = self._recordings.pop(handle, None)
         returns = self._pending_returns.pop(handle, {})
         pending = self._pending_sites.pop(handle, ())
         errors = self._pending_errors.pop(handle, {})
-        calls = self._operator_calls.pop(handle, ())
+        calls = recording.calls if recording else ()
         # Even a rejected site is still part of the original torch graph. Its
         # replay (including after undo) must never read recycled pinned storage.
         tables = self._pending_tables.pop(handle, ())
@@ -657,7 +670,7 @@ class GraphRegistry:
                     self._tags[-1] if self._tags else "other",
                     sites=sites,
                     record_errors=errors,
-                    triton=triton or TritonCapture(),
+                    triton=recording.triton if recording else TritonCapture(),
                     forward_returns=dict(returns) if self._observing_returns else None,
                     observed_operators=self._observed_operators,
                     _operator_calls=tuple(deferred),
