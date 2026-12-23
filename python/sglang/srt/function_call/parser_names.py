@@ -39,6 +39,7 @@ TOOL_CALL_PARSER_NAMES = [
     "qwen",
     "qwen3_coder",
     "qwen4",
+    "solar_open",
     "spark25",
     "step3",
     "step3p5",

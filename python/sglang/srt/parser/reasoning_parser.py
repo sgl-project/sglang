@@ -2777,6 +2777,138 @@ class ErgoReasoningDetector(BaseReasoningFormatDetector):
         return [tid for tid in tokenizer.all_special_ids if tid not in close_ids]
 
 
+class SolarOpenReasoningDetector(BaseReasoningFormatDetector):
+    """Solar Open emits separate reasoning, answer and tool-call messages."""
+
+    _ASSISTANT = "<|begin|>assistant"
+    _CONTENT = "<|content|>"
+    _TOOLS = "<|tool_calls|>"
+    _FLUSH = "<|flush|>"
+
+    def __init__(self, force_reasoning=False, stream_reasoning=True, **kwargs):
+        super().__init__(
+            think_start_token="<|think|>",
+            think_end_token="<|end|>",
+            force_reasoning=force_reasoning,
+            stream_reasoning=stream_reasoning,
+            **kwargs,
+        )
+        self._phase = "initial"
+        self._reasoning_parts: list[str] = []
+        if self.continue_final_message and self.previous_content:
+            self._phase = "reasoning" if self.in_reasoning else "content"
+
+    def get_optional_think_start_token_id(self, tokenizer):
+        ids = tokenizer.encode(self.think_start_token, add_special_tokens=False)
+        return ids[0] if len(ids) == 1 else None
+
+    def _feed(self, new_text: str, *, finished: bool = False) -> StreamingParseResult:
+        self._buffer += new_text
+        reasoning: list[str] = []
+        content: list[str] = []
+        while self._buffer:
+            if self._phase in ("initial", "answer_header"):
+                if self._buffer.startswith(self._ASSISTANT):
+                    self._buffer = self._buffer[len(self._ASSISTANT) :]
+                    continue
+                markers = (
+                    self._ASSISTANT,
+                    self.think_start_token,
+                    self._CONTENT,
+                    self._TOOLS,
+                )
+                if self._buffer.startswith(self.think_start_token):
+                    self._buffer = self._buffer[len(self.think_start_token) :]
+                    self._phase = "reasoning"
+                    self._in_reasoning = True
+                elif self._buffer.startswith(self._CONTENT):
+                    self._buffer = self._buffer[len(self._CONTENT) :]
+                    self._phase = "content"
+                    self._in_reasoning = False
+                elif self._buffer.startswith(self._TOOLS):
+                    self._phase = "tools"
+                    self._in_reasoning = False
+                elif not finished and any(
+                    marker.startswith(self._buffer) for marker in markers
+                ):
+                    break
+                elif self._phase == "initial" and self.force_reasoning:
+                    self._phase = "reasoning"
+                    self._in_reasoning = True
+                else:
+                    self._phase = "content"
+                    self._in_reasoning = False
+                continue
+
+            if self._phase == "tools":
+                # Preserve all tool framing and JSON string contents verbatim.
+                content.append(self._buffer)
+                self._buffer = ""
+                break
+
+            if self._phase == "done":
+                # End-of-turn <|flush|> is optional in decoded output.
+                if self._buffer.startswith(self._FLUSH):
+                    self._buffer = self._buffer[len(self._FLUSH) :]
+                    continue
+                if not finished and self._FLUSH.startswith(self._buffer):
+                    break
+                self._phase = "content"
+                continue
+
+            # A reason or answer ends at <|end|>. Holding only its partial
+            # suffix avoids losing text when markers straddle detokenization.
+            marker = self.think_end_token
+            destination = reasoning if self._phase == "reasoning" else content
+            end = self._buffer.find(marker)
+            if end >= 0:
+                destination.append(self._buffer[:end])
+                self._buffer = self._buffer[end + len(marker) :]
+                self._phase = "answer_header" if self._phase == "reasoning" else "done"
+                self._in_reasoning = False
+                continue
+            # A flush may be the decoded EOS even if <|end|> was absent.
+            markers = [marker, self._FLUSH] if self._phase == "content" else [marker]
+            if self._phase == "content" and self._FLUSH in self._buffer:
+                end = self._buffer.find(self._FLUSH)
+                destination.append(self._buffer[:end])
+                self._buffer = self._buffer[end + len(self._FLUSH) :]
+                self._phase = "done"
+                continue
+            hold = 0 if finished else partial_suffix_len(self._buffer, markers)
+            end = len(self._buffer) - hold
+            destination.append(self._buffer[:end])
+            self._buffer = self._buffer[end:]
+            break
+
+        if not self.stream_reasoning:
+            self._reasoning_parts.extend(reasoning)
+            if not self._in_reasoning or finished:
+                reasoning = self._reasoning_parts
+                self._reasoning_parts = []
+            else:
+                reasoning = []
+        return StreamingParseResult(
+            normal_text="".join(content), reasoning_text="".join(reasoning)
+        )
+
+    def parse_streaming_increment(self, new_text: str) -> StreamingParseResult:
+        return self._feed(new_text)
+
+    def finish(self) -> StreamingParseResult:
+        return self._feed("", finished=True)
+
+    def detect_and_parse(self, text: str) -> StreamingParseResult:
+        first = self._feed(text)
+        last = self.finish()
+        return self._maybe_apply_force_nonempty_content(
+            StreamingParseResult(
+                normal_text=first.normal_text + last.normal_text,
+                reasoning_text=first.reasoning_text + last.reasoning_text,
+            )
+        )
+
+
 class ReasoningParser:
     """
     Parser that handles both streaming and non-streaming scenarios for extracting
@@ -2835,6 +2967,7 @@ class ReasoningParser:
         "ergo": ErgoReasoningDetector,
         "cohere_command4": CohereCommand4Detector,
         "response_template": ResponseTemplateReasoningDetector,
+        "solar_open": SolarOpenReasoningDetector,
         "xing4_0": Xing4_0Detector,
     }
 
