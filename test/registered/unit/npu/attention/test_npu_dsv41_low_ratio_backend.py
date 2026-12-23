@@ -1343,9 +1343,7 @@ class TestGraphBuffers(CustomTestCase):
         indices = metadata.dsv41_win_sparse_indices
         lengths = metadata.dsv41_win_topk_length
         lengths.fill_(3)
-        backend._init_dsv41_graph_metadata(
-            metadata, bs=4, tokens_per_req=1, device="cpu", num_tokens=4
-        )
+        backend._init_dsv41_graph_metadata(metadata, bs=4, device="cpu", num_tokens=4)
         self.assertIs(metadata.dsv41_win_sparse_indices, indices)
         self.assertIs(metadata.dsv41_win_topk_length, lengths)
         self.assertTrue((lengths == 3).all())
