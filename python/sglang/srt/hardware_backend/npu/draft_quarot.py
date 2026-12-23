@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import ClassVar, Iterable, Optional, Tuple
 
+import msgspec
 import torch
 from safetensors import safe_open
 
@@ -17,8 +18,7 @@ logger = logging.getLogger(__name__)
 Weights = Iterable[Tuple[str, torch.Tensor]]
 
 
-@dataclass(frozen=True)
-class ModelSlimRotation:
+class ModelSlimRotation(msgspec.Struct, frozen=True):
     path: str
     hidden_size: int
 
