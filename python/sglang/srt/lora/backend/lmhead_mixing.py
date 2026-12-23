@@ -15,6 +15,15 @@ class LoRABackendLmHeadMixing:
         # Current pass index.  When set, apply_lora uses
         # lm_head_pass_batch_infos[idx] instead of lm_head_batch_info.
         self._lm_head_pass_idx = None
+        # Startup-adjusted logprobs chunk size; None falls back to env default.
+        self.lm_head_logprobs_chunk_size: Optional[int] = None
+
+    def _get_lm_head_logprobs_chunk_size(self) -> int:
+        return (
+            self.lm_head_logprobs_chunk_size
+            if self.lm_head_logprobs_chunk_size is not None
+            else envs.SGLANG_LOGPROB_CHUNK_SIZE.get()
+        )
 
     def _get_lm_head_pass_segments(
         self,
@@ -32,7 +41,7 @@ class LoRABackendLmHeadMixing:
         Returns None if logprobs chunking is disabled or the pruned token
         count does not exceed the logprobs chunk size.
         """
-        logprobs_chunk_size = envs.SGLANG_LOGPROB_CHUNK_SIZE.get()
+        logprobs_chunk_size = self._get_lm_head_logprobs_chunk_size()
         enable_logprobs_chunk = envs.SGLANG_ENABLE_LOGPROB_CHUNK.get()
         pruned_total = sum(pruned_lens)
 
