@@ -87,7 +87,11 @@ from sglang.srt.mem_cache.kv.track_slots import (
 )
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.prefill_checkpoint import prepare_prefill_checkpoints
-from sglang.srt.mem_cache.prefill_match import PendingStateInit, take_pending_state_init
+from sglang.srt.mem_cache.prefill_match import (
+    PendingStateInit,
+    reused_cow_rows,
+    take_pending_state_init,
+)
 from sglang.srt.mem_cache.window_retirement import retire_batch_windows
 from sglang.srt.model_executor.encoder_swa_replay import prepare_prefill_replay_resets
 from sglang.srt.model_executor.forward_batch_info import direct_load_back_ints_to_device
@@ -204,7 +208,7 @@ def retract_all(
         if not request_retirer.retract(
             req, evict_for_req_count=len(reqs) - idx, offload_kv=False
         ):
-            if req.to_finish is None:
+            if not isinstance(req.to_finish, FINISH_ABORT):
                 req.request_finish(
                     FINISH_ABORT(
                         unresumable_abort_message(is_bidir=req.bidir_prefix_len >= 0),
@@ -239,24 +243,22 @@ def retract_victim(
         req, evict_for_req_count=evict_for_req_count, offload_kv=True
     ):
         return True
-    if req.to_finish is None:
-        # No backup or rebuild exists and the device KV is already freed.
-        if get_disagg().disaggregation_mode != "decode":
-            message = unresumable_abort_message()
-            status_code = HTTPStatus.SERVICE_UNAVAILABLE
-        elif get_disagg().disaggregation_decode_retraction_backup == "host_pool":
-            message = "Retraction host KV pool exhausted. Aborting the request."
-            status_code = HTTPStatus.INTERNAL_SERVER_ERROR
-        else:
-            message = (
-                "Retracted under decode memory pressure without a KV "
-                "backup. Retry later."
-            )
-            status_code = HTTPStatus.SERVICE_UNAVAILABLE
-        req.request_finish(FINISH_ABORT(message, status_code=status_code))
-    logger.warning(
-        "retract_victim: aborted request %s: %s", req.rid, req.to_finish.message
-    )
+    if isinstance(req.to_finish, FINISH_ABORT):
+        return False
+    # No backup or rebuild exists and the device KV is already freed.
+    if get_disagg().disaggregation_mode != "decode":
+        message = unresumable_abort_message()
+        status_code = HTTPStatus.SERVICE_UNAVAILABLE
+    elif get_disagg().disaggregation_decode_retraction_backup == "host_pool":
+        message = "Retraction host KV pool exhausted. Aborting the request."
+        status_code = HTTPStatus.INTERNAL_SERVER_ERROR
+    else:
+        message = (
+            "Retracted under decode memory pressure without a KV backup. Retry later."
+        )
+        status_code = HTTPStatus.SERVICE_UNAVAILABLE
+    req.request_finish(FINISH_ABORT(message, status_code=status_code))
+    logger.warning("retract_victim: aborted request %s: %s", req.rid, message)
     return False
 
 
@@ -906,6 +908,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
         if (resets := prepare_prefill_replay_resets(reqs)) is not None:
             self.encoder_swa_reset = resets
+        cow_rows = reused_cow_rows(reqs)
         # Allocate memory
         out_cache_loc, req_pool_indices_tensor, req_pool_indices_cpu = alloc_for_extend(
             self
@@ -1103,7 +1106,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
         self._prepare_prefill_tracking()
         self.pending_state_init = take_pending_state_init(
-            reqs, previous=self.pending_state_init
+            reqs, previous=self.pending_state_init, cow_rows=cow_rows
         )
 
         if self.model_config.is_encoder_decoder:
@@ -1208,9 +1211,10 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.prefix_lens = self.prefix_lens + running_prefix_lens
         self.extend_lens = self.extend_lens + [1] * running_bs
         self.extend_num_tokens = self.extend_num_tokens + running_bs
-        # TODO (lianmin): Revisit this. It should be seq_len - 1
+        # A decode row's input token is the previous output token, whose logprob was
+        # returned with it: start its logprobs at its extend length (none).
         self.extend_logprob_start_lens = (
-            self.extend_logprob_start_lens + [0] * running_bs
+            self.extend_logprob_start_lens + [1] * running_bs
         )
         self.is_prefill_only = False
 
