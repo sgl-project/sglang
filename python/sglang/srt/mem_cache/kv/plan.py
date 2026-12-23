@@ -220,11 +220,16 @@ class KVStoragePlan(msgspec.Struct, frozen=True, kw_only=True):
 
     def storage_format_tag(self) -> Optional[str]:
         """Separate persisted payloads by their layout and producer identity."""
-        if self.fused_draft is None:
+        has_origins = any(
+            isinstance(s.geometry, MHAGeometry) and s.geometry.has_token_origins
+            for s in self.sub_pools
+        )
+        if self.fused_draft is None and not has_origins:
             return None
         import hashlib
 
-        descriptor = repr((self.page_size, self.sub_pools, self.fused_draft.source))
+        source = None if self.fused_draft is None else self.fused_draft.source
+        descriptor = repr((self.page_size, self.sub_pools, source))
         return "declared-" + hashlib.sha256(descriptor.encode()).hexdigest()[:24]
 
     def sub_pool(self, name: str) -> PlannedSubPool:
@@ -694,6 +699,7 @@ def _spec_for(
             store_dtype=store_dtype_for(geometry.kv_cache_dtype),
             kv_cache_dtype=geometry.kv_cache_dtype,
             is_mxfp8=geometry.is_mxfp8,
+            has_token_origins=geometry.has_token_origins,
             grow_direction=grow_direction,
             draft_part=draft_part,
         )

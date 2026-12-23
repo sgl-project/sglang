@@ -41,6 +41,7 @@ from sglang.srt.mem_cache.hicache_storage import (
     count_pool_hits,
     merge_source_transfers,
 )
+from sglang.srt.mem_cache.kv.memory.views import KVLayoutView
 from sglang.srt.mem_cache.l2_transfer import L2Transfer
 from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
 from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
@@ -368,6 +369,7 @@ class HybridCacheController(BaseHiCacheController):
     # Logical-page KV sharding: pools on their own slots that are not page-interleaved
     # (the SWA window); every shard rank moves all their rows.
     kv_shard_replicated_pools: frozenset = frozenset()
+    _origin_host_pools: Optional[dict] = None
 
     def _register_thread_trace_info(self, thread_label: str) -> None:
         """Register the storage thread's caller and rank attribution."""
@@ -550,6 +552,27 @@ class HybridCacheController(BaseHiCacheController):
                 f"Storage backend {storage_backend!r} requires separate host pools. "
                 "Restart with this backend selected to create compatible host pools."
             )
+        if any(
+            isinstance(entry.host_pool, UnifiedPageEnvelopeHostPool)
+            and isinstance(entry.device_pool, KVLayoutView)
+            and entry.device_pool.token_origins is not None
+            for entry in self.mem_pool_host.entry_map.values()
+        ):
+            raise ValueError(
+                "UnifiedPageEnvelopeHostPool cannot preserve KV token origins "
+                f"with storage backend {storage_backend!r}"
+            )
+        if (
+            self.pp_group is not None
+            and torch.distributed.get_world_size(group=self.pp_group) > 1
+            and any(
+                entry.host_pool.token_origins is not None
+                for entry in self.mem_pool_host.entry_map.values()
+            )
+        ):
+            raise ValueError(
+                "KV token origins do not support pipeline-parallel HiCache storage."
+            )
         enable_pp_ticket = (
             self.host_memory_mode == "buffer_only"
             and self.pp_group is not None
@@ -591,10 +614,12 @@ class HybridCacheController(BaseHiCacheController):
 
         for entry in host_pools or []:
             self.storage_backend.register_mem_host_pool_v2(entry.host_pool, entry.name)
+        self._refresh_origin_host_pools()
         self.storage_backend.on_host_pools_registered()
 
     def detach_storage_backend(self):
         super().detach_storage_backend()
+        self._origin_host_pools = {}
         if self.pp_prefetch_command_group is not None:
             torch.distributed.destroy_process_group(self.pp_prefetch_command_group)
             self.pp_prefetch_command_group = None
@@ -610,11 +635,31 @@ class HybridCacheController(BaseHiCacheController):
             # Sidecars added after attach (e.g. the DFLASH draft) miss the
             # attach-time DCP check.
             check_dcp_l3_extra_pool(entry, self.storage_host_pool)
+        if (
+            storage_attached
+            and isinstance(entry.host_pool, UnifiedPageEnvelopeHostPool)
+            and isinstance(entry.device_pool, KVLayoutView)
+            and entry.device_pool.token_origins is not None
+        ):
+            raise ValueError(
+                "UnifiedPageEnvelopeHostPool cannot preserve KV token origins "
+                "with HiCache storage."
+            )
+        if (
+            storage_attached
+            and entry.host_pool.token_origins is not None
+            and self.pp_group is not None
+            and torch.distributed.get_world_size(group=self.pp_group) > 1
+        ):
+            raise ValueError(
+                "KV token origins do not support pipeline-parallel HiCache storage."
+            )
         self.mem_pool_host.add_entry(entry)
         if not entry.is_primary_index_anchor:
             self.extra_host_mem_release_queues.setdefault(entry.name, Queue())
         if storage_attached:
             self.storage_backend.register_mem_host_pool_v2(entry.host_pool, entry.name)
+        self._refresh_origin_host_pools()
 
     @staticmethod
     def parse_storage_backend_extra_config(
@@ -2410,6 +2455,44 @@ class HybridCacheController(BaseHiCacheController):
             )
             for i, name in enumerate(names):
                 ack.pool_hits[name] = packed[i].item()
+            if self._origin_host_pools and ack.operation is not None:
+                if ack.operation._origin_mismatch_cap is not None:
+                    for name in names:
+                        ack.pool_hits[name] = 0
+                elif self.prefetch_completion_sync_groups:
+                    transfers_by_name = (
+                        {str(t.name): t for t in ack.operation.pool_transfers}
+                        if ack.operation.pool_transfers
+                        else {}
+                    )
+                    for name in names:
+                        host_pool = self._origin_host_pools.get(name)
+                        hit_pages = ack.pool_hits[name]
+                        if host_pool is None or hit_pages <= 0:
+                            continue
+                        transfer = transfers_by_name.get(name)
+                        if transfer is None or transfer.host_indices is None:
+                            continue
+                        pool_page_size = host_pool.page_size
+                        agreed = self._verify_origin_agreement(
+                            host_pool.token_origins,
+                            transfer.host_indices[: hit_pages * pool_page_size],
+                            pool_page_size,
+                        )
+                        agreed_pages = agreed // pool_page_size
+                        if agreed_pages < hit_pages:
+                            ack.pool_hits[name] = (
+                                0
+                                if transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES
+                                else agreed_pages
+                            )
+
+    def _refresh_origin_host_pools(self) -> None:
+        self._origin_host_pools = {
+            str(name): entry.host_pool
+            for name, entry in self.mem_pool_host.entry_map.items()
+            if entry.host_pool.token_origins is not None
+        }
 
     def _host_pool_schema(self, groups) -> List[str]:
         """The ordered host-pool names a collective over ``groups`` reduces, the

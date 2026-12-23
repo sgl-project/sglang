@@ -66,6 +66,7 @@ class _SharedPageEnvelopeHostBacking:
         pin_memory: bool,
         device: str,
         allocator_type: str,
+        exact_pages: int | None = None,
     ):
         if len(device_pools) != len(pool_names) or not device_pools:
             raise ValueError("Unified host pool devices and names must be non-empty.")
@@ -85,54 +86,65 @@ class _SharedPageEnvelopeHostBacking:
             raise ValueError("Unified full and SWA pools must share one device region.")
 
         page_bytes = [int(buffer.shape[1]) for buffer in device_buffers]
-        if host_size > 0:
-            token_capacities = [
-                int(host_size * 1e9 * pool.page_size // item_bytes)
-                for pool, item_bytes in zip(device_pools, page_bytes, strict=True)
-            ]
-        else:
-            token_capacities = [
-                int(
-                    (
-                        pool.host_capacity_tokens
-                        if pool.host_capacity_tokens is not None
-                        else pool.size
-                    )
-                    * host_to_device_ratio
-                )
-                for pool in device_pools
-            ]
-
-        nominal_view_bytes = [
-            (capacity // pool.page_size + 1) * item_bytes
-            for pool, item_bytes, capacity in zip(
-                device_pools, page_bytes, token_capacities, strict=True
-            )
-        ]
-
         self.allocator = get_allocator_from_storage(allocator_type)
 
-        if host_size == 0 and host_to_device_ratio == 0:
-            total_bytes = host_memory_preflight(
-                allocator=self.allocator, device=device_buffers[0].device
-            ).available_bytes
-        elif host_size > 0:
-            total_bytes = max(nominal_view_bytes)
+        if exact_pages is not None:
+            if len(device_pools) != 1:
+                raise ValueError(
+                    "exact_pages is only supported for a single unified host pool."
+                )
+            if exact_pages <= 0:
+                raise ValueError(
+                    f"Unified host backing page count must be positive: {exact_pages}"
+                )
+            total_bytes = exact_pages * page_bytes[0]
         else:
-            device_total_bytes = (
-                next(iter(shared_regions))[1] if len(device_pools) > 1 else 0
-            )
-            total_bytes = max(
-                int(device_total_bytes * host_to_device_ratio) + max(page_bytes),
-                *nominal_view_bytes,
-            )
-        # Transfer backends register this backing in items of each sharing pool's
-        # page size, so keep it a whole number of pages of every pool.
-        page_multiple = math.lcm(*page_bytes)
-        if host_size == 0 and host_to_device_ratio == 0:
-            total_bytes -= total_bytes % page_multiple
-        else:
-            total_bytes += -total_bytes % page_multiple
+            if host_size > 0:
+                token_capacities = [
+                    int(host_size * 1e9 * pool.page_size // item_bytes)
+                    for pool, item_bytes in zip(device_pools, page_bytes, strict=True)
+                ]
+            else:
+                token_capacities = [
+                    int(
+                        (
+                            pool.host_capacity_tokens
+                            if pool.host_capacity_tokens is not None
+                            else pool.size
+                        )
+                        * host_to_device_ratio
+                    )
+                    for pool in device_pools
+                ]
+
+            nominal_view_bytes = [
+                (capacity // pool.page_size + 1) * item_bytes
+                for pool, item_bytes, capacity in zip(
+                    device_pools, page_bytes, token_capacities, strict=True
+                )
+            ]
+
+            if host_size == 0 and host_to_device_ratio == 0:
+                total_bytes = host_memory_preflight(
+                    allocator=self.allocator, device=device_buffers[0].device
+                ).available_bytes
+            elif host_size > 0:
+                total_bytes = max(nominal_view_bytes)
+            else:
+                device_total_bytes = (
+                    next(iter(shared_regions))[1] if len(device_pools) > 1 else 0
+                )
+                total_bytes = max(
+                    int(device_total_bytes * host_to_device_ratio) + max(page_bytes),
+                    *nominal_view_bytes,
+                )
+            # Transfer backends register this backing in items of each sharing pool's
+            # page size, so keep it a whole number of pages of every pool.
+            page_multiple = math.lcm(*page_bytes)
+            if host_size == 0 and host_to_device_ratio == 0:
+                total_bytes -= total_bytes % page_multiple
+            else:
+                total_bytes += -total_bytes % page_multiple
         if total_bytes <= 0:
             raise ValueError(
                 f"Unified host backing size must be positive: {total_bytes}"

@@ -8,7 +8,7 @@ import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import cached_property
-from typing import Any, List, Mapping, Optional, Tuple
+from typing import Any, List, Mapping, Optional, Protocol, Tuple, runtime_checkable
 
 import requests
 import torch
@@ -42,6 +42,15 @@ SETUP_TIMEOUT = 600  # 10min
 DEFAULT_TENANT_ID = "default"
 
 logger = logging.getLogger(__name__)
+
+
+@runtime_checkable
+class _TokenOriginsPool(Protocol):
+    token_origins: Optional[torch.Tensor]
+
+
+def _pool_has_token_origins(pool: Any) -> bool:
+    return isinstance(pool, _TokenOriginsPool) and pool.token_origins is not None
 
 
 class MooncakeHostTensorAllocator(HostTensorAllocator):
@@ -633,6 +642,9 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
     replica_num: int = 1
     dfs_replica_num: int = 0
     _use_custom_replica_config: bool = False
+    mem_pool_host: Optional[HostKVCache] = None
+    _mem_pool_has_token_origins: bool = False
+    _origin_pools: Any = frozenset()
 
     @staticmethod
     def _standalone_required_bytes(mem_pool: Any) -> int:
@@ -689,6 +701,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 "requires the file backend."
             )
         MooncakeBaseStore.__init__(self)
+        self.mem_pool_host = mem_pool
         self.dcp_size = storage_config.dcp_size
         MooncakeDistributedStore = self._import_mooncake_store()
         self._replicate_config_cls, self._supports_group_ids = (
@@ -1014,6 +1027,8 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 )
 
             self.registered_pools = {}
+            self._origin_pools = set()
+            self._mem_pool_has_token_origins = _pool_has_token_origins(mem_pool)
 
             self.prefetch_pgs = []
             self.backup_pgs = []
@@ -1174,6 +1189,11 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
 
     def register_mem_pool_host(self, mem_pool_host: HostKVCache):
         super().register_mem_pool_host(mem_pool_host)
+        self._mem_pool_has_token_origins = _pool_has_token_origins(mem_pool_host)
+        if self._mem_pool_has_token_origins and self.should_split_heads:
+            raise ValueError(
+                "KV origin pages require matching HiCache tensor-parallel layouts"
+            )
         if getattr(self.mem_pool_host, "kv_buffer", None) is None:
             # Hybrid logical anchors only own allocation indices. Their physical
             # tensors are registered through register_mem_host_pool_v2().
@@ -1198,6 +1218,10 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         # Keep a name->pool mapping so batch v2 can resolve PoolTransfer.name to
         # the corresponding host pool implementation at runtime.
         self.registered_pools[host_pool_name] = host_pool
+        if _pool_has_token_origins(host_pool):
+            if isinstance(self._origin_pools, frozenset):
+                self._origin_pools = set(self._origin_pools)
+            self._origin_pools.add(host_pool_name)
 
         # Non-anchor pools are either sidecar-specific pools with their own
         # accessor, or ordinary KV-like host pools used as SWA side pools.
@@ -1385,6 +1409,9 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         host_pool = getattr(self, "registered_pools", {}).get(transfer.name)
         if host_pool is None:
             raise ValueError(f"Unregistered Mooncake hybrid pool: {transfer.name}")
+
+        if transfer.name in self._origin_pools:
+            return self._origin_page_keys(page_keys, host_pool, transfer.name), 1
 
         if isinstance(host_pool, DevicePoolEntry):
             # A direct-linker entry packs every buffer of a page into one object.
@@ -1725,6 +1752,17 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             io_results = self._get_batch_zero_copy_impl(
                 all_key_strs, all_ptrs, all_sizes
             )
+            if self._origin_pools:
+                for name, _, start, end in prepared:
+                    if name in self._origin_pools:
+                        for i in range(start, end):
+                            expected = (
+                                sum(all_sizes[i])
+                                if isinstance(all_sizes[i], Sequence)
+                                else all_sizes[i]
+                            )
+                            if io_results[i] != expected:
+                                io_results[i] = -1
 
         results: dict = {}
         for name, key_multiplier, start, end in prepared:
@@ -1902,6 +1940,11 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             else self.mem_pool_host.page_size
         )
         assert len(keys) == len(host_indices) // page_size
+        if self._mem_pool_has_token_origins:
+            key_strs = self._origin_page_keys(keys, self.mem_pool_host)
+            ptrs, sizes = self.mem_pool_host.get_page_buffer_meta(host_indices)
+            ptrs, sizes = self._pack_multi_buffer_meta(key_strs, ptrs, sizes)
+            return key_strs, ptrs, sizes
         if self.unified_suffixes is not None:
             return self._get_unified_buffer_meta(keys, host_indices)
         if self.is_mla_backend:
@@ -1911,6 +1954,13 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 return self._get_mha_split_heads_buffer_meta(keys, host_indices)
             else:
                 return self._get_mha_buffer_meta(keys, host_indices)
+
+    def _origin_page_keys(self, keys, host_pool, pool_name=None):
+        pool_tag = f"_{pool_name}" if pool_name and pool_name != PoolName.KV else ""
+        return [
+            f"{key}_{self.mha_suffix}_tp{self.storage_config.tp_size}{pool_tag}_kv_origins_{host_pool.layout}_v1"
+            for key in keys
+        ]
 
     def _batch_postprocess(
         self, results: List[int], is_set_operate=False, key_multiplier=None
@@ -1980,6 +2030,14 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 result if result == size else -1
                 for result, size in zip(get_results, buffer_sizes)
             ]
+        elif self._mem_pool_has_token_origins:
+            get_results = [
+                result if result == sum(sizes) else -1
+                for result, sizes in zip(get_results, buffer_sizes)
+            ]
+            return self._batch_postprocess(
+                get_results, is_set_operate=False, key_multiplier=1
+            )
         return self._batch_postprocess(get_results, is_set_operate=False)
 
     def batch_set_v1(
@@ -2051,6 +2109,10 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 for i in range(len(set_indices)):
                     set_results[set_indices[i]] = put_results[i]
 
+            if self._mem_pool_has_token_origins:
+                return self._batch_postprocess(
+                    set_results, is_set_operate=True, key_multiplier=1
+                )
             return self._batch_postprocess(set_results, is_set_operate=True)
 
     def set(
@@ -2182,7 +2244,10 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         # Apply config prefix if available.
         keys = self._tag_keys(keys)
 
-        if self.unified_suffixes is not None:
+        if self._mem_pool_has_token_origins:
+            query_keys = self._origin_page_keys(keys, self.mem_pool_host)
+            key_multiplier = 1
+        elif self.unified_suffixes is not None:
             # A page is a hit only when every chunk this rank owns exists.
             query_keys = self._unified_object_keys(keys)
             key_multiplier = len(self.unified_suffixes)
