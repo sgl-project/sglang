@@ -1,4 +1,4 @@
-"""CPU tests for FABRIC KV backing with mocked CUDA calls."""
+"""CPU tests for the FABRIC KV backend with mocked CUDA calls."""
 
 import unittest
 from contextlib import nullcontext
@@ -14,8 +14,8 @@ from sglang.srt.mem_cache.memory_pool import (
     MHATokenToKVPool,
     MLATokenToKVPool,
 )
-from sglang.srt.mem_cache.storage.supernode import fabric_kv_backing as fabric
-from sglang.srt.mem_cache.unified_cache.linker_config import requires_fabric_backing
+from sglang.srt.mem_cache.storage.supernode import fabric_kv_backend as fabric
+from sglang.srt.mem_cache.unified_cache.linker_config import requires_fabric_backend
 from sglang.srt.runtime_context import get_context, get_memory
 from sglang.srt.utils import cuda_vmm_utils
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
@@ -36,7 +36,7 @@ DSA_POOL = {
     "enable_memory_saver": False,
     "kv_cache_dim": 576,
     "index_buf_size": 64,
-    "use_fabric_backing": True,
+    "use_fabric_backend": True,
 }
 
 FABRIC_SUPERNODE_CFG = {"peers": {"w0": ["ep0"]}, "transport": "nvlink_fabric"}
@@ -132,7 +132,7 @@ class FabricConfigDetectionTests(CustomTestCase):
             (
                 True,
                 "dynamic",
-                {"linker_extra_config": {"use_fabric_backing": True}},
+                {"linker_extra_config": {"use_fabric_backend": True}},
                 True,
             ),
             (
@@ -144,7 +144,7 @@ class FabricConfigDetectionTests(CustomTestCase):
             (
                 True,
                 "dynamic",
-                {"linker_extra_config": {"use_fabric_backing": "false"}},
+                {"linker_extra_config": {"use_fabric_backend": "false"}},
                 False,
             ),
             (
@@ -159,7 +159,7 @@ class FabricConfigDetectionTests(CustomTestCase):
                 {
                     "peer": {
                         "backend": "dynamic",
-                        "config": {"use_fabric_backing": True},
+                        "config": {"use_fabric_backend": True},
                     }
                 },
                 True,
@@ -174,7 +174,7 @@ class FabricConfigDetectionTests(CustomTestCase):
                     unified_cache_external_linker_config=cfg,
                 ),
             ):
-                self.assertIs(requires_fabric_backing(get_memory()), expected)
+                self.assertIs(requires_fabric_backend(get_memory()), expected)
 
 
 class FabricAllocationTests(CustomTestCase):
@@ -305,7 +305,7 @@ class DsaPoolStartupTests(CustomTestCase):
                 DSATokenToKVPool(**(DSA_POOL | change))
         self.assertEqual(self.owners, [])
 
-    def test_fabric_backing_is_refused_outside_the_dsa_pool(self):
+    def test_fabric_backend_is_refused_outside_the_dsa_pool(self):
         dsa_only = ("index_head_dim", "index_buf_size", "kv_cache_dim")
         mla = {k: v for k, v in DSA_POOL.items() if k not in dsa_only}
         for build in (
@@ -356,7 +356,7 @@ class MhaPoolStartupTests(CustomTestCase):
             "device": "cpu",
             "enable_memory_saver": False,
             "enable_alt_stream": False,
-            "use_fabric_backing": True,
+            "use_fabric_backend": True,
         }
         return kwargs | changes
 
@@ -460,7 +460,7 @@ class ConfiguratorTests(CustomTestCase):
                     unified_cache_external_linker_config=FABRIC_SUPERNODE_CFG,
                 ) as args,
                 patch.object(
-                    kcc, "requires_fabric_backing", wraps=requires_fabric_backing
+                    kcc, "requires_fabric_backend", wraps=requires_fabric_backend
                 ) as resolve,
                 patch.object(kcc, "calculate_mla_kv_cache_dim", return_value=576),
                 patch.object(MHATokenToKVPool, "__init__", return_value=None) as mha,
@@ -509,7 +509,7 @@ class ConfiguratorTests(CustomTestCase):
                 resolve.assert_called_once()
                 for constructor in (mha, dsa):
                     self.assertIs(
-                        constructor.call_args.kwargs.get("use_fabric_backing"),
+                        constructor.call_args.kwargs.get("use_fabric_backend"),
                         True if enabled else None,
                     )
                 if enabled:
@@ -580,20 +580,20 @@ class ConfiguratorTests(CustomTestCase):
                 "index_head_dim",
                 "index_buf_size",
                 "kv_cache_dim",
-                "use_fabric_backing",
+                "use_fabric_backend",
             )
         }
         with patch.object(fabric, "FabricBufferOwner", CpuOwner):
             dsa = DSATokenToKVPool(**DSA_POOL)
-            mha = MHATokenToKVPool(**(mha_kwargs | {"use_fabric_backing": True}))
+            mha = MHATokenToKVPool(**(mha_kwargs | {"use_fabric_backend": True}))
         fabric.validate_fabric_pool(dsa)
         fabric.validate_fabric_pool(mha)
 
         non_fabric_mha = MHATokenToKVPool(**mha_kwargs)
         mla = MLATokenToKVPool(**mla_kwargs)
         sub_mha = type("SubMHAPool", (MHATokenToKVPool,), {})(**mha_kwargs)
-        sub_mha.use_fabric_backing = True
-        for pool in (non_fabric_mha, mla, sub_mha, NS(use_fabric_backing=True)):
+        sub_mha.use_fabric_backend = True
+        for pool in (non_fabric_mha, mla, sub_mha, NS(use_fabric_backend=True)):
             with self.assertRaisesRegex(
                 ValueError, "built-in DSA and plain NHD MHA pools"
             ):

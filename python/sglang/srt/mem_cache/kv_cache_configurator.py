@@ -112,7 +112,7 @@ from sglang.srt.mem_cache.platform_kv_cache_dtype import (
     registered_kv_cache_storage_dtype,
 )
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
-from sglang.srt.mem_cache.unified_cache.linker_config import requires_fabric_backing
+from sglang.srt.mem_cache.unified_cache.linker_config import requires_fabric_backend
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.platforms import current_platform
 from sglang.srt.platforms.interface import KVPoolKind, reject_out_of_tree_path
@@ -525,7 +525,7 @@ class KVCacheConfigurator:
     mambaish_config: Optional[Any] = field(init=False)
     hybrid_gdn_config: Optional[Any] = field(init=False)
     hybrid_kda_config: Optional[Any] = field(init=False)
-    use_fabric_backing: bool = field(init=False)
+    use_fabric_backend: bool = field(init=False)
     kv_shard_rank: Optional[int] = field(init=False)
     kv_shard_size: int = field(init=False)
     kv_shard_spec: Optional[PageShardSpec] = field(init=False)
@@ -584,7 +584,7 @@ class KVCacheConfigurator:
         self.mambaish_config = mambaish_config(self.model_config)
         self.hybrid_gdn_config = hybrid_gdn_config(self.model_config)
         self.hybrid_kda_config = hybrid_kda_config(self.model_config)
-        self.use_fabric_backing = requires_fabric_backing(get_memory())
+        self.use_fabric_backend = requires_fabric_backend(get_memory())
         self._resolve_kv_shard()
         self.draft_owns_its_depth = self.layer_info.draft_owns_its_depth
         self.draft_swa_full_capacity = self.draft_owns_its_depth and bool(
@@ -679,10 +679,10 @@ class KVCacheConfigurator:
 
     def configure(self, *, pre_model_load_memory: int) -> KVCacheConfigResult:
         """Apply a resolved MemoryPoolConfig and initialize pools."""
-        if self.use_fabric_backing:
-            from sglang.srt.mem_cache.storage.supernode import fabric_kv_backing
+        if self.use_fabric_backend:
+            from sglang.srt.mem_cache.storage.supernode import fabric_kv_backend
 
-            fabric_kv_backing.validate_fabric_launch(
+            fabric_kv_backend.validate_fabric_launch(
                 speculative_enabled=(
                     not self.spec_algorithm.is_none() or self.is_draft_worker
                 ),
@@ -731,8 +731,8 @@ class KVCacheConfigurator:
             token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
             sparse_kv_hbm_sizing=sparse_kv_hbm_sizing,
         )
-        if self.use_fabric_backing:
-            fabric_kv_backing.validate_fabric_pool(pools.token_to_kv_pool)
+        if self.use_fabric_backend:
+            fabric_kv_backend.validate_fabric_pool(pools.token_to_kv_pool)
         state = pools.state
         if state is not None:
             # State reads go through the KV pool's router, which owns the
@@ -2950,8 +2950,8 @@ class KVCacheConfigurator:
             pool_kwargs["layer_shard_size"] = dsa_cp_layer_shard_size
         else:
             PoolCls = dsa_pool_class
-        if self.use_fabric_backing:
-            pool_kwargs["use_fabric_backing"] = True
+        if self.use_fabric_backend:
+            pool_kwargs["use_fabric_backend"] = True
         if self.loc_space_scale > 1:
             pool_kwargs["dcp_replicated"] = True
         if _should_elide_dsa_index_k(is_draft_worker=self.is_draft_worker):
@@ -3583,13 +3583,13 @@ class KVCacheConfigurator:
             pool_kwargs["quant_method"] = quant_method
         else:
             pool_kwargs["post_capture_active"] = self.post_capture_kv_active
-        if self.use_fabric_backing:
+        if self.use_fabric_backend:
             if pool_cls is not MHATokenToKVPool:
                 raise ValueError(
                     "FABRIC KV pool requires the built-in "
                     f"MHATokenToKVPool, got {pool_cls.__name__}"
                 )
-            pool_kwargs["use_fabric_backing"] = True
+            pool_kwargs["use_fabric_backend"] = True
         if self.kv_shard_rank is not None:
             # The striped pool subclasses the plain per-layer MHA pool; the
             # mxfp8 / NoOp / page-major variants have incompatible buffer

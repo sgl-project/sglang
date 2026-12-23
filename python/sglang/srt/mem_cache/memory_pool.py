@@ -2668,7 +2668,7 @@ class MHATokenToKVPool(KVCache, MHAKVView):
         quant_method=None,
         post_capture_active: bool = False,
         allocation_label: Optional[str] = None,
-        use_fabric_backing: bool = False,
+        use_fabric_backend: bool = False,
     ):
         self.k_buffer = None
         self.v_buffer = None
@@ -2756,8 +2756,8 @@ class MHATokenToKVPool(KVCache, MHAKVView):
             quant_method if quant_method is not None else UnquantizedKVCacheMethod()
         )
 
-        if use_fabric_backing:
-            from sglang.srt.mem_cache.storage.supernode.fabric_kv_backing import (
+        if use_fabric_backend:
+            from sglang.srt.mem_cache.storage.supernode.fabric_kv_backend import (
                 validate_mha_fabric_layout,
             )
 
@@ -2770,7 +2770,7 @@ class MHATokenToKVPool(KVCache, MHAKVView):
                 use_hnd=self.use_hnd,
                 kv_cache_layout=self.kv_cache_layout,
             )
-        self.use_fabric_backing = bool(use_fabric_backing)
+        self.use_fabric_backend = bool(use_fabric_backend)
         self._fabric_owner = None
 
         self._create_buffers()
@@ -3073,8 +3073,8 @@ class MHATokenToKVPool(KVCache, MHAKVView):
         )
 
     def _allocate_layer_buffers(self, shapes):
-        if self.use_fabric_backing:
-            from sglang.srt.mem_cache.storage.supernode.fabric_kv_backing import (
+        if self.use_fabric_backend:
+            from sglang.srt.mem_cache.storage.supernode.fabric_kv_backend import (
                 alloc_fabric_buffers,
             )
 
@@ -5396,14 +5396,14 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         dcp_replicated: bool = False,
         post_capture_active: bool = False,
         rocm_fp8_cast_on_write: bool = False,
-        use_fabric_backing: bool = False,
+        use_fabric_backend: bool = False,
     ):
-        if use_fabric_backing and post_capture_active:
+        if use_fabric_backend and post_capture_active:
             raise ValueError(
-                "FABRIC backing cannot be combined with post-capture KV sizing"
+                "The FABRIC backend cannot be combined with post-capture KV sizing"
             )
-        if use_fabric_backing and type(self) is not DSATokenToKVPool:
-            raise ValueError("FABRIC backing requires the built-in DSA pool")
+        if use_fabric_backend and type(self) is not DSATokenToKVPool:
+            raise ValueError("The FABRIC backend requires the built-in DSA pool")
         if post_capture_active:
             size = (size + page_size - 1) // page_size * page_size
         super().__init__(
@@ -5421,9 +5421,9 @@ class MLATokenToKVPool(KVCache, MLAKVView):
             Tuple[KvVmmBufferOwner, Callable[[int], int]]
         ] = []
 
-        if use_fabric_backing and self.custom_mem_pool is not None:
-            raise ValueError("FABRIC backing cannot use a custom memory pool")
-        self.use_fabric_backing = use_fabric_backing
+        if use_fabric_backend and self.custom_mem_pool is not None:
+            raise ValueError("The FABRIC backend cannot use a custom memory pool")
+        self.use_fabric_backend = use_fabric_backend
         self._fabric_owner = None
         self.kv_lora_rank = kv_lora_rank
         self.qk_rope_head_dim = qk_rope_head_dim
@@ -5584,8 +5584,8 @@ class MLATokenToKVPool(KVCache, MLAKVView):
             owner.ensure_prefix(tokens_for(rows))
 
     def _create_buffers(self):
-        if self.use_fabric_backing:
-            from sglang.srt.mem_cache.storage.supernode.fabric_kv_backing import (
+        if self.use_fabric_backend:
+            from sglang.srt.mem_cache.storage.supernode.fabric_kv_backend import (
                 alloc_fabric_buffers,
             )
 
@@ -6229,10 +6229,10 @@ class DSATokenToKVPool(MLATokenToKVPool):
         fp8_cast_on_write: bool = False,
         use_fp4_indexer: bool = False,
         post_capture_active: bool = False,
-        use_fabric_backing: bool = False,
+        use_fabric_backend: bool = False,
     ):
-        if use_fabric_backing:
-            from sglang.srt.mem_cache.storage.supernode.fabric_kv_backing import (
+        if use_fabric_backend:
+            from sglang.srt.mem_cache.storage.supernode.fabric_kv_backend import (
                 validate_dsa_fabric_layout,
             )
 
@@ -6272,7 +6272,7 @@ class DSATokenToKVPool(MLATokenToKVPool):
             use_dsa=True,
             override_kv_cache_dim=override_dim,
             dcp_replicated=dcp_replicated,
-            use_fabric_backing=use_fabric_backing,
+            use_fabric_backend=use_fabric_backend,
             post_capture_active=post_capture_active,
         )
         size = self.size  # page-aligned upper bound under post-capture backing

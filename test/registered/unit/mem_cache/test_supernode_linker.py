@@ -32,7 +32,7 @@ from sglang.srt.mem_cache.storage.supernode.transport import (
 )
 from sglang.srt.mem_cache.unified_cache.linker_config import (
     parse_supernode_fallbacks,
-    requires_fabric_backing,
+    requires_fabric_backend,
 )
 from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
     LookupCoverage,
@@ -196,7 +196,7 @@ class TestSupernodeTransport(CustomTestCase):
                     "sglang.srt.mem_cache.storage.supernode.transport.NVLinkTransport"
                 ) as transport,
             ):
-                self.assertIs(requires_fabric_backing(memory), fabric)
+                self.assertIs(requires_fabric_backend(memory), fabric)
                 create_peer_transport(0, peer)
                 transport.assert_called_once_with(0, fabric=fabric)
 

@@ -1439,8 +1439,7 @@ class UMBPStore(HiCacheStorage):
             if getattr(host_pool, "temporal_state_elem_size", 1) > 0:
                 suffixes = [f"_{mha_suffix}_temporal"] + suffixes
         elif components is not None and len(components) == 1:
-            layout_suffix = getattr(host_pool, "storage_key_suffix", "")
-            suffixes = [f"_{kv_rank_suffix}_{pool_name}{layout_suffix}"]
+            suffixes = [f"_{kv_rank_suffix}_{pool_name}"]
         elif components is not None and len(components) == 2:
             # Packed DevicePoolEntry K/V components share one stored object.
             suffixes = (

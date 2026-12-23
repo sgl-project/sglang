@@ -74,7 +74,7 @@ def test_pp_pool_mask_allocation_and_budget(start, end, ratio, shared):
             kv_cache_dtype=torch.float8_e4m3fn,
             pool_page_size=64,
             mambaish_config=None,
-            use_fabric_backing=False,
+            use_fabric_backend=False,
             kv_shard_rank=None,
             model_config=SimpleNamespace(
                 hf_config=hf,

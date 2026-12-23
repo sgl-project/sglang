@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CUDA FABRIC backing for the local KV pool.
+"""CUDA FABRIC allocation backend for the local KV pool.
 
 Each region is sized once at startup and stays mapped until process exit.
 """
@@ -62,12 +62,12 @@ def validate_fabric_launch(
 
 
 def validate_fabric_pool(pool) -> None:
-    """Check that the selected pool actually uses FABRIC backing."""
+    """Check that the selected pool actually uses the FABRIC backend."""
     from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool, MHATokenToKVPool
 
     if (
         type(pool) not in (DSATokenToKVPool, MHATokenToKVPool)
-        or not pool.use_fabric_backing
+        or not pool.use_fabric_backend
     ):
         raise ValueError(
             "FABRIC KV pool supports only built-in DSA and plain NHD MHA pools, "
@@ -100,7 +100,7 @@ def validate_mha_fabric_layout(
     )
     reasons = [desc for bad, desc in unsupported if bad]
     if reasons:
-        raise ValueError("FABRIC backing does not support " + ", ".join(reasons))
+        raise ValueError("The FABRIC backend does not support " + ", ".join(reasons))
 
 
 def validate_dsa_fabric_layout(

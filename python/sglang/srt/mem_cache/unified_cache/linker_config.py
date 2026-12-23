@@ -114,8 +114,8 @@ def parse_supernode_fallbacks(config: dict[str, Any]) -> list[dict[str, Any]]:
 def _dynamic_requires_fabric(config: dict[str, Any]) -> bool:
     if not isinstance(config, dict):
         raise ValueError("Dynamic linker or peer config must be a JSON object")
-    # Accept the original plugin option while callers migrate to use_fabric_backing.
-    if config.get("use_fabric_backing", config.get("fixed_fabric_pool")) is True:
+    # Accept the original plugin option while callers migrate to use_fabric_backend.
+    if config.get("use_fabric_backend", config.get("fixed_fabric_pool")) is True:
         return True
     return (
         isinstance(config.get("transport"), (str, dict))
@@ -147,7 +147,7 @@ def _linker_requires_fabric(backend: str, config: dict[str, Any]) -> bool:
     )
 
 
-def requires_fabric_backing(memory_config) -> bool:
+def requires_fabric_backend(memory_config) -> bool:
     """Does any enabled linker need exportable CUDA FABRIC handles for local KV?"""
     if not memory_config.enable_unified_cache_external_linker:
         return False

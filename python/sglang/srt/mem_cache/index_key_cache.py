@@ -22,8 +22,8 @@ class IndexKeyCache:
     def __init__(self, pool: DSATokenToKVPool, index_buf_size: int):
         self.pool = pool
         num_pages = self._num_pages(index_buf_size)
-        if pool.use_fabric_backing:
-            from sglang.srt.mem_cache.storage.supernode.fabric_kv_backing import (
+        if pool.use_fabric_backend:
+            from sglang.srt.mem_cache.storage.supernode.fabric_kv_backend import (
                 alloc_fabric_buffers,
             )
 
