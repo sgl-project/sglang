@@ -131,7 +131,7 @@ struct TopKPagedParams {
   int64_t page_table_stride;
   uint32_t topk;
   uint32_t page_bits;
-  uint32_t static_cluster_floor;  // only used in small batch variant
+  uint32_t static_cluster_floor;  // small-batch row cutoff and persistent-pool launch gate
   uint32_t batch_size;
   int64_t out_stride;
   const int32_t* __restrict__ token_seq_lens;
@@ -671,9 +671,16 @@ TOPK_KERNEL void topk_main_kernel(const __grid_constant__ TopKPagedParams params
 #define SGL_TOPK_V2_MAX_C16_OCC1 0
 #endif
 
+#ifndef SGL_TOPK_V2_DEVICE_SM100
+// The device itself is sm_100; a family build compiles sm_103 as SGL_CUDA_ARCH 1000 too.
+#define SGL_TOPK_V2_DEVICE_SM100 0
+#endif
+
 constexpr uint32_t kNumPersistentClusters = SGL_TOPK_V2_MAX_C8_OCC2;
 constexpr uint32_t kMaxCluster16BatchSize = SGL_TOPK_V2_MAX_C16_OCC1;
 constexpr uint32_t kClusterMaxBatch = 512;
+/// The plan never routes a row of this many columns or fewer to the persistent pool.
+constexpr uint32_t kPoolMinSeqLen = 32768;
 #define CLUSTER_TOPK_KERNEL TOPK_KERNEL __cluster_dims__(1, kClusterSize, 1)
 
 // Inlined on Blackwell, where calling the cold path puts per-item state on the stack; on Hopper
@@ -823,74 +830,110 @@ __global__ __launch_bounds__(kBlockSize, 1) void topk_plan_cluster(
   // bounds how many long items go to the persistent pool. The pool runs N items in
   // ceil(N / kNumPersistentClusters) waves; the longer the seq the more waves pay
   // off (streaming a single block over a long item is very slow), so cap_j is the
-  // measured cluster-vs-streaming crossover (B200, occ2) and GROWS with T -- a flat
-  // cap = pool size only fits the shortest (~98K, one-wave) bucket. (Plan is tunable.)
+  // measured cluster-vs-streaming crossover and GROWS with T. (Plan is tunable.)
+  constexpr uint32_t kNotCandidate = UINT32_MAX;
   struct Pair {
     uint32_t threshold;
     uint32_t max_batch_size;
+    uint32_t max_b200_batch_size = kNotCandidate;
   };
-  constexpr Pair kCandidates[] = {
 #if SGL_ARCH_BLACKWELL_OR_GREATER
-      // Tuned on B300 with the exact paths. The pool runs its items in waves of
-      // kNumPersistentClusters and Streaming runs every row in one wave, so the pool
-      // only pays off for few, long rows.
+  // The B200 caps are measured on sm_100 with the full 33-cluster C8 pool.
+  constexpr bool kB200Policy = SGL_TOPK_V2_DEVICE_SM100 && kNumPersistentClusters == 33;
+  constexpr Pair kCandidates[] = {
+      // Tuned on B300 (second column) and B200 (third) with the exact paths.
+      // The kReg4MaxSeqLen row is never chosen; it counts the rows that stream.
+      {kReg4MaxSeqLen, kNotCandidate, kNotCandidate},
+      {kPoolMinSeqLen, kNotCandidate, 32},
+      {49152, kNotCandidate, 34},
+      {65535, kNotCandidate, 48},
+      {90112, kNotCandidate, 64},
       {122880, 48},
-      {163840, 66},
-      {229376, 99},
+      {163840, 66, 66},
+      {229376, 99, 128},
+  };
 #else  // tuned on H200
+  constexpr bool kB200Policy = false;
+  constexpr Pair kCandidates[] = {
       {65536, 30},
       {98304, 45},
       {131072, 60},
       {196608, 80},
       {262144, 112},
       {393216, 128},
-#endif
   };
+#endif
   constexpr uint32_t kNumCandidates = std::size(kCandidates);
+  constexpr uint32_t kB200MinBatch = 64;
+  constexpr uint32_t kB200MaxBatch = 128;
+  // Rows before kFirstDefault only feed the B200 policy.
+  constexpr uint32_t kFirstDefault = [](const auto& candidates) {
+    uint32_t j = 0;
+    while (candidates[j].max_batch_size == kNotCandidate)
+      ++j;
+    return j;
+  }(kCandidates);
+  static_assert(!kB200Policy || kCandidates[0].threshold == kReg4MaxSeqLen);
 
   __shared__ uint32_t s_counts[kNumCandidates];
   __shared__ uint32_t s_threshold;
   __shared__ uint32_t s_count;
 
   const auto tx = threadIdx.x;
-  if (tx < kNumCandidates) s_counts[tx] = 0;
-  __syncthreads();
 
   if (static_cluster_threshold >= 0) {
     if (tx == 0) s_threshold = static_cluster_threshold;
   } else {
+    const bool use_b200 = kB200Policy && batch_size >= kB200MinBatch && batch_size <= kB200MaxBatch;
+    const uint32_t first = use_b200 ? 0 : kFirstDefault;
+    if (tx < kNumCandidates) s_counts[tx] = 0;
+    __syncthreads();
     for (uint32_t i = tx; i < batch_size; i += kBlockSize) {
       const uint32_t seq_len = seq_lens[i];
       uint32_t count = 0;
 #pragma unroll
       for (uint32_t j = 0; j < kNumCandidates; ++j) {
-        count += (seq_len > kCandidates[j].threshold ? 1 : 0);
+        count += (j >= first && seq_len > kCandidates[j].threshold ? 1 : 0);
       }
-      if (count > 0) atomicAdd(&s_counts[count - 1], 1);
+      if (count > 0) atomicAdd(&s_counts[first + count - 1], 1);
     }
     __syncthreads();
     if (tx == 0) {
-      uint32_t accum = 0;
 #if SGL_ARCH_BLACKWELL_OR_GREATER
       // More long rows than even the largest candidate admits: nothing goes to the pool.
       uint32_t chosen = UINT32_MAX;
 #else
       uint32_t chosen = kCandidates[kNumCandidates - 1].threshold;
 #endif
+      uint32_t accum = 0, b200_chosen = UINT32_MAX, b200_admitted = 0;
+      bool fits = true, b200_fits = use_b200;
 #pragma unroll
       for (uint32_t i = 0; i < kNumCandidates; ++i) {
         const auto j = kNumCandidates - 1 - i;
+        if (j < first) break;
+        const auto& c = kCandidates[j];
         accum += s_counts[j];  // # items with seq_len > kCandidates[j].threshold
-        if (accum > kCandidates[j].max_batch_size) break;
-        chosen = kCandidates[j].threshold;
+        fits = fits && accum <= c.max_batch_size;
+        b200_fits = b200_fits && accum <= c.max_b200_batch_size;
+        if (fits && c.max_batch_size != kNotCandidate) chosen = c.threshold;
+        if (b200_fits && c.max_b200_batch_size != kNotCandidate) {
+          b200_chosen = c.threshold;
+          b200_admitted = accum;
+        }
+      }
+      // Measured on B200: pooling the medium rows only the B200 column admits is a loss while
+      // any row wider than kReg4MaxSeqLen still streams (accum counts them all). At the default
+      // thresholds its caps only admit more long rows, a win whatever streams beside them; the
+      // smaller threshold keeps a default admission its walk passed over.
+      if (use_b200 && (b200_chosen >= kCandidates[kFirstDefault].threshold || b200_admitted == accum)) {
+        chosen = min(chosen, b200_chosen);
       }
       s_threshold = chosen;
     }
   }
   __syncthreads();
 
-  constexpr uint32_t kClusterFloor = 32768;  // a very loose lower bound on threshold
-  const auto cluster_threshold = max(s_threshold, kClusterFloor);
+  const auto cluster_threshold = max(s_threshold, kPoolMinSeqLen);
 
   // Compact items with seq_len > threshold into metadata[1..N] in batch order: their batch ids
   // are the work list the persistent cluster pool fetches. The order decides which cluster runs
@@ -1380,10 +1423,16 @@ struct TopKKernel {
   }
 
   static uint32_t get_static_cluster_floor(uint32_t batch_size) {
-    // NOTE: 15 is exactly 0.5 wave which saturate all cluster-8 SMs on Hopper/Blackwell
     if constexpr (SGL_ARCH_BLACKWELL_OR_GREATER) {
-      return batch_size <= 15 ? 24576 : 30720;
+#if SUPPORT_CLUSTER
+      // Past the small-batch kernel this gates the persistent pool, which the plan gives no shorter row.
+      if (batch_size > std::max(kNumPersistentClusters, kMaxCluster16BatchSize)) return kPoolMinSeqLen;
+#endif
+      // Measured on B200, 1-33 rows, all top-k modes: a row one block streams is bound by its SM,
+      // so the cluster wins from kReg4MaxSeqLen + 1 columns (24K: ~4.5-6 us vs ~7.5 us).
+      return kReg4MaxSeqLen;
     } else if constexpr (SGL_ARCH_HOPPER_OR_GREATER) {
+      // NOTE: 15 is exactly 0.5 wave which saturate all cluster-8 SMs on Hopper
       return batch_size <= 15 ? 32768 : 65536;
     } else {
       return UINT_MAX;
@@ -1567,7 +1616,6 @@ struct TopKKernel {
         .page_table_stride = page_table_stride,
         .topk = topk,
         .page_bits = page_bits,
-        // only used in small batch variant
         .static_cluster_floor = get_static_cluster_floor(batch_size),
         // used for persistent cluster kernel and main kernel
         .batch_size = batch_size,

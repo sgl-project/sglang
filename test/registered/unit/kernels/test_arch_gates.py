@@ -11,12 +11,15 @@ import sglang.kernels.arch as arch_module
 from sglang.kernels.arch._cuda import CudaArch
 from sglang.kernels.arch._hip import HipArch
 from sglang.kernels.arch.base import DeviceArch
+from sglang.kernels.jit.utils import occupancy
 from sglang.kernels.ops.attention import (
     inkling2_decode_attention_sm90,
     inkling2_rel_verify_mxfp8_sm120,
 )
+from sglang.kernels.ops.attention.dsv4 import topk as dsv4_topk
 from sglang.kernels.ops.gemm import bf16_fp32, hopper_bf16_gemv
 from sglang.kernels.ops.moe import inkling2_moe_lowm_sm120
+from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
@@ -39,6 +42,7 @@ def _hip_arch(gcn_arch: str) -> HipArch:
 _ARCHS = {
     "sm90": (_cuda_arch(9, 0), (9, 0)),
     "sm100": (_cuda_arch(10, 0), (10, 0)),
+    "sm103": (_cuda_arch(10, 3), (10, 3)),
     "sm120": (_cuda_arch(12, 0), (12, 0)),
     "sm121": (_cuda_arch(12, 1), (12, 1)),
     "sm122": (_cuda_arch(12, 2), (12, 2)),
@@ -176,6 +180,26 @@ def test_inkling2_rel_verify_mxfp8_is_sm120_sm121_only(fake_arch, arch, expected
     if not expected:
         with pytest.raises(RuntimeError, match="SM120 or SM121"):
             inkling2_rel_verify_mxfp8_sm120._require_sm12x()
+
+
+@pytest.mark.parametrize("arch,expected", [("sm100", 1), ("sm103", 0)])
+def test_topk_v2_b200_plan_policy_follows_the_device(
+    fake_arch, monkeypatch, arch, expected
+):
+    """The family target compiles sm_103 as sm_100 and its C8 probe can also
+    report 33 clusters; only an sm_100 device may get the B200 plan policy."""
+    fake_arch(arch)
+    monkeypatch.setattr(occupancy, "get_max_active_clusters", lambda **_: 33)
+    flags = []
+    monkeypatch.setattr(
+        dsv4_topk,
+        "load_jit",
+        lambda *args, extra_cuda_cflags, **kwargs: flags.extend(extra_cuda_cflags),
+    )
+    with envs.SGLANG_JIT_CUDA_ARCH_POLICY.override("family"):
+        dsv4_topk._jit_topk_v2_module.__wrapped__()
+    assert f"-DSGL_TOPK_V2_DEVICE_SM100={expected}" in flags
+    assert "-DSGL_TOPK_V2_MAX_C8_OCC2=33" in flags
 
 
 if __name__ == "__main__":
