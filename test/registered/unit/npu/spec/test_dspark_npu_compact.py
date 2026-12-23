@@ -116,6 +116,7 @@ def _bind_metadata_methods(backend):
         "_update_ragged_verify_metadata",
         "_init_cuda_graph_metadata",
         "_apply_cuda_graph_metadata",
+        "_plan_quant_indexer_metadata",
     ):
         setattr(backend, name, MethodType(_backend_method(name), backend))
 
@@ -446,7 +447,8 @@ class TestNpuCompactExecution(CustomTestCase):
         )
         seen_lengths = []
 
-        def prepare(verify_input, batch, target_worker):
+        def prepare(verify_input, batch, target_worker, *, defer_metadata_init):
+            self.assertFalse(defer_metadata_init)
             return (
                 SimpleNamespace(
                     batch_size=batch.seq_lens.numel(),

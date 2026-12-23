@@ -22,7 +22,6 @@ from sglang.multimodal_gen.runtime.vla.alpamayo2 import (
     parse_observation,
     split_reasoning,
 )
-from sglang.srt.runtime_context import get_parallel
 
 IMAGE_PAD, VISION_START, VISION_END = 151655, 151652, 151653
 FUTURE_START = 155681
@@ -223,27 +222,22 @@ def _tiny_config() -> dict:
 
 
 @pytest.fixture
-def tiny():
+def tiny(srt_runtime):
     torch.manual_seed(0)
-    scope = get_parallel().override(tp_size=1, tp_rank=0, tp_group=None)
-    scope.__enter__()
-    try:
-        model = Alpamayo2Model(_tiny_config()).float().eval()
-        with torch.no_grad():
-            for p in model.parameters():
-                if p.ndim >= 2:
-                    p.normal_(0, 0.1)
-        input_ids = torch.tensor(
-            [[11, 12, VISION_START, IMAGE_PAD, VISION_END, 13, 14, 15, 16]]
-        )
-        inputs = {
-            "input_ids": input_ids,
-            "pixel_values": torch.randn(4, 3 * 2 * 16 * 16),
-            "image_grid_thw": torch.tensor([[1, 2, 2]]),
-        }
-        yield model, inputs
-    finally:
-        scope.__exit__(None, None, None)
+    model = Alpamayo2Model(_tiny_config()).float().eval()
+    with torch.no_grad():
+        for p in model.parameters():
+            if p.ndim >= 2:
+                p.normal_(0, 0.1)
+    input_ids = torch.tensor(
+        [[11, 12, VISION_START, IMAGE_PAD, VISION_END, 13, 14, 15, 16]]
+    )
+    inputs = {
+        "input_ids": input_ids,
+        "pixel_values": torch.randn(4, 3 * 2 * 16 * 16),
+        "image_grid_thw": torch.tensor([[1, 2, 2]]),
+    }
+    yield model, inputs
 
 
 def _cache(model, samples=1, capacity=64):
@@ -399,7 +393,7 @@ def test_weight_names_map_onto_the_model(tiny):
     ]
     renamed = []
     for name, p in weights:
-        if name.startswith("vlm.model.") and ".qkv_proj." in name:
+        if name.startswith("vlm.model.visual.") and ".qkv_proj." in name:
             name = name.replace(".qkv_proj.", ".qkv.")
         elif name == "lm_head.weight":
             name = "vlm.lm_head.weight"
@@ -407,9 +401,34 @@ def test_weight_names_map_onto_the_model(tiny):
             name = "expert.expert." + name[len("expert.") :]
         elif name.startswith(("action_in_proj.", "action_out_proj.")):
             name = "expert." + name
-        renamed.append((name, p.detach().clone()))
+        if ".self_attn.qkv_proj." in name:
+            attn = (
+                model.expert.layers[0].self_attn
+                if name.startswith("expert.")
+                else model.vlm.language_model.layers[0].self_attn
+            )
+            parts = p.split([attn.q_size, attn.kv_size, attn.kv_size])
+            for key, part in zip(("q", "k", "v"), parts):
+                renamed.append(
+                    (name.replace("qkv_proj", key + "_proj"), part.detach().clone())
+                )
+        elif ".mlp.gate_up_proj." in name:
+            for key, part in zip(("gate", "up"), p.chunk(2)):
+                renamed.append(
+                    (name.replace("gate_up_proj", key + "_proj"), part.detach().clone())
+                )
+        else:
+            renamed.append((name, p.detach().clone()))
     renamed.append(("expert.action_in_proj.sinus.0.freqs", torch.zeros(1, 10)))
+    expected = {name: p.detach().clone() for name, p in params.items()}
+    with torch.no_grad():
+        for p in params.values():
+            p.zero_()
     assert len(model.load_weights(renamed)) == len(params)
+    for name, p in params.items():
+        torch.testing.assert_close(p, expected[name], rtol=0, atol=0)
+    with pytest.raises(ValueError, match="checkpoint misses"):
+        model.load_weights((n, t) for n, t in renamed if ".self_attn.k_proj." not in n)
     assert math.isfinite(float(sum(p.sum() for p in model.parameters())))
 
 

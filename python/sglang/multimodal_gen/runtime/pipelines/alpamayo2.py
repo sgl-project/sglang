@@ -179,9 +179,7 @@ class Alpamayo2Pipeline(ComposedPipelineBase):
         device = get_local_torch_device()
         start = perf_counter()
         with set_default_torch_dtype(dtype), torch.device(device):
-            model = Alpamayo2Model(
-                checkpoint_config, use_tensor_parallel=server_args.tp_size > 1
-            )
+            model = Alpamayo2Model(checkpoint_config)
         files = sorted(str(p) for p in Path(local_path).glob("*.safetensors"))
         model.load_weights(safetensors_weights_iterator(files, to_cpu=False))
         model.eval().requires_grad_(False)

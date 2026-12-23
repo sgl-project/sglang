@@ -31,15 +31,10 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from sglang.multimodal_gen.runtime.layers.quantization.weight_only_fp8 import (
-    WeightOnlyFP8RowParallelLinear,
-)
-from sglang.multimodal_gen.runtime.loader.weight_utils import default_weight_loader
-from sglang.multimodal_gen.runtime.models.encoders.qwen3vl import (
-    Qwen3VLModel,
-    Qwen3VLRowParallelLinear,
+from sglang.multimodal_gen.runtime.models.encoders.qwen3vl import Qwen3VLModel
+from sglang.multimodal_gen.runtime.models.encoders.qwen3vl_text import (
     Qwen3VLTextModel,
-    _gather_tensor_parallel_activation,
+    SrtTextWeightLoader,
 )
 from sglang.multimodal_gen.runtime.models.encoders.qwen_vl_rope import (
     apply_qwen_vl_text_rope,
@@ -47,9 +42,12 @@ from sglang.multimodal_gen.runtime.models.encoders.qwen_vl_rope import (
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.vla.alpamayo2 import UnicycleActionSpace
 
-_ROW_PARALLEL = (Qwen3VLRowParallelLinear, WeightOnlyFP8RowParallelLinear)
-
 logger = init_logger(__name__)
+
+
+def _apply_tokenwise(module: nn.Module, x: torch.Tensor) -> torch.Tensor:
+    """SRT norm and MLP kernels take a flat token dimension."""
+    return module(x.reshape(-1, x.shape[-1])).view_as(x)
 
 
 def _load_flash_attn_with_kvcache():
@@ -292,8 +290,6 @@ class Alpamayo2Model(nn.Module):
     def __init__(
         self,
         checkpoint_config: Mapping[str, Any],
-        *,
-        use_tensor_parallel: bool = False,
     ) -> None:
         super().__init__()
         from transformers import Qwen3VLConfig
@@ -309,9 +305,7 @@ class Alpamayo2Model(nn.Module):
         vlm_config = dict(checkpoint_config["vlm_config"])
         vlm_config.pop("_name_or_path", None)
         self.vlm_config = Qwen3VLConfig(**vlm_config)
-        self.vlm = Qwen3VLModel(
-            self.vlm_config, use_tensor_parallel=use_tensor_parallel, prefix="vlm.model"
-        )
+        self.vlm = Qwen3VLModel(self.vlm_config, prefix="vlm.model")
         text_config = self.vlm_config.text_config
         self.lm_head = nn.Linear(
             text_config.hidden_size, text_config.vocab_size, bias=False
@@ -325,7 +319,6 @@ class Alpamayo2Model(nn.Module):
             raise ValueError("the expert must have one layer per decoder layer")
         self.expert = Qwen3VLTextModel(
             self.expert_text_config,
-            use_tensor_parallel=use_tensor_parallel,
             prefix="expert.expert",
         )
         # The expert embeds actions, never tokens.
@@ -407,6 +400,7 @@ class Alpamayo2Model(nn.Module):
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         params = dict(self.named_parameters(remove_duplicate=False))
+        load = SrtTextWeightLoader(params)
         loaded: set[str] = set()
         for source, tensor in weights:
             # Buffers rebuilt from the config (Fourier frequencies, action
@@ -416,12 +410,11 @@ class Alpamayo2Model(nn.Module):
             if source.startswith("expert.action_space."):
                 continue
             name = self._param_name(source)
-            if name is None or name not in params:
+            if name is None:
                 raise KeyError(f"unexpected Alpamayo 2 weight {source!r}")
-            param = params[name]
-            loader = getattr(param, "weight_loader", default_weight_loader)
-            loader(param, tensor.to(param.dtype))
-            loaded.add(name)
+            target = load(name, tensor)
+            if target is not None:
+                loaded.add(target)
         missing = sorted(set(params) - loaded)
         if missing:
             raise ValueError(
@@ -434,13 +427,19 @@ class Alpamayo2Model(nn.Module):
     def _qkv(attn: nn.Module, x: torch.Tensor, positions: torch.Tensor):
         batch, length, _ = x.shape
         head_dim = attn.head_dim
-        q = attn.q_norm(attn.q_proj(x).view(batch, length, -1, head_dim)).transpose(
-            1, 2
+        qkv, _ = attn.qkv_proj(x.reshape(batch * length, -1))
+        q, k, v = qkv.split([attn.q_size, attn.kv_size, attn.kv_size], dim=-1)
+        q = (
+            attn.q_norm(q.reshape(-1, head_dim))
+            .view(batch, length, -1, head_dim)
+            .transpose(1, 2)
         )
-        k = attn.k_norm(attn.k_proj(x).view(batch, length, -1, head_dim)).transpose(
-            1, 2
+        k = (
+            attn.k_norm(k.reshape(-1, head_dim))
+            .view(batch, length, -1, head_dim)
+            .transpose(1, 2)
         )
-        v = attn.v_proj(x).view(batch, length, -1, head_dim).transpose(1, 2)
+        v = v.view(batch, length, -1, head_dim).transpose(1, 2)
         q, k = apply_qwen_vl_text_rope(attn.rotary_emb, positions, q, k)
         return q, k, v
 
@@ -448,9 +447,8 @@ class Alpamayo2Model(nn.Module):
     def _out(attn: nn.Module, out: torch.Tensor) -> torch.Tensor:
         batch, _, length, _ = out.shape
         out = out.transpose(1, 2).reshape(batch, length, -1).contiguous()
-        if not isinstance(attn.o_proj, _ROW_PARALLEL):
-            out = _gather_tensor_parallel_activation(out, attn.q_proj)
-        return attn.o_proj(out)
+        projected, _ = attn.o_proj(out.flatten(0, 1))
+        return projected.view(batch, length, -1)
 
     def _decoder_attention(
         self,
@@ -519,7 +517,8 @@ class Alpamayo2Model(nn.Module):
         layer: nn.Module, hidden: torch.Tensor, attn_out: torch.Tensor
     ) -> torch.Tensor:
         hidden = hidden + attn_out
-        return hidden + layer.mlp(layer.post_attention_layernorm(hidden))
+        normalized = _apply_tokenwise(layer.post_attention_layernorm, hidden)
+        return hidden + _apply_tokenwise(layer.mlp, normalized)
 
     # -------------------------------------------------------------- decoder
     def _decoder_forward(
@@ -536,7 +535,7 @@ class Alpamayo2Model(nn.Module):
         for idx, layer in enumerate(self.vlm.language_model.layers):
             attn_out = self._decoder_attention(
                 layer.self_attn,
-                layer.input_layernorm(hidden),
+                _apply_tokenwise(layer.input_layernorm, hidden),
                 positions,
                 cache,
                 idx,
@@ -548,7 +547,7 @@ class Alpamayo2Model(nn.Module):
                     hidden.dtype
                 )
         cache.length = start + embeds.shape[1]
-        return self.vlm.language_model.norm(hidden[:, -1:])
+        return _apply_tokenwise(self.vlm.language_model.norm, hidden[:, -1:])
 
     def _decoder_step_static(
         self,
@@ -574,7 +573,9 @@ class Alpamayo2Model(nn.Module):
         hidden = self.vlm.get_input_embeddings()(token)
         for idx, layer in enumerate(self.vlm.language_model.layers):
             attn = layer.self_attn
-            q, k, v = self._qkv(attn, layer.input_layernorm(hidden), position)
+            q, k, v = self._qkv(
+                attn, _apply_tokenwise(layer.input_layernorm, hidden), position
+            )
             if flash is not None:
                 out = _cache_attention(
                     flash,
@@ -593,7 +594,7 @@ class Alpamayo2Model(nn.Module):
                     q, cache.key[idx], cache.value[idx], visible, attn.scaling
                 )
             hidden = self._mlp_block(layer, hidden, self._out(attn, out))
-        hidden = self.vlm.language_model.norm(hidden[:, -1:])
+        hidden = _apply_tokenwise(self.vlm.language_model.norm, hidden[:, -1:])
         length.add_(1)
         return self.lm_head(hidden[:, -1]).float()
 
@@ -720,7 +721,7 @@ class Alpamayo2Model(nn.Module):
         for idx, layer in enumerate(self.expert.layers):
             attn_out = self._expert_attention(
                 layer.self_attn,
-                layer.input_layernorm(hidden),
+                _apply_tokenwise(layer.input_layernorm, hidden),
                 positions,
                 cache,
                 idx,
@@ -729,7 +730,7 @@ class Alpamayo2Model(nn.Module):
                 seqlens,
             )
             hidden = self._mlp_block(layer, hidden, attn_out)
-        pred = self.action_out_proj(self.expert.norm(hidden))
+        pred = self.action_out_proj(_apply_tokenwise(self.expert.norm, hidden))
         return pred.view(-1, *self.action_space.dims)
 
     def _denoise_inputs(
@@ -827,14 +828,11 @@ class Alpamayo2Model(nn.Module):
             self._graph_cache = shared = None
             torch.cuda.empty_cache()
             text = self.vlm_config.text_config
-            tp = max(
-                1, getattr(self.vlm.language_model.layers[0].self_attn, "tp_size", 1)
-            )
             try:
                 shared = Alpamayo2Cache.allocate(
                     layers=text.num_hidden_layers,
                     samples=samples_max,
-                    kv_heads=text.num_key_value_heads // tp,
+                    kv_heads=self.vlm.language_model.layers[0].self_attn.num_kv_heads,
                     capacity=capacity,
                     head_dim=text.head_dim,
                     dtype=self.lm_head.weight.dtype,
@@ -979,7 +977,6 @@ class Alpamayo2Model(nn.Module):
             config.max_new_tokens if forced_tokens is None else forced_tokens.shape[1]
         )
         text = self.vlm_config.text_config
-        tp = max(1, getattr(self.vlm.language_model.layers[0].self_attn, "tp_size", 1))
         # The reference runs under bf16 autocast. It changes nothing in the
         # decoder, but it keeps the expert's residual stream in fp32 (its
         # input LayerNorm runs in fp32), so the expert runs under it here too.
@@ -1018,7 +1015,7 @@ class Alpamayo2Model(nn.Module):
             cache = Alpamayo2Cache.allocate(
                 layers=text.num_hidden_layers,
                 samples=1,
-                kv_heads=text.num_key_value_heads // tp,
+                kv_heads=self.vlm.language_model.layers[0].self_attn.num_kv_heads,
                 capacity=prompt_length + max_new + 1,
                 head_dim=text.head_dim,
                 dtype=dtype,
