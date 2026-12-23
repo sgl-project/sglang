@@ -208,7 +208,7 @@ def _init(
     draft_backend=None,
     hot_token_id=None,
 ):
-    """init_eagle_megakernel, with --enable-nvidia-megakernel unless enabled is False,
+    """init_eagle_megakernel, with --enable-megakernel unless enabled is False,
     for a draft worker whose model's megakernel offers these entries; by default its
     target runs GDN and trtllm_mha under a hybrid backend and its draft trtllm_mha."""
     if draft_backend is None:
@@ -639,6 +639,7 @@ class TestEagleEntries(CustomTestCase):
                 )
                 target_spec = SimpleNamespace(
                     name="qwen3_5_verify",
+                    mlp_sync_cohort_metadata=False,
                     build=MagicMock(return_value=built),
                     prepare=None,
                     max_rows=4,
@@ -702,6 +703,10 @@ class TestEagleEntries(CustomTestCase):
             patch.object(runtime, "_tokens_per_request", return_value=2),
             patch.object(runtime, "_decode_graphs_enabled", return_value=True),
             patch.object(runtime, "_gather_tp", side_effect=lambda x, group=None: [x]),
+            patch(
+                "sglang.srt.kernel_plugins.megakernel._gather_tp",
+                side_effect=lambda x: [x],
+            ),
             patch.object(torch.cuda, "mem_get_info", return_value=(0, 0)),
         ):
             yield

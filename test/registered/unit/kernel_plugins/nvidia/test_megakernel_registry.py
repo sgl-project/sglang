@@ -39,6 +39,30 @@ class TestMegakernelRegistry(unittest.TestCase):
         registry.register(architecture=ARCH, path="default_provider:SPEC")
         registry.register(architecture=ARCH, target=OOT, path="target_provider:SPEC")
 
+    def test_cuda_checks_extension_fields_at_launch_and_on_each_worker(self):
+        spec = make_spec("plain", CUDA)
+        config = SimpleNamespace(architectures=[ARCH])
+        with (
+            patch.object(
+                registry.importlib,
+                "import_module",
+                return_value=SimpleNamespace(SPEC=spec),
+            ),
+            patch.object(binding, "get_device", return_value=SimpleNamespace(gpu_id=0)),
+            patch.object(binding, "get_device_target", return_value=CUDA),
+            patch.object(binding, "_gather_tp", side_effect=lambda value: [value]),
+        ):
+            self.assertEqual(
+                registry.find_spec(architectures=[ARCH], isa=CUDA), (spec, "")
+            )
+            selected, reasons = binding.megakernel_disable_reasons(
+                cfg=SimpleNamespace(), hf_config=config, isa=CUDA
+            )
+            self.assertIsNone(selected)
+            self.assertIn("plain lacks CUDA", reasons[0])
+            with self.assertRaisesRegex(ValueError, "rank 0: plain lacks CUDA"):
+                binding._find_spec_on_every_rank(hf_config=config, is_draft=False)
+
     def test_requirements_expose_device_targets(self):
         targets = frozenset({CUDA})
         tp_sizes = frozenset({4})

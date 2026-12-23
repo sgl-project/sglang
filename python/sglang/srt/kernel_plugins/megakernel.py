@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Launcher and child-process selection of out-of-tree megakernel providers."""
+"""Megakernel worker hooks, TP coordination and provider lifecycle."""
 
 from __future__ import annotations
 
@@ -15,18 +15,25 @@ from sglang.kernels.plugin_kernels.megakernel.spec import (
     BuildContext,
     BuiltMegakernel,
     MegakernelSpec,
+    PlatformPreparationView,
+    SupportsStateSlotReset,
     find_spec,
     find_target_registration,
 )
 from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
-from sglang.srt.arg_groups.overrides import declare_resolution
-from sglang.srt.runtime_context import get_device, get_parallel
+from sglang.srt.kernel_plugins.megakernel_validation import (
+    deadline_s,
+    megakernel_config_disable_reasons,
+    requirement_reasons,
+)
+from sglang.srt.plugins.hook_registry import HookRegistry, HookSource
+from sglang.srt.runtime_context import get_device, get_exec, get_parallel
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
     from sglang.srt.server_args import ServerArgs
-
-logger = logging.getLogger(__name__)
 
 
 class MegakernelSelection(msgspec.Struct, frozen=True):
@@ -43,22 +50,19 @@ def get_oot_megakernel_selection(server_args: ServerArgs) -> MegakernelSelection
 
 
 def select_oot_megakernel(server_args: ServerArgs) -> None:
-    """Resolve the exact registration from metadata before other settings use it."""
+    """Validate platform support and resolve an exact OOT registration."""
     from sglang.srt.platforms import current_platform
 
-    if not current_platform.is_out_of_tree():
-        return
     cfg = resolving_view(server_args)
-    requested = cfg.enable_nvidia_megakernel
-    capabilities = current_platform.capabilities
-    if requested and not (
-        capabilities.supports_megakernel and capabilities.accepts_legacy_megakernel_flag
+    if not cfg.enable_megakernel or current_platform.is_cuda():
+        return
+    if not (
+        current_platform.is_out_of_tree()
+        and current_platform.capabilities.supports_megakernel
     ):
         raise ValueError(
-            f"--enable-nvidia-megakernel is unsupported on {current_platform.device_name}"
+            f"--enable-megakernel is unsupported on {current_platform.device_name}"
         )
-    if not capabilities.supports_megakernel:
-        return
 
     target = current_platform.get_megakernel_target()
     if not isinstance(target, str) or not target:
@@ -69,33 +73,25 @@ def select_oot_megakernel(server_args: ServerArgs) -> None:
     hf_config = model_config_of(server_args).hf_config
     registration = find_target_registration(hf_config.architectures, target=target)
     if registration is None:
-        if requested or current_platform.requires_megakernel(cfg, hf_config):
-            raise ValueError(
-                f"a megakernel is required but no provider is registered for "
-                f"{hf_config.architectures} on {target}"
-            )
-        return
+        raise ValueError(
+            f"--enable-megakernel: no provider is registered for "
+            f"{hf_config.architectures} on {target}"
+        )
 
     architecture, path = registration
-    if cfg.enable_amd_monokernel:
-        raise ValueError(
-            "an out-of-tree megakernel cannot be used with --enable-amd-monokernel"
-        )
+    for name in ("enable_amd_monokernel", "enable_xpu_monokernel"):
+        if getattr(cfg, name, False):
+            raise ValueError(
+                f"--enable-megakernel cannot be used with --{name.replace('_', '-')}"
+            )
     server_args._oot_megakernel_selection = MegakernelSelection(
         architecture, target, path, MEGAKERNEL_API_VERSION
     )
-    if requested:
-        logger.warning(
-            "--enable-nvidia-megakernel is deprecated on %s; the provider is selected automatically",
-            current_platform.device_name,
-        )
-        # Keep the raw input for diagnostics and prevent entry into stock CUDA dispatch.
-        declare_resolution(
-            server_args, "select_oot_megakernel", enable_nvidia_megakernel=False
-        )
 
 
-def load_selected_oot_megakernel(server_args: ServerArgs) -> MegakernelSpec | None:
+def load_selected_oot_megakernel(
+    server_args: ServerArgs,
+) -> MegakernelSpec[PlatformPreparationView] | None:
     """Resolve the selected provider against this process's existing registry."""
     selection = get_oot_megakernel_selection(server_args)
     if selection is None:
@@ -142,10 +138,6 @@ def validate_oot_megakernel(server_args: ServerArgs) -> None:
     if spec is None:
         return
 
-    from sglang.srt.kernel_plugins.nvidia.binding import (
-        megakernel_config_disable_reasons,
-    )
-
     cfg = resolving_view(server_args)
     model_config = model_config_of(server_args)
     selection = get_oot_megakernel_selection(server_args)
@@ -180,46 +172,161 @@ def make_oot_megakernel_request_validator(
     return validate
 
 
-@dataclass
-class _InstalledMegakernel:
+def install_megakernel_hooks(server_args: ServerArgs, *, gpu_id: int) -> None:
+    """Apply hooks for the served provider before the scheduler creates workers."""
+    selection = get_oot_megakernel_selection(server_args)
+    if selection is None:
+        from sglang.srt.kernel_plugins.nvidia import binding
+
+        binding.install_megakernel_hooks(server_args, gpu_id=gpu_id)
+        return
+    spec = load_selected_oot_megakernel(server_args)
+    if spec is not None and spec.register_hooks is not None:
+        apply_provider_hooks(
+            spec, HookSource(plugin_name=selection.path, dist_name=None)
+        )
+
+
+def apply_provider_hooks(spec: MegakernelSpec, source: HookSource) -> None:
+    """Refuse a target that was already patched or that could not be patched."""
+
+    def refuse(reasons: list[str]) -> None:
+        if reasons:
+            raise ValueError(f"Cannot install {spec.name} hooks: " + "; ".join(reasons))
+
+    before = HookRegistry.hook_counts()
+    with HookRegistry.registering_as(source):
+        spec.register_hooks()
+    targets = sorted(
+        target
+        for target, count in HookRegistry.hook_counts().items()
+        if count > before.get(target, 0)
+    )
+    # apply_hooks() skips a patched target and only logs one it fails to patch
+    refuse(
+        [
+            f"{target} was patched at plugin load, before {spec.name} hooked it"
+            for target in targets
+            if target in HookRegistry.applied_targets()
+        ]
+    )
+    HookRegistry.apply_hooks()
+    applied = HookRegistry.applied_targets()
+    refuse(
+        [
+            f"{spec.name}'s hooks on {target} did not apply; see 'Failed to apply "
+            "hooks' above"
+            for target in targets
+            if target not in applied
+        ]
+    )
+    logger.info(
+        "Megakernel: %s hooks %d targets before the model is built",
+        spec.name,
+        len(targets),
+    )
+
+
+@dataclass(kw_only=True)
+class InstalledMegakernel:
+    """Resources owned by a model, published only after TP agreement."""
+
     built: BuiltMegakernel
-    dispatch: Callable
-    pool_layout: Any
-    mlp_sync_cohort_metadata: bool
+    prepare: Callable | None
+    binding: Any
+    # Only whole-step delegates take over eager input staging. Other bindings
+    # wrap the model forward so eager and captured execution share that wrapper.
+    dispatch: Callable | None = None
+    pool_layout: Any = None
+    mlp_sync_cohort_metadata: bool = False
+
+    def agreement(self) -> dict[str, Any]:
+        return {}
+
+    def prepare_resources(self, runner: ModelRunner) -> None:
+        raise NotImplementedError
+
+
+@dataclass(kw_only=True)
+class _PlatformMegakernel(InstalledMegakernel):
+    selection: MegakernelSelection
     prepared: bool = False
 
+    def agreement(self):
+        return {
+            "selection": self.selection,
+            "pool layout": (
+                type(self.pool_layout).__module__,
+                type(self.pool_layout).__qualname__,
+            ),
+        }
 
-def _installed(model) -> _InstalledMegakernel | None:
-    return getattr(model, "_oot_megakernel", None)
+    def prepare_resources(self, runner):
+        if self.prepared:
+            return
+        if self.prepare is not None:
+
+            def prepare_provider():
+                view = PlatformPreparationView(
+                    token_to_kv_pool=runner.token_to_kv_pool,
+                    req_to_token_pool=runner.req_to_token_pool,
+                    attn_backend=runner.attn_backend,
+                )
+                self.prepare(self.built, view)
+
+            _local_phase("provider preparation", prepare_provider)
+        prepare = getattr(self.dispatch, "prepare", None)
+        if prepare is not None:
+            prepare(runner)
+        self.prepared = True
+
+
+def installed_megakernel(model) -> InstalledMegakernel | None:
+    return None if model is None else model.__dict__.get("_megakernel")
+
+
+def megakernel_state(model) -> SupportsStateSlotReset | None:
+    installed = installed_megakernel(model)
+    if installed is not None and isinstance(installed.built, SupportsStateSlotReset):
+        return installed.built
+    return None
+
+
+def prepare_megakernel(model_runner: ModelRunner) -> None:
+    """Prepare the same installation used for pool sizing and dispatch."""
+    installed = installed_megakernel(model_runner.model)
+    if installed is not None:
+        installed.prepare_resources(model_runner)
 
 
 def oot_built_megakernel(model) -> BuiltMegakernel | None:
-    installed = _installed(model)
-    return None if installed is None else installed.built
+    installed = installed_megakernel(model)
+    return installed.built if isinstance(installed, _PlatformMegakernel) else None
 
 
 def oot_megakernel_dispatch(model) -> Callable | None:
-    installed = _installed(model)
+    installed = installed_megakernel(model)
     return None if installed is None else installed.dispatch
 
 
 def oot_megakernel_pool_layout(model) -> Any:
-    installed = _installed(model)
+    installed = installed_megakernel(model)
     return None if installed is None else installed.pool_layout
 
 
-def oot_megakernel_needs_mlp_sync_cohort(model) -> bool:
-    installed = _installed(model)
+def megakernel_needs_mlp_sync_cohort(model) -> bool:
+    installed = installed_megakernel(model)
     return installed is not None and installed.mlp_sync_cohort_metadata
 
 
-def _gather_tp(value: Any) -> list[Any]:
-    group = get_parallel().tp_group
+def _gather_tp(obj: Any, group: Any = None) -> list[Any]:
+    """Gather a value from every rank of group (default: TP) through its CPU group."""
+    group = get_parallel().tp_group if group is None else group
     if group.world_size == 1:
-        return [value]
-    values = [None] * group.world_size
-    dist.all_gather_object(values, value, group=group.cpu_group)
-    return values
+        return [obj]
+    out: list[Any] = [None] * group.world_size
+    dist.all_gather_object(out, obj, group=group.cpu_group)
+    return out
 
 
 _T = TypeVar("_T")
@@ -239,53 +346,115 @@ def _local_phase(name: str, run: Callable[[], _T]) -> _T:
         if error is not None
     ]
     if errors:
-        raise ValueError(f"out-of-tree megakernel {name} failed: " + "; ".join(errors))
+        raise ValueError(f"megakernel {name} failed: " + "; ".join(errors))
     return result
 
 
-def install_oot_megakernel(model_runner: ModelRunner) -> None:
-    """Build the selected provider after weights are loaded, before KV sizing."""
-    selection = get_oot_megakernel_selection(model_runner.server_args)
-    if selection is None or model_runner.is_draft_worker:
-        return
+_Installation = TypeVar("_Installation", bound=InstalledMegakernel)
 
-    from sglang.srt.kernel_plugins.nvidia.binding import deadline_s
+
+def install_provider(
+    *,
+    model,
+    hf_config,
+    spec: MegakernelSpec,
+    context: BuildContext,
+    bind: Callable[[BuiltMegakernel], _Installation],
+    stage_dispatch: Callable[[_Installation], Callable[[], None] | None],
+    build_override: Callable[[], BuiltMegakernel] | None = None,
+) -> None:
+    """Build locally, agree on every rank, then stage and publish dispatch.
+
+    Binding-specific checks and signature construction are rank-local. Dispatch
+    staging may enter collectives only after every peer has finished the build.
+    The optional final callback commits already validated forward replacements.
+    """
+
+    def build():
+        built = (
+            spec.build(model, hf_config, context)
+            if build_override is None
+            else build_override()
+        )
+        widths = tuple(built.widths)
+        if spec.max_rows > 0 and not widths:
+            raise ValueError(f"{spec.name} built no widths from {context.widths}")
+        installed = bind(built)
+        installed.mlp_sync_cohort_metadata = spec.mlp_sync_cohort_metadata
+        signature = {
+            "provider": spec.name,
+            "widths": widths,
+            "preparation": spec.prepare is not None,
+            "cohort": installed.mlp_sync_cohort_metadata,
+            **installed.agreement(),
+        }
+        return installed, signature
+
+    installed, signature = _local_phase("build", build)
+    reports = _gather_tp(signature)
+    if any(report != signature for report in reports):
+        raise ValueError(
+            f"ranks disagree on megakernel build for {spec.name}: {reports}"
+        )
+    publish = _local_phase("dispatch installation", lambda: stage_dispatch(installed))
+    if publish is not None:
+        publish()
+    # Keep plugin resources outside the module and state-dict trees.
+    model.__dict__["_megakernel"] = installed
+    model._derived_weight_cache_error = f"Online weight updates are not supported with --enable-megakernel ({spec.name})"
+
+
+def install_megakernel(model_runner: ModelRunner) -> None:
+    """Install the selected provider after weight transforms and before KV sizing."""
     from sglang.srt.platforms import current_platform
+
+    selection = get_oot_megakernel_selection(model_runner.server_args)
+    if selection is None:
+        if current_platform.is_cuda():
+            # Muse Spark wraps this binding entry point at plugin registration.
+            from sglang.srt.kernel_plugins.nvidia import binding
+
+            binding.install_megakernel(
+                model=model_runner.model,
+                hf_config=model_runner.model_config.hf_config,
+                capture_tail_hooks=model_runner.capture_tail_hooks,
+                is_draft=model_runner.is_draft_worker,
+                launch_provider=getattr(
+                    model_runner.server_args, "_nvidia_megakernel_provider", None
+                ),
+            )
+        return
+    if model_runner.is_draft_worker:
+        return
 
     model = model_runner.model
     hf_config = model_runner.model_config.hf_config
 
     def preflight():
         spec = load_selected_oot_megakernel(model_runner.server_args)
+        assert spec is not None
         if selection.architecture not in (hf_config.architectures or ()):
             raise ValueError(f"loaded model does not match the selected {selection}")
-        if (
-            spec.binding
-            or spec.tensor_verify_build
-            or spec.prepare
-            or spec.prefill_graph
-        ):
-            raise ValueError("the selected provider uses CUDA-specific binding entries")
-        if spec.requires.resident_blocks:
-            raise ValueError("the selected provider requires a CUDA SM residency check")
+        reasons = requirement_reasons(
+            spec=spec,
+            hf_config=hf_config,
+            tp_size=get_parallel().tp_size,
+            graph=get_exec().graph.cuda_graph_config,
+        )
         if spec.model_disable_reasons is not None:
-            reasons = spec.model_disable_reasons(model, hf_config)
-            if reasons:
-                raise ValueError("; ".join(reasons))
-        return spec
-
-    spec = _local_phase("model validation", preflight)
-
-    def build():
+            reasons += spec.model_disable_reasons(model, hf_config)
+        if reasons:
+            raise ValueError("; ".join(reasons))
         tokens = model_runner.decode_num_tokens_per_req()
-        context = BuildContext(
+        return spec, BuildContext(
             widths=tuple(range(tokens, spec.max_rows + 1, tokens)),
             tokens_per_request=tokens,
             deadline_s=deadline_s(get_device().watchdog_timeout),
         )
-        built = spec.build(model, hf_config, context)
-        if spec.max_rows > 0 and not built.widths:
-            raise ValueError(f"{spec.name} built no widths from {context.widths}")
+
+    spec, context = _local_phase("model validation", preflight)
+
+    def bind(built):
         layout = getattr(built, "pool_layout", None)
         if layout is not None:
             if model_runner.spec_algorithm.is_speculative():
@@ -293,40 +462,27 @@ def install_oot_megakernel(model_runner: ModelRunner) -> None:
                     "a custom megakernel pool layout cannot share pools with a speculative draft"
                 )
             current_platform.activate_megakernel_pool_layout(layout)
+        return _PlatformMegakernel(
+            built=built,
+            binding=context.binding,
+            pool_layout=layout,
+            prepare=spec.prepare,
+            selection=selection,
+        )
+
+    def stage_dispatch(installed):
         dispatch = current_platform.install_megakernel_dispatch(
-            model=model, built=built, binding=context.binding
+            model=model, built=installed.built, binding=installed.binding
         )
         if not callable(dispatch):
             raise TypeError("the platform must return a whole-step megakernel callable")
-        return _InstalledMegakernel(
-            built, dispatch, layout, spec.mlp_sync_cohort_metadata
-        )
+        installed.dispatch = dispatch
 
-    installed = _local_phase("build", build)
-    layout = installed.pool_layout
-    signature = (
-        selection,
-        tuple(installed.built.widths),
-        type(layout).__module__,
-        type(layout).__qualname__,
-        installed.mlp_sync_cohort_metadata,
+    install_provider(
+        model=model,
+        hf_config=hf_config,
+        spec=spec,
+        context=context,
+        bind=bind,
+        stage_dispatch=stage_dispatch,
     )
-    if any(other != signature for other in _gather_tp(signature)):
-        raise ValueError(
-            f"ranks disagree on the selected megakernel or its build: {signature}"
-        )
-    model.__dict__["_oot_megakernel"] = installed
-    model._derived_weight_cache_error = (
-        f"Online weight updates are not supported with {spec.name}"
-    )
-
-
-def prepare_oot_megakernel(model_runner: ModelRunner) -> None:
-    """Prepare the installed delegate once the pools and backends exist."""
-    installed = _installed(model_runner.model)
-    if installed is None or installed.prepared:
-        return
-    prepare = getattr(installed.dispatch, "prepare", None)
-    if prepare is not None:
-        prepare(model_runner)
-    installed.prepared = True
