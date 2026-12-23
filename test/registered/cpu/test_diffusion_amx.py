@@ -15,6 +15,9 @@ from sglang.multimodal_gen.runtime.layers.attention.selector import (
     get_attn_backend,
 )
 from sglang.multimodal_gen.runtime.layers.mlp import MLP
+from sglang.multimodal_gen.runtime.loader.quantization import (
+    process_model_weights_after_loading,
+)
 from sglang.multimodal_gen.runtime.models.dits.mova_video_dit import (
     initialize_mova_transformer_layers,
     sinusoidal_embedding_1d,
@@ -25,9 +28,6 @@ from sglang.multimodal_gen.runtime.models.dits.qwen_image import (
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 from sglang.multimodal_gen.runtime.platforms.cpu import CpuPlatform
 from sglang.multimodal_gen.runtime.utils.precision import temporary_modules_fp32_dtype
-from sglang.multimodal_gen.runtime.utils.quantization_utils import (
-    process_model_weights_after_loading,
-)
 from sglang.srt.utils import use_intel_amx_backend
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.cpu_test_utils import precision

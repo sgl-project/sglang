@@ -5,11 +5,11 @@ import torch
 
 from sglang.multimodal_gen.runtime.layers import linear
 from sglang.multimodal_gen.runtime.layers.mlp import MLP
+from sglang.multimodal_gen.runtime.loader.quantization import (
+    process_model_weights_after_loading,
+)
 from sglang.multimodal_gen.runtime.models.dits.mova_video_dit import (
     initialize_mova_transformer_layers,
-)
-from sglang.multimodal_gen.runtime.utils.quantization_utils import (
-    process_model_weights_after_loading,
 )
 
 
