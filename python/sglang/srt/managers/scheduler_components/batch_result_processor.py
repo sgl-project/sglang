@@ -1154,8 +1154,19 @@ class SchedulerBatchResultProcessor:
         # Feed the adaptive controller now that accept_lens is on CPU,
         # instead of doing a synchronous GPU→CPU copy in the worker hot path.
         # BaseSpecWorker provides a no-op default for non-adaptive workers.
+        executed_steps = (
+            0
+            if not getattr(result, "has_draft_proposals", True)
+            else (
+                max(0, result.speculative_num_draft_tokens - 1)
+                if result.speculative_num_draft_tokens is not None
+                else None
+            )
+        )
         self.model_worker.on_verify_complete_cpu(
-            result.num_correct_drafts_per_req_cpu, batch_size=len(batch.reqs)
+            result.num_correct_drafts_per_req_cpu,
+            batch_size=len(batch.reqs),
+            executed_steps=executed_steps,
         )
 
         for i, req in enumerate(batch.reqs):
