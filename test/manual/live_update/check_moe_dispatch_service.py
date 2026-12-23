@@ -23,6 +23,7 @@ from moe_dispatch_cases import CASES, CONTROLS, MOE_PATH, candidate_source
 
 
 def main():
+    require_reuse = os.environ.get("LU_REQUIRE_OPERATOR_REUSE") == "1"
     source = (
         Path(importlib.util.find_spec("sglang").origin).parent / MOE_PATH
     ).read_text()
@@ -37,10 +38,16 @@ def main():
             json=dict(phase=action, deadline_s=600, **kwargs),
             timeout=650,
         )
-        response.raise_for_status()
         result = response.json()
-        if not result.get("success"):
-            raise RuntimeError((action, result.get("error_code")))
+        if not response.ok or not result.get("success"):
+            raise RuntimeError(
+                (
+                    action,
+                    response.status_code,
+                    result.get("error_code"),
+                    result.get("message"),
+                )
+            )
         return result
 
     def sample():
@@ -109,6 +116,8 @@ def main():
         print("STAGE", case, plan["level"], plan.get("refused", [])[:2], flush=True)
         if plan["level"] in ("warm restart", "full restart", "Weight"):
             assert not prepared["tx_id"] and phase("status")["tree_digest"] == base
+            if require_reuse:
+                failures.append((case, plan["level"]))
             continue
         result = phase("commit", tx_id=prepared["tx_id"], base_digest=base)
         try:
@@ -120,6 +129,8 @@ def main():
                     "graph_apply" in result["seconds"]
                     and "graph_recapture" not in result["seconds"]
                 )
+            elif require_reuse:
+                failures.append((case, action, result.get("graph_reasons")))
             compare(case)
         finally:
             undo = phase("rollback", base_digest=result["tree_digest"])

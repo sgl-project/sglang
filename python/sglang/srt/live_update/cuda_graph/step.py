@@ -27,6 +27,7 @@ from sglang.srt.live_update.cuda_graph.spec import (
     GraphAction,
     GraphDispatchRefused,
     GraphPlan,
+    GraphRollbackError,
     GraphSwap,
     GraphUpdateRefused,
     KernelCommunication,
@@ -193,6 +194,7 @@ class GraphStep:
         self.graph_plan: Optional[GraphPlan] = None
         self.rollback_error: Optional[str] = None
         self._receipts: list[GraphReceipt] = []
+        self._restore_bindings: dict[int, Callable[[], None]] = {}
 
     @property
     def receipts(self) -> tuple[GraphReceipt, ...]:
@@ -261,10 +263,59 @@ class GraphStep:
         self._receipts.append(receipt)
         return receipt
 
-    def undo(self) -> GraphReceipt:
+    def commit_prepared(
+        self,
+        decision: GraphPlan,
+        *,
+        op_impls: Mapping[str, Callable],
+        owners: Sequence[object],
+        activate: Optional[Callable] = None,
+        restore: Optional[Callable] = None,
+    ) -> GraphReceipt:
+        """Bind eager and graph changes to one receipt, including peer compensation."""
+        if decision is not self.graph_plan or self.rollback_error:
+            raise GraphUpdateRefused("stale operator decision")
+        if decision.action not in (GraphAction.PATCH, GraphAction.REINSTANTIATE):
+            raise GraphUpdateRefused("operator requires full recapture")
+        if (activate is None) != (restore is None):
+            raise GraphUpdateRefused("missing inverse binding")
+        if activate is not None:
+            activate()  # Providers must switch atomically or leave the old binding.
+        try:
+            receipt = self.rebuild(op_impls=op_impls)
+        except Exception:
+            if restore is not None:
+                self._restore(restore)
+            raise
+        receipt._keep.extend(owners)
+        if restore is not None:
+            self._restore_bindings[id(receipt)] = restore
+        return receipt
+
+    def _restore(self, restore):
+        try:
+            restore()
+        except Exception as exc:
+            self.rollback_error = f"eager rollback failed: {exc}"
+            self.graph_plan = GraphPlan(
+                action=GraphAction.RECAPTURE, reasons=(self.rollback_error,)
+            )
+            raise GraphRollbackError(self.rollback_error) from exc
+
+    def is_latest(self, receipt: GraphReceipt) -> bool:
+        """Never compensate an earlier transaction by undoing a later one."""
+        return bool(self._receipts) and self._receipts[-1] is receipt
+
+    def undo(self, *, expected: Optional[GraphReceipt] = None) -> GraphReceipt:
+        if expected is not None and not self.is_latest(expected):
+            raise GraphUpdateRefused("operator undo is not at the top of the stack")
         receipt = self._receipts[-1]
         self.updater.undo(receipt)
-        return self._receipts.pop()
+        self._receipts.pop()
+        restore = self._restore_bindings.pop(id(receipt), None)
+        if restore is not None:
+            self._restore(restore)
+        return receipt
 
     @property
     def pending(self) -> int:
@@ -279,6 +330,7 @@ class GraphStep:
         n = max(len(self._receipts) - keep, 0)
         for receipt in self._receipts[:n]:
             self.updater.retire(receipt)
+            self._restore_bindings.pop(id(receipt), None)
         del self._receipts[:n]
         return n
 

@@ -19,6 +19,9 @@ from sglang.srt.live_update.cuda_graph.recording import (
 )
 
 MOE_MODULE = "sglang.kernels.ops.moe.fused_moe_triton_kernels"
+MOE_PATH = MOE_MODULE.removeprefix("sglang.").replace(".", "/") + ".py"
+MOE_HOST = "moe_sum_reduce_triton"
+MOE_KEY = f"{MOE_PATH}::{MOE_HOST}"
 MOE_KERNELS = ("fused_moe_kernel", "_moe_sum_reduce_kernel")
 
 

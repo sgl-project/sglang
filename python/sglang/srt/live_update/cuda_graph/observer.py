@@ -1,21 +1,52 @@
-"""Capture-local forward observations for the standalone graph API."""
+"""Capture-local observations, with or without a service stage recorder."""
 
 import sys
 import threading
 from contextlib import contextmanager
+from functools import lru_cache
 from pathlib import Path
 
 _ROOT = str(Path(__file__).resolve().parents[3]) + "/"
 
 
+@lru_cache(maxsize=8)
+def _paths(roots, producers):
+    # Cache only path strings, never functions or bound methods.
+    paths = [_ROOT + prefix for prefix in roots]
+    for key in producers:
+        path = key.partition("::")[0]
+        if not path.startswith(roots):
+            paths.append(_ROOT + path)
+    return tuple(paths)
+
+
 @contextmanager
-def observe_returns(select, callback, *, producers=None, calls=None):
+def observe_returns(
+    select,
+    callback,
+    *,
+    producers=None,
+    calls=None,
+    operators=None,
+    roots=("",),
+    service=None,
+):
     """Observe selected methods without replacing a profiler or stage recorder.
 
     Local events are per interpreter, not per thread. Ignore other threads
     and release all code objects and callbacks before giving back the tool ID.
     No observer means no evidence, so automatic swaps must refuse that capture.
     """
+    if service is not None:
+        # The service owns stage markers and may suppress repeated PY_START
+        # events. Leave its tool untouched; arm only enrolled code locally.
+        with service(select, callback, producers=producers, calls=calls) as active:
+            if not active or not operators:
+                yield active
+            else:
+                with observe_returns(None, None, operators=operators) as enrolled:
+                    yield enrolled
+        return
     mon = getattr(sys, "monitoring", None)
     if mon is None:
         yield False
@@ -35,9 +66,14 @@ def observe_returns(select, callback, *, producers=None, calls=None):
     owner = threading.get_ident()
     selected = {}
     handlers = {}
+    enrolled = {}
 
     def start(code, offset):
-        if threading.get_ident() != owner or id(code) in selected:
+        if threading.get_ident() != owner:
+            return
+        if id(code) in selected:
+            if id(code) in enrolled:
+                operators.begin(code, sys._getframe(1))
             return
         if not code.co_filename.startswith(_ROOT):
             return
@@ -62,23 +98,48 @@ def observe_returns(select, callback, *, producers=None, calls=None):
         if threading.get_ident() != owner:
             return
         _, key, producer = selected[id(code)]
+        if id(code) in enrolled:
+            operators.finish(sys._getframe(1), value)
+            if key is None:
+                return
         if producer is None:
             callback(key, value)
             return
         caller = sys._getframe(1).f_back
         if caller is not None:
             parent = selected.get(id(caller.f_code))
-            if parent is not None and parent[2] is None:
+            if parent is not None and parent[1] is not None and parent[2] is None:
                 producer(parent[1], parent[0], caller.f_lasti, value)
 
     try:
-        mon.register_callback(tid, mon.events.PY_START, start)
+        dispatch = start
+        if operators:
+            for code in operators.codes:
+                # A launcher may also be an observed forward. Keep both
+                # callbacks and its local CALL events in that case.
+                if select is not None and code.co_filename.startswith(_ROOT):
+                    start(code, 0)
+                if id(code) not in selected:
+                    selected[id(code)] = (code, None, None)
+                    events = mon.events.PY_RETURN
+                    if select is None:
+                        events |= mon.events.PY_START
+                    mon.set_local_events(tid, code, events)
+                enrolled[id(code)] = code
+            if operators.probe and select is not None:
+                dispatch = operators.probe.make_start(
+                    _paths(roots, tuple(producers or ())), tuple(operators.codes), start
+                )
+        mon.register_callback(tid, mon.events.PY_START, dispatch)
         mon.register_callback(tid, mon.events.PY_RETURN, on_return)
         mon.register_callback(tid, mon.events.CALL, on_call)
-        mon.set_events(tid, mon.events.PY_START)
+        if select is not None:
+            mon.set_events(tid, mon.events.PY_START)
         yield True
     finally:
         mon.set_events(tid, 0)
+        if operators:
+            operators.clear()
         for code, _, _ in selected.values():
             mon.set_local_events(tid, code, 0)
         for event in (mon.events.PY_START, mon.events.PY_RETURN, mon.events.CALL):
