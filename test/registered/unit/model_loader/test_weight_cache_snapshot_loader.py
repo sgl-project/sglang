@@ -7,6 +7,7 @@ import importlib.util
 import inspect
 import os
 import pkgutil
+import threading
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -167,6 +168,17 @@ class _MemoryTransport(WeightTransport):
         self.closed = True
 
 
+class _MemoryBackend:
+    """Publication state shared by every rank using the same in-memory backend."""
+
+    def __init__(self):
+        self.staged = {}
+        self.commits = {}
+        self.previous = {}
+        self.revoked = set()
+        self.lock = threading.Lock()
+
+
 class _MemorySource(snapshot_loader.SnapshotSource, snapshot_loader.SnapshotPublisher):
     backend_id = "peer"
     agreement_key = b""
@@ -175,19 +187,23 @@ class _MemorySource(snapshot_loader.SnapshotSource, snapshot_loader.SnapshotPubl
         self,
         found=None,
         *,
-        staged=None,
-        commits=None,
+        backend=None,
         checkpoint_id="rev1",
         publish_transport=None,
     ):
         self.found = found
-        self.staged = {} if staged is None else staged
-        self.commits = {} if commits is None else commits
+        self.backend = _MemoryBackend() if backend is None else backend
         self.revision = checkpoint_id
         self.publish_transport = publish_transport
         self._last_export = None
-        self._previous = {}
-        self._revoked = set()
+
+    @property
+    def staged(self):
+        return self.backend.staged
+
+    @property
+    def commits(self):
+        return self.backend.commits
 
     def checkpoint_id(self, model_config):
         return self.revision
@@ -211,26 +227,30 @@ class _MemorySource(snapshot_loader.SnapshotSource, snapshot_loader.SnapshotPubl
         self.staged[tag, manifest.version] = (manifest, self.publish_transport)
 
     def commit(self, *, group_tag, version):
+        backend = self.backend
         key = (group_tag, version)
-        if key in self._revoked:
-            raise RuntimeError("Cannot commit a revoked version")
-        if key in self._previous:
-            return
-        self._previous[key] = self.commits.get(group_tag)
-        self.commits[group_tag] = version
+        with backend.lock:
+            if key in backend.revoked:
+                raise RuntimeError("Cannot commit a revoked version")
+            if key in backend.previous:
+                return
+            backend.previous[key] = backend.commits.get(group_tag)
+            backend.commits[group_tag] = version
 
     def discard(self, *, tag, group_tag, version):
-        self._revoked.add((group_tag, version))
-        if self.commits.get(group_tag) == version:
-            previous = self._previous.get((group_tag, version))
-            # A stale discard may already have revoked an earlier commit.
-            while (group_tag, previous) in self._revoked:
-                previous = self._previous.get((group_tag, previous))
-            if previous is None:
-                self.commits.pop(group_tag)
-            else:
-                self.commits[group_tag] = previous
-        self.staged.pop((tag, version), None)
+        # Any rank can revoke the group marker. Each removes only its own shard.
+        backend = self.backend
+        with backend.lock:
+            backend.revoked.add((group_tag, version))
+            if backend.commits.get(group_tag) == version:
+                previous = backend.previous.get((group_tag, version))
+                while (group_tag, previous) in backend.revoked:
+                    previous = backend.previous.get((group_tag, previous))
+                if previous is None:
+                    backend.commits.pop(group_tag)
+                else:
+                    backend.commits[group_tag] = previous
+            backend.staged.pop((tag, version), None)
 
     def get_export_transport(self):
         # An injected transport is for one attempt, including failed attempts.
@@ -511,8 +531,7 @@ class TestSnapshotLoader(CustomTestCase):
         owner = _loader(_load_config(), owner=True)
         reader = _loader(
             _load_config(),
-            staged=owner.publisher.staged,
-            commits=owner.publisher.commits,
+            backend=owner.publisher.backend,
         )
         transport = _MemoryTransport()
         model_config = _model_config()
@@ -692,6 +711,39 @@ class TestSnapshotLoader(CustomTestCase):
             self.assertFalse(store.commits)
             self.assertFalse(store.staged)
 
+    def test_non_leader_discard_before_or_after_leader_commit(self):
+        for committed in (False, True):
+            with self.subTest(committed=committed):
+                backend = _MemoryBackend()
+                leader = _MemoryStore(backend=backend)
+                follower = _MemoryStore(backend=backend)
+                for version in ("v1", "v2"):
+                    for rank, store in enumerate((leader, follower)):
+                        store.get_export_transport()
+                        store.stage(
+                            tag=f"rank{rank}",
+                            manifest=_manifest(tp_rank=rank, version=version),
+                        )
+                    if version == "v1" or committed:
+                        leader.commit(group_tag="group", version=version)
+
+                # The follower can reach rollback before the leader, even
+                # while the leader's commit is still in flight.
+                follower.discard(tag="rank1", group_tag="group", version="v2")
+                self.assertEqual(leader.get_committed_version(group_tag="group"), "v1")
+                self.assertNotIn(("rank1", "v2"), backend.staged)
+                self.assertIn(("rank0", "v2"), backend.staged)
+                with self.assertRaisesRegex(RuntimeError, "revoked"):
+                    leader.commit(group_tag="group", version="v2")
+
+                leader.discard(tag="rank0", group_tag="group", version="v2")
+                self.assertEqual(
+                    follower.get_committed_version(group_tag="group"), "v1"
+                )
+                self.assertEqual(
+                    set(backend.staged), {("rank0", "v1"), ("rank1", "v1")}
+                )
+
     def test_stale_discard_preserves_newer_commit(self):
         store = _MemoryStore()
         for version in ("old", "stale", "new"):
@@ -862,7 +914,7 @@ class TestSnapshotLoader(CustomTestCase):
         self.assertTrue(shares_weights(loader))
 
     def test_independent_publications_keep_their_own_commit_markers(self):
-        staged, commits = {}, {}
+        backend = _MemoryBackend()
         with (
             self._owner_parts(sync_ranks=sync_ranks),
             _mock_snapshot_install(),
@@ -872,18 +924,15 @@ class TestSnapshotLoader(CustomTestCase):
                 loader = _loader(
                     _load_config(group=None),
                     owner=True,
-                    staged=staged,
-                    commits=commits,
+                    backend=backend,
                     publish_transport=_MemoryTransport(),
                 )
                 with _topology(tp_rank=rank):
                     loader.load_model(model_config=_model_config(), device_config=_CPU)
                     loader.publish_snapshot()
-            self.assertEqual(len(commits), 2)
+            self.assertEqual(len(backend.commits), 2)
             for rank in (0, 1):
-                reader = _loader(
-                    _load_config(group=None), staged=staged, commits=commits
-                )
+                reader = _loader(_load_config(group=None), backend=backend)
                 with _topology(tp_rank=rank):
                     reader.load_model(model_config=_model_config(), device_config=_CPU)
                 self.assertIs(reader.origin, snapshot_loader.WeightsOrigin.SNAPSHOT)
@@ -892,12 +941,11 @@ class TestSnapshotLoader(CustomTestCase):
         world_of_one = SimpleNamespace(rank_in_group=0, world_size=1, ranks=[0])
         for owner_group, reader_group in ((world_of_one, None), (None, world_of_one)):
             with self.subTest(owner=owner_group, reader=reader_group):
-                staged, commits = {}, {}
+                backend = _MemoryBackend()
                 loader = _loader(
                     _load_config(group=owner_group),
                     owner=True,
-                    staged=staged,
-                    commits=commits,
+                    backend=backend,
                     publish_transport=_MemoryTransport(),
                 )
                 with (
@@ -908,9 +956,7 @@ class TestSnapshotLoader(CustomTestCase):
                 ):
                     loader.load_model(model_config=_model_config(), device_config=_CPU)
                     loader.publish_snapshot()
-                    reader = _loader(
-                        _load_config(group=reader_group), staged=staged, commits=commits
-                    )
+                    reader = _loader(_load_config(group=reader_group), backend=backend)
                     reader.load_model(model_config=_model_config(), device_config=_CPU)
                     self.assertIs(reader.origin, snapshot_loader.WeightsOrigin.SNAPSHOT)
 
@@ -1668,11 +1714,11 @@ class TestSnapshotLoader(CustomTestCase):
         v1 = _manifest(tp_rank=1, version="v1")
         v2 = _manifest(tp_rank=1, version="v2")
         tag = _spec_digest(tp_rank=1)
-        loader = _loader(
-            _load_config(),
-            staged={(tag, "v1"): (v1, _MemoryTransport()), (tag, "v2"): (v2, None)},
-            commits={_spec(tp_rank=1).digest(include_rank=False): "v2"},
-        )
+        backend = _MemoryBackend()
+        backend.staged[tag, "v1"] = (v1, _MemoryTransport())
+        backend.staged[tag, "v2"] = (v2, None)
+        backend.commits[_spec(tp_rank=1).digest(include_rank=False)] = "v2"
+        loader = _loader(_load_config(), backend=backend)
         loader.sources[0].get_committed_version = mock.Mock(
             wraps=loader.sources[0].get_committed_version
         )
@@ -1703,7 +1749,8 @@ class TestSnapshotLoader(CustomTestCase):
                 transport = _MemoryTransport()
                 if staged is None:
                     staged = {(tag, "v1"): (_manifest(tp_rank=1), transport)}
-                loader = _loader(_load_config(), staged=staged)
+                loader = _loader(_load_config())
+                loader.sources[0].staged.update(staged)
                 model, calls = self._load_as_rank_1(loader, peer_lookup=peer)
                 self.assertIs(loader.origin, snapshot_loader.WeightsOrigin.RAW)
                 self.assertTrue(model.post_processed)
@@ -1714,9 +1761,8 @@ class TestSnapshotLoader(CustomTestCase):
     def test_ranks_that_find_the_version_through_different_sources_stop(self):
         tag = _spec_digest(tp_rank=1)
         transport = _MemoryTransport()
-        loader = _loader(
-            _load_config(), staged={(tag, "v1"): (_manifest(tp_rank=1), transport)}
-        )
+        loader = _loader(_load_config())
+        loader.sources[0].staged[tag, "v1"] = (_manifest(tp_rank=1), transport)
         loader.sources[0].agreement_key = b"vmm_fd"
         peer = msgspec.msgpack.encode(
             LookupResult(found=True, agreement_key=b"torch_ipc")
@@ -1765,12 +1811,11 @@ class TestSnapshotLoader(CustomTestCase):
     def test_snapshot_revision_platform_or_code_version_mismatch_is_a_miss(self):
         from sglang.srt.platforms import current_platform
 
-        staged, commits = {}, {}
+        backend = _MemoryBackend()
         owner = _loader(
             _load_config(),
             owner=True,
-            staged=staged,
-            commits=commits,
+            backend=backend,
             publish_transport=_MemoryTransport(),
         )
         with (
@@ -1802,7 +1847,7 @@ class TestSnapshotLoader(CustomTestCase):
             ),
         ):
             with self.subTest(name):
-                reader = _loader(_load_config(), staged=staged, commits=commits)
+                reader = _loader(_load_config(), backend=backend)
                 with self._owner_parts(), _topology(), patch:
                     model = reader.load_model(
                         model_config=_model_config(), device_config=_CPU

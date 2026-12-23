@@ -306,6 +306,8 @@ class SnapshotPublisher(_SnapshotBackend):
         """Owner: idempotently revoke ``version`` under ``group_tag`` (if committed)
         and remove this rank's staged manifest under ``tag`` and ``version``.
 
+        Any rank can discard first. All ranks must share the marker's
+        predecessor and revocation history with the committing leader.
         If this is still the visible version, restore the previous non-revoked
         version or clear the marker if none remains. Never overwrite a newer
         commit. Raise if revocation failed.
