@@ -2335,10 +2335,12 @@ def is_unadmitted_reject(req: Req) -> bool:
     `is_rebootstrap` parameters as well, since they state the caller's intent
     rather than inferring it.
     """
+    # Transport utilities are also imported by processes without a KV cache.
+    from sglang.srt.mem_cache.common import holds_kv_resources
+
     return is_aborted(req) and not (
         req.is_retracted
-        or req.kv.holds_kv
-        or req.kv.holds_mamba
+        or holds_kv_resources(req)
         or req.metadata_buffer_index >= 0
         or req.kv.retraction_backup is not None
     )
