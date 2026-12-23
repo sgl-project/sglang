@@ -1,5 +1,6 @@
 import unittest
 from array import array
+from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import List, Optional, Tuple
 from unittest.mock import MagicMock, patch
@@ -773,6 +774,40 @@ class TestSchedulerPauseGeneration(CustomTestCase):
     def _finish_pd_batch(previous, tokens):
         for req in previous.reqs:
             req.finished_reason = FINISH_LENGTH(1)
+
+    def test_pd_resident_admission_uses_forward_stream_only_for_overlap(self):
+        for overlap in (False, True):
+            with self.subTest(overlap=overlap):
+                scheduler = self._new_scheduler()
+                scheduler.scheduler_stage_metrics = None
+                scheduler.enable_hisparse = False
+                scheduler.batch_result_processor = MagicMock()
+                prebuilt = MagicMock()
+                prebuilt.is_empty.return_value = False
+                prebuilt.reqs = [self._make_req("new")]
+                prebuilt.reqs[0].kv.req_pool_idx = 7
+                scheduler.get_new_prebuilt_batch = MagicMock(return_value=prebuilt)
+                scheduler._try_update_running_batch = MagicMock(return_value=None)
+                scheduler.dp_attn_adapter = MagicMock()
+                scheduler.dp_attn_adapter.maybe_prepare_mlp_sync_batch.return_value = (
+                    None
+                )
+
+                events = []
+
+                @contextmanager
+                def forward_stream():
+                    events.append("enter")
+                    yield
+                    events.append("exit")
+
+                scheduler.forward_stream_ctx = forward_stream()
+                lifecycle = scheduler.req_to_token_pool.resident_row_lifecycle
+                lifecycle.admit.side_effect = events.append
+                scheduler.get_next_disagg_decode_batch_to_run(
+                    scheduler.running_batch, overlap=overlap
+                )
+                self.assertEqual(events, ["enter", [7], "exit"] if overlap else [[7]])
 
     def test_pd_completion_rechecks_capacity_after_merge(self):
         scheduler = self._pd_decode_scheduler()
