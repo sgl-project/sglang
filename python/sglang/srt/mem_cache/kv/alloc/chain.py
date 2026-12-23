@@ -1589,7 +1589,7 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         state_writes_unknown: bool = False,
         state_slots_owned: bool = False,
     ) -> None:
-        """Hand the forward's metadata to every member; token bands translate the
+        """Publish the latest forward and its writes together to every member; token bands translate the
         write set through their own v2p. The state band, written in place by
         state kernels rather than through `out_cache_loc`, takes the virtual
         state slots the forward writes; a request band takes the batch's request
@@ -1609,6 +1609,7 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
             )
             rows, copy_rows = _shared_copy(request_rows, len(requests))
             for member in self.members:
+                member.set_latest_forward_done_event(forward_done)
                 if member in requests:
                     member.set_inflight_forward(
                         forward_done, rows, writes_unknown=False, copy=copy_rows

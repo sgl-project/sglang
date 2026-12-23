@@ -1255,7 +1255,10 @@ class TestMlxOverlapScheduler(unittest.TestCase):
             exit_via=None,
             owner_list=None,
             kv=SimpleNamespace(
-                holds_kv=True, holds_mamba=False, retraction_backup=None
+                holds_kv=True,
+                holds_mamba=False,
+                retraction_backup=None,
+                mamba_ping_pong_track_buffer=None,
             ),
             finished=lambda: True,
             finished_reason=None,
