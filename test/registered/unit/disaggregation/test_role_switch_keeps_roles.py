@@ -51,6 +51,8 @@ class KeptTree(unittest.TestCase):
             self.assertTrue(
                 self.launch(enable_pd_role_switch=False).disable_radix_cache
             )
+            # --disable-radix-cache stays in force
+            self.assertTrue(self.launch(disable_radix_cache=True).disable_radix_cache)
 
     def test_what_the_launch_check_lifts(self):
         spec, moe = (
