@@ -1573,6 +1573,31 @@ class Scheduler(
         self.startup_available_gpu_memory_gb = get_available_gpu_memory(
             self.device, get_device().gpu_id, empty_cache=False
         )
+        configurator = getattr(
+            self.tp_worker.model_runner, "kv_cache_configurator", None
+        )
+        runtime_reserve_gb = getattr(configurator, "runtime_reserve_gb", 0.0)
+        if runtime_reserve_gb > 0:
+            logger.info(
+                "Post-init HBM headroom: %.2f GB free, %.2f GB reserved for "
+                "runtime gather/collective buffers",
+                self.startup_available_gpu_memory_gb,
+                runtime_reserve_gb,
+            )
+            if self.startup_available_gpu_memory_gb < runtime_reserve_gb:
+                logger.warning(
+                    "Post-init HBM headroom %.2f GB is below the %.2f GB runtime "
+                    "reserve, so allocator mappings may retry with recoverable "
+                    "OOM warnings and silently degrade latency. Raise "
+                    "--mem-fraction-static (currently %.3f), lower "
+                    "--max-total-tokens/--max-running-requests or --dcp-size, "
+                    "or pass --no-dcp-replicate-q-proj. If "
+                    "PYTORCH_NPU_ALLOC_CONF uses expandable_segments:True, the "
+                    "retries happen outside the KV pool budget.",
+                    self.startup_available_gpu_memory_gb,
+                    runtime_reserve_gb,
+                    get_schedule().mem_fraction_static,
+                )
         if get_parallel().tp_rank == 0:
             logger.info(
                 f"max_total_num_tokens={self.max_total_num_tokens}, "
