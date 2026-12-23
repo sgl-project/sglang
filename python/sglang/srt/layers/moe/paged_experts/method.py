@@ -23,6 +23,7 @@ from sglang.srt.layers.moe.paged_experts.formats import (
     FORMATS,
     ExpertFormat,
     PostLoad,
+    UnquantizedFormat,
     expert_params,
     format_for,
 )
@@ -34,7 +35,9 @@ from sglang.srt.layers.moe.paged_experts.runners import (
     runner_of,
 )
 from sglang.srt.layers.moe.paged_experts.store import ExpertLoads, accelerator_type
+from sglang.srt.layers.moe.paged_experts.tp_compat import supports_ascend_tp2
 from sglang.srt.layers.moe.topk import TopKOutputChecker
+from sglang.srt.layers.moe.utils import get_moe_runner_backend
 from sglang.srt.layers.parameter import BasevLLMParameter
 from sglang.srt.layers.quantization.base_config import FusedMoEMethodBase
 from sglang.srt.model_executor.cuda_graph_config import (
@@ -697,9 +700,34 @@ def check_paged_experts_compat(layer, expert_format) -> None:
     problems = []
     num_resident = _requested_num_resident()
     parallel = get_parallel()
+    # The native weight loader already partitions intermediate rows on each
+    # rank. Page the local shards independently and let the layer reduce once,
+    # outside the wave loop. No cross-rank agreement on slot ids is needed.
+    device = accelerator_type() if parallel.tp_size == 2 else None
+    tp2 = (
+        device == "npu"
+        and supports_ascend_tp2(
+            device=device,
+            tp=parallel.tp_size,
+            moe_tp=layer.moe_tp_size,
+            ep=parallel.ep_size,
+            pp=parallel.pp_size,
+            dp=parallel.dp_size,
+            eager=cuda_graph_fully_disabled(),
+            unquantized=isinstance(expert_format, UnquantizedFormat),
+            dtype=layer.params_dtype,
+            slots=num_resident,
+            spec=bool(get_spec().speculative_algorithm),
+            disk=get_exec().moe.paged_experts_enable_disk
+            or get_exec().moe.paged_experts_host_memory_gb is not None,
+            ascend=get_moe_runner_backend().is_ascend(),
+        )
+    )
     for name in ("tp_size", "ep_size", "pp_size", "dp_size"):
-        if getattr(parallel, name) > 1:
-            problems.append(f"--{name.replace('_', '-')} must be 1 (single GPU only)")
+        if getattr(parallel, name) > 1 and not (name == "tp_size" and tp2):
+            problems.append(
+                f"--{name.replace('_', '-')} must be 1 for this configuration"
+            )
     if get_exec().moe.enable_eplb:
         problems.append("--enable-eplb is not supported")
     spec = get_spec()
