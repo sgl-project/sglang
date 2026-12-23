@@ -133,13 +133,11 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
     # Live (non-retired) groups; the O(1) gate for the per-forward relay hook.
     _num_live_groups: int = 0
     _trie_selection_graph_cache: Optional[TrieSelectionGraphCache] = None
-    # Read from beam_fast_vocab_selection in __post_init__.
+    # Read from SGLANG_USE_BEAM_FAST_VOCAB_SELECTION in __post_init__.
     _use_fast_vocab_selection: bool = False
 
     def __post_init__(self) -> None:
-        self._use_fast_vocab_selection = envs.kernel_enabled(
-            "beam_fast_vocab_selection"
-        )
+        self._use_fast_vocab_selection = envs.SGLANG_USE_BEAM_FAST_VOCAB_SELECTION.get()
         config = get_beam_trie_config(self.model_config)
         if config is not None:
             self.trie_constraint = BeamTrieConstraint.load(

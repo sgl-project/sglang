@@ -96,6 +96,12 @@ class IntreeReport:
 _report: Optional[IntreeReport] = None
 
 
+def _env_on(name: str) -> bool:
+    from sglang.srt.environ import envs
+
+    return getattr(envs, name).get()
+
+
 # ---------------------------------------------------------------- Triton JSON
 
 
@@ -222,13 +228,11 @@ def install_aiter_intree_tune() -> Optional[IntreeReport]:
         import aiter  # noqa: F401
     except ImportError:
         return None
-    from sglang.srt.environ import envs
-
     report = IntreeReport()
     steps = []
-    if envs.kernel_enabled("aiter_intree_gemm_tune"):
+    if _env_on("SGLANG_AITER_INTREE_GEMM_TUNE"):
         steps.append(install_triton_json)
-    if envs.kernel_enabled("aiter_intree_mhc_tile_m16"):
+    if _env_on("SGLANG_AITER_INTREE_MHC_TILE_M16"):
         steps.append(install_mhc_tile_m16)
     for step in steps:
         try:

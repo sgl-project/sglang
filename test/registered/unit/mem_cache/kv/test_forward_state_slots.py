@@ -546,7 +546,7 @@ class TestLateReadsUseTheForwardSlots(CustomTestCase):
                     )
                 )
             ),
-            envs.override_kernel("qwen4_ple_fusion", fast),
+            envs.SGLANG_ENABLE_QWEN4_PLE_FUSION.override(fast),
         ):
             batch = _prepare_ple_batch(
                 f.fb.input_ids, f.fb, ngram_size=4, ngram_eos_token_id=17

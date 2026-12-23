@@ -983,7 +983,7 @@ def _topk_index_merge_kernel(
 
 def decode_topk_uses_jit(num_score_blocks: int, topk: int) -> bool:
     return (
-        envs.kernel_enabled("minimax_decode_topk_radix")
+        envs.SGLANG_OPT_USE_MINIMAX_DECODE_TOPK_RADIX.get()
         and num_score_blocks <= _JIT_TOPK_MAX_NUM_BLOCKS
         and topk <= 32
     )

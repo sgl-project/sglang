@@ -379,9 +379,8 @@ class BeamMoE(nn.Module):
         )
         # Static eligibility for the opt-in single-token GEMV on this SM103 shard;
         # forward also needs one contiguous BF16 token and interleaved w13.
-        decode_gemv_requested = envs.kernel_enabled("beam_decode_gemv")
         self.use_decode_gemv = (
-            decode_gemv_requested
+            envs.SGLANG_OPT_BEAM_DECODE_GEMV.get()
             and _is_cuda
             and self.tp_size == 4
             and self.ep_size == 1
@@ -389,9 +388,9 @@ class BeamMoE(nn.Module):
             and tuple(self.experts.w13_weight.shape) == (256, 1280, 5120)
             and torch.cuda.get_device_capability() == (10, 3)
         )
-        if decode_gemv_requested and not self.use_decode_gemv:
+        if envs.SGLANG_OPT_BEAM_DECODE_GEMV.get() and not self.use_decode_gemv:
             print_warning_once(
-                "beam_decode_gemv is unused: it needs BF16 experts "
+                "SGLANG_OPT_BEAM_DECODE_GEMV is unused: it needs BF16 experts "
                 "with MoE TP4/EP1 on SM103."
             )
         # Some expert methods consume routing weights with scale already applied.

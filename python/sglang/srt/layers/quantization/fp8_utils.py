@@ -1521,7 +1521,7 @@ def _dispatch_auto_backend(act_scale_ue8m0: bool = False) -> Callable:
         #   act_scale_ue8m0 is bound through deepgemm_w8a8_block_fp8_linear_with_fallback
         #     (this callable has no such parameter and quantizes the activation
         #     itself with fp32 scales), so returning the hybrid would drop it.
-        #   fp8_block_gemv routes M=1 to hopper_fp8_block_gemv inside
+        #   SGLANG_ENABLE_FP8_BLOCK_GEMV routes M=1 to hopper_fp8_block_gemv inside
         #     deepgemm_w8a8_block_fp8_linear_with_fallback; taking the hybrid here
         #     would silently skip that opt-in.
         #   batch-invariant / deterministic inference promises that a request's
@@ -1791,7 +1791,7 @@ def cutlass_w8a8_block_fp8_linear_with_fallback(
     shape_supported = weight.shape[0] % 128 == 0 and weight.shape[1] % 128 == 0
 
     if input_scale is not None:
-        # Pre-quantized activation (moe_quant_once): ``input`` is
+        # Pre-quantized activation (SGLANG_OPT_MOE_QUANT_ONCE): ``input`` is
         # the fp8 per-token-group-128 q (rows possibly padded to a multiple
         # of 4), ``input_scale`` the matching column-major scales
         # (stride(0) == 1). Output keeps the (padded) row count; the caller
@@ -1849,7 +1849,7 @@ def _ue8m0_deepgemm_skips_block32(
 
 
 def _fp8_block_gemv_enabled() -> bool:
-    return envs.kernel_enabled("fp8_block_gemv") and get_platform().is_sm90
+    return envs.SGLANG_ENABLE_FP8_BLOCK_GEMV.get() and get_platform().is_sm90
 
 
 def _use_fp8_block_gemv(
@@ -1883,7 +1883,7 @@ def can_use_fused_kda_output_quant(
     k: int,
     input_dtype: torch.dtype,
 ) -> bool:
-    if not envs.kernel_enabled("fused_kda_output_quant") or not 1 <= m <= 8:
+    if not envs.SGLANG_ENABLE_FUSED_KDA_OUTPUT_QUANT.get() or not 1 <= m <= 8:
         return False
     # Import lazily: fp8.py imports this module while defining Fp8LinearMethod.
     from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod

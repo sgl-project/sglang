@@ -951,7 +951,7 @@ class KimiK3MoE(nn.Module):
                 self.gate,
                 self.routed_expert_down_proj,
             ]
-        elif envs.kernel_enabled("k3_fused_front"):
+        elif envs.SGLANG_K3_FUSED_FRONT.get():
             # Merge the router gate into the latent down-proj so one GEMM reads
             # hidden_states once: the 896-row gate alone is too few to use the
             # machine well; folded into the 3584-row down-proj it is near-free.
@@ -1115,6 +1115,7 @@ class KimiK3MoE(nn.Module):
         import deep_gemm
 
         from sglang.kernels.ops.moe.dsv4 import mega_moe_pre_dispatch
+        from sglang.srt.environ import envs
         from sglang.srt.layers.moe.mega_moe import (
             _configure_mega_moe_deep_gemm_num_sms,
             _mega_moe_global_tokens_hint,
@@ -1269,7 +1270,7 @@ class KimiK3MoE(nn.Module):
         one GEMM). Requires the two-module merge from _merge_front_weights and the
         same routing contract the single-kernel router needs."""
         return (
-            envs.kernel_enabled("k3_fused_front")
+            envs.SGLANG_K3_FUSED_FRONT.get()
             and self._front_w is not None
             and self._front_is_ep_pair
             and self.use_latent_moe
@@ -2581,7 +2582,7 @@ class KimiK3DeltaAttention(nn.Module):
         plain unquantized 2-D tensors of one dtype and width -- the checkpoint
         keeps attention in bf16, but a quantized variant would carry scales
         that a raw row-cat would silently drop."""
-        if not (_is_hip and envs.kernel_enabled("rocm_k3_fuse_kda_inproj")):
+        if not (_is_hip and envs.SGLANG_ROCM_K3_FUSE_KDA_INPROJ.get()):
             return False
         if not self.use_full_rank_gate:
             return False
@@ -2796,7 +2797,7 @@ class KimiK3DeltaAttention(nn.Module):
                 ):
                     # ROCm only. One GEMM for the whole in-proj: the [f_a|b]
                     # tail rides the wide projection's bandwidth (~30% of the
-                    # in-proj at decode on gfx950, rocm_k3_fuse_kda_inproj).
+                    # in-proj at decode on gfx950, SGLANG_ROCM_K3_FUSE_KDA_INPROJ).
                     fused_states = self.fused_qkvg_proj.quant_method.apply(
                         self._qkvgbfa_layer, hidden_states, None
                     )

@@ -235,8 +235,9 @@ class GatedResidual(nn.Module):
                 and config.hc_per_branch_norm
                 and config.params_dtype == torch.bfloat16
             )
-            self._sm120_boundary_ok = self._sm120_mix_ok and envs.kernel_enabled(
-                "sm120_hc_boundary_fusion"
+            self._sm120_boundary_ok = (
+                self._sm120_mix_ok
+                and not envs.SGLANG_DISABLE_SM120_HC_BOUNDARY_FUSION.get()
             )
             self._mix_up_weight_padded = None
             # Resolved on the first mix(), once the weights are final.
@@ -247,7 +248,7 @@ class GatedResidual(nn.Module):
         # which hands its combine the inject logits as gate partials.
         self._fused_hc_ok = (
             use_mix
-            and envs.kernel_enabled("rocm_opt_qwen4_fused_hc")
+            and envs.SGLANG_ROCM_OPT_QWEN4_FUSED_HC.get()
             and self.hc_count == 4
             and self.config.hc_per_branch_norm
             and _use_aiter

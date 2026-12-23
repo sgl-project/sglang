@@ -815,7 +815,7 @@ class Qwen3VLMoeVisionModel(nn.Module):
         faster for a handful of images. Both give the same result.
         """
         return (
-            envs.kernel_enabled("vit_enable_vectorized_pos_embed")
+            envs.SGLANG_VIT_ENABLE_VECTORIZED_POS_EMBED.get()
             and num_images >= _VECTORIZED_VL_POS_EMBED_MIN_IMAGES
         )
 

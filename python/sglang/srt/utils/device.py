@@ -118,7 +118,6 @@ __all__ = [
     "is_gfx942_supported",
     "is_gfx115_supported",
     "use_gfx115_kernels",
-    "use_muse_gfx95_kernels",
     "is_gfx1250_supported",
     "get_hip_version",
     "get_nvidia_driver_version",
@@ -1508,9 +1507,11 @@ def is_gfx115_supported():
 
 @lru_cache(maxsize=1)
 def use_gfx115_kernels() -> bool:
-    """gfx115x and the gfx115x kernels not turned off (``SGLANG_KERNEL_OVERRIDES=gfx115_kernels=0``);
+    """gfx115x and the gfx115x kernels not turned off (``SGLANG_DISABLE_GFX115_KERNELS``);
     read once."""
-    return is_gfx115_supported() and envs.kernel_enabled("gfx115_kernels")
+    from sglang.srt.environ import envs
+
+    return is_gfx115_supported() and not envs.SGLANG_DISABLE_GFX115_KERNELS.get()
 
 
 @lru_cache(maxsize=1)
@@ -1522,23 +1523,6 @@ def is_gfx1250_supported():
         gcn_arch = torch.cuda.get_device_properties(0).gcnArchName
         return any(gfx in gcn_arch for gfx in ["gfx1250"])
     else:
-        return False
-
-
-def use_muse_gfx95_kernels() -> bool:
-    """Select the Muse paths shared by gfx95 and gfx1250."""
-    if is_gfx95_supported():
-        return True
-    if not is_hip():
-        return False
-    # The DFlash and row-major GEMM paths historically require a literal
-    # "1". AITER attention accepts "true" as well and checks that separately.
-    if os.environ.get("SGLANG_ROCM_MUSE_GFX1250_TRY_GFX95", "1") != "1":
-        return False
-    try:
-        return is_gfx1250_supported()
-    except Exception:
-        # These modules may be imported before a HIP device is available.
         return False
 
 

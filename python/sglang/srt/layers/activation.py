@@ -139,7 +139,7 @@ class SiluAndMul(BaseFusedOp):
             and get_exec().deterministic.rl_on_policy_target is not None
         ):
             self._forward_method = self.forward_native
-        elif _use_aiter and envs.kernel_enabled("aiter_silu_mul"):
+        elif _use_aiter and envs.SGLANG_OPT_USE_AITER_SILU_MUL.get():
             self._forward_method = self.forward_aiter
 
     def forward_native(self, x: torch.Tensor) -> torch.Tensor:
@@ -287,7 +287,7 @@ class GeluAndMul(BaseFusedOp):
         return self._forward_impl(x)
 
     def forward_npu(self, x: torch.Tensor) -> torch.Tensor:
-        if envs.kernel_enabled("npu_native_gelu_tanh"):
+        if envs.SGLANG_NPU_FORWARD_NATIVE_GELUTANH.get():
             return self.forward_native(x)
         y_npu, gelu_npu = npu_activation_ops.geglu(
             x,

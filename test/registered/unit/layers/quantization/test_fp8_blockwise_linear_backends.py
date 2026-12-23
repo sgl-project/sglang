@@ -633,7 +633,11 @@ class TestSm90Block32Linear(_LinearBackendCheck):
             mock.patch.object(
                 fp8_utils, "FP8_GEMM_RUNNER_BACKEND", Fp8GemmRunnerBackend.DEEP_GEMM
             ),
-            fp8_utils.envs.override_kernel("hopper_block_fp8_bf16", True),
+            mock.patch.object(
+                fp8_utils.envs.SGLANG_OPT_HOPPER_BLOCK_FP8_BF16,
+                "get",
+                return_value=True,
+            ),
             mock.patch.object(
                 fp8_utils,
                 "w8a8_block_fp8_matmul_deepgemm",
