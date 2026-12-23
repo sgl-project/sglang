@@ -70,6 +70,11 @@ Pass one of these names to `--tool-call-parser`, or pass `auto` to detect the pa
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>XML `invoke` elements inside `<dots_function_call>`. A JSON object with `name` and `arguments` is accepted as a fallback.</td>
     </tr>
     <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`ergo`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Amazon Ergo (e.g. `Amazon-FMR/Ergo`)</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Selected automatically for Ergo; leave `--tool-call-parser` unset. Tool calls are parsed from token IDs, not from text.</td>
+    </tr>
+    <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`ernie55`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>ERNIE-5.5-Flash (`baidu/ERNIE-5.5-Flash-Preview`)</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Tool calls are emitted as `<ernie:tool_call><invoke name="..."><parameter name="...">...</parameter></invoke></ernie:tool_call>`.</td>
@@ -235,6 +240,11 @@ Pass one of these names to `--tool-call-parser`, or pass `auto` to detect the pa
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}></td>
     </tr>
     <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`qwen4`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Qwen4 (e.g. `Qwen/Qwen4-35B-A3B`)</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>XML tool calls (`<tool_call>`, `<function=...>`, `<parameter=...>`), with each tag on its own line.</td>
+    </tr>
+    <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`response_template`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Checkpoints whose tokenizer configuration defines a `response_template`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>The tool-call grammar comes from the checkpoint. `--tool-call-parser auto` selects this parser when the template has a `tool_calls` field.</td>
@@ -268,6 +278,11 @@ Pass one of these names to `--tool-call-parser`, or pass `auto` to detect the pa
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`xing4_0`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Xing4_0</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Tool calls are emitted inside blocks as either JSON (`{"name": ..., "arguments": {...}}`) or a tag-based form (`<param_key>...</param_key><param_value>...</param_value>`).</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`zyphra_xml`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Zaya1.5 (e.g. `Zyphra/ZAYA1.5-8B-Diffusion`)</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>XML tool calls: `<function=...>` and `<parameter=...>` inside `<zyphra_tool_call>`.</td>
     </tr>
   </tbody>
 </table>
