@@ -151,10 +151,14 @@ def _req_radix_key(
     req: Req,
     token_ids: array[int],
     max_prefix_len: Optional[int] = None,
+    *,
+    shared_only: bool = False,
 ) -> RadixKey:
     # A reused prefix may carry stale or unwritten SWA (the unified_kv ring, decoder
     # bounded replay); cap the match so the window is re-prefilled.
-    reprefill_tail = tree_cache.window_reprefill_tail_tokens(req)
+    reprefill_tail = tree_cache.window_reprefill_tail_tokens(
+        None if shared_only else req
+    )
     key_limit = max(0, len(token_ids) - reprefill_tail) if reprefill_tail else None
     if max_prefix_len is not None:
         key_limit = (
@@ -181,17 +185,17 @@ def storage_prefetch_end(
 ) -> int:
     """Raw-token end of the L3 prefetch span for ``req`` (before page alignment).
 
-    The span must stop where the match key stops. :func:`_req_radix_key` caps
-    the key at ``len - swa_reprefill_tail_tokens()``: a prefetch commits its
-    only SWA host window to the span's last page, so a span reaching past that
-    cap puts the window beyond the boundary the matcher may consume. The
-    boundary node then carries no SWA host value and admission drops the whole
-    transfer, after the L3 read has already been paid for.
+    Even when a private match can use a longer key, stop at the shared
+    replay limit so the last prefetched page carries the SWA window
+    that admission can consume.
 
     ``prefetch_from_storage`` still floors the result to ``page_size``.
     """
     token_ids = req.full_untruncated_fill_ids
-    return len(_req_radix_key(tree_cache, req, token_ids, max_prefix_len))
+    # Storage can only restore shared tree rows, even on a private miss.
+    return len(
+        _req_radix_key(tree_cache, req, token_ids, max_prefix_len, shared_only=True)
+    )
 
 
 def prefill_load_tokens(
@@ -211,7 +215,9 @@ def prefill_load_tokens(
 
 def touch_waiting_prefix(req: Req, tree_cache: BasePrefixCache) -> None:
     tree_cache.touch_prefix(
-        _req_radix_key(tree_cache, req, req.origin_input_ids + req.output_ids)
+        _req_radix_key(
+            tree_cache, req, req.origin_input_ids + req.output_ids, shared_only=True
+        )
     )
 
 
