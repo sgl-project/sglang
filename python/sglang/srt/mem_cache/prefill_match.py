@@ -82,17 +82,25 @@ class PendingStateInit(msgspec.Struct, frozen=True, kw_only=True):
     clear_indices: torch.Tensor | None = None
 
 
+def reused_cow_rows(reqs: list[Req]) -> tuple[int, ...]:
+    """Only a row held before allocation can carry replay deltas across a copy."""
+    return tuple(
+        req.kv.req_pool_idx
+        for req in reqs
+        if req.kv.holds_kv and req.kv.mamba_cow_src_index is not None
+    )
+
+
 def take_pending_state_init(
-    reqs: list[Req], *, previous: PendingStateInit
+    reqs: list[Req], *, previous: PendingStateInit, cow_rows: tuple[int, ...] = ()
 ) -> PendingStateInit:
     """Keep prior work for a stateless batch. Bound rows replace it, even with no ops."""
     if not any(req.kv.holds_mamba for req in reqs):
         return previous
-    cow_sources, cow_destinations, cow_rows, clear_indices = [], [], [], []
+    cow_sources, cow_destinations, clear_indices = [], [], []
     for req in reqs:
         kv = req.kv
         if kv.mamba_cow_src_index is not None:
-            cow_rows.append(kv.req_pool_idx)
             cow_sources.append(kv.mamba_cow_src_index)
             cow_destinations.append(kv.mamba_pool_idx.unsqueeze(0))
             kv.mamba_cow_src_index = None
@@ -101,7 +109,7 @@ def take_pending_state_init(
             clear_indices.append(kv.mamba_pool_idx.unsqueeze(0))
             kv.mamba_needs_clear = False
     return PendingStateInit(
-        cow_rows=tuple(cow_rows),
+        cow_rows=cow_rows,
         cow_sources=torch.cat(cow_sources) if cow_sources else None,
         cow_destinations=torch.cat(cow_destinations) if cow_destinations else None,
         clear_indices=torch.cat(clear_indices) if clear_indices else None,

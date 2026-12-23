@@ -177,6 +177,7 @@ class TestRowStateResetOnReuse(CustomTestCase):
         from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
         from sglang.srt.mem_cache.prefill_match import (
             PendingStateInit,
+            reused_cow_rows,
             take_pending_state_init,
         )
 
@@ -191,7 +192,13 @@ class TestRowStateResetOnReuse(CustomTestCase):
         _fill(tensors, unit, 3)
         _fill(tensors, untouched, 7)
         req.kv.mamba_cow_src_index = other.kv.mamba_pool_idx.reshape(1)
-        pending = take_pending_state_init([other, req], previous=PendingStateInit())
+        fresh = _request("fresh")
+        fresh.kv.mamba_cow_src_index = req.kv.mamba_cow_src_index
+        retained = reused_cow_rows([fresh, other, req])
+        self.assertEqual(retained, (row,))
+        pending = take_pending_state_init(
+            [other, req], previous=PendingStateInit(), cow_rows=retained
+        )
         runner = SimpleNamespace(
             req_to_token_pool=storage.requests,
             token_to_kv_pool_allocator=allocator,
