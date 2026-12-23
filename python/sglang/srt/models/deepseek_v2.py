@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import logging
 from contextlib import contextmanager, nullcontext
-from functools import cached_property, partial
+from functools import cached_property
 from typing import (
     Any,
     Callable,
@@ -499,6 +499,7 @@ class DeepseekV2MLP(nn.Module):
 
             operand = try_swiglu_mxfp8(gate_up, self.swiglu_limit)
             if operand is not None:
+                del gate_up
                 output, _ = self.down_proj(operand)
                 return output
 
@@ -1886,7 +1887,7 @@ class DeepseekV2MoE(nn.Module):
         input_ids_global: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         shared_output = None
-        npu_shared_overlap = False
+        npu_shared_tiled = False
         sbo_enabled_flag = self._fuse_shared_experts_inside_sbo and not self.is_nextn
         sbo_overlap_dispatch_flag = (
             sbo_enabled_flag and SboFlags.enable_dispatch_shared_one_stream_overlap()
@@ -1899,21 +1900,24 @@ class DeepseekV2MoE(nn.Module):
             separate_shared = (
                 not sbo_enabled_flag and self.num_fused_shared_experts == 0
             )
-            if separate_shared and self._can_overlap_npu_mega_moe_shared_expert():
-                from sglang.srt.hardware_backend.npu.cmo import (
-                    shared_expert_on_independent_stream,
+            npu_shared_tiled = (
+                separate_shared and self._can_tile_npu_mega_moe_shared_expert()
+            )
+            if npu_shared_tiled:
+                from sglang.srt.hardware_backend.npu.moe.shared_expert import (
+                    tiled_shared_expert,
                 )
 
-                # Both branches read hidden_states. Fork before the router GEMM.
-                shared_output = shared_expert_on_independent_stream(
+                # Keep large shared-expert intermediates on the current stream
+                # and finish them before router/routed-expert allocations.
+                shared_output = tiled_shared_expert(
+                    self.shared_experts,
                     hidden_states,
-                    partial(self.shared_experts, fuse_npu_swiglu_quant=True),
-                    events=self._npu_shared_events,
+                    envs.SGLANG_NPU_A5_SHARED_EXPERT_TILE_ROWS.get(),
                 )
-                npu_shared_overlap = True
 
             router_logits = self.gate(hidden_states, forward_batch=forward_batch)
-            if separate_shared and not npu_shared_overlap:
+            if separate_shared and not npu_shared_tiled:
                 if self.alt_stream is not None:
                     self.alt_stream.wait_stream(torch.cuda.current_stream())
                     with torch.cuda.stream(self.alt_stream):
@@ -2100,10 +2104,9 @@ class DeepseekV2MoE(nn.Module):
             topk_output=topk_output,
         )
 
-        if npu_shared_overlap:
-            torch.npu.current_stream().wait_event(self._npu_shared_events[1])
-        elif (
-            hidden_states.shape[0] > 0
+        if (
+            not npu_shared_tiled
+            and hidden_states.shape[0] > 0
             and not sbo_enabled_flag
             and self.num_fused_shared_experts == 0
             and self.alt_stream is not None
@@ -2118,10 +2121,11 @@ class DeepseekV2MoE(nn.Module):
             fused_in_topk=self.routed_scaling_factor_fused_in_topk,
         )
 
-    def _can_overlap_npu_mega_moe_shared_expert(self) -> bool:
+    def _can_tile_npu_mega_moe_shared_expert(self) -> bool:
         if not (
             _is_npu
             and envs.SGLANG_NPU_A5_MEGAMOE_SHARED_EXPERT_OPT.get()
+            and envs.SGLANG_NPU_A5_SHARED_EXPERT_TILE_ROWS.get() > 0
             and get_moe_a2a_backend().is_ascend_ops()
             and self._shared_expert_tp1
             and self.shared_experts is not None
@@ -2142,22 +2146,19 @@ class DeepseekV2MoE(nn.Module):
             return False
 
         # Resolve the final quantization layout after weight post-processing.
-        if not hasattr(self, "_npu_shared_events"):
+        if not hasattr(self, "_npu_shared_tiling_eligible"):
             from sglang.srt.hardware_backend.npu.moe.shared_expert import (
                 is_mxfp8_shared_expert,
             )
             from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 
             config = self.experts.dispatcher.moe_ascend_ops_config
-            eligible = (
+            self._npu_shared_tiling_eligible = (
                 config.prefill == config.decode == "fused_op"
                 and is_npu_arch35()
                 and is_mxfp8_shared_expert(self.shared_experts)
             )
-            self._npu_shared_events = (
-                (torch.npu.Event(), torch.npu.Event()) if eligible else None
-            )
-        return self._npu_shared_events is not None
+        return self._npu_shared_tiling_eligible
 
     def _forward_shared_experts(
         self,

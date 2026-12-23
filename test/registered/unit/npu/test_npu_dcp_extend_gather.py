@@ -90,6 +90,21 @@ class TestGatherBuffer(CustomTestCase):
         self.assertNotEqual(bigger.data_ptr(), buf.data_ptr())
 
 
+class TestPackedSendReuse(TestGatherBuffer):
+    def test_reuse_and_padding(self):
+        plan = g.plan_dcp_packed_read(13, 3, 4, 2)
+        source = torch.arange(60, dtype=torch.float32).view(10, 6)
+        for rank, rows in enumerate(plan.local_lens):
+            indices = torch.arange(rows - 1, -1, -1, dtype=torch.int64)
+            send = g.dcp_packed_send_into(source, indices, plan, rank, "send")
+            self.assertTrue(torch.equal(send[:rows, 0], source[indices]))
+            self.assertEqual(send[rows:].count_nonzero().item(), 0)
+            if rank == 0:
+                ptr = send.data_ptr()
+            else:
+                self.assertEqual(send.data_ptr(), ptr)
+
+
 class TestPlan(CustomTestCase):
     def test_piece_index(self):
         piece = g._dcp_extend_gather_piece(

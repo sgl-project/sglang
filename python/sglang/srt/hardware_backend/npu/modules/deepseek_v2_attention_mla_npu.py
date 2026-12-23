@@ -29,6 +29,7 @@ from sglang.srt.hardware_backend.npu.dcp_extend_gather import (
     dcp_extend_gather_buffer,
     dcp_extend_gathers_kv,
     dcp_issue_gather_chunks,
+    dcp_packed_send_into,
 )
 from sglang.srt.layers.attention.dsa.dsa_npu_indexer import scattered_to_tp_attn_full
 from sglang.srt.layers.attention.dsa.dsa_token_shard import (
@@ -674,7 +675,7 @@ def _pad_dcp_extend_send(shards: torch.Tensor, plan) -> torch.Tensor:
 
 
 class _DcpGatherPrefetcher:
-    """Gather packed prefixes on a side stream before attention."""
+    """Gather packed prefixes on a side stream into two layer-parity slots."""
 
     def __init__(self) -> None:
         self.stream = torch.npu.Stream(priority=0)
@@ -687,28 +688,51 @@ class _DcpGatherPrefetcher:
             blocking_wait = os.getenv("HCCL_BLOCKING_WAIT", "0")
         blocking_wait_enabled = blocking_wait.lower() in ("1", "true", "t", "yes", "y")
         tbo = is_tbo_enabled()
-        self.single_buffer = not tbo and envs.SGLANG_NPU_DCP_SINGLE_GATHER_BUFFER.get()
+        self.reuse_send = not tbo and (
+            envs.SGLANG_NPU_DCP_REUSE_GATHER_SEND.get()
+            or envs.SGLANG_NPU_DCP_SINGLE_GATHER_BUFFER.get()
+        )
         self.prefetch = not (blocking_wait_enabled or tbo)
 
     def _gather_prefix(self, m, metadata, plan, layer_id):
-        slot = 0 if self.single_buffer else layer_id % 2
+        slot = layer_id % 2
         pool = get_token_to_kv_pool()
         compute_stream = torch.npu.current_stream()
         # The previous reader of this slot and the prefix's pool writes must
         # finish before the side stream reuses the storage.
         self.stream.wait_stream(compute_stream)
         with torch.npu.stream(self.stream):
-            read_kwargs = (
-                {}
-                if layer_id == m.attn_mqa.layer_id
-                else {"layer_id_override": layer_id}
-            )
-            send_nope, send_rope = pool.get_mla_kv_buffer(
-                m.attn_mqa, metadata.dcp_local_prefix_kv_indices, **read_kwargs
-            )
             parallel = get_parallel()
-            send_nope = _pad_dcp_packed_send(send_nope, plan, parallel.dcp_rank)
-            send_rope = _pad_dcp_packed_send(send_rope, plan, parallel.dcp_rank)
+            if self.reuse_send and self._supports_direct_send(pool):
+                indices = metadata.packed_prefix_indices
+                if indices is None:
+                    indices = metadata.dcp_local_prefix_kv_indices.to(torch.int64)
+                    metadata.packed_prefix_indices = indices
+                send_nope = dcp_packed_send_into(
+                    pool.get_key_buffer(layer_id).view(-1, pool.kv_lora_rank),
+                    indices,
+                    plan,
+                    parallel.dcp_rank,
+                    "packed_send_latent",
+                )
+                send_rope = dcp_packed_send_into(
+                    pool.get_value_buffer(layer_id).view(-1, pool.qk_rope_head_dim),
+                    indices,
+                    plan,
+                    parallel.dcp_rank,
+                    "packed_send_rope",
+                )
+            else:
+                read_kwargs = (
+                    {}
+                    if layer_id == m.attn_mqa.layer_id
+                    else {"layer_id_override": layer_id}
+                )
+                send_nope, send_rope = pool.get_mla_kv_buffer(
+                    m.attn_mqa, metadata.dcp_local_prefix_kv_indices, **read_kwargs
+                )
+                send_nope = _pad_dcp_packed_send(send_nope, plan, parallel.dcp_rank)
+                send_rope = _pad_dcp_packed_send(send_rope, plan, parallel.dcp_rank)
             out_nope = dcp_extend_gather_buffer(
                 f"packed_latent_{slot}", send_nope, plan.rows
             )
@@ -720,6 +744,20 @@ class _DcpGatherPrefetcher:
             ready = self.stream.record_event()
         return layer_id, out_nope, out_rope, ready
 
+    @staticmethod
+    def _supports_direct_send(pool) -> bool:
+        from sglang.srt.hardware_backend.npu.memory_pool_npu import (
+            NPUMLATokenToKVPool,
+        )
+
+        # Do not bypass a custom read implementation (routed/quantized pools).
+        return (
+            isinstance(pool, NPUMLATokenToKVPool)
+            and type(pool).get_mla_kv_buffer is NPUMLATokenToKVPool.get_mla_kv_buffer
+            and getattr(pool, "layer_transfer_counter", None) is None
+            and not getattr(pool, "dsa_kv_cache_store_fp8", False)
+        )
+
     def prime(self, m, metadata, plan) -> None:
         if self.prefetch and not metadata.packed_started:
             metadata.packed_pending = self._gather_prefix(m, metadata, plan, m.layer_id)
@@ -729,8 +767,7 @@ class _DcpGatherPrefetcher:
         pending = metadata.packed_pending
         if pending is None or pending[0] != m.layer_id:
             pending = self._gather_prefix(m, metadata, plan, m.layer_id)
-        # With one slot, prime again before each layer's QKV work.
-        metadata.packed_started = not self.single_buffer
+        metadata.packed_started = True
         metadata.packed_pending = None
         _, out_nope, out_rope, ready = pending
         compute_stream = torch.npu.current_stream()
@@ -739,10 +776,12 @@ class _DcpGatherPrefetcher:
         # the buffer's cached reference while attention still holds its data.
         out_nope.record_stream(compute_stream)
         out_rope.record_stream(compute_stream)
-        _write_packed_extend_tail(out_nope, out_rope, k_nope, k_pe, plan)
+        # For the optimized path, the next prefix uses the other parity slot
+        # and can begin before this layer's tail copy.
+        if not self.reuse_send:
+            _write_packed_extend_tail(out_nope, out_rope, k_nope, k_pe, plan)
 
-        # A single slot must remain intact until this layer finishes attention.
-        if self.prefetch and not self.single_buffer:
+        if self.prefetch:
             pool = get_token_to_kv_pool()
             k_buffer = getattr(pool, "k_buffer", None)
             next_layer = m.layer_id + 1
@@ -756,6 +795,8 @@ class _DcpGatherPrefetcher:
                 metadata.packed_pending = self._gather_prefix(
                     m, metadata, plan, next_layer
                 )
+        if self.reuse_send:
+            _write_packed_extend_tail(out_nope, out_rope, k_nope, k_pe, plan)
         return out_nope, out_rope
 
 

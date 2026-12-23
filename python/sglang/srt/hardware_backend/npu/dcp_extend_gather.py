@@ -84,6 +84,8 @@ class NPUDecodeContextParallelMetadata(DecodeContextParallelMetadata):
     # The next packed prefix and the event that makes it readable.
     packed_pending: Optional[Tuple[int, torch.Tensor, torch.Tensor, torch.Event]] = None
     packed_started: bool = False
+    # Converted once per packed forward, consumed on the gather stream.
+    packed_prefix_indices: Optional[torch.Tensor] = None
     # Keep logical positions for index sharing and reuse their packed mapping.
     packed_topk: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
     # Cached rank-major kv lens for the packed read; see dcp_packed_kv_lens.
@@ -174,6 +176,29 @@ def dcp_extend_gather_buffer(name: str, ref: torch.Tensor, rows: int) -> torch.T
             buf.numel() * buf.element_size() / (1 << 30),
         )
     return buf[:rows]
+
+
+def dcp_packed_send_into(
+    source: torch.Tensor,
+    indices: torch.Tensor,
+    plan: DcpPackedReadPlan,
+    rank: int,
+    name: str,
+) -> torch.Tensor:
+    """Read directly into reusable, padded rank-local send storage.
+
+    The caller owns one ordered gather stream and must wait for all collective
+    work on that stream before reusing this buffer. Only the padding is zeroed.
+    """
+    local_rows = plan.local_lens[rank]
+    if indices.numel() != local_rows:
+        raise ValueError("DCP packed prefix indices do not match the read plan")
+    send = dcp_extend_gather_buffer(name, source, plan.send_rows)
+    if local_rows:
+        torch.index_select(source, 0, indices, out=send[:local_rows])
+    if local_rows < plan.send_rows:
+        send[local_rows:].zero_()
+    return send.unsqueeze(1)
 
 
 _piece_rows = envs.SGLANG_NPU_DCP_EXTEND_GATHER_PIECE_ROWS.get()

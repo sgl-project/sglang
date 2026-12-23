@@ -80,3 +80,26 @@ def try_swiglu_mxfp8(gate_up: torch.Tensor, limit: Optional[float]):
         round_mode="rint",
         scale_alg=0,
     )
+
+
+def tiled_shared_expert(mlp, hidden_states: torch.Tensor, tile_rows: int):
+    """Bound shared-expert activation storage without a second execution stream.
+
+    The shared MLP is replicated and row-local. The output must survive routed
+    MoE (which may mutate its input), but intermediate tensors need not.
+    """
+    if tile_rows <= 0:
+        raise ValueError("shared expert tile_rows must be positive")
+    rows = hidden_states.shape[0]
+    if rows <= tile_rows:
+        return mlp(hidden_states, fuse_npu_swiglu_quant=True)
+
+    output = None
+    for start in range(0, rows, tile_rows):
+        end = min(start + tile_rows, rows)
+        tile = mlp(hidden_states[start:end], fuse_npu_swiglu_quant=True)
+        if output is None:
+            output = tile.new_empty((rows, *tile.shape[1:]))
+        output[start:end].copy_(tile)
+        del tile
+    return output
