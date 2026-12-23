@@ -19,7 +19,8 @@ from sglang.srt.mem_cache.common import (
     drop_inflight_sampled_tail,
     trims_inflight_sampled_tail,
 )
-from sglang.srt.mem_cache.kv.advance import TrackingAdvance, tracking_up_to
+from sglang.srt.mem_cache.kv.advance import tracking_at_park, tracking_up_to
+from sglang.srt.mem_cache.kv.state_storage import ResumePoint
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.runtime_context import get_spec
@@ -41,22 +42,10 @@ class _VirtualNode:
     pass
 
 
-class ResumePoint(msgspec.Struct, frozen=True, kw_only=True):
-    """A private match before applying its page rewind or staging a copy."""
+class ParkedPrefix(msgspec.Struct, frozen=True, eq=False):
+    """Identity of one park. Trimming KV cannot rewind the working state."""
 
-    matched_len: int
-    checkpoint_depth: int | None
-    rewind_to: int | None
-
-    @property
-    def prefix_len(self) -> int:
-        return self.matched_len if self.rewind_to is None else self.rewind_to
-
-
-class ParkedPrefix:
-    """Identity of one successful return of a row, even at a repeated depth."""
-
-    __slots__ = ()
+    working_depth: int | None = None
 
 
 @dataclass
@@ -147,6 +136,7 @@ class SessionMatch(msgspec.Struct, kw_only=True):
         old = self.slot.kv
         self.session._free_kv_aligned(old, self.cut.prefix_len, old.kv_allocated_len)
         self.slot.kv = self.trial
+        self.session._cut_tracking(self.req, self.cut.prefix_len)
         self.slot.parked = None
         self.req.session_cut = None
 
@@ -228,27 +218,40 @@ class StreamingSession:
                 or params.req.kv is not slot.kv
             ):
                 return None
-        point = self.resume_point(slot.kv, params.req, len(params.key))
+            # A direct decode rematch refers to its own transfer, never to
+            # an earlier parked checkpoint. Its destination stays live.
+            if len(params.key) < slot.kv.kv_committed_len:
+                return None
+            return MatchResult(
+                device_prefix_len=slot.kv.kv_committed_len,
+                last_device_node=slot.virtual_node,
+                last_host_node=slot.virtual_node,
+                best_match_node=slot.virtual_node,
+                cache_protected_len=slot.kv.cache_protected_len,
+            )
+        point = self.resume_point(slot, params.req, len(params.key))
         if point is None:
             if not params.is_probe:
                 self.release_session(params.req.session.session_id)
             return None
-        if point.prefix_len < slot.kv.cache_protected_len:
+        if point.depth < slot.kv.cache_protected_len:
             raise RuntimeError("Streaming prefix would release a protected page")
         req = params.req
         if params.is_probe or params.match_scope is not None:
             # Preemption can follow ranking or a rejected admission without
             # another probe. Neither observation grants ownership of the row.
-            req.session_cut = SessionCut(slot.parked, point.prefix_len)
+            req.session_cut = SessionCut(slot.parked, point.depth)
         if not params.is_probe:
             if params.match_scope is None:
                 # Direct decode preallocation precedes the row's take(). It
                 # can retry with this same row until a transfer binds it.
                 req.kv = slot.kv
-                self._free_tail(slot.kv, point.prefix_len)
+                slot.parked = None
+                self._cut_tracking(req, point.depth)
+                self._free_tail(slot.kv, point.depth)
             else:
                 trial = slot.kv.for_admission()
-                trial.truncate(point.prefix_len)
+                trial.truncate(point.depth)
                 params.match_scope.session_match = SessionMatch(
                     session=self,
                     slot=slot,
@@ -262,60 +265,104 @@ class StreamingSession:
             req.shares_history = (
                 req.shares_history and tree_namespace(req) == slot.tree_namespace
             )
-            if point.checkpoint_depth is not None and params.cow_mamba:
-                # Only the index is staged. Admission prices the source and
-                # the forward stream copies its contents once the row binds.
-                position = self.cache.req_to_token_pool.get_mamba_ping_pong_keep_idx(
-                    req
-                )
+            if point.position is not None and params.cow_mamba:
+                # Copy on the forward stream after admission.
                 req.kv.mamba_cow_src_index = (
-                    req.kv.mamba_ping_pong_track_buffer[position].unsqueeze(0).clone()
+                    req.kv.mamba_ping_pong_track_buffer[point.position]
+                    .unsqueeze(0)
+                    .clone()
                 )
         return MatchResult(
-            device_prefix_len=point.prefix_len,
+            device_prefix_len=point.depth,
             last_device_node=slot.virtual_node,
             last_host_node=slot.virtual_node,
             best_match_node=slot.virtual_node,
             cache_protected_len=slot.kv.cache_protected_len,
         )
 
-    def resume_point(self, kv: ReqKvInfo, req: Req, key_len: int) -> ResumePoint | None:
-        """Select the prefix and any checkpoint without changing the row."""
-        # A turn can end inside a block even when the next key is aligned.
-        # Check logical history before the NPU page rewind. A partial
-        # bidirectional block, unlike a partial page, is not a valid hit.
-        hit = min(kv.kv_committed_len, key_len)
-        block = req.prefix_match_alignment
-        page = self.cache.page_size if is_npu() else 1
-        alignment = math.lcm(block, page)
-        prefix_len = hit // alignment * alignment
-        if alignment > 1 and (prefix_len == 0 or prefix_len < kv.cache_protected_len):
-            return None
-        history_len = prefix_len if block > 1 else hit
+    def validate_eviction_resume(self, req: Req) -> None:
+        """Reject an impossible continuation at input validation, before scheduling."""
+        slot = self.find_parked_slot(req)
+        if slot is None:
+            if req.session.eviction_state.physical_tokens:
+                raise ValueError(
+                    f"Attention eviction lost its retained state at depth "
+                    f"{req.eviction_request.previous_committed_len}. Close this session."
+                )
+            return
+        self.resume_point(slot, req, len(req.origin_input_ids) - 1)
 
-        if req.eviction_request is not None and history_len != kv.kv_committed_len:
-            raise RuntimeError(
-                "Attention eviction cannot rewind consumed recurrent history."
+    def _alignment(self, req: Req) -> int:
+        page = self.cache.page_size if is_npu() else 1
+        return math.lcm(req.prefix_match_alignment, page)
+
+    def resume_point(
+        self, slot: SessionSlot, req: Req, key_limit: int
+    ) -> Optional[ResumePoint]:
+        """Choose the deepest readable prefix without changing the parked row."""
+        kv = slot.kv
+        end = min(kv.kv_committed_len, kv.kv_allocated_len, key_limit)
+        alignment = self._alignment(req)
+        if req.eviction_request is not None:
+            # Eviction carries the state of the consumed history across a
+            # shorter KV tail, including a deliberately empty tail.
+            expected = req.eviction_request.previous_committed_len
+            if end != kv.kv_committed_len or end != expected or end % alignment:
+                raise ValueError(
+                    f"Attention eviction cannot rewind its KV prefix at depth {expected}."
+                )
+            if (
+                not kv.holds_mamba
+                or kv.mamba_needs_clear
+                or kv.mamba_cow_src_index is not None
+                or kv.restore_done_event is not None
+            ):
+                raise ValueError(
+                    f"Attention eviction lost its recurrent state at depth {expected}."
+                )
+            if not self.cache.session_windows_cover(kv, slot.lock, end):
+                raise ValueError(
+                    f"Attention eviction lost window coverage at depth {expected}."
+                )
+            return ResumePoint(end)
+
+        return self._readable_prefix(slot, end, alignment, slot.parked.working_depth)
+
+    def _readable_prefix(
+        self, slot: SessionSlot, end: int, alignment: int, working_depth: int | None
+    ) -> Optional[ResumePoint]:
+        kv = slot.kv
+        page = self.cache.page_size
+        if kv.restore_done_event is not None or (
+            kv.cache_protected_len and slot.lock is None
+        ):
+            return None
+
+        def covered(depth: int) -> bool:
+            # Below an eviction cursor the partial page would be freed twice.
+            return (
+                max(1, kv.cache_protected_len) <= depth <= end
+                and depth % alignment == 0
+                and (depth >= kv.max_evicted_seqlen or depth % page == 0)
+                and self.cache.session_windows_cover(kv, slot.lock, depth)
             )
 
-        resumes_from_checkpoint = (
-            req.eviction_request is None and self._resumes_from_checkpoint(kv)
-        )
-        if resumes_from_checkpoint and kv.mamba_last_track_seqlen != history_len:
-            return None
+        if not kv.holds_mamba:
+            if self.cache.supports_mamba():
+                return None
+            depth = end // alignment * alignment
+            if depth < kv.max_evicted_seqlen:
+                alignment = math.lcm(alignment, page)
+                depth = end // alignment * alignment
+            return ResumePoint(depth) if covered(depth) else None
 
-        # A rewind below the SWA eviction cursor must land on a page boundary.
-        # A mid-page cut would free a page twice across the two segments.
-        rewind_to = None
-        if self.cache.page_size > 1 and (
-            page > 1 or kv.max_evicted_seqlen > prefix_len
-        ):
-            rewind_to = (prefix_len // self.cache.page_size) * self.cache.page_size
-
-        return ResumePoint(
-            matched_len=prefix_len,
-            checkpoint_depth=history_len if resumes_from_checkpoint else None,
-            rewind_to=rewind_to,
+        state = self.cache.token_to_kv_pool_allocator.state
+        sources = state.resume_points(self.cache.req_to_token_pool, kv, working_depth)
+        # max keeps the first equal key, so a working state beats a copy.
+        return max(
+            (s for s in sources if covered(s.depth)),
+            key=lambda s: s.depth,
+            default=None,
         )
 
     def try_cache_finished_req(self, req: Req) -> bool:
@@ -359,9 +406,20 @@ class StreamingSession:
         if trims_inflight_sampled_tail(self.cache):
             # As release_kv_cache: the next turn prefills the stop token.
             kv_end = drop_inflight_sampled_tail(req, req.kv.kv_committed_len)
+        # Ordinary decode commits its working depth at launch, including
+        # overlap. A verify may consume drafts beyond the visible stop.
+        working_depth = (
+            req.kv.kv_committed_len
+            if req.kv.holds_mamba
+            and req.eviction_request is None
+            and get_spec().speculative_algorithm is None
+            and (
+                req.decode_batch_idx == 0
+                or self.cache.token_to_kv_pool_allocator.state.can_resume_after_decode
+            )
+            else None
+        )
         self._trim_overshoot(req, finished_len, kv_end=kv_end)
-        if req.eviction_request is None and self._resumes_from_checkpoint(req.kv):
-            self._end_at_checkpoint(req)
 
         slot.publishes_prompt = False
         # Use the finished length, not the req clock (it lags an in-flight verify
@@ -383,12 +441,27 @@ class StreamingSession:
             if did_evict:
                 self._trim_evicted_media(req, retained_len)
 
+        # A later key may shorten this prefix, but it cannot make a state
+        # beyond the last readable point usable. Return those pages now.
+        if req.eviction_request is None and slot.kv.holds_mamba:
+            point = self._readable_prefix(
+                slot, slot.kv.kv_committed_len, self._alignment(req), working_depth
+            )
+            if point is None:
+                req.detach_kv()
+                req.swa_branching_seqlen = None
+                self.release_session(req.session.session_id)
+                return True
+            self._free_tail(slot.kv, point.depth)
+
+        tracking = tracking_at_park(self.cache.req_to_token_pool, slot.kv)
+        if tracking is not None:
+            self._storage().advance(req, tracking=tracking)
         req.detach_kv()
         req.swa_branching_seqlen = None
-        # The slot keeps its row until the next turn, with nothing running.
         self._storage().park_row(slot)
         if slot.kv.holds_kv:
-            slot.parked = ParkedPrefix()
+            slot.parked = ParkedPrefix(working_depth)
 
         return True
 
@@ -531,29 +604,12 @@ class StreamingSession:
         slot.lock, req.lock = req.lock, None
         req.last_node = slot.virtual_node
 
-    def _resumes_from_checkpoint(self, kv: ReqKvInfo) -> bool:
-        """Whether a turn starts from the record's latest state checkpoint
-        instead of its working state. A speculative verify writes the working
-        state at the depth it accepted, which is not where the turn ends: the
-        bonus token is not in it, and a draft accepted past the stop, or by
-        the step in flight at the finish, is."""
-        return kv.holds_mamba and get_spec().speculative_algorithm is not None
-
-    def _end_at_checkpoint(self, req: Req) -> None:
-        """The record ends at its latest state checkpoint within the turn; the
-        next turn recomputes the tokens after it. With no such checkpoint the
-        record keeps its end and names none."""
-        tracking = tracking_up_to(
-            self.cache.req_to_token_pool, req.kv, req.kv.kv_allocated_len
-        )
-        if self.cache.token_to_kv_pool_allocator.state.ckpt_pool is not None:
-            # The staged copy reads its source from the quantized checkpoint
-            # pool, which holds no tracking slot.
-            tracking = TrackingAdvance(boundary=None, forget_previous=True)
-        self._storage().advance(req, tracking=tracking)
-        checkpoint_len = req.kv.mamba_last_track_seqlen
-        if checkpoint_len is not None:
-            self._free_tail(req.kv, checkpoint_len)
+    def _cut_tracking(self, req: Req, depth: int) -> None:
+        if req.kv.mamba_ping_pong_track_buffer is not None:
+            self._storage().advance(
+                req,
+                tracking=tracking_up_to(self.cache.req_to_token_pool, req.kv, depth),
+            )
 
     def _free_tail(self, kv: ReqKvInfo, prefix_len: int) -> None:
         """Release the unused tail before the next extend overwrites its indices."""

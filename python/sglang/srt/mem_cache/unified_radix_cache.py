@@ -1756,6 +1756,26 @@ class UnifiedRadixCache(BasePrefixCache):
         self._apply_eviction_result(result)
         lock.swa_released = True
 
+    def session_windows_cover(
+        self, kv: ReqKvInfo, lock: Optional[TreeLock], depth: int
+    ) -> bool:
+        """Check each window against its original hole and tree lock receipt."""
+        for component in self.window_slots():
+            size = self.components[component].sliding_window_size
+            start = max(0, depth - size)
+            if start < kv.cache_protected_len and (
+                lock is None
+                or lock.swa_released
+                or component in lock.receipt.skipped_lock_components
+                or component not in lock.receipt.component_lock_uuids
+            ):
+                return False
+            pool = self.window_sub_pool_of_slot(component)
+            lo = kv.window_dead_lo(self.logical_page_size)
+            if max(start, lo) < min(depth, kv.get_evicted_seqlen(pool)):
+                return False
+        return True
+
     def release_swa_prefix_lock(self, req: Req) -> None:
         """The request's window has moved past its prefix: leave the prefix's
         SWA evictable. A session turn releases its slot's lock, once per session."""

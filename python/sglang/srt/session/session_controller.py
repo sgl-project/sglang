@@ -710,6 +710,7 @@ class SessionController:
                 and self.attention_eviction_supported
                 and isinstance(self.tree_cache, UnifiedRadixCache)
                 and self.tree_cache.req_to_token_pool.holds_state_slots
+                and self.tree_cache.token_to_kv_pool_allocator.state.can_resume_after_decode
                 and spec_ok
                 and get_schedule().disable_overlap_schedule
                 and get_disagg().disaggregation_mode == "null"
@@ -717,7 +718,7 @@ class SessionController:
             if not supported:
                 logger.error(
                     "Attention eviction requires a GDN recurrent MRoPE model with a "
-                    "unified streaming cache, no disaggregation, "
+                    "unified streaming cache, self-contained recurrent state, no disaggregation, "
                     "--disable-overlap-schedule, and either no speculation or DFLASH."
                 )
                 return OpenSessionReqOutput(session_id=session_id, success=False)

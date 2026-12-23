@@ -4401,6 +4401,7 @@ class Scheduler(
                 req.eviction_request.validate_input(
                     req.origin_input_ids, req.multimodal_inputs
                 )
+                self.tree_cache.session.validate_eviction_resume(req)
             except ValueError as error:
                 self._reject_bad_request(req, str(error))
                 return
