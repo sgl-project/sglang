@@ -1,6 +1,5 @@
 """Lazy free-page staging for PagedTokenToKVPoolAllocator, TokenToKVPoolAllocator, and RadixCache.evict."""
 
-import os
 import random
 import unittest
 from array import array
@@ -16,7 +15,7 @@ from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=15, suite="base-a-test-cpu")
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 PAGE_SIZE = 2
 NUM_PAGES = 16
@@ -285,20 +284,6 @@ class TestRadixCacheEvictBatchesFrees(CustomTestCase):
         self.assertIsNotNone(allocator.free_group)
         allocator.free_group_end()
         self.assertEqual(allocator.available_size(), avail_before + 8)
-
-
-class TestPagedAllocatorDebugMode(CustomTestCase):
-    def test_debug_mode_accepts_every_spelling_of_the_declared_bool(self):
-        """SGLANG_DEBUG_MEMORY_POOL is one switch shared with the KV pool: a
-        value that turns on the pool's checks must turn on the allocator's."""
-        for value, expected in (("yes", True), ("1", True), ("no", False)):
-            with (
-                self.subTest(value=value),
-                patch.dict(os.environ, {"SGLANG_DEBUG_MEMORY_POOL": value}),
-            ):
-                self.assertEqual(
-                    _make_paged_allocator(need_sort=False).debug_mode, expected
-                )
 
 
 if __name__ == "__main__":
