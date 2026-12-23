@@ -13,6 +13,8 @@ import torch
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req, ReqKvInfo
     from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
+    from sglang.srt.mem_cache.prefill_budget import PrefillBudget
+    from sglang.srt.session.streaming_session import SessionMatch
 
 
 class PrefixMatchMode(Enum):
@@ -27,8 +29,13 @@ class MatchScope(msgspec.Struct, kw_only=True):
     previous_kv: ReqKvInfo | None
     had_state_slot: bool
     retained: bool = False
+    session_match: SessionMatch | None = None
 
     def keep(self) -> None:
+        if self.retained:
+            raise RuntimeError("Prefill match already kept")
+        if self.session_match is not None:
+            self.session_match.consume()
         self.retained = True
 
 
@@ -38,6 +45,7 @@ class PrefillScan(msgspec.Struct, frozen=True, kw_only=True):
     cache: BasePrefixCache
     mode: PrefixMatchMode
     track_state: bool
+    budget: PrefillBudget
 
     @contextmanager
     def match(self, req: Req) -> Iterator[MatchScope]:
@@ -47,11 +55,22 @@ class PrefillScan(msgspec.Struct, frozen=True, kw_only=True):
             had_state_slot=previous_kv is not None and previous_kv.holds_mamba,
         )
         try:
-            req.init_next_round_input(self.cache, match_mode=self.mode)
-            yield scope
+            req.init_next_round_input(
+                self.cache, match_mode=self.mode, match_scope=scope
+            )
+            if scope.session_match is None:
+                yield scope
+            else:
+                # A block may need to preempt a running request before the
+                # adder selects its cut. Both decisions see the same tail.
+                with self.budget.pricing_match(scope):
+                    yield scope
         finally:
-            if self.track_state and not scope.retained:
-                self.cache.discard_prefill_match(req, scope)
+            if not scope.retained:
+                if scope.session_match is not None:
+                    scope.session_match.discard()
+                elif self.track_state:
+                    self.cache.discard_prefill_match(req, scope)
 
 
 class PendingStateInit(msgspec.Struct, frozen=True, kw_only=True):
@@ -59,6 +78,7 @@ class PendingStateInit(msgspec.Struct, frozen=True, kw_only=True):
 
     cow_sources: torch.Tensor | None = None
     cow_destinations: torch.Tensor | None = None
+    cow_rows: tuple[int, ...] = ()
     readonly_ssm_indices: torch.Tensor | None = None
     clear_indices: torch.Tensor | None = None
 
@@ -68,14 +88,25 @@ class PendingStateInit(msgspec.Struct, frozen=True, kw_only=True):
         return PendingStateInit(
             cow_sources=self.cow_sources,
             cow_destinations=self.cow_destinations,
+            cow_rows=self.cow_rows,
             clear_indices=self.clear_indices,
         )
+
+
+def reused_cow_rows(reqs: list[Req]) -> tuple[int, ...]:
+    """Only a row held before allocation can carry replay deltas across a copy."""
+    return tuple(
+        req.kv.req_pool_idx
+        for req in reqs
+        if req.kv.holds_kv and req.kv.mamba_cow_src_index is not None
+    )
 
 
 def take_pending_state_init(
     reqs: list[Req],
     *,
     previous: PendingStateInit,
+    cow_rows: tuple[int, ...] = (),
     allow_readonly_ssm: bool = False,
 ) -> PendingStateInit:
     """Keep prior work for a stateless batch. Bound rows replace it, even with no ops."""
@@ -118,6 +149,7 @@ def take_pending_state_init(
                 kv.mamba_needs_clear = False
     cow_sources_tensor = torch.cat(cow_sources) if cow_sources else None
     return PendingStateInit(
+        cow_rows=cow_rows,
         cow_sources=cow_sources_tensor,
         cow_destinations=torch.cat(cow_destinations) if cow_destinations else None,
         readonly_ssm_indices=cow_sources_tensor if all_readonly_ssm else None,

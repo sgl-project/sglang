@@ -249,7 +249,6 @@ def test_reclassified_public_entry_points_are_inventoried():
         "attention.dllm_kv_pack",
         "attention.gemma_qkv_norm_rope",
         "attention.minicpm_sala.get_block_table",
-        "attention.fast_topk",
         "attention.dsa.kpool_topk_transform",
         "attention.dsa.indexer_k",
         "attention.dsv4.wo_a",

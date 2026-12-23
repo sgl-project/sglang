@@ -273,6 +273,7 @@ class TestBidirReadonlyMambaSSM(CustomTestCase):
                 fb = SimpleNamespace(
                     forward_mode=ForwardMode.EXTEND,
                     mamba_clear_indices=None,
+                    mamba_cow_rows=(),
                     mamba_cow_src_indices=torch.tensor([5], dtype=torch.int32),
                     mamba_cow_dst_indices=torch.tensor([10], dtype=torch.int32),
                     mamba_readonly_ssm_indices=torch.tensor([5], dtype=torch.int32),

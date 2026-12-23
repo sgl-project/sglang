@@ -88,7 +88,11 @@ from sglang.srt.mem_cache.kv.track_slots import (
 )
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.prefill_checkpoint import prepare_prefill_checkpoints
-from sglang.srt.mem_cache.prefill_match import PendingStateInit, take_pending_state_init
+from sglang.srt.mem_cache.prefill_match import (
+    PendingStateInit,
+    reused_cow_rows,
+    take_pending_state_init,
+)
 from sglang.srt.mem_cache.window_retirement import retire_batch_windows
 from sglang.srt.model_executor.encoder_swa_replay import prepare_prefill_replay_resets
 from sglang.srt.model_executor.forward_batch_info import direct_load_back_ints_to_device
@@ -205,12 +209,13 @@ def retract_all(
         if not request_retirer.retract(
             req, evict_for_req_count=len(reqs) - idx, offload_kv=False
         ):
-            req.request_finish(
-                FINISH_ABORT(
-                    unresumable_abort_message(is_bidir=req.bidir_prefix_len >= 0),
-                    status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+            if not isinstance(req.to_finish, FINISH_ABORT):
+                req.request_finish(
+                    FINISH_ABORT(
+                        unresumable_abort_message(is_bidir=req.bidir_prefix_len >= 0),
+                        status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+                    )
                 )
-            )
             reqs_to_abort.append(req)
     return reqs_to_abort
 
@@ -239,6 +244,8 @@ def retract_victim(
         req, evict_for_req_count=evict_for_req_count, offload_kv=True
     ):
         return True
+    if isinstance(req.to_finish, FINISH_ABORT):
+        return False
     # No backup or rebuild exists and the device KV is already freed.
     if get_disagg().disaggregation_mode != "decode":
         message = unresumable_abort_message()
@@ -902,6 +909,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
         if (resets := prepare_prefill_replay_resets(reqs)) is not None:
             self.encoder_swa_reset = resets
+        cow_rows = reused_cow_rows(reqs)
         # Allocate memory
         out_cache_loc, req_pool_indices_tensor, req_pool_indices_cpu = alloc_for_extend(
             self
@@ -1098,7 +1106,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.extend_input_logprob_token_ids = extend_input_logprob_token_ids
 
         self._prepare_prefill_tracking()
-        self._take_pending_state_init(reqs)
+        self._take_pending_state_init(reqs, cow_rows=cow_rows)
 
         if self.model_config.is_encoder_decoder:
             self.prepare_encoder_info_extend(input_ids, seq_lens)
@@ -1129,7 +1137,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             checkpoints, self.reqs, self.device, indices=indices
         )
 
-    def _take_pending_state_init(self, reqs: List[Req]) -> None:
+    def _take_pending_state_init(
+        self, reqs: List[Req], *, cow_rows: tuple[int, ...] = ()
+    ) -> None:
         # A pure single-step (max_new_tokens <= 1) block-bidirectional question
         # batch that hit every state block never decodes and never caches past
         # bidir_prefix_len, so kernels supporting inplace_update=False can read
@@ -1153,6 +1163,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.pending_state_init = take_pending_state_init(
             reqs,
             previous=self.pending_state_init,
+            cow_rows=cow_rows,
             allow_readonly_ssm=allow_readonly_ssm,
         )
 
@@ -1230,9 +1241,10 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.prefix_lens = self.prefix_lens + running_prefix_lens
         self.extend_lens = self.extend_lens + [1] * running_bs
         self.extend_num_tokens = self.extend_num_tokens + running_bs
-        # TODO (lianmin): Revisit this. It should be seq_len - 1
+        # A decode row's input token is the previous output token, whose logprob was
+        # returned with it: start its logprobs at its extend length (none).
         self.extend_logprob_start_lens = (
-            self.extend_logprob_start_lens + [0] * running_bs
+            self.extend_logprob_start_lens + [1] * running_bs
         )
         self.is_prefill_only = False
 
