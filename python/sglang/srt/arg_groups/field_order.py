@@ -622,5 +622,8 @@ POSITIONAL_FIELD_ORDER = (
     "speculative_token_map_size",
     "speculative_token_map_record",
     "speculative_token_map_record_path",
+    "mscclpp_mode",
+    "mscclpp_ep_layout",
+    "disable_flash_rebalance",
 )
 # fmt: on
