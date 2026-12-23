@@ -315,7 +315,6 @@ POSITIONAL_FIELD_ORDER = (
     "eplb_rebalance_num_iterations",
     "eplb_rebalance_layers_per_chunk",
     "eplb_min_rebalancing_utilization_threshold",
-    "disable_flash_rebalance",
     "expert_distribution_recorder_mode",
     "expert_distribution_recorder_buffer_size",
     "expert_balancedness_report_mode",
@@ -625,5 +624,6 @@ POSITIONAL_FIELD_ORDER = (
     "speculative_token_map_record_path",
     "mscclpp_mode",
     "mscclpp_ep_layout",
+    "disable_flash_rebalance",
 )
 # fmt: on

@@ -168,9 +168,11 @@ def _run_chunk(weights, old, new, layer_ids, rank, ppn, ready, *, changed=None):
     workspace = None
     indices = None
     depth = 1
-    for candidate_depth in (2, 1) if pipeline else (1,):
+    depths = (2, 1) if pipeline else (1,)
+    for attempt, candidate_depth in enumerate(depths):
         workspace = None
-        ready.fill_(1)
+        if attempt > 0:
+            ready.fill_(1)
         try:
             if indices is None:
                 indices = [_indices(p, ready.device) for p in plans]
@@ -271,21 +273,22 @@ def try_flash_rebalance(
     new = after.physical_to_logical_map_cpu
     capacity = before.num_local_physical_experts
     fmt = _wire_format(weights[layer_ids[0]], capacity, device)
-    valid_maps = old.shape == new.shape and old.shape[1] == world * capacity
-    changed = _changed_layer_maps(old, new, layer_ids) if valid_maps else None
     # Opt-out flags, explicit P2P chunk limits, and metrics may differ per rank,
     # so every rank still joins the collective vote before deciding to fall back.
-    supported = (
+    local_ok = (
         enabled
         and not log_metrics
         and not envs.SGLANG_EPLB_P2P_BATCH_CHUNK_SIZE.is_set()
         and rank == dist.get_rank()
-        and changed is not None
+        and old.shape == new.shape
+        and old.shape[1] == world * capacity
         and fmt is not None
         and all(
             _wire_format(weights[i], capacity, device) == fmt for i in layer_ids[1:]
         )
     )
+    changed = _changed_layer_maps(old, new, layer_ids) if local_ok else None
+    supported = local_ok and changed is not None
     # A packed peer buffer requires the same physical layout on both ends.
     # Decide collectively before the first layer. No fallback is possible
     # after any weight has moved.
