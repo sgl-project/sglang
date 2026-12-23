@@ -536,25 +536,33 @@ class TestDisaggregationWire(unittest.TestCase):
         self.assertTrue(fully_checked)
         self.assertIsNone(reason)
 
-    def test_mooncake_mha_draft_kv_ring_needs_the_same_attn_tp(self):
-        # A ring row is this rank's heads: a smaller decode attention TP is
-        # refused; a larger one takes a head slice when the heads split.
-        for paged, dst_tp, ring_heads, dst_items, gathers, reason in (
-            (True, 2, 1, [256, 256], True, None),
-            (True, 1, 1, [256, 256], True, "same attention TP size"),
-            (True, 4, 1, [256, 256], True, None),
-            (True, 4, 1, [512, 512], True, "do not split"),
-            (True, 4, 0, [256, 256], True, "does not publish"),
+    def test_mooncake_draft_ring_peer_layout(self):
+        # A full replica can cross TP sizes without a gather. A shard still
+        # needs a matching rank or the TP-up gather.
+        for paged, dst_tp, ring_heads, dst_items, gathers, whole, reason in (
+            (True, 1, 1, [256, 256], False, True, None),
+            (True, 4, 1, [256, 256], False, True, None),
+            (True, 4, 1, [128, 128], False, True, "same attention TP size"),
+            (True, 1, 1, [256], False, True, "same attention TP size"),
+            (True, 2, 1, [256, 256], True, False, None),
+            (True, 1, 1, [256, 256], True, False, "same attention TP size"),
+            (True, 4, 1, [256, 256], True, False, None),
+            (True, 4, 1, [512, 512], True, False, "do not split"),
+            (True, 4, 0, [256, 256], True, False, "does not publish"),
             # Without the GPU gather (no CUDA, PP, CP-TP group sharing).
-            (True, 4, 1, [256, 256], False, "same attention TP size"),
+            (True, 4, 1, [256, 256], False, False, "same attention TP size"),
             # The gather needs paired entries of one width.
-            (True, 4, 1, [128, 256], True, "same attention TP size"),
-            (True, 4, 1, [128], True, "same attention TP size"),
+            (True, 4, 1, [128, 256], True, False, "same attention TP size"),
+            (True, 4, 1, [128], True, False, "same attention TP size"),
             # An unpaged ring holds replicated rows; it is never head-sliced.
-            (False, 4, 0, [256, 256], True, None),
+            (False, 4, 0, [256, 256], True, False, None),
         ):
             with self.subTest(
-                paged=paged, dst_tp=dst_tp, dst_items=dst_items, gathers=gathers
+                paged=paged,
+                dst_tp=dst_tp,
+                dst_items=dst_items,
+                gathers=gathers,
+                whole=whole,
             ):
                 manager = object.__new__(MooncakeKVManager)
                 manager.kv_args = SimpleNamespace(
@@ -567,6 +575,7 @@ class TestDisaggregationWire(unittest.TestCase):
                     kv_item_lens=[],
                     draft_kv_ring_paged=paged,
                     draft_kv_ring_head_num=ring_heads,
+                    draft_kv_ring_whole_heads=whole,
                 )
                 manager.is_mla_backend = False
                 manager.is_hybrid_mla_backend = False
@@ -2112,11 +2121,16 @@ class TestQwen4StateWire(unittest.TestCase):
             dst_state_dim_per_tensor=[[], [], [], []],
             dst_state_layer_ids=[[], [], [], []],
         )
-        for engine_rank, expected in ((0, state_types), (1, [])):
+        for engine_rank, paged in ((0, False), (1, False), (0, True), (1, True)):
+            expected = state_types if engine_rank == 0 else []
             manager = self._qsa_compressed_manager(src_item_len=576)
+            manager.aux_writer_tp = (manager.attn_tp_size, engine_rank)
+            decode_info.dst_tp_rank = 0
             manager.kv_args = SimpleNamespace(
                 engine_rank=engine_rank,
                 state_types=state_types,
+                draft_kv_ring_paged=paged,
+                draft_kv_ring_whole_heads=paged,
                 state_data_ptrs=[[900], [950], [1000], [1100]],
                 state_item_lens=[[512], [4], [576], [4]],
                 state_dim_per_tensor=[[], [], [], []],
@@ -2180,6 +2194,229 @@ class TestQwen4StateWire(unittest.TestCase):
                 dst_attn_tp_size=2,
                 local_tp_rank_in_group=0,
             )
+
+
+class TestMooncakeDSAReplicatedStateTransfer(unittest.TestCase):
+    """Deduplicate replicated DSA and DSA_TAIL sends across heterogeneous attn_tp."""
+
+    def _send_extra(
+        self,
+        *,
+        engine_rank: int,
+        src_attn_tp: int,
+        dst_attn_tp: int,
+        state_types: list[StateType],
+        src_ptrs: list[list[int]],
+        dst_ptrs: list[list[int]],
+        prefill_indices: list,
+        dst_indices: list,
+        src_item_lens: list[list[int]] | None = None,
+        dst_item_lens: list[list[int]] | None = None,
+        src_dims: list[list[int]] | None = None,
+        dst_dims: list[list[int]] | None = None,
+        is_hybrid_mla: bool = True,
+        pp_size: int = 1,
+        prefill_start_layer: int = 0,
+        prefill_end_layer: int | None = None,
+        kv_shard_rank: int = 0,
+        kv_shard_size: int = 1,
+        enable_kv_cache_sharding: bool = False,
+        swa_slice_mock: Mock | None = None,
+    ):
+        n = len(state_types)
+        mgr = _construct_common_kv_manager(
+            self, manager_cls=MooncakeKVManager, mode=DisaggregationMode.PREFILL
+        )
+        mgr.attn_tp_size = mgr.state_tp_size = src_attn_tp
+        mgr.pp_size = pp_size
+        mgr.kv_shard_rank, mgr.kv_shard_size = kv_shard_rank, kv_shard_size
+        mgr.is_mla_backend = False
+        mgr.is_hybrid_mla_backend = is_hybrid_mla
+        mgr.enable_custom_mem_pool = False
+        mgr.max_transfer_batch_indices = 0
+        mgr.state_strides_validated = set()
+        mgr.request_status = {42: KVPoll.Transferring}
+        mgr.kv_args = SimpleNamespace(
+            engine_rank=engine_rank,
+            state_types=state_types,
+            state_data_ptrs=src_ptrs,
+            state_item_lens=src_item_lens or [[64] * len(p) for p in src_ptrs],
+            state_dim_per_tensor=src_dims or [[] for _ in range(n)],
+            state_layer_ids=[[] for _ in range(n)],
+            prefill_start_layer=prefill_start_layer,
+            prefill_end_layer=prefill_end_layer,
+        )
+        if swa_slice_mock is not None:
+            mgr._send_swa_state_slice = swa_slice_mock
+        writes = Mock(return_value=0)
+        attach_mooncake_transport(
+            mgr,
+            engine_writes(writes),
+            state=src_ptrs,
+            peer_state=dst_ptrs,
+            sessions=("decode",),
+        )
+        peer = SimpleNamespace(
+            dst_tp_rank=0,
+            dst_attn_tp_size=dst_attn_tp,
+            dst_state_data_ptrs=dst_ptrs,
+            dst_state_item_lens=dst_item_lens or [[64] * len(p) for p in dst_ptrs],
+            dst_state_dim_per_tensor=dst_dims or [[] for _ in range(n)],
+            dst_state_layer_ids=[[] for _ in range(n)],
+            requires_dcp_relayout=False,
+        )
+        req = SimpleNamespace(
+            room=42, mooncake_session_id="decode", dst_state_indices=dst_indices
+        )
+        with (
+            patch(
+                "sglang.srt.disaggregation.mooncake.conn.get_parallel",
+                return_value=SimpleNamespace(
+                    enable_kv_cache_sharding=enable_kv_cache_sharding
+                ),
+            ),
+            patch(
+                "sglang.srt.disaggregation.mooncake.conn.get_memory",
+                return_value=SimpleNamespace(enable_unified_memory=False),
+            ),
+        ):
+            rc = MooncakeKVManager.maybe_send_extra(
+                mgr, req, prefill_indices, None, target_rank_registration_info=peer
+            )
+        self.assertEqual(rc, 0)
+        return writes.call_args_list
+
+    def test_dsa_and_dsa_tail_deduplicated_across_attn_tp_topologies(self):
+        cases = (
+            (2, 1, range(2), {0}),
+            (4, 1, range(4), {0}),
+            (8, 2, range(8), {0, 4}),
+            (4, 2, range(4, 8), {4, 6}),  # DP-attention second DP group
+            (2, 8, range(2), {0, 1}),
+            (4, 8, range(4), {0, 1, 2, 3}),
+            (4, 4, range(4), {0, 1, 2, 3}),
+            (1, 1, range(1), {0}),
+        )
+        expected = [
+            call("decode", [(0x1040, 0x50C0, 128), (0x2040, 0x60C0, 128)]),
+            call("decode", [(0x3040, 0x7080, 16), (0x4040, 0x8080, 16)]),
+        ]
+        for src_tp, dst_tp, ranks, senders in cases:
+            for rank in ranks:
+                with self.subTest(src_tp=src_tp, dst_tp=dst_tp, rank=rank):
+                    calls = self._send_extra(
+                        engine_rank=rank,
+                        src_attn_tp=src_tp,
+                        dst_attn_tp=dst_tp,
+                        state_types=[StateType.DSA, StateType.DSA_TAIL],
+                        src_ptrs=[[0x1000, 0x2000], [0x3000, 0x4000]],
+                        dst_ptrs=[[0x5000, 0x6000], [0x7000, 0x8000]],
+                        prefill_indices=[[1, 2], [1, 0, 1, 0, 0, 4]],
+                        dst_indices=[[3, 4], [2, 0, 1, 0, 0, 4]],
+                    )
+                    self.assertEqual(calls, expected if rank in senders else [])
+
+        for rank in (0, 1):
+            with self.subTest(case="empty", rank=rank):
+                calls = self._send_extra(
+                    engine_rank=rank,
+                    src_attn_tp=2,
+                    dst_attn_tp=1,
+                    state_types=[StateType.DSA, StateType.DSA_TAIL],
+                    src_ptrs=[[0x1000], [0x3000]],
+                    dst_ptrs=[[0x5000], [0x7000]],
+                    prefill_indices=[[], []],
+                    dst_indices=[[], []],
+                )
+                self.assertEqual(calls, [])
+
+    def test_mamba_slice_still_sent_by_all_ranks_when_dsa_deduplicated(self):
+        for rank in range(4):
+            with self.subTest(rank=rank):
+                calls = self._send_extra(
+                    engine_rank=rank,
+                    src_attn_tp=4,
+                    dst_attn_tp=1,
+                    state_types=[StateType.MAMBA, StateType.DSA, StateType.DSA_TAIL],
+                    src_ptrs=[[0x1000], [0x2000], [0x3000]],
+                    dst_ptrs=[[0x5000], [0x6000], [0x7000]],
+                    src_item_lens=[[32], [64], [64]],
+                    dst_item_lens=[[128], [64], [64]],
+                    src_dims=[[4], [], []],
+                    dst_dims=[[16], [], []],
+                    prefill_indices=[[0], [1], [1, 0, 1, 0, 0, 4]],
+                    dst_indices=[[0], [3], [2, 0, 1, 0, 0, 4]],
+                )
+                expected = [call("decode", [(0x1000, 0x5000 + rank * 32, 32)])]
+                if rank == 0:
+                    expected.extend(
+                        [
+                            call("decode", [(0x2040, 0x60C0, 64)]),
+                            call("decode", [(0x3040, 0x7080, 16)]),
+                        ]
+                    )
+                self.assertEqual(calls, expected)
+
+    def test_page_sharded_dsa_not_skipped_under_heterogeneous_attn_tp(self):
+        for rank in range(4):
+            with self.subTest(rank=rank):
+                calls = self._send_extra(
+                    engine_rank=rank,
+                    src_attn_tp=4,
+                    dst_attn_tp=1,
+                    state_types=[StateType.DSA, StateType.DSA_TAIL],
+                    src_ptrs=[[0x1000], [0x3000]],
+                    dst_ptrs=[[0x5000], [0x7000]],
+                    prefill_indices=[[0, 1, 2, 3], []],
+                    dst_indices=[[10, 11, 12, 13], []],
+                    kv_shard_rank=rank,
+                    kv_shard_size=4,
+                    enable_kv_cache_sharding=True,
+                )
+                self.assertEqual(
+                    calls, [call("decode", [(0x1000, 0x5000 + (10 + rank) * 64, 64)])]
+                )
+
+    def test_pp_stage_and_non_dsa_swa_slice_under_heterogeneous_attn_tp(self):
+        expected_pp = [
+            call("decode", [(0x1040, 0x60C0, 64)]),
+            call("decode", [(0x3040, 0x7180, 16), (0x4040, 0x8180, 16)]),
+        ]
+        for rank in (0, 1):
+            with self.subTest(case="pp2", rank=rank):
+                calls = self._send_extra(
+                    engine_rank=rank,
+                    src_attn_tp=2,
+                    dst_attn_tp=1,
+                    state_types=[StateType.DSA, StateType.DSA_TAIL],
+                    src_ptrs=[[0x1000], [0x3000, 0x4000]],
+                    dst_ptrs=[[0x5000, 0x6000], [0x7000, 0x7100, 0x8000, 0x8100]],
+                    prefill_indices=[[1], [1, 0, 1, 0, 0, 4]],
+                    dst_indices=[[3], [2, 0, 1, 0, 0, 4]],
+                    pp_size=2,
+                    prefill_start_layer=1,
+                    prefill_end_layer=2,
+                )
+                self.assertEqual(calls, expected_pp if rank == 0 else [])
+
+        for rank in range(4):
+            with self.subTest(case="swa", rank=rank):
+                swa_slice = Mock(return_value=0)
+                self._send_extra(
+                    engine_rank=rank,
+                    src_attn_tp=4,
+                    dst_attn_tp=2,
+                    state_types=[StateType.SWA],
+                    src_ptrs=[[0x1000, 0x2000]],
+                    dst_ptrs=[[0x5000, 0x6000]],
+                    src_item_lens=[[32, 32]],
+                    dst_item_lens=[[64, 64]],
+                    prefill_indices=[[1, 2]],
+                    dst_indices=[[5, 6]],
+                    is_hybrid_mla=False,
+                    swa_slice_mock=swa_slice,
+                )
+                swa_slice.assert_called_once()
 
 
 class _MemcpyNixlAgent:
