@@ -38,6 +38,10 @@ def advance_tracking(storage, req, update: TrackingAdvance) -> None:
             storage.release_tracking_slot(req, position)
     if update.preserve_previous:
         kv.mamba_prev_track_seqlen = kv.mamba_last_track_seqlen
+    elif update.last_position is not None:
+        # A new checkpoint (including a prefill on a reused row) can
+        # overwrite the position that used to hold the previous depth.
+        kv.mamba_prev_track_seqlen = None
     if update.boundary is not msgspec.UNSET:
         kv.mamba_last_track_seqlen = update.boundary
     if update.last_position is not None:
@@ -56,7 +60,11 @@ def tracking_up_to(table: ReqToTokenPool, kv, up_to: int) -> TrackingAdvance:
     if kv.mamba_ping_pong_track_buffer is None or position is None:
         return TrackingAdvance()
     last_len = kv.mamba_last_track_seqlen
-    if last_len is None or last_len <= up_to:
+    if (
+        last_len is not None
+        and last_len <= up_to
+        and not kv.mamba_ping_pong_empty[position]
+    ):
         return TrackingAdvance(forget_previous=True)
     other = table.get_mamba_ping_pong_other_idx(position)
     prev_len = kv.mamba_prev_track_seqlen

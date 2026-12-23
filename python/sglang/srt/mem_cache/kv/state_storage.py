@@ -205,14 +205,21 @@ class StateStorage:
     def backs_up_state(self) -> bool:
         return self.own_state is None or self.own_state.backs_up_state
 
-    def reset_request_rows(self, rows: List[int], *, device) -> None:
-        """Restart the speculative ReplaySSM cursors of ``rows``, which start a
-        new request; on the forward stream (`RowResets`). Static pools only: a
-        unified pool resets them with the rest of its request memory."""
+    def reset_request_rows(
+        self, rows: List[int] | tuple[int, ...], *, device, request_ids=None
+    ) -> None:
+        """Restart speculative replay on the forward stream.
+
+        Static pools reset fresh rows directly. A checkpoint copy on a retained
+        row also invalidates its old deltas, even under unified memory where
+        the row still maps to the same request unit.
+        """
         write_pos = self.pool.replayssm_spec_write_pos
         if write_pos is None:
             return
         indices = async_h2d(rows, dtype=torch.int64, device=device)
+        if request_ids is not None:
+            indices = request_ids.ids(indices).to(torch.int64)
         write_pos.index_fill_(0, indices, 0)
         self.pool.replayssm_cache_base.index_fill_(0, indices, 0)
         self.pool.replayssm_is_flush.index_fill_(0, indices, 0)

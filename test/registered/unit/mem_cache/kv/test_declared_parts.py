@@ -16,6 +16,7 @@ from sglang.srt.mem_cache.capacity import (
 from sglang.srt.mem_cache.kv.alloc.demand import (
     DemandPurpose,
     KVDemand,
+    PrefillWrite,
     WindowRetirement,
     demand_inputs,
 )
@@ -1084,7 +1085,9 @@ class TestDeclaredParts(CustomTestCase):
                 self.assertIsNotNone(incoming_state)
                 first_chunk = a.alloc(16)
                 self.assertIsNotNone(first_chunk)
-                budget.reserve(240, 0, state_slots=1, chunk_limit=16)
+                budget.reserve(
+                    budget.price(PrefillWrite(240, 0, state_slots=1, chunk_limit=16))
+                )
                 # The reservation is charged: a second such prompt no longer
                 # fits whole beside it.
                 self.assertFalse(
@@ -1951,19 +1954,18 @@ class TestDeclaredParts(CustomTestCase):
                     ),
                     8,
                 )
-                self.assertTrue(
-                    budget.can_allocate_prefill(
-                        paged_input=8,
-                        extend_input_len=1,
-                        max_new_tokens=400,
-                        chunk_limit=8,
-                    )
+                # The adder supplies the raw length. A complete four-token
+                # page locks more of the draft window than this one-token tail.
+                cost = budget.price(PrefillWrite(1, 400, chunk_limit=8))
+                page = budget.price(PrefillWrite(4, 400, chunk_limit=8))
+                self.assertEqual(
+                    page.committed.window_tokens["draft_swa"], priced(12, 4)
                 )
+                self.assertTrue(budget.can_allocate_prefill(cost))
                 self.assertIsNotNone(a.alloc(4))
-                budget.reserve(1, 400, chunk_limit=8)
+                budget.reserve(cost)
                 self.assertEqual(budget.total_offset, 408)
-                # The commitment: its page-ceiled row, priced alike.
-                self.assertEqual(budget.window_offsets["draft_swa"], priced(12, 4))
+                self.assertEqual(budget.window_offsets["draft_swa"], priced(12, 1))
                 # A later request includes both selected work and restored pages,
                 # each priced with this band's own retention and page size.
                 demand = budget._load_back_demand(
@@ -2067,7 +2069,7 @@ class TestDeclaredParts(CustomTestCase):
             ),
             (True, None),
         )
-        budget.reserve(capacity, 0)
+        budget.reserve(budget.price(PrefillWrite(capacity, 0)))
         self.assertEqual(
             budget.check_prefill(
                 **kwargs, window_host_hit_lengths={"draft_swa": restore}
