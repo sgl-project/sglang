@@ -600,6 +600,11 @@ class PrefillBootstrapQueue:
             kv_manager.set_draft_kv_tensors(
                 draft_kv_pool.k_buffer + draft_kv_pool.v_buffer
             )
+        elif getattr(kv_args, "m31_ring_heads", 0):
+            # Only the last PP stage owns the ring. No virtual target pages
+            # refer to these tensors, so register them as state only.
+            ring_pool = self.draft_kv_ring.pool
+            kv_manager.set_draft_kv_tensors(ring_pool.k_buffer + ring_pool.v_buffer)
         # Pass KV pool tensor refs to the manager for GPU gather (staging mode)
         if (
             envs.SGLANG_DISAGG_STAGING_BUFFER.get()

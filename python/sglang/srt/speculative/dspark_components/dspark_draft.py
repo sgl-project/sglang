@@ -802,6 +802,11 @@ class DraftBlockProposer:
             self.draft_model_runner.runner_ids,
             cols=slice(0, query_token_num),
         )
+        ring = getattr(self.draft_model_runner.token_to_kv_pool, "m31_draft_ring", None)
+        if ring is not None:
+            draft_forward_batch.out_cache_loc = ring.block_locs(
+                batch.req_pool_indices, draft_positions, query_token_num
+            )
         self._fill_dp_moe_sync_metadata(draft_forward_batch, batch)
         graph_runner = self.draft_model_runner.decode_cuda_graph_runner
         runs_graph = graph_runner is not None and graph_runner.can_run_graph(

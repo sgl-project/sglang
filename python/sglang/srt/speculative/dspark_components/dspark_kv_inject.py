@@ -66,9 +66,11 @@ class TargetHiddenKvInjector:
     @property
     def swa_ring_size(self) -> Optional[int]:
         """The ring length when the draft's SWA KV is a per-request ring."""
-        return getattr(
-            self.draft_model_runner.token_to_kv_pool, "swa_req_ring_size", None
-        )
+        pool = self.draft_model_runner.token_to_kv_pool
+        ring = getattr(pool, "m31_draft_ring", None)
+        if ring is not None:
+            return ring.rows_per_req
+        return getattr(pool, "swa_req_ring_size", None)
 
     def ids_for(
         self, plan: IterationIds, *, cols: Optional[Cols] = None
@@ -117,6 +119,20 @@ class TargetHiddenKvInjector:
                 (draft_seq_lens + ctx_lens - 1).to(torch.int64),
                 repeats,
                 output_size=num_tokens,
+            )
+        ring = getattr(self.draft_model_runner.token_to_kv_pool, "m31_draft_ring", None)
+        if ring is not None:
+            ring.record_prefill(
+                batch.reqs,
+                batch.prefix_lens,
+                self.model_runner.req_to_token_pool.req_generation,
+            )
+            # A long chunk would write several values to each row. Discard
+            # earlier occupants into the padding page before projection.
+            locs = ring.locs(state_slot, positions)
+            keep = positions > final_pos - ring.span
+            return PrefillPlacement(
+                torch.where(keep, locs, 0), positions, None, None, None, None
             )
         # The draft KV goes to the slots the target prefill writes.
         iteration_ids = self.model_runner.runner_ids.own_plan(batch)
@@ -188,6 +204,17 @@ class TargetHiddenKvInjector:
         iteration_ids: Optional[IterationIds] = None,
         batch: Optional[ScheduleBatch] = None,
     ) -> None:
+        ring = getattr(self.draft_model_runner.token_to_kv_pool, "m31_draft_ring", None)
+        if ring is not None:
+            if cache_loc_2d is None or commit_lens is None:
+                raise ValueError("DSpark ring commit needs a verify block and commit lengths")
+            if state_slot is None:
+                # Ragged verify is expanded to its fixed stride before injection.
+                state_slot = batch.req_pool_indices[: cache_loc_2d.shape[0]]
+                cache_loc = ring.block_locs(state_slot, positions, cache_loc_2d.shape[1])
+            else:
+                cache_loc = ring.locs(state_slot, positions)
+            cache_loc_2d = cache_loc.view_as(cache_loc_2d)
         if batch is not None and getattr(self.draft_model, "is_mrope_enabled", False):
             positions = compute_spec_mrope_positions(
                 positions,

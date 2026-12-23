@@ -13,6 +13,13 @@ pp = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pp)
 
 
+dspec = importlib.util.spec_from_file_location(
+    "minimax_draft_state", source.with_name("minimax_draft_state.py")
+)
+state = importlib.util.module_from_spec(dspec)
+dspec.loader.exec_module(state)
+
+
 class TestStageStores(unittest.TestCase):
     def setUp(self):
         self.pools = [
@@ -49,6 +56,37 @@ class TestStageStores(unittest.TestCase):
         )
         self.addCleanup(stores.close)
         return stores
+
+    def test_ring_only_draft_on_pp3(self):
+        del self.maps[-1]["draft"]
+        stores = pp.PipelineStores(
+            self.storage, self.pools, self.maps, make_client=self.client, draft_ring=True
+        )
+        self.addCleanup(stores.close)
+        self.assertEqual(stores.lookup([["a", "b"]]), [[1, 2]])
+
+    def test_tail_wrap_and_partial_page(self):
+        for length in [128, 4095, 4096, 4224, 4352, 8500, 99999, 1048575]:
+            end = length // 128 * 128
+            expected = list(range(max(0, end - 4096), end))
+            actual = [row for base, count in state.slices(end) for row in range(base, base + count)]
+            self.assertEqual(actual, [i % 4224 for i in expected])
+            self.assertFalse(set(actual) & {i % 4224 for i in range(end, length)})
+
+    def test_causal_state_and_rebuild(self):
+        req = SimpleNamespace(
+            origin_input_ids=list(range(9501)), extra_key="tenant-a",
+            positional_embed_overrides=None, multimodal_inputs=None,
+        )
+        key, = state.state_keys(req, [9216])
+        req.origin_input_ids[9450] = 17
+        self.assertEqual(state.choose_boundary(req, lambda keys: [int(k == key) for k in keys]), 9216)
+        self.assertEqual(state.choose_boundary(req, lambda keys: []), 5248)
+        req.extra_key = "tenant-b"
+        self.assertNotIn(key, state.state_keys(req, [9216]))
+        req.extra_key = "tenant-a"
+        req.origin_input_ids[9215] = 17
+        self.assertNotIn(key, state.state_keys(req, [9216]))
 
     def test_routes(self):
         for stage in range(4):

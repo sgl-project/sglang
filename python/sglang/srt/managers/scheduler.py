@@ -4340,11 +4340,31 @@ class Scheduler(
     ) -> bool:
         # PP0 probes the store and publishes the boundary with the request; later
         # stages match within it. True when the request awaits the batched probe.
+        cache_linker = self.tree_cache.linker.cache_linker
+        if getattr(cache_linker, "m31_ring", False):
+            from sglang.srt.mem_cache.storage.mooncake_store.minimax_draft_state import (
+                choose_boundary,
+                rebuild_at,
+            )
+
+            if get_parallel().pp_rank == 0:
+                cap = choose_boundary(req, cache_linker._m31_pp_stores.probe_draft)
+                recv_req.m31_draft_prefix_cap = cap
+            else:
+                cap = recv_req.m31_draft_prefix_cap
+                if cap is None:
+                    raise RuntimeError("Missing PP0 draft checkpoint boundary")
+                if cap > rebuild_at(len(req.origin_input_ids)) and (
+                    recv_req.external_cache_hit_length == cap
+                ):
+                    req.m31_draft_restore_tokens = cap
+            req.m31_draft_prefix_cap = cap
         if get_parallel().pp_rank != 0:
             req.external_cache_hit_length = recv_req.external_cache_hit_length
             req.external_cache_store_start = recv_req.external_cache_store_start
             # Matching mutates the tree, so every stage replays PP0's arrival match.
             req.init_next_round_input(self.tree_cache, cow_mamba=False)
+            self._finalize_m31_boundary(req)
             return False
         if batch_ingress:
             pending = self._linker_ingress_pending
@@ -4362,7 +4382,29 @@ class Scheduler(
         return False
 
     @staticmethod
+    def _finalize_m31_boundary(req: Req) -> None:
+        cap = req.m31_draft_prefix_cap
+        if cap is None:
+            return
+        from sglang.srt.mem_cache.storage.mooncake_store.minimax_draft_state import (
+            rebuild_at,
+        )
+
+        safe = rebuild_at(len(req.origin_input_ids))
+        if cap > safe and req.external_cache_hit_length == cap:
+            req.m31_draft_restore_tokens = cap
+        else:
+            # The draft image may outlive one of the four target prefixes.
+            # Never restore a checkpoint at a different token position.
+            req.m31_draft_prefix_cap = min(cap, safe)
+            req.m31_draft_restore_tokens = 0
+            req.external_cache_hit_length = min(
+                req.external_cache_hit_length or 0, req.m31_draft_prefix_cap
+            )
+
+    @staticmethod
     def _publish_pp_linker_boundary(req: Req, recv_req) -> None:
+        Scheduler._finalize_m31_boundary(req)
         recv_req.external_cache_hit_length = req.external_cache_hit_length
         recv_req.external_cache_store_start = req.external_cache_store_start
         req.pp_external_boundary_frozen = True

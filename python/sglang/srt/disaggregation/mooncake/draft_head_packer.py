@@ -78,6 +78,7 @@ class DraftHeadPacker:
         dst_page_indices: npt.NDArray,
         jobs: List[DraftEntryJob],
         transfer: Callable[[List[int], List[int], List[int]], int],
+        contiguous_slot: bool = False,
     ) -> int:
         buffer = self._free.get()
         try:
@@ -88,6 +89,7 @@ class DraftHeadPacker:
                     src_pages=src_page_indices[start:end],
                     dst_pages=dst_page_indices[start:end],
                     jobs=jobs,
+                    contiguous_slot=contiguous_slot,
                 )
                 ret = transfer(src, dst, lengths)
                 if ret != 0:
@@ -108,6 +110,7 @@ class DraftHeadPacker:
         src_pages: npt.NDArray,
         dst_pages: npt.NDArray,
         jobs: List[DraftEntryJob],
+        contiguous_slot: bool = False,
     ) -> Tuple[List[int], List[int], List[int]]:
         num_pages = len(src_pages)
         src, dst, lengths = [], [], []
@@ -133,9 +136,16 @@ class DraftHeadPacker:
                 out = buffer.data[offset : offset + num_pages * page_bytes]
                 out.view(picked.shape).copy_(picked)
                 base = buffer.data.data_ptr() + offset
-                src.extend(base + np.arange(num_pages, dtype=np.int64) * page_bytes)
-                dst.extend(job.dst_base_ptr + dst_pages.astype(np.int64) * page_bytes)
-                lengths.extend([page_bytes] * num_pages)
+                if contiguous_slot:
+                    # A validated ring slot is one contiguous span on both
+                    # sides after packing. One RDMA write per K/V buffer.
+                    src.append(base)
+                    dst.append(job.dst_base_ptr + int(dst_pages[0]) * page_bytes)
+                    lengths.append(num_pages * page_bytes)
+                else:
+                    src.extend(base + np.arange(num_pages, dtype=np.int64) * page_bytes)
+                    dst.extend(job.dst_base_ptr + dst_pages.astype(np.int64) * page_bytes)
+                    lengths.extend([page_bytes] * num_pages)
                 offset += num_pages * page_bytes
             buffer.stream.synchronize()
         return [int(x) for x in src], [int(x) for x in dst], lengths

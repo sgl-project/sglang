@@ -879,6 +879,10 @@ class Envs:
     # computed dynamically at runtime based on cpu_count; see disaggregation backends.
     SGLANG_DISAGGREGATION_THREAD_POOL_SIZE = EnvInt(None)
     SGLANG_DISAGGREGATION_QUEUE_SIZE = EnvInt(4)
+    # Opt-in device receive limit. Running and ready requests also count
+    # against the live decoder request budget. Unset keeps the legacy 36.
+    SGLANG_DISAGG_DECODE_MAX_INFLIGHT = EnvInt(None)
+    SGLANG_M31_DSPARK_DRAFT_RING = EnvBool(False)
     SGLANG_DISAGG_CUSTOMIZED_INFO_MAX_BYTES = EnvInt(0)
     # Enable on both P and D with the same --sampling-mask-max-tokens value.
     SGLANG_ENABLE_DISAGG_SAMPLING_MASK = EnvBool(False)

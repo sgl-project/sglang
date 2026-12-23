@@ -204,6 +204,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         self.page_size = get_schedule().page_size
         self.device = target_worker.device
         self._draft_worker = None
+        self.draft_kv_ring = None
         self.enable_dp_spec_prefill_coordination = (
             envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.get()
         )
@@ -715,6 +716,19 @@ class DSparkWorkerV2(BaseSpecWorker):
             token_to_kv_pool_allocator=token_to_kv_pool_allocator,
             sampling_params_pool=sampling_params_pool,
         )
+        if get_spec().speculative_dflash_draft_kv_ring:
+            from sglang.srt.speculative.dspark_components.m31_draft_ring import (
+                M31DraftRing,
+            )
+
+            pool = self.draft_model_runner.token_to_kv_pool
+            slots = self.model_runner.req_to_token_pool.req_to_token.shape[0]
+            ring = M31DraftRing(pool=pool, num_slots=slots, device=self.device)
+            pool.m31_draft_ring = self.draft_kv_ring = ring
+            logger.info(
+                "M3.1 DSpark ring: %d slots x %d pages x %d rows, pool rows=%d",
+                slots, ring.pages_per_req, pool.page_size, pool.size,
+            )
         if self._static_epilogue_needs_draft_fold and not draft_folds_static_commit(
             draft_model=self.draft_model, kv_injector=self._kv_injector
         ):
@@ -722,6 +736,14 @@ class DSparkWorkerV2(BaseSpecWorker):
                 f"{type(self.draft_model).__name__} folds the static verify commit, "
                 "but its FULL KV slots are not the target's unremapped slots"
             )
+
+    def _build_hicache_draft_plan(self):
+        if self.draft_kv_ring is not None:
+            # A target page ID cannot index a request-owned ring.
+            from sglang.srt.speculative.base_spec_worker import HiCacheDraftPlan
+
+            return HiCacheDraftPlan()
+        return super()._build_hicache_draft_plan()
 
     def init_attention_backends(self):
         if not self._hosts_draft:
@@ -742,6 +764,12 @@ class DSparkWorkerV2(BaseSpecWorker):
                 )
         with draft_pp_context(), self._draft_context():
             self._draft_worker.init_attention_backends()
+        if self.draft_kv_ring is not None and get_disagg().disaggregation_mode == "decode":
+            backend = self.draft_model_runner.attn_backend
+            if not getattr(backend, "verify_reads_window_kv_only", False):
+                raise ValueError(
+                    "M3.1 draft ring requires gfx950 Triton window-only verify"
+                )
         self._target_hidden_projection_enabled = _configure_target_hidden_projection(
             target_model=self.target_worker.model_runner.model,
             draft_model=self.draft_model,

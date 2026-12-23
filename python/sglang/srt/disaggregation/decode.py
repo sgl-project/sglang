@@ -522,6 +522,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     corrector_on_wire: bool = False
 
     _defer_publish: bool = False
+    _max_inflight_override: Optional[int] = None
 
     # Destinations published, and those starting past a cached prefix
     # (decode_prefix_len > 0) with their prefix tokens: /server_info reports
@@ -571,6 +572,22 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         self.host_reserved_tokens = 0
         self.host_window_entries = []
         self.gloo_group = parallel.attn_tp_group.cpu_group
+        self._max_inflight_override = envs.SGLANG_DISAGG_DECODE_MAX_INFLIGHT.get()
+        if self._max_inflight_override is not None:
+            if self._max_inflight_override <= 0:
+                raise ValueError("SGLANG_DISAGG_DECODE_MAX_INFLIGHT must be positive")
+            if (
+                parallel.pp_size != 1
+                or get_disagg().disaggregation_decode_host_receive_threshold < 1
+            ):
+                raise ValueError(
+                    "SGLANG_DISAGG_DECODE_MAX_INFLIGHT requires PP1 decode "
+                    "and direct device receives"
+                )
+            logger.info(
+                "PD decode transfer limit=%d, bounded by live resident slots and KV budgets",
+                self._max_inflight_override,
+            )
         # Destinations published or deferred, but not yet on the transfer queue.
         self._num_published_destinations = 0
         # A page-index readback on the WAR-fenced schedule stream would wait on the
@@ -1733,6 +1750,23 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         for decode_req, prefill_dp_rank in resolved:
             self._init_receiver(decode_req, prefill_dp_rank)
 
+    def _prealloc_inflight_limit(self) -> int:
+        """Total pending transfers allowed, including those already in flight.
+
+        Match the shared sequence budget in ATOM scheduler.py at fce1aa5f:
+        a ready request keeps its slot after leaving the transfer queue.
+        The caller separately checks the token and metadata budgets.
+        """
+        if self._max_inflight_override is None:
+            return 36
+        resident_cap = min(
+            self.req_to_token_pool.size, self.scheduler.get_max_running_requests()
+        )
+        occupied = len(self.scheduler.running_batch.reqs) + len(
+            self.scheduler.waiting_queue
+        )
+        return min(self._max_inflight_override, max(0, resident_cap - occupied))
+
     def move_preallocated(
         self,
         dst: ReqList,
@@ -1844,7 +1878,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         total_kv_tokens = self.scheduler.max_total_num_tokens
         prealloc_kv_cap = int(total_kv_tokens * 0.40)
         prealloc_hard_kv_cap = int(total_kv_tokens * 0.55)
-        prealloc_max_inflight = 36
+        prealloc_max_inflight = self._prealloc_inflight_limit()
         prealloc_kv_used = self.pre_allocated_token_counts()[0]
         prealloc_inflight = len(self.transfer_queue.queue)
         long_req_threshold = 65536

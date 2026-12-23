@@ -1299,7 +1299,19 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     f"decode={registration_info.dst_attn_tp_size}"
                 )
         state_types = getattr(self.kv_args, "state_types", [])
-        if StateType.DRAFT_RING in state_types and self.kv_args.draft_kv_ring_paged:
+        sliced_ring = (
+            getattr(self.kv_args, "m31_ring_heads", 0)
+            and self.attn_tp_size == 1
+            and registration_info.dst_attn_tp_size == 4
+            and self.pp_rank == self.pp_size - 1
+            and self.attn_cp_size == self.dcp_size == 1
+            and registration_info.dst_dcp_size == 1
+        )
+        if (
+            StateType.DRAFT_RING in state_types
+            and self.kv_args.draft_kv_ring_paged
+            and not sliced_ring
+        ):
             # An MHA draft's ring rows hold this rank's head shard, sent unsliced.
             # Under CP-TP group sharing the registered TP is the CP size: decode
             # pairs its TP rank r with CP rank r, whose plain-TP draft holds
@@ -1315,7 +1327,26 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 )
         fully_checked = True
         for i, st in enumerate(state_types):
-            if not self._is_generic_kvcache_state_type(st):
+            check_m31_index = st == StateType.MINIMAX_INDEX_K and getattr(
+                self.kv_args, "m31_ring_enabled", False
+            )
+            if check_m31_index:
+                # Decode stores each PP stage's index rows at the same
+                # global layer IDs as its main KV. Never truncate a shard.
+                if (
+                    i >= len(registration_info.dst_state_layer_ids)
+                    or i >= len(registration_info.dst_state_data_ptrs)
+                    or i >= len(registration_info.dst_state_item_lens)
+                    or not registration_info.dst_kv_layer_ids
+                    or registration_info.dst_state_layer_ids[i]
+                    != registration_info.dst_kv_layer_ids
+                    or len(registration_info.dst_state_data_ptrs[i])
+                    != len(registration_info.dst_kv_layer_ids)
+                    or len(registration_info.dst_state_item_lens[i])
+                    != len(registration_info.dst_kv_layer_ids)
+                ):
+                    return False, "M3.1 decode index and main layer mappings differ"
+            elif not self._is_generic_kvcache_state_type(st):
                 # Mamba, DSA tail and MiniMax send paths check their own layout.
                 continue
             dst_data_ptrs = (
@@ -1328,6 +1359,25 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 if i < len(registration_info.dst_state_item_lens)
                 else []
             )
+            if st == StateType.DRAFT_RING and sliced_ring:
+                # The generic path writes a full source row. Here each
+                # destination has only the heads of its own attention rank.
+                from sglang.srt.disaggregation.common.minimax_draft_ring import (
+                    ring_head_slice,
+                )
+
+                try:
+                    ring_head_slice(
+                        src_heads=self.kv_args.m31_ring_heads,
+                        dst_rank=registration_info.dst_tp_rank,
+                        dst_tp=registration_info.dst_attn_tp_size,
+                        src_item_lens=self.kv_args.state_item_lens[i],
+                        dst_item_lens=dst_item_lens,
+                        dst_ptrs=dst_data_ptrs,
+                    )
+                except ValueError as exc:
+                    return False, str(exc)
+                continue
             if not dst_data_ptrs or not dst_item_lens:
                 # Nothing published for this component; let the send path report it.
                 fully_checked = False
@@ -1340,7 +1390,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     dst_item_lens=dst_item_lens,
                     state_type=st,
                     force_flat=(
-                        st in _REPLICATED_STATE_TYPES
+                        check_m31_index
+                        or st in _REPLICATED_STATE_TYPES
                         or get_memory().enable_unified_memory
                     ),
                     src_layer_ids=(
@@ -1355,6 +1406,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     ),
                 )
             except Exception as e:
+                if check_m31_index:
+                    return False, str(e)
                 # Pairing can reject a layout on its own; never let that kill
                 # the bootstrap thread. Fall back to the send path's check.
                 logger.warning(
@@ -2368,8 +2421,49 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         return self._await_transfer_futures(futures)
 
     def set_draft_kv_tensors(self, tensors: List[torch.Tensor]) -> None:
-        """Draft K/V tensors in kv_data_ptrs order, for packing head slices on GPU."""
+        """Draft K/V tensors in registered entry order for GPU head packing."""
         self.draft_kv_tensors = tensors
+
+    def _send_m31_ring(self, registration, entry, src_rows, dst_rows) -> int:
+        """Pack TP1's 33 pages into the selected TP4 replica's own ring slot."""
+        from sglang.srt.disaggregation.common.minimax_draft_ring import (
+            ring_head_slice,
+            ring_pages,
+        )
+        from sglang.srt.disaggregation.mooncake.draft_head_packer import DraftEntryJob
+
+        try:
+            dst_ptrs = registration.dst_state_data_ptrs[entry]
+            start, count = ring_head_slice(
+                src_heads=self.kv_args.m31_ring_heads,
+                dst_rank=registration.dst_tp_rank,
+                dst_tp=registration.dst_attn_tp_size,
+                src_item_lens=self.kv_args.state_item_lens[entry],
+                dst_item_lens=registration.dst_state_item_lens[entry],
+                dst_ptrs=dst_ptrs,
+            )
+            src_pages = np.asarray(ring_pages(src_rows), dtype=np.int64)
+            dst_pages = np.asarray(ring_pages(dst_rows), dtype=np.int64)
+            if len(self.draft_kv_tensors) != len(dst_ptrs):
+                raise ValueError("DSpark ring registered a different K/V entry count")
+            jobs = [
+                DraftEntryJob(
+                    entry=i, dst_base_ptr=ptr, head_start=start, num_heads=count
+                )
+                for i, ptr in enumerate(dst_ptrs)
+            ]
+            return self._get_draft_head_packer().send(
+                src_page_indices=src_pages,
+                dst_page_indices=dst_pages,
+                jobs=jobs,
+                transfer=lambda src, dst, lengths: self.engine.batch_transfer_sync(
+                    registration.mooncake_session_id, src, dst, lengths
+                ),
+                contiguous_slot=True,
+            )
+        except (IndexError, TypeError, ValueError, RuntimeError) as exc:
+            logger.error("DSpark ring transfer failed: %s", exc)
+            return -1
 
     def _get_draft_head_packer(self):
         # Built on the first heterogeneous-TP send, so same-TP serving holds no staging.
@@ -2891,6 +2985,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 if st == StateType.DRAFT_RING and getattr(
                     self.kv_args, "draft_kv_ring_paged", False
                 ):
+                    if (
+                        getattr(self.kv_args, "m31_ring_heads", 0)
+                        and has_heterogeneous_attn_tp
+                    ):
+                        rc = self._send_m31_ring(
+                            target_rank_registration_info, i, indices, dst_indices
+                        ) or rc
+                        continue
                     # An MHA draft's ring is head-sharded: pairing checked equal
                     # registered TP sizes, so this rank sends its own rows to its
                     # peer, also under CP-TP group sharing (attn TP 1, CP n).
@@ -3051,7 +3153,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         continue
                 src_indices = list(indices)
                 dst_indices_local = list(dst_indices)
-                if st == StateType.MINIMAX_DENSE_KV:
+                if st == StateType.MINIMAX_DENSE_KV or getattr(
+                    self.kv_args, "m31_ring_enabled", False
+                ):
                     if len(src_indices) != len(dst_indices_local):
                         raise RuntimeError(
                             f"{st.value} state index length mismatch: "

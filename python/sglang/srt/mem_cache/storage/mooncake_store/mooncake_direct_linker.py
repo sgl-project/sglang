@@ -274,9 +274,16 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         # PP0 probes every stage's keys, so it records each stage's suffixes.
         self.pp_stage_suffixes = self._gather_pp_stage_suffixes(params, local_suffixes)
         self._m31_pp_stores = None
+        self.m31_snapshots = None
+        self.m31_ring = False
+        if stage_pools is not None:
+            from sglang.srt.runtime_context import get_spec
+
+            self.m31_ring = get_spec().speculative_dflash_draft_kv_ring
         if stage_pools is not None and self.pp_rank == 0:
             self._m31_pp_stores = PipelineStores(
-                self.storage, stage_pools, self.pp_stage_suffixes
+                self.storage, stage_pools, self.pp_stage_suffixes,
+                draft_ring=self.m31_ring,
             )
         if self.pp_stage_suffixes is not None:
             self.uniform_attn_keys = self._attn_group_keys_are_uniform(
@@ -351,6 +358,13 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             name=f"mooncake-offload-tp{tp_rank}",
         )
         self.offload_thread.start()
+
+    def draft_snapshots(self, ring):
+        if self.m31_snapshots is None:
+            from .minimax_draft_state import DraftSnapshots
+
+            self.m31_snapshots = DraftSnapshots(self, ring)
+        return self.m31_snapshots
 
     def register_buffers(self) -> None:
         seen = set()
@@ -1090,6 +1104,8 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         logger.info("Mooncake direct linker stats: %s", self.stats)
         if getattr(self, "_m31_pp_stores", None) is not None:
             self._m31_pp_stores.close()
+        if getattr(self, "m31_snapshots", None) is not None:
+            self.m31_snapshots.close()
         self.storage.close()
         if self.mla_broadcaster is not None:
             self.mla_broadcaster.destroy()

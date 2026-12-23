@@ -19,6 +19,7 @@ def _draft_verify_meta_kernel(
     rpi_ptr,
     r2t_ptr,
     stride_r2t,
+    floors,
     qo_indptr_ptr,
     kv_indptr_ptr,
     w_indptr_ptr,
@@ -29,6 +30,8 @@ def _draft_verify_meta_kernel(
     L,
     W,
     HAS_WINDOW: tl.constexpr,
+    RING_ROWS: tl.constexpr,
+    RING_PAGE: tl.constexpr,
     BLOCK_BS: tl.constexpr,
     BLOCK: tl.constexpr,
     NCHUNK: tl.constexpr,
@@ -41,9 +44,15 @@ def _draft_verify_meta_kernel(
     seq_b = tl.load(seq_lens_ptr + b).to(tl.int64)
     kv_start = tl.sum(tl.where(before, seqs, 0), 0)
     if HAS_WINDOW:
-        wls = tl.minimum(seqs, W)
+        if RING_ROWS:
+            slots = tl.load(rpi_ptr + offs_bs, mask=offs_bs < bs, other=0)
+            valid_from = tl.load(floors + slots, mask=(offs_bs < bs) & (slots >= 0), other=0)
+            wls = tl.minimum(tl.maximum(seqs - valid_from, 0), W)
+            wl_b = tl.sum(tl.where(offs_bs == b, wls, 0), 0)
+        else:
+            wls = tl.minimum(seqs, W)
+            wl_b = tl.minimum(seq_b, W)
         w_start = tl.sum(tl.where(before, wls, 0), 0)
-        wl_b = tl.minimum(seq_b, W)
         off_b = seq_b - wl_b
     if c == 0:
         if b == 0:
@@ -60,12 +69,17 @@ def _draft_verify_meta_kernel(
         if HAS_WINDOW:
             tl.store(w_indptr_ptr + b + 1, (w_start + wl_b).to(tl.int32))
             tl.store(w_offsets_ptr + b, off_b.to(tl.int32))
-    row = tl.load(rpi_ptr + b).to(tl.int64) * stride_r2t
+    slot = tl.load(rpi_ptr + b).to(tl.int64)
+    row = slot * stride_r2t
     if HAS_WINDOW:
         for start in range(c * BLOCK, wl_b, NCHUNK * BLOCK):
             i = start + tl.arange(0, BLOCK)
             m = i < wl_b
-            tok = tl.load(r2t_ptr + row + off_b + i, mask=m, other=0)
+            if RING_ROWS:
+                loc = RING_PAGE + slot * RING_ROWS + (off_b + i) % RING_ROWS
+                tok = tl.where(slot >= 0, loc, 0)
+            else:
+                tok = tl.load(r2t_ptr + row + off_b + i, mask=m, other=0)
             tl.store(w_indices_ptr + w_start + i, tok.to(tl.int64), mask=m)
 
 
@@ -83,6 +97,7 @@ def fill_draft_verify_metadata(
     window_kv_indptr=None,
     window_kv_indices=None,
     window_kv_offsets=None,
+    ring=None,
 ):
     if not (window_size == 4095 and num_tokens_per_req in (3, 7) and 1 <= bs <= 128):
         raise ValueError(f"Unexpected DSpark window metadata shape bs={bs} L={num_tokens_per_req} W={window_size}")
@@ -95,6 +110,7 @@ def fill_draft_verify_metadata(
         req_pool_indices,
         req_to_token,
         req_to_token.stride(0),
+        ring.min_pos if ring is not None else dummy,
         qo_indptr,
         kv_indptr,
         window_kv_indptr if has_window else dummy,
@@ -105,8 +121,36 @@ def fill_draft_verify_metadata(
         int(num_tokens_per_req),
         int(window_size) if has_window else 0,
         HAS_WINDOW=has_window,
+        RING_ROWS=ring.rows_per_req if ring is not None else 0,
+        RING_PAGE=ring.sink_rows if ring is not None else 0,
         BLOCK_BS=BLOCK_BS,
         BLOCK=1024,
         NCHUNK=NCHUNK,
         num_warps=4,
+    )
+
+
+@triton.jit
+def _ring_indices_kernel(
+    slots, starts, lengths, indptr, out,
+    PAGE: tl.constexpr, ROWS: tl.constexpr, TILE: tl.constexpr,
+):
+    row = tl.program_id(0)
+    col = tl.program_id(1) * TILE + tl.arange(0, TILE)
+    slot = tl.load(slots + row).to(tl.int64)
+    first_pos = tl.load(starts + row).to(tl.int64)
+    n = tl.load(lengths + row)
+    first_dest = tl.load(indptr + row)
+    loc = PAGE + slot * ROWS + (first_pos + col) % ROWS
+    tl.store(out + first_dest + col, tl.where(slot >= 0, loc, 0), mask=col < n)
+
+
+def fill_ring_indices(slots, starts, lengths, indptr, out, width, page, rows):
+    """Gather DSpark window row IDs without touching the target page table."""
+    if not slots.numel():
+        return
+    tile = 512
+    _ring_indices_kernel[(slots.numel(), triton.cdiv(width, tile))](
+        slots.contiguous(), starts.contiguous(), lengths.contiguous(),
+        indptr, out, page, rows, tile, num_warps=4,
     )

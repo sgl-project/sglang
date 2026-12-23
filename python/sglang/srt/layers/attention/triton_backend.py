@@ -3342,8 +3342,14 @@ def update_sliding_window_buffer(
     """
     if kind is None:
         kind = runner_ids.window_storage
+    ring = getattr(token_to_kv_pool, "m31_draft_ring", None)
+    available = seq_lens
+    if ring is not None:
+        # Unlike the regular DFLASH paged ring this is an absolute-position
+        # ring. A restored prefix can start at any point in the wrap.
+        available = ring.relative_seq_lens(req_pool_indices[:bs], seq_lens[:bs])
     window_kv_lens = torch.minimum(
-        seq_lens,
+        available,
         torch.tensor(sliding_window_size),
     )
     window_kv_indptr[1 : bs + 1] = torch.cumsum(window_kv_lens, dim=0)
@@ -3353,6 +3359,16 @@ def update_sliding_window_buffer(
             window_kv_indptr[-1], dtype=torch.int64, device=device
         )
     window_kv_start_idx = seq_lens - window_kv_lens
+    if ring is not None:
+        ring.fill_indices(
+            req_pool_indices[:bs],
+            window_kv_start_idx,
+            window_kv_lens,
+            window_kv_indptr,
+            window_kv_indices,
+            sliding_window_size,
+        )
+        return window_kv_indptr, window_kv_indices, window_kv_lens, window_kv_start_idx
     token_mapping = (
         token_to_kv_pool.full_to_swa_index_mapping
         if token_to_kv_pool is not None

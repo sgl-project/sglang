@@ -43,7 +43,7 @@ def configure_stage(config, *, pp_rank, pp_size, tp_size):
 class PipelineStores:
     """PP0 owns the local data client plus lightweight remote metadata clients."""
 
-    def __init__(self, storage, pools, suffixes, *, make_client=None):
+    def __init__(self, storage, pools, suffixes, *, make_client=None, draft_ring=False):
         if len(pools) != 4 or len(suffixes) != len(pools):
             raise ValueError("Missing stage suffixes for four-pool lookup")
         if make_client is None:
@@ -56,7 +56,7 @@ class PipelineStores:
         for stage, mapping in enumerate(suffixes):
             names = {str(k) for k in mapping}
             required = {"kv", "indexer"}
-            if stage == len(suffixes) - 1:
+            if stage == len(suffixes) - 1 and not draft_ring:
                 required.add("draft")
             if names != required:
                 raise ValueError(f"Invalid MiniMax pool layout on PP{stage}: {names}")
@@ -81,6 +81,10 @@ class PipelineStores:
                 ThreadPoolExecutor(max_workers=len(pools), thread_name_prefix="pp-store")
             )
             self._stack = stack.pop_all()
+
+    def probe_draft(self, keys):
+        # Acquire the last stage's lease before PP0 freezes the hit.
+        return self._probes[-1](self._storage._tag_keys(keys))
 
     def _probe(self, stage, pages):
         # Bound the RPC size even when many million-token requests arrive together.

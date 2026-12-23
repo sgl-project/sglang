@@ -39,6 +39,7 @@ from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import (
     get_disagg,
+    get_parallel,
     get_spec,
 )
 from sglang.srt.utils import is_npu
@@ -2128,17 +2129,59 @@ def setup_state_kv_args(
     elif empty_corrector_context:
         append_state_component(kv_args, StateType.CORRECTOR_RING, [], [], [])
         append_state_component(kv_args, StateType.REQUEST_ROW, [], [], [])
+    ring_key = None
+    if (
+        (draft_kv_ring is not None or empty_draft_kv_ring)
+        and getattr(kv_args, "main_kv_page_row", False)
+        and get_spec().speculative_algorithm == "DSPARK"
+    ):
+        from sglang.srt.disaggregation.common.minimax_draft_ring import (
+            PAGE_SIZE,
+            PAGES_PER_SLOT,
+            WIRE_KEY,
+        )
+
+        # All PP ranks must publish the same wire even though the first
+        # stages have empty ring and floor buffers.
+        ring_key = WIRE_KEY
+        kv_args.m31_ring_enabled = True
+        is_last_stage = kv_args.pp_rank == get_parallel().pp_size - 1
+        if (draft_kv_ring is not None) != is_last_stage:
+            raise ValueError("Only the final PP stage must own the M3.1 draft ring")
+        index = kv_args.state_types.index(StateType.MINIMAX_INDEX_K)
+        if (
+            not kv_args.kv_layer_ids
+            or kv_args.kv_layer_ids != kv_args.state_layer_ids[index]
+            or len(kv_args.kv_layer_ids) != len(kv_args.state_data_ptrs[index])
+            or len(kv_args.kv_layer_ids) != len(kv_args.kv_data_ptrs)
+        ):
+            raise ValueError("M3.1 main and index entries must cover the same PP layers")
+        if draft_kv_ring is not None:
+            if (
+                not draft_kv_ring.paged
+                or draft_kv_ring.pages_per_req != PAGES_PER_SLOT
+                or kv_args.page_size != PAGE_SIZE
+                or kv_args.num_draft_entries
+            ):
+                raise ValueError("M3.1 PD requires a separate 33-page DSpark ring")
+            kv_args.m31_ring_heads = draft_kv_ring.pool.head_num
+            kv_args.draft_window_pages = PAGES_PER_SLOT
     if draft_kv_ring is not None:
         kv_args.draft_kv_ring_paged = draft_kv_ring.paged
         append_state_component(
-            kv_args, StateType.DRAFT_RING, *draft_kv_ring.ring_buf_infos()
+            kv_args,
+            StateType.DRAFT_RING,
+            *draft_kv_ring.ring_buf_infos(),
+            wire_key=ring_key,
         )
         append_state_component(
             kv_args, StateType.REQUEST_ROW, *draft_kv_ring.floor_buf_infos()
         )
     elif empty_draft_kv_ring:
         # A PP stage without the draft keeps empty slots and sends nothing for them.
-        append_state_component(kv_args, StateType.DRAFT_RING, [], [], [])
+        append_state_component(
+            kv_args, StateType.DRAFT_RING, [], [], [], wire_key=ring_key
+        )
         append_state_component(kv_args, StateType.REQUEST_ROW, [], [], [])
     kv_args.state_window_tails = [
         (window_tails or {}).get(sub_pool) if sub_pool is not None else None

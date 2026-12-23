@@ -9,6 +9,7 @@ _VERIFY = os.getenv("M31_V8_DRAFT_META_CHECK", "0") != "0"
 
 
 def run(backend, plan, n, lens, info, rows, name, num_tokens_per_req):
+    ring = getattr(backend.token_to_kv_pool, "m31_draft_ring", None)
     runner = backend.runner_ids
     table = runner.req_to_token
     if (
@@ -74,6 +75,7 @@ def run(backend, plan, n, lens, info, rows, name, num_tokens_per_req):
             window_kv_indptr=ptr,
             window_kv_indices=ids,
             window_kv_offsets=offsets,
+            ring=ring,
         )
         if not all(torch.equal(a, b) for a, b in zip(ref, views)):
             raise RuntimeError(f"M31_V8_DRAFT_META mismatch at bs={n} L={num_tokens_per_req}")
@@ -94,6 +96,7 @@ def run(backend, plan, n, lens, info, rows, name, num_tokens_per_req):
         window_kv_indptr=ptr,
         window_kv_indices=ids,
         window_kv_offsets=offsets,
+        ring=ring,
     )
     if n not in seen:
         seen.add(n)

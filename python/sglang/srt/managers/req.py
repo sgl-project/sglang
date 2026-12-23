@@ -552,6 +552,8 @@ class Req(ReqDllmMixin):
         # which later stages reuse instead of probing the store. None outside PP.
         self.external_cache_hit_length: Optional[int] = None
         self.pp_external_boundary_frozen = False
+        self.m31_draft_restore_tokens = 0
+        self.m31_draft_prefix_cap = None
         # Where the part of that prefix PP0 found in the store starts, or None.
         self.external_cache_store_start: Optional[int] = None
         # Prefix end whose load verdict the PP ring still owes this request.
@@ -1226,6 +1228,8 @@ class Req(ReqDllmMixin):
             )
 
     def pp_linker_owed_verdict_end(self) -> int:
+        if self.m31_draft_restore_tokens:
+            return self.m31_draft_restore_tokens
         if self.external_cache_store_start is None:
             return 0
         return self.external_cache_hit_length or 0
@@ -1233,6 +1237,10 @@ class Req(ReqDllmMixin):
     def _compute_max_prefix_len(self, input_len: int) -> int:
         # NOTE: the matched length is at most 1 less than the input length to enable logprob computation
         max_prefix_len = input_len - 1
+        if self.m31_draft_prefix_cap is not None and self.kv.req_pool_idx is None:
+            # New request slots have no draft history. An ongoing chunk keeps
+            # its slot, and must not be truncated back to the arrival boundary.
+            max_prefix_len = min(max_prefix_len, self.m31_draft_prefix_cap)
         if (
             self.dllm_config is not None
             and self.dllm_config.requires_separate_context_encoding

@@ -203,8 +203,20 @@ def draft_kv_ring_rows_per_req_from_config(draft_hf_config) -> int:
         get_dflash_attention_sliding_window_size,
     )
 
-    window_left = get_dflash_attention_sliding_window_size(draft_hf_config)
     block_size = int(get_spec().speculative_num_draft_tokens)
+    if get_spec().speculative_algorithm == "DSPARK":
+        from sglang.srt.speculative.dspark_components.m31_draft_ring import (
+            ROWS,
+            validate_draft,
+        )
+
+        validate_draft(
+            draft_hf_config,
+            page_size=int(get_schedule().page_size),
+            verify_width=block_size,
+        )
+        return ROWS
+    window_left = get_dflash_attention_sliding_window_size(draft_hf_config)
     if draft_kv_ring_is_paged(draft_hf_config):
         return draft_kv_ring_paged_rows_per_req(
             window_left=window_left,

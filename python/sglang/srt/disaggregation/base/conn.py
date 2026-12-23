@@ -128,6 +128,10 @@ class KVArgs:
     page_size: int
     draft_rows_dcp_collapsed: bool = False
     draft_kv_ring_paged: bool = False
+    m31_ring_enabled: bool = False
+    # DSpark MHA ring rows are addressed by request slot, distinct from
+    # draft entries appended to the target's page table. Zero for other models.
+    m31_ring_heads: int = 0
     # for system dp
     system_dp_rank: int
     # Local Rust /route registry port; None on scheduler ranks without a listener.

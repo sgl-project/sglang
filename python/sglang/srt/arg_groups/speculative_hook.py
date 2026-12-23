@@ -1079,6 +1079,29 @@ def _handle_dspark(server_args: ServerArgs) -> None:
         read_ragged_verify_mode,
     )
 
+    if os.getenv("SGLANG_M31_DSPARK_DRAFT_RING", "0") == "1":
+        if not (
+            get_platform().is_hip
+            and cfg.disaggregation_mode in ("prefill", "decode")
+            and cfg.disaggregation_transfer_backend == "mooncake"
+            and cfg.speculative_draft_attention_backend in (None, "triton")
+            and cfg.speculative_draft_kv_cache_dtype == "fp8_e4m3"
+            and cfg.speculative_num_draft_tokens == 8
+            and cfg.dcp_size == 1
+            and cfg.attn_cp_size == 1
+            and not cfg.enable_unified_memory
+            and not attn_dp_enabled_of(cfg)
+        ):
+            raise ValueError(
+                "SGLANG_M31_DSPARK_DRAFT_RING requires ROCm Mooncake PD, "
+                "DSpark-7, Triton FP8 E4M3 draft, static pools and no attention DP/CP."
+            )
+        declare_resolution(
+            server_args,
+            "_handle_dspark",
+            speculative_dflash_draft_kv_ring=True,
+            speculative_draft_attention_backend="triton",
+        )
     ragged_mode = read_ragged_verify_mode()
     if (
         cfg.speculative_dspark_align_verify_tokens_to_graph_tier
