@@ -386,7 +386,7 @@ class SchedulerDllmMixin:
             )
             return
 
-        # Retraction parks a session row with its KV still live.
+        # Only ordinary requests are eligible for stall recovery by replay.
         for victim in reversed(holders):
             if not self.tree_cache.is_session_owned(victim):
                 break

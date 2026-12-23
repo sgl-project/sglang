@@ -78,8 +78,7 @@ class RowState(enum.IntEnum):
     - FREE: on the free list.
     - ACTIVE: a request's, running or waiting; a PD decode node's
       preallocated receive row is one too.
-    - PARKED: a streaming session's between turns: no work runs on it, and it
-      comes back only when the session closes.
+    - PARKED: a streaming session keeps the row idle between turns.
     - HELD: bound to no request (beam search members, a retained document
       window); it comes back when its holder ends.
     """
@@ -266,8 +265,7 @@ class RequestTable:
         req.kv.req_pool_idx = None
 
     def park(self, row: int) -> None:
-        """A streaming session keeps the row between turns (a retracted turn
-        parks it again)."""
+        """A streaming session keeps the row after a successful turn."""
         self._move(row, (RowState.ACTIVE, RowState.PARKED), RowState.PARKED)
 
     def unpark(self, row: int) -> None:

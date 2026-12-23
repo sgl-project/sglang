@@ -2814,7 +2814,7 @@ class Envs:
     # warp_any (1.10-1.22x on older uTLX), same numerics to ~2e-5.
     SGLANG_ROCM_MUSE_EXTEND_TLX = EnvBool(False)
     # That FlyDSL full-layer verify with a length-balanced split-KV work list (equal KV chunks per program instead of
-    # equal splits per request), from 4 requests at 4 KV heads per rank and 8 at 2.
+    # equal splits per request), from 3 requests.
     SGLANG_ROCM_MUSE_VERIFY_BALANCED = EnvBool(True)
     # Sliding-layer verify on the FlyDSL kernel (fixed splits over the window), from 16 requests at 4 KV heads per
     # rank and 48 at 2; Triton below.
