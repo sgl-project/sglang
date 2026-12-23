@@ -1,6 +1,7 @@
 import argparse
 import bisect
 import json
+import sys
 import time
 from collections import defaultdict
 from pathlib import Path
@@ -260,8 +261,16 @@ def generate_perfetto_span_layout(engine_root_spans, slot_meta_data):
             root_span["spans"], key=lambda x: int(x["startTimeUnixNano"])
         )
 
+    complete_root_spans = [root for root in engine_root_spans if root["spans"]]
+    skipped = len(engine_root_spans) - len(complete_root_spans)
+    if skipped:
+        print(
+            f"Warning: skipped {skipped} partial request(s) with no operation spans",
+            file=sys.stderr,
+        )
     engine_root_spans = sorted(
-        engine_root_spans, key=lambda x: int(x["spans"][0]["startTimeUnixNano"])
+        complete_root_spans,
+        key=lambda x: int(x["spans"][0]["startTimeUnixNano"]),
     )
     graph = {}
     for root_span in engine_root_spans:
@@ -287,7 +296,7 @@ def __convert_to_perfetto_events(span):
         for event in span["events"]:
             attributes_dict = {
                 attr.get("key"): next(iter(attr.get("value", {}).values()), None)
-                for attr in event["attributes"]
+                for attr in (event.get("attributes") or ())
             }
             perfetto_event = {
                 "ph": "i",
