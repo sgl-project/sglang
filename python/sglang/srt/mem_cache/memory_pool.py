@@ -2040,7 +2040,7 @@ class HybridReqToTokenPool(ReqToTokenPool):
 
         The req holds the authoritative buffer; this keeps the
         req_index_to_mamba_ping_pong_track_buffer_mapping in sync so that
-        set_mamba_track_indices_from_reqs reads correct slot indices.
+        the next device gather reads the correct slot indices.
         """
         if torch.is_tensor(value):
             req.kv.mamba_ping_pong_track_buffer[idx] = value
@@ -2287,6 +2287,11 @@ class KVCache(abc.ABC):
         """Back the first ``num_tokens`` slots of a post-capture pool before
         finalization."""
         raise NotImplementedError(type(self).__name__)
+
+    @contextmanager
+    def backed_prefix_view(self, num_tokens: int):
+        """Expose only the backed prefix of a post-capture pool to whole-buffer reads."""
+        yield
 
     def get_post_capture_buffer_spans(self) -> dict[int, int]:
         """Return the finalized spans of the pool's post-capture allocations."""
@@ -4845,6 +4850,9 @@ class HybridLinearKVPool(KVCache):
     def ensure_backed_tokens(self, num_tokens: int) -> None:
         self.full_kv_pool.ensure_backed_tokens(num_tokens)
 
+    def backed_prefix_view(self, num_tokens: int):
+        return self.full_kv_pool.backed_prefix_view(num_tokens)
+
     def finalize_backing(self, config) -> None:
         # Only the attention KV is resized; the mamba state cache is fixed pre-capture.
         self.full_kv_pool._finalize_backing_tokens(config.max_total_num_tokens)
@@ -5494,11 +5502,16 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         for owner, tokens_for in self._post_capture_owners:
             owner.finalize(tokens_for(final_num_tokens))
         self.size = int(final_num_tokens)
+        final_rows = self.size + self.page_size
+        self.kv_buffer = [
+            buf[:final_rows] if buf.shape[0] > final_rows else buf
+            for buf in self.kv_buffer
+        ]
 
     def get_post_capture_buffer_spans(self) -> dict[int, int]:
         return {
             ptr: span
-            for owner in self._post_capture_owners
+            for owner, _ in self._post_capture_owners
             for ptr, span in owner.get_final_buffer_spans().items()
         }
 
@@ -5600,11 +5613,12 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         )
         for owner, tokens_for in self._post_capture_owners:
             owner.ensure_prefix(tokens_for(rows))
+        prev_backed_view_rows = self._backed_view_rows
         self._backed_view_rows = rows
         try:
             yield
         finally:
-            self._backed_view_rows = None
+            self._backed_view_rows = prev_backed_view_rows
 
     def get_kv_buffer(self, layer_id: int):
         return self.get_key_buffer(layer_id), self.get_value_buffer(layer_id)

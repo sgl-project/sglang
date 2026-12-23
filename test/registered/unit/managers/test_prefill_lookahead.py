@@ -23,6 +23,7 @@ from sglang.srt.managers.prefill_lookahead import (
 from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
     PrefillAdder,
+    PrefillOutcome,
 )
 from sglang.test.scheduler_test_utils import FakeReq
 
@@ -696,7 +697,7 @@ class _ScriptedAdder(PrefillAdder):
     def charge_head_prefix_pin(self, tokens):
         self.charged.append(tokens)
 
-    def batch_is_full_after_rejection(self, req):
+    def batch_is_full_after_no_token(self, req):
         type(self).rejection_hook_reqs.append(req.rid)
         return True
 
@@ -704,15 +705,16 @@ class _ScriptedAdder(PrefillAdder):
         type(self).offered.append(req.rid)
         verdict = self.verdicts.get(req.rid, AddReqResult.NO_TOKEN)
         result, admit = verdict if isinstance(verdict, tuple) else (verdict, False)
-        if admit or result == AddReqResult.CONTINUE:
+        admitted = admit or result == AddReqResult.CONTINUE
+        if admitted:
             self.can_run_list.append(req)
-        return result
+        return PrefillOutcome(admitted=admitted, scan_verdict=result)
 
 
 class _ScanHarness:
     """The admission scan's skeleton around `AdmissionLookaheadPass`.
 
-    `Scheduler._get_new_batch_prefill_raw` offers the waiting queue to a
+    `Scheduler._scan_waiting_queue` offers the waiting queue to a
     `PrefillAdder` in order and asks the pass object what each verdict means
     for the scan. Every non-lookahead admission rule of that loop (LoRA,
     storage prefetch, pooling mode, preemption, batch size) is left out: what
@@ -756,41 +758,41 @@ class _ScanHarness:
             if lookahead.scan_spent:
                 break
             is_candidate = lookahead.begin_candidate()
-            before = len(adder.can_run_list)
-            res = adder.add_one_req(
+            outcome = adder.add_one_req(
                 req, has_chunked_req=False, truncation_align_size=None
             )
-            added = len(adder.can_run_list) > before
-            if added:
+            is_no_token = outcome.scan_verdict == AddReqResult.NO_TOKEN
+            if outcome.admitted:
                 lookahead.count_admitted(is_candidate)
             if lookahead.needs_head:
                 lookahead.observe_head(
                     rid=req.rid,
                     node=req.last_node,
                     tokens=req.prefix_len,
-                    is_no_token=(res == AddReqResult.NO_TOKEN),
-                    added=added,
+                    is_no_token=is_no_token,
+                    added=outcome.admitted,
                 )
-            if res != AddReqResult.CONTINUE:
-                keep_scanning = lookahead.keep_scanning(
-                    req=req,
-                    is_no_token=(res == AddReqResult.NO_TOKEN),
-                    is_unschedulable=(res == AddReqResult.UNSCHEDULABLE),
-                    added=added,
-                    is_candidate=is_candidate,
-                )
-                if res == AddReqResult.NO_TOKEN and not lookahead.active:
-                    batch_is_full = adder.batch_is_full_after_rejection(req)
-                if res == AddReqResult.UNSCHEDULABLE and not added and not is_candidate:
-                    unschedulable.append(req)
-                    continue
-                if keep_scanning:
-                    continue
-                break
+            if outcome.scan_verdict == AddReqResult.CONTINUE:
+                continue
+            keep_scanning = lookahead.keep_scanning(
+                req=req,
+                is_no_token=is_no_token,
+                is_unschedulable=(outcome.scan_verdict == AddReqResult.UNSCHEDULABLE),
+                added=outcome.admitted,
+                is_candidate=is_candidate,
+            )
+            if is_no_token and not lookahead.active:
+                batch_is_full = adder.batch_is_full_after_no_token(req)
+            if outcome.scan_verdict == AddReqResult.UNSCHEDULABLE and not is_candidate:
+                unschedulable.append(req)
+                continue
+            if keep_scanning:
+                continue
+            break
         if lookahead.needs_head:
             lookahead.head_not_offered()
         if lookahead.active:
-            batch_is_full = adder.batch_is_full_after_rejection(lookahead.blocked_req)
+            batch_is_full = adder.batch_is_full_after_no_token(lookahead.blocked_req)
         for req in unschedulable:
             self.aborted.append(req.rid)
             self.queue.remove(req)
