@@ -5,9 +5,7 @@ Manual-only (not registered for CI). Exercises module-level handlers and
 ``test/registered/unit/server_args/test_server_args.py``.
 """
 
-import os
 import unittest
-from unittest.mock import patch
 
 from sglang.srt.arg_groups.cuda_graph_hook import (
     apply_cuda_graph_disaggregation_roles,
@@ -17,15 +15,14 @@ from sglang.srt.arg_groups.kv_cache_hook import handle_unified_memory_pool
 from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.arg_groups.pd_disaggregation_hook import (
     handle_pd_disaggregation,
-    logger as pd_logger,
 )
+from sglang.srt.arg_groups.pd_disaggregation_hook import logger as pd_logger
 from sglang.srt.arg_groups.serving_hook import handle_load_balance_method
 from sglang.srt.arg_groups.speculative_hook import handle_speculative_decoding
 from sglang.srt.model_executor.cuda_graph_config import Backend
-from sglang.srt.runtime_context import get_context, get_server_args, reset_context
+from sglang.srt.runtime_context import get_context, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.test_utils import CustomTestCase
-
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -292,7 +289,9 @@ class TestPDCudaGraphRoles(CustomTestCase):
             cuda_graph_backend_prefill="full",
             cuda_graph_backend_decode="full",
         )
-        cfg = resolution_result(args, "cuda_graph_config", default=args.cuda_graph_config)
+        cfg = resolution_result(
+            args, "cuda_graph_config", default=args.cuda_graph_config
+        )
         self.assertNotEqual(cfg.decode.backend, Backend.DISABLED)
         self.assertNotEqual(cfg.prefill.backend, Backend.DISABLED)
 
@@ -326,7 +325,6 @@ class TestPDDcpCombos(CustomTestCase):
         self.assertEqual(args.dcp_size, 4)
         self.assertTrue(resolution_result(args, "disable_radix_cache"))
 
-
     def test_pd_decode_dcp_accepts_fake(self):
         """PD decode DCP + fake (synthetic benchmark) is accepted."""
         args = _make_pd_args(
@@ -347,9 +345,7 @@ class TestPDLoadBalanceMethod(CustomTestCase):
 
     def test_non_pd_defaults_to_round_robin(self):
         args = _make_load_balance_args(disaggregation_mode="null")
-        self.assertEqual(
-            resolution_result(args, "load_balance_method"), "round_robin"
-        )
+        self.assertEqual(resolution_result(args, "load_balance_method"), "round_robin")
 
     def test_pd_prefill_defaults_to_follow_bootstrap_room(self):
         args = _make_load_balance_args(
@@ -366,9 +362,7 @@ class TestPDLoadBalanceMethod(CustomTestCase):
             disaggregation_mode="decode",
             disaggregation_transfer_backend="mooncake",
         )
-        self.assertEqual(
-            resolution_result(args, "load_balance_method"), "round_robin"
-        )
+        self.assertEqual(resolution_result(args, "load_balance_method"), "round_robin")
 
     def test_pd_prefill_explicit_override(self):
         args = _make_load_balance_args(
@@ -376,9 +370,7 @@ class TestPDLoadBalanceMethod(CustomTestCase):
             disaggregation_transfer_backend="mooncake",
             load_balance_method="round_robin",
         )
-        self.assertEqual(
-            resolution_result(args, "load_balance_method"), "round_robin"
-        )
+        self.assertEqual(resolution_result(args, "load_balance_method"), "round_robin")
 
     def test_invalid_disaggregation_mode_raises(self):
         with self.assertRaises(ValueError) as ctx:
