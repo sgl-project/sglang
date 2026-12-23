@@ -2,6 +2,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.quantization.fp8_bytes import e4m3_store_view, store_e4m3
+
 
 # ROWS is not specialized: one compile serves every decode / verify batch size
 @triton.jit(do_not_specialize=["ROWS", "LOG1P_STRIDE"])
@@ -35,7 +37,7 @@ def _indexer_q_quant_head_gate_kernel(
     if ROUND_SCALE:
         scale = tl.exp2(tl.ceil(tl.log2(scale)))
     quant = tl.minimum(tl.maximum(q / scale[:, None], -448.0), 448.0)
-    tl.store(Q8 + rows[:, None] * 128 + cols[None, :], quant, rows[:, None] < ROWS)
+    store_e4m3(Q8 + rows[:, None] * 128 + cols[None, :], quant, rows[:, None] < ROWS)
     tok = rows // HEADS
     head = rows % HEADS
     gate = tl.load(G + tok * GATE_STRIDE + head, rows < ROWS, other=0).to(tl.float32)
@@ -86,7 +88,7 @@ def indexer_q_quant_head_gate(
         _indexer_q_quant_head_gate_kernel[(triton.cdiv(tokens * heads, 32),)](
             query,
             gate,
-            q8,
+            e4m3_store_view(q8),
             weights,
             ssmax_log1p_pos if use_ssmax else gate,
             ssmax_s if use_ssmax else gate,

@@ -4,6 +4,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.quantization.fp8_bytes import e4m3_store_view, store_e4m3
+
 
 # Triton implementation
 @triton.jit
@@ -74,7 +76,7 @@ def _act_quant_kernel(
 
     # Store quantized output
     y_ptrs = Y_ptr + rows[:, None] * N + cols[None, :]
-    tl.store(y_ptrs, y, mask=mask)
+    store_e4m3(y_ptrs, y, mask)
 
     # Store scales
     s_cols = pid_n
@@ -124,7 +126,7 @@ def act_quant(
 
     _act_quant_kernel[grid](
         x_flat,
-        y_flat,
+        e4m3_store_view(y_flat),
         s_flat,
         M,
         N,
