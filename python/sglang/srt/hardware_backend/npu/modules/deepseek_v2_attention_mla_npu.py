@@ -24,6 +24,7 @@ from sglang.srt.hardware_backend.npu.attention.mla_preprocess import (
     is_mla_preprocess_enabled,
 )
 from sglang.srt.hardware_backend.npu.dcp_extend_gather import (
+    PACKED_GATHER_CAPACITY_ROWS,
     NPUDecodeContextParallelMetadata,
     dcp_extend_crop_free,
     dcp_extend_gather_buffer,
@@ -675,7 +676,7 @@ def _pad_dcp_extend_send(shards: torch.Tensor, plan) -> torch.Tensor:
 
 
 class _DcpGatherPrefetcher:
-    """Gather packed prefixes on a side stream into two layer-parity slots."""
+    """Gather packed prefixes on a side stream into one or two slots."""
 
     def __init__(self) -> None:
         self.stream = torch.npu.Stream(priority=0)
@@ -688,15 +689,16 @@ class _DcpGatherPrefetcher:
             blocking_wait = os.getenv("HCCL_BLOCKING_WAIT", "0")
         blocking_wait_enabled = blocking_wait.lower() in ("1", "true", "t", "yes", "y")
         tbo = is_tbo_enabled()
+        self.single_buffer = not tbo and envs.SGLANG_NPU_DCP_SINGLE_GATHER_BUFFER.get()
         self.reuse_send = not tbo and (
-            envs.SGLANG_NPU_DCP_REUSE_GATHER_SEND.get()
-            or envs.SGLANG_NPU_DCP_SINGLE_GATHER_BUFFER.get()
+            envs.SGLANG_NPU_DCP_REUSE_GATHER_SEND.get() or self.single_buffer
         )
         self.prefetch = not (blocking_wait_enabled or tbo)
 
     def _gather_prefix(self, m, metadata, plan, layer_id):
-        slot = layer_id % 2
         pool = get_token_to_kv_pool()
+        slot = 0 if self._use_single_buffer(pool) else layer_id % 2
+        alignment = PACKED_GATHER_CAPACITY_ROWS if self.reuse_send else 1
         compute_stream = torch.npu.current_stream()
         # The previous reader of this slot and the prefix's pool writes must
         # finish before the side stream reuses the storage.
@@ -734,10 +736,16 @@ class _DcpGatherPrefetcher:
                 send_nope = _pad_dcp_packed_send(send_nope, plan, parallel.dcp_rank)
                 send_rope = _pad_dcp_packed_send(send_rope, plan, parallel.dcp_rank)
             out_nope = dcp_extend_gather_buffer(
-                f"packed_latent_{slot}", send_nope, plan.rows
+                f"packed_latent_{slot}",
+                send_nope,
+                plan.rows,
+                capacity_alignment=alignment,
             )
             out_rope = dcp_extend_gather_buffer(
-                f"packed_rope_{slot}", send_rope, plan.rows
+                f"packed_rope_{slot}",
+                send_rope,
+                plan.rows,
+                capacity_alignment=alignment,
             )
             dcp_issue_gather_chunks(parallel.dcp_group, out_nope, send_nope, plan)
             dcp_issue_gather_chunks(parallel.dcp_group, out_rope, send_rope, plan)
@@ -758,6 +766,35 @@ class _DcpGatherPrefetcher:
             and not getattr(pool, "dsa_kv_cache_store_fp8", False)
         )
 
+    def _use_single_buffer(self, pool) -> bool:
+        # Only direct pools have the read/stream lifetime contract required
+        # by this optimization. Other pools keep the existing two-slot path.
+        return self.single_buffer and self._supports_direct_send(pool)
+
+    def _prefetch_next(self, m, metadata, plan) -> None:
+        if not self.prefetch:
+            return
+        pool = get_token_to_kv_pool()
+        k_buffer = getattr(pool, "k_buffer", None)
+        next_layer = m.layer_id + 1
+        if (
+            k_buffer is not None
+            and len(k_buffer) == pool.layer_num
+            and next_layer < pool.start_layer + pool.layer_num
+        ):
+            metadata.packed_pending = self._gather_prefix(
+                m, metadata, plan, next_layer
+            )
+
+    def finish(self, m, metadata, plan) -> None:
+        """Enqueue the next gather after the last attention read of this slot.
+
+        _gather_prefix orders the gather stream after the current compute
+        stream. This is a device dependency, not a host synchronization.
+        """
+        if self._use_single_buffer(get_token_to_kv_pool()):
+            self._prefetch_next(m, metadata, plan)
+
     def prime(self, m, metadata, plan) -> None:
         if self.prefetch and not metadata.packed_started:
             metadata.packed_pending = self._gather_prefix(m, metadata, plan, m.layer_id)
@@ -776,27 +813,16 @@ class _DcpGatherPrefetcher:
         # the buffer's cached reference while attention still holds its data.
         out_nope.record_stream(compute_stream)
         out_rope.record_stream(compute_stream)
-        # For the optimized path, the next prefix uses the other parity slot
-        # and can begin before this layer's tail copy.
-        if not self.reuse_send:
+        if self._use_single_buffer(get_token_to_kv_pool()):
+            # Do not overwrite the only slot until sparse attention has
+            # consumed it. finish() schedules the next layer's prefix.
             _write_packed_extend_tail(out_nope, out_rope, k_nope, k_pe, plan)
-
-        if self.prefetch:
-            pool = get_token_to_kv_pool()
-            k_buffer = getattr(pool, "k_buffer", None)
-            next_layer = m.layer_id + 1
-            # Only prefetch through direct pools with a complete local layer
-            # range. Routed or layer-split pools read on demand.
-            if (
-                k_buffer is not None
-                and len(k_buffer) == pool.layer_num
-                and next_layer < pool.start_layer + pool.layer_num
-            ):
-                metadata.packed_pending = self._gather_prefix(
-                    m, metadata, plan, next_layer
-                )
-        if self.reuse_send:
+        elif self.reuse_send:
+            self._prefetch_next(m, metadata, plan)
             _write_packed_extend_tail(out_nope, out_rope, k_nope, k_pe, plan)
+        else:
+            _write_packed_extend_tail(out_nope, out_rope, k_nope, k_pe, plan)
+            self._prefetch_next(m, metadata, plan)
         return out_nope, out_rope
 
 
@@ -1035,6 +1061,11 @@ def forward_dsa_core_npu(
     if dcp_gathers_kv:
         # So no later layer or forward reads a stale gather.
         dcp_metadata.extend_kv = None
+        if isinstance(gather_plan, DcpPackedReadPlan):
+            # The gathered-KV sparse operator has been enqueued on the compute
+            # stream. The next layer can now reuse the single slot and overlap
+            # the remaining V/O projection, FFN and next QKV preparation.
+            _dcp_gather_prefetcher_get().finish(m, dcp_metadata, gather_plan)
 
     # DCP may already have projected the partials to the narrower V dimension.
     if attn_output.shape[-1] == m.kv_lora_rank:
