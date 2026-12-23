@@ -101,6 +101,7 @@ class ZigzagContextParallelMetadata(BaseContextParallelMetadata):
     per_rank_actual_token: Optional[List[int]] = None
     max_rank_len: Optional[List[int]] = None
     per_rank_logical_token: Optional[List[int]] = None
+    moe_local_token_count: Optional[Any] = None  # PR43277 remainder
 
     # Per-sequence FlashAttention tensors (shape [bs] or [bs + 1]).
     kv_len_prev_tensor: Optional[Any] = None
@@ -135,6 +136,115 @@ class ZigzagContextParallelMetadata(BaseContextParallelMetadata):
 ContextParallelMetadata = ZigzagContextParallelMetadata
 
 
+def zigzag_rows_per_request(
+    extend_lens: List[int], cp_rank: int, cp_size: int
+) -> List[int]:
+    """Local token rows each request contributes on this zigzag CP rank.
+
+    Rank ``r`` owns block ``r`` (early) and block ``2C-1-r`` (late) of every
+    request's ``2C`` contiguous blocks.
+    """
+    cp_segment_num = cp_size * 2
+    counts: List[int] = []
+    for length in extend_lens:
+        base = int(length) // cp_segment_num
+        rem = int(length) % cp_segment_num
+        block_sizes = [
+            base + 1 if block_id < rem else base for block_id in range(cp_segment_num)
+        ]
+        counts.append(block_sizes[cp_rank] + block_sizes[cp_segment_num - 1 - cp_rank])
+    return counts
+
+
+def is_zigzag_extend(forward_batch) -> bool:
+    return forward_batch.forward_mode.is_context_parallel_extend() and isinstance(
+        forward_batch.attn_cp_metadata, ZigzagContextParallelMetadata
+    )
+
+
+def _zigzag_rank_major_logical(hidden_states: torch.Tensor, forward_batch):
+    """Strip CP padding from a boundary all-gather into rank-major logical rows.
+
+    Layer-boundary DSA/MLA CP uses ``attn_cp_interleave_gather``, which stacks
+    equal physical shards ``[rank0_pad | rank1_pad | ...]``. Zigzag KDA needs
+    the unpadded concatenation before ``cp_reverse_index`` reordering.
+    """
+    meta = forward_batch.attn_cp_metadata
+    cp_size = get_parallel().attn_cp_size
+    per_rank = meta.per_rank_logical_token or meta.per_rank_actual_token
+    physical = max(meta.per_rank_actual_token)
+    expected_padded = cp_size * physical
+    expected_logical = sum(int(n) for n in per_rank)
+    if hidden_states.shape[0] == expected_padded:
+        chunks = torch.split(hidden_states, physical, dim=0)
+        return torch.cat(
+            [chunks[rank][: per_rank[rank]] for rank in range(cp_size)], dim=0
+        )
+    if hidden_states.shape[0] == expected_logical:
+        return hidden_states
+    raise RuntimeError(
+        "Zigzag CP sequence restore got unexpected gathered rows: "
+        f"got={hidden_states.shape[0]}, expected_padded={expected_padded}, "
+        f"expected_logical={expected_logical}, cp_size={cp_size}."
+    )
+
+
+def cp_zigzag_gathered_to_sequence_order(hidden_states, forward_batch):
+    """Reorder already-gathered zigzag shards to chronological token order.
+
+    Communication already happened at the layer boundary; this only permutes.
+    Without it, KDA would recur over rank-major zigzag blocks and go wrong.
+    """
+    if not is_zigzag_extend(forward_batch):
+        return hidden_states
+    meta = forward_batch.attn_cp_metadata
+    gathered = _zigzag_rank_major_logical(hidden_states, forward_batch)
+    chunks = torch.split(gathered, meta.reverse_split_len, dim=0)
+    return torch.cat([chunks[i] for i in meta.cp_reverse_index], dim=0).contiguous()
+
+
+def cp_sequence_to_zigzag_gathered_order(hidden_states, forward_batch, gathered_rows):
+    """Chronological tokens → rank-major padded zigzag layout for reduce-scatter."""
+    if not is_zigzag_extend(forward_batch):
+        return hidden_states
+    meta = forward_batch.attn_cp_metadata
+    cp_size = get_parallel().attn_cp_size
+    per_rank = meta.per_rank_logical_token or meta.per_rank_actual_token
+    physical = max(meta.per_rank_actual_token)
+    chrono_lens = [meta.reverse_split_len[i] for i in meta.cp_reverse_index]
+    if hidden_states.shape[0] != sum(chrono_lens):
+        raise RuntimeError(
+            "Zigzag CP sequence→gathered got unexpected chrono rows: "
+            f"got={hidden_states.shape[0]}, expected={sum(chrono_lens)}."
+        )
+    chrono_parts = torch.split(hidden_states, chrono_lens, dim=0)
+    slots: List[Optional[torch.Tensor]] = [None] * len(meta.reverse_split_len)
+    for chrono_i, slot_i in enumerate(meta.cp_reverse_index):
+        slots[slot_i] = chrono_parts[chrono_i]
+    gathered_logical = torch.cat(slots, dim=0)
+
+    rank_chunks = []
+    offset = 0
+    for rank in range(cp_size):
+        n = int(per_rank[rank])
+        piece = gathered_logical[offset : offset + n]
+        offset += n
+        pad = physical - piece.shape[0]
+        if pad > 0:
+            padding = [0, 0] * (piece.ndim - 1) + [0, pad]
+            piece = F.pad(piece, padding, mode="constant", value=0)
+        rank_chunks.append(piece)
+    out = torch.cat(rank_chunks, dim=0)
+    if out.shape[0] != gathered_rows:
+        # Boundary AG may have used a different pad align; match caller size.
+        if out.shape[0] < gathered_rows:
+            padding = [0, 0] * (out.ndim - 1) + [0, gathered_rows - out.shape[0]]
+            out = F.pad(out, padding, mode="constant", value=0)
+        else:
+            out = out[:gathered_rows]
+    return out.contiguous()
+
+
 class ZigzagCPStrategy(ContextParallelStrategy):
     name = "zigzag"
     kind = ContextParallelStrategyKind.ZIGZAG
@@ -150,6 +260,21 @@ class ZigzagCPStrategy(ContextParallelStrategy):
         default one such request runs the whole batch without CP.
         """
         self._short_requests_allowed = True
+
+    def moe_num_token_non_padded(self, forward_batch):
+        """Local MoE dispatch consumes the logical prefix of a padded shard."""
+        # PR43277 remainder
+        metadata = forward_batch.attn_cp_metadata
+        if getattr(metadata, "moe_local_token_count", None) is None:
+            lengths = metadata.per_rank_logical_token or metadata.per_rank_actual_token
+            import torch
+
+            metadata.moe_local_token_count = torch.tensor(
+                lengths[self.cp_rank],
+                dtype=torch.int32,
+                device=forward_batch.input_ids.device,
+            )
+        return metadata.moe_local_token_count
 
     def can_apply(self, num_tokens: int, forward_batch) -> bool:
         if self.cp_size <= 1 or num_tokens < self.cp_size * 2:
@@ -438,7 +563,77 @@ class ZigzagCPStrategy(ContextParallelStrategy):
             CPAttentionBackendKind.FLASH_ATTENTION,
             CPAttentionBackendKind.TRTLLM_MHA,
             CPAttentionBackendKind.FLASHINFER,
+            CPAttentionBackendKind.DSA,
         ]
+
+    def shard_local_tokens(self, input_: Any, forward_batch=None) -> Any:
+        """Select this rank's zigzag token rows from a global-order tensor."""
+        if (
+            forward_batch is None
+            or getattr(forward_batch, "attn_cp_metadata", None) is None
+        ):
+            raise RuntimeError(
+                "Zigzag shard_local_tokens requires forward_batch.attn_cp_metadata."
+            )
+        if isinstance(input_, (tuple, list)):
+            indices = self.local_q_indices(len(input_), forward_batch)
+            if indices.numel() == 0:
+                return input_.__class__()
+            index_list = indices.tolist()
+            return input_.__class__(input_[i] for i in index_list)
+
+        tokens = int(input_.shape[0]) if hasattr(input_, "shape") else len(input_)
+        indices = self.local_q_indices(tokens, forward_batch)
+        if indices.numel() == 0:
+            if hasattr(input_, "new_empty"):
+                return input_.new_empty(0, *input_.shape[1:])
+            return input_[:0]
+        # local_q_indices follows input_ids / metadata device; the tensor being
+        # sliced (e.g. CPU expand buffers in DSA metadata) may differ.
+        if hasattr(input_, "device") and indices.device != input_.device:
+            indices = indices.to(device=input_.device)
+        return input_[indices]
+
+    def shard_per_request(
+        self,
+        extend_seqs_cpu: List[int],
+        extend_seqs: Any,
+    ):
+        """Local Q segments in early-all / late-all order (PR #43277).
+
+        Zigzag owns block ``r`` then block ``2C-1-r``. DSA metadata must keep
+        those as separate Q segments with repeated request IDs; merging them
+        into one contiguous length per request makes late tokens attend with
+        early causal bounds.
+        """
+        # PR43277_ZIGZAG_DSA_SEGMENTS
+        q_lens_cpu: List[int] = []
+        bs_idx_cpu: List[int] = []
+        for block in (self.cp_rank, 2 * self.cp_size - 1 - self.cp_rank):
+            for request, length in enumerate(extend_seqs_cpu):
+                base, remainder = divmod(int(length), 2 * self.cp_size)
+                count = base + int(block < remainder)
+                if count:
+                    q_lens_cpu.append(count)
+                    bs_idx_cpu.append(request)
+        q_lens = extend_seqs.new_tensor(q_lens_cpu)
+        bs_idx = torch.tensor(bs_idx_cpu, device=extend_seqs.device, dtype=torch.int32)
+        return q_lens_cpu, q_lens, bs_idx_cpu, bs_idx
+
+    def materialize_full_indexer_k_cache(self, key: Any, forward_batch) -> Any:
+        return self.gather_kv_cache(
+            key.contiguous(), forward_batch, torch.cuda.current_stream()
+        )
+
+    def all_gather_dsa_trtllm_fp8_kv(self, forward_batch, k: Any, k_rope: Any) -> Any:
+        kv_lora_rank = k.shape[-1]
+        qk_rope_head_dim = k_rope.shape[-1]
+        kv_dtype = k.dtype
+        kv = torch.cat((k, k_rope), dim=-1).view(torch.uint8)
+        kv = self.gather_kv_cache(
+            kv.contiguous(), forward_batch, torch.cuda.current_stream()
+        ).view(kv_dtype)
+        return kv.split((kv_lora_rank, qk_rope_head_dim), dim=-1)
 
     def run_attention(
         self,
@@ -447,10 +642,14 @@ class ZigzagCPStrategy(ContextParallelStrategy):
         device: Any,
         attn_fn: Callable[..., Any],
         attention_backend: CPAttentionBackendKind = CPAttentionBackendKind.FLASH_ATTENTION,
+        **kwargs,
     ) -> Any:
         assert attention_backend in self.get_supported_attention_backend(), (
             f"{self.name} CP does not support {attention_backend=}"
         )
+        if attention_backend == CPAttentionBackendKind.DSA:
+            # DSA backend runs attention itself (same contract as interleave).
+            return None
 
         meta = forward_batch.attn_cp_metadata
         logical_tokens = meta.total_q_prev_tokens + meta.total_q_next_tokens
@@ -526,17 +725,27 @@ class ZigzagCPStrategy(ContextParallelStrategy):
         )
 
     def materialize_full_mla_kv(
-        self, forward_batch, layer: Any, k_nope: Any, k_rope: Any
-    ) -> None:
+        self,
+        forward_batch,
+        layer: Any,
+        k_nope: Any,
+        k_rope: Any,
+        stream: Optional[Any] = None,
+    ) -> Any:
+        # Match InterleaveCPStrategy: DSA ``prepare_kv_for_attention`` unpacks
+        # the returned (k_nope, k_rope) pair. Writing only the MLA KV pool and
+        # returning None breaks absorb-prepare unpacking.
+        del layer
         kv_lora_rank = k_nope.shape[-1]
-        latent = torch.cat([k_nope, k_rope], dim=-1).contiguous()
-        latent_full = self.gather_kv_cache(latent, forward_batch)
-        get_kv_layers().layer(layer.layer_id).store_mla(
-            layer,
-            KVWriteLoc.for_batch(forward_batch),
-            latent_full[..., :kv_lora_rank],
-            latent_full[..., kv_lora_rank:],
+        latent_cache = torch.cat([k_nope, k_rope], dim=-1).squeeze(1)
+        full_latent = self.gather_kv_cache(
+            latent_cache.contiguous(),
+            forward_batch,
+            stream if stream is not None else torch.cuda.current_stream(),
         )
+        k_nope = full_latent[..., :kv_lora_rank].unsqueeze(1)
+        k_rope = full_latent[..., kv_lora_rank:].unsqueeze(1)
+        return k_nope, k_rope
 
     def _all_gather_reorganized(self, x: torch.Tensor, forward_batch):
         meta = forward_batch.attn_cp_metadata

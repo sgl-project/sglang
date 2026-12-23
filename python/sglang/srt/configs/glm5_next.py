@@ -256,10 +256,20 @@ class Glm5NextTextConfig(PretrainedConfig):
 
     @property
     def mamba2_cache_params(self) -> KimiLinearCacheParams:
-        from sglang.srt.runtime_context import linear_attn_tp_size
+        from sglang.srt.runtime_context import get_parallel, linear_attn_tp_size
+
+        tp_world_size = linear_attn_tp_size()
+        from sglang.srt.layers.cp.kda_kcp import kcp_ssm_head_shard_enabled
+
+        if kcp_ssm_head_shard_enabled():
+            # KCP Plan B: the pool shards heads over the attention-CP group
+            # while KDA weights stay replicated (linear_attn_tp_size() == 1);
+            # rank r owns heads [r*H/P, (r+1)*H/P) of every slot, restoring
+            # the stock per-slot state cost.
+            tp_world_size = get_parallel().attn_cp_size
 
         shape = KimiLinearStateShape.create(
-            tp_world_size=linear_attn_tp_size(),
+            tp_world_size=tp_world_size,
             num_heads=self.linear_attn_config["num_heads"],
             head_dim=self.linear_attn_config["head_dim"],
             conv_kernel_size=self.linear_attn_config["short_conv_kernel_size"],
