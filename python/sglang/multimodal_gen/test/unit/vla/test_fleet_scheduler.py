@@ -682,11 +682,26 @@ def test_server_args_and_protocol_fleet_wiring_validation(
             cosmos_args,  # type: ignore[arg-type]
         )
 
-    # action_metadata exposes active fleet scheduling policy and capability.
+
+def test_action_metadata_and_openpi_flat_buffer_remaining_ms(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import numpy as np
+
+    import sglang.multimodal_gen.runtime.entrypoints.action.protocol as protocol_mod
+    from sglang.multimodal_gen.configs.sample.pi05 import Pi05SamplingParams
+
+    monkeypatch.setattr(
+        protocol_mod,
+        "_resolve_action_sampling_params_cls",
+        lambda _args: Pi05SamplingParams,
+    )
     pi05_args = SimpleNamespace(
         model_id=None,
         model_path="lerobot/pi05_base",
         served_model_name="pi05-fleet",
+        output_path=None,
+        comfyui_mode=False,
         num_gpus=1,
         tp_size=1,
         sp_degree=1,
@@ -704,19 +719,24 @@ def test_server_args_and_protocol_fleet_wiring_validation(
     }
     assert meta["capabilities"]["buffer_aware_scheduling"] is True
 
-    # OpenPI flat top-level buffer_remaining_ms is normalized into ActionSamplingParams.
-    import numpy as np
-
+    flat_payload = {
+        "task": "pick up cup",
+        "observation.images.base_0_rgb": np.zeros((4, 4, 3), dtype=np.uint8),
+        "observation.state": [0.0] * 32,
+        "buffer_remaining_ms": 95.0,
+    }
     flat_sp = build_action_sampling_params(
-        {
-            "task": "pick up cup",
-            "observation.images.base_0_rgb": np.zeros((4, 4, 3), dtype=np.uint8),
-            "observation.state": [0.0] * 32,
-            "buffer_remaining_ms": 95.0,
-        },
+        flat_payload,
         pi05_args,  # type: ignore[arg-type]
     )
     assert flat_sp.buffer_remaining_ms == pytest.approx(95.0)
+
+    pi05_args.action_fleet_scheduling_policy = "fifo"
+    with pytest.raises(ValueError, match="buffer_remaining_ms"):
+        build_action_sampling_params(
+            flat_payload,
+            pi05_args,  # type: ignore[arg-type]
+        )
 
 
 def test_action_sampling_params_validates_buffer_remaining_ms() -> None:
