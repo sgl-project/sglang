@@ -952,7 +952,9 @@ async fn register_one(
         media_url_policy: info.media_url_policy,
         server_info_missing: info.server_info_missing,
     };
-    let subscribe_kv = spec.mode != WorkerMode::Decode;
+    // A decode worker that prefills locally publishes the KV blocks the
+    // router must match marked requests against; keep it subscribed.
+    let subscribe_kv = spec.mode != WorkerMode::Decode || info.decode_local_prefill;
     if let Err(e) = registry.add_with_cb(spec, cb, profile) {
         // Mixed PD + plain on the same model is rejected at registration
         // time. Log loudly so the operator notices the conflicting

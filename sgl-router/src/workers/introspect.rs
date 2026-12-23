@@ -89,6 +89,11 @@ pub struct ServerInfo {
     /// Whether a prefill engine answers a request for at most one token with
     /// no decode; `false` when `/server_info` predates the field or did not answer.
     pub prefill_answers_alone: bool,
+    /// Whether a decode engine prefills router-marked requests itself
+    /// (`--disaggregation-decode-enable-local-prefill`). Such a worker's KV
+    /// events must reach the router's tree, or no request is ever marked;
+    /// `false` when `/server_info` predates the field or did not answer.
+    pub decode_local_prefill: bool,
     pub media_url_policy: Option<crate::workers::worker::MediaUrlPolicy>,
     pub server_info_missing: bool,
 }
@@ -227,6 +232,7 @@ impl WorkerIntrospector {
             }),
             supports_inline_system: parsed.supports_inline_system,
             prefill_answers_alone: parsed.prefill_answers_alone,
+            decode_local_prefill: parsed.disaggregation_decode_enable_local_prefill,
             media_url_policy: parsed.allow_private_media_hosts.map(|allow_private| {
                 crate::workers::worker::MediaUrlPolicy {
                     allowed_domains: parsed.allowed_media_domains.unwrap_or_default(),
@@ -589,6 +595,11 @@ struct ServerInfoBody {
     /// Set by engines that answer a hostless one-token PD prefill request.
     #[serde(default)]
     prefill_answers_alone: bool,
+    /// `ServerArgs.disaggregation_decode_enable_local_prefill`: the decode
+    /// engine prefills router-marked requests itself, so its KV blocks must
+    /// feed the router's tree like a prefill worker's.
+    #[serde(default)]
+    disaggregation_decode_enable_local_prefill: bool,
     #[serde(default)]
     allowed_media_domains: Option<Vec<String>>,
     #[serde(default)]
@@ -1128,6 +1139,28 @@ mod tests {
             let (url, _shutdown) = spawn_fake_worker(body).await;
             let info = fast_introspector().fetch(&url).await;
             assert_eq!(info.prefill_answers_alone, want);
+        }
+    }
+
+    /// A decode engine that local-prefills must keep its KV-event
+    /// subscription, so the field has to survive introspection; an engine
+    /// that predates it stays load-only.
+    #[tokio::test]
+    async fn fetch_reads_decode_local_prefill() {
+        for (body, want) in [
+            (
+                json!({"disaggregation_decode_enable_local_prefill": true}),
+                true,
+            ),
+            (
+                json!({"disaggregation_decode_enable_local_prefill": false}),
+                false,
+            ),
+            (json!({}), false),
+        ] {
+            let (url, _shutdown) = spawn_fake_worker(body).await;
+            let info = fast_introspector().fetch(&url).await;
+            assert_eq!(info.decode_local_prefill, want);
         }
     }
 
