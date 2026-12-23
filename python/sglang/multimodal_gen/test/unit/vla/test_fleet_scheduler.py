@@ -125,6 +125,17 @@ def test_gpu_time_predictor_ewma_and_interpolation() -> None:
     assert pred.predict_ms(1, 10) == pytest.approx(80.0)
 
 
+def test_gpu_time_predictor_clamps_cold_start_capture_spike() -> None:
+    pred = GpuTimePredictor(initial_ms=45.0, ema_alpha=0.25, max_step_up_ratio=2.0)
+    # Lazy CUDA graph capture spike must not poison estimates and trigger false 504 drops.
+    pred.observe(1, 2, 6500.0)
+    assert pred.predict_ms(1, 2) == pytest.approx(90.0)
+    # Steady-state samples pull the estimate back toward actual GPU latency.
+    for _ in range(12):
+        pred.observe(1, 2, 30.0)
+    assert pred.predict_ms(1, 2) < 35.0
+
+
 def test_buffer_aware_beats_fifo_and_edf_on_heterogeneous_step_costs() -> None:
     """A heavy-step robot with slightly larger buffer has less slack than a fast-step robot."""
     pred = GpuTimePredictor(initial_ms=50.0)
