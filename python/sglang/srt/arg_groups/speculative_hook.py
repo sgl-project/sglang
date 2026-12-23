@@ -425,9 +425,10 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
             f"{type(current_platform).__name__} on device {cfg.device!r}."
         )
 
+    # An engine that can change role is a decode server later: the same check at its launch.
     if (
-        cfg.disaggregation_mode == "decode"
-        and cfg.disaggregation_decode_enable_radix_cache
+        cfg.disaggregation_decode_enable_radix_cache
+        and (cfg.disaggregation_mode == "decode" or cfg.enable_pd_role_switch)
         and not algo.is_none()
         and not algo.supports_decode_radix_cache()
     ):

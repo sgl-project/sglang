@@ -6,14 +6,18 @@ import unittest
 from types import SimpleNamespace as NS
 from unittest import mock
 
+import torch
+
 from sglang.srt import runtime_context as rc
 from sglang.srt.arg_groups.overrides import resolved_view
 from sglang.srt.arg_groups.pd_disaggregation_hook import handle_pd_disaggregation
+from sglang.srt.arg_groups.speculative_hook import handle_speculative_decoding
 from sglang.srt.disaggregation import role_shape
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache import registry
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.server_args import ServerArgs
+from sglang.srt.speculative import eagle_worker_v2
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
@@ -162,6 +166,51 @@ class KeptTree(unittest.TestCase):
                 self.publish(mode, enable_flexkv=True, **more)
                 self.assertFalse(registry.decode_keeps_no_tree(True))
         self.assertFalse(registry.decode_keeps_no_tree(True))  # without the switch
+
+    def test_the_decode_launch_checks_hold_for_an_engine_that_becomes_one(self):
+        """What a decode engine is refused at launch, a prefill engine that can change role is refused too."""
+
+        def ngram(**more):  # NGRAM with the decode radix cache
+            sa = ServerArgs(
+                model_path="dummy",
+                disaggregation_mode="prefill",
+                disaggregation_decode_enable_radix_cache=True,
+                speculative_algorithm="NGRAM",
+                **more,
+            )
+            # NGRAM's own handler needs a resolved launch; the check is before it.
+            with mock.patch("sglang.srt.arg_groups.speculative_hook._handle_ngram"):
+                handle_speculative_decoding(sa)
+
+        def eagle(**more):  # rejection sampling over a reduced draft vocabulary
+            rc.get_context().set_server_args(
+                ServerArgs(
+                    model_path="dummy",
+                    disaggregation_mode="prefill",
+                    speculative_use_rejection_sampling=True,
+                    **more,
+                )
+            )
+            w = object.__new__(eagle_worker_v2.EagleDraftWorker)
+            w.draft_worker, w.draft_runner, w.topk = mock.Mock(), mock.Mock(), 1
+            w.target_embed_and_head_shared = True
+            w.hot_token_id = torch.arange(8)
+            w.target_worker = NS(model_config=NS(vocab_size=16))
+            with mock.patch.multiple(
+                eagle_worker_v2,
+                check_draft_branch_tail_copy=mock.DEFAULT,
+                use_fused_draft_sample=mock.DEFAULT,
+            ):
+                w.alloc_memory_pool()
+
+        for launch, refused in (
+            (ngram, "decode-enable-radix-cache"),
+            (eagle, "reduced draft"),
+        ):
+            with self.subTest(launch=launch.__name__):
+                launch()
+                with self.assertRaisesRegex(ValueError, refused):
+                    launch(enable_pd_role_switch=True)
 
 
 if __name__ == "__main__":
