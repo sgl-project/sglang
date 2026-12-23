@@ -1630,10 +1630,6 @@ class Envs:
     # ===================================================================
     SGLANG_TRITON_DECODE_ATTN_STATIC_KV_SPLITS = EnvBool(False)
     SGLANG_USE_CUSTOM_TRITON_KERNEL_CACHE = EnvBool(False)
-    # A-B kill-switch for Work-Centric (Lean) Attention. When True, forces the
-    # standard Triton decode kernel even if --enable-lean-attention or the auto-gate
-    # would select Lean. Used to isolate the Lean kernel in benchmarks.
-    SGLANG_DISABLE_LEAN_ATTENTION = EnvBool(False)
     # Persistent-grid size multiplier for the Lean decode kernel:
     # total_programs = round(device_CU_count * this). Default 1.0 (one CTA per CU), which
     # maximizes KV work-tiles per CTA and minimizes the cross-CTA combine/atomic reduction.
@@ -2994,6 +2990,9 @@ _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
     },
     "SGLANG_DISABLE_LAZY_COMPACTION": _DeprecatedEnv(
         note="Unified memory always uses lazy compaction to protect in-flight pages."
+    ),
+    "SGLANG_DISABLE_LEAN_ATTENTION": _DeprecatedEnv(
+        note="Use --no-enable-lean-attention for standard Triton decode."
     ),
     "SGLANG_DSV4_Q8KV8_PREFILL": _DeprecatedEnv(
         note="Select flashmla_sparse_q8 or flashmla_sparse with --dsv4-prefill-backend."
