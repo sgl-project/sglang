@@ -4,6 +4,7 @@ Barriers poll the TCPStore across ticks so a waiting rank keeps servicing mlp_sy
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import dataclass
 from enum import Enum, auto
 from typing import Any, List, Optional
@@ -42,6 +43,7 @@ class ScaleDownStateMachine:
     _departure_announced: bool = False
     _nixl_barrier_handle: Optional[object] = None
     _nixl_post_attempts: int = 0
+    _draining_since: float = 0.0
     # Bounded re-arms, then fail rather than flip the mask unsynchronized.
     BARRIER_POST_MAX_ATTEMPTS: int = 20
     # Under the barrier's own 300s timeout, so an absent peer is reported there.
@@ -133,6 +135,7 @@ class ScaleDownStateMachine:
     def _advance(self, driver: Any) -> None:
         S = ScaleDownState
         if self.state is S.PREPARE:
+            self._draining_since = time.monotonic()
             driver.on_prepare(self)
             self.state = S.DRAIN
         elif self.state is S.NIXL_RETIRE:
@@ -164,6 +167,10 @@ class ScaleDownStateMachine:
         elif self._drain_barrier_handle is None:
             # Ahead of the counter, so a busy retiree burns no attempts.
             if self.is_retiree and not driver.local_idle(self):
+                return
+            # The prestage moves experts between forward passes, which stop soon
+            # after this barrier.
+            if not driver.prestage_settled(self):
                 return
             self._drain_post_attempts += 1
             if self._drain_post_attempts > self.BARRIER_POST_MAX_ATTEMPTS:

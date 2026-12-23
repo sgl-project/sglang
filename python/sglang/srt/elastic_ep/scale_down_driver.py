@@ -19,6 +19,7 @@ from sglang.srt.elastic_ep.elastic_ep import (
     retire_barrier_consume,
     retire_barrier_post,
     retiree_local_cleanup,
+    shrink_drain_mark,
     try_retire_ranks,
 )
 from sglang.srt.elastic_ep.scale_down_state import ScaleDownStateMachine
@@ -28,19 +29,30 @@ class ScaleDownDriver:
     """FSM driver: bridges state transitions to the side effects they need."""
 
     def __init__(
-        self, finalize_scale_down: Callable, retire_and_exit: Callable, is_idle=None
+        self,
+        finalize_scale_down: Callable,
+        retire_and_exit: Callable,
+        is_idle=None,
+        prestage_settled: Optional[Callable[[float], bool]] = None,
     ) -> None:
         self._finalize_scale_down = finalize_scale_down
         self._retire_and_exit = retire_and_exit
         self._is_idle = is_idle
+        self._prestage_settled = prestage_settled
 
     def on_prepare(self, sm):
         departure_reset()
+        shrink_drain_mark(True)
         ElasticEPStateManager.mark_phase("draining")
 
     def local_idle(self, sm) -> bool:
         """No local work left; unwired reads idle rather than hold the cohort."""
         return self._is_idle is None or self._is_idle()
+
+    def prestage_settled(self, sm) -> bool:
+        return self._prestage_settled is None or self._prestage_settled(
+            sm._draining_since
+        )
 
     def post_drain_barrier(self, sm):
         return retire_barrier_post()
@@ -52,6 +64,7 @@ class ScaleDownDriver:
         return departure_cleared()
 
     def on_depart_drain(self, sm):
+        shrink_drain_mark(False)
         ElasticEPStateManager.mark_phase("retiring")
 
     def check_barrier(self, handle, *, block_s=None, keep_serving=False):
@@ -106,6 +119,7 @@ def advance_scale_down(
     # Past the NIXL arrival, abandoning would drop cleanup and finalize after the flip.
     overdue = time.monotonic() - pending_since > scale_timeout
     if overdue and (sm is None or sm.can_abandon()):
+        shrink_drain_mark(False)
         fail_scale(
             f"Timed out waiting for cohort at retire barrier (target={pending_size})",
             effective_size,
@@ -126,6 +140,7 @@ def advance_scale_down(
 
     sm.tick(driver)
     if sm.is_failed():
+        shrink_drain_mark(False)
         fail_scale(sm.last_error or "unknown scale-down FSM failure", effective_size)
         sm.abandon(driver)
     return None if sm.is_terminal() else sm

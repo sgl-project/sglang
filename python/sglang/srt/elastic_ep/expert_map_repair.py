@@ -52,6 +52,22 @@ def repair_orphan_logicals(
 ) -> Dict[int, List[int]]:
     """Give every logical a replica by relabelling duplicated slots of ``shrunk_p2l``
     in place. Returns the relabelled logicals per layer; the caller must reload them."""
+    repaired = relabel_orphan_logicals(shrunk_p2l=shrunk_p2l, num_logical=num_logical)
+    if repaired:
+        logger.warning(
+            "[Elastic EP] shrink orphaned %d logical expert(s) across %d layer(s); "
+            "reloading their weights (the donor slots hold the wrong ones): %s",
+            sum(len(v) for v in repaired.values()),
+            len(repaired),
+            dict(list(repaired.items())[:4]),
+        )
+    return repaired
+
+
+def relabel_orphan_logicals(
+    *, shrunk_p2l: torch.Tensor, num_logical: int
+) -> Dict[int, List[int]]:
+    """The relabelling ``repair_orphan_logicals`` applies, without its warning."""
     num_layers, new_num_physical = shrunk_p2l.shape
     if new_num_physical < num_logical:
         raise RuntimeError(
@@ -86,16 +102,20 @@ def repair_orphan_logicals(
         shrunk_p2l[layer_id] = torch.tensor(
             row, dtype=shrunk_p2l.dtype, device=shrunk_p2l.device
         )
-
-    if repaired:
-        logger.warning(
-            "[Elastic EP] shrink orphaned %d logical expert(s) across %d layer(s); "
-            "reloading their weights (the donor slots hold the wrong ones): %s",
-            sum(len(v) for v in repaired.values()),
-            len(repaired),
-            dict(list(repaired.items())[:4]),
-        )
     return repaired
+
+
+def prestaged_shrink_p2l(
+    p2l: torch.Tensor, *, survivor_slots: int, num_logical: int
+) -> tuple[torch.Tensor, List[int]]:
+    """The pre-shrink map with the survivor slots repaired as the shrink would repair
+    them; retiree slots keep their replicas, so every logical stays served. Returns
+    the map and the layers it changes."""
+    prestaged = p2l.clone()
+    survivors = prestaged[:, :survivor_slots].clone()
+    repaired = relabel_orphan_logicals(shrunk_p2l=survivors, num_logical=num_logical)
+    prestaged[:, :survivor_slots] = survivors
+    return prestaged, sorted(repaired)
 
 
 def shrink_expert_metadata(

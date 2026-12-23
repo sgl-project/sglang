@@ -4,7 +4,16 @@ import contextlib
 import logging
 import time
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Callable, Iterator, List, Optional, Sequence, Union
+from typing import (
+    TYPE_CHECKING,
+    Callable,
+    Iterator,
+    List,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+)
 
 import msgspec
 import torch
@@ -549,7 +558,19 @@ def _refresh_ep_members() -> None:
         buffer.update_ep_member()
 
 
-_BARRIER_STORE_POLL_S = 0.05
+_BARRIER_STORE_POLL_MIN_S = 0.001
+_BARRIER_STORE_POLL_S = 0.01
+
+
+def _poll_sleeps(cap_s: float = _BARRIER_STORE_POLL_S):
+    """Backoff for a store poll: most rounds close within a few ms of the last
+    arrival, and a fixed period would add up to a whole one to each rendezvous."""
+    delay = _BARRIER_STORE_POLL_MIN_S
+    while True:
+        yield delay
+        delay = min(delay * 2, cap_s)
+
+
 _BARRIER_EPOCH_CATCH_UP_S = 5.0
 _RETIRE_BARRIER_TIMEOUT_S = 300.0
 _BARRIER_RECHECK_S = 0.2
@@ -832,6 +853,7 @@ class _StoreBarrier:
         """Poll until target or ``secs`` (0 = one probe); returns (reached, count)."""
         deadline = time.monotonic() + secs
         seen = 0
+        sleeps = _poll_sleeps()
         while True:
             with contextlib.suppress(Exception):
                 seen = _store_int(store, self.ready_key)
@@ -839,7 +861,7 @@ class _StoreBarrier:
                     return True, seen
             if time.monotonic() >= deadline:
                 return False, seen
-            time.sleep(_BARRIER_STORE_POLL_S)
+            time.sleep(next(sleeps))
 
     def consume(self) -> None:
         """Leader-only ARRIVAL reset, so the next cycle's first arrival reads 1 again.
@@ -885,6 +907,7 @@ class _StoreBarrier:
         else:
             prev = _last_local_cycle_id[ns]
             deadline = time.monotonic() + _BARRIER_EPOCH_CATCH_UP_S
+            sleeps = _poll_sleeps()
             while time.monotonic() < deadline:
                 try:
                     candidate = _store_int(store, cycle_key)
@@ -893,7 +916,7 @@ class _StoreBarrier:
                 if candidate > prev:
                     _last_local_cycle_id[ns] = candidate
                     return candidate, arrival
-                time.sleep(_BARRIER_STORE_POLL_S)
+                time.sleep(next(sleeps))
             logger.warning("%s rank=%d arrival=%d cycle id timeout", log, rank, arrival)
         cls._unwind(store, rank, ns)
         return None, arrival
@@ -1031,10 +1054,11 @@ def mooncake_world_settle_probe(*, cohort_size: int) -> None:
 
     rank = torch.distributed.get_rank()
     deadline = time.monotonic() + _SETTLE_BUDGET_S
+    sleeps = _poll_sleeps(_SETTLE_POLL_S)
     while not (active := bool(get_active_ranks(world)[rank])):
         if time.monotonic() >= deadline:
             break
-        time.sleep(_SETTLE_POLL_S)
+        time.sleep(next(sleeps))
     # A vote timeout means a peer stopped voting: treat it as non-convergence.
     try:
         if cohort_vote_via_store(
@@ -1156,22 +1180,87 @@ def cohort_vote_via_store(
     """Unanimous go/no-go over the store; a device all_reduce(MIN) would read a departed
     slot as a "no". Keyed per width, else consecutive shrinks split a round. An abort
     bumps the epoch, so a retry cannot land in the aborted round's leftover slots."""
+    return cohort_vote_round_via_store(ok, cohort_size, tag=tag, timeout_s=timeout_s)[0]
+
+
+def cohort_vote_round_via_store(
+    ok: bool, cohort_size: int, *, tag: str, timeout_s: float = 60.0
+) -> tuple[bool, Optional[str]]:
+    """``cohort_vote_via_store`` that also returns the round's key, alike on every
+    caster (None without a store), so follow-up votes can be keyed off it."""
     if cohort_size <= 1:
-        return ok
+        return ok, None
     store = _store_or_none(f"[Elastic EP][vote] {tag}")
     if store is None:
-        return ok
+        return ok, None
     base = f"sglang_cohort_vote_{tag}_n{cohort_size}"
     epoch_key = f"{base}_epoch"
     ns = f"{base}_e{int(store.add(epoch_key, 0))}"
     rnd = (int(store.add(f"{ns}_seq", 1)) - 1) // cohort_size
     key = f"{ns}_r{rnd}"
+    verdict = _cast_and_await_verdict(
+        store, key, ok, cohort_size, timeout_s, epoch_key=epoch_key
+    )
+    if verdict == "abort":
+        # Every rank of the round raises, the late ones included, so all abort alike.
+        raise RuntimeError(
+            f"[Elastic EP][vote] {tag} r{rnd} aborted: a rank timed out after "
+            f"{timeout_s}s before all {cohort_size} voted"
+        )
+    return verdict == "yes", key
+
+
+def cohort_vote_keyed_via_store(
+    ok: bool, cohort_size: int, *, key: str, timeout_s: float
+) -> Optional[bool]:
+    """Unanimous vote on a round every caster names alike; None if it aborted. Nothing
+    is renumbered on an abort, so a rank arriving after a peer timed out reads that
+    abort at once instead of opening a fresh round and waiting it out alone."""
+    if cohort_size <= 1:
+        return ok
+    store = _store_or_none(f"[Elastic EP][vote] {key}")
+    if store is None:
+        return ok
+    verdict = _cast_and_await_verdict(store, key, ok, cohort_size, timeout_s)
+    return None if verdict == "abort" else verdict == "yes"
+
+
+def cohort_vote_keyed_flagged_via_store(
+    ok: bool, flag: bool, cohort_size: int, *, key: str, timeout_s: float
+) -> Tuple[Optional[bool], bool]:
+    """``cohort_vote_keyed_via_store``, plus whether every caster raised ``flag``.
+    Both come from the one verdict, so acting on them needs no store call after the
+    vote that could fail on one rank only."""
+    if cohort_size <= 1:
+        return ok, ok and flag
+    store = _store_or_none(f"[Elastic EP][vote] {key}")
+    if store is None:
+        return ok, ok and flag
+    verdict = _cast_and_await_verdict(store, key, ok, cohort_size, timeout_s, flag=flag)
+    if verdict == "abort":
+        return None, False
+    return verdict != "no", verdict == "yes_flagged"
+
+
+def _cast_and_await_verdict(
+    store,
+    key: str,
+    ok: bool,
+    cohort_size: int,
+    timeout_s: float,
+    *,
+    epoch_key: Optional[str] = None,
+    flag: Optional[bool] = None,
+) -> str:
     # Tally before casting, else the last caster may read a tally missing a peer.
+    if flag is not None:
+        store.add(f"{key}_flag", 1 if flag else 0)
     store.add(f"{key}_yes", 1 if ok else 0)
     _close_vote_round(store, key, int(store.add(f"{key}_cast", 1)), cohort_size)
     verdict_key = f"{key}_verdict"
     deadline = time.monotonic() + timeout_s
     aborted_at = None
+    sleeps = _poll_sleeps()
     while not store.check([verdict_key]):
         now = time.monotonic()
         if aborted_at is None and now >= deadline:
@@ -1181,17 +1270,10 @@ def cohort_vote_via_store(
                 store, key, cast, cohort_size, abort=True, epoch_key=epoch_key
             )
         elif aborted_at is not None and now - aborted_at > _VOTE_VERDICT_GRACE_S:
-            raise RuntimeError(f"[Elastic EP][vote] {tag} r{rnd} never closed")
-        time.sleep(_BARRIER_STORE_POLL_S)
+            raise RuntimeError(f"[Elastic EP][vote] {key} never closed")
+        time.sleep(next(sleeps))
     verdict = store.get(verdict_key)
-    verdict = verdict.decode() if isinstance(verdict, bytes) else verdict
-    if verdict == "abort":
-        # Every rank of the round raises, the late ones included, so all abort alike.
-        raise RuntimeError(
-            f"[Elastic EP][vote] {tag} r{rnd} aborted: a rank timed out after "
-            f"{timeout_s}s before all {cohort_size} voted"
-        )
-    return verdict == "yes"
+    return verdict.decode() if isinstance(verdict, bytes) else verdict
 
 
 # Added to a round's cast counter by a timed-out rank; votes stay in the low bits.
@@ -1222,8 +1304,13 @@ def _close_vote_round(
     else:
         if aborts or votes != cohort_size:
             return
-        unanimous = _store_int(store, f"{key}_yes") == cohort_size
-        verdict = "yes" if unanimous else "no"
+        if _store_int(store, f"{key}_yes") != cohort_size:
+            verdict = "no"
+        # add, not get: a round cast without flags has no flag counter.
+        elif int(store.add(f"{key}_flag", 0)) == cohort_size:
+            verdict = "yes_flagged"
+        else:
+            verdict = "yes"
     store.set(f"{key}_verdict", verdict)
 
 
@@ -1569,6 +1656,32 @@ def departure_reset() -> None:
     global _departure_announced, _departure_cleared
     _departure_announced = False
     _departure_cleared = False
+
+
+# Ranks enter DRAIN on their own ticks; reading DRAIN through the mlp_sync gather lets
+# work keyed to forward passes start on the same forward on every rank.
+_shrink_draining = False
+_shrink_drain_aligned = False
+
+
+def shrink_drain_mark(draining: bool) -> None:
+    global _shrink_draining
+    _shrink_draining = draining
+
+
+def shrink_drain_pending() -> bool:
+    """Our mlp_sync gather element: True while this rank is not in DRAIN."""
+    return not _shrink_draining
+
+
+def shrink_drain_observe(aligned: bool) -> None:
+    global _shrink_drain_aligned
+    _shrink_drain_aligned = aligned
+
+
+def shrink_drain_aligned() -> bool:
+    """Every live rank is in DRAIN, as of this iteration's gather."""
+    return _shrink_drain_aligned
 
 
 def retire_barrier_post() -> _BarrierHandle:
