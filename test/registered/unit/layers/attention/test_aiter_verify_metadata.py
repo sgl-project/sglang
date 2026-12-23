@@ -113,11 +113,14 @@ class TestUnifiedAttentionPaths(CustomTestCase):
             )
         return backend
 
-    def test_draft_uses_configured_topk(self):
+    def test_verify_and_draft_use_configured_topk(self):
         for topk in (None, 1, 2):
-            backend = self._backend(draft_topk=topk)
+            backend = self._backend(draft_topk=topk, page_size=1)
             self.assertEqual(backend._use_unified_draft_extend, topk != 2)
-            self.assertTrue(backend._use_unified_verify)
+            self.assertEqual(backend._use_unified_verify, topk != 2)
+            self.assertEqual(backend.use_muse_verify, topk != 2)
+            self.assertEqual(backend.needs_cpu_seq_lens, topk == 2)
+        self.assertFalse(self._backend(topk=2)._use_unified_verify)
         self.assertFalse(self._backend(use_mla=True)._use_unified_draft_extend)
         self.assertFalse(
             self._backend(kv_cache_is_vectorized_5d=True)._use_unified_draft_extend

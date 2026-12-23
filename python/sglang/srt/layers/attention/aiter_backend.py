@@ -1271,21 +1271,19 @@ class AiterAttnBackend(AttentionBackend):
             self.fix_max_split_per_batch = self.max_split_per_batch
 
     def _init_unified_attention_paths(self, model_runner: ModelRunner) -> None:
-        # A linear EAGLE tree needs only a causal mask. MLA has its own verify path.
+        # The registry constructs the target with topk=1 even for branching
+        # EAGLE trees. Unified verify uses a causal mask and cannot mask siblings.
+        configured_topk = getattr(get_spec(), "speculative_eagle_topk", None)
+        linear_tree = configured_topk is None or int(configured_topk) <= 1
         self._use_unified_verify = (
-            self.use_triton_unified_attention and not self.use_mla and self.topk == 1
+            self.use_triton_unified_attention
+            and not self.use_mla
+            and self.topk == 1
+            and linear_tree
         )
-        # Draft-extend only (prefill/target verify keep their kernels). Read the
-        # eagle topk from the spec config: the registry builds this backend with the
-        # default topk=1, so self.topk is 1 even when the server runs topk > 1.
-        # topk > 1 stays on the CK path; the vectorized 5D KV layout keeps its own
-        # forward_extend_vectorized_5d path (unified_attention reads it as a plain
-        # page table and would mix token positions).
-        draft_extend_topk = getattr(get_spec(), "speculative_eagle_topk", None)
+        # Vectorized 5D KV needs its own draft-extend page-table layout.
         self._use_unified_draft_extend = (
-            not self.use_mla
-            and not self.kv_cache_is_vectorized_5d
-            and (draft_extend_topk is None or int(draft_extend_topk) <= 1)
+            not self.use_mla and not self.kv_cache_is_vectorized_5d and linear_tree
         )
         if self._use_unified_draft_extend:
             logger.info("Aiter draft extend uses unified_attention (topk<=1).")
