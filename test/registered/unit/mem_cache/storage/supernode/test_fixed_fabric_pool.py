@@ -216,8 +216,8 @@ class FabricAllocationTests(CustomTestCase):
             def close(self):
                 calls.append(("close",))
 
-        def prop(device, **kwargs):
-            calls.append(("prop", device, kwargs))
+        def prop(device_id, **kwargs):
+            calls.append(("prop", device_id, kwargs))
             return kwargs
 
         self.driver = NS(
@@ -272,7 +272,8 @@ class DsaPoolStartupTests(CustomTestCase):
 
         class RecordingOwner:
             def __init__(self, device, dtype, shapes):
-                self.shapes, self.dtype = list(shapes), dtype
+                self.shapes = list(shapes)
+                self.dtype = dtype
                 self.tensors = [torch.empty(shape, dtype=dtype) for shape in shapes]
                 owners.append(self)
 
@@ -345,7 +346,8 @@ class MhaPoolStartupTests(CustomTestCase):
 
         class CpuCarvingOwner:
             def __init__(self, device, dtype, shapes):
-                self.device, self.dtype = device, dtype
+                self.device = device
+                self.dtype = dtype
                 self.shapes = list(shapes)
                 self.buffer_slices, total = ffp._plan_buffers(
                     self.shapes, dtype.itemsize
@@ -387,7 +389,8 @@ class MhaPoolStartupTests(CustomTestCase):
     def test_fused_and_unfused_kv_buffers_come_from_owner(self):
         pool = MHATokenToKVPool(**self._pool_kwargs())
         (owner,) = self.owners
-        rows, padded = 61 + 16, 80
+        rows = 61 + 16
+        padded = 80
         self.assertEqual(owner.shapes, [(2, padded, 2, 8)] * 2)
         self.assertIs(pool._fixed_fabric_owner, owner)
         self.assertTrue(
