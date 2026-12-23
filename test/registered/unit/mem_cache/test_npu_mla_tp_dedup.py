@@ -75,6 +75,9 @@ def _build_host_pool(
     dedup_enabled: bool = True,
     chunk_pages: int = 2,
     reserve_mock=None,
+    allocator_type: str = "default",
+    storage_backend=None,
+    draft_buffer_infos=(),
 ):
     fake_group = SimpleNamespace(
         rank_in_group=rank_in_group,
@@ -82,6 +85,7 @@ def _build_host_pool(
         world_size=world_size,
         device_group=object(),
     )
+    fake_memory = SimpleNamespace(hicache_storage_backend=storage_backend)
     reserve_cm = (
         mock.patch.object(mla_mod, "reserve_mla_split_host_memory", reserve_mock)
         if reserve_mock is not None
@@ -104,6 +108,10 @@ def _build_host_pool(
             "sglang.srt.distributed.parallel_state.get_attn_tp_group",
             return_value=fake_group,
         ),
+        mock.patch(
+            "sglang.srt.runtime_context.get_memory",
+            return_value=fake_memory,
+        ),
         reserve_cm,
     ):
         host = MLATokenToKVPoolHost(
@@ -113,6 +121,8 @@ def _build_host_pool(
             page_size=info.page_size,
             layout=layout,
             pin_memory=False,
+            allocator_type=allocator_type,
+            draft_buffer_infos=draft_buffer_infos,
             dcp_size=dcp_size,
             device_capacity_tokens=info.page_size * 8,
             start_layer=0,
@@ -322,6 +332,84 @@ class TestNpuMlaTpDedup(unittest.TestCase):
                 for p in untouched:
                     self.assertTrue(torch.all(native1.k[0, p] == 0))
                     self.assertTrue(torch.all(native1.index_k[0, p] == 0))
+
+    def test_disabled_when_l3_storage_backend_configured(self):
+        info, _ = _make_split_info()
+        for kwargs in (
+            dict(storage_backend="mooncake"),
+            dict(storage_backend="file"),
+            dict(allocator_type="mooncake"),
+        ):
+            with self.subTest(**kwargs):
+                with mock.patch.object(
+                    mla_mod, "get_storage_page_align", return_value=1
+                ):
+                    pool = _build_host_pool(
+                        info,
+                        rank_in_group=1,
+                        allocator_type=kwargs.get("allocator_type", "default"),
+                        storage_backend=kwargs.get("storage_backend"),
+                    )
+                self.addCleanup(pool.destroy)
+                self.assertFalse(pool._mla_tp_dedup)
+                self.assertGreater(pool.k_buffer.numel(), 0)
+
+    def test_draft_pool_compatibility_is_rank_independent(self):
+        info0, _ = _make_split_info(with_indexer=False)
+        info1, _ = _make_split_info(with_indexer=False)
+        for v_width, v_dtype, expect_compat in (
+            (64, torch.bfloat16, True),
+            (32, torch.bfloat16, False),
+            (64, torch.float16, False),
+        ):
+            with self.subTest(
+                v_width=v_width, v_dtype=v_dtype, expect_compat=expect_compat
+            ):
+                draft_native = MLASplitBuffers(
+                    k=torch.zeros((1, 8, 16, 1, 512), dtype=torch.bfloat16),
+                    v=torch.zeros((1, 8, 16, 1, v_width), dtype=v_dtype),
+                    index_k=None,
+                    index_scales=None,
+                    index_layer_indices=(),
+                    k_width=512,
+                    v_width=v_width,
+                    index_width=0,
+                )
+                draft_info = MLABufferInfo(
+                    buffers=draft_native,
+                    data_ptrs=None,
+                    layer_indices=(0,),
+                    device_layer_num=1,
+                    page_size=16,
+                    kv_lora_rank=512,
+                    qk_rope_head_dim=64,
+                    kv_cache_dim=576,
+                    dtype=torch.bfloat16,
+                    device=torch.device("cpu"),
+                    packed_fp8=False,
+                    native_buffers=lambda dn=draft_native: dn,
+                )
+                root = _build_host_pool(
+                    info0, rank_in_group=0, draft_buffer_infos=(draft_info,)
+                )
+                peer = _build_host_pool(
+                    info1, rank_in_group=1, draft_buffer_infos=(draft_info,)
+                )
+                self.addCleanup(root.destroy)
+                self.addCleanup(peer.destroy)
+                self.assertEqual(
+                    root._npu_draft_pool_compatible(draft_native), expect_compat
+                )
+                self.assertEqual(
+                    peer._npu_draft_pool_compatible(draft_native), expect_compat
+                )
+                draft_layer = info0.device_layer_num
+                if expect_compat:
+                    self.assertIsNotNone(root._npu_layer_bindings[draft_layer])
+                    self.assertIsNotNone(peer._npu_layer_bindings[draft_layer])
+                else:
+                    self.assertIsNone(root._npu_layer_bindings[draft_layer])
+                    self.assertIsNone(peer._npu_layer_bindings[draft_layer])
 
     def test_l2_transfer_record_stream_tracks_npu_indices(self):
         fake_stream = object()

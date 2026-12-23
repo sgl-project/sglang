@@ -287,7 +287,9 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
                     if draft_buffer_infos
                     else buffer_info.data_ptrs
                 )
-        self._init_npu_mla_tp_dedup(dcp_size=dcp_size, device=device)
+        self._init_npu_mla_tp_dedup(
+            dcp_size=dcp_size, device=device, allocator_type=allocator_type
+        )
         super().__init__(
             dtype=self.dtype,
             device_capacity_tokens=device_capacity_tokens,
@@ -1057,7 +1059,9 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
     def _is_mla_tp_dedup_peer(self) -> bool:
         return self._mla_tp_dedup and self._mla_tp_rank != 0
 
-    def _init_npu_mla_tp_dedup(self, *, dcp_size: int, device: str) -> None:
+    def _init_npu_mla_tp_dedup(
+        self, *, dcp_size: int, device: str, allocator_type: str = "default"
+    ) -> None:
         """Enable Ascend NPU MLA host-memory TP deduplication when opted in.
 
         Reuses the existing ``attn_tp.device_group`` HCCL communicator (zero
@@ -1075,6 +1079,24 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
             and device == "cpu"
             and torch.distributed.is_initialized()
         ):
+            return
+        # L3 storage backends (e.g. Mooncake) issue zero-copy prefetch reads on
+        # every TP rank and require per-rank host buffers.
+        storage_backend = None
+        try:
+            from sglang.srt.runtime_context import get_memory
+
+            storage_backend = get_memory().hicache_storage_backend
+        except Exception:
+            storage_backend = None
+        if storage_backend or allocator_type not in ("default", "shm", ""):
+            logger.warning(
+                "[HiCache MLA TP-Dedup] Disabled because L3 storage backend "
+                "(storage_backend=%r, allocator_type=%r) requires per-rank "
+                "host buffers for prefetch.",
+                storage_backend,
+                allocator_type,
+            )
             return
         try:
             from sglang.srt.distributed.parallel_state import get_attn_tp_group
@@ -1367,8 +1389,10 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
             mismatch = ("k_buffer", device_k, self.k_buffer)
         elif (
             device_v is not None
-            and device_v.numel() > 0
-            and self.v_buffer.numel() > 0
+            and device_v.ndim > 0
+            and device_v.shape[-1] > 0
+            and self.v_buffer.ndim > 0
+            and self.v_buffer.shape[-1] > 0
             and (
                 device_v.shape[-1] != self.v_buffer.shape[-1]
                 or device_v.dtype != self.v_buffer.dtype
