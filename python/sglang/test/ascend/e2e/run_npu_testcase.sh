@@ -149,9 +149,13 @@ unset HTTP_PROXY
 unset ASCEND_LAUNCH_BLOCKING
 
 # SGLANG_USE_IMAGE=true keeps importing sglang from the image's site-packages
-# (release data runs against the published image). The checkout's test helpers
-# still have to be visible on top of whatever the image bundled, so they are
-# copied into site-packages before anything imports them.
+# (opt-in, e.g. to collect data against a published image). The checkout's test
+# helpers still have to be visible on top of whatever the image bundled, so they
+# are copied into site-packages before anything imports them.
+# The image's sglang snapshot can predate refactors those helpers depend on
+# (e.g. sglang/benchmark was split into server_traffic.py), so the matching
+# benchmark package is overlaid from the checkout as well; it is self-contained
+# apart from a few sglang.srt helpers that predate any such split.
 # Every other caller keeps the community behavior and imports the checked-out
 # sglang, so the pod tests the commit under test.
 if [ "${SGLANG_USE_IMAGE:-}" = "true" ] || [ "${SGLANG_USE_IMAGE:-}" = "True" ]; then
@@ -160,9 +164,18 @@ if [ "${SGLANG_USE_IMAGE:-}" = "true" ] || [ "${SGLANG_USE_IMAGE:-}" = "True" ];
         echo "Syncing PR sglang/test → ${IMAGE_SGLANG_PKG}/test"
         cp -r "${sglang_source_path}/python/sglang/test/"* "${IMAGE_SGLANG_PKG}/test/"
     fi
+    if [ -d "${IMAGE_SGLANG_PKG}/benchmark" ] && [ -d "${sglang_source_path}/python/sglang/benchmark" ]; then
+        echo "Syncing PR sglang/benchmark → ${IMAGE_SGLANG_PKG}/benchmark"
+        cp -r "${sglang_source_path}/python/sglang/benchmark/"* "${IMAGE_SGLANG_PKG}/benchmark/"
+    fi
 else
     export PYTHONPATH="${sglang_source_path}/python${PYTHONPATH:+:${PYTHONPATH}}"
 fi
+# Both the overlaid and the checked-out sglang/benchmark import meteorjson (it
+# replaced orjson upstream); the image may predate the dependency.
+${PYTHON_FOR_SGLANG} -c "import meteorjson" 2>/dev/null || \
+    ${PYTHON_FOR_SGLANG} -m pip install meteorjson \
+        -i https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple
 
 # set environment of cann
 . /usr/local/Ascend/cann/set_env.sh
