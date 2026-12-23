@@ -147,6 +147,7 @@ class TestMxfp4AiterReload(CustomTestCase):
         runner = SimpleNamespace(
             is_flashinfer_mxfp4=lambda: False,
             is_flashinfer_prims_ts=lambda: False,
+            is_hpc_ops=lambda: False,
             is_marlin=lambda: False,
             is_auto=lambda: False,
             is_aiter=lambda: True,
