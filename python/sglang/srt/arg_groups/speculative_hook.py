@@ -916,11 +916,7 @@ def _resolve_dspark_lm_head_dtype(server_args: ServerArgs) -> None:
 def _handle_dspark(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
     _is_npu = cfg.device.startswith("npu")
-    if current_platform.is_out_of_tree():
-        is_supported = current_platform.supports_speculative_algorithm("DSPARK")
-    else:
-        is_supported = cfg.device.startswith(("cuda", "npu", "xpu"))
-    if not is_supported:
+    if not current_platform.capabilities.supports_dspark:
         raise ValueError(
             f"DSpark speculative decoding is not supported by "
             f"{type(current_platform).__name__} on device {cfg.device!r}."

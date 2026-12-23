@@ -43,6 +43,7 @@ class SailSRTPlatform(SailDeviceMixin, SRTPlatform):
     capabilities = PlatformCapabilities(
         supports_triton=True,
         graph_capture=True,
+        supports_dspark=True,
         piecewise_graph=True,
         supports_pynccl=True,
         supports_flashinfer=True,

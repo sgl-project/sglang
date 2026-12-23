@@ -6,6 +6,7 @@ from unittest.mock import patch
 from sglang.srt.arg_groups.overrides import declare_resolution, resolution_result
 from sglang.srt.arg_groups.speculative_hook import _handle_dspark, _handle_eagle_family
 from sglang.srt.environ import envs
+from sglang.srt.platforms.cuda import CudaSRTPlatform
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -89,7 +90,11 @@ class TestBundledDraftRevision(CustomTestCase):
                     else:
                         _handle_eagle_family(server_args)
 
-    def test_dspark_bundled_draft_keeps_an_explicit_draft_revision(self):
+    @patch(
+        "sglang.srt.arg_groups.speculative_hook.current_platform",
+        new_callable=CudaSRTPlatform,
+    )
+    def test_dspark_bundled_draft_keeps_an_explicit_draft_revision(self, _):
         for draft_revision, expected in ((None, "target"), ("draft", "draft")):
             with self.subTest(draft_revision=draft_revision):
                 server_args = _make_dspark_server_args(
@@ -101,7 +106,11 @@ class TestBundledDraftRevision(CustomTestCase):
                     expected,
                 )
 
-    def test_dspark_subfolder_downloads_the_draft_revision(self):
+    @patch(
+        "sglang.srt.arg_groups.speculative_hook.current_platform",
+        new_callable=CudaSRTPlatform,
+    )
+    def test_dspark_subfolder_downloads_the_draft_revision(self, _):
         for draft_revision, expected in ((None, "target"), ("draft", "draft")):
             with self.subTest(draft_revision=draft_revision):
                 server_args = _make_dspark_server_args(
