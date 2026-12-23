@@ -1899,6 +1899,7 @@ class TestDSAIndexer(CustomTestCase):
         indexer.sampled_prefill_topk = SampledPrefillTopk.LITE_TOPK
         indexer.dsa_enable_prefill_cp = False
         indexer.tp_split_min_rows = None
+        indexer.logits_with_pp_recv = False
         indexer._mqa_logits_budget_bytes = {}
 
         seq_len = 128
