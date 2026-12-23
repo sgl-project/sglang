@@ -628,12 +628,15 @@ def fused_conv_window_scatter_with_mask(
 
 _CONV_MULTI_MAX_TYPES = 8
 _CONV_MULTI_META_COLS = 12
+_CONV_MULTI_PACK = 4
+_CONV_MULTI_PACKED_BLOCK_SIZE = 2048
+_CONV_MULTI_BLOCK_SIZE = 1024
 _conv_multi_meta_cache: dict = {}
 
 
 @triton.jit(do_not_specialize=["idx1_ptr", "step1_ptr", "idx2_ptr", "step2_ptr", "n1"])
 def _fused_conv_window_scatter_multi_kernel(
-    meta_ptr,  # int64 [num_types, 12]: src_ptr, dst_ptr, elem, s_l, s_r, s_s, s_d, s_w, d_l, d_r, block_start, last_axis
+    meta_ptr,  # int64 [total_blocks, 12]: src_ptr, dst_ptr, elem, s_l, s_r, s_s, s_d, s_w, d_l, d_r, elem_start, last_axis
     idx1_ptr,
     step1_ptr,
     idx2_ptr,
@@ -642,10 +645,10 @@ def _fused_conv_window_scatter_multi_kernel(
     src_req_size,
     src_step_size,
     dst_req_size,
-    NUM_TYPES: tl.constexpr,
     META_COLS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     CONTIGUOUS: tl.constexpr = False,
+    PACK: tl.constexpr = 1,
 ):
     pid_req = tl.program_id(0)
     pid_layer = tl.program_id(1).to(tl.int64)
@@ -673,73 +676,108 @@ def _fused_conv_window_scatter_multi_kernel(
     ):
         return
 
-    for t in tl.static_range(NUM_TYPES):
-        block_start = tl.load(meta_ptr + t * META_COLS + 10)
-        block_end = tl.load(
-            meta_ptr + (t + 1) * META_COLS + 10,
-            mask=t + 1 < NUM_TYPES,
-            other=2147483647,
-        )
-        if (pid_block >= block_start) & (pid_block < block_end):
-            src_ptr = tl.load(meta_ptr + t * META_COLS + 0).to(
-                tl.pointer_type(tl.bfloat16)
-            )
-            dst_ptr = tl.load(meta_ptr + t * META_COLS + 1).to(
-                tl.pointer_type(tl.bfloat16)
-            )
-            elem_per_entry = tl.load(meta_ptr + t * META_COLS + 2)
-            src_layer_stride = tl.load(meta_ptr + t * META_COLS + 3)
-            src_req_stride = tl.load(meta_ptr + t * META_COLS + 4)
-            src_step_stride = tl.load(meta_ptr + t * META_COLS + 5)
-            src_dim_stride = tl.load(meta_ptr + t * META_COLS + 6)
-            src_win_stride = tl.load(meta_ptr + t * META_COLS + 7)
-            dst_layer_stride = tl.load(meta_ptr + t * META_COLS + 8)
-            dst_req_stride = tl.load(meta_ptr + t * META_COLS + 9)
-            last_axis = tl.load(meta_ptr + t * META_COLS + 11)
+    row_ptr = meta_ptr + pid_block * META_COLS
+    src_raw = tl.load(row_ptr + 0)
+    dst_raw = tl.load(row_ptr + 1)
+    elem_per_entry = tl.load(row_ptr + 2)
+    src_layer_stride = tl.load(row_ptr + 3)
+    src_req_stride = tl.load(row_ptr + 4)
+    src_step_stride = tl.load(row_ptr + 5)
+    dst_layer_stride = tl.load(row_ptr + 8)
+    dst_req_stride = tl.load(row_ptr + 9)
+    start = tl.load(row_ptr + 10)
 
-            start = (pid_block - block_start) * BLOCK_SIZE
-            e = start + tl.arange(0, BLOCK_SIZE)
-            mask = e < elem_per_entry
-            src_off = (
-                pid_layer * src_layer_stride
-                + src_idx * src_req_stride
-                + step_idx * src_step_stride
-            )
-            if CONTIGUOUS:
-                src_off += e
-            else:
-                src_off += (e // last_axis) * src_dim_stride + (
-                    e % last_axis
-                ) * src_win_stride
-            dst_off = pid_layer * dst_layer_stride + dst_idx * dst_req_stride + e
-            data = tl.load(src_ptr + src_off, mask=mask, other=0.0)
-            tl.store(dst_ptr + dst_off, data, mask=mask)
+    e = start + tl.arange(0, BLOCK_SIZE // PACK)
+    mask = e < elem_per_entry
+    src_off = (
+        pid_layer * src_layer_stride
+        + src_idx * src_req_stride
+        + step_idx * src_step_stride
+    )
+    if CONTIGUOUS:
+        src_off += e
+    else:
+        src_dim_stride = tl.load(row_ptr + 6)
+        src_win_stride = tl.load(row_ptr + 7)
+        last_axis = tl.load(row_ptr + 11)
+        src_off += (e // last_axis) * src_dim_stride + (e % last_axis) * src_win_stride
+    dst_off = pid_layer * dst_layer_stride + dst_idx * dst_req_stride + e
+    if PACK == 4:
+        src_ptr = src_raw.to(tl.pointer_type(tl.uint64))
+        dst_ptr = dst_raw.to(tl.pointer_type(tl.uint64))
+        data = tl.load(src_ptr + src_off, mask=mask)
+        tl.store(dst_ptr + dst_off, data, mask=mask)
+    else:
+        src_ptr = src_raw.to(tl.pointer_type(tl.bfloat16))
+        dst_ptr = dst_raw.to(tl.pointer_type(tl.bfloat16))
+        data = tl.load(src_ptr + src_off, mask=mask)
+        tl.store(dst_ptr + dst_off, data, mask=mask)
 
 
-def _conv_multi_build_meta(pairs, block_size: int):
+def _conv_multi_build_meta(pairs, block_size: int, pack: int = 1):
+    assert block_size % pack == 0
     rows = []
-    block_start = 0
     for dst, src in pairs:
         elem = dst.shape[2] * dst.shape[3]
-        rows.append(
-            [
-                src.data_ptr(),
-                dst.data_ptr(),
-                elem,
-                src.stride(0),
-                src.stride(1),
-                src.stride(2),
-                src.stride(3),
-                src.stride(4),
-                dst.stride(0),
-                dst.stride(1),
-                block_start,
-                dst.shape[3],
-            ]
+        num_blocks = triton.cdiv(elem, block_size)
+        for b in range(num_blocks):
+            rows.append(
+                [
+                    src.data_ptr(),
+                    dst.data_ptr(),
+                    elem // pack,
+                    src.stride(0) // pack,
+                    src.stride(1) // pack,
+                    src.stride(2) // pack,
+                    src.stride(3),
+                    src.stride(4),
+                    dst.stride(0) // pack,
+                    dst.stride(1) // pack,
+                    (b * block_size) // pack,
+                    dst.shape[3],
+                ]
+            )
+    if not rows:
+        return (
+            torch.empty(
+                (0, _CONV_MULTI_META_COLS),
+                dtype=torch.int64,
+                device=pairs[0][0].device,
+            ),
+            0,
         )
-        block_start += triton.cdiv(elem, block_size)
     meta = make_ptr_table(rows, device=pairs[0][0].device)
-    return meta, block_start
+    return meta, len(rows)
+
+
+def _conv_multi_is_contiguous(pairs) -> bool:
+    return all(
+        (dst.shape[3] == 1 or src.stride(4) == 1)
+        and (dst.shape[2] == 1 or src.stride(3) == dst.shape[3])
+        for dst, src in pairs
+    )
+
+
+def _conv_multi_can_pack(pairs, contiguous: bool) -> bool:
+    if not contiguous:
+        return False
+    align_bytes = _CONV_MULTI_PACK * 2
+    for dst, src in pairs:
+        elem = dst.shape[2] * dst.shape[3]
+        if (
+            dst.dtype != torch.bfloat16
+            or src.dtype != torch.bfloat16
+            or dst.data_ptr() % align_bytes != 0
+            or src.data_ptr() % align_bytes != 0
+            or elem % _CONV_MULTI_PACK != 0
+            or dst.stride(0) % _CONV_MULTI_PACK != 0
+            or dst.stride(1) % _CONV_MULTI_PACK != 0
+            or src.stride(0) % _CONV_MULTI_PACK != 0
+            or src.stride(1) % _CONV_MULTI_PACK != 0
+            or src.stride(2) % _CONV_MULTI_PACK != 0
+        ):
+            return False
+    return True
 
 
 def _conv_multi_eligible(pairs) -> bool:
@@ -783,7 +821,6 @@ def fused_conv_window_scatter_multi(
     if n1 + n2 == 0:
         return
 
-    BLOCK_SIZE = 1024
     key = tuple(
         (dst.data_ptr(), src.data_ptr())
         + tuple(src.stride())
@@ -793,16 +830,19 @@ def fused_conv_window_scatter_multi(
     )
     cached = _conv_multi_meta_cache.get(key)
     if cached is None:
-        cached = (
-            *_conv_multi_build_meta(pairs, BLOCK_SIZE),
-            all(
-                src.stride(4) == 1 and src.stride(3) == dst.shape[3]
-                for dst, src in pairs
-            ),
+        contiguous = _conv_multi_is_contiguous(pairs)
+        pack = _CONV_MULTI_PACK if _conv_multi_can_pack(pairs, contiguous) else 1
+        block_size = (
+            _CONV_MULTI_PACKED_BLOCK_SIZE if pack > 1 else _CONV_MULTI_BLOCK_SIZE
         )
+        num_warps = 2 if pack > 1 else 4
+        meta, total_blocks = _conv_multi_build_meta(pairs, block_size, pack=pack)
+        cached = (meta, total_blocks, contiguous, pack, block_size, num_warps)
         _conv_multi_meta_cache.clear()
         _conv_multi_meta_cache[key] = cached
-    meta, total_blocks, contiguous = cached
+    meta, total_blocks, contiguous, pack, block_size, num_warps = cached
+    if total_blocks == 0:
+        return
 
     idx1 = (
         dst_indices_raw
@@ -840,10 +880,11 @@ def fused_conv_window_scatter_multi(
         src0.shape[1],
         src0.shape[2],
         dst0.shape[1],
-        NUM_TYPES=len(pairs),
         META_COLS=_CONV_MULTI_META_COLS,
-        BLOCK_SIZE=BLOCK_SIZE,
+        BLOCK_SIZE=block_size,
         CONTIGUOUS=contiguous,
+        PACK=pack,
+        num_warps=num_warps,
     )
 
 
