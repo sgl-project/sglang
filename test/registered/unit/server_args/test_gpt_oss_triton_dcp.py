@@ -84,9 +84,7 @@ def _resolve_gpt_oss(*, dcp_size, prefill, decode):
 
 class TestGptOssTritonDcpAtResolution(CustomTestCase):
     def test_reported_config_is_rejected(self):
-        with self.assertRaisesRegex(
-            ValueError, "--decode-context-parallel-size=1"
-        ):
+        with self.assertRaisesRegex(ValueError, "--decode-context-parallel-size=1"):
             _resolve_gpt_oss(dcp_size=2, prefill="triton", decode="triton")
 
     def test_each_phase_with_triton_is_rejected(self):
