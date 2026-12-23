@@ -3,7 +3,7 @@ flashinfer_mxfp4 layout x MXFP8 activations, SiTU or clamped SwiGLU, on SM100: a
 FC1 + FC2 kernel chained with PDL, launched by one call. The output is flashinfer's deferred-finalize contract
 (permuted BF16 FC2 rows + expanded_idx); the engine applies the top-k weights in its finalize / all-reduce pass.
 
-Kernel source: ``kernels/jit/csrc/moe/mxfp4_decode/moe_mxfp4.cuh``.
+Kernel source: ``kernels/jit/csrc/moe/mxfp4_interleaved/decode.cuh``.
 """
 
 from __future__ import annotations
@@ -73,7 +73,7 @@ def _jit_module(
         "mxfp4_decode_moe",
         *args,
         tag,
-        cuda_files=["moe/mxfp4_decode/moe_mxfp4.cuh"],
+        cuda_files=["moe/mxfp4_interleaved/decode.cuh"],
         cuda_wrappers=[
             ("run", f"{cls}::run"),
             ("workspace_bytes", f"{cls}::workspace_bytes"),

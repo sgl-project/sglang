@@ -173,6 +173,8 @@ RUST_SERVER_UNSUPPORTED_ARGS = (
     # Chat responses would lack the server-default sglext token ids.
     "return_input_ids",
     "return_output_ids",
+    # Rust-server generation bypasses the TokenizerManager that records.
+    "speculative_token_map_record",
 )
 
 
@@ -625,8 +627,7 @@ def check_server_args(server_args: Any):
 
         if check_mooncake_custom_mem_pool_enabled()[0]:
             raise ValueError(
-                "SGLANG_MOONCAKE_CUSTOM_MEM_POOL is not supported on --device xpu; "
-                "unset it."
+                "SGLANG_CUSTOM_MEM_POOL is not supported on --device xpu; unset it."
             )
 
     # Check metrics labels
@@ -856,6 +857,7 @@ def check_load_publish_args(server_args: Any):
     _, reason = resolve_load_pub_range(
         kv_endpoint=cfg.endpoint,
         replay_endpoint=cfg.replay_endpoint,
+        snapshot_endpoint=cfg.snapshot_endpoint,
         dp_size=num_dp_ranks_of(server_cfg),
         load_publish_endpoint=mode,
     )
