@@ -55,14 +55,12 @@ _is_npu = current_platform.is_npu()
 _is_musa = current_platform.is_musa()
 _is_cpu = current_platform.is_cpu()
 _is_xpu = current_platform.is_xpu()
-_use_rocm_flydsl = get_bool_env_var("SGLANG_USE_ROCM_FLYDSL")
+_use_rocm_flydsl = envs.SGLANG_USE_ROCM_FLYDSL
 # SGLANG_ROCM_TRITON_NORM_SCALE_SHIFT=true is set on the serve command line by whoever
 # wants the FP32-compute Triton LayerNorm + scale/shift on ROCm Wan. It is off by
 # default because its output differs from the default norm at BF16 rounding, and a
 # 40-step Wan2.2 run has not matched the default path yet.
-_use_rocm_triton_norm = _is_rocm and get_bool_env_var(
-    "SGLANG_ROCM_TRITON_NORM_SCALE_SHIFT", "false"
-)
+_use_rocm_triton_norm = _is_rocm and envs.SGLANG_ROCM_TRITON_NORM_SCALE_SHIFT
 if _use_rocm_triton_norm:
     from sglang.kernels.ops.diffusion.norm.rocm_norm_scale_shift_triton import (
         rocm_norm_scale_shift,
@@ -301,12 +299,17 @@ class RMSNorm(CustomOp):
         x: torch.Tensor,
         residual: Optional[torch.Tensor] = None,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+        weight = self.weight.data
+        # aclnnRmsNorm rejects FP32 activations paired with BF16/FP16 weights
+        # (e.g., MiniMax-H3 Image VAE ViT decoder with FP32 norm and BF16 weights).
+        if x.dtype == torch.float32 and weight.dtype != torch.float32:
+            weight = weight.to(torch.float32)
         if residual is not None:
             out, _, residual_out = npu_norm_ops.add_rms_norm(
-                residual, x, self.weight.data, self.variance_epsilon
+                residual, x, weight, self.variance_epsilon
             )
             return out, residual_out
-        return npu_norm_ops.rms_norm(x, self.weight.data, self.variance_epsilon)[0]
+        return npu_norm_ops.rms_norm(x, weight, self.variance_epsilon)[0]
 
     def forward_hip(
         self,
@@ -393,6 +396,8 @@ class RMSNorm(CustomOp):
         else:
             weight = self._get_weight(x.dtype)
             out = F.rms_norm(x, (self.hidden_size,), weight, self.variance_epsilon)
+            if out.dtype != x.dtype:
+                out = out.to(x.dtype)
         out = out.view(shape)
         return out
 
