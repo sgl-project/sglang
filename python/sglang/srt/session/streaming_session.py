@@ -39,6 +39,12 @@ class _VirtualNode:
     pass
 
 
+class ParkedPrefix:
+    """Identity of one successful return of a row, even at a repeated depth."""
+
+    __slots__ = ()
+
+
 @dataclass
 class SessionSlot:
     """A session's current KV record and prefix lock.
@@ -57,6 +63,8 @@ class SessionSlot:
     # row for a later turn must keep the accumulated history private.
     publishes_prompt: bool = False
     tree_namespace: Optional[tuple] = None
+    # An active row, including a transfer destination, has no parked prefix.
+    parked: Optional[ParkedPrefix] = None
 
 
 def is_virtual_node(node: Any) -> bool:
@@ -100,6 +108,11 @@ class StreamingSession:
             return None
         slot = self.slots.get(req.session.session_id)
         return slot if slot is not None and slot.kv.holds_kv else None
+
+    def find_parked_slot(self, req: Optional[Req]) -> Optional[SessionSlot]:
+        """A row between turns, excluding live borrowers."""
+        slot = self.find_active_slot(req)
+        return slot if slot is not None and slot.parked is not None else None
 
     def will_lend_record(self, req: Optional[Req]) -> bool:
         return self.find_active_slot(req) is not None
@@ -208,6 +221,7 @@ class StreamingSession:
             # Retraction returns private pages and the lock like an abort, but
             # keeps the logical turn and any backup on the request for retry.
             del self.slots[req.session.session_id]
+            slot.parked = None
             req.lock, slot.lock = slot.lock, None
             return False
 
@@ -255,6 +269,8 @@ class StreamingSession:
         req.swa_branching_seqlen = None
         # The slot keeps its row until the next turn, with nothing running.
         self._storage().park_row(slot)
+        if slot.kv.holds_kv:
+            slot.parked = ParkedPrefix()
 
         return True
 
@@ -288,6 +304,7 @@ class StreamingSession:
         if slot is not None:
             # An allocated loan stays active until retirement, even on abort.
             self._storage().unpark_row(slot)
+            slot.parked = None
             return
         if isinstance(req.to_finish, FINISH_ABORT):
             return
@@ -327,6 +344,7 @@ class StreamingSession:
         slot = self.slots.pop(session_id, None)
         if slot is None:
             return
+        slot.parked = None
         protected_len = slot.kv.cache_protected_len
         tokens_freed = (
             max(0, slot.kv.kv_allocated_len - protected_len) if slot.kv.holds_kv else 0
