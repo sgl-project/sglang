@@ -91,6 +91,7 @@ from sglang.srt.model_loader.weight_utils import (
     maybe_remap_kv_scale_name,
     replace_prefix,
     replace_substrings,
+    streams_checkpoint_weights,
 )
 from sglang.srt.models.nemotron_h_utils import make_stage_boundary, stage_facts
 from sglang.srt.runtime_context import (
@@ -1313,6 +1314,7 @@ class NemotronHForCausalLM(nn.Module):
             if isinstance(layer, NemotronHMambaDecoderLayer)
         ]
 
+    @streams_checkpoint_weights()
     def load_weights(
         self, weights: Iterable[tuple[str, torch.Tensor]], is_mtp: bool = False
     ) -> None:

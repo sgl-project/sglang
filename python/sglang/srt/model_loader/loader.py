@@ -1902,6 +1902,9 @@ def _cooperative_load_group(
     if not (torch.cuda.is_available() and model_parallel_is_initialized()):
         return None
     group = get_tp_group()
+    # TODO(@yz-wqf): Support TP=1 (single-GPU) in the future so single-rank
+    # loads can also use multi-fd chunked reads and streaming pinned-bounce H2D
+    # without a collective broadcast.
     if group.world_size <= 1:
         return None
     if not (
@@ -1948,6 +1951,9 @@ def _broadcast_shard(group, tensor: torch.Tensor, src: int) -> None:
     # An all-reduce in which the other ranks add zeros: NCCL's first broadcast sets
     # up connections that stay allocated before the KV pool is sized (6.3 MB per GPU
     # on Rubin), while all-reduce reuses what PyNccl's startup warm-up created.
+    # TODO(@yz-wqf): Switch from zero_() + all_reduce to a direct PyNccl broadcast
+    # once broadcast connection memory is reclaimed or amortized, cutting collective
+    # traffic in half and avoiding per-shard zeroing on non-owner ranks.
     if group.rank_in_group != src:
         tensor.zero_()
     # Integer sums with zeros are exact; int32 measured ~5-10% faster than uint8.

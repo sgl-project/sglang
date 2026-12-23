@@ -462,6 +462,53 @@ class TestCooperativeLoadSafetensors(CustomTestCase):
                         self.assertLessEqual(len(submitted), consumed + ahead)
                     self.assertEqual(submitted, paths)
 
+    def test_cooperative_chunked_read_splits_large_shard_across_independent_fds(self):
+        """Large shards are split into aligned contiguous chunks, each read through
+        its own open() fd, and reassembled into byte-identical tensors."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "large.safetensors")
+            tensors = {
+                "a.weight": torch.randn(64, 64, dtype=torch.float32),
+                "b.weight": torch.arange(3001, dtype=torch.int16),
+                "c.bias": torch.randn(17, dtype=torch.bfloat16),
+            }
+            safetensors.torch.save_file(tensors, path)
+            expected = safetensors.torch.load_file(path)
+
+            chunk_ranges = []
+            real_read_range = weight_utils._read_range_into_view
+
+            def recording_read_range(p, view, start, end):
+                chunk_ranges.append((start, end))
+                return real_read_range(p, view, start, end)
+
+            with (
+                patch.object(weight_utils, "_COOPERATIVE_MIN_CHUNK_BYTES", 4096),
+                patch.object(
+                    weight_utils, "_read_range_into_view", recording_read_range
+                ),
+            ):
+                got = dict(
+                    weight_utils.cooperative_safetensors_weights_iterator(
+                        [path],
+                        max_workers=4,
+                        rank=0,
+                        world_size=1,
+                        device=torch.device("cpu"),
+                        broadcast=lambda tensor, src: None,
+                    )
+                )
+
+            self.assertGreater(len(chunk_ranges), 1)
+            # Chunks must partition [0, file_size) without gaps or overlap.
+            file_size = os.path.getsize(path)
+            sorted_ranges = sorted(chunk_ranges)
+            self.assertEqual(sorted_ranges[0][0], 0)
+            self.assertEqual(sorted_ranges[-1][1], file_size)
+            for (_, end), (next_start, _) in zip(sorted_ranges, sorted_ranges[1:]):
+                self.assertEqual(end, next_start)
+            self._assert_same(got, expected)
+
 
 class TestLoadPtFile(CustomTestCase):
     def setUp(self):
