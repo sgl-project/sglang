@@ -670,7 +670,10 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
         self.staging_token_capacity = 0
         self.staging_buffer = None
         self.can_use_write_back_jit = False
-        if not current_platform.capabilities.hicache_device_kernels:
+        if (
+            not current_platform.capabilities.hicache_device_kernels
+            or self.layer_num == 0
+        ):
             return
         if self.layout == "page_unified":
             self._require_packed_device_rows("page_unified staged write-back")
@@ -723,6 +726,8 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
         is_draft: bool = False,
     ):
         assert not self._is_dummy, "load on a dummy (non-src MLA) host pool"
+        if self.layer_num == 0:
+            return
         if not is_draft and layer_id not in self._target_layer_indices:
             return
         host_indices = maybe_dcp_kernel_indices(
@@ -1147,6 +1152,8 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
         self, device_pool, host_indices, device_indices, io_backend
     ):
         assert not self._is_dummy, "backup on a dummy (non-src MLA) host pool"
+        if self.layer_num == 0:
+            return
         host_indices = maybe_dcp_kernel_indices(
             host_indices, self.dcp_size, self.dcp_rank
         )

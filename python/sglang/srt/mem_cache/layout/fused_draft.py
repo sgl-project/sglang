@@ -66,6 +66,7 @@ _LAYER_KIND_NOUN = {
 class DraftMLAGeometry(msgspec.Struct, frozen=True, kw_only=True):
     kv_lora_rank: int
     qk_rope_head_dim: int
+    index_geometry: Optional[Any] = None  # IndexKeyGeometry
 
 
 class DraftKVGeometry(msgspec.Struct, frozen=True, kw_only=True):
@@ -465,7 +466,12 @@ def draft_kv_profile(
     DFLASH draft is not hybrid-SWA, so ``draft_swa_layer_ids`` returns none.
     """
     from sglang.srt.configs.hybrid_arch import mambaish_config
-    from sglang.srt.configs.model_config import AttentionArch
+    from sglang.srt.configs.model_config import (
+        AttentionArch,
+        get_dsa_index_head_dim,
+        is_deepseek_dsa,
+    )
+    from sglang.srt.mem_cache.kv.decl import IndexKeyGeometry
 
     mc = draft_model_config
     if num_depths is None:
@@ -478,6 +484,14 @@ def draft_kv_profile(
     assert set(window_ids) <= set(range(num_layers)), (
         f"draft window layer ids {window_ids} outside range({num_layers})"
     )
+    hf_config = getattr(mc, "hf_config", None)
+    draft_index_geometry = (
+        IndexKeyGeometry(index_head_dim=int(get_dsa_index_head_dim(hf_config)))
+        if hf_config is not None
+        and is_deepseek_dsa(hf_config)
+        and getattr(hf_config, "index_head_dim", None) is not None
+        else None
+    )
     kinds: Dict[str, DraftLayerSet] = {}
     full_ids = tuple(i for i in range(num_layers) if i not in window_ids)
     if full_ids:
@@ -487,6 +501,7 @@ def draft_kv_profile(
             geometry=DraftMLAGeometry(
                 kv_lora_rank=int(mc.kv_lora_rank),
                 qk_rope_head_dim=int(mc.qk_rope_head_dim),
+                index_geometry=draft_index_geometry,
             )
             if mc.attention_arch == AttentionArch.MLA
             else DraftKVGeometry(
@@ -684,6 +699,7 @@ def place_fused_draft(
             geometry=_geometry_for(layers, kv_cache_dtype),
             runner_layers=tuple(runner_layers[kind]),
             token_replicas=token_replicas,
+            index_geometry=getattr(layers.geometry, "index_geometry", None),
         )
     return FusedDraftDecision(
         placement=FusedDraftPlacement.from_parts(parts),

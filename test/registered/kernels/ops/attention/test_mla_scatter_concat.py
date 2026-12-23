@@ -5,6 +5,7 @@ import unittest
 import torch
 
 from sglang.kernels.ops.attention.concat_mla import concat_mla_absorb_q
+from sglang.kernels.ops.attention.mla_fp8_cast import mla_cast_fp8
 from sglang.kernels.ops.attention.set_mla_kv_concat_q import (
     can_use_set_mla_kv_concat_q,
     can_use_set_mla_kv_concat_q_fp8,
@@ -12,7 +13,13 @@ from sglang.kernels.ops.attention.set_mla_kv_concat_q import (
     set_mla_kv_concat_q_fp8,
 )
 from sglang.kernels.ops.attention.utils import concat_mla_absorb_q_general
+from sglang.kernels.ops.kvcache.mla_buffer import (
+    capture_mla_row_writes,
+    set_mla_kv_buffer_triton,
+)
 from sglang.kernels.ops.kvcache.set_mla_kv_buffer import set_mla_kv_buffer
+from sglang.srt.layers.rotary_embedding.mrope import MRotaryEmbedding
+from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -94,6 +101,83 @@ class TestMLAScatterConcat(CustomTestCase):
                 fp8_query_ref.view(torch.uint8),
             )
         )
+
+    def test_fp8_mrope_matches_mrope_then_cast_then_scatter(self):
+        if not can_use_set_mla_kv_concat_q_fp8():
+            self.skipTest("fused FP8 MLA scatter+concat requires SM90+")
+        set_global_server_args_for_scheduler(ServerArgs(model_path="dummy"))
+        num_heads = 64
+        # Each option is taken once across the two cases.
+        for rows, glm, store, loc_dtype, trigger_first in (
+            (7, True, torch.uint8, torch.int64, False),
+            (32, False, torch.float8_e4m3fn, torch.int32, True),
+        ):
+            with self.subTest(rows=rows, glm=glm):
+                rope = MRotaryEmbedding(
+                    head_size=ROPE_DIM,
+                    rotary_dim=ROPE_DIM,
+                    max_position_embeddings=MLA_PAGES,
+                    base=1000000,
+                    is_neox_style=False,
+                    dtype=torch.bfloat16,
+                    mrope_section=[8, 12, 12] if glm else [16, 8, 8],
+                    mrope_interleaved=glm,
+                    mrope_interleaved_glm=glm,
+                ).cuda()
+                _, loc, k_nope, k_rope, q_nope, q_rope = _make_mla_inputs(
+                    rows, num_heads, seed=rows
+                )
+                loc[rows // 2] = 0  # a CUDA-graph padding row: not written
+                positions = torch.randint(0, MLA_PAGES, (3, rows), device="cuda")
+                fill = torch.randint(
+                    0, 120, (MLA_PAGES, MLA_DIM), device="cuda", dtype=torch.uint8
+                )
+
+                q_rot = torch.empty_like(q_rope)
+                k_rot = rope.forward_into(
+                    positions, q_rope, k_rope.unsqueeze(1), query_out=q_rot
+                )
+                q_ref, k_nope8, k_rope8 = mla_cast_fp8(
+                    q_nope, q_rot, k_nope, k_rot.squeeze(1)
+                )
+                kv_ref = fill.clone().view(store)
+                set_mla_kv_buffer_triton(
+                    kv_ref, loc, k_nope8.view(store), k_rope8.view(store)
+                )
+
+                kv = fill.clone().view(store)
+                q = set_mla_kv_concat_q_fp8(
+                    kv,
+                    loc.to(loc_dtype),
+                    k_nope,
+                    k_rope,
+                    q_nope,
+                    q_rope,
+                    mrope=(rope, positions),
+                    skip_loc=0,
+                    trigger_first=trigger_first,
+                )
+                self.assertTrue(
+                    torch.equal(q.view(torch.uint8), q_ref.view(torch.uint8))
+                )
+                self.assertTrue(
+                    torch.equal(kv.view(torch.uint8), kv_ref.view(torch.uint8))
+                )
+                self.assertTrue(torch.equal(kv.view(torch.uint8)[0], fill[0]))
+
+    def test_capture_records_the_scatter_instead_of_launching(self):
+        kv = torch.zeros(16, MLA_DIM, dtype=torch.uint8, device="cuda")
+        loc = torch.tensor([3, 5], device="cuda")
+        nope = torch.ones(2, NOPE_DIM, dtype=torch.uint8, device="cuda")
+        rope = torch.ones(2, ROPE_DIM, dtype=torch.uint8, device="cuda")
+        with capture_mla_row_writes() as writes:
+            set_mla_kv_buffer_triton(kv, loc, nope, rope)
+        self.assertEqual(len(writes), 1)
+        self.assertIs(writes[0].kv_buffer, kv)
+        self.assertEqual(writes[0].reserved_skip_index, 0)
+        self.assertFalse(kv.any())
+        set_mla_kv_buffer_triton(kv, loc, nope, rope)
+        self.assertTrue(kv[3].all() and kv[5].all())
 
 
 if __name__ == "__main__":

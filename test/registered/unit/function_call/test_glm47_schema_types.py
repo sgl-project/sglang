@@ -378,5 +378,172 @@ class TestGlm47SchemaTypes(CustomTestCase):
         )
 
 
+class TestGlm47ForcedToolChoiceGrammar(CustomTestCase):
+    """Required and named GLM tool_choice grammars must forbid post-thinking prose."""
+
+    def _tools(self):
+        return [
+            Tool(
+                type="function",
+                function=Function(
+                    name="ping_service",
+                    description="Ping an internal health endpoint",
+                    parameters={
+                        "type": "object",
+                        "properties": {"target": {"type": "string"}},
+                        "required": ["target"],
+                    },
+                ),
+            ),
+            Tool(
+                type="function",
+                function=Function(
+                    name="get_time",
+                    description="Get current time",
+                    parameters={"type": "object", "properties": {}},
+                ),
+            ),
+        ]
+
+    def test_forced_tool_choice_rejects_prose_after_thinking(self):
+        from xgrammar import Grammar
+        from xgrammar.testing import _is_grammar_accept_string
+
+        from sglang.srt.entrypoints.openai.protocol import (
+            ToolChoice,
+            ToolChoiceFuncName,
+        )
+        from sglang.srt.function_call.function_call_parser import FunctionCallParser
+
+        tools = self._tools()
+        call = (
+            "<tool_call>ping_service"
+            "<arg_key>target</arg_key><arg_value>health</arg_value>"
+            "</tool_call>"
+        )
+        named = ToolChoice(
+            type="function", function=ToolChoiceFuncName(name="ping_service")
+        )
+
+        for choice in (named, "required"):
+            for thinking_mode in (True, False):
+                with self.subTest(choice=choice, thinking_mode=thinking_mode):
+                    parser = FunctionCallParser(tools, "glm47")
+                    kind, ebnf = parser.get_structure_constraint(
+                        choice, parallel_tool_calls=False, thinking_mode=thinking_mode
+                    )
+                    self.assertEqual(kind, "full_assistant_ebnf")
+                    grammar = Grammar.from_ebnf(ebnf)
+                    prefix = "No tool needed.</think>" if thinking_mode else ""
+
+                    self.assertTrue(_is_grammar_accept_string(grammar, prefix + call))
+                    self.assertFalse(
+                        _is_grammar_accept_string(
+                            grammar, prefix + "Here is an ocean fact." + call
+                        )
+                    )
+                    self.assertFalse(
+                        _is_grammar_accept_string(
+                            grammar, prefix + "Here is an ocean fact."
+                        )
+                    )
+                    self.assertFalse(
+                        _is_grammar_accept_string(grammar, prefix + call + call)
+                    )
+
+        # Named choice rejects calls to other declared tools.
+        parser = FunctionCallParser(tools, "glm47")
+        _, named_ebnf = parser.get_structure_constraint(
+            named, parallel_tool_calls=True, thinking_mode=True
+        )
+        named_grammar = Grammar.from_ebnf(named_ebnf)
+        self.assertFalse(
+            _is_grammar_accept_string(
+                named_grammar, "Plan</think><tool_call>get_time</tool_call>"
+            )
+        )
+
+        # Auto mode still allows prose with or without tool calls.
+        _, auto_ebnf = parser.get_structure_constraint(
+            "auto", parallel_tool_calls=True, thinking_mode=True
+        )
+        auto_grammar = Grammar.from_ebnf(auto_ebnf)
+        self.assertTrue(
+            _is_grammar_accept_string(auto_grammar, "Plan</think>Ocean fact.")
+        )
+        self.assertTrue(
+            _is_grammar_accept_string(auto_grammar, "Plan</think>Let me check." + call)
+        )
+
+        # Grammar-accepted output parses identically in non-stream and streaming.
+        for chunk_size in (0, 1, 3, 7, len(call)):
+            with self.subTest(chunk_size=chunk_size):
+                detector = Glm47MoeDetector()
+                if chunk_size == 0:
+                    res = detector.detect_and_parse(call, tools)
+                    normal = res.normal_text
+                    calls = res.calls
+                else:
+                    normal = ""
+                    calls = []
+                    for i in range(0, len(call), chunk_size):
+                        inc = detector.parse_streaming_increment(
+                            call[i : i + chunk_size], tools
+                        )
+                        normal += inc.normal_text
+                        calls.extend(inc.calls)
+                    end = detector.finish(tools)
+                    normal += end.normal_text
+                    calls.extend(end.calls)
+                self.assertEqual(normal, "")
+                self.assertEqual(
+                    json.loads("".join(c.parameters for c in calls)),
+                    {"target": "health"},
+                )
+
+    def test_glm45_required_and_empty_functions_edge_cases(self):
+        from xgrammar import Grammar
+        from xgrammar.testing import _is_grammar_accept_string
+
+        from sglang.srt.function_call.glm4_moe_detector import (
+            GlmSpecialTokenConfig,
+            generate_glm_grammar,
+        )
+
+        tools = self._tools()
+        glm45_ebnf = generate_glm_grammar(
+            enable_thinking=True,
+            functions=[tools[0].function],
+            special_tokens=GlmSpecialTokenConfig(),
+            chat_template_version="glm45",
+            accommodate_chat_template=True,
+            allow_multiple_assistant_turns=False,
+            required=True,
+            parallel_tool_calls=True,
+        )
+        g45 = Grammar.from_ebnf(glm45_ebnf)
+        call45 = "\n<tool_call>ping_service\n<arg_key>target</arg_key>\n<arg_value>ok</arg_value>\n</tool_call>"
+        self.assertTrue(
+            _is_grammar_accept_string(g45, "\n<think>Plan</think>" + call45)
+        )
+        self.assertFalse(
+            _is_grammar_accept_string(g45, "\n<think>Plan</think>\nProse" + call45)
+        )
+
+        # required=True with no functions must still accept plain text.
+        empty_fn_ebnf = generate_glm_grammar(
+            enable_thinking=False,
+            functions=None,
+            special_tokens=GlmSpecialTokenConfig(),
+            chat_template_version="glm47",
+            accommodate_chat_template=True,
+            allow_multiple_assistant_turns=False,
+            required=True,
+        )
+        self.assertTrue(
+            _is_grammar_accept_string(Grammar.from_ebnf(empty_fn_ebnf), "Hello")
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

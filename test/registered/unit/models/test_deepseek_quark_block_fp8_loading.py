@@ -286,6 +286,88 @@ class TestQuarkBlockFp8WeightLoading(CustomTestCase):
         self.assertIn(wk_scale_name, message)
         self.assertIsNone(updater.end_weight_update(run_post_load=False))
 
+    def test_mxfp8_indexer_shards_keep_per_row_group_scales(self):
+        prefix = "model.layers.0.self_attn.indexer"
+        fused = torch.zeros(5, 64, dtype=torch.bfloat16)
+        params = {f"{prefix}.wk_weights_proj.weight": fused}
+        pending = {}
+        expected = []
+        for name, rows, dtype in (
+            ("wk", 3, torch.uint8),
+            ("weights_proj", 2, torch.float8_e8m0fnu),
+        ):
+            exponents = torch.arange(2 * rows).view(rows, 2) - 3
+            scales = (exponents + 127).byte().view(dtype)
+            weight = torch.arange(64).expand(rows, -1).to(torch.float8_e4m3fn)
+            expected.append(
+                weight.float() * torch.exp2(exponents.float()).repeat_interleave(32, 1)
+            )
+            for suffix, tensor in (("weight_scale", scales), ("weight", weight)):
+                self.assertTrue(
+                    _load_fused_indexer_wk(
+                        f"{prefix}.{name}.{suffix}", tensor, params, pending, None
+                    )
+                )
+
+        self.assertEqual(pending, {})
+        torch.testing.assert_close(
+            fused, torch.cat(expected).bfloat16(), rtol=0, atol=0
+        )
+
+    def test_indexer_block_fp8_with_e8m0_scales_shared_across_rows(self):
+        prefix = "model.layers.0.self_attn.indexer"
+        fused = torch.zeros(65, 64, dtype=torch.bfloat16)
+        params = {f"{prefix}.wk_weights_proj.weight": fused}
+        weight = torch.ones(64, 64, dtype=torch.float8_e4m3fn)
+        scales = torch.tensor([[0.25, 0.5], [1.0, 2.0]])
+        pending = {}
+        for suffix, tensor in (
+            ("weight", weight),
+            ("weight_scale_inv", scales.to(torch.float8_e8m0fnu)),
+        ):
+            _load_fused_indexer_wk(
+                f"{prefix}.wk.{suffix}",
+                tensor,
+                params,
+                pending,
+                SimpleNamespace(weight_block_size=[32, 32]),
+            )
+        expected = scales.repeat_interleave(32, 0).repeat_interleave(32, 1)
+        torch.testing.assert_close(fused[:64], expected.bfloat16(), rtol=0, atol=0)
+
+    def test_mxfp8_mla_absorbs_rowwise_scales_before_splitting_heads(self):
+        weight = torch.ones(8, 64, dtype=torch.float8_e4m3fn)
+        exponent = torch.arange(16).view(8, 2) - 7
+        scale = (exponent + 127).byte()
+        scale.format_ue8m0 = True
+        attn = SimpleNamespace(
+            kv_b_proj=SimpleNamespace(
+                quant_method=SimpleNamespace(weight_block_size=[1, 32]),
+                weight=weight,
+                weight_scale_inv=scale,
+            ),
+            qk_nope_head_dim=2,
+            v_head_dim=2,
+            w_kc=None,
+            w_vc=None,
+        )
+        loader = SimpleNamespace(
+            quant_config=None,
+            model=SimpleNamespace(
+                start_layer=0, end_layer=1, layers=[SimpleNamespace(self_attn=attn)]
+            ),
+        )
+        with patch(
+            "sglang.srt.models.deepseek_common.deepseek_weight_loader._is_cuda", True
+        ):
+            DeepseekV2WeightLoaderMixin.post_load_weights(loader)
+
+        restored = torch.cat([attn.w_kc, attn.w_vc.transpose(1, 2)], dim=1)
+        expected = torch.exp2(exponent.float()).repeat_interleave(32, 1).bfloat16()
+        torch.testing.assert_close(
+            restored.reshape_as(expected), expected, rtol=0, atol=0
+        )
+
     def test_quark_weight_scale_is_not_misclassified_as_indexer_weight(self):
         fused_name = "model.layers.0.self_attn.indexer.wk_weights_proj.weight"
         fused_param = torch.nn.Parameter(

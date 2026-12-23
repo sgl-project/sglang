@@ -38,7 +38,8 @@ struct PushParams {
       __launch_bounds__(RowTile<kHiddenSize, kClusterSize>::kNumThreads, kOccupancy)
 
 // Grid `(rows, kClusterSize)`, cluster `(1, kClusterSize)`: `blockIdx.x` is the row, `blockIdx.y` the CTA's rank in
-// the row's cluster.
+// the row's cluster. With `kPrePushed` a producer kernel already pushed this rank's partial into this epoch's slots,
+// so the prologue is not run.
 template <
     uint32_t kWorldSize,
     uint32_t kHiddenSize,
@@ -46,10 +47,13 @@ template <
     bool kUsePDL,
     bool kTriggerAfterPush,
     bool kMulticast,
+    bool kPrePushed,
     uint32_t kOccupancy,
     Prologue PrologueT,
-    Epilogue EpilogueT>
+    Epilogue EpilogueT,
+    bool kPrefetchMetadata = false>
 AR_PUSH void fused_all_reduce_1shot(const __grid_constant__ PushParams<kWorldSize, PrologueT, EpilogueT> p) {
+  static_assert(!(kPrePushed && kMulticast), "a pre-pushed partial arrived unicast");
   using Tile = RowTile<kHiddenSize, kClusterSize>;
   __shared__ typename EpilogueT::template Smem<kClusterSize, Tile::kNumWarps> smem;
   smem.init();
@@ -58,16 +62,22 @@ AR_PUSH void fused_all_reduce_1shot(const __grid_constant__ PushParams<kWorldSiz
   const auto col = blockIdx.y * Tile::kNumThreads + threadIdx.x;
   const auto vid = row * Tile::kRowVecs + col;
 
-  PDLWaitPrimary<kUsePDL>();
+  if constexpr (!kPrefetchMetadata) PDLWaitPrimary<kUsePDL>();
   const auto epoch = PushEpoch<kWorldSize>{p.ws};
 
-  const auto prologue = PrologueT{p.prologue, row, col, vid};
-  if constexpr (kMulticast) {
-    const auto port = MulticastPushPort<bf16_t>{p.ws.mc_workspace, epoch.slot_offset(p.rank)};
-    port.store(vid, prologue.load());
-  } else {
-    const auto port = PushPort<bf16_t, kWorldSize>{p.ws.workspaces.data(), epoch.slot_offset(p.rank)};
-    port.store(vid, prologue.load());
+  constexpr bool kSkipSelfSlot = !kPrePushed && !kMulticast;
+  VecStorage<bf16_t> self_partial;
+  if constexpr (!kPrePushed) {
+    const auto prologue = PrologueT{p.prologue, row, col, vid};
+    self_partial = prologue.load();
+    if constexpr (kMulticast) {
+      const auto port = MulticastPushPort<bf16_t>{p.ws.mc_workspace, epoch.slot_offset(p.rank)};
+      port.store(vid, self_partial);
+    } else {
+      VecLamport<bf16_t>::clear_pos_zero(self_partial.data());
+      const auto port = PushPort<bf16_t, kWorldSize>{p.ws.workspaces.data(), epoch.slot_offset(p.rank)};
+      port.store_except(p.rank, vid, self_partial);
+    }
   }
 
   if constexpr (kTriggerAfterPush) PDLTriggerSecondary<kUsePDL>();
@@ -75,14 +85,24 @@ AR_PUSH void fused_all_reduce_1shot(const __grid_constant__ PushParams<kWorldSiz
 
   // poll: every rank's partial, summed in rank order and rounded to bf16
   const auto poll = PollPort<bf16_t, kWorldSize>{p.ws.workspaces[p.rank] + epoch.slot_offset(), p.ws.slot_bytes};
-  const auto x = poll.wait_reduce(vid);
+  const auto x = [&] {
+    if constexpr (kSkipSelfSlot) {
+      return poll.wait_reduce_except(p.rank, vid, self_partial);
+    } else {
+      return poll.wait_reduce(vid);
+    }
+  }();
 
   epilogue.store(x, smem);
 
   if constexpr (!kTriggerAfterPush) PDLTriggerSecondary<kUsePDL>();
 
   // restore the empty markers; every thread has read the epoch before the CTA counts itself in
-  poll.reset(vid);
+  if constexpr (kSkipSelfSlot) {
+    poll.reset_except(p.rank, vid);
+  } else {
+    poll.reset(vid);
+  }
   __syncthreads();
   epoch.commit(blockIdx.x * kClusterSize + blockIdx.y, gridDim.x * kClusterSize);
 }
@@ -98,7 +118,9 @@ template <
     bool kMulticast,
     uint32_t kOccupancy,
     Prologue PrologueT,
-    Epilogue EpilogueT>
+    Epilogue EpilogueT,
+    bool kPrefetchMetadata = false,
+    bool kPrePushed = false>
 AR_PUSH void fused_all_reduce_2shot(const __grid_constant__ PushParams<kWorldSize, PrologueT, EpilogueT> p) {
   using Tile = RowTile<kHiddenSize, kClusterSize>;
   __shared__ typename EpilogueT::template Smem<kClusterSize, Tile::kNumWarps> smem;
@@ -110,12 +132,19 @@ AR_PUSH void fused_all_reduce_2shot(const __grid_constant__ PushParams<kWorldSiz
   const auto owner = row % kWorldSize;
   const bool is_owner = owner == p.rank;
 
-  PDLWaitPrimary<kUsePDL>();
+  if constexpr (!kPrefetchMetadata) PDLWaitPrimary<kUsePDL>();
   const auto epoch = PushEpoch<kWorldSize>{p.ws};
 
   const auto port = PushPort<bf16_t, kWorldSize>{p.ws.workspaces.data(), epoch.slot_offset(p.rank)};
-  const auto partial = PrologueT{p.prologue, row, col, vid}.load();
-  port.store(owner, vid, partial);
+  VecStorage<bf16_t> partial;
+  if constexpr (!kPrePushed) {
+    partial = PrologueT{p.prologue, row, col, vid}.load();
+    if (is_owner) {
+      VecLamport<bf16_t>::clear_pos_zero(partial.data());
+    } else {
+      port.store(owner, vid, partial);
+    }
+  }
   const auto epilogue = EpilogueT{p.epilogue, row, col, vid};
 
   // owner: every rank's partial, summed in rank order and rounded to bf16, returned to the other ranks with the -0
@@ -123,10 +152,14 @@ AR_PUSH void fused_all_reduce_2shot(const __grid_constant__ PushParams<kWorldSiz
   const auto poll = PollPort<bf16_t, kWorldSize>{p.ws.workspaces[p.rank] + epoch.slot_offset(), p.ws.slot_bytes};
   VecStorage<bf16_t> x;
   if (is_owner) {
-    x = poll.wait_reduce(vid);
+    if constexpr (kPrePushed) {
+      x = poll.wait_reduce(vid);
+    } else {
+      x = poll.wait_reduce_except(p.rank, vid, partial);
+    }
     VecLamport<bf16_t>::clear_pos_zero(x.data());
 #pragma unroll
-    for (uint32_t i = 1; i < kWorldSize; ++i) {  // rank-rotated order: measured faster than 0..W-1 on GB300 at 4 ranks
+    for (uint32_t i = 1; i < kWorldSize; ++i) {  // rank-rotated order reduces fan-out contention across ranks
       port.store((p.rank + i) % kWorldSize, vid, x);
     }
   } else {
@@ -138,7 +171,11 @@ AR_PUSH void fused_all_reduce_2shot(const __grid_constant__ PushParams<kWorldSiz
 
   // restore the empty markers; every thread has read the epoch before the CTA counts itself in
   if (is_owner) {
-    poll.reset(vid);
+    if constexpr (kPrePushed) {
+      poll.reset(vid);
+    } else {
+      poll.reset_except(p.rank, vid);
+    }
   } else {
     poll.reset(owner, vid);
   }

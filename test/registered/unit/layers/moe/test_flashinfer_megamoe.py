@@ -462,6 +462,40 @@ def test_nvfp4_reload_preserves_layer_and_prepared_weight_storage(
         assert layer._flashinfer_megamoe_input_norm_const == 1.0
 
 
+def test_warmup_all_flashinfer_megamoe_layers_builds_mxfp8(monkeypatch):
+    module = _load_megamoe_module(monkeypatch)
+
+    class FakeFusedMoE(torch.nn.Module):
+        def __init__(self, quant_method):
+            super().__init__()
+            self.quant_method = quant_method
+            self._flashinfer_megamoe_layer = None
+
+    class Fp8MoEMethod:
+        def __init__(self, use_mxfp8):
+            self.use_mxfp8 = use_mxfp8
+
+    layer_mod = types.ModuleType("sglang.srt.layers.moe.fused_moe_triton.layer")
+    layer_mod.FusedMoE = FakeFusedMoE
+    monkeypatch.setitem(
+        sys.modules, "sglang.srt.layers.moe.fused_moe_triton.layer", layer_mod
+    )
+
+    built = []
+    monkeypatch.setattr(
+        module,
+        "ensure_mxfp8_moe_layer_for_flashinfer_megamoe",
+        lambda layer: built.append(layer),
+    )
+
+    model = torch.nn.Sequential(
+        FakeFusedMoE(Fp8MoEMethod(True)),
+        FakeFusedMoE(Fp8MoEMethod(False)),
+    )
+    module.warmup_all_flashinfer_megamoe_layers(model)
+    assert built == [model[0]]
+
+
 def _install_fake_fp4_moe_ep(monkeypatch, calls):
     """flashinfer.moe_ep with the FP8 x FP4 (DeepGEMM) and SM107 MXFP4 x MXFP4
     MegaMoE pieces the FP4-expert path uses."""

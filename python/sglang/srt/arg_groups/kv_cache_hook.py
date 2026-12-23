@@ -277,6 +277,23 @@ def handle_kv4_compatibility(server_args: Any) -> None:
                 "the prefill dequant workspace."
             )
 
+        if (
+            cfg.kv_cache_dtype == "fp4_mx_block16"
+            and prefill_backend == decode_backend == "dsa"
+        ):
+            from sglang.srt.configs.glm_loop import is_glm_loop_config
+
+            model_config = model_config_of(server_args)
+            if is_glm_loop_config(model_config.hf_config):
+                import torch
+
+                if model_config.dtype != torch.bfloat16:
+                    raise ValueError(
+                        "GLM LoopLM FP4 KV requires a BF16 attention query."
+                    )
+                # validate_glm_loop_server_args checked both sparse readers.
+                return
+
         # SM100 trtllm_mha owns physical, kernel-native NVFP4 scales. The
         # transfer and host-tier pools do not preserve that layout yet. Keep
         # these combinations fail-fast while allowing target verification to
@@ -860,17 +877,28 @@ def handle_unified_memory_pool(server_args: Any) -> None:
             "pipeline parallelism (whole-envelope transfer has no per-layer "
             "entries to subset)."
         )
+        # An EAGLE draft's KV lives fused in the target's entries (asserted
+        # below), so the owner's page envelope ships it; a separate draft pool
+        # would need its own index vector, which this path does not build.
         assert cfg.speculative_algorithm is None or (
             cfg.disaggregation_transfer_backend == "mooncake"
-            and get_platform().is_cuda
-            and cfg.speculative_algorithm == "DFLASH"
-            and cfg.speculative_draft_attention_backend in ("trtllm_mha", "fa4")
+            and (
+                cfg.speculative_algorithm in ("EAGLE", "EAGLE3")
+                or (
+                    get_platform().is_cuda
+                    and cfg.speculative_algorithm == "DFLASH"
+                    and cfg.speculative_draft_attention_backend in ("trtllm_mha", "fa4")
+                )
+            )
         ), (
             "--enable-unified-memory with PD disaggregation supports speculative "
-            "decoding only for DFLASH on CUDA with the Mooncake transfer backend "
-            "and --speculative-draft-attention-backend trtllm_mha or fa4; every "
-            "draft layer must also share the target's sliding-window sub-pools, "
-            "which KV pool planning checks."
+            "decoding only with the Mooncake transfer backend: EAGLE/EAGLE3, or "
+            "DFLASH on CUDA with --speculative-draft-attention-backend trtllm_mha "
+            "or fa4 (every DFLASH draft layer must also share the target's "
+            "sliding-window sub-pools, which KV pool planning checks); got "
+            f"--speculative-algorithm={cfg.speculative_algorithm!r} with "
+            f"--disaggregation-transfer-backend="
+            f"{cfg.disaggregation_transfer_backend!r}."
         )
         # This flag also selects decode's non-blocking metadata readback, which
         # records a receive as in flight before its destination is published.
@@ -1119,21 +1147,36 @@ def _validate_unified_sparse_attention(cfg, model_config) -> bool:
 
     if not is_deepseek_dsa(model_config.hf_config):
         return False
-    # The unified pages hold FP8 latent rows with block scales, which the
-    # flashmla_kv kernels read; the trtllm kernels read raw rows.
+    # Two row layouts, each with the kernels that address it: FP8 latent rows
+    # with block scales, laid out layer-major for the flashmla_kv kernels; or
+    # raw latent rows, which trtllm-gen addresses by row id from the base
+    # pointer, so the entry stride rides in the sparse index.
     backends = {cfg.dsa_prefill_backend, cfg.dsa_decode_backend}
-    if backends != {"flashmla_kv"}:
+    if backends not in ({"flashmla_kv"}, {"trtllm"}):
         raise ValueError(
-            "--enable-unified-memory serves sparse attention with the flashmla_kv "
-            f"DSA backends only; got prefill {cfg.dsa_prefill_backend!r} and "
-            f"decode {cfg.dsa_decode_backend!r}."
+            "--enable-unified-memory serves sparse attention with the "
+            "flashmla_kv or the trtllm DSA backends, one of them for both "
+            f"phases; got prefill {cfg.dsa_prefill_backend!r} and decode "
+            f"{cfg.dsa_decode_backend!r}."
         )
+    raw_rows = backends == {"trtllm"}
+    speculative = None
+    if cfg.speculative_algorithm is not None:
+        if getattr(model_config.hf_config, "index_share_for_mtp_iteration", False):
+            # Its seeds name physical slots, which the pool moves between
+            # iterations.
+            speculative = (
+                "speculative decoding on a model sharing the indexer top-k "
+                "across MTP iterations"
+            )
+        elif not raw_rows:
+            speculative = "speculative decoding"
     unsupported = [
         flag
         for flag, on in (
-            ("speculative decoding", cfg.speculative_algorithm is not None),
+            (speculative, speculative is not None),
             ("--dcp-size > 1", cfg.dcp_size > 1),
-            ("PD disaggregation", cfg.disaggregation_mode != "null"),
+            ("PD disaggregation", cfg.disaggregation_mode != "null" and not raw_rows),
             ("--enable-hierarchical-cache", cfg.enable_hierarchical_cache),
             ("--enable-return-indexer-topk", cfg.enable_return_indexer_topk),
         )

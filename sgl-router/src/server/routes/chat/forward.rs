@@ -10,7 +10,7 @@ use super::preparation::{
 };
 use crate::config::{DpRankPolicy, PolicyKind};
 use crate::discovery::{ModelId, WorkerId, WorkerMode};
-use crate::policies::dp_rank::{expected_rank_tokens, filter_prefix_depths, select_dp_rank};
+use crate::policies::dp_rank::{filter_prefix_depths, select_and_guard_dp_rank};
 use crate::proxy::grpc::{Additions, GrpcResponse};
 use crate::proxy::sse::{self, ErrorEventScanner, PumpItem, StreamEnd, StreamEndReason};
 use crate::proxy::{ClosedConnection, Proxy};
@@ -246,9 +246,13 @@ async fn dispatch_once<T: Transport>(
     // The engine gives fan-out item i the room `room + i`, so in PD decode looks
     // for each item on a different prefill rank; one pinned rank would break that.
     let unpin_prefill = dp_aware && decode.is_some() && request.fans_out;
-    let prefill_rank = (dp_aware && !unpin_prefill)
+    let (prefill_rank, prefill_rank_guard) = match (dp_aware && !unpin_prefill)
         .then(|| prompt_dp_rank(ctx, request, &headers, &prefill))
-        .flatten();
+        .flatten()
+    {
+        Some((rank, guard)) => (Some(rank), Some(guard)),
+        None => (None, None),
+    };
 
     // Track worker occupancy and the prompt's contribution to active load.
     let worker_load_guard = if track_dispatch_timestamps {
@@ -309,11 +313,7 @@ async fn dispatch_once<T: Transport>(
         None,
         pd_closed,
     );
-    let prefill_load_guards = (
-        worker_load_guard,
-        active_request_guard,
-        prefill_rank.map(|rank| rank_guard(&prefill, rank, ctx.config.model.dp_rank_policy)),
-    );
+    let prefill_load_guards = (worker_load_guard, active_request_guard, prefill_rank_guard);
 
     // In PD mode, prefill runs independently and decode supplies the client response.
     let stream_abort = CancellationToken::new();
@@ -336,7 +336,7 @@ async fn dispatch_once<T: Transport>(
                 decode_slot.clone(),
             )));
             // Counted from arrival, so decode selection sees requests waiting here.
-            let decode_load = decode.load_guard();
+            let decode_load = decode.timestamped_load_guard();
             if let Some(slot) = &decode_slot {
                 admit_decode(
                     ctx,
@@ -350,12 +350,24 @@ async fn dispatch_once<T: Transport>(
                 .await?;
             }
             let decode_policy = ctx.config.model.decode_dp_rank_policy();
-            let decode_rank = dp_aware
+            let (decode_rank, decode_rank_guard) = match dp_aware
                 .then(|| {
-                    let rank_tokens = rank_tokens(ctx, &decode, decode_policy);
-                    select_dp_rank(&decode, None, &[], None, &rank_tokens, decode_policy)
+                    let loads = fresh_rank_loads(ctx, &decode, decode_policy);
+                    select_and_guard_dp_rank(
+                        &decode,
+                        None,
+                        &[],
+                        None,
+                        loads.as_deref(),
+                        decode_policy,
+                        request.input_token_count as u64,
+                    )
                 })
-                .flatten();
+                .flatten()
+            {
+                Some((rank, guard)) => (Some(rank), Some(guard)),
+                None => (None, None),
+            };
             let decode_load_guards = (
                 decode_load,
                 ctx.router_inflight_load.register_aged(
@@ -365,7 +377,7 @@ async fn dispatch_once<T: Transport>(
                     1,
                     request_started_at.elapsed(),
                 ),
-                decode_rank.map(|rank| rank_guard(&decode, rank, decode_policy)),
+                decode_rank_guard,
             );
             let decode_leg = Leg::new(
                 dp_aware,
@@ -840,23 +852,27 @@ impl Transport for Grpc {
     }
 }
 
-/// Rank for the worker that computes the prompt; decode gets its KV from
-/// prefill, so it is placed by load alone.
+/// Rank and guard for the worker that computes the prompt; decode gets its KV
+/// from prefill, so it is placed by load alone.
 fn prompt_dp_rank(
     ctx: &AppContext,
     request: &PreparedRequest,
     headers: &HeaderMap,
     worker: &Worker,
-) -> Option<u32> {
+) -> Option<(u32, DpRankGuard)> {
     if worker.dp_ranks() <= 1 {
         return None;
     }
     let model = &ctx.config.model;
     let sticky = model.sticky.as_ref().map(|c| c.header_name.as_str());
-    let session = model
-        .affinity
-        .as_ref()
-        .map(|c| c.session_id_header.as_str());
+    let session = (model.policy == PolicyKind::SessionAware)
+        .then(|| {
+            model
+                .affinity
+                .as_ref()
+                .map(|c| c.session_id_header.as_str())
+        })
+        .flatten();
     let key = [sticky, session]
         .into_iter()
         .flatten()
@@ -883,45 +899,37 @@ fn prompt_dp_rank(
         }
         _ => RankDepths::default(),
     };
-    let rank_tokens = rank_tokens(ctx, worker, model.dp_rank_policy);
-    let rank = select_dp_rank(
+    let loads = fresh_rank_loads(ctx, worker, model.dp_rank_policy);
+    let selected = select_and_guard_dp_rank(
         worker,
         key,
         &placement.depths,
         placement.preferred,
-        &rank_tokens,
+        loads.as_deref(),
         model.dp_rank_policy,
+        request.input_token_count as u64,
     );
-    if let (Some(rank), Some(provider), Some(tokens)) =
-        (rank, &ctx.dp_rank_prefix_provider, &request.tokens)
+    if let (Some((rank, _)), Some(provider), Some(tokens)) =
+        (&selected, &ctx.dp_rank_prefix_provider, &request.tokens)
     {
-        provider.record_rank(&tokens.ids, &request.cache_namespace, &worker.url, rank);
+        provider.record_rank(&tokens.ids, &request.cache_namespace, &worker.url, *rank);
     }
-    rank
+    selected
 }
 
-/// KV tokens per rank of `worker` when `policy` is `least_tokens`: what each
-/// rank is expected to hold, from the engine's fresh readings and this
-/// router's dispatches since them.
-/// Empty under any other policy, and while any rank lacks a fresh reading,
+/// Fresh per-rank engine load readings when `policy` is `least_tokens`.
+/// `None` under any other policy, or while any rank lacks a fresh reading,
 /// which makes the selector fall back to its in-flight count.
-fn rank_tokens(ctx: &AppContext, worker: &Worker, policy: DpRankPolicy) -> Vec<(u32, u64)> {
+fn fresh_rank_loads(
+    ctx: &AppContext,
+    worker: &Worker,
+    policy: DpRankPolicy,
+) -> Option<Vec<crate::state::load_monitor::engine_reported_load::RankLoad>> {
     if policy != DpRankPolicy::LeastTokens || worker.dp_ranks() <= 1 {
-        return Vec::new();
+        return None;
     }
     ctx.engine_reported_load
         .fresh_rank_loads(&worker.url, Instant::now())
-        .map_or_else(Vec::new, |loads| expected_rank_tokens(worker, &loads))
-}
-
-/// Holds the rank slot; stamped under `least_tokens` so later selections can
-/// count it against the engine's last reading.
-fn rank_guard(worker: &Worker, rank: u32, policy: DpRankPolicy) -> DpRankGuard {
-    if policy == DpRankPolicy::LeastTokens {
-        worker.dp_rank_timestamped_guard(rank)
-    } else {
-        worker.dp_rank_guard(rank)
-    }
 }
 
 /// Under `--dp-aware` the router owns the rank: the header pins it for chat, and

@@ -1,0 +1,1197 @@
+From 0c540b7d5cee4a6a02a02f8c0b2442e103904a85 Mon Sep 17 00:00:00 2001
+From: Chunan Zeng <zcnrex@gmail.com>
+Date: Wed, 11 Nov 2026 14:59:22 -0800
+Subject: [PATCH] SM100 sparse decode: bf16 KV cache at h_q = 64 (d_qk 576)
+
+A head64 decode variant for an unquantized MLA cache, [NoPE 512 | RoPE 64]
+bf16 per token with V the NoPE part (GLM-5 under attention DP). It keeps the
+fp8 kernel's split-KV schedule, softmax warpgroup, extra-KV bank and combine;
+the KV rows are TMA-gathered as bf16 straight into the UMMA tiles (NoPE SW128,
+RoPE SW64) and QK runs RoPE then NoPE as the V3.2 kernel did, so there is no
+dequant warpgroup. sparse_decode_fwd dispatches to it for a bf16 k_cache.
+
+---
+ csrc/api/sparse_decode.cpp                    |  51 +-
+ .../sm100/decode/sparse/head64_bf16/config.h  | 177 ++++
+ .../head64_bf16/instantiations/bf16_h64.cu    |   8 +
+ .../instantiations/bf16_h64_no_split.cu       |   8 +
+ .../decode/sparse/head64_bf16/kernel.cuh      | 766 ++++++++++++++++++
+ .../sm100/decode/sparse/head64_bf16/kernel.h  |  11 +
+ flash_mla/__init__.py                         |   3 +
+ flash_mla/flash_mla_interface.py              |  10 +-
+ setup.py                                      |   6 +-
+ 9 files changed, 1024 insertions(+), 16 deletions(-)
+ create mode 100644 csrc/cuda_kernels/sm100/decode/sparse/head64_bf16/config.h
+ create mode 100644 csrc/cuda_kernels/sm100/decode/sparse/head64_bf16/instantiations/bf16_h64.cu
+ create mode 100644 csrc/cuda_kernels/sm100/decode/sparse/head64_bf16/instantiations/bf16_h64_no_split.cu
+ create mode 100644 csrc/cuda_kernels/sm100/decode/sparse/head64_bf16/kernel.cuh
+ create mode 100644 csrc/cuda_kernels/sm100/decode/sparse/head64_bf16/kernel.h
+
+diff --git a/csrc/api/sparse_decode.cpp b/csrc/api/sparse_decode.cpp
+index 8580c07..1db3b53 100644
+--- a/csrc/api/sparse_decode.cpp
++++ b/csrc/api/sparse_decode.cpp
+@@ -43,6 +43,7 @@ public:
+ #ifdef FLASH_MLA_IS_BUILD_ON_CUDA
+ 
+ #include "cuda_kernels/sm100/decode/sparse/head64/kernel.h"
++#include "cuda_kernels/sm100/decode/sparse/head64_bf16/kernel.h"
+ #include "cuda_kernels/sm100/prefill/sparse/fwd_for_small_topk/head128/phase1.h"
+ #include "cuda_kernels/smxx/decode/get_decoding_sched_meta/get_decoding_sched_meta.h"
+ #include "cuda_kernels/smxx/decode/combine/combine.h"
+@@ -71,6 +72,13 @@ public:
+ 
+ protected:
+     void run_(const SparseAttnDecodeParams &params, const std::vector<FeatureT> &required_features) override {
++        if (params.d_qk == 576) {
++            STD_TORCH_CHECK(params.attn_sink == nullptr, "The bf16 KV cache path does not take attn_sink");
++            DISPATCH_BOOLEAN_FLAG(params.enable_split_kv, ENABLE_SPLIT_KV, ([&]() {
++                sm100::decode::sparse::head64_bf16::run_flash_splitkv_mla_bf16_sparse_kernel<ENABLE_SPLIT_KV>(params);
++            }));
++            return;
++        }
+         dispatch_kv_formats(SupportedKVFormats{}, params.model_type, params.extra_model_type, [&]<ModelType MODEL_TYPE, ModelType EXTRA_MODEL_TYPE>() {
+             DISPATCH_BOOLEAN_FLAG(params.enable_split_kv, ENABLE_SPLIT_KV, ([&]() {
+                 STD_TORCH_CHECK(params.h_q == 64, "Unsupported h_q: ", params.h_q);
+@@ -228,7 +236,10 @@ sparse_decode_fwd(
+     STD_TORCH_CHECK(s_q > 0);
+     STD_TORCH_CHECK(h_q > 0);
+     STD_TORCH_CHECK(h_kv == 1, "Currently only MQA (i.e. h_kv == 1) is supported for sparse decoding");
+-    STD_TORCH_CHECK(d_qk == 512, "Only head_size_k == 512 is supported for sparse decoding");
++    // A bf16 cache holds d_qk = 576 bf16 values per token (GLM-5 / DeepSeek V3.2 layout); the fp8 formats hold d_qk = 512
++    const bool is_bf16_kv = kv.scalar_type() == ScalarType::BFloat16;
++    STD_TORCH_CHECK(d_qk == (is_bf16_kv ? 576 : 512), "head_size_k must be 576 for a bf16 KV cache and 512 otherwise, got ", d_qk);
++    STD_TORCH_CHECK(!is_bf16_kv || h_q == 64, "The bf16 KV cache path supports h_q == 64 only, got ", h_q);
+     STD_TORCH_CHECK(d_v == 512, "Only head_size_v == 512 is supported for sparse decoding");
+     STD_TORCH_CHECK(topk > 0);
+ 
+@@ -253,9 +264,13 @@ sparse_decode_fwd(
+ 
+     // Check data type
+     KU_CHECK_DTYPE(q, ScalarType::BFloat16);
+-    STD_TORCH_CHECK(kv.scalar_type() == ScalarType::Float8_e4m3fn || kv.scalar_type() == ScalarType::Char || kv.scalar_type() == ScalarType::Byte, "key must have dtype fp8_e4m3fn, int8 or uint8");
+-    if (extra_kv.has_value()) {
+-        STD_TORCH_CHECK(extra_kv->scalar_type() == ScalarType::Float8_e4m3fn || extra_kv->scalar_type() == ScalarType::Char || extra_kv->scalar_type() == ScalarType::Byte, "extra k cache must have dtype fp8_e4m3fn, int8 or uint8");
++    if (is_bf16_kv) {
++        STD_TORCH_CHECK(!extra_kv.has_value() || extra_kv->scalar_type() == ScalarType::BFloat16, "extra k cache must be bf16 next to a bf16 k cache");
++    } else {
++        STD_TORCH_CHECK(kv.scalar_type() == ScalarType::Float8_e4m3fn || kv.scalar_type() == ScalarType::Char || kv.scalar_type() == ScalarType::Byte, "key must have dtype fp8_e4m3fn, int8 or uint8");
++        if (extra_kv.has_value()) {
++            STD_TORCH_CHECK(extra_kv->scalar_type() == ScalarType::Float8_e4m3fn || extra_kv->scalar_type() == ScalarType::Char || extra_kv->scalar_type() == ScalarType::Byte, "extra k cache must have dtype fp8_e4m3fn, int8 or uint8");
++        }
+     }
+     KU_CHECK_DTYPE(indices, ScalarType::Int);
+     KU_CHECK_DTYPE(topk_length, ScalarType::Int);
+@@ -282,15 +297,25 @@ sparse_decode_fwd(
+     // Check shape
+     KU_CHECK_SHAPE(q, b, s_q, h_q, d_qk);
+     // The formats of `kv` and `extra_kv`
+-    ModelType model_type = detect_kv_cache_format_for_headdim_512(kv.size(3));
+-    ModelType extra_model_type = have_extra_kcache ? detect_kv_cache_format_for_headdim_512(extra_kv->size(3)) : model_type;
+-    STD_TORCH_CHECK(model_type != ModelType::V41_FP4, "The fp4 KV cache is only supported as extra_kv");
+-    STD_TORCH_CHECK(is_valid_kv_format_pair(model_type, extra_model_type), "invalid kv format pair, ", get_dynamic_enum_name(model_type), " and ", get_dynamic_enum_name(extra_model_type));
+-    KU_CHECK_SHAPE(kv, num_blocks, page_block_size, h_kv, kv_cache_bytes_per_token(model_type));
+-    KU_CHECK_SHAPE(extra_kv, extra_num_blocks, extra_page_block_size, h_kv, kv_cache_bytes_per_token(extra_model_type));
+-    STD_TORCH_CHECK(kv.stride(1) == kv_cache_bytes_per_token(model_type), "The whole block must be contiguous when is_fp8_cache is True for kv cache");
+-    if (have_extra_kcache) {
+-        STD_TORCH_CHECK(extra_kv->stride(1) == kv_cache_bytes_per_token(extra_model_type), "The whole block must be contiguous when is_fp8_cache is True for extra kv cache");
++    ModelType model_type = ModelType::V41, extra_model_type = ModelType::V41;    // Unused by the bf16 path
++    if (is_bf16_kv) {
++        KU_CHECK_SHAPE(kv, num_blocks, page_block_size, h_kv, d_qk);
++        KU_CHECK_SHAPE(extra_kv, extra_num_blocks, extra_page_block_size, h_kv, d_qk);
++        STD_TORCH_CHECK(kv.stride(1) == d_qk, "Each page block of the bf16 kv cache must be contiguous");
++        if (have_extra_kcache) {
++            STD_TORCH_CHECK(extra_kv->stride(1) == d_qk, "Each page block of the bf16 extra kv cache must be contiguous");
++        }
++    } else {
++        model_type = detect_kv_cache_format_for_headdim_512(kv.size(3));
++        extra_model_type = have_extra_kcache ? detect_kv_cache_format_for_headdim_512(extra_kv->size(3)) : model_type;
++        STD_TORCH_CHECK(model_type != ModelType::V41_FP4, "The fp4 KV cache is only supported as extra_kv");
++        STD_TORCH_CHECK(is_valid_kv_format_pair(model_type, extra_model_type), "invalid kv format pair, ", get_dynamic_enum_name(model_type), " and ", get_dynamic_enum_name(extra_model_type));
++        KU_CHECK_SHAPE(kv, num_blocks, page_block_size, h_kv, kv_cache_bytes_per_token(model_type));
++        KU_CHECK_SHAPE(extra_kv, extra_num_blocks, extra_page_block_size, h_kv, kv_cache_bytes_per_token(extra_model_type));
++        STD_TORCH_CHECK(kv.stride(1) == kv_cache_bytes_per_token(model_type), "The whole block must be contiguous when is_fp8_cache is True for kv cache");
++        if (have_extra_kcache) {
++            STD_TORCH_CHECK(extra_kv->stride(1) == kv_cache_bytes_per_token(extra_model_type), "The whole block must be contiguous when is_fp8_cache is True for extra kv cache");
++        }
+     }
+     KU_CHECK_SHAPE(indices, b, s_q, topk);
+     KU_CHECK_SHAPE(topk_length, b);
+diff --git a/csrc/cuda_kernels/sm100/decode/sparse/head64_bf16/config.h b/csrc/cuda_kernels/sm100/decode/sparse/head64_bf16/config.h
+new file mode 100644
+index 0000000..478b6d8
+--- /dev/null
++++ b/csrc/cuda_kernels/sm100/decode/sparse/head64_bf16/config.h
+@@ -0,0 +1,177 @@
++#pragma once
++
++#include "kernel.h"
++
++#include <cutlass/barrier.h>
++#include <cute/tensor.hpp>
++
++#include <kerutils/kerutils.cuh>
++
++#include "cuda_kernels/defines.h"
++#include "cuda_kernels/sm100/helpers.h"
++
++namespace sm100::decode::sparse::head64_bf16 {
++
++using cutlass::arch::fence_view_async_shared;
++using cutlass::arch::NamedBarrier;
++using namespace cute;
++
++enum NamedBarriers : uint32_t {
++    main_loop_sync = 0,
++    wg0_sync = 1,
++    wg0_warp02_sync = 2,
++    wg0_warp13_sync = 3,
++    everyone_sync = 4
++};
++
++// bf16 KV, one 576-dim row per token: [NoPE 512 | RoPE 64]; V is the NoPE part.
++template<bool ENABLE_SPLITKV_>
++struct KernelTemplate {
++
++static constexpr int MMA_M = 64;
++static constexpr bool ENABLE_SPLITKV = ENABLE_SPLITKV_;
++
++static constexpr int D_NOPE = 512;
++static constexpr int D_ROPE = 64;
++static constexpr int D_Q = D_NOPE + D_ROPE;
++static constexpr int D_V = 512;
++
++static constexpr int B_TOPK = 64;
++static constexpr int NUM_BUFS = 2;
++static constexpr int NUM_INDEX_BUFS = 4;
++
++// 128 exp (wg0) + utcmma (warp 4) + NoPE producer (warp 5) + RoPE producer (warp 6) + index producer (warp 7) + idle wg2
++static constexpr int NUM_THREADS = 128*3;
++static constexpr float MAX_INIT_VAL = -1e30f;
++
++template<
++    typename Shape_Q_SW128, typename TMA_Q_SW128,
++    typename Shape_O, typename TMA_O
++>
++struct TmaParams {
++    Shape_Q_SW128 shape_Q_SW128; TMA_Q_SW128 tma_Q_SW128;
++    Shape_O shape_O; TMA_O tma_O;
++    CUtensorMap tensor_map_q_rope;
++    CUtensorMap tensor_map_kv_nope, tensor_map_kv_rope;
++    CUtensorMap tensor_map_extra_kv_nope, tensor_map_extra_kv_rope;
++};
++
++struct tmem_cols {
++    //   0 ~ 256: O
++    // 256 ~ 384: Q NoPE (dual-rail), 384 ~ 400: Q RoPE
++    // 400 ~ 464: P
++    static constexpr int O = 0;
++    static constexpr int Q = 256;
++    static constexpr int Q_Tail = 256 + MMA_M*D_NOPE/2/128;
++    static constexpr int P = 400;
++};
++static_assert(tmem_cols::Q_Tail + MMA_M*D_ROPE/2/128 <= tmem_cols::P);
++
++template<int NUM_TILES>
++using SmemLayoutQTiles = decltype(coalesce(tile_to_shape(
++    UMMA::Layout_K_SW128_Atom<bf16>{},
++    Shape<Int<MMA_M>, Int<NUM_TILES*64>>{},
++    Step<_1, _2>{}
++), Shape<_1, _1>{}));
++
++using SmemLayoutQ_SW128 = SmemLayoutQTiles<D_NOPE/64>;
++
++using SmemLayoutOBuf = decltype(tile_to_shape(
++    UMMA::Layout_K_SW128_Atom<bf16>{},
++    Shape<Int<MMA_M>, Int<D_V>>{}
++));
++
++using SmemLayoutOBuf_TMA = decltype(tile_to_shape(
++    UMMA::Layout_K_SW128_Atom<bf16>{},
++    Shape<Int<MMA_M>, Int<64>>{}
++));
++
++using SmemLayoutOAccumBuf = Layout<
++    Shape<Int<MMA_M>, Int<D_V>>,
++    Stride<Int<520>, _1>
++>;
++
++using SmemLayoutS = decltype(tile_to_shape(
++    UMMA::Layout_K_INTER_Atom<bf16>{},
++    Shape<Int<MMA_M>, Int<B_TOPK>>{},
++    Step<_1, _2>{}
++));
++
++template<int NUM_TILES>
++using SmemLayoutKTiles_SW128 = decltype(coalesce(tile_to_shape(
++    UMMA::Layout_K_SW128_Atom<bf16>{},
++    Shape<Int<B_TOPK>, Int<64*NUM_TILES>>{},
++    Step<_1, _2>{}
++), Shape<_1, _1>{}));
++
++template<int NUM_TILES>
++using SmemLayoutKTiles_DualGemm_SW128 = decltype(coalesce(tile_to_shape(
++    UMMA::Layout_K_SW128_Atom<bf16>{},
++    Shape<Int<B_TOPK*2>, Int<64*NUM_TILES>>{},
++    Step<_1, _2>{}
++), Shape<_1, _1>{}));
++
++template<int NUM_TILES>
++using SmemLayoutKTilesTransposed_SW128 = decltype(composition(
++    SmemLayoutKTiles_SW128<NUM_TILES>{},
++    Layout<
++        Shape<Int<64*NUM_TILES>, Int<B_TOPK>>,
++        Stride<Int<B_TOPK>, _1>
++    >{}
++));
++
++template<int NUM_TILES>
++using SmemLayoutKTiles_DualGemm_SW64 = decltype(coalesce(tile_to_shape(
++    UMMA::Layout_K_SW64_Atom<bf16>{},
++    Shape<Int<B_TOPK*2>, Int<32*NUM_TILES>>{},
++    Step<_1, _2>{}
++), Shape<_1, _1>{}));
++
++struct SharedMemoryPlan {
++    union {
++        struct {
++            array_aligned<bf16, cosize_v<SmemLayoutQ_SW128>> q;
++            bf16 q_rope[MMA_M*D_ROPE];
++            union {
++                array_aligned<bf16, cosize_v<SmemLayoutOBuf>> o_buf;
++                array_aligned<float, cosize_v<SmemLayoutOAccumBuf>> o_accum_buf;
++            } o;
++        } qo;
++        struct {
++            alignas(1024) bf16 nope[B_TOPK*D_NOPE];
++            alignas(1024) bf16 rope[B_TOPK*D_ROPE];
++        } kv[NUM_BUFS];
++    } u;
++    union {
++        float p_exchange_buf[4][32 * (B_TOPK/(128/MMA_M))];
++        array_aligned<bf16, cosize_v<SmemLayoutS>> s;
++    } s_p;
++    CUTE_ALIGNAS(16) float rowwise_max_buf[128];
++    char is_token_valid[NUM_INDEX_BUFS][B_TOPK/8];
++    int tma_coord[NUM_INDEX_BUFS][B_TOPK];
++    array_aligned<uint32_t, 1> tmem_start_addr;
++    transac_bar_t bar_last_store_done;
++    transac_bar_t bar_q_tma, bar_q_utccp;
++    transac_bar_t bar_nope_ready[NUM_BUFS], bar_rope_ready[NUM_BUFS];
++    transac_bar_t bar_valid_coord_ready[NUM_INDEX_BUFS], bar_valid_coord_free[NUM_INDEX_BUFS];
++    transac_bar_t bar_qk_done[NUM_BUFS], bar_so_ready[NUM_BUFS], bar_sv_done[NUM_BUFS];
++};
++
++using TiledMMA_P = decltype(make_tiled_mma(
++    SM100_MMA_F16BF16_WS_TS_NOELECT<bf16, bf16, float, MMA_M, B_TOPK*2, UMMA::Major::K, UMMA::Major::K>{}
++));
++
++static constexpr int PV_GEMM_N = 256;
++using TiledMMA_O = decltype(make_tiled_mma(
++    SM100_MMA_F16BF16_WS_SS_NOELECT<bf16, bf16, float, MMA_M, PV_GEMM_N, UMMA::Major::K, UMMA::Major::MN>{}
++));
++
++template<typename TmaParam>
++static __device__ void
++devfunc(const SparseAttnDecodeParams &params, const TmaParam &tma_params);
++
++static void run(const SparseAttnDecodeParams &params);
++
++};
++
++}
+diff --git a/csrc/cuda_kernels/sm100/decode/sparse/head64_bf16/instantiations/bf16_h64.cu b/csrc/cuda_kernels/sm100/decode/sparse/head64_bf16/instantiations/bf16_h64.cu
+new file mode 100644
+index 0000000..21d6cf9
+--- /dev/null
++++ b/csrc/cuda_kernels/sm100/decode/sparse/head64_bf16/instantiations/bf16_h64.cu
+@@ -0,0 +1,8 @@
++#include "../kernel.cuh"
++
++namespace sm100::decode::sparse::head64_bf16 {
++
++template
++void run_flash_splitkv_mla_bf16_sparse_kernel<true>(const SparseAttnDecodeParams &params);
++
++}
+diff --git a/csrc/cuda_kernels/sm100/decode/sparse/head64_bf16/instantiations/bf16_h64_no_split.cu b/csrc/cuda_kernels/sm100/decode/sparse/head64_bf16/instantiations/bf16_h64_no_split.cu
+new file mode 100644
+index 0000000..c8b80d1
+--- /dev/null
++++ b/csrc/cuda_kernels/sm100/decode/sparse/head64_bf16/instantiations/bf16_h64_no_split.cu
+@@ -0,0 +1,8 @@
++#include "../kernel.cuh"
++
++namespace sm100::decode::sparse::head64_bf16 {
++
++template
++void run_flash_splitkv_mla_bf16_sparse_kernel<false>(const SparseAttnDecodeParams &params);
++
++}
+diff --git a/csrc/cuda_kernels/sm100/decode/sparse/head64_bf16/kernel.cuh b/csrc/cuda_kernels/sm100/decode/sparse/head64_bf16/kernel.cuh
+new file mode 100644
+index 0000000..52bfb22
+--- /dev/null
++++ b/csrc/cuda_kernels/sm100/decode/sparse/head64_bf16/kernel.cuh
+@@ -0,0 +1,766 @@
++/*
++Sparse MLA Decoding — SM100, h_q = 64, bf16 KV cache (d_qk = 576, d_v = 512)
++
++Derived from the fp8 head64 decode kernel: same split-KV schedule, softmax
++warpgroup and extra-KV bank; the KV rows are TMA-gathered as bf16 straight
++into the UMMA tiles (NoPE SW128 by warp 5, RoPE SW64 by warp 6), so there is
++no dequant warpgroup. QK runs RoPE first, then NoPE accumulating onto it.
++
++NUM_THREADS=384 (3 warpgroups, the last one idle)
++*/
++#include "kernel.h"
++
++#include <math_constants.h>
++#include <cutlass/barrier.h>
++#include <cutlass/arch/barrier.h>
++#include <cutlass/arch/reg_reconfig.h>
++#include <cute/tensor.hpp>
++#include <cute/arch/tmem_allocator_sm100.hpp>
++
++#include "kerutils/kerutils.cuh"
++
++#include "cuda_kernels/utils.h"
++#include "cuda_kernels/defines.h"
++#include "cuda_kernels/sm100/helpers.h"
++#include "cuda_kernels/sm100/common_subroutine.h"
++
++#include "config.h"
++
++namespace sm100::decode::sparse::head64_bf16 {
++
++template<bool ENABLE_SPLITKV_>
++template<typename TmaParam>
++__device__ void
++KernelTemplate<ENABLE_SPLITKV_>
++::devfunc(const SparseAttnDecodeParams &params, const TmaParam &tma_params) {
++#if defined(KERUTILS_ENABLE_SM100A)
++    const int s_q_idx = blockIdx.x;
++    const int partition_idx = blockIdx.y;
++    const int warpgroup_idx = cutlass::canonical_warp_group_idx();
++    const int idx_in_warpgroup = threadIdx.x % 128;
++    const int warp_idx = cutlass::canonical_warp_idx_sync();
++    const int lane_idx = threadIdx.x % 32;
++
++    extern __shared__ char wksp_buf[];
++    SharedMemoryPlan &plan = *reinterpret_cast<SharedMemoryPlan*>(wksp_buf);
++
++    if (warp_idx == 0 && elect_one_sync()) {
++        cute::prefetch_tma_descriptor(tma_params.tma_Q_SW128.get_tma_descriptor());
++        cute::prefetch_tma_descriptor(tma_params.tma_O.get_tma_descriptor());
++        cute::prefetch_tma_descriptor(&tma_params.tensor_map_q_rope);
++        cute::prefetch_tma_descriptor(&tma_params.tensor_map_kv_nope);
++        cute::prefetch_tma_descriptor(&tma_params.tensor_map_kv_rope);
++    }
++
++    if (warp_idx == 0) {
++        if (elect_one_sync()) {
++            plan.bar_last_store_done.init(128);
++            plan.bar_q_tma.init(1);
++            plan.bar_q_utccp.init(1);
++            for (int i = 0; i < NUM_BUFS; ++i) {
++                plan.bar_nope_ready[i].init(1);
++                plan.bar_rope_ready[i].init(1);
++                plan.bar_qk_done[i].init(1);
++                plan.bar_so_ready[i].init(128);
++                plan.bar_sv_done[i].init(1);
++            }
++            for (int i = 0; i < NUM_INDEX_BUFS; ++i) {
++                plan.bar_valid_coord_ready[i].init(32);
++                // 128 exp (wg0) + the NoPE and RoPE producer lanes
++                plan.bar_valid_coord_free[i].init(128+2);
++            }
++            cutlass::arch::fence_barrier_init();
++        }
++        cute::TMEM::Allocator1Sm().allocate(512, plan.tmem_start_addr.data());
++        KU_TRAP_ONLY_DEVICE_ASSERT(plan.tmem_start_addr.data()[0] == 0);
++        cute::TMEM::Allocator1Sm().release_allocation_lock();
++    }
++    __syncthreads();
++
++    struct MainLoopArgs {
++        int batch_idx, start_block_idx, end_block_idx;
++        bool is_no_split; int n_split_idx;
++        bool bar_phase_batch_rel;    // Bar phase of barriers that are used once per batch
++        int topk_length, extra_topk_length, num_orig_kv_blocks;
++        bool is_last_batch;
++    };
++
++    auto run_main_loop = [&](auto f) {
++        // NOTE Putting the following code outside the warpgroup specialization switch results in register spilling.
++        // [[maybe_unused]] int begin_req_idx, end_req_idx, sched_begin_block_idx, sched_end_block_idx, begin_n_split_idx, is_first_req_splitted, is_last_req_splitted;
++        DecodingSchedMeta sched_meta;
++        if constexpr (ENABLE_SPLITKV) {
++            KU_LDG_256(
++                params.tile_scheduler_metadata_ptr + partition_idx,
++                &sched_meta,
++                ".nc",
++                "no_allocate",
++                "evict_normal",
++                "256B"
++            );
++        } else {
++            sched_meta.begin_req_idx = sched_meta.end_req_idx = partition_idx;
++        }
++
++        if (sched_meta.begin_req_idx >= params.b) {
++            return;
++        }
++        
++        bool bar_phase_batch_rel = 0;
++        #pragma unroll 1
++        for (int batch_idx = sched_meta.begin_req_idx; batch_idx <= sched_meta.end_req_idx; ++batch_idx, bar_phase_batch_rel ^= 1) {
++            int start_block_idx, end_block_idx;
++            bool is_split; int n_split_idx;
++            int topk_length = params.topk_length ? __ldg(params.topk_length + batch_idx) : params.topk;
++            int orig_topk_padded = max(ku::ceil(topk_length, (int)B_TOPK), (int)B_TOPK);
++            int extra_topk_length = params.extra_topk_length ? __ldg(params.extra_topk_length + batch_idx) : params.extra_topk;
++            int total_topk_padded = orig_topk_padded + ku::ceil(extra_topk_length, (int)B_TOPK);    // % B_TOPK == 0
++            if constexpr (ENABLE_SPLITKV) {
++                start_block_idx = batch_idx == sched_meta.begin_req_idx ? sched_meta.begin_block_idx : 0;
++                end_block_idx = batch_idx == sched_meta.end_req_idx ? sched_meta.end_block_idx : total_topk_padded / B_TOPK;
++                is_split = batch_idx == sched_meta.begin_req_idx ? sched_meta.is_first_req_splitted : (batch_idx == sched_meta.end_req_idx ? sched_meta.is_last_req_splitted : false);
++                n_split_idx = batch_idx == sched_meta.begin_req_idx ? (__ldg(params.num_splits_ptr+batch_idx) + sched_meta.begin_split_idx) : __ldg(params.num_splits_ptr+batch_idx);
++            } else {
++                start_block_idx = 0;
++                end_block_idx = total_topk_padded / B_TOPK;
++                is_split = false;
++                n_split_idx = 0;
++            }
++
++            MainLoopArgs args = {
++                batch_idx, start_block_idx, end_block_idx,
++                !is_split, n_split_idx,
++                bar_phase_batch_rel,
++                topk_length, extra_topk_length,
++                orig_topk_padded / B_TOPK,
++                batch_idx == sched_meta.end_req_idx
++            };
++
++            f(args);
++            NamedBarrier(NUM_THREADS, NamedBarriers::everyone_sync).arrive_and_wait_unaligned();
++        }
++    };
++
++    struct RingState {
++        int buf_idx = 0;
++        bool bar_phase = 0;
++        int index_buf_idx = 0;
++        bool index_bar_phase = 0;
++        CUTE_DEVICE void update() {
++            bar_phase ^= (buf_idx == NUM_BUFS-1);
++            buf_idx = (buf_idx+1) % NUM_BUFS;
++            index_bar_phase ^= (index_buf_idx == NUM_INDEX_BUFS-1);
++            index_buf_idx = (index_buf_idx+1) % NUM_INDEX_BUFS;
++        }
++    };
++    RingState rs;
++
++    if (warpgroup_idx == 0) {
++        // Scale & Exp warpgroup
++        // The same technique (and highly similar code) as the sm100 sparse prefill head64 kernel
++        cutlass::arch::warpgroup_reg_alloc<224>();
++
++        constexpr int B_EPI = 64;   // Must be equal to the size of the swizzle atom
++        Tensor sO = make_tensor(make_smem_ptr(plan.u.qo.o.o_buf.data()), SmemLayoutOBuf{});
++        bf16* sO_bases[B_EPI/8];   // 64 is the size of the swizzle atom (in number of elements) while 8 is the width of each write
++        CUTE_UNROLL
++        for (int i = 0; i < B_EPI/8; ++i)
++            sO_bases[i] = &sO(idx_in_warpgroup%MMA_M, (idx_in_warpgroup/MMA_M)*(PV_GEMM_N/(128/MMA_M)) + i*8);
++
++        const float2 scale = float2 {params.sm_scale_div_log2, params.sm_scale_div_log2};
++        bf16* sS_base = plan.s_p.s.data() + lane_idx*8 + (warp_idx&1)*(MMA_M/2)*8 + (warp_idx/2)*MMA_M*(B_TOPK/2);
++
++        // NOTE Padding rows (idx%MMA_M >= h_q) must not read
++        // attn_sink (OOB); their output is discarded anyway.
++        float attn_sink = (params.attn_sink == nullptr || idx_in_warpgroup%MMA_M >= params.h_q)
++            ? -CUDART_INF_F : __ldg((float*)params.attn_sink + (idx_in_warpgroup%MMA_M)) * CUDART_L2E_F;
++        constexpr int NUM_ELEMS_PER_THREAD = B_TOPK / (128/MMA_M);
++        
++        run_main_loop([&](const MainLoopArgs &args) {
++            cute::tma_store_wait<0>();
++            plan.bar_last_store_done.arrive();
++
++            float mi = MAX_INIT_VAL;
++            float li = 0.0f;
++            float real_mi = -CUDART_INF_F;
++
++            CUTE_NO_UNROLL
++            for (int block_idx = args.start_block_idx; block_idx < args.end_block_idx; ++block_idx) {
++                NamedBarrier::arrive_and_wait(128, NamedBarriers::wg0_sync);  // Make sure all intermediate buffers (including p_exchange_buf, rowwise max_buf) are free
++                plan.bar_valid_coord_ready[rs.index_buf_idx].wait(rs.index_bar_phase);    // Put the barrier wait here for more code reordering space
++                plan.bar_qk_done[rs.buf_idx].wait(rs.bar_phase);
++                ku::tcgen05_after_thread_sync();
++
++                float p[NUM_ELEMS_PER_THREAD];
++                retrieve_mask_and_reduce_p<
++                    MMA_M,
++                    NUM_ELEMS_PER_THREAD,
++                    NamedBarriers::wg0_warp02_sync,
++                    NamedBarriers::wg0_warp13_sync
++                >(
++                    tmem_cols::P,
++                    plan.is_token_valid[rs.index_buf_idx],
++                    warp_idx, lane_idx,
++                    [&]() {},
++                    plan.s_p.p_exchange_buf,
++                    p
++                );
++                
++                float cur_pi_max = get_max<NUM_ELEMS_PER_THREAD>(p);
++                cur_pi_max *= params.sm_scale_div_log2;
++
++                plan.rowwise_max_buf[idx_in_warpgroup] = cur_pi_max;
++                NamedBarrier::arrive_and_wait(128, NamedBarriers::wg0_sync);    // This also separates "reading p_exchange_buf" and "writing S"
++                plan.bar_valid_coord_free[rs.index_buf_idx].arrive();
++                cur_pi_max = max(cur_pi_max, plan.rowwise_max_buf[idx_in_warpgroup^64]);
++                real_mi = max(real_mi, cur_pi_max);
++                bool should_scale_o = __any_sync(0xffffffff, cur_pi_max - mi > 6.0f);
++                // By this point:
++                // - cur_pi_max, real_mi, and mi is identical within each row (i.e. thread 0+64, 1+65, ... for HEAD64)
++                // - should_scale_o is identical among every warp, and is identical among threads that controls the same row
++
++                // Calc scale factor, and scale li
++                float new_max, scale_for_old;
++                if (!should_scale_o) {
++                    // Don't scale O
++                    scale_for_old = 1.0f;
++                    new_max = mi;
++                } else {
++                    new_max = max(cur_pi_max, mi);
++                    scale_for_old = exp2f(mi - new_max);
++                }
++                mi = new_max;   // mi is still identical within each row
++
++                // Calculate S
++                __nv_bfloat162 s[NUM_ELEMS_PER_THREAD/2];
++                float2 neg_new_max = float2 {-new_max, -new_max};
++                float2 cur_sum = float2 {0.0f, 0.0f};
++                CUTE_UNROLL
++                for (int i = 0; i < NUM_ELEMS_PER_THREAD/2; i += 1) {
++                    float2 d = ku::float2_fma(float2{p[i*2], p[i*2+1]}, scale, neg_new_max);
++                    d.x = exp2f(d.x);
++                    d.y = exp2f(d.y);
++                    cur_sum = ku::float2_add(cur_sum, d);
++                    s[i] = __float22bfloat162_rn(d);
++                }
++                li = fma(li, scale_for_old, (cur_sum.x + cur_sum.y));
++
++                // Write S
++                CUTE_UNROLL
++                for (int i = 0; i < NUM_ELEMS_PER_THREAD/8; i += 1) {
++                    *(uint128_t*)(sS_base + MMA_M*8*i) = *(uint128_t*)(s + i*4);
++                }
++
++                // Scale O
++                if (block_idx != args.start_block_idx && should_scale_o) {
++                    ku::tcgen05_after_thread_sync();
++
++                    rescale_O<
++                        D_V / (128/MMA_M),
++                        64,
++                        tmem_cols::O
++                    >(scale_for_old);
++                    ku::tcgen05_before_thread_sync();
++                }
++                
++                fence_view_async_shared();
++                plan.bar_so_ready[rs.buf_idx].arrive();
++
++                if (block_idx != args.end_block_idx-1) {
++                    rs.update();    // Don't update rs for the last round since we want to wait for the last SV gemm
++                }
++            }
++
++            if (real_mi == -CUDART_INF_F) {
++                // real_mi == -CUDART_INF_F <=> No valid TopK indices
++                // We set li to 0 to fit the definition that li := exp(x[i] - mi)
++                li = 0.0f;
++                mi = -CUDART_INF_F;
++            }
++
++            // Exchange li
++            plan.rowwise_max_buf[idx_in_warpgroup] = li;
++            NamedBarrier::arrive_and_wait(128, NamedBarriers::wg0_sync);
++            li += plan.rowwise_max_buf[idx_in_warpgroup^64];
++
++            // Store li
++            if (idx_in_warpgroup < params.h_q) {
++                if (args.is_no_split) {
++                    float cur_lse = fma(mi, CUDART_LN2_F, logf(li));
++                    cur_lse = cur_lse == -CUDART_INF_F ? +CUDART_INF_F : cur_lse;
++                    float* gSoftmaxLse = (float*)params.lse + args.batch_idx*params.stride_lse_b + s_q_idx*params.stride_lse_s_q + idx_in_warpgroup;
++                    *gSoftmaxLse = cur_lse;
++                } else {
++                    float cur_lse = log2f(li) + mi;
++                    float* gSoftmaxLseAccum = (float*)params.lse_accum + args.n_split_idx*params.stride_lse_accum_split + s_q_idx*params.stride_lse_accum_s_q + idx_in_warpgroup;
++                    *gSoftmaxLseAccum = cur_lse;
++                }
++            }
++        
++            plan.bar_sv_done[rs.buf_idx].wait(rs.bar_phase);
++            rs.update();
++            ku::tcgen05_after_thread_sync();
++
++            if (args.is_last_batch) {
++                cudaTriggerProgrammaticLaunchCompletion();
++            }
++
++            static constexpr int O_FOLD = 128 / MMA_M;
++            if (args.is_no_split) {
++                Tensor tma_gO = flat_divide(
++                    tma_params.tma_O.get_tma_tensor(tma_params.shape_O)(_, _, s_q_idx, args.batch_idx),
++                    Shape<Int<MMA_M>, Int<64>>{}
++                )(_, _, _0{}, _);
++                auto thr_tma = tma_params.tma_O.get_slice(_0{});
++                Tensor tma_sO = flat_divide(
++                    sO,
++                    Shape<Int<MMA_M>, Int<64>>{}
++                )(_, _, _0{}, _);
++
++                float o_scale = li == 0.0f ? 0.0f : __fdividef(1.0f, li + exp2f(attn_sink - mi));
++                float2 o_scale_float2 = {o_scale, o_scale};
++                float2 o[B_EPI/2];
++                __nv_bfloat162 o_bf16[B_EPI/2];
++                CUTE_UNROLL
++                for (int i = 0; i < (D_V/O_FOLD) / B_EPI; ++i) {
++                    // Load
++                    ku::tmem_ld_32dp32bNx<B_EPI>(tmem_cols::O + i*B_EPI, o);
++                    cutlass::arch::fence_view_async_tmem_load();
++                    // Scale & Convert
++                    CUTE_UNROLL
++                    for (int j = 0; j < B_EPI/2; ++j) {
++                        o[j] = ku::float2_mul(o[j], o_scale_float2);
++                        o_bf16[j] = __float22bfloat162_rn(o[j]);
++                    }
++                    // Store
++                    int col_base = (i >= PV_GEMM_N/O_FOLD/B_EPI ? D_V/2 : 0) + (i*B_EPI%(PV_GEMM_N/O_FOLD));
++                    CUTE_UNROLL
++                    for (int j = 0; j < B_EPI / 8; ++j)
++                        *(__int128_t*)(sO_bases[j] + col_base*MMA_M) = *(__int128_t*)(&o_bf16[j*4]);
++                    // Sync
++                    fence_view_async_shared();
++                    NamedBarrier::arrive_and_wait(128, NamedBarriers::wg0_sync);
++                    // S -> G
++                    if (warp_idx < O_FOLD && elect_one_sync()) {
++                        int copy_block_idx = warp_idx*(PV_GEMM_N/(128/MMA_M)/B_EPI) + col_base/B_EPI;
++                        cute::copy(
++                            tma_params.tma_O,
++                            thr_tma.partition_S(tma_sO(_, _, copy_block_idx)),
++                            thr_tma.partition_D(tma_gO(_, _, copy_block_idx))
++                        );
++                    }
++                }
++                cute::tma_store_arrive();
++            } else {
++                float o_scale = li == 0.0f ? 0.0f : __fdividef(1.0f, li);   // Here we leave attn_sink to the combine kernel, otherwise attn_sink will take effect for multiple times
++                float2 o_scale_float2 = {o_scale, o_scale};
++                constexpr int B_EPI = 64;
++                float2 o[B_EPI/2];
++                Tensor sO = make_tensor(make_smem_ptr(plan.u.qo.o.o_accum_buf.data()), SmemLayoutOAccumBuf{});
++                CUTE_UNROLL
++                for (int i = 0; i < (D_V/O_FOLD) / B_EPI; ++i) {
++                    // Load
++                    ku::tmem_ld_32dp32bNx<B_EPI>(tmem_cols::O + i*B_EPI, o);
++                    cutlass::arch::fence_view_async_tmem_load();
++                    // Scale & Convert
++                    CUTE_UNROLL
++                    for (int j = 0; j < B_EPI/2; ++j)
++                        o[j] = ku::float2_mul(o[j], o_scale_float2);
++                    // Store
++                    int col_base = (idx_in_warpgroup/MMA_M)*(PV_GEMM_N/O_FOLD) + (i >= PV_GEMM_N/O_FOLD/B_EPI ? D_V/2 : 0) + (i*B_EPI%(PV_GEMM_N/O_FOLD));
++                    CUTE_UNROLL
++                    for (int j = 0; j < B_EPI / 4; ++j)
++                        *(__int128_t*)&sO(idx_in_warpgroup%MMA_M, col_base + j*4) = *(__int128_t*)(&o[j*2]);
++                }
++                fence_view_async_shared();
++                NamedBarrier::arrive_and_wait(128, NamedBarriers::wg0_sync);
++                if (elect_one_sync()) {
++                    CUTE_UNROLL
++                    for (int local_row = 0; local_row < MMA_M/4; ++local_row) {
++                        int smem_row = local_row*4 + warp_idx;
++                        if (smem_row < params.h_q) {    // Don't write padding rows (o_accum only has h_q rows)
++                            SM90_BULK_COPY_S2G::copy(
++                                &sO(smem_row, _0{}),
++                                (float*)params.o_accum + args.n_split_idx*params.stride_o_accum_split + s_q_idx*params.stride_o_accum_s_q + smem_row*params.stride_o_accum_h_q,
++                                D_V*sizeof(float)
++                            );
++                        }
++                    }
++                    cute::tma_store_arrive();
++                }
++            }
++        });
++
++        if (warp_idx == 0) {
++            cute::TMEM::Allocator1Sm().free(0, 512);
++        }
++    } else if (warpgroup_idx == 1) {
++        cutlass::arch::warpgroup_reg_dealloc<72>();
++        const int warp_idx = cutlass::canonical_warp_idx_sync();    // Missing this leads to reg spilling
++
++        if (warp_idx == 4 && elect_one_sync()) {
++            // MMA Warp
++            run_main_loop([&](const MainLoopArgs &args) {
++                if (args.start_block_idx >= args.end_block_idx) {
++                    ku::trap();
++                }
++                {
++                    Tensor gQ = tma_params.tma_Q_SW128.get_tma_tensor(tma_params.shape_Q_SW128)(_, _, s_q_idx, args.batch_idx);
++                    Tensor sQ = make_tensor(make_smem_ptr(plan.u.qo.q.data()), SmemLayoutQ_SW128{});
++                    ku::launch_tma_copy(
++                        tma_params.tma_Q_SW128,
++                        gQ,
++                        sQ,
++                        plan.bar_q_tma,
++                        TMA::CacheHintSm90::EVICT_FIRST
++                    );
++                    cute::SM90_TMA_LOAD_5D::copy(
++                        &tma_params.tensor_map_q_rope,
++                        (uint64_t*)&plan.bar_q_tma,
++                        (uint64_t)TMA::CacheHintSm90::EVICT_FIRST,
++                        plan.u.qo.q_rope,
++                        0, 0, 0,
++                        s_q_idx, args.batch_idx
++                    );
++                }
++                plan.bar_q_tma.arrive_and_expect_tx(MMA_M*D_Q*sizeof(bf16));
++                plan.bar_q_tma.wait(args.bar_phase_batch_rel);
++                ku::tcgen05_after_thread_sync();
++                {
++                    UMMA::SmemDescriptor sQ_desc = UMMA::make_umma_desc<UMMA::Major::K>(
++                        make_tensor(
++                            make_smem_ptr(plan.u.qo.q.data()),
++                            tile_to_shape(
++                                UMMA::Layout_K_SW128_Atom<bf16>{},
++                                Shape<Int<MMA_M*2>, Int<64>>{}  // *2 to leverage dual GEMM
++                            )
++                        )
++                    );
++                    static_assert(D_NOPE%128 == 0);
++                    CUTE_UNROLL
++                    for (int tile_idx = 0; tile_idx < D_NOPE/128; ++tile_idx) {
++                        CUTE_UNROLL
++                        for (int subtile_idx = 0; subtile_idx < 64/16; ++subtile_idx) {
++                            SM100_UTCCP_128dp256bit_1cta::copy(
++                                sQ_desc + (tile_idx*(MMA_M*128) + subtile_idx*16) * 2 / 16,
++                                tmem_cols::Q + tile_idx*32 + subtile_idx*8
++                            );
++                        }
++                    }
++                    UMMA::SmemDescriptor sQ_rope_desc = UMMA::make_umma_desc<UMMA::Major::K>(
++                        make_tensor(
++                            make_smem_ptr(plan.u.qo.q_rope),
++                            tile_to_shape(
++                                UMMA::Layout_K_SW64_Atom<bf16>{},
++                                Shape<Int<MMA_M*2>, Int<32>>{}
++                            )
++                        )
++                    );
++                    static_assert(D_ROPE == 64);
++                    CUTE_UNROLL
++                    for (int subtile_idx = 0; subtile_idx < 32/16; ++subtile_idx) {
++                        SM100_UTCCP_128dp256bit_1cta::copy(
++                            sQ_rope_desc + (subtile_idx*16) * 2 / 16,
++                            tmem_cols::Q_Tail + subtile_idx*8
++                        );
++                    }
++                }
++                ku::umma_arrive_noelect(plan.bar_q_utccp);
++
++                TiledMMA tiled_mma_P = TiledMMA_P{};
++                TiledMMA tiled_mma_O = TiledMMA_O{};
++                Tensor tP = partition_fragment_C(tiled_mma_P, Shape<Int<MMA_M>, _128>{});
++                Tensor tO = partition_fragment_C(tiled_mma_O, Shape<Int<MMA_M>, Int<D_V>>{});
++                tP.data().get() = tmem_cols::P;
++                tO.data().get() = tmem_cols::O;
++
++                plan.bar_q_utccp.wait(args.bar_phase_batch_rel);
++                ku::tcgen05_after_thread_sync();
++
++                CUTE_NO_UNROLL
++                for (int block_idx = args.start_block_idx; block_idx < args.end_block_idx; ++block_idx) {
++                    // QK RoPE, then QK NoPE accumulating onto it
++                    plan.bar_rope_ready[rs.buf_idx].wait(rs.bar_phase);
++                    ku::tcgen05_after_thread_sync();
++                    Tensor tQ_rope = tiled_mma_P.get_slice(_0{}).make_fragment_A(
++                        partition_shape_A(tiled_mma_P, Shape<Int<MMA_M>, Int<D_ROPE/2>>{})
++                    );
++                    tQ_rope.data().get() = tmem_cols::Q_Tail;
++                    Tensor sK_rope = make_tensor(make_smem_ptr(plan.u.kv[rs.buf_idx].rope), SmemLayoutKTiles_DualGemm_SW64<1>{});
++                    ku::utcmma_ts(tiled_mma_P, tQ_rope, sK_rope, tP, true);
++
++                    plan.bar_nope_ready[rs.buf_idx].wait(rs.bar_phase);
++                    ku::tcgen05_after_thread_sync();
++                    Tensor tQ_nope = tiled_mma_P.get_slice(_0{}).make_fragment_A(
++                        partition_shape_A(tiled_mma_P, Shape<Int<MMA_M>, Int<D_NOPE/2>>{})
++                    );
++                    tQ_nope.data().get() = tmem_cols::Q;
++                    Tensor sK_nope = make_tensor(make_smem_ptr(plan.u.kv[rs.buf_idx].nope), SmemLayoutKTiles_DualGemm_SW128<D_NOPE/64/2>{});
++                    ku::utcmma_ts(tiled_mma_P, tQ_nope, sK_nope, tP, false);
++                    ku::umma_arrive_noelect(plan.bar_qk_done[rs.buf_idx]);
++
++                    // SV
++                    plan.bar_so_ready[rs.buf_idx].wait(rs.bar_phase);
++                    ku::tcgen05_after_thread_sync();
++                    Tensor sS = make_tensor(make_smem_ptr(plan.s_p.s.data()), SmemLayoutS{});
++                    Tensor sV = make_tensor(make_smem_ptr(plan.u.kv[rs.buf_idx].nope), SmemLayoutKTilesTransposed_SW128<D_V/64>{});
++                    ku::utcmma_ss(tiled_mma_O, sS, sV, tO, block_idx == args.start_block_idx);
++                    ku::umma_arrive_noelect(plan.bar_sv_done[rs.buf_idx]);
++
++                    rs.update();
++                }
++            });
++
++        } else if ((warp_idx == 5 || warp_idx == 6) && elect_one_sync()) {
++            // Warp 5 gathers the NoPE part (K and V), warp 6 the RoPE part (K only)
++            const bool is_nope = warp_idx == 5;
++            run_main_loop([&](const MainLoopArgs &args) {
++                plan.bar_q_utccp.wait(args.bar_phase_batch_rel);
++                plan.bar_last_store_done.wait(args.bar_phase_batch_rel);
++                CUTE_NO_UNROLL
++                for (int block_idx = args.start_block_idx; block_idx < args.end_block_idx; ++block_idx) {
++                    const bool is_extra_block = block_idx >= args.num_orig_kv_blocks;
++                    plan.bar_valid_coord_ready[rs.index_buf_idx].wait(rs.index_bar_phase);
++                    int4 cur_indices = *(int4*)(plan.tma_coord[rs.index_buf_idx] + 0);
++                    int4 nxt_cur_indices;
++                    if (is_nope) {
++                        plan.bar_sv_done[rs.buf_idx].wait(rs.bar_phase^1);
++                        const CUtensorMap *tensor_map = is_extra_block ? &tma_params.tensor_map_extra_kv_nope : &tma_params.tensor_map_kv_nope;
++                        CUTE_UNROLL
++                        for (int row = 0; row < B_TOPK; row += 4) {
++                            if (row+4 < B_TOPK)
++                                nxt_cur_indices = *(int4*)(plan.tma_coord[rs.index_buf_idx] + row + 4);
++                            CUTE_UNROLL
++                            for (int t = 0; t < D_NOPE/64; ++t) {
++                                ku::tma_gather4(
++                                    tensor_map,
++                                    plan.bar_nope_ready[rs.buf_idx],
++                                    plan.u.kv[rs.buf_idx].nope + 64*row + t*B_TOPK*64,
++                                    t*64,
++                                    cur_indices,
++                                    (int64_t)TMA::CacheHintSm90::EVICT_FIRST
++                                );
++                            }
++                            cur_indices = nxt_cur_indices;
++                        }
++                        plan.bar_nope_ready[rs.buf_idx].arrive_and_expect_tx(B_TOPK*D_NOPE*sizeof(bf16));
++                    } else {
++                        plan.bar_qk_done[rs.buf_idx].wait(rs.bar_phase^1);
++                        const CUtensorMap *tensor_map = is_extra_block ? &tma_params.tensor_map_extra_kv_rope : &tma_params.tensor_map_kv_rope;
++                        CUTE_UNROLL
++                        for (int row = 0; row < B_TOPK; row += 4) {
++                            if (row+4 < B_TOPK)
++                                nxt_cur_indices = *(int4*)(plan.tma_coord[rs.index_buf_idx] + row + 4);
++                            CUTE_UNROLL
++                            for (int t = 0; t < D_ROPE/32; ++t) {
++                                ku::tma_gather4(
++                                    tensor_map,
++                                    plan.bar_rope_ready[rs.buf_idx],
++                                    plan.u.kv[rs.buf_idx].rope + 32*row + t*B_TOPK*32,
++                                    t*32,
++                                    cur_indices,
++                                    (int64_t)TMA::CacheHintSm90::EVICT_FIRST
++                                );
++                            }
++                            cur_indices = nxt_cur_indices;
++                        }
++                        plan.bar_rope_ready[rs.buf_idx].arrive_and_expect_tx(B_TOPK*D_ROPE*sizeof(bf16));
++                    }
++                    plan.bar_valid_coord_free[rs.index_buf_idx].arrive();
++                    rs.update();
++                }
++            });
++        } else if (warp_idx == 7) {
++            // Indices transformation warp: TMA row coordinates and valid masks
++            static_assert(B_TOPK == 64);
++            const int tma_coords_step_per_block = params.stride_kv_block / D_Q;
++            const int tma_coords_step_per_extra_block = params.stride_extra_kv_block / D_Q;
++            run_main_loop([&](const MainLoopArgs &args) {
++                int* indices = (int*)params.indices + params.stride_indices_b*args.batch_idx + params.stride_indices_s_q*s_q_idx;
++                int* extra_indices = (int*)params.extra_indices + params.stride_extra_indices_b*args.batch_idx + params.stride_extra_indices_s_q*s_q_idx;
++
++                struct IsOrigBlock {};
++                struct IsExtraBlock {};
++                auto load_block_indices = [&](int block_idx, auto is_extra_block_t) -> int2 {
++                    static constexpr bool IS_EXTRA_BLOCK = std::is_same_v<decltype(is_extra_block_t), IsExtraBlock>;
++                    if constexpr (!IS_EXTRA_BLOCK) {
++                        return __ldg((int2*)(indices + block_idx*B_TOPK + lane_idx*2));
++                    } else {
++                        return __ldg((int2*)(extra_indices + (block_idx-args.num_orig_kv_blocks)*B_TOPK + lane_idx*2));
++                    }
++                };
++                auto process_one_block = [&](int block_idx, int2 my_indices, auto is_extra_block_t) {
++                    static constexpr bool IS_EXTRA_BLOCK = std::is_same_v<decltype(is_extra_block_t), IsExtraBlock>;
++                    int cur_block_size = IS_EXTRA_BLOCK ? params.extra_page_block_size : params.page_block_size;
++                    int cur_tma_coords_step_per_block = IS_EXTRA_BLOCK ? tma_coords_step_per_extra_block : tma_coords_step_per_block;
++                    int abs_pos = IS_EXTRA_BLOCK ? (block_idx-args.num_orig_kv_blocks)*B_TOPK + lane_idx*2 : block_idx*B_TOPK + lane_idx*2;
++
++                    int block_idx_arr[2], idx_in_block_arr[2];
++                    CUTE_UNROLL
++                    for (int i = 0; i < 2; ++i) {
++                        int cur_idx = i == 0 ? my_indices.x : my_indices.y;
++                        block_idx_arr[i] = (unsigned int)cur_idx / cur_block_size;
++                        idx_in_block_arr[i] = (unsigned int)cur_idx % cur_block_size;
++                    }
++                    plan.bar_valid_coord_free[rs.index_buf_idx].wait(rs.index_bar_phase^1);
++
++                    int tma_coords[2];
++                    char valid_mask = 0;
++                    CUTE_UNROLL
++                    for (int i = 0; i < 2; ++i) {
++                        int cur_idx = i == 0 ? my_indices.x : my_indices.y;
++                        bool is_token_valid = cur_idx != -1 && (abs_pos+i < (IS_EXTRA_BLOCK?args.extra_topk_length:args.topk_length));
++                        valid_mask |= is_token_valid << i;
++                        tma_coords[i] = is_token_valid ? block_idx_arr[i]*cur_tma_coords_step_per_block + idx_in_block_arr[i] : -1;
++                    }
++                    valid_mask <<= lane_idx%4*2;
++                    valid_mask |= __shfl_xor_sync(0xFFFFFFFF, valid_mask, 0x1);
++                    valid_mask |= __shfl_xor_sync(0xFFFFFFFF, valid_mask, 0x2);
++                    *(int2*)(plan.tma_coord[rs.index_buf_idx] + lane_idx*2) = *(int2*)tma_coords;
++                    if (lane_idx%4 == 0)
++                        plan.is_token_valid[rs.index_buf_idx][lane_idx/4] = valid_mask;
++
++                    plan.bar_valid_coord_ready[rs.index_buf_idx].arrive();
++                    rs.update();
++                };
++
++                const int orig_end = min(args.num_orig_kv_blocks, args.end_block_idx);
++                int2 my_indices = args.start_block_idx < orig_end ? load_block_indices(args.start_block_idx, IsOrigBlock{}) : int2{};
++                CUTE_NO_UNROLL
++                for (int block_idx = args.start_block_idx; block_idx < orig_end; ++block_idx) {
++                    bool has_next = block_idx+1 < orig_end;
++                    int2 next_indices = has_next ? load_block_indices(block_idx+1, IsOrigBlock{}) : int2{};
++                    process_one_block(block_idx, my_indices, IsOrigBlock{});
++                    if (has_next) my_indices = next_indices;
++                }
++
++                const int extra_start = max(args.start_block_idx, args.num_orig_kv_blocks);
++                my_indices = extra_start < args.end_block_idx ? load_block_indices(extra_start, IsExtraBlock{}) : int2{};
++                CUTE_NO_UNROLL
++                for (int block_idx = extra_start; block_idx < args.end_block_idx; ++block_idx) {
++                    bool has_next = block_idx+1 < args.end_block_idx;
++                    int2 next_indices = has_next ? load_block_indices(block_idx+1, IsExtraBlock{}) : int2{};
++                    process_one_block(block_idx, my_indices, IsExtraBlock{});
++                    if (has_next) my_indices = next_indices;
++                }
++            });
++        } else {
++            run_main_loop([&](const MainLoopArgs &args) {});
++        }
++    } else {
++        cutlass::arch::warpgroup_reg_dealloc<72>();
++        run_main_loop([&](const MainLoopArgs &args) {});
++    }
++#else
++    if (cute::thread0()) {
++        CUTE_INVALID_CONTROL_PATH("This kernel only supports sm100 ~ sm119");
++    }
++#endif
++}
++
++template<typename Kernel, typename TmaParams>
++__global__ void __launch_bounds__(Kernel::NUM_THREADS, 1, 1)
++flash_fwd_splitkv_mla_bf16_sparse_kernel(__grid_constant__ const SparseAttnDecodeParams params, __grid_constant__ const TmaParams tma_params) {
++    Kernel::devfunc(params, tma_params);
++}
++
++// 2D bf16 view of a paged [num_blocks, page_block_size, 1, 576] cache: one row per token; box = {BOX_ELEMS, 1}
++template<int BOX_ELEMS, int SWIZZLE>
++static CUtensorMap make_kv_bf16_tensor_map(const char *name, bf16 *kv, int num_blocks, int64_t block_stride, int row_stride, int col_offset, int num_cols) {
++    static constexpr int D_Q = 576;
++    KU_ASSERT((int64_t)kv % 16 == 0, "The base address of %s (%p) must be 16B aligned", name, kv);
++    KU_ASSERT(row_stride == D_Q, "%s.stride(-2) (%d) must be %d", name, row_stride, D_Q);
++    KU_ASSERT(block_stride % D_Q == 0, "%s.stride(0) (%ld) must be a multiple of %d", name, block_stride, D_Q);
++    KU_ASSERT((uint64_t)num_blocks * (uint64_t)(block_stride / D_Q) <= INT32_MAX, "%s: too many rows for the int32 TMA coordinates", name);
++    return ku::make_tensor_map(
++        {(uint64_t)num_cols, (uint64_t)num_blocks * (uint64_t)(block_stride / D_Q)},
++        {(uint64_t)D_Q * sizeof(bf16)},
++        {BOX_ELEMS, 1},
++        kv + col_offset,
++        CUtensorMapDataType::CU_TENSOR_MAP_DATA_TYPE_BFLOAT16,
++        SWIZZLE == 64 ? CUtensorMapSwizzle::CU_TENSOR_MAP_SWIZZLE_64B : CUtensorMapSwizzle::CU_TENSOR_MAP_SWIZZLE_128B,
++        CUtensorMapL2promotion::CU_TENSOR_MAP_L2_PROMOTION_L2_256B
++    );
++}
++
++template<bool ENABLE_SPLITKV_>
++void KernelTemplate<ENABLE_SPLITKV_>::run(const SparseAttnDecodeParams &params) {
++    KU_ASSERT(params.topk % B_TOPK == 0, "topk (%d) mod B_TOPK (%d) must be 0", params.topk, B_TOPK);
++    KU_ASSERT(params.extra_topk % B_TOPK == 0, "extra_topk (%d) mod B_TOPK (%d) must be 0", params.extra_topk, B_TOPK);
++    KU_ASSERT(params.h_q >= 1 && params.h_q <= MMA_M);
++    KU_ASSERT(params.h_kv == 1);
++    KU_ASSERT(params.d_qk == D_Q);
++    KU_ASSERT(params.d_v == D_V);
++
++    auto shape_Q_SW128 = make_shape(params.h_q, D_NOPE, params.s_q, params.b);
++    auto tma_Q_SW128 = cute::make_tma_copy(
++        SM90_TMA_LOAD{},
++        make_tensor(
++            make_gmem_ptr((bf16*)params.q),
++            make_layout(
++                shape_Q_SW128,
++                make_stride(params.stride_q_h_q, _1{}, params.stride_q_s_q, params.stride_q_b)
++            )
++        ),
++        SmemLayoutQ_SW128{}
++    );
++
++    auto shape_O = make_shape(params.h_q, D_V, params.s_q, params.b);
++    auto tma_O = cute::make_tma_copy(
++        SM90_TMA_STORE{},
++        make_tensor(
++            make_gmem_ptr((bf16*)params.out),
++            make_layout(
++                shape_O,
++                make_stride(params.stride_o_h_q, _1{}, params.stride_o_s_q, params.stride_o_b)
++            )
++        ),
++        SmemLayoutOBuf_TMA{}
++    );
++
++    CUtensorMap tensor_map_q_rope = ku::make_tensor_map(
++        {(uint64_t)D_ROPE, (uint64_t)params.h_q, D_ROPE/32, (uint64_t)params.s_q, (uint64_t)params.b},
++        ku::make_stride_helper(std::vector<int64_t>{params.stride_q_h_q, (int64_t)32, params.stride_q_s_q, params.stride_q_b}, sizeof(bf16)),
++        {32, MMA_M, D_ROPE/32, 1, 1},
++        (bf16*)params.q + D_NOPE,
++        CUtensorMapDataType::CU_TENSOR_MAP_DATA_TYPE_BFLOAT16,
++        CUtensorMapSwizzle::CU_TENSOR_MAP_SWIZZLE_64B,
++        CUtensorMapL2promotion::CU_TENSOR_MAP_L2_PROMOTION_L2_128B
++    );
++
++    bf16 *kv = (bf16*)params.kv;
++    CUtensorMap tensor_map_kv_nope = make_kv_bf16_tensor_map<64, 128>("k_cache", kv, params.num_blocks, params.stride_kv_block, params.stride_kv_row, 0, D_NOPE);
++    CUtensorMap tensor_map_kv_rope = make_kv_bf16_tensor_map<32, 64>("k_cache", kv, params.num_blocks, params.stride_kv_block, params.stride_kv_row, D_NOPE, D_ROPE);
++    CUtensorMap tensor_map_extra_kv_nope{}, tensor_map_extra_kv_rope{};
++    if (params.extra_topk > 0) {
++        bf16 *extra_kv = (bf16*)params.extra_kv;
++        tensor_map_extra_kv_nope = make_kv_bf16_tensor_map<64, 128>("extra_k_cache", extra_kv, params.extra_num_blocks, params.stride_extra_kv_block, params.stride_extra_kv_row, 0, D_NOPE);
++        tensor_map_extra_kv_rope = make_kv_bf16_tensor_map<32, 64>("extra_k_cache", extra_kv, params.extra_num_blocks, params.stride_extra_kv_block, params.stride_extra_kv_row, D_NOPE, D_ROPE);
++    }
++
++    TmaParams<
++        decltype(shape_Q_SW128), decltype(tma_Q_SW128),
++        decltype(shape_O), decltype(tma_O)
++    > tma_params = {
++        shape_Q_SW128, tma_Q_SW128,
++        shape_O, tma_O,
++        tensor_map_q_rope,
++        tensor_map_kv_nope, tensor_map_kv_rope,
++        tensor_map_extra_kv_nope, tensor_map_extra_kv_rope
++    };
++    auto mla_kernel = &flash_fwd_splitkv_mla_bf16_sparse_kernel<KernelTemplate<ENABLE_SPLITKV_>, decltype(tma_params)>;
++
++    constexpr size_t smem_size = sizeof(SharedMemoryPlan);
++    static_assert(smem_size <= 227*1024);
++    KU_CUDA_CHECK(cudaFuncSetAttribute(mla_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
++
++    mla_kernel<<<dim3(params.s_q, ENABLE_SPLITKV ? params.num_sm_parts : params.b, 1), dim3(NUM_THREADS, 1, 1), smem_size, params.stream>>>(params, tma_params);
++    KU_CHECK_KERNEL_LAUNCH();
++}
++
++template<bool ENABLE_SPLITKV>
++void run_flash_splitkv_mla_bf16_sparse_kernel(const SparseAttnDecodeParams &params) {
++    KernelTemplate<ENABLE_SPLITKV>::run(params);
++}
++
++}
+diff --git a/csrc/cuda_kernels/sm100/decode/sparse/head64_bf16/kernel.h b/csrc/cuda_kernels/sm100/decode/sparse/head64_bf16/kernel.h
+new file mode 100644
+index 0000000..d8a0b1e
+--- /dev/null
++++ b/csrc/cuda_kernels/sm100/decode/sparse/head64_bf16/kernel.h
+@@ -0,0 +1,11 @@
++#pragma once
++
++#include "params.h"
++#include "cuda_kernels/defines.h"
++
++namespace sm100::decode::sparse::head64_bf16 {
++
++template<bool ENABLE_SPLITKV>
++void run_flash_splitkv_mla_bf16_sparse_kernel(const SparseAttnDecodeParams &params);
++
++}
+diff --git a/flash_mla/__init__.py b/flash_mla/__init__.py
+index 25294fc..58f422d 100644
+--- a/flash_mla/__init__.py
++++ b/flash_mla/__init__.py
+@@ -17,6 +17,9 @@ from flash_mla.flash_mla_interface import (
+ 
+ from . import fused_norm_rope_attn_rope_cast
+ 
++# flash_mla_with_kvcache takes a bf16 (d_qk = 576) sparse KV cache at h_q = 64 on the current kernels
++HAS_BF16_SPARSE_DECODE = True
++
+ __all__ = [
+     "get_mla_metadata",
+     "get_mla_decoding_metadata",
+diff --git a/flash_mla/flash_mla_interface.py b/flash_mla/flash_mla_interface.py
+index 22cbe0f..46e3fb0 100644
+--- a/flash_mla/flash_mla_interface.py
++++ b/flash_mla/flash_mla_interface.py
+@@ -161,6 +161,10 @@ def flash_mla_with_kvcache(
+                 and bits 26..30 of every index say which of those tokens attend to it; see
+                 SparseAttnDecodeParams::heads_per_group. 0 (the default) disables it.
+ 
++    For a bf16 KV cache (GLM-5, DeepSeek V3.2 layout without quantization):
++        k_cache is (num_blocks, page_block_size, 1, 576) bfloat16, [NoPE 512 | RoPE 64] per token, V being the NoPE part;
++        q is (batch_size, seq_len_q, 64, 576); head_dim_v is 512; extra_k_cache, if given, has the same layout. attn_sink is not supported.
++
+     For DeepSeek V4.1:
+         head_dim should be 512 while head_dim_v should be 512.
+         The format is detected from the last dimension of `k_cache` (i.e. the bytes per token): 528 (V4.1 fp8) or 288 (V4.1 fp4, only valid for an extra cache next to a V4.1 fp8 main cache).
+@@ -182,7 +186,7 @@ def flash_mla_with_kvcache(
+         # Upstream defaults this to True, which is right for a build that has only the sparse
+         # fp8 kernels. Dense bf16 decoding is back on the legacy side, and it is the one caller
+         # that wants False, so the default is inferred from `indices` rather than fixed.
+-        is_fp8_kvcache = indices_in_kvcache is not None
++        is_fp8_kvcache = indices_in_kvcache is not None and k_cache.dtype != torch.bfloat16
+ 
+     if indices_in_kvcache is None:
+         # Dense MLA decoding. Upstream deleted it in the 2026.09.30 release, so it exists only on
+@@ -219,7 +223,9 @@ def flash_mla_with_kvcache(
+         return (out, lse)
+ 
+     assert not causal, "causal must be False when sparse attention is enabled"
+-    assert is_fp8_kvcache, "is_fp8_kvcache must be True, since only sparse attention with a quantized KV cache is supported"
++    assert is_fp8_kvcache or (k_cache.dtype == torch.bfloat16 and not use_legacy), (
++        "sparse decoding takes a quantized KV cache, or a bf16 one (d_qk = 576, h_q = 64) on the current kernels"
++    )
+ 
+     topk = indices_in_kvcache.shape[-1]
+     extra_k_page_block_size = extra_k_cache.shape[1] if extra_k_cache is not None else None
+diff --git a/setup.py b/setup.py
+index 749b081..55479f5 100644
+--- a/setup.py
++++ b/setup.py
+@@ -81,6 +81,8 @@ CUDA_KERNEL_SOURCES = [
+     "csrc/cuda_kernels/sm100/decode/sparse/head64/instantiations/v41_h64_no_split.cu",
+     "csrc/cuda_kernels/sm100/decode/sparse/head64/instantiations/v41fp4_h64.cu",
+     "csrc/cuda_kernels/sm100/decode/sparse/head64/instantiations/v41fp4_h64_no_split.cu",
++    "csrc/cuda_kernels/sm100/decode/sparse/head64_bf16/instantiations/bf16_h64.cu",
++    "csrc/cuda_kernels/sm100/decode/sparse/head64_bf16/instantiations/bf16_h64_no_split.cu",
+ 
+     # Fused Norm + RoPE + Core Attn + RoPE + Cast: 6 instantiations per head count
+     # (V4.1 fp8 prefill, V4.1 fp8 decode and V4.1 fp4 decode, each with and without q norm)
+@@ -103,7 +105,9 @@ def get_cuda_arch_flags(archs=None):
+ # ptxas reports 20 bytes spill stores / 28 bytes spill loads in a 16-byte stack frame, on CUDA
+ # 13.2/13.3/13.4 alike. Unchanged from upstream 0f11e17, whose own build fails its own check
+ # here. Verified correct on sm_103a hardware, so this is a perf cost upstream ships, not a bug.
+-KNOWN_UPSTREAM_FRAME_KERNELS = ("flash_fwd_splitkv_mla_fp8_sparse_kernel",)
++# The bf16 (d_qk = 576) variant shares that kernel's softmax warpgroup and has the same
++# 16-byte frame (20 bytes spill stores / loads, split-KV instantiation only).
++KNOWN_UPSTREAM_FRAME_KERNELS = ("flash_fwd_splitkv_mla_fp8_sparse_kernel", "flash_fwd_splitkv_mla_bf16_sparse_kernel")
+ 
+ 
+ def is_known_upstream_frame(mangled_name: str) -> bool:
+
+base-commit: 85b5264bbe2fe66327afc8a94f1eed80629937ca
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,5 +1,6 @@
 import asyncio
 import concurrent.futures
+import io
 import threading
 import unittest
 from types import SimpleNamespace
@@ -10,6 +11,7 @@ import msgspec
 import numpy as np
 import torch
 import zmq
+from PIL import Image
 
 import sglang.srt.disaggregation.encoder.server as encoder_server
 from sglang.encoder.v1 import encoder_pb2
@@ -39,7 +41,12 @@ from sglang.srt.distributed.device_communicators.mooncake_transfer_engine import
 )
 from sglang.srt.managers.io_struct import ProfileReq, ProfileReqType
 from sglang.srt.mem_cache.multimodal_cache import MultiModalStaticCache
+from sglang.srt.models.glm_loop import GlmLoopForConditionalGeneration
+from sglang.srt.multimodal.encoder_preprocessing import (
+    resolve_encoder_media_processor_config,
+)
 from sglang.srt.multimodal.modality import Modality
+from sglang.srt.multimodal.processors.glm4v import Glm4vImageProcessor
 from sglang.srt.utils.media_wire import MediaDecoder, encode_media
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -492,6 +499,31 @@ class TestEncoderMetaRegistry(CustomTestCase):
             note_send_done.assert_awaited_once_with("req", 2, "127.0.0.1:5000")
 
         asyncio.run(run())
+
+
+class TestEncoderPreprocessorGlmImageLoading(CustomTestCase):
+    def test_transparent_image_loads_as_the_unified_glm_processor_does(self):
+        """An encoder-only GLM server must hand the vision tower the pixels a
+        unified server does: it used to drop alpha and keep the raw RGB under
+        transparent pixels, so EPD image embeddings differed from unified."""
+        rgba = np.full((8, 8, 4), 200, dtype=np.uint8)
+        rgba[..., 3] = 255
+        rgba[:2, :2] = 0
+        png = io.BytesIO()
+        Image.fromarray(rgba, "RGBA").save(png, format="PNG")
+
+        preprocessor = EncoderPreprocessor.__new__(EncoderPreprocessor)
+        preprocessor.use_image_processor_gpu = False
+        preprocessor.encoder_media_processor_config = (
+            resolve_encoder_media_processor_config(GlmLoopForConditionalGeneration)
+        )
+        encoder_image = preprocessor._load_single_item(png.getvalue(), Modality.IMAGE)
+        unified_image = Glm4vImageProcessor._load_single_item(
+            png.getvalue(), Modality.IMAGE
+        )
+        np.testing.assert_array_equal(
+            np.asarray(encoder_image), np.asarray(unified_image)
+        )
 
 
 class TestEncoderPreprocessorKimiGrid(CustomTestCase):

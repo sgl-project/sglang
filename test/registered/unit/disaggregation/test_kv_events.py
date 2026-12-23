@@ -664,5 +664,156 @@ class TestZmqReplayBackpressure(CustomTestCase):
         self.assertFalse(self.publisher._pending_replays)
 
 
+class TestMultiNodeKvEventsHostGather(CustomTestCase):
+    """Per-DP-rank host resolution and collective gathering for multi-node ZMQ."""
+
+    def test_resolve_advertise_host_ipv6_scoping_and_family_guards(self):
+        from sglang.srt.disaggregation.kv_events import resolve_kv_events_advertise_host
+        from sglang.srt.utils.network import parse_peer_host_port
+
+        self.assertEqual(parse_peer_host_port("fd00::2"), ("fd00::2", 80))
+        self.assertEqual(parse_peer_host_port("::1"), ("::1", 80))
+        self.assertEqual(parse_peer_host_port("[fd00::1]:20000"), ("fd00::1", 20000))
+
+        for raw in ("fd00::2%eth0", "[fd00::2%eth0]"):
+            with patch(
+                "sglang.srt.disaggregation.kv_events.get_local_ip_auto",
+                return_value=raw,
+            ):
+                self.assertEqual(
+                    resolve_kv_events_advertise_host(
+                        "[fd00::1]:20000", endpoint_host="[::]"
+                    ),
+                    "[fd00::2]",
+                )
+                self.assertIsNone(
+                    resolve_kv_events_advertise_host(
+                        "[fd00::1]:20000", endpoint_host="*"
+                    )
+                )
+                self.assertIsNone(
+                    resolve_kv_events_advertise_host(
+                        "[fd00::1]:20000", bound_hosts=("[::]", "*")
+                    )
+                )
+
+        with patch(
+            "sglang.srt.disaggregation.kv_events.get_local_ip_auto",
+            return_value="127.0.0.1",
+        ):
+            self.assertIsNone(
+                resolve_kv_events_advertise_host("192.0.2.9:20000", endpoint_host="*")
+            )
+            self.assertEqual(
+                resolve_kv_events_advertise_host("::1", endpoint_host="*"),
+                "127.0.0.1",
+            )
+
+        with patch(
+            "sglang.srt.disaggregation.kv_events.get_local_ip_auto",
+            side_effect=ImportError("no netifaces"),
+        ):
+            self.assertIsNone(
+                resolve_kv_events_advertise_host("192.0.2.9:20000", endpoint_host="*")
+            )
+
+    def test_gather_dp_rank_hosts_multinode_vs_single_node_and_guards(self):
+        from types import SimpleNamespace
+
+        from sglang.srt.disaggregation.kv_events import gather_kv_events_dp_rank_hosts
+        from sglang.srt.server_args import ServerArgs
+
+        args = ServerArgs(
+            model_path="dummy",
+            attn_dp_size=2,
+            tp_size=4,
+            nnodes=2,
+            page_size=64,
+            kv_events_config='{"publisher": "zmq", "endpoint": "tcp://*:34720"}',
+            load_publish_endpoint="auto",
+        )
+
+        def _fake_parallel(peers, **overrides):
+            seen = []
+
+            def _gather(local):
+                seen.append(local)
+                return [local, *peers]
+
+            base = dict(
+                pp_rank=0,
+                attn_tp_rank=0,
+                attn_cp_rank=0,
+                attn_dp_size=2,
+                attn_dp_rank=0,
+                dp_rank=None,
+                tp_rank=0,
+                nnodes=2,
+                node_rank=0,
+                dist_init_addr="192.0.2.9:20000",
+                tp_group=SimpleNamespace(all_gather_object=_gather),
+            )
+            base.update(overrides)
+            return SimpleNamespace(**base), seen
+
+        def _run(
+            parallel, *, kv_cfg=args.kv_events_config, is_ep_joiner=False, sa=args
+        ):
+            with (
+                patch(
+                    "sglang.srt.disaggregation.kv_events.get_parallel",
+                    return_value=parallel,
+                ),
+                patch(
+                    "sglang.srt.disaggregation.kv_events.get_observability",
+                    return_value=SimpleNamespace(kv_events_config=kv_cfg),
+                ),
+                patch(
+                    "sglang.srt.disaggregation.kv_events.get_exec",
+                    return_value=SimpleNamespace(
+                        moe=SimpleNamespace(is_ep_joiner=is_ep_joiner)
+                    ),
+                ),
+                patch(
+                    "sglang.srt.disaggregation.kv_events.resolve_kv_events_advertise_host",
+                    return_value="192.0.2.9",
+                ),
+            ):
+                return gather_kv_events_dp_rank_hosts(sa)
+
+        p_pub, seen_pub = _fake_parallel([None, (1, "192.0.2.23", 1), None])
+        self.assertEqual(_run(p_pub), ["192.0.2.9", "192.0.2.23"])
+        self.assertEqual(seen_pub, [(0, "192.0.2.9", 0)])
+
+        p_nonpub, seen_nonpub = _fake_parallel(
+            [(0, "192.0.2.9", 0), (1, "192.0.2.23", 1), None], attn_tp_rank=1
+        )
+        self.assertEqual(_run(p_nonpub), ["192.0.2.9", "192.0.2.23"])
+        self.assertEqual(seen_nonpub, [None])
+
+        # Unset kv_events_config on a peer still enters the collective to avoid stranding.
+        args_unset = ServerArgs(
+            model_path="dummy", attn_dp_size=2, tp_size=4, nnodes=2, page_size=64
+        )
+        p_unset, seen_unset = _fake_parallel([(0, "192.0.2.9", 0)])
+        self.assertIsNone(_run(p_unset, kv_cfg=None, sa=args_unset))
+        self.assertEqual(seen_unset, [None])
+
+        # Single-node and elastic-EP joiner skip the collective completely.
+        p_single, seen_single = _fake_parallel([], nnodes=1)
+        self.assertIsNone(_run(p_single))
+        self.assertEqual(seen_single, [])
+
+        p_join, seen_join = _fake_parallel([])
+        self.assertIsNone(_run(p_join, is_ep_joiner=True))
+        self.assertEqual(seen_join, [])
+
+        p_node0, _ = _fake_parallel([(1, "192.0.2.9", 0)])
+        self.assertIsNone(_run(p_node0))
+
+        p_missing, _ = _fake_parallel([(1, None, 1)])
+        self.assertIsNone(_run(p_missing))
+
+
 if __name__ == "__main__":
     unittest.main()

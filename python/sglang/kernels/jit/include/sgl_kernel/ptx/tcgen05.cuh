@@ -57,6 +57,9 @@ namespace device::ptx {
 // clang-format on
 
 struct TCGen05Common {
+  // PTX ISA 8.8: tcgen05.ld.red is sm_103f / sm_110f or higher in their families (so sm_107f too), not sm_100.
+  static constexpr bool kHasLdRed = SGL_CUDA_ARCH == 1030 || SGL_CUDA_ARCH == 1070 || SGL_CUDA_ARCH == 1100;
+
   // ---- ordering ------------------------------------------------------------
 
   SGL_DEVICE static void fence_before_thread_sync() {
@@ -89,8 +92,7 @@ struct TCGen05Common {
     static_assert(N >= 2 && N <= 128 && (N & (N - 1)) == 0);
     static_assert(OP == ReductionOp::MIN || OP == ReductionOp::MAX);
     static_assert(std::is_same_v<T, float> || std::is_same_v<T, uint32_t> || std::is_same_v<T, int32_t>);
-    // PTX ISA 8.8: sm_103f / sm_110f only, not sm_100.
-    static_assert(N > 0 && (SGL_CUDA_ARCH == 1030 || SGL_CUDA_ARCH == 1100), "tcgen05.ld.red needs sm_103 or sm_110");
+    static_assert(N > 0 && kHasLdRed, "tcgen05.ld.red needs sm_103, sm_107 or sm_110");
     const auto r = static_cast<uint32_t*>(dst);
     uint32_t red;
     if constexpr (std::is_same_v<T, uint32_t>) {
@@ -128,8 +130,8 @@ struct TCGen05Common {
   /// Shared-memory operand descriptor (addresses and offsets in 16 B units).
   union SmemDesc {
     struct {
-      uint64_t start_address : 14;        // [ 0,14)
-      uint64_t : 2;                       // [14,16)
+      uint64_t start_address : 15;        // [ 0,15) bit 14 reaches SM107's oversized shared memory past 256 KiB
+      uint64_t : 1;                       // [15,16)
       uint64_t leading_byte_offset : 14;  // [16,30) stride between K atoms
       uint64_t : 2;                       // [30,32)
       uint64_t stride_byte_offset : 14;   // [32,46) stride between MN atoms
@@ -143,8 +145,8 @@ struct TCGen05Common {
     };
     uint64_t bits;
 
-    /// The operand window slid by `bytes`: one 32-bit add on the low word, as the 14-bit address field never
-    /// carries (smem < 256 KiB).
+    /// The operand window slid by `bytes`: one 32-bit add on the low word, as the 15-bit address field never
+    /// carries (smem < 512 KiB).
     SGL_DEVICE SmemDesc advance_bytes(uint32_t bytes) const {
       SmemDesc desc = *this;
       desc.lo_bits += bytes >> 4;

@@ -92,6 +92,7 @@ class TestEnginePrompt(unittest.TestCase):
             _prompt_text_round_trip_is_lossy=lossy,
             _uses_mistral_common_tokenizer=False,
             chat_encoding_spec=None,
+            _can_reuse_text_only_prompt_ids=lambda *args, **kwargs: False,
         )
 
     def test_lossy_text_only_sends_ids(self):

@@ -75,6 +75,92 @@ class TestChooseSampledPrefillTopk(CustomTestCase):
                     self.assertEqual(halops.call_args.kwargs, asked)
 
 
+class TestChooseExactFusedIndexerTopk(CustomTestCase):
+    def test_flashindexer_excluded_from_exact_fused_topk(self):
+        cases = (
+            (_indexer(n_heads=32, gated=False), True, True),
+            (_indexer(n_heads=64, gated=False), True, True),
+            (_indexer(n_heads=32, gated=True), True, False),
+            (_indexer(n_heads=64, gated=True), True, False),
+            (_indexer(Fp4Indexer, n_heads=64, gated=False), True, False),
+            (_indexer(n_heads=64, gated=False), False, False),
+        )
+        for indexer, exact_on, expected in cases:
+            halops = mock.Mock(return_value=False)
+            with (
+                self.subTest(
+                    layer=type(indexer).__name__,
+                    n_heads=indexer.n_heads,
+                    gated=indexer.linear_gate is not None,
+                    exact_on=exact_on,
+                ),
+                mock.patch.multiple(
+                    dsa_indexer,
+                    _is_cuda=True,
+                    is_fp8_indexer_supported=lambda: True,
+                    warmup_halops_prefill_topk=halops,
+                ),
+                envs.SGLANG_OPT_USE_PREFILL_LITE_TOPK.override(False),
+                envs.SGLANG_OPT_USE_EXACT_FUSED_INDEXER_TOPK.override(exact_on),
+                envs.SGLANG_DSA_FUSE_TOPK.override(True),
+            ):
+                self.assertIsNone(indexer._choose_sampled_prefill_topk())
+                self.assertIs(indexer._choose_exact_fused_indexer_topk(), expected)
+
+    def test_runtime_exact_gate_rejects_flashindexer_head_count(self):
+        metadata = object.__new__(dsa_indexer.DSAIndexerMetadata)
+        object.__setattr__(metadata, "force_unfused_topk", False)
+        for mx_logits, max_seq_len in ((True, 393216), (False, 196608)):
+            with (
+                self.subTest(mx_logits=mx_logits, max_seq_len=max_seq_len),
+                mock.patch.multiple(
+                    dsa_indexer,
+                    use_bf16_indexer_logits=lambda: False,
+                    get_is_capture_mode=lambda: False,
+                ),
+                mock.patch.object(
+                    torch.cuda, "is_current_stream_capturing", return_value=False
+                ),
+            ):
+                ungated = _indexer(n_heads=64, gated=False)
+                ungated.use_exact_fused_indexer_topk = True
+                self.assertTrue(
+                    ungated._should_use_exact_fused_indexer_topk(
+                        num_heads=64,
+                        max_seq_len=max_seq_len,
+                        mx_logits=mx_logits,
+                        metadata=metadata,
+                    )
+                )
+                self.assertFalse(
+                    ungated._should_use_exact_fused_indexer_topk(
+                        num_heads=FLASHINDEXER_TOPK_HEADS,
+                        max_seq_len=max_seq_len,
+                        mx_logits=mx_logits,
+                        metadata=metadata,
+                    )
+                )
+                gated = _indexer(n_heads=64, gated=True)
+                with (
+                    mock.patch.object(
+                        dsa_indexer, "is_fp8_indexer_supported", return_value=True
+                    ),
+                    envs.SGLANG_OPT_USE_EXACT_FUSED_INDEXER_TOPK.override(True),
+                    envs.SGLANG_DSA_FUSE_TOPK.override(True),
+                ):
+                    gated.use_exact_fused_indexer_topk = (
+                        gated._choose_exact_fused_indexer_topk()
+                    )
+                self.assertFalse(
+                    gated._should_use_exact_fused_indexer_topk(
+                        num_heads=FLASHINDEXER_TOPK_HEADS,
+                        max_seq_len=max_seq_len,
+                        mx_logits=mx_logits,
+                        metadata=metadata,
+                    )
+                )
+
+
 class TestLiteTopkRowChunks(CustomTestCase):
     def test_candidate_slabs_fit_the_logits_budget(self):
         # Each candidate needs an fp32 score and an int32 index.

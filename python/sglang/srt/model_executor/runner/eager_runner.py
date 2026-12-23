@@ -363,6 +363,14 @@ class EagerRunner(BaseRunner):
         rank-local slice, then gather hidden states before the logits step.
         """
         model = self.model_runner.model
+        pp_proxy_tensors = kwargs.get("pp_proxy_tensors")
+        if (
+            pp_proxy_tensors is not None
+            and forward_batch.mm_input_embeds is None
+            and (mm_embeds := pp_proxy_tensors.tensors.get("mm_input_embeds"))
+            is not None
+        ):
+            forward_batch.mm_input_embeds = mm_embeds
         # VLM wrappers without a `.model` keep the text body, head and logits
         # processor on `.language_model` (same order as resolve_language_model).
         text_model = (
@@ -413,6 +421,20 @@ class EagerRunner(BaseRunner):
                 **model_kwargs,
             )
         if not model.pp_group.is_last_rank:
+            if (
+                isinstance(hidden_states, PPProxyTensors)
+                and forward_batch.forward_mode.is_extend_without_speculative()
+                and forward_batch.spec_algorithm is not None
+                and forward_batch.spec_algorithm.is_eagle()
+                and forward_batch.mm_input_embeds is not None
+                and "mm_input_embeds" not in hidden_states.tensors
+            ):
+                return PPProxyTensors(
+                    {
+                        **hidden_states.tensors,
+                        "mm_input_embeds": forward_batch.mm_input_embeds,
+                    }
+                )
             # A middle stage may return a PP proxy rather than a tuple.
             return hidden_states
 

@@ -129,10 +129,10 @@ class TestUnifiedMemorySpecGate(CustomTestCase):
             for topk in (2, 4):
                 self.assertFalse(_accepts(algorithm, topk=topk), f"{algorithm} {topk}")
 
-    def test_pd_speculative_decoding_over_mooncake_is_dflash_on_cuda(self):
-        """Both PD roles admit a speculative draft over Mooncake only for DFLASH
-        on CUDA with a trtllm_mha or fa4 draft; each refusal is accepted without
-        PD."""
+    def test_pd_speculative_decoding_over_mooncake(self):
+        """Both PD roles admit a speculative draft over Mooncake only for EAGLE/
+        EAGLE3, or for DFLASH on CUDA with a trtllm_mha or fa4 draft; each
+        refusal is accepted without PD."""
         for mode in ("prefill", "decode"):
             for algorithm in ("DFLASH", "DSPARK", "EAGLE", "EAGLE3", None):
                 for draft_backend in ("trtllm_mha", "fa4", "triton", None):
@@ -157,7 +157,7 @@ class TestUnifiedMemorySpecGate(CustomTestCase):
                             self.assertTrue(accepted_without_pd)
                             self.assertEqual(
                                 accepted,
-                                algorithm is None
+                                algorithm in (None, "EAGLE", "EAGLE3")
                                 or (
                                     is_cuda
                                     and algorithm == "DFLASH"
@@ -203,6 +203,27 @@ class TestUnifiedMemorySpecGate(CustomTestCase):
                 enable_session_radix_cache=False,
             )
         )
+
+
+class TestUnifiedMemoryPDBackends(CustomTestCase):
+    def test_nixl_and_mooncake_pd_restrictions(self):
+        """Only Mooncake ships an EAGLE draft's KV, fused in the target's page
+        envelope; NIXL keeps every other PD restriction Mooncake has."""
+        for backend in ("nixl", "mooncake"):
+            fields = dict(
+                disaggregation_mode="prefill", disaggregation_transfer_backend=backend
+            )
+            with (
+                self.subTest(backend=backend),
+                patch(
+                    "sglang.srt.arg_groups.kv_cache_hook.get_platform",
+                    return_value=SimpleNamespace(is_cuda=True),
+                ),
+            ):
+                self.assertTrue(_accepts(None, **fields))
+                self.assertEqual(_accepts("EAGLE", **fields), backend == "mooncake")
+                self.assertFalse(_accepts(None, pp_size=2, **fields))
+                self.assertFalse(_accepts(None, dcp_size=2, **fields))
 
 
 if __name__ == "__main__":

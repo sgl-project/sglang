@@ -95,10 +95,12 @@ from sglang.srt.disaggregation.utils import (
     pp_local_result_key,
     state_wire,
 )
+from sglang.srt.distributed.pipeline_layout import UnequalPipelineGroup
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.page_interleave import get_kv_shard_group
 from sglang.srt.observability.trace import TraceNullContext, TraceReqContext
 from sglang.srt.runtime_context import (
+    engine_world_rank,
     get_device,
     get_disagg,
     get_memory,
@@ -106,6 +108,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_schedule,
     get_serving,
+    has_unequal_pipeline,
     linear_attn_tp_size,
     max_prefill_buffer_tokens,
 )
@@ -193,6 +196,8 @@ class PrefillServerInfo:
     state_wire: Optional[List[List[Optional[str]]]] = None
     # Each pipeline stage's entries, by stage, when the stages differ.
     state_wires: Optional[List[Optional[List[List[Optional[str]]]]]] = None
+    # Each pipeline stage's attention TP width, when the stages differ.
+    stage_attn_tp_sizes: Optional[List[int]] = None
     # All current prefill ranks register non-checksum row sizes. Older peers may omit them.
     aux_item_lens: Optional[List[int]] = None
     decode_allocation_policy: str = "early"
@@ -216,6 +221,9 @@ class PrefillServerInfo:
     target_tp_ranks: Optional[List[int]] = None
     target_cp_ranks: Optional[List[int]] = None
     target_pp_ranks: Optional[List[int]] = None
+    # Per prefill PP stage, set instead of one mapping when the stages differ.
+    target_tp_rank_by_pp: Optional[Dict[int, Optional[int]]] = None
+    target_tp_ranks_by_pp: Optional[Dict[int, List[int]]] = None
     required_dst_info_num: Optional[int] = None
     required_prefill_response_num: Optional[int] = None
     header_ver: Optional[int] = None
@@ -225,7 +233,10 @@ class PrefillServerInfo:
         self.attn_tp_size = int(self.attn_tp_size)
         self.attn_cp_size = int(self.attn_cp_size)
         self.dp_size = int(self.dp_size)
-        self.pp_size = int(self.pp_size)
+        if self.stage_attn_tp_sizes is None:
+            # Legacy peers may send numeric strings. Stage-aware peers must
+            # report an integer count, checked before reading per-stage state.
+            self.pp_size = int(self.pp_size)
         self.page_size = int(self.page_size) if self.page_size is not None else None
         self.kv_cache_dtype = (
             str(self.kv_cache_dtype) if self.kv_cache_dtype is not None else None
@@ -286,6 +297,8 @@ class CommonKVManager(BaseKVManager):
     defer_decode_allocation: bool = False
     is_hybrid_mla_backend: bool = False
     deferred_bootstrap: Optional[DeferredBootstrap] = None
+    # A query-parallel stage of an unequal pipeline, which transfers as TP ranks.
+    query_parallel_stage: bool = False
     _staging_ctx = None
     _status_lock = threading.Lock()
     MAX_CLOSED_ROOMS = 16384
@@ -423,7 +436,14 @@ class CommonKVManager(BaseKVManager):
         # state and linear-attention head shard r. It transfers as TP rank r of
         # a CP-1 prefill (see register_to_bootstrap), not as a CP replica.
         cp_tp_group_sharing = parallel.enable_cp_tp_group_sharing
-        self.enable_all_cp_ranks_for_transfer = not cp_tp_group_sharing and (
+        # A query-parallel stage of an unequal pipeline all-gathers its latent KV
+        # and index keys in the prefill forward, so every rank of the stage holds
+        # the whole KV and transfers as one TP rank of the stage.
+        self.query_parallel_stage = (
+            has_unequal_pipeline(parallel) and self.attn_cp_size > 1
+        )
+        cp_ranks_transfer_as_tp = cp_tp_group_sharing or self.query_parallel_stage
+        self.enable_all_cp_ranks_for_transfer = not cp_ranks_transfer_as_tp and (
             envs.SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER.get()
             or cp_sharded_prefill
             or hybrid_decode_pulls_all_ranks
@@ -488,7 +508,7 @@ class CommonKVManager(BaseKVManager):
             # participate in KV transfer; Otherwise only CP rank 0 sends.
             self.is_dummy_cp_rank = (
                 not self.enable_all_cp_ranks_for_transfer
-                and not cp_tp_group_sharing
+                and not cp_ranks_transfer_as_tp
                 and self.attn_cp_size > 1
                 and self.attn_cp_rank != 0
             )
@@ -505,8 +525,17 @@ class CommonKVManager(BaseKVManager):
             self.decode_kv_args_table = {}
             self.pp_group = get_parallel().pp_group
             if self.pp_size > 1:
+                replica_id = peer_ids = None
+                if isinstance(self.pp_group, UnequalPipelineGroup):
+                    # Several ranks of a wider stage share one PP0 host, and a
+                    # dummy sender's status must not overwrite the real one's.
+                    replica_id, peer_ids = self.pp_group.consensus_replicas()
                 self.request_status = PPConsensusStore(
-                    self.pp_size, self.pp_rank, self.pp_group
+                    self.pp_size,
+                    self.pp_rank,
+                    self.pp_group,
+                    replica_id=replica_id,
+                    peer_ids=peer_ids,
                 )
             # If a timeout happens on the prefill side, it means prefill instances
             # fail to receive the KV indices from the decode instance of this request.
@@ -583,6 +612,7 @@ class CommonKVManager(BaseKVManager):
             and self.attn_cp_rank != 0
             and not get_parallel().enable_dsa_cache_layer_split
             and not get_parallel().enable_cp_tp_group_sharing
+            and not self.query_parallel_stage
             and getattr(self, "kv_shard_size", 1) <= 1
         )
 
@@ -591,7 +621,14 @@ class CommonKVManager(BaseKVManager):
         with the bootstrap server, which decode maps its own ranks onto."""
         attn_tp = (self.attn_tp_size, self.attn_tp_rank)
         attn_cp = (self.attn_cp_size, self.attn_cp_rank)
-        if get_parallel().enable_cp_tp_group_sharing:
+        if self.query_parallel_stage:
+            # The stage's position, as attention_group_ranks lays out its shards.
+            attn_tp = (
+                self.attn_tp_size * self.attn_cp_size,
+                self.attn_cp_rank * self.attn_tp_size + self.attn_tp_rank,
+            )
+            attn_cp = (1, 0)
+        elif get_parallel().enable_cp_tp_group_sharing:
             # Decode pairs its TP rank r with this CP rank r (see __init__).
             attn_tp, attn_cp = attn_cp, (1, 0)
         return attn_tp, attn_cp
@@ -1700,6 +1737,9 @@ class CommonKVManager(BaseKVManager):
 
     def _prefill_unique_rank(self) -> int:
         """Stable per-sender id, matching what the transfer worker syncs on Success."""
+        if has_unequal_pipeline(get_parallel()):
+            # Stages of different widths would collide in the formula below.
+            return engine_world_rank(get_parallel())
         return (
             self.attn_tp_rank * (self.pp_size * self.attn_cp_size)
             + self.pp_rank * self.attn_cp_size
@@ -2004,7 +2044,7 @@ class CommonKVManager(BaseKVManager):
             url = (
                 f"http://{bootstrap_addr}/route?"
                 f"prefill_dp_rank={-1}&prefill_cp_rank={-1}&"
-                f"target_tp_rank={-1}&target_pp_rank={-1}"
+                f"target_tp_rank={-1}&target_pp_rank={-1}&stage_aware=1"
             )
             response = requests.get(url, timeout=5)
             if response.status_code == 200:
@@ -2055,6 +2095,22 @@ class CommonKVManager(BaseKVManager):
             return False
         info.header_ver, info.transport_ver = versions
 
+        if info.stage_attn_tp_sizes is not None:
+            try:
+                # Validate the stage count before using it to index state wires.
+                self._resolve_stage_rank_mapping(info)
+                self._check_prefill_compatibility(info)
+            except RuntimeError as e:
+                logger.error(f"Prefill server {bootstrap_addr}: {e}")
+                return False
+        else:
+            self._check_prefill_compatibility(info)
+            self._resolve_rank_mapping(info)
+        self.prefill_info_table[bootstrap_addr] = info
+        logger.debug(f"Prefill parallel info for [{bootstrap_addr}]: {info}")
+        return True
+
+    def _check_prefill_compatibility(self, info: PrefillServerInfo) -> None:
         if info.page_size is not None and info.page_size != self.kv_args.page_size:
             raise RuntimeError(
                 f"Page size mismatch: prefill server has page_size={info.page_size}, "
@@ -2188,11 +2244,6 @@ class CommonKVManager(BaseKVManager):
                     "--enable-kv-cache-sharding."
                 )
 
-        self._resolve_rank_mapping(info)
-        self.prefill_info_table[bootstrap_addr] = info
-        logger.debug(f"Prefill parallel info for [{bootstrap_addr}]: {info}")
-        return True
-
     def _resolve_rank_mapping(self, info: PrefillServerInfo) -> None:
         """Compute TP/CP/PP rank mapping and store on the PrefillServerInfo object.
         Deterministic for a given (bootstrap_addr, decode engine) pair."""
@@ -2208,45 +2259,13 @@ class CommonKVManager(BaseKVManager):
             target_tp_ranks = list(range(info.attn_tp_size))
             required_dst_info_num = self.attn_tp_size
             required_prefill_response_num = info.attn_tp_size
-        elif self.attn_tp_size == info.attn_tp_size:
-            target_tp_rank = self.kv_args.engine_rank % self.attn_tp_size
-            required_dst_info_num = 1
-            required_prefill_response_num = 1
-            target_tp_ranks = [target_tp_rank]
-        elif self.attn_tp_size > info.attn_tp_size:
-            if not self.is_mla_backend and not self.is_hybrid_mla_backend:
-                logger.warning_once(
-                    "Performance is NOT guaranteed when using different TP sizes for non-MLA models. "
-                )
-            target_tp_rank = (self.kv_args.engine_rank % self.attn_tp_size) // (
-                self.attn_tp_size // info.attn_tp_size
-            )
-            required_dst_info_num = self.attn_tp_size // info.attn_tp_size
-            required_prefill_response_num = 1
-            target_tp_ranks = [target_tp_rank]
         else:
-            if not self.is_mla_backend and not self.is_hybrid_mla_backend:
-                logger.warning_once(
-                    "Performance is NOT guaranteed when using different TP sizes for non-MLA models. "
-                )
-            # For non-MLA models, one decode rank needs to retrieve KVCache from multiple prefill ranks
-            target_tp_ranks = list(
-                range(
-                    (self.kv_args.engine_rank % self.attn_tp_size)
-                    * (info.attn_tp_size // self.attn_tp_size),
-                    (self.kv_args.engine_rank % self.attn_tp_size + 1)
-                    * (info.attn_tp_size // self.attn_tp_size),
-                )
-            )
-            # For MLA models, we can retrieve KVCache from only one prefill rank, but we still need to maintain
-            # multiple connections in the connection pool and have to send dummy requests to other prefill ranks,
-            # or the KVPoll will never be set correctly
-            target_tp_rank = target_tp_ranks[0]
-            required_dst_info_num = 1
-            if self.is_mla_backend:
-                required_prefill_response_num = 1
-            else:
-                required_prefill_response_num = info.attn_tp_size // self.attn_tp_size
+            (
+                target_tp_rank,
+                target_tp_ranks,
+                required_dst_info_num,
+                required_prefill_response_num,
+            ) = self._tp_rank_mapping(info.attn_tp_size)
 
         # CP rank mapping — decode cp size should be equal to 1
         assert self.attn_cp_size == 1, (
@@ -2288,6 +2307,104 @@ class CommonKVManager(BaseKVManager):
         info.required_dst_info_num = required_dst_info_num
         info.required_prefill_response_num = required_prefill_response_num
 
+    def _tp_rank_mapping(
+        self, prefill_attn_tp_size: int
+    ) -> Tuple[Optional[int], List[int], int, int]:
+        """(selected TP rank, TP ranks to connect, decode ranks per prefill rank,
+        prefill responses expected) for one prefill attention TP width."""
+        if self.attn_tp_size == prefill_attn_tp_size:
+            target_tp_rank = self.kv_args.engine_rank % self.attn_tp_size
+            return target_tp_rank, [target_tp_rank], 1, 1
+        if not self.is_mla_backend and not self.is_hybrid_mla_backend:
+            logger.warning_once(
+                "Performance is NOT guaranteed when using different TP sizes for non-MLA models. "
+            )
+        if self.attn_tp_size > prefill_attn_tp_size:
+            target_tp_rank = (self.kv_args.engine_rank % self.attn_tp_size) // (
+                self.attn_tp_size // prefill_attn_tp_size
+            )
+            return (
+                target_tp_rank,
+                [target_tp_rank],
+                self.attn_tp_size // prefill_attn_tp_size,
+                1,
+            )
+        # For non-MLA models, one decode rank needs to retrieve KVCache from multiple prefill ranks
+        target_tp_ranks = list(
+            range(
+                (self.kv_args.engine_rank % self.attn_tp_size)
+                * (prefill_attn_tp_size // self.attn_tp_size),
+                (self.kv_args.engine_rank % self.attn_tp_size + 1)
+                * (prefill_attn_tp_size // self.attn_tp_size),
+            )
+        )
+        # For MLA models, we can retrieve KVCache from only one prefill rank, but we still need to maintain
+        # multiple connections in the connection pool and have to send dummy requests to other prefill ranks,
+        # or the KVPoll will never be set correctly
+        required_prefill_response_num = (
+            1 if self.is_mla_backend else prefill_attn_tp_size // self.attn_tp_size
+        )
+        return target_tp_ranks[0], target_tp_ranks, 1, required_prefill_response_num
+
+    def _resolve_stage_rank_mapping(self, info: PrefillServerInfo) -> None:
+        """Rank mapping for a prefill whose pipeline stages have different
+        attention TP widths: each stage is mapped as its own TP group."""
+        if self.pp_size != 1:
+            raise RuntimeError(
+                "A prefill with unequal pipeline stage widths needs a decode "
+                f"without pipeline parallelism, got decode pp_size={self.pp_size}."
+            )
+        if (
+            self.attn_cp_size != 1
+            or info.attn_cp_size != 1
+            or info.enable_kv_cache_sharding
+            or info.enable_dsa_cache_layer_split
+        ):
+            raise RuntimeError(
+                "A prefill with unequal pipeline stage widths transfers its stages as "
+                "TP groups: it needs attention CP 1 on both servers and no KV cache "
+                "sharding or DSA cache layer split."
+            )
+        widths = info.stage_attn_tp_sizes
+        if (
+            type(info.pp_size) is not int
+            or info.pp_size <= 0
+            or not isinstance(widths, list)
+            or len(widths) != info.pp_size
+            or any(type(w) is not int or w <= 0 for w in widths)
+        ):
+            raise RuntimeError(
+                "Prefill reported invalid pipeline stage attention TP widths: "
+                f"stages={widths}, prefill pp_size={info.pp_size}."
+            )
+        # Every stage rank then serves exactly one decode rank per request, the
+        # count each prefill rank waits for; a remainder would leave ranks unmapped.
+        if self.attn_tp_size <= 0 or any(
+            w < self.attn_tp_size or w % self.attn_tp_size for w in widths
+        ):
+            raise RuntimeError(
+                "Each prefill stage's attention TP width must be a multiple of the "
+                f"decode attention TP when the stages differ: decode={self.attn_tp_size}, "
+                f"stages={widths}, prefill pp_size={info.pp_size}."
+            )
+        target_tp_rank_by_pp, target_tp_ranks_by_pp = {}, {}
+        response_num = 0
+        for pp_rank, stage_tp_size in enumerate(widths):
+            target_tp_rank, target_tp_ranks, _, stage_responses = self._tp_rank_mapping(
+                stage_tp_size
+            )
+            target_tp_rank_by_pp[pp_rank] = target_tp_rank
+            target_tp_ranks_by_pp[pp_rank] = target_tp_ranks
+            response_num += stage_responses
+        info.target_tp_rank = target_tp_rank_by_pp[0]
+        info.target_tp_ranks = target_tp_ranks_by_pp[0]
+        info.target_tp_rank_by_pp = target_tp_rank_by_pp
+        info.target_tp_ranks_by_pp = target_tp_ranks_by_pp
+        info.target_cp_ranks = [self.attn_cp_rank]
+        info.target_pp_ranks = list(range(info.pp_size))
+        info.required_dst_info_num = 1
+        info.required_prefill_response_num = response_num
+
     def _sync_bootstrap_port_across_nodes(self, local_port: int) -> int:
         """Broadcast world-rank-0's bootstrap port to all prefill ranks.
 
@@ -2320,8 +2437,9 @@ class CommonKVManager(BaseKVManager):
 
     def register_to_bootstrap(self):
         """Register prefill server info to bootstrap server via HTTP PUT."""
-        if self.dist_init_addr:
-            # Multi-node case: bootstrap server's host is dist_init_addr
+        # A single-node prefill can use loopback for distributed rendezvous
+        # while binding its bootstrap listener only to the node's IP.
+        if self.dist_init_addr and get_parallel().nnodes > 1:
             host = NetworkAddress.parse(self.dist_init_addr).resolved().host
         else:
             # Single-node case: bootstrap server's host is the same as http server's host
@@ -3375,6 +3493,9 @@ class CommonKVSender(BaseKVSender):
 class CommonKVReceiver(BaseKVReceiver):
     # Set by init() from the /route answer.
     prefill_info: Optional[PrefillServerInfo] = None
+    # Per prefill PP stage when its stages have different TP widths (see init).
+    target_tp_rank_by_pp: Optional[Dict[int, Optional[int]]] = None
+    target_tp_ranks_by_pp: Optional[Dict[int, List[int]]] = None
     _prefill_wait_start: Optional[float] = None
     _owns_bootstrap_room: bool = True
 
@@ -3442,7 +3563,9 @@ class CommonKVReceiver(BaseKVReceiver):
         elif policy == "prefill_complete" and info.attn_cp_size != 1:
             reason = "prefill_complete requires peer attention CP1"
         elif policy == "prefill_complete" and info.required_prefill_response_num != (
-            len(info.target_tp_ranks) * len(info.target_pp_ranks)
+            sum(len(ranks) for ranks in info.target_tp_ranks_by_pp.values())
+            if info.target_tp_ranks_by_pp is not None
+            else len(info.target_tp_ranks) * len(info.target_pp_ranks)
         ):
             # A recompute reuses the room only after every registered rank concludes.
             reason = (
@@ -3463,6 +3586,9 @@ class CommonKVReceiver(BaseKVReceiver):
         self.target_tp_ranks = self.prefill_info.target_tp_ranks
         self.target_cp_ranks = self.prefill_info.target_cp_ranks
         self.target_pp_ranks = self.prefill_info.target_pp_ranks
+        # Set when the prefill's pipeline stages have different TP widths.
+        self.target_tp_rank_by_pp = self.prefill_info.target_tp_rank_by_pp
+        self.target_tp_ranks_by_pp = self.prefill_info.target_tp_ranks_by_pp
         self.required_dst_info_num = self.prefill_info.required_dst_info_num
         self.required_prefill_response_num = (
             self.prefill_info.required_prefill_response_num
@@ -3539,6 +3665,26 @@ class CommonKVReceiver(BaseKVReceiver):
                 return timeout
         return status
 
+    def _connected_tp_ranks(self) -> List[int]:
+        """Prefill TP ranks this decode rank connects to, over every PP stage."""
+        if self.target_tp_ranks_by_pp is None:
+            return self.target_tp_ranks
+        return sorted(
+            {r for ranks in self.target_tp_ranks_by_pp.values() for r in ranks}
+        )
+
+    def _connects_to(self, tp_rank: int, pp_rank: int) -> bool:
+        return (
+            self.target_tp_ranks_by_pp is None
+            or tp_rank in self.target_tp_ranks_by_pp[pp_rank]
+        )
+
+    def _selected_tp_rank(self, pp_rank: int) -> Optional[int]:
+        """The real sender among a stage's TP ranks; None marks every rank real."""
+        if self.target_tp_rank_by_pp is None:
+            return self.target_tp_rank
+        return self.target_tp_rank_by_pp[pp_rank]
+
     def _setup_bootstrap_infos(self):
         all_bootstrap_infos = []
         # NOTE: key distinguished by bootstrap_addr, prefill_dp_rank, prefill_cp_rank, and target_tp_rank
@@ -3550,9 +3696,12 @@ class CommonKVReceiver(BaseKVReceiver):
 
             if cached_bootstrap_infos is None:
                 bootstrap_infos = []
-                for target_tp_rank in self.target_tp_ranks:
+                for target_tp_rank in self._connected_tp_ranks():
                     # Enable higher PP ranks to be bootstrapped earlier to make PP PD requests bootstrap more robust
                     for target_pp_rank in reversed(self.target_pp_ranks):
+                        if not self._connects_to(target_tp_rank, target_pp_rank):
+                            continue
+                        selected_tp_rank = self._selected_tp_rank(target_pp_rank)
                         bootstrap_info = self._get_bootstrap_info_from_server(
                             self.prefill_dp_rank,
                             target_cp_rank,
@@ -3563,8 +3712,8 @@ class CommonKVReceiver(BaseKVReceiver):
                             if self.kv_mgr.is_mla_backend:
                                 # For MLA: target_tp_rank is the selected real rank, others are dummy ranks
                                 bootstrap_info["is_dummy"] = not bool(
-                                    target_tp_rank == self.target_tp_rank
-                                    or self.target_tp_rank is None
+                                    target_tp_rank == selected_tp_rank
+                                    or selected_tp_rank is None
                                 )
                             else:
                                 # For non-MLA: all target_tp_ranks are selected real ranks
@@ -3979,6 +4128,8 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         self._setup_routes()
         self.pp_size = None
         self.attn_tp_size = None
+        # Attention TP width per pipeline stage, from each stage's registrations.
+        self.stage_attn_tp_sizes: Dict[int, int] = {}
         self.attn_cp_size = None
         self.dp_size = None
         self.page_size = None
@@ -4016,15 +4167,27 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
     def run(self):
         self.thread.start()
 
-    def _is_ready(self) -> bool:
+    def _expected_registrations(self) -> Optional[int]:
+        """Ranks the prefill server has once every stage registered; None before."""
         if (
             self.attn_tp_size is None
             or self.attn_cp_size is None
             or self.pp_size is None
             or self.dp_size is None
+            or len(self.stage_attn_tp_sizes) < self.pp_size
         ):
+            return None
+        return self.dp_size * self.attn_cp_size * sum(self.stage_attn_tp_sizes.values())
+
+    def _stage_attn_tp_sizes(self) -> Optional[List[int]]:
+        """Each stage's attention TP width, or None when they are all equal."""
+        sizes = [self.stage_attn_tp_sizes[pp] for pp in range(self.pp_size)]
+        return sizes if len(set(sizes)) > 1 else None
+
+    def _is_ready(self) -> bool:
+        expected = self._expected_registrations()
+        if expected is None:
             return False
-        expected = self.dp_size * self.attn_cp_size * self.attn_tp_size * self.pp_size
         logger.debug(
             f"Expected {expected} prefill servers to be registered, {self._registered_count} registered so far"
         )
@@ -4067,6 +4230,33 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
             for stage in range(max(self.state_wire_by_stage) + 1)
         ]
 
+    def _registration_error(
+        self, *, pp, attn_tp, attn_cp, dp, state_wire
+    ) -> Optional[str]:
+        """Why a prefill rank's registration is rejected, or None. Read-only, so a
+        rejected registration leaves the server state as it was."""
+        coords = (*pp, *attn_tp, *attn_cp, *dp)
+        if any(type(v) is not int for v in coords) or not all(
+            0 <= rank < size for rank, size in (pp, attn_tp, attn_cp, dp)
+        ):
+            return (
+                f"Invalid prefill rank: PP{pp[0]}/{pp[1]} TP{attn_tp[0]}/{attn_tp[1]} "
+                f"CP{attn_cp[0]}/{attn_cp[1]} DP{dp[0]}/{dp[1]}"
+            )
+        for name, size, known in (
+            ("pp_size", pp[1], self.pp_size),
+            ("attn_cp_size", attn_cp[1], self.attn_cp_size),
+            ("dp_size", dp[1], self.dp_size),
+        ):
+            if known is not None and size != known:
+                return f"{name} {size} differs from the registered {known}"
+        pp_rank = pp[0]
+        if self.stage_attn_tp_sizes.get(pp_rank, attn_tp[1]) != attn_tp[1]:
+            return "Attention TP size differs across the ranks of one pipeline stage"
+        if self.state_wire_by_stage.get(pp_rank, state_wire) != state_wire:
+            return "PD state entries differ across the ranks of one pipeline stage"
+        return None
+
     async def _handle_route_put(self, request: web.Request):
         data = await request.json()
         attn_tp_size = data["attn_tp_size"]
@@ -4080,11 +4270,16 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         system_dp_size = data["system_dp_size"]
         system_dp_rank = data["system_dp_rank"]
         rank_ip = data["rank_ip"]
-        rank_port = int(data["rank_port"])
-        page_size = int(data["page_size"])
+        try:
+            rank_port = int(data["rank_port"])
+            page_size = int(data["page_size"])
+            prefill_http_port = data.get("prefill_http_port")
+            if prefill_http_port is not None:
+                prefill_http_port = int(prefill_http_port)
+        except (TypeError, ValueError, OverflowError):
+            return web.Response(text="Invalid prefill port or page size", status=400)
         kv_cache_dtype = data["kv_cache_dtype"]
         kv_layout = data.get("kv_layout")
-        prefill_http_port = data.get("prefill_http_port")
         dsv41_spec_layout = data.get("dsv41_spec_layout")
         spec_kv_layout = data.get("spec_kv_layout")
         aux_item_lens = data.get("aux_item_lens")
@@ -4094,6 +4289,20 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         header_vers = data.get("header_vers")
         transport_vers = data.get("transport_vers")
 
+        if system_dp_size == 1:
+            dp_size, dp_group = attn_dp_size, attn_dp_rank
+        else:
+            dp_size, dp_group = system_dp_size, system_dp_rank
+        rank_state_wire = data.get("state_wire")
+        error = self._registration_error(
+            pp=(pp_rank, pp_size),
+            attn_tp=(attn_tp_rank, attn_tp_size),
+            attn_cp=(attn_cp_rank, attn_cp_size),
+            dp=(dp_group, dp_size),
+            state_wire=rank_state_wire,
+        )
+        if error is not None:
+            return web.Response(text=error, status=400)
         if self._registered_count and (
             self.transfer_backend,
             self.header_vers,
@@ -4131,15 +4340,6 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 text="Disaggregation metadata buffer layout differs across prefill ranks",
                 status=400,
             )
-        rank_state_wire = data.get("state_wire")
-        if (
-            pp_rank in self.state_wire_by_stage
-            and self.state_wire_by_stage[pp_rank] != rank_state_wire
-        ):
-            return web.Response(
-                text="PD state entries differ across the ranks of one pipeline stage",
-                status=400,
-            )
         self.transfer_backend = transfer_backend
         self.header_vers = header_vers
         self.transport_vers = transport_vers
@@ -4150,6 +4350,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         self.watermark_policy = watermark_policy
         self.aux_item_lens = aux_item_lens
         self.state_wire_by_stage[pp_rank] = rank_state_wire
+        self.stage_attn_tp_sizes[pp_rank] = attn_tp_size
 
         if self.attn_tp_size is None:
             self.attn_tp_size = attn_tp_size
@@ -4158,7 +4359,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
             self.attn_cp_size = attn_cp_size
 
         if self.dp_size is None:
-            self.dp_size = attn_dp_size if system_dp_size == 1 else system_dp_size
+            self.dp_size = dp_size
 
         if self.pp_size is None:
             self.pp_size = pp_size
@@ -4173,7 +4374,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
             self.kv_layout = kv_layout
 
         if self.prefill_http_port is None and prefill_http_port is not None:
-            self.prefill_http_port = int(prefill_http_port)
+            self.prefill_http_port = prefill_http_port
 
         if self.follow_bootstrap_room is None:
             load_balance_method = data.get(
@@ -4194,11 +4395,6 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         if self.stores_to_linker is None:
             self.stores_to_linker = bool(data.get("stores_to_linker", False))
 
-        if system_dp_size == 1:
-            dp_group = attn_dp_rank
-        else:
-            dp_group = system_dp_rank
-
         # Add lock to make sure thread-safe
         async with self.lock:
             dp_group_table = self.prefill_port_table.setdefault(dp_group, {})
@@ -4212,7 +4408,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 rank_port=rank_port,
             )
 
-        expected = self.dp_size * self.attn_cp_size * self.attn_tp_size * self.pp_size
+        expected = self._expected_registrations()
         logger.debug(
             f"Register prefill bootstrap: DP{dp_group} CP{attn_cp_rank} TP{attn_tp_rank} PP{pp_rank} with rank_ip: {rank_ip} and rank_port: {rank_port}"
             f" ({self._registered_count}/{expected} registered)"
@@ -4245,11 +4441,25 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                     f" ({self._registered_count} workers registered).",
                     status=503,
                 )
+            stage_attn_tp_sizes = self._stage_attn_tp_sizes()
+            # A decode that predates per-stage widths drops the field and maps every
+            # stage with one width, leaving ranks uncontacted or nonexistent.
+            if (
+                stage_attn_tp_sizes is not None
+                and request.query.get("stage_aware") != "1"
+            ):
+                return web.Response(
+                    text="This prefill has pipeline stages of different attention "
+                    f"TP widths {stage_attn_tp_sizes}; the decode server must map "
+                    "ranks per stage. Upgrade the decode server.",
+                    status=409,
+                )
             info = PrefillServerInfo(
                 attn_tp_size=self.attn_tp_size,
                 attn_cp_size=self.attn_cp_size,
                 dp_size=self.dp_size,
                 pp_size=self.pp_size,
+                stage_attn_tp_sizes=stage_attn_tp_sizes,
                 page_size=self.page_size,
                 kv_cache_dtype=self.kv_cache_dtype,
                 transfer_backend=self.transfer_backend,
@@ -4274,6 +4484,9 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 decode_allocation_policy=self.decode_allocation_policy,
             )
             payload = dataclasses.asdict(info)
+            # The decode computes its own rank selection for each stage.
+            payload.pop("target_tp_rank_by_pp")
+            payload.pop("target_tp_ranks_by_pp")
             if info.dsv41_spec_layout is None:
                 payload.pop("dsv41_spec_layout")
             if info.spec_kv_layout is None:
@@ -4286,6 +4499,9 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 payload.pop("header_vers")
             if info.transport_vers is None:
                 payload.pop("transport_vers")
+            # Equal stages answer as a server that predates per-stage widths.
+            if info.stage_attn_tp_sizes is None:
+                payload.pop("stage_attn_tp_sizes")
             # Decode fills in the negotiated pair; prefill never sends one.
             payload.pop("header_ver")
             payload.pop("transport_ver")

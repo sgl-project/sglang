@@ -19,6 +19,7 @@ import sys
 import unittest
 import uuid
 from http import HTTPStatus
+from itertools import product
 from typing import Optional
 from unittest.mock import Mock, patch
 
@@ -973,6 +974,31 @@ class ServingChatTestCase(CustomTestCase):
             [item.url for item in result.image_data], ["image-b", "image-a"]
         )
         self.assertEqual(self.tm.tokenizer.apply_chat_template.call_count, 1)
+
+    def test_text_only_vlm_request_skips_prompt_decode(self):
+        self.tm.model_config.is_multimodal = True
+        self.tm.model_config.hf_config.architectures = [
+            "GlmLoopForConditionalGeneration"
+        ]
+        self.template_manager.chat_template_name = None
+        self.tm.tokenizer.encode = Mock(
+            side_effect=lambda s, **kw: [] if s == "" else [11, 22, 33]
+        )
+        self.tm.tokenizer.apply_chat_template = Mock(return_value="rendered prompt")
+        self.tm.tokenizer.decode = Mock(return_value="decoded")
+        chat = OpenAIServingChat(self.tm, self.template_manager)
+        chat._prompt_text_round_trip_is_lossy = False
+        chat._tokenizer_auto_adds_specials = False
+        self.tm.tokenizer.decode.reset_mock()
+
+        req = ChatCompletionRequest(
+            model="x",
+            messages=[{"role": "user", "content": "hello world"}],
+        )
+        res = chat._apply_jinja_template(req, None, is_multimodal=True)
+        self.assertEqual(res.prompt_ids, [11, 22, 33])
+        self.assertTrue(chat._can_reuse_text_only_prompt_ids(res, is_multimodal=True))
+        self.tm.tokenizer.decode.assert_not_called()
 
     def test_text_only_model_rejects_media_before_generation(self):
         media_parts = {
@@ -2297,6 +2323,98 @@ class ServingChatTestCase(CustomTestCase):
         processed = self.chat._process_messages(req, is_multimodal=False)
 
         self.assertIsNone(processed.tool_call_constraint)
+
+    def test_glm47_grammar_uses_resolved_template_thinking(self):
+        self.template_manager.chat_template_name = None
+        self.template_manager.jinja_template_content_format = "string"
+        self.tm.tokenizer.apply_chat_template.return_value = [1, 2, 3]
+        self.chat.tool_call_parser = "glm47"
+        named = ToolChoice(function=ToolChoiceFuncName(name="probe"))
+        template_cases = (
+            (ReasoningToggleConfig(special_case="always"), (True, True, True, True)),
+            (
+                ReasoningToggleConfig(
+                    toggle_param="enable_thinking", default_enabled=True
+                ),
+                (False, True, True, True),
+            ),
+            (
+                ReasoningToggleConfig(
+                    toggle_param="enable_thinking", default_enabled=False
+                ),
+                (False, True, False, False),
+            ),
+            (None, (False, True, True, True)),
+        )
+        template_kwargs = (
+            {"enable_thinking": False},
+            {"enable_thinking": True},
+            {"enable_thinking": None},
+            {},
+        )
+        for parser_name, (config, expected), toggle, level, choice, strict in product(
+            (None, "glm45"),
+            template_cases,
+            range(4),
+            (0, 1, 2),
+            ("auto", "required", named),
+            (False, True),
+        ):
+            with (
+                self.subTest(
+                    parser=parser_name,
+                    config=config,
+                    toggle=toggle,
+                    level=level,
+                    choice=choice,
+                    strict=strict,
+                ),
+                envs.SGLANG_TOOL_STRICT_LEVEL.override(level),
+            ):
+                self.chat.reasoning_parser = parser_name
+                self.chat._reasoning_detector = (
+                    ReasoningParser(parser_name).detector if parser_name else None
+                )
+                self.template_manager.reasoning_config = config
+                tool = Tool(
+                    function=Function(
+                        name="probe",
+                        parameters={
+                            "type": "object",
+                            "properties": {},
+                            "additionalProperties": False,
+                        },
+                        strict=strict,
+                    )
+                )
+                request = ChatCompletionRequest(
+                    model="x",
+                    messages=[{"role": "user", "content": "Call probe."}],
+                    tools=[tool],
+                    tool_choice=choice,
+                    chat_template_kwargs=template_kwargs[toggle],
+                )
+                result = self.chat._process_messages(request, is_multimodal=False)
+                enabled = expected[toggle]
+                self.assertEqual(
+                    result.require_reasoning, bool(parser_name) and enabled
+                )
+                kind, constraint = result.tool_call_constraint
+                call = "<tool_call>probe</tool_call>"
+                if strict:
+                    self.assertEqual(kind, "structural_tag")
+                    grammar = Grammar.from_structural_tag(constraint)
+                    self.assertTrue(_is_grammar_accept_string(grammar, call))
+                else:
+                    self.assertEqual(kind, "full_assistant_ebnf")
+                    grammar = Grammar.from_ebnf(constraint)
+                    self.assertEqual(
+                        _is_grammar_accept_string(grammar, "Planning</think>" + call),
+                        enabled,
+                    )
+                    self.assertEqual(
+                        _is_grammar_accept_string(grammar, call), not enabled
+                    )
 
     def test_glm47_full_assistant_opt_out_preserves_required_fallback(self):
         self.chat.tool_call_parser = "glm47"

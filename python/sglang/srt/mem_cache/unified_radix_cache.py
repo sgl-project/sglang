@@ -566,6 +566,34 @@ class UnifiedRadixCache(BasePrefixCache):
         """
         if self.pp_size <= 1 or self.pp_group is None:
             return
+        try:
+            parallel_pp = get_parallel().pp_group
+        except RuntimeError:
+            parallel_pp = None
+        if (
+            parallel_pp is not None
+            and parallel_pp.cpu_group is self.pp_group
+            and hasattr(parallel_pp, "_source")
+            and hasattr(parallel_pp, "_destinations")
+        ):
+            if self.pp_rank > 0:
+                torch.distributed.recv(
+                    data,
+                    group_src=parallel_pp._source(self.pp_rank - 1),
+                    group=self.pp_group,
+                    tag=tag,
+                )
+            if self.pp_rank + 1 < self.pp_size:
+                for dst in parallel_pp._destinations(self.pp_rank + 1):
+                    copy_of_data = data.clone()
+                    send_work = isend_outside_profiler(
+                        copy_of_data,
+                        group_dst=dst,
+                        group=self.pp_group,
+                        tag=tag,
+                    )
+                    self.work_rounds[-1].append(send_work)
+            return
         if self.pp_rank > 0:
             torch.distributed.recv(
                 data,

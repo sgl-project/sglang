@@ -20,6 +20,7 @@ import torch
 
 from sglang.srt.disaggregation.decode import SchedulerDisaggregationDecodeMixin
 from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.environ import envs
 from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
@@ -49,6 +50,7 @@ from sglang.srt.observability.metrics_collector import (
     DPBalanceStats,
     QueueCount,
     SchedulerMetricsCollector,
+    SchedulerStats,
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils.device_timer import DeviceTimer, _TimingInterval, device_timer_ctx
@@ -1151,6 +1153,43 @@ class TestIdleMetrics(CustomTestCase):
         self.assertTrue(math.isnan(self.reporter.stats.fwd_occupancy))
         self.assertEqual(self.reporter._device_timer_window_batch_count, 0)
         self.assertEqual(self.published_occupancies, [])
+
+    def test_fwd_occupancy_gauge_gated_by_device_timer(self):
+        labels = {"model_name": "test", "priority": "", "moe_ep_rank": 0}
+        sample_labels = {key: str(value) for key, value in labels.items()}
+        for enabled in (False, True):
+            registry = prometheus_client.CollectorRegistry()
+            with (
+                envs.SGLANG_ENABLE_METRICS_DEVICE_TIMER.override(enabled),
+                patch.multiple(
+                    prometheus_client,
+                    **{
+                        kind: partial(
+                            getattr(prometheus_client, kind), registry=registry
+                        )
+                        for kind in ("Counter", "Gauge", "Histogram", "Summary")
+                    },
+                ),
+            ):
+                collector = SchedulerMetricsCollector(
+                    labels=labels, server_args=self.scheduler.server_args
+                )
+                collector.log_stats(SchedulerStats())
+                text = prometheus_client.generate_latest(registry).decode("utf-8")
+                if not enabled:
+                    self.assertNotIn("sglang:fwd_occupancy", text)
+                    self.assertIsNone(
+                        registry.get_sample_value("sglang:fwd_occupancy", sample_labels)
+                    )
+                else:
+                    self.assertIn("sglang:fwd_occupancy", text)
+                    self.assertTrue(
+                        math.isnan(
+                            registry.get_sample_value(
+                                "sglang:fwd_occupancy", sample_labels
+                            )
+                        )
+                    )
 
 
 class TestSchedulerTimeAccounting(CustomTestCase):

@@ -568,6 +568,7 @@ class TestDeclaredParts(CustomTestCase):
         cfg.spec_algorithm = SpeculativeAlgorithm.DSPARK
         cfg.page_size = 4
         cfg.attn_dp_size = 1
+        cfg.use_mla_backend = False
         cfg.model_config = SimpleNamespace(context_len=2048, sliding_window_size=16)
         dense = _mha_geometry()
         declarations = kv_layer_decls(

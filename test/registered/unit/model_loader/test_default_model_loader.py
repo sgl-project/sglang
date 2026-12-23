@@ -164,6 +164,45 @@ class TestDefaultCheckpointSelection(CustomTestCase):
 
 
 class TestDefaultModelLoader(CustomTestCase):
+    def test_postprocessing_rebinds_shared_weights_after_repacking(self):
+        """Later-cycle layers must use the owner's repacked weights and scales.
+
+        Omitting the model's post-quantization rebind leaves a skipped shared
+        layer on its original storage, producing the pre-repack output.
+        """
+
+        class RepackingQuantMethod:
+            def process_weights_after_loading(self, module):
+                module.weight = torch.nn.Parameter(torch.full((2, 2), 3.0))
+                module.register_buffer("weight_scale", torch.tensor(2.0))
+
+        class SharedModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.owner = torch.nn.Linear(2, 2, bias=False)
+                self.owner.weight = torch.nn.Parameter(torch.eye(2))
+                self.owner.quant_method = RepackingQuantMethod()
+                self.shared = torch.nn.Linear(2, 2, bias=False)
+                self.shared.weight = self.owner.weight
+                self.shared.quant_method = RepackingQuantMethod()
+                self.shared.quantized_parameters_are_shared = True
+
+            def rebind_shared_parameters(self):
+                self.shared.weight = self.owner.weight
+                self.shared.register_buffer("weight_scale", self.owner.weight_scale)
+
+        model = SharedModel()
+        original_weight = model.shared.weight
+        DefaultModelLoader.postprocess_weights(model, torch.device("cpu"))
+
+        torch.testing.assert_close(
+            model.shared(torch.tensor([[1.0, 2.0]])), torch.tensor([[9.0, 9.0]])
+        )
+        self.assertIsNot(model.shared.weight, original_weight)
+        self.assertIs(model.shared.weight, model.owner.weight)
+        self.assertIs(model.shared.weight_scale, model.owner.weight_scale)
+        self.assertEqual(model.shared.weight_scale.item(), 2.0)
+
     def test_auto_excludes_sid_trie_before_selecting_checkpoint_format(self):
         loader = DefaultModelLoader(LoadConfig(load_format=LoadFormat.AUTO))
         weights = {"model.weight": torch.ones(1)}

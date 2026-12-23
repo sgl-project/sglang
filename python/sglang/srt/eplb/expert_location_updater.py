@@ -53,9 +53,13 @@ class ExpertLocationUpdater:
         nnodes: int,
         rank: int,
         use_flat_topology: bool = False,
+        sharing_layer_ids: Tuple[int, ...] = (),
     ):
         """
         Update experts' physical location after EPLB.
+
+        ``sharing_layer_ids`` route through expert weight storage that
+        ``update_layer_ids`` own: their tables switch here, their weights do not move.
 
         Returns a map of layer_id to expert_ids that are missing due to rank
         failures during fault conditions when elastic EP is enabled.
@@ -79,7 +83,7 @@ class ExpertLocationUpdater:
         )
         old_expert_location_metadata.update(
             new_expert_location_metadata,
-            update_layer_ids=update_layer_ids,
+            update_layer_ids=sorted([*update_layer_ids, *sharing_layer_ids]),
         )
 
         return missing_logical_experts_by_layers

@@ -47,10 +47,15 @@ _is_hip = is_hip()
 HICACHE_HOST_MEMORY_RESERVE_BYTES: int = 10 * (1024**3)
 
 _WRITE_BACK_STAGING_PAGE_CHUNK = 64
+# Sentinel for zero-layer PP stages during fixed --hicache-size MIN all_reduce:
+# a stage with 0 bytes/token does not bound token capacity across the PP group.
+_UNBOUNDED_FIXED_HOST_TOKENS = 1 << 62
 
 
 def fixed_host_token_capacity(host_size: float, size_per_token: int) -> int:
     """Tokens a --hicache-size host pool holds, before the padding page."""
+    if size_per_token <= 0:
+        return _UNBOUNDED_FIXED_HOST_TOKENS
     return int(host_size * 1e9 // size_per_token)
 
 
@@ -507,9 +512,14 @@ class HostKVCache(abc.ABC):
             self.page_num = self.size // self.page_size
         else:
             if host_size > 0:
-                self.size = sync_fixed_hicache_size(
+                synced = sync_fixed_hicache_size(
                     fixed_host_token_capacity(host_size, self.size_per_token),
                     host_size,
+                )
+                self.size = (
+                    int(device_capacity_tokens * host_to_device_ratio)
+                    if synced >= _UNBOUNDED_FIXED_HOST_TOKENS
+                    else synced
                 )
             else:
                 self.size = int(device_capacity_tokens * host_to_device_ratio)

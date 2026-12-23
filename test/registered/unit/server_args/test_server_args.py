@@ -1005,6 +1005,55 @@ class TestPrepareServerArgs(CustomTestCase):
         self.assertTrue(
             mega_moe_needs_token_budget("DeepseekV3ForCausalLM", {}, "modelopt_fp4")
         )
+        with override_platform(is_sm100=True):
+            self.assertTrue(
+                mega_moe_needs_token_budget("DeepseekV3ForCausalLM", {}, "mxfp8")
+            )
+            self.assertTrue(
+                mega_moe_needs_token_budget(
+                    "GlmLoopForConditionalGeneration",
+                    {"quant_method": "mxfp8", "weight_block_size": [1, 32]},
+                    "mxfp8",
+                )
+            )
+
+    def test_mxfp8_megamoe_and_deepep_resolve_to_deep_gemm_not_trtllm(self):
+        from sglang.srt.arg_groups.overrides import (
+            _moe_runner_backend_quant_constraints,
+        )
+
+        def make_view(moe_a2a_backend: str, moe_runner_backend: str = "auto"):
+            return SimpleNamespace(
+                quantization="mxfp8",
+                moe_a2a_backend=moe_a2a_backend,
+                moe_runner_backend=moe_runner_backend,
+            )
+
+        with override_platform(is_cuda=True, is_sm100=True, is_hip=False, is_npu=False):
+            for a2a in ("megamoe", "deepep", "deepep_v2"):
+                with self.subTest(a2a=a2a):
+                    self.assertEqual(
+                        _moe_runner_backend_quant_constraints(make_view(a2a)),
+                        {"moe_runner_backend": "deep_gemm"},
+                    )
+                    for bad_runner in (
+                        "flashinfer_trtllm",
+                        "flashinfer_trtllm_routed",
+                        "flashinfer_trtllm_mxfp8_decode",
+                    ):
+                        with self.assertRaises(ValueError):
+                            _moe_runner_backend_quant_constraints(
+                                make_view(a2a, bad_runner)
+                            )
+
+            self.assertEqual(
+                _moe_runner_backend_quant_constraints(make_view("none")),
+                {"moe_runner_backend": "flashinfer_trtllm"},
+            )
+            self.assertEqual(
+                _moe_runner_backend_quant_constraints(make_view("flashinfer_megamoe")),
+                {"moe_runner_backend": "flashinfer_megamoe"},
+            )
 
     def test_megamoe_decode_tokens_per_rank_follows_graph_bs_and_draft_tokens(self):
         # cuda_graph_config only exists on a GPU host; use a stand-in view.
@@ -3046,6 +3095,7 @@ class TestFlashinferMegaMoeConfig(CustomTestCase):
             "DeepseekV32ForCausalLM",
             "DeepseekV4ForCausalLM",
             "Glm4MoeForCausalLM",
+            "GlmLoopForConditionalGeneration",
             "GlmMoeDsaForCausalLM",
             "KimiK3ForConditionalGeneration",
             "KimiK3LinearForCausalLM",
@@ -4387,6 +4437,82 @@ class TestCudaGraphPrefillMaxContextResolution(CustomTestCase):
                     finalize_cuda_graph_prefill_max_context(args)
 
 
+class TestUnequalPipelineStages(CustomTestCase):
+    """Features supported with `--pp-stage-tp-sizes`."""
+
+    @staticmethod
+    def _args(**overrides):
+        # The QP4 layout on one 8-GPU node: TP 2/4/2, prefill CP 1/4/1, EP 2/4/2.
+        kwargs = dict(
+            model_path="dummy",
+            served_model_name="dummy",
+            chunked_prefill_size=-1,
+            disable_overlap_schedule=True,
+            tp_size=2,
+            pp_size=3,
+            pp_stage_tp_sizes=[2, 4, 2],
+            pp_stage_cp_sizes=[1, 4, 1],
+            pp_stage_ep_sizes=[2, 4, 2],
+            attn_cp_size=2,
+            enable_prefill_cp=True,
+            ep_size=2,
+            moe_a2a_backend="megamoe",
+        )
+        kwargs.update(overrides)
+        return ServerArgs(**kwargs)
+
+    def test_pd_prefill_is_accepted_and_decode_rejected(self):
+        """Only the prefill side maps each stage to decode as its own TP group."""
+        eagle = dict(
+            speculative_algorithm="EAGLE",
+            speculative_num_steps=3,
+            speculative_eagle_topk=1,
+            speculative_num_draft_tokens=4,
+        )
+        for spec in ({}, eagle):
+            with self.subTest(spec=bool(spec)):
+                self._args(disaggregation_mode="prefill", **spec).check_server_args()
+        with self.assertRaisesRegex(ValueError, "PD prefill"):
+            self._args(disaggregation_mode="decode").check_server_args()
+
+    def test_pd_prefill_rejects_uniform_only_rust_registry(self):
+        # The dummy model skips the PD resolution hook during construction.
+        with (
+            envs.SGLANG_RUST_SERVER.override(True),
+            self.assertRaisesRegex(ValueError, "Rust bootstrap registry"),
+        ):
+            handle_pd_disaggregation(self._args(disaggregation_mode="prefill"))
+
+    def test_pd_prefill_rejects_draft_probs_verification(self):
+        """PP does not relay draft_probs, so verification that reads them fails."""
+        for flag in (
+            "speculative_use_rejection_sampling",
+            "speculative_use_block_verification",
+        ):
+            with self.subTest(flag=flag):
+                with self.assertRaisesRegex(ValueError, "single-layer EAGLE"):
+                    self._args(
+                        disaggregation_mode="prefill",
+                        speculative_algorithm="EAGLE",
+                        speculative_num_steps=3,
+                        speculative_eagle_topk=1,
+                        speculative_num_draft_tokens=4,
+                        **{flag: True},
+                    ).check_server_args()
+
+    def test_megamoe_requires_loop_cp(self):
+        """Without loop CP, 2/4/2 MegaMoE crashes in blend_cycle_output (64 vs
+        256 rows)."""
+        for overrides in (
+            dict(pp_stage_cp_sizes=None, attn_cp_size=1, enable_prefill_cp=False),
+            dict(pp_stage_cp_sizes=[1, 1, 1]),
+        ):
+            with self.subTest(**overrides):
+                with self.assertRaisesRegex(ValueError, "require prefill CP"):
+                    self._args(**overrides).check_server_args()
+        self._args().check_server_args()
+
+
 class TestPipelineParallelPrefillCudaGraphPolicy(CustomTestCase):
     def test_pp_prefill_graph_is_opt_in(self):
         cases = (
@@ -4759,6 +4885,7 @@ class TestBreakableCudaGraphMultimodalAllowlist(CustomTestCase):
             "Qwen3VLMoeForConditionalGeneration",
             "Gemma4ForConditionalGeneration",
             "Gemma4UnifiedForConditionalGeneration",
+            "GlmLoopForConditionalGeneration",
         ):
             with self.subTest(arch=arch):
                 self.assertTrue(is_multimodal_breakable_cuda_graph_supported([arch]))

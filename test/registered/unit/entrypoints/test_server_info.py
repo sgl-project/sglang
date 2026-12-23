@@ -408,6 +408,48 @@ class TestServerInfoKvEventsField(CustomTestCase):
         self.assertIn("kv_events", info)
         self.assertIsNone(info["kv_events"])
 
+    def test_kv_events_attaches_dp_rank_hosts_without_leaking_or_mutating(self):
+        args = ServerArgs(
+            model_path="dummy",
+            attn_dp_size=4,
+            tp_size=4,
+            page_size=64,
+            kv_events_config='{"publisher": "zmq", "endpoint": "tcp://*:34720"}',
+            load_publish_endpoint="auto",
+        )
+        rank_hosts = ["192.0.2.9", "192.0.2.9", "192.0.2.23", "192.0.2.23"]
+        sched_info = {
+            "max_req_len": 1030,
+            "max_req_input_len": 1024,
+            "kv_events_dp_rank_hosts": rank_hosts,
+        }
+
+        info1 = _call_server_info_with(args, scheduler_info=sched_info)
+        info2 = _call_server_info_with(args, scheduler_info=sched_info)
+
+        self.assertEqual(info1["kv_events"]["dp_rank_hosts"], rank_hosts)
+        self.assertEqual(info2["kv_events"]["dp_rank_hosts"], rank_hosts)
+        self.assertNotIn("kv_events_dp_rank_hosts", info1)
+        self.assertEqual(sched_info["kv_events_dp_rank_hosts"], rank_hosts)
+
+        # Single-node (no kv_events_dp_rank_hosts) keeps the legacy wire shape.
+        legacy = _call_server_info_with(
+            args, scheduler_info={"max_req_len": 1030, "max_req_input_len": 1024}
+        )
+        self.assertNotIn("dp_rank_hosts", legacy["kv_events"])
+
+        # Rust frontend _launch_server_info preserves the same kv_events block.
+        rust_sched = SimpleNamespace(
+            server_args=args,
+            max_total_num_tokens=4096,
+            max_req_len=1030,
+            max_req_input_len=1024,
+            kv_events_dp_rank_hosts=rank_hosts,
+        )
+        rust_info = json.loads(rust_config._launch_server_info(rust_sched))
+        self.assertEqual(rust_info["kv_events"]["dp_rank_hosts"], rank_hosts)
+        self.assertNotIn("kv_events_dp_rank_hosts", rust_info)
+
     # ----- malformed config --------------------------------------------
 
     # ----- unreachable endpoints ---------------------------------------

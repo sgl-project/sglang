@@ -852,6 +852,7 @@ class DraftBlockProposer:
         # them separate from global_num_tokens_cpu below, which is scaled into
         # draft-token units for DP/MoE synchronization.
         forward_batch.original_global_num_tokens_cpu = batch.global_num_tokens
+        forward_batch.dp_all_num_tokens_cpu = getattr(batch, "dp_all_num_tokens", None)
         if batch.dp_spec_prefill_coordination_applied:
             gnt = batch.global_num_tokens
             gnt_logprob = batch.global_num_tokens_for_logprob

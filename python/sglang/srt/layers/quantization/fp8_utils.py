@@ -658,6 +658,10 @@ if get_platform().is_blackwell and is_flashinfer_available():
     from flashinfer import mxfp8_quantize as _raw_flashinfer_mxfp8_quantize
     from flashinfer.gemm import gemm_fp8_nt_groupwise as _raw_gemm_fp8_nt_groupwise
 
+    from sglang.kernels.ops.quantization.mxfp8_quantize_swizzled import (
+        can_use_mxfp8_quantize_swizzled,
+        mxfp8_quantize_swizzled,
+    )
     from sglang.srt.layers.quantization.mxfp8_dispatch_cache import (
         maybe_cache_mxfp8_dispatch,
     )
@@ -733,6 +737,12 @@ if get_platform().is_blackwell and is_flashinfer_available():
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """FlashInfer's MXFP8 quantizer. ``batch_invariant`` runs its batch-invariant
         kernel in place of ``backend``; pass ``use_flashinfer_bi_quantizers(input.device)``."""
+        if (
+            not batch_invariant
+            and backend == "cute-dsl"
+            and can_use_mxfp8_quantize_swizzled(input, is_sf_swizzled_layout, alignment)
+        ):
+            return mxfp8_quantize_swizzled(input)
         return _raw_flashinfer_mxfp8_quantize(
             input,
             is_sf_swizzled_layout=is_sf_swizzled_layout,
@@ -1965,6 +1975,27 @@ def _deepgemm_block_fp8_supported(
     return list(block_size) == [128, 128] and n % 64 == 0 and k % 128 == 0
 
 
+_G128_INPUT_ATTR = "_sgl_g128_input"
+
+
+def attach_g128_input(x: torch.Tensor, quant) -> None:
+    """Leave the (fp8, packed UE8M0 int32 scales) 1x128 quant of ``x`` on it for the
+    DeepGEMM block-FP8 linears that consume ``x`` (see take_g128_input)."""
+    setattr(x, _G128_INPUT_ATTR, quant)
+
+
+def take_g128_input(x, layer):
+    """The quant attach_g128_input left on ``x`` when ``layer`` takes packed-UE8M0
+    activations, else ``x``."""
+    quant = getattr(x, _G128_INPUT_ATTR, None)
+    if quant is None:
+        return x
+    scale = getattr(layer, "weight_scale_inv", None)
+    if scale is None or scale.dtype != torch.int32:
+        return x
+    return quant
+
+
 def _deepgemm_packed_input_valid(input, weight, input_scale, weight_scale) -> bool:
     """Validate the group-128, column-major TMA layout for packed activations."""
     if input.ndim != 2 or weight.ndim != 2:
@@ -2669,6 +2700,37 @@ def flashinfer_mxfp8_blockscaled_linear(
     if (
         backend == "cute-dsl"
         and not batch_invariant
+        and output_dtype == torch.bfloat16
+        and not pin_tactic
+        and q_input.shape[0] <= 16
+        and k % 128 == 0
+    ):
+        from sglang.kernels.ops.gemm.mxfp8_small_m_gemm_sm100 import (
+            can_use_mxfp8_small_m_gemm_sm100,
+            mxfp8_small_m_gemm_sm100,
+        )
+
+        small_m_cfg = can_use_mxfp8_small_m_gemm_sm100(
+            q_input, x_scale_u8, weight, weight_scale
+        )
+        if small_m_cfg is not None:
+            tok, stages, split_k = small_m_cfg
+            output = mxfp8_small_m_gemm_sm100(
+                q_input,
+                x_scale_u8,
+                weight,
+                weight_scale,
+                tok=tok,
+                stages=stages,
+                split_k=split_k,
+            )
+            if bias is not None:
+                output += bias
+            return output.view(*output_shape)
+
+    if (
+        backend == "cute-dsl"
+        and not batch_invariant
         and input_2d.shape[0] >= _SM107_CUDNN_MXFP8_MIN_M
         and (weight.shape[0], k) in _SM107_CUDNN_MXFP8_NK
         and get_platform().device_sm == 107
@@ -3033,6 +3095,34 @@ def _requant_weight_ue8m0_grouped(
     out_s = transform_scale_ue8m0(out_s, mn=n, block_mn=weight_block_size[0])
 
     return out_w, out_s
+
+
+def requant_block_fp8_to_mxfp8(
+    weight: torch.Tensor, weight_scale_inv: torch.Tensor
+) -> torch.Tensor:
+    """Requantize a 128x128 block-FP8 weight in place to power-of-two block
+    scales, the weight DeepGEMM's UE8M0 path builds, and return those scales as
+    MXFP8 UE8M0 exponents: ``uint8 [..., N, K // 32]``, one per 32 elements."""
+    *group_dims, n, k = weight.shape
+    assert k % 32 == 0, f"MXFP8 needs K divisible by 32, got {k}"
+    w_groups = weight.data.view(-1, n, k)
+    s_groups = weight_scale_inv.data.reshape(-1, *weight_scale_inv.shape[-2:])
+    exponents = torch.empty(
+        (w_groups.shape[0], n, k // 32), dtype=torch.uint8, device=weight.device
+    )
+    # One group at a time: a whole MoE layer dequantized at once would hold
+    # every local expert in bf16.
+    for g in range(w_groups.shape[0]):
+        weight_dequant = block_quant_dequant(
+            w_groups[g], s_groups[g], [128, 128], torch.bfloat16
+        )
+        w_g, s_g = quant_weight_ue8m0(weight_dequant, [128, 128])
+        w_groups[g].copy_(w_g)
+        # Each 128-wide K block covers four 32-wide MXFP8 blocks.
+        exponents[g] = block_fp8_scale_to_mxfp8_e8m0(
+            s_g.repeat_interleave(128 // 32, dim=1)[:, : k // 32], (n, k), [128, 32]
+        )
+    return exponents.view(*group_dims, n, k // 32)
 
 
 def quant_weight_ue8m0(

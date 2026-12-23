@@ -99,6 +99,162 @@ class TestHiSparseDecodeRemap(CustomTestCase):
                 )
 
 
+class TestHiSparseSWAAllocator(CustomTestCase):
+    """HiSparse over a full / sliding-window pool: the full sub-pool is
+    host-backed with device-buffer rows, the window sub-pool device-resident."""
+
+    PAGE, DEVICE_ROWS, WINDOW_ROWS, RATIO = 64, 4 * 64, 4 * 64, 4
+
+    def setUp(self):
+        reset_context()
+        self.addCleanup(reset_context)
+        publish(ServerArgs(model_path="dummy"), role="tokenizer")
+        from sglang.srt.mem_cache.allocator.hisparse import (
+            HiSparseSWATokenToKVPoolAllocator,
+        )
+        from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
+        from sglang.srt.mem_cache.hisparse_memory_pool import (
+            HiSparseDSATokenToKVPool,
+        )
+        from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool
+        from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+
+        # The paged allocators run Triton kernels wherever CUDA is present.
+        self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        common = dict(
+            page_size=self.PAGE, device=self.device, enable_memory_saver=False
+        )
+        mla = dict(kv_lora_rank=512, qk_rope_head_dim=64)
+        self.pool = SWAKVPool(
+            size=self.DEVICE_ROWS,
+            size_swa=self.WINDOW_ROWS,
+            page_size=self.PAGE,
+            dtype=torch.bfloat16,
+            head_num=0,
+            head_dim=0,
+            swa_attention_layer_ids=[1],
+            full_attention_layer_ids=[0],
+            device=self.device,
+            full_kv_pool_class=HiSparseDSATokenToKVPool,
+            swa_kv_pool_class=MLATokenToKVPool,
+            full_kv_pool_kwargs=dict(
+                **common,
+                **mla,
+                index_head_dim=128,
+                kv_cache_dim=576,
+                host_to_device_ratio=self.RATIO,
+            ),
+            swa_kv_pool_kwargs=dict(**common, **mla),
+        )
+        self.logical = SWATokenToKVPoolAllocator(
+            self.DEVICE_ROWS * self.RATIO,
+            self.WINDOW_ROWS,
+            page_size=self.PAGE,
+            dtype=torch.bfloat16,
+            device=self.device,
+            kvcache=self.pool,
+            need_sort=False,
+        )
+        self.allocator = HiSparseSWATokenToKVPoolAllocator(
+            self.logical, size=self.DEVICE_ROWS, host_to_device_ratio=self.RATIO
+        )
+
+    def _lens(self, seq_len: int):
+        def lens(n, device=self.device):
+            return torch.tensor([n], dtype=torch.int64, device=device)
+
+        return dict(
+            prefix_lens=lens(0),
+            prefix_lens_cpu=lens(0, "cpu"),
+            seq_lens=lens(seq_len),
+            seq_lens_cpu=lens(seq_len, "cpu"),
+            last_loc=lens(-1),
+        )
+
+    def _available(self):
+        return (
+            self.allocator.hisparse_attn_allocator.available_size(),
+            self.logical.full_available_size(),
+            self.allocator.swa_available_size(),
+        )
+
+    def test_hisparse_mapping_does_not_replace_the_window_mapping(self):
+        """Both mappings are registered on the composite pool; the HiSparse one
+        belongs to its full sub-pool, or window reads and writes would follow
+        device-buffer rows."""
+        self.assertIs(
+            self.pool.full_to_swa_index_mapping,
+            self.logical.full_to_swa_index_mapping,
+        )
+        # Registered as a weak proxy of the allocator's tensor.
+        self.assertEqual(
+            self.pool.full_kv_pool.full_to_hisparse_device_index_mapping.data_ptr(),
+            self.allocator.full_to_hisparse_device_index_mapping.data_ptr(),
+        )
+
+    def test_free_returns_device_window_and_logical_rows(self):
+        """A request freed after a colocated extend gives back its device rows,
+        its window rows and its logical ids, and leaves no mapping behind."""
+        before = self._available()
+        locs = self.allocator.alloc_extend(**self._lens(128), extend_num_tokens=128)
+        device_rows = self.pool.full_kv_pool.translate_loc_to_hisparse_device(locs)
+        self.assertTrue(bool((device_rows > 0).all()))
+        self.assertTrue(
+            bool((self.pool.translate_loc_from_full_to_swa(locs) > 0).all())
+        )
+
+        self.allocator.free(locs)
+
+        self.assertEqual(self._available(), before)
+        self.assertFalse(
+            self.allocator.full_to_hisparse_device_index_mapping[locs].any()
+        )
+        self.assertFalse(self.logical.full_to_swa_index_mapping[locs].any())
+
+    def test_direct_to_host_receive_takes_no_device_rows(self):
+        """A PD receive lands in host memory: it takes logical ids for the whole
+        prompt and window rows for its tail only, never device-buffer rows,
+        which would cap the decode server at the device capacity."""
+        device_free, full_free, window_free = self._available()
+        seq_len, tail = 3 * self.PAGE, self.PAGE
+
+        self.allocator.alloc_extend_swa_tail(
+            **self._lens(seq_len), extend_num_tokens=seq_len, swa_tail_len=tail
+        )
+
+        self.assertEqual(
+            self._available(),
+            (device_free, full_free - seq_len, window_free - tail),
+        )
+
+    def test_request_capacity_is_the_logical_space(self):
+        """Both the request-length limit and the scheduler's token capacity must
+        span the host-backed logical ids; at the device rows, longer prompts are
+        refused or get zero new tokens although the pool holds them."""
+        from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
+
+        configurator = object.__new__(KVCacheConfigurator)
+        configurator.is_hybrid_swa = True
+        configurator.is_draft_worker = False
+        hisparse = dict(
+            enable_hisparse=True,
+            hisparse_config=f'{{"host_to_device_ratio": {self.RATIO}}}',
+        )
+
+        with get_context().override_server_args(**hisparse):
+            length_limit = configurator.hybrid_swa_token_capacity(
+                allocator=self.allocator,
+                full_capacity=self.DEVICE_ROWS,
+                swa_capacity=self.WINDOW_ROWS,
+            )
+            token_capacity = configurator.logical_token_capacity(
+                max_total_num_tokens=self.DEVICE_ROWS
+            )
+
+        self.assertEqual(length_limit, self.allocator.size_full)
+        self.assertEqual(token_capacity, self.allocator.size_full)
+
+
 class TestDeepSeekV4HiSparseAllocator(CustomTestCase):
     def setUp(self):
         # The code under test reads its config from the bags.

@@ -1,4 +1,4 @@
-from typing import Optional
+from typing import Optional, Sequence
 
 import torch
 import torch.distributed as dist
@@ -10,8 +10,22 @@ from sglang.srt.managers.io_struct import UpdateWeightsFromTensorReqInput
 from sglang.srt.model_executor.model_runner_components.weight_updater import (
     LocalSerializedTensor,
 )
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import engine_stage_tp_sizes, get_parallel
 from sglang.srt.utils import MultiprocessingSerializer
+
+
+def _engine_rank_trainer_lanes(
+    stage_widths: Sequence[int], infer_tp_size: int
+) -> list[int]:
+    """Return the trainer lane supplying each engine rank's full-tensor IPC copy,
+    in engine WORLD rank order."""
+    if infer_tp_size < 1:
+        raise ValueError(f"infer_tp_size must be positive, got {infer_tp_size}")
+    if not stage_widths or any(width < 1 for width in stage_widths):
+        raise ValueError(
+            f"each pipeline stage requires a positive TP width, got {list(stage_widths)}"
+        )
+    return [lane % infer_tp_size for width in stage_widths for lane in range(width)]
 
 
 async def update_weights(
@@ -44,21 +58,26 @@ async def update_weights(
 
     monkey_patch_torch_reductions()
 
-    pp_size = [get_parallel().pp_size if infer_tp_rank == 0 else None]
-    dist.broadcast_object_list(pp_size, src=tp_rank_zero, group=tp_group)
-    pp_size = pp_size[0]
+    stage_widths_box = [
+        list(engine_stage_tp_sizes(get_parallel())) if infer_tp_rank == 0 else None
+    ]
+    dist.broadcast_object_list(stage_widths_box, src=tp_rank_zero, group=tp_group)
+    stage_widths = stage_widths_box[0]
+    owner_lanes = _engine_rank_trainer_lanes(stage_widths, infer_tp_size)
+    local_copies = owner_lanes.count(infer_tp_rank)
 
-    # [
-    #   (name0, [ipc_tensor0_tp0_pp0, ipc_tensor0_tp0_pp1]),
-    #   (name1, [ipc_tensor1_tp0_pp0, ipc_tensor1_tp0_pp1]),
-    # ]
+    # Each consuming engine rank needs its own independently serialized IPC
+    # handle so producer-side CUDA-IPC refcounts drop cleanly after every load.
     named_tensors_batch = []
     for name, tensor in params_batch:
         tensor = _preprocess_tensor_for_update_weights(tensor.detach())
         named_tensors_batch.append(
             (
                 name,
-                [MultiprocessingSerializer.serialize(tensor) for _ in range(pp_size)],
+                [
+                    MultiprocessingSerializer.serialize(tensor)
+                    for _ in range(local_copies)
+                ],
             )
         )
 
@@ -67,10 +86,6 @@ async def update_weights(
     else:
         gathered_serialized_batches = None
 
-    # [
-    #   [ (name0, [ipc_tensor0_tp0_pp0, ...]), (name1, [ipc_tensor1_tp0_pp0, ...]) ],
-    #   [ (name0, [ipc_tensor0_tp1_pp0, ...]), (name1, [ipc_tensor1_tp1_pp0, ...]) ],
-    # ]
     dist.gather_object(
         obj=named_tensors_batch,
         object_gather_list=gathered_serialized_batches,
@@ -79,32 +94,29 @@ async def update_weights(
     )
 
     if infer_tp_rank == 0:
-        # Use zip(*) to "transpose" the data structure.
-        # After transpose, the data structure is like:
-        # [
-        #   ( (name0, [ipc_tensor0_tp0_pp0, ...]), (name0, [ipc_tensor0_tp1_pp0, ...]) ),
-        #   ( (name1, [ipc_tensor1_tp0_pp0, ...]), (name1, [ipc_tensor1_tp1_pp0, ...]) ),
-        # ]
+        expected_per_lane = [owner_lanes.count(lane) for lane in range(infer_tp_size)]
         logical_tensors = zip(*gathered_serialized_batches, strict=True)
 
-        named_tensors = [
-            # [
-            #   (name0, LocalSerializedTensor(values=[ipc_tensor0_tp0_pp0, ipc_tensor0_tp1_pp0,
-            #                                         ipc_tensor0_tp0_pp1, ipc_tensor0_tp1_pp1])),
-            #   (name1, LocalSerializedTensor(values=[...])),
-            # ]
-            (
-                tensor_group[0][0],
-                LocalSerializedTensor(
-                    values=[
-                        rank_part[1][pp_rank]
-                        for pp_rank in range(pp_size)
-                        for rank_part in tensor_group
-                    ]
-                ),
+        named_tensors = []
+        for tensor_group in logical_tensors:
+            name = tensor_group[0][0]
+            for lane, (rank_part, expected) in enumerate(
+                zip(tensor_group, expected_per_lane, strict=True)
+            ):
+                if len(rank_part[1]) != expected:
+                    raise ValueError(
+                        f"{name}: trainer lane {lane} provided {len(rank_part[1])} "
+                        f"serialized copies, expected {expected}"
+                    )
+            per_lane_copies = [iter(rank_part[1]) for rank_part in tensor_group]
+            named_tensors.append(
+                (
+                    name,
+                    LocalSerializedTensor(
+                        values=[next(per_lane_copies[lane]) for lane in owner_lanes]
+                    ),
+                )
             )
-            for tensor_group in logical_tensors
-        ]
 
         update_weights_request = UpdateWeightsFromTensorReqInput(
             serialized_named_tensors=engine.serialize_tensors_per_rank(

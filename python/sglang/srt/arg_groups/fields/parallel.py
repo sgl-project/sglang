@@ -68,6 +68,34 @@ class Parallel(msgspec.Struct):
             aliases=["--pipeline-parallel-size"],
         ),
     ] = 1
+    pp_stage_tp_sizes: A[
+        Optional[list[int]],
+        Arg(
+            help="Tensor-parallel width of each pipeline stage, in execution order (GLM LoopLM prelude, loop, coda).",
+            nargs="+",
+            type_parser=int,
+        ),
+    ] = None
+    pp_stage_cp_sizes: A[
+        Optional[list[int]],
+        Arg(
+            help="Query-parallel (interleave context-parallel) width inside each pipeline stage during prefill, in execution order. Each entry divides that stage's --pp-stage-tp-sizes width; attention then runs TP of width/entry on every query shard.",
+            nargs="+",
+            type_parser=int,
+        ),
+    ] = None
+    pp_stage_ep_sizes: A[
+        Optional[list[int]],
+        Arg(
+            help="Expert-parallel width of the MoE inside each pipeline stage, in execution order. Each entry divides that stage's --pp-stage-tp-sizes width; the rest of the width is expert tensor parallelism.",
+            nargs="+",
+            type_parser=int,
+        ),
+    ] = None
+    pp_stage_cp_min_tokens: A[
+        int,
+        "Fewest prefill tokens of a batch that --pp-stage-cp-sizes shards by query; smaller batches run unsharded on the same weights.",
+    ] = 0
     pp_max_micro_batch_size: A[
         Optional[int], "The maximum micro batch size in pipeline parallelism."
     ] = None
@@ -164,6 +192,7 @@ class Parallel(msgspec.Struct):
         Arg(
             help="Sharding strategy for prefill CP. 'zigzag' assigns each rank one early and one late sequence block; 'interleave' assigns token indices modulo the CP size.",
             choices=CP_STRATEGY_CHOICES,
+            resolvable=True,
         ),
     ] = None
     cp_kv_layout: A[

@@ -95,6 +95,40 @@ def derive_attention_ranks(
     return tp_rank % attn_tp_size, tp_rank // (attn_tp_size * attn_cp_size)
 
 
+def _stage_tp_sizes(parallel):
+    # Unpublished ParallelContext raises ValueError for config leaves in unit tests.
+    try:
+        return getattr(parallel, "pp_stage_tp_sizes", None)
+    except ValueError:
+        return None
+
+
+def stage_first_rank(parallel, stage):
+    widths = _stage_tp_sizes(parallel)
+    return sum(widths[:stage]) if widths else stage * parallel.tp_size
+
+
+def has_unequal_pipeline(parallel) -> bool:
+    """Whether the pipeline stages were given their own TP widths."""
+    return bool(_stage_tp_sizes(parallel))
+
+
+def engine_stage_tp_sizes(parallel) -> tuple[int, ...]:
+    """Tensor-parallel width of each pipeline stage, in execution order."""
+    widths = _stage_tp_sizes(parallel)
+    return tuple(widths) if widths else (parallel.tp_size,) * parallel.pp_size
+
+
+def engine_world_size(parallel) -> int:
+    """Total engine ranks across every pipeline stage."""
+    return sum(engine_stage_tp_sizes(parallel))
+
+
+def engine_world_rank(parallel) -> int:
+    """This rank's WORLD index across pipeline stages."""
+    return stage_first_rank(parallel, parallel.pp_rank) + parallel.tp_rank
+
+
 def spawn_world_rank(server_args, *, tp_rank: int, pp_rank: int) -> int:
     """Compute the WORLD rank from launcher TP and PP ranks.
 
@@ -103,7 +137,8 @@ def spawn_world_rank(server_args, *, tp_rank: int, pp_rank: int) -> int:
     from sglang.srt.arg_groups.model_override_base import resolving_view
 
     cfg = resolving_view(server_args)
-    return cfg.ep_join_rank_offset + cfg.tp_size * pp_rank + tp_rank
+
+    return cfg.ep_join_rank_offset + stage_first_rank(cfg, pp_rank) + tp_rank
 
 
 def derive_spawn_ranks(
@@ -178,7 +213,7 @@ def launch_world_size_of(cfg: Any):
 
     This value remains fixed after elastic scale-up.
     """
-    return cfg.ep_join_rank_offset + cfg.tp_size * cfg.pp_size
+    return cfg.ep_join_rank_offset + engine_world_size(cfg)
 
 
 def max_world_size_of(cfg: Any):
@@ -1688,8 +1723,30 @@ def _configure_context(
     )
     if ranks is not None:
         parallel = context.parallel
+        local_world_rank = ranks.world_rank
+        stage = None
+        if parallel.pp_stage_tp_sizes:
+            from sglang.srt.distributed.pipeline_layout import (
+                PipelineLayout,
+                stage_sizes,
+            )
+
+            layout = PipelineLayout(tuple(parallel.pp_stage_tp_sizes))
+            stage, lane = layout.locate(ranks.world_rank)
+            width = layout.widths[stage]
+            cp = stage_sizes(layout.widths, parallel.pp_stage_cp_sizes)[stage]
+            ep = stage_sizes(layout.widths, parallel.pp_stage_ep_sizes)[stage]
+            parallel.override_permanently(
+                tp_size=width,
+                attn_tp_size=width // cp,
+                attn_cp_size=cp,
+                ep_size=ep,
+                moe_ep_size=ep,
+                moe_tp_size=width // ep,
+            )
+            local_world_rank = lane
         placement = derive_spawn_ranks(
-            world_rank=ranks.world_rank,
+            world_rank=local_world_rank,
             tp_size=parallel.tp_size,
             ep_join_rank_offset=parallel.ep_join_rank_offset,
             attn_cp_size=parallel.attn_cp_size,
@@ -1697,6 +1754,8 @@ def _configure_context(
             moe_dp_size=parallel.moe_dp_size,
             moe_ep_size=parallel.moe_ep_size,
         )
+        if stage is not None:
+            placement["pp_rank"] = stage
         # MoE-DP aliases the attention-CP group when CP is wider.
         if parallel.moe_dp_size < parallel.attn_cp_size:
             placement["moe_dp_rank"] = placement["attn_cp_rank"]
