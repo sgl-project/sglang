@@ -5,7 +5,7 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
-from sglang.srt.utils.device import is_hip
+from sglang.srt.utils.device import is_cuda, is_hip
 
 
 @triton.jit
@@ -17,11 +17,16 @@ def _softcap_row_argmax_kernel(
     col_offset,
     softcapping_value,
     HAS_SOFTCAP: tl.constexpr,
+    REDUCE_ONCE: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
-    best_val = -float("inf")
-    best_idx = 0
+    if REDUCE_ONCE:
+        best_val = tl.full((BLOCK_SIZE,), -float("inf"), tl.float32)
+        best_idx = tl.full((BLOCK_SIZE,), 0, tl.int32)
+    else:
+        best_val = -float("inf")
+        best_idx = 0
     for start in range(0, valid_width, BLOCK_SIZE):
         cols = start + tl.arange(0, BLOCK_SIZE)
         mask = cols < valid_width
@@ -32,12 +37,22 @@ def _softcap_row_argmax_kernel(
             x = libdevice.tanh(x)
             x = x * softcapping_value
         x = tl.where(mask, x, -float("inf"))
-        block_val, block_idx = tl.max(
-            x, axis=0, return_indices=True, return_indices_tie_break_left=True
-        )
-        take = block_val > best_val
-        best_idx = tl.where(take, start + block_idx, best_idx)
-        best_val = tl.where(take, block_val, best_val)
+        if REDUCE_ONCE:
+            # Keep each lane's earliest maximum across tiles.
+            take = x > best_val
+            best_idx = tl.where(take, cols, best_idx)
+            best_val = tl.where(take, x, best_val)
+        else:
+            block_val, block_idx = tl.max(
+                x, axis=0, return_indices=True, return_indices_tie_break_left=True
+            )
+            take = block_val > best_val
+            best_idx = tl.where(take, start + block_idx, best_idx)
+            best_val = tl.where(take, block_val, best_val)
+    if REDUCE_ONCE:
+        top = tl.max(best_val, axis=0)
+        best_idx = tl.min(tl.where(best_val == top, best_idx, 0x7FFFFFFF), axis=0)
+        best_val = top
     tl.store(out_ptr + row * 2, best_val)
     tl.store(out_ptr + row * 2 + 1, (best_idx + col_offset).to(tl.float32))
 
@@ -138,6 +153,7 @@ def softcap_row_argmax(logits, final_logit_softcapping, valid_width, col_offset)
     num_rows = logits.shape[0]
     if not (is_hip() and final_logit_softcapping and logits.dtype == torch.float32):
         out = torch.empty(num_rows, 2, dtype=torch.float32, device=logits.device)
+        reduce_once = is_cuda() and valid_width >= 32768 and num_rows <= 128
         _softcap_row_argmax_kernel[(num_rows,)](
             logits,
             out,
@@ -146,8 +162,9 @@ def softcap_row_argmax(logits, final_logit_softcapping, valid_width, col_offset)
             col_offset,
             final_logit_softcapping or 1.0,
             HAS_SOFTCAP=bool(final_logit_softcapping),
+            REDUCE_ONCE=reduce_once,
             BLOCK_SIZE=4096,
-            num_warps=8,
+            num_warps=16 if reduce_once else 8,
         )
         return out
     # ROCm, softcapped fp32 logits: a verify has only bs x block rows; spreading each over
