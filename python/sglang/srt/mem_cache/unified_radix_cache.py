@@ -1506,7 +1506,7 @@ class UnifiedRadixCache(BasePrefixCache):
         takes another entry."""
         pending: list[NodeId] = []
         pending_tokens = 0
-        declined_at_full_tokens: Optional[int] = None
+        declined_at_tokens: Optional[int] = None
         # Nodes whose device slots the queued copies read.
         copied: set[NodeId] = set()
 
@@ -1535,10 +1535,10 @@ class UnifiedRadixCache(BasePrefixCache):
                 if node_id is None:
                     if not made_progress:
                         if not self._restart_walk_after_a_decline(
-                            ct, walk_quota, tracker, declined_at_full_tokens, pending
+                            ct, walk_quota, tracker, declined_at_tokens, pending
                         ):
                             break
-                        declined_at_full_tokens = None
+                        declined_at_tokens = None
                         continue
                 elif (
                     pending
@@ -1588,11 +1588,8 @@ class UnifiedRadixCache(BasePrefixCache):
                                 node_id,
                             )
                         else:
-                            if (
-                                declined_at_full_tokens is None
-                                and ct in self.window_slots()
-                            ):
-                                declined_at_full_tokens = tracker[BASE_COMPONENT_TYPE]
+                            if declined_at_tokens is None and ct in self.window_slots():
+                                declined_at_tokens = tracker[ct]
                             logger.warning(
                                 "write_back: backup failed under host memory "
                                 "pressure but subtree drop declined (node "
@@ -1615,16 +1612,16 @@ class UnifiedRadixCache(BasePrefixCache):
         ct: ComponentType,
         walk_quota: int,
         tracker: dict[ComponentType, int],
-        declined_at_full_tokens: Optional[int],
+        declined_at_tokens: Optional[int],
         pending: list[NodeId],
     ) -> bool:
         """Restart a walk that ran out short of its quota after declining a leaf,
-        once a later leaf eviction freed Full KV, which may have made host space
-        reclaimable; returns whether it restarted."""
+        once it freed another victim, whose host copy may now be reclaimable;
+        returns whether it restarted."""
         if (
-            declined_at_full_tokens is None
+            declined_at_tokens is None
             or tracker[ct] >= walk_quota
-            or tracker[BASE_COMPONENT_TYPE] == declined_at_full_tokens
+            or tracker[ct] == declined_at_tokens
         ):
             return False
         # Only window walks decline, and they demote each victim before the next.
