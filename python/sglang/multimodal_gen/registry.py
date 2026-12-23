@@ -47,6 +47,9 @@ from sglang.multimodal_gen.configs.pipeline_configs.hunyuan import (
 from sglang.multimodal_gen.configs.pipeline_configs.lingbot_vla_v2 import (
     is_lingbot_vla2_package,
 )
+from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import (
+    minimax_h3_local_repo_id,
+)
 from sglang.multimodal_gen.configs.pipeline_configs.praxis import (
     PRAXIS_HF_PATHS,
     is_praxis_package,
@@ -567,6 +570,12 @@ def _get_config_info(
     if hunyuanvideo15_repo in _MODEL_HF_PATH_TO_NAME:
         return _CONFIG_REGISTRY.get(_MODEL_HF_PATH_TO_NAME[hunyuanvideo15_repo])
 
+    # Local MiniMax-H3 and FastH3 copies identify their release in model_index.json
+    # or fastvideo_inference.json even when stored under custom directory names.
+    minimax_h3_repo = minimax_h3_local_repo_id(model_path)
+    if minimax_h3_repo in _MODEL_HF_PATH_TO_NAME:
+        return _CONFIG_REGISTRY.get(_MODEL_HF_PATH_TO_NAME[minimax_h3_repo])
+
     # A step-distilled transformer override takes the schnell recipe even when the base
     # checkpoint resolves to another registered FLUX.1 model; the base pipeline class
     # still has to be FLUX.1's.
@@ -889,6 +898,13 @@ def get_non_diffusers_pipeline_name(model_path: str) -> Optional[str]:
         return "Flux3ImagePipeline"
     if is_lingbot_vla2_package(model_path):
         return "LingBotVLA2Pipeline"
+    minimax_h3_repo = minimax_h3_local_repo_id(model_path)
+    if minimax_h3_repo is not None:
+        pipeline_name = KNOWN_NON_DIFFUSERS_DIFFUSION_MODEL_PATTERNS.get(
+            minimax_h3_repo.lower()
+        )
+        if pipeline_name is not None:
+            return pipeline_name
 
     normalized_model_path = _normalize_hf_cache_path(model_path)
     model_short_name = get_model_short_name(normalized_model_path)
