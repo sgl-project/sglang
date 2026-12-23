@@ -47,6 +47,9 @@ def per_token_quant_fp8(
     output_q: torch.Tensor,
     output_s: torch.Tensor,
 ) -> None:
-    """Dynamically quantize each row to FP8 E4M3."""
+    """Dynamically quantize each row to FP8 E4M3.
+
+    All-zero rows produce zero FP8 values and a zero scale at any batch size.
+    """
     module = _jit_per_token_quant_fp8_module(input.dtype)
     module.per_token_quant_fp8(input, output_q, output_s.view(output_s.shape[0], 1))
