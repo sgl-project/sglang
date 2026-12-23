@@ -1289,6 +1289,35 @@ class _StageArgsTestCase(unittest.TestCase):
         set_global_server_args(self._prev_args)
 
 
+class TestMagi2PreviewSize(_StageArgsTestCase):
+    def test_preview_grid_tracks_output_size(self):
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2.preparation import (
+            Magi2InputStage,
+        )
+
+        for width, height in ((448, 256), (896, 512)):
+            for enabled in (False, True):
+                with self.subTest(width=width, enable_refiner=enabled):
+                    self.config.enable_refiner = enabled
+                    params = Magi2SamplingParams(prompt="x", width=width, height=height)
+                    params._validate_with_pipeline_config(self.config)
+                    batch = Req(sampling_params=params)
+                    Magi2InputStage().forward(batch, self.server_args)
+                    self.assertFalse(batch.extra["magi2_enable_refiner"])
+                    self.assertEqual(
+                        batch.extra["magi2_preview_grid"],
+                        (32, height // 16, width // 16),
+                    )
+
+    def test_small_warmup_uses_small_preview(self):
+        params = Magi2SamplingParams(prompt="x")
+        params.prepare_synthetic_warmup_request_for_queue(
+            SimpleNamespace(width=448, height=256),
+            SimpleNamespace(warmup_resolutions=["448x256"]),
+        )
+        self.assertEqual((params.preview_width, params.preview_height), (448, 256))
+
+
 class TestPipelineComponentDeclarations(_StageArgsTestCase):
     def _stages(self):
         pipeline = object.__new__(Magi2Pipeline)

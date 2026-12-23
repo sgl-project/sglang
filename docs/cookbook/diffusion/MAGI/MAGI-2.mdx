@@ -118,7 +118,7 @@ subdirectory.
   <tbody>
     <tr style={{borderBottom: "1px solid rgba(255,255,255,0.08)"}}>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>Preview only</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>896x512</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>448x256 or 896x512</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>12.5 fps</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Preview DiT</td>
     </tr>
@@ -137,7 +137,7 @@ default two-stage tier delivers 249 frames: the preview pass generates at
 stride, which doubles the delivered frame rate.
 
 The output canvas is 1088 tall rather than 1080 because the VAE stride forces
-every spatial dimension to a multiple of 16. Only the two resolutions above are
+every spatial dimension to a multiple of 16. Only the three resolutions above are
 accepted; any other `width`/`height` pair is rejected before denoising.
 
 ## 3. Parallelism
@@ -337,6 +337,9 @@ sglang generate \
   --seed 1101 --save-output
 ```
 
+For a smaller preview, add `--width 448 --height 256`. This generates at
+448x256 directly and skips the refiner.
+
 Set `ep_size` to 8 in the JSON file to use a single expert group. Leave
 `--enable-torch-compile` off. Ascend preview uses fused inference attention
 with log-sum-exp correction for sinks. The optional refiner packs each video
@@ -507,7 +510,7 @@ increase reuse and change quality. Actual hit rates depend on the input.
 
 ## 7. Configuration notes
 
-- Only 1920x1088 and 896x512 are accepted. The tier is selected by the
+- Supported sizes are 1920x1088, 896x512 and 448x256. The tier is selected by the
   requested geometry, not by a separate flag.
 - The clip length is fixed at 10 seconds. `num_frames` and `fps` must agree with
   that duration to within one frame, which is why the default is 249 frames at

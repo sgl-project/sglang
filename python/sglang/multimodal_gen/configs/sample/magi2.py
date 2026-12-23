@@ -7,7 +7,8 @@ from sglang.multimodal_gen.configs.sample.sampling_params import (
 )
 
 # 1088 rather than 1080: the VAE stride forces multiples of 16.
-MAGI2_RESOLUTIONS = [(1920, 1088), (896, 512)]
+MAGI2_SMALL_PREVIEW = (448, 256)
+MAGI2_RESOLUTIONS = [(1920, 1088), (896, 512), MAGI2_SMALL_PREVIEW]
 
 MAGI2_CLIP_SECONDS = 10.0
 
@@ -54,7 +55,7 @@ class Magi2SamplingParams(SamplingParams):
 
     _default_width: ClassVar[int | None] = 1920
     _default_height: ClassVar[int | None] = 1088
-    # Fixed-length clips at two fixed sizes: a halved probe fails _validate.
+    # Keep the fixed clip length and requested preview grid during warmup.
     supports_warmup_lightening: ClassVar[bool] = False
 
     negative_prompt: str = MAGI2_NEGATIVE_PROMPT
@@ -82,6 +83,10 @@ class Magi2SamplingParams(SamplingParams):
         self.adjust_frames = False  # clip length is fixed by the model
         if self.supported_resolutions is None:
             self.supported_resolutions = list(MAGI2_RESOLUTIONS)
+        # Both latent packing and reference-image encoding use the preview
+        # dimensions. A mismatched output size also triggers the refiner.
+        if (self.width, self.height) == MAGI2_SMALL_PREVIEW:
+            self.preview_width, self.preview_height = MAGI2_SMALL_PREVIEW
         super().__post_init__()
 
     def _adjust(self, server_args: Any) -> None:
@@ -140,6 +145,9 @@ class Magi2SamplingParams(SamplingParams):
         self, req: Any, server_args: Any
     ) -> None:
         if server_args.warmup_resolutions is not None:
+            # Synthetic requests copy the defaults and bypass __post_init__.
+            if (req.width, req.height) == MAGI2_SMALL_PREVIEW:
+                self.preview_width, self.preview_height = MAGI2_SMALL_PREVIEW
             return
         req.width, req.height = self._default_width, self._default_height
         if server_args.warmup_num_frames is not None:
