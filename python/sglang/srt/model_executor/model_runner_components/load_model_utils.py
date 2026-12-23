@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import platform
 import socket
 import threading
 from contextlib import AbstractContextManager, nullcontext
@@ -44,7 +45,7 @@ from sglang.srt.runtime_context import (
     get_spec,
     requested_model_path,
 )
-from sglang.srt.utils.device import is_npu
+from sglang.srt.utils.device import get_available_gpu_memory, is_cuda, is_npu
 from sglang.srt.utils.network import NetworkAddress
 from sglang.srt.weight_cache.coordinator import RankMessage, sync_ranks, sync_result
 from sglang.srt.weight_cache.utils import load_format_identity, resolve_load_group
@@ -113,6 +114,34 @@ def maybe_precompile_model_kernels_after_loading(model, device: str) -> None:
     if device == "cuda":
         current_platform.synchronize()
         current_platform.empty_cache()
+
+
+class WeightLoadMemory(msgspec.Struct, frozen=True, kw_only=True):
+    available_gib: float
+    allocated_bytes: int | None = None
+
+    @classmethod
+    def capture(cls, device: str, gpu_id: int) -> WeightLoadMemory:
+        available_gib = get_available_gpu_memory(device, gpu_id)
+        # On integrated CUDA GPUs under WSL2, the available-memory heuristic
+        # tracks guest RAM. Its delta can miss the entire device allocation.
+        # Only change the weight metric, leaving the pool budget untouched.
+        if (
+            device == "cuda"
+            and is_cuda()
+            and "wsl" in platform.release().lower()
+            and torch.cuda.get_device_properties(gpu_id).is_integrated
+        ):
+            return cls(
+                available_gib=available_gib,
+                allocated_bytes=torch.cuda.memory_allocated(gpu_id),
+            )
+        return cls(available_gib=available_gib)
+
+    def usage_since(self, before: WeightLoadMemory) -> float:
+        if self.allocated_bytes is not None and before.allocated_bytes is not None:
+            return (self.allocated_bytes - before.allocated_bytes) / (1 << 30)
+        return before.available_gib - self.available_gib
 
 
 class LoadedModel(msgspec.Struct, frozen=True, kw_only=True):
