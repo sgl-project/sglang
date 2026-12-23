@@ -117,6 +117,10 @@ _EXPORTS: dict[str, str] = {
     "apply_rms_weight_bf16": "norm.rmsnorm_cast_before_weight_bitexact",
     "can_use_rmsnorm_mean_square": "norm.rmsnorm_cast_before_weight_bitexact",
     "lingbot_vla_rmsnorm": "norm.lingbot_vla_rmsnorm_triton",
+    "can_use_pi05_adarms_norm": "norm.pi05_adarms_norm_triton",
+    "can_use_pi05_gated_residual_adarms_norm": "norm.pi05_adarms_norm_triton",
+    "fused_adarms_norm_modulate": "norm.pi05_adarms_norm_triton",
+    "fused_gated_residual_adarms_norm": "norm.pi05_adarms_norm_triton",
     "rmsnorm_mean_square_bitexact": "norm.rmsnorm_cast_before_weight_bitexact",
     "can_use_head_rmsnorm_fp32": "norm.head_rmsnorm_fp32_bitexact",
     "head_rmsnorm_fp32_bitexact": "norm.head_rmsnorm_fp32_bitexact",
@@ -375,6 +379,18 @@ for _symbol in (
     "vidu_qkv_qk_rmsnorm_rope",
 ):
     _register(_symbol, KernelBackend.TRITON)
+_register(
+    "fused_adarms_norm_modulate",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY,
+    op="pi05_adarms_norm_modulate",
+)
+_register(
+    "fused_gated_residual_adarms_norm",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY,
+    op="pi05_gated_residual_adarms_norm",
+)
 _register(
     "lingbot_vla_routed_experts",
     KernelBackend.TRITON,
