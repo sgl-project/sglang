@@ -289,18 +289,16 @@ class TestSwigluOAIMxfp8Quant(CustomTestCase):
         self.assertEqual(kwargs["glu_bias"], 1.0)
         self.assertEqual(kwargs["dst_type"], torch.float8_e4m3fn)
 
-    def test_converts_cumulative_group_list_to_counts(self):
-        kernel = MagicMock(return_value=(torch.zeros(3, 64), torch.zeros(3, 1, 2)))
+    def test_rejects_non_count_group_lists(self):
+        kernel = MagicMock()
         activation = self._activation(kernel)
-        activation._apply_activation(torch.zeros(3, 128), torch.tensor([1, 3]), 0)
-        self.assertTrue(
-            torch.equal(kernel.call_args.kwargs["group_index"], torch.tensor([1, 2]))
-        )
-
-    def test_rejects_invalid_group_list_type(self):
-        activation = self._activation(MagicMock())
-        with self.assertRaises(ValueError):
-            activation._apply_activation(torch.zeros(2, 128), torch.tensor([2]), 2)
+        for group_list_type in (0, 2):
+            with self.subTest(group_list_type=group_list_type):
+                with self.assertRaisesRegex(ValueError, "per-expert token counts"):
+                    activation._apply_activation(
+                        torch.zeros(3, 128), torch.tensor([1, 3]), group_list_type
+                    )
+        kernel.assert_not_called()
 
 
 class TestAllGatherWrapper(CustomTestCase):
