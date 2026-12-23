@@ -123,7 +123,7 @@ jobs:
         run: |
           scope="$(printf '%s:%s' "${WORKFLOW_NAME}" "${TEST_CONFIG_NAME}" | md5sum | cut -c1-8)"
           echo "KUBE_JOB_NAME=ascend-${{ github.run_id }}-${scope}" >> "$GITHUB_ENV"
-          echo "SGLANG_SOURCE_DIR_REL=tests/sglang-${{ github.run_id }}-${scope}" >> "$GITHUB_ENV"
+          echo "SGLANG_SOURCE_DIR_NAME=sglang-${{ github.run_id }}-${scope}" >> "$GITHUB_ENV"
 
       - name: Install dependencies
         run: |
@@ -239,12 +239,12 @@ jobs:
           # The run_id + scope suffix isolates concurrent jobs sharing the same PVC.
           # Refuse to touch the PVC unless the scope matches, so an empty variable can
           # never expand target_path to the /root/.cache root.
-          if ! printf '%s\n' "${SGLANG_SOURCE_DIR_REL:-}" | grep -Eq '^tests/sglang-[0-9]+-[0-9a-f]{8}$'; then
-            echo "::error::Unexpected SGLANG_SOURCE_DIR_REL='${SGLANG_SOURCE_DIR_REL:-}'; refusing to modify the shared PVC"
+          if ! printf '%s\n' "${SGLANG_SOURCE_DIR_NAME:-}" | grep -Eq '^sglang-[0-9]+-[0-9a-f]{8}$'; then
+            echo "::error::Unexpected SGLANG_SOURCE_DIR_NAME='${SGLANG_SOURCE_DIR_NAME:-}'; refusing to modify the shared PVC"
             exit 1
           fi
           current_path=$(pwd)
-          target_path="/root/.cache/${SGLANG_SOURCE_DIR_REL}"
+          target_path="/root/.cache/tests/${SGLANG_SOURCE_DIR_NAME}"
           rm -rf "${target_path}"
           mkdir -p "${target_path}"
           cp -r "${current_path}"/* "${target_path}"/
@@ -292,8 +292,8 @@ jobs:
         run: |
           # sglang_source_relative_path is shared-disk path
           # The run_id + scope suffix keeps concurrent jobs off each other's checkout.
-          sglang_source_relative_path="${SGLANG_SOURCE_DIR_REL}"
-          sglang_source_path=/root/.cache/${sglang_source_relative_path}
+          sglang_source_relative_path="tests/${SGLANG_SOURCE_DIR_NAME}"
+          sglang_source_path="/root/.cache/tests/${SGLANG_SOURCE_DIR_NAME}"
           echo "Source code path: ${sglang_source_path}"
 
           test_case="${{ inputs.test_case }}"
@@ -469,8 +469,8 @@ jobs:
           # Guard destructive cleanup: this step runs even when the scope step failed,
           # and empty vars would turn rm -rf into /root/.cache (the shared-disk root)
           # and the pod prefix into a match for everything.
-          if [ -z "${KUBE_JOB_NAME:-}" ] || ! printf '%s\n' "${SGLANG_SOURCE_DIR_REL:-}" | grep -Eq '^tests/sglang-[0-9]+-[0-9a-f]{8}$'; then
-            echo "::warning::Resource scope unavailable (SGLANG_SOURCE_DIR_REL='${SGLANG_SOURCE_DIR_REL:-}', KUBE_JOB_NAME='${KUBE_JOB_NAME:-}'); skipping pod and shared-PVC cleanup"
+          if [ -z "${KUBE_JOB_NAME:-}" ] || ! printf '%s\n' "${SGLANG_SOURCE_DIR_NAME:-}" | grep -Eq '^sglang-[0-9]+-[0-9a-f]{8}$'; then
+            echo "::warning::Resource scope unavailable (SGLANG_SOURCE_DIR_NAME='${SGLANG_SOURCE_DIR_NAME:-}', KUBE_JOB_NAME='${KUBE_JOB_NAME:-}'); skipping pod and shared-PVC cleanup"
             exit 0
           fi
           cd ${ASCEND_E2E_TEST_CONFIG_PATH}
@@ -490,4 +490,4 @@ jobs:
             fi
           done
           # Cleanup the run-scoped source code directory on the shared PVC.
-          rm -rf "/root/.cache/${SGLANG_SOURCE_DIR_REL}" || true
+          rm -rf "/root/.cache/tests/${SGLANG_SOURCE_DIR_NAME}" || true
