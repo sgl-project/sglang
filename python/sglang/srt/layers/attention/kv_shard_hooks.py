@@ -21,31 +21,41 @@ backend from implementing a subtly different version of the contract.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Optional, Protocol, runtime_checkable
 
 import torch
 
 from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
-from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
 
-def get_kv_shard_pool(token_to_kv_pool) -> Optional[PageInterleaveKVPoolMixin]:
-    """Return the page-interleaved pool, if logical-page sharding is active."""
+@runtime_checkable
+class KVShardPool(Protocol):
+    """What an attention backend asks of a KV pool whose ranks each hold a
+    part of the KV: a gather plan around each extend, and where a logical
+    slot sits among the rows the extend attends over."""
+
+    def begin_shard_extend(
+        self, req_to_token, req_pool_indices, prefix_lens, seq_lens
+    ) -> None: ...
+
+    def end_shard_extend(self) -> None: ...
+
+    def translate_loc_to_scratch(self, loc: torch.Tensor) -> torch.Tensor: ...
+
+
+def get_kv_shard_pool(token_to_kv_pool) -> Optional[KVShardPool]:
+    """Return the KV-sharded pool, if logical-page sharding is active."""
     if isinstance(token_to_kv_pool, HybridLinearKVPool):
         # Hybrid pools stripe their inner full-attention pool.
         token_to_kv_pool = token_to_kv_pool.full_kv_pool
-    return (
-        token_to_kv_pool
-        if isinstance(token_to_kv_pool, PageInterleaveKVPoolMixin)
-        else None
-    )
+    return token_to_kv_pool if isinstance(token_to_kv_pool, KVShardPool) else None
 
 
 def prepare_kv_shard_forward(
-    pool: PageInterleaveKVPoolMixin,
+    pool: KVShardPool,
     req_to_token: torch.Tensor,
     forward_batch: ForwardBatch,
 ) -> bool:
