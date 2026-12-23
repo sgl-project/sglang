@@ -437,15 +437,16 @@ class TestModelOptNvFp4Sm90Humming(CustomTestCase):
             except NotImplementedError:
                 return NotImplementedError
 
-        def bare(cls):
-            return cls.__new__(cls)
-
-        modelopt = {
-            (False, "linear"): bare(modelopt_quant.ModelOptFp4LinearMethod),
-            (True, "linear"): bare(modelopt_quant.ModelOptNvFp4A16LinearMethod),
-            (False, "moe"): bare(modelopt_quant.ModelOptNvFp4FusedMoEMethod),
-            (True, "moe"): bare(modelopt_quant.ModelOptNvFp4FusedMoEMethod),
-        }
+        fp4_linear = modelopt_quant.ModelOptFp4LinearMethod
+        fp4_a16_linear = modelopt_quant.ModelOptNvFp4A16LinearMethod
+        fp4_moe = modelopt_quant.ModelOptNvFp4FusedMoEMethod
+        with _gpu():
+            modelopt = {
+                (False, "linear"): fp4_linear(_fp4_config(False)),
+                (True, "linear"): fp4_a16_linear(_fp4_config(True)),
+                (False, "moe"): fp4_moe(_fp4_config(False)),
+                (True, "moe"): fp4_moe(_fp4_config(True)),
+            }
         for is_w4a16 in (False, True):
             with _gpu():
                 config = _fp4_config(is_w4a16)
@@ -464,11 +465,14 @@ class TestModelOptNvFp4Sm90Humming(CustomTestCase):
         # Main compares the W4A16_NVFP4 linear method raw, so that case is real.
         self.assertIsNone(answer(modelopt[True, "linear"]))
         # Humming layers from any other config keep main's raw compare.
+        with mock.patch("sglang.srt.layers.quantization.humming._lazy_import_humming"):
+            other_config = HummingLayerQuantizationConfig(
+                weight_schema=mock.MagicMock(),
+                input_schema=mock.MagicMock(),
+            )
         for cls in (HummingLinearMethod, HummingMoEMethod):
             other = mock.MagicMock(spec=cls)
-            other.quant_config = HummingLayerQuantizationConfig.__new__(
-                HummingLayerQuantizationConfig
-            )
+            other.quant_config = other_config
             self.assertIsNone(select_comparable_weight(other))
 
 
