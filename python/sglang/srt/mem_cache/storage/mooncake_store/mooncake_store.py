@@ -1393,7 +1393,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 pool_suffix = getattr(self, "pool_suffixes", {}).get(
                     transfer.name, self.mla_suffix
                 )
-            suffix = f"_{pool_suffix}_{object_name}"
+            suffix = f"_{pool_suffix}_{object_name}{host_pool.storage_key_suffix}"
             return [f"{page_key}{suffix}" for page_key in page_keys], 1
 
         # Suffix order must match get_page_buffer_meta() for one page, because

@@ -824,6 +824,55 @@ class TestHybridDevicePoolAssembler(CustomTestCase):
         with self.assertRaisesRegex(RuntimeError, "Missing post-capture buffer span"):
             self._register_mooncake_buffers(group)
 
+    def test_dsa_indexer_keys_distinguish_compact_layouts(self):
+        from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
+            _build_dsa_device_pool_group,
+        )
+        from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import (
+            MooncakeStore,
+        )
+        from sglang.srt.mem_cache.storage.umbp.umbp_store import UMBPStore
+
+        mooncake = MooncakeStore.__new__(MooncakeStore)
+        mooncake.unified_suffixes = None
+        mooncake.mla_suffix = "cp0_pp0"
+        umbp = UMBPStore.__new__(UMBPStore)
+        umbp.config_prefix = None
+        umbp.kv_rank_suffix = "cp0_pp0"
+
+        for active, suffix in (
+            ({0, 1, 2, 3}, ""),
+            ({0, 2}, "_compact_4_5"),
+            ({0, 3}, "_compact_4_9"),
+        ):
+            pool = SimpleNamespace(
+                page_size=2,
+                layer_num=4,
+                kv_buffer=[torch.zeros(8, 3) for _ in range(4)],
+                index_k_with_scale_buffer=[
+                    torch.zeros(4 if layer in active else 0, 5) for layer in range(4)
+                ],
+            )
+            group = _build_dsa_device_pool_group(pool, 2)
+            source = PoolTransfer(
+                name=PoolName.KV, keys=["page"], device_indices=torch.arange(2)
+            )
+            transfers = {t.name: t for t in group.resolve_transfers([source])}
+            for store, kv_name in ((mooncake, "k"), (umbp, "kv")):
+                store.registered_pools = group.entry_map
+                for name, expected in (
+                    (PoolName.KV, f"page_cp0_pp0_{kv_name}"),
+                    (PoolName.INDEXER, f"page_cp0_pp0_indexer{suffix}"),
+                ):
+                    transfer = transfers[name]
+                    # Lookup uses the logical KV keys, load and offload use the
+                    # resolved transfer's keys. Both must name the same object.
+                    for keys in (source.keys, transfer.keys):
+                        self.assertEqual(
+                            store._get_hybrid_page_component_keys(keys, transfer),
+                            ([expected], 1),
+                        )
+
     def test_dsa_compact_indexer_skips_zero_row_placeholders(self):
         from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
 

@@ -42,12 +42,14 @@ class DevicePoolEntry:
         dcp_sharded: bool = False,
         index_mapper: Callable[[torch.Tensor], torch.Tensor] | None = None,
         draft_buffer_owners: Sequence[Any] = (),
+        storage_key_suffix: str = "",
     ):
         from sglang.srt.mem_cache.page_interleave_pool import (
             PageInterleaveKVPoolMixin,
         )
 
         self.name = name
+        self.storage_key_suffix = storage_key_suffix
         self.indices_from_pool = indices_from_pool
         self.device_pool = device_pool
         # A page-interleaved pool holds only the pages its shard rank owns.
@@ -550,6 +552,12 @@ def _build_dsa_device_pool_group(
         for layer in range(num_layers)
         if kvcache.index_k_with_scale_buffer[layer].shape[0]
     ]
+    # Omitting layers changes packed byte offsets. Keep dense keys stable and
+    # distinguish compact layouts even when they store the same number of layers.
+    indexer_suffix = ""
+    if len(indexer_layers) != num_layers:
+        layer_mask = sum(1 << layer for layer in indexer_layers)
+        indexer_suffix = f"_compact_{num_layers}_{layer_mask:x}"
     target_indexer_mapping = {
         layer: index for index, layer in enumerate(indexer_layers)
     }
@@ -597,6 +605,7 @@ def _build_dsa_device_pool_group(
                 for _ in pool.index_k_with_scale_buffer
             ],
             layer_mapping=indexer_mapping,
+            storage_key_suffix=indexer_suffix,
             page_size=page_size,
             rows_are_pages=True,
         ),

@@ -1,6 +1,5 @@
-"""CPU contracts for fixed FABRIC KV pools; these do not prove CUDA/RDMA."""
+"""CPU tests for FABRIC KV backing with mocked CUDA calls."""
 
-import json
 import unittest
 from contextlib import nullcontext
 from types import SimpleNamespace as NS
@@ -15,7 +14,8 @@ from sglang.srt.mem_cache.memory_pool import (
     MHATokenToKVPool,
     MLATokenToKVPool,
 )
-from sglang.srt.mem_cache.storage.supernode import fixed_fabric_pool as ffp
+from sglang.srt.mem_cache.storage.supernode import fabric_kv_backing as fabric
+from sglang.srt.mem_cache.unified_cache.linker_config import requires_fabric_backing
 from sglang.srt.runtime_context import get_context, get_memory
 from sglang.srt.utils import cuda_vmm_utils
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
@@ -36,13 +36,13 @@ DSA_POOL = {
     "enable_memory_saver": False,
     "kv_cache_dim": 576,
     "index_buf_size": 64,
-    "fixed_fabric_pool": True,
+    "use_fabric_backing": True,
 }
 
-FABRIC_SUPERNODE_CFG = json.dumps({"peers": {"w0": ["ep0"]}, "transport": "fabric"})
+FABRIC_SUPERNODE_CFG = {"peers": {"w0": ["ep0"]}, "transport": "nvlink_fabric"}
 
 
-class FixedBufferOwnerTests(CustomTestCase):
+class FabricBufferOwnerTests(CustomTestCase):
     def test_buffers_are_256_byte_aligned_views_of_one_allocation(self):
         # A CPU root stands in for the FABRIC mapping; 0xA5 marks bytes never zeroed.
         roots = []
@@ -53,11 +53,11 @@ class FixedBufferOwnerTests(CustomTestCase):
 
         with (
             patch.object(
-                ffp, "_FabricAllocation", lambda nbytes, device_id: NS(nbytes=nbytes)
+                fabric, "_FabricAllocation", lambda nbytes, device_id: NS(nbytes=nbytes)
             ),
-            patch.object(ffp.torch, "as_tensor", new=as_tensor),
+            patch.object(fabric.torch, "as_tensor", new=as_tensor),
         ):
-            owner = ffp.FixedFabricBufferOwner(
+            owner = fabric.FabricBufferOwner(
                 device="cuda:0", dtype=torch.float32, shapes=[(3,), (257,), (2,)]
             )
         (root,) = roots
@@ -82,11 +82,11 @@ class FixedBufferOwnerTests(CustomTestCase):
         shapes = [(0, 8448), (2, 8448), (0, 8448), (3,), (0, 8448)]
         with (
             patch.object(
-                ffp, "_FabricAllocation", lambda nbytes, device_id: NS(nbytes=nbytes)
+                fabric, "_FabricAllocation", lambda nbytes, device_id: NS(nbytes=nbytes)
             ),
-            patch.object(ffp.torch, "as_tensor", new=as_tensor),
+            patch.object(fabric.torch, "as_tensor", new=as_tensor),
         ):
-            owner = ffp.FixedFabricBufferOwner(
+            owner = fabric.FabricBufferOwner(
                 device="cuda:0", dtype=torch.uint8, shapes=shapes
             )
         nbytes = 2 * 8448
@@ -103,57 +103,36 @@ class FixedBufferOwnerTests(CustomTestCase):
 
 
 class FabricConfigDetectionTests(CustomTestCase):
-    def test_needs_fixed_fabric_pool_detects_fabric_sharing_configs(self):
+    def test_linker_allocation_requirements(self):
+        fallback = {
+            "backend": "dynamic",
+            "config": {"linker_extra_config": {"transport": "fabric"}},
+        }
+        disabled = {"enabled": False, "transport": "fabric"}
         cases = [
-            (
-                False,
-                "supernode",
-                {"peers": {"w0": ["ep0"]}, "transport": "fabric"},
-                False,
-            ),
+            (False, "supernode", FABRIC_SUPERNODE_CFG, False),
             (True, "mooncake", {"transport": "fabric"}, False),
             (True, "supernode", {"peers": {"w0": ["ep0"]}}, False),
-            (True, "supernode", {"peers": {"w0": ["ep0"]}, "transport": "ipc"}, False),
+            (True, "supernode", FABRIC_SUPERNODE_CFG, True),
+            (True, "supernode", {"peer": disabled}, False),
+            (True, "supernode", {"transport": "fabric", "peer": {}}, True),
             (
                 True,
                 "supernode",
-                {"peers": {"w0": ["ep0"]}, "transport": "fabric"},
-                True,
-            ),
-            (
-                True,
-                "supernode",
-                {"peer": {"transport": "nvlink_fabric"}},
-                True,
-            ),
-            (
-                True,
-                "supernode",
-                {"peer": {"transport": {"backend": "fabric"}}},
-                True,
-            ),
-            (
-                True,
-                "supernode",
-                {"peer": {"enabled": False, "transport": "fabric"}},
+                {"transport": "fabric", "peer": {"transport": "ipc"}},
                 False,
             ),
+            (True, "supernode", {"peer": disabled, "fallback_linker": fallback}, True),
             (
                 True,
                 "supernode",
-                {
-                    "peer": {"enabled": False},
-                    "fallback_linker": {
-                        "backend": "dynamic",
-                        "config": {"linker_extra_config": {"transport": "fabric"}},
-                    },
-                },
+                {"fallback_linkers": [{"backend": "mooncake"}, fallback]},
                 True,
             ),
             (
                 True,
                 "dynamic",
-                {"linker_extra_config": {"transport": "nvlink_fabric"}},
+                {"linker_extra_config": {"use_fabric_backing": True}},
                 True,
             ),
             (
@@ -165,7 +144,13 @@ class FabricConfigDetectionTests(CustomTestCase):
             (
                 True,
                 "dynamic",
-                {"linker_extra_config": {"fixed_fabric_pool": "false"}},
+                {"linker_extra_config": {"use_fabric_backing": "false"}},
+                False,
+            ),
+            (
+                True,
+                "dynamic",
+                {"linker_extra_config": {"prefetch_fanout": True}},
                 False,
             ),
             (
@@ -174,16 +159,10 @@ class FabricConfigDetectionTests(CustomTestCase):
                 {
                     "peer": {
                         "backend": "dynamic",
-                        "config": {"fixed_fabric_pool": True},
+                        "config": {"use_fabric_backing": True},
                     }
                 },
                 True,
-            ),
-            (
-                True,
-                "dynamic",
-                {"linker_extra_config": {"prefetch_fanout": True}},
-                False,
             ),
         ]
         for enabled, backend, cfg, expected in cases:
@@ -192,10 +171,10 @@ class FabricConfigDetectionTests(CustomTestCase):
                 get_context().override_server_args(
                     enable_unified_cache_external_linker=enabled,
                     unified_cache_external_linker_backend=backend,
-                    unified_cache_external_linker_config=json.dumps(cfg),
+                    unified_cache_external_linker_config=cfg,
                 ),
             ):
-                self.assertIs(ffp.needs_fixed_fabric_pool(get_memory()), expected)
+                self.assertIs(requires_fabric_backing(get_memory()), expected)
 
 
 class FabricAllocationTests(CustomTestCase):
@@ -239,7 +218,7 @@ class FabricAllocationTests(CustomTestCase):
             self.addCleanup(patcher.stop)
 
     def test_fabric_and_rdma_without_fallback(self):
-        allocation = ffp._FabricAllocation(3 << 20, 2)
+        allocation = fabric._FabricAllocation(3 << 20, 2)
         self.assertEqual(
             self.calls,
             [
@@ -256,12 +235,12 @@ class FabricAllocationTests(CustomTestCase):
         self.calls.clear()
         self.driver.cuMemExportToShareableHandle = unsupported
         with self.assertRaisesRegex(RuntimeError, "FABRIC unavailable"):
-            ffp._FabricAllocation(8448, 0)
+            fabric._FabricAllocation(8448, 0)
         self.assertEqual(
             [call[0] for call in self.calls], ["prop", "reserve", "map", "close"]
         )
         with self.assertRaisesRegex(ValueError, "nbytes > 0"):
-            ffp._FabricAllocation(0, 0)
+            fabric._FabricAllocation(0, 0)
 
 
 class DsaPoolStartupTests(CustomTestCase):
@@ -277,7 +256,7 @@ class DsaPoolStartupTests(CustomTestCase):
                 self.tensors = [torch.empty(shape, dtype=dtype) for shape in shapes]
                 owners.append(self)
 
-        patcher = patch.object(ffp, "FixedFabricBufferOwner", RecordingOwner)
+        patcher = patch.object(fabric, "FabricBufferOwner", RecordingOwner)
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -326,7 +305,7 @@ class DsaPoolStartupTests(CustomTestCase):
                 DSATokenToKVPool(**(DSA_POOL | change))
         self.assertEqual(self.owners, [])
 
-    def test_fixed_backing_is_refused_outside_the_dsa_pool(self):
+    def test_fabric_backing_is_refused_outside_the_dsa_pool(self):
         dsa_only = ("index_head_dim", "index_buf_size", "kv_cache_dim")
         mla = {k: v for k, v in DSA_POOL.items() if k not in dsa_only}
         for build in (
@@ -349,7 +328,7 @@ class MhaPoolStartupTests(CustomTestCase):
                 self.device = device
                 self.dtype = dtype
                 self.shapes = list(shapes)
-                self.buffer_slices, total = ffp._plan_buffers(
+                self.buffer_slices, total = fabric._plan_buffers(
                     self.shapes, dtype.itemsize
                 )
                 root = torch.empty(total, dtype=torch.uint8)
@@ -361,7 +340,7 @@ class MhaPoolStartupTests(CustomTestCase):
                 ]
                 owners.append(self)
 
-        patcher = patch.object(ffp, "FixedFabricBufferOwner", CpuCarvingOwner)
+        patcher = patch.object(fabric, "FabricBufferOwner", CpuCarvingOwner)
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -377,7 +356,7 @@ class MhaPoolStartupTests(CustomTestCase):
             "device": "cpu",
             "enable_memory_saver": False,
             "enable_alt_stream": False,
-            "fixed_fabric_pool": True,
+            "use_fabric_backing": True,
         }
         return kwargs | changes
 
@@ -392,7 +371,7 @@ class MhaPoolStartupTests(CustomTestCase):
         rows = 61 + 16
         padded = 80
         self.assertEqual(owner.shapes, [(2, padded, 2, 8)] * 2)
-        self.assertIs(pool._fixed_fabric_owner, owner)
+        self.assertIs(pool._fabric_owner, owner)
         self.assertTrue(
             all(a is b for a, b in zip(pool._kv_fused, owner.tensors, strict=True))
         )
@@ -455,108 +434,93 @@ class MhaPoolStartupTests(CustomTestCase):
 
 
 class ConfiguratorTests(CustomTestCase):
-    def test_dsa_and_mha_builders_enable_fabric_only_when_linker_uses_fabric(self):
-        class Pool:
-            def __init__(self, size, **kwargs):
-                self.kwargs = kwargs
-
-        dsa_kvc = NS(
-            kv_shard_rank=None,
-            kv_shard_spec=None,
-            kv_shard_group=None,
-            is_draft_worker=False,
-            post_capture_kv_active=False,
-            loc_space_scale=1,
-            pool_page_size=64,
-            kv_cache_dtype=torch.float8_e4m3fn,
-            device="cuda:0",
-            model_config=NS(
-                kv_lora_rank=512,
-                qk_rope_head_dim=64,
-                hf_config=NS(architectures=["GlmMoeDsaForCausalLM"]),
-            ),
-            layer_info=NS(start_layer=0, end_layer=6, num_effective_layers=6),
+    def test_configurator_resolves_backing_once_for_both_builders(self):
+        hf = NS(
+            architectures=["GlmMoeDsaForCausalLM"],
+            index_topk=2048,
+            index_head_dim=128,
+            get_text_config=lambda: hf,
         )
-        mha_kvc = NS(
-            kv_cache_dtype_str="auto",
-            post_capture_kv_active=False,
-            kv_shard_rank=None,
-            kv_shard_spec=None,
-            kv_shard_group=None,
-            is_draft_worker=False,
-            pool_page_size=16,
-            kv_cache_dtype=torch.bfloat16,
-            device="cpu",
-            model_config=NS(
-                head_dim=8,
-                v_head_dim=8,
-                get_num_kv_heads=lambda tp, dcp: 2,
-            ),
-            layer_info=NS(start_layer=0, end_layer=2, num_effective_layers=2),
+        model_config = NS(
+            hf_config=hf,
+            linear_attn_registry_result=None,
+            kv_lora_rank=512,
+            qk_rope_head_dim=64,
+            head_dim=8,
+            v_head_dim=8,
+            get_num_kv_heads=lambda tp, dcp: 2,
         )
-
-        def build_dsa(fabric):
+        for enabled in (False, True):
             with (
+                self.subTest(enabled=enabled),
                 get_context().override_server_args(
                     page_size=64,
-                    enable_hisparse=False,
-                    enable_memory_saver=False,
-                    enable_fp4_indexer=False,
-                    disaggregation_mode="null",
-                    enable_unified_cache_external_linker=fabric,
+                    enable_unified_cache_external_linker=enabled,
                     unified_cache_external_linker_backend="supernode",
                     unified_cache_external_linker_config=FABRIC_SUPERNODE_CFG,
-                ),
-                patch(
-                    "sglang.srt.layers.cp.utils.get_glm_dsa_cp_layer_shard_info",
-                    return_value=(None, 1),
-                ),
-                patch.multiple(
-                    kcc,
-                    _should_elide_dsa_index_k=lambda **kw: False,
-                    calculate_mla_kv_cache_dim=lambda **kw: 576,
-                    get_dsa_index_head_dim=lambda config: 128,
-                    max_speculative_num_draft_tokens=lambda: 0,
-                ),
+                ) as args,
+                patch.object(
+                    kcc, "requires_fabric_backing", wraps=requires_fabric_backing
+                ) as resolve,
+                patch.object(kcc, "calculate_mla_kv_cache_dim", return_value=576),
+                patch.object(MHATokenToKVPool, "__init__", return_value=None) as mha,
+                patch.object(DSATokenToKVPool, "__init__", return_value=None) as dsa,
             ):
-                return kcc.KVCacheConfigurator._build_dsa_kv_pool(
-                    dsa_kvc,
+                kvc = kcc.KVCacheConfigurator(
+                    device="cpu",
+                    gpu_id=0,
+                    attn_dp_size=1,
+                    pp_size=1,
+                    pp_group=None,
+                    model=None,
+                    model_config=model_config,
+                    server_args=args,
+                    kv_cache_dtype=torch.bfloat16,
+                    model_dtype=torch.bfloat16,
+                    page_size=64,
+                    sliding_window_size=None,
+                    spec_algorithm=kcc.SpeculativeAlgorithm.NONE,
+                    is_draft_worker=False,
+                    post_capture_kv_active=False,
+                    spec_aux_config=None,
+                    is_hybrid_swa=False,
+                    is_hybrid_swa_compress=False,
+                    use_mla_backend=True,
+                    layer_info=NS(
+                        start_layer=0,
+                        end_layer=6,
+                        num_effective_layers=6,
+                        draft_owns_its_depth=False,
+                    ),
+                    forward_stream=None,
+                    req_to_token_pool=None,
+                    sampling_params_pool=None,
+                    token_to_kv_pool_allocator=None,
+                    memory_pool_config=None,
+                )
+                kvc._build_dsa_kv_pool(
                     max_total_num_tokens=64,
                     max_running_requests=2,
-                    dsa_pool_class=Pool,
-                ).kwargs
+                    dsa_pool_class=DSATokenToKVPool,
+                )
+                kvc._build_mha_kv_pool(
+                    max_total_num_tokens=64, mha_pool_class=MHATokenToKVPool
+                )
+                resolve.assert_called_once()
+                for constructor in (mha, dsa):
+                    self.assertIs(
+                        constructor.call_args.kwargs.get("use_fabric_backing"),
+                        True if enabled else None,
+                    )
+                if enabled:
+                    with self.assertRaisesRegex(
+                        ValueError, "built-in MHATokenToKVPool"
+                    ):
+                        kvc._build_mha_kv_pool(
+                            max_total_num_tokens=64, mha_pool_class=object
+                        )
 
-        def build_mha(fabric, mha_pool_class=None):
-            def recording_init(self, size, **kwargs):
-                self.kwargs = kwargs
-
-            with (
-                get_context().override_server_args(
-                    page_size=16,
-                    prefill_only_disable_kv_cache=False,
-                    enable_memory_saver=False,
-                    speculative_algorithm=None,
-                    enable_unified_cache_external_linker=fabric,
-                    unified_cache_external_linker_backend="supernode",
-                    unified_cache_external_linker_config=FABRIC_SUPERNODE_CFG,
-                ),
-                patch.object(kcc.MHATokenToKVPool, "__init__", recording_init),
-            ):
-                return kcc.KVCacheConfigurator._build_mha_kv_pool(
-                    mha_kvc,
-                    max_total_num_tokens=61,
-                    mha_pool_class=mha_pool_class or kcc.MHATokenToKVPool,
-                    quant_method=None,
-                ).kwargs
-
-        self.assertNotIn("fixed_fabric_pool", build_dsa(False))
-        self.assertIs(build_dsa(True)["fixed_fabric_pool"], True)
-        self.assertNotIn("fixed_fabric_pool", build_mha(False))
-        self.assertIs(build_mha(True)["fixed_fabric_pool"], True)
-        with self.assertRaisesRegex(ValueError, "built-in MHATokenToKVPool"):
-            build_mha(True, mha_pool_class=type("OtherPool", (), {}))
-
-    def test_fixed_pool_launch_validation(self):
+    def test_fabric_pool_launch_validation(self):
         def validate(
             speculative_enabled=False,
             kv_sharded=False,
@@ -568,7 +532,7 @@ class ConfiguratorTests(CustomTestCase):
                 get_context().override_server_args(**(server_overrides or {})),
                 envs.SGLANG_USE_HND_KVCACHE.override(use_hnd),
             ):
-                ffp.validate_fixed_fabric_launch(
+                fabric.validate_fabric_launch(
                     speculative_enabled=speculative_enabled,
                     kv_sharded=kv_sharded,
                     post_capture_active=post_capture,
@@ -592,7 +556,7 @@ class ConfiguratorTests(CustomTestCase):
             with self.subTest(case=name), self.assertRaisesRegex(ValueError, name):
                 validate(**kwargs)
 
-    def test_fixed_pool_whitelist_validation(self):
+    def test_fabric_pool_whitelist_validation(self):
         class CpuOwner:
             def __init__(self, device, dtype, shapes):
                 self.tensors = [torch.empty(shape, dtype=dtype) for shape in shapes]
@@ -616,24 +580,24 @@ class ConfiguratorTests(CustomTestCase):
                 "index_head_dim",
                 "index_buf_size",
                 "kv_cache_dim",
-                "fixed_fabric_pool",
+                "use_fabric_backing",
             )
         }
-        with patch.object(ffp, "FixedFabricBufferOwner", CpuOwner):
+        with patch.object(fabric, "FabricBufferOwner", CpuOwner):
             dsa = DSATokenToKVPool(**DSA_POOL)
-            mha = MHATokenToKVPool(**(mha_kwargs | {"fixed_fabric_pool": True}))
-        ffp.validate_fixed_fabric_pool(dsa)
-        ffp.validate_fixed_fabric_pool(mha)
+            mha = MHATokenToKVPool(**(mha_kwargs | {"use_fabric_backing": True}))
+        fabric.validate_fabric_pool(dsa)
+        fabric.validate_fabric_pool(mha)
 
         non_fabric_mha = MHATokenToKVPool(**mha_kwargs)
         mla = MLATokenToKVPool(**mla_kwargs)
         sub_mha = type("SubMHAPool", (MHATokenToKVPool,), {})(**mha_kwargs)
-        sub_mha.fixed_fabric_pool = True
-        for pool in (non_fabric_mha, mla, sub_mha, NS(fixed_fabric_pool=True)):
+        sub_mha.use_fabric_backing = True
+        for pool in (non_fabric_mha, mla, sub_mha, NS(use_fabric_backing=True)):
             with self.assertRaisesRegex(
                 ValueError, "built-in DSA and plain NHD MHA pools"
             ):
-                ffp.validate_fixed_fabric_pool(pool)
+                fabric.validate_fabric_pool(pool)
 
 
 if __name__ == "__main__":
