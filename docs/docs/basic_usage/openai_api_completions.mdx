@@ -414,15 +414,20 @@ idx = np.frombuffer(
 ).reshape(shape)
 ```
 
-#### Sampling-mask admission
+#### Returning Sampling Masks
 
-For `return_sampling_mask: true`, use finite `1 <= top_k <= cap`, where `cap` is set by `--sampling-mask-max-tokens`, or top-p-only sampling with `top_p < 1`, `min_p = 0`, and `top_k` omitted or set to `-1`. Each returned row contains the full positive support of the sampling distribution. If a row exceeds the server limit, the request aborts before committing that token. Finite top-k can also exceed the limit when probabilities tie at the cutoff. By default an omitted `top_k` takes the value in the model's `generation_config.json`, if it has one, so set `top_k: -1` to be sure of top-p-only sampling. Chat completions also require `return_meta_info: true` without streaming, and return the rows in each choice's `meta_info`.
+Set `return_sampling_mask: true` to return, for each output token, the IDs of every token the sampler could have picked. Chat completions also need `return_meta_info: true` and `stream: false`.
 
-With ordinary decoding, standalone prefill, or real prefill/decode disaggregation, zero-output requests return empty sampling masks and sampling logprobs. Standalone prefill can return its local sampling row without enabling PD sampling-metadata buffers. Real decode requests must identify a prefill peer with `bootstrap_host`. A real handoff that emits sampling rows requires `SGLANG_ENABLE_DISAGG_SAMPLING_MASK=1` on both servers; zero-output requests do not require these buffers. Fake decode rejects `return_sampling_mask: true`, including zero-output requests, because it has no real prefill sampling distribution.
+The request must limit its candidates in one of two ways:
 
-DFlash/DSpark sampling-mask capture requires finite top-k.
+- **Top-k:** `1 <= top_k <= --sampling-mask-max-tokens` (default 4096).
+- **Top-p only:** `top_p < 1`, `min_p = 0`, and `top_k: -1`. Set `top_k` explicitly, because an omitted value may come from the model's `generation_config.json`.
 
-#### Returning flat sampling masks
+If a token has more candidates than `--sampling-mask-max-tokens`, the request aborts with HTTP 400. Lower `top_p` or `top_k`, or raise the limit.
+
+With speculative decoding, only DFlash and DSpark support sampling masks, and they require a finite `top_k`. With prefill/decode disaggregation, set `SGLANG_ENABLE_DISAGG_SAMPLING_MASK=1` on both servers.
+
+#### Returning Flat Sampling Masks
 
 With `return_sampling_mask: true`, set `return_flat_raw_sampling_mask: true` and `return_meta_info: true` in `extra_body` to receive the sampling masks as flat arrays in each choice's `meta_info` instead of one nested list per output token. The arrays arrive with the finished response only, so `stream: true` is not supported.
 
