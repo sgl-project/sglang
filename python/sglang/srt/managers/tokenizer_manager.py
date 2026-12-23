@@ -2212,7 +2212,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         is_multimodal: bool = False,
         token_type_ids: Optional[List[int]] = None,
     ) -> None:
-        """Validates the input and requested token counts against the request length limits."""
+        """Validate model compatibility and input/requested token count limits."""
+        if isinstance(obj, GenerateReqInput) and not self.is_generation:
+            raise ValueError(
+                "This model does not support text generation. "
+                "Please use the /encode or /v1/embeddings endpoint instead."
+            )
         if get_exec().features.enable_encoder_swa_bounded_replay:
             if obj.image_data is not None and not get_platform().is_cuda:
                 raise ValueError(
