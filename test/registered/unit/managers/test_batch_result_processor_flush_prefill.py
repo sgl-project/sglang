@@ -36,7 +36,7 @@ from sglang.srt.mem_cache.unified_cache.components import ComponentType
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.runtime_context import get_context
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.session.streaming_session import SessionSlot
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
@@ -225,10 +225,6 @@ KV_CALLS = [("release", "r0", True), ("checkpoint", "r1"), ("release", "r3", Fal
 class TestTailGraphBatchStats(CustomTestCase):
     def test_batch_result_keeps_tail_status_after_later_forwards(self):
         """Overlap/draft work must not replace the earlier target batch's verdict."""
-        worker = TpModelWorker.__new__(TpModelWorker)
-        worker.dllm_algorithm = None
-        worker.pp_group = SimpleNamespace(is_last_rank=True)
-        worker.enable_overlap = worker.enable_spec = False
         calls = []
 
         def forward(batch, **kwargs):
@@ -244,7 +240,14 @@ class TestTailGraphBatchStats(CustomTestCase):
                 kv_weight_version_record=None,
             )
 
-        worker._model_runner = SimpleNamespace(forward=forward)
+        worker = SimpleNamespace(
+            model_runner=SimpleNamespace(forward=forward),
+            pp_group=SimpleNamespace(is_last_rank=True),
+            is_dllm=lambda: False,
+            enable_overlap=False,
+            enable_spec=False,
+            _maybe_finalize_elastic_cuda_graph_scale=Mock(),
+        )
         batch = ForwardBatch(
             forward_mode=ForwardMode.EXTEND,
             input_ids=torch.arange(4),
@@ -255,32 +258,27 @@ class TestTailGraphBatchStats(CustomTestCase):
             out_cache_loc=torch.arange(4),
             seq_lens_sum=4,
         )
-        with (
-            get_context().override_server_args(enable_decoder_swa_bounded_replay=True),
-            patch.object(worker, "_maybe_finalize_elastic_cuda_graph_scale"),
-        ):
-            first = worker.forward_batch_generation(None, forward_batch=batch)
-            second = worker.forward_batch_generation(None, forward_batch=batch)
+        with get_context().override_server_args(enable_decoder_swa_bounded_replay=True):
+            first = TpModelWorker.forward_batch_generation(
+                worker, None, forward_batch=batch
+            )
+            second = TpModelWorker.forward_batch_generation(
+                worker, None, forward_batch=batch
+            )
         self.assertIs(first.tail_cuda_graph_replayed, True)
         self.assertIs(second.tail_cuda_graph_replayed, False)
         self.assertIs(first.tail_cuda_graph_replayed, True)
-        with (
-            get_context().override_server_args(enable_decoder_swa_bounded_replay=False),
-            patch.object(worker, "_maybe_finalize_elastic_cuda_graph_scale"),
+        with get_context().override_server_args(
+            enable_decoder_swa_bounded_replay=False
         ):
-            third = worker.forward_batch_generation(None, forward_batch=batch)
+            third = TpModelWorker.forward_batch_generation(
+                worker, None, forward_batch=batch
+            )
         self.assertIsNone(third.tail_cuda_graph_replayed)
 
     def test_prefill_line_uses_the_processed_batch_result(self):
         """Keep per-batch graph verdicts when logging generation and embeddings."""
-        reporter = SchedulerMetricsReporter.__new__(SchedulerMetricsReporter)
-        reporter.is_stats_logging_rank = True
-        reporter.current_scheduler_metrics_enabled = False
-        reporter.last_prefill_stats_tic = time.perf_counter() - 1
-        reporter.stats = SimpleNamespace()
-        reporter._graph_backend_label = "cuda graph"
-        reporter.enable_mfu_metrics = False
-        reporter.scheduler = SimpleNamespace(
+        scheduler = SimpleNamespace(
             pool_stats_observer=SimpleNamespace(
                 get_pool_stats=lambda: SimpleNamespace(
                     get_prefill_usage_msg_parts=lambda: []
@@ -291,6 +289,20 @@ class TestTailGraphBatchStats(CustomTestCase):
             disaggregation_mode=None,
             kv_events_publisher=Mock(),
         )
+        with (
+            get_context().override_server_args(enable_decoder_swa_bounded_replay=True),
+            get_parallel().override(attn_dp_rank=0, attn_tp_rank=0, attn_cp_rank=0),
+        ):
+            reporter = SchedulerMetricsReporter(
+                scheduler=scheduler,
+                metrics_collector_context=SimpleNamespace(
+                    enable_metrics=False,
+                    is_stats_logging_rank=True,
+                    current_scheduler_metrics_enabled=False,
+                ),
+                metrics_collector=None,
+            )
+        reporter.last_prefill_stats_tic = time.perf_counter() - 1
         with self.assertLogs(
             "sglang.srt.managers.scheduler_components.metrics_reporter", level="INFO"
         ) as captured:

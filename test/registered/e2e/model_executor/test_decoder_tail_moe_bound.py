@@ -41,6 +41,24 @@ register_cuda_ci(est_time=20, stage="base-b", runner_config="1-gpu-small")
 register_amd_ci(est_time=15, stage="base-b", runner_config="1-gpu-small-amd")
 
 
+def _four_rank_layout(*, rank, cp):
+    """Exercise TP4 or interleaved CP4 with a consistent global rank."""
+    return get_parallel().override(
+        tp_size=4,
+        tp_rank=rank,
+        attn_dp_size=1,
+        attn_dp_rank=0,
+        attn_cp_size=4 if cp else 1,
+        attn_cp_rank=rank if cp else 0,
+        attn_tp_size=1 if cp else 4,
+        attn_tp_rank=0 if cp else rank,
+        moe_ep_size=4 if cp else 1,
+        moe_ep_rank=rank if cp else 0,
+        moe_tp_size=1 if cp else 4,
+        moe_tp_rank=0 if cp else rank,
+    )
+
+
 def _batch(count_shape=()):
     empty = torch.empty(0, dtype=torch.int32, device="cuda")
     batch = ForwardBatch(
@@ -105,9 +123,7 @@ class TestDecoderTailMoeBound(CustomTestCase):
         for rank in (0, 3):
             with (
                 self.subTest(rank=rank),
-                get_parallel().override(
-                    attn_dp_size=1, attn_cp_size=1, attn_tp_size=4, attn_tp_rank=rank
-                ),
+                _four_rank_layout(rank=rank, cp=False),
                 patch_communicator(
                     "is_moe_input_scattered_across_dp_ranks", return_value=False
                 ),
@@ -198,9 +214,7 @@ class TestDecoderTailMoeBound(CustomTestCase):
         """An idle replay must overwrite a previous live GLOBAL count even when
         it reuses a nonempty peer-selected bucket."""
         with (
-            get_parallel().override(
-                attn_dp_size=1, attn_cp_size=1, attn_tp_size=4, attn_tp_rank=3
-            ),
+            _four_rank_layout(rank=3, cp=False),
             patch_communicator(
                 "is_moe_input_scattered_across_dp_ranks", return_value=False
             ),
@@ -249,9 +263,7 @@ class TestDecoderTailMoeBound(CustomTestCase):
         for rank in (0, 3):
             with (
                 self.subTest(rank=rank),
-                get_parallel().override(
-                    attn_dp_size=1, attn_cp_size=4, attn_cp_rank=rank, attn_tp_size=1
-                ),
+                _four_rank_layout(rank=rank, cp=True),
                 get_flags().moe.override(a2a_backend=MoeA2ABackend.MEGAMOE),
                 patch.object(cp_base, "_STRATEGY", InterleaveCPStrategy(cp_size=4)),
             ):
@@ -336,9 +348,7 @@ class TestDecoderTailMoeBound(CustomTestCase):
     def test_cp_tail_break_refreshes_layout_and_crops_collective_padding(self):
         """A replayed KV break must use the step's CP layout and physical size."""
         with (
-            get_parallel().override(
-                attn_dp_size=1, attn_cp_size=4, attn_cp_rank=0, attn_tp_size=1
-            ),
+            _four_rank_layout(rank=0, cp=True),
             get_flags().moe.override(a2a_backend=MoeA2ABackend.MEGAMOE),
             patch.object(cp_base, "_STRATEGY", InterleaveCPStrategy(cp_size=4)),
         ):

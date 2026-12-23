@@ -84,23 +84,23 @@ class TestCPModelInterfaces(CustomTestCase):
     def test_undeclared_forward_preparation_is_not_called(self):
         batch = make_batch()
         model = NS(prepare_for_forward=Mock(side_effect=AssertionError("unowned hook")))
-        runner = prefill.PrefillCudaGraphRunner.__new__(prefill.PrefillCudaGraphRunner)
-        runner.model_runner = NS(model=model)
+        runner = NS(model_runner=NS(model=model))
         original = batch.input_ids.clone()
-        runner._prepare_model_for_capture_batch(batch)
+        prefill.PrefillCudaGraphRunner._prepare_model_for_capture_batch(runner, batch)
         torch.testing.assert_close(batch.input_ids, original)
         model.prepare_for_forward.assert_not_called()
 
     def test_declared_forward_preparation_runs_for_capture_and_propagates_errors(self):
         batch = make_batch()
-        runner = prefill.PrefillCudaGraphRunner.__new__(prefill.PrefillCudaGraphRunner)
         model = _ForwardPreparedModel(prepare=lambda fb: fb.input_ids.add_(10))
-        runner.model_runner = NS(model=model)
-        runner._prepare_model_for_capture_batch(batch)
+        runner = NS(model_runner=NS(model=model))
+        prefill.PrefillCudaGraphRunner._prepare_model_for_capture_batch(runner, batch)
         torch.testing.assert_close(batch.input_ids, torch.arange(6) + 10)
         model.prepare = Mock(side_effect=ValueError("preparation failed"))
         with self.assertRaisesRegex(ValueError, "preparation failed"):
-            runner._prepare_model_for_capture_batch(batch)
+            prefill.PrefillCudaGraphRunner._prepare_model_for_capture_batch(
+                runner, batch
+            )
 
     def test_registered_model_hooks_keep_their_declared_capabilities(self):
         # Dropping an opt-in silently loses preparation or CP output handling.

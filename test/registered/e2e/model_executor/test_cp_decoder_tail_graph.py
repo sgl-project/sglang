@@ -4,6 +4,7 @@ Synthetic layers isolate transport/count ownership; full-model accuracy is an
 independent server test. Recording and collectives use the production runners.
 """
 
+import os
 import socket
 import unittest
 from contextlib import contextmanager
@@ -127,6 +128,8 @@ def _inputs(rank, world, physical, step):
 
 
 def _worker(rank, world, port):
+    # Match the engine default. CP collectives do not require NVLink multicast.
+    os.environ.setdefault("NCCL_NVLS_ENABLE", "0")
     print(f"rank {rank}: selecting CUDA device", flush=True)
     torch.cuda.set_device(rank)
     print(f"rank {rank}: publishing topology", flush=True)

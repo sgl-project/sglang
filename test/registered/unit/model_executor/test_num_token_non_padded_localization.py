@@ -17,10 +17,6 @@ peer rank's rows, which collapsed gsm8k accuracy under DP attention with
 second table locks that MoE input x layout x CP decision.
 """
 
-from sglang.test.ci.ci_register import register_cpu_ci
-
-register_cpu_ci(est_time=3, suite="base-a-test-cpu")
-
 import unittest
 from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
@@ -54,8 +50,28 @@ from sglang.srt.model_executor.runner.row_bucket_graph_runner import (
 )
 from sglang.srt.models.deepseek_v4_mhc import HcState
 from sglang.srt.runtime_context import get_context, get_flags, get_parallel
+from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.communicator_patch import patch_communicator
 from sglang.test.test_utils import CustomTestCase
+
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+
+
+def _parallel_layout(*, tp=1, dp=1, cp=1, rank=0):
+    """Use rank zero for DP and CP, so the global rank is the attention TP rank."""
+    width = tp * dp * cp
+    return get_parallel().override(
+        tp_size=width,
+        tp_rank=rank,
+        attn_tp_size=tp,
+        attn_tp_rank=rank,
+        attn_dp_size=dp,
+        attn_dp_rank=0,
+        attn_cp_size=cp,
+        attn_cp_rank=0,
+        moe_tp_size=width,
+        moe_tp_rank=rank,
+    )
 
 
 @contextmanager
@@ -100,9 +116,7 @@ class TestNumTokenNonPaddedLayoutTable(CustomTestCase):
                     want = expected[dp_idx][rank]
                     with (
                         self.subTest(layout=label, dp=dp_idx, rank=rank),
-                        get_parallel().override(
-                            attn_tp_size=attn_tp, attn_tp_rank=rank
-                        ),
+                        _parallel_layout(tp=attn_tp, rank=rank),
                     ):
                         got_cpu = compute_local_num_token_non_padded_cpu(
                             global_num_token_non_padded=real,
@@ -176,7 +190,7 @@ class TestMoeNumTokenNonPaddedTable(CustomTestCase):
         for label, mode, sharded, attn_dp_size, expected in self._TABLE:
             with (
                 self.subTest(case=label),
-                get_parallel().override(attn_dp_size=attn_dp_size, attn_cp_size=1),
+                _parallel_layout(dp=attn_dp_size),
                 sparse_moe_input(mode),
             ):
                 self.assertEqual(_value(_forward_batch(sharded=sharded)), expected)
@@ -188,7 +202,7 @@ class TestMoeNumTokenNonPaddedTable(CustomTestCase):
             for dsa_cp, mla_cp in ((True, False), (False, True)):
                 with (
                     self.subTest(sharded=sharded, dsa_cp=dsa_cp),
-                    get_parallel().override(attn_dp_size=1, attn_cp_size=2),
+                    _parallel_layout(cp=2),
                     sparse_moe_input("ffn"),
                     patch(
                         "sglang.srt.layers.attention.dsa.utils.dsa_use_prefill_cp",
@@ -214,7 +228,7 @@ class TestMoeNumTokenNonPaddedTable(CustomTestCase):
         ]:
             with (
                 self.subTest(case=label),
-                get_parallel().override(attn_dp_size=1, attn_cp_size=2),
+                _parallel_layout(cp=2),
                 sparse_moe_input("moe_cp"),
                 patch_communicator("get_moe_cp_size", return_value=2),
                 patch(
@@ -238,7 +252,7 @@ class TestMoeNumTokenNonPaddedTable(CustomTestCase):
         """A captured batch carries the LOCAL buffer alone, so the attn-TP
         sharded case on the FFN rows has no bound to mask with and must not use it."""
         with (
-            get_parallel().override(attn_dp_size=1, attn_cp_size=1),
+            _parallel_layout(),
             sparse_moe_input("ffn"),
         ):
             self.assertIsNone(_value(_forward_batch(sharded=True, glob=None)))
@@ -249,7 +263,7 @@ class TestMoeNumTokenNonPaddedTable(CustomTestCase):
         for mode in ("local", "ffn", "moe_cp"):
             with (
                 self.subTest(mode=mode),
-                get_parallel().override(attn_dp_size=1, attn_cp_size=1),
+                _parallel_layout(),
                 sparse_moe_input(mode),
             ):
                 self.assertIsNone(_value(_forward_batch(sharded=False, local=None)))
@@ -261,7 +275,7 @@ class TestRowBucketMoeBound(CustomTestCase):
         for active_context in (False, True):
             with (
                 self.subTest(active_context=active_context),
-                get_parallel().override(attn_dp_size=1, attn_cp_size=1),
+                _parallel_layout(),
                 sparse_moe_input("local"),
             ):
                 outer_batch = _forward_batch(sharded=False, local=3, glob=3)
@@ -322,9 +336,7 @@ class TestRowBucketMoeBound(CustomTestCase):
         for rank in range(4):
             with (
                 self.subTest(rank=rank),
-                get_parallel().override(
-                    attn_dp_size=1, attn_cp_size=1, attn_tp_size=4, attn_tp_rank=rank
-                ),
+                _parallel_layout(tp=4, rank=rank),
                 sparse_moe_input("ffn"),
             ):
                 parent = _forward_batch(sharded=True, local=27, glob=97)
@@ -519,7 +531,7 @@ class TestDecoderReplayTailMoeBound(CustomTestCase):
         for label, sharded, local, glob, alias, expected in self._CASES:
             with (
                 self.subTest(bound=label),
-                get_parallel().override(attn_dp_size=1, attn_cp_size=1),
+                _parallel_layout(),
                 sparse_moe_input("ffn"),
             ):
                 batch, tail = self._batch_and_tail(sharded, local, glob, alias)
@@ -559,7 +571,7 @@ class TestDecoderReplayTailMoeBound(CustomTestCase):
         for label, sharded, local, glob, alias, expected in self._CASES:
             with (
                 self.subTest(bound=label),
-                get_parallel().override(attn_dp_size=1, attn_cp_size=1),
+                _parallel_layout(),
                 sparse_moe_input("ffn"),
             ):
                 batch, tail = self._batch_and_tail(sharded, local, glob, alias)
@@ -603,7 +615,7 @@ class TestTailBreakCaptureGate(CustomTestCase):
             gate = {"every_rank_reaches_rank_barrier": True} if every_rank else {}
             with (
                 self.subTest(every_rank=every_rank),
-                get_parallel().override(attn_dp_size=1, attn_cp_size=1),
+                _parallel_layout(),
                 get_flags().dp.override(capturing_prefill_graph=False, **gate),
             ):
                 batch, tail = TestDecoderReplayTailMoeBound._batch_and_tail(
@@ -695,9 +707,7 @@ class TestCPDecoderTailGraph(CustomTestCase):
     def test_cp_plan_uses_global_warm_size_and_supported_moe_transports(self):
         """CP tail eligibility must include its externally owned MoE count."""
         with (
-            get_parallel().override(
-                attn_cp_size=4, attn_cp_rank=0, attn_tp_size=1, attn_dp_size=1
-            ),
+            _parallel_layout(cp=4),
             get_flags().moe.override(a2a_backend=MoeA2ABackend.MEGAMOE),
             patch.object(cp_base, "_STRATEGY", InterleaveCPStrategy(cp_size=4)),
             patch.object(replay_tail, "get_is_capture_mode", return_value=False),
@@ -736,16 +746,14 @@ class TestCPDecoderTailGraph(CustomTestCase):
                 with (
                     self.subTest(backend=backend, tp=tp, dp=dp),
                     get_flags().moe.override(a2a_backend=backend),
-                    get_parallel().override(attn_tp_size=tp, attn_dp_size=dp),
+                    _parallel_layout(tp=tp, dp=dp, cp=4),
                 ):
                     self.assertFalse(layers._can_capture_cp_tail(tail))
 
     def test_cp_replay_refreshes_its_count_without_mutating_the_parent(self):
         """A bucket must retain its own CP count across new metadata objects."""
         with (
-            get_parallel().override(
-                attn_cp_size=4, attn_cp_rank=0, attn_tp_size=1, attn_dp_size=1
-            ),
+            _parallel_layout(cp=4),
             get_flags().moe.override(a2a_backend=MoeA2ABackend.MEGAMOE),
             patch.object(cp_base, "_STRATEGY", InterleaveCPStrategy(cp_size=4)),
         ):

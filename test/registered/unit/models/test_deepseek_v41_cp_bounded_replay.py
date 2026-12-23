@@ -543,6 +543,25 @@ class TestCpBoundedReplayConfiguration(CustomTestCase):
                     )
 
 
+class _TailMetadataBackend(SimpleNamespace):
+    """Exercise production tail transitions with CPU inputs and stubbed KV kernels."""
+
+    _prefill_graph_tail_metadata = DeepseekV4AttnBackend._prefill_graph_tail_metadata
+    _build_late_layer_tail_metadata = (
+        DeepseekV4AttnBackend._build_late_layer_tail_metadata
+    )
+    _late_layer_tail_cp_layout = DeepseekV4AttnBackend._late_layer_tail_cp_layout
+    enter_late_layer_tail = DeepseekV4AttnBackend.enter_late_layer_tail
+    exit_late_layer_tail = DeepseekV4AttnBackend.exit_late_layer_tail
+    preserve_tail_graph_state = DeepseekV4AttnBackend.preserve_tail_graph_state
+    init_forward_metadata_in_graph = (
+        DeepseekV4AttnBackend.init_forward_metadata_in_graph
+    )
+    init_forward_metadata_out_graph = (
+        DeepseekV4AttnBackend.init_forward_metadata_out_graph
+    )
+
+
 class TestCpBoundedBCGBridge(CustomTestCase):
     def _backend_and_batch(self, lengths, rank):
         total = sum(lengths)
@@ -576,7 +595,7 @@ class TestCpBoundedBCGBridge(CustomTestCase):
             global_num_token_non_padded=None,
             num_token_non_padded=None,
         )
-        backend = DeepseekV4AttnBackend.__new__(DeepseekV4AttnBackend)
+        backend = _TailMetadataBackend()
         backend.model_runner = SimpleNamespace(
             spec_algorithm=SimpleNamespace(is_dspark=lambda: True)
         )
@@ -652,11 +671,12 @@ class TestCpBoundedBCGBridge(CustomTestCase):
     def test_bridge_replay_updates_rows_without_changing_output_storage(self):
         """A second request layout in one bucket must clear stale tail rows."""
         with self._cp_rank(2):
-            owner = deepseek_v4_replay_tail.DecoderReplayTail.__new__(
-                deepseek_v4_replay_tail.DecoderReplayTail
+            owner = deepseek_v4_replay_tail.DecoderReplayTail(
+                model=SimpleNamespace(late_layer_vl_routing=True),
+                layer_ids=range(1),
+                row_step=32,
+                max_rows=128,
             )
-            owner._bridge_buffers = {}
-            owner._model = SimpleNamespace(late_layer_vl_routing=True)
             owner._break_context = lambda batch: contextlib.nullcontext()
             # These cases exercise bridge/fallback semantics, not CUDA dispatch.
             owner.plan = mock.Mock(return_value=(False, None))
@@ -752,8 +772,11 @@ class TestCpBoundedBCGBridge(CustomTestCase):
         with self._cp_rank(1):
             backend, batch = self._backend_and_batch([259, 131, 2], 1)
             full_metadata, full_cp = backend.forward_metadata, batch.attn_cp_metadata
-            owner = deepseek_v4_replay_tail.DecoderReplayTail.__new__(
-                deepseek_v4_replay_tail.DecoderReplayTail
+            owner = deepseek_v4_replay_tail.DecoderReplayTail(
+                model=SimpleNamespace(late_layer_vl_routing=True),
+                layer_ids=range(1),
+                row_step=32,
+                max_rows=128,
             )
             owner._run_layers_eagerly = mock.Mock(
                 side_effect=RuntimeError("tail failure")
@@ -897,16 +920,25 @@ class TestCpBoundedBCGBridge(CustomTestCase):
     def test_prefill_runner_returns_static_tail_status_without_stale_hits(self):
         """BCG's private batch must report to the caller and clear the next miss."""
         module = prefill_cuda_graph_runner
-        runner = module.PrefillCudaGraphRunner.__new__(module.PrefillCudaGraphRunner)
         static = SimpleNamespace(
             input_ids=torch.arange(4), tail_cuda_graph_replayed=True
         )
-        runner.raw_num_tokens = 4
-        runner.enable_cp_bcg_capture = True
-        runner._input_scattered_configured = False
-        runner.backend = SimpleNamespace(replay_session=contextlib.nullcontext)
-        runner.model_runner = None
-        runner.device_module = None
+        runner = SimpleNamespace(
+            raw_num_tokens=4,
+            enable_cp_bcg_capture=True,
+            _input_scattered_configured=False,
+            backend=SimpleNamespace(replay_session=contextlib.nullcontext),
+            model_runner=None,
+            device_module=None,
+            _validate_capture_hidden_mode=mock.Mock(),
+            model_context=contextlib.nullcontext,
+            _rank_barrier_scope=lambda _: contextlib.nullcontext(),
+            _every_rank_reaches_rank_barrier=lambda _: False,
+            load_batch=lambda *a, **kw: (static, None),
+            _shape_key=lambda *a: SimpleNamespace(variant_label=None),
+            _wait_for_layer_loads=mock.Mock(),
+            _finalize_execute_output=lambda value: value,
+        )
         output = object()
         calls = []
 
@@ -917,26 +949,14 @@ class TestCpBoundedBCGBridge(CustomTestCase):
             return output
 
         with (
-            mock.patch.object(runner, "_validate_capture_hidden_mode"),
-            mock.patch.object(
-                runner, "model_context", side_effect=contextlib.nullcontext
-            ),
-            mock.patch.object(runner, "load_batch", return_value=(static, None)),
-            mock.patch.object(
-                runner, "_shape_key", return_value=SimpleNamespace(variant_label=None)
-            ),
-            mock.patch.object(runner, "_wait_for_layer_loads"),
-            mock.patch.object(
-                runner, "_finalize_execute_output", side_effect=lambda value: value
-            ),
             mock.patch.object(module, "maybe_publish_prefill_shared_read_done"),
             mock.patch.object(module, "execute_prefill_cp_bcg", side_effect=execute),
         ):
             first = SimpleNamespace(tail_cuda_graph_replayed=False)
             second = SimpleNamespace(tail_cuda_graph_replayed=False)
-            self.assertIs(runner.execute(first), output)
+            self.assertIs(module.PrefillCudaGraphRunner.execute(runner, first), output)
             self.assertIs(first.tail_cuda_graph_replayed, True)
-            self.assertIs(runner.execute(second), output)
+            self.assertIs(module.PrefillCudaGraphRunner.execute(runner, second), output)
             self.assertIs(second.tail_cuda_graph_replayed, False)
             self.assertIs(first.tail_cuda_graph_replayed, True)
 
@@ -1391,7 +1411,7 @@ class TestTailGraphCaptureState(CustomTestCase):
                 # Real capture records the body; its finally does not execute.
                 self.calls.append(call)
 
-        backend = DeepseekV4AttnBackend.__new__(DeepseekV4AttnBackend)
+        backend = _TailMetadataBackend()
         backend.tail_source_kv_layer_id = None
         recorder = CaptureOnlyRecorder()
         with (
@@ -1412,7 +1432,7 @@ class TestTailGraphCaptureState(CustomTestCase):
         """Startup scopes must restore the compressor selector with metadata."""
         for raises in (False, True):
             with self.subTest(raises=raises):
-                backend = DeepseekV4AttnBackend.__new__(DeepseekV4AttnBackend)
+                backend = _TailMetadataBackend()
                 original = (object(), object(), object(), 7)
                 (
                     backend.forward_metadata,
@@ -1447,9 +1467,8 @@ class TestTailGraphCaptureState(CustomTestCase):
         """A full metadata object must not retain the prefill compressor skip."""
         for mode in (ForwardMode.DECODE, ForwardMode.IDLE, ForwardMode.TARGET_VERIFY):
             with self.subTest(mode=mode):
-                backend = DeepseekV4AttnBackend.__new__(DeepseekV4AttnBackend)
+                backend = _TailMetadataBackend()
                 backend.forward_metadata = object()
-                backend._early_verify_metadata_ids = set()
                 backend.tail_forward_metadata = object()
                 backend.tail_source_kv_layer_id = 20
                 backend.init_forward_metadata_in_graph(
@@ -1458,31 +1477,37 @@ class TestTailGraphCaptureState(CustomTestCase):
                 self.assertIsNone(backend.tail_source_kv_layer_id)
                 self.assertIsNone(backend.tail_forward_metadata)
 
-    def test_early_verify_clears_tail_state_before_metadata_replan(self):
-        """The early-verify return must not bypass host-state cleanup."""
-        backend = DeepseekV4AttnBackend.__new__(DeepseekV4AttnBackend)
-        backend.forward_metadata = object()
-        backend._early_verify_metadata_ids = {id(backend.forward_metadata)}
+    def test_verify_clears_tail_state_before_building_full_metadata(self):
+        """Verify metadata construction must not see the prefill compressor skip."""
+        backend = _TailMetadataBackend()
+        raw = backend_module.DSV4RawVerifyMetadata(
+            req_pool_indices=torch.tensor([0]),
+            seq_lens=torch.tensor([6]),
+            out_cache_loc=torch.arange(6),
+        )
+        backend.forward_metadata = raw
+        backend.online_c128_mtp = SimpleNamespace(state_slot_offset=lambda: 0)
         backend.tail_forward_metadata = object()
         backend.tail_source_kv_layer_id = 20
-        observed = []
-        with mock.patch.object(
-            backend_module,
-            "_replan_topk_in_graph",
-            side_effect=lambda metadata: observed.append(
-                (backend.tail_source_kv_layer_id, backend.tail_forward_metadata)
-            ),
-        ):
-            backend.init_forward_metadata_in_graph(
-                SimpleNamespace(forward_mode=ForwardMode.TARGET_VERIFY)
-            )
-        self.assertEqual(observed, [(None, None)])
+        full = object()
+
+        def build(*, raw_metadata, online_c128_state_slot_offset):
+            self.assertIs(raw_metadata, raw)
+            self.assertIsNone(backend.tail_source_kv_layer_id)
+            self.assertIsNone(backend.tail_forward_metadata)
+            return full
+
+        backend.make_forward_metadata_from_raw_verify = build
+        backend.init_forward_metadata_in_graph(
+            SimpleNamespace(forward_mode=ForwardMode.TARGET_VERIFY)
+        )
+        self.assertIs(backend.forward_metadata, full)
 
     def test_decode_and_verify_out_graph_clear_state_before_build(self):
         """Out-of-graph setup must clear the skip before constructing metadata."""
         for mode in (ForwardMode.DECODE, ForwardMode.IDLE, ForwardMode.TARGET_VERIFY):
             with self.subTest(mode=mode):
-                backend = DeepseekV4AttnBackend.__new__(DeepseekV4AttnBackend)
+                backend = _TailMetadataBackend()
                 backend.tail_forward_metadata = object()
                 backend.tail_source_kv_layer_id = 20
                 backend.needs_cpu_seq_lens = False
@@ -1506,6 +1531,7 @@ class TestTailGraphCaptureState(CustomTestCase):
 
                 backend.init_forward_metadata_decode = build
                 backend.init_forward_metadata_dspark_draft_block = build
+                backend.forward_metadata = None
                 backend.replay_cuda_graph_metadata_from = lambda **kwargs: None
                 batch = SimpleNamespace(
                     forward_mode=mode,

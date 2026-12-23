@@ -38,7 +38,7 @@ from sglang.srt.mem_cache.unified_cache.cache_action import (
 )
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
-from sglang.srt.runtime_context import get_context
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.utils.device import async_d2h
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -147,14 +147,19 @@ class TestPDTailGraphLogging(CustomTestCase):
                 )
             )
             scheduler.kv_events_publisher = Mock()
-            reporter = SchedulerMetricsReporter.__new__(SchedulerMetricsReporter)
-            reporter.scheduler = scheduler
-            reporter.is_stats_logging_rank = True
-            reporter.current_scheduler_metrics_enabled = False
+            with get_parallel().override(
+                attn_dp_rank=0, attn_tp_rank=0, attn_cp_rank=0
+            ):
+                reporter = SchedulerMetricsReporter(
+                    scheduler=scheduler,
+                    metrics_collector_context=SimpleNamespace(
+                        enable_metrics=False,
+                        is_stats_logging_rank=True,
+                        current_scheduler_metrics_enabled=False,
+                    ),
+                    metrics_collector=None,
+                )
             reporter.last_prefill_stats_tic = time.perf_counter() - 1
-            reporter.stats = SimpleNamespace()
-            reporter._graph_backend_label = "cuda graph"
-            reporter.enable_mfu_metrics = False
             scheduler.metrics_reporter = reporter
             batch = SimpleNamespace(
                 reqs=[],
