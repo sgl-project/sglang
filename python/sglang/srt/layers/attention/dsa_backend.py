@@ -602,6 +602,34 @@ def _aiter_sparse_prefill(
     return opus_sparse_prefill(q_nope, kv, csr, None, sm_scale)
 
 
+def _aiter_sparse_prefill_supported(
+    *,
+    prefill_impl: str,
+    kv_cache_dtype: torch.dtype,
+    kv_cache_store_fp8: bool,
+    qk_rope_head_dim: int,
+    kv_lora_rank: int,
+    attn_dcp_size: int,
+    shards_index_k: bool,
+    hisparse_coordinator,
+) -> bool:
+    """A rope-free 512-wide bf16 pool (GLM-5.3-Flash) prefills with aiter's
+    OPUS sparse prefill over CSR lists instead of per-token decode."""
+    return (
+        _is_hip
+        and _IS_GFX95
+        and prefill_impl == "aiter"
+        and kv_cache_dtype == torch.bfloat16
+        and not kv_cache_store_fp8
+        and qk_rope_head_dim == 0
+        and kv_lora_rank == 512
+        and attn_dcp_size == 1
+        and not shards_index_k
+        and hisparse_coordinator is None
+        and opus_sparse_prefill_without_sink_available()
+    )
+
+
 def _validate_triton_sparse_mla_backend(
     *,
     device_sm_major: int,
@@ -1018,20 +1046,15 @@ class DeepseekSparseAttnBackend(
         )
         self.dsa_prefill_impl: _DSA_IMPL_T = get_exec().kernel.dsa_prefill_backend
         self.dsa_decode_impl: _DSA_IMPL_T = get_exec().kernel.dsa_decode_backend
-        # A rope-free 512-wide bf16 pool (GLM-5.3-Flash) prefills with aiter's
-        # OPUS sparse prefill over CSR lists instead of per-token decode.
-        self.aiter_sparse_prefill: bool = (
-            _is_hip
-            and _IS_GFX95
-            and self.dsa_prefill_impl == "aiter"
-            and model_runner.kv_cache_dtype == torch.bfloat16
-            and not self.dsa_kv_cache_store_fp8
-            and self.qk_rope_head_dim == 0
-            and self.kv_lora_rank == 512
-            and self.attn_dcp_size == 1
-            and not self.dsa_shards_index_k
-            and self.hisparse_coordinator is None
-            and opus_sparse_prefill_without_sink_available()
+        self.aiter_sparse_prefill: bool = _aiter_sparse_prefill_supported(
+            prefill_impl=self.dsa_prefill_impl,
+            kv_cache_dtype=model_runner.kv_cache_dtype,
+            kv_cache_store_fp8=self.dsa_kv_cache_store_fp8,
+            qk_rope_head_dim=self.qk_rope_head_dim,
+            kv_lora_rank=self.kv_lora_rank,
+            attn_dcp_size=self.attn_dcp_size,
+            shards_index_k=self.dsa_shards_index_k,
+            hisparse_coordinator=self.hisparse_coordinator,
         )
         if (
             not _is_hip
