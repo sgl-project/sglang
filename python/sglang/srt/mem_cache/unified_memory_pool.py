@@ -54,7 +54,11 @@ class UnifiedMambaSlotAllocator:
 
     def translate(self, virtual_ids: torch.Tensor) -> torch.Tensor:
         # VIRTUAL -> PHYSICAL slot ids; page_size==1, so a direct v2p gather.
-        return self._multi_ended_allocator.ids.virtual_to_physical[virtual_ids]
+        # index_select, not `table[ids]`: a 0-d id indexes as a host integer,
+        # a sync per call.
+        table = self._multi_ended_allocator.ids.virtual_to_physical
+        flat = virtual_ids.reshape(-1).to(table.device)
+        return table.index_select(0, flat).view(virtual_ids.shape)
 
     @property
     def virtual_to_physical(self) -> torch.Tensor:

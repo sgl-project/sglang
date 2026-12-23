@@ -3136,6 +3136,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         assert req_pool_indices is not None, (
             "req_pool_indices is full! There is a bug in memory estimation."
         )
+        clear_new_state_slot(req, state=self.token_to_kv_pool_allocator.state)
 
         fill_len = pre_alloc_fill_len(req)
         req.kv.commit_prealloc(fill_len)
@@ -3380,6 +3381,16 @@ def alloc_for_decode_prealloc(
             assert evicted_seqlen >= 0 and evicted_seqlen % allocator.page_size == 0
             req.kv.set_evicted_seqlen(name, evicted_seqlen)
     return kv_loc
+
+
+def clear_new_state_slot(req: Req, *, state) -> None:
+    """Zero the state slot ``req`` was just given, as an extend does
+    (`ScheduleBatch._collect_deferred_mamba_cow_and_clear`): a PD decode request
+    runs no extend, and a fake transfer (warmup) writes no state into it."""
+    if not req.kv.mamba_needs_clear or req.kv.mamba_cow_src_index is not None:
+        return
+    state.pool.clear_slots(state.slots.translate(req.kv.mamba_pool_idx))
+    req.kv.mamba_needs_clear = False
 
 
 def _alloc_for_decode_prealloc_dsv4(
