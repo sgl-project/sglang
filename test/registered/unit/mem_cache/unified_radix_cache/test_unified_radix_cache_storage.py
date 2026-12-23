@@ -89,7 +89,7 @@ from sglang.test.test_utils import CustomTestCase
 from sglang.test.tree_slots import FAMILY_OF, window_evictable
 from sglang.test.unified_radix_cache_storage_utils import window_hit
 
-register_cuda_ci(est_time=28, stage="base-b", runner_config="1-gpu-small")
+register_cuda_ci(est_time=319, stage="base-b", runner_config="1-gpu-small")
 register_amd_ci(est_time=28, suite="base-b-test-1-gpu-small-amd")
 
 

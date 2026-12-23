@@ -38,7 +38,7 @@ from sglang.test.scheduler_test_utils import (
     idle_sampling_params_pool,
 )
 
-register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
 
 @pytest.fixture

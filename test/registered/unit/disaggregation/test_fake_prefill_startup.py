@@ -9,7 +9,7 @@ from sglang.srt.managers import disagg_service
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=1, stage="base-a", runner_config="cpu")
+register_cpu_ci(est_time=3, stage="base-a", runner_config="cpu")
 
 
 def test_fake_prefill_is_admitted_without_starting_a_bootstrap_server(monkeypatch):

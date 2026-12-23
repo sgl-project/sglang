@@ -43,7 +43,7 @@ def _reset_global_state():
     BaseFusedOp._oot_compile_forward_registry.update(saved_compile)
 
 
-register_cpu_ci(est_time=17, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 _CUDA = PlatformInfo(device_type="cuda", cuda_arch_major=9, cuda_arch_minor=0)
 _HIP = PlatformInfo(device_type="hip")

@@ -30,7 +30,7 @@ from sglang.srt.observability.req_time_stats import APIServerReqTimeStats
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.sampling.sampling_params import SamplingParams
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 _TM, _MI = tokenizer_manager.TokenizerManager, ModelImpl
 _DEC, _EMB = DisaggregationMode.DECODE, MultimodalInputFormat.PRECOMPUTED_EMBEDDING
 _TARGET, _DRAFT = "Glm5NextForConditionalGeneration", "LlamaForCausalLM"

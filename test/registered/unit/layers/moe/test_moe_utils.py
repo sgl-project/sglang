@@ -18,7 +18,7 @@ from sglang.srt.model_executor.forward_context import (  # noqa: E402
     forward_context,
 )
 
-register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
 NUM_EXPERTS, HIDDEN_SIZE, INTERMEDIATE_SIZE, NUM_TOKENS = 8, 16, 12, 4
 

@@ -16,7 +16,7 @@ from sglang.srt.layers.muse_spark import muse_spark_megamoe as megamoe
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=3, stage="base-a", runner_config="cpu")
+register_cpu_ci(est_time=2, stage="base-a", runner_config="cpu")
 
 _EXPERTS, _TOP_K, _CAPACITY = 8, 2, 100
 _BF16 = (_EXPERTS, _TOP_K, 64, 32, "bf16xbf16")

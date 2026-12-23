@@ -27,7 +27,7 @@ from sglang.srt.live_update.stage_checks import check_stage_markers
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 # How the sitecustomize shim loads the recorder: by path, before the engine.
 _LOAD_RECORDER_BY_PATH = """

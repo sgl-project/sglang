@@ -9,7 +9,7 @@ from sglang.test.test_utils import (
     DEFAULT_MODEL_NAME_FOR_TEST_MLA,
 )
 
-register_cuda_ci(est_time=275, stage="extra-b", runner_config="8-gpu-h20")
+register_cuda_ci(est_time=265, stage="extra-b", runner_config="8-gpu-h20")
 
 
 class TestDisaggregationMooncakePrefillLargerTP(HeterogeneousTPServerBase):

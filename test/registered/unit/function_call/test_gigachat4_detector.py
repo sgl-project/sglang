@@ -10,7 +10,7 @@ from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 OPEN = "<｜GCML｜tool_calls>"
 CLOSE = "</｜GCML｜tool_calls>"

@@ -38,7 +38,7 @@ from sglang.srt.sampling.sampling_params import (
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 SCHEMA = {
     "type": "object",

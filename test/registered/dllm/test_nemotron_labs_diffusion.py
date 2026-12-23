@@ -19,7 +19,7 @@ from sglang.test.test_utils import (
     terminate_and_kill_process_tree,
 )
 
-register_cuda_ci(est_time=90, stage="base-b", runner_config="1-gpu-large")
+register_cuda_ci(est_time=743, stage="base-b", runner_config="1-gpu-large")
 
 MODEL = "nvidia/Nemotron-Labs-Diffusion-8B"
 CASES = [

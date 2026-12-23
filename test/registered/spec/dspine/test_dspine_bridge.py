@@ -15,7 +15,7 @@ from sglang.test.dspine_test_utils import (
     check_refinement_with_nearly_cancelled_residual,
 )
 
-register_cuda_ci(est_time=30, stage="base-b", runner_config="1-gpu-small")
+register_cuda_ci(est_time=4, stage="base-b", runner_config="1-gpu-small")
 
 
 class TestDSpineFusedBridge(unittest.TestCase):

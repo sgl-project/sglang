@@ -9,7 +9,7 @@ import torch
 from sglang.kernels.arch import current_arch
 from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=20, stage="base-c", runner_config="2-gpu-gb300")
+register_cuda_ci(est_time=15, stage="base-c", runner_config="2-gpu-gb300")
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()

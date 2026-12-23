@@ -14,7 +14,7 @@ from sglang.srt.constrained.xgrammar_backend import (
 from sglang.srt.sampling.grammar_mask import build_grammar_mask
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class _RawTokenizer:

@@ -9,7 +9,7 @@ import torch
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=60, stage="extra-b", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=20, stage="extra-b", runner_config="4-gpu-b200")
 
 _SUPPORTED = torch.cuda.is_available() and torch.cuda.get_device_capability()[0] in (
     9,

@@ -16,7 +16,7 @@ from sglang.srt.runtime_context import SpawnRanks, publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 # A Quark checkpoint that excludes the GDN projections, like Qwen3.8 MXFP4.
 GDN_EXCLUDED = SimpleNamespace(

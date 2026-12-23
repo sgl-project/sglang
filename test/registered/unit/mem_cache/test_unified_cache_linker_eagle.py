@@ -24,7 +24,7 @@ from sglang.test.kits.unified_radix_cache.fixtures import (
 from sglang.test.kits.unified_radix_cache.mixins import UnifiedRadixCacheFixtures
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 register_cuda_ci(est_time=18, stage="extra-a", runner_config="1-gpu-small")
 register_amd_ci(est_time=30, stage="extra-a", runner_config="1-gpu-small-amd")
 from sglang.test.unified_cache_linker_utils import (

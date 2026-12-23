@@ -21,7 +21,7 @@ from sglang.test.ci.path_routing import (
     under,
 )
 
-register_cpu_ci(est_time=35, suite="base-a-test-cpu")
+register_cpu_ci(est_time=53, suite="base-a-test-cpu")
 
 SHARED_PACKAGES = ("sglang.media_input", "sglang.kernels.ops.mm")
 UNMOVED_MEDIA = (

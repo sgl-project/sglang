@@ -13,7 +13,7 @@ from sglang.test.test_utils import (
     popen_launch_server,
 )
 
-register_cuda_ci(est_time=119, stage="extra-a", runner_config="1-gpu-small")
+register_cuda_ci(est_time=143, stage="extra-a", runner_config="1-gpu-small")
 register_amd_ci(est_time=165, stage="extra-a", runner_config="1-gpu-large-amd")
 
 

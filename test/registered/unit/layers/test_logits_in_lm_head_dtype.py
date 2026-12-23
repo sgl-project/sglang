@@ -10,7 +10,7 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase, published_topology
 
-register_cuda_ci(est_time=10, stage="base-b", runner_config="1-gpu-small")
+register_cuda_ci(est_time=13, stage="base-b", runner_config="1-gpu-small")
 
 # The LM head has more rows than the vocabulary, as when its rows are padded.
 ROWS, HIDDEN, VOCAB, LM_HEAD_ROWS = 3, 8, 37, 40
