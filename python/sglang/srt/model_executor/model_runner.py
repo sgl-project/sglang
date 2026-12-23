@@ -38,6 +38,7 @@ from sglang.srt.configs.model_config import (
     AttentionArch,
     ModelConfig,
     ModelImpl,
+    is_deepseek_dsa,
     is_kimi_k31,
 )
 from sglang.srt.configs.model_execution import (
@@ -844,6 +845,22 @@ class ModelRunner:
     def init_kv_cache_configurator(
         self, draft_parallel_layout: DraftParallelLayout | None = None
     ):
+        if _is_npu and not self.is_draft_worker:
+            from sglang.srt.hardware_backend.npu.moe.mega_moe import (
+                configure_arch35_prefill_capacity,
+            )
+
+            configure_arch35_prefill_capacity(
+                self.model,
+                model_type=self.model_config.hf_text_config.model_type,
+                eager_prefill=(
+                    self.server_args.disable_prefill_cuda_graph
+                    and self.spec_algorithm.is_none()
+                    and not self.server_args.enable_two_batch_overlap
+                    and not get_exec().moe.is_ep_offset_joiner
+                ),
+            )
+
         # The replica count that shares this KV budget is the deployment's, not
         # the one a draft scope reports; the pool is allocated outside any scope,
         # so the PP width comes from the runner's own group.
@@ -1500,6 +1517,21 @@ class ModelRunner:
         dcp_group = get_parallel().dcp_group
         if dcp_group.world_size <= 1:
             return
+        if _is_npu:
+            if self.is_draft_worker:
+                return
+
+            from sglang.srt.hardware_backend.npu.attention import dcp as npu_dcp
+            from sglang.srt.hardware_backend.npu.attention.mla_preprocess import (
+                NPUFusedMLAPreprocess,
+                is_mla_preprocess_enabled,
+            )
+
+        use_mla_preprocess = _is_npu and is_mla_preprocess_enabled()
+        if use_mla_preprocess and not is_deepseek_dsa(self.model_config.hf_config):
+            # Only the DSA preprocessing path consumes replicated Q weights.
+            return
+
         fp8_dtypes = (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
 
         def absorb_weight_16bit(w: torch.Tensor, w_scale) -> Optional[torch.Tensor]:
@@ -1518,6 +1550,10 @@ class ModelRunner:
             if (
                 not getattr(m, "supports_dcp_replicated_q_proj", False)
                 or m.w_kc is None
+                or (
+                    use_mla_preprocess
+                    and not npu_dcp.can_replicate_q_with_mla_preprocess(m)
+                )
             ):
                 continue
             qp = m.q_b_proj if m.has_q_b_proj else m.q_proj
@@ -1530,21 +1566,30 @@ class ModelRunner:
             if isinstance(qp.quant_method, UnquantizedLinearMethod):
                 local = qp.weight.data
                 m.q_b_proj_qrep_weight = dcp_group.all_gather(local.contiguous(), dim=0)
-                # The local q_b_proj rows are this rank's slice of the replica;
-                # alias them so the replica does not double the q_b_proj
-                # footprint.
-                rows = local.shape[0]
-                r = dcp_group.rank_in_group
-                qp.weight.data = m.q_b_proj_qrep_weight[r * rows : (r + 1) * rows]
+                # Keep local ND for prefill when MLAProlog will pack the replica.
+                if not (
+                    use_mla_preprocess and NPUFusedMLAPreprocess.uses_bf16_mlaprolog(m)
+                ):
+                    rows = local.shape[0]
+                    r = dcp_group.rank_in_group
+                    qp.weight.data = m.q_b_proj_qrep_weight[r * rows : (r + 1) * rows]
             elif _is_block_fp8(qp):
                 m.q_b_proj_qrep = _gather_block_fp8_linear(qp, dcp_group)
+            elif _is_npu:
+                if not (
+                    npu_dcp.is_modelslim_dynamic_int8(qp)
+                    or npu_dcp.is_modelslim_mxfp8(qp)
+                ):
+                    continue
+                m.q_b_proj_qrep = npu_dcp.gather_modelslim_q_proj(qp, dcp_group)
             else:
                 logger.warning("dcp_replicate_q_proj: skipping unsupported q-proj")
                 continue
             m.w_kc_qrep = dcp_group.all_gather(w_kc, dim=0)
-            w_vc = absorb_weight_16bit(m.w_vc, m.w_scale)
-            if w_vc is not None:
-                m.w_vc_qrep = dcp_group.all_gather(w_vc, dim=0)
+            if not _is_npu:
+                w_vc = absorb_weight_16bit(m.w_vc, m.w_scale)
+                if w_vc is not None:
+                    m.w_vc_qrep = dcp_group.all_gather(w_vc, dim=0)
             n_prepared += 1
         logger.info(
             "dcp_replicate_q_proj: prepared full-head Q weights for %d MLA layers",
@@ -3199,6 +3244,7 @@ def _gather_block_fp8_linear(layer: torch.nn.Module, group) -> torch.nn.Module:
     replica.orig_dtype = getattr(layer, "orig_dtype", None)
     replica.deepgemm_mxfp8_input = getattr(layer, "deepgemm_mxfp8_input", False)
     replica.keep_plain_weight_layout = getattr(layer, "keep_plain_weight_layout", False)
+    replica.cpu_w8a16_only = layer.cpu_w8a16_only
     replica.prefix = f"{getattr(layer, 'prefix', 'q_b_proj')}.dcp_replica"
     replica.quant_method = layer.quant_method
     layer.quant_method.process_weights_after_loading(replica)
