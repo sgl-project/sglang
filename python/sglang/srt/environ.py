@@ -1473,7 +1473,9 @@ class Envs:
     # asm kernel. That kernel reads seg-packed KV pages, so "asm" also switches
     # the MLA pool to that layout; every pool reader and writer must go through
     # the pool. Under DCP each rank keeps its token-interleaved shard in that
-    # layout and returns the LSE for the cross-rank merge. Startup raises unless:
+    # layout and returns the LSE for the cross-rank merge; there "auto" also
+    # resolves to "asm" but keeps the DCP asm decode on token-major pages, so
+    # only an explicit "asm" selects this kernel. Startup raises unless:
     # --attention-backend aiter for prefill and decode, fp8_e4m3 KV, page size
     # 64, a 512 + 64 latent, 8/16/32/64/128 heads per rank (gathered over the
     # DCP group), no speculative decoding, sliding window or sinks, no host KV

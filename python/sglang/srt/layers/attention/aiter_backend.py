@@ -6080,10 +6080,15 @@ class AiterAttnBackend(AttentionBackend):
         pages, so nothing can fall back once the pool has that layout.
         """
         if not getattr(self.token_to_kv_pool, "mla_seg_page_layout", False):
+            # Under DCP "auto" also resolves to "asm", but only an explicit
+            # "asm" asks the pool for seg-packed pages; "auto" keeps the DCP
+            # asm decode on token-major pages.
+            explicit_asm = envs.SGLANG_AITER_MLA_DECODE_BACKEND.get().lower() == "asm"
             if (
                 is_gfx1250_supported()
                 and self.use_mla
                 and self.mla_decode_backend == "asm"
+                and (self.dcp_world_size <= 1 or explicit_asm)
             ):
                 raise ValueError(
                     "SGLANG_AITER_MLA_DECODE_BACKEND=asm on gfx1250 needs the "

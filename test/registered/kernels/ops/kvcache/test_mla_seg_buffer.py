@@ -376,5 +376,39 @@ def test_startup_guard_rejects_pd(pd_mode):
         _startup_guard(pd_mode=pd_mode)
 
 
+def _backend_asm_init(env_value, dcp_world_size):
+    """The backend's asm-decode init on gfx1250 with a resolved "asm" backend
+    and a token-major pool."""
+    from sglang.srt.environ import envs
+    from sglang.srt.layers.attention import aiter_backend
+
+    backend = SimpleNamespace(
+        token_to_kv_pool=SimpleNamespace(mla_seg_page_layout=False),
+        use_mla=True,
+        mla_decode_backend="asm",
+        dcp_world_size=dcp_world_size,
+    )
+    with (
+        envs.SGLANG_AITER_MLA_DECODE_BACKEND.override(env_value),
+        mock.patch.object(aiter_backend, "is_gfx1250_supported", lambda: True),
+    ):
+        return aiter_backend.AiterAttnBackend._init_gfx1250_mla_asm_decode(
+            backend, None
+        )
+
+
+def test_backend_dcp_auto_keeps_token_major_decode():
+    # Under DCP "auto" resolves to "asm" without asking for seg-packed pages.
+    assert _backend_asm_init("auto", dcp_world_size=2) is False
+
+
+@pytest.mark.parametrize(
+    "env_value,dcp_world_size", [("asm", 1), ("asm", 2), ("auto", 1)]
+)
+def test_backend_asm_needs_seg_pool(env_value, dcp_world_size):
+    with pytest.raises(ValueError, match="seg-packed MLA KV pool"):
+        _backend_asm_init(env_value, dcp_world_size)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
