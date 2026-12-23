@@ -1746,6 +1746,10 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         the step every rank runs eagerly when one rank cannot replay."""
         forward_batch, _ = self.capture_prepare(num_tokens)
         forward_batch.input_embeds = None
+        # A served extend batch carries each request's final-chunk flag; the
+        # capture batch has none. Every request ends its prefill here, the
+        # largest served form of the shape.
+        forward_batch.extend_is_final_cpu = [True] * forward_batch.batch_size
         if forward_batch.global_num_tokens_cpu is not None:
             num_ranks = len(forward_batch.global_num_tokens_cpu)
             forward_batch.original_global_num_tokens_cpu = list(
@@ -2068,8 +2072,14 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         self._attention_breaks = {}
         dp_flags = get_flags().dp
         dp_flags.capturing_prefill_graph = True
+        pool = getattr(self.model_runner, "token_to_kv_pool", None)
+        kv_view_ctx = (
+            pool.backed_prefix_view(pool.page_size)
+            if pool is not None and getattr(pool, "post_capture_active", False)
+            else nullcontext()
+        )
         try:
-            with freeze_gc(get_exec().graph.enable_cudagraph_gc):
+            with kv_view_ctx, freeze_gc(get_exec().graph.enable_cudagraph_gc):
                 with graph_capture(
                     stream=get_or_create_global_graph_capture_stream()
                 ) as graph_capture_context:
@@ -2465,7 +2475,12 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
 
         static_forward_batch = ForwardBatch(
             forward_mode=pcg_forward_mode,
+            # Eager breaks need the logical mode before DP's dummy EXTEND relabel.
+            _original_forward_mode=forward_batch._original_forward_mode,
             batch_size=bs,
+            retained_recurrent_state=getattr(
+                forward_batch, "retained_recurrent_state", None
+            ),
             input_ids=input_ids,
             input_embeds=input_embeds,
             req_pool_indices=forward_batch.req_pool_indices,
@@ -2829,6 +2844,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             input_top_logprobs_val=output.input_top_logprobs_val,
             input_top_logprobs_idx=output.input_top_logprobs_idx,
             input_top_logprobs_weights=output.input_top_logprobs_weights,
+            input_logprob_columns=output.input_logprob_columns,
             input_token_ids_logprobs_val=output.input_token_ids_logprobs_val,
             input_token_ids_logprobs_idx=output.input_token_ids_logprobs_idx,
             input_logprobs_copy_done=output.input_logprobs_copy_done,
