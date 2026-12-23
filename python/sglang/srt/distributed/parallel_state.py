@@ -47,6 +47,7 @@ from torch.distributed import Backend, ProcessGroup
 
 from sglang.srt import platforms
 from sglang.srt.compilation.compilation_config import register_split_op
+from sglang.srt.distributed.device_communicators.tuned_allreduce import TunedAllReduce
 from sglang.srt.distributed.device_communicators.xpu_communicator import (
     xpu_all_reduce_in_place,
 )
@@ -433,6 +434,8 @@ class GroupCoordinator:
     # communicators are only created for world size > 1
     pynccl_comm: Optional[Any]  # PyNccl communicator
     ca_comm: Optional[Any]  # Custom allreduce communicator
+    # The all-reduce tuner's champions, None unless SGLANG_TUNED_*_CONFIG names a table
+    tuned_ar: Optional[TunedAllReduce] = None
     torch_symm_mem_comm: Optional[Any]  # Torch symm mem communicator
     mq_broadcaster: Optional[Any]  # shared memory broadcaster
 
@@ -682,6 +685,13 @@ class GroupCoordinator:
                 device=self.device,
             )
 
+        self.tuned_ar = TunedAllReduce.from_env(
+            group_name,
+            self.world_size,
+            self.cpu_group,
+            self.device,
+        )
+
         # Create communicator for other hardware backends
         from sglang.srt.distributed.device_communicators.hpu_communicator import (
             HpuCommunicator,
@@ -783,6 +793,9 @@ class GroupCoordinator:
         # is already collected in init() and we can capture the quick allreduce directly.
         ca_comm = self.ca_comm
         maybe_ca_context = nullcontext() if ca_comm is None else ca_comm.capture()
+        maybe_tuned_context = (
+            nullcontext() if self.tuned_ar is None else self.tuned_ar.capture()
+        )
 
         # ensure all initialization operations complete before attempting to
         # capture the graph on another stream
@@ -790,7 +803,7 @@ class GroupCoordinator:
         if curr_stream != stream:
             stream.wait_stream(curr_stream)
 
-        with self.device_module.stream(stream), maybe_ca_context:
+        with self.device_module.stream(stream), maybe_ca_context, maybe_tuned_context:
             # In graph mode, we have to be very careful about the collective
             # operations. The current status is:
             #     allreduce \ Mode   |  Eager  |  Graph  |
@@ -891,6 +904,7 @@ class GroupCoordinator:
             if (
                 self.ca_comm is None
                 and self.qr_comm is None
+                and self.tuned_ar is None
                 and self.pymscclpp_comm is None
                 and self.torch_symm_mem_comm is None
                 and pynccl_comm is None
@@ -1109,6 +1123,8 @@ class GroupCoordinator:
         input_: torch.Tensor,
         should_use_pymscclpp_allreduce: Optional[bool] = None,
     ) -> Optional[str]:
+        if self.tuned_ar is not None and self.tuned_ar.accepts(input_):
+            return "tuned"
         if should_use_pymscclpp_allreduce is None:
             should_use_pymscclpp_allreduce = (
                 self.pymscclpp_comm is not None
@@ -1198,6 +1214,8 @@ class GroupCoordinator:
                     out = input_.clone()
                     self._all_reduce_in_place(out)
                     return out
+        if outplace_all_reduce_method == "tuned":
+            return self.tuned_ar.call(input_)
         ca_comm = self.ca_comm
         qr_comm = self.qr_comm
         pymscclpp_comm = self.pymscclpp_comm
@@ -2382,6 +2400,9 @@ class GroupCoordinator:
         # Also before destroy_process_group(): the symmetric workspace is released
         # collectively on cpu_group, after the custom all-reduce drops its views.
         self.ca_comm = None
+        if self.tuned_ar is not None:
+            self.tuned_ar.close()
+            self.tuned_ar = None
         if self.cpu_group is not None:
             from sglang.srt.distributed.device_communicators.symm_workspace import (
                 close_group_symm_workspaces,
