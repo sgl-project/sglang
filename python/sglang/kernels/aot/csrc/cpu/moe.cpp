@@ -832,6 +832,10 @@ static inline void check_moe_scales(
     TORCH_CHECK(w2_scale.has_value(), "missing w2_scale for fp8 w8a16.");
     TORCH_CHECK(block_size.has_value(), "missing block_size for fp8 w8a16.");
     TORCH_CHECK(block_size.value().size() == 2, "expect block_size.size() to be 2.");
+    const auto& blocks = block_size.value();
+    TORCH_CHECK(blocks[0] > 0, "FP8 MoE block_size_N must be positive.");
+    // Per-channel scales ignore the reduction block size.
+    TORCH_CHECK(blocks[0] == 1 || blocks[1] > 0, "FP8 MoE block_size_K must be positive.");
   } else if constexpr (quant == CPUQuantMethod::MXFP4_W4A16) {
     TORCH_CHECK(w1_scale.has_value(), "missing w1_scale for mxfp4.");
     TORCH_CHECK(w2_scale.has_value(), "missing w2_scale for mxfp4.");
