@@ -1717,9 +1717,12 @@ def _deterministic_attention_backend(view: Any) -> dict:
         if not _deterministic_dsa_accepted(view):
             raise ValueError(
                 "The dsa attention backend is supported for deterministic inference only "
-                "for models with a pooled DSA indexer (index_kpool > 1, e.g. GLM-5.3-Flash) on "
-                "gfx950 with --dsa-prefill-backend tilelang and --dsa-decode-backend "
-                "tilelang, without speculative decoding."
+                "on CUDA with --dsa-topk-backend sgl-kernel and FlashMLA DSA backends "
+                "(prefill: flashmla_sparse/flashmla_kv/flashmla_auto, decode: "
+                "flashmla_sparse/flashmla_kv), or for models with a pooled DSA indexer "
+                "(index_kpool > 1, e.g. GLM-5.3-Flash) on gfx950 with "
+                "--dsa-prefill-backend tilelang and --dsa-decode-backend tilelang, "
+                "without speculative decoding."
             )
     elif view.attention_backend not in DETERMINISTIC_ATTENTION_BACKEND_CHOICES:
         # User explicitly specified an incompatible attention backend
@@ -1731,17 +1734,29 @@ def _deterministic_attention_backend(view: Any) -> dict:
 
 
 def _deterministic_dsa_accepted(view: Any) -> bool:
-    # Verified on gfx950 with GLM-5.3-Flash (MXFP4 checkpoint; DSA k-pool indexer) with
-    # the TileLang prefill and decode kernels, with the radix cache off. The check is
-    # about attention only; DSA models without the pooled indexer take another top-k
-    # path, not verified.
-    return (
-        is_gfx95_supported()
-        and _dsa_index_kpool(view) > 1
-        and view.dsa_prefill_backend == "tilelang"
-        and view.dsa_decode_backend == "tilelang"
-        and view.speculative_algorithm is None
-    )
+    if is_gfx95_supported():
+        # Verified on gfx950 with GLM-5.3-Flash (MXFP4 checkpoint; DSA k-pool indexer) with
+        # the TileLang prefill and decode kernels, with the radix cache off. The check is
+        # about attention only; DSA models without the pooled indexer take another top-k
+        # path, not verified.
+        return (
+            _dsa_index_kpool(view) > 1
+            and view.dsa_prefill_backend == "tilelang"
+            and view.dsa_decode_backend == "tilelang"
+            and view.speculative_algorithm is None
+        )
+    if get_platform().is_cuda:
+        return (
+            view.dsa_prefill_backend
+            in ("flashmla_sparse", "flashmla_kv", "flashmla_auto")
+            and view.dsa_decode_backend in ("flashmla_sparse", "flashmla_kv")
+            and view.dsa_topk_backend == "sgl-kernel"
+            and (
+                view.speculative_algorithm is None
+                or view.speculative_dsa_topk_backend == "sgl-kernel"
+            )
+        )
+    return False
 
 
 def _dsa_index_kpool(view: Any) -> int:
