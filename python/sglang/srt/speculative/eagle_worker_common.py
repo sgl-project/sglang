@@ -488,10 +488,7 @@ def build_eagle_verify_input(
     prepared_out_cache_loc = None
     prepared_mrope_positions = None
     if (
-        (
-            inputs_on_triton_device(batch.seq_lens)
-            or batch.seq_lens.device.type == "mlu"
-        )
+        (inputs_on_triton_device(batch.seq_lens) or batch.seq_lens.device.type == "mlu")
         and topk == 1
         and num_draft_tokens == num_steps + 1
         and draft_tokens.shape == (bs, num_steps)

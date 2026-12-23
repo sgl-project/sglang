@@ -106,7 +106,9 @@ def _make_xpu_attention_backend(**backend_kwargs):
         kernel=SimpleNamespace(enable_xpu_monokernel=False),
     )
     spec_state = SimpleNamespace(
-        speculative_eagle_topk=0, speculative_num_draft_tokens=0
+        speculative_algorithm=None,
+        speculative_eagle_topk=0,
+        speculative_num_draft_tokens=0,
     )
     with (
         patch(
