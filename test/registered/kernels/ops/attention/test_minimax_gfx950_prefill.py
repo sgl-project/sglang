@@ -703,10 +703,17 @@ def test_compact_tp1_nvfp4_prefill(monkeypatch):
             ctx.setattr(gluon_prefill, "_gluon_sparse_prefill_per_kv_head", fallback)
             out = gluon_prefill.gluon_sparse_prefill(q, *cache, top, **kw)
         torch.testing.assert_close(out.float(), ref.float(), atol=4e-2, rtol=2e-2)
-        # A separate scale plane can have the right shape but no shared slab.
-        separated = Nvfp4Cache(cache[0].payload, cache[0].scales.clone())
-        safe = gluon_prefill.gluon_sparse_prefill(q, separated, cache[1], top, **kw)
-        assert torch.equal(safe, ref)
+        # A cloned plane is dense while its counterpart retains the page-row
+        # stride. Exercise both directions for both payloads and scales.
+        for side, plane in ((0, "scales"), (1, "scales"), (0, "payload"), (1, "payload")):
+            pair = list(cache)
+            old = pair[side]
+            pair[side] = Nvfp4Cache(
+                old.payload.clone() if plane == "payload" else old.payload,
+                old.scales.clone() if plane == "scales" else old.scales,
+            )
+            safe = gluon_prefill.gluon_sparse_prefill(q, *pair, top, **kw)
+            assert torch.equal(safe, ref), (side, plane)
 
 
 def test_gluon_prefill_meta_does_not_wait_for_queued_work():

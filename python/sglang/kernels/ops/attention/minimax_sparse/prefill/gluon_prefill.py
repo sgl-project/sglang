@@ -599,11 +599,13 @@ def _gluon_sparse_prefill_group(
         and not torch.cuda.is_current_stream_capturing()
     ):
         from . import m31_batch_packed
-        _m31_v3_packed_log(total_q, batch)
-        return m31_batch_packed.forward(
+        packed_out = m31_batch_packed.forward(
             q, k_cache, v_cache, topk_idx, req_to_token, req_pool_indices, seq_lens,
             (req_id, abs_pos, page_start, page_req, page_pos, total_pages), sm_scale,
         )
+        if packed_out is not None:
+            _m31_v3_packed_log(total_q, batch)
+            return packed_out
     # Gather the current layer's prefix and current chunk into SHUFFLE 5D views.
     k_cache, v_cache = _gather_context_to_shuffle(
         k_cache,

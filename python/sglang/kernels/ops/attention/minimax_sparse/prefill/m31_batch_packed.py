@@ -195,9 +195,8 @@ def forward(q, k, v, top, slots, which, seq, meta, scale):
     try:
         slab = pages(k, v).view(-1, ROW * heads)
     except ValueError:
-        if heads == 4:
-            return None
-        raise
+        # Separate payload/scale planes require the strided gather for any TP.
+        return None
     count = meta[-1] // 2
     packed = _get_scratch(count * heads, q.device).view(count, 2 * heads, 128, 72)
     table = make_table(meta[2], count)

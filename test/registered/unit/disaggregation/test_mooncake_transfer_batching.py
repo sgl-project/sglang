@@ -122,13 +122,24 @@ class TestMooncakeTransferQueueSharding(CustomTestCase):
 class TestMooncakeTransferBatching(unittest.TestCase):
     @staticmethod
     def _make_manager(
-        side_effect=None, enable_custom_mem_pool=False, max_batch_indices=0
+        side_effect=None,
+        enable_custom_mem_pool=False,
+        max_batch_indices=0,
+        numpy_engine=False,
     ):
-        engine = MagicMock()
+        # MooncakeTransport discovers the optional NumPy path with hasattr.
+        # An unrestricted MagicMock would advertise methods the engine lacks.
+        methods = ["batch_register", "batch_transfer_sync"]
+        if numpy_engine:
+            methods.append("batch_transfer_sync_np")
+        engine = MagicMock(spec_set=methods)
+        transfer = (
+            engine.batch_transfer_sync_np if numpy_engine else engine.batch_transfer_sync
+        )
         if side_effect is None:
-            engine.batch_transfer_sync.return_value = 0
+            transfer.return_value = 0
         else:
-            engine.batch_transfer_sync.side_effect = side_effect
+            transfer.side_effect = side_effect
         manager = MooncakeKVManager.__new__(MooncakeKVManager)
         manager.__dict__.update(
             engine=engine,
@@ -184,6 +195,7 @@ class TestMooncakeTransferBatching(unittest.TestCase):
 
 
 class TestMooncakeScatteredPages(unittest.TestCase):
+    numpy_engine = False
     SRC = np.array([3, 4, 5, 9, 10, 20, 21, 22, 23, 40], dtype=np.int32)
     DST = np.array([0, 1, 2, 3, 4, 8, 9, 10, 11, 12], dtype=np.int32)
     DEVICE_DST = np.array([30, 31, 32, 50, 51, 52, 53, 54, 70, 71], dtype=np.int32)
@@ -191,7 +203,9 @@ class TestMooncakeScatteredPages(unittest.TestCase):
 
     def _sent(self, *, custom_pool, max_batch, device_dst):
         manager = TestMooncakeTransferBatching._make_manager(
-            enable_custom_mem_pool=custom_pool, max_batch_indices=max_batch
+            enable_custom_mem_pool=custom_pool,
+            max_batch_indices=max_batch,
+            numpy_engine=self.numpy_engine,
         )
         with concurrent.futures.ThreadPoolExecutor() as executor:
             ret = MooncakeKVManager._send_kvcache_generic(
@@ -207,7 +221,24 @@ class TestMooncakeScatteredPages(unittest.TestCase):
                 dst_keys=manager._peers["session"].keys.kv,
             )
         self.assertEqual(ret, 0)
-        return [c.args[1:4] for c in manager.engine.batch_transfer_sync.call_args_list]
+        transfer = manager.engine.batch_transfer_sync
+        if self.numpy_engine:
+            transfer.assert_not_called()
+            transfer = manager.engine.batch_transfer_sync_np
+        batches = []
+        for call in transfer.call_args_list:
+            session, srcs, dsts, lengths, intent = call.args
+            self.assertEqual(session, "session")
+            self.assertEqual(intent, FOREGROUND)
+            values = (srcs, dsts, lengths)
+            if self.numpy_engine:
+                for array in values:
+                    self.assertIsInstance(array, np.ndarray)
+                    self.assertEqual(array.dtype, np.uint64)
+                    self.assertTrue(array.flags.c_contiguous)
+                values = tuple(array.tolist() for array in values)
+            batches.append(values)
+        return batches
 
     def _expected(self, *, layers, lo, hi, device_dst):
         srcs, dsts, lens = [], [], []
@@ -267,7 +298,9 @@ class TestMooncakeScatteredPages(unittest.TestCase):
         for dst, device_dst in ((negative, None), (self.DST, negative)):
             with self.subTest(device_dst=device_dst is not None):
                 manager = TestMooncakeTransferBatching._make_manager(
-                    enable_custom_mem_pool=False, max_batch_indices=0
+                    enable_custom_mem_pool=False,
+                    max_batch_indices=0,
+                    numpy_engine=self.numpy_engine,
                 )
                 with concurrent.futures.ThreadPoolExecutor() as executor:
                     with self.assertRaises(OverflowError):
@@ -284,6 +317,12 @@ class TestMooncakeScatteredPages(unittest.TestCase):
                             dst_keys=manager._peers["session"].keys.kv,
                         )
                 manager.engine.batch_transfer_sync.assert_not_called()
+                if self.numpy_engine:
+                    manager.engine.batch_transfer_sync_np.assert_not_called()
+
+
+class TestMooncakeScatteredPagesNumpy(TestMooncakeScatteredPages):
+    numpy_engine = True
 
 
 def _minimax_m3_pool(*, start: int, end: int, kv_heads: int) -> MiniMaxSparseKVPool:
@@ -1057,6 +1096,7 @@ class TestMooncakeEarlySend(CustomTestCase):
             dst_kv_ptrs=[1000],
             dst_kv_layer_ids=[0],
             dst_kv_item_len=16,
+            dst_kv_item_lens=[16],
             dst_attn_tp_size=1,
             dst_aux_ptrs=[2000],
             dst_aux_item_lens=[16],
@@ -1065,6 +1105,7 @@ class TestMooncakeEarlySend(CustomTestCase):
         manager = SimpleNamespace(
             enable_trace=False,
             enable_staging=False,
+            kv_buffer_tensors=None,
             enable_deferred_decode_kv_release=True,
             _staging_outstanding=defaultdict(int),
             request_status={room: KVPoll.WaitingForInput for room in rooms},
@@ -1091,7 +1132,11 @@ class TestMooncakeEarlySend(CustomTestCase):
             note_send_finished=MagicMock(),
         )
         manager.check_status = lambda room: manager.request_status[room]
-        for name in ("_add_staging_outstanding", "_pop_staging_outstanding"):
+        for name in (
+            "_add_staging_outstanding",
+            "_pop_staging_outstanding",
+            "is_page_row_staging_enabled",
+        ):
             setattr(manager, name, partial(getattr(MooncakeKVManager, name), manager))
         return manager, queue
 

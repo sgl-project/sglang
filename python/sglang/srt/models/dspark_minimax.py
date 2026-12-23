@@ -307,7 +307,14 @@ class DSparkMiniMaxDraftModel(DSparkDraftMixin, MiniMaxDraftBackbone):
             m31_akr_draft.warmup_vocab_gather_norm(self)
 
     def write_target_hidden_kv(self, **kwargs):
+        # A request-owned ring uses physical rows and can run with the HIP
+        # block-FP8 projection. The legacy five-plane writer requires a stacked
+        # projection and assumes a full-context TP4 draft pool.
+        if getattr(kwargs["pool"], "m31_draft_ring", None) is not None:
+            return super().write_target_hidden_kv(**kwargs)
+
         from sglang.srt.models import m31_context_live
+
         return m31_context_live.commit(self, super().write_target_hidden_kv, kwargs)
 
     def prune_to_ctx_kv_injection(self) -> None:

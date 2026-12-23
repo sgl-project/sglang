@@ -27,6 +27,12 @@ def _gather_nvfp4_to_shuffle_kernel(
     sc_page,
     sc_head,
     sc_row,
+    v_pay_page,
+    v_pay_head,
+    v_pay_row,
+    v_sc_page,
+    v_sc_head,
+    v_sc_row,
     stride_r2t_b,
     HEAD_DIM: tl.constexpr,
     PAGE: tl.constexpr,
@@ -57,8 +63,16 @@ def _gather_nvfp4_to_shuffle_kernel(
     # K shuffle page [1, D//X, PAGE, X]: elem(d, t) at (d//X)*(PAGE*X) + t*X + d%X
     k_off = (d[None, :] // X) * (PAGE * X) + off_t[:, None] * X + (d[None, :] % X)
     tl.store(k_out_ptr + page_base + k_off, k_rows.to(k_out_ptr.dtype.element_ty))
+    # Independent K/V planes may have different page strides even when
+    # their shapes match. The selected head's offset is in each base pointer.
+    v_pay_off = nvfp4_slot_offsets(
+        slots, v_pay_page, v_pay_head, v_pay_row, 0, POOL_PAGE_SIZE
+    )
+    v_sc_off = nvfp4_slot_offsets(
+        slots, v_sc_page, v_sc_head, v_sc_row, 0, POOL_PAGE_SIZE
+    )
     v_rows = nvfp4_load_rows(
-        v_payload_ptr, v_scale_ptr, pay_off, sc_off, tmask, HEAD_DIM
+        v_payload_ptr, v_scale_ptr, v_pay_off, v_sc_off, tmask, HEAD_DIM
     )
     # V transposed page [1, PAGE//X, D, X]: elem(d, t) at (t//X)*(D*X) + d*X + t%X
     v_off = (
@@ -99,6 +113,8 @@ def gather_nvfp4_to_shuffle(
         k_cache.payload.shape[0] * pool_page_size,
         *k_cache.payload_strides(),
         *k_cache.scale_strides(),
+        *v_cache.payload_strides(),
+        *v_cache.scale_strides(),
         req_to_token.stride(0),
         HEAD_DIM=k_cache.payload.shape[-1] * 2,
         PAGE=page,

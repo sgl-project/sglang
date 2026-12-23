@@ -14,6 +14,7 @@ from sglang.srt.configs.minimax_vl import (
 )
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.models import minimax_m3
+from sglang.srt.models.dspark import DSparkDraftMixin
 from sglang.srt.models.dspark_minimax import DSparkMiniMaxDraftModel
 from sglang.srt.models.minimax_m3 import (
     MiniMaxM3DecoderLayer,
@@ -142,6 +143,23 @@ def gfx950():
 
 
 class TestMiniMaxM31Rocm(CustomTestCase):
+    def test_ring_verify_preserves_physical_rows_and_commit_lengths(self):
+        model = object.__new__(DSparkMiniMaxDraftModel)
+        nn.Module.__init__(model)
+        locs = torch.tensor([[4349, 4350, 4351, 128, 129, 130, 131, 132]])
+        args = dict(
+            target_hidden=torch.zeros(8, 2),
+            pool=SimpleNamespace(m31_draft_ring=object()),
+            positions=torch.arange(4221, 4229),
+            cache_loc=locs.flatten(),
+            cache_loc_2d=locs,
+            commit_lens=torch.tensor([4], dtype=torch.int32),
+            target_hidden_is_projected=True,
+        )
+        with patch.object(DSparkDraftMixin, "write_target_hidden_kv", autospec=True) as write:
+            model.write_target_hidden_kv(**args)
+            write.assert_called_once_with(model, **args)
+
     def test_loader_requires_every_checkpoint_weight_except_runtime_scales(self):
         model = object.__new__(DSparkMiniMaxDraftModel)
         nn.Module.__init__(model)
