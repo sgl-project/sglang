@@ -21,6 +21,7 @@ from sglang.srt.runtime_context import (
     get_memory,
     get_parallel,
     get_schedule,
+    get_spec,
 )
 
 if TYPE_CHECKING:
@@ -138,6 +139,8 @@ class EagleDraftWorkerBase(ABC):
     # topk=1 chain constants for draft_forward's fast path; None when topk > 1.
     _topk1_parents_prealloc: Optional[torch.Tensor] = None
     _topk1_score_indices_prealloc: Optional[torch.Tensor] = None
+    # Sampled tree (topk > 1, RS) prefix indices [0 .. num_draft_tokens - 2].
+    _sampled_tree_indices_prealloc: Optional[torch.Tensor] = None
     # Set by _capture_cuda_graphs(); None while nothing is captured.
     cuda_graph_runner: Optional[BaseRunner] = None
     cuda_graph_runner_for_draft_extend: Optional[BaseRunner] = None
@@ -212,15 +215,6 @@ class EagleDraftWorkerBase(ABC):
         # For topk=1 the draft tree degenerates to a chain, so parent_list and
         # top_scores_index are runtime-invariant. Must be rebuilt after any
         # change to speculative_num_steps / speculative_num_draft_tokens.
-        if self.topk != 1:
-            return
-        # _override_worker_state can set both directly, bypassing the hook that
-        # pins this relation; the fast path is only valid when it holds.
-        assert self.speculative_num_draft_tokens == self.speculative_num_steps + 1, (
-            "topk=1 requires speculative_num_draft_tokens == speculative_num_steps + 1, "
-            f"got {self.speculative_num_draft_tokens} and {self.speculative_num_steps}"
-        )
-        num_steps = self.speculative_num_steps
         decode_max_bs = (
             get_exec().graph.cuda_graph_config.decode.max_bs
             if get_exec().graph.cuda_graph_config is not None
@@ -231,6 +225,26 @@ class EagleDraftWorkerBase(ABC):
             get_schedule().max_running_requests or 0,
             1,
         )
+        if self.topk != 1:
+            if (
+                get_spec().speculative_use_rejection_sampling
+                and self.speculative_num_draft_tokens > 1
+            ):
+                self._sampled_tree_indices_prealloc = torch.arange(
+                    self.speculative_num_draft_tokens - 1,
+                    dtype=torch.long,
+                    device=self.device,
+                ).repeat(max_bs, 1)
+            else:
+                self._sampled_tree_indices_prealloc = None
+            return
+        # _override_worker_state can set both directly, bypassing the hook that
+        # pins this relation; the fast path is only valid when it holds.
+        assert self.speculative_num_draft_tokens == self.speculative_num_steps + 1, (
+            "topk=1 requires speculative_num_draft_tokens == speculative_num_steps + 1, "
+            f"got {self.speculative_num_draft_tokens} and {self.speculative_num_steps}"
+        )
+        num_steps = self.speculative_num_steps
         # A single-step chain has no parent entries (slow path drops the last
         # step). repeat (not expand): the kernel reads these as contiguous.
         parent_width = num_steps if num_steps > 1 else 0
