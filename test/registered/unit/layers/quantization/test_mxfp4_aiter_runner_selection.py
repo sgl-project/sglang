@@ -54,6 +54,9 @@ class TestMxfp4AiterRunnerSelection(CustomTestCase):
             ("_aiter_k3_opt", False),
             ("_is_cpu", False),
             ("_is_xpu", False),
+            # The cases model non-RDNA runner selection; on an RDNA host the W4A16
+            # path would otherwise take over before any runner is picked.
+            ("_use_rdna_triton_w4a16", False),
         ):
             stack.enter_context(patch.object(mxfp4_module, name, value))
         stack.enter_context(
