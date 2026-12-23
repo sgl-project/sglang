@@ -28,6 +28,30 @@ for _op, _mod, _caps in (
 del _op, _mod, _caps
 
 register_op(
+    "moe.gather_mxfp8_inputs",
+    KernelBackend.TRITON,
+    frozenset({CapabilityRequirement.cuda(min_sm=(10, 0), max_sm=(10, 0))}),
+    module="mxfp8_dp_gather",
+)
+register_op(
+    "moe.rounded_finalize_add",
+    KernelBackend.TRITON,
+    frozenset({CapabilityRequirement.cuda(min_sm=(10, 0), max_sm=(10, 0))}),
+    module="moe_finalize_prefill",
+)
+register_op(
+    "moe.trtllm_fp8_block_scale_local_rows",
+    KernelBackend.JIT,
+    frozenset({CapabilityRequirement.cuda(min_sm=(10, 0), max_sm=(10, 3))}),
+    module="trtllm_local_rows",
+)
+register_op(
+    "moe.zero_moe_padding_rows",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY,
+    module="dp_padding",
+)
+register_op(
     "moe.bf16_mega_gate", KernelBackend.DEEPGEMM, spec.CUDA_SM10X, module="mega_gate"
 )
 
@@ -181,6 +205,18 @@ register_op(
     KernelBackend.JIT,
     spec.CUDA_ONLY,
     module="kimi_k3_situ_and_mul_quant",
+)
+
+register_op(
+    "moe.sigmoid_topk_fp8_quant",
+    KernelBackend.JIT,
+    frozenset({CapabilityRequirement.cuda(min_sm=(8, 0))}),
+)
+
+register_op(
+    "moe.sigmoid_topk_mega_pre_dispatch",
+    KernelBackend.JIT,
+    frozenset({CapabilityRequirement.cuda(min_sm=(9, 0))}),
 )
 
 

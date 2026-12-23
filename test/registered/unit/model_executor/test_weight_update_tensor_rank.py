@@ -14,6 +14,8 @@ from sglang.srt.managers.scheduler_components.weight_updater import (
 from sglang.srt.model_executor.model_runner_components.weight_updater import (
     LocalSerializedTensor,
     WeightUpdater,
+    _engine_rank,
+    unwrap_local_serialized_tensors,
 )
 from sglang.srt.models.gemma import GemmaForCausalLM
 from sglang.srt.runtime_context import get_parallel
@@ -85,6 +87,64 @@ class TestTensorUpdateRank(unittest.TestCase):
         self.assertTrue(success, message)
         self.assertTrue(torch.equal(model.weight.detach(), per_rank[2]))
 
+    def test_unequal_pp_stages_select_and_validate_nested_world_rank_entries(self):
+        """Nested LocalSerializedTensor validation and indexing must follow
+        sum(pp_stage_tp_sizes) and stage_first_rank + tp_rank on every stage."""
+        widths = [2, 4, 2]
+        per_rank = _copies_tagged_by_rank(sum(widths))
+        payload = LocalSerializedTensor(
+            values=[MultiprocessingSerializer.serialize(t) for t in per_rank]
+        )
+        short_payload = LocalSerializedTensor(values=payload.values[:6])
+        rank_pairs = []
+        world = 0
+        for stage, width in enumerate(widths):
+            for lane in range(width):
+                model = torch.nn.Linear(2, 2, bias=False)
+                override = dict(
+                    tp_size=width,
+                    pp_size=len(widths),
+                    pp_stage_tp_sizes=widths,
+                    pp_rank=stage,
+                    tp_rank=lane,
+                )
+                with get_parallel().override(**override):
+                    rank_pairs.append((world, _engine_rank()))
+                success, message = _update(_updater(model), payload, **override)
+                self.assertTrue(success, message)
+                self.assertTrue(torch.equal(model.weight.detach(), per_rank[world]))
+
+                bad_ok, bad_msg = _update(_updater(model), short_payload, **override)
+                self.assertFalse(bad_ok)
+                self.assertIn("(8), got 6", bad_msg)
+                world += 1
+        self.assertEqual(rank_pairs, [(r, r) for r in range(8)])
+
+    def test_unwrap_local_serialized_tensors_validates_and_indexes_unequal_pp(self):
+        widths = [2, 4, 2]
+        per_rank = _copies_tagged_by_rank(sum(widths))
+        payload = LocalSerializedTensor(
+            values=[MultiprocessingSerializer.serialize(t) for t in per_rank]
+        )
+        with (
+            patch(
+                "sglang.srt.model_executor.model_runner_components.weight_updater.monkey_patch_torch_reductions"
+            ),
+            get_parallel().override(
+                tp_size=2,
+                pp_size=3,
+                pp_stage_tp_sizes=widths,
+                pp_rank=2,
+                tp_rank=1,
+            ),
+        ):
+            [(_, tensor)] = unwrap_local_serialized_tensors([("w", payload)], "cpu")
+            self.assertTrue(torch.equal(tensor, per_rank[7]))
+            with self.assertRaisesRegex(ValueError, r"\(8\), got 6"):
+                unwrap_local_serialized_tensors(
+                    [("w", LocalSerializedTensor(values=payload.values[:6]))], "cpu"
+                )
+
 
 def _cpu_runner(model):
     return SimpleNamespace(
@@ -134,6 +194,7 @@ class TestTensorUpdateRebuildsEachIpcTensorOnce(CustomTestCase):
         selector="all",
         load_format="direct",
         flush_cache=None,
+        parallel_override=None,
     ):
         """``draft=None`` is a PP stage that does not host the draft runner."""
         with get_parallel().override(tp_group=SimpleNamespace(cpu_group=None)):
@@ -165,8 +226,9 @@ class TestTensorUpdateRebuildsEachIpcTensorOnce(CustomTestCase):
             flush_cache=flush_cache is not None,
             torch_empty_cache=flush_cache is not None,
         )
+        ranks = parallel_override or dict(tp_size=2, pp_size=1, pp_rank=0, tp_rank=1)
         with (
-            get_parallel().override(tp_size=2, pp_size=1, pp_rank=0, tp_rank=1),
+            get_parallel().override(**ranks),
             patch(
                 "sglang.srt.managers.scheduler_components.weight_updater.control_request_barrier"
             ),
@@ -251,6 +313,28 @@ class TestTensorUpdateRebuildsEachIpcTensorOnce(CustomTestCase):
         self.assertTrue(output.success, output.message)
         for model in (target_model, draft_model):
             self.assertTrue(torch.equal(model.norm.weight.detach(), torch.ones(2)))
+
+    def test_scheduler_update_rejects_short_nested_payload_cleanly_on_unequal_pp(self):
+        """Scheduler-side unwrap must fail cleanly before indexing past a short
+        LocalSerializedTensor on unequal-PP coda ranks."""
+        target_model = torch.nn.Linear(2, 2, bias=False)
+        coda_override = dict(
+            tp_size=2,
+            pp_size=3,
+            pp_stage_tp_sizes=[2, 4, 2],
+            pp_rank=2,
+            tp_rank=1,
+        )
+        short_payload = LocalSerializedTensor(values=[b"x"] * 6)
+        output = self._update(
+            [("weight", short_payload)],
+            _cpu_runner(target_model),
+            None,
+            selector="target",
+            parallel_override=coda_override,
+        )
+        self.assertFalse(output.success)
+        self.assertIn("(8), got 6", output.message)
 
 
 class TestDistributedWeightManifest(CustomTestCase):

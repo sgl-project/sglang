@@ -165,9 +165,10 @@ class TestModelsWithExplicitDpCompletion(CustomTestCase):
                 with self.subTest(non_cuda=non_cuda, reduce_scatterv=use_rsv):
                     trace = []
 
-                    def rsv(value, *, output, sizes):
+                    def rsv(output, value):
                         trace.append("RSv")
-                        output.copy_(value[:2] * 2)
+                        half = value.numel() // 2
+                        output.copy_(value[:half].repeat(2))
 
                     def scatter(output, value, batch):
                         trace.append("slice")
@@ -182,7 +183,9 @@ class TestModelsWithExplicitDpCompletion(CustomTestCase):
                         self.assertEqual(get_forward().mlp_reduce_scatter, use_rsv)
                         return reduce(value) if non_cuda and not use_rsv else value
 
-                    group = types.SimpleNamespace(reduce_scatterv=rsv)
+                    group = types.SimpleNamespace(
+                        world_size=2, rank_in_group=0, all_to_all_single=rsv
+                    )
                     parallel = types.SimpleNamespace(
                         attn_dp_size=2, attn_tp_size=1, tp_size=2, tp_group=group
                     )
@@ -251,6 +254,9 @@ class TestModelsWithExplicitDpCompletion(CustomTestCase):
                                 return_value=use_rsv,
                             ),
                             deepseek_v4.envs.SGLANG_DP_USE_REDUCE_SCATTER.override(
+                                False
+                            ),
+                            dp_attention.envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.override(
                                 False
                             ),
                             patch.object(

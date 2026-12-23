@@ -539,16 +539,21 @@ class TestDeferredDestinationPublish(CustomTestCase):
             allocator.target_window_pool(): 8
         }
 
-        # Five input tokens and four requested output tokens.
-        held = allocator.alloc(largest_take(allocator) - 8)
-        dst = queue.transfer_queue.queue
-        self.assertEqual(queue.move_preallocated(dst), ([], []))
-        self.assertEqual(list(queue.queue.items()), [item])
-        self.assertIsNone(item.req.kv.req_pool_idx)
+        # Five input tokens and four requested output tokens. Retire every row
+        # that leaves the window, so the hold is the window itself: the default
+        # 128-row retirement interval would price this 8-row window at 137.
+        with patch(
+            "sglang.srt.environ.envs.SGLANG_SWA_EVICTION_INTERVAL.get", return_value=1
+        ):
+            held = allocator.alloc(largest_take(allocator) - 8)
+            dst = queue.transfer_queue.queue
+            self.assertEqual(queue.move_preallocated(dst), ([], []))
+            self.assertEqual(list(queue.queue.items()), [item])
+            self.assertIsNone(item.req.kv.req_pool_idx)
 
-        allocator.free(held[-1:])
-        self.assertEqual(queue.move_preallocated(dst), ([item], []))
-        self.assertEqual(list(dst.items()), [item])
+            allocator.free(held[-1:])
+            self.assertEqual(queue.move_preallocated(dst), ([item], []))
+            self.assertEqual(list(dst.items()), [item])
 
     def test_rebootstrap_respects_pending_restore(self):
         from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator

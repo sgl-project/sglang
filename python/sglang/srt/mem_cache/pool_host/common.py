@@ -315,7 +315,6 @@ def _cuda_host_unregister_ranges(
 
 
 def _cuda_host_unregister(buffer: torch.Tensor) -> None:
-    cudart = torch.cuda.cudart()
     registered_ranges = getattr(buffer, _CUDA_HOST_REGISTERED_RANGES_ATTR, None)
     if registered_ranges is None:
         # Compatibility for buffers registered before range metadata was added.
@@ -325,6 +324,7 @@ def _cuda_host_unregister(buffer: torch.Tensor) -> None:
     if not registered_ranges:
         return
 
+    cudart = torch.cuda.cudart()
     remaining_ranges = _cuda_host_unregister_ranges(
         cudart, registered_ranges, operation="host-pool destroy"
     )
@@ -557,6 +557,10 @@ def alloc_with_host_register(
     mlock it. Pinning only applies when pin_memory=True. On ROCm with
     HSA_USERPTR_FOR_PAGED_MEM=0, default-allocator pools come from hipHostMalloc.
     """
+    if math.prod(dims) == 0:
+        buffer = torch.empty(dims, dtype=dtype, device=device)
+        setattr(buffer, _CUDA_HOST_REGISTERED_RANGES_ATTR, [])
+        return buffer
     if _uses_hip_owned_host_memory(pin_memory=pin_memory, allocator=allocator):
         assert device == "cpu", f"HiCache host pools are CPU memory; got {device!r}"
         _log_hip_owned_host_pool()

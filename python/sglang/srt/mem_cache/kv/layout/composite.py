@@ -22,15 +22,17 @@ from typing import ClassVar, Dict, List, Protocol, Tuple, runtime_checkable
 
 import torch
 
+from sglang.srt.mem_cache.kv.decl import MLAGeometry
 from sglang.srt.mem_cache.kv.layout.base import (
     SubPoolSpec,
     check_physical_id_bound,
     dense_rows,
 )
-from sglang.srt.mem_cache.layout.token_major import ROW_ALIGN_BYTES
+from sglang.srt.mem_cache.layout.token_major import ROW_ALIGN_BYTES, store_dtype_for
 
 PER_TOKEN = "token"
 PER_PAGE = "page"
+DRAFT_KV_PART = "draft_kv"
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -101,6 +103,44 @@ class LayerMajorRows(UnitPart):
                 (pages, p, 1, row),
                 (spec.page_bytes(), row, row, 1),
                 offset + l * p * row,
+            )
+            for l in range(self.layer_num)
+        ]
+
+    def typed_views(
+        self,
+        raw: torch.Tensor,
+        *,
+        offset: int,
+        spec: "CompositeSubPoolSpec",
+        pages: int,
+        dtype: torch.dtype,
+    ) -> List[torch.Tensor]:
+        """Per layer, ``(pages, page_size, 1, row_bytes // itemsize)`` views in
+        ``dtype``, pages a unit apart."""
+        itemsize = dtype.itemsize
+        assert self.row_bytes % itemsize == 0, (
+            f"part {self.name!r}: row_bytes {self.row_bytes} is not a multiple of "
+            f"{dtype} itemsize {itemsize}"
+        )
+        assert spec.page_bytes() % itemsize == 0, (
+            f"sub-pool {spec.name!r}: page_bytes {spec.page_bytes()} is not a "
+            f"multiple of {dtype} itemsize {itemsize}"
+        )
+        assert offset % itemsize == 0, (
+            f"part {self.name!r}: byte offset {offset} is not aligned to "
+            f"{dtype} itemsize {itemsize}"
+        )
+        p = spec.page_size
+        width = self.row_bytes // itemsize
+        page_stride = spec.page_bytes() // itemsize
+        typed = raw.view(dtype)
+        return [
+            torch.as_strided(
+                typed,
+                (pages, p, 1, width),
+                (page_stride, width, width, 1),
+                (offset + l * p * self.row_bytes) // itemsize,
             )
             for l in range(self.layer_num)
         ]
@@ -193,6 +233,25 @@ class CompositeSubPoolSpec(SubPoolSpec):
         super().__post_init__()
         names = [part.name for part in self.parts]
         assert len(set(names)) == len(names), f"duplicate unit parts {names}"
+        if self.draft_part is not None:
+            assert isinstance(self.draft_part.geometry, MLAGeometry), (
+                f"composite sub-pool {self.name!r} carries an MLA draft part only; "
+                f"got {type(self.draft_part.geometry).__name__}"
+            )
+            assert self.draft_part.token_replicas == 1, (
+                f"composite sub-pool {self.name!r} requires token_replicas=1 for "
+                f"fused drafts; got {self.draft_part.token_replicas}"
+            )
+            draft_rows = self.part(DRAFT_KV_PART)
+            assert isinstance(draft_rows, LayerMajorRows), (
+                f"composite sub-pool {self.name!r} draft part must be LayerMajorRows"
+            )
+            store_dtype = self._draft_store_dtype()
+            offset = self.offsets()[DRAFT_KV_PART]
+            assert offset % store_dtype.itemsize == 0, (
+                f"composite sub-pool {self.name!r}: draft part offset {offset} is "
+                f"not aligned to {store_dtype}"
+            )
         if not self.uniform():
             flat = [part.name for part in self.parts if not part.page_addressable]
             if flat:
@@ -263,6 +322,36 @@ class CompositeSubPoolSpec(SubPoolSpec):
         return self.part(name).views(
             arena.raw, offset=self.offsets()[name], spec=self, pages=pages
         )
+
+    def typed_part_views(
+        self, arena, name: str, dtype: torch.dtype
+    ) -> List[torch.Tensor]:
+        """Per layer, ``LayerMajorRows`` part ``name`` viewed in ``dtype``."""
+        part = self.part(name)
+        assert isinstance(part, LayerMajorRows), (
+            f"sub-pool {self.name!r}: part {name!r} is {type(part).__name__}, "
+            "expected LayerMajorRows"
+        )
+        pages = dense_rows(arena, self.name) // self.page_size
+        check_physical_id_bound(sub_pool=self.name, n_rows=pages * self.page_size)
+        return part.typed_views(
+            arena.raw,
+            offset=self.offsets()[name],
+            spec=self,
+            pages=pages,
+            dtype=dtype,
+        )
+
+    def draft_views(self, arena) -> Tuple[List[torch.Tensor], ...]:
+        """Per-lane latent views of the draft part fused into this composite
+        sub-pool's pages."""
+        assert self.draft_part is not None, (
+            f"sub-pool {self.name!r} carries no fused draft part"
+        )
+        return (self.typed_part_views(arena, DRAFT_KV_PART, self._draft_store_dtype()),)
+
+    def _draft_store_dtype(self) -> torch.dtype:
+        return store_dtype_for(self.draft_part.geometry.kv_cache_dtype)
 
     def get_dtype(self) -> torch.dtype:
         return torch.uint8

@@ -408,6 +408,132 @@ def test_moe_fused_gate_sigmoid_matches_aot(
     )
 
 
+# Output of sgl-kernel's AOT moe_fused_gate (single-group vectorized kernel,
+# num_expert_group=1, topk=8, no scale on output) on _aot_gate_inputs(),
+# recorded from the sgl-kernel 0.4.1 build that still ships it.
+_AOT_GATE_IDS = [
+    [248, 21, 178, 187, 82, 157, 190, 68],
+    [248, 181, 247, 203, 101, 1, 35, 59],
+    [248, 203, 178, 155, 156, 85, 134, 40],
+    [247, 160, 4, 189, 219, 59, 1, 41],
+    [30, 187, 247, 203, 156, 190, 1, 10],
+    [181, 160, 59, 190, 187, 203, 155, 185],
+    [187, 190, 139, 189, 231, 85, 7, 107],
+    [181, 12, 219, 82, 139, 251, 5, 134],
+]
+_AOT_GATE_WEIGHT_BITS = [
+    [
+        0x3DCF0C38,
+        0x3E0A7C26,
+        0x3E0ECBC9,
+        0x3DFA1BC8,
+        0x3E05BDEE,
+        0x3E0B271F,
+        0x3DC65220,
+        0x3E0E15F4,
+    ],
+    [
+        0x3DD7E015,
+        0x3E05F5FB,
+        0x3DDF91F0,
+        0x3E0021E4,
+        0x3E0BC3BD,
+        0x3E0B0CF0,
+        0x3E0C9070,
+        0x3DF59C04,
+    ],
+    [
+        0x3E056B55,
+        0x3DFA1477,
+        0x3DFB99CE,
+        0x3E02EBCF,
+        0x3E03544A,
+        0x3DFC50D4,
+        0x3DEB8F62,
+        0x3E058D53,
+    ],
+    [
+        0x3E050051,
+        0x3DE954A5,
+        0x3E0526E0,
+        0x3E09D207,
+        0x3E040012,
+        0x3E00316F,
+        0x3E044453,
+        0x3DDDCD3E,
+    ],
+    [
+        0x3E09F62C,
+        0x3E048202,
+        0x3DF00489,
+        0x3DFD3AF8,
+        0x3E082E3B,
+        0x3DC24B3E,
+        0x3E06FCDE,
+        0x3E0A975D,
+    ],
+    [
+        0x3E01C33C,
+        0x3DEFBC8E,
+        0x3E0D6690,
+        0x3DD64F34,
+        0x3DF81F6F,
+        0x3E00A7C8,
+        0x3E09243B,
+        0x3E07F497,
+    ],
+    [
+        0x3E074654,
+        0x3DE2D1FD,
+        0x3E055D46,
+        0x3E0A3D5A,
+        0x3E0A1ED5,
+        0x3E009EA6,
+        0x3E014BC3,
+        0x3DD7599D,
+    ],
+    [
+        0x3DEF1E6E,
+        0x3DF6776F,
+        0x3E0EC653,
+        0x3E08054A,
+        0x3DFCB222,
+        0x3E00039F,
+        0x3E05F3F2,
+        0x3DE431AE,
+    ],
+]
+
+
+def _aot_gate_inputs() -> Tuple[torch.Tensor, torch.Tensor]:
+    # A bias spread of a few tenths over a large offset, like GLM-5's, so
+    # the expert ranking is sensitive to the last bits of the sigmoid.
+    g = torch.Generator().manual_seed(2026)
+    logits = (torch.randn(8, 256, generator=g) * 2.0).to(torch.bfloat16).float()
+    bias = 35.5 + 0.2 * torch.randn(256, generator=g)
+    return logits.to(DEVICE), bias.float().to(DEVICE)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_moe_fused_gate_aot_gate_numerics_is_bit_exact(dtype: torch.dtype) -> None:
+    """aot_gate_numerics must keep reproducing the AOT gate bit for bit: a
+    last-bit weight or a swapped near-tied expert moves a model's hidden
+    states off the reference serving stack's."""
+    logits, bias = _aot_gate_inputs()
+    weights, ids = moe_fused_gate(
+        logits.to(dtype),
+        bias,
+        topk=8,
+        scoring_func="sigmoid",
+        renormalize=True,
+        routed_scaling_factor=2.5,
+        apply_routed_scaling_factor_on_output=False,
+        aot_gate_numerics=True,
+    )
+    assert ids.cpu().tolist() == _AOT_GATE_IDS
+    assert weights.cpu().view(torch.int32).tolist() == _AOT_GATE_WEIGHT_BITS
+
+
 @pytest.mark.parametrize(
     "num_experts,num_expert_group,topk_group,topk",
     [

@@ -133,7 +133,8 @@ class DeepseekSparseAttnBackendKPoolMixin:
                 physical_page_size=self.physical_page_size,
                 real_page_table=metadata.real_page_table,
                 num_draft_tokens=1,
-                write_start=(forward_batch.seq_lens - 1).to(torch.int32),
+                # A draft step's visible length counts its own key, like decode's.
+                write_start=metadata.cache_seqlens_int32 - 1,
                 index_page_size=index_page_size,
                 build_schedule_metadata=build_schedule_metadata,
             )

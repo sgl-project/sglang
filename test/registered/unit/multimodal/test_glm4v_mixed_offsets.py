@@ -10,6 +10,7 @@ from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import Glm4vImageProcessor as HfGlm4vImageProcessor
 from transformers import Glm4vProcessor, Glm4vVideoProcessor, PreTrainedTokenizerFast
 
+from sglang.srt.managers.req_types import MultimodalDataItem
 from sglang.srt.multimodal.media_budget import MediaThreadPool
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors import glm4v as glm4v_module
@@ -18,6 +19,7 @@ from sglang.srt.multimodal.processors.glm4v import (
     Glm4vImageProcessor,
     _glm4v_uses_mrope,
     _merge_glm_video_configs,
+    _pre_resize_frames_for_processor,
     glm_decode_frames_at,
     glm_processor_video_config,
     glm_sample_and_decode_sync,
@@ -103,6 +105,121 @@ def test_glm4v_keeps_interleaved_media_offsets_in_their_modalities():
         (8, 8),
         (10, 10),
     ]
+
+
+def test_glm4v_encoder_disaggregated_prompt_keeps_image_grid_positions():
+    """A language-only server rebuilds the prompt from the encoder's embeddings
+    and grids; its image tokens used to get plain text positions because the
+    grids never reached the M-RoPE computation."""
+    processor = _processor()
+    processor.IM_START_TOKEN_ID = 97
+    processor.IM_END_TOKEN_ID = 96
+    processor.hf_config = SimpleNamespace(
+        image_token_id=99,
+        video_start_token_id=101,
+        video_end_token_id=102,
+        vision_config=SimpleNamespace(spatial_merge_size=2),
+    )
+
+    # One image whose 4 x 6 patch grid merges into 2 x 3 tokens.
+    output = processor.get_mm_data(
+        [5, 97, 99, 96, 7],
+        {Modality.IMAGE: torch.zeros(6, 8)},
+        img_grid_thw=torch.tensor([[1, 4, 6]]),
+    )
+
+    assert output.input_ids == [5, 97] + [99] * 6 + [96, 7]
+    expected = torch.tensor(
+        [
+            [0, 1, 2, 2, 2, 2, 2, 2, 5, 6],
+            [0, 1, 2, 2, 2, 3, 3, 3, 5, 6],
+            [0, 1, 2, 3, 4, 2, 3, 4, 5, 6],
+        ]
+    )
+    assert torch.equal(output.mrope_positions, expected)
+    assert output.mrope_position_delta.item() == 7 - 10
+
+
+@pytest.mark.parametrize(
+    "media, grid_format",
+    [
+        ((), "tensor"),
+        (("wide",), "tensor"),
+        (("wide", "tall"), "tensor"),
+        (("tall", "wide"), "tensor"),
+        (("wide", "video_wide", "tall", "video_tall"), "tensor"),
+        (("square",), "tensor"),
+        (("wide",), "list"),
+        (("wide",), "numpy"),
+        (("square", "video_wide", "tall", "video_tall"), "list"),
+        (("square", "video_wide", "tall", "video_tall"), "numpy"),
+        (("square", "video_wide", "tall", "video_tall"), "mixed"),
+    ],
+)
+def test_glm4v_split_items_rebuild_precomputed_mrope(media, grid_format):
+    processor = _processor()
+    processor.hf_config = SimpleNamespace(
+        image_token_id=99,
+        video_start_token_id=101,
+        video_end_token_id=102,
+        rope_scaling={"mrope_section": [8, 12, 12]},
+        vision_config=SimpleNamespace(spatial_merge_size=2),
+    )
+    grids = {
+        "wide": torch.tensor([[1, 2, 6]], dtype=torch.int32),
+        "tall": torch.tensor([[1, 4, 2]], dtype=torch.int32),
+        "square": torch.tensor([[1, 4, 4]], dtype=torch.int32),
+        "video_wide": torch.tensor([[2, 2, 4]], dtype=torch.int32),
+        "video_tall": torch.tensor([[1, 4, 2]], dtype=torch.int32),
+    }
+    ids, items = [5], []
+    images, videos = [], []
+    for index, name in enumerate(media):
+        grid = grids[name]
+        t, h, w = grid[0].tolist()
+        if name.startswith("video"):
+            videos.append(grid)
+            ids += [101] + ([6] + [99] * (h * w // 4)) * t + [102]
+            modality, key = Modality.VIDEO, "video_grid_thw"
+        else:
+            images.append(grid)
+            ids += [97] + [99] * (t * h * w // 4) + [96]
+            modality, key = Modality.IMAGE, "image_grid_thw"
+        item_format = (
+            ("tensor", "list", "numpy")[index % 3]
+            if grid_format == "mixed"
+            else grid_format
+        )
+        metadata = (
+            grid.tolist()
+            if item_format == "list"
+            else grid.numpy()
+            if item_format == "numpy"
+            else grid
+        )
+        items.append(
+            MultimodalDataItem(modality=modality, model_specific_data={key: metadata})
+        )
+    ids += [7]
+    expected, expected_delta = glm4v_module.MRotaryEmbedding.get_rope_index_glm4v(
+        input_ids=torch.tensor([ids]),
+        hf_config=processor.hf_config,
+        image_grid_thw=torch.cat(images) if images else None,
+        video_grid_thw=torch.cat(videos) if videos else None,
+        attention_mask=None,
+    )
+    positions, delta = processor.compute_mrope_positions(ids, items)
+    assert torch.equal(positions, expected.squeeze(1))
+    assert torch.equal(delta, expected_delta)
+    assert positions.dtype == expected.dtype
+    assert positions.device == expected.device
+    if media == ("square",):
+        assert positions.tolist() == [
+            [0, 1, 2, 2, 2, 2, 4, 5],
+            [0, 1, 2, 2, 3, 3, 4, 5],
+            [0, 1, 2, 3, 2, 3, 4, 5],
+        ]
+        assert delta.item() == -2
 
 
 def _tiny_glm4v_hf_processor():
@@ -403,6 +520,18 @@ def test_glm_decode_drops_request_per_frame_cap_over_pixel_budget(monkeypatch):
     assert glm_decode_frames_at(video, [0], config, budget_frame_count=3) == (
         "presize",
     )
+
+
+def test_glm5_video_presize_pads_frames_to_the_canvas():
+    """Glm5NextVideoProcessor pads frames to the patch grid; stretching them moved every pixel."""
+    budget = glm_processor_video_config(_Glm5NextLikeVideoProcessor())[
+        "_presize_budget"
+    ]
+    frames = torch.randint(1, 256, (2, 360, 640, 3), dtype=torch.uint8)
+    out = _pre_resize_frames_for_processor(frames, **budget)
+    assert out.shape == (2, 364, 644, 3)
+    assert torch.equal(out[:, :360, :640], frames)
+    assert not out[:, 360:].any() and not out[:, :, 640:].any()
 
 
 @pytest.mark.parametrize(

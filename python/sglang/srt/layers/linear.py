@@ -267,6 +267,9 @@ class LinearBase(torch.nn.Module):
         # A model sets this before weights load to ask for the DeepGEMM-packed
         # MXFP8 input path; Fp8LinearMethod keeps it True only once prepared.
         self.deepgemm_mxfp8_input = False
+        # A model sets this to run few-row block-FP8 calls on fp8_block_gemv
+        # instead of DeepGEMM (Fp8LinearMethod.apply).
+        self.fp8_small_m_gemv = False
         if quant_config is None:
             from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 

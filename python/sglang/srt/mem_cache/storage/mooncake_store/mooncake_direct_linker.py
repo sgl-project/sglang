@@ -46,6 +46,26 @@ DEFAULT_LOAD_THREADS = 4
 MAX_RANGES_PER_READ = 4096
 
 
+def _resolve_cp_sharing(
+    *,
+    rank_replicated: bool,
+    tp_rank: int,
+    attn_cp_rank: int,
+    kv_sharded: bool,
+    dcp_sharded: bool,
+) -> tuple[bool, int | None]:
+    """Full-page replicated CP stores identical pages on every CP rank, so share
+    the ``cp0`` key space with ``CP=1`` peers and elect ``(tp=0, cp=0)`` to write."""
+    cp_replicated = rank_replicated and not kv_sharded and not dcp_sharded
+    offload_owner = not rank_replicated or (
+        tp_rank == 0 and (not cp_replicated or attn_cp_rank == 0)
+    )
+    # A page-interleaved page has one owner rank, and a load may place it
+    # on another CP rank than the one that offloaded it.
+    key_cp_rank = None if kv_sharded else (0 if cp_replicated else attn_cp_rank)
+    return offload_owner, key_cp_rank
+
+
 def _storage_suffix(
     *, rank_replicated: bool, tp_rank: int, attn_cp_rank: int | None, pp_rank: int
 ) -> str:
@@ -172,7 +192,15 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             tp_rank = torch.distributed.get_rank(group=tp_group)
             tp_size = torch.distributed.get_world_size(group=tp_group)
         rank_replicated = self.pool_group.rank_replicated
-        self.offload_owner = not rank_replicated or tp_rank == 0
+        kv_sharded = any(pool.placement is not None for pool in self.pools.values())
+        dcp_sharded = any(pool.dcp_sharded for pool in self.pools.values())
+        self.offload_owner, key_cp_rank = _resolve_cp_sharing(
+            rank_replicated=rank_replicated,
+            tp_rank=tp_rank,
+            attn_cp_rank=params.attn_cp_rank,
+            kv_sharded=kv_sharded,
+            dcp_sharded=dcp_sharded,
+        )
         extra_config = deepcopy(extra_config or {})
         self.load_layer_group = max(
             1,
@@ -225,10 +253,6 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             self.load_stream = device_module.Stream(device=self.device)
         self.storage.mem_pool_host = self.pool_group
         self.storage.registered_pools = self.pools
-        # A page-interleaved page has one owner rank, and a load may place it
-        # on another CP rank than the one that offloaded it.
-        kv_sharded = any(pool.placement is not None for pool in self.pools.values())
-        key_cp_rank = None if kv_sharded else params.attn_cp_rank
         storage_suffix = _storage_suffix(
             rank_replicated=rank_replicated,
             tp_rank=tp_rank,
@@ -248,6 +272,10 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             dcp_size=get_parallel().attn_dcp_size,
             dcp_rank=get_parallel().attn_dcp_rank,
         )
+        for name, pool in self.pools.items():
+            if pool.key_tag:
+                base = self.storage.pool_suffixes.get(name, storage_suffix)
+                self.storage.pool_suffixes[name] = f"{base}_{pool.key_tag}"
         logger.info(
             "Mooncake direct linker storage topology: "
             "rank_replicated=%s, tp_rank=%d/%d, offload_owner=%s, suffix=%s, "
@@ -438,8 +466,13 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             rows = []
             for stage_suffixes in self.pp_stage_suffixes:
                 for transfer in expanded:
+                    stage_suffix = stage_suffixes.get(transfer.name)
+                    if stage_suffix is None:
+                        if transfer.name == PoolName.INDEXER:
+                            continue
+                        raise KeyError(transfer.name)
                     component_keys, _ = self.storage._get_hybrid_page_component_keys(
-                        page_keys, transfer, stage_suffixes[transfer.name]
+                        page_keys, transfer, stage_suffix
                     )
                     rows.append((transfer, len(keys)))
                     keys.extend(self.storage._tag_keys(component_keys))

@@ -196,6 +196,7 @@ impl CacheAwarePolicy {
             && config.cache_affinity_min_match_ratio.is_none_or(unit)
             && config.load_factor.is_finite()
             && config.load_factor >= 1.0
+            && config.min_load_choices > 0
             && config.worker_queue_limit.is_none()
             && config.saturation_queue_floor.is_none();
         if !valid {
@@ -205,7 +206,10 @@ impl CacheAwarePolicy {
         }
         Ok(Self {
             source,
-            fallback: Arc::new(PowerOfTwoPolicy::new(Arc::clone(&engine_load))),
+            fallback: Arc::new(
+                PowerOfTwoPolicy::new(Arc::clone(&engine_load))
+                    .with_choices(config.min_load_choices),
+            ),
             engine_load,
             config,
             admission: Arc::new(AdmissionLimits::default()),

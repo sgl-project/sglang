@@ -55,6 +55,8 @@ class Fp4Indexer(Indexer):
         weights_raw: torch.Tensor,
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
+        *,
+        cos_sin_cache: Optional[torch.Tensor],
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         # Reached from the merged no-RoPE K / head-gate GEMM only, whose gate is BF16.
         return q, indexer_head_gate(weights_raw, self.softmax_scale)

@@ -125,7 +125,7 @@ def gather_full_logits(
         (tp,) + tuple(logits.shape), dtype=logits.dtype, device=logits.device
     )
     tp_group.all_gather_into_tensor(out.view(-1), logits.contiguous().view(-1))
-    if softcap is not None and out.is_cuda:
+    if out.is_cuda and logits.ndim == 2 and vocab_size <= tp * logits.shape[1]:
         dst = torch.empty((rows, vocab_size), dtype=torch.float32, device=logits.device)
         return gathered_softcap_logits(out, softcap, dst)
     full = out.movedim(0, 1).reshape(rows, -1)[:, :vocab_size].float()

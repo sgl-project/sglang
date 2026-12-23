@@ -2,6 +2,7 @@
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import torch
@@ -260,6 +261,43 @@ class TestDevicePoolEntry(CustomTestCase):
 
 
 class TestDevicePoolGroup(CustomTestCase):
+    def test_mla_broadcast_restores_packed_draft_buffers(self):
+        """Rank-zero load-back must broadcast both target and packed MTP KV."""
+        from sglang.srt.mem_cache.unified_cache.linker_mla_dedup import (
+            LinkerMLADedupBroadcaster,
+        )
+
+        buffers = [torch.zeros((4, width), dtype=torch.uint8) for width in (3, 5)]
+        entry = SimpleNamespace(
+            layer_mapping={0: (0, 1)},
+            components=[buffers],
+            page_size=1,
+            buffer_meta=[[(4, 1, b.shape[1]) for b in buffers]],
+        )
+        group = SimpleNamespace(
+            rank_replicated=True, entry_map={PoolName.KV: entry}, num_layers=1
+        )
+        with (
+            patch("torch.distributed.get_rank", return_value=1),
+            patch(
+                "sglang.srt.mem_cache.mla_host_dedup.mla_dedup_rank_and_size",
+                return_value=(1, 2),
+            ),
+        ):
+            broadcaster = LinkerMLADedupBroadcaster(group, None, 0)
+        payloads = iter((7, 11))
+        with patch(
+            "torch.distributed.broadcast",
+            side_effect=lambda chunk, **_: chunk.fill_(next(payloads)),
+        ):
+            broadcaster.broadcast_loaded_layer(
+                0, {PoolName.KV: (torch.tensor([2]), None)}
+            )
+        for buffer, value in zip(buffers, (7, 11)):
+            self.assertTrue(torch.all(buffer[2] == value))
+            self.assertEqual(buffer[:2].sum().item(), 0)
+            self.assertEqual(buffer[3].sum().item(), 0)
+
     def test_resolve_transfers_expands_physical_pools(self):
         entries = [
             SimpleNamespace(
@@ -364,6 +402,12 @@ class TestDevicePoolGroup(CustomTestCase):
 
 
 class TestHybridDevicePoolAssembler(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        from sglang.srt.runtime_context import get_parallel
+
+        self.enterContext(get_parallel().override(attn_dcp_size=1))
+
     def _register_mooncake_buffers(self, group):
         from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
             MooncakeDirectLinker,
@@ -438,6 +482,103 @@ class TestHybridDevicePoolAssembler(CustomTestCase):
         for layer in range(group.num_layers):
             broadcaster.broadcast_loaded_layer(layer, prepared)
         self.assertEqual(sorted(index for is_kv, index in sent if is_kv), [0, 1, 2])
+
+    def test_dsa_window_roundtrip_includes_sparse_indexer_and_draft(self):
+        """Restore every physical pool at new slots, including shared-topk gaps.
+
+        A window pool needs a separate index space and expanded-layer mapping;
+        skipping the indexer or packed draft silently corrupts resumed decode.
+        """
+        from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool, MLATokenToKVPool
+        from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+
+        mla = dict(
+            page_size=64,
+            kv_lora_rank=8,
+            qk_rope_head_dim=8,
+            device="cpu",
+            enable_memory_saver=False,
+        )
+        dsa = dict(**mla, index_head_dim=128, kv_cache_dim=16)
+        cache = SWAKVPool(
+            size=256,
+            size_swa=256,
+            page_size=64,
+            dtype=torch.bfloat16,
+            head_num=1,
+            head_dim=16,
+            swa_attention_layer_ids=[2],
+            full_attention_layer_ids=[0, 1, 3],
+            device="cpu",
+            full_kv_pool_class=DSATokenToKVPool,
+            swa_kv_pool_class=MLATokenToKVPool,
+            full_kv_pool_kwargs=dict(**dsa, skip_topk_layers=[False, True, False]),
+            swa_kv_pool_kwargs=mla,
+        )
+        full, swa = cache.full_kv_pool, cache.swa_kv_pool
+        draft = DSATokenToKVPool(size=256, layer_num=1, dtype=torch.bfloat16, **dsa)
+        for pool in (full, draft, swa):
+            for buffer in pool.kv_buffer:
+                buffer.copy_(torch.arange(buffer.shape[0]).view(-1, 1, 1))
+        for pool in (full, draft):
+            for buffer in pool.index_k_with_scale_buffer:
+                buffer.copy_(torch.arange(buffer.shape[0]).view(-1, 1))
+        group = resolve_hybrid_device_pool_group(
+            kvcache=cache,
+            page_size=64,
+            params=SimpleNamespace(mtp_draft_device_pools=(draft,)),
+            components={ComponentType.FULL, ComponentType.SWA},
+        )
+        self.assertEqual(group.num_layers, 4)
+        self.assertEqual(
+            group.sources,
+            {
+                PoolName.KV: PoolName.KV,
+                PoolName.INDEXER: PoolName.KV,
+                PoolName.SWA: PoolName.SWA,
+            },
+        )
+        self.assertEqual(
+            group.entry_map[PoolName.INDEXER].layer_mapping, {0: (0, 2), 3: 1}
+        )
+        self.assertEqual(group.entry_map[PoolName.SWA].layer_mapping, {2: 0})
+        self._assert_window_roundtrip(group)
+        # Check the original allocations too: an incomplete assembled view
+        # can otherwise agree with itself while silently omitting draft state.
+        for pool in (full, draft):
+            for buffer in pool.kv_buffer:
+                self.assertTrue(torch.equal(buffer[:64], buffer[128:192]))
+            for buffer in pool.index_k_with_scale_buffer:
+                if buffer.numel():
+                    self.assertTrue(torch.equal(buffer[0:1], buffer[2:3]))
+        self.assertTrue(
+            torch.equal(swa.kv_buffer[0][64:128], swa.kv_buffer[0][192:256])
+        )
+
+    def _assert_window_roundtrip(self, group):
+        import ctypes
+
+        for name, entry in group.entry_map.items():
+            source = torch.arange(64) if name != PoolName.SWA else torch.arange(64, 128)
+            dest = source + 128
+            ptrs, sizes = entry.get_page_buffer_meta(source)
+            objects = [ctypes.string_at(ptr, size) for ptr, size in zip(ptrs, sizes)]
+            packed = b"".join(objects)
+            for layer in range(group.num_layers):
+                ranges = entry.get_prepared_layer_range_meta(
+                    entry.prepare_locations(dest), layer
+                )
+                if ranges is None:
+                    continue
+                for pointers, lengths, offsets in zip(*ranges):
+                    for ptr, length, offset in zip(pointers, lengths, offsets):
+                        ctypes.memmove(ptr, packed[offset : offset + length], length)
+            ptrs, sizes = entry.get_page_buffer_meta(dest)
+            self.assertEqual(
+                [ctypes.string_at(ptr, size) for ptr, size in zip(ptrs, sizes)],
+                objects,
+                name,
+            )
 
     def _dspark_m31_nvfp4_group(self, *, target_layers, draft_layers):
         from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
@@ -736,6 +877,18 @@ class TestHybridDevicePoolAssembler(CustomTestCase):
             indexer = group.entry_map[PoolName.INDEXER]
             self.assertTrue(indexer.dcp_sharded)
             self.assertEqual(indexer.page_size, 1)
+
+    def test_compact_indexer_key_tag_isolates_from_dense_layout(self):
+        from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
+            _compact_indexer_key_tag,
+        )
+
+        self.assertEqual(_compact_indexer_key_tag((0, 1, 2), 3), "")
+        tag_a = _compact_indexer_key_tag((0, 2), 3)
+        tag_b = _compact_indexer_key_tag((0, 1), 3)
+        self.assertTrue(tag_a.startswith("c2_"))
+        self.assertEqual(tag_a, _compact_indexer_key_tag((0, 2), 3))
+        self.assertNotEqual(tag_a, tag_b)
 
     def test_mha_swa_direct_linker_pool_group(self):
         from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool

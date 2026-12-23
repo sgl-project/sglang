@@ -149,5 +149,29 @@ def test_external_linker_guard_is_preserved():
         assert not kcc._should_elide_dsa_index_k(is_draft_worker=False)
 
 
+def test_external_linker_allows_compact_index_k_but_keeps_shared_kv_dense():
+    with (
+        get_context().override_server_args(
+            enable_hisparse=False,
+            speculative_algorithm=None,
+            enable_unified_cache_external_linker=True,
+        ),
+        patch.object(kcc, "_is_npu", False),
+    ):
+        assert kcc._should_elide_dsa_index_k(is_draft_worker=False)
+        assert not kcc._should_elide_dsa_index_k(is_draft_worker=True)
+        assert not kcc._should_elide_dsa_shared_kv(is_draft_worker=False)
+
+    with (
+        get_context().override_server_args(
+            enable_hisparse=False,
+            speculative_algorithm=None,
+            enable_unified_cache_external_linker=True,
+        ),
+        patch.object(kcc, "_is_npu", True),
+    ):
+        assert not kcc._should_elide_dsa_index_k(is_draft_worker=False)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

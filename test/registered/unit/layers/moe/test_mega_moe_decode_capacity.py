@@ -15,6 +15,7 @@ import torch
 
 import sglang.srt.arg_groups.mega_moe_hook as hook
 import sglang.srt.layers.moe.mega_moe_flydsl as mega
+from sglang.srt.layers.moe.utils import MoeA2ABackend
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -294,6 +295,346 @@ def test_startup_rejects_a_decode_capacity_one_rank_can_overflow(startup):
     # One rank may then decode 1024 rows beside another's 128.
     with pytest.raises(ValueError, match="at least 1024"):
         startup(_cfg(max_running_requests=8 * 1024, speculative_algorithm=None))
+
+
+def test_ep_fp8_block_dp_sync_agreement(monkeypatch):
+    import sglang.srt.layers.moe.mega_moe as mega_cuda
+
+    def _pad(bs, buckets):
+        return next(b for b in buckets if b >= bs)
+
+    buckets_small = [1, 2, 4, 8]
+    buckets_large = [1, 2, 4, 8, 12, 16, 24, 32, 64]
+
+    # When max_bs=8 and ranks hold [4, 16] under dense_tp=1, all ranks must fall back to eager.
+    for rank_bs in (4, 16):
+        assert not mega_cuda.ep_fp8_block_dp_can_run_graph(
+            require_mlp_sync=True,
+            require_mlp_tp_gather=False,
+            ep_max_tokens=32,
+            captured_req_width=4,
+            max_bs=8,
+            capture_bs=buckets_small,
+            disable_padding=False,
+            global_num_tokens_cpu=[4, 16],
+        )
+
+    # When max_bs=64 and ranks hold [1, 6] (all <= ep_max_bs=8), ranks stay local in ep_fp8_block buckets.
+    assert (
+        mega_cuda.ep_fp8_block_dp_replay_bs(
+            raw_bs=1,
+            pad_to_bucket=_pad,
+            capture_bs=buckets_large,
+            require_mlp_sync=True,
+            require_mlp_tp_gather=False,
+            ep_max_tokens=32,
+            captured_req_width=4,
+            global_num_tokens_cpu=[1, 6],
+        )
+        == 1
+    )
+    assert (
+        mega_cuda.ep_fp8_block_dp_replay_bs(
+            raw_bs=6,
+            pad_to_bucket=_pad,
+            capture_bs=buckets_large,
+            require_mlp_sync=True,
+            require_mlp_tp_gather=False,
+            ep_max_tokens=32,
+            captured_req_width=4,
+            global_num_tokens_cpu=[1, 6],
+        )
+        == 8
+    )
+
+    # When max_bs=64 and ranks hold [4, 16], rank 0 pads above ep_max_bs=8 so all ranks run MegaMoE graphs.
+    assert mega_cuda.ep_fp8_block_dp_can_run_graph(
+        require_mlp_sync=True,
+        require_mlp_tp_gather=False,
+        ep_max_tokens=32,
+        captured_req_width=4,
+        max_bs=64,
+        capture_bs=buckets_large,
+        disable_padding=False,
+        global_num_tokens_cpu=[4, 16],
+    )
+    assert (
+        mega_cuda.ep_fp8_block_dp_replay_bs(
+            raw_bs=4,
+            pad_to_bucket=_pad,
+            capture_bs=buckets_large,
+            require_mlp_sync=True,
+            require_mlp_tp_gather=False,
+            ep_max_tokens=32,
+            captured_req_width=4,
+            global_num_tokens_cpu=[4, 16],
+        )
+        == 12
+    )
+    assert (
+        mega_cuda.ep_fp8_block_dp_replay_bs(
+            raw_bs=16,
+            pad_to_bucket=_pad,
+            capture_bs=buckets_large,
+            require_mlp_sync=True,
+            require_mlp_tp_gather=False,
+            ep_max_tokens=32,
+            captured_req_width=4,
+            global_num_tokens_cpu=[4, 16],
+        )
+        == 16
+    )
+
+    # _use_ep_fp8_block cleanly gates on num_tokens <= tokens_per_rank during capture without raising.
+    moe_stub = SimpleNamespace(
+        experts=SimpleNamespace(_ep_fp8_block_bufs=SimpleNamespace(tokens_per_rank=32))
+    )
+    monkeypatch.setattr(mega_cuda, "get_is_capture_mode", lambda: True)
+    assert mega_cuda._use_ep_fp8_block(moe_stub, 32) is True
+    assert mega_cuda._use_ep_fp8_block(moe_stub, 48) is False
+    monkeypatch.setattr(mega_cuda, "get_is_capture_mode", lambda: False)
+    assert mega_cuda._use_ep_fp8_block(moe_stub, 4) is False
+
+    from sglang.srt.managers.scheduler_components.dp_attn import _update_gather_batch
+
+    sync_info = SimpleNamespace(
+        num_tokens=4,
+        num_tokens_for_logprob=4,
+        global_num_tokens=[4, 16],
+        global_num_tokens_for_logprob=[4, 16],
+        is_extend_in_batch=False,
+        tbo_split_seq_index=None,
+        global_forward_mode=ForwardMode.DECODE,
+        can_run_decode_cuda_graph=True,
+        can_run_draft_cuda_graph=True,
+        can_run_prefill_cuda_graph=False,
+        prefill_cuda_graph_max_prefix_len=0,
+    )
+    batch_stub = SimpleNamespace()
+    _update_gather_batch(
+        batch_stub,
+        sync_info,
+        require_mlp_tp_gather=False,
+        draft_require_mlp_tp_gather=None,
+    )
+    assert batch_stub.global_num_tokens == [4]
+    assert batch_stub.dp_all_num_tokens == [4, 16]
+
+    from sglang.srt.managers.schedule_batch import ScheduleBatch
+
+    sb = ScheduleBatch(reqs=[])
+    sb.global_num_tokens = [4]
+    sb.global_num_tokens_for_logprob = [4]
+    sb.dp_all_num_tokens = [4, 16]
+    sb_copy = sb.copy()
+    assert sb_copy.dp_all_num_tokens == [4, 16]
+
+    assert not mega_cuda.ep_fp8_block_dp_can_run_graph(
+        require_mlp_sync=True,
+        require_mlp_tp_gather=False,
+        ep_max_tokens=32,
+        captured_req_width=4,
+        max_bs=8,
+        capture_bs=buckets_small,
+        disable_padding=False,
+        global_num_tokens_cpu=batch_stub.dp_all_num_tokens,
+    )
+
+
+def test_ep_fp8_block_disable_padding_requires_all_dp_ranks_captured():
+    import sglang.srt.layers.moe.mega_moe as mega_cuda
+
+    buckets = [1, 2, 4, 8, 12, 16]
+    base_kw = dict(
+        require_mlp_sync=True,
+        require_mlp_tp_gather=False,
+        ep_max_tokens=32,
+        max_bs=16,
+        capture_bs=buckets,
+        disable_padding=True,
+    )
+
+    # Uncaptured local counts or idle rank (0) must reject uniformly across DP ranks.
+    for counts in ([3, 4], [0, 4], [0, 0], [2, 33], [4, 16], [8, 12]):
+        assert not mega_cuda.ep_fp8_block_dp_can_run_graph(
+            captured_req_width=4,
+            global_num_tokens_cpu=counts,
+            **base_kw,
+        )
+    assert not mega_cuda.ep_fp8_block_dp_can_run_graph(
+        captured_req_width=1,
+        global_num_tokens_cpu=[3, 4],
+        **base_kw,
+    )
+    assert not mega_cuda.ep_fp8_block_dp_can_run_graph(
+        captured_req_width=1,
+        global_num_tokens_cpu=[0, 4],
+        **base_kw,
+    )
+    assert not mega_cuda.ep_fp8_block_dp_can_run_graph(
+        captured_req_width=1,
+        global_num_tokens_cpu=None,
+        **base_kw,
+    )
+
+    # Uniformly captured ranks on the same side of ep_max_bs are admitted.
+    for counts in ([2, 4], [1, 8], [12, 16]):
+        assert mega_cuda.ep_fp8_block_dp_can_run_graph(
+            captured_req_width=4,
+            global_num_tokens_cpu=counts,
+            **base_kw,
+        )
+
+    # Inactive when dp_size=1 (no MLP sync) or when MLP TP gather already synchronizes buckets.
+    assert mega_cuda.ep_fp8_block_dp_can_run_graph(
+        require_mlp_sync=False,
+        require_mlp_tp_gather=False,
+        ep_max_tokens=32,
+        captured_req_width=1,
+        max_bs=8,
+        capture_bs=[1, 2, 4, 8],
+        disable_padding=True,
+        global_num_tokens_cpu=[3, 4],
+    )
+    assert mega_cuda.ep_fp8_block_dp_can_run_graph(
+        require_mlp_sync=True,
+        require_mlp_tp_gather=True,
+        ep_max_tokens=32,
+        captured_req_width=1,
+        max_bs=8,
+        capture_bs=[1, 2, 4, 8],
+        disable_padding=True,
+        global_num_tokens_cpu=[3, 4],
+    )
+
+
+def test_ep_fp8_block_excludes_breakable_piecewise_and_extend_capture(monkeypatch):
+    import sglang.srt.layers.moe.mega_moe as mega_cuda
+
+    moe_stub = SimpleNamespace(
+        experts=SimpleNamespace(_ep_fp8_block_bufs=SimpleNamespace(tokens_per_rank=32))
+    )
+    monkeypatch.setattr(mega_cuda, "get_is_capture_mode", lambda: True)
+    monkeypatch.setattr(mega_cuda, "is_in_breakable_cuda_graph", lambda: True)
+    monkeypatch.setattr(mega_cuda, "is_in_tc_piecewise_cuda_graph", lambda: False)
+    assert mega_cuda._use_ep_fp8_block(moe_stub, 16) is False
+    assert mega_cuda._use_ep_fp8_block(moe_stub, 64) is False
+
+    monkeypatch.setattr(mega_cuda, "is_in_breakable_cuda_graph", lambda: False)
+    monkeypatch.setattr(mega_cuda, "is_in_tc_piecewise_cuda_graph", lambda: True)
+    assert mega_cuda._use_ep_fp8_block(moe_stub, 16) is False
+
+    monkeypatch.setattr(mega_cuda, "is_in_tc_piecewise_cuda_graph", lambda: False)
+    for blocked_mode in (
+        ForwardMode.EXTEND,
+        ForwardMode.MIXED,
+        ForwardMode.DLLM_EXTEND,
+    ):
+        fb = SimpleNamespace(forward_mode=blocked_mode)
+        assert mega_cuda._use_ep_fp8_block(moe_stub, 16, fb) is False
+    for allowed_mode in (
+        ForwardMode.DECODE,
+        ForwardMode.TARGET_VERIFY,
+        ForwardMode.DRAFT_EXTEND_V2,
+        ForwardMode.IDLE,
+    ):
+        fb = SimpleNamespace(forward_mode=allowed_mode)
+        assert mega_cuda._use_ep_fp8_block(moe_stub, 16, fb) is True
+        assert mega_cuda._use_ep_fp8_block(moe_stub, 64, fb) is False
+
+
+def test_uniform_dp_decode_graph_eligibility():
+    from sglang.srt.layers.dp_attention import (
+        dp_ranks_can_run_decode_graph,
+        require_uniform_dp_decode_graph,
+    )
+
+    def eligible(counts, *, padded, backend="megamoe"):
+        return dp_ranks_can_run_decode_graph(
+            require_mlp_sync=True,
+            require_mlp_tp_gather=False,
+            require_uniform_dp_decode_graph=require_uniform_dp_decode_graph(
+                moe_a2a_backend=backend
+            ),
+            max_bs=8,
+            capture_bs=[1, 2, 4, 8],
+            disable_padding=not padded,
+            dp_num_tokens_cpu=counts,
+        )
+
+    assert eligible(None, padded=True)
+    assert eligible([0, 8], padded=True)
+    assert not eligible([4, 12], padded=True)
+    assert eligible([2, 4], padded=False)
+    assert not eligible([3, 4], padded=False)
+    assert not eligible([0, 4], padded=False)
+    for backend in ("deepep", "deepep_v2", "mooncake", "mori", "pplx", "none"):
+        assert eligible([4, 12], padded=True, backend=backend)
+        assert eligible([0, 4], padded=False, backend=backend)
+
+
+def test_forward_mega_moe_reserves_sms_only_during_capture(monkeypatch):
+    import sglang.srt.layers.moe.mega_moe as mega_cuda
+
+    class _DummyStream:
+        def wait_stream(self, _other):
+            pass
+
+    class _DummyTensor:
+        def __init__(self, n):
+            self.shape = (n, 8)
+
+        def record_stream(self, _stream):
+            pass
+
+        def add_(self, _other):
+            return self
+
+    seen = []
+    monkeypatch.setattr(mega_cuda, "_use_amd_flydsl_mega_moe", lambda _: False)
+    monkeypatch.setattr(mega_cuda, "_use_ep_fp8_block", lambda *a, **kw: False)
+    monkeypatch.setattr(mega_cuda, "is_in_breakable_cuda_graph", lambda: False)
+    monkeypatch.setattr(mega_cuda, "is_in_tc_piecewise_cuda_graph", lambda: False)
+    monkeypatch.setattr(mega_cuda, "_local_eplb_load_row", lambda _moe: None)
+    monkeypatch.setattr(
+        mega_cuda, "get_forward", lambda: SimpleNamespace(defer_moe_finalize=False)
+    )
+    monkeypatch.setattr(mega_cuda.torch.cuda, "current_stream", lambda: _DummyStream())
+    monkeypatch.setattr(
+        mega_cuda.torch.cuda, "stream", lambda _s: mega_cuda.nullcontext()
+    )
+    monkeypatch.setattr(
+        mega_cuda, "_deep_gemm_num_sms", lambda _n: mega_cuda.nullcontext()
+    )
+
+    def _fake_routed(_moe, hidden, *_a, reserved_num_sms=0, **_kw):
+        seen.append(reserved_num_sms)
+        return _DummyTensor(hidden.shape[0])
+
+    monkeypatch.setattr(mega_cuda, "_run_mega_routed", _fake_routed)
+
+    moe = SimpleNamespace(
+        moe_a2a_backend=MoeA2ABackend.MEGAMOE,
+        mega_shared_l1_weights=None,
+        num_fused_shared_experts=0,
+        alt_stream=_DummyStream(),
+        mega_moe_decode_reserved_sms=16,
+        _forward_shared_experts=lambda x: x,
+    )
+
+    monkeypatch.setattr(mega_cuda, "get_is_capture_mode", lambda: False)
+    mega_cuda.forward_mega_moe(
+        moe, _DummyTensor(4), SimpleNamespace(forward_mode=ForwardMode.TARGET_VERIFY)
+    )
+    mega_cuda.forward_mega_moe(
+        moe, _DummyTensor(0), SimpleNamespace(forward_mode=ForwardMode.IDLE)
+    )
+    monkeypatch.setattr(mega_cuda, "get_is_capture_mode", lambda: True)
+    mega_cuda.forward_mega_moe(
+        moe, _DummyTensor(4), SimpleNamespace(forward_mode=ForwardMode.TARGET_VERIFY)
+    )
+
+    assert seen == [0, 0, 16]
 
 
 if __name__ == "__main__":

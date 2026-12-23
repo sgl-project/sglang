@@ -8,7 +8,7 @@ records metadata; importing this group does not load the implementations.
 from sglang.kernels import spec
 from sglang.kernels.fused_op import register_cuda_fused_op
 from sglang.kernels.registry import register_op
-from sglang.kernels.spec import KernelBackend
+from sglang.kernels.spec import CapabilityRequirement, KernelBackend
 
 __all__ = []
 
@@ -18,6 +18,7 @@ for _mod, _fns in (
         "push",
         (
             "all_reduce_residual_norm",
+            "all_reduce_residual_norm_prepushed",
             "moe_finalize_all_reduce_residual_norm",
             "moe_finalize_shared_gate_all_reduce",
             "all_reduce_mhc_post_combine_norm",
@@ -47,6 +48,14 @@ for _mod, _fns in (
             target=f"sglang.kernels.ops.communication.fused_all_reduce.{_mod}:{_fn}",
         )
 del _mod, _fns, _fn
+
+
+register_op(
+    "communication.mxfp8_finalize_reduce_scatter",
+    KernelBackend.JIT,
+    frozenset({CapabilityRequirement.cuda(min_sm=(10, 0), max_sm=(10, 0))}),
+    target="sglang.kernels.ops.communication.sp_collective:mxfp8_finalize_reduce_scatter",
+)
 
 
 # Kernels introduced with Kimi-K3, inventoried by logical operator group.

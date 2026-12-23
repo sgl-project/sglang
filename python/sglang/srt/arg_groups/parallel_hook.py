@@ -209,6 +209,7 @@ def handle_context_parallelism(server_args: Any):
         cp_size=cfg.attn_cp_size,
         cp_strategy=cfg.cp_strategy,
         cp_kv_layout=cfg.cp_kv_layout,
+        cp_min_tokens=cfg.pp_stage_cp_min_tokens,
     )
     if cfg.enable_unified_memory and is_cp_sharded_padded():
         raise ValueError(

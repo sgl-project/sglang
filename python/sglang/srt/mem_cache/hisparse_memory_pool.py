@@ -21,6 +21,7 @@ from sglang.srt.mem_cache.memory_pool import (
     MHATokenToKVPool,
     unwrap_write_loc,
 )
+from sglang.srt.utils import is_xpu
 
 # mapping on device memory, host memory and memory allocator
 
@@ -274,9 +275,21 @@ class HiSparseHiCacheBuffer:
             raise ValueError(
                 "HiSparse HiCache backend requires expanded indexer storage"
             )
+        host_loc_dtype = torch.int64 if is_xpu() else torch.int32
         self.host_locs = torch.full(
-            (rows, context), -1, dtype=torch.int64, device=device
+            (rows, context), -1, dtype=host_loc_dtype, device=device
         )
+        host_locs_bytes = self.host_locs.numel() * self.host_locs.element_size()
+        if host_locs_bytes > (4 << 30):
+            logger.warning(
+                "HiSparseHiCacheBuffer.host_locs allocated %.2f GiB/GPU "
+                "(rows=%d, context=%d, dtype=%s); consider lowering "
+                "--max-running-requests if GPU memory is tight.",
+                host_locs_bytes / (1 << 30),
+                rows,
+                context,
+                host_loc_dtype,
+            )
         self.protected_lens = torch.zeros(rows, dtype=torch.int64, device=device)
         self.temp_locs = torch.full(
             (layers, rows, buffer_columns), -1, dtype=torch.int32, device=device
@@ -296,6 +309,12 @@ class HiSparseHiCacheBuffer:
         self.host_pool = None
 
     def attach_host_pool(self, host_pool, *, layer_offset: int = 0) -> None:
+        max_host_index = torch.iinfo(self.host_locs.dtype).max
+        if host_pool.size > max_host_index:
+            raise ValueError(
+                f"HiSparse HiCache backend host pool size ({host_pool.size}) exceeds "
+                f"{self.host_locs.dtype} index capacity ({max_host_index})"
+            )
         if self.base_pages + host_pool.size // self.page_size > self.index_pages:
             raise ValueError(
                 "HiSparse HiCache backend index expansion must cover the HiCache host pool; "

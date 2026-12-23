@@ -758,6 +758,7 @@ Q_KERNEL void fused_q_indexer_rope_hadamard_quant(const __grid_constant__ FusedQ
   if (work_id >= total_works) return;
 
   const uint32_t batch_id = work_id / params.num_heads;
+  PDLWaitPrimary<kUsePDL>();
   const auto input_ptr = static_cast<const DType*>(params.q_input) + work_id * kHeadDim;
   const auto position = static_cast<int32_t>(static_cast<const PosT*>(params.positions)[batch_id]);
   const auto rope_cache = params.rope_cache + position * kRopeDim;
@@ -766,8 +767,6 @@ Q_KERNEL void fused_q_indexer_rope_hadamard_quant(const __grid_constant__ FusedQ
   // Weight is (B, num_heads) DType; we need one scalar per warp -- offload
   // the load to lane 0 only. The multiply + store happens once the q_scale
   // is known (part 4).
-
-  PDLWaitPrimary<kUsePDL>();
   Float4 data, freq, freq_sin;
   const uint32_t head_id = work_id - batch_id * params.num_heads;
   const auto weight_val =

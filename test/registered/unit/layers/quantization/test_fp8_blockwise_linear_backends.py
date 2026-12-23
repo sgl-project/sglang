@@ -413,6 +413,22 @@ class TestMxfp8LinearBackends(_LinearBackendCheck):
     def test_flashinfer_trtllm(self):
         self._run("flashinfer_trtllm")
 
+    @unittest.skipUnless(get_device_sm() in (100, 103), "Requires Blackwell TRT-LLM")
+    def test_trtllm_keeps_canonical_weight_for_mla(self):
+        with mock.patch.object(
+            fp8_utils, "FP8_GEMM_RUNNER_BACKEND", Fp8GemmRunnerBackend.FLASHINFER_TRTLLM
+        ):
+            layer, w_dequant = self._build_layer(512, 512)
+            layer.keep_plain_weight_layout = True
+            canonical = layer.weight.view(torch.uint8).clone()
+            layer.quant_method.process_weights_after_loading(layer)
+            self.assertTrue(torch.equal(canonical, layer.weight.view(torch.uint8)))
+            x = torch.randn((64, 512), device="cuda", dtype=torch.bfloat16) / 10
+            out, _ = layer(x)
+            assert_output_close(
+                self, out, x.float() @ w_dequant.T, rtol=5e-2, atol=1e-1
+            )
+
     def test_flashinfer_cutlass(self):
         self._run("flashinfer_cutlass")
 
