@@ -116,6 +116,7 @@ def _bind_metadata_methods(backend):
         "_update_ragged_verify_metadata",
         "_init_cuda_graph_metadata",
         "_apply_cuda_graph_metadata",
+        "_plan_quant_indexer_metadata",
     ):
         setattr(backend, name, MethodType(_backend_method(name), backend))
 

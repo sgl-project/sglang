@@ -1,7 +1,5 @@
 """Unit tests for the layer-sharded NPU MLA KV cache pool."""
 
-import sys
-import types
 import unittest
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -20,6 +18,7 @@ from sglang.srt.hardware_backend.npu.dsa_cache_layer_split import (
 from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.mem_cache.device_pool_info import MLASplitBuffers
+from sglang.srt.mem_cache.kv_cache_dtype import QUANT_MODE_TOKEN_INT8
 from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -52,10 +51,22 @@ def _make_pool(**overrides):
     pool.use_fia_nz = False
     # ``dsa_kv_cache_store_fp8`` is a read-only property backed by the C8 flag.
     pool.dsa_kv_cache_store_c8 = False
+    pool._requested_indexer_quant_mode = None
     pool.is_draft_worker = False
     pool.cpu_offloading_chunk_size = 2
     pool.dcp_size = 1
     pool.enable_sparsity_driven_kv_offload = False
+    # Base-pool attributes the split pool now relies on: ``_create_buffers``
+    # delegates to the base allocator and the read paths go through the base
+    # KPool/dtype helpers. The real ``__init__`` sets them; this skeleton
+    # bypasses it, so mirror the base defaults (see NPUMLATokenToKVPool).
+    pool.index_kpool = 1
+    pool.kpool_use_compress = False
+    pool.rope_dtype = pool.store_dtype
+    pool.indexer_kv_store_int8 = False
+    pool.indexer_quant = False
+    pool.index_k_store_dtype = pool.store_dtype
+    pool.index_k_scale_dtype = None
     pool.layer_shard_start = 0
     pool.k_buffer = torch.zeros(OWNED_ROWS, ROWS, 1, pool.kv_cache_dim)
     pool.v_buffer = torch.zeros(OWNED_ROWS, ROWS, 1, pool.kr_cache_dim)
@@ -90,6 +101,8 @@ def _make_pool(**overrides):
             idx_ov[idx_state_keys[key]] = value
         else:
             setattr(pool, key, value)
+    # The base __init__ derives this from indexer_layer_ids.
+    pool.num_indexer_layers = len(pool.indexer_layer_ids)
     pool._ls_states = {}
     pool._register_split_kind(KIND_KV, torch.empty(1, dtype=torch.uint8))
     pool._register_split_kind(KIND_INDEX, pool.remote_index_k_buffer)
@@ -111,6 +124,11 @@ class TestInitAndBuffers(CustomTestCase):
             pool.__init__(layer_shard_rank=0, layer_shard_size=1)
 
     def _buffer_pool(self, **overrides):
+        if overrides.get("dsa_kv_cache_store_c8"):
+            # ``_create_buffers`` delegates to the base allocator, which creates
+            # the fp32 index-scale rows for a quantized indexer.
+            overrides.setdefault("indexer_quant", True)
+            overrides.setdefault("index_k_scale_dtype", torch.float32)
         pool = _make_pool(
             size=8,
             page_size=2,
@@ -131,25 +149,13 @@ class TestInitAndBuffers(CustomTestCase):
         with self.assertRaises(ValueError):
             pool._create_buffers()
 
-    def test_create_buffers_fp8_index_scales(self):
+    def test_create_buffers_rejects_quantized_indexer(self):
         pool = self._buffer_pool(dsa_kv_cache_store_c8=True)
-        dsa_indexer = types.ModuleType(
-            "sglang.srt.layers.attention.dsa.dsa_npu_indexer"
-        )
-        setattr(
-            dsa_indexer, "create_npu_hadamard_128", MagicMock(return_value="hadamard")
-        )
-        with patch.dict(
-            sys.modules,
-            {"sglang.srt.layers.attention.dsa.dsa_npu_indexer": dsa_indexer},
-        ):
+        with self.assertRaisesRegex(ValueError, "quantized indexer"):
             pool._create_buffers()
-        self.assertIsNotNone(pool.index_k_scale_buffer)
-        self.assertIsNotNone(pool.remote_index_k_scale_buffer)
-        self.assertEqual(pool.index_k_scale_buffer.shape, (2, 5, 2, 1))
-        self.assertEqual(pool.index_k_scale_buffer.dtype, torch.float32)
-        self.assertEqual(pool.indexer_hadamard_128, "hadamard")
-        self.assertEqual(pool.remote_index_k_scale_buffer.shape, (5, 2, 1))
+        pool = self._buffer_pool(_requested_indexer_quant_mode=QUANT_MODE_TOKEN_INT8)
+        with self.assertRaisesRegex(ValueError, "quantized indexer"):
+            pool._create_buffers()
 
     def test_create_buffers_shards_layers(self):
         pool = self._buffer_pool()
