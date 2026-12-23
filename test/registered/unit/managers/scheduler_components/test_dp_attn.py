@@ -105,6 +105,8 @@ class TestDPBalanceStats(CustomTestCase):
         reqs: Optional[list] = None,
         peer_attention_pairs: Optional[int] = None,
         peer_health_check: bool = False,
+        extension_word=None,
+        peer_extension_word: int = 0,
         get_idle_batch=None,
         sync_wait_carry=None,
         wait_seconds=None,
@@ -134,6 +136,7 @@ class TestDPBalanceStats(CustomTestCase):
             peer = local.clone()
             peer[0] = peer[1] = peer_tokens  # num_tokens, num_tokens_for_logprob
             peer[9] = int(peer_health_check)
+            peer[16] = peer_extension_word
             # attention_pairs; one-token rows unless the test says otherwise.
             peer[10] = (
                 peer_tokens if peer_attention_pairs is None else peer_attention_pairs
@@ -159,6 +162,7 @@ class TestDPBalanceStats(CustomTestCase):
                 "get_parallel",
                 return_value=SimpleNamespace(
                     num_dp_ranks=2,
+                    attn_dp_rank=0,
                     attn_tp_size=1,
                     attn_cp_size=1,
                     tp_group=SimpleNamespace(
@@ -195,7 +199,42 @@ class TestDPBalanceStats(CustomTestCase):
                 require_mlp_tp_gather=True,
                 offload_tags=set(),
                 sync_wait_carry=sync_wait_carry,
+                extension_word=extension_word,
             )
+
+    def test_extension_word_carries_every_rank_word(self):
+        """The gather hands an extension each rank's word and token count, its
+        own DP row and the batch the metadata went to; sglang reads none of it."""
+        word = dp_attn.DPExtensionWord(5)
+        batch = self._prepare_dp2_batch(
+            ForwardMode.DECODE,
+            local_tokens=2,
+            peer_tokens=0,
+            extension_word=word,
+            peer_extension_word=9,
+        )
+        self.assertEqual(word.words.tolist(), [[5], [9]])
+        self.assertEqual(word.num_tokens.tolist(), [[2], [0]])
+        self.assertEqual(word.own_dp_rank, 0)
+        self.assertIs(word.batch, batch)
+        self.assertEqual(batch.global_num_tokens, [2, 0])
+
+    def test_extension_word_defaults_to_zero(self):
+        info = dp_attn.MLPSyncBatchInfo(
+            num_dp_ranks=2,
+            tp_size=1,
+            cp_size=1,
+            num_tokens=1,
+            num_tokens_for_logprob=1,
+            can_run_decode_cuda_graph=True,
+            can_run_draft_cuda_graph=True,
+            can_run_prefill_cuda_graph=False,
+            is_extend_in_batch=False,
+            local_can_run_tbo=True,
+            local_forward_mode=ForwardMode.DECODE.value,
+        )
+        self.assertEqual(info._get_local_tensor(device="cpu")[16].item(), 0)
+        self.assertEqual(info._get_fallback_tensor(device="cpu")[16].item(), 0)
 
     def test_attached_to_batch_after_dp_gather(self):
         result = self._prepare_dp2_batch(
