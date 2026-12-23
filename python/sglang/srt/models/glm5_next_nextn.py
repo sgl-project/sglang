@@ -13,6 +13,7 @@
 # ==============================================================================
 
 import logging
+import os
 
 from sglang.srt.models.deepseek_nextn import DeepseekV3ForCausalLMNextN
 from sglang.srt.models.glm5_next import Glm5NextForConditionalGeneration
@@ -75,6 +76,16 @@ class Glm5NextForConditionalGenerationNextN(DeepseekV3ForCausalLMNextN):
             quant_config=quant_config,
             prefix=prefix,
         )
+        # SGLANG_OPT_DSA_ABSORB_DRAFT=1: the draft DSA layer runs q_b, the absorbed bmm and the
+        # no-RoPE KV write on alt_stream under its indexer in draft extend (and off the main chain in
+        # draft decode), as SGLANG_OPT_DSA_ABSORB_UNDER_INDEXER does for the target. Bit-exact.
+        if os.environ.get("SGLANG_OPT_DSA_ABSORB_DRAFT", "0").strip() not in ("", "0"):
+            for m in self.modules():
+                if getattr(m, "use_dsa", False) and hasattr(
+                    m, "dsa_decode_absorb_under_indexer"
+                ):
+                    m.dsa_decode_absorb_under_indexer = True
+                    m.dsa_absorb_under_indexer_draft_extend = True
 
     def load_weights(self, weights):
         if not hasattr(self, "fuse_qkv_a_proj"):

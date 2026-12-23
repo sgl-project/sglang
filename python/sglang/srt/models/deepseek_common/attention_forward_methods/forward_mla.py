@@ -180,6 +180,8 @@ class DeepseekMLAForwardMixin:
     # DSA decode capture: run q_b_proj, the absorbed q and the KV write on
     # alt_stream under the indexer instead of only q_b_proj before it.
     dsa_decode_absorb_under_indexer = False
+    # Also in captured draft-extend graphs (SGLANG_OPT_DSA_ABSORB_DRAFT, GLM-5.3 NextN layer).
+    dsa_absorb_under_indexer_draft_extend = False
     _kv_cache_saved_early = False
     # Apply W_UV to the DCP decode partials before the reduce (DSA layers only)
     dcp_v_preproject = False
@@ -535,7 +537,13 @@ class DeepseekMLAForwardMixin:
                     forward_batch.forward_mode.is_decode_or_idle()
                     or (
                         self.dsa_decode_absorb_under_indexer
-                        and forward_batch.forward_mode.is_target_verify()
+                        and (
+                            forward_batch.forward_mode.is_target_verify()
+                            or (
+                                self.dsa_absorb_under_indexer_draft_extend
+                                and forward_batch.forward_mode.is_draft_extend_v2()
+                            )
+                        )
                     )
                 )
                 and q_lora is not None
