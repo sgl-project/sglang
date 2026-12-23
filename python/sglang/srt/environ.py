@@ -722,11 +722,6 @@ class Envs:
     # HND KV layout folds (page, head) into one paged index for per-kv-head sparse
     # page tables (DP attn); paged backends like trtllm_mha consume it directly.
     SGLANG_USE_HND_KVCACHE = EnvBool(False)
-    # --enable-kv-cache-sharding: allocate single-node prefix gather scratch
-    # with PyTorch symmetric memory and gather it on copy engines through its
-    # CUDA multicast mapping (MulticastAllGather). Without multicast the
-    # gather stays an NCCL allgather.
-    SGLANG_ENABLE_KV_SHARD_ZERO_SM_GATHER = EnvBool(True)
 
     # Attention (aiter, ROCm): hand chunked prefill the page-level KV view so
     # gfx950 fp8 hd256 takes aiter's paged-varlen asm kernel. That kernel is
@@ -868,9 +863,6 @@ class Envs:
     SGLANG_RADIX_FORCE_MISS = EnvBool(False)
     SGLANG_CHUNKED_PREFIX_CACHE_THRESHOLD = EnvInt(8192)
     SGLANG_MAX_KV_CHUNK_CAPACITY = EnvInt(128 * 1024)
-    # Kill-switch for the shared-index (IndexShare) swap-in prefetch
-    # (auto-enabled for GLM-5.2-style DSA); set True to A/B synchronous swap-in.
-    SGLANG_DISABLE_HISPARSE_PREFETCH = EnvBool(False)
     SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS = EnvBool(True)
     # Decode batches between SWA out-of-window evictions.
     SGLANG_SWA_EVICTION_INTERVAL = EnvInt(128)
@@ -2507,7 +2499,6 @@ class Envs:
     SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC = EnvBool(False)
     SGLANG_DSA_TOPK_FLASHINFER_TIE_BREAK = EnvStr(None)
     SGLANG_DSA_PREFILL_DENSE_ATTN_KV_LEN_THRESHOLD = EnvInt(2048)
-    SGLANG_DSA_HIP_DISABLE_PRESHUFFLE = EnvBool(False)
     SGLANG_DSA_MQA_LOGITS_FREE_MEM_FRACTION = EnvFloat(0.2)
     # Prefill indexer: bf16 instead of fp32 MQA logits, read by a bf16 top-k.
     SGLANG_DSA_INDEXER_BF16_LOGITS = EnvBool(False)
@@ -2908,6 +2899,7 @@ _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
             "SGLANG_DISABLE_FUSED_MAMBA_SLOT_OPS",
             "SGLANG_DISABLE_GFX115_KERNELS",
             "SGLANG_DISABLE_GFX1250_FP8_GEMM",
+            "SGLANG_DISABLE_HISPARSE_PREFETCH",
             "SGLANG_DISABLE_KDA_PREFILL_GRAPH_EXTEND",
             "SGLANG_DISABLE_SILU_FP4_QUANT_FUSION",
             "SGLANG_DISABLE_SM120_HC_BOUNDARY_FUSION",
@@ -2918,6 +2910,7 @@ _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
             "SGLANG_ENABLE_FAST_INPUT_LOGPROBS",
             "SGLANG_ENABLE_FP8_SMALL_M_W8A16",
             "SGLANG_ENABLE_GDN_DECODE_FUSED_PROJ_CONV",
+            "SGLANG_ENABLE_KV_SHARD_ZERO_SM_GATHER",
             "SGLANG_ENABLE_MOE_DEFERRED_FINALIZE",
             "SGLANG_ENABLE_MTP_BOUNDARY_KV_FIX",
             "SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION",
@@ -3017,6 +3010,9 @@ _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
     ),
     "SGLANG_DISABLE_LEAN_ATTENTION": _DeprecatedEnv(
         note="Use --no-enable-lean-attention for standard Triton decode."
+    ),
+    "SGLANG_DSA_HIP_DISABLE_PRESHUFFLE": _DeprecatedEnv(
+        note="ROCm DSA selects the KV page layout from AITER and Gluon support."
     ),
     "SGLANG_DSV4_Q8KV8_PREFILL": _DeprecatedEnv(
         note="Select flashmla_sparse_q8 or flashmla_sparse with --dsv4-prefill-backend."
