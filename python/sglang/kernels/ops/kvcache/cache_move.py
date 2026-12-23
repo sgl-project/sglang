@@ -189,13 +189,16 @@ def _store_cache_fp8_kernel(
     size_limit,
     DK: tl.constexpr,
     DV: tl.constexpr,
+    K_IS_SCALED: tl.constexpr,
+    V_IS_SCALED: tl.constexpr,
     K_SCALE_IS_TENSOR: tl.constexpr,
     V_SCALE_IS_TENSOR: tl.constexpr,
 ):
     """One (token, head) per program."""
-    t = tl.program_id(0)
+    # int64 row offsets: in int32, a long prompt's K/V rows (views into a wide qkv
+    # row) and slots past 2 GiB of the per-layer pool overflow.
+    t = tl.program_id(0).to(tl.int64)
     h = tl.program_id(1)
-    # int64 slot offsets: an int32 loc overflows past 2 GiB of the per-layer pool.
     loc = tl.load(loc_ptr + t).to(tl.int64)
     tl.device_assert(
         loc >= 0 and loc < size_limit, "store_cache_fp8: slot out of range"
@@ -210,14 +213,16 @@ def _store_cache_fp8_kernel(
     # No clamp before the casts: Triton's e4m3 cast saturates on CUDA, as eager's.
     dk = tl.arange(0, DK)
     k = tl.load(k_ptr + t * k_stride_t + h * k_stride_h + dk)
-    k = _div_kv_scale(k, k_scale, K_SCALE_IS_TENSOR, k_ptr.dtype.element_ty)
+    if K_IS_SCALED:
+        k = _div_kv_scale(k, k_scale, K_SCALE_IS_TENSOR, k_ptr.dtype.element_ty)
     tl.store(
         k_cache_ptr + loc * k_cache_stride + h * DK + dk,
         k.to(k_cache_ptr.dtype.element_ty),
     )
     dv = tl.arange(0, DV)
     v = tl.load(v_ptr + t * v_stride_t + h * v_stride_h + dv)
-    v = _div_kv_scale(v, v_scale, V_SCALE_IS_TENSOR, v_ptr.dtype.element_ty)
+    if V_IS_SCALED:
+        v = _div_kv_scale(v, v_scale, V_SCALE_IS_TENSOR, v_ptr.dtype.element_ty)
     tl.store(
         v_cache_ptr + loc * v_cache_stride + h * DV + dv,
         v.to(v_cache_ptr.dtype.element_ty),
@@ -255,8 +260,8 @@ def store_cache_fp8(
         v (torch.Tensor): Values [tokens, heads, DV], contiguous in the last dim.
         k_cache (torch.Tensor): Key cache rows [slots, ...], one byte an element.
         v_cache (torch.Tensor): Value cache rows [slots, ...].
-        indices (torch.Tensor): Slot of each token. Slot 0 is the reserved
-            padding slot: writes to it are skipped.
+        indices (torch.Tensor): Slot of each token, contiguous. Slot 0 is the
+            reserved padding slot: writes to it are skipped.
         k_scale (torch.Tensor): 0-dim CUDA key scale; ``k_scale_host`` when None.
         v_scale (torch.Tensor): 0-dim CUDA value scale; ``v_scale_host`` when None.
         k_scale_host (float): Host key scale, 1.0 for no scale.
@@ -276,7 +281,7 @@ def store_cache_fp8(
         v,
         k_cache,
         v_cache,
-        indices.contiguous(),
+        indices,
         k_scale_host if k_scale is None else k_scale,
         v_scale_host if v_scale is None else v_scale,
         k.stride(0),
@@ -288,6 +293,8 @@ def store_cache_fp8(
         size_limit or k_cache.shape[0],
         DK=dk,
         DV=v.shape[-1],
+        K_IS_SCALED=k_scale is not None or k_scale_host != 1.0,
+        V_IS_SCALED=v_scale is not None or v_scale_host != 1.0,
         K_SCALE_IS_TENSOR=k_scale is not None,
         V_SCALE_IS_TENSOR=v_scale is not None,
         num_warps=4,

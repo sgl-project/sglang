@@ -3489,24 +3489,25 @@ class MHATokenToKVPool(KVCache, MHAKVView):
             return
 
         if cache_k.dtype != self.dtype:
-            if self._can_cast_store(cache_k, cache_v, dcp_kv_mask, k_scale, v_scale):
-                # one kernel: divide by the scale, cast to fp8 and scatter the rows
-                k_cache, v_cache = self._layer_rows(layer_id - self.start_layer)
-                k_scale, k_scale_host = _split_store_scale(k_scale)
-                v_scale, v_scale_host = _split_store_scale(v_scale)
-                store_cache_fp8(
-                    cache_k,
-                    cache_v,
-                    k_cache,
-                    v_cache,
-                    loc,
-                    k_scale,
-                    v_scale,
-                    k_scale_host=k_scale_host,
-                    v_scale_host=v_scale_host,
-                    size_limit=self.size + self.page_size,
-                )
-                return
+            if self._can_cast_store(cache_k, cache_v, dcp_kv_mask):
+                k_store_scale = _split_store_scale(k_scale)
+                v_store_scale = _split_store_scale(v_scale)
+                if k_store_scale is not None and v_store_scale is not None:
+                    # one kernel: divide by the scale, cast to fp8, scatter the rows
+                    k_cache, v_cache = self._layer_rows(layer_id - self.start_layer)
+                    store_cache_fp8(
+                        cache_k,
+                        cache_v,
+                        k_cache,
+                        v_cache,
+                        loc,
+                        k_store_scale[0],
+                        v_store_scale[0],
+                        k_scale_host=k_store_scale[1],
+                        v_scale_host=v_store_scale[1],
+                        size_limit=self.size + self.page_size,
+                    )
+                    return
             if k_scale is not None:
                 cache_k.div_(k_scale)
             if v_scale is not None:
@@ -3572,8 +3573,6 @@ class MHATokenToKVPool(KVCache, MHAKVView):
         cache_k: torch.Tensor,
         cache_v: torch.Tensor,
         dcp_kv_mask,
-        k_scale,
-        v_scale,
     ) -> bool:
         """fp8 pool fed bf16/fp16 K/V on the plain NHD slot layout: the cast can
         run inside the scatter (store_cache_fp8) instead of two aten casts."""
@@ -3594,8 +3593,6 @@ class MHATokenToKVPool(KVCache, MHAKVView):
             and cache_v.stride(-1) == 1
             and (self.head_dim & (self.head_dim - 1)) == 0
             and (self.v_head_dim & (self.v_head_dim - 1)) == 0
-            and _split_store_scale(k_scale) is not None
-            and _split_store_scale(v_scale) is not None
         )
 
     def _layer_rows(self, layer_idx: int) -> Tuple[torch.Tensor, torch.Tensor]:

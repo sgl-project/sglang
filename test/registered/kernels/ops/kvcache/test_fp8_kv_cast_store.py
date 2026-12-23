@@ -137,6 +137,19 @@ def test_cast_store_asymmetric_head_dims():
     _check_store(k, v, scale, scale, loc, fused=True)
 
 
+def test_cast_store_source_rows_past_int32():
+    """BUG REGRESSION. K/V are views into the qkv output, so a long prompt puts
+    token * row stride past 2**31 elements, where an int32 offset overflows."""
+    stride = 2**30
+    qkv = torch.empty(2 * stride + 256, device=DEVICE, dtype=torch.bfloat16)
+    k = qkv.as_strided((3, 1, 128), (stride, 128, 1))
+    v = qkv.as_strided((3, 1, 128), (stride, 128, 1), 128)
+    torch.manual_seed(5)
+    k.copy_(torch.randn_like(k))
+    v.copy_(torch.randn_like(v))
+    _check_store(k, v, None, None, torch.tensor([3, 1, 2], device=DEVICE), fused=True)
+
+
 def test_cast_store_rounds_a_0d_tensor_scale_like_eager():
     """BUG REGRESSION. ``x.div_(scale)`` with a 0-dim CUDA scale rounds the scale
     to x's dtype first. Dividing by the fp32 scale stored 3.5 for this key where
