@@ -103,9 +103,7 @@ def _get_extend_attention_config(
     ``_get_num_stages_for_extend_attention`` only on the paths that use it.
     """
     if _is_hip:
-        return _ExtendAttentionConfig(
-            *_get_block_sizes_for_extend_attention(Lq, Lv), num_stages=1
-        )
+        return _hip_extend_attention_config(Lq, Lv)
     if Lq <= 128 and _is_small_smem_nvidia():
         len_bucket = _extend_len_bucket(max_len_extend)
     else:
@@ -142,9 +140,10 @@ def _get_block_sizes_for_extend_attention(Lq: int, Lv: int):
     Returns:
         tuple: (BLOCK_DMODEL, BLOCK_DPE, BLOCK_DV, BLOCK_M, BLOCK_N, num_warps)
     """
-    if not _is_hip:
-        return tuple(_get_extend_attention_config(Lq, Lv)[:6])
+    return tuple(_get_extend_attention_config(Lq, Lv)[:6])
 
+
+def _hip_extend_attention_config(Lq: int, Lv: int) -> _ExtendAttentionConfig:
     BLOCK_DMODEL, BLOCK_DPE, BLOCK_DV = _head_dim_blocks(Lq, Lv)
     if _is_gfx95 and _is_triton_ge_37 and Lq == 576 and Lv == 512:
         # Triton 3.7's N64 codegen reaches 512 VGPRs and spills 472 bytes
@@ -164,7 +163,9 @@ def _get_block_sizes_for_extend_attention(Lq: int, Lv: int):
         BLOCK_M, BLOCK_N = (64, 64)
         num_warps = 4
 
-    return BLOCK_DMODEL, BLOCK_DPE, BLOCK_DV, BLOCK_M, BLOCK_N, num_warps
+    return _ExtendAttentionConfig(
+        BLOCK_DMODEL, BLOCK_DPE, BLOCK_DV, BLOCK_M, BLOCK_N, num_warps, num_stages=1
+    )
 
 
 # Cached because it runs once per layer and reads the device architecture.
@@ -1192,8 +1193,9 @@ def extend_attention_fwd(
         v_extend = v_extend.to(torch.float8_e4m3fn)
 
     # Get block sizes and configuration for the generic fallback.
-    config = _get_extend_attention_config(Lq, Lv, max_len_extend)
-    BLOCK_DMODEL, BLOCK_DPE, BLOCK_DV, BLOCK_M, BLOCK_N, num_warps = config[:6]
+    BLOCK_DMODEL, BLOCK_DPE, BLOCK_DV, BLOCK_M, BLOCK_N, num_warps, num_stages = (
+        _get_extend_attention_config(Lq, Lv, max_len_extend)
+    )
 
     USE_CUSTOM_MASK = custom_mask is not None
     # Skip custom mask for prefix part
@@ -1255,12 +1257,8 @@ def extend_attention_fwd(
         grid = (compact_q_tiles, head_num)
     else:
         grid = (batch_size, head_num, triton.cdiv(max_len_extend, BLOCK_M))
-    if not _is_hip:
-        num_stages = config.num_stages
-    elif kimi_k3_shape:
+    if _is_hip and kimi_k3_shape:
         num_stages = _get_num_stages_for_extend_attention(Lq, Lv, BLOCK_N)
-    else:
-        num_stages = 1
 
     extra_kargs = {}
     if _is_hip:
@@ -1761,8 +1759,9 @@ def extend_attention_fwd_unified(
 
     # The long-extend rows for every batch: a request's output must not depend on
     # the other requests' lengths, so the tile cannot follow max_len_extend here.
-    config = _get_extend_attention_config(Lq, Lv)
-    BLOCK_DMODEL, BLOCK_DPE, BLOCK_DV, BLOCK_M, BLOCK_N, num_warps = config[:6]
+    BLOCK_DMODEL, BLOCK_DPE, BLOCK_DV, BLOCK_M, BLOCK_N, num_warps, num_stages = (
+        _get_extend_attention_config(Lq, Lv)
+    )
     if _is_gfx95 and Lq <= 128 and Lv <= 128 and BLOCK_N == 64:
         # gfx950, head_dim <= 128: each workgroup streams the whole prefix, so a 256-row query tile
         # cuts the KV bytes read per query row 4x. BLOCK_N, and so the reduction order, is unchanged:
@@ -1786,7 +1785,6 @@ def extend_attention_fwd_unified(
         window_start_pos = torch.zeros(batch_size, dtype=torch.int32, device=q.device)
 
     grid = (batch_size, head_num, triton.cdiv(max_len_extend, BLOCK_M))
-    num_stages = 1 if _is_hip else config.num_stages
 
     extra_kargs = {}
     if _is_hip:
@@ -2285,8 +2283,9 @@ def dense_prefill_attention_fwd(
 
     # Shares the extend-attention tables: same head dims, same archs, and the
     # 192/128 K3 entry is the shape this path exists to serve.
-    config = _get_extend_attention_config(Lq, Lv, max_len_q)
-    BLOCK_DMODEL, BLOCK_DPE, BLOCK_DV, BLOCK_M, BLOCK_N, num_warps = config[:6]
+    BLOCK_DMODEL, BLOCK_DPE, BLOCK_DV, BLOCK_M, BLOCK_N, num_warps, num_stages = (
+        _get_extend_attention_config(Lq, Lv, max_len_q)
+    )
     assert BLOCK_DMODEL + BLOCK_DPE >= Lq, (
         f"tile {BLOCK_DMODEL}+{BLOCK_DPE} cannot cover head dim {Lq}"
     )
@@ -2320,8 +2319,6 @@ def dense_prefill_attention_fwd(
 
     if _is_hip:
         num_stages = _get_num_stages_for_extend_attention(Lq, Lv, BLOCK_N)
-    else:
-        num_stages = config.num_stages
     if _is_gfx95 and Lq == 192 and Lv == 128 and use_fp8:
         # The shared table is tuned for the two-stage absorbed kernel; this
         # sweep is mask-free over its interior and wants a wider KV tile.
