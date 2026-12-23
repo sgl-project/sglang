@@ -47,6 +47,7 @@ from sglang.srt.utils import (
     is_cpu,
     is_gfx1250_supported,
     is_hip,
+    is_npu,
     is_xpu,
 )
 from sglang.srt.utils.common import ceil_align
@@ -168,6 +169,7 @@ def update_dp_attention_post_scale(new_dp_size: int, new_dp_rank: int):
 
 _is_hip = is_hip()
 _is_gfx1250 = is_gfx1250_supported()
+_is_npu = is_npu()
 _USE_ROCM700A_WA = _is_hip and get_bool_env_var("SGLANG_USE_ROCM700A")
 _is_cpu = is_cpu()
 
@@ -1347,9 +1349,7 @@ def dp_reduce_scatter_tensor(output: torch.Tensor, input: torch.Tensor):
                 cp_local_tokens = output.new_empty(
                     (output.shape[0] // parallel.attn_cp_size, *output.shape[1:])
                 )
-                parallel.attn_tp_group.all_gather_into_tensor(
-                    cp_local_tokens, scattered_local_tokens
-                )
+                attn_tp_all_gather_into_tensor(cp_local_tokens, scattered_local_tokens)
             parallel.attn_cp_group.all_gather_into_tensor(output, cp_local_tokens)
         else:
             attn_tp_all_gather_into_tensor(output, scattered_local_tokens)
@@ -1531,8 +1531,14 @@ def attn_tp_all_reduce(input: torch.Tensor):
 
 
 def attn_tp_all_gather_into_tensor(output: torch.Tensor, input: torch.Tensor):
+    """Gather attention-TP rows in rank-major order."""
     if push_all_gather_into_tensor(output, input):
         return output
+
+    if _is_npu:
+        from sglang.srt.hardware_backend.npu.collectives import attn_tp_all_gather
+
+        return attn_tp_all_gather(output, input)
     return get_parallel().attn_tp_group.all_gather_into_tensor(output, input)
 
 
