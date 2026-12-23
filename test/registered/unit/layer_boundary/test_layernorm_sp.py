@@ -172,6 +172,24 @@ class TestLayerNormSPValidation(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "pipeline"):
             validate_layernorm_sp(**{**self.VALID, "pp_size": 2})
 
+    def test_muse_prims_ts_needs_megamoe_prefill(self):
+        muse = {
+            **self.VALID,
+            "architecture": "MuseSparkForConditionalGeneration",
+            "tp_size": 4,
+            "ep_size": 4,
+            "quantization": "modelopt_fp4",
+            "moe_a2a_backend": "flashinfer_nvlink_one_sided",
+            "moe_runner_backend": "flashinfer_prims_ts",
+        }
+        validate_layernorm_sp(**muse, enable_megamoe_for_layernorm_sp=True)
+        validate_layernorm_sp(
+            **{**muse, "quantization": None},
+            enable_megamoe_for_layernorm_sp=True,
+        )
+        with self.assertRaisesRegex(ValueError, "flashinfer_prims_ts with"):
+            validate_layernorm_sp(**muse)
+
     def test_min_tokens_must_be_a_captured_prefill_bucket(self):
         graphs = dict(prefill_backend=Backend.FULL, prefill_bs=[512, 1280, 2048])
         for ok in (0, 512, 1280, 2048, 4096):

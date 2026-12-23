@@ -25,7 +25,8 @@ from sglang.kernels.ops.communication.muse_spark_moe_finalize_all_reduce import 
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
-from sglang.srt.layers.moe import MoeRunnerBackend
+from sglang.srt.environ import envs
+from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.muse_spark.muse_spark_fp4_moe import (
     finalize_expert_tp,
@@ -266,6 +267,8 @@ class MuseSpark1xBf16Experts(nn.Module):
         )
         self.use_trtllm = False
         self.use_triton = False
+        # prims_ts runs every call on MajorK weights (not readable by trtllm-gen).
+        self.use_prims_ts = get_moe_runner_backend().is_flashinfer_prims_ts()
         self._triton_runner_config = None
         self._triton_interleaved = False
         self._direct_weight_update_error = None
@@ -364,6 +367,9 @@ class MuseSpark1xBf16Experts(nn.Module):
                 if torch.cuda.get_device_capability(self.gate_up_proj.device) == (9, 0):
                     self._compile_grouped(post_expert_norm)
             return
+        if self.use_prims_ts:
+            # prims_ts BF16 reads MajorK, whereas bf16xbf16 MegaMoE reads BlockMajorK.
+            self.use_megamoe = False
         if getattr(self, "use_megamoe", False):
             from sglang.srt.layers.muse_spark.muse_spark_megamoe import (
                 build_bf16_megamoe_weights,
@@ -371,6 +377,8 @@ class MuseSpark1xBf16Experts(nn.Module):
 
             build_bf16_megamoe_weights(self)
         self._shuffle_weights()
+        if self.use_prims_ts and envs.SGLANG_OPT_MUSE_SPARK_LOCALIZED_MOE.get():
+            self._localize_weights()
         if getattr(self, "use_megamoe", False):
             from sglang.srt.layers.muse_spark.muse_spark_megamoe import (
                 bind_megamoe_shared_weights,
@@ -417,15 +425,14 @@ class MuseSpark1xBf16Experts(nn.Module):
             indices = _maybe_get_cached_w3_w1_permute_indices(
                 cache, w13, _EPILOGUE_TILE_M
             )
-            w13 = convert_to_block_layout(
-                w13[indices.to(w13.device)].contiguous(), _BLOCK_K_BYTES
-            )
+            w13 = w13[indices.to(w13.device)].contiguous()
 
             w2 = self.down_proj.data[i].view(torch.uint8)
             indices = get_w2_permute_indices_with_cache(cache, w2, _EPILOGUE_TILE_M)
-            w2 = convert_to_block_layout(
-                w2[indices.to(w2.device)].contiguous(), _BLOCK_K_BYTES
-            )
+            w2 = w2[indices.to(w2.device)].contiguous()
+            if not self.use_prims_ts:  # prims_ts reads MajorK.
+                w13 = convert_to_block_layout(w13, _BLOCK_K_BYTES)
+                w2 = convert_to_block_layout(w2, _BLOCK_K_BYTES)
 
             new_shape_w13 = w13.view(torch.bfloat16).shape
             new_shape_w2 = w2.view(torch.bfloat16).shape
@@ -436,6 +443,70 @@ class MuseSpark1xBf16Experts(nn.Module):
         )
         self.down_proj.data = self.down_proj.data.reshape(
             self.num_local_experts, *new_shape_w2
+        )
+
+    def _localize_weights(self) -> None:
+        """Give each locality domain half the N rows of every expert, in its own memory.
+
+        Row half ``d`` of a MajorK expert is FlashInfer's ``tp_n_tp_n`` shard ``d``, so
+        the shards and the full tensor are two views of one copy.
+        """
+        from flashinfer.prims_ts.moe import MoePartitionResources
+
+        from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
+            _localize_weight_params,
+            _localized_moe_streams,
+        )
+
+        streams = _localized_moe_streams(self.gate_up_proj.device.index)
+        if streams is None:
+            return
+        parts = _localize_weight_params(self.gate_up_proj, self.down_proj)
+        if parts is None:
+            return
+        w13_parts, w2_parts = parts
+        self.localized_moe_weights = [
+            dict(gemm1_weights=w13_parts[d], gemm2_weights=w2_parts[d])
+            for d in range(2)
+        ]
+        # prims_ts' fork/join events; built before graph capture.
+        self.prims_ts_resources = MoePartitionResources(streams=list(streams[0]))
+        torch.cuda.empty_cache()
+
+    def _routed_moe_op(self, *, window=None):
+        """The FlashInfer routed MoE op; each takes the TRT-LLM arguments."""
+        if self.use_prims_ts:
+            # Localized layers run every call partitioned over the two domains.
+            if window is None and hasattr(self, "prims_ts_resources"):
+                return self._prims_ts_partitioned_moe
+            from flashinfer.fused_moe import prims_ts_bf16_routed_moe
+
+            return prims_ts_bf16_routed_moe
+        from flashinfer.fused_moe import trtllm_bf16_routed_moe
+
+        return trtllm_bf16_routed_moe
+
+    def _prims_ts_partitioned_moe(
+        self, *, topk_ids, gemm1_weights, gemm2_weights, **kwargs
+    ):
+        """prims_ts split over the two SM107 locality domains, on this layer's
+        localized shards instead of the full weights."""
+        from flashinfer.fused_moe import prims_ts_bf16_moe_partitioned
+
+        shards = self.localized_moe_weights
+        topk_ids, expert_weights = (
+            topk_ids if isinstance(topk_ids, tuple) else (topk_ids, None)
+        )
+        return prims_ts_bf16_moe_partitioned(
+            routing_logits=None,
+            routing_bias=None,
+            topk_ids=topk_ids,
+            expert_weights=expert_weights,
+            gemm1_weights=[s["gemm1_weights"] for s in shards],
+            gemm2_weights=[s["gemm2_weights"] for s in shards],
+            partition_resources=self.prims_ts_resources,
+            partition_strategy="tp_n_tp_n",
+            **kwargs,
         )
 
     def _build_finalize_op(self, post_expert_norm: Optional[nn.Module]) -> None:
@@ -636,8 +707,6 @@ class MuseSpark1xBf16Experts(nn.Module):
         ar_workspace: FinalizePushWorkspace | None = None,
         window: Optional[TrtllmExpertWindow] = None,
     ) -> torch.Tensor:
-        from flashinfer.fused_moe import trtllm_bf16_routed_moe
-
         if window is None:
             gemm1_weights, gemm2_weights = self.gate_up_proj, self.down_proj
             local_expert_offset = self.local_expert_offset
@@ -659,8 +728,9 @@ class MuseSpark1xBf16Experts(nn.Module):
                 topk_scores.to(torch.float32).contiguous(),
             )
 
+        routed_bf16_moe_kernel = self._routed_moe_op(window=window)
         gemm2_out, expert_weights, expanded_idx_to_permuted_idx = (
-            trtllm_bf16_routed_moe(
+            routed_bf16_moe_kernel(
                 topk_ids=routing,
                 hidden_states=hidden_states,
                 gemm1_weights=gemm1_weights,
