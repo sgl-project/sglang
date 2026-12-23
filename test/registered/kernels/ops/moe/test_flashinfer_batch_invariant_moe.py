@@ -898,6 +898,21 @@ class TestFlashInferBatchInvariantMoE(CustomTestCase):
             self.assertEqual(
                 mxfp4_layer.runner_backend, MoeRunnerBackend.FLASHINFER_BATCH_INVARIANT
             )
+            self.assertFalse(mxfp4_layer.quant_method._mxfp4_gate_up_interleaved())
+            mxfp4_gptoss = FusedMoE(
+                num_experts=e,
+                top_k=topk,
+                hidden_size=hidden,
+                intermediate_size=inter,
+                layer_id=0,
+                params_dtype=torch.bfloat16,
+                quant_config=Mxfp4Config(),
+                with_bias=False,
+                gemm1_alpha=1.702,
+                gemm1_clamp_limit=7.0,
+                gate_up_interleaved=True,
+            ).cuda()
+            self.assertTrue(mxfp4_gptoss.quant_method._mxfp4_gate_up_interleaved())
             # Online dynamic FP8 (is_checkpoint_fp8_serialized=False) has no static
             # input scales and must be rejected explicitly rather than crashing later.
             with self.assertRaisesRegex(ValueError, "serialized FP8 checkpoint"):

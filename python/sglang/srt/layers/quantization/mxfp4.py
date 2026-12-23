@@ -860,12 +860,19 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
     def _stages_deepgemm_scales(self) -> bool:
         return bool(self.use_deep_gemm_w4a8 and not self.use_mega_moe)
 
+    def _mxfp4_gate_up_interleaved(self) -> bool:
+        # Standard MXFP4 checkpoints store [gate; up] halves even when
+        # MoeRunnerConfig keeps the default gate_up_interleaved=True flag;
+        # match the Marlin / SM120 Cutlass loader convention.
+        cfg = self.moe_runner_config
+        return cfg.gemm1_alpha is not None and cfg.gate_up_interleaved
+
     def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
         if self._bi_state is not None:
             self._bi_state.restore_before_loading(
                 layer,
                 self.moe_runner_config,
-                gate_up_interleaved=self.moe_runner_config.gate_up_interleaved,
+                gate_up_interleaved=self._mxfp4_gate_up_interleaved(),
             )
             return
         if not self._stages_deepgemm_scales():
@@ -889,7 +896,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 layer,
                 param,
                 self.moe_runner_config,
-                gate_up_interleaved=self.moe_runner_config.gate_up_interleaved,
+                gate_up_interleaved=self._mxfp4_gate_up_interleaved(),
             )
 
     def process_weights_after_loading(self, layer):
@@ -902,7 +909,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             self._bi_state.prepare_after_loading(
                 layer,
                 self.moe_runner_config,
-                gate_up_interleaved=self.moe_runner_config.gate_up_interleaved,
+                gate_up_interleaved=self._mxfp4_gate_up_interleaved(),
             )
             return
 
