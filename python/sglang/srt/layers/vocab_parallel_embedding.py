@@ -458,8 +458,10 @@ class VocabParallelEmbedding(torch.nn.Module):
         # Copy the data.
         if not self.use_presharded_weights:
             loaded_weight = loaded_weight.narrow(output_dim, start_idx, shard_size)
-        param[: loaded_weight.shape[0]].data.copy_(loaded_weight)
-        param[loaded_weight.shape[0] :].data.fill_(0)
+        # Quantized LM heads can shard the vocabulary along columns.
+        size = loaded_weight.size(output_dim)
+        param.data.narrow(output_dim, 0, size).copy_(loaded_weight)
+        param.data.narrow(output_dim, size, param.size(output_dim) - size).zero_()
 
     def _use_triton_embedding(self, input_: torch.Tensor) -> bool:
         """Whether the fused Triton kernel can replace the mask+gather+fill unit."""
