@@ -601,6 +601,11 @@ field defaults to the conservative answer.
       <td><code>False</code></td>
       <td><code>{"--prefill-only-disable-kv-cache"}</code> accepts the platform and swaps in <code>NoOpMHATokenToKVPool</code>. Set it to True only if the platform builds its plain MHA KV pool through core's <code>_build_mha_kv_pool</code> (its pool class comes from <code>get_mha_kv_pool_cls()</code>); otherwise the server refuses to start.</td>
     </tr>
+    <tr>
+      <td><code>supported_speculative_algorithms</code></td>
+      <td><code>frozenset()</code></td>
+      <td>Declare built-in algorithms by their resolved uppercase names, for example <code>frozenset(["EAGLE", "DSPARK"])</code>. Override <code>supports_speculative_algorithm()</code> if support depends on the model or launch settings.</td>
+    </tr>
   </tbody>
 </table>
 

@@ -68,13 +68,13 @@ class MluDeviceMixin(DeviceMixin):
 class MluSRTPlatform(MluDeviceMixin, SRTPlatform):
     """In-tree Cambricon MLU SRT platform."""
 
-    _supported_speculative_algorithms = frozenset({"EAGLE", "EAGLE3", "STANDALONE"})
     capabilities = PlatformCapabilities(
         supports_triton=True,
         graph_capture=True,
         piecewise_graph=False,
         hicache_device_kernels=False,
         supports_pynccl=False,
+        supported_speculative_algorithms=frozenset({"EAGLE", "EAGLE3", "STANDALONE"}),
     )
 
     def get_dispatch_key_name(self) -> str:

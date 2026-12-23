@@ -77,6 +77,8 @@ class PlatformCapabilities(msgspec.Struct, frozen=True, kw_only=True):
     through core's ``_build_mha_kv_pool``, so ``--prefill-only-disable-kv-cache``
     can swap in ``NoOpMHATokenToKVPool``. Read for out-of-tree platforms;
     in-tree devices qualify by construction.
+    ``supported_speculative_algorithms``: canonical uppercase names of the
+    built-in algorithms accepted by the default ``supports_speculative_algorithm`` hook.
     """
 
     supports_triton: bool = False
@@ -87,6 +89,7 @@ class PlatformCapabilities(msgspec.Struct, frozen=True, kw_only=True):
     supports_megakernel: bool = False
     supports_flashinfer: bool = False
     prefill_only_noop_kv_pool: bool = False
+    supported_speculative_algorithms: frozenset[str] = frozenset()
 
 
 class SRTPlatform(DeviceMixin):
@@ -103,7 +106,6 @@ class SRTPlatform(DeviceMixin):
 
     # SRT-specific class-level attributes
     supported_quantization: list[str] = []
-    _supported_speculative_algorithms: frozenset[str] = frozenset()
     capabilities: PlatformCapabilities = PlatformCapabilities()
 
     # ------------------------------------------------------------------
@@ -323,7 +325,7 @@ class SRTPlatform(DeviceMixin):
         Model and configuration checks still apply. Platforms whose answer
         depends on the launch can override this method.
         """
-        return algorithm.upper() in self._supported_speculative_algorithms
+        return algorithm.upper() in self.capabilities.supported_speculative_algorithms
 
     def supports_speculative_draft_attention_backend(
         self, algorithm: str, backend: str
