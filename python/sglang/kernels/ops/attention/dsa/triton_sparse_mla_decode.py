@@ -29,7 +29,7 @@ from sglang.kernels.ops.attention.dsa.triton_sparse_mla import (
     _prepare_mla_kv_format,
     _reduce_d_chunk,
     _row_strides,
-    _sparse_mla_block_k,
+    _scaled_kv_block_k,
     _sparse_mla_fused_kernel,
     _sparse_mla_reduce_kernel,
     _sparse_mla_split_k_kernel,
@@ -169,7 +169,13 @@ def triton_sparse_mla_decode_splitk(
     q_rope, stride_qr_t, stride_qr_h = _row_strides(q_rope)
 
     BLOCK_H = 16
-    BLOCK_K = _sparse_mla_block_k(kv)
+    BLOCK_K = _scaled_kv_block_k(
+        kv,
+        kv_scaled,
+        kv_mxfp4=kv_mxfp4,
+        d_qk=d_v + d_tail,
+        use_fp8_dot=use_fp8_dot,
+    )
     n_head_blocks = (H + BLOCK_H - 1) // BLOCK_H
     h_padded = n_head_blocks * BLOCK_H
 
