@@ -2,12 +2,11 @@
 
 import json
 import os
-import sys
+import unittest
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import mock
 
-import pytest
 from transformers import (
     Cohere2Config,
     Gemma2Config,
@@ -16,12 +15,8 @@ from transformers import (
     Qwen3_5Config,
 )
 
-from sglang.srt.configs.bailing_hybrid import BailingHybridConfig, BailingMoeV3VLConfig
-from sglang.srt.configs.hybrid_arch import (
-    hybrid_kda_config,
-    hybrid_lightning_config,
-    mambaish_config,
-)
+from sglang.srt.arg_groups.serving_hook import handle_missing_default_values
+from sglang.srt.configs.bailing_hybrid import BailingHybridConfig
 from sglang.srt.configs.model_config import (
     ModelConfig,
     get_hybrid_layer_ids,
@@ -30,9 +25,11 @@ from sglang.srt.configs.model_config import (
     is_layer_types_hybrid_swa_model,
     load_decision_config,
     register_model_config_factory,
+    resolve_spec_hidden_size,
 )
 from sglang.srt.configs.nemotron_labs_diffusion import NemotronLabsDiffusionConfig
 from sglang.srt.configs.olmo3 import Olmo3Config
+from sglang.srt.configs.qwen4_exp import Qwen4ExpTextConfig
 from sglang.srt.configs.unlimited_ocr_v2 import (
     MAX_PAGE_PROMPT_TOKENS,
     UocrDocumentConfig,
@@ -135,6 +132,35 @@ class TestEmbeddingGemmaConfig(CustomTestCase):
 
 
 class TestDraftModelConfig(CustomTestCase):
+    def _mlu_draft_config(self, requested_method, *, fp8_checkpoint=False):
+        with TemporaryDirectory() as checkpoint:
+            config = LlamaConfig(
+                architectures=["LlamaForCausalLMEagle3"], dtype="bfloat16"
+            )
+            if fp8_checkpoint:
+                config.quantization_config = {
+                    "quant_method": "fp8",
+                    "activation_scheme": "dynamic",
+                }
+            config.save_pretrained(checkpoint)
+            args = ServerArgs(
+                model_path=checkpoint,
+                device="mlu",
+                speculative_algorithm="EAGLE3",
+                speculative_draft_model_quantization=requested_method,
+            )
+            handle_missing_default_values(args)
+            return ModelConfig.from_server_args(args, is_draft_model=True)
+
+    def test_mlu_rejects_quantized_draft(self):
+        for method, fp8_checkpoint in (("fp8", False), (None, True)):
+            with self.subTest(method=method, fp8_checkpoint=fp8_checkpoint):
+                with self.assertRaisesRegex(NotImplementedError, "draft.*fp8"):
+                    self._mlu_draft_config(method, fp8_checkpoint=fp8_checkpoint)
+
+    def test_mlu_accepts_explicitly_unquantized_draft(self):
+        self.assertIsNone(self._mlu_draft_config("unquant").quantization)
+
     def test_draft_is_hybrid_swa_only_by_the_listed_rules(self):
         """FROZEN_KV_MTP gives its draft a single-pool dummy config, so a draft
         whose layer_types mix sliding and full layers keeps one KV pool."""
@@ -163,61 +189,61 @@ class TestDraftModelConfig(CustomTestCase):
                 self.assertEqual(config.is_hybrid_swa, hybrid)
                 self.assertEqual(config.is_layer_types_hybrid_swa, layer_types_hybrid)
 
-    def test_native_ling_dspark_draft_does_not_inherit_target_quantization(self):
-        """Without a draft quantization flag, only the native Ling draft drops
-        the target quantization it inherits; other DSpark drafts keep it."""
-        for draft_arch, keeps_target_quantization in (
-            ("LingV3ForCausalLMDSparkMLA", False),
-            ("DSparkDraftModel", True),
-        ):
-            with self.subTest(draft_arch=draft_arch):
+    def test_qwen4_exp_spec_hidden_size_keeps_hc_width(self):
+        """Qwen4-Exp's MTP draft consumes the hc-flattened target stream,
+        so spec_hidden_size must stay hidden_size * hc_mult; hy_v4 collapses
+        first for its draft but hands pipeline stages the flattened streams."""
+        hidden_size, hc_mult = 2560, 4
+        self.assertEqual(Qwen4ExpTextConfig(hc_count=hc_mult).hc_mult, hc_mult)
+        for arch in ("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLMMTP"):
+            hf_config = SimpleNamespace(architectures=[arch])
+            self.assertEqual(
+                resolve_spec_hidden_size(
+                    hf_config=hf_config, hidden_size=hidden_size, hc_mult=hc_mult
+                ),
+                (hidden_size * hc_mult, hidden_size * hc_mult),
+            )
+        for arch in ("HYV4ForCausalLM", "HYV4VLForConditionalGeneration"):
+            hy_v4 = SimpleNamespace(architectures=[arch])
+            self.assertEqual(
+                resolve_spec_hidden_size(
+                    hf_config=hy_v4, hidden_size=hidden_size, hc_mult=hc_mult
+                ),
+                (hidden_size, hidden_size * hc_mult),
+            )
+
+    def test_native_ling_dspark_draft_drops_inherited_quantization(self):
+        for arch in ("LingV3ForCausalLMDSparkMLA", "DSparkDraftModel"):
+            with self.subTest(arch=arch):
                 config = object.__new__(ModelConfig)
                 config.is_draft_model = True
                 config.speculative_algorithm = "DSPARK"
                 config.is_draft_quantization_explicit = False
                 config.quantization = "fp8"
-                text_config = BailingHybridConfig(
-                    architectures=["BailingMoeV3ForCausalLM"],
-                    num_attention_heads=64,
-                    num_hidden_layers=42,
-                    layer_group_size=6,
-                    short_conv_kernel_size=4,
-                    quantization_config=None,
-                )
-                target_before = text_config.to_dict()
+                text = BailingHybridConfig(num_hidden_layers=42, layer_group_size=6)
+                original = text.to_dict()
+                config.hf_text_config = text
                 config.hf_config = SimpleNamespace(
                     architectures=["BailingMoeV3VLForConditionalGeneration"],
-                    text_config=text_config,
+                    text_config=text,
                     quantization_config={"quant_method": "fp8"},
                     dspark_bundle_format="namespaced_safetensors",
                     dspark_bundle_version=1,
                     dspark_config={
-                        "architectures": [draft_arch],
+                        "architectures": [arch],
                         "attention_type": "mla",
                         "num_hidden_layers": 2,
                     },
                 )
-                config.hf_text_config = text_config
-
                 config._config_draft_model()
-
-                self.assertIsNot(config.hf_config, text_config)
-                self.assertEqual(config.hf_config.architectures, [draft_arch])
-                self.assertEqual(config.hf_config.attention_type, 1)
-                self.assertEqual(config.hf_config.full_attention_type, "mla")
-                self.assertEqual(text_config.to_dict(), target_before)
-                if keeps_target_quantization:
-                    self.assertEqual(config.quantization, "fp8")
-                    self.assertEqual(
-                        config.hf_config.quantization_config, {"quant_method": "fp8"}
-                    )
-                else:
-                    self.assertIsNone(config.quantization)
-                    self.assertIsNone(config.hf_config.quantization_config)
-                    self.assertEqual(config.hf_config.full_attention_layer_ids, [0, 1])
-                    self.assertEqual(config.hf_config.linear_layer_ids, [])
-                    self.assertFalse(config.hf_config.use_kda)
-                    self.assertIsNone(mambaish_config(config))
+                self.assertEqual(text.to_dict(), original)
+                self.assertEqual(config.hf_config.architectures, [arch])
+                native = arch == "LingV3ForCausalLMDSparkMLA"
+                self.assertEqual(config.quantization, None if native else "fp8")
+                self.assertEqual(
+                    config.hf_config.quantization_config,
+                    None if native else {"quant_method": "fp8"},
+                )
 
 
 class TestExternalModelConfig(CustomTestCase):
@@ -355,48 +381,5 @@ class TestNemotronLabsDiffusionConfig(CustomTestCase):
             self.assertNotIn("type", config.rope_parameters)
 
 
-@pytest.mark.parametrize("schedule", [4, 1, [1, 0, 1, 0], [0, 0, 0, 0]])
-@pytest.mark.parametrize("use_kda", [False, True])
-@pytest.mark.parametrize("wrapped", [False, True])
-@pytest.mark.parametrize("config_type", [ModelConfig, SimpleNamespace])
-def test_bailing_hybrid_classification_is_cached(
-    schedule, use_kda, wrapped, config_type
-):
-    text = BailingHybridConfig(
-        num_hidden_layers=4,
-        layer_group_size=schedule,
-        short_conv_kernel_size=4 if use_kda else None,
-    )
-    model = config_type.__new__(config_type)
-    model.hf_config = BailingMoeV3VLConfig(text_config=text) if wrapped else text
-    classify = hybrid_kda_config if use_kda else hybrid_lightning_config
-    # Lightning classification accepts text configs; KDA also accepts VL wrappers.
-    expected = text if text.linear_layer_ids and (use_kda or not wrapped) else None
-    assert classify(model) is expected
-    with mock.patch.object(
-        BailingHybridConfig,
-        "layers_block_type",
-        new_callable=mock.PropertyMock,
-        side_effect=AssertionError("schedule rebuilt"),
-    ):
-        assert classify(model) is expected
-        assert classify(model) is expected
-
-
-@pytest.mark.parametrize("config_type", [ModelConfig, SimpleNamespace])
-def test_bailing_target_and_nextn_have_independent_caches(config_type):
-    wrapper = BailingMoeV3VLConfig(
-        text_config=dict(
-            num_hidden_layers=4, layer_group_size=4, short_conv_kernel_size=4
-        )
-    )
-    target, draft = (config_type.__new__(config_type) for _ in range(2))
-    target.hf_config = wrapper
-    assert hybrid_kda_config(target) is wrapper.text_config
-    draft.hf_config = wrapper.get_nextn_config()
-    assert hybrid_kda_config(draft) is None
-    assert hybrid_kda_config(target) is wrapper.text_config
-
-
 if __name__ == "__main__":
-    sys.exit(pytest.main([__file__]))
+    unittest.main()

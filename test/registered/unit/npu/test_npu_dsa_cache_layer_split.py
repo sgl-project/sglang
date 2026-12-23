@@ -56,6 +56,17 @@ def _make_pool(**overrides):
     pool.cpu_offloading_chunk_size = 2
     pool.dcp_size = 1
     pool.enable_sparsity_driven_kv_offload = False
+    # Base-pool attributes the split pool now relies on: ``_create_buffers``
+    # delegates to the base allocator and the read paths go through the base
+    # KPool/dtype helpers. The real ``__init__`` sets them; this skeleton
+    # bypasses it, so mirror the base defaults (see NPUMLATokenToKVPool).
+    pool.index_kpool = 1
+    pool.kpool_use_compress = False
+    pool.rope_dtype = pool.store_dtype
+    pool.indexer_kv_store_int8 = False
+    pool.indexer_quant = False
+    pool.index_k_store_dtype = pool.store_dtype
+    pool.index_k_scale_dtype = None
     pool.layer_shard_start = 0
     pool.k_buffer = torch.zeros(OWNED_ROWS, ROWS, 1, pool.kv_cache_dim)
     pool.v_buffer = torch.zeros(OWNED_ROWS, ROWS, 1, pool.kr_cache_dim)
@@ -111,6 +122,11 @@ class TestInitAndBuffers(CustomTestCase):
             pool.__init__(layer_shard_rank=0, layer_shard_size=1)
 
     def _buffer_pool(self, **overrides):
+        if overrides.get("dsa_kv_cache_store_c8"):
+            # ``_create_buffers`` delegates to the base allocator, which creates
+            # the fp32 index-scale rows for a quantized indexer.
+            overrides.setdefault("indexer_quant", True)
+            overrides.setdefault("index_k_scale_dtype", torch.float32)
         pool = _make_pool(
             size=8,
             page_size=2,
@@ -206,12 +222,13 @@ class TestLayerSharding(CustomTestCase):
         self.assertIn("partitions=r0:[0,4); r1:[4,8)", message)
 
     def test_kv_layer_ids_cover_owned_twice(self):
-        # PD entries are k, v, then the owned indexer layers.
+        # PD KV entries are k and v; owned indexer layers are separate state.
         pool = _make_pool(
             index_k_buffer=torch.zeros(2, ROWS, 1, 4),
             indexer_layer_ids=(0, 1),
         )
-        self.assertEqual(pool.get_kv_layer_ids(), [0, 1, 2, 3, 0, 1, 2, 3, 0, 1])
+        self.assertEqual(pool.get_kv_layer_ids(), [0, 1, 2, 3, 0, 1, 2, 3])
+        self.assertEqual(pool.get_state_layer_ids(), [0, 1])
 
 
 class TestSliceAndViews(CustomTestCase):
@@ -707,14 +724,14 @@ class TestMoveAndMetadata(CustomTestCase):
 
     def test_transfer_layer_span_groups(self):
         pool = _make_pool()
-        # k + v + index k = 3 groups.
-        self.assertEqual(pool.get_kv_transfer_layer_span(6), 2)
+        # Only attention KV contributes groups, regardless of indexer state.
+        self.assertEqual(pool.get_kv_transfer_layer_span(4), 2)
         pool.index_k_scale_buffer = torch.zeros(1)
-        self.assertEqual(pool.get_kv_transfer_layer_span(8), 2)
-        pool.dsa_kv_cache_store_c8 = True
-        self.assertEqual(pool.get_kv_transfer_layer_span(3), 1)
+        self.assertEqual(pool.get_kv_transfer_layer_span(4), 2)
         with self.assertRaises(AssertionError):
-            pool.get_kv_transfer_layer_span(4)
+            pool.get_kv_transfer_layer_span(3)
+        pool.dsa_kv_cache_store_c8 = True
+        self.assertEqual(pool.get_kv_transfer_layer_span(2), 2)
 
     def test_native_buffers_use_owned_rows(self):
         pool = _make_pool()
