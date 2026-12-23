@@ -3,6 +3,10 @@
 
 namespace {
 
+int64_t activation_num_tokens(const at::Tensor& input) {
+  return input.numel() == 0 ? 0 : input.numel() / input.size(-1);
+}
+
 template <typename scalar_t, typename func_t, typename vec_func_t>
 void act_and_mul_kernel_impl(
     scalar_t* __restrict__ output,
@@ -142,7 +146,7 @@ at::Tensor silu_and_mul_cpu(at::Tensor& input) {
   int64_t last_dim = input.ndimension() - 1;
   int64_t d = sizes[last_dim] / 2;
   sizes[last_dim] = d;
-  int64_t num_tokens = input.numel() / input.size(-1);
+  int64_t num_tokens = activation_num_tokens(input);
   at::Tensor out = at::empty(sizes, input.options());
 
   AT_DISPATCH_REDUCED_FLOATING_TYPES(input.scalar_type(), "silu_and_mul", [&] {
@@ -163,7 +167,7 @@ at::Tensor gelu_tanh_and_mul_cpu(const at::Tensor& input) {
   int64_t last_dim = input.ndimension() - 1;
   int64_t d = sizes[last_dim] / 2;
   sizes[last_dim] = d;
-  int64_t num_tokens = input.numel() / input.size(-1);
+  int64_t num_tokens = activation_num_tokens(input);
   at::Tensor out = at::empty(sizes, input.options());
   const float sqrt_2_div_pi = std::sqrt(2.f / M_PI);
 
@@ -194,7 +198,7 @@ at::Tensor gelu_and_mul_cpu(const at::Tensor& input) {
   int64_t last_dim = input.ndimension() - 1;
   int64_t d = sizes[last_dim] / 2;
   sizes[last_dim] = d;
-  int64_t num_tokens = input.numel() / input.size(-1);
+  int64_t num_tokens = activation_num_tokens(input);
   at::Tensor out = at::empty(sizes, input.options());
 
   AT_DISPATCH_REDUCED_FLOATING_TYPES(input.scalar_type(), "gelu_and_mul", [&] {
@@ -260,7 +264,7 @@ void silu_and_mul_clamp_cpu(const at::Tensor& input, at::Tensor& output, double 
   expected_sizes.back() = d;
   TORCH_CHECK(output.sizes() == expected_sizes, "output shape must match input shape with halved last dim");
 
-  int64_t num_tokens = input.numel() / input.size(-1);
+  int64_t num_tokens = activation_num_tokens(input);
   const float limit = static_cast<float>(swiglu_limit);
 
   AT_DISPATCH_REDUCED_FLOATING_TYPES(input.scalar_type(), "silu_and_mul_clamp", [&] {

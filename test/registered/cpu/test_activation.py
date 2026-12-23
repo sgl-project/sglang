@@ -44,6 +44,24 @@ def test_activation(m, n, dtype):
     )
 
 
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("shape", [(2, 0), (0, 8)])
+def test_empty_activation(shape, dtype):
+    x = torch.empty(shape, dtype=dtype)
+    silu_ref = SiluAndMul(x)
+    _assert_close(silu_ref, torch.ops.sgl_kernel.silu_and_mul_cpu(x))
+    _assert_close(
+        GeluAndMul(x, approximate="none"), torch.ops.sgl_kernel.gelu_and_mul_cpu(x)
+    )
+    _assert_close(
+        GeluAndMul(x, approximate="tanh"),
+        torch.ops.sgl_kernel.gelu_tanh_and_mul_cpu(x),
+    )
+    out = torch.empty_like(silu_ref)
+    torch.ops.sgl_kernel.silu_and_mul_clamp_cpu(x, out, 10.0)
+    _assert_close(silu_ref, out)
+
+
 @pytest.mark.parametrize("gate_3d", [False, True])
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("head_dim", [256])
