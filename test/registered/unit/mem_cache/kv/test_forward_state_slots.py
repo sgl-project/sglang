@@ -6,13 +6,13 @@ from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import msgspec
 import torch
 from test_declared_parts import _build
 
 from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
     GDNReplaySSMDispatcher,
 )
-from sglang.srt.environ import envs
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     HybridLinearAttnBackend,
     MambaAttnBackendBase,
@@ -524,6 +524,12 @@ class TestLateReadsUseTheForwardSlots(CustomTestCase):
             self.assertEqual(args[1].tolist(), f.working_physical.tolist())
             self.assertEqual(args[3].tolist(), f.track_physical.tolist())
 
+    def test_ple_commit_after_request_reuse(self):
+        for graph in self._cases():
+            for fast in (False, True):
+                with self.subTest(fast=fast):
+                    self._check_ple(graph, fast)
+
     def _check_ple(self, graph, fast):
         f = _Forward(mode=ForwardMode.DECODE, graph=graph, ple=True)
         ngram = f.alloc.state.ngram_pool
@@ -547,11 +553,14 @@ class TestLateReadsUseTheForwardSlots(CustomTestCase):
                     )
                 )
             ),
-            envs.SGLANG_ENABLE_QWEN4_PLE_FUSION.override(fast),
         ):
             batch = _prepare_ple_batch(
                 f.fb.input_ids, f.fb, ngram_size=4, ngram_eos_token_id=17
             )
+            self.assertTrue(batch.use_decode_fast_path)
+            if not fast:
+                # Exercise the general state update with the same one-token rows.
+                batch = msgspec.structs.replace(batch, use_decode_fast_path=False)
             self.assertEqual(batch.state_indices.tolist(), f.working_physical.tolist())
             torch.testing.assert_close(
                 batch.ngram_context, torch.cat((history, f.fb.input_ids[:, None]), 1)

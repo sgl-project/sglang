@@ -378,19 +378,8 @@ class Envs:
     # Shard the Qwen4-Exp PLE n-gram embedding within each attention-TP group
     # instead of gathering DP tokens for a global-TP lookup.
     SGLANG_USE_ATTN_TP_NGRAM = EnvBool(False)
-    # Bitwise-exact, shape-guarded Qwen4 PLE decode fusion. Unsupported inputs
-    # and phases fall back to the original implementation.
-    SGLANG_ENABLE_QWEN4_PLE_FUSION = EnvBool(True)
-    # Qwen4 on SM120: fold each gated hyper-connection combine into the next
-    # stage's mix for 1..16 rows (decode and speculative verify).
-    SGLANG_DISABLE_SM120_HC_BOUNDARY_FUSION = EnvBool(False)
     # Qwen on SM120: the EAGLE/MTP draft reads a private NVFP4 copy of the lm_head.
     SGLANG_DISABLE_SM120_DRAFT_LM_HEAD_NVFP4 = EnvBool(False)
-    SGLANG_QSA_FP4_KV_NATIVE_DECODE = EnvBool(True)
-    # QSA decode / target verify on HIP: split-K sparse attention that reads the
-    # selected K/V in place from the pool, instead of packing every row's
-    # selection into scratch for a one-program-per-row kernel.
-    SGLANG_QSA_HIP_SPLITK_DECODE = EnvBool(True)
     # --ple-offload-backend file: where the sparse, file-backed PLE table lives
     # (deterministic name, reused across restarts), whether prefill-sized
     # gathers hint the page cache first, and an escape hatch for the device
@@ -1560,8 +1549,6 @@ class Envs:
     SGLANG_MOE_NVFP4_DISPATCH = EnvBool(False)
     SGLANG_NVFP4_CKPT_FP8_GEMM_IN_ATTN = EnvBool(False)
     SGLANG_NVFP4_CKPT_FP8_NEXTN_MOE = EnvBool(False)
-    # Kill switch for fusing dense-MLP SiLU*mul with the NVFP4 down_proj input quant.
-    SGLANG_DISABLE_SILU_FP4_QUANT_FUSION = EnvBool(False)
     # GLM NextN (MTP): cast the draft layer's bf16 fused MoE to per-channel FP8
     # on load. Unrelated to the NVFP4 block-FP8 NextN path above.
     SGLANG_GLM_NEXTN_MOE_PTPC = EnvBool(False)
@@ -1576,11 +1563,6 @@ class Envs:
     SGLANG_FORCE_MXFP8_BLOCK_CONVERT_DENSE = EnvBool(False)
     SGLANG_FP8_IGNORED_LAYERS = EnvStr("")
     SGLANG_FP4_IGNORED_LAYERS = EnvStr("")
-    # On by default; set SGLANG_ENABLE_FP8_SMALL_M_W8A16=0 as a kill switch.
-    # SM10x W8A16 GEMM for the block-FP8 decode projections at M <= 16
-    # (kernels/ops/gemm/fused_a_gemm.py). An explicit --fp8-gemm-backend also
-    # keeps every layer on that backend.
-    SGLANG_ENABLE_FP8_SMALL_M_W8A16 = EnvBool(True)
     SGLANG_NVFP4_ONLINE_DENSE_LINEAR = EnvBool(False)
 
     # ===================================================================
@@ -1641,8 +1623,6 @@ class Envs:
     SGLANG_TRTLLM_MLA_WORKSPACE_MB = EnvInt(_k31_gb_best(256, 150))
     # Use FlashInfer's fused atomic CUTLASS/CuTe DSL MoE finalize.
     SGLANG_FLASHINFER_MOE_FUSED_FINALIZE = EnvBool(False)
-    # Set to 0 to disable the Qwen MoE finalize + shared-expert gate fusion.
-    SGLANG_ENABLE_QWEN_MOE_FINALIZE_GATE_FUSION = EnvBool(True)
     # Experimental Nemotron small-M NVFP4 path; validated only on SM120.
     SGLANG_OPT_SM120_NVFP4_PHASE_LAYOUT = EnvBool(False)
     # Master switch for the experimental TRT-LLM LoRA fast path; when OFF (default) every
@@ -2463,8 +2443,6 @@ class Envs:
     SGLANG_OPT_USE_TILELANG_MHC_POST = EnvBool(True)
     SGLANG_OPT_USE_FLASHINFER_MHC = EnvBool(False)
     SGLANG_OPT_FUSE_MHC_POST_PRE = EnvBool(True)
-    # SM103a (Blackwell) TMA HC-Mix and Sinkhorn decode kernel.
-    SGLANG_ENABLE_SM103_MHC_MIX = EnvBool(True)
     # SM103a (Blackwell) Early-PDL fused mHC post-combine-norm decode kernel.
     SGLANG_OPT_USE_EARLY_PDL_MHC_POST = EnvBoolWithAlias(
         True, deprecated_name="SGLANG_ENABLE_SM103_MHC_POST"
@@ -2865,22 +2843,12 @@ class Envs:
     # TP4/TP8 GB300 and TP16 GB200/GB300 tuning; set 0/1 to override. See
     # srt/layers/communication/k3_sp_collective.py.
     SGLANG_K3_SP_COLLECTIVE = EnvBool(False)
-    # DCP MLA decode: push each peer's head partials straight into its
-    # CustomAllReduceV2 push slot and combine by LSE in one kernel, in place of
-    # the pack + all-to-all + combine (W_UV-before-reduce path, 128-wide heads).
-    # Rows per call up to SGLANG_DCP_PUSH_COMBINE_MAX_ROWS. See
-    # kernels/ops/attention/dcp_push_combine.py.
-    SGLANG_ENABLE_DCP_PUSH_COMBINE = EnvBool(True)
     SGLANG_DCP_PUSH_COMBINE_MAX_ROWS = EnvInt(_k31_gb_best(1536, 1024))
     # Keep K3's post-MoE residual stream token-sharded between consecutive
     # SP-MoE layers. The next attention-residual aggregation and snapshot
     # bank write run on the local shard, then only the normalized attention
     # input is all-gathered. Works with NCCL or SGLANG_K3_SP_COLLECTIVE.
     SGLANG_K3_SP_ATTN_RES = EnvBool(False)
-    # Merge the router gate and routed_expert_down_proj weights so the K3 MoE
-    # front reads hidden_states once, and run the top-k plus the bf16 cast in one
-    # epilogue kernel. See kernels/ops/moe/moe_front.py. Default on.
-    SGLANG_K3_FUSED_FRONT = EnvBool(True)
     # TP-shard the K3 MoE front's router + latent-down rows (KimiK3MoE._front_shard)
     # and the latent up_proj tail above the fused-GEMV range (k3_ar_fusion
     # gemm_ag_up_fits). Online weight updates are rejected while on.
@@ -2904,8 +2872,6 @@ class Envs:
     SGLANG_SYMM_MEM_PREALLOC_GB_SIZE = EnvInt(-1)
     SGLANG_DEBUG_SYMM_MEM = EnvBool(False)
 
-    # Qwen3.5 and GDN
-    SGLANG_ENABLE_GDN_DECODE_FUSED_PROJ_CONV = EnvBool(True)
     SGLANG_GDN_REPLAYSSM_VERIFY_NUM_STAGES = EnvInt(2)
     # Run the GDN ReplaySSM target verify in a tcgen05 CUDA kernel on SM100 and
     # SM103; other GPUs and layouts keep the Triton kernel.

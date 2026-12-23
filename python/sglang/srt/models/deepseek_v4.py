@@ -3625,10 +3625,7 @@ class DeepseekV4DecoderLayerBase(nn.Module):
                         self._hc_ffn_bf16_parts = split_bf16_hc_weight(
                             self.hc_ffn_fn.data
                         )
-                        if (
-                            get_platform().device_sm == 103
-                            and envs.SGLANG_ENABLE_SM103_MHC_MIX.get()
-                        ):
+                        if get_platform().device_sm == 103:
                             from sglang.kernels.ops.layernorm.mhc_mix_sinkhorn_sm103 import (
                                 pack_hc_weight_sm103,
                             )

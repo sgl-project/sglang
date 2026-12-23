@@ -251,15 +251,11 @@ class TestKimiK3BfaOverlap(CustomTestCase):
             owner.gate.weight = owner.gate.weight + 1
             owner.routed_expert_down_proj.weight.add_(2)
 
-        with patch(
-            "sglang.srt.models.kimi_k3.envs.SGLANG_K3_FUSED_FRONT.get",
-            return_value=True,
-        ):
-            self._check_reload(
-                lambda: KimiK3MoE._merge_front_weights(owner),
-                lambda: (owner._front_w,),
-                update,
-            )
+        self._check_reload(
+            lambda: KimiK3MoE._merge_front_weights(owner),
+            lambda: (owner._front_w,),
+            update,
+        )
         self.assertEqual(owner.gate.weight.data_ptr(), owner._front_w.data_ptr())
         torch.testing.assert_close(owner._front_w[:8], owner.gate.weight)
         torch.testing.assert_close(
