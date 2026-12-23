@@ -13,49 +13,21 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.numerics import e2m1_pair_values, pack_e2m1_pairs
+
 NVFP4_BLOCK_SIZE = 16
 
 
 @triton.jit
-def _round_to_e2m1(ax):
-    """Round |x| to the nearest E2M1 magnitude, ties to even (cvt.rn.satfinite)."""
-    q = tl.where(ax <= 0.25, 0.0, 0.5)
-    q = tl.where(ax >= 0.75, 1.0, q)
-    q = tl.where(ax > 1.25, 1.5, q)
-    q = tl.where(ax >= 1.75, 2.0, q)
-    q = tl.where(ax > 2.5, 3.0, q)
-    q = tl.where(ax >= 3.5, 4.0, q)
-    q = tl.where(ax > 5.0, 6.0, q)
-    return q
-
-
-@triton.jit
-def _e2m1_code(q_abs):
-    """Map an E2M1 magnitude (0, 0.5, 1, 1.5, 2, 3, 4, 6) to its 3-bit code."""
-    code = tl.where(q_abs >= 0.5, 1, 0)
-    code = tl.where(q_abs >= 1.0, 2, code)
-    code = tl.where(q_abs >= 1.5, 3, code)
-    code = tl.where(q_abs >= 2.0, 4, code)
-    code = tl.where(q_abs >= 3.0, 5, code)
-    code = tl.where(q_abs >= 4.0, 6, code)
-    code = tl.where(q_abs >= 6.0, 7, code)
-    return code
-
-
-@triton.jit
-def _candidate(x, amax, inv_global, denominator):
-    """Return (fp8 block scale, quant multiplier, squared error) for one candidate."""
-    sf = (amax / denominator * inv_global).to(
-        tl.float8e4nv, fp_downcast_rounding="rtne"
-    )
-    sf_f = sf.to(tl.float32)
-    nonzero = sf_f != 0.0
-    mult = tl.where(nonzero, inv_global / tl.where(nonzero, sf_f, 1.0), 0.0)
-    q = _round_to_e2m1(tl.abs(x) * mult[:, None])
-    recon = q * (sf_f / inv_global)[:, None]
-    diff = recon - tl.abs(x)
-    err = tl.sum(diff * diff, axis=1)
-    return sf, mult, err
+def _candidate(x, amax, inv_global, denominator: tl.constexpr):
+    """Measure error with the exact codes and rounded scale we would store."""
+    sf = (amax / denominator * inv_global).to(tl.float8e4nv)
+    scale = sf.to(tl.float32)
+    mult = tl.where(scale > 0, inv_global / tl.where(scale > 0, scale, 1.0), 0.0)
+    packed = pack_e2m1_pairs(x * mult[:, None])
+    recon = e2m1_pair_values(packed) * (scale / inv_global)[:, None]
+    diff = recon - x
+    return packed, sf.to(tl.uint8, bitcast=True), tl.sum(diff * diff, axis=1)
 
 
 @triton.jit
@@ -68,7 +40,7 @@ def _nvfp4_kv_quantize_kernel(
     FOUR_OVER_SIX: tl.constexpr,
     BLOCKS_PER_PROGRAM: tl.constexpr,
 ):
-    # Long prefills can exceed 2**31 input elements while block IDs still fit in int32.
+    # A long prefill can exceed 2**31 input elements before it exceeds 2**31 blocks.
     pid = tl.program_id(0).to(tl.int64)
     blk = pid * BLOCKS_PER_PROGRAM + tl.arange(0, BLOCKS_PER_PROGRAM)
     mask = blk < num_blocks
@@ -80,23 +52,19 @@ def _nvfp4_kv_quantize_kernel(
     inv_global = 1.0 / tl.load(global_scale_ptr)
     amax = tl.max(tl.abs(x), axis=1)
 
-    sf, mult, err = _candidate(x, amax, inv_global, 6.0)
+    packed, sf, err = _candidate(x, amax, inv_global, 6.0)
     if FOUR_OVER_SIX:
-        sf4, mult4, err4 = _candidate(x, amax, inv_global, 4.0)
+        packed4, sf4, err4 = _candidate(x, amax, inv_global, 4.0)
         use4 = err4 < err
         sf = tl.where(use4, sf4, sf)
-        mult = tl.where(use4, mult4, mult)
+        packed = tl.where(use4[:, None], packed4, packed)
 
-    q_abs = _round_to_e2m1(tl.abs(x) * mult[:, None])
-    code = _e2m1_code(q_abs) | tl.where(x < 0.0, 8, 0)
-    lo, hi = tl.split(tl.reshape(code, (BLOCKS_PER_PROGRAM, 8, 2)))
-    packed = (lo | (hi << 4)).to(tl.uint8)
     tl.store(
         out_ptr + blk[:, None] * 8 + tl.arange(0, 8)[None, :],
         packed,
         mask=mask[:, None],
     )
-    tl.store(sf_ptr + blk, sf.to(tl.uint8, bitcast=True), mask=mask)
+    tl.store(sf_ptr + blk, sf, mask=mask)
 
 
 def nvfp4_kv_quantize_triton(

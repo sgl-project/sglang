@@ -65,6 +65,56 @@ def test_4over6_never_increases_block_error():
 
 
 @torch.inference_mode()
+@pytest.mark.parametrize("search", ["default", "4over6"])
+def test_kv_store_uses_selected_scale_for_each_block(search):
+    """The server flag must reach both K and V stores, including their scale bytes."""
+    from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
+        NVFP4KVCacheMethod,
+    )
+    from sglang.srt.server_args import ServerArgs
+
+    args = ServerArgs(
+        model_path="dummy",
+        kv_cache_dtype="nvfp4",
+        nvfp4_kv_scale_search=search,
+        attention_backend="trtllm_mha",
+    )
+    method = NVFP4KVCacheMethod(num_layers=1, device="cuda", native_scale_layout=False)
+    method.configure_attention_backends_from_server_args(args)
+    buffers = method.create_buffers(16, 1, 64, layer_num=1, device="cuda")
+    # max/4 represents [6, -2.25, 4.5] exactly at scale 1.5.
+    # The next block [6, 1] needs max/6 at scale 1. The last two are zero.
+    k = torch.zeros((1, 1, 64), dtype=torch.bfloat16, device="cuda")
+    k[0, 0, :3] = torch.tensor([6, -2.25, 4.5], device="cuda")
+    k[0, 0, 16:18] = torch.tensor([6, 1], device="cuda")
+    scale = torch.ones(1, device="cuda")
+    method.quantize_and_store(
+        buffers["k_buffer"][0],
+        buffers["v_buffer"][0],
+        buffers["k_scale_buffer"][0],
+        buffers["v_scale_buffer"][0],
+        torch.tensor([7], device="cuda"),
+        k,
+        k.roll(16, dims=-1),
+        scale,
+        scale,
+    )
+    for name, shift in (("k", 0), ("v", 1)):
+        data = buffers[f"{name}_buffer"][0][7, 0].roll(-8 * shift)
+        scales = buffers[f"{name}_scale_buffer"][0][7, 0].roll(-shift)
+        assert data[:2].tolist() == (
+            [0xB6, 0x05] if search == "4over6" else [0xC7, 0x06]
+        )
+        assert data[8].item() == 0x27
+        assert scales.view(torch.float8_e4m3fn).float().tolist() == [
+            1.5 if search == "4over6" else 1.0,
+            1.0,
+            0.0,
+            0.0,
+        ]
+
+
+@torch.inference_mode()
 def test_long_prefill_keeps_offsets_past_int32():
     """The last row used to read 2**31 elements before the input on signed wrap."""
     if torch.cuda.mem_get_info()[0] < 11 * 2**30:
