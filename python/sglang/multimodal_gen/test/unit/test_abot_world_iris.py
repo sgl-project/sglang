@@ -14,7 +14,10 @@ from sglang.multimodal_gen.configs.pipeline_configs.abot_world_iris import (
 )
 from sglang.multimodal_gen.configs.sample.abot_world_iris import IrisSamplingParams
 from sglang.multimodal_gen.registry import get_model_info
-from sglang.multimodal_gen.runtime.cache.conditioning import ConditioningCache
+from sglang.multimodal_gen.runtime.cache.conditioning import (
+    ConditioningCache,
+    invalidate_conditioning_caches,
+)
 from sglang.multimodal_gen.runtime.entrypoints.openai.protocol import (
     RealtimeEvent,
     RealtimeVideoGenerationsRequest,
@@ -50,6 +53,10 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.a
 )
 from sglang.multimodal_gen.runtime.realtime.session import RealtimeSession
 from sglang.multimodal_gen.runtime.server_args import ServerArgs, set_global_server_args
+from sglang.multimodal_gen.runtime.warmup.server import (
+    build_client_warmup_reqs,
+    should_run_synthetic_server_warmup,
+)
 
 
 @pytest.fixture
@@ -125,7 +132,22 @@ def test_iris_video_request_duration(cuda_platform, iris_model_path):
         build(num_frames=13)
 
 
+@pytest.mark.parametrize(
+    "kwargs", [{"warmup_mode": "server"}, {"enable_torch_compile": True}]
+)
+def test_iris_server_warmup(cuda_platform, iris_model_path, kwargs):
+    """Registering realtime controls must still allow offline startup warmup."""
+    args = ServerArgs.from_kwargs(model_path=iris_model_path, **kwargs)
+    assert should_run_synthetic_server_warmup(args)
+    reqs = build_client_warmup_reqs(args, warmup_input_path="first.png")
+    assert reqs
+    for req in reqs:
+        assert req.session is None
+        assert req.image_path == ["first.png"]
+
+
 def test_iris_realtime_controls(cuda_platform, iris_model_path, tmp_path):
+    """Every chunk must retain the flow shift from the init request."""
     args = ServerArgs.from_kwargs(
         model_path=iris_model_path, input_save_path=str(tmp_path)
     )
@@ -134,7 +156,9 @@ def test_iris_realtime_controls(cuda_platform, iris_model_path, tmp_path):
     adapter = get_realtime_model_adapter(args)
     session = GenerateSession()
     session.set_adapter(adapter)
-    request = RealtimeVideoGenerationsRequest(type="init", prompt="day", num_frames=81)
+    request = RealtimeVideoGenerationsRequest(
+        type="init", prompt="day", num_frames=81, flow_shift=3.0
+    )
     with pytest.raises(ValueError, match="first_frame"):
         asyncio.run(adapter.on_init(session, request))
     request.first_frame = b"image"
@@ -146,6 +170,7 @@ def test_iris_realtime_controls(cuda_platform, iris_model_path, tmp_path):
         batch = adapter.prepare_next_request(session, args, session.new_chunk())
         session.generate_chunk_completed()
         assert batch.sampling_params.vae_decoder == "light"
+        assert batch.flow_shift == 3.0
         return (
             batch.prompt,
             batch.sampling_params.action_sequence,
@@ -249,21 +274,24 @@ def test_iris_realtime_text(cuda_platform, iris_model_path, monkeypatch, disable
 
 
 def test_iris_realtime_denoising(cuda_platform, iris_model_path):
+    """A prompt or weight change refreshes text projections without replaying video."""
     args = ServerArgs.from_kwargs(model_path=iris_model_path)
     set_global_server_args(args)
     commits = []
 
     class Transformer:
         blocks = [None]
+        text_scale = 1.0
 
         def act_control_adapter(self, keys, height, width):
             return keys
 
         def __call__(self, latent, timestep, context, action, cache, *, commit=False):
             layer = cache[0]
+            projected = context * self.text_scale
             if layer.text_kv is None:
-                layer.text_kv = context
-            assert torch.equal(layer.text_kv, context)
+                layer.text_kv = projected
+            assert torch.equal(layer.text_kv, projected)
             if commit:
                 commits.append((latent.shape[2], action, layer.keys is None))
                 layer.keys = latent
@@ -293,11 +321,15 @@ def test_iris_realtime_denoising(cuda_platform, iris_model_path):
     second = generate(["D"], session, 1)
     torch.testing.assert_close(torch.cat([first, second], 2), expected)
     generate(["L"], session, 2, "night")
+    invalidate_conditioning_caches()
+    stage.transformer.text_scale = 2.0
+    generate(["A"], session, 3, "night")
     assert commits == [
         (1, "W", True),
         (3, "W", False),
         (3, "D", False),
         (3, "L", False),
+        (3, "A", False),
     ]
 
 

@@ -60,6 +60,7 @@ class IrisRealtimeAdapter(LingBotWorldRealtimeAdapter):
             chunk_inputs=RealtimeChunkInputs(prompt=chunk_inputs.prompt),
             num_frames=None,
             num_inference_steps=request.num_inference_steps,
+            flow_shift=request.flow_shift,
             chunk_size=chunk_size,
             action_sequence=["".join(actions[0])],
             vae_decoder="light",

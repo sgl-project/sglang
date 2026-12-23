@@ -4,7 +4,10 @@ import torch
 from PIL import Image, ImageOps
 from torch.nn import functional as F
 
-from sglang.multimodal_gen.runtime.cache.conditioning import cached_encoder_call
+from sglang.multimodal_gen.runtime.cache.conditioning import (
+    cached_encoder_call,
+    conditioning_weights_epoch,
+)
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
 from sglang.multimodal_gen.runtime.layers.linear import UnquantizedLinearMethod
@@ -202,13 +205,14 @@ class IrisDenoisingStage(PipelineStage):
             else RealtimeCausalDiTState()
         )
         prefill = state.kv_cache is None
+        text_kv_key = (conditioning_weights_epoch(), batch.prompt)
         if prefill:
             state.kv_cache = [IrisLayerCache() for _ in model.blocks]
-        elif state.runtime_cache["prompt"] != batch.prompt:
-            # Only the text projections change. Keep the clean video history.
+        elif state.runtime_cache["text_kv_key"] != text_kv_key:
+            # Reproject text after a prompt or LoRA change, keeping video history.
             for layer in state.kv_cache:
                 layer.text_kv = None
-        state.runtime_cache["prompt"] = batch.prompt
+        state.runtime_cache["text_kv_key"] = text_kv_key
         cache = state.kv_cache
         latents = [first] if prefill else []
         scheduler = self.scheduler
