@@ -182,14 +182,8 @@ def test_inkling2_rel_verify_mxfp8_is_sm120_sm121_only(fake_arch, arch, expected
             inkling2_rel_verify_mxfp8_sm120._require_sm12x()
 
 
-@pytest.mark.parametrize("arch,expected", [("sm100", 1), ("sm103", 0)])
-def test_topk_v2_b200_plan_policy_follows_the_device(
-    fake_arch, monkeypatch, arch, expected
-):
-    """The family target compiles sm_103 as sm_100 and its C8 probe can also
-    report 33 clusters; only an sm_100 device may get the B200 plan policy."""
-    fake_arch(arch)
-    monkeypatch.setattr(occupancy, "get_max_active_clusters", lambda **_: 33)
+def _topk_v2_flags(monkeypatch, probe):
+    monkeypatch.setattr(occupancy, "get_max_active_clusters", probe)
     flags = []
     monkeypatch.setattr(
         dsv4_topk,
@@ -198,8 +192,51 @@ def test_topk_v2_b200_plan_policy_follows_the_device(
     )
     with envs.SGLANG_JIT_CUDA_ARCH_POLICY.override("family"):
         dsv4_topk._jit_topk_v2_module.__wrapped__()
+    return flags
+
+
+# B300 capacities: C8 at one / two CTAs per SM, C16 at one.
+_B300_CLUSTERS = {(8, 1): 15, (8, 2): 33, (16, 1): 7}
+
+
+@pytest.mark.parametrize(
+    "arch,expected,expected_sm103", [("sm100", 1, 0), ("sm103", 0, 1)]
+)
+def test_topk_v2_b200_plan_policy_follows_the_device(
+    fake_arch, monkeypatch, arch, expected, expected_sm103
+):
+    """The family target compiles sm_103 as sm_100 and its C8 probe can also
+    report 33 clusters; only an sm_100 device may get the B200 plan policy,
+    and only an sm_103 device the B300 small-batch split, whose C8 capacity at
+    one CTA per SM is probed on sm_103 alone."""
+    fake_arch(arch)
+    flags = _topk_v2_flags(
+        monkeypatch,
+        lambda *, cluster_size, occupancy: _B300_CLUSTERS[(cluster_size, occupancy)],
+    )
     assert f"-DSGL_TOPK_V2_DEVICE_SM100={expected}" in flags
+    assert f"-DSGL_TOPK_V2_DEVICE_SM103={expected_sm103}" in flags
     assert "-DSGL_TOPK_V2_MAX_C8_OCC2=33" in flags
+    assert "-DSGL_TOPK_V2_MAX_C16_OCC1=7" in flags
+    occ1 = [f for f in flags if f.startswith("-DSGL_TOPK_V2_MAX_C8_OCC1=")]
+    assert occ1 == (["-DSGL_TOPK_V2_MAX_C8_OCC1=15"] if expected_sm103 else [])
+
+
+def test_topk_v2_sm103_split_capacity_zero_when_unschedulable(fake_arch, monkeypatch):
+    """No schedulable C8 cluster at one CTA per SM gives a zero capacity, which
+    disables the sm_103 small-batch split; the other probes are unaffected."""
+    fake_arch("sm103")
+    unschedulable = occupancy.NoSchedulableClustersError
+
+    def probe(*, cluster_size, occupancy):
+        if (cluster_size, occupancy) == (8, 1):
+            raise unschedulable("no C8 cluster at one CTA per SM")
+        return _B300_CLUSTERS[(cluster_size, occupancy)]
+
+    flags = _topk_v2_flags(monkeypatch, probe)
+    assert "-DSGL_TOPK_V2_MAX_C8_OCC1=0" in flags
+    assert "-DSGL_TOPK_V2_MAX_C8_OCC2=33" in flags
+    assert "-DSGL_TOPK_V2_DEVICE_SM103=1" in flags
 
 
 if __name__ == "__main__":
