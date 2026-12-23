@@ -4135,8 +4135,14 @@ class Scheduler(
             if isinstance(req.finished_reason, FINISH_ABORT) or (
                 self.dllm_config is None and isinstance(req.to_finish, FINISH_ABORT)
             ):
-                self.init_req_max_new_tokens(req)
-                self._add_request_to_queue(req)
+                if (
+                    session.streaming
+                    and self.disaggregation_mode == DisaggregationMode.NULL
+                ):
+                    self.request_retirer.retire_unadmitted(req)
+                else:
+                    self.init_req_max_new_tokens(req)
+                    self._add_request_to_queue(req)
                 return
 
         else:
@@ -4398,6 +4404,7 @@ class Scheduler(
                 req.eviction_request.validate_input(
                     req.origin_input_ids, req.multimodal_inputs
                 )
+                self.tree_cache.session.validate_eviction_resume(req)
             except ValueError as error:
                 self._reject_bad_request(req, str(error))
                 return
@@ -4817,6 +4824,16 @@ class Scheduler(
             req.storage_prefetch_last_match_len = None
             req.staged_prefetch_plan = None
         if self.disaggregation_mode == DisaggregationMode.NULL:
+            # A rejected append cannot borrow the session's row. Waiting for
+            # another row to run its abort stub can keep the session busy forever.
+            if (
+                not is_retracted
+                and isinstance(req.to_finish, FINISH_ABORT)
+                and req.session is not None
+                and req.session.streaming
+            ):
+                self.request_retirer.retire_unadmitted(req)
+                return
             if self._abort_on_queued_limit(req):
                 return
             self._prefetch_kvcache(req)
@@ -5917,6 +5934,7 @@ class Scheduler(
 
                 outcome = adder.add_one_req(
                     req,
+                    match=scope,
                     has_chunked_req=(self.chunked_req is not None),
                     truncation_align_size=self.truncation_align_size,
                 )
@@ -5924,10 +5942,8 @@ class Scheduler(
                     # No holder can free enough memory for a later retry.
                     unschedulable.append(req)
                     continue
-                if outcome.admitted:
-                    scope.keep()
-                    if running_loras is not None:
-                        running_loras.add(req.lora_id)
+                if outcome.admitted and running_loras is not None:
+                    running_loras.add(req.lora_id)
 
                 if outcome.scan_verdict == AddReqResult.NO_TOKEN:
                     # A cache may free capacity even when this request
