@@ -547,7 +547,9 @@ def validate_sampling_mask_request(
         return None
     return (
         f"return_sampling_mask requires 1 <= top_k <= {sampling_mask_max_tokens} "
-        "or top-p-only sampling (top_p < 1, min_p = 0, top_k unset or -1)."
+        "(--sampling-mask-max-tokens) or top-p-only sampling (top_p < 1, min_p = 0, "
+        f"top_k unset or -1); got top_k={-1 if top_k == TOP_K_ALL else top_k}, "
+        f"top_p={sampling_params.top_p}, min_p={sampling_params.min_p}."
     )
 
 
