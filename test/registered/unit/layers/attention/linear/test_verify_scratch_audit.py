@@ -33,7 +33,7 @@ register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 _BS = 3
 
 
-def _pool(geometry=None, full_tokens=256):
+def _pool(geometry=None, full_tokens=512):
     storage, _, _ = _build(
         state=True, gamma=3, geometry=geometry, full_tokens=full_tokens
     )
@@ -74,17 +74,21 @@ def _at_units(rows):
     return [(i, int(u)) for i, u in enumerate(rows)]
 
 
+def _audit_pool(pool, backend, writer):
+    return audit.audit_request_scratch(
+        [backend],
+        pool,
+        _BS,
+        writer,
+        pool._arena.sink_bytes,
+        pool._arena.accessible_bytes,
+    )
+
+
 class TestVerifyScratchAudit(CustomTestCase):
     def _audit(self, place):
         pool, backend = _pool(), _backend()
-        audit.audit_request_scratch(
-            [backend],
-            pool,
-            _BS,
-            _writer(pool, backend, place),
-            pool._arena.sink_bytes,
-            pool._arena.accessible_bytes,
-        )
+        _audit_pool(pool, backend, _writer(pool, backend, place))
         return pool, backend
 
     def test_a_writer_at_each_requests_unit_passes(self):
@@ -93,7 +97,7 @@ class TestVerifyScratchAudit(CustomTestCase):
         self.assertTrue((backend.request_units_list[_BS - 1] == -1).all())
         self.assertTrue((backend.verify_scratch_rows_list[_BS - 1] == 0).all())
         for part in audit._scratch_parts(pool):
-            self.assertFalse(audit._written(part[:, 4:16]).any())
+            self.assertFalse(audit._written(part[:, 5:17]).any())
 
     def test_a_writer_that_rolls_its_committed_state_passes(self):
         """Verify rolls the committed conv window at its slots in place; the
@@ -112,14 +116,7 @@ class TestVerifyScratchAudit(CustomTestCase):
                 for part in parts:
                     part[:, unit] = conv[:, slots[i]].flatten()[0] + i
 
-        audit.audit_request_scratch(
-            [backend],
-            pool,
-            _BS,
-            run_once,
-            pool._arena.sink_bytes,
-            pool._arena.accessible_bytes,
-        )
+        _audit_pool(pool, backend, run_once)
         self.assertEqual(state_slots.tolist(), [17, 18, 19])
 
     def test_faulty_writers_fail(self):
@@ -170,30 +167,18 @@ class TestVerifyScratchAudit(CustomTestCase):
         self.assertIs(parts[0], cache.intermediate_ssm)
 
         backend = _backend()
-        audit.audit_request_scratch(
-            [backend],
-            pool,
-            _BS,
-            _writer(pool, backend, _at_units),
-            pool._arena.sink_bytes,
-            pool._arena.accessible_bytes,
-        )
+        _audit_pool(pool, backend, _writer(pool, backend, _at_units))
         missing = _backend()
         with self.assertRaisesRegex(RuntimeError, "not written for requests \\[2\\]"):
-            audit.audit_request_scratch(
-                [missing],
-                pool,
-                _BS,
-                _writer(pool, missing, lambda rows: _at_units(rows)[:-1]),
-                pool._arena.sink_bytes,
-                pool._arena.accessible_bytes,
+            _audit_pool(
+                pool, missing, _writer(pool, missing, lambda rows: _at_units(rows)[:-1])
             )
 
     def test_only_backed_bytes_are_touched(self):
         """An arena backed after graph capture has only part of its reserved
         bytes backed at warmup: the audit's units and slots stay inside them,
         and it does not run when only the sink is backed."""
-        pool = _pool(full_tokens=8192)
+        pool = _pool(full_tokens=16384)
         arena = pool._arena
         raw = arena.raw
         backed = raw.numel() // 2

@@ -1,22 +1,25 @@
 from __future__ import annotations
 
+import dataclasses
 import logging
 import os
 from typing import TYPE_CHECKING, Optional
 
 import msgspec
 import torch
+import torch.distributed as dist
 
-from sglang.srt.arg_groups.overrides import (
-    caller_supplied,
-    post_capture_kv_sizing_plan,
-)
+from sglang.srt.arg_groups.auto_kv_sizing import recorded_auto_kv_sizing
 from sglang.srt.configs.hybrid_arch import mambaish_config
+from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
+from sglang.srt.layers.attention.mqa_logits_utils import mqa_logits_static_budget_bytes
 from sglang.srt.mem_cache.kv_cache_configurator import mm_runtime_reservation_gb
+from sglang.srt.mem_cache.state_vmm_backing import SlotStateVmmOwner
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.runner_utils.pool import graph_pool_borrow_enabled
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
+    get_context,
     get_disagg,
     get_exec,
     get_mm,
@@ -30,6 +33,7 @@ from sglang.srt.utils.device import get_available_gpu_memory, get_device_memory_
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
     from sglang.srt.model_executor.model_runner import ModelRunner
+    from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
     from sglang.srt.server_args import ServerArgs
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
@@ -63,7 +67,7 @@ def is_post_capture_kv_active(
             and not get_spec().speculative_dflash_draft_kv_ring
             and token_to_kv_pool_allocator.get_kvcache().post_capture_active
         )
-    return post_capture_kv_sizing_plan(server_args) and current_platform.is_cuda()
+    return recorded_auto_kv_sizing(server_args).active and current_platform.is_cuda()
 
 
 class PostCaptureKVResize(msgspec.Struct, frozen=True, kw_only=True):
@@ -72,6 +76,114 @@ class PostCaptureKVResize(msgspec.Struct, frozen=True, kw_only=True):
     swa_max_total_num_tokens: Optional[int]
     unified_memory_pool_bytes: Optional[int]
     capped_max_running_requests: Optional[int]
+
+
+def _dsa_indexer_logits_reserve_bytes(model_runner: ModelRunner) -> int:
+    if not any(isinstance(module, Indexer) for module in model_runner.model.modules()):
+        return 0
+    return mqa_logits_static_budget_bytes(device_index=torch.cuda.current_device())
+
+
+def _agreed_min(value: int) -> int:
+    """The smallest ``value`` any rank chose."""
+    # Local import: model_runner imports this module.
+    from sglang.srt.model_executor.model_runner import _all_ranks
+
+    (agreed,) = _all_ranks([value], op=dist.ReduceOp.MIN)
+    return agreed
+
+
+def _post_capture_state_pools(model_runner: ModelRunner, draft_runners) -> list:
+    """Request pools whose mamba state is backed after capture, each once
+    (a draft head sharing the target's pool owns no separate state)."""
+    pools, seen = [], set()
+    for runner in (model_runner, *draft_runners):
+        req_pool = runner.req_to_token_pool
+        backing = getattr(req_pool, "mamba_backing", None)
+        if isinstance(backing, SlotStateVmmOwner) and id(backing) not in seen:
+            seen.add(id(backing))
+            pools.append(req_pool)
+    return pools
+
+
+def finalize_post_capture_state(req_pools: list, budget_bytes: int) -> int:
+    """Split the post-capture budget between mamba state and the KV pool by
+    ``mamba_full_memory_ratio`` (state : KV = r : 1), back the state slots and
+    return their bytes. The state gets at least the slots the running requests
+    need and at most its reservation."""
+    ratio = get_schedule().mamba_full_memory_ratio
+    target = budget_bytes * ratio / (1 + ratio)
+    reserved = min(p.mamba_backing.reserved_slots for p in req_pools)
+    lowest = max(p.mamba_min_slots for p in req_pools)
+
+    def cost(slots: int) -> int:
+        return sum(p.mamba_bytes_for(slots) for p in req_pools)
+
+    if lowest > reserved:
+        raise RuntimeError(
+            f"Post-capture state sizing: the running requests need {lowest} mamba "
+            f"slots but only {reserved} are reserved; lower --max-running-requests."
+        )
+    slots = lowest
+    if cost(lowest) <= target:
+        lo, hi = lowest, reserved
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if cost(mid) <= target:
+                lo = mid
+            else:
+                hi = mid - 1
+        slots = lo
+    # Every rank's scheduler admits by the same slot count.
+    agreed = _agreed_min(slots)
+    if agreed < slots:
+        logger.warning(
+            "Post-capture state sizing: this rank sized %d mamba slots, another "
+            "rank %d; using the smaller",
+            slots,
+            agreed,
+        )
+    slots = agreed
+    state_bytes = cost(slots)
+    if state_bytes > budget_bytes:
+        raise RuntimeError(
+            f"Post-capture state sizing: {slots} mamba slots for the running "
+            f"requests need {state_bytes / (1 << 30):.2f} GB, more than the "
+            f"{budget_bytes / (1 << 30):.2f} GB left after capture. Lower "
+            "--max-running-requests or the CUDA graph sizes."
+        )
+    for req_pool in req_pools:
+        req_pool.finalize_mamba_slots(slots)
+    get_context().override(
+        "mamba_pool.post_capture_state_sizing", max_mamba_cache_size=slots
+    )
+    state_bytes = sum(p.mamba_backed_bytes for p in req_pools)
+    logger.info(
+        "Post-capture state sizing: %d mamba slots (at least %d for the running "
+        "requests), %.2f GB of a %.2f GB budget (ratio %.2f)",
+        slots,
+        lowest,
+        state_bytes / (1 << 30),
+        budget_bytes / (1 << 30),
+        ratio,
+    )
+    return state_bytes
+
+
+def scale_pool_config(config: MemoryPoolConfig, scale: int) -> MemoryPoolConfig:
+    """``config`` with its token counts scaled by ``scale`` (1 returns it as is)."""
+    if scale == 1:
+        return config
+    scaled = {
+        name: getattr(config, name) * scale
+        for name in (
+            "max_total_num_tokens",
+            "full_max_total_num_tokens",
+            "swa_max_total_num_tokens",
+        )
+        if getattr(config, name) is not None
+    }
+    return dataclasses.replace(config, **scaled)
 
 
 def compute_post_capture_kv_resize(
@@ -91,22 +203,16 @@ def compute_post_capture_kv_resize(
         distributed=not solo_join and get_parallel().launch_world_size > 1,
         cpu_group=get_parallel().world_group.cpu_group,
     )
-    if caller_supplied(model_runner.server_args, "mem_fraction_static"):
-        headroom_gb = model_runner.pre_model_load_memory * (
-            1 - model_runner.mem_fraction_static
-        )
-        headroom_source = "--mem-fraction-static"
-    else:
-        # The free reading above empties the cache first, so the replays' blocks
-        # are back in it; keep their size plus a fixed margin for the rest.
-        headroom_gb = (
-            model_runner.post_capture_transient_bytes / (1 << 30)
-            + POST_CAPTURE_FIXED_MARGIN_GB
-        )
-        headroom_source = "measured transient + fixed margin"
+    # The free reading empties the cache first; keep the replay growth plus margin.
+    headroom_gb = (
+        model_runner.post_capture_transient_bytes / (1 << 30)
+        + POST_CAPTURE_FIXED_MARGIN_GB
+    )
     base_headroom_gb = headroom_gb
     decode_cuda_graph_config = get_exec().graph.cuda_graph_config.decode
-    decode_max_bs = int(decode_cuda_graph_config.max_bs or 0)
+    decode_max_bs = int(
+        model_runner.post_capture_decode_max_bs or decode_cuda_graph_config.max_bs or 0
+    )
     running_requests = int(model_runner.max_running_requests or decode_max_bs or 1)
     eager_decode_gap = (
         get_disagg().disaggregation_mode != "prefill"
@@ -169,10 +275,10 @@ def compute_post_capture_kv_resize(
             model_runner.sampling_prewarm_result.sampling_headroom_bytes / (1 << 30),
         )
     logger.info(
-        "Post-capture KV sizing: headroom %.2f GB (%.2f GB from %s)",
+        "Post-capture KV sizing: headroom %.2f GB (%.2f GB from measured "
+        "transient + fixed margin)",
         headroom_gb,
         base_headroom_gb,
-        headroom_source,
     )
     if not allocator_expandable_segments():
         logger.info(
@@ -196,6 +302,13 @@ def compute_post_capture_kv_resize(
         ),
         default=0,
     )
+    # Long-context indexer logits sit outside every pool and the replay.
+    indexer_logits_bytes = _dsa_indexer_logits_reserve_bytes(model_runner)
+    if indexer_logits_bytes:
+        logger.info(
+            "Post-capture KV sizing: DSA indexer logits reserve %.2f GB",
+            indexer_logits_bytes / (1 << 30),
+        )
     # Drafts take the target's token count; the target cell already charges their
     # bytes. A draft that aliases the target pool is finalized once, as the target.
     owners = {id(pool.backing_owner)}
@@ -207,21 +320,36 @@ def compute_post_capture_kv_resize(
         owner_id = id(draft_pool.backing_owner)
         if owner_id not in owners:
             owners.add(owner_id)
-            draft_pools.append(draft_pool)
+            draft_pools.append(
+                (draft_pool, runner.kv_cache_configurator.loc_space_scale)
+            )
+    state_pools = _post_capture_state_pools(model_runner, draft_runners)
     budget_bytes = (
         int(max(0.0, free_gb - headroom_gb - mm_reservation_gb) * (1 << 30))
         + pool.post_capture_backed_bytes
-        + sum(draft_pool.post_capture_backed_bytes for draft_pool in draft_pools)
+        + sum(draft_pool.post_capture_backed_bytes for draft_pool, _ in draft_pools)
+        + sum(req_pool.mamba_backed_bytes for req_pool in state_pools)
         - canary_workspace_bytes
+        - indexer_logits_bytes
     )
+    if state_pools:
+        # Before the KV pool: its request cap reads the final state slot count.
+        budget_bytes -= finalize_post_capture_state(state_pools, budget_bytes)
     config = model_runner.kv_cache_configurator.config_from_budget(
         budget_bytes, cap_tokens=model_runner.max_total_num_tokens
     )
     pool.finalize_backing(config)
-    for draft_pool in draft_pools:
-        draft_pool.finalize_backing(config)
+    for draft_pool, loc_scale in draft_pools:
+        # A draft spanning the DCP-widened id space holds loc_scale rows per
+        # target row (KVCacheConfigurator._derive_pool_sizes).
+        draft_pool.finalize_backing(scale_pool_config(config, loc_scale))
     model_runner.token_to_kv_pool_allocator.resize(config)
     model_runner.req_to_token_pool.reset_aux_cache_allocator()
+    # Local import: the binding imports model_runner, which imports this module.
+    from sglang.srt.kernel_plugins.nvidia.binding import refresh_megakernel_pool_view
+
+    for runner in (model_runner, *draft_runners):
+        refresh_megakernel_pool_view(getattr(runner, "model", None))
     if canary_workspace_bytes:
         logger.info(
             "Post-capture KV sizing: KV-canary per-forward workspace %.2f GB",
@@ -268,7 +396,7 @@ def compute_post_capture_kv_resize(
         pool.post_capture_backed_bytes / (1 << 30),
         get_available_gpu_memory(model_runner.device, model_runner.gpu_id),
     )
-    for draft_pool in draft_pools:
+    for draft_pool, _ in draft_pools:
         logger.info(
             "Post-capture KV sizing: draft KV cache allocated. dtype: %s, "
             "#tokens: %d, KV size: %.2f GB",

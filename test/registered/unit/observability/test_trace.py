@@ -8,11 +8,13 @@ register_cpu_ci(est_time=0, suite="base-a-test-cpu")
 
 import threading
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import sglang.srt.observability.trace as mod
 from sglang.srt.environ import envs
 from sglang.srt.observability.trace import (
+    TraceCustomIdGenerator,
     TraceReqContext,
     TraceSliceContext,
     get_global_trace_level,
@@ -47,6 +49,24 @@ class TestTraceFunctions(unittest.TestCase):
             get_resources().trace_level = orig
 
         # Should not register anything
+
+
+class TestTraceCustomIdGenerator(unittest.TestCase):
+    def test_trace_ids_use_all_128_bits(self):
+        """W3C trace IDs are 128-bit; the upper half must not be left zero."""
+        generator = TraceCustomIdGenerator()
+        ids = [generator.generate_trace_id() for _ in range(64)]
+        self.assertTrue(all(0 < i < 2**128 for i in ids))
+        self.assertTrue(any(i >= 2**64 for i in ids))
+
+    def test_generators_created_at_the_same_instant_draw_different_ids(self):
+        """Processes that start together must not share an ID sequence."""
+        with patch("time.time", return_value=1792000000.123456):
+            first, second = TraceCustomIdGenerator(), TraceCustomIdGenerator()
+        self.assertNotEqual(
+            [first.generate_trace_id() for _ in range(4)],
+            [second.generate_trace_id() for _ in range(4)],
+        )
 
 
 @unittest.skipUnless(_has_otel, "opentelemetry not installed")
@@ -312,6 +332,87 @@ class TestHiCacheCallerAttributionAndGate(unittest.TestCase):
                 rid="r", role="Prefetch", module_name="hicache"
             ).tracing_enable
         )
+
+
+class TestRequestSpanUsageAttrs(unittest.TestCase):
+    """Token usage on a request's root span (TokenizerManager.convert_to_span_attrs)."""
+
+    PROMPT_TOKENS = 120
+    CACHED_TOKENS = 96
+    COMPLETION_TOKENS = 7
+
+    @classmethod
+    def setUpClass(cls):
+        from sglang.test.test_utils import maybe_stub_sgl_kernel
+
+        maybe_stub_sgl_kernel()
+        from sglang.srt.managers.io_struct import BatchEmbeddingOutput
+        from sglang.srt.managers.tokenizer_manager import TokenizerManager
+
+        cls.BatchEmbeddingOutput = BatchEmbeddingOutput
+        cls.TokenizerManager = TokenizerManager
+
+    def _span_attrs(self, recv_obj, enable_trace=True):
+        manager = SimpleNamespace(
+            enable_trace=enable_trace, served_model_name="test-model"
+        )
+        state = SimpleNamespace(
+            obj=SimpleNamespace(rid="req-1", sampling_params={"max_new_tokens": 16})
+        )
+        stats = SimpleNamespace(
+            prompt_tokens=self.PROMPT_TOKENS, cached_tokens=self.CACHED_TOKENS
+        )
+        return self.TokenizerManager.convert_to_span_attrs(
+            manager, state, recv_obj, 0, stats
+        )
+
+    def _generate_output(self):
+        return SimpleNamespace(
+            completion_tokens=[self.COMPLETION_TOKENS],
+            finished_reasons=[{"type": "stop"}],
+        )
+
+    def test_generate_sets_current_and_legacy_names(self):
+        attrs = self._span_attrs(self._generate_output())
+        expected = {
+            # Current OTel GenAI names
+            "gen_ai.provider.name": "sglang",
+            "gen_ai.usage.input_tokens": self.PROMPT_TOKENS,
+            "gen_ai.usage.output_tokens": self.COMPLETION_TOKENS,
+            "gen_ai.usage.cache_read.input_tokens": self.CACHED_TOKENS,
+            # Deprecated names, kept for existing dashboards
+            "gen_ai.usage.prompt_tokens": self.PROMPT_TOKENS,
+            "gen_ai.usage.completion_tokens": self.COMPLETION_TOKENS,
+            "gen_ai.usage.cached_tokens": self.CACHED_TOKENS,
+        }
+        for name, value in expected.items():
+            with self.subTest(attribute=name):
+                self.assertEqual(attrs[name], value)
+
+    def test_embedding_sets_input_but_no_output_tokens(self):
+        recv_obj = MagicMock(spec=self.BatchEmbeddingOutput)
+        recv_obj.finished_reasons = [None]
+        attrs = self._span_attrs(recv_obj)
+        for name, value in {
+            "gen_ai.usage.input_tokens": self.PROMPT_TOKENS,
+            "gen_ai.usage.prompt_tokens": self.PROMPT_TOKENS,
+            "gen_ai.usage.cache_read.input_tokens": self.CACHED_TOKENS,
+            "gen_ai.usage.cached_tokens": self.CACHED_TOKENS,
+        }.items():
+            with self.subTest(attribute=name):
+                self.assertEqual(attrs[name], value)
+        self.assertNotIn("gen_ai.usage.output_tokens", attrs)
+        self.assertNotIn("gen_ai.usage.completion_tokens", attrs)
+
+    def test_nothing_when_tracing_is_off(self):
+        attrs = self.TokenizerManager.convert_to_span_attrs(
+            SimpleNamespace(enable_trace=False, served_model_name="test-model"),
+            None,
+            None,
+            0,
+            SimpleNamespace(),
+        )
+        self.assertEqual(attrs, {})
 
 
 if __name__ == "__main__":
