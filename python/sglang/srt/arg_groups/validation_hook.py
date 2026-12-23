@@ -442,7 +442,11 @@ def check_server_args(server_args: Any):
             ),
         )
 
-    assert not (cfg.disable_cuda_graph_padding and cfg.enable_torch_compile), (
+    assert not (
+        cfg.device != "cpu"
+        and cfg.disable_cuda_graph_padding
+        and cfg.enable_torch_compile
+    ), (
         "--disable-cuda-graph-padding is incompatible with --enable-torch-compile. "
         "With padding disabled, every distinct batch size gets its own torch.compile + "
         "Triton autotune cycle (O(max_batch_size) compilations) instead of the small fixed "
