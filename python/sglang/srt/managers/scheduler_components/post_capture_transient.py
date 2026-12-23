@@ -254,9 +254,7 @@ def measure_post_capture_transient(scheduler: Scheduler) -> None:
         if isinstance(decode_runner, DecodeCudaGraphRunner)
         else None
     )
-    page_size = getattr(
-        getattr(model_runner, "token_to_kv_pool", None), "page_size", 1
-    )
+    page_size = getattr(getattr(model_runner, "token_to_kv_pool", None), "page_size", 1)
     with _backed_prefix_ctx(model_runner, page_size):
         prefill = _peak_growth(
             lambda: model_runner.replay_post_capture_shape("prefill")
