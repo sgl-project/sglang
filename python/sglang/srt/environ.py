@@ -1902,7 +1902,6 @@ class Envs:
     # MiniCPM sparse attention developer switches
     SGLANG_MINICPM_FUSE_TOPK = EnvBool(False)
     SGLANG_MINICPM_DENSE_AS_SPARSE = EnvBool(False)
-    SGLANG_MINICPM_FORCE_DENSE = EnvBool(False)
 
     SGLANG_USE_SGL_FA3_KERNEL = EnvBool(True)
     # Opt-in: the launcher reads a local checkpoint into the Linux page cache in the
@@ -3008,6 +3007,11 @@ _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
     ),
     "SGLANG_ENABLE_UOCR_CROP_PREFETCH": _DeprecatedEnv(
         note="Set SGLANG_UOCR_CROP_PREFETCH_MAX_MB=0 to stage crops inline."
+    ),
+    "SGLANG_MINICPM_FORCE_DENSE": _DeprecatedEnv(
+        note="Select a dense --attention-backend directly. Use flashinfer instead "
+        "of minicpm_flashinfer, or fa4 on Blackwell and fa3 elsewhere instead "
+        "of minicpm_flashattn. The same applies to prefill and decode backends."
     ),
     "SGLANG_MUSA_FA3_FORCE_UPDATE_METADATA": _DeprecatedEnv(
         note="MUSA FA3 manages metadata updates automatically."
