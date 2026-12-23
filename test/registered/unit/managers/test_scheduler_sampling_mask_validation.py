@@ -143,6 +143,33 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
         )
         add_to_queue.assert_not_called()
 
+    def test_aborted_append_needs_no_free_row(self):
+        """The previous turn can hold the only row until another turn or close."""
+        from sglang.srt.managers.req_types import FINISH_ABORT
+        from sglang.srt.session.session_controller import Session
+        from sglang.test.scheduler_test_utils import release_only_retirer
+
+        enter_scope(self, published_topology())
+        session = Session(128, "s", streaming=True)
+        req = Req("rejected", "", array("q", [2]), SamplingParams(), session=session)
+        session._inflight_req = req
+        req.set_finish_with_abort("input too long")
+        sent = []
+        retirer = release_only_retirer(MagicMock())
+        retirer.stream_output = lambda reqs, _: sent.extend(reqs)
+        scheduler = SimpleNamespace(
+            disaggregation_mode=DisaggregationMode.NULL,
+            _flush_linker_ingress_batch=lambda: None,
+            _uses_pp_linker_boundary=lambda: False,
+            _set_or_validate_priority=lambda req: True,
+            invariant_checker=MagicMock(),
+            request_retirer=retirer,
+        )
+        Scheduler._add_request_to_queue(scheduler, req)
+        self.assertEqual(sent, [req])
+        self.assertIsInstance(req.finished_reason, FINISH_ABORT)
+        self.assertFalse(session._inflight)
+
     def test_rejected_streaming_turn_leaves_session_idle(self):
         """A turn rejected after `create_req` must not wedge its streaming session."""
         enter_scope(self, published_topology())
@@ -178,6 +205,7 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
                         session_id="s",
                         capacity_of_str_len=0,
                         streaming=True,
+                        attention_eviction=False,
                         timeout=None,
                     )
                 )
@@ -195,6 +223,9 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
                         replace=False,
                         drop_previous_output=False,
                         share_history=None,
+                        evict_attention_to=None,
+                        evict_attention_keep_first_token_ids=None,
+                        mrope_positions=None,
                     ),
                     # The default top_k is invalid together with a sampling mask.
                     sampling_params=SamplingParams(max_new_tokens=8),
