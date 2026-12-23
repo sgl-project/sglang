@@ -52,6 +52,10 @@ def check_aiter_mega_moe_tp_compat(server_args: ServerArgs) -> None:
         (cfg.enable_hierarchical_cache, "HiCache (its copy streams share the GPU)"),
         (cfg.enable_lora, "LoRA (its MoE wrappers would be bypassed)"),
         (cfg.speculative_algorithm is not None, "speculative decoding"),
+        (
+            cfg.enable_deterministic_inference,
+            "deterministic inference (the batch token count selects the MoE kernel)",
+        ),
     )
     for failed, reason in unsupported:
         if failed:

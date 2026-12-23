@@ -209,6 +209,8 @@ def test_startup_check_reads_only_existing_server_args():
         # own rows; the kernel's fused all-reduce sums the same rows across ranks.
         with pytest.raises(ValueError, match="LayerNorm sequence parallelism"):
             check_aiter_mega_moe_tp_compat(args(2, enable_layernorm_sp=True))
+        with pytest.raises(ValueError, match="deterministic inference"):
+            check_aiter_mega_moe_tp_compat(args(2, enable_deterministic_inference=True))
 
 
 if __name__ == "__main__":
