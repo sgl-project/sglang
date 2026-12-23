@@ -5648,7 +5648,16 @@ class TestTcpDroppedAuxRow(CustomTestCase):
         for bad_index in (-1, -100, 3, 1 << 34):
             with self.subTest(aux_index=bad_index):
                 with self.assertRaisesRegex(ValueError, "slot index.*out of range"):
-                    AuxDataCodec.deserialize_data_to_buffer(kv_args, 0, bad_index, payload)
+                    AuxDataCodec.deserialize_data_to_buffer(
+                        kv_args, 0, bad_index, payload
+                    )
+        zero_stride = SimpleNamespace(
+            aux_data_ptrs=[ctypes.addressof(buf)],
+            aux_data_lens=[ctypes.sizeof(buf)],
+            aux_item_lens=[0],
+        )
+        with self.assertRaisesRegex(ValueError, "0 slots"):
+            AuxDataCodec.deserialize_data_to_buffer(zero_stride, 0, 0, b"")
         AuxDataCodec.deserialize_data_to_buffer(kv_args, 0, 2, payload)
         self.assertEqual(list(buf), [0, 0, 0xDEADBEEF])
 
