@@ -685,9 +685,6 @@ class Envs:
     # the NCCL ring. Only taken when the group's communicator has a multicast
     # plane; off, or no such plane, keeps the NCCL all-gather.
     SGLANG_DSPARK_NVLINK_VOCAB_GATHER = EnvBool(True)
-    # Split unseeded dense top-p requests across the DP-TP group and gather
-    # the results. Deterministic inference keeps the full batch on each rank.
-    SGLANG_OPT_DSPARK_SPLIT_ACCEPT_SAMPLING = EnvBool(True)
     # Fewest target logits (bs * verify tokens * vocab) for that split;
     # on GB300 at 2-8 ranks, vocab 129k-164k and block 5-8, all broke even below 36M.
     SGLANG_OPT_DSPARK_SPLIT_ACCEPT_MIN_LOGITS = EnvInt(36_000_000)
@@ -2430,7 +2427,6 @@ class Envs:
     SGLANG_OPT_DSV41_LARGE_PREFILL_SCORE_BUDGET = EnvBool(False)
     SGLANG_OPT_DSV41_VERIFY_INDEXER_BF16_K_REUSE = EnvBool(False)
     SGLANG_FP8_PAGED_MQA_LOGITS_TORCH = EnvBool(False)
-    SGLANG_OPT_FLASHMLA_SPARSE_PREFILL = EnvBool(True)
     # gfx950 DeepSeek-V4.1 prefill: attend with aiter's OPUS sparse kernel over a bf16
     # dequant of the chunk's SWA and compressed history, instead of the decode kernel.
     SGLANG_OPT_HIP_OPUS_SPARSE_PREFILL = EnvBool(False)
