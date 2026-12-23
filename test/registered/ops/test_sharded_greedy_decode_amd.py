@@ -292,7 +292,15 @@ def _worker(rank, world, rendezvous):
                 assert ids.tolist() == [width + 1]
                 assert cached.next_token_logits_shard.data_ptr() == local.data_ptr()
                 assert cached.next_token_logits_deferred_processor is processor
-    finally:
+    except BaseException:
+        # A peer may still wait in a collective that needs this rank; tearing the
+        # group down here would block both. Exit so mp.spawn reports the error.
+        raise
+    else:
+        # Release the graph that captured collectives first: on some RCCL
+        # versions the communicator shutdown otherwise waits for it forever.
+        del graph
+        torch.cuda.synchronize()
         dist.destroy_process_group()
 
 
