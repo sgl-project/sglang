@@ -133,7 +133,8 @@ class RequestRetirer:
         self, req: Req, *, reason: FINISH_ABORT, evict_for_req_count: int
     ) -> None:
         # The caller sends the abort after filtering the batch. No backup is needed.
-        req.request_finish(reason)
+        if req.to_finish is None:
+            req.request_finish(reason)
         self._prepare_retraction(req)
         self._release_for_retraction(req, evict_for_req_count=evict_for_req_count)
         req.reset_for_retract()
@@ -170,6 +171,8 @@ class RequestRetirer:
             req.finish_outside_step(abort_reason)
 
     def _prepare_resume(self, *, req: Req, offload_kv: bool) -> RetractionAction:
+        if req.to_finish is not None:
+            return RetractionAction.ABORT
         disagg = get_disagg()
         if disagg.disaggregation_mode != "decode":
             action = req.reprefill_action()
@@ -214,6 +217,7 @@ class RequestRetirer:
         self.send_abort_output(
             make_abort_req(req, finished_reason=reason.to_json()), req
         )
+        req.retraction_aborted = True
 
     def abandon(self, req: Req, error: Exception) -> None:
         """Take out a request whose release raised `error`, freeing nothing.

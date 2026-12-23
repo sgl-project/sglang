@@ -53,6 +53,7 @@ from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils.weight_versions import record_weight_version_events
 from sglang.test.scheduler_test_utils import (
+    empty_request_lists,
     idle_sampling_params_pool,
     make_inflight_steps,
 )
@@ -403,6 +404,42 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         self.assertEqual(run_req.retraction_count, 1)
         self.assertEqual(last_req.retraction_count, 0)
         self.assertFalse(last_req.is_retracted)
+
+    def test_retract_does_not_requeue_aborted_chunk(self):
+        """An aborted chunk must not evict a waiting request on a retract pause."""
+        scheduler = self._new_scheduler()
+        empty_request_lists(scheduler)
+        scheduler.enable_continuous_input_polling = False
+        scheduler.enable_unified_cache_external_linker = False
+        scheduler._linker_ingress_pending = None
+        scheduler.enable_hicache_storage = scheduler.enable_lmcache = False
+        scheduler.processed_tokens_counter = 0
+        scheduler.enable_priority_scheduling = True
+        scheduler.schedule_low_priority_values_first = True
+        scheduler.max_queued_requests = 1
+
+        waiting = self._make_req("waiting")
+        waiting.priority = 1
+        move([waiting], scheduler.waiting_queue)
+        req = self._make_req("cancelled")
+        req.priority = 0
+        req.kv.req_pool_idx = 0
+        move([req], scheduler.chunked_reqs)
+
+        scheduler.abort_request(AbortReq(rid=req.rid))
+        with patch(
+            "sglang.srt.managers.scheduler_components.request_retirer.release_kv_cache",
+            side_effect=lambda req, *_, **__: setattr(req.kv, "req_pool_idx", None),
+        ) as release:
+            scheduler.pause_generation(PauseGenerationReqInput(mode="retract"))
+            scheduler.process_pending_chunked_abort()
+
+        self.assertEqual(list(scheduler.waiting_queue), [waiting])
+        self.assertIsNone(req.owner_list)
+        self.assertIsInstance(req.finished_reason, FINISH_ABORT)
+        scheduler.send_abort_output.assert_called_once()
+        self.assertEqual(scheduler.send_abort_output.call_args.args[0].rid, req.rid)
+        release.assert_called_once()
 
     def test_retract_disagg_prefill_keeps_live_chunked_req(self):
         """disagg-PREFILL retract must leave a live mid-chunk chunked_req untouched."""
