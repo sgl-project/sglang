@@ -121,5 +121,107 @@ def test_situ_routed_moe_returns_published_output_buffer():
     torch.testing.assert_close(combine_input.hidden_states, expected, rtol=0, atol=0)
 
 
+def test_cutlass_situ_moe_returns_published_output_buffer():
+    # isort: off
+    from sglang.srt.layers.quantization import mxfp4 as mxfp4_module  # noqa: F401
+    from sglang.srt.layers.moe.moe_runner import (
+        flashinfer_cutlass as flashinfer_cutlass_module,
+    )
+    from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+    from sglang.srt.layers.moe.moe_runner.flashinfer_cutlass import (
+        FlashInferCutlassMxfp4MoeQuantInfo,
+        _fused_experts_flashinfer_mxfp4_cutlass,
+    )
+    # isort: on
+
+    tokens, hidden, top_k = 3, 128, 2
+    x = torch.randn(tokens, hidden, dtype=torch.bfloat16, device="cuda")
+    x_quant = torch.zeros(tokens, hidden, dtype=torch.uint8, device="cuda")
+    x_scale = torch.zeros(tokens, hidden // 32, dtype=torch.uint8, device="cuda")
+    topk_output = StandardTopKOutput(
+        topk_weights=torch.full(
+            (tokens, top_k), 0.5, dtype=torch.float32, device="cuda"
+        ),
+        topk_ids=torch.zeros(tokens, top_k, dtype=torch.int32, device="cuda"),
+        router_logits=torch.empty(tokens, 0, dtype=torch.float32, device="cuda"),
+    )
+    dispatch_output = StandardDispatchOutput(
+        hidden_states=x,
+        hidden_states_scale=None,
+        topk_output=topk_output,
+    )
+
+    dummy_w = torch.zeros(1, 256, 64, dtype=torch.uint8, device="cuda")
+    dummy_s = torch.zeros(1, 256, 4, dtype=torch.uint8, device="cuda")
+    quant_info = FlashInferCutlassMxfp4MoeQuantInfo(
+        w13_weight=dummy_w,
+        w2_weight=dummy_w,
+        w13_weight_scale=dummy_s,
+        w2_weight_scale=dummy_s,
+        mxfp4_weight_global_scale=torch.ones(1, dtype=torch.float32, device="cuda"),
+        padded_hidden=hidden,
+    )
+    expected = (
+        torch.arange(tokens * hidden, dtype=torch.float32, device="cuda")
+        .reshape(tokens, hidden)
+        .to(torch.bfloat16)
+    )
+    captured_kwargs = {}
+
+    def fake_cutlass_fused_moe(**kwargs):
+        captured_kwargs.update(kwargs)
+        kwargs["output"].copy_(expected)
+        return [kwargs["output"].clone()]
+
+    fake_act = SimpleNamespace(Swiglu=0, SwigluStep=1, Situ=2)
+    flashinfer = ModuleType("flashinfer")
+    flashinfer.__path__ = []
+    flashinfer.mxfp8_quantize = lambda *args, **kwargs: (x_quant, x_scale)
+
+    runner_config = MoeRunnerConfig(
+        activation="situ", gemm1_alpha=4.0, gemm1_clamp_limit=25.0
+    )
+    runner_config.layer = SimpleNamespace(
+        moe_tp_size=1, moe_tp_rank=0, moe_ep_size=1, moe_ep_rank=0
+    )
+    latent = torch.empty_like(x)
+    with (
+        patch.dict("sys.modules", {"flashinfer": flashinfer}),
+        patch.object(
+            flashinfer_cutlass_module,
+            "_flashinfer_cutlass_fused_moe",
+            return_value=(fake_cutlass_fused_moe, fake_act),
+        ),
+        patch.object(
+            flashinfer_cutlass_module,
+            "flashinfer_cutlass_supports_situ",
+            return_value=True,
+        ),
+        patch.object(
+            flashinfer_cutlass_module,
+            "_cutlass_moe_tune_max_num_tokens",
+            return_value=8,
+        ),
+        zero_copy_context.set_moe_output(latent),
+    ):
+        combine_input = _fused_experts_flashinfer_mxfp4_cutlass(
+            dispatch_output,
+            quant_info,
+            runner_config,
+        )
+
+    assert combine_input.hidden_states.data_ptr() == latent.data_ptr()
+    assert captured_kwargs["activation_type"] == fake_act.Situ
+    torch.testing.assert_close(
+        captured_kwargs["situ_beta"],
+        torch.full((1,), 4.0, dtype=torch.float32, device="cuda"),
+    )
+    torch.testing.assert_close(
+        captured_kwargs["situ_linear_beta"],
+        torch.full((1,), 25.0, dtype=torch.float32, device="cuda"),
+    )
+    torch.testing.assert_close(combine_input.hidden_states, expected, rtol=0, atol=0)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

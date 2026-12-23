@@ -8,6 +8,8 @@ small quant_info payload and route through ``MoeRunner``.
 
 from __future__ import annotations
 
+import functools
+import inspect
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -120,6 +122,33 @@ def materialize_swiglu_params_for_cutlass(
     )
 
 
+def materialize_situ_params_for_cutlass(
+    runner_config: MoeRunnerConfig,
+    num_local_experts: int,
+    device: torch.device,
+) -> tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+    """Per-expert SiTU (beta, linear_beta) tensors for the CUTLASS kernel."""
+    if runner_config.activation != "situ":
+        return None, None
+    beta = runner_config.gemm1_alpha if runner_config.gemm1_alpha is not None else 4.0
+    linear_beta = (
+        runner_config.gemm1_clamp_limit
+        if runner_config.gemm1_clamp_limit is not None
+        else 25.0
+    )
+    return (
+        torch.full(
+            (num_local_experts,), float(beta), dtype=torch.float32, device=device
+        ),
+        torch.full(
+            (num_local_experts,),
+            float(linear_beta),
+            dtype=torch.float32,
+            device=device,
+        ),
+    )
+
+
 @dataclass
 class FlashInferCutlassMxfp4MoeQuantInfo(MoeQuantInfo):
     """Quantization payload for CUTLASS MXFP4 MoE.
@@ -155,6 +184,10 @@ class FlashInferCutlassMxfp4MoeQuantInfo(MoeQuantInfo):
     swiglu_alpha: Optional[torch.Tensor] = None
     swiglu_beta: Optional[torch.Tensor] = None
     swiglu_limit: Optional[torch.Tensor] = None
+
+    # Optional per-expert SiTU overrides, fp32 [E].
+    situ_beta: Optional[torch.Tensor] = None
+    situ_linear_beta: Optional[torch.Tensor] = None
 
     # Bailing clamps after SiLU, which the kernel only implements in its
     # SwigluStep variant.
@@ -194,6 +227,19 @@ def _flashinfer_cutlass_fused_moe():
     from flashinfer.fused_moe.core import ActivationType
 
     return cutlass_fused_moe, ActivationType
+
+
+@functools.lru_cache(maxsize=1)
+def flashinfer_cutlass_supports_situ() -> bool:
+    """Whether FlashInfer's ``cutlass_fused_moe`` exposes ``ActivationType.Situ``."""
+    try:
+        cutlass_fused_moe, ActivationType = _flashinfer_cutlass_fused_moe()
+        if not hasattr(ActivationType, "Situ"):
+            return False
+        parameters = inspect.signature(cutlass_fused_moe).parameters
+    except (ImportError, RuntimeError, TypeError, ValueError):
+        return False
+    return "situ_beta" in parameters and "situ_linear_beta" in parameters
 
 
 # Matches the default tune_max_num_tokens of FlashInfer's cutlass_fused_moe.
@@ -686,14 +732,60 @@ def _fused_experts_flashinfer_mxfp4_cutlass(
 
     out_hidden = padded_hidden if do_pad else origin_hidden
     output_dtype = torch.bfloat16
+    is_situ = runner_config.activation == "situ"
+    if is_situ:
+        if not use_mxfp8_act_scaling:
+            raise NotImplementedError(
+                "FlashInfer CUTLASS MXFP4 SiTU requires SM120 MXFP8 activation scaling."
+            )
+        if not flashinfer_cutlass_supports_situ():
+            raise RuntimeError(
+                "FlashInfer CUTLASS MXFP4 SiTU requires FlashInfer with "
+                "ActivationType.Situ and situ_beta/situ_linear_beta support."
+            )
+        activation_type = ActivationType.Situ
+        situ_beta = quant_info.situ_beta
+        situ_linear_beta = quant_info.situ_linear_beta
+        if situ_beta is None or situ_linear_beta is None:
+            situ_beta, situ_linear_beta = materialize_situ_params_for_cutlass(
+                runner_config,
+                quant_info.w13_weight.shape[0],
+                x.device,
+            )
+        situ_kwargs = {
+            "situ_beta": situ_beta,
+            "situ_linear_beta": situ_linear_beta,
+        }
+    else:
+        activation_type = (
+            ActivationType.SwigluStep
+            if quant_info.use_swiglu_step
+            else ActivationType.Swiglu
+        )
+        situ_kwargs = {}
+
     # FlashInfer 0.6.17 intentionally reverted the Humming API. Do not pass the
     # new keyword at all on the existing W4A16/MXFP8 paths, so those paths keep
     # working with SGLang's currently pinned release.
     humming_kwargs = {"use_wfp4afp8_humming": True} if use_wfp4afp8_humming else {}
-    with use_symmetric_memory(
-        get_parallel().tp_group, disabled=not is_allocation_symmetric()
-    ):
-        out = torch.empty(x.shape[0], out_hidden, dtype=output_dtype, device=x.device)
+    from sglang.srt.layers import zero_copy_context
+
+    out = (
+        None
+        if do_pad
+        else zero_copy_context.get_moe_output_spec(
+            torch.Size((x.shape[0], out_hidden)),
+            output_dtype,
+            x.device,
+        )
+    )
+    if out is None:
+        with use_symmetric_memory(
+            get_parallel().tp_group, disabled=not is_allocation_symmetric()
+        ):
+            out = torch.empty(
+                x.shape[0], out_hidden, dtype=output_dtype, device=x.device
+            )
 
     flashinfer_cutlass_fused_moe(
         input=x,
@@ -715,14 +807,11 @@ def _fused_experts_flashinfer_mxfp4_cutlass(
         ep_rank=runner_config.moe_ep_rank,
         use_w4_group_scaling=not use_mxfp8_act_scaling,
         use_mxfp8_act_scaling=use_mxfp8_act_scaling,
-        activation_type=(
-            ActivationType.SwigluStep
-            if quant_info.use_swiglu_step
-            else ActivationType.Swiglu
-        ),
+        activation_type=activation_type,
         tune_max_num_tokens=_cutlass_moe_tune_max_num_tokens(x.shape[0]),
         output=out,
         use_fused_finalize=envs.SGLANG_FLASHINFER_MOE_FUSED_FINALIZE.get(),
+        **situ_kwargs,
         **humming_kwargs,
     )
 

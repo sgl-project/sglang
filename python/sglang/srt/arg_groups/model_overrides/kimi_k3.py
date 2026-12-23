@@ -252,9 +252,9 @@ def _kimi_k31_overrides(server_args: Any, hf_config: Any) -> dict:
 
 
 def _reject_flashinfer_mxfp4_cutlass_situ(hf_config: Any) -> None:
-    # On SM90/SM120 Mxfp4MoEMethod picks a CUTLASS runner, which computes
-    # GPT-OSS SwiGLU; only the SM100-family trtllm-gen runner has SiTU. Other
-    # arches have no flashinfer_mxfp4 kernel and fail in Mxfp4MoEMethod.
+    # On SM90 Mxfp4MoEMethod picks a CUTLASS runner that computes GPT-OSS
+    # SwiGLU. SM120 CUTLASS MXFP8xMXFP4 supports ActivationType.Situ on
+    # FlashInfer builds with situ_beta / situ_linear_beta (#4209).
     platform = get_platform()
     if not (platform.is_sm90 or platform.is_sm120):
         return
@@ -263,32 +263,52 @@ def _reject_flashinfer_mxfp4_cutlass_situ(hf_config: Any) -> None:
     text_config = getattr(hf_config, "text_config", hf_config)
     if getattr(text_config, "hidden_act", None) != "situ":
         return
+    if platform.is_sm120:
+        from sglang.srt.layers.moe.moe_runner.flashinfer_cutlass import (
+            flashinfer_cutlass_supports_situ,
+        )
+
+        if flashinfer_cutlass_supports_situ():
+            return
     raise RuntimeError(
         "Kimi-K3 with moe_runner_backend='flashinfer_mxfp4' on "
         f"SM{platform.device_sm} would run the routed experts with GPT-OSS "
-        "SwiGLU instead of SiTU; only SM100-family GPUs have the SiTU kernels. "
-        "Use --moe-runner-backend marlin on this GPU."
+        "SwiGLU instead of SiTU; upgrade FlashInfer (on SM120) or use "
+        "--moe-runner-backend marlin on this GPU."
     )
 
 
 @_register_for("KimiK3ForConditionalGeneration", "KimiK31ForConditionalGeneration")
 def _kimi_k3_moe_runner_overrides(server_args: Any, hf_config: Any) -> dict:
     # MoE runner default, independent of the attention-backend gate above.
-    # trtllm-gen fused MoE (flashinfer_mxfp4) beats marlin on both the decode
-    # (M=bs) and the target-verify (M=bs*(gamma+1)) regimes on SM100/SM103.
-    # SM107 uses the same packed-MXFP4 runner; leaving auto unresolved falls
-    # back to BF16 weight materialization during model loading.
+    # FlashInfer fused MoE (flashinfer_mxfp4) beats marlin on both the decode
+    # (M=bs) and the target-verify (M=bs*(gamma+1)) regimes on SM100-family and
+    # SM120-family GPUs; leaving auto unresolved falls back to BF16 weight
+    # materialization during model loading.
     cfg = resolving_view(server_args)
     if cfg.moe_runner_backend == "flashinfer_mxfp4":
         _reject_flashinfer_mxfp4_cutlass_situ(hf_config)
     if cfg.moe_runner_backend != "auto":
         return {}
-    if not (get_platform().is_sm100 and get_platform().device_sm in (100, 103, 107)):
-        return {}
     if not _is_mxfp4_pack_quantized(hf_config):
         return {}
-    logger.info(
-        "Kimi-K3 on SM100/SM103/SM107: moe_runner_backend=flashinfer_mxfp4 "
-        "(FlashInfer SiTU kernels)."
-    )
-    return {"moe_runner_backend": "flashinfer_mxfp4"}
+    platform = get_platform()
+    if platform.is_sm100 and platform.device_sm in (100, 103, 107):
+        logger.info(
+            "Kimi-K3 on SM100/SM103/SM107: moe_runner_backend=flashinfer_mxfp4 "
+            "(FlashInfer SiTU kernels)."
+        )
+        return {"moe_runner_backend": "flashinfer_mxfp4"}
+    if platform.is_sm120:
+        from sglang.srt.layers.moe.moe_runner.flashinfer_cutlass import (
+            flashinfer_cutlass_supports_situ,
+        )
+
+        if flashinfer_cutlass_supports_situ():
+            logger.info(
+                f"Kimi-K3 on SM{platform.device_sm}: "
+                "moe_runner_backend=flashinfer_mxfp4 "
+                "(FlashInfer SM120 CUTLASS SiTU kernels)."
+            )
+            return {"moe_runner_backend": "flashinfer_mxfp4"}
+    return {}

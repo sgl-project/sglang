@@ -521,6 +521,11 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                     "moe_runner_backend=flashinfer_mxfp4 requires SM90, SM100, "
                     "or SM120."
                 )
+        # MXFP4 Marlin, CuTe-DSL, and CUTLASS sum routes without applying an output scale.
+        self.fuse_routed_scaling_factor_in_topk = (
+            self.fuse_routed_scaling_factor_in_topk
+            or (self._fi_kernel in ("cutlass_sm90", "cutlass_sm120"))
+        )
 
     @staticmethod
     def _sail_w4a16_modes() -> Tuple[bool, bool]:
@@ -1810,6 +1815,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         from flashinfer import block_scale_interleave
 
         from sglang.srt.layers.moe.moe_runner.flashinfer_cutlass import (
+            materialize_situ_params_for_cutlass,
             materialize_swiglu_params_for_cutlass,
         )
 
@@ -1889,6 +1895,17 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         )
         layer.swiglu_limit = (
             Parameter(limit, requires_grad=False) if limit is not None else None
+        )
+        situ_beta, situ_linear_beta = materialize_situ_params_for_cutlass(
+            config, E, device
+        )
+        layer.situ_beta = (
+            Parameter(situ_beta, requires_grad=False) if situ_beta is not None else None
+        )
+        layer.situ_linear_beta = (
+            Parameter(situ_linear_beta, requires_grad=False)
+            if situ_linear_beta is not None
+            else None
         )
         self._use_swiglu_step = (
             layer.swiglu_limit is not None
@@ -1984,17 +2001,20 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             "cutlass_sm120",
             "trtllm_sm100",
         ):
-            if (
-                self._fi_kernel != "trtllm_sm100"
-                and moe_runner_config.activation == "situ"
-            ):
-                # The CUTLASS runners read gemm1_alpha/gemm1_clamp_limit as
-                # GPT-OSS SwiGLU scalars; SiTU needs flashinfer-ai/flashinfer#4209.
-                raise NotImplementedError(
-                    f"moe_runner_backend=flashinfer_mxfp4 ({self._fi_kernel}) does "
-                    "not implement the SiTU activation; use "
-                    "--moe-runner-backend marlin."
+            if moe_runner_config.activation == "situ":
+                from sglang.srt.layers.moe.moe_runner.flashinfer_cutlass import (
+                    flashinfer_cutlass_supports_situ,
                 )
+
+                if self._fi_kernel == "cutlass_sm90" or (
+                    self._fi_kernel == "cutlass_sm120"
+                    and not flashinfer_cutlass_supports_situ()
+                ):
+                    raise NotImplementedError(
+                        f"moe_runner_backend=flashinfer_mxfp4 ({self._fi_kernel}) does "
+                        "not implement the SiTU activation; use "
+                        "--moe-runner-backend marlin."
+                    )
             self.runner = MoeRunner(moe_runner_backend, moe_runner_config)
         else:
             raise NotImplementedError(
@@ -2060,17 +2080,20 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             FlashInferCutlassMxfp4MoeQuantInfo,
         )
 
+        has_bias = getattr(self, "with_bias", True)
         quant_info = FlashInferCutlassMxfp4MoeQuantInfo(
             w13_weight=layer.w13_weight,
             w2_weight=layer.w2_weight,
             w13_weight_scale=layer.w13_weight_scale,
             w2_weight_scale=layer.w2_weight_scale,
             mxfp4_weight_global_scale=layer.mxfp4_weight_global_scale,
-            w13_bias=layer.w13_weight_bias,
-            w2_bias=layer.w2_weight_bias,
+            w13_bias=layer.w13_weight_bias if has_bias else None,
+            w2_bias=layer.w2_weight_bias if has_bias else None,
             swiglu_alpha=layer.swiglu_alpha,
             swiglu_beta=layer.swiglu_beta,
             swiglu_limit=layer.swiglu_limit,
+            situ_beta=getattr(layer, "situ_beta", None),
+            situ_linear_beta=getattr(layer, "situ_linear_beta", None),
             use_swiglu_step=self._use_swiglu_step,
             padded_hidden=self._padded_hidden,
         )
