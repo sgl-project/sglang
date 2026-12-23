@@ -4,30 +4,27 @@ import { readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
 
-const source = readFileSync(new URL('../../src/snippets/autoregressive/deepseek-r1-basic-deployment.jsx', import.meta.url), 'utf8');
-const hooks = source.indexOf('  const [values, setValues]');
-assert.ok(hooks > 0);
-const setup = source.slice(0, hooks).replace(/^export /, '');
-const { options, generateCommand, getInitialState, getUpdatedValues } = new Function(
-  `${setup}\nreturn { options, generateCommand, getInitialState, getUpdatedValues };\n};\nreturn DeepSeekR1BasicDeployment();`
-)();
-const defaults = getInitialState();
-const ascend = getUpdatedValues(defaults, 'hardware', 'ascend-a3');
-const build = (selection = {}) => generateCommand({ ...ascend, ...selection });
+const source = readFileSync(new URL('../../src/snippets/configs/deepseek-ai/deepseek-r1-basic.jsx', import.meta.url), 'utf8');
+const { config } = await import('data:text/javascript,' + encodeURIComponent(source));
+const findDim = (id) => config.matchDims.find((d) => d.id === id);
+const defaults = config.defaultSelection;
+const update = (prev, dimId, value) => config.normalizeSelection({ ...prev, [dimId]: value }, dimId, value, prev);
+const ascend = update(defaults, 'hw', 'ascend-a3');
+const build = (selection = {}) => config.resolveCommand({ ...ascend, ...selection });
 
 test('switching hardware selects the supported quantization and restores a GPU recipe', () => {
   assert.equal(ascend.quantization, 'w4a8');
-  assert.deepEqual(options.quantization.getDynamicItems(ascend).map((item) => item.id), ['w4a8']);
-  assert.equal(options.ascendRole.condition(ascend), false);
-  assert.equal(options.ascendRole.condition({ ...ascend, deployshape: 'pd2node' }), true);
-  const gpu = getUpdatedValues(ascend, 'hardware', 'b200');
+  assert.deepEqual(findDim('quantization').options(ascend).map((item) => item.id), ['w4a8']);
+  assert.equal(findDim('ascendRole').showWhen(ascend), false);
+  assert.equal(findDim('ascendRole').showWhen({ ...ascend, deployshape: 'pd2node' }), true);
+  const gpu = update(ascend, 'hw', 'b200');
   assert.equal(gpu.quantization, 'fp8');
-  assert.match(generateCommand(gpu), /--model-path deepseek-ai\/DeepSeek-R1-0528/);
-  assert.match(generateCommand(gpu), /--tp 8(?:\s|$)/);
-  assert.doesNotMatch(generateCommand(gpu), /modelslim|MemFabric|HCCL|--device npu/);
-  const cpu = getUpdatedValues(ascend, 'hardware', 'xeon');
+  assert.match(config.resolveCommand(gpu), /--model-path deepseek-ai\/DeepSeek-R1-0528/);
+  assert.match(config.resolveCommand(gpu), /--tp 8(?:\s|$)/);
+  assert.doesNotMatch(config.resolveCommand(gpu), /modelslim|MemFabric|HCCL|--device npu/);
+  const cpu = update(ascend, 'hw', 'xeon');
   assert.equal(cpu.quantization, 'int8');
-  assert.match(generateCommand(cpu), /--device cpu/);
+  assert.match(config.resolveCommand(cpu), /--device cpu/);
 });
 
 test('one complete A3 emits a TP16 ModelSlim service using the Cookbook entry and port', () => {
