@@ -115,11 +115,17 @@ for _fn in ("all_gather_matmul", "matmul_reduce_scatter"):
     )
 del _fn
 
-# gfx950 TLX kernels; see "TLX kernel backend" in kernels/README.md.
+# gfx950 TLX kernels; see "TLX kernel backend" in kernels/README.md. one_stage_all_reduce is the TP
+# all-reduce of SGLANG_USE_TLX_ALLREDUCE; all_gather, reduce_scatter and all_to_all are the Muse Spark
+# sequence-parallel prefill collectives (SGLANG_USE_TLX_SP_COLLECTIVES).
 for _fn in (
     "all_reduce",
     "all_reduce_norm_residual_norm",
     "mm_all_reduce_norm_residual_norm",
+    "one_stage_all_reduce",
+    "all_gather",
+    "reduce_scatter",
+    "all_to_all",
 ):
     register_op(
         f"communication.tlx_{_fn}",
