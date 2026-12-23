@@ -101,6 +101,19 @@ class TestMiniCPMOProcessorExpansion(unittest.TestCase):
                 )
             )
 
+    def test_process_mm_data_async_rejects_audio_input(self):
+        proc = _ProcessorHarness()
+        with self.assertRaisesRegex(ValueError, "audio input is not supported"):
+            asyncio.run(
+                MiniCPMOMultimodalProcessor.process_mm_data_async(
+                    proc,
+                    [],
+                    [b"audio"],
+                    "prompt",
+                    SimpleNamespace(),
+                )
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -72,6 +72,11 @@ class MiniCPMOMultimodalProcessor(MiniCPMV4_7MultimodalProcessor):
                 "MiniCPM-o 5.5 video input is not supported yet; "
                 f"received {len(video_data)} video item(s)."
             )
+        if audio_data:
+            raise ValueError(
+                "MiniCPM-o 5.5 audio input is not supported yet; "
+                f"received {len(audio_data)} audio item(s)."
+            )
         return await super().process_mm_data_async(
             image_data,
             audio_data,

@@ -96,7 +96,8 @@ class TestMiniCPMOConfig(CustomTestCase):
         )
         self.assertEqual(derived.text_config.full_attention_interval, 4)
         self.assertEqual(
-            derived.text_config.layers_block_type, explicit.text_config.layers_block_type
+            derived.text_config.layers_block_type,
+            explicit.text_config.layers_block_type,
         )
 
     def test_irregular_layer_types_raise_instead_of_picking_a_wrong_period(self):
