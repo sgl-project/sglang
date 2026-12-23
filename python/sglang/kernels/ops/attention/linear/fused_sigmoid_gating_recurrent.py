@@ -23,6 +23,13 @@ _PTX_NARROW_KDA_ADD = tl.constexpr(is_cuda() and not _is_hip)
 _is_sm90 = is_sm90_supported()
 _is_sm103 = is_cuda() and get_device_sm() == 103
 _is_sm107 = is_cuda() and get_device_sm() == 107
+_is_sm120 = is_cuda() and get_device_sm() == 120
+
+
+def _tree_token_tile(num_tokens: int, *, has_tree_mask: bool) -> int:
+    if not has_tree_mask:
+        return 1
+    return triton.next_power_of_2(num_tokens)
 
 
 def _select_recurrent_launch_config(
@@ -35,6 +42,7 @@ def _select_recurrent_launch_config(
     target_verify: bool = False,
     *,
     cache_steps: int = 0,
+    dense_verify: bool = False,
 ) -> tuple[int, int]:
     """Select the value tile and warp count for recurrent GDN/KDA."""
     if (
@@ -99,6 +107,25 @@ def _select_recurrent_launch_config(
         # with narrow tiles but not bit-identical to BV=32. Only the dense
         # intermediate-state verify sets target_verify; cache_ring keeps BV=32.
         return 4, 1
+    if (
+        target_verify
+        and not _is_hip
+        and not is_kda
+        and 0 < n <= 64
+        and k == 128
+        and v == 128
+        and _is_sm120
+    ):
+        # Measured on SM120 (RTX PRO 5000): BV=4 drifts on BF16, whereas BV=8
+        # and BV=16 stay bit-identical to BV=32 on FP32 and BF16 while dropping
+        # registers from 248 to 80 (BV=8). Dense intermediate-state verify
+        # writes full [HV, K, V] states per step and saturates GDDR7 bandwidth
+        # once n * hv > 64 (>256 CTAs at BV=32), so keep BV=32 there to avoid
+        # dense tree/chain regressions; lossless tuple verify stays
+        # occupancy-bound through n <= 64.
+        if dense_verify:
+            return (8, 1) if n * hv <= 64 else (32, 1)
+        return (8 if n <= 16 else 16), 1
     if (
         _is_sm103
         and is_kda
@@ -748,10 +775,11 @@ def fused_sigmoid_gating_delta_rule_update(
         K,
         V,
         is_kda,
-        # The lossless tuple verify must tile exactly like the dense one it
-        # replaces, so its outputs stay bit-identical on every arch.
+        # The lossless tuple verify must tile like the dense one it replaces on
+        # arches where BV affects rounding; on SM120, BV=8/16/32 are bit-exact.
         target_verify=(target_verify or u_states_buffer is not None),
         cache_steps=cache_steps,
+        dense_verify=intermediate_states_buffer is not None,
     )
     if is_kda and _is_sm90 and envs.SGLANG_ENABLE_FP8_BLOCK_GEMV.get():
         BV = _select_bv(V, N * HV, v.device)
@@ -775,7 +803,7 @@ def fused_sigmoid_gating_delta_rule_update(
         stride_retrieve_parent_token_seq = 0
         stride_retrieve_parent_token_token = 0
 
-    NP2_T = triton.next_power_of_2(T)
+    NP2_T = _tree_token_tile(T, has_tree_mask=retrieve_parent_token is not None)
 
     split_n_hv_grid = q.device.type == "cuda"
     grid = (NV, N, HV) if split_n_hv_grid else (NK, NV, N * HV)
