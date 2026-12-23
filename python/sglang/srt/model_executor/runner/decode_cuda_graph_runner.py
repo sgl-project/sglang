@@ -52,6 +52,7 @@ from sglang.srt.layers.attention.base_attn_backend import (
 from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
 from sglang.srt.layers.attention.graph_variants import (
     AttentionGraphVariants,
+    BatchSizeLimitedGraphVariants,
     create_attention_graph_variants,
     create_dsv41_candidate_graph_variants,
 )
@@ -431,6 +432,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             gathered_buffer_required=self.require_gathered_buffer,
         )
         self.max_bs = max(self.capture_bs)
+        if isinstance(self.attention_graph_variants, BatchSizeLimitedGraphVariants):
+            self.attention_variant_sizes = (
+                self.attention_graph_variants.variant_batch_sizes(self.capture_bs)
+            )
         if KTRANSFORMERS_AVAILABLE:
             KTMoEWrapper.set_capture_batch_sizes(self.capture_bs)
         # a target megakernel's verify variants, unless SGLang captures its own

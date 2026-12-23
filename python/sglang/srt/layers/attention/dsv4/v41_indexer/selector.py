@@ -185,9 +185,18 @@ class TopKSelector:
             elif metadata.use_topk_v2:
                 if rows is None:
                     plan = metadata.topk_metadata
-                assert plan is not None, "missing top-k v2 plan for paged rows"
+                use_gvr2 = metadata.topk_use_gvr2
+                assert plan is not None or use_gvr2, (
+                    "missing top-k v2 plan for paged rows"
+                )
                 topk_transform_paged_v2(
-                    logits, seq_lens, page_table, out, page_size, plan
+                    logits,
+                    seq_lens,
+                    page_table,
+                    out,
+                    page_size,
+                    plan,
+                    use_gvr2=use_gvr2,
                 )
             else:
                 topk_transform_paged_aot(logits, seq_lens, page_table, out, page_size)

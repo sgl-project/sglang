@@ -108,6 +108,10 @@ from sglang.srt.layers.attention.graph_utils import (
     padded_extend_real_tokens,
     real_rows_scope,
 )
+from sglang.srt.layers.attention.graph_variants import (
+    C4_TOPK_GVR2,
+    C4TopKGraphVariants,
+)
 from sglang.srt.layers.attention.verify_mask import (
     VerifyMask,
     maybe_create_verify_mask,
@@ -1671,6 +1675,7 @@ class DeepseekV4AttnBackend(
         compress_ratio: int = 4,
         use_prefill_cuda_graph: bool = False,
         rows_per_request: int = 1,
+        topk_use_gvr2: bool = False,
     ):
         page_table = core_attn_metadata.page_table
         index_page_size = 0
@@ -1717,6 +1722,7 @@ class DeepseekV4AttnBackend(
             use_prefill_cuda_graph=use_prefill_cuda_graph,
             compress_ratio=compress_ratio,
             rows_per_request=rows_per_request,
+            topk_use_gvr2=topk_use_gvr2,
             # The dsv41 low-ratio indexers call deep_gemm_fp4_paged_mqa_logits.
             deep_gemm_varlen=compress_ratio != 4 and deep_gemm_paged_varlen(),
         )
@@ -2437,6 +2443,10 @@ class DeepseekV4AttnBackend(
         online_c128_state_slot_offset: int = 0,
         graph_backed: bool = False,
     ) -> DSV4Metadata:
+        from sglang.srt.model_executor.runner_utils.capture_mode import (
+            get_capture_attention_variant,
+        )
+
         req_pool_indices = raw_metadata.req_pool_indices
         seq_lens = raw_metadata.seq_lens
         out_cache_loc = raw_metadata.out_cache_loc
@@ -2482,7 +2492,11 @@ class DeepseekV4AttnBackend(
         )
         indexer_metadata = (
             self.init_forward_metadata_indexer(
-                core_attn_metadata, use_prefill_cuda_graph=graph_backed
+                core_attn_metadata,
+                use_prefill_cuda_graph=graph_backed,
+                topk_use_gvr2=(
+                    not is_ragged and get_capture_attention_variant() == C4_TOPK_GVR2
+                ),
             )
             if self.has_c4
             else None
@@ -2537,6 +2551,10 @@ class DeepseekV4AttnBackend(
         self,
         raw_metadata: DSV4RawDecodeMetadata,
     ) -> DSV4Metadata:
+        from sglang.srt.model_executor.runner_utils.capture_mode import (
+            get_capture_attention_variant,
+        )
+
         req_pool_indices = raw_metadata.req_pool_indices
         seq_lens = raw_metadata.seq_lens
         out_cache_loc = raw_metadata.out_cache_loc
@@ -2550,7 +2568,10 @@ class DeepseekV4AttnBackend(
             need_compress=True,
         )
         indexer_metadata = (
-            self.init_forward_metadata_indexer(core_attn_metadata)
+            self.init_forward_metadata_indexer(
+                core_attn_metadata,
+                topk_use_gvr2=get_capture_attention_variant() == C4_TOPK_GVR2,
+            )
             if self.has_c4
             else None
         )
@@ -3621,6 +3642,40 @@ class DeepseekV4AttnBackend(
 
     def get_cuda_graph_seq_len_fill_value(self):
         return 1
+
+    def get_decode_graph_variants(
+        self, capture_forward_mode: ForwardMode, captured_req_width: int
+    ) -> Optional[C4TopKGraphVariants]:
+        from sglang.kernels.ops.attention.dsv4.topk import topk_v2_supports_gvr2
+        from sglang.srt.speculative.ragged_verify import ragged_verify_compact_enabled
+        from sglang.srt.state_capturer.indexer_topk import get_global_indexer_capturer
+
+        # Plain decode, or target verify with a fixed draft width (ragged verify
+        # graphs are keyed by tokens, not requests). HiSparse and the indexer
+        # top-k capturer read raw top-k indices, which gvr_2 does not write;
+        # deterministic inference keeps v2's tie order.
+        if capture_forward_mode == ForwardMode.DECODE and captured_req_width == 1:
+            verify_tokens = 0
+        elif (
+            capture_forward_mode == ForwardMode.TARGET_VERIFY
+            and not self.is_draft_runner
+            and captured_req_width == self.speculative_num_draft_tokens
+            and not ragged_verify_compact_enabled()
+        ):
+            verify_tokens = captured_req_width
+        else:
+            return None
+        if (
+            not self.has_c4
+            or self.index_topk != 512
+            or self.hisparse_coordinator is not None
+            or get_global_indexer_capturer() is not None
+            or get_exec().deterministic.enable_deterministic_inference
+            or not self.dsa_topk_backend.should_use_topk_v2()
+            or not topk_v2_supports_gvr2()
+        ):
+            return None
+        return C4TopKGraphVariants(compress_ratio=4, verify_tokens=verify_tokens)
 
     def on_after_cuda_graph_warmup(self):
         metadata = self.forward_metadata

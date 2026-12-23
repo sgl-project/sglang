@@ -17,6 +17,11 @@ from sglang.kernels.ops.attention.dsv4.topk import (
     topk_transform_paged_v2,
     topk_v2_supports_gvr2,
 )
+from sglang.srt.layers.attention.graph_variants import (
+    C4_TOPK_GVR2,
+    C4_TOPK_V2,
+    C4TopKGraphVariants,
+)
 from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
@@ -151,6 +156,180 @@ def test_select_gvr2(monkeypatch) -> None:
     fill = math.ceil(0.4 * 262144 * 128)
     assert select_topk_v2_gvr2(128, 262144, fill)
     assert not select_topk_v2_gvr2(128, 262144, fill - 1)
+
+
+def test_graph_variant_selects_from_host_lengths() -> None:
+    variants = C4TopKGraphVariants(compress_ratio=4)
+    assert variants.capture_labels == (C4_TOPK_V2, C4_TOPK_GVR2)
+    rows = TOPK_V2_GVR2_MIN_ROWS
+    assert variants.variant_batch_sizes([1, rows - 1, rows, 160]) == {rows, 160}
+
+    class Batch:
+        seq_lens_cpu = None
+        max_seq_len_host = None
+        sum_seq_len_host = None
+        batch_size = 0
+
+    batch = Batch()
+    assert variants.select(batch) == C4_TOPK_V2
+    batch.seq_lens_cpu = torch.full((rows - 1,), 4 * 131072)
+    assert variants.select(batch) == C4_TOPK_V2
+    want = C4_TOPK_GVR2 if topk_v2_supports_gvr2() else C4_TOPK_V2
+    batch.seq_lens_cpu = torch.full((rows,), 4 * 131072)
+    assert variants.select(batch) == want
+    # plain decode never reads the spec-decoding host estimates
+    batch.seq_lens_cpu = None
+    batch.batch_size = rows
+    batch.max_seq_len_host = 4 * 131072
+    batch.sum_seq_len_host = rows * 4 * 131072
+    assert variants.select(batch) == C4_TOPK_V2
+
+
+def test_graph_variant_selects_for_target_verify() -> None:
+    """Fixed-width verify: request i ranks d rows of seq_lens[i] + 1 .. + d
+    tokens; without the CPU mirror the scheduler's estimates decide."""
+    d = 4
+    variants = C4TopKGraphVariants(compress_ratio=4, verify_tokens=d)
+    assert variants.rows_per_request == d
+    reqs = -(-TOPK_V2_GVR2_MIN_ROWS // d)
+    assert variants.variant_batch_sizes([1, reqs - 1, reqs, 64]) == {reqs, 64}
+
+    class Batch:
+        seq_lens_cpu = None
+        max_seq_len_host = None
+        sum_seq_len_host = None
+        batch_size = 0
+
+    batch = Batch()
+    assert variants.select(batch) == C4_TOPK_V2
+    want = C4_TOPK_GVR2 if topk_v2_supports_gvr2() else C4_TOPK_V2
+    batch.seq_lens_cpu = torch.full((reqs,), 4 * 131072 - d)
+    assert variants.select(batch) == want
+    # too few rows: reqs - 1 requests are 4 * (reqs - 1) < MIN_ROWS rows
+    batch.seq_lens_cpu = torch.full((reqs - 1,), 4 * 131072 - d)
+    assert variants.select(batch) == C4_TOPK_V2
+    # without the mirror: the host estimates of the final lengths and their sum
+    batch.seq_lens_cpu = None
+    batch.batch_size = reqs
+    batch.max_seq_len_host = 4 * 131072
+    batch.sum_seq_len_host = reqs * 4 * 131072
+    assert variants.select(batch) == want
+    # one long request among short ones
+    batch.sum_seq_len_host = 4 * 262144 + (reqs - 1) * 4096
+    batch.max_seq_len_host = 4 * 262144
+    assert variants.select(batch) == C4_TOPK_V2
+    batch.sum_seq_len_host = None
+    assert variants.select(batch) == C4_TOPK_V2
+
+
+def _backend(**overrides):
+    from types import SimpleNamespace
+
+    from sglang.srt.model_executor.forward_mode import ForwardMode
+
+    fields = dict(
+        is_draft_runner=False,
+        speculative_num_draft_tokens=4,
+        has_c4=True,
+        index_topk=512,
+        hisparse_coordinator=None,
+        dsa_topk_backend=SimpleNamespace(should_use_topk_v2=lambda: True),
+    )
+    fields.update(overrides)
+    return SimpleNamespace(**fields), ForwardMode
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "decode",
+        "verify",
+        "ragged_verify",
+        "draft_runner",
+        "verify_width",
+        "multi_token_decode",
+        "no_c4",
+        "topk_2048",
+        "hisparse",
+        "indexer_capturer",
+        "deterministic",
+        "no_topk_v2",
+        "no_gvr2",
+    ],
+)
+def test_decode_graph_variants_gating(case, monkeypatch) -> None:
+    """The backend offers the gvr_2 graph only where every decode or fixed-width
+    verify caller of the C4 top-k can take it."""
+    from types import SimpleNamespace
+
+    import sglang.kernels.ops.attention.dsv4.topk as topk_ops
+    import sglang.srt.layers.attention.deepseek_v4_backend as backend_mod
+    import sglang.srt.speculative.ragged_verify as ragged_verify
+    import sglang.srt.state_capturer.indexer_topk as indexer_topk
+
+    overrides = {
+        "draft_runner": dict(is_draft_runner=True),
+        "no_c4": dict(has_c4=False),
+        "topk_2048": dict(index_topk=2048),
+        "hisparse": dict(hisparse_coordinator=object()),
+        "no_topk_v2": dict(
+            dsa_topk_backend=SimpleNamespace(should_use_topk_v2=lambda: False)
+        ),
+    }.get(case, {})
+    backend, ForwardMode = _backend(**overrides)
+    monkeypatch.setattr(topk_ops, "topk_v2_supports_gvr2", lambda: case != "no_gvr2")
+    monkeypatch.setattr(
+        indexer_topk,
+        "get_global_indexer_capturer",
+        lambda: object() if case == "indexer_capturer" else None,
+    )
+    monkeypatch.setattr(
+        ragged_verify,
+        "ragged_verify_compact_enabled",
+        lambda: case == "ragged_verify",
+    )
+    deterministic = case == "deterministic"
+    monkeypatch.setattr(
+        backend_mod,
+        "get_exec",
+        lambda: SimpleNamespace(
+            deterministic=SimpleNamespace(enable_deterministic_inference=deterministic)
+        ),
+    )
+    if case in ("verify", "ragged_verify", "draft_runner", "verify_width"):
+        mode, width = ForwardMode.TARGET_VERIFY, 3 if case == "verify_width" else 4
+    else:
+        mode, width = ForwardMode.DECODE, 2 if case == "multi_token_decode" else 1
+    variants = backend_mod.DeepseekV4AttnBackend.get_decode_graph_variants(
+        backend, mode, width
+    )
+    if case == "decode":
+        assert variants == C4TopKGraphVariants(compress_ratio=4)
+    elif case == "verify":
+        assert variants == C4TopKGraphVariants(compress_ratio=4, verify_tokens=4)
+    else:
+        assert variants is None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("use_gvr2", [False, True])
+def test_paged_indexer_metadata_plans_only_for_v2(use_gvr2) -> None:
+    """The gvr_2 graph's indexer metadata carries no v2 plan."""
+    from sglang.srt.layers.attention.dsv4.metadata import PagedIndexerMetadata
+
+    rows = 64
+    lens = torch.full((rows,), 4096, dtype=torch.int32, device="cuda")
+    page_table = torch.zeros((rows, 64), dtype=torch.int32, device="cuda")
+    metadata = PagedIndexerMetadata(
+        page_size=256,
+        compressed_page_size=64,
+        page_table=page_table,
+        compressed_seq_lens=lens,
+        use_topk_v2=True,
+        topk_use_gvr2=use_gvr2,
+    )
+    assert metadata.topk_use_gvr2 == use_gvr2
+    assert (metadata.topk_metadata is None) == use_gvr2
 
 
 @requires_gvr2
