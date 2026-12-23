@@ -157,11 +157,14 @@ def install(
     return lm
 
 
-def runner(*, capture_bs, is_draft_worker=False):
+def runner(*, capture_bs, is_draft_worker=False, model=None, can_run_graph=None):
     """A decode CUDA graph runner, as the capture tail hook sees it."""
     return SimpleNamespace(
         capture_bs=capture_bs,
-        model_runner=SimpleNamespace(is_draft_worker=is_draft_worker),
+        model_runner=SimpleNamespace(
+            is_draft_worker=is_draft_worker, model=Lm() if model is None else model
+        ),
+        can_run_graph=can_run_graph or (lambda forward_batch: True),
     )
 
 
@@ -170,9 +173,20 @@ class Lm(torch.nn.Module):
         return "normal"
 
 
-def switched(mode="decode", tokens=1, spec=SPEC):
+class RefusingBuilt(FakeBuilt):
+    """A built monokernel that refuses the steps of the batch sizes in ``refused``."""
+
+    def __init__(self, refused):
+        super().__init__()
+        self.refused = frozenset(refused)
+
+    def can_run_step(self, forward_batch):
+        return int(forward_batch.batch_size) not in self.refused
+
+
+def switched(mode="decode", tokens=1, spec=SPEC, built=None):
     """Build a fake model whose steps of this mode and tokens per request route."""
-    lm, built = Lm(), FakeBuilt()
+    lm, built = Lm(), FakeBuilt() if built is None else built
     served = binding._served_keys(mode=mode, widths=WIDTHS, tokens=tokens)
     binding._install_forward(model=lm, built=built, served=served, spec=spec)
     return lm, built
@@ -317,6 +331,39 @@ class TestMonokernelFramework(CustomTestCase):
         for _ in range(2):
             lm(torch.zeros(1), None, batch("decode", 2, 2))
         self.assertEqual(built.steps, [(2, {"layers": 1}), (2, {"layers": 1})])
+
+    def test_a_step_the_built_monokernel_refuses_runs_the_model_forward(self):
+        lm, built = switched(built=RefusingBuilt(refused={4}))
+        x = torch.zeros(1)
+        self.assertEqual(lm(x, None, batch("decode", 2, 2)), "mono")
+        self.assertEqual(lm(x, None, batch("decode", 4, 4)), "normal")
+        self.assertEqual([rows for rows, _ in built.steps], [2])
+        self.assertTrue(binding.monokernel_can_run_graph(lm, batch("decode", 2, 2)))
+        self.assertFalse(binding.monokernel_can_run_graph(lm, batch("decode", 4, 4)))
+        # a built monokernel without can_run_step, or no monokernel, refuses nothing
+        plain, _ = switched()
+        for model in (plain, Lm()):
+            self.assertTrue(
+                binding.monokernel_can_run_graph(model, batch("decode", 4, 4))
+            )
+
+    def test_the_graph_choice_asks_the_built_monokernel(self):
+        lm, _ = switched(built=RefusingBuilt(refused={4}))
+        runner_refuses = {6}
+        r = runner(
+            capture_bs=[2, 4, 6],
+            model=lm,
+            can_run_graph=lambda fb: int(fb.batch_size) not in runner_refuses,
+        )
+        binding._guard_graph_choice(r)
+        guarded = r.can_run_graph
+        binding._guard_graph_choice(r)  # wrapped once, however often it is called
+        self.assertIs(r.can_run_graph, guarded)
+        self.assertTrue(r.can_run_graph(batch("decode", 2, 2)))
+        # refused by the monokernel: no graph captured with the kernels is replayed
+        self.assertFalse(r.can_run_graph(batch("decode", 4, 4)))
+        # the runner's own answer still holds
+        self.assertFalse(r.can_run_graph(batch("decode", 6, 6)))
 
     def test_only_routed_steps_skip_the_metadata_a_spec_never_reads(self):
         schedule = StepMetadata.LOW_RATIO_DECODE_SCHEDULE

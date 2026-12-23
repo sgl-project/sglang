@@ -157,7 +157,12 @@ def _ple_table_is_fp8(
     prefix: str,
 ) -> bool:
     """fp8 PLE shards: declared by config, an fp8 checkpoint, or a ModelOpt
-    MIXED_PRECISION entry for the ngram table (nvidia/*-Flash-Next-NVFP4)."""
+    MIXED_PRECISION entry for the ngram table (nvidia/*-Flash-Next-NVFP4).
+
+    ``ple_embedding_dtype="bfloat16"`` keeps the table bf16 under every quant
+    config, e.g. online fp8 of a bf16 checkpoint, whose rows carry no scale."""
+    if config.ple_embedding_dtype == "bfloat16":
+        return False
     if config.ple_embedding_dtype == "float8_e4m3fn":
         return True
     if quant_config is None:
@@ -683,9 +688,10 @@ class Qwen4ExpPLEGroupedNorm(nn.Module):
                 return grouped_gemma_rmsnorm(x, self.weight, self.group_size, self.eps)
         if (
             not _is_npu
-            and x.is_cuda
             and self._jit_group_size is not None
+            and (x.is_cuda or x.is_xpu)
             and x.dtype in (torch.bfloat16, torch.float16)
+            and (not x.is_xpu or self.weight.dtype == x.dtype)
         ):
             from sglang.kernels.ops.layernorm.grouped_gemma_rmsnorm import (
                 grouped_gemma_rmsnorm,
@@ -811,6 +817,9 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                 ngram_embedding,
                 backend=getattr(config, "ple_offload_backend", "pinned"),
                 table_dir=getattr(config, "ple_offload_dir", None),
+                # Only qwen4_moe / qwen4 checkpoints take the exact-size XPU
+                # allocation; native qwen4_exp keeps torch's pinned allocator.
+                xpu_exact_size=config.source_model_type is not None,
             )
         self.ngram_embedding = ngram_embedding
 
@@ -1095,6 +1104,7 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         *,
         backend: str = "pinned",
         table_dir: Optional[str] = None,
+        xpu_exact_size: bool = False,
     ) -> None:
         nn.Module.__init__(self)
         if not isinstance(embedding.quant_method, UnquantizedEmbeddingMethod):
@@ -1122,6 +1132,7 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
             dtype=source_weight.dtype,
             backend=backend,
             table_dir=table_dir,
+            xpu_exact_size=xpu_exact_size,
             # Each TP rank holds a different vocabulary shard of the same shape.
             tag=(
                 f"rows{self.shard_indices.org_vocab_start_index}"
@@ -2361,7 +2372,7 @@ class Qwen4ExpAttentionDecoderLayer(
                 attn_output = npu_fused_sigmoid_mul(
                     attn_output, gate.reshape_as(attn_output)
                 )
-            elif attn_output.is_cuda:
+            elif attn_output.is_cuda or attn_output.is_xpu:
                 # The strided 3D gate view feeds the kernel directly, so the
                 # gate reshape copy disappears along with the sigmoid + mul.
                 attn_output = fused_sigmoid_mul(attn_output, gate, inplace=True)

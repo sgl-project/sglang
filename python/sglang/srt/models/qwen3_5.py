@@ -3006,7 +3006,8 @@ def _qwen3_5_shared_experts_fusion_disable_reason(hf_config, quant_config):
 def _qwen3_5_num_fusable_shared_experts(hf_config) -> int:
     """Shared experts a Qwen3.5 MoE block fuses: ROCm with aiter only."""
     text_config = getattr(hf_config, "text_config", hf_config)
-    if text_config.model_type not in _QWEN3_5_MOE_TEXT_MODEL_TYPES:
+    # A dense qwen4_exp checkpoint (no routed experts) has nothing to fuse into.
+    if not _qwen3_5_is_moe(text_config):
         return 0
     return num_fusable_qwen_shared_experts(text_config, fuses_on_cuda=False)
 

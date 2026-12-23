@@ -469,6 +469,33 @@ in-kernel waits give up after `SGLANG_XPU_MONO_DEADLINE_S` seconds (default 2;
 the rank that gives up first tells the peer), and the server stops with an
 error that names the likely cause instead of hanging.
 
+### Qwen4 MoE
+
+The same flag runs the decode steps of Qwen4 MoE (35B-A3B, bf16 checkpoint with
+online FP8, `--quantization fp8`) at TP2 on two Arc Pro B70 cards: every decoder
+layer, QSA full attention or gated-delta linear attention, runs one persistent
+kernel with its MoE, its hyper-connection reads and writes and both TP
+all-reduces.
+
+```bash
+python -m sglang.launch_server --model-path Qwen/Qwen4-35B-A3B --device xpu \
+    --tp 2 --quantization fp8 --attention-backend qsa \
+    --linear-attn-backend intel_xpu --ple-offload-embedding --trust-remote-code \
+    --cuda-graph-backend-decode full --enable-xpu-monokernel
+```
+
+- Two Xe2 GPUs with 32 Xe cores each (Arc Pro B70), `--tp 2`, bfloat16
+  activations, sgl-kernel-xpu built with `USE_MONO_DECODE=ON`; the `pidfd_getfd`
+  requirement above applies as well.
+- `--attention-backend qsa` and full decode graphs
+  (`--cuda-graph-backend-decode full`).
+- Plain decode steps of 1 to 8 requests. Speculative decoding is not served by
+  these kernels.
+- The kernels serve contexts up to 131072 tokens; `SGLANG_XPU_MONO_MAX_CONTEXT`
+  lowers that limit. A decode step with a longer request runs the standard
+  forward eagerly for that step instead of replaying a decode graph, so the
+  server's context length does not need to be lowered.
+
 ## Memory Saver (release/resume memory occupation) on Intel XPU [Experimental]
 
 SGLang can temporarily release most of the GPU memory it holds — model weights

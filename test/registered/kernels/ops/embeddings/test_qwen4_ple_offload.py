@@ -153,6 +153,73 @@ def test_qwen4_ple_pinned_gather_shard_boundaries_and_out_buffer():
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
+def _all_e4m3_rows(num_rows, embedding_dim):
+    """[num_rows, embedding_dim] float8_e4m3fn tiling every finite bit pattern (all bytes but the two NaNs)."""
+    finite = torch.tensor(
+        [b for b in range(256) if b & 0x7F != 0x7F], dtype=torch.uint8
+    )
+    count = num_rows * embedding_dim
+    tiled = finite.repeat(count // finite.numel() + 1)[:count]
+    return tiled.reshape(num_rows, embedding_dim).view(torch.float8_e4m3fn)
+
+
+def _assert_same_bits(actual, expected):
+    assert actual.dtype == expected.dtype == torch.bfloat16
+    assert actual.shape == expected.shape
+    assert torch.equal(actual.cpu().view(torch.int16), expected.view(torch.int16))
+
+
+@pytest.mark.parametrize("input_dtype", [torch.int32, torch.int64])
+def test_qwen4_ple_pinned_gather_fp8_table_every_e4m3_pattern(input_dtype):
+    # 8 rows x 127 values = 4 x the 254 finite patterns, so each one is gathered.
+    embedding_dim = 127
+    offloaded = Qwen4ExpPinnedHostEmbedding(
+        _make_source_embedding(dtype=torch.float8_e4m3fn, embedding_dim=embedding_dim)
+    )
+    assert offloaded.weight.dtype == torch.float8_e4m3fn
+    rows = _all_e4m3_rows(8, embedding_dim)
+    _load_rows(offloaded, rows.to(DEVICE))
+    assert torch.equal(offloaded.weight.view(torch.uint8), rows.view(torch.uint8))
+
+    ids = torch.tensor([[7, 0, 3, 5], [4, 1, 6, 2]], dtype=input_dtype, device=DEVICE)
+    actual = offloaded(ids)
+
+    assert actual.device == ids.device
+    expected = rows.to(torch.bfloat16)[ids.cpu().long()]
+    _assert_same_bits(actual, expected)
+
+
+@pytest.mark.parametrize("input_dtype", [torch.int32, torch.int64])
+def test_qwen4_ple_pinned_gather_fp8_table_shard_boundaries_and_out_buffer(input_dtype):
+    embedding_dim = 127
+    offloaded = Qwen4ExpPinnedHostEmbedding(
+        _make_source_embedding(
+            dtype=torch.float8_e4m3fn,
+            embedding_dim=embedding_dim,
+            vocab_start=4,
+            vocab_end=8,
+            org_vocab_size=8,
+            tp_size=2,
+        )
+    )
+    rows = _all_e4m3_rows(8, embedding_dim)
+    _load_rows(offloaded, rows.to(DEVICE))
+
+    ids = torch.tensor([-1, 3, 4, 5, 6, 7, 8, 100], dtype=input_dtype, device=DEVICE)
+    output = torch.full(
+        (ids.numel(), embedding_dim), torch.nan, dtype=torch.bfloat16, device=DEVICE
+    )
+    actual = offloaded.gather(ids, out=output)
+
+    assert actual.data_ptr() == output.data_ptr()
+    ids_cpu = ids.cpu().long()
+    inside = ((ids_cpu >= 4) & (ids_cpu < 8))[:, None]
+    gathered = rows.to(torch.bfloat16)[ids_cpu.clamp(0, 7)]
+    # Rows outside this rank's shard are +0 bit for bit, not an fp8 zero or a leftover.
+    expected = torch.where(inside, gathered, torch.zeros_like(gathered))
+    _assert_same_bits(actual, expected)
+
+
 def test_qwen4_ple_pinned_gather_empty_input():
     offloaded = Qwen4ExpPinnedHostEmbedding(_make_source_embedding())
     _load_rows(offloaded, torch.zeros((8, 7), dtype=torch.bfloat16, device=DEVICE))
@@ -182,6 +249,33 @@ def test_qwen4_ple_pinned_table_bypasses_rounding_host_allocator():
         table.view(torch.uint8).copy_(rows)
         assert torch.equal(table.view(torch.uint8).to(DEVICE).cpu(), rows)
         del table
+
+
+@pytest.mark.skipif(
+    torch.version.xpu is None, reason="exact-size USM host pinning is XPU-only"
+)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
+def test_qwen4_ple_xpu_exact_size_host_table_is_gathered(monkeypatch, dtype):
+    from sglang.srt.layers import ple_host_table
+
+    allocated = []
+    allocate = ple_host_table._alloc_xpu_host_table
+    monkeypatch.setattr(
+        ple_host_table,
+        "_alloc_xpu_host_table",
+        lambda shape, dtype: allocated.append(shape) or allocate(shape, dtype),
+    )
+    embedding_dim = 127
+    offloaded = Qwen4ExpPinnedHostEmbedding(
+        _make_source_embedding(dtype=dtype, embedding_dim=embedding_dim),
+        xpu_exact_size=True,
+    )
+    assert allocated == [(8, embedding_dim)]
+    rows = _all_e4m3_rows(8, embedding_dim).to(torch.bfloat16)
+    _load_rows(offloaded, rows.to(DEVICE).to(dtype))
+
+    ids = torch.tensor([[7, 0, 3, 5], [4, 1, 6, 2]], device=DEVICE)
+    _assert_same_bits(offloaded(ids), rows.to(dtype).to(torch.bfloat16)[ids.cpu()])
 
 
 def test_qwen4_ple_pinned_embedding_rejects_unsupported_weights():
