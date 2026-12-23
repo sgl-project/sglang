@@ -209,9 +209,18 @@ def use_mla_backend(server_args: Any):
 # Text model types treated as dense regardless of expert-count fields.
 _DENSE_TEXT_MODEL_TYPES = frozenset({"qwen3_5_text"})
 
-# Architecture-name prefixes for families where a single expert is built as a
-# dense MLP rather than an FusedMoE (HunYuan*, BailingMoeV2_5*, BailingMoeV3*).
-_SINGLE_EXPERT_DENSE_ARCH_PREFIXES = ("HunYuan", "BailingMoe")
+# Families where a single expert is built as a dense MLP rather than an FusedMoE.
+# HunYuan qualifies for both of its arches (models/hunyuan.py, _is_moe). For Bailing
+# the behaviour is file-local, not family-wide: only models/bailing_moe_linear.py
+# (BailingMoeV2_5ForCausalLM) and models/bailing_moe_v3.py (BailingMoeV3ForCausalLM)
+# branch on `expert_num == 1`. models/bailing_moe.py does not -- its _is_layer_sparse
+# only compares layer_id to first_k_dense_replace -- so BailingMoeForCausalLM and
+# BailingMoeV2ForCausalLM build FusedMoE at one expert and must stay refused: that is
+# why these are exact names and not a BailingMoe prefix.
+_SINGLE_EXPERT_DENSE_ARCH_PREFIXES = ("HunYuan",)
+_SINGLE_EXPERT_DENSE_ARCHS = frozenset(
+    {"BailingMoeV2_5ForCausalLM", "BailingMoeV3ForCausalLM"}
+)
 
 
 def has_routed_experts(model_config: Any) -> bool:
@@ -231,20 +240,28 @@ def has_routed_experts(model_config: Any) -> bool:
     for config in (text_config, model_config.hf_config):
         if getattr(config, "use_moe", None) is False:
             return False
-    # Whether a count of one still builds an FusedMoE is family-specific, so the
-    # bar moves rather than the rule. Two families route a single expert to a
-    # dense MLP: HunYuan (`models/hunyuan.py`, `_is_moe`, requiring more than one
-    # for both the int and the per-tower list spelling -- its dense arch ships
-    # `num_experts: [1, 1]`), and Bailing (`models/bailing_moe_linear.py` and
-    # `models/bailing_moe_v3.py`, each with `if self.expert_num == 1:` building
-    # `BailingMLP` instead of `BailingMoE`). The rest build the layer at one:
-    # `models/qwen3_moe.py` only refuses when tp exceeds the count and passes
-    # `config.num_experts` straight to `FusedMoE`, and `models/ernie45_vl.py`
-    # feeds `max(config.moe_num_experts)` in -- so there a positive count is a
-    # routed model. This is a whitelist keyed on architecture names; a model class
-    # declaring the property would be the sturdier form, see the PR discussion.
+    # Whether a count of one still builds an FusedMoE is family-specific, so the bar
+    # moves rather than the rule. HunYuan sends a single expert to a dense MLP: its
+    # `_is_moe` asks for more than one, for both the int and the per-tower list
+    # spelling, and the dense arch ships `num_experts: [1, 1]`. So do two of the three
+    # Bailing model files -- `models/bailing_moe_linear.py` and
+    # `models/bailing_moe_v3.py` each branch on `expert_num == 1` into `BailingMLP` --
+    # while `models/bailing_moe.py` has no such branch: its `_is_layer_sparse` only
+    # compares layer_id to first_k_dense_replace, so at zero every layer builds
+    # FusedMoE even with one expert. Bailing is therefore listed by exact
+    # architecture rather than by a `BailingMoe` prefix. Everything else builds the
+    # layer at one: `models/qwen3_moe.py` refuses only when tp exceeds the count and
+    # passes `config.num_experts` straight to FusedMoE, and `models/ernie45_vl.py`
+    # feeds `max(config.moe_num_experts)` in -- so there a positive count is routed.
+    # This is a whitelist keyed on architecture names; a property on the model class
+    # would be the sturdier form, see the PR discussion.
     arch = (getattr(model_config.hf_config, "architectures", None) or [""])[0]
-    threshold = 1 if arch.startswith(_SINGLE_EXPERT_DENSE_ARCH_PREFIXES) else 0
+    threshold = (
+        1
+        if arch.startswith(_SINGLE_EXPERT_DENSE_ARCH_PREFIXES)
+        or arch in _SINGLE_EXPERT_DENSE_ARCHS
+        else 0
+    )
     for config in (text_config, model_config.hf_config):
         for field in (
             "num_experts",

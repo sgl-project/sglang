@@ -3015,6 +3015,18 @@ class TestMxfp8TrtllmDeviceConstraint(CustomTestCase):
                 {"architectures": ["BailingMoeV3ForCausalLM"], "num_experts": 128},
                 True,
             ),
+            # Round seven: bailing_moe.py has no `expert_num == 1` branch, so these
+            # two build FusedMoE at one expert and must NOT share the exemption.
+            (
+                "bailing v1 single expert still builds",
+                {"architectures": ["BailingMoeForCausalLM"], "num_experts": 1},
+                True,
+            ),
+            (
+                "bailing v2 single expert still builds",
+                {"architectures": ["BailingMoeV2ForCausalLM"], "num_experts": 1},
+                True,
+            ),
             ("all-zero expert list", {"moe_num_experts": [0, 0]}, False),
             (
                 "ernie45 vl with use_moe false",
