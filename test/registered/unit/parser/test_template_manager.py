@@ -264,6 +264,13 @@ class TestTemplateManagerReasoningDetection(CustomTestCase):
         _, config = detect_reasoning_pattern(template)
         self.assertIsNone(config)
 
+    def test_non_string_template_degrades_cleanly(self):
+        for template in ({}, {"default": "x"}, 123):
+            with self.subTest(template=template):
+                self.assertEqual(detect_reasoning_pattern(template), (False, None))
+                self.assertIsNone(detect_reasoning_parser(template, None))
+                self.assertIsNone(detect_tool_call_parser(template, None))
+
     def test_enable_thinking_collapsing_default_not_a_toggle(self):
         # default(true, true) / default(true, boolean=true) replace any falsy
         # value with True, so an explicit enable_thinking=false still renders
@@ -844,7 +851,11 @@ class TestResolveAutoParsers(CustomTestCase):
     }
 
     def _make_server_args(
-        self, reasoning_parser=None, tool_call_parser=None, chat_template=None
+        self,
+        reasoning_parser=None,
+        tool_call_parser=None,
+        chat_template=None,
+        hf_chat_template_name=None,
     ):
         # The dummy model path skips resolution; the tokenizer / HF-config
         # loads that detection performs are patched per test.
@@ -854,6 +865,7 @@ class TestResolveAutoParsers(CustomTestCase):
             tool_call_parser=tool_call_parser,
             trust_remote_code=False,
             chat_template=chat_template,
+            hf_chat_template_name=hf_chat_template_name,
         )
 
     def test_resolves_both_parsers_with_tokenizer_template(self):
@@ -865,6 +877,147 @@ class TestResolveAutoParsers(CustomTestCase):
 
         self.assertEqual(_declared(args, "reasoning_parser"), "qwen3")
         self.assertEqual(_declared(args, "tool_call_parser"), "qwen")
+
+    def test_dict_chat_template_uses_default_first_entry(self):
+        args = self._make_server_args(reasoning_parser="auto", tool_call_parser="auto")
+        tokenizer = _DummyTokenizer(
+            [],
+            chat_template={
+                "default": self.qwen3_template,
+                "tool_use": "Hello {{ user }}",
+            },
+        )
+
+        with _patch_hf_transformers(Mock(return_value=tokenizer)):
+            resolve_auto_parsers(args)
+
+        self.assertEqual(_declared(args, "reasoning_parser"), "qwen3")
+        self.assertEqual(_declared(args, "tool_call_parser"), "qwen")
+
+    def test_dict_chat_template_selects_named_template(self):
+        args = self._make_server_args(
+            reasoning_parser="auto",
+            tool_call_parser="auto",
+            hf_chat_template_name="tool_use",
+        )
+        tokenizer = _DummyTokenizer(
+            [],
+            chat_template={
+                "default": "Hello {{ user }}",
+                "tool_use": self.qwen3_template,
+            },
+        )
+
+        with _patch_hf_transformers(Mock(return_value=tokenizer)):
+            resolve_auto_parsers(args)
+
+        self.assertEqual(_declared(args, "reasoning_parser"), "qwen3")
+        self.assertEqual(_declared(args, "tool_call_parser"), "qwen")
+
+    def test_dict_chat_template_without_default_uses_first_entry(self):
+        args = self._make_server_args(reasoning_parser="auto", tool_call_parser="auto")
+        tokenizer = _DummyTokenizer(
+            [],
+            chat_template={
+                "custom": self.qwen3_template,
+                "other": "Hello {{ user }}",
+            },
+        )
+
+        with _patch_hf_transformers(Mock(return_value=tokenizer)):
+            resolve_auto_parsers(args)
+
+        self.assertEqual(_declared(args, "reasoning_parser"), "qwen3")
+        self.assertEqual(_declared(args, "tool_call_parser"), "qwen")
+
+    def test_dict_chat_template_first_entry_matches_template_manager_order(self):
+        args = self._make_server_args(reasoning_parser="auto", tool_call_parser="auto")
+        tokenizer = _DummyTokenizer(
+            [],
+            chat_template={
+                "tool_use": self.qwen3_template,
+                "default": "Hello {{ user }}",
+            },
+        )
+
+        with _patch_hf_transformers(Mock(return_value=tokenizer)):
+            resolve_auto_parsers(args)
+
+        self.assertEqual(_declared(args, "reasoning_parser"), "qwen3")
+        self.assertEqual(_declared(args, "tool_call_parser"), "qwen")
+
+    def test_dict_chat_template_missing_name_does_not_fall_back(self):
+        args = self._make_server_args(
+            reasoning_parser="auto",
+            tool_call_parser="auto",
+            hf_chat_template_name="missing",
+        )
+        tokenizer = _DummyTokenizer([], chat_template={"default": self.qwen3_template})
+
+        with (
+            _patch_hf_transformers(Mock(return_value=tokenizer)),
+            self.assertLogs(
+                "sglang.srt.parser.template_detection", level="WARNING"
+            ) as logs,
+        ):
+            resolve_auto_parsers(args)
+
+        self.assertTrue(
+            any("Specified chat template 'missing' not found" in m for m in logs.output)
+        )
+        self.assertIsNone(_declared(args, "reasoning_parser"))
+        self.assertIsNone(_declared(args, "tool_call_parser"))
+
+    def test_dict_chat_template_empty_and_non_string_values_do_not_crash(self):
+        cases = (
+            ({}, None),
+            ({"default": None}, None),
+            ({"default": 123}, None),
+            ({"default": {"nested": self.qwen3_template}}, None),
+            ({"default": self.qwen3_template, "tool_use": 42}, "tool_use"),
+        )
+        for chat_template, template_name in cases:
+            with self.subTest(
+                chat_template=chat_template, hf_chat_template_name=template_name
+            ):
+                args = self._make_server_args(
+                    reasoning_parser="auto",
+                    tool_call_parser="auto",
+                    hf_chat_template_name=template_name,
+                )
+                tokenizer = _DummyTokenizer([], chat_template=chat_template)
+
+                with _patch_hf_transformers(Mock(return_value=tokenizer)):
+                    resolve_auto_parsers(args)
+
+                self.assertIsNone(_declared(args, "reasoning_parser"))
+                self.assertIsNone(_declared(args, "tool_call_parser"))
+
+    def test_dict_chat_template_resolves_before_python_template_check(self):
+        args = self._make_server_args(
+            reasoning_parser="auto",
+            tool_call_parser="auto",
+            hf_chat_template_name="tool_use",
+        )
+        tokenizer = _DummyTokenizer(
+            [],
+            chat_template={
+                "default": "Hello {{ user }}",
+                "tool_use": self.qwen3_template,
+            },
+        )
+        check = Mock(return_value=None)
+
+        with (
+            _patch_hf_transformers(Mock(return_value=tokenizer)),
+            patch(
+                "sglang.srt.parser.template_detection._checkpoint_python_chat_template",
+                check,
+            ),
+        ):
+            resolve_auto_parsers(args)
+
+        check.assert_called_once_with(args, self.qwen3_template)
 
     def test_existing_detection_takes_precedence_over_response_template(self):
         args = self._make_server_args(
