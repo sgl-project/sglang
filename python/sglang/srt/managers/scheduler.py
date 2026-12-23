@@ -126,7 +126,6 @@ from sglang.srt.disaggregation.utils import (
     MetadataBuffers,
     ReqToMetadataIdxAllocator,
     TransferBackend,
-    _is_fake_transfer,
     decode_offloads_kvcache,
     get_dsa_seed_metadata_dim,
     lacks_decode_peer,
@@ -462,7 +461,7 @@ from sglang.srt.rust_server.server import (
     drain_notify_name,
 )
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
-from sglang.srt.sampling.sampling_params import validate_sampling_mask_request
+from sglang.srt.sampling.sampling_mask_validation import validate_sampling_mask_request
 from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.session.session_controller import SessionController
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
@@ -475,9 +474,6 @@ from sglang.srt.speculative.eagle_utils import (
     get_draft_recurrent_hidden_state_spec_from_config,
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-from sglang.srt.speculative.spec_sampling_mask import (
-    validate_spec_sampling_mask_request,
-)
 from sglang.srt.speculative.uno_validation import validate_uno_request
 from sglang.srt.state_capturer.indexer_topk import destroy_global_indexer_capturer
 from sglang.srt.state_capturer.routed_experts import destroy_global_experts_capturer
@@ -4246,8 +4242,10 @@ class Scheduler(
             self._add_request_to_queue(req)
             return
 
-        standalone_prefill = self._lacks_decode_peer(req)
-        if standalone_prefill and req.sampling_params.max_new_tokens not in (0, 1):
+        if self._lacks_decode_peer(req) and req.sampling_params.max_new_tokens not in (
+            0,
+            1,
+        ):
             self._reject_bad_request(
                 req,
                 "A prefill request without a bootstrap host has no decode to "
@@ -4255,31 +4253,6 @@ class Scheduler(
                 f"max_new_tokens={req.sampling_params.max_new_tokens}.",
             )
             return
-        # Backend admission must inspect the requested feature before zero-output
-        # requests disable capture. Fake decode has no prefill distribution.
-        if (
-            req.return_sampling_mask
-            and self.disaggregation_mode == DisaggregationMode.DECODE
-        ):
-            if self.transfer_backend == TransferBackend.FAKE or _is_fake_transfer(req):
-                self._reject_bad_request(
-                    req,
-                    "Fake PD decode synthesizes its first token without a sampler. "
-                    "return_sampling_mask requires a real prefill result.",
-                )
-                return
-            if req.bootstrap_host is None:
-                self._reject_bad_request(
-                    req,
-                    "PD decode sampling-mask requests require a bootstrap_host "
-                    "identifying the real prefill peer.",
-                )
-                return
-
-        if req.sampling_params.max_new_tokens == 0:
-            # Both real PD endpoints must skip capture too: the internal handoff
-            # token is not client output when decode's requested budget is zero.
-            req.return_sampling_mask = False
 
         if (
             self.disaggregation_mode != DisaggregationMode.NULL
@@ -4298,30 +4271,20 @@ class Scheduler(
             return
 
         if req.return_sampling_mask:
-            if (
-                self.disaggregation_mode != DisaggregationMode.NULL
-                and not standalone_prefill
-                and not self.disagg_metadata_buffers.enable_sampling_mask
-            ):
-                self._reject_bad_request(
-                    req,
-                    "return_sampling_mask requires "
-                    "SGLANG_ENABLE_DISAGG_SAMPLING_MASK=1 on both prefill and "
-                    "decode servers when using disaggregated serving.",
-                )
-                return
             error_msg = validate_sampling_mask_request(
-                req.sampling_params, self.server_args.sampling_mask_max_tokens
+                req,
+                max_tokens=self.server_args.sampling_mask_max_tokens,
+                spec_algorithm=self.spec_algorithm,
+                disaggregation_mode=self.disaggregation_mode,
+                transfer_backend=self.transfer_backend,
             )
             if error_msg is not None:
                 self._reject_bad_request(req, error_msg)
                 return
-
-        if req.return_sampling_mask and not self.spec_algorithm.is_none():
-            error_msg = validate_spec_sampling_mask_request(req, self.spec_algorithm)
-            if error_msg is not None:
-                self._reject_bad_request(req, error_msg)
-                return
+            # Prefill raises a zero budget to 1 to sample the handoff token, for
+            # which the client gets no row.
+            if req.sampling_params.max_new_tokens == 0:
+                req.return_sampling_mask = False
 
         # Handle multimodal inputs
         if recv_req.mm_inputs is not None:
@@ -4433,6 +4396,7 @@ class Scheduler(
                 self.request_retirer.retire_unadmitted(req)
                 return
         if req.sampling_params.max_new_tokens == 0:
+            # The clamps can also leave no output token.
             req.return_sampling_mask = False
         if req.eviction_request is not None:
             max_pos_emb = int(

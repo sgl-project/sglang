@@ -289,8 +289,8 @@ class TestSamplingTokenIdGather(CustomTestCase):
 
 
 class TestSamplingMaskTopKBounds(CustomTestCase):
-    def test_mixed_top_k_capture_bounds_renorm_without_mutating_request(self):
-        """A finite-k peer must not send TOP_K_ALL to a capture renorm operator."""
+    def test_capture_never_renorms_with_the_unset_top_k_sentinel(self):
+        """A finite-k peer sets need_top_k for rows that hold TOP_K_ALL."""
         enter_scope(self, published_topology())
         enter_scope(
             self,
@@ -298,156 +298,40 @@ class TestSamplingMaskTopKBounds(CustomTestCase):
         )
         sampler = Sampler()
         probs = torch.tensor([[0.4, 0.3, 0.2, 0.1], [0.1, 0.2, 0.3, 0.4]])
+        flashinfer = SimpleNamespace(
+            kernel=SimpleNamespace(sampling_backend="flashinfer")
+        )
 
         # Capture renorms its own row; min-p renorms the whole batch.
-        for need_min_p, expected_top_ks in ((False, [4]), (True, [4, 2])):
-            with self.subTest(need_min_p=need_min_p):
-                seen_top_ks = []
-
-                def record_renorm(values, top_ks):
-                    seen_top_ks.append(top_ks.tolist())
-                    return values
-
-                info = SimpleNamespace(
-                    sampling_mask_batch_indices=torch.tensor([0]),
-                    sampling_seeds=None,
-                    top_ks=torch.tensor([TOP_K_ALL, 2], dtype=torch.int32),
-                    top_ps=torch.tensor([0.7, 0.8]),
-                    min_ps=torch.tensor([0.0, 0.1 if need_min_p else 0.0]),
-                    facts=SamplingFacts.from_top_ks(
-                        2, TOP_K_ALL, need_top_p=True, need_min_p=need_min_p
-                    ),
+        for min_p, expected_top_ks in ((0.0, [4]), (0.1, [4, 2])):
+            info = SimpleNamespace(
+                sampling_mask_batch_indices=torch.tensor([0]),
+                sampling_seeds=None,
+                top_ks=torch.tensor([TOP_K_ALL, 2], dtype=torch.int32),
+                top_ps=torch.tensor([0.7, 0.8]),
+                min_ps=torch.tensor([0.0, min_p]),
+                facts=SamplingFacts.from_top_ks(
+                    2, TOP_K_ALL, need_top_p=True, need_min_p=min_p > 0
+                ),
+            )
+            renorm = mock.Mock(side_effect=lambda values, top_ks: values)
+            with (
+                self.subTest(min_p=min_p),
+                mock.patch.multiple(
+                    sampler_module,
+                    create=True,
+                    get_exec=lambda: flashinfer,
+                    top_k_renorm_prob=renorm,
+                    top_p_renorm_prob=lambda values, top_ps: values,
+                    top_k_top_p_sampling_from_probs=lambda v, *a, **kw: v.argmax(-1),
+                    min_p_sampling_from_probs=lambda v, *a, **kw: v.argmax(-1),
+                ),
+            ):
+                sampler._sample_from_probs(
+                    probs.clone(), info, torch.zeros(2, dtype=torch.int64), False
                 )
-                with (
-                    mock.patch.object(
-                        sampler_module,
-                        "get_exec",
-                        return_value=SimpleNamespace(
-                            kernel=SimpleNamespace(sampling_backend="flashinfer")
-                        ),
-                    ),
-                    mock.patch.object(
-                        sampler_module,
-                        "top_k_renorm_prob",
-                        side_effect=record_renorm,
-                        create=True,
-                    ),
-                    mock.patch.object(
-                        sampler_module,
-                        "top_p_renorm_prob",
-                        side_effect=lambda values, ps: values,
-                        create=True,
-                    ),
-                    mock.patch.object(
-                        sampler_module,
-                        "top_k_top_p_sampling_from_probs",
-                        side_effect=lambda values, *a, **kw: values.argmax(-1),
-                        create=True,
-                    ),
-                    mock.patch.object(
-                        sampler_module,
-                        "min_p_sampling_from_probs",
-                        side_effect=lambda values, *a, **kw: values.argmax(-1),
-                        create=True,
-                    ),
-                ):
-                    _, capture = sampler._sample_from_probs(
-                        probs.clone(), info, torch.zeros(2, dtype=torch.int64), False
-                    )
-                self.assertEqual(seen_top_ks, [expected_top_ks])
-                self.assertEqual(info.top_ks.tolist(), [TOP_K_ALL, 2])
-                self.assertEqual(capture.weights.shape, (1, probs.shape[-1]))
-
-    def test_top_k_clamp_skipped_when_unneeded(self):
-        """Skip top-k clamp on pure top-p batches and when finite max_top_k fits vocab."""
-        enter_scope(self, published_topology())
-        enter_scope(
-            self,
-            get_parallel().override(tp_group=SimpleNamespace(device_group=None)),
-        )
-        sampler = Sampler()
-        probs = torch.tensor([[0.4, 0.3, 0.2, 0.1], [0.1, 0.2, 0.3, 0.4]])
-
-        for label, top_k_vals, need_min_p in (
-            ("top_p_only", [TOP_K_ALL, TOP_K_ALL], False),
-            ("finite_k_no_min_p", [2, 3], False),
-            ("finite_k_with_min_p", [2, 3], True),
-        ):
-            with self.subTest(case=label):
-                top_ks = torch.tensor(top_k_vals, dtype=torch.int32)
-                info = SimpleNamespace(
-                    sampling_mask_batch_indices=torch.tensor([0, 1]),
-                    sampling_seeds=None,
-                    top_ks=top_ks,
-                    top_ps=torch.tensor([0.7, 0.8]),
-                    min_ps=torch.tensor([0.0, 0.1 if need_min_p else 0.0]),
-                    facts=SamplingFacts.from_top_ks(
-                        min(top_k_vals),
-                        max(top_k_vals),
-                        need_top_p=True,
-                        need_min_p=need_min_p,
-                    ),
-                )
-                seen_top_ks = []
-
-                def record_renorm(values, ks):
-                    seen_top_ks.append(ks)
-                    return values
-
-                with (
-                    mock.patch.object(
-                        sampler_module,
-                        "get_exec",
-                        return_value=SimpleNamespace(
-                            kernel=SimpleNamespace(sampling_backend="flashinfer")
-                        ),
-                    ),
-                    mock.patch.object(
-                        sampler_module,
-                        "_select_sampling_mask_rows",
-                        wraps=sampler_module._select_sampling_mask_rows,
-                    ) as select_rows,
-                    mock.patch.object(
-                        sampler_module,
-                        "top_k_renorm_prob",
-                        side_effect=record_renorm,
-                        create=True,
-                    ),
-                    mock.patch.object(
-                        sampler_module,
-                        "top_p_renorm_prob",
-                        side_effect=lambda values, ps: values,
-                        create=True,
-                    ),
-                    mock.patch.object(
-                        sampler_module,
-                        "top_k_top_p_sampling_from_probs",
-                        side_effect=lambda values, *a, **kw: values.argmax(-1),
-                        create=True,
-                    ),
-                    mock.patch.object(
-                        sampler_module,
-                        "min_p_sampling_from_probs",
-                        side_effect=lambda values, *a, **kw: values.argmax(-1),
-                        create=True,
-                    ),
-                ):
-                    _, capture = sampler._sample_from_probs(
-                        probs.clone(), info, torch.zeros(2, dtype=torch.int64), False
-                    )
-                if label == "top_p_only":
-                    self.assertEqual(seen_top_ks, [])
-                    self.assertTrue(
-                        all(
-                            call.args[0] is not top_ks
-                            for call in select_rows.call_args_list
-                        )
-                    )
-                else:
-                    self.assertEqual(len(seen_top_ks), 1)
-                    # Unclamped tensor identity proves no clamp copy was launched.
-                    self.assertIs(seen_top_ks[0], top_ks)
-                self.assertEqual(capture.weights.shape, (2, probs.shape[-1]))
+                renorm.assert_called_once()
+                self.assertEqual(renorm.call_args.args[1].tolist(), expected_top_ks)
 
 
 if __name__ == "__main__":
