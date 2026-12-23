@@ -92,7 +92,7 @@ on:
         description: "sgl-router-build's aarch64 artifact for the router pod; empty uses the image's sgl-router."
 
 concurrency:
-  group: ascend-nightly-multi-node-${{ github.workflow_ref }}-${{ github.ref }}-${{ inputs.test_config_name }}
+  group: ascend-nightly-multi-node-${{ github.workflow_ref }}-${{ inputs.ref || github.ref }}-${{ inputs.test_config_name }}
   cancel-in-progress: true
 
 jobs:
