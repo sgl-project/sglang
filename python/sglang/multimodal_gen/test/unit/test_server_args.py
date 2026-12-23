@@ -107,6 +107,7 @@ from sglang.multimodal_gen.runtime.platforms import (
     current_platform,
 )
 from sglang.multimodal_gen.runtime.platforms.interface import DeviceCapability
+from sglang.multimodal_gen.runtime.platforms.xpu import XpuPlatform
 from sglang.multimodal_gen.runtime.server_args import (
     MAX_SCHEDULER_RPC_TIMEOUT_S,
     ServerArgs,
@@ -1578,6 +1579,7 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
         dit_parameter_count=None,
         checkpoint_sizes=None,
         is_cuda=True,
+        is_xpu=False,
         device_name="Test CUDA",
         kwargs=None,
     ):
@@ -1617,6 +1619,10 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
             patch(
                 "sglang.multimodal_gen.runtime.platforms.current_platform.is_cuda",
                 return_value=is_cuda,
+            ),
+            patch(
+                "sglang.multimodal_gen.runtime.platforms.current_platform.is_xpu",
+                return_value=is_xpu,
             ),
             patch(
                 "sglang.multimodal_gen.runtime.platforms.current_platform.enable_dit_layerwise_offload_by_default",
@@ -2672,6 +2678,60 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
         self.assertTrue(unsized.text_encoder_cpu_offload)
         self.assertFalse(sized.text_encoder_cpu_offload)
         self.assertEqual(set(self._residency(sized).values()), {RESIDENT})
+
+    # (pipeline config, model path, checkpoint sizes, DiT parameter count)
+    AUTO_PLACEMENT_MODELS = (
+        (QwenImagePipelineConfig, "Qwen/Qwen-Image", None, 20_430_401_088),
+        (
+            ZImagePipelineConfig,
+            "Tongyi-MAI/Z-Image-Turbo",
+            ZIMAGE_TURBO_SIZES,
+            6_154_908_736,
+        ),
+    )
+
+    def _auto_placement(self, model, memory, **platform):
+        config_cls, model_path, sizes, dit_parameter_count = model
+        memory_gb, available_memory_gb = memory
+        args = self._from_dict_with_pipeline_config(
+            config_cls(),
+            memory_gb=memory_gb,
+            available_memory_gb=available_memory_gb,
+            checkpoint_sizes=sizes,
+            dit_parameter_count=dit_parameter_count,
+            kwargs={"model_path": model_path, "performance_mode": "auto"},
+            **platform,
+        )
+        return self._residency(args), args.layerwise_offload_components
+
+    def test_xpu_auto_placement_matches_cuda(self):
+        for model in self.AUTO_PLACEMENT_MODELS:
+            for memory in ((12, 11), (24, 22), (32, 31), (141, 139)):
+                with self.subTest(model=model[1], memory_gb=memory[0]):
+                    cuda = self._auto_placement(model, memory, is_cuda=True)
+                    xpu = self._auto_placement(
+                        model, memory, is_cuda=False, is_xpu=True
+                    )
+                    self.assertEqual(xpu, cuda)
+
+    def test_xpu_platform_streams_dit_by_default(self):
+        self.assertTrue(XpuPlatform.enable_dit_layerwise_offload_by_default())
+
+    def test_xpu_auto_streams_a_dit_larger_than_the_card(self):
+        residency, components = self._auto_placement(
+            self.AUTO_PLACEMENT_MODELS[0], (32, 31), is_cuda=False, is_xpu=True
+        )
+
+        self.assertEqual(
+            residency,
+            {
+                "transformer": LAYERWISE_OFFLOAD,
+                "text_encoder": LAYERWISE_OFFLOAD,
+                "image_encoder": LAYERWISE_OFFLOAD,
+                "vae": LAYERWISE_OFFLOAD,
+            },
+        )
+        self.assertEqual(components, ["dit", "text_encoder", "image_encoder", "vae"])
 
     # (parameters, stored bytes) of Lightricks/LTX-2.5-Diffusers, all bf16: 75.5 GiB
     # declared in model_index.json, 65.2 GiB without the prompt enhancer and the
