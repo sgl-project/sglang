@@ -101,9 +101,7 @@ def diffusion_all_reduce(tensor: torch.Tensor, group_name: str) -> torch.Tensor:
 # Opaque like diffusion_all_reduce: the group's own NCCL all-to-all runs
 # inside the op.
 @register_custom_op(out_shape="tensor")
-def diffusion_ulysses_all_to_all(
-    tensor: torch.Tensor, group_name: str
-) -> torch.Tensor:
+def diffusion_ulysses_all_to_all(tensor: torch.Tensor, group_name: str) -> torch.Tensor:
     return _groups[group_name]()._ulysses_all_to_all_out_of_place(tensor)
 
 
@@ -1024,7 +1022,11 @@ class SequenceParallelGroupCoordinator(GroupCoordinator):
         output = torch.empty_like(input_)
         pynccl_comm = getattr(self.device_communicator, "pynccl_comm", None)
         if pynccl_comm is not None and not pynccl_comm.disabled:
-            pynccl_comm.all_to_all_single(output, input_)
+            # pynccl's default stream is a dedicated one on ROCm, which would
+            # leave the exchange unordered with the surrounding compute.
+            pynccl_comm.all_to_all_single(
+                output, input_, stream=torch.cuda.current_stream()
+            )
         else:
             torch.distributed.all_to_all_single(
                 output, input_, group=self.ulysses_group

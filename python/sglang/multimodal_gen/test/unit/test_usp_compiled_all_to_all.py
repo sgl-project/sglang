@@ -32,7 +32,11 @@ class _FakePynccl:
 
     disabled = False
 
-    def all_to_all_single(self, output, input_):
+    def __init__(self):
+        self.streams = []
+
+    def all_to_all_single(self, output, input_, stream=None):
+        self.streams.append(stream)
         output.copy_(input_ * 2)
 
 
@@ -75,14 +79,20 @@ class TestCompiledUlyssesAllToAll(CustomTestCase):
         torch.testing.assert_close(out, x * 2)
         torch.testing.assert_close(x, torch.ones(4, device="cuda"))
 
-    def test_out_of_place_exchange_uses_pynccl(self):
-        group = _sp_group("sp:pynccl", pynccl=_FakePynccl())
-        x = torch.ones(4)
+    @unittest.skipUnless(torch.cuda.is_available(), "pynccl runs on a CUDA stream")
+    def test_out_of_place_exchange_uses_pynccl_on_the_current_stream(self):
+        pynccl = _FakePynccl()
+        group = _sp_group("sp:pynccl", pynccl=pynccl)
+        x = torch.ones(4, device="cuda")
+        side = torch.cuda.Stream()
 
-        out = group._ulysses_all_to_all_out_of_place(x)
+        with torch.cuda.stream(side):
+            out = group._ulysses_all_to_all_out_of_place(x)
+        torch.cuda.synchronize()
 
-        torch.testing.assert_close(out, torch.full((4,), 2.0))
-        torch.testing.assert_close(x, torch.ones(4))
+        torch.testing.assert_close(out, torch.full((4,), 2.0, device="cuda"))
+        torch.testing.assert_close(x, torch.ones(4, device="cuda"))
+        self.assertEqual(pynccl.streams, [side])
 
     def test_out_of_place_exchange_falls_back_to_torch_distributed(self):
         group = _sp_group("sp:fallback", pynccl=None)
