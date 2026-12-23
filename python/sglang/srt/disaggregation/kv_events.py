@@ -1396,7 +1396,12 @@ class ZmqEventPublisher(EventPublisher):
                 break
             del self._waiting_snapshots[client_id]
             self._start_snapshot(client_id=client_id, arrived_at=arrived_at)
-        self._send_pending(what="Snapshot")
+        self._send_pending(
+            what="Snapshot",
+            socket=self._snapshot,
+            pending=self._pending_snapshots,
+            frames_of=self._snapshot_frames,
+        )
 
     def _receive_snapshot_request(self) -> None:
         assert self._snapshot is not None
@@ -1566,7 +1571,12 @@ class ZmqEventPublisher(EventPublisher):
                 logger.warning("Replay request of %r expired waiting", client_id)
                 continue
             self._start_replay(client_id=client_id, start_seq=start_seq)
-        self._send_pending(what="Replay")
+        self._send_pending(
+            what="Replay",
+            socket=self._replay,
+            pending=self._pending_replays,
+            frames_of=self._replay_frames,
+        )
 
     def _replay_frames(self, state: _ReplayState) -> tuple[tuple[bytes, ...], bool]:
         if state.batches:
@@ -1574,20 +1584,18 @@ class ZmqEventPublisher(EventPublisher):
             return (self._topic_bytes, seq.to_bytes(8, "big"), payload), False
         return (b"", self.END_SEQ, b""), True
 
-    def _send_pending(self, what: str) -> None:
+    def _send_pending(
+        self,
+        what: str,
+        socket: zmq.Socket,
+        pending: OrderedDict[bytes, Any],
+        frames_of: Callable[[Any], tuple[tuple[bytes, ...], bool]],
+    ) -> None:
         """Send queued messages to their requesters, up to the send budget.
 
-        ``what`` is ``"Replay"`` or ``"Snapshot"``; it picks the socket, the
-        pending requests and ``frames_of(state)``, which gives the next
-        message of a request and whether it is the last one.
+        ``frames_of(state)`` gives a request's next message and whether it is the last;
+        ``what`` only names the requests in the log.
         """
-        if what == "Replay":
-            socket, pending = self._replay, self._pending_replays
-            frames_of = self._replay_frames
-        else:
-            socket, pending = self._snapshot, self._pending_snapshots
-            frames_of = self._snapshot_frames
-        assert socket is not None
         budget = self.REPLAY_SEND_BUDGET
         for _ in range(len(pending)):
             if budget == 0:
