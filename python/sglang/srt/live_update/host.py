@@ -357,7 +357,9 @@ def prepare_source_tree():
 
 
 def default_kernel_adapters(artifact_root=None):
-    return (TritonKernelAdapter(),)
+    from sglang.srt.live_update.cuda_jit_adapter import CudaJitKernelAdapter
+
+    return TritonKernelAdapter(), CudaJitKernelAdapter(artifact_root=artifact_root)
 
 
 def _supervisor(

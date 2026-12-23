@@ -186,7 +186,7 @@ def test_partial_configs_never_opt_in(cfg):
 def test_launch_registers_kernel_adapters():
     from sglang.srt.live_update.host import default_kernel_adapters
 
-    assert {a.family for a in default_kernel_adapters()} == {"triton.jit"}
+    assert {a.family for a in default_kernel_adapters()} == {"triton.jit", "cuda_jit"}
 
 
 def test_worker_rebuilds_graphs_before_prewarming(monkeypatch):
