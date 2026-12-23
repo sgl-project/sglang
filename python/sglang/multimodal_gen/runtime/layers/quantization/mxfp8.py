@@ -28,6 +28,10 @@ from sglang.srt.layers.utils import copy_or_rebind_param
 class MXFP8Config(SRTFp8Config, QuantizationConfig):
     """Route diffusion linears through SRT's MXFP8 implementation."""
 
+    @property
+    def quantize_weights_on_load(self) -> bool:
+        return not self.is_checkpoint_fp8_serialized
+
     def __init__(
         self,
         *,

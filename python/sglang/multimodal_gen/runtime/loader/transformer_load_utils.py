@@ -889,33 +889,30 @@ def _needs_device_weight_postprocess(
     )
 
 
-def _config_is_streamable_online_quant(quant_config: QuantizationConfig) -> bool:
-    if getattr(quant_config, "quantize_weights_on_load", False):
-        return True
-    quant_name = _get_quant_config_name(quant_config)
-    if quant_name == "nvfp4":
-        return True
-    serialized_flag_by_quant_name = {
-        "fp8": "is_checkpoint_fp8_serialized",
-        "mxfp8": "is_checkpoint_fp8_serialized",
-        "convrot_int8": "is_checkpoint_int8_serialized",
-        "mxfp4": "is_checkpoint_mxfp4_serialized",
-        "mxfp4_npu": "is_checkpoint_mxfp4_npu_serialized",
-    }
-    serialized_flag = serialized_flag_by_quant_name.get(quant_name)
-    if serialized_flag is None:
-        return False
-    return not getattr(quant_config, serialized_flag, False)
-
-
-def is_streamable_online_quant_config(quant_config: object | None) -> bool:
-    """Return whether an online quant config can quantize each layer on load."""
+def is_streamable_online_quant_config(
+    quant_config: object | None, *, cpu_offload: bool = False
+) -> bool:
     if not isinstance(quant_config, QuantizationConfig):
         return False
     sub_configs = quant_sub_configs(quant_config)
     return bool(sub_configs) and all(
-        _config_is_streamable_online_quant(config) for config in sub_configs
+        config.quantize_weights_on_load
+        and (not cpu_offload or config.supports_streaming_cpu_offload)
+        for config in sub_configs
     )
+
+
+def checkpoint_has_fp8_weights(paths: list[str]) -> bool:
+    """Inspect headers before consuming any weights or running quantization hooks."""
+    for path in paths:
+        with safe_open(path, framework="pt", device="cpu") as checkpoint:
+            if any(
+                key.endswith(".weight")
+                and checkpoint.get_slice(key).get_dtype().startswith("F8_")
+                for key in checkpoint.keys()
+            ):
+                return True
+    return False
 
 
 def _config_needs_device_weight_postprocess(quant_config: QuantizationConfig) -> bool:

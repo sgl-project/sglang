@@ -1,6 +1,7 @@
 import json
 import re
 import struct
+from functools import cache
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
@@ -82,6 +83,15 @@ def is_quantized_post_load_module(module: nn.Module) -> tuple[bool, bool]:
     return True, unquantized
 
 
+@cache
+def configure_quantization_device() -> None:
+    if is_npu():
+        from sglang.srt.hardware_backend.npu.utils import is_ascend_950
+
+        if not is_ascend_950():
+            torch.npu.config.allow_internal_format = True
+
+
 def process_single_module_weights_after_loading(
     module: nn.Module,
     process_device: torch.device | None = None,
@@ -92,8 +102,6 @@ def process_single_module_weights_after_loading(
     method = module.quant_method
     if method is None:
         return
-    if is_npu() and not unquantized:
-        torch.npu.config.allow_internal_format = True
     if process_device is None or unquantized:
         method.process_weights_after_loading(module)
     else:
@@ -111,6 +119,7 @@ def process_model_weights_after_loading(
     skip_module_ids: set[int] | None = None,
 ) -> int:
     """Process native and SRT layers once, optionally staging one layer at a time."""
+    configure_quantization_device()
     processed_layers = 0
     for module in model.modules():
         if skip_module_ids and id(module) in skip_module_ids:

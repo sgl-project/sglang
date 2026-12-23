@@ -39,6 +39,7 @@ from sglang.multimodal_gen.runtime.loader.replicated_weight_copy import (
 )
 from sglang.multimodal_gen.runtime.loader.transformer_load_utils import (
     TransformerQuantLoadSpec,
+    checkpoint_has_fp8_weights,
     is_streamable_online_quant_config,
     resolve_transformer_checkpoint_files,
     resolve_transformer_gguf_to_load,
@@ -672,7 +673,13 @@ class TransformerLoader(OnlineQuantizationComponentLoader):
         stream_online_quant_device = (
             local_torch_device
             if (
-                not use_fsdp and is_streamable_online_quant_config(runtime_quant_config)
+                not use_fsdp
+                and is_streamable_online_quant_config(
+                    runtime_quant_config,
+                    cpu_offload=component_starts_on_cpu,
+                )
+                # The full loader pairs FP8 weights with possibly late scales.
+                and not checkpoint_has_fp8_weights(safetensors_list)
             )
             else None
         )

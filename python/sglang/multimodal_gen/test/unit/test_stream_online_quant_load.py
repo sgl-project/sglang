@@ -3,10 +3,13 @@
 
 from __future__ import annotations
 
+import tempfile
 import unittest
-from unittest.mock import patch
+from pathlib import Path
+from unittest.mock import Mock, patch
 
 import torch
+from safetensors.torch import save_file
 from torch import nn
 
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
@@ -33,19 +36,22 @@ from sglang.multimodal_gen.runtime.layers.quantization.mixed_precision import (
     PrecisionRule,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.modelslim import ModelSlimConfig
-from sglang.multimodal_gen.runtime.layers.quantization.mxfp4 import Mxfp4Config
+from sglang.multimodal_gen.runtime.layers.quantization.mxfp4 import (
+    Mxfp4Config,
+    Mxfp4LinearMethod,
+)
 from sglang.multimodal_gen.runtime.layers.quantization.mxfp4_npu import NPUMXFP4Config
 from sglang.multimodal_gen.runtime.layers.quantization.mxfp8 import MXFP8Config
 from sglang.multimodal_gen.runtime.layers.quantization.nvfp4_online import (
     NVFP4OnlineConfig,
 )
-from sglang.multimodal_gen.runtime.loader import fsdp_load
+from sglang.multimodal_gen.runtime.loader import fsdp_load, quantization
 from sglang.multimodal_gen.runtime.loader.transformer_load_utils import (
+    checkpoint_has_fp8_weights,
     is_streamable_online_quant_config,
 )
 from sglang.multimodal_gen.runtime.loader.utils import (
     get_param_names_mapping,
-    hf_to_custom_state_dict,
     iter_hf_to_custom_state_dict,
 )
 from sglang.multimodal_gen.runtime.loader.weight_load_plan import WeightLoadPlan
@@ -262,19 +268,141 @@ class TestStreamOnlineQuantLoad(unittest.TestCase):
             ensure_distributed_env_defaults()
             maybe_init_distributed_environment_and_model_parallel(tp_size=1, sp_size=1)
 
-    def test_iter_hf_to_custom_state_dict_matches_dict_builder(self):
-        items = _make_checkpoint()
-        mapping = get_param_names_mapping(_StreamingModel.param_names_mapping)
-        streamed = [
-            (name, tensor.clone(), rev)
-            for name, tensor, rev in iter_hf_to_custom_state_dict(iter(items), mapping)
-        ]
-        built_sd, built_rev = hf_to_custom_state_dict(iter(items), mapping)
+    def test_internal_format_configured_once_on_supported_npus(self):
+        configure = quantization.configure_quantization_device
+        self.addCleanup(configure.cache_clear)
+        for ascend_950 in (True, False):
+            configure.cache_clear()
+            with (
+                patch.object(quantization, "is_npu", return_value=True),
+                patch(
+                    "sglang.srt.hardware_backend.npu.utils.is_ascend_950",
+                    return_value=ascend_950,
+                ) as detect,
+                patch.object(torch, "npu", create=True) as npu,
+            ):
+                npu.config.allow_internal_format = False
+                configure()
+                configure()
+                detect.assert_called_once()
+                self.assertEqual(npu.config.allow_internal_format, not ascend_950)
 
-        self.assertEqual([name for name, _, _ in streamed], list(built_sd.keys()))
-        for name, tensor, rev in streamed:
-            torch.testing.assert_close(tensor, built_sd[name], rtol=0, atol=0)
-            self.assertEqual(rev, built_rev[name])
+    def test_qkv_fusion_and_reverse_mapping(self):
+        items = _make_checkpoint()
+        shards = dict(items)
+        mapping = get_param_names_mapping(_StreamingModel.param_names_mapping)
+        for order in (items, items[::-1]):
+            streamed = {
+                name: (tensor, rev)
+                for name, tensor, rev in iter_hf_to_custom_state_dict(
+                    iter(order), mapping
+                )
+            }
+            for idx in range(3):
+                for suffix in ("weight", "bias"):
+                    keys = [f"blocks.{idx}.to_{part}.{suffix}" for part in "qkv"]
+                    tensor, rev = streamed[f"blocks.{idx}.to_qkv.{suffix}"]
+                    expected = torch.cat([shards[key] for key in keys])
+                    torch.testing.assert_close(tensor, expected, rtol=0, atol=0)
+                    last = 2 if order is items else 0
+                    self.assertEqual(rev, (keys[last], last, 3))
+            self.assertEqual(len(streamed), len(items) - 12)
+
+    def _load(self, model, items, **kwargs):
+        fsdp_load.load_model_from_full_model_state_dict(
+            model,
+            iter(items),
+            torch.device("cpu"),
+            torch.bfloat16,
+            stream_online_quant_device=torch.device("cpu"),
+            **kwargs,
+        )
+
+    def test_fp8_checkpoint_requires_scale_aware_loader(self):
+        weight = torch.ones(2, 2).to(torch.float8_e4m3fn)
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "model.safetensors")
+            save_file({"proj.weight": weight.bfloat16()}, path)
+            self.assertFalse(checkpoint_has_fp8_weights([path]))
+            save_file(
+                {"proj.weight": weight, "proj.weight_scale": torch.tensor([3.0])}, path
+            )
+            self.assertTrue(checkpoint_has_fp8_weights([path]))
+        model = nn.Module()
+        model.param_names_mapping = {}
+        model.proj = nn.Linear(2, 2, bias=False, dtype=torch.bfloat16)
+        items = [("proj.weight", weight), ("proj.weight_scale", torch.tensor([3.0]))]
+        with self.assertRaisesRegex(ValueError, "scale-aware"):
+            self._load(model, items)
+        fsdp_load.load_model_from_full_model_state_dict(
+            model,
+            iter(items),
+            torch.device("cpu"),
+            torch.bfloat16,
+            param_names_mapping=get_param_names_mapping({}),
+        )
+        self.assertTrue(torch.all(model.proj.weight == 3))
+
+    def test_rejects_wrong_conv_shape(self):
+        model = nn.Module()
+        model.param_names_mapping = {}
+        model.patch_embedding = nn.Conv3d(16, 8, 1, bias=False)
+        with self.assertRaisesRegex(
+            ValueError, "Shape mismatch for patch_embedding.weight"
+        ):
+            self._load(model, [("patch_embedding.weight", torch.zeros(8, 36, 1, 1, 1))])
+
+    def test_rejects_packed_and_split_qkv(self):
+        items = _make_checkpoint()
+        packed = ("blocks.0.to_qkv.weight", torch.zeros(48, 16, dtype=torch.bfloat16))
+        for order in (items + [packed], [packed] + items):
+            with self.assertRaisesRegex(ValueError, "Duplicate checkpoint mapping"):
+                self._load(_StreamingModel(_DummyOnlineQuantConfig()), order)
+
+    def test_spill_only_retained_fused_weights(self):
+        model = _StreamingModel(_DummyOnlineQuantConfig())
+        model.blocks[0].to_qkv.quant_method = UnquantizedLinearMethod()
+        spill = Mock()
+        spill.tensor.side_effect = lambda name, shape, dtype: (
+            torch.empty(shape, dtype=dtype),
+            False,
+        )
+        self._load(model, _make_checkpoint(), host_spill=spill)
+        names = {call.args[0] for call in spill.tensor.call_args_list}
+        self.assertIn("blocks.0.to_qkv.weight", names)
+        self.assertNotIn("blocks.1.to_qkv.weight", names)
+        self.assertTrue(
+            names.issubset({call.args[0] for call in spill.seal.call_args_list})
+        )
+
+    def test_mxfp4_generated_scale_is_not_a_checkpoint_input(self):
+        with patch(
+            "sglang.multimodal_gen.runtime.layers.quantization.mxfp4.is_gfx95_supported",
+            return_value=True,
+        ):
+            method = Mxfp4LinearMethod(Mxfp4Config())
+        model = nn.Module()
+        model.param_names_mapping = {}
+        model.proj = ReplicatedLinear(
+            32, 32, bias=False, quant_config=_DummyOnlineQuantConfig()
+        )
+        model.proj.quant_method = method
+        method.create_weights(model.proj, 32, [32], 32, 32, torch.bfloat16)
+        self.assertNotIn("proj.weight_scale", model.state_dict())
+
+        def quantize(layer):
+            layer.weight_scale = nn.Parameter(torch.tensor([7.0]), requires_grad=False)
+
+        def checkpoint():
+            yield "proj.weight", torch.ones(32, 32, dtype=torch.bfloat16)
+            self.assertEqual(model.proj.weight_scale.item(), 7)
+
+        with patch.object(
+            method, "process_weights_after_loading", side_effect=quantize
+        ) as hook:
+            self._load(model, checkpoint())
+        hook.assert_called_once()
+        self.assertEqual(model.proj.weight_scale.item(), 7)
 
     def test_streaming_quantizes_on_completion_and_preserves_later_meta(self):
         checkpoint = _make_checkpoint()
@@ -423,6 +551,12 @@ class TestStreamOnlineQuantLoad(unittest.TestCase):
             )
         )
         self.assertTrue(is_streamable_online_quant_config(NPUMXFP4Config()))
+        self.assertFalse(
+            is_streamable_online_quant_config(NPUMXFP4Config(), cpu_offload=True)
+        )
+        self.assertTrue(
+            is_streamable_online_quant_config(Fp8Config(), cpu_offload=True)
+        )
         self.assertTrue(
             is_streamable_online_quant_config(
                 MixedPrecisionConfig(
@@ -541,15 +675,20 @@ class TestStreamOnlineQuantLoad(unittest.TestCase):
         # Deliver alias keys before canonical keys so premature quantization
         # after the first path would be overwritten by the second path.
         checkpoint = [
-            ("shared_proj_alias.weight", proj_w.clone()),
-            ("shared_proj_alias.bias", proj_b.clone()),
-            ("norm_alias.weight", norm_w.clone()),
-            ("norm_alias.bias", norm_b.clone()),
+            ("shared_proj_alias.weight", proj_w + 2),
+            ("shared_proj_alias.bias", proj_b + 2),
+            ("norm_alias.weight", norm_w + 2),
+            ("norm_alias.bias", norm_b + 2),
             ("shared_proj.weight", proj_w.clone()),
             ("shared_proj.bias", proj_b.clone()),
             ("norm.weight", norm_w.clone()),
             ("norm.bias", norm_b.clone()),
         ]
+        for order in (checkpoint, checkpoint[::-1]):
+            with self.subTest(first=order[0][0]):
+                self._check_alias_order(_SharedAliasModel, order)
+
+    def _check_alias_order(self, model_cls, checkpoint):
         events: list[tuple[str, dict]] = []
         plan = WeightLoadPlan.for_component(
             checkpoint_load_device=torch.device("cpu"),
@@ -559,7 +698,7 @@ class TestStreamOnlineQuantLoad(unittest.TestCase):
         )
         with patch.object(fsdp_load.current_platform, "is_mps", return_value=False):
             model = fsdp_load.maybe_load_fsdp_model(
-                model_cls=_SharedAliasModel,
+                model_cls=model_cls,
                 init_params={"quant_config": _DummyOnlineQuantConfig(events)},
                 weight_dir_list=[],
                 device=torch.device("cpu"),
@@ -571,7 +710,7 @@ class TestStreamOnlineQuantLoad(unittest.TestCase):
                 weights_iterator=iter(checkpoint),
             )
             reference = fsdp_load.maybe_load_fsdp_model(
-                model_cls=_SharedAliasModel,
+                model_cls=model_cls,
                 init_params={"quant_config": _DummyOnlineQuantConfig()},
                 weight_dir_list=[],
                 device=torch.device("cpu"),

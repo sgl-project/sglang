@@ -50,6 +50,7 @@ from sglang.multimodal_gen.runtime.loader.checkpoints import (
 )
 from sglang.multimodal_gen.runtime.loader.host_spill import HostSpill
 from sglang.multimodal_gen.runtime.loader.quantization import (
+    configure_quantization_device,
     is_quantized_post_load_module,
     process_model_weights_after_loading,
     process_single_module_weights_after_loading,
@@ -373,7 +374,6 @@ def maybe_load_fsdp_model(
         weight_dir_list
         and weights_iterator is None
         and weight_load_plan.checkpoint_load_device.type == "cpu"
-        and stream_online_quant_device is None
         and host_copies_are_redundant()
     ):
         # Compatible tensors stay on the checkpoint mapping; the fused and
@@ -944,7 +944,7 @@ def _build_streaming_module_index(
 
 def _all_slots_loaded(
     slots: list[tuple[torch.nn.Module, str, str]],
-    loaded_slots: set[tuple[int, str, str]],
+    loaded_slots: dict[tuple[int, str, str], int],
 ) -> bool:
     return bool(slots) and all(
         (id(owner), registry_name, name) in loaded_slots
@@ -1003,7 +1003,10 @@ def _load_streaming_online_quantized_state_dict(
         else None
     )
     loaded_keys: set[str] = set()
-    loaded_slots: set[tuple[int, str, str]] = set()
+    # load_state_dict visits shared modules in registration order, even
+    # when the checkpoint supplies their aliases in the opposite order.
+    registration_order = {key: i for i, key in enumerate(slot_targets)}
+    loaded_slots: dict[tuple[int, str, str], int] = {}
     reverse_param_names_mapping: dict[str, tuple[str, Any, Any]] = {}
     skipped_checkpoint_keys: list[str] = []
     non_quantized_dtype_mismatch_counts: Counter[tuple[torch.dtype, torch.dtype]] = (
@@ -1019,11 +1022,22 @@ def _load_streaming_online_quantized_state_dict(
         tuple[torch.dtype, torch.dtype], list[str]
     ] = defaultdict(list)
 
+    def spill_fused(name, shape, dtype):
+        if host_spill is not None and name not in param_to_modules:
+            return host_spill.tensor(name, shape, dtype)
+        return None
+
+    configure_quantization_device()
     for target_param_name, full_tensor, reverse_entry in iter_hf_to_custom_state_dict(
         full_sd_iterator,
         param_names_mapping,
         valid_target_names=set(meta_sd.keys()),
+        fused_tensor_factory=spill_fused if host_spill is not None else None,
+        strict=True,
     ):
+        spill = host_spill if target_param_name not in param_to_modules else None
+        if spill is not None:
+            spill.seal(target_param_name, full_tensor.shape, full_tensor.dtype)
         reverse_param_names_mapping[target_param_name] = reverse_entry
         meta_sharded_param = meta_sd.get(target_param_name)
         if meta_sharded_param is None:
@@ -1037,6 +1051,11 @@ def _load_streaming_online_quantized_state_dict(
             continue
 
         target_dtype = meta_sharded_param.dtype
+        if full_tensor.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+            raise ValueError(
+                f"FP8 checkpoint tensor {target_param_name} requires scale-aware "
+                "loading. Disable streaming online quantization."
+            )
         _record_dtype_mismatch(
             target_param_name,
             full_tensor,
@@ -1056,21 +1075,27 @@ def _load_streaming_online_quantized_state_dict(
             checkpoint_load_device=checkpoint_load_device,
             keep_checkpoint_mapping=keep_checkpoint_mapping,
             allow_device_tensor_assignment=allow_device_tensor_assignment,
-            host_spill=host_spill,
+            host_spill=spill,
             replicated_group=replicated_group,
             cpu_offload=cpu_offload,
             is_fsdp_model=False,
         )
         del full_tensor
 
-        slots = slot_targets.get(target_param_name, [])
-        _assign_target_slots(
-            slots,
-            param_dict.get(target_param_name),
-            sharded_tensor,
-        )
-        for owner, registry_name, name in slots:
-            loaded_slots.add((id(owner), registry_name, name))
+        if sharded_tensor.shape != meta_sharded_param.shape:
+            raise ValueError(
+                f"Shape mismatch for {target_param_name}: expected "
+                f"{tuple(meta_sharded_param.shape)}, got {tuple(sharded_tensor.shape)}"
+            )
+
+        priority = registration_order[target_param_name]
+        slots = []
+        for owner, registry, name in slot_targets[target_param_name]:
+            key = (id(owner), registry, name)
+            if priority > loaded_slots.get(key, -1):
+                slots.append((owner, registry, name))
+                loaded_slots[key] = priority
+        _assign_target_slots(slots, param_dict.get(target_param_name), sharded_tensor)
         del sharded_tensor
         loaded_keys.add(target_param_name)
 
@@ -1117,7 +1142,9 @@ def _load_streaming_online_quantized_state_dict(
             sharded_tensor,
         )
         for owner, registry_name, name in slots:
-            loaded_slots.add((id(owner), registry_name, name))
+            loaded_slots[(id(owner), registry_name, name)] = registration_order[
+                new_param_name
+            ]
 
     return _IncompatibleKeys([], [])
 
