@@ -12,6 +12,7 @@ from torch import nn
 from sglang.srt.configs.load_config import LoadConfig
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.model_executor.model_runner_components import weight_updater
+from sglang.srt.platforms.npu import NPUSRTPlatform
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -21,6 +22,10 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 class TestNpuConvWeightRefit(CustomTestCase):
     def setUp(self):
         # CPU tensors model the NPU storage/aliasing behavior without CANN.
+        self.platform = NPUSRTPlatform()
+        self.enterContext(
+            patch.object(weight_updater, "current_platform", self.platform)
+        )
         self.model = nn.Module()
         self.model.conv1d = nn.Conv1d(1, 4, 3, bias=False)
         weight = self.model.conv1d.weight
@@ -112,7 +117,7 @@ class TestNpuConvWeightRefit(CustomTestCase):
         self.model.attn._conv_weights_t = captured
         self.model.qkv_conv1d.weight.data = self.replacement
 
-        self.updater._refresh_npu_conv_weights(self.model)
+        self.platform.on_weights_updated(self.model)
 
         self.assertIs(self.model.attn._conv_weights_t, captured)
         torch.testing.assert_close(captured, self.replacement[:, 0, :].T.bfloat16())
