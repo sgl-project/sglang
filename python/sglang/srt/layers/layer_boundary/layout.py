@@ -121,12 +121,14 @@ def batches_are_unpadded() -> bool:
 
 
 def decode_on_attention_rows() -> bool:
-    """Whether decode batches take the unpadded batch's path: an a2a MoE
-    dispatches the attention's whole rows from every attention-TP rank."""
+    """Whether decode batches take the unpadded batch's path: the MoRI a2a MoE
+    dispatches the attention's whole rows from every attention-TP rank. Only
+    MoRI, whose bound on the rows handed to the experts covers this layout
+    (mori_recv_bound); the other a2a dispatchers have not been run on it."""
     return (
         envs.SGLANG_A2A_DECODE_ON_ATTENTION_ROWS.get()
         and get_parallel().attn_tp_size > 1
-        and not get_moe_a2a_backend().is_none()
+        and get_moe_a2a_backend().is_mori()
     )
 
 
