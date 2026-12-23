@@ -43,7 +43,12 @@ from sglang.kernels.ops.elementwise.window_unpartition_add import (
     can_use_window_unpartition_add,
     window_unpartition_add,
 )
-from sglang.srt.configs.deepseek_ocr import DeepseekVLV2Config, is_ocr2_config
+from sglang.srt.configs.deepseek_ocr import (
+    MAX_CROPS,
+    MIN_CROPS,
+    DeepseekVLV2Config,
+    is_ocr2_config,
+)
 from sglang.srt.layers.quantization import QuantizationConfig
 from sglang.srt.managers.mm_utils import (
     general_mm_embed_routine,
@@ -1457,6 +1462,94 @@ def _process_ocr_amx_weights(entry) -> None:
                     _amx_process_weight_after_loading(self_moe, ["w1", "w2"])
 
 
+class _OCR2VisionGraphs:
+    """CUDA graphs of the unchanged OCR-2 vision encoder, one per local-crop count.
+
+    Every graph replays exactly the kernels the eager per-image path launches for
+    the same shapes, so embeddings are bit-identical; replay only removes the
+    host-side launch cost of the ~1.5k small kernels of SAM + the Qwen2 encoder.
+    """
+
+    def __init__(self, model: "DeepseekOCRForCausalLM"):
+        self.model = model
+        self.graphs = {}
+        self.pool = None
+        self.failed = set()
+
+    def _eager(self, image_ori, patches):
+        return self.model._encode_ocr2_image(image_ori, patches)
+
+    def _capture(self, n_crops: int, device, dtype):
+        g_in = torch.zeros(
+            (1, 3, BASE_SIZE_PX, BASE_SIZE_PX), device=device, dtype=dtype
+        )
+        c_in = (
+            torch.zeros(
+                (n_crops, 3, CROP_SIZE_PX, CROP_SIZE_PX), device=device, dtype=dtype
+            )
+            if n_crops
+            else None
+        )
+        side = torch.cuda.Stream(device=device)
+        side.wait_stream(torch.cuda.current_stream(device))
+        with torch.cuda.stream(side), torch.no_grad():
+            for _ in range(2):
+                self._eager(g_in, c_in)
+        torch.cuda.current_stream(device).wait_stream(side)
+        if self.pool is None:
+            self.pool = torch.cuda.graph_pool_handle()
+        graph = torch.cuda.CUDAGraph()
+        with torch.no_grad(), torch.cuda.graph(graph, pool=self.pool, stream=side):
+            out = self._eager(g_in, c_in)
+        return graph, g_in, c_in, out
+
+    def encode(self, image_ori: torch.Tensor, patches: Optional[torch.Tensor]):
+        n_crops = 0 if patches is None else int(patches.shape[0])
+        key = n_crops
+        if (
+            key in self.failed
+            or tuple(image_ori.shape) != (1, 3, BASE_SIZE_PX, BASE_SIZE_PX)
+            or (
+                patches is not None
+                and tuple(patches.shape[1:]) != (3, CROP_SIZE_PX, CROP_SIZE_PX)
+            )
+        ):
+            return self._eager(image_ori, patches)
+        if not self.graphs:
+            # Every crop count the processor can emit (none, or MIN..MAX_CROPS):
+            # capturing them all up front keeps captures out of later prefills.
+            for k in [0] + list(range(MIN_CROPS, MAX_CROPS + 1)):
+                if k not in self.graphs and k not in self.failed:
+                    try:
+                        self.graphs[k] = self._capture(
+                            k, image_ori.device, image_ori.dtype
+                        )
+                    except Exception:
+                        logger.exception(
+                            "OCR-2 vision graph capture failed; running eagerly"
+                        )
+                        self.failed.add(k)
+        entry = self.graphs.get(key)
+        if entry is None:
+            try:
+                entry = self._capture(n_crops, image_ori.device, image_ori.dtype)
+            except Exception:
+                logger.exception("OCR-2 vision graph capture failed; running eagerly")
+                self.failed.add(key)
+                return self._eager(image_ori, patches)
+            self.graphs[key] = entry
+        graph, g_in, c_in, out = entry
+        g_in.copy_(image_ori)
+        if c_in is not None:
+            c_in.copy_(patches)
+        graph.replay()
+        return out.clone()
+
+
+BASE_SIZE_PX = 1024
+CROP_SIZE_PX = 768
+
+
 def _fused_moe_text_config(hf_config):
     """Return the nested fusable MoE config, or None for other branches."""
     text_config = hf_config.text_config
@@ -1562,6 +1655,8 @@ class DeepseekOCRForCausalLM(nn.Module):
             mlp_ratio=self.projector_config.mlp_ratio,
             downsample_ratio=self.projector_config.downsample_ratio,
         )
+
+        self._vision_graphs = _OCR2VisionGraphs(self) if self.is_ocr2 else None
 
     @staticmethod
     def _collect_mm_flag(
@@ -1703,12 +1798,72 @@ class DeepseekOCRForCausalLM(nn.Module):
 
         return images_in_this_batch
 
+    def _encode_ocr2_image(
+        self, image_ori: torch.Tensor, patches: Optional[torch.Tensor]
+    ) -> torch.Tensor:
+        """The OCR-2 branch of `_pixel_values_to_embedding` for one image."""
+        global_features = self._encode_ocr2_features(image_ori)
+        if patches is not None:
+            local_features = self._encode_ocr2_features(patches)
+            return torch.cat(
+                [local_features, global_features, self.view_seperator[None, :]], dim=0
+            )
+        return torch.cat([global_features, self.view_seperator[None, :]], dim=0)
+
+    def _encode_items_ocr2(
+        self, mm_items: List[MultimodalDataItem], device=None
+    ) -> torch.Tensor:
+        """Per-item OCR-2 encode through the vision graphs (same values as the
+        eager loop in `_process_image_input`)."""
+        target_dtype = next(self.sam_model.parameters()).dtype
+        if device is None:
+            device = next(self.sam_model.parameters()).device
+        has_local_crops = self._collect_mm_flag(mm_items, "has_local_crops")
+        outs = []
+        with torch.no_grad():
+            for idx, item in enumerate(mm_items):
+                pixel_values = (
+                    item.feature.to(device, non_blocking=True)
+                    .unsqueeze(0)
+                    .type(target_dtype)
+                )
+                images_crop = (
+                    item.images_crop.to(device, non_blocking=True)
+                    .unsqueeze(0)
+                    .type(target_dtype)
+                )
+                images_spatial_crop = item.images_spatial_crop
+                if images_spatial_crop.dim() == 2:
+                    images_spatial_crop = images_spatial_crop.unsqueeze(0)
+                assert images_crop.dim() == 6
+                for jdx in range(images_spatial_crop.size(0)):
+                    patches = images_crop[jdx][0].to(torch.bfloat16)
+                    image_ori = pixel_values[jdx]
+                    use_local_crops = (
+                        has_local_crops[idx]
+                        if has_local_crops is not None
+                        else torch.sum(patches).item() != 0
+                    )
+                    outs.append(
+                        self._vision_graphs.encode(
+                            image_ori, patches if use_local_crops else None
+                        )
+                    )
+        return torch.cat(outs, dim=0).type(target_dtype)
+
     def _process_image_input(self, mm_items: List[MultimodalDataItem]) -> torch.Tensor:
         target_dtype = (
             next(self.sam_model.parameters()).dtype
             if self.is_ocr2
             else self.vision_model.dtype
         )
+        if (
+            self.is_ocr2
+            and not _is_cpu
+            and target_dtype == torch.bfloat16
+            and next(self.sam_model.parameters()).is_cuda
+        ):
+            return self._encode_items_ocr2(mm_items)
         has_local_crops = self._collect_mm_flag(mm_items, "has_local_crops")
 
         # Different images may have a different number of local crop patches
