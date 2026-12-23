@@ -232,6 +232,19 @@ class TestDeprecatedEnvRegistry(unittest.TestCase):
                         str(caught[0].message),
                     )
 
+    def test_warning_only_envs_are_not_settings(self):
+        for name, deprecation in _DEPRECATED_ENVS.items():
+            if deprecation.replacement is not None:
+                continue
+            with self.subTest(name=name), patch.dict(os.environ, {name: "invalid"}):
+                self.assertNotIn(name, vars(type(envs)))
+                self.assertNotIn(name, environ_module.exportable_env_vars())
+                before = dict(os.environ)
+                caught = self._apply(name, deprecation)
+                self.assertEqual(os.environ, before)
+                self.assertEqual(len(caught), 1)
+                self.assertIn(name, str(caught[0].message))
+
     def test_renamed_env_forwards_value(self):
         old_name, new_name = "SGLANG_TEST_OLD_ENV", "SGLANG_TEST_NEW_ENV"
         os.environ[old_name] = "abc"
