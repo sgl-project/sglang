@@ -381,6 +381,14 @@ class CommonKVManager(BaseKVManager):
     # observes auxiliary output, so the aux row has one writer (_is_aux_writer).
     # This rank's registered attention TP (size, rank), or None if it never is.
     aux_writer_tp: Optional[Tuple[int, int]] = (1, 0)
+    attn_tp_rank: int = 0
+    attn_cp_size: int = 1
+    attn_cp_rank: int = 0
+    # Captured from RuntimeContext at initialization / registration so
+    # concurrent draft_tp_context scopes on the main thread cannot flip
+    # CP-TP sharing on background transfer workers.
+    _cp_tp_group_sharing: Optional[bool] = None
+    _dsa_cache_layer_split: Optional[bool] = None
 
     # Used by decode when the prefill reported Failed without a reason frame.
     DEFAULT_PREFILL_FAILURE_REASON = (
@@ -479,7 +487,9 @@ class CommonKVManager(BaseKVManager):
         # CP-TP group sharing: CP rank r holds every KV head, the CP-replicated
         # state and linear-attention head shard r. It transfers as TP rank r of
         # a CP-1 prefill (see register_to_bootstrap), not as a CP replica.
-        cp_tp_group_sharing = parallel.enable_cp_tp_group_sharing
+        cp_tp_group_sharing = bool(parallel.enable_cp_tp_group_sharing)
+        self._cp_tp_group_sharing = cp_tp_group_sharing
+        self._dsa_cache_layer_split = bool(parallel.enable_dsa_cache_layer_split)
         self.enable_all_cp_ranks_for_transfer = not cp_tp_group_sharing and (
             envs.SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER.get()
             or cp_sharded_prefill
@@ -637,22 +647,35 @@ class CommonKVManager(BaseKVManager):
         exception because each CP rank owns different state layers. Page-sharded
         DSA indexer state likewise needs every owner to send its own pages.
         """
-        return (
-            self.attn_cp_size > 1
-            and self.attn_cp_rank != 0
-            and not get_parallel().enable_dsa_cache_layer_split
-            and not get_parallel().enable_cp_tp_group_sharing
-            and getattr(self, "kv_shard_size", 1) <= 1
-        )
+        if self.attn_cp_size <= 1 or self.attn_cp_rank == 0 or self.kv_shard_size > 1:
+            return False
+        cp_tp_group_sharing = self._cp_tp_group_sharing
+        if type(cp_tp_group_sharing) is not bool:
+            cp_tp_group_sharing = bool(get_parallel().enable_cp_tp_group_sharing)
+        if cp_tp_group_sharing:
+            return False
+        layer_split = self._dsa_cache_layer_split
+        if type(layer_split) is not bool:
+            layer_split = bool(get_parallel().enable_dsa_cache_layer_split)
+        return not layer_split
 
     def _registered_attn_tp_cp(self) -> Tuple[Tuple[int, int], Tuple[int, int]]:
         """The attention TP and CP ``(size, rank)`` this prefill rank registers
-        with the bootstrap server, which decode maps its own ranks onto."""
+        with the bootstrap server, which decode maps its own ranks onto.
+
+        Uses the CP-TP sharing flag captured at initialization/registration so
+        concurrent ``draft_tp_context`` scopes cannot flip worker threads' view.
+        """
         attn_tp = (self.attn_tp_size, self.attn_tp_rank)
         attn_cp = (self.attn_cp_size, self.attn_cp_rank)
-        parallel = get_parallel()
-        if parallel.enable_cp_tp_group_sharing:
-            if parallel.enable_dsa_cache_layer_split:
+        cp_tp_group_sharing = self._cp_tp_group_sharing
+        if type(cp_tp_group_sharing) is not bool:
+            cp_tp_group_sharing = bool(get_parallel().enable_cp_tp_group_sharing)
+        if cp_tp_group_sharing:
+            layer_split = self._dsa_cache_layer_split
+            if type(layer_split) is not bool:
+                layer_split = bool(get_parallel().enable_dsa_cache_layer_split)
+            if layer_split:
                 # Cache layer split: keep the TP disguise but report the real CP
                 # dims, so decode pulls from every CP rank, not one paired rank.
                 attn_tp = (self.attn_cp_size, self.attn_cp_rank)
@@ -660,12 +683,27 @@ class CommonKVManager(BaseKVManager):
                 attn_tp, attn_cp = attn_cp, (1, 0)
         return attn_tp, attn_cp
 
+    def _replicated_state_src_tp(self) -> Tuple[int, int]:
+        if self.attn_cp_size > 1:
+            cp_tp_group_sharing = self._cp_tp_group_sharing
+            if type(cp_tp_group_sharing) is not bool:
+                cp_tp_group_sharing = bool(get_parallel().enable_cp_tp_group_sharing)
+            if cp_tp_group_sharing:
+                return self.attn_cp_size, self.attn_cp_rank
+        src_tp_size = self.attn_tp_size
+        engine_rank = getattr(self.kv_args, "engine_rank", None)
+        if engine_rank is not None:
+            return src_tp_size, engine_rank % src_tp_size
+        return src_tp_size, self.attn_tp_rank
+
     def _resolve_aux_writer_tp(self) -> Optional[Tuple[int, int]]:
-        parallel = get_parallel()
-        if (
-            parallel.enable_cp_tp_group_sharing
-            and parallel.enable_dsa_cache_layer_split
-        ):
+        cp_tp_group_sharing = self._cp_tp_group_sharing
+        if type(cp_tp_group_sharing) is not bool:
+            cp_tp_group_sharing = bool(get_parallel().enable_cp_tp_group_sharing)
+        layer_split = self._dsa_cache_layer_split
+        if type(layer_split) is not bool:
+            layer_split = bool(get_parallel().enable_dsa_cache_layer_split)
+        if cp_tp_group_sharing and layer_split:
             # Layer split + CP-TP sharing: every CP rank is the sole aux writer
             # for its paired decode TP rank, so real CP dims must not disqualify it.
             return self._registered_attn_tp_cp()[0]
@@ -2076,6 +2114,9 @@ class CommonKVManager(BaseKVManager):
                 f"PD retract rebootstrap /generate request errored for rid={rid}.",
             )
 
+    def _allows_tp_up_head_sliced_draft_ring(self, info: PrefillServerInfo) -> bool:
+        return False
+
     def _check_prefill_state_entries(self, info: PrefillServerInfo) -> None:
         """Refuse a prefill whose state entries cannot pair with this server's:
         its own stage when the stage counts match, else every prefill stage."""
@@ -2275,6 +2316,39 @@ class CommonKVManager(BaseKVManager):
                     f"state types {[st.value for st in block_scale_states]}."
                 )
 
+        # A mismatched prefill fails only the requests routed to it: in a
+        # router pool, raising here would take down this whole decode.
+        if (
+            info.attn_tp_size != self.attn_tp_size
+            and StateType.DRAFT_RING
+            in (getattr(self.kv_args, "state_types", None) or ())
+            and self.kv_args.draft_kv_ring_paged
+        ):
+            if (
+                info.attn_tp_size <= 0
+                or self.attn_tp_size <= 0
+                or max(info.attn_tp_size, self.attn_tp_size)
+                % min(info.attn_tp_size, self.attn_tp_size)
+                != 0
+            ):
+                logger.error(
+                    f"A paged draft KV ring requires divisible attention TP sizes: "
+                    f"prefill server {bootstrap_addr} has attn_tp_size="
+                    f"{info.attn_tp_size}, decode has attn_tp_size="
+                    f"{self.attn_tp_size}."
+                )
+                return False
+            if (
+                not self.kv_args.draft_kv_ring_whole_heads
+                and not self._allows_tp_up_head_sliced_draft_ring(info)
+            ):
+                logger.error(
+                    f"A DFLASH MHA draft KV ring needs the same attention TP size: "
+                    f"prefill server {bootstrap_addr} has attn_tp_size="
+                    f"{info.attn_tp_size}, decode has attn_tp_size={self.attn_tp_size}."
+                )
+                return False
+
         if self.dcp_size > 1:
             if not (self.is_mla_backend or self.is_hybrid_mla_backend):
                 raise RuntimeError(
@@ -2442,6 +2516,10 @@ class CommonKVManager(BaseKVManager):
 
         bootstrap_na = NetworkAddress(host, self.bootstrap_port)
         url = f"{bootstrap_na.to_url()}/route"
+        if type(self._cp_tp_group_sharing) is not bool:
+            parallel = get_parallel()
+            self._cp_tp_group_sharing = bool(parallel.enable_cp_tp_group_sharing)
+            self._dsa_cache_layer_split = bool(parallel.enable_dsa_cache_layer_split)
         attn_tp, attn_cp = self._registered_attn_tp_cp()
         payload = {
             "attn_tp_size": attn_tp[0],
@@ -2463,8 +2541,8 @@ class CommonKVManager(BaseKVManager):
             "dsv41_spec_layout": self.dsv41_spec_layout,
             "spec_kv_layout": self.spec_kv_layout or None,
             "load_balance_method": get_parallel().load_balance_method,
-            "enable_dsa_cache_layer_split": get_parallel().enable_dsa_cache_layer_split,
-            "enable_cp_tp_group_sharing": get_parallel().enable_cp_tp_group_sharing,
+            "enable_dsa_cache_layer_split": self._dsa_cache_layer_split,
+            "enable_cp_tp_group_sharing": self._cp_tp_group_sharing,
             "enable_kv_cache_sharding": get_parallel().enable_kv_cache_sharding,
             "stores_to_linker": get_memory().enable_unified_cache_external_linker,
             # Self-register the HTTP API port so the decode can derive the PD

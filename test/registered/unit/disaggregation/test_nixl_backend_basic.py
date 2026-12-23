@@ -41,7 +41,7 @@ from sglang.srt.disaggregation.nixl.transport import (
 from sglang.srt.disaggregation.nixl.wire import legacy as nixl_legacy
 from sglang.srt.disaggregation.nixl.wire.legacy import GUARD
 from sglang.srt.disaggregation.transport.base import Result, Status
-from sglang.srt.runtime_context import get_context
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.nixl_utils import attach_nixl_transport
 from sglang.test.test_utils import CustomTestCase
@@ -171,16 +171,25 @@ class TestNixlEmptyStateTransfer(CustomTestCase):
 
 
 class TestNixlDraftRingTransfer(CustomTestCase):
-    def _manager(self, paged=True):
+    def _manager(
+        self,
+        paged=True,
+        *,
+        whole_heads=False,
+        attn_tp_size=4,
+        attn_tp_rank=0,
+        attn_cp_size=1,
+        attn_cp_rank=0,
+    ):
         mgr = object.__new__(NixlKVManager)
         mgr.agent = StagingFakeAgent()
         mgr.is_mla_backend = False
         mgr.enable_unified_memory = False
         mgr.pp_size = 1
-        mgr.attn_tp_size = 4
-        mgr.attn_tp_rank = 0
-        mgr.attn_cp_size = 1
-        mgr.attn_cp_rank = 0
+        mgr.attn_tp_size = attn_tp_size
+        mgr.attn_tp_rank = attn_tp_rank
+        mgr.attn_cp_size = attn_cp_size
+        mgr.attn_cp_rank = attn_cp_rank
         mgr.prep_handles = {}
         mgr._prepared_state_plans = {}
         mgr._state_layout_rejections = {}
@@ -189,6 +198,7 @@ class TestNixlDraftRingTransfer(CustomTestCase):
             prefill_start_layer=0,
             kv_data_ptrs=[],
             draft_kv_ring_paged=paged,
+            draft_kv_ring_whole_heads=whole_heads,
             state_types=[StateType.DRAFT_RING, StateType.REQUEST_ROW],
             state_sub_pools=[None, None],
             state_data_ptrs=[[0x10000, 0x20000], [0x30000]],
@@ -205,7 +215,116 @@ class TestNixlDraftRingTransfer(CustomTestCase):
         )
         return mgr
 
-    def _send(self, mgr, src_rows, dst_rows, decode_tp_size=4, dst_lens=None):
+    def _initialized_manager(
+        self,
+        *,
+        paged=True,
+        whole_heads=True,
+        attn_tp_size=4,
+        attn_tp_rank=0,
+        attn_cp_size=1,
+        attn_cp_rank=0,
+        cp_sharing=False,
+    ):
+        kv_args = SimpleNamespace(
+            kv_cache_dtype_str="bfloat16",
+            kv_layout=None,
+            watermark_policy=None,
+            kv_item_lens=[],
+            system_dp_rank=0,
+            pp_rank=0,
+            page_size=4,
+            aux_data_ptrs=[],
+            aux_item_lens=[],
+            gpu_id=0,
+            prefill_start_layer=0,
+            kv_data_ptrs=[],
+            draft_kv_ring_paged=paged,
+            draft_kv_ring_whole_heads=whole_heads,
+            state_types=[StateType.DRAFT_RING, StateType.REQUEST_ROW],
+            state_sub_pools=[None, None],
+            state_data_ptrs=[[0x10000, 0x20000], [0x30000]],
+            state_item_lens=[[16, 16], [4]],
+            state_layer_ids=[[], []],
+        )
+
+        class _TestNixlManager(NixlKVManager):
+            def __init__(self, args, disaggregation_mode, server_args):
+                CommonKVManager.__init__(self, args, disaggregation_mode, server_args)
+
+        tp_size = attn_tp_size * attn_cp_size
+        tp_rank = attn_cp_rank * attn_tp_size + attn_tp_rank
+        with (
+            get_context().override_server_args(
+                host="127.0.0.1",
+                disaggregation_bootstrap_port=8998,
+                disaggregation_transfer_backend="nixl",
+                disaggregation_decode_allocation_policy="early",
+                speculative_algorithm=None,
+                enable_kv_cache_sharding=False,
+            ),
+            get_parallel().override(
+                tp_size=tp_size,
+                tp_rank=tp_rank,
+                attn_tp_size=attn_tp_size,
+                attn_tp_rank=attn_tp_rank,
+                attn_cp_size=attn_cp_size,
+                attn_cp_rank=attn_cp_rank,
+                attn_dcp_size=1,
+                attn_dcp_rank=0,
+                attn_dp_size=1,
+                attn_dp_rank=0,
+                moe_ep_size=1,
+                moe_ep_rank=0,
+                moe_dp_size=1,
+                moe_tp_size=tp_size,
+                moe_tp_rank=tp_rank,
+                dp_size=1,
+                pp_size=1,
+                pp_group=None,
+                dist_init_addr=None,
+                enable_kv_cache_sharding=False,
+                enable_cp_tp_group_sharing=cp_sharing,
+                enable_dsa_cache_layer_split=False,
+            ),
+            patch(
+                "sglang.srt.disaggregation.common.conn.get_local_ip_auto",
+                return_value="127.0.0.1",
+            ),
+            patch(
+                "sglang.srt.disaggregation.common.conn.get_zmq_socket_on_host",
+                return_value=(1000, MagicMock()),
+            ),
+            patch.object(CommonKVManager, "register_to_bootstrap"),
+        ):
+            mgr = _TestNixlManager(
+                kv_args, DisaggregationMode.PREFILL, SimpleNamespace()
+            )
+        self.addCleanup(mgr._zmq_ctx.destroy, linger=0)
+        mgr.agent = StagingFakeAgent()
+        mgr.enable_unified_memory = False
+        mgr.prep_handles = {}
+        mgr._prepared_state_plans = {}
+        mgr._state_layout_rejections = {}
+        attach_nixl_transport(
+            mgr,
+            mgr.agent,
+            state=mgr.kv_args.state_data_ptrs,
+            peers=("decode",),
+            peer_state=[[0x40000, 0x50000], [0x60000]],
+            peer_gpu_id=1,
+        )
+        return mgr
+
+    def _send(
+        self,
+        mgr,
+        src_rows,
+        dst_rows,
+        decode_tp_size=4,
+        dst_lens=None,
+        dst_dims=None,
+    ):
         return list(
             mgr.maybe_send_extra(
                 peer_name="decode",
@@ -214,6 +333,7 @@ class TestNixlDraftRingTransfer(CustomTestCase):
                 dst_state_indices=[dst_rows, [2]],
                 decode_tp_size=decode_tp_size,
                 dst_state_item_lens=dst_lens or [[16, 16], [4]],
+                dst_state_dim_per_tensor=dst_dims,
             )
         )
 
@@ -258,6 +378,111 @@ class TestNixlDraftRingTransfer(CustomTestCase):
                 ):
                     self._send(mgr, **send_args)
                 self.assertEqual(mgr.agent.get_xfer_descs_calls, [])
+
+    def test_replicated_whole_head_paged_ring_allows_heterogeneous_tp_and_elects_writer(
+        self,
+    ):
+        replicated_dims = [[0, 0], []]
+        # Aggregation (prefill TP=4 -> decode TP=2) and CP-TP group sharing
+        # (attn_tp=1, attn_cp=4 -> decode TP=2): ranks 0 and 2 write BOTH ring
+        # and floor (4 descriptor sets), ranks 1 and 3 skip, even if a
+        # concurrent draft_tp_context clears enable_cp_tp_group_sharing.
+        for cp_sharing in (False, True):
+            for rank, expects_writes in (
+                (0, True),
+                (1, False),
+                (2, True),
+                (3, False),
+            ):
+                with self.subTest(cp_sharing=cp_sharing, rank=rank):
+                    mgr = self._initialized_manager(
+                        paged=True,
+                        whole_heads=True,
+                        attn_tp_size=1 if cp_sharing else 4,
+                        attn_tp_rank=0 if cp_sharing else rank,
+                        attn_cp_size=4 if cp_sharing else 1,
+                        attn_cp_rank=rank if cp_sharing else 0,
+                        cp_sharing=cp_sharing,
+                    )
+                    with get_context().override_server_args(
+                        enable_cp_tp_group_sharing=False,
+                    ):
+                        self.assertFalse(
+                            mgr._should_skip_cp_replicated_state_transfer()
+                        )
+                        self._send(
+                            mgr,
+                            [5, 6],
+                            [9, 10],
+                            decode_tp_size=2,
+                            dst_dims=replicated_dims,
+                        )
+                    self.assertEqual(
+                        len(mgr.agent.get_xfer_descs_calls),
+                        4 if expects_writes else 0,
+                    )
+
+        # Scatter (prefill TP=1 -> decode TP=2) when BOTH advertise whole-head.
+        mgr = self._manager(
+            paged=True, whole_heads=True, attn_tp_size=1, attn_tp_rank=0
+        )
+        self._send(mgr, [5, 6], [9, 10], decode_tp_size=2, dst_dims=replicated_dims)
+        self.assertEqual(len(mgr.agent.get_xfer_descs_calls), 4)
+
+        # TP1 whole-head GQA feeding TP2 head-sharded GQA (narrower stride):
+        # NIXL has no TP-up gather, so reject with "same attention TP size".
+        mgr = self._manager(
+            paged=True, whole_heads=True, attn_tp_size=1, attn_tp_rank=0
+        )
+        with self.assertRaisesRegex(RuntimeError, "same attention TP size"):
+            self._send(
+                mgr,
+                [5, 6],
+                [9, 10],
+                decode_tp_size=2,
+                dst_lens=[[8, 8], [4]],
+                dst_dims=[[1, 1], []],
+            )
+        self.assertEqual(mgr.agent.get_xfer_descs_calls, [])
+
+        # TP1 whole-head prefill + legacy TP2 decode (empty dims): reject.
+        mgr = self._manager(
+            paged=True, whole_heads=True, attn_tp_size=1, attn_tp_rank=0
+        )
+        with self.assertRaisesRegex(RuntimeError, "same attention TP size"):
+            self._send(mgr, [5, 6], [9, 10], decode_tp_size=2, dst_dims=[[], []])
+        self.assertEqual(mgr.agent.get_xfer_descs_calls, [])
+
+        # Bidirectional equal-TP whole-head <-> head-sharded contradictions
+        # reject even when attention TP sizes and strides match.
+        for src_whole, dst_dims in ((True, [[1, 1], []]), (False, [[0, 0], []])):
+            with self.subTest(equal_tp_mismatch=src_whole):
+                mgr = self._manager(
+                    paged=True,
+                    whole_heads=src_whole,
+                    attn_tp_size=4,
+                    attn_tp_rank=0,
+                )
+                with self.assertRaisesRegex(RuntimeError, "replication mismatch"):
+                    self._send(
+                        mgr, [5, 6], [9, 10], decode_tp_size=4, dst_dims=dst_dims
+                    )
+                self.assertEqual(mgr.agent.get_xfer_descs_calls, [])
+
+        # Non-elected rank still rejects layout mismatches before skipping.
+        mgr = self._manager(
+            paged=True, whole_heads=True, attn_tp_size=4, attn_tp_rank=1
+        )
+        with self.assertRaisesRegex(RuntimeError, "buffer layout mismatch"):
+            self._send(
+                mgr,
+                [5, 6],
+                [9, 10],
+                decode_tp_size=1,
+                dst_lens=[[8, 8], [4]],
+                dst_dims=replicated_dims,
+            )
+        self.assertEqual(mgr.agent.get_xfer_descs_calls, [])
 
 
 def _transfer_info(room, agent, *, port=5555, kv_index=2, required=1):

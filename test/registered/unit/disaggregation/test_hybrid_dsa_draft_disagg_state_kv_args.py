@@ -131,6 +131,40 @@ class TestHybridDsaDraftDisaggStateKvArgs(CustomTestCase):
             self.assertEqual(kv_args.state_data_ptrs[-4:], ptrs)
             self.assertNotIn(StateType.CORRECTOR_RING, kv_args.state_types[:-4])
 
+        mqa_ring = SimpleNamespace(
+            paged=True,
+            whole_heads=True,
+            pool=SimpleNamespace(head_num=1),
+            ring_buf_infos=lambda: (["ring"], [64], [8]),
+            floor_buf_infos=lambda: (["ring_floor"], [16], [4]),
+        )
+        kv_args = KVArgs()
+        setup_state_kv_args(
+            kv_args, storage, total_kv_layers=NUM_LAYERS, draft_kv_ring=mqa_ring
+        )
+        self.assertTrue(kv_args.draft_kv_ring_paged)
+        self.assertEqual(kv_args.draft_kv_ring_head_num, 1)
+        self.assertTrue(kv_args.draft_kv_ring_whole_heads)
+        # Whole-head paged DRAFT_RING advertises slice dim 0 per buffer on the wire.
+        self.assertEqual(kv_args.state_dim_per_tensor[-2:], [[0], []])
+
+        sharded_ring = SimpleNamespace(
+            paged=True,
+            whole_heads=False,
+            pool=SimpleNamespace(head_num=2),
+            ring_buf_infos=lambda: (["ring"], [64], [8]),
+            floor_buf_infos=lambda: (["ring_floor"], [16], [4]),
+        )
+        kv_args = KVArgs()
+        setup_state_kv_args(
+            kv_args, storage, total_kv_layers=NUM_LAYERS, draft_kv_ring=sharded_ring
+        )
+        self.assertTrue(kv_args.draft_kv_ring_paged)
+        self.assertEqual(kv_args.draft_kv_ring_head_num, 2)
+        self.assertFalse(kv_args.draft_kv_ring_whole_heads)
+        # Head-sharded paged DRAFT_RING advertises its positive local head count.
+        self.assertEqual(kv_args.state_dim_per_tensor[-2:], [[2], []])
+
 
 if __name__ == "__main__":
     unittest.main()

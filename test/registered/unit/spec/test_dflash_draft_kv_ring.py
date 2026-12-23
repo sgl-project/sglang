@@ -11,15 +11,20 @@ from sglang.srt.arg_groups.speculative_hook import (
     _resolve_dflash_draft_kv_ring,
     _resolve_dspark_draft_kv_ring,
 )
-from sglang.srt.disaggregation.utils import draft_kv_ring_row_pairs
+from sglang.srt.disaggregation.base.conn import KVArgs
+from sglang.srt.disaggregation.utils import (
+    draft_kv_ring_row_pairs,
+    setup_state_kv_args,
+)
 from sglang.srt.environ import envs
 from sglang.srt.hf_transformers.mistral_utils import _remap_mistral_dspark_args
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.platforms import current_platform
-from sglang.srt.runtime_context import override_platform
+from sglang.srt.runtime_context import get_context, get_parallel, override_platform
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.dflash_draft_ring import (
     DFlashDraftKVRing,
+    build_draft_kv_ring,
     draft_kv_ring_holds_whole_heads,
     draft_kv_ring_paged_rows_per_req,
     draft_kv_ring_pool_rows,
@@ -516,6 +521,69 @@ class TestPagedDraftKVRing(CustomTestCase):
                     pool=_NO_MEM_POOL,
                     page_size=PAGE,
                 )
+
+    def test_build_draft_kv_ring_propagates_whole_heads_to_kv_args(self):
+        storage = SimpleNamespace(
+            owner="kv",
+            view=lambda _k: SimpleNamespace(dtype=torch.bfloat16),
+            wire_entries=lambda: (),
+        )
+        cases = (
+            (SWA_MHA_DRAFT, 1, 1, True, True, [[0, 0], []]),
+            (SWA_MHA_DRAFT, 8, 8, True, True, [[0, 0], []]),
+            (SWA_MHA_DRAFT, 1, 8, True, False, [[1, 1], []]),
+            (SWA_MLA_DRAFT, 1, 1, False, False, [[], []]),
+        )
+        with (
+            get_context().override_server_args(
+                page_size=PAGE, speculative_num_draft_tokens=BLOCK
+            ),
+            get_parallel().override(attn_dcp_size=1, attn_dcp_rank=0, tp_rank=0),
+            patch.object(DFlashDraftKVRing, "warm_block_locs"),
+        ):
+            for (
+                cfg_dict,
+                local_heads,
+                total_heads,
+                expected_paged,
+                expected_whole,
+                expected_dims,
+            ) in cases:
+                with self.subTest(
+                    paged=expected_paged,
+                    local_heads=local_heads,
+                    total_heads=total_heads,
+                ):
+                    pool = SimpleNamespace(
+                        page_size=PAGE,
+                        size=PAGE * 16,
+                        head_num=local_heads,
+                        maybe_get_custom_mem_pool=lambda: None,
+                        get_contiguous_buf_infos=lambda: (
+                            [0x1000, 0x2000],
+                            [PAGE * 128, PAGE * 128],
+                            [PAGE * 8, PAGE * 8],
+                        ),
+                    )
+                    model_cfg = SimpleNamespace(
+                        get_total_num_kv_heads=lambda n=total_heads: n
+                    )
+                    ring = build_draft_kv_ring(
+                        pool=pool,
+                        draft_hf_config=PretrainedConfig(**cfg_dict),
+                        req_to_token_rows=2,
+                        block_size=BLOCK,
+                        device=torch.device("cpu"),
+                        whole_heads=draft_kv_ring_holds_whole_heads(pool, model_cfg),
+                    )
+                    self.assertEqual(ring.paged, expected_paged)
+                    kv_args = KVArgs()
+                    setup_state_kv_args(
+                        kv_args, storage, total_kv_layers=1, draft_kv_ring=ring
+                    )
+                    self.assertEqual(kv_args.draft_kv_ring_paged, expected_paged)
+                    self.assertEqual(kv_args.draft_kv_ring_whole_heads, expected_whole)
+                    self.assertEqual(kv_args.state_dim_per_tensor, expected_dims)
 
 
 class TestDraftKVRingPDTransfer(CustomTestCase):
