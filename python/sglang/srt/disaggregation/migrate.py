@@ -363,7 +363,10 @@ def _stream(
     ):
         if response.status_code != 200:
             raise RuntimeError(f"HTTP {response.status_code}: {response.text[:300]}")
-        yield response.iter_lines()
+        # In pieces of 64 KiB: iter_lines joins and splits again all it holds of a line with every piece, and at its
+        # default of 512 bytes a line with a long output so far costs its length squared (406 KiB: 44 ms, here 0.6).
+        # The pieces of a chunked reply are given as they come, whatever the size asked for.
+        yield response.iter_lines(chunk_size=65536)
 
 
 def _abort_remote(target: str, rid: str, headers: Dict[str, str]) -> None:
@@ -870,11 +873,19 @@ def pump(scheduler: Scheduler) -> None:
         return
     from sglang.srt.managers.req_types import FINISH_ABORT
 
+    # What a relay posted since the last call goes out as one output: a target that streams faster than this loop
+    # delivers (many relays, each chunk a send on the output socket) would otherwise keep the loop here.
+    merged = {}
     while True:
         try:
             relay, ids, finish, meta = relays.events.get_nowait()
         except queue.Empty:
-            return
+            break
+        got = merged.setdefault(relay, [[], None, None])
+        if got[1] is None:  # nothing a relay posts after its end was ever delivered
+            got[0].extend(ids)
+            got[1], got[2] = finish, meta
+    for relay, (ids, finish, meta) in merged.items():
         if not relay.taken or relay.req not in relays.held:
             # the request ended meanwhile (aborted, or a failure after its finish), or it was only offered and
             # stays on this engine
@@ -932,6 +943,13 @@ def check_request(obj: GenerateReqInput, vocab_size: int) -> None:
         type(t) is not int or not 0 <= t < vocab_size for t in ids
     ):
         raise ValueError("pd_migrate_resume_ids must be a non-empty list of token ids")
+
+
+def handed_over(obj) -> bool:
+    """Whether the front end's request is one another decode engine handed over (``check_request`` let it in). Its
+    stream is read by that engine's relay, which takes what is new in a chunk, so it is streamed only that: with the
+    whole output so far in every chunk, a long output costs both engines its length squared."""
+    return isinstance(getattr(obj, "pd_migrate_resume_ids", None), list)
 
 
 def resume_in(scheduler: Scheduler, req: Req) -> bool:
