@@ -138,17 +138,15 @@ class W8A8Int8LinearMethod(LinearMethodBase):
             if _is_cpu_amx_available:
                 _amx_process_weight_after_loading(layer, ["weight"])
             elif _is_cpu_arm64:
-                layer.weight = Parameter(layer.weight.data, requires_grad=False)
+                layer.onednn_int8_handler = torch.classes.sgl_kernel.OneDnnInt8Weight(
+                    layer.weight, layer.weight_scale
+                )
+                return
             else:
                 assert False, "W8A8Int8LinearMethod on CPU only works on AMX or Arm64"
         else:
             layer.weight = Parameter(layer.weight.t(), requires_grad=False)
         layer.weight_scale = Parameter(layer.weight_scale.data, requires_grad=False)
-        if _is_cpu and _is_cpu_arm64:
-            layer.onednn_int8_handler = torch.classes.sgl_kernel.OneDnnInt8Weight(
-                layer.weight, layer.weight_scale
-            )
-            layer.weight = None
 
     def create_weights(
         self,
@@ -205,9 +203,7 @@ class W8A8Int8LinearMethod(LinearMethodBase):
                     )
                 output_2d = (output_2d.float() + bias).to(torch.bfloat16)
 
-            return output_2d.reshape(
-                *original_shape[:-1], output_2d.shape[-1]
-            )
+            return output_2d.reshape(*original_shape[:-1], output_2d.shape[-1])
         if use_intel_amx_backend(layer):
             return torch.ops.sgl_kernel.int8_scaled_mm_with_quant(
                 x,

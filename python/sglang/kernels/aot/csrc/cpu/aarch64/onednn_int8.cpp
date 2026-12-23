@@ -4,13 +4,13 @@
 
 #include <ATen/ATen.h>
 #include <ATen/Parallel.h>
-#include <dnnl.hpp>
 #include <torch/custom_class.h>
 #include <torch/library.h>
 
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <dnnl.hpp>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -19,12 +19,10 @@ namespace {
 
 class OneDnnInt8Weight : public torch::CustomClassHolder {
  public:
-  OneDnnInt8Weight(at::Tensor weight, at::Tensor weight_scale)
-      : engine_(dnnl::engine::kind::cpu, 0) {
+  OneDnnInt8Weight(at::Tensor weight, at::Tensor weight_scale) : engine_(dnnl::engine::kind::cpu, 0) {
     TORCH_CHECK(weight.device().is_cpu() && weight.scalar_type() == at::kChar);
     TORCH_CHECK(weight.dim() == 2 && weight.is_contiguous());
-    TORCH_CHECK(weight_scale.device().is_cpu() &&
-                weight_scale.scalar_type() == at::kFloat);
+    TORCH_CHECK(weight_scale.device().is_cpu() && weight_scale.scalar_type() == at::kFloat);
 
     n_ = weight.size(0);
     k_ = weight.size(1);
@@ -34,8 +32,7 @@ class OneDnnInt8Weight : public torch::CustomClassHolder {
 
     // Ask oneDNN which weight layout it wants, then rearrange the weight once.
     auto probe = make_desc(128, true);
-    dnnl::memory::desc original_desc(
-        {k_, n_}, dnnl::memory::data_type::s8, {1, k_});
+    dnnl::memory::desc original_desc({k_, n_}, dnnl::memory::data_type::s8, {1, k_});
     dnnl::memory original(original_desc, engine_, weight.data_ptr<int8_t>());
     packed_ = std::make_unique<dnnl::memory>(probe.weights_desc(), engine_);
 
@@ -48,9 +45,8 @@ class OneDnnInt8Weight : public torch::CustomClassHolder {
     TORCH_CHECK(input.device().is_cpu() && input.scalar_type() == at::kChar);
     TORCH_CHECK(input.dim() == 2 && input.is_contiguous());
     TORCH_CHECK(input.size(1) == k_);
-    TORCH_CHECK(input_scale.device().is_cpu() &&
-                input_scale.scalar_type() == at::kFloat &&
-                input_scale.is_contiguous());
+    TORCH_CHECK(
+        input_scale.device().is_cpu() && input_scale.scalar_type() == at::kFloat && input_scale.is_contiguous());
 
     const int64_t m = input.size(0);
     TORCH_CHECK(input_scale.numel() == m);
@@ -59,14 +55,11 @@ class OneDnnInt8Weight : public torch::CustomClassHolder {
     auto output = at::empty({m, n_}, input.options().dtype(at::kBFloat16));
 
     dnnl::memory source(
-        {{m, k_}, dnnl::memory::data_type::s8, dnnl::memory::format_tag::ab},
-        engine_, input.data_ptr<int8_t>());
+        {{m, k_}, dnnl::memory::data_type::s8, dnnl::memory::format_tag::ab}, engine_, input.data_ptr<int8_t>());
     dnnl::memory destination(
-        {{m, n_}, dnnl::memory::data_type::f32, dnnl::memory::format_tag::ab},
-        engine_, temporary.data_ptr<float>());
+        {{m, n_}, dnnl::memory::data_type::f32, dnnl::memory::format_tag::ab}, engine_, temporary.data_ptr<float>());
     dnnl::memory scales(
-        {{n_}, dnnl::memory::data_type::f32, dnnl::memory::format_tag::a},
-        engine_, weight_scale_.data_ptr<float>());
+        {{n_}, dnnl::memory::data_type::f32, dnnl::memory::format_tag::a}, engine_, weight_scale_.data_ptr<float>());
 
     dnnl::stream stream(engine_);
     auto matmul = get_matmul(m);
@@ -75,10 +68,10 @@ class OneDnnInt8Weight : public torch::CustomClassHolder {
     matmul.primitive.execute(
         stream,
         {{DNNL_ARG_SRC, source},
-        {DNNL_ARG_WEIGHTS, *packed_},
-        {DNNL_ARG_DST, destination},
-        {DNNL_ARG_ATTR_SCALES | DNNL_ARG_WEIGHTS, scales},
-        {DNNL_ARG_SCRATCHPAD, scratchpad}});
+         {DNNL_ARG_WEIGHTS, *packed_},
+         {DNNL_ARG_DST, destination},
+         {DNNL_ARG_ATTR_SCALES | DNNL_ARG_WEIGHTS, scales},
+         {DNNL_ARG_SCRATCHPAD, scratchpad}});
     stream.wait();
 
     // oneDNN applied the weight scale. Apply each input's scale and return BF16.
@@ -107,40 +100,35 @@ class OneDnnInt8Weight : public torch::CustomClassHolder {
   };
 
   dnnl::matmul::primitive_desc make_desc(int64_t m, bool choose_layout) const {
-    dnnl::memory::desc source(
-        {m, k_}, dnnl::memory::data_type::s8, dnnl::memory::format_tag::ab);
-    dnnl::memory::desc weight = choose_layout
-        ? dnnl::memory::desc(
-              {k_, n_}, dnnl::memory::data_type::s8,
-              dnnl::memory::format_tag::any)
-        : packed_->get_desc();
-    dnnl::memory::desc destination(
-        {m, n_}, dnnl::memory::data_type::f32, dnnl::memory::format_tag::ab);
+    dnnl::memory::desc source({m, k_}, dnnl::memory::data_type::s8, dnnl::memory::format_tag::ab);
+    dnnl::memory::desc weight =
+        choose_layout ? dnnl::memory::desc({k_, n_}, dnnl::memory::data_type::s8, dnnl::memory::format_tag::any)
+                      : packed_->get_desc();
+    dnnl::memory::desc destination({m, n_}, dnnl::memory::data_type::f32, dnnl::memory::format_tag::ab);
 
     dnnl::primitive_attr attributes;
     attributes.set_scales_mask(DNNL_ARG_WEIGHTS, 1 << 1);
     attributes.set_scratchpad_mode(dnnl::scratchpad_mode::user);
-    return dnnl::matmul::primitive_desc(
-        engine_, source, weight, destination, attributes);
+    return dnnl::matmul::primitive_desc(engine_, source, weight, destination, attributes);
   }
 
-CachedMatmul get_matmul(int64_t m) {
-  std::lock_guard<std::mutex> lock(cache_mutex_);
-  auto found = matmul_cache_.find(m);
-  if (found != matmul_cache_.end()) return found->second;
+  CachedMatmul get_matmul(int64_t m) {
+    std::lock_guard<std::mutex> lock(cache_mutex_);
+    auto found = matmul_cache_.find(m);
+    if (found != matmul_cache_.end()) return found->second;
 
-  auto desc = make_desc(m, false);
-  CachedMatmul entry{dnnl::matmul(desc), desc.scratchpad_desc()};
+    auto desc = make_desc(m, false);
+    CachedMatmul entry{dnnl::matmul(desc), desc.scratchpad_desc()};
 
-  if (matmul_cache_.size() >= kMaxCachedMs) {
-    matmul_cache_.erase(cache_order_.front());
-    cache_order_.pop_front();
+    if (matmul_cache_.size() >= kMaxCachedMs) {
+      matmul_cache_.erase(cache_order_.front());
+      cache_order_.pop_front();
+    }
+
+    matmul_cache_.emplace(m, entry);
+    cache_order_.push_back(m);
+    return entry;
   }
-
-  matmul_cache_.emplace(m, entry);
-  cache_order_.push_back(m);
-  return entry;
-}
 
   dnnl::engine engine_;
   int64_t n_ = 0;
