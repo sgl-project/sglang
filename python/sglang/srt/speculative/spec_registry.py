@@ -82,6 +82,9 @@ class CustomSpecAlgo:
     def is_dflash(self) -> bool:
         return False
 
+    def is_dspine2(self) -> bool:
+        return False
+
     def is_uno(self) -> bool:
         return False
 

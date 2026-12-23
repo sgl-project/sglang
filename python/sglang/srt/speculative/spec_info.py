@@ -60,6 +60,7 @@ class SpeculativeAlgorithm(Enum):
     STANDALONE = auto()
     NGRAM = auto()
     NONE = auto()
+    DSPINE2 = auto()
 
     @classmethod
     def from_string(
@@ -132,7 +133,10 @@ class SpeculativeAlgorithm(Enum):
         return self == SpeculativeAlgorithm.FROZEN_KV_MTP
 
     def is_dflash(self) -> bool:
-        return self == SpeculativeAlgorithm.DFLASH
+        return self in (SpeculativeAlgorithm.DFLASH, SpeculativeAlgorithm.DSPINE2)
+
+    def is_dspine2(self) -> bool:
+        return self == SpeculativeAlgorithm.DSPINE2
 
     def is_uno(self) -> bool:
         return self == SpeculativeAlgorithm.UNO
@@ -195,11 +199,11 @@ class SpeculativeAlgorithm(Enum):
         """Whether this algorithm's verify step may carry a RaggedVerifyLayout
         (per-request verify lengths); gates the token-bucket-keyed verify
         graphs in the decode cuda graph runner."""
-        return self.is_dflash_family()
+        return self.is_dflash_family() and not self.is_dspine2()
 
     def supports_watermark_block_verify(self) -> bool:
         """Whether this algorithm supports both Gumbel and SynthID block verification."""
-        return self.is_dflash()
+        return self.is_dflash() and not self.is_dspine2()
 
     def supports_sampling_barrier(self) -> bool:
         # Whether verify() calls the sampling barrier. Needs a GPU draft phase to
@@ -216,7 +220,7 @@ class SpeculativeAlgorithm(Enum):
         """Whether the draft phase writes KV chains. NGRAM does not (its tree
         lives only in the verify mask), so per-decode KV sizing needs no
         per-topk page rounding; see get_decode_ahead."""
-        return not self.is_ngram()
+        return not (self.is_ngram() or self.is_dspine2())
 
     def carries_draft_hidden_states(self) -> bool:
         """Whether the disagg prefill->decode transfer carries draft hidden
@@ -227,7 +231,7 @@ class SpeculativeAlgorithm(Enum):
         """Whether the worker builds a draft model runner. NGRAM, UNO and DFLY
         propose without a draft model of their own."""
         return not (
-            self.is_none() or self.is_ngram() or self.is_uno() or self.is_dfly()
+            self.is_none() or self.is_ngram() or self.is_uno() or self.is_dfly() or self.is_dspine2()
         )
 
     def draft_builds_with_own_moe_backends(self) -> tuple[bool, bool]:
@@ -299,6 +303,7 @@ class SpeculativeAlgorithm(Enum):
         """
         from sglang.srt.arg_groups.speculative_hook import (
             _handle_dflash,
+            _handle_dspine2,
             _handle_dfly,
             _handle_dspark,
             _handle_eagle_family,
@@ -313,7 +318,9 @@ class SpeculativeAlgorithm(Enum):
 
         read_ragged_verify_mode()
 
-        if self.is_dflash():
+        if self.is_dspine2():
+            _handle_dspine2(server_args)
+        elif self.is_dflash():
             _handle_dflash(server_args)
         elif self.is_dfly():
             _handle_dfly(server_args)
@@ -382,6 +389,11 @@ class SpeculativeAlgorithm(Enum):
         platform_worker_cls = self.get_platform_worker_cls()
         if platform_worker_cls is not None:
             return platform_worker_cls
+
+        if self.is_dspine2():
+            from sglang.srt.speculative.dspine2_worker import Qwen4DSpine2Worker
+
+            return Qwen4DSpine2Worker
 
         if self.is_dflash():
             # V2 worker drives both overlap and non-overlap (scheduler runs it
