@@ -19,7 +19,7 @@ import logging
 import random
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Iterable, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Iterable, List, Optional
 
 import torch
 import torch.distributed
@@ -45,69 +45,6 @@ def _scale_published_ep_size() -> bool:
         src.startswith("elastic_ep.") and "ep_size" in fields
         for src, fields in get_context().overrides_log()
     )
-
-
-def remap_eplb_maps_to_ep_ranks(
-    *,
-    physical_to_logical_map: torch.Tensor,
-    logical_to_all_physical_map: torch.Tensor,
-    logical_to_physical_rank: Sequence[int],
-    ep_group_ranks: Sequence[int],
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Permute GPU expert blocks from logical topology order into ``_MOE_EP`` rank order.
-
-    ``deepseek_tor_hierarchical`` lays out physical expert slots in contiguous
-    logical topology order (``ToR -> NVLink -> Node -> GPU``). Because PyTorch
-    ``c10d.new_group()`` sorts ``_MOE_EP`` member ranks ascending (so
-    ``ep_size == world_size`` always keeps ``moe_ep_rank == physical_rank``),
-    this helper maps each logical topology GPU ``g_log`` to the actual
-    ``moe_ep_rank`` of ``logical_to_physical_rank[g_log]`` and updates both
-    ``physical_to_logical_map`` and ``logical_to_all_physical_map`` consistently.
-    """
-    ep_size = len(ep_group_ranks)
-    if len(logical_to_physical_rank) != ep_size or ep_size == 0:
-        return physical_to_logical_map, logical_to_all_physical_map
-
-    num_layers, num_physical_experts = physical_to_logical_map.shape
-    if num_physical_experts % ep_size != 0:
-        return physical_to_logical_map, logical_to_all_physical_map
-    phy_per_gpu = num_physical_experts // ep_size
-
-    phys_to_ep_rank = {int(phys_r): ep_r for ep_r, phys_r in enumerate(ep_group_ranks)}
-    if any(int(phys_r) not in phys_to_ep_rank for phys_r in logical_to_physical_rank):
-        return physical_to_logical_map, logical_to_all_physical_map
-
-    log_gpu_to_ep_gpu = [
-        phys_to_ep_rank[int(phys_r)] for phys_r in logical_to_physical_rank
-    ]
-    if log_gpu_to_ep_gpu == list(range(ep_size)):
-        return physical_to_logical_map, logical_to_all_physical_map
-
-    ep_gpu_to_log_gpu = [0] * ep_size
-    for g_log, ep_r in enumerate(log_gpu_to_ep_gpu):
-        ep_gpu_to_log_gpu[ep_r] = g_log
-
-    p2l_device = physical_to_logical_map.device
-    ep_to_log_idx = torch.tensor(
-        ep_gpu_to_log_gpu, dtype=torch.int64, device=p2l_device
-    )
-    remapped_phy2log = (
-        physical_to_logical_map.view(num_layers, ep_size, phy_per_gpu)
-        .index_select(1, ep_to_log_idx)
-        .reshape(num_layers, num_physical_experts)
-    )
-
-    l2p_device = logical_to_all_physical_map.device
-    log_to_ep_t = torch.tensor(log_gpu_to_ep_gpu, dtype=torch.int64, device=l2p_device)
-    offsets = torch.arange(phy_per_gpu, dtype=torch.int64, device=l2p_device)
-    old_to_new_slot = (log_to_ep_t.unsqueeze(1) * phy_per_gpu + offsets).reshape(-1)
-    valid_mask = logical_to_all_physical_map >= 0
-    remapped_log2phy = torch.where(
-        valid_mask,
-        old_to_new_slot[logical_to_all_physical_map.clamp(min=0)],
-        logical_to_all_physical_map,
-    )
-    return remapped_phy2log, remapped_log2phy
 
 
 def get_eplb_group() -> torch.distributed.ProcessGroup | None:
@@ -283,27 +220,7 @@ class ExpertLocationMetadata:
         num_groups = model_config_for_expert_location.num_groups
         num_nodes = 1 if use_flat_topology else get_parallel().nnodes
 
-        from sglang.srt.distributed.topo_align import get_tor_topology
         from sglang.srt.eplb import eplb_algorithms
-
-        tor_topo = None if use_flat_topology else get_tor_topology()
-        valid_tor = (
-            tor_topo is not None
-            and tor_topo.world_size == common["ep_size"]
-            and tor_topo.num_nodes == num_nodes
-        )
-        num_tors = tor_topo.num_tors if valid_tor else 1
-        hierarchy_fanouts = (
-            tor_topo.hierarchy_fanouts
-            if valid_tor and tor_topo.hierarchy_fanouts
-            else None
-        )
-        nodes_per_tor = tor_topo.nodes_per_tor if valid_tor else None
-        algorithm = eplb_algorithms.compute_algorithm(
-            raw_algorithm=get_exec().moe.eplb_algorithm,
-            num_groups=num_groups,
-            num_nodes=num_nodes,
-        )
 
         physical_to_logical_map, logical_to_all_physical_map, expert_count = (
             eplb_algorithms.rebalance_experts(
@@ -312,38 +229,13 @@ class ExpertLocationMetadata:
                 num_local_physical_experts=num_physical_experts // common["ep_size"],
                 num_groups=num_groups,
                 num_nodes=num_nodes,
-                algorithm=algorithm,
-                num_tors=num_tors,
-                hierarchy_fanouts=hierarchy_fanouts,
-                nodes_per_tor=nodes_per_tor,
+                algorithm=eplb_algorithms.compute_algorithm(
+                    raw_algorithm=get_exec().moe.eplb_algorithm,
+                    num_groups=num_groups,
+                    num_nodes=num_nodes,
+                ),
             )
         )
-
-        # `deepseek_tor_hierarchical` packs experts in logical topology order
-        # (`ToR -> NVLink -> Node -> GPU`), whereas `_MOE_EP` ranks follow
-        # PyTorch c10d's sorted physical rank order (e.g., `0..ep_size-1` when
-        # `ep_size == world_size`). Permute GPU blocks from logical topology
-        # order onto the actual `_MOE_EP` rank of each physical GPU so each
-        # interleaved ToR / NVLink domain receives its planned replicas.
-        if (
-            valid_tor
-            and tor_topo.needs_remap
-            and algorithm == eplb_algorithms.EplbAlgorithm.deepseek_tor_hierarchical
-        ):
-            ep_group = getattr(get_parallel(), "moe_ep_group", None)
-            ep_ranks = (
-                ep_group.ranks
-                if ep_group is not None and len(ep_group.ranks) == common["ep_size"]
-                else list(range(common["ep_size"]))
-            )
-            physical_to_logical_map, logical_to_all_physical_map = (
-                remap_eplb_maps_to_ep_ranks(
-                    physical_to_logical_map=physical_to_logical_map,
-                    logical_to_all_physical_map=logical_to_all_physical_map,
-                    logical_to_physical_rank=tor_topo.logical_to_physical_rank,
-                    ep_group_ranks=ep_ranks,
-                )
-            )
 
         return ExpertLocationMetadata._init_raw(
             ep_size=common["ep_size"],

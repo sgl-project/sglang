@@ -101,6 +101,8 @@ class TorTopology(msgspec.Struct, frozen=True):
     logical_rank_nvlink_domain_ids: tuple[int, ...] = ()
     logical_rank_numa_ids: tuple[int, ...] = ()
     logical_rank_rail_ids: tuple[int, ...] = ()
+    # TODO(@yz-wqf): Wire hierarchy_fanouts / nodes_per_tor into K-level
+    # tree-hierarchical (D'Hondt) EPLB in a follow-up PR.
     hierarchy_fanouts: tuple[int, ...] = ()
 
     @property

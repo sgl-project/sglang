@@ -11,9 +11,8 @@
 #   - When all nodes of an EP/TP group land under one ToR/SU, TopoAlign verifies
 #     num_tors=1 (zero spine hops for inter-node dispatch/combine).
 #   - When a wide EP/TP group spans multiple ToRs/SUs, TopoAlign automatically
-#     groups same-ToR nodes contiguously in TP/EP/CP/PP rank space, aligns
-#     cross-node strided groups on identical RDMA rail IDs, and feeds the
-#     discovered hierarchy tree to K-level EPLB (`deepseek_tor_hierarchical`).
+#     groups same-ToR nodes contiguously in TP/EP/CP/PP rank space and aligns
+#     cross-node strided groups on identical RDMA rail IDs.
 ---
 apiVersion: v1
 kind: Service
@@ -80,8 +79,6 @@ spec:
           #   - --enable-topo-align
           #   - --tor-id
           #   - $(NODE_TOR_ID)
-          #   - --eplb-algorithm
-          #   - deepseek_tor_hierarchical
           resources:
             limits:
               nvidia.com/gpu: "8"
