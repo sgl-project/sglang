@@ -130,18 +130,20 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     window_sub_pool_of,
 )
 from sglang.srt.mem_cache.common import (
-    RetractionBackup,
     decode_retraction_strategy,
     finish_restore_kv_cache,
     kv_to_page_indices,
     match_kv_cache,
-    page_align_floor,
     restore_kv_cache,
     retraction_needs_rebootstrap,
     start_restore_kv_cache,
     suffix_page_indices,
 )
-from sglang.srt.mem_cache.decode_allocation import allocate_decode_receive
+from sglang.srt.mem_cache.decode_allocation import (
+    allocate_decode_receive,
+    allocate_host_receive,
+    host_receive_reserve,
+)
 from sglang.srt.mem_cache.decode_prealloc import (
     DecodeLoad,
     DecodePreallocator,
@@ -152,9 +154,8 @@ from sglang.srt.mem_cache.decode_prealloc import (
     pre_alloc_fill_len,
 )
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
-from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
+from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
-from sglang.srt.mem_cache.kv_cache_builder import decode_retraction_max_tokens
 from sglang.srt.mem_cache.memory_pool import (
     HybridReqToTokenPool,
     KVCache,
@@ -185,7 +186,7 @@ from sglang.srt.sampling.watermarking.runtime import (
     pd_watermark_policy,
     seed_pd_watermark,
 )
-from sglang.srt.utils import ceil_align, is_npu, rank_consensus_checker
+from sglang.srt.utils import is_npu, rank_consensus_checker
 from sglang.srt.utils.network import NetworkAddress
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
@@ -879,14 +880,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             ):
                 raise ValueError("Host receive supports full KV and paged window pools")
             self.host_pool = group.get_pool(PoolName.KV)
-            self.host_reserved_tokens = decode_retraction_max_tokens(
-                self.req_to_token_pool, pool
+            self.host_reserved_tokens = host_receive_reserve(
+                self.req_to_token_pool, pool, self.host_pool, pool.page_size
             )
-            if self.host_pool.logical_size < self.host_reserved_tokens + pool.page_size:
-                raise ValueError(
-                    "Host pool must hold a retraction and a receive page; "
-                    "increase --hicache-size or --hicache-ratio"
-                )
 
             def pool_names(source):
                 return {source} | {
@@ -955,17 +951,14 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             ):
                 host_pool = group.get_pool(name)
                 window = window_lengths[window_names[i]]
-                reserved = min(
-                    decode_retraction_max_tokens(
-                        self.req_to_token_pool, storage.view(sub_pool)
-                    ),
-                    ceil_align(window + pool.page_size - 1, pool.page_size),
+                reserved = host_receive_reserve(
+                    self.req_to_token_pool,
+                    storage.view(sub_pool),
+                    host_pool,
+                    pool.page_size,
+                    window=window,
+                    name=name,
                 )
-                if host_pool.logical_size < reserved + pool.page_size:
-                    raise ValueError(
-                        f"Window host pool {name!r} must hold a retraction and a "
-                        "receive page; increase --hicache-size or --hicache-ratio"
-                    )
                 device_state, entry_host_state = group.get_contiguous_buf_infos(
                     pool_names(name)
                 )
@@ -2254,82 +2247,36 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             decode_req.req.time_stats.set_decode_transfer_queue_entry_time()
 
     def _pre_alloc_host(self, decode_req: DecodeRequest) -> bool:
-        seq_len = len(decode_req.req.origin_input_ids)
-        page_size = self.host_pool.page_size
-        num_tokens = ceil_align(seq_len, page_size)
-        required_tokens = num_tokens + self.host_reserved_tokens
-        if (
-            self.host_pool.available_size() < required_tokens
-            and not self.tree_cache.disable
-        ):
-            self.tree_cache.evict_host(required_tokens)
-        if self.host_pool.available_size() < required_tokens:
+        req = decode_req.req
+        backup = allocate_host_receive(
+            tree_cache=self.tree_cache,
+            full_pool=self.host_pool,
+            full_reserve=self.host_reserved_tokens,
+            window_entries=self.host_window_entries,
+            seq_len=len(req.origin_input_ids),
+        )
+        if backup is None:
             return False
-        window_entries = self.host_window_entries
-        # Each window receives the tail its own length keeps, as its prefill
-        # sends it: the transfer pairs pages by position.
-        window_num_tokens = {
-            name: num_tokens - page_align_floor(max(0, seq_len - window), page_size)
-            for name, _, _, window in window_entries
-        }
-        if window_entries:
-            for name, host_pool, reserved, _ in window_entries:
-                required = window_num_tokens[name] + reserved
-                if host_pool.available_size() < required:
-                    entry = self.tree_cache.host_pool_group.get_entry(name)
-                    if entry.host_evict_fn is not None:
-                        entry.host_evict_fn(required)
-                if host_pool.available_size() < required:
-                    return False
-        if not self._host_receive_keeps_reserve(num_tokens, window_num_tokens):
-            return False
-        host_indices = self.host_pool.alloc(num_tokens)
-        if host_indices is None:
-            return False
-        indices_by_pool = {PoolName.KV: host_indices}
-        transfers = []
+        # A later allocation can relocate earlier pages. Resolve peer slots
+        # only after all the windows are backed.
         state_indices = None
-        for name, host_pool, _, _ in window_entries:
-            window_host_indices = host_pool.alloc(window_num_tokens[name])
-            if window_host_indices is None:
-                self.host_pool.free(host_indices)
-                for transfer in transfers:
-                    self.tree_cache.host_pool_group.free(
-                        transfer.host_indices, pool=transfer.name
-                    )
-                return False
-            indices_by_pool[name] = window_host_indices
-            transfers.append(PoolTransfer(name=name, host_indices=window_host_indices))
-        if window_entries:
-            # Resolve the slots prefill writes only once no further host
-            # allocation can relocate them.
+        if self.host_window_entries:
             state_indices = [
                 kv_to_page_indices(
-                    host_pool.peer_write_indices(transfer.host_indices), page_size
+                    host_pool.peer_write_indices(transfer.host_indices),
+                    self.host_pool.page_size,
                 )
-                for (_, host_pool, _, _), transfer in zip(window_entries, transfers)
-            ]
-        assert decode_req.req.kv.retraction_backup is None
-        decode_req.req.kv.retraction_backup = RetractionBackup(
-            host_indices=host_indices,
-            pool_transfers=transfers
-            + [
-                PoolTransfer(
-                    name=spec.pool_name,
-                    host_indices=indices_by_pool[spec.indices_from_pool],
-                    indices_from_pool=spec.indices_from_pool,
-                    hit_policy=spec.hit_policy,
+                for (_, host_pool, _, _), transfer in zip(
+                    self.host_window_entries, backup.pool_transfers
                 )
-                for spec in self.tree_cache.sidecar_pool_specs
-                if num_tokens
             ]
-            or None,
-        )
+        assert req.kv.retraction_backup is None
+        req.kv.retraction_backup = backup
         if get_disagg().disaggregation_decode_enable_radix_cache:
             _bind_root_prefix(decode_req.req, self.tree_cache)
         self._send_kv_metadata(
             decode_req,
-            self.host_pool.peer_write_indices(host_indices),
+            self.host_pool.peer_write_indices(backup.host_indices),
             self.token_to_kv_pool_allocator.page_size,
             state_indices,
             decode_prefix_len=0,
@@ -2339,27 +2286,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         if self.scheduler.metrics_reporter.current_scheduler_metrics_enabled:
             self.scheduler.metrics_collector.increment_decode_host_receive_reqs()
         return True
-
-    def _host_receive_keeps_reserve(
-        self, num_tokens: int, window_num_tokens: Dict[str, int]
-    ) -> bool:
-        """Whether a complete retraction backup still fits after this receive.
-
-        The per-pool checks above price each pool against its own available
-        size; pools sharing one allocation would count the same free bytes
-        twice, so price the receive and every reserve there together, by the
-        allocation's packed free bytes (`can_fit_many_then`).
-        """
-        domain = self.host_pool.shared_allocation_domain
-        if domain is None:
-            return True
-        receive = [(self.host_pool.pool_label, num_tokens)]
-        reserve = [(self.host_pool.pool_label, self.host_reserved_tokens)]
-        for name, host_pool, reserved, _ in self.host_window_entries:
-            if host_pool.shared_allocation_domain is domain:
-                receive.append((host_pool.pool_label, window_num_tokens[name]))
-                reserve.append((host_pool.pool_label, reserved))
-        return domain.can_fit_many_then(receive, reserve)
 
     def allocate_host_staged(
         self,
