@@ -3991,6 +3991,7 @@ class CommonKVReceiver(BaseKVReceiver):
         self.kv_mgr.addr_to_rooms_tracker[self.bootstrap_addr].discard(
             self.bootstrap_room
         )
+        self._sent_metadata = None  # the KV indices: the room is not bound again
         if self.kv_mgr.defer_decode_allocation:
             self._owns_bootstrap_room = False
 

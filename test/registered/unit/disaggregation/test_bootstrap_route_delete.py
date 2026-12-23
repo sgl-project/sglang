@@ -256,6 +256,7 @@ class Decode(Engine):
         self.manager.update_status(room, KVPoll.Success)
         self.assertEqual(receiver.poll(), KVPoll.Success)
         receiver.clear()
+        self.assertIsNone(receiver._sent_metadata)  # the KV indices are let go
 
     def heartbeat(self):
         rounds = iter([False])  # one beat, then the checker thread is told to stop
