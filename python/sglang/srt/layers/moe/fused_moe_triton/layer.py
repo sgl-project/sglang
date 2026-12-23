@@ -14,9 +14,7 @@ from torch.nn.parameter import UninitializedParameter
 from sglang.srt.batch_overlap.single_batch_overlap import DownGemmOverlapArgs
 from sglang.srt.batch_overlap.two_batch_overlap import MaybeTboDeepEPDispatcher
 from sglang.srt.configs.moe_model_registry import model_requires_fp32_silu_mul
-from sglang.srt.distributed import (
-    tensor_model_parallel_all_reduce,
-)
+from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
@@ -39,6 +37,9 @@ from sglang.srt.layers.moe.token_dispatcher.ascend_ops import AscendOpsDispatche
 from sglang.srt.layers.moe.token_dispatcher.base import BaseDispatcher
 from sglang.srt.layers.moe.token_dispatcher.deepep_v2 import DeepEPv2Dispatcher
 from sglang.srt.layers.moe.token_dispatcher.flashinfer import FlashinferDispatcher
+from sglang.srt.layers.moe.token_dispatcher.mscclpp import (
+    MSCCLPPDispatcher,
+)
 from sglang.srt.layers.moe.token_dispatcher.standard import (
     GatheredMxfp8Scale,
     StandardDispatcher,
@@ -54,6 +55,8 @@ from sglang.srt.layers.moe.utils import (
     DispatcherOutputDtype,
     RoutingMethodType,
     get_deepep_v2_dispatcher_output_dtype,
+    get_mscclpp_ep_layout,
+    get_mscclpp_mode,
     has_per_rank_fused_shared_slots,
     is_draft_moe_model,
     is_w4a4_mxfp4_megamoe_enabled,
@@ -126,6 +129,7 @@ def _fuses_routed_scaling_factor_in_topk(quant_method, runner_backend) -> bool:
                 # when a quantization wrapper delegates to a layer-owned scheme.
                 runner_backend.is_flashinfer_trtllm()
                 or runner_backend.is_flashinfer_trtllm_routed()
+                or runner_backend.is_flashinfer_batch_invariant()
                 or isinstance(quant_method, Fp8MoEMethod)
                 and runner_backend.is_cutlass()
             )
@@ -315,6 +319,17 @@ def create_moe_dispatcher(
             hidden_size=moe_runner_config.hidden_size,
             moe_runner_config=moe_runner_config,
         )
+    elif a2a_backend.is_mscclpp():
+        return MSCCLPPDispatcher(
+            group=get_parallel().tp_group.cpu_group,
+            router_topk=moe_runner_config.top_k,
+            num_experts=moe_runner_config.num_experts,
+            num_local_experts=moe_runner_config.num_local_experts,
+            hidden_size=moe_runner_config.hidden_size,
+            params_dtype=moe_runner_config.params_dtype,
+            mode=get_mscclpp_mode(),
+            output_layout=get_mscclpp_ep_layout(),
+        )
     else:
         raise NotImplementedError(f"Unsupported a2a backend: {a2a_backend}")
 
@@ -328,20 +343,23 @@ class FusedMoeWeightScaleSupported(Enum):
 
 def _validate_hpc_ops_quant_method(quant_method) -> None:
     """--moe-runner-backend hpc_ops makes the standard dispatcher keep global
-    expert ids for every MoE layer, so the resolved quant method must be the
-    FP8 one the hpc_ops runner supports. Quant methods that never construct a
+    expert ids for every MoE layer, so the resolved quant method must be one
+    the hpc_ops runner supports. Quant methods that never construct a
     MoeRunner (e.g. W4AFp8 calls its kernel directly from apply()) bypass the
     MoeRunner-level guard, so validate here at layer init.
     """
-    if get_moe_runner_backend().is_hpc_ops() and not isinstance(
-        quant_method, Fp8MoEMethod
-    ):
-        raise ValueError(
-            "--moe-runner-backend hpc_ops only supports Fp8MoEMethod "
-            "(FP8 blockwise or per-tensor MoE), but this layer selected "
-            f"{type(quant_method).__name__}. Remove --moe-runner-backend "
-            "hpc_ops for this model."
-        )
+    if not get_moe_runner_backend().is_hpc_ops():
+        return
+    from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod
+
+    if isinstance(quant_method, (Fp8MoEMethod, Mxfp4MoEMethod)):
+        return
+    raise ValueError(
+        "--moe-runner-backend hpc_ops only supports Fp8MoEMethod "
+        "(SM90 FP8 or SM120 W8A8) and Mxfp4MoEMethod (SM120 W4A8), but this "
+        f"layer selected {type(quant_method).__name__}. Remove "
+        "--moe-runner-backend hpc_ops for this model."
+    )
 
 
 def _deepep_v2_experts_are_fp8(quant_method) -> bool:
@@ -1501,6 +1519,10 @@ class FusedMoE(torch.nn.Module):
                 param=param,
                 weight_name=weight_name,
             )
+            method.maybe_restore_flashinfer_bi_w13_for_load(
+                layer=self,
+                param=param,
+            )
         elif isinstance(method, Fp8MoEMethod) and (self.use_flashinfer_trtllm_moe):
             # Drop the GPU mxfp8 shuffle-index cache on every reload for mxfp8 trtllm, trtllm_routed
             from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
@@ -1842,6 +1864,10 @@ class FusedMoE(torch.nn.Module):
                 layer=self,
                 param=param,
                 weight_name=weight_name,
+            )
+            method.maybe_restore_flashinfer_bi_w13_for_load(
+                layer=self,
+                param=param,
             )
 
         if (
