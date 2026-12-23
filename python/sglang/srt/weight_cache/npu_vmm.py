@@ -15,8 +15,9 @@ import torch
 
 from .protocol import send_msg
 from .transport import (
+    VMM_FD_BACKEND,
     VMM_FD_MAX_ALLOC_BYTES,
-    VmmFdTransportBackend,
+    WeightCacheTransportBackend,
     _prefix_offsets,
 )
 from .vmm_layout import (
@@ -382,8 +383,10 @@ def get_npu_bare_tgid() -> int:
     return NpuVmmDriver().get_bare_tgid()
 
 
-class NpuVmmTransportBackend(VmmFdTransportBackend):
+class NpuVmmTransportBackend(WeightCacheTransportBackend):
     """Share NPU weights as AscendCL VMM allocations keyed by uint64 handles."""
+
+    name = VMM_FD_BACKEND
 
     def __init__(
         self,
@@ -404,6 +407,46 @@ class NpuVmmTransportBackend(VmmFdTransportBackend):
         self._alloc_offsets: list[int] = []
         self._storages: dict[tuple[int, int, int], torch.UntypedStorage] = {}
         self.exported_bytes = 0
+
+    @property
+    def num_allocations(self) -> int:
+        return len(self._alloc_sizes)
+
+    def _log_pack_plan(self, plan: VmmPackPlan, free_bytes: int) -> None:
+        """Log the sizes ``plan`` will allocate and the free device memory."""
+        largest = max(plan.slots, key=lambda slot: slot.nbytes)
+        slot_key = (largest.alloc_index, largest.offset, largest.nbytes)
+        name = next(
+            (
+                name
+                for name, entry in plan.entries.items()
+                if (entry["alloc_index"], entry["offset"], entry["storage_nbytes"])
+                == slot_key
+            ),
+            None,
+        )
+        largest_alloc = max(plan.alloc_sizes)
+        logger.info(
+            "[weight_cache] vmm_fd: pack plan: %d slot(s) in %d allocation(s), "
+            "cap %d bytes, largest slot %d bytes%s, largest allocation %d bytes, "
+            "%d bytes in total, %d bytes free",
+            len(plan.slots),
+            len(plan.alloc_sizes),
+            self._max_alloc_bytes,
+            largest.nbytes,
+            f" ({name})" if name is not None else "",
+            largest_alloc,
+            sum(plan.alloc_sizes),
+            free_bytes,
+        )
+        if free_bytes < largest_alloc:
+            logger.warning(
+                "[weight_cache] vmm_fd: %d bytes of device memory are free, less "
+                "than the largest allocation (%d bytes); packing may not have "
+                "enough memory.",
+                free_bytes,
+                largest_alloc,
+            )
 
     @classmethod
     def for_export(cls, device_id: int):
@@ -604,4 +647,7 @@ class NpuVmmTransportBackend(VmmFdTransportBackend):
 
     def close(self) -> None:
         self._shareable_handles.clear()
-        super().close()
+        self._storages.clear()
+        reservation, self._reservation = self._reservation, None
+        if reservation is not None:
+            reservation.close()

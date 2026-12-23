@@ -18,7 +18,7 @@ from sglang.srt.weight_cache.npu_vmm import (
     _AclPhysicalMemProp,
 )
 from sglang.srt.weight_cache.protocol import recv_msg
-from sglang.srt.weight_cache.transport import VmmFdTransportBackend
+from sglang.srt.weight_cache.transport import WeightCacheTransportBackend
 from sglang.srt.weight_cache.vmm_layout import SLOT_ALIGNMENT
 from sglang.test.ci.ci_register import register_npu_ci
 
@@ -138,9 +138,11 @@ class NpuVmmDriverTest(unittest.TestCase):
             backend = transport.create_daemon_transport_backend("vmm_fd", 2)
             client = transport.get_client_transport_backend("vmm_fd")
         self.assertIsInstance(backend, NpuVmmTransportBackend)
-        self.assertIsInstance(backend, VmmFdTransportBackend)
+        self.assertIsInstance(backend, WeightCacheTransportBackend)
         self.assertIsInstance(client, NpuVmmTransportBackend)
         self.assertEqual(backend.name, "vmm_fd")
+        self.assertEqual(backend.exported_bytes, 0)
+        self.assertEqual(backend.num_allocations, 0)
         self.assertEqual(backend._granularity, 2 << 20)
         self.assertEqual(len(lib.exported_handles), 1)
         self.assertEqual(len(lib.freed_handles), 1)
@@ -205,6 +207,8 @@ class NpuVmmDriverTest(unittest.TestCase):
             )
             backend._driver = driver
             entries = backend.prepare_export(state_tensors)
+            self.assertEqual(backend.exported_bytes, gran)
+            self.assertEqual(backend.num_allocations, 1)
             backend.close()
 
         self.assertEqual(entries["nz"]["npu_format"], 29)
