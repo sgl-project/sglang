@@ -2,12 +2,13 @@
 #include <sgl_kernel/utils.h>
 
 #include <sgl_kernel/math.cuh>
-#include <sgl_kernel/quantization/fp8.cuh>
 #include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/type.cuh>
 #include <sgl_kernel/utils.cuh>
 #include <sgl_kernel/vec.cuh>
 #include <sgl_kernel/warp.cuh>
+
+#include <sgl_kernel/quantization/fp8.cuh>
 
 #include <tvm/ffi/container/tensor.h>
 #include <tvm/ffi/optional.h>
@@ -40,14 +41,8 @@ struct RMSNormFP8GroupQuantParams {
 // int32 scale word): 8 consecutive lanes per group, each lane loading/storing 16 BF16/FP16
 // elements (32B load, 16B FP8 store). The row stays in registers from residual-add through
 // RMSNorm and 1x128 group quantization, eliminating the intermediate BF16 HBM round-trip.
-template <
-    typename T,
-    int64_t kDim,
-    bool kFusedAdd,
-    bool kUsePDL,
-    uint32_t kWarpsPerRow,
-    uint32_t kRowsPerCTA>
-__global__ __launch_bounds__(kWarpsPerRow * device::kWarpThreads * kRowsPerCTA) void rmsnorm_fp8_group_quant_kernel(
+template <typename T, int64_t kDim, bool kFusedAdd, bool kUsePDL, uint32_t kWarpsPerRow, uint32_t kRowsPerCTA>
+__global__ __launch_bounds__(kWarpsPerRow* device::kWarpThreads* kRowsPerCTA) void rmsnorm_fp8_group_quant_kernel(
     const RMSNormFP8GroupQuantParams __grid_constant__ params) {
   using namespace device;
   using T2 = packed_t<T>;
@@ -96,7 +91,8 @@ __global__ __launch_bounds__(kWarpsPerRow * device::kWarpThreads * kRowsPerCTA) 
 
   PDLWaitPrimary<kUsePDL>();
 
-  const auto input_ptr = assume_global(pointer::offset<T>(params.input, static_cast<int64_t>(row) * params.input_stride));
+  const auto input_ptr =
+      assume_global(pointer::offset<T>(params.input, static_cast<int64_t>(row) * params.input_stride));
   vec_t x[kIters];
 #pragma unroll
   for (uint32_t i = 0; i < kIters; ++i) {
@@ -242,25 +238,17 @@ __global__ __launch_bounds__(kWarpsPerRow * device::kWarpThreads * kRowsPerCTA) 
     const uint32_t b3 = __shfl_sync(0xffffffffu, my_byte, 24);
     if (valid && lane_id == 0 && packed_g < kPackedGroups) {
       const uint32_t packed = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
-      params.output_s[static_cast<int64_t>(packed_g) * params.scale_group_stride + row] =
-          static_cast<int32_t>(packed);
+      params.output_s[static_cast<int64_t>(packed_g) * params.scale_group_stride + row] = static_cast<int32_t>(packed);
     }
   }
 
   PDLTriggerSecondary<kUsePDL>();
 }
 
-template <
-    typename T,
-    int64_t kDim,
-    bool kFusedAdd,
-    bool kUsePDL,
-    uint32_t kWarpsPerRow,
-    uint32_t kRowsPerCTA>
+template <typename T, int64_t kDim, bool kFusedAdd, bool kUsePDL, uint32_t kWarpsPerRow, uint32_t kRowsPerCTA>
 struct RMSNormFP8GroupQuantKernel {
   static constexpr uint32_t kNumThreads = kWarpsPerRow * device::kWarpThreads * kRowsPerCTA;
-  static constexpr auto kernel =
-      rmsnorm_fp8_group_quant_kernel<T, kDim, kFusedAdd, kUsePDL, kWarpsPerRow, kRowsPerCTA>;
+  static constexpr auto kernel = rmsnorm_fp8_group_quant_kernel<T, kDim, kFusedAdd, kUsePDL, kWarpsPerRow, kRowsPerCTA>;
 
   static void
   run(const tvm::ffi::TensorView input,
@@ -283,11 +271,7 @@ struct RMSNormFP8GroupQuantKernel {
         .with_device(device_sym)
         .ensure_alignment(32)
         .verify(input);
-    TensorMatcher({D})
-        .with_dtype<T>()
-        .with_device(device_sym)
-        .ensure_alignment(32)
-        .verify(weight);
+    TensorMatcher({D}).with_dtype<T>().with_device(device_sym).ensure_alignment(32).verify(weight);
     TensorMatcher({N, D})
         .with_strides({-1, 1})
         .with_dtype<fp8_e4m3_t>()
@@ -328,8 +312,7 @@ struct RMSNormFP8GroupQuantKernel {
         << "scale_group_stride must be >= num_tokens";
     params.num_tokens = num_tokens;
     const auto num_blocks = div_ceil(num_tokens, kRowsPerCTA);
-    LaunchKernel(num_blocks, kNumThreads, device_sym.unwrap())
-        .enable_pdl(kUsePDL)(kernel, params);
+    LaunchKernel(num_blocks, kNumThreads, device_sym.unwrap()).enable_pdl(kUsePDL)(kernel, params);
   }
 };
 

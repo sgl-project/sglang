@@ -5,11 +5,11 @@ import unittest
 import torch
 
 from sglang.kernels.fused_op import get_fused_op_backend, set_fused_op_backend
+from sglang.kernels.ops.layernorm.norm import fused_add_rmsnorm, rmsnorm
 from sglang.kernels.ops.layernorm.rmsnorm_fp8_group_quant import (
     fused_rmsnorm_fp8_group_quant_ue8m0,
     is_supported_rmsnorm_fp8_group_quant_hidden_size,
 )
-from sglang.kernels.ops.layernorm.norm import fused_add_rmsnorm, rmsnorm
 from sglang.kernels.ops.quantization.fp8_kernel import (
     sglang_per_token_group_quant_fp8,
 )
