@@ -324,7 +324,7 @@ impl MambaComponent {
             tree_core.host_lru_list_mut(MAMBA).insert_mru(node_id);
         }
         let tick = tree_core.arena.get_and_bump_access_counter();
-        tree_core.arena.node_mut(node_id).last_access_counter = tick;
+        tree_core.set_node_access_counter_(node_id, tick);
         result.mamba_exist = false;
         self.emit_excess_path_states_eviction_(tree_core.arena.node(node_id).id, cache_actions);
     }
@@ -459,7 +459,7 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
         if !tree_core.arena.has_device_value(node_id, MAMBA) {
             tree_core.set_component_device_value_(node_id, MAMBA, mamba_value.shallow_clone());
             let tick = tree_core.arena.get_and_bump_access_counter();
-            tree_core.arena.node_mut(node_id).last_access_counter = tick;
+            tree_core.set_node_access_counter_(node_id, tick);
             self.cost_mark_used_(tree_core, node_id);
             self.cost_forget_gains_(tree_core, node_id);
             self.emit_excess_path_states_eviction_(tree_core.arena.node(node_id).id, cache_actions);
@@ -467,7 +467,7 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
         }
         tree_core.device_lru_list_mut(MAMBA).reset_node_mru(node_id);
         let tick = tree_core.arena.get_and_bump_access_counter();
-        tree_core.arena.node_mut(node_id).last_access_counter = tick;
+        tree_core.set_node_access_counter_(node_id, tick);
         self.cost_mark_used_(tree_core, node_id);
         result.mamba_exist = true;
     }
