@@ -420,7 +420,6 @@ class PenaltyRows:
         if (
             _has_penalty_kernel
             and logits.is_cuda
-            and isinstance(self, PenaltyRows)
             and self._logit_penalties is None
             and logits.dtype in _PENALTY_KERNEL_DTYPES
         ):
