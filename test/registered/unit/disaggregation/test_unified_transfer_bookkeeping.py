@@ -7,6 +7,7 @@ import unittest
 from collections import defaultdict
 from types import SimpleNamespace
 from unittest import mock
+from unittest.mock import patch
 
 import numpy as np
 
@@ -212,6 +213,17 @@ class _Clock:
 class TestWaiterEndsWithTheProtocol(CustomTestCase):
     """REGRESSION: only the transfer, at its protocol's timeout at the latest,
     ends the wait; until then it feeds the watchdog and warns."""
+
+    def setUp(self):
+        patcher = patch(
+            "sglang.srt.disaggregation.mooncake.conn.get_parallel",
+            return_value=SimpleNamespace(
+                enable_dsa_cache_layer_split=False,
+                enable_cp_tp_group_sharing=False,
+            ),
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def test_a_receive_finishing_after_180_s_within_a_300_s_timeout(self):
         clock = _Clock()

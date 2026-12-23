@@ -154,9 +154,6 @@ from sglang.multimodal_gen.runtime.models.vaes.autoencoder_kl_qwenimage21 import
     AutoencoderKLQwenImage21,
     QwenImage21Resample,
 )
-from sglang.multimodal_gen.runtime.models.vaes.conv_fold import (
-    fold_upsample2x_conv2d_weight,
-)
 from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
     VaeFastPathGate,
     use_vae_decode_quality,
@@ -167,6 +164,9 @@ from sglang.multimodal_gen.runtime.models.vaes.wan_vae_cuda_opt import (
     GatedChannelsLastUpsample,
 )
 from sglang.multimodal_gen.runtime.models.vaes.wanvae import WanRMS_norm
+from sglang.multimodal_gen.runtime.models.vaes.weight_fold import (
+    fold_upsample2x_conv2d_weight,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import DenoisingStage
 from sglang.multimodal_gen.runtime.platforms.interface import DeviceCapability
@@ -1883,11 +1883,11 @@ def test_flux2_vae_fast_path():
     x = torch.randn(2, 32, 33, 29, device="cuda", dtype=torch.bfloat16)
     ref = up(x)
     assert torch.equal(fused_up(x), ref)
-    assert fused_up._fused_weight is None
+    assert fused_up._sgl_folded is None
 
     gate.enabled = True
     fast = fused_up(x)
-    assert fused_up._fused_weight is not None
+    assert fused_up._sgl_folded is not None
     ref_range = ref.float().max() - ref.float().min()
     relative_mse = F.mse_loss(fast.float(), ref.float()) / ref_range.square()
     assert relative_mse < 3.2e-5
@@ -1935,6 +1935,40 @@ def test_autoencoder_kl_fastpath_install():
     with use_vae_fast_path(opt, True):
         torch.testing.assert_close(opt.decode(z).float(), ref.float(), atol=0.1, rtol=0)
     assert torch.equal(opt.decode(z), ref)
+
+
+@pytest.mark.parametrize("inference", [False, True])
+@pytest.mark.parametrize("kind", ["upsample", "attention"])
+def test_vae_folds_follow_checkpoint_and_offload(inference, kind):
+    with torch.inference_mode(inference), torch.no_grad():
+        vae = AutoencoderKL(_small_config()).to("cuda", torch.bfloat16).eval()
+        vae_opt.maybe_optimize_autoencoder_kl(vae)
+        x = torch.randn(1, 4, 8, 8, device="cuda", dtype=torch.bfloat16)
+        if kind == "upsample":
+            module = next(
+                m for m in vae.modules() if isinstance(m, vae_opt.FusedUpsample2xConv2d)
+            )
+            expected = torch.zeros(1, 4, 16, 16, device=x.device, dtype=x.dtype)
+        else:
+            module = vae.decoder.mid_block.attentions[0]
+            expected = x  # only the residual survives a zero projection
+        keys = set(module.state_dict())
+        with use_vae_fast_path(vae, True):
+            assert not torch.equal(module(x), expected)
+            assert set(module.state_dict()) == keys
+            module.load_state_dict(
+                {k: torch.zeros_like(v) for k, v in module.state_dict().items()}
+            )
+            assert torch.equal(module(x), expected)
+            cached = module._sgl_folded
+            module(x)
+            assert cached is not None and module._sgl_folded is cached
+            del cached
+            module.cpu()
+            assert module._sgl_folded.device.type == "cpu"
+            assert all(not b.is_cuda for b in module.buffers())
+            module.cuda()
+            assert torch.equal(module(x), expected)
 
 
 @torch.no_grad()
@@ -2416,6 +2450,18 @@ def test_qwen21_vae_fold_rejects_convs_it_cannot_express():
     ):
         with pytest.raises(ValueError):
             fold_upsample2x_conv2d_weight(bad)
+
+
+@torch.inference_mode()
+def test_qwen21_vae_fold_with_versionless_weights():
+    gate = VaeFastPathGate()
+    gate.enabled = True
+    chain = nn.Sequential(nn.Upsample(scale_factor=2), nn.Conv2d(4, 4, 3, padding=1))
+    up = qwen21_vae_opt.FusedUpsample2xConv(chain, gate).cuda()
+    x = torch.randn(1, 4, 8, 8, device="cuda")
+    assert torch.count_nonzero(up(x)) > 0
+    up.load_state_dict({k: torch.zeros_like(v) for k, v in up.state_dict().items()})
+    assert torch.count_nonzero(up(x)) == 0
 
 
 def test_qwen21_vae_optimizer_passes_other_vaes_through():
@@ -2947,6 +2993,34 @@ class _WanTextKVModel(nn.Module):
 
 @requires_inline_ptx
 @torch.no_grad()
+def test_wan_text_kv_respects_dynamic_lora_scale():
+    from sglang.multimodal_gen.runtime.layers.lora.linear import wrap_with_lora_layer
+
+    with _wan_block_env():
+        model = _WanTextKVModel()
+        attn = model.blocks[0].attn2
+        context = torch.randn(1, 64, 1024, device="cuda", dtype=torch.bfloat16)
+        attn.to_k = wrap_with_lora_layer(attn.to_k, lora_rank=4, lora_alpha=4)
+        attn.to_k.set_lora_weights(
+            torch.randn(4, 1024, device="cuda", dtype=context.dtype) * 0.02,
+            torch.randn(1024, 4, device="cuda", dtype=context.dtype) * 0.02,
+            merge_weights=False,
+        )
+        req = Req(sampling_params=SamplingParams(prompt="test"))
+        with set_forward_context(0, None, req):
+            active = model._text_kvs(context, context)
+            assert active is not None and model._text_kvs(context, context) is active
+            assert model._text_kvs(context.clone(), context) is not active
+            req.runtime_lora_scale = 0.0
+            disabled = model._text_kvs(context, context)
+            assert not torch.equal(active[0][0], disabled[0][0])
+            torch.testing.assert_close(
+                disabled[0], attn.project_context_kv(context), atol=0, rtol=0
+            )
+
+
+@requires_inline_ptx
+@torch.no_grad()
 def test_wan_text_kv_lives_for_one_loop_of_one_request():
     """The text K/V projected once per loop live in the request for that loop only:
     the next expert, the end of the loop and the end of the request free them."""
@@ -2975,11 +3049,13 @@ def test_wan_text_kv_lives_for_one_loop_of_one_request():
 
         # another request projects its own; K/V left on another device are projected again
         assert text_kvs(expert, positive, new_req()) is not kvs
-        req.extra[DENOISING_LOOP_STATE][_TEXT_KV_STATE][(id(expert), id(positive))] = (
+        key = (id(expert), id(positive), req.runtime_lora_scale)
+        req.extra[DENOISING_LOOP_STATE][_TEXT_KV_STATE][key] = (
             positive,
             [(k.cpu(), v.cpu()) for k, v in kvs],
         )
         moved = text_kvs(expert, positive, req)
+        assert moved is not kvs
         assert moved[0][0].is_cuda and torch.equal(moved[0][0], kvs[0][0])
 
         # the second expert's first step frees the first expert's K/V
