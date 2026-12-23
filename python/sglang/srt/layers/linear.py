@@ -897,7 +897,7 @@ class MergedColumnParallelLinear(ColumnParallelLinear):
         self,
         param: BasevLLMParameter,
         loaded_weight: torch.Tensor,
-        output_sizes: list[int] | None = None,
+        shard_ids: tuple[int, ...] | None = None,
     ):
         """
         Handle special case for models where MLP layers are already
@@ -911,9 +911,13 @@ class MergedColumnParallelLinear(ColumnParallelLinear):
 
         current_shard_offset = 0
         shard_offsets: List[Tuple[int, int, int]] = []
-        output_sizes = output_sizes or self.output_sizes
-        for i, output_size in enumerate(output_sizes):
-            shard_offsets.append((i, current_shard_offset, output_size))
+        # A partial checkpoint is packed in tuple order, but its IDs still
+        # address the original merged parameter.
+        if shard_ids is None:
+            shard_ids = tuple(range(len(self.output_sizes)))
+        output_sizes = [self.output_sizes[i] for i in shard_ids]
+        for shard_id, output_size in zip(shard_ids, output_sizes):
+            shard_offsets.append((shard_id, current_shard_offset, output_size))
             current_shard_offset += output_size
         if _is_cpu:
             from sglang.srt.model_loader.weight_utils import (
@@ -952,7 +956,10 @@ class MergedColumnParallelLinear(ColumnParallelLinear):
             self.weight_loader_v2(param, loaded_weight_shard, shard_id)
 
     def _load_merged_block_scale(
-        self, param: BasevLLMParameter, loaded_weight: torch.Tensor
+        self,
+        param: BasevLLMParameter,
+        loaded_weight: torch.Tensor,
+        shard_ids: tuple[int, ...] | None = None,
     ):
         """
         Handle block-wise scale loading for MergedColumnParallelLinear.
@@ -972,27 +979,30 @@ class MergedColumnParallelLinear(ColumnParallelLinear):
             shard_block_offsets.append(current_block_offset)
             current_block_offset += shard_block_size
 
+        if shard_ids is None:
+            shard_ids = tuple(range(len(self.output_sizes)))
         if _is_cpu:
             from sglang.srt.model_loader.weight_utils import (
                 pad_loaded_weight,
             )
 
             loaded_weight = pad_loaded_weight(
-                loaded_weight, param.output_dim, shard_block_sizes
+                loaded_weight,
+                param.output_dim,
+                [shard_block_sizes[i] for i in shard_ids],
             )
 
-        # Load each shard
         tp_rank, tp_size = get_group_rank_size(self.tp_group)
-        for shard_id, (shard_block_offset, shard_block_size) in enumerate(
-            zip(shard_block_offsets, shard_block_sizes)
-        ):
-            # Extract the shard from loaded_weight
+        checkpoint_offset = 0
+        for shard_id in shard_ids:
+            shard_block_size = shard_block_sizes[shard_id]
             loaded_weight_shard = loaded_weight.narrow(
-                param.output_dim, shard_block_offset, shard_block_size
+                param.output_dim, checkpoint_offset, shard_block_size
             )
+            checkpoint_offset += shard_block_size
 
             # Calculate per-rank offset and size (considering TP)
-            rank_shard_offset = shard_block_offset // tp_size
+            rank_shard_offset = shard_block_offsets[shard_id] // tp_size
             rank_shard_size = shard_block_size // tp_size
 
             # Load into the parameter
@@ -1037,7 +1047,7 @@ class MergedColumnParallelLinear(ColumnParallelLinear):
                     )
                 return
             elif isinstance(param, BlockQuantScaleParameter):
-                self._load_merged_block_scale(param, loaded_weight)
+                self._load_merged_block_scale(param, loaded_weight, loaded_shard_id)
                 return
             elif type(param) in (RowvLLMParameter, BasevLLMParameter):
                 param.load_merged_column_weight(
@@ -1045,14 +1055,8 @@ class MergedColumnParallelLinear(ColumnParallelLinear):
                     tp_rank=tp_rank,
                 )
                 return
-            output_sizes = (
-                [self.output_sizes[idx] for idx in loaded_shard_id]
-                if loaded_shard_id
-                else None
-            )
-            # TODO: @dsikka - move to parameter.py
             self._load_fused_module_from_checkpoint(
-                param, loaded_weight, output_sizes=output_sizes
+                param, loaded_weight, loaded_shard_id
             )
             return
 
