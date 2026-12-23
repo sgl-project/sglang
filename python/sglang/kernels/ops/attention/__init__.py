@@ -36,6 +36,7 @@ _TRITON_KERNELS = [
     ("dsa.kpool_metadata.decode", "fused_dsa_decode_metadata_kpool"),
     ("dsa.kpool_metadata.verify", "fused_dsa_target_verify_metadata_kpool"),
     ("dsa.kpool_metadata.draft_extend", "fused_dsa_draft_extend_metadata_kpool"),
+    ("dsa.trivial_topk", "trivial_topk_transform"),
     ("rocm_mla_decode_rope", "decode_attention_fwd_grouped_rope"),
     ("verify_splitkv", "verify_splitkv_fwd"),
     ("unified_attention_3d_mtp", "unified_attention_3d_mtp_func"),
@@ -94,7 +95,7 @@ def can_use_kda_qwen38_qsa_sm121(
     cu_seqlens_k: torch.Tensor,
     max_seqlen_k: int,
 ) -> bool:
-    """Check the exact E2E-qualified Qwen3.8/SM121 QSA contract."""
+    """Check whether the packed decode fits the SM121 KDA kernel."""
     from sglang.kernels.kda_kernels.qwen38_qsa_sm121 import (
         can_use_qwen38_qsa_sm121,
     )
@@ -114,17 +115,11 @@ def qwen38_qsa_sm121_varlen(
     causal: bool = True,
     **_: object,
 ) -> torch.Tensor:
-    """Run the only SM121 packed-QSA kernel for its qualified contract."""
+    """Run the SM121 KDA kernel for a single packed query per sequence."""
     del causal
     if max_seqlen_q != 1:
         raise ValueError(f"QSA requires max_seqlen_q=1, got {max_seqlen_q}")
-    if not can_use_kda_qwen38_qsa_sm121(
-        q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_k
-    ):
-        raise ValueError(
-            "unsupported SM121 QSA call: expected BF16 D=256, 12:1 GQA, "
-            "TP1 24Q/2KV or TP2 12Q/1KV, bs<=128, and selected KV<=2055"
-        )
+    # The registered kernel validates the tensor contract for direct callers.
     return get_kernel("attention.kda_qwen38_qsa_sm121", KernelBackend.KDA)(
         q,
         k,
@@ -182,6 +177,13 @@ for _mod, _fn in (
     )
 del _mod, _fn
 
+
+register_op(
+    "attention.native_bf16_rope",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY,
+    module="rotary_triton",
+)
 
 # Kernels introduced with Kimi-K3, inventoried by logical operator group.
 for _mod, _fn, _backend, _caps in [
@@ -274,7 +276,6 @@ register_op(
     spec.CUDA_SM100_OR_SM103,
     module="linear.gdn_replayssm_verify_cuda",
 )
-register_op("attention.fast_topk", KernelBackend.JIT, spec.CUDA_ONLY)
 register_op(
     "attention.deep_select_topk",
     KernelBackend.JIT,
@@ -337,7 +338,13 @@ register_op(
     "attention.tlx_qk_norm_rope_kv_cache",
     KernelBackend.TLX,
     spec.HIP_ONLY,
-    target="sglang.kernels.ops.attention.tlx_qk_norm_rope_kv_cache:qk_norm_rope_kv_cache",
+    target="sglang.kernels.ops.attention.tlx:qk_norm_rope_kv_cache",
+)
+register_op(
+    "attention.tlx_paged_attention_decode",
+    KernelBackend.TLX,
+    spec.HIP_ONLY,
+    target="sglang.kernels.ops.attention.tlx:paged_attention_decode",
 )
 for _mod, _fn in [
     ("mla_qk_prep", "concat_and_cast_q_fp8_pad"),
@@ -532,6 +539,24 @@ for _mod, _fn in (
 ):
     register_op(f"attention.{_fn}", KernelBackend.TRITON, spec.HIP_ONLY, module=_mod)
 del _mod, _fn
+
+# Muse Spark on gfx950 (MI355X): TLX kernels of the same backends, each under the op of the
+# Triton kernel whose arguments and results it shares.
+for _op, _target in (
+    (
+        "qkv_proj_qk_norm_rope_cache",
+        "qkv_proj_qk_norm_rope_cache_fused:qkv_proj_qk_norm_rope_cache_fused_tlx",
+    ),
+    ("gqa_verify_splitkv_2kv", "muse_verify_tlx:muse_verify_tlx"),
+    ("muse_extend_attention", "muse_extend_tlx:muse_extend_attention_tlx"),
+):
+    register_op(
+        f"attention.{_op}",
+        KernelBackend.TLX,
+        spec.HIP_ONLY,
+        target=f"sglang.kernels.ops.attention.{_target}",
+    )
+del _op, _target
 
 # Muse Spark on gfx950 (MI355X): FlyDSL kernels of the same backends.
 for _mod, _fn in (

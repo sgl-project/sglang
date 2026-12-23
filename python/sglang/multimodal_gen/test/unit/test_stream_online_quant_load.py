@@ -490,7 +490,7 @@ class TestStreamOnlineQuantLoad(unittest.TestCase):
         with (
             patch.object(fsdp_load.current_platform, "is_mps", return_value=False),
             patch(
-                "sglang.multimodal_gen.runtime.utils.quantization_utils.stage_module_for_post_load",
+                "sglang.multimodal_gen.runtime.loader.quantization.stage_module_for_post_load",
                 fake_stage,
             ),
         ):
