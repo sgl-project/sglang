@@ -108,6 +108,17 @@ def resolve_decode_backend(
     enable_memory_saver = get_exec().features.enable_memory_saver
 
     if model_runner.device == "npu":
+        from sglang.srt.configs.jet_nemotron import JetNemotronConfig
+
+        if isinstance(model_runner.model_config.hf_config, JetNemotronConfig):
+            from sglang.srt.hardware_backend.npu.graph_runner.ascend_jet_block_graph import (
+                AscendJetBlockDecodeGraphBackend,
+            )
+
+            return AscendJetBlockDecodeGraphBackend(
+                cuda_graph_runner, enable_memory_saver=enable_memory_saver
+            )
+
         from sglang.srt.hardware_backend.npu.graph_runner.npu_cudagraph_backend import (
             NPUCudaGraphBackend,
         )
