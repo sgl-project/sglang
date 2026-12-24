@@ -37,7 +37,6 @@ import msgspec
 import numpy as np
 import torch
 from PIL import Image
-from transformers.image_processing_utils import BatchFeature
 
 from sglang.srt.managers.req_types import MultimodalDataItem
 from sglang.srt.multimodal.cache import (
@@ -1629,34 +1628,3 @@ def build_image_mm_items(
                 )
             mm_items.append(mm_item)
     return mm_items
-
-
-def build_cached_batch_feature(
-    artifacts: Sequence[ImagePreprocessArtifact],
-    input_ids: torch.Tensor,
-) -> BatchFeature:
-    """Build a ``BatchFeature`` matching HF processor output metadata keys."""
-    ids_2d = input_ids.unsqueeze(0) if input_ids.ndim == 1 else input_ids
-    data: dict[str, Any] = {
-        "input_ids": ids_2d,
-        "attention_mask": torch.ones_like(ids_2d),
-    }
-    by_key: dict[str, list[Any]] = {}
-    for artifact in artifacts:
-        for item in artifact.items:
-            for key, value in item.model_specific_data.items():
-                by_key.setdefault(key, []).append(value)
-
-    for key, values in by_key.items():
-        if all(isinstance(v, torch.Tensor) and v.ndim >= 1 for v in values):
-            if (
-                len({v.shape[1:] for v in values}) == 1
-                and len({v.dtype for v in values}) == 1
-            ):
-                data[key] = values[0] if len(values) == 1 else torch.cat(values, dim=0)
-        elif all(isinstance(v, list) for v in values):
-            merged: list[Any] = []
-            for v in values:
-                merged.extend(v)
-            data[key] = merged
-    return BatchFeature(data=data)

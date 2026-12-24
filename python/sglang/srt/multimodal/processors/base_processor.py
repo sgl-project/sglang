@@ -42,7 +42,6 @@ from sglang.srt.multimodal.media_artifacts.base import (
     MediaArtifactInput,
     _MediaArtifactCacheCore,
     active_mm_content_hashes,
-    build_cached_batch_feature,
     build_image_artifact,
     build_image_mm_items,
     using_mm_content_hashes,
@@ -1992,8 +1991,10 @@ class BaseMultimodalProcessor(_MediaArtifactCacheCore, MultimodalProcessorMixin,
             modality=Modality.IMAGE,
         )
         mm_items = self._finalize_cached_image_items(artifacts, all_offsets)
-        ret = build_cached_batch_feature(artifacts, input_ids)
-        return mm_items, input_ids, ret
+        # generic opted-in callers consume mm_items and input_ids directly;
+        # skipping aggregate BatchFeature concatenation avoids mixed-device cat
+        # across warm CPU hits and fresh CUDA misses under cuda_ipc
+        return mm_items, input_ids, {}
 
     def process_and_combine_mm_data(
         self,

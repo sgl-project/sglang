@@ -170,6 +170,7 @@ def _publish_args(
     mm_process_config: dict | None = None,
     trust_mm_content_hashes: bool = False,
     tokenizer_worker_num: int = 1,
+    mm_feature_transport: str = "cpu",
 ) -> ServerArgs:
     args = ServerArgs(
         model_path="dummy",
@@ -180,6 +181,7 @@ def _publish_args(
         mm_processor_worker_num=1,
         trust_mm_content_hashes=trust_mm_content_hashes,
         tokenizer_worker_num=tokenizer_worker_num,
+        mm_feature_transport=mm_feature_transport,
     )
     publish(args, role="tokenizer")
     return args
@@ -228,6 +230,94 @@ def _assert_detached_cpu_storage(test_case: unittest.TestCase, value) -> None:
     elif isinstance(value, (list, tuple)):
         for child in value:
             _assert_detached_cpu_storage(test_case, child)
+
+
+def _fake_artifact(
+    tag: str,
+    feature: torch.Tensor,
+    *,
+    msd: dict | None = None,
+    retain: bool = False,
+    decode_fallback: bool = False,
+    cacheable: bool = True,
+):
+    key = "sha256:" + tag * 64
+    return build_image_artifact(
+        MediaArtifactInput(
+            key,
+            key,
+            Modality.IMAGE,
+            None,
+            retain=retain,
+            decode_fallback=decode_fallback,
+        ),
+        [(feature, msd or {}, 1)],
+        max_cache_size_bytes=1024 * 1024,
+        cacheable=cacheable,
+    )
+
+
+def _build_gemma4_processor(
+    test_case: unittest.TestCase,
+    *,
+    cache_mb: int = 64,
+    admission: str = ADMIT_ALL,
+    mm_feature_transport: str = "cpu",
+) -> Gemma4SGLangProcessor:
+    args = _publish_args(
+        cache_mb=cache_mb,
+        admission=admission,
+        mm_feature_transport=mm_feature_transport,
+    )
+    tok = _make_tokenizer(
+        [
+            "<|image>",
+            "<image|>",
+            "<|image|>",
+            "<|video|>",
+            "<|audio|>",
+            "<|audio>",
+            "<audio|>",
+        ]
+    )
+    for attr, token in (
+        ("boi_token", "<|image>"),
+        ("eoi_token", "<image|>"),
+        ("image_token", "<|image|>"),
+        ("video_token", "<|video|>"),
+        ("boa_token", "<|audio>"),
+        ("eoa_token", "<audio|>"),
+        ("audio_token", "<|audio|>"),
+    ):
+        setattr(tok, attr, token)
+    for attr, token in (
+        ("image_token_id", "<|image|>"),
+        ("video_token_id", "<|video|>"),
+        ("audio_token_id", "<|audio|>"),
+        ("boi_token_id", "<|image>"),
+        ("eoi_token_id", "<image|>"),
+    ):
+        setattr(tok, attr, tok.convert_tokens_to_ids(token))
+    hf = transformers.Gemma4Processor(
+        image_processor=transformers.Gemma4ImageProcessor(),
+        tokenizer=tok,
+        feature_extractor=transformers.Gemma4AudioFeatureExtractor(),
+        video_processor=transformers.Gemma4VideoProcessor(),
+    )
+    cfg = _Config(
+        model_type="gemma4",
+        architectures=["Gemma4ForConditionalGeneration"],
+        boi_token_id=tok.boi_token_id,
+        eoi_token_id=tok.eoi_token_id,
+        image_token_id=tok.image_token_id,
+        video_token_id=tok.video_token_id,
+        audio_token_id=tok.audio_token_id,
+    )
+    proc = Gemma4SGLangProcessor(
+        cfg, args, hf, "default", skip_mm_pool=(mm_feature_transport != "cpu")
+    )
+    test_case.addCleanup(proc.shutdown)
+    return proc
 
 
 class TestGlm4vPreprocessCache(CustomTestCase):
@@ -397,9 +487,21 @@ class TestGlm4vPreprocessCache(CustomTestCase):
         self.assertNotEqual(cached.processor_fingerprint, fp_fp32)
         self.assertEqual(len(cached.mm_preprocess_cache), 0)
 
-        # mismatched placeholder count still surfaces exact ValueError
-        with self.assertRaisesRegex(ValueError, "no <|image|> placeholder"):
-            asyncio.run(cached.process_mm_data_async([img_a], "describe screen", req))
+        # mismatched placeholder count must raise ValueError without admitting into cache
+        img_unused = _png_bytes(112, 84, 8)
+        with patch.object(
+            cached._processor.image_processor,
+            "preprocess",
+            side_effect=AssertionError("invalid prompt must not preprocess/admit"),
+        ):
+            with self.assertRaisesRegex(ValueError, "no <|image|> placeholder"):
+                asyncio.run(
+                    cached.process_mm_data_async([img_unused], "describe screen", req)
+                )
+            no_img_ids = uncached._encode_image_prompt("describe screen")
+            with self.assertRaisesRegex(ValueError, "no <|image|> placeholder"):
+                asyncio.run(cached.process_mm_data_async([img_unused], no_img_ids, req))
+        self.assertEqual(len(cached.mm_preprocess_cache), 0)
 
         # unmatched video markers with image-only inputs must be rejected, not left in ids
         vid_tok = "<|begin_of_video|><|video|><|end_of_video|>"
@@ -690,53 +792,9 @@ class TestGenericBaseProcessorImageCache(CustomTestCase):
         img1 = _png_bytes(320, 240, 41)
         img2 = _png_bytes(240, 360, 42)
 
-        def build(cache_mb):
-            args = _publish_args(cache_mb=cache_mb, admission=ADMIT_ALL)
-            tok = _make_tokenizer(
-                [
-                    "<|image>",
-                    "<image|>",
-                    "<|image|>",
-                    "<|video|>",
-                    "<|audio|>",
-                    "<|audio>",
-                    "<audio|>",
-                ]
-            )
-            tok.boi_token = "<|image>"
-            tok.eoi_token = "<image|>"
-            tok.image_token = "<|image|>"
-            tok.video_token = "<|video|>"
-            tok.boa_token = "<|audio>"
-            tok.eoa_token = "<audio|>"
-            tok.audio_token = "<|audio|>"
-            tok.image_token_id = tok.convert_tokens_to_ids("<|image|>")
-            tok.video_token_id = tok.convert_tokens_to_ids("<|video|>")
-            tok.audio_token_id = tok.convert_tokens_to_ids("<|audio|>")
-            tok.boi_token_id = tok.convert_tokens_to_ids("<|image>")
-            tok.eoi_token_id = tok.convert_tokens_to_ids("<image|>")
-            hf = transformers.Gemma4Processor(
-                image_processor=transformers.Gemma4ImageProcessor(),
-                tokenizer=tok,
-                feature_extractor=transformers.Gemma4AudioFeatureExtractor(),
-                video_processor=transformers.Gemma4VideoProcessor(),
-            )
-            cfg = _Config(
-                model_type="gemma4",
-                architectures=["Gemma4ForConditionalGeneration"],
-                boi_token_id=tok.boi_token_id,
-                eoi_token_id=tok.eoi_token_id,
-                image_token_id=tok.image_token_id,
-                video_token_id=tok.video_token_id,
-                audio_token_id=tok.audio_token_id,
-            )
-            proc = Gemma4SGLangProcessor(cfg, args, hf, "default")
-            self.addCleanup(proc.shutdown)
-            return proc
-
         got_miss, _ = self._run_generic_parity(
-            uncached=build(0),
-            cached=build(64),
+            uncached=_build_gemma4_processor(self, cache_mb=0, admission=ADMIT_ALL),
+            cached=_build_gemma4_processor(self, cache_mb=64, admission=ADMIT_ALL),
             images=[img1, img2],
             prompt="describe <|image|> and <|image|> click",
             call_fn=lambda p, imgs, text: p.process_mm_data_async(
@@ -1058,42 +1116,22 @@ class TestGenericPreprocessCacheSafetyAndOomGates(CustomTestCase):
         )
 
     def test_device_feature_never_stored_in_cache_and_zero_d2h_when_unretained(self):
-        fake_key = "sha256:" + "a" * 64
         device_tensor = torch.empty((4, 4), device="meta")
         host_tensor = torch.ones((4, 4), dtype=torch.float32)
+        grid = {"grid": torch.tensor([[1, 2, 2]])}
 
         with patch(
             "sglang.srt.multimodal.media_artifacts.base.copy_to_host",
             side_effect=AssertionError("unretained miss must not copy D2H"),
         ):
-            unretained = build_image_artifact(
-                MediaArtifactInput(
-                    content_digest=fake_key,
-                    artifact_key=fake_key,
-                    modality=Modality.IMAGE,
-                    media=None,
-                    retain=False,
-                ),
-                [(device_tensor, {"grid": torch.tensor([[1, 2, 2]])}, 1)],
-                max_cache_size_bytes=1024 * 1024,
-            )
+            unretained = _fake_artifact("a", device_tensor, msd=grid, retain=False)
         self.assertIsNone(unretained.cache_value())
 
         with patch(
             "sglang.srt.multimodal.media_artifacts.base.copy_to_host",
             return_value=host_tensor,
         ) as mock_copy:
-            retained = build_image_artifact(
-                MediaArtifactInput(
-                    content_digest=fake_key,
-                    artifact_key=fake_key,
-                    modality=Modality.IMAGE,
-                    media=None,
-                    retain=True,
-                ),
-                [(device_tensor, {"grid": torch.tensor([[1, 2, 2]])}, 1)],
-                max_cache_size_bytes=1024 * 1024,
-            )
+            retained = _fake_artifact("a", device_tensor, msd=grid, retain=True)
         mock_copy.assert_called_once()
         # request still receives device tensor; cache stores only CPU host copy
         self.assertEqual(retained.feature.device.type, "meta")
@@ -1105,6 +1143,140 @@ class TestGenericPreprocessCacheSafetyAndOomGates(CustomTestCase):
         )
         self.assertFalse(cache.put("raw-device", retained))
         self.assertTrue(cache.put("host-copy", cached))
+
+    def test_gemma4_partial_hit_mixes_cpu_hit_and_device_miss_under_cuda_ipc(self):
+        # warm image A into the CPU cache, then submit same-resolution [A, B]
+        # under cuda_ipc where fresh miss B keeps device pixel_values and
+        # device image_position_ids while hit A serves CPU tensors from cache
+        img_a = _png_bytes(320, 240, 410)
+        img_b = _png_bytes(320, 240, 411)
+        uncached = _build_gemma4_processor(self, cache_mb=0, admission=ADMIT_ALL)
+        want = asyncio.run(
+            uncached.process_mm_data_async(
+                image_data=[img_a, img_b],
+                audio_data=None,
+                input_text="describe <|image|> and <|image|> click",
+                request_obj=_NO_VIDEO,
+            )
+        )
+        cached = _build_gemma4_processor(
+            self, cache_mb=64, admission=ADMIT_ALL, mm_feature_transport="cuda_ipc"
+        )
+        self.assertTrue(cached.keep_mm_features_on_device)
+        self.assertTrue(cached._feature_transport.use_cuda_ipc)
+
+        host_by_device_id: dict[int, torch.Tensor] = {}
+        wrapped_device_ids: list[int] = []
+        miss_batch_sizes: list[int] = []
+        orig_process_images = cached._processor._process_images
+
+        def device_process_images(images, **kwargs):
+            miss_batch_sizes.append(len(images))
+            processed, replacements = orig_process_images(images, **kwargs)
+            for key in ("pixel_values", "image_position_ids"):
+                tensor = processed.get(key)
+                if isinstance(tensor, torch.Tensor):
+                    meta = torch.empty(tensor.shape, dtype=tensor.dtype, device="meta")
+                    host_by_device_id[id(meta)] = tensor.clone()
+                    processed[key] = meta
+            return processed, replacements
+
+        def fake_copy_to_host(tensor: torch.Tensor) -> torch.Tensor:
+            return (
+                tensor if tensor.device.type == "cpu" else host_by_device_id[id(tensor)]
+            )
+
+        def fake_prepare_for_transport(mm_items):
+            for item in mm_items:
+                if (
+                    isinstance(item.feature, torch.Tensor)
+                    and item.feature.device.type != "cpu"
+                ):
+                    wrapped_device_ids.append(id(item.feature))
+            return mm_items
+
+        with (
+            patch.object(
+                cached, "_inline_base_gpu_context", side_effect=contextlib.nullcontext
+            ),
+            patch.object(
+                cached,
+                "_prepare_mm_items_for_transport",
+                side_effect=fake_prepare_for_transport,
+            ),
+            patch.object(
+                cached._processor, "_process_images", side_effect=device_process_images
+            ),
+            patch(
+                "sglang.srt.multimodal.media_artifacts.base.copy_to_host",
+                side_effect=fake_copy_to_host,
+            ),
+        ):
+            warm = asyncio.run(
+                cached.process_mm_data_async(
+                    image_data=[img_a],
+                    audio_data=None,
+                    input_text="describe <|image|>",
+                    request_obj=_NO_VIDEO,
+                )
+            )
+            self.assertEqual(miss_batch_sizes, [1])
+            self.assertEqual(len(cached.mm_preprocess_cache), 1)
+            self.assertEqual(warm.mm_items[0].feature.device.type, "meta")
+            self.assertEqual(len(wrapped_device_ids), 1)
+
+            miss_batch_sizes.clear()
+            wrapped_device_ids.clear()
+            partial = asyncio.run(
+                cached.process_mm_data_async(
+                    image_data=[img_a, img_b],
+                    audio_data=None,
+                    input_text="describe <|image|> and <|image|> click",
+                    request_obj=_NO_VIDEO,
+                )
+            )
+
+        # only B missed; A served CPU tensors from cache while B stayed on device
+        self.assertEqual(miss_batch_sizes, [1])
+        self.assertEqual(len(cached.mm_preprocess_cache), 2)
+        self.assertEqual(partial.input_ids, want.input_ids)
+        self.assertEqual(
+            [i.offsets for i in partial.mm_items], [i.offsets for i in want.mm_items]
+        )
+        hit_item, miss_item = partial.mm_items
+        self.assertEqual(hit_item.feature.device.type, "cpu")
+        self.assertEqual(
+            hit_item.model_specific_data["image_position_ids"].device.type, "cpu"
+        )
+        self.assertTrue(torch.equal(hit_item.feature, want.mm_items[0].feature))
+        self.assertTrue(
+            torch.equal(
+                hit_item.model_specific_data["image_position_ids"],
+                want.mm_items[0].model_specific_data["image_position_ids"],
+            )
+        )
+        self.assertEqual(miss_item.feature.device.type, "meta")
+        self.assertEqual(
+            miss_item.model_specific_data["image_position_ids"].device.type, "meta"
+        )
+        self.assertEqual(wrapped_device_ids, [id(miss_item.feature)])
+        self.assertTrue(
+            torch.equal(
+                host_by_device_id[id(miss_item.feature)], want.mm_items[1].feature
+            )
+        )
+        self.assertTrue(
+            torch.equal(
+                host_by_device_id[
+                    id(miss_item.model_specific_data["image_position_ids"])
+                ],
+                want.mm_items[1].model_specific_data["image_position_ids"],
+            )
+        )
+        for entry in cached.mm_preprocess_cache._entries.values():
+            for item in entry.value.items:
+                _assert_detached_cpu_storage(self, item.feature)
+                _assert_detached_cpu_storage(self, item.model_specific_data)
 
     def test_gpu_oom_cpu_fallback_does_not_pollute_cache_or_reuse_gpu_identity(self):
         proc = self._build_gemma3(cache_mb=64, admission=ADMIT_ALL)
@@ -1162,35 +1334,12 @@ class TestGenericPreprocessCacheSafetyAndOomGates(CustomTestCase):
         )
 
         # decode_fallback also marks the artifact uncacheable and hashes actual pixels
-        fake_key = "sha256:" + "b" * 64
-        primary = build_image_artifact(
-            MediaArtifactInput(fake_key, fake_key, Modality.IMAGE, None, retain=True),
-            [(torch.ones((2, 2)), {}, 1)],
-            max_cache_size_bytes=1024 * 1024,
+        primary = _fake_artifact("b", torch.ones((2, 2)), retain=True)
+        fallback_a = _fake_artifact(
+            "b", torch.ones((2, 2)), retain=True, decode_fallback=True
         )
-        fallback_a = build_image_artifact(
-            MediaArtifactInput(
-                fake_key,
-                fake_key,
-                Modality.IMAGE,
-                None,
-                retain=True,
-                decode_fallback=True,
-            ),
-            [(torch.ones((2, 2)), {}, 1)],
-            max_cache_size_bytes=1024 * 1024,
-        )
-        fallback_b = build_image_artifact(
-            MediaArtifactInput(
-                fake_key,
-                fake_key,
-                Modality.IMAGE,
-                None,
-                retain=True,
-                decode_fallback=True,
-            ),
-            [(torch.zeros((2, 2)), {}, 1)],
-            max_cache_size_bytes=1024 * 1024,
+        fallback_b = _fake_artifact(
+            "b", torch.zeros((2, 2)), retain=True, decode_fallback=True
         )
         self.assertIsNone(fallback_a.cache_value())
         self.assertEqual(
@@ -1289,36 +1438,15 @@ class TestGenericPreprocessCacheSafetyAndOomGates(CustomTestCase):
             proc.finalize_cache_identities(second)
 
             # fallback under SGLANG_MM_SKIP_COMPUTE_HASH=1 must skip tensor hashing
-            fake_key = "sha256:" + "c" * 64
             with patch(
                 "sglang.srt.multimodal.media_artifacts.base.resolve_multimodal_item_hashes",
                 side_effect=AssertionError("skip-hash fallback must not hash tensors"),
             ):
-                fallback_a = build_image_artifact(
-                    MediaArtifactInput(
-                        fake_key,
-                        fake_key,
-                        Modality.IMAGE,
-                        None,
-                        retain=False,
-                        decode_fallback=True,
-                    ),
-                    [(torch.empty((4, 4), device="meta"), {}, 1)],
-                    max_cache_size_bytes=1024 * 1024,
-                    cacheable=False,
+                meta = torch.empty((4, 4), device="meta")
+                fallback_a = _fake_artifact(
+                    "c", meta, decode_fallback=True, cacheable=False
                 )
-                fallback_b = build_image_artifact(
-                    MediaArtifactInput(
-                        fake_key,
-                        fake_key,
-                        Modality.IMAGE,
-                        None,
-                        retain=False,
-                    ),
-                    [(torch.empty((4, 4), device="meta"), {}, 1)],
-                    max_cache_size_bytes=1024 * 1024,
-                    cacheable=False,
-                )
+                fallback_b = _fake_artifact("c", meta, cacheable=False)
             self.assertNotEqual(fallback_a.feature_hash, fallback_b.feature_hash)
         self.assertNotEqual(first.mm_items[0].identity, second.mm_items[0].identity)
         self.assertNotEqual(first.mm_items[0].pad_value, second.mm_items[0].pad_value)

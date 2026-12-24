@@ -594,10 +594,19 @@ class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
                 kwargs["max_long_side_pixel"] = limit
         return kwargs
 
-    def _prompt_has_video_marker(self, input_text: str | list[int]) -> bool:
+    def _prompt_matches_cached_image_request(
+        self, input_text: str | list[int], num_images: int
+    ) -> bool:
         if isinstance(input_text, str):
-            return self.VIDEO_TOKEN in input_text
-        return self.VIDEO_TOKEN_ID in input_text
+            return (
+                self.VIDEO_TOKEN not in input_text
+                and input_text.count(self.IMAGE_TOKEN) == num_images
+            )
+        if self.VIDEO_TOKEN_ID in input_text:
+            return False
+        if self.IM_START_TOKEN_ID in input_text:
+            return input_text.count(self.IM_START_TOKEN_ID) == num_images
+        return input_text.count(self.IM_TOKEN_ID) == num_images
 
     def prepare_artifact_batch(
         self,
@@ -879,14 +888,7 @@ class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
             and not any(
                 item is None or self._is_preprocessed_input(item) for item in image_data
             )
-            and not self._prompt_has_video_marker(input_text)
-            and (
-                isinstance(input_text, list)
-                or (
-                    isinstance(input_text, str)
-                    and input_text.count(self.IMAGE_TOKEN) == len(image_data)
-                )
-            )
+            and self._prompt_matches_cached_image_request(input_text, len(image_data))
         ):
             return await self._process_cached_images(
                 image_data=image_data,
