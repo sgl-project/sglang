@@ -146,8 +146,6 @@ _EXPORTS: dict[str, str] = {
     "conv1d_fp64acc": "conv.conv1d_fp64acc_triton",
     "conv1d_depthwise_fma": "conv.depthwise_conv1d_triton",
     "conv_transpose1d_depthwise": "conv.depthwise_conv1d_triton",
-    "alias_free_upsample1d_r2_k12": "conv.alias_free_triton",
-    "alias_free_downsample1d_s2_k12": "conv.alias_free_triton",
     "aten_head_rmsnorm": "norm.aten_head_rmsnorm_triton",
     "aten_rms_norm_rocm": "norm.aten_rms_norm_rocm_triton",
     "aten_rms_norm_neox_rope_qk_rocm": "norm.aten_rms_norm_rocm_triton",
@@ -479,8 +477,6 @@ for _symbol in (
     "conv_transpose1d_depthwise",
 ):
     _register(_symbol, KernelBackend.TRITON, spec.HIP_ONLY)
-_register("alias_free_upsample1d_r2_k12", KernelBackend.TRITON)
-_register("alias_free_downsample1d_s2_k12", KernelBackend.TRITON)
 _register("rmsnorm_scale", KernelBackend.TRITON)
 _register("rmsnorm_tanh_residual", KernelBackend.TRITON)
 _register("modulate_scale_shift", KernelBackend.JIT)
