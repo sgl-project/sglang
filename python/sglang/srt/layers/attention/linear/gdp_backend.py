@@ -20,11 +20,15 @@ last update. The conv input row is packed Householder-major as
 
 from __future__ import annotations
 
+import itertools
 from typing import Optional
 
 import msgspec
 import torch
 import torch.nn.functional as F
+import triton
+import triton.language as tl
+from triton.language.extra import libdevice
 
 from sglang.kernels.ops.mamba.causal_conv1d_triton import (
     causal_conv1d_fn,
@@ -42,6 +46,7 @@ from sglang.srt.model_executor.forward_batch_info import (
 )
 from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.runtime_context import mamba_cache_chunk_size
+from sglang.srt.utils.device import async_h2d, async_h2d_tensor
 
 
 def gdp_split_conv_output(
@@ -67,6 +72,41 @@ def gdp_split_conv_output(
     return query, key, value
 
 
+@triton.jit
+def _gdp_gates_kernel(
+    a_ptr,
+    b_ptr,
+    a_log_ptr,
+    dt_bias_ptr,
+    alpha_ptr,
+    beta_ptr,
+    num_tokens,
+    stride_a,
+    stride_b,
+    H: tl.constexpr,
+    NH: tl.constexpr,
+    H_PAD: tl.constexpr,
+    NH_PAD: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+):
+    """gdp_gates in one launch: FP32 alpha = exp(-exp(A_log) * softplus(a + dt_bias))
+    (softplus as torch: x above 20, else log1p(exp(x))) and beta = sigmoid(b)."""
+    t = tl.program_id(0) * BLOCK_T + tl.arange(0, BLOCK_T)[:, None]
+    h = tl.arange(0, H_PAD)[None, :]
+    mask = (t < num_tokens) & (h < H)
+    a = tl.load(a_ptr + t * stride_a + h, mask=mask, other=0.0).to(tl.float32)
+    a_log = tl.load(a_log_ptr + h, mask=h < H, other=0.0).to(tl.float32)
+    dt_bias = tl.load(dt_bias_ptr + h, mask=h < H, other=0.0).to(tl.float32)
+    x = a + dt_bias
+    softplus = tl.where(x > 20.0, x, libdevice.log1p(libdevice.exp(x)))
+    alpha = libdevice.exp(-libdevice.exp(a_log) * softplus)
+    tl.store(alpha_ptr + t * H + h, alpha, mask=mask)
+    j = tl.arange(0, NH_PAD)[None, :]
+    mask_b = (t < num_tokens) & (j < NH)
+    b = tl.load(b_ptr + t * stride_b + j, mask=mask_b, other=0.0).to(tl.float32)
+    tl.store(beta_ptr + t * NH + j, 1.0 / (1.0 + libdevice.exp(-b)), mask=mask_b)
+
+
 def gdp_gates(
     *,
     A_log: torch.Tensor,
@@ -77,6 +117,36 @@ def gdp_gates(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Linear-space decay alpha ``[T, H]`` and post-sigmoid beta ``[T * n, H]``,
     both FP32, matching the HF reference's FP32 gate math."""
+    num_heads = A_log.shape[0]
+    if a.is_cuda and a.stride(-1) == 1 and b.stride(-1) == 1:
+        # One launch instead of the eight elementwise kernels below.
+        num_tokens = a.shape[0]
+        alpha = torch.empty(num_tokens, num_heads, dtype=torch.float32, device=a.device)
+        beta = torch.empty(
+            num_tokens,
+            num_householder * num_heads,
+            dtype=torch.float32,
+            device=a.device,
+        )
+        if num_tokens:
+            block_t = 64
+            _gdp_gates_kernel[(triton.cdiv(num_tokens, block_t),)](
+                a,
+                b,
+                A_log,
+                dt_bias,
+                alpha,
+                beta,
+                num_tokens,
+                a.stride(0),
+                b.stride(0),
+                H=num_heads,
+                NH=num_householder * num_heads,
+                H_PAD=triton.next_power_of_2(num_heads),
+                NH_PAD=triton.next_power_of_2(num_householder * num_heads),
+                BLOCK_T=block_t,
+            )
+        return alpha, beta.view(-1, num_heads)
     log_alpha = -A_log.float().exp() * F.softplus(a.float() + dt_bias.float())
     beta = b.float().sigmoid().reshape(-1, A_log.shape[0])
     assert beta.shape[0] == a.shape[0] * num_householder
@@ -225,6 +295,9 @@ class GDPTrackPlan(msgspec.Struct, frozen=True):
     split_dst: Optional[torch.Tensor]
     second_tokens: Optional[torch.Tensor]
     second_cu_seqlens: Optional[torch.Tensor]
+    # One-row extend that splits: the cut, so the two passes read contiguous
+    # token slices instead of gathered copies.
+    split_cut: Optional[int] = None
 
 
 def build_gdp_track_plan(
@@ -240,7 +313,7 @@ def build_gdp_track_plan(
     device = cache_indices.device
 
     def rows_tensor(rows: list[int]) -> Optional[torch.Tensor]:
-        return torch.tensor(rows, dtype=torch.int64).to(device) if rows else None
+        return async_h2d(rows, dtype=torch.int64, device=device) if rows else None
 
     def slots(rows):
         idx = rows_tensor(rows)
@@ -273,12 +346,16 @@ def build_gdp_track_plan(
                 second_lens.append(length - cut)
 
         def cu(lens):
-            return torch.tensor([0] + lens, dtype=torch.int32).cumsum(0).to(device)
+            return async_h2d(
+                list(itertools.accumulate(lens, initial=0)),
+                dtype=torch.int32,
+                device=device,
+            )
 
-        first_tokens = torch.cat(first).to(device)
-        first_cu = cu(first_lens).to(torch.int32)
-        second_tokens = torch.cat(second).to(device)
-        second_cu = cu(second_lens).to(torch.int32)
+        first_tokens = async_h2d_tensor(torch.cat(first), device)
+        first_cu = cu(first_lens)
+        second_tokens = async_h2d_tensor(torch.cat(second), device)
+        second_cu = cu(second_lens)
     split_rows = list(split)
     pre_src, pre_dst = slots(pre)
     post_src, post_dst = slots(post)
@@ -295,6 +372,7 @@ def build_gdp_track_plan(
         split_dst=split_dst,
         second_tokens=second_tokens,
         second_cu_seqlens=second_cu,
+        split_cut=split[0] if len(extend_lens) == 1 and 0 in split else None,
     )
 
 
@@ -528,6 +606,31 @@ class GDPAttnBackend(MambaAttnBackendBase):
         self, query, key, value, alpha, beta, ssm_states, cache_indices, plan
     ) -> torch.Tensor:
         beta = beta.view(query.shape[0], self.num_householder, -1)
+        if plan.split_cut is not None:
+            # One request: both passes are contiguous token ranges (views).
+            cut = plan.split_cut
+            first = self._prefill(
+                query[:cut],
+                key[:cut],
+                value[:cut],
+                alpha[:cut],
+                beta[:cut].flatten(0, 1),
+                ssm_states,
+                cache_indices,
+                plan.first_cu_seqlens,
+            )
+            ssm_states[plan.split_dst] = ssm_states[plan.split_src]
+            second = self._prefill(
+                query[cut:],
+                key[cut:],
+                value[cut:],
+                alpha[cut:],
+                beta[cut:].flatten(0, 1),
+                ssm_states,
+                plan.split_src,
+                plan.second_cu_seqlens,
+            )
+            return torch.cat((first, second))
 
         def run(tokens, slots, cu_seqlens):
             return self._prefill(
