@@ -447,6 +447,7 @@ from sglang.srt.rust_server.server import (
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.session.session_controller import SessionController
+from sglang.srt.session.streaming_session import is_virtual_node
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_utils import validate_dflash_request
 from sglang.srt.speculative.eagle_utils import (
@@ -517,6 +518,8 @@ STEP_MAX_US = 2_000_000
 # spins on_idle without sleeping. Bounds the O(queue) get_loads for both the
 # DP-balancing writer and the router-facing socket.
 LOAD_STALL_REFRESH_S = 0.05
+# Store tails loaded ahead of admission may hold this fraction of the KV pool.
+LINKER_LOAD_AHEAD_POOL_DIVISOR = 4
 
 
 @dataclasses.dataclass(frozen=True)
@@ -586,6 +589,9 @@ class Scheduler(
     # PP0 linker arrivals of the receive round in progress, awaiting one batched
     # store probe; None outside a round or when not batching.
     _linker_ingress_pending: Optional[list] = None
+    # Whether the batch built now may read a store tail during its own forward.
+    # Only False while PP batches run and the linker loads ahead of admission.
+    _linker_loads_in_forward = True
 
     def __init__(
         self,
@@ -4509,6 +4515,62 @@ class Scheduler(
         recv_req.external_cache_store_prefix = req.external_cache_store_prefix
         req.pp_external_boundary_frozen = True
 
+    def _start_linker_loads_ahead(self) -> None:
+        """Read the store tails of queued requests while other batches run.
+
+        A forward that reads its own tail starts the read only once the forward
+        before it is done, then waits for it, on every PP stage in turn. Loads
+        started here overlap the forwards of other requests instead. With no batch
+        running there is nothing to overlap, and the request keeps the layer-wise
+        path, which starts it before its last layers have arrived.
+
+        Every stage runs this in the same step over the same queue and tree.
+        """
+        linker = self.tree_cache.linker
+        if linker is None or not linker.loads_ahead:
+            return
+        self._linker_loads_in_forward = (
+            self.chunked_req is None
+            and not linker.prefetches
+            and all(batch is None for batch in self.mbs)
+        )
+        if self._linker_loads_in_forward or not self.pause_state.may_launch():
+            return
+        # Loaded KV waits on device for its admission, so bound how much does.
+        budget = self.max_total_num_tokens // LINKER_LOAD_AHEAD_POOL_DIVISOR
+        staged = sum(req.linker_load_ahead_tokens or 0 for req in self.waiting_queue)
+        for req in self.waiting_queue:
+            if staged >= budget:
+                break
+            if req.linker_load_ahead_tokens is not None or req.kv.holds_kv:
+                continue
+            req.init_next_round_input(self.tree_cache, cow_mamba=False)
+            if self._drop_unreachable_draft(req):
+                req.init_next_round_input(self.tree_cache, cow_mamba=False)
+            tokens = linker.load_ahead(req)
+            if tokens is None:
+                break
+            req.linker_load_ahead_tokens = tokens
+            staged += tokens
+
+    def _must_load_ahead(self, req: Req) -> bool:
+        """Whether a matched request still has a store tail that this batch must
+        not wait for. Its tail was evicted again after it was loaded; load it anew."""
+        linker = self.tree_cache.linker
+        if (
+            linker is None
+            or not linker.loads_ahead
+            or req.kv.holds_kv
+            or not linker.has_hit(req.rid)
+        ):
+            return False
+        if self._linker_loads_in_forward or is_virtual_node(req.last_node):
+            # A completed load ahead cleared the verdict this one owes.
+            req.pp_linker_verdict_end = req.prefix_len + req.host_hit_length
+            return False
+        req.linker_load_ahead_tokens = None
+        return True
+
     def _can_batch_linker_ingress_request(self, recv_req) -> bool:
         # Only plain requests; stateful or error-output paths are barriers.
         if self._linker_ingress_pending is None:
@@ -5261,6 +5323,8 @@ class Scheduler(
             or self.enable_lmcache
         ):
             self.tree_cache.check_hicache_events()
+            if self._uses_pp_linker_boundary():
+                self._start_linker_loads_ahead()
             if self.enable_hicache_storage:
                 self._drain_pd_prefetch_window()
                 if should_retry_storage_prefetch:
@@ -5876,6 +5940,10 @@ class Scheduler(
                     continue
                 prefetch_done = self.tree_cache.check_prefetch_progress(
                     req.cache_request_handle
+                ) and (
+                    self._linker_loads_in_forward
+                    or req.linker_load_ahead_tokens is not None
+                    or req.kv.holds_kv
                 )
                 req.time_stats.observe_storage_prefetch_ready(prefetch_done)
                 if not prefetch_done:
@@ -5906,6 +5974,12 @@ class Scheduler(
                 req.init_next_round_input(
                     self.tree_cache, defer_cow_slot=defer_cow_slot
                 )
+            if self._must_load_ahead(req):
+                if defer_cow_slot:
+                    self._drop_unadmitted_match(req)
+                if bounded_active:
+                    self.schedule_planner.mark_admission_skipped(req)
+                continue
             if adder.should_defer(req):
                 if defer_cow_slot:
                     self._drop_unadmitted_match(req)

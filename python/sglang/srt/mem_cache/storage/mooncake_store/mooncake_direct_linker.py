@@ -347,6 +347,8 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             self.num_layers,
             self._broadcast_loaded_layers if self.mla_broadcaster else None,
         )
+        # A dedup peer receives its KV on the forward stream, during the forward.
+        self.supports_load_ahead = self.mla_broadcaster is None
         self.pending_loads: dict[str, list[PoolTransfer]] = {}
         self.gc_frozen = False
         self.lookup_queue: Queue[
@@ -354,6 +356,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         ] = Queue()
         self.load_queue: Queue[
             tuple[int, dict[str, list[PoolTransfer]], object]
+            | tuple[int, dict[str, list[PoolTransfer]], object, Future[bool]]
             | tuple[Future[bool], list[PoolTransfer], object, int]
             | None
         ] = Queue()
@@ -603,6 +606,22 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self.load_queue.put((future, expanded, ready, kv_tokens))
         return future
 
+    def load_ahead(self, transfers: list[PoolTransfer]) -> Future[bool] | None:
+        """Read like a layer-wise load, but for no forward in particular."""
+        expanded = self.pool_group.resolve_transfers(
+            transfers, allow_partial=True, allow_missing_kv=True
+        )
+        if not expanded or not self.load_thread.is_alive():
+            return None
+        self.freeze_gc_once()
+        index = self.layer_done_counter.update_producer()
+        future = Future()
+        self.load_queue.put(
+            (index, {"ahead": expanded}, self.record_transfer_ready(), future)
+        )
+        self.stats["load"] += 1
+        return future
+
     def load_all_layers(self, transfers: list[PoolTransfer]) -> bool:
         if self.staging is not None:
             batches = {
@@ -743,6 +762,10 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 prefetch = isinstance(completion, Future)
                 if prefetch and not completion.set_running_or_notify_cancel():
                     continue
+                ahead = task[3] if not prefetch and len(task) > 3 else None
+                if ahead is not None and not ahead.set_running_or_notify_cancel():
+                    self.layer_done_counter.futures.pop(completion, None)
+                    continue
                 try:
                     if prefetch:
                         ready.synchronize()
@@ -758,11 +781,17 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                         completion.set_result(ok)
                     else:
                         self.load_layer_wise(completion, list(pending.values()), ready)
+                        if ahead is not None:
+                            # Every layer has resolved, so this does not wait.
+                            ahead.set_result(self.layer_done_counter.finish(completion))
                 except BaseException as error:
                     if prefetch:
                         completion.set_result(False)
                     else:
                         self.layer_done_counter.fail(completion, error)
+                        if ahead is not None:
+                            self.layer_done_counter.finish(completion)
+                            ahead.set_result(False)
                     logger.exception(
                         "Mooncake %s load batch failed",
                         "prefetch" if prefetch else "layer-wise",

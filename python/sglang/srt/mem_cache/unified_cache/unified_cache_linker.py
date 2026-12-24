@@ -21,6 +21,8 @@ A layer-wise load lands in device slots private to the loading request and joins
 only when that request inserts it like any computed KV. A failed load therefore
 reaches nothing but its own requests, which the scheduler aborts.
 Prefetch publishes complete KV before admission and recomputes failed reads.
+Under PP a layer-wise linker does the same for requests that queue behind running
+batches: a forward that waits for the store holds up every stage behind it.
 """
 
 from __future__ import annotations
@@ -264,6 +266,13 @@ class UnifiedCacheLinker(ABC):
         """Read all layers; the future completes after all device writes stop."""
         return None
 
+    # Whether a layer-wise linker implements load_ahead.
+    supports_load_ahead: bool = False
+
+    def load_ahead(self, transfers: list[PoolTransfer]) -> Future[bool] | None:
+        """Like :meth:`prefetch`, for a linker in layer-wise mode under PP."""
+        return None
+
     def select_prefetch_path(
         self,
         result: PrefetchLookupResult,
@@ -422,8 +431,8 @@ class ExternalCacheHitMarker(NamedTuple):
     device_hit_len: int
 
 
-# A PP offload decision travels as one int64 pair: (count, success bitmask).
-PP_OFFLOAD_COMMIT_LIMIT = 63
+# A PP decision on finished transfers is one int64 pair: (count, success bitmask).
+PP_TRANSFER_COMMIT_LIMIT = 63
 
 
 class _PreparedIngressMatch(msgspec.Struct):
@@ -501,6 +510,15 @@ class UnifiedCacheLinkerWrapper:
             raise ValueError("External linker prefetch currently requires PP=1.")
         if self.load_mode == "prefetch" and self.kv_sharded:
             raise ValueError("External linker prefetch does not support KV sharding.")
+        # Whether queued requests read their store tail before admission under PP.
+        self.loads_ahead = (
+            cache.pp_size > 1
+            and self.load_mode == "layer_wise"
+            and cache_linker.supports_load_ahead
+            and not self.kv_sharded
+            and set(cache.tree_components) == {ComponentType.FULL}
+            and envs.SGLANG_ENABLE_PP_LINKER_LOAD_AHEAD.get()
+        )
         self._windows = tuple(cache.components[slot] for slot in windows)
         # A window whose pages the store lacks tombstones restored tails instead.
         self._skipped_windows = tuple(
@@ -529,6 +547,9 @@ class UnifiedCacheLinkerWrapper:
         # PP: ACKs popped from the backend but not yet committed, oldest first.
         self.acked_offloads: list[bool] = []
         self.next_offload_seq = 0
+        # The same for loads ahead of admission, which finish in issue order.
+        self.acked_loads: list[bool] = []
+        self.next_load_seq = 0
         self.pp_offload_store = pp_offload_store
         self.pending_publications: deque[
             tuple[NodeId, DecLockRefParams, Future | None]
@@ -952,7 +973,66 @@ class UnifiedCacheLinkerWrapper:
             if state.discard:
                 self.check_prefetch_events()
 
+    def load_ahead(self, req: Req) -> Optional[int]:
+        """Start reading the store tail that ``match`` just found for a queued
+        request. Returns its tokens, 0 when there is no tail, or None when the
+        pool has no room for it now.
+
+        Every PP stage calls this for the same request in the same step, so the
+        result may depend only on state the stages share. A read this stage could
+        not start is one that failed.
+        """
+        hit = self.hit_markers.get(req.rid)
+        if hit is None or is_virtual_node(req.last_node):
+            return 0
+        cache = self.cache
+        tokens = len(hit.tail_hashes) * cache.page_size
+        end = hit.device_hit_len + tokens
+        anchor_lock = cache.inc_lock_ref(req.last_node).to_dec_params()
+        # After the lock, which takes the prefix out of the evictable size.
+        room = (
+            cache.token_to_kv_pool_allocator.available_size()
+            + cache.full_evictable_size()
+        )
+        (component,) = self._components
+        transfer = (
+            component.build_external_linker_transfer(
+                LinkerTransferPhase.LOAD, None, hit.tail_hashes
+            )
+            if tokens <= room
+            else None
+        )
+        if transfer is None:
+            cache.dec_lock_ref(req.last_node, anchor_lock)
+            return None
+        del self.hit_markers[req.rid]
+        try:
+            future = self.cache_linker.load_ahead([transfer])
+        except Exception:
+            logger.exception("Could not start the store read of %s", req.rid)
+            future = None
+        if future is None:
+            future = Future()
+            future.set_result(False)
+        self.prefetches[req.cache_request_handle] = _ExternalCachePrefetch(
+            key=RadixKey.from_req(
+                req, req.full_untruncated_fill_ids, is_bigram=cache.tree_core.is_eagle
+            )[:end],
+            hashes=hit.tail_hashes,
+            device_hit_len=hit.device_hit_len,
+            anchor_node_id=req.last_node,
+            anchor_lock=anchor_lock,
+            req=req,
+            lookup_future=None,
+            component_transfers=[(component, transfer)],
+            load_future=future,
+        )
+        self.next_load_seq += 1
+        return tokens
+
     def check_prefetch_progress(self, request: CacheRequestHandle) -> bool:
+        if self.loads_ahead:
+            return request not in self.prefetches
         state = self.prefetches.get(request)
         if state is None or state.discard:
             return True
@@ -1052,6 +1132,9 @@ class UnifiedCacheLinkerWrapper:
         return completed
 
     def check_prefetch_events(self) -> None:
+        if self.loads_ahead:
+            # The PP stages finish these together, in commit_pp_loads.
+            return
         has_publications = bool(self.pending_publications)
         lookup_pending = []
         load_pending = []
@@ -1748,19 +1831,22 @@ class UnifiedCacheLinkerWrapper:
             self.pp_offload_store[seq] = int(success)
             seq += 1
 
-    def pp_offload_consensus(self) -> tuple[int, int]:
-        # PP0 only: (count, success bitmask) of the oldest offloads every stage acked.
+    def _pp_transfer_consensus(self, keys: Sequence[int | str]) -> tuple[int, int]:
+        # PP0 only: (count, success bitmask) of the leading keys every stage acked.
         count = 0
         mask = 0
-        seq = self._committed_offload_seq()
-        for index in range(min(len(self.acked_offloads), PP_OFFLOAD_COMMIT_LIMIT)):
-            values = self.pp_offload_store.collect(seq + index)
+        for index, key in enumerate(keys[:PP_TRANSFER_COMMIT_LIMIT]):
+            values = self.pp_offload_store.collect(key)
             if any(value is None for value in values):
                 break
             if all(values):
                 mask |= 1 << index
             count += 1
         return count, mask
+
+    def pp_offload_consensus(self) -> tuple[int, int]:
+        seq = self._committed_offload_seq()
+        return self._pp_transfer_consensus(range(seq, seq + len(self.acked_offloads)))
 
     def commit_pp_offloads(self, count: int, mask: int) -> None:
         assert count <= len(self.acked_offloads)
@@ -1771,6 +1857,58 @@ class UnifiedCacheLinkerWrapper:
         self.commit_completed_offloads(
             [bool(mask >> index & 1) for index in range(count)]
         )
+
+    # ---- PP loads ahead of admission ----
+    # Publishing on a stage-local ACK would let the stages match different
+    # prefixes, so PP0 also decides when a load joins every stage's tree.
+
+    def _pp_load_keys(self, start: int, stop: int) -> list[str]:
+        # Offloads own the integer keys of the consensus store.
+        seq = self.next_load_seq - len(self.prefetches)
+        return [f"load-{seq + index}" for index in range(start, stop)]
+
+    def publish_completed_loads(self) -> None:
+        if not self.loads_ahead:
+            return
+        acked = len(self.acked_loads)
+        for state in islice(self.prefetches.values(), acked, None):
+            done, landed = self._load_progress(state)
+            if not done:
+                break
+            self.acked_loads.append(bool(landed))
+        for key, landed in zip(
+            self._pp_load_keys(acked, len(self.acked_loads)), self.acked_loads[acked:]
+        ):
+            self.pp_offload_store[key] = int(landed)
+
+    def pp_load_consensus(self) -> tuple[int, int]:
+        if not self.loads_ahead:
+            return 0, 0
+        return self._pp_transfer_consensus(self._pp_load_keys(0, len(self.acked_loads)))
+
+    def commit_pp_loads(self, count: int, mask: int) -> None:
+        assert count <= len(self.acked_loads)
+        for key in self._pp_load_keys(0, count):
+            self.pp_offload_store.pop(key)
+        del self.acked_loads[:count]
+        for index, request in enumerate(list(islice(self.prefetches, count))):
+            state = self.prefetches[request]
+            req = state.req
+            landed = bool(mask >> index & 1)
+            self._finish_prefetch(request, publish=landed and not state.discard)
+            if landed:
+                # Only a draft checkpoint still has a read left to fail.
+                req.pp_linker_verdict_end = req.m31_draft_restore_tokens
+            elif not state.discard:
+                logger.warning(
+                    "Store read of %d tokens failed; recomputing them: rid=%s",
+                    len(state.key) - state.device_hit_len,
+                    req.rid,
+                )
+                if self.metrics is not None:
+                    self.metrics.increment_linker_failures("load")
+                req.linker_load_ahead_tokens = 0
+                req.drop_external_cache_tail()
 
     def start_layer_wise_loading(self) -> int:
         self.inflight_load_index = self.cache_linker.start_layer_wise_loading()
@@ -1837,6 +1975,10 @@ class UnifiedCacheLinkerWrapper:
         self._clear_state()
 
     def _clear_state(self) -> None:
+        if self.loads_ahead:
+            for key in self._pp_load_keys(0, len(self.acked_loads)):
+                self.pp_offload_store.pop(key)
+            self.acked_loads.clear()
         for request, state in list(self.prefetches.items()):
             state.stop_reason = state.stop_reason or "released"
             self._finish_prefetch(request, publish=False)
