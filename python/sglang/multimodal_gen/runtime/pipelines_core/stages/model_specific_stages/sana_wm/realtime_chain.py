@@ -518,7 +518,6 @@ class SanaWMChunkedRefinerChainStage(SanaWMRealtimeStage):
         )
         return self._build_refiner_runner(
             legacy,
-            batch,
             device=device,
             spatial_shape=spatial_shape,
             seed=int(batch.extra.get("sana_wm_refiner_seed", batch.seed)),
