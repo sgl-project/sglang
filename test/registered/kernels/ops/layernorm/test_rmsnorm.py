@@ -16,7 +16,7 @@ register_cuda_ci(est_time=600, stage="base-b-kernel-unit", runner_config="1-gpu-
 register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 # Nightly is not redundant here: it sets SGLANG_JIT_KERNEL_RUN_FULL_TESTS=1 to expand get_ci_test_range sweeps.
 register_cuda_ci(est_time=1500, stage="nightly", runner_config="1-gpu-small")
-register_amd_ci(est_time=600, suite="jit-kernel-unit-test-amd")
+register_amd_ci(est_time=600, suite="base-a-jit-kernel-unit-test-amd")
 
 EPS = 1e-6
 DEVICE = "cuda"
@@ -241,6 +241,32 @@ def test_rmsnorm_empty() -> None:
 )
 def test_rmsnorm_hidden_size_support(hidden_size: int, expected: bool) -> None:
     assert jit_norm.is_supported_rmsnorm_hidden_size(hidden_size) is expected
+
+
+@pytest.mark.skipif(is_hip(), reason="MXFP8 RMSNorm requires CUDA")
+@pytest.mark.parametrize("num_tokens", [1, 6, 8, 128, 129])
+@pytest.mark.parametrize("cast_x", [False, True])
+def test_rmsnorm_mxfp8_bit_exact(num_tokens: int, cast_x: bool) -> None:
+    hidden_size = 5120
+    from sglang.kernels.ops.layernorm.rmsnorm_mxfp8 import rmsnorm_mxfp8
+
+    torch.manual_seed(0)
+    x = torch.randn(num_tokens, hidden_size, device=DEVICE, dtype=torch.bfloat16) * 3.0
+    w = torch.randn(hidden_size, device=DEVICE, dtype=torch.bfloat16)
+    y_ref = torch.empty_like(x)
+    jit_norm.rmsnorm(x, w, y_ref, EPS, cast_x_before_out_mul=cast_x)
+    y, q_got, sf_got = rmsnorm_mxfp8(
+        x, w, EPS, cast_x_before_out_mul=cast_x, return_bf16=False
+    )
+    assert y is None
+
+    from sglang.kernels.ops.quantization.mxfp8_swizzled_triton import (
+        mxfp8_quantize_swizzled,
+    )
+
+    q_ref, sf_ref = mxfp8_quantize_swizzled(y_ref)
+    assert torch.equal(q_got.view(torch.uint8), q_ref.view(torch.uint8))
+    assert torch.equal(sf_got, sf_ref)
 
 
 if __name__ == "__main__":

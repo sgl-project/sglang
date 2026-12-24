@@ -47,7 +47,7 @@ which would leave ``content`` empty and score 0.
 MXFP4 needs gfx95x, so this is MI35x-only and ROCm 7.2-only; it does not
 register on gfx942 (MI300/MI325).
 
-Registry: nightly-amd-8-gpu-mi35x-qwen38-mxfp4 suite
+Registry: nightly-test-8-gpu-amd-mi35x-qwen38-mxfp4 suite
 """
 
 import io
@@ -74,7 +74,7 @@ from sglang.test.test_utils import (
 # Register for AMD CI - Qwen3.8 MXFP4 accuracy + perf on MI35x (~4h: the 1.2 TB
 # checkpoint is loaded twice, once per phase, and dominates both)
 register_amd_ci(
-    est_time=14400, suite="nightly-amd-8-gpu-mi35x-qwen38-mxfp4", nightly=True
+    est_time=14400, suite="nightly-test-8-gpu-amd-mi35x-qwen38-mxfp4", nightly=True
 )
 
 QWEN38_MXFP4_MODEL_PATH = os.environ.get(
@@ -187,7 +187,7 @@ class TestQwen38Mxfp4MI35x(CustomTestCase):
             )
 
         # The leading 1 is repeated so generate_simple_markdown_report drops it
-        # as a warmup: bench_one_batch_server measures every batch as it comes,
+        # as a warmup: server_batch measures every batch as it comes,
         # and batch 1 is both the first and the row a cold cache distorts most.
         batch_sizes = _parse_int_list_env("NIGHTLY_BATCH_SIZES", "1,1,8,16,64")
         input_lens = tuple(_parse_int_list_env("NIGHTLY_INPUT_LENS", "1024"))

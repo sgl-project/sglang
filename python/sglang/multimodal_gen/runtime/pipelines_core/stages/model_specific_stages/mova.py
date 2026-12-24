@@ -29,13 +29,16 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_cfg_group,
     get_classifier_free_guidance_rank,
 )
-from sglang.multimodal_gen.runtime.distributed.sp_shard_utils import (
+from sglang.multimodal_gen.runtime.distributed.parallelism.sequence import (
     SpShard,
     gather_seq,
     shard_seq,
     tail_attn_meta,
 )
 from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
+from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
+    ComponentUse,
+)
 from sglang.multimodal_gen.runtime.models.bridges.mova_dual_tower import (
     rope_cos_sin_cache,
 )
@@ -45,13 +48,8 @@ from sglang.multimodal_gen.runtime.models.bridges.mova_dual_tower import (
 from sglang.multimodal_gen.runtime.models.dits.mova_video_dit import (
     sinusoidal_embedding_1d,
 )
-
-# Create aliases for backward compatibility
-video_sinusoidal_embedding_1d = sinusoidal_embedding_1d
-audio_sinusoidal_embedding_1d = sinusoidal_embedding_1d
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
-    ComponentUse,
-)
+from sglang.multimodal_gen.runtime.observability.perf_logger import StageProfiler
+from sglang.multimodal_gen.runtime.observability.profiler import SGLDiffusionProfiler
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch, Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.base import (
     PipelineStage,
@@ -69,7 +67,6 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.validators import (
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs, get_global_server_args
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-from sglang.multimodal_gen.runtime.utils.perf_logger import StageProfiler
 from sglang.multimodal_gen.runtime.utils.precision import (
     autocast_context as precision_autocast_context,
 )
@@ -78,7 +75,6 @@ from sglang.multimodal_gen.runtime.utils.precision import (
     temporary_modules_fp32_dtype,
 )
 from sglang.multimodal_gen.runtime.utils.precision_types import PRECISION_TO_TYPE
-from sglang.multimodal_gen.runtime.utils.profiler import SGLDiffusionProfiler
 from sglang.multimodal_gen.runtime.utils.torch_compile import (
     resolve_torch_compile_kwargs,
 )
@@ -379,7 +375,6 @@ class MOVADenoisingStage(PipelineStage):
         self,
         timestep: float,
         boundary_ratio: float | None,
-        server_args: ServerArgs,
         scheduler,
     ):
         if boundary_ratio is None or self.video_dit_2 is None:
@@ -415,7 +410,7 @@ class MOVADenoisingStage(PipelineStage):
         manager.begin_use(use, module=current_model)
         return True
 
-    def _ensure_shared_models_on_device(self, server_args: ServerArgs):
+    def _ensure_shared_models_on_device(self):
         """Ensure shared denoising modules are on the active device when cpu offload is enabled."""
         manager = self._component_residency_manager
         if manager is None:
@@ -459,7 +454,7 @@ class MOVADenoisingStage(PipelineStage):
     @torch.no_grad()
     def forward(self, batch: Req, server_args: ServerArgs) -> Req:
         self._maybe_compile_dits(server_args)
-        self._ensure_shared_models_on_device(server_args)
+        self._ensure_shared_models_on_device()
 
         paired_timesteps = batch.paired_timesteps
         if paired_timesteps is None:
@@ -508,7 +503,7 @@ class MOVADenoisingStage(PipelineStage):
                         timestep_device = audio_timestep_device = pair_t_device
 
                     cur_visual_dit = self._select_visual_dit(
-                        timestep.item(), boundary_ratio, server_args, scheduler
+                        timestep.item(), boundary_ratio, scheduler
                     )
 
                     attn_metadata = self._build_attn_metadata(
@@ -607,14 +602,14 @@ class MOVADenoisingStage(PipelineStage):
                         if batch.guidance_rescale > 0.0:
                             visual_noise_pred = self._apply_guidance_rescale(
                                 visual_noise_pred,
-                                pos[0] if pos[0] is not None else None,
+                                pos[0],
                                 batch.guidance_rescale,
                                 cfg_rank,
                                 enable_cfg_parallel,
                             )
                             audio_noise_pred = self._apply_guidance_rescale(
                                 audio_noise_pred,
-                                pos[1] if pos[1] is not None else None,
+                                pos[1],
                                 batch.guidance_rescale,
                                 cfg_rank,
                                 enable_cfg_parallel,
@@ -649,7 +644,7 @@ class MOVADenoisingStage(PipelineStage):
                     self.check_cancelled(batch)
                     if progress_bar is not None:
                         progress_bar.update()
-                    if not is_warmup and hasattr(self, "step_profile"):
+                    if not is_warmup:
                         self.step_profile()
 
         self._finish_active_component_use()
@@ -807,13 +802,13 @@ class MOVADenoisingStage(PipelineStage):
         )
         with autocast_ctx:
             visual_t = visual_dit.time_embedding(
-                video_sinusoidal_embedding_1d(visual_dit.freq_dim, timestep)
+                sinusoidal_embedding_1d(visual_dit.freq_dim, timestep)
             )
             visual_t_mod, _ = visual_dit.time_projection(visual_t)
             visual_t_mod = visual_t_mod.unflatten(1, (6, visual_dit.dim))
 
             audio_t = self.audio_dit.time_embedding(
-                audio_sinusoidal_embedding_1d(self.audio_dit.freq_dim, audio_timestep)
+                sinusoidal_embedding_1d(self.audio_dit.freq_dim, audio_timestep)
             )
             audio_t_mod, _ = self.audio_dit.time_projection(audio_t)
             audio_t_mod = audio_t_mod.unflatten(1, (6, self.audio_dit.dim))

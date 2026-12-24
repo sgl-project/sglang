@@ -18,6 +18,7 @@ from diffusers.utils import BaseOutput
 from einops import rearrange
 from torch import Tensor, nn
 
+from sglang.multimodal_gen.runtime.models.vaes.common import blend_tile_overlap
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
@@ -155,26 +156,6 @@ class ResnetBlock(nn.Module):
         return x + h
 
 
-class Downsample(nn.Module):
-    def __init__(self, in_channels: int, add_temporal_downsample: bool = True):
-        super().__init__()
-        self.add_temporal_downsample = add_temporal_downsample
-        stride = (2, 2, 2) if add_temporal_downsample else (1, 2, 2)
-        self.conv = Conv3d(
-            in_channels, in_channels, kernel_size=3, stride=stride, padding=0
-        )
-
-    def forward(self, x: Tensor):
-        spatial_pad = (0, 1, 0, 1, 0, 0)
-        x = nn.functional.pad(x, spatial_pad, mode="constant", value=0)
-        temporal_pad = (
-            (0, 0, 0, 0, 0, 1) if self.add_temporal_downsample else (0, 0, 0, 0, 1, 1)
-        )
-        x = nn.functional.pad(x, temporal_pad, mode="replicate")
-        x = self.conv(x)
-        return x
-
-
 class DownsampleDCAE(nn.Module):
     def __init__(
         self, in_channels: int, out_channels: int, add_temporal_downsample: bool = True
@@ -199,19 +180,6 @@ class DownsampleDCAE(nn.Module):
         B, C, T, H, W = shortcut.shape
         shortcut = shortcut.view(B, h.shape[1], self.group_size, T, H, W).mean(dim=2)
         return h + shortcut
-
-
-class Upsample(nn.Module):
-    def __init__(self, in_channels: int, add_temporal_upsample: bool = True):
-        super().__init__()
-        self.add_temporal_upsample = add_temporal_upsample
-        self.scale_factor = (2, 2, 2) if add_temporal_upsample else (1, 2, 2)
-        self.conv = Conv3d(in_channels, in_channels, kernel_size=3, stride=1, padding=1)
-
-    def forward(self, x: Tensor):
-        x = nn.functional.interpolate(x, scale_factor=self.scale_factor, mode="nearest")
-        x = self.conv(x)
-        return x
 
 
 class UpsampleDCAE(nn.Module):
@@ -537,28 +505,13 @@ class AutoencoderKLConv3D(ModelMixin, ConfigMixin):
         self.use_slicing = False
 
     def blend_h(self, a: torch.Tensor, b: torch.Tensor, blend_extent: int):
-        blend_extent = min(a.shape[-1], b.shape[-1], blend_extent)
-        for x in range(blend_extent):
-            b[:, :, :, :, x] = a[:, :, :, :, -blend_extent + x] * (
-                1 - x / blend_extent
-            ) + b[:, :, :, :, x] * (x / blend_extent)
-        return b
+        return blend_tile_overlap(a, b, blend_extent, dim=-1)
 
     def blend_v(self, a: torch.Tensor, b: torch.Tensor, blend_extent: int):
-        blend_extent = min(a.shape[-2], b.shape[-2], blend_extent)
-        for y in range(blend_extent):
-            b[:, :, :, y, :] = a[:, :, :, -blend_extent + y, :] * (
-                1 - y / blend_extent
-            ) + b[:, :, :, y, :] * (y / blend_extent)
-        return b
+        return blend_tile_overlap(a, b, blend_extent, dim=-2)
 
     def blend_t(self, a: torch.Tensor, b: torch.Tensor, blend_extent: int):
-        blend_extent = min(a.shape[-3], b.shape[-3], blend_extent)
-        for x in range(blend_extent):
-            b[:, :, x, :, :] = a[:, :, -blend_extent + x, :, :] * (
-                1 - x / blend_extent
-            ) + b[:, :, x, :, :] * (x / blend_extent)
-        return b
+        return blend_tile_overlap(a, b, blend_extent, dim=-3)
 
     def spatial_tiled_encode(self, x: torch.Tensor):
         B, C, T, H, W = x.shape

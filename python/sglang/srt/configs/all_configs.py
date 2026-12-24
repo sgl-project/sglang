@@ -3,6 +3,7 @@ from sglang.srt.configs.bailing_hybrid import BailingHybridConfig, BailingMoeV3V
 from sglang.srt.configs.bailing_moe_v2 import BailingMM2Config
 from sglang.srt.configs.beam import BeamConfig
 from sglang.srt.configs.chatglm import ChatGLMConfig
+from sglang.srt.configs.clover_moe import CloverMoeConfig
 from sglang.srt.configs.cohere2_moe import Cohere2MoeConfig
 from sglang.srt.configs.cosmos3 import (
     Cosmos3Config,
@@ -16,14 +17,17 @@ from sglang.srt.configs.deepseekvl2 import DeepseekVL2Config
 from sglang.srt.configs.dots3 import Dots3Config
 from sglang.srt.configs.dots_ocr import DotsOCRConfig
 from sglang.srt.configs.dots_vlm import DotsVLMConfig
+from sglang.srt.configs.ergo import ErgoConfig
 from sglang.srt.configs.ernie55 import Ernie5_5_MoeConfig
 from sglang.srt.configs.exaone import ExaoneConfig
 from sglang.srt.configs.falcon_h1 import FalconH1Config
 from sglang.srt.configs.flint import FlintConfig
+from sglang.srt.configs.gigachat4 import GigaChat4Config
 from sglang.srt.configs.gigachat35 import GigaChat35Config
 from sglang.srt.configs.glm5_next import Glm5NextConfig, Glm5NextTextConfig
 from sglang.srt.configs.granitemoehybrid import GraniteMoeHybridConfig
-from sglang.srt.configs.hy_v4 import HYV4Config
+from sglang.srt.configs.hy_v4 import HYV4Config, HYV4VLConfig, HYV4VLVisionConfig
+from sglang.srt.configs.hy_v4_flash import HYV4FlashConfig, HYV4FlashTextConfig
 from sglang.srt.configs.inkling import (
     InklingAudioConfig,
     InklingMMConfig,
@@ -58,9 +62,14 @@ from sglang.srt.configs.longcat_flash import LongcatFlashConfig
 from sglang.srt.configs.mamba import FalconMambaConfig, MambaConfig
 from sglang.srt.configs.mamba2 import Mamba2Config
 from sglang.srt.configs.minicpm import MiniCPMHybridConfig
+from sglang.srt.configs.minicpm5 import MiniCPM5Config
 from sglang.srt.configs.minicpmv4_6 import MiniCPMV4_6Config, MiniCPMV4_6VisionConfig
 from sglang.srt.configs.minicpmv4_7 import MiniCPMV4_7Config
 from sglang.srt.configs.minimax_vl import MiniMaxM3VLConfig
+from sglang.srt.configs.mistral_large_5 import (
+    MistralLarge5Config,
+    MistralLarge5TextConfig,
+)
 from sglang.srt.configs.muse_glimmer import (
     MuseGlimmerAssistantConfig,
     MuseGlimmerConfig,
@@ -76,6 +85,10 @@ from sglang.srt.configs.nano_nemotron_vl import (
     NemotronH_Omni_Reasoning_V3_Config,
 )
 from sglang.srt.configs.nemotron_h import NemotronHConfig, NemotronHPuzzleConfig
+from sglang.srt.configs.nemotron_labs_diffusion import NemotronLabsDiffusionConfig
+from sglang.srt.configs.nemotron_shortcut import (  # noqa: F401  registers its layout
+    NemotronShortcutLayout,
+)
 from sglang.srt.configs.olmo3 import Olmo3Config
 from sglang.srt.configs.qwen3_5 import (
     Qwen3_5Config,
@@ -94,6 +107,7 @@ from sglang.srt.configs.step3_vl import (
 )
 from sglang.srt.configs.step3p5 import Step3p5Config
 from sglang.srt.configs.step3p7 import Step3p7Config
+from sglang.srt.configs.step5 import Step5Config, Step5VLConfig
 from sglang.srt.configs.unlimited_ocr import UnlimitedVLConfig
 from sglang.srt.configs.xing4_0 import Xing4_0Config
 from sglang.srt.configs.zaya import ZayaConfig
@@ -107,6 +121,7 @@ __all__ = [
     "Ernie5_5_MoeConfig",
     "ExaoneConfig",
     "ChatGLMConfig",
+    "CloverMoeConfig",
     "Cohere2MoeConfig",
     "Cosmos3Config",
     "Cosmos3EdgeConfig",
@@ -146,6 +161,7 @@ __all__ = [
     "InternS2PreviewConfig",
     "IQuestQ1Config",
     "FlintConfig",
+    "ErgoConfig",
     "IQuestQ1MTPConfig",
     "InternS2MobiusConfig",
     "InternS2MobiusTextConfig",
@@ -155,9 +171,14 @@ __all__ = [
     "Dots3Config",
     "FalconH1Config",
     "FalconMambaConfig",
+    "GigaChat4Config",
     "GigaChat35Config",
     "GraniteMoeHybridConfig",
     "HYV4Config",
+    "HYV4VLConfig",
+    "HYV4VLVisionConfig",
+    "HYV4FlashConfig",
+    "HYV4FlashTextConfig",
     "MambaConfig",
     "Mamba2Config",
     "Lfm2Config",
@@ -167,6 +188,7 @@ __all__ = [
     "MiniCPMV4_6Config",
     "MiniCPMV4_6VisionConfig",
     "MiniCPMV4_7Config",
+    "NemotronLabsDiffusionConfig",
     "NemotronHConfig",
     "NemotronHPuzzleConfig",
     "NemotronH_Nano_VL_V2_Config",
@@ -176,10 +198,15 @@ __all__ = [
     "JetNemotronConfig",
     "JetVLMConfig",
     "MiniCPMHybridConfig",
+    "MiniCPM5Config",
     "Step3p5Config",
     "MiniMaxM3VLConfig",
+    "MistralLarge5Config",
+    "MistralLarge5TextConfig",
     "Spark2_5Config",
     "Step3p7Config",
+    "Step5Config",
+    "Step5VLConfig",
     "Qwen3ASRConfig",
     "InklingAudioConfig",
     "InklingMMConfig",

@@ -28,14 +28,11 @@ DEEPSEEK_V4_PRO_W4A8_16P_ENVS = {
     "SGLANG_SET_CPU_AFFINITY": "1",
     "SGLANG_NPU_USE_MULTI_STREAM": "1",
     "SGLANG_DSV4_FP4_EXPERTS": "False",
+    "TRITON_CACHE_DIR": "/tmp/triton_cache",
     # skip gpu branch
-    "SGLANG_OPT_USE_OVERLAP_STORE_CACHE": "False",
-    "FORCE_DRAFT_MODEL_NON_QUANT": "1",
     "SGLANG_OPT_FUSE_WQA_WKV": "0",
     "SGLANG_OPT_BF16_FP32_GEMM_ALGO": "torch",
     "SGLANG_OPT_USE_FUSED_HASH_TOPK": "False",
-    "SGLANG_OPT_USE_TILELANG_MHC_PRE": "False",
-    "SGLANG_OPT_DEEPGEMM_HC_PRENORM": "False",
     "SGLANG_OPT_USE_TILELANG_MHC_POST": "False",
     "SGLANG_OPT_FP8_WO_A_GEMM": "False",
     # [DEEPEP]
@@ -43,13 +40,9 @@ DEEPSEEK_V4_PRO_W4A8_16P_ENVS = {
     "DEEPEP_HYBRID_DEPLOYMENT": "1",
     "DEEP_NORMAL_MODE_USE_INT8_QUANT": "1",
     # [DSPARK]
-    "SGLANG_ENABLE_SPEC_V2": "1",
     "SGLANG_ENABLE_OVERLAP_PLAN_STREAM": "1",
     "SGLANG_RAGGED_VERIFY_MODE": "static",
-    "SGLANG_DSPARK_FAST_SAMPLING": "0",
     "SGLANG_DSPARK_ENABLE_MULTI_STREAM": "0",
-    "SGLANG_DSPARK_QUANT_AUDIT": "1",
-    "SGLANG_DSPARK_QUANT_AUDIT_STRICT": "0",
     "TRANSFORMERS_VERBOSITY": "error",
 }
 
@@ -62,9 +55,8 @@ DEEPSEEK_V4_PRO_W4A8_16P_OTHER_ARGS = [
     2,
     "--tp-size",
     32,
-    "--dp-size",
+    "--attn-dp-size",
     8,
-    "--enable-dp-attention",
     "--enable-dp-lm-head",
     "--trust-remote-code",
     "--attention-backend",

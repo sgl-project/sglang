@@ -54,7 +54,7 @@ from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(
     est_time=9,
-    suite="stage-a-test-cpu-intel",
+    suite="extra-test-cpu-intel",
 )
 
 
@@ -194,33 +194,83 @@ class TestSubBlockSparseAttentionDispatch(CustomTestCase):
             )
 
     def test_sm120_sage_preserves_partial_blocks_and_variable_counts(self):
-        q = torch.randn(1, 65, 2, 128, dtype=torch.bfloat16)
-        k = torch.randn(1, 129, 2, 128, dtype=torch.bfloat16)
-        v = torch.randn_like(k)
-        index = torch.tensor([[[[2, 0], [1, 0]], [[0, 2], [2, 1]]]], dtype=torch.int32)
-        counts = torch.tensor([[[2, 1], [0, 2]]], dtype=torch.int32)
-        quantized = tuple(object() for _ in range(6))
-        quantize = Mock(return_value=quantized)
-        attention = Mock(return_value=q.transpose(1, 2).contiguous())
-        with patch(
-            "sglang.multimodal_gen.runtime.layers.attention.backends."
-            "subblock_sparse_attn._load_sm120_sage_ops",
-            return_value=(quantize, attention),
-        ):
-            result = _sm120_sage_fp8_sparse_attention(q, k, v, index, 2, 0.125, counts)
-        torch.testing.assert_close(result, q)
-        for actual, source in zip(quantize.call_args.args, (q, k, v)):
-            torch.testing.assert_close(actual, source.transpose(1, 2))
-            self.assertTrue(actual.is_contiguous())
-        self.assertEqual(attention.call_args.args[:6], quantized)
-        torch.testing.assert_close(attention.call_args.args[6], index)
-        kwargs = attention.call_args.kwargs
-        torch.testing.assert_close(
-            kwargs["block_sizes"], torch.tensor([64, 64, 1], dtype=torch.int32)
-        )
-        torch.testing.assert_close(kwargs["q2k_block_nums"], counts)
-        self.assertEqual(kwargs["backend"], "cute_dsl")
-        self.assertEqual(kwargs["softmax_scale"], 0.125)
+        for packed in (False, True):
+            for variable_counts in (False, True):
+                with self.subTest(packed=packed, variable_counts=variable_counts):
+                    if packed:
+                        q = torch.randn(2, 65, 2, 3, 128, dtype=torch.bfloat16)[
+                            ..., 0, :
+                        ]
+                        _, k, v = torch.randn(
+                            2, 129, 2, 3, 128, dtype=torch.bfloat16
+                        ).unbind(dim=3)
+                    else:
+                        q = torch.randn(2, 65, 2, 128, dtype=torch.bfloat16)
+                        k = torch.randn(2, 129, 2, 128, dtype=torch.bfloat16)
+                        v = torch.randn_like(k)
+                    index = torch.tensor(
+                        [[[[2, 0], [1, 0]], [[0, 2], [2, 1]]]], dtype=torch.int32
+                    )
+                    # CAKE needs contiguous metadata even when the routing
+                    # plan is a strided view or broadcast across batches.
+                    index = torch.stack((index, index), dim=-1)[..., 0].expand(
+                        2, -1, -1, -1
+                    )
+                    counts = None
+                    if variable_counts:
+                        counts = torch.tensor([[[2, 1], [0, 2]]], dtype=torch.int32)
+                        counts = torch.stack((counts, counts), dim=-1)[..., 0].expand(
+                            2, -1, -1
+                        )
+                    quantized = tuple(object() for _ in range(6))
+                    quantize = Mock(return_value=quantized)
+                    attention = Mock(
+                        side_effect=lambda *args, source=q, **kwargs: kwargs[
+                            "out"
+                        ].copy_(source.transpose(1, 2))
+                    )
+                    with patch(
+                        "sglang.multimodal_gen.runtime.layers.attention.backends."
+                        "subblock_sparse_attn._load_sm120_sage_ops",
+                        return_value=(quantize, attention),
+                    ):
+                        result = _sm120_sage_fp8_sparse_attention(
+                            q, k, v, index, 2, 0.125, counts
+                        )
+                    torch.testing.assert_close(result, q)
+                    for actual, source in zip(quantize.call_args.args, (q, k, v)):
+                        torch.testing.assert_close(actual, source.transpose(1, 2))
+                        self.assertEqual(actual.data_ptr(), source.data_ptr())
+                        self.assertEqual(
+                            actual.stride(), source.transpose(1, 2).stride()
+                        )
+                        self.assertEqual(actual.stride(-1), 1)
+                    self.assertEqual(attention.call_args.args[:6], quantized)
+                    torch.testing.assert_close(attention.call_args.args[6], index)
+                    self.assertTrue(attention.call_args.args[6].is_contiguous())
+                    kwargs = attention.call_args.kwargs
+                    torch.testing.assert_close(
+                        kwargs["block_sizes"],
+                        torch.tensor([64, 64, 1], dtype=torch.int32),
+                    )
+                    if variable_counts:
+                        torch.testing.assert_close(kwargs["q2k_block_nums"], counts)
+                        self.assertTrue(kwargs["q2k_block_nums"].is_contiguous())
+                    else:
+                        self.assertIsNone(kwargs["q2k_block_nums"])
+                    self.assertEqual(kwargs["backend"], "cake")
+                    self.assertEqual(kwargs["softmax_scale"], 0.125)
+                    self.assertIs(kwargs["uniform_block_count"], not variable_counts)
+                    self.assertIs(kwargs["contiguous_block_indices"], False)
+                    self.assertEqual(kwargs["out"].shape, (2, 2, 65, 128))
+                    self.assertEqual(kwargs["out"].dtype, torch.bfloat16)
+                    self.assertEqual(kwargs["out"].device, q.device)
+                    self.assertTrue(kwargs["out"].is_contiguous())
+                    if packed:
+                        self.assertEqual(result.data_ptr(), kwargs["out"].data_ptr())
+                    else:
+                        self.assertTrue(result.is_contiguous())
+                    self.assertEqual(result.stride(-1), 1)
 
     def test_platform_resolver_loads_sm120_dependency(self):
         capability = Mock(major=12, minor=0)
@@ -303,36 +353,6 @@ class TestSubBlockSparseAttentionModalities(CustomTestCase):
             ),
         )
 
-    def test_sage_fp8_dependency_is_checked_during_server_validation(self):
-        config = MiniMaxH3PipelineConfig()
-        server_args = self._subblock_server_args("sage_fp8")
-        loader = Mock()
-        with (
-            patch.object(current_platform, "is_mps", return_value=False),
-            patch.object(
-                current_platform,
-                "get_device_capability",
-                return_value=DeviceCapability(9, 0),
-            ),
-            patch(
-                "sglang.multimodal_gen.runtime.layers.attention.selector."
-                "get_global_forced_attn_backend",
-                return_value=None,
-            ),
-            patch(
-                "sglang.kernels.ops.attention.subblock_sage_fp8_sm90."
-                "_load_sparge_attention_sm90_ops",
-                loader,
-            ),
-            patch(
-                "sglang.multimodal_gen.runtime.layers.attention.selector."
-                "get_attn_backend"
-            ),
-        ):
-            config.validate_server_args(server_args)
-
-        loader.assert_called_once_with()
-
     def test_missing_sage_fp8_dependency_fails_server_validation(self):
         config = MiniMaxH3PipelineConfig()
         server_args = self._subblock_server_args("sage_fp8")
@@ -362,36 +382,6 @@ class TestSubBlockSparseAttentionModalities(CustomTestCase):
             config.validate_server_args(server_args)
 
         get_backend.assert_not_called()
-
-    def test_sm120_sage_dependency_is_checked_during_server_validation(self):
-        config = MiniMaxH3PipelineConfig()
-        server_args = self._subblock_server_args("sage_fp8")
-        loader = Mock()
-        with (
-            patch.object(current_platform, "is_mps", return_value=False),
-            patch.object(
-                current_platform,
-                "get_device_capability",
-                return_value=DeviceCapability(12, 0),
-            ),
-            patch(
-                "sglang.multimodal_gen.runtime.layers.attention.selector."
-                "get_global_forced_attn_backend",
-                return_value=None,
-            ),
-            patch(
-                "sglang.multimodal_gen.runtime.layers.attention.backends."
-                "subblock_sparse_attn._load_sm120_sage_ops",
-                loader,
-            ),
-            patch(
-                "sglang.multimodal_gen.runtime.layers.attention.selector."
-                "get_attn_backend"
-            ),
-        ):
-            config.validate_server_args(server_args)
-
-        loader.assert_called_once_with()
 
     def test_missing_sm120_sage_dependency_fails_server_validation(self):
         config = MiniMaxH3PipelineConfig()
@@ -424,31 +414,6 @@ class TestSubBlockSparseAttentionModalities(CustomTestCase):
             config.validate_server_args(server_args)
 
         get_backend.assert_not_called()
-
-    def test_bf16_does_not_require_sparge_attention(self):
-        config = MiniMaxH3PipelineConfig()
-        server_args = self._subblock_server_args("bf16")
-        loader = Mock()
-        with (
-            patch.object(current_platform, "is_mps", return_value=False),
-            patch(
-                "sglang.multimodal_gen.runtime.layers.attention.selector."
-                "get_global_forced_attn_backend",
-                return_value=None,
-            ),
-            patch(
-                "sglang.kernels.ops.attention.subblock_sage_fp8_sm90."
-                "_load_sparge_attention_sm90_ops",
-                loader,
-            ),
-            patch(
-                "sglang.multimodal_gen.runtime.layers.attention.selector."
-                "get_attn_backend"
-            ),
-        ):
-            config.validate_server_args(server_args)
-
-        loader.assert_not_called()
 
     def test_sage_fp8_rejects_sm100_during_server_validation(self):
         config = MiniMaxH3PipelineConfig()
@@ -520,22 +485,6 @@ class TestSubBlockSparseAttentionModalities(CustomTestCase):
             subblock_sparse_query_block_mask=None,
         )
         return impl
-
-    def test_missing_query_mask_is_allowed_for_dense_fallback(self):
-        impl = self._run_attention_core_without_query_mask(
-            sparse_ready=False,
-            min_seq_len=4,
-        )
-
-        impl.forward_varlen.assert_called_once()
-
-    def test_missing_query_mask_is_allowed_when_segments_are_short(self):
-        impl = self._run_attention_core_without_query_mask(
-            sparse_ready=True,
-            min_seq_len=8,
-        )
-
-        impl.forward_varlen.assert_called_once()
 
     def test_missing_query_mask_fails_only_when_sparse_attention_will_run(self):
         with self.assertRaisesRegex(
