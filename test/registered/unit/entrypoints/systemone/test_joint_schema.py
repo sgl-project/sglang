@@ -54,6 +54,7 @@ from sglang.srt.model_executor.model_runner_components import weight_updater
 from sglang.srt.model_executor.model_runner_components.weight_updater import (
     WeightUpdater,
 )
+from sglang.srt.models.qwen3_5 import Qwen3_5ForConditionalGeneration
 from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
 from sglang.srt.models.qwen4_exp import Qwen4ExpForConditionalGeneration
 from sglang.srt.multimodal.media_io import ImageData
@@ -975,6 +976,158 @@ class TestClefQwen4Support(CustomTestCase):
             save_file(truncated, str(Path(clef_dir) / "joint_head.safetensors"))
             with self.assertRaises(RuntimeError):
                 clef_model.load_weights([])
+
+    def test_joint_head_loads_and_validates_from_runai_object_storage(self):
+        """RunAI s3:// Clef checkpoints load and validate joint_head.safetensors without cached_file."""
+        tiny_qwen4 = self._tiny_qwen4_config_dict()
+        cached_dir = self._write_checkpoint(tiny_qwen4, _TINY_JOINT_HEAD_CONFIG)
+        stream_meta_dir = self._write_checkpoint(tiny_qwen4, _TINY_JOINT_HEAD_CONFIG)
+        remote_store = tempfile.TemporaryDirectory()
+        self.addCleanup(remote_store.cleanup)
+
+        def write_head(dest: Path, scale: float, gate: float, bad_shape: bool = False):
+            head = JointSchemaHead(
+                **{k: v for k, v in _TINY_JOINT_HEAD_CONFIG.items() if k != "dropout"}
+            )
+            with torch.no_grad():
+                head.prior_logit_scale.fill_(scale)
+                head.residual_gate.fill_(gate)
+            sd = dict(head.state_dict())
+            if bad_shape:
+                sd["residual_gate"] = torch.zeros(2)
+            save_file(sd, str(dest))
+
+        cached_uri = "s3://bucket/clef-cached"
+        stream_uri = "s3://bucket/clef-stream/"
+        expected_stream_file = "s3://bucket/clef-stream/joint_head.safetensors"
+        remote_head_file = Path(remote_store.name) / "joint_head.safetensors"
+        write_head(Path(cached_dir) / "joint_head.safetensors", 1.25, -0.75)
+        write_head(remote_head_file, 2.5, -1.5)
+
+        stub_super_init, qwen4_config = self._stub_qwen4_model_and_config()
+        qwen35_config = SimpleNamespace(
+            architectures=["Qwen3_5ForConditionalGeneration"],
+            text_config=qwen4_config.text_config,
+        )
+        streamed_paths: list[str] = []
+
+        class RedirectingStreamer:
+            def __init__(self):
+                self._paths: list[str] = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def stream_files(self, paths, **_kwargs):
+                streamed_paths.extend(paths)
+                self._paths = [
+                    str(remote_head_file) if p == expected_stream_file else p
+                    for p in paths
+                ]
+
+            def get_tensors(self):
+                for path in self._paths:
+                    yield from load_file(path).items()
+
+        try:
+            from runai_model_streamer import SafetensorsStreamer as _RealStreamer
+        except ImportError:
+            streamer_cls = RedirectingStreamer
+        else:
+
+            class _WrappedRealStreamer(_RealStreamer):
+                def stream_files(self, paths, **kwargs):
+                    streamed_paths.extend(paths)
+                    mapped = [
+                        str(remote_head_file) if p == expected_stream_file else p
+                        for p in paths
+                    ]
+                    return super().stream_files(mapped, **kwargs)
+
+            streamer_cls = _WrappedRealStreamer
+
+        with (
+            override_platform(is_cuda=True),
+            mock.patch.object(
+                Qwen3VLForConditionalGeneration, "__init__", stub_super_init
+            ),
+            mock.patch(
+                "sglang.srt.models.qwen4_exp.get_num_fused_shared_experts",
+                return_value=0,
+            ),
+            mock.patch(
+                "sglang.srt.utils.runai_utils.ObjectStorageModel.get_path",
+                side_effect=lambda uri: (
+                    cached_dir if uri == cached_uri else stream_meta_dir
+                ),
+            ),
+            mock.patch(
+                "sglang.srt.utils.runai_utils.ObjectStorageModel.download_and_get_path",
+                side_effect=lambda uri: (
+                    cached_dir if uri == cached_uri else stream_meta_dir
+                ),
+            ),
+            mock.patch.dict(
+                sys.modules,
+                {
+                    "runai_model_streamer": SimpleNamespace(
+                        SafetensorsStreamer=streamer_cls
+                    )
+                },
+            ),
+        ):
+            publish(ServerArgs(model_path=cached_uri, device="cuda"), role="test")
+            qwen4_cached = Qwen4ExpForConditionalGeneration(qwen4_config)
+            qwen35_cached = Qwen3_5ForConditionalGeneration(qwen35_config)
+            qwen4_cached.load_weights([])
+            qwen35_cached._load_joint_head()
+            for model in (qwen4_cached, qwen35_cached):
+                self.assertAlmostEqual(
+                    model.pooler.head.prior_logit_scale.item(), 1.25, places=5
+                )
+                self.assertAlmostEqual(
+                    model.pooler.head.residual_gate.item(), -0.75, places=5
+                )
+            self.assertIsNone(
+                qwen4_cached._validate_disk_weight_update_source(cached_uri, None)
+            )
+            self.assertEqual(streamed_paths, [])
+
+            publish(ServerArgs(model_path=stream_uri, device="cuda"), role="test")
+            qwen4_stream = Qwen4ExpForConditionalGeneration(qwen4_config)
+            qwen35_stream = Qwen3_5ForConditionalGeneration(qwen35_config)
+            qwen4_stream.load_weights([])
+            qwen35_stream._load_joint_head()
+            for model in (qwen4_stream, qwen35_stream):
+                self.assertAlmostEqual(
+                    model.pooler.head.prior_logit_scale.item(), 2.5, places=5
+                )
+                self.assertAlmostEqual(
+                    model.pooler.head.residual_gate.item(), -1.5, places=5
+                )
+            self.assertIsNone(
+                qwen4_stream._validate_disk_weight_update_source(stream_uri, None)
+            )
+            self.assertEqual(streamed_paths, [expected_stream_file] * 3)
+
+            write_head(remote_head_file, 2.5, -1.5, bad_shape=True)
+            mismatch_err = qwen4_stream._validate_disk_weight_update_source(
+                stream_uri, None
+            )
+            self.assertIsNotNone(mismatch_err)
+            self.assertIn("keys or shapes do not match", mismatch_err)
+
+            remote_head_file.unlink()
+            missing_err = qwen4_stream._validate_disk_weight_update_source(
+                stream_uri, None
+            )
+            self.assertIsNotNone(missing_err)
+            self.assertIn(
+                "joint_head.safetensors is invalid or unreadable", missing_err
+            )
 
     def test_qwen4_joint_head_disk_weight_update_and_rejection(self):
         tiny_qwen4 = self._tiny_qwen4_config_dict()

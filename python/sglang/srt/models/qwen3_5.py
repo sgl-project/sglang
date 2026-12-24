@@ -57,7 +57,11 @@ from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
 )
 from sglang.srt.layers.flashinfer_comm_fusion import uses_cutedsl_ar_fusion
-from sglang.srt.layers.joint_schema_head import JointSchemaHead, JointSchemaPooler
+from sglang.srt.layers.joint_schema_head import (
+    JointSchemaHead,
+    JointSchemaPooler,
+    load_joint_head_state_dict,
+)
 from sglang.srt.layers.layer_boundary import (
     append_stages,
     declare_attn,
@@ -2633,11 +2637,7 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
     def _load_joint_head(self) -> None:
         """Load joint_head.safetensors, which the checkpoint index leaves out."""
         model = get_model()
-        state_dict = load_file(
-            cached_file(
-                model.model_path, "joint_head.safetensors", revision=model.revision
-            )
-        )
+        state_dict = load_joint_head_state_dict(model.model_path, model.revision)
         self.pooler.head.load_state_dict(state_dict, strict=True)
 
     def _load_decision_readout(self) -> None:

@@ -14,10 +14,7 @@ import torch
 import torch.nn.functional as F
 import triton
 import triton.language as tl
-from safetensors import safe_open
-from safetensors.torch import load_file
 from torch import nn
-from transformers.utils import cached_file
 
 from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
 from sglang.kernels.ops.quantization.fp4_fake_quant import fake_quant_compressed_kv
@@ -57,7 +54,12 @@ from sglang.srt.layers.hyperconnection import (
     GroupedGemmaRMSNorm,
     HyperConnectionConfig,
 )
-from sglang.srt.layers.joint_schema_head import JointSchemaHead, JointSchemaPooler
+from sglang.srt.layers.joint_schema_head import (
+    JointSchemaHead,
+    JointSchemaPooler,
+    load_joint_head_state_dict,
+    read_joint_head_shapes,
+)
 from sglang.srt.layers.layer_boundary import (
     GatedResidualState,
     SumGroup,
@@ -3241,17 +3243,11 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 "match the loaded joint-schema head configuration."
             )
         try:
-            head_path = cached_file(
-                model_path, "joint_head.safetensors", revision=revision
-            )
-            with safe_open(head_path, framework="pt") as f:
-                expected = {
-                    name: tuple(tensor.shape)
-                    for name, tensor in self.pooler.head.state_dict().items()
-                }
-                actual = {
-                    name: tuple(f.get_slice(name).get_shape()) for name in f.keys()
-                }
+            expected = {
+                name: tuple(tensor.shape)
+                for name, tensor in self.pooler.head.state_dict().items()
+            }
+            actual = read_joint_head_shapes(model_path, revision)
         except Exception as e:
             return (
                 f"Target checkpoint {model_path!r} joint_head.safetensors is invalid "
@@ -3266,11 +3262,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
 
     def _load_joint_head(self) -> None:
         model = get_model()
-        state_dict = load_file(
-            cached_file(
-                model.model_path, "joint_head.safetensors", revision=model.revision
-            )
-        )
+        state_dict = load_joint_head_state_dict(model.model_path, model.revision)
         self.pooler.head.load_state_dict(state_dict, strict=True)
 
     def precompile_kernels_after_loading(self) -> None:
