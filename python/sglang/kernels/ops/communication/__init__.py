@@ -19,6 +19,13 @@ register_op(
     target="sglang.kernels.ops.communication.dspark_sharded_accept:accept_sampling_sharded",
 )
 
+register_op(
+    "communication.dcp_a2a_lse_reduce_hip",
+    KernelBackend.JIT,
+    spec.HIP_ONLY,
+    module="dcp_a2a_hip",
+)
+
 # Fused all-reduce: cluster push (1-shot / 2-shot) and NVLS pull, named in compute order.
 for _mod, _fns in (
     (
