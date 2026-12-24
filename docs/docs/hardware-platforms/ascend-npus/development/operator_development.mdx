@@ -288,12 +288,18 @@ ascendc_library(no_workspace_kernel STATIC
 ```
 
 **For operators requiring workspace** (complex operators), add kernel source to
-`workspace_kernel` with the `-DHAVE_WORKSPACE -DHAVE_TILING` compile flags:
+`workspace_kernel`; this target is compiled with the `-DHAVE_WORKSPACE -DHAVE_TILING`
+flags:
 
 ```cmake
 ascendc_library(workspace_kernel STATIC
     # ... existing kernel files ...
     ${PROJECT_OP_SRC_BASE}/<op_name>/op_kernel/<op_name>_kernel.cpp
+)
+
+ascendc_compile_definitions(workspace_kernel PRIVATE
+    -DHAVE_WORKSPACE
+    -DHAVE_TILING
 )
 ```
 
@@ -361,7 +367,12 @@ the kernel, registering the torch op, building), and installing the
 `sgl-kernel-npu` wheel, call the operator in SGLang as follows:
 
 ```python
-import sgl_kernel_npu  # Loading the library auto-triggers libsgl_kernel_npu.so loading
+import torch
+import sgl_kernel_npu  # Importing the package triggers libsgl_kernel_npu.so loading
+
+# The helloworld kernel reads input tensors as fp16
+x = torch.randn(2048, dtype=torch.float16, device="npu")
+y = torch.randn(2048, dtype=torch.float16, device="npu")
 
 # Call the operator
 result = torch.ops.npu.helloworld(x, y)
