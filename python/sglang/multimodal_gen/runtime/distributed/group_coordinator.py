@@ -16,7 +16,10 @@ from torch.distributed import Backend, ProcessGroup
 from sglang.multimodal_gen.runtime.distributed.device_communicators.base_device_communicator import (
     DeviceCommunicatorBase,
 )
-from sglang.multimodal_gen.runtime.distributed.rank_wire import broadcast_values
+from sglang.multimodal_gen.runtime.distributed.rank_wire import (
+    TensorMetadata,
+    broadcast_values,
+)
 from sglang.multimodal_gen.runtime.distributed.utils import all_gather_single
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.logging_utils import (
@@ -34,8 +37,6 @@ from sglang.srt.utils.custom_op import register_custom_op
 from sglang.srt.utils.media_wire import MediaDecoder, encode_media
 
 logger = init_logger(__name__)
-
-from sglang.multimodal_gen.runtime.distributed.rank_wire import TensorMetadata
 
 # Diffusion image tokens make the output of a TP row-parallel projection much
 # larger than the token batches typically seen by the SRT custom all-reduce.
