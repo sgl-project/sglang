@@ -852,14 +852,6 @@ class Glm47MoeDetector(BaseFormatDetector):
 
         except Exception as e:
             logger.error(f"Error in parse_streaming_increment: {e}", exc_info=True)
-            self._buffer = ""
-            self._open_call = None
-            self._end_scan_pos = 0
-            if self.current_tool_name_sent:
-                self.current_tool_id += 1
-            self.current_tool_name_sent = False
-            self._streamed_raw_length = 0
-            self._reset_streaming_state()
             return StreamingParseResult(normal_text=current_text)
 
         return StreamingParseResult(normal_text=normal_text, calls=calls)

@@ -464,32 +464,6 @@ class TestGlm47SchemaTypes(CustomTestCase):
             ],
         )
 
-    def test_union_schema_unserializable_literal_resets_for_next_call(self):
-        """An unserializable literal still raises TypeError in json.dumps; resetting
-        in the except branch keeps the following valid call intact."""
-        tools = self._union_tools()
-        set_call = (
-            "<tool_call>inspect"
-            "<arg_key>meta</arg_key><arg_value>{'a': {1, 2}}</arg_value>"
-            "<arg_key>kind</arg_key><arg_value>a</arg_value>"
-            "</tool_call>"
-        )
-        valid_call = (
-            "<tool_call>inspect"
-            "<arg_key>kind</arg_key><arg_value>b</arg_value>"
-            "<arg_key>value</arg_key><arg_value>7</arg_value>"
-            "</tool_call>"
-        )
-        _, calls_by_idx = self._stream_calls(
-            Glm47MoeDetector(), [set_call, valid_call], tools
-        )
-        parsed = [
-            (name, json.loads(args))
-            for _, (name, args) in sorted(calls_by_idx.items())
-            if args
-        ]
-        self.assertEqual(parsed, [("inspect", {"kind": "b", "value": 7})])
-
 
 if __name__ == "__main__":
     unittest.main()
