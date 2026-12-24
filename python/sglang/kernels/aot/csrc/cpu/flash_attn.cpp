@@ -64,13 +64,12 @@ void flash_attn_kernel_impl(
     void* __restrict__ buffer,
     const int32_t* __restrict__ q_indices,
     const int32_t* __restrict__ kv_indices,
-    const int64_t* __restrict__ v_seq_offsets,
+    const int64_t* __restrict__ kv_seq_offsets,
     scalar_t* __restrict__ k_packed,
     scalar_t* __restrict__ v_packed,
     int total_q_blocks,
     int total_kv_blocks,
-    int64_t total_k_tokens,
-    int64_t total_v_padded_tokens,
+    int64_t total_kv_padded_tokens,
     int fixed_seqlen_q,
     int fixed_seqlen_k,
     int batches,
@@ -94,7 +93,9 @@ void flash_attn_kernel_impl(
   const int num_groups = num_heads / num_heads_kv;
   TORCH_CHECK(num_groups * num_heads_kv == num_heads);
 
-  const int64_t fixed_v_padded_seqlen_k = (static_cast<int64_t>(fixed_seqlen_k) + 1) & ~int64_t(1);
+  // Pad per-sequence KV length to multiple of 16 so prepacked K/V rows stay 64B-aligned
+  // and avoid oneDNN AMX BRGEMM odd-ldb slow paths (e.g. SigLIP2 tail kv_block_len=217).
+  const int64_t fixed_kv_padded_seqlen = (static_cast<int64_t>(fixed_seqlen_k) + 15) & ~int64_t(15);
 
   // Phase 1: Parallel single-pass K/V VNNI-2 prepacking (when cost model selects prepack)
   if constexpr (USE_PREPACK) {
@@ -108,36 +109,37 @@ void flash_attn_kernel_impl(
         int nb;
         int64_t seq_k_start_loc;
         int seqlen_k;
-        int64_t v_seq_off;
+        int64_t kv_seq_off;
         if constexpr (IS_VARLEN) {
           bs = kv_indices[kv_blk * 2 + 0];
           nb = kv_indices[kv_blk * 2 + 1];
           seq_k_start_loc = cu_seqlens_k[bs];
           seqlen_k = cu_seqlens_k[bs + 1] - cu_seqlens_k[bs];
-          v_seq_off = v_seq_offsets[bs];
+          kv_seq_off = kv_seq_offsets[bs];
         } else {
           bs = kv_blk / nb_per_seq;
           nb = kv_blk % nb_per_seq;
           seq_k_start_loc = static_cast<int64_t>(bs) * fixed_seqlen_k;
           seqlen_k = fixed_seqlen_k;
-          v_seq_off = static_cast<int64_t>(bs) * fixed_v_padded_seqlen_k;
+          kv_seq_off = static_cast<int64_t>(bs) * fixed_kv_padded_seqlen;
         }
 
         const int n = nb * BLOCK_N;
         const int kv_block_len = std::min(BLOCK_N, seqlen_k - n);
+        const int k_ldb = (kv_block_len + 15) & ~15;
 
         scalar_t* __restrict__ k_dst =
-            k_packed + (static_cast<int64_t>(head_kv_id) * total_k_tokens + seq_k_start_loc + n) * head_size;
+            k_packed + (static_cast<int64_t>(head_kv_id) * total_kv_padded_tokens + kv_seq_off + n) * head_size;
         pack_vnni<scalar_t>(
             /*    dst */ k_dst,
             /*    src */ k + (seq_k_start_loc + n) * k_strideN + head_kv_id * k_strideH,
             /*     N  */ kv_block_len,
             /*     K  */ head_size,
             /* ld_src */ k_strideN,
-            /* ld_dst */ kv_block_len);
+            /* ld_dst */ k_ldb);
 
         scalar_t* __restrict__ v_dst =
-            v_packed + (static_cast<int64_t>(head_kv_id) * total_v_padded_tokens + v_seq_off + n) * head_size_v;
+            v_packed + (static_cast<int64_t>(head_kv_id) * total_kv_padded_tokens + kv_seq_off + n) * head_size_v;
         pack_vnni2<scalar_t>(
             /*    dst */ v_dst,
             /*    src */ v + (seq_k_start_loc + n) * v_strideN + head_kv_id * v_strideH,
@@ -145,6 +147,14 @@ void flash_attn_kernel_impl(
             /*     N  */ head_size_v,
             /* ld_src */ v_strideN,
             /* ld_dst */ head_size_v);
+        // Zero-pad tail V rows to multiple of 16 (matching k_ldb) so P @ V BRGEMM K stays 16-aligned.
+        if (kv_block_len < k_ldb) {
+          const int64_t packed_rows = (kv_block_len + 1) >> 1;
+          const int64_t target_rows = k_ldb >> 1;
+          if (packed_rows < target_rows) {
+            fill_stub(v_dst + packed_rows * head_size_v * 2, 0.f, (target_rows - packed_rows) * head_size_v * 2);
+          }
+        }
 
         data_index_step(head_kv_id, num_heads_kv, kv_blk, total_kv_blocks);
       }
@@ -166,15 +176,17 @@ void flash_attn_kernel_impl(
     }
 
     int tid = get_thread_num();
-    // s_i and s_delta: [BLOCK_M, BLOCK_N]
+    // Separate s_i (FP32) and s_delta (scalar_t) to avoid store-forwarding stalls during softmax.
     float* __restrict__ s_i = reinterpret_cast<float*>(static_cast<char*>(buffer) + tid * buffer_size_per_thread);
-    scalar_t* __restrict__ s_delta = reinterpret_cast<scalar_t*>(s_i);
 
     // v_prime: [BLOCK_M, head_size_v]
     float* __restrict__ v_prime = s_i + BLOCK_M * BLOCK_N;
 
+    // s_delta: [BLOCK_M, BLOCK_N]
+    scalar_t* __restrict__ s_delta = reinterpret_cast<scalar_t*>(v_prime + BLOCK_M * head_size_v);
+
     // Btmp: [BLOCK_N, max(head_size, head_size_v)] (only needed when !USE_PREPACK)
-    scalar_t* __restrict__ Btmp = USE_PREPACK ? nullptr : reinterpret_cast<scalar_t*>(v_prime + BLOCK_M * head_size_v);
+    scalar_t* __restrict__ Btmp = USE_PREPACK ? nullptr : (s_delta + BLOCK_M * BLOCK_N);
     if constexpr (!USE_PREPACK) {
       fill_stub(Btmp, 0.f, BLOCK_N * ldb_tmp);
     }
@@ -190,7 +202,7 @@ void flash_attn_kernel_impl(
       int seqlen_q;
       int seqlen_k;
       int m;
-      int64_t v_seq_off;
+      int64_t kv_seq_off;
 
       if constexpr (IS_VARLEN) {
         int32_t cur_bs = q_indices[mb * 2 + 0];
@@ -199,14 +211,14 @@ void flash_attn_kernel_impl(
         seqlen_q = cu_seqlens_q[cur_bs + 1] - cu_seqlens_q[cur_bs];
         seqlen_k = cu_seqlens_k[cur_bs + 1] - cu_seqlens_k[cur_bs];
         m = q_indices[mb * 2 + 1] * BLOCK_M;
-        v_seq_off = USE_PREPACK ? v_seq_offsets[cur_bs] : 0;
+        kv_seq_off = USE_PREPACK ? kv_seq_offsets[cur_bs] : 0;
       } else {
         seq_q_start_loc = static_cast<int64_t>(bs) * fixed_seqlen_q;
         seq_k_start_loc = static_cast<int64_t>(bs) * fixed_seqlen_k;
         seqlen_q = fixed_seqlen_q;
         seqlen_k = fixed_seqlen_k;
         m = mb * BLOCK_M;
-        v_seq_off = USE_PREPACK ? static_cast<int64_t>(bs) * fixed_v_padded_seqlen_k : 0;
+        kv_seq_off = USE_PREPACK ? static_cast<int64_t>(bs) * fixed_kv_padded_seqlen : 0;
       }
 
       const int m_size = std::min(BLOCK_M, seqlen_q - m);
@@ -223,30 +235,33 @@ void flash_attn_kernel_impl(
       const int num_keys = causal ? std::min(m + m_size + causal_offset, seqlen_k) : seqlen_k;
       for (int n = 0; n < num_keys; n += BLOCK_N) {
         const int n_size = std::min(BLOCK_N, num_keys - n);
-        // Minimal even-K padding for VNNI-2 BRGEMM (P @ V)
-        const int padded_n_size = (n_size + 1) & ~1;
+        // Pad BRGEMM N (Q @ K) and K (P @ V) to multiple of 16 (<= BLOCK_N) to avoid oneDNN
+        // odd/unaligned tail slow paths; softmax and causal masking only consume n_size columns.
+        const int padded_n_size = (n_size + 15) & ~15;
 
         const scalar_t* __restrict__ k_blk_ptr;
         int k_ldb;
         if constexpr (USE_PREPACK) {
-          k_ldb = std::min(BLOCK_N, seqlen_k - n);
-          k_blk_ptr = k_packed + (static_cast<int64_t>(head_kv_id) * total_k_tokens + seq_k_start_loc + n) * head_size;
+          const int kv_block_len = std::min(BLOCK_N, seqlen_k - n);
+          k_ldb = (kv_block_len + 15) & ~15;
+          k_blk_ptr =
+              k_packed + (static_cast<int64_t>(head_kv_id) * total_kv_padded_tokens + kv_seq_off + n) * head_size;
         } else {
-          k_ldb = n_size;
+          k_ldb = padded_n_size;
           pack_vnni<scalar_t>(
               /*    dst */ Btmp,
               /*    src */ k + (seq_k_start_loc + n) * k_strideN + head_kv_id * k_strideH,
               /*     N  */ n_size,
               /*     K  */ head_size,
               /* ld_src */ k_strideN,
-              /* ld_dst */ n_size);
+              /* ld_dst */ k_ldb);
           k_blk_ptr = Btmp;
         }
 
         // calculate s_i <- Q @ K
         at::native::cpublas::brgemm(
             /* M     */ m_size,
-            /* N     */ n_size,
+            /* N     */ padded_n_size,
             /* K     */ head_size,
             /* lda   */ q_strideM,
             /* ldb   */ k_ldb,
@@ -268,15 +283,27 @@ void flash_attn_kernel_impl(
           }
         }
 
+        const bool is_first = (n == 0);
         for (int row = 0; row < m_size; ++row) {
           flash_attn_softmax<scalar_t, BLOCK_M, BLOCK_N>::apply(
-              s_i, s_delta, v_prime, s_prime, m_prime, m_size, n_size, padded_n_size, head_size_v, sm_scale, row);
+              s_i,
+              s_delta,
+              v_prime,
+              s_prime,
+              m_prime,
+              m_size,
+              n_size,
+              padded_n_size,
+              head_size_v,
+              sm_scale,
+              row,
+              is_first);
         }
 
         const scalar_t* __restrict__ v_blk_ptr;
         if constexpr (USE_PREPACK) {
           v_blk_ptr =
-              v_packed + (static_cast<int64_t>(head_kv_id) * total_v_padded_tokens + v_seq_off + n) * head_size_v;
+              v_packed + (static_cast<int64_t>(head_kv_id) * total_kv_padded_tokens + kv_seq_off + n) * head_size_v;
         } else {
           pack_vnni2<scalar_t>(
               /*    dst */ Btmp,
@@ -348,6 +375,7 @@ inline size_t per_thread_buffer_bytes(int head_size, int head_size_v, bool use_p
   const size_t raw_bytes =
       /* s_i     */ static_cast<size_t>(BLOCK_M) * BLOCK_N * sizeof(float) +
       /* v_prime */ static_cast<size_t>(BLOCK_M) * head_size_v * sizeof(float) +
+      /* s_delta */ static_cast<size_t>(BLOCK_M) * BLOCK_N * sizeof(uint16_t) +
       /* Btmp    */ btmp_bytes;
   return cpu::align_up_bytes(raw_bytes, cpu::kWorkspaceAlign);
 }
@@ -496,7 +524,6 @@ at::Tensor flash_attn_varlen_func(
   int num_threads = at::get_num_threads();
   const int32_t* cu_q_ptr = cu_seqlens_q.data_ptr<int32_t>();
   const int32_t* cu_k_ptr = cu_seqlens_k.data_ptr<int32_t>();
-  const int64_t total_k_tokens = k.size(0);
   const int num_groups = num_heads / num_heads_kv;
   TORCH_CHECK(num_groups * num_heads_kv == num_heads);
 
@@ -506,7 +533,7 @@ at::Tensor flash_attn_varlen_func(
   do {                                                                                                               \
     int total_q_blocks = 0;                                                                                          \
     int total_kv_blocks = 0;                                                                                         \
-    int64_t total_v_padded_tokens = 0;                                                                               \
+    int64_t total_kv_padded_tokens = 0;                                                                              \
     if (is_varlen) {                                                                                                 \
       for (int bs = 0; bs < num_seqs; ++bs) {                                                                        \
         const int32_t sq = cu_q_ptr[bs + 1] - cu_q_ptr[bs];                                                          \
@@ -514,19 +541,19 @@ at::Tensor flash_attn_varlen_func(
         TORCH_CHECK(sq <= max_seqlen_q && sk <= max_seqlen_k);                                                       \
         total_q_blocks += div_up(sq, BLOCK_M);                                                                       \
         total_kv_blocks += div_up(sk, BLOCK_N);                                                                      \
-        total_v_padded_tokens += (static_cast<int64_t>(sk) + 1) & ~int64_t(1);                                       \
+        total_kv_padded_tokens += (static_cast<int64_t>(sk) + 15) & ~int64_t(15);                                    \
       }                                                                                                              \
     } else {                                                                                                         \
       total_q_blocks = num_seqs * div_up<int>(max_seqlen_q, BLOCK_M);                                                \
       total_kv_blocks = num_seqs * div_up<int>(max_seqlen_k, BLOCK_N);                                               \
-      total_v_padded_tokens = static_cast<int64_t>(num_seqs) * ((max_seqlen_k + 1) & ~int64_t(1));                   \
+      total_kv_padded_tokens = static_cast<int64_t>(num_seqs) * ((max_seqlen_k + 15) & ~int64_t(15));                \
     }                                                                                                                \
                                                                                                                      \
     /* Cost model for global K/V prepacking: effective_reuse = Q-block x GQA-group visits per KV block. */           \
     const double avg_mb = static_cast<double>(total_q_blocks) / std::max(num_seqs, 1);                               \
     const double effective_reuse = causal ? 0.5 * (avg_mb + 1.0) * num_groups : avg_mb * num_groups;                 \
-    const size_t k_packed_elems = static_cast<size_t>(num_heads_kv) * total_k_tokens * head_size;                    \
-    const size_t v_packed_elems = static_cast<size_t>(num_heads_kv) * total_v_padded_tokens * head_size_v;           \
+    const size_t k_packed_elems = static_cast<size_t>(num_heads_kv) * total_kv_padded_tokens * head_size;            \
+    const size_t v_packed_elems = static_cast<size_t>(num_heads_kv) * total_kv_padded_tokens * head_size_v;          \
     const size_t prepack_bytes = (k_packed_elems + v_packed_elems) * sizeof(uint16_t);                               \
     const bool use_prepack = (effective_reuse >= 2.0) && (max_seqlen_k > 64) && (prepack_bytes <= kMaxPrepackBytes); \
                                                                                                                      \
@@ -537,14 +564,14 @@ at::Tensor flash_attn_varlen_func(
     /* 2. M-dependent metadata & prepacked K/V buffers second */                                                     \
     size_t off_q_idx = 0;                                                                                            \
     size_t off_kv_idx = 0;                                                                                           \
-    size_t off_v_off = 0;                                                                                            \
+    size_t off_kv_off = 0;                                                                                           \
     size_t off_kp = 0;                                                                                               \
     size_t off_vp = 0;                                                                                               \
     if (is_varlen) {                                                                                                 \
       off_q_idx = ws.reserve<int32_t>(static_cast<int64_t>(total_q_blocks) * 2);                                     \
       if (use_prepack) {                                                                                             \
         off_kv_idx = ws.reserve<int32_t>(static_cast<int64_t>(total_kv_blocks) * 2);                                 \
-        off_v_off = ws.reserve<int64_t>(num_seqs);                                                                   \
+        off_kv_off = ws.reserve<int64_t>(num_seqs);                                                                  \
       }                                                                                                              \
     }                                                                                                                \
     if (use_prepack) {                                                                                               \
@@ -556,12 +583,12 @@ at::Tensor flash_attn_varlen_func(
     void* buffer_ptr = ws.ptr<void>(off_buf);                                                                        \
     int32_t* q_indices_ptr = is_varlen ? ws.ptr<int32_t>(off_q_idx) : nullptr;                                       \
     int32_t* kv_indices_ptr = (is_varlen && use_prepack) ? ws.ptr<int32_t>(off_kv_idx) : nullptr;                    \
-    int64_t* v_seq_offsets_ptr = (is_varlen && use_prepack) ? ws.ptr<int64_t>(off_v_off) : nullptr;                  \
+    int64_t* kv_seq_offsets_ptr = (is_varlen && use_prepack) ? ws.ptr<int64_t>(off_kv_off) : nullptr;                \
                                                                                                                      \
     if (is_varlen) {                                                                                                 \
       int q_idx = 0;                                                                                                 \
       int kv_idx = 0;                                                                                                \
-      int64_t v_off = 0;                                                                                             \
+      int64_t kv_off = 0;                                                                                            \
       for (int32_t bs = 0; bs < num_seqs; ++bs) {                                                                    \
         const int32_t sq = cu_q_ptr[bs + 1] - cu_q_ptr[bs];                                                          \
         const int32_t q_blocks = div_up(sq, BLOCK_M);                                                                \
@@ -573,8 +600,8 @@ at::Tensor flash_attn_varlen_func(
         if (use_prepack) {                                                                                           \
           const int32_t sk = cu_k_ptr[bs + 1] - cu_k_ptr[bs];                                                        \
           const int32_t kv_blocks = div_up(sk, BLOCK_N);                                                             \
-          v_seq_offsets_ptr[bs] = v_off;                                                                             \
-          v_off += (static_cast<int64_t>(sk) + 1) & ~int64_t(1);                                                     \
+          kv_seq_offsets_ptr[bs] = kv_off;                                                                           \
+          kv_off += (static_cast<int64_t>(sk) + 15) & ~int64_t(15);                                                  \
           for (int32_t off = 0; off < kv_blocks; ++off) {                                                            \
             kv_indices_ptr[kv_idx * 2 + 0] = bs;                                                                     \
             kv_indices_ptr[kv_idx * 2 + 1] = off;                                                                    \
@@ -598,13 +625,12 @@ at::Tensor flash_attn_varlen_func(
             buffer_ptr,                                                                                              \
             q_indices_ptr,                                                                                           \
             kv_indices_ptr,                                                                                          \
-            v_seq_offsets_ptr,                                                                                       \
+            kv_seq_offsets_ptr,                                                                                      \
             kp_ptr,                                                                                                  \
             vp_ptr,                                                                                                  \
             total_q_blocks,                                                                                          \
             total_kv_blocks,                                                                                         \
-            total_k_tokens,                                                                                          \
-            total_v_padded_tokens,                                                                                   \
+            total_kv_padded_tokens,                                                                                  \
             static_cast<int>(max_seqlen_q),                                                                          \
             static_cast<int>(max_seqlen_k),                                                                          \
             num_seqs,                                                                                                \

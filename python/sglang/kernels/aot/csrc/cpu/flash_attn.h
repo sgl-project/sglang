@@ -101,50 +101,77 @@ struct flash_attn_softmax {
       int padded_n_size,
       int head_size_v,
       const float sm_scale,
-      int row) {
+      int row,
+      bool is_first = false) {
     using Vec = at::vec::Vectorized<float>;
     const Vec scale_vec = Vec(sm_scale);
-    float* s_delta = s_i;
+    float* __restrict__ s_row = s_i + row * BLOCK_N;
+    scalar_t* __restrict__ s_delta_row = s_delta2 + row * BLOCK_N;
     // s_i <- s_i * scale
-    at::vec::map<float>([scale_vec](Vec x) { return x * scale_vec; }, s_i + row * BLOCK_N, s_i + row * BLOCK_N, n_size);
+    at::vec::map<float>([scale_vec](Vec x) { return x * scale_vec; }, s_row, s_row, n_size);
 
     // m_i: max value per row
-    float m_i =
-        at::vec::reduce_all<float>([](Vec& x, Vec& y) { return at::vec::maximum(x, y); }, s_i + row * BLOCK_N, n_size);
+    float m_i = at::vec::reduce_all<float>([](Vec& x, Vec& y) { return at::vec::maximum(x, y); }, s_row, n_size);
     m_i = std::max(m_i, m_prime[row]);
     if (m_i == -std::numeric_limits<float>::infinity()) {
-      fill_stub(s_delta2 + row * BLOCK_N, 0.f, padded_n_size);
+      fill_stub(s_delta_row, 0.f, padded_n_size);
       return;
     }
 
-    // m_delta <- exp(m' - m_i)
-    float m_delta = std::exp(m_prime[row] - m_i);
+    // s_i <- exp(s_i - m_i)
+    at::vec::map<float>([m_i](Vec x) { return (x - Vec(m_i)).fexp_u20(); }, s_row, s_row, n_size);
+    float row_sum = at::vec::reduce_all<float>([](Vec& x, Vec& y) { return x + y; }, s_row, n_size);
 
-    // s_delta <- exp(s_i - m_i)
-    at::vec::map<float>(
-        [m_i](Vec x) { return (x - Vec(m_i)).fexp_u20(); }, s_delta + row * BLOCK_N, s_i + row * BLOCK_N, n_size);
-
-    // s' <- s' * m_delta + sum(s_delta)
-    s_prime[row] *= m_delta;
-    s_prime[row] += at::vec::reduce_all<float>([](Vec& x, Vec& y) { return x + y; }, s_delta + row * BLOCK_N, n_size);
-
-    m_prime[row] = m_i;
-
-    // v' <- v' * m_delta
-    at::vec::map<float>(
-        [m_delta](Vec x) { return x * Vec(m_delta); },
-        v_prime + row * head_size_v,
-        v_prime + row * head_size_v,
-        head_size_v);
+    if (is_first) {
+      s_prime[row] = row_sum;
+      m_prime[row] = m_i;
+    } else if (m_i == m_prime[row]) {
+      s_prime[row] += row_sum;
+    } else {
+      float m_delta = std::exp(m_prime[row] - m_i);
+      s_prime[row] = s_prime[row] * m_delta + row_sum;
+      m_prime[row] = m_i;
+      at::vec::map<float>(
+          [m_delta](Vec x) { return x * Vec(m_delta); },
+          v_prime + row * head_size_v,
+          v_prime + row * head_size_v,
+          head_size_v);
+    }
 
     // Keep s_delta row-major for the following brgemm(P @ V), and only
     // convert the columns that brgemm will consume.
-    fill_stub(s_delta + row * BLOCK_N + n_size, 0.f, padded_n_size - n_size);
-    copy_stub<scalar_t>(s_delta2 + row * BLOCK_N, s_delta + row * BLOCK_N, 1.f, padded_n_size);
+    fill_stub(s_row + n_size, 0.f, padded_n_size - n_size);
+    copy_stub<scalar_t>(s_delta_row, s_row, 1.f, padded_n_size);
   }
 };
 
 #if defined(CPU_CAPABILITY_AVX512)
+// Fast 2^x (same Horner polynomial as _mm512_fexp_u20_ps in vec.h), skipping the per-element log2(e) multiply.
+static inline __m512 fexp2_u20_ps(const __m512 vec_src_in) {
+  const __m512 vec_c0 = _mm512_set1_ps(0.00010703434948458272f);
+  const __m512 vec_c1 = _mm512_set1_ps(0.30354260500649682f);
+  const __m512 vec_c2 = _mm512_set1_ps(-0.22433836478672356f);
+  const __m512 vec_c3 = _mm512_set1_ps(-0.079204240219773236f);
+  const __m512 vec_a = _mm512_set1_ps(static_cast<float>(1 << 23));
+  const __m512 vec_b = _mm512_set1_ps(static_cast<float>(1 << 23) * 127.f);
+  const __m512 vec_min = _mm512_set1_ps(-126.f);
+  const __m512 vec_max = _mm512_set1_ps(128.f);
+
+  const __mmask16 min_mask = _mm512_cmp_ps_mask(vec_src_in, vec_min, _CMP_LT_OS);
+  const __mmask16 max_mask = _mm512_cmp_ps_mask(vec_src_in, vec_max, _CMP_GT_OS);
+
+  const __m512 vec_frac = _mm512_sub_ps(vec_src_in, _mm512_floor_ps(vec_src_in));
+  __m512 vec_res = _mm512_fmadd_ps(vec_frac, vec_c3, vec_c2);
+  vec_res = _mm512_fmadd_ps(vec_frac, vec_res, vec_c1);
+  vec_res = _mm512_fmadd_ps(vec_frac, vec_res, vec_c0);
+
+  const __m512 vec_src = _mm512_sub_ps(vec_src_in, vec_res);
+  __m512i casted = _mm512_cvttps_epi32(_mm512_fmadd_ps(vec_a, vec_src, vec_b));
+  casted = _mm512_mask_mov_epi32(casted, min_mask, _mm512_setzero_si512());
+  casted = _mm512_mask_mov_epi32(casted, max_mask, _mm512_set1_epi32(0x7F800000));
+  return _mm512_castsi512_ps(casted);
+}
+
 template <int BLOCK_M, int BLOCK_N>
 struct flash_attn_softmax<at::BFloat16, BLOCK_M, BLOCK_N> {
   static inline void apply(
@@ -158,95 +185,119 @@ struct flash_attn_softmax<at::BFloat16, BLOCK_M, BLOCK_N> {
       int padded_n_size,
       int head_size_v,
       const float sm_scale,
-      int row) {
-    float* s_delta = s_i;
+      int row,
+      bool is_first = false) {
+    constexpr float NEG_INF = -std::numeric_limits<float>::infinity();
+    const __m512 vneg_inf = _mm512_set1_ps(NEG_INF);
     const __m512 vscale = _mm512_set1_ps(sm_scale);
 
-    int n_remainder = n_size & 15;  // 0xF
-    const __mmask16 vmask = (1ULL << n_remainder) - 1;
+    const int n_remainder = n_size & 15;
+    const __mmask16 vmask = static_cast<__mmask16>((1ULL << n_remainder) - 1);
 
-    int v_remainder = head_size_v & 15;  // 0xF
-    const __mmask16 vmask1 = (1ULL << v_remainder) - 1;
+    const float* __restrict__ s_row = s_i + row * BLOCK_N;
+    at::BFloat16* __restrict__ s_delta_row = s_delta2 + row * BLOCK_N;
 
-    constexpr float NEG_INF = -std::numeric_limits<float>::infinity();
-
-    __m512 va;
-    __m256i vb;
-    __m512 vmax;
-    __m512 vsum;
-    __m512 vmdelta;
-
-    const __m512 vneg_inf = _mm512_set1_ps(NEG_INF);
-
-    int m = row;
-    vmax = vneg_inf;
-
-    // s_i <- s_i * scale
-    int n = 0;
-    for (; n <= n_size - 16; n += 16) {
-      va = _mm512_mul_ps(_mm512_loadu_ps(s_i + m * BLOCK_N + n), vscale);
-      vmax = _mm512_max_ps(va, vmax);
+    // Pass 1: 2-way max reduction without touching s_i (when sm_scale > 0, max(s*scale) == max(s)*scale).
+    float row_max;
+    if (sm_scale > 0.f) {
+      __m512 vmax0 = vneg_inf;
+      __m512 vmax1 = vneg_inf;
+      int n = 0;
+      for (; n <= n_size - 32; n += 32) {
+        vmax0 = _mm512_max_ps(vmax0, _mm512_loadu_ps(s_row + n));
+        vmax1 = _mm512_max_ps(vmax1, _mm512_loadu_ps(s_row + n + 16));
+      }
+      for (; n <= n_size - 16; n += 16) {
+        vmax0 = _mm512_max_ps(vmax0, _mm512_loadu_ps(s_row + n));
+      }
+      if (n_remainder > 0) {
+        vmax0 = _mm512_max_ps(vmax0, _mm512_mask_loadu_ps(vneg_inf, vmask, s_row + n));
+      }
+      row_max = _mm512_reduce_max_ps(_mm512_max_ps(vmax0, vmax1)) * sm_scale;
+    } else {
+      __m512 vmax0 = vneg_inf;
+      __m512 vmax1 = vneg_inf;
+      int n = 0;
+      for (; n <= n_size - 32; n += 32) {
+        vmax0 = _mm512_max_ps(vmax0, _mm512_mul_ps(_mm512_loadu_ps(s_row + n), vscale));
+        vmax1 = _mm512_max_ps(vmax1, _mm512_mul_ps(_mm512_loadu_ps(s_row + n + 16), vscale));
+      }
+      for (; n <= n_size - 16; n += 16) {
+        vmax0 = _mm512_max_ps(vmax0, _mm512_mul_ps(_mm512_loadu_ps(s_row + n), vscale));
+      }
+      if (n_remainder > 0) {
+        vmax0 = _mm512_max_ps(vmax0, _mm512_mul_ps(_mm512_mask_loadu_ps(vneg_inf, vmask, s_row + n), vscale));
+      }
+      row_max = _mm512_reduce_max_ps(_mm512_max_ps(vmax0, vmax1));
     }
-    if (n_remainder > 0) {
-      va = _mm512_mul_ps(_mm512_mask_loadu_ps(vneg_inf, vmask, s_i + m * BLOCK_N + n), vscale);
-      vmax = _mm512_max_ps(va, vmax);
-    }
 
-    // m_i: max value per row
-    float m_i = _mm512_reduce_max_ps(vmax);
-    m_i = std::max(m_i, m_prime[m]);
+    const float prev_m = m_prime[row];
+    const float m_i = std::max(row_max, prev_m);
     if (m_i == NEG_INF) {
-      fill_stub(s_delta2 + m * BLOCK_N, 0.f, padded_n_size);
+      fill_stub(s_delta_row, 0.f, padded_n_size);
       return;
     }
-    vmax = _mm512_set1_ps(m_i);
 
-    // m_delta <- exp(m' - m_i)
-    float m_delta = std::exp(m_prime[m] - m_i);
-
-    // s_delta <- exp(s_i - m_i)
-    vsum = _mm512_setzero_ps();
-    for (n = 0; n <= n_size - 16; n += 16) {
-      va = _mm512_mul_ps(_mm512_loadu_ps(s_i + m * BLOCK_N + n), vscale);
-      va = _mm512_fexp_u20_ps(_mm512_sub_ps(va, vmax));
-      vsum = _mm512_add_ps(vsum, va);
-
-      vb = (__m256i)(_mm512_cvtneps_pbh(va));
-      _mm256_storeu_si256(reinterpret_cast<__m256i*>(s_delta2 + m * BLOCK_N + n), vb);
+    // Pass 2: 2-way fused exp2(s * (sm_scale*log2e) - m_i*log2e) -> sum + 512-bit BF16 store.
+    constexpr float kLog2e = 1.4426950408889634074f;
+    const __m512 vscale_log2e = _mm512_set1_ps(sm_scale * kLog2e);
+    const __m512 vneg_mi_log2e = _mm512_set1_ps(-m_i * kLog2e);
+    __m512 vsum0 = _mm512_setzero_ps();
+    __m512 vsum1 = _mm512_setzero_ps();
+    int n = 0;
+    for (; n <= n_size - 32; n += 32) {
+      __m512 va0 = fexp2_u20_ps(_mm512_fmadd_ps(_mm512_loadu_ps(s_row + n), vscale_log2e, vneg_mi_log2e));
+      __m512 va1 = fexp2_u20_ps(_mm512_fmadd_ps(_mm512_loadu_ps(s_row + n + 16), vscale_log2e, vneg_mi_log2e));
+      vsum0 = _mm512_add_ps(vsum0, va0);
+      vsum1 = _mm512_add_ps(vsum1, va1);
+      __m512i vb = (__m512i)(_mm512_cvtne2ps_pbh(va1, va0));
+      _mm512_storeu_si512(s_delta_row + n, vb);
+    }
+    for (; n <= n_size - 16; n += 16) {
+      __m512 va = fexp2_u20_ps(_mm512_fmadd_ps(_mm512_loadu_ps(s_row + n), vscale_log2e, vneg_mi_log2e));
+      vsum0 = _mm512_add_ps(vsum0, va);
+      __m256i vb = (__m256i)(_mm512_cvtneps_pbh(va));
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(s_delta_row + n), vb);
     }
     if (n_remainder > 0) {
-      va = _mm512_mul_ps(_mm512_mask_loadu_ps(vneg_inf, vmask, s_i + m * BLOCK_N + n), vscale);
-      va = _mm512_fexp_u20_ps(_mm512_sub_ps(va, vmax));
-      vsum = _mm512_add_ps(vsum, va);
-
-      vb = (__m256i)(_mm512_cvtneps_pbh(va));
-      _mm256_mask_storeu_epi16(reinterpret_cast<__m256i*>(s_delta2 + m * BLOCK_N + n), vmask, vb);
+      __m512 va =
+          fexp2_u20_ps(_mm512_fmadd_ps(_mm512_mask_loadu_ps(vneg_inf, vmask, s_row + n), vscale_log2e, vneg_mi_log2e));
+      vsum0 = _mm512_add_ps(vsum0, va);
+      __m256i vb = (__m256i)(_mm512_cvtneps_pbh(va));
+      _mm256_mask_storeu_epi16(reinterpret_cast<__m256i*>(s_delta_row + n), vmask, vb);
     }
 
-    // s' <- s' * m_delta + sum(s_delta)
-    s_prime[m] *= m_delta;
-    s_prime[m] += _mm512_reduce_add_ps(vsum);
-
-    m_prime[m] = m_i;
-
-    // pad s_delta with 0, pad_size range from [0, 32)
-    int pad_size = padded_n_size - n_size;
+    // pad s_delta with 0, pad_size range from [0, 1]
+    const int pad_size = padded_n_size - n_size;
     if (pad_size > 0) {
       const __m512i vzero = _mm512_setzero_si512();
-      __mmask32 vmask2 = (1ULL << pad_size) - 1;
-      _mm512_mask_storeu_epi16(reinterpret_cast<__m512i*>(s_delta2 + m * BLOCK_N + n_size), vmask2, vzero);
+      const __mmask32 vmask2 = static_cast<__mmask32>((1ULL << pad_size) - 1);
+      _mm512_mask_storeu_epi16(reinterpret_cast<__m512i*>(s_delta_row + n_size), vmask2, vzero);
     }
 
-    // v' <- v' * m_delta
-    vmdelta = _mm512_set1_ps(m_delta);
-    int k = 0;
-    for (; k <= head_size_v - 16; k += 16) {
-      va = _mm512_mul_ps(_mm512_loadu_ps(v_prime + m * head_size_v + k), vmdelta);
-      _mm512_storeu_ps(reinterpret_cast<__m512*>(v_prime + m * head_size_v + k), va);
-    }
-    if (v_remainder > 0) {
-      va = _mm512_mul_ps(_mm512_maskz_loadu_ps(vmask1, v_prime + m * head_size_v + k), vmdelta);
-      _mm512_mask_storeu_ps(reinterpret_cast<__m512*>(v_prime + m * head_size_v + k), vmask1, va);
+    const float row_sum = _mm512_reduce_add_ps(_mm512_add_ps(vsum0, vsum1));
+    if (is_first) {
+      s_prime[row] = row_sum;
+      m_prime[row] = m_i;
+    } else if (m_i == prev_m) {
+      s_prime[row] += row_sum;
+    } else {
+      const float m_delta = std::exp(prev_m - m_i);
+      s_prime[row] = s_prime[row] * m_delta + row_sum;
+      m_prime[row] = m_i;
+
+      // v' <- v' * m_delta
+      const __m512 vmdelta = _mm512_set1_ps(m_delta);
+      float* __restrict__ v_row = v_prime + row * head_size_v;
+      const int v_remainder = head_size_v & 15;
+      const __mmask16 vmask1 = static_cast<__mmask16>((1ULL << v_remainder) - 1);
+      int k = 0;
+      for (; k <= head_size_v - 16; k += 16) {
+        _mm512_storeu_ps(v_row + k, _mm512_mul_ps(_mm512_loadu_ps(v_row + k), vmdelta));
+      }
+      if (v_remainder > 0) {
+        _mm512_mask_storeu_ps(v_row + k, vmask1, _mm512_mul_ps(_mm512_maskz_loadu_ps(vmask1, v_row + k), vmdelta));
+      }
     }
   }
 };
