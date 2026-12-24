@@ -1789,20 +1789,20 @@ class LogitsProcessor(nn.Module):
         lm_head: VocabParallelEmbedding,
         logits_metadata: LogitsMetadata,
     ) -> bool:
-        # Added-vocabulary layouts interleave original and added ranges across
-        # ranks. The candidate helper requires one contiguous range per rank.
-        # Candidate indices travel as fp32, including the empty-shard sentinel.
         return (
             self.defer_decode_gather
             and logits_metadata.forward_mode.is_decode()
             and self.beam_trie_output_head is None
             and isinstance(lm_head, VocabParallelEmbedding)
+            # Added vocabulary interleaves ranges across ranks; candidates need one
+            # contiguous range per rank.
             and lm_head.shard_indices.num_added_elements_padded == 0
             and logits.is_cuda
             and not (_is_npu or _is_cpu)
             and logits.dtype in (torch.float32, torch.bfloat16, torch.float16)
             and logits.ndim == 2
             and logits.stride(1) == 1
+            # Candidate indices travel as fp32, including the empty-shard sentinel.
             and 0 < self.vocab_size < 2**24
             and lm_head.num_embeddings_padded < 2**24
         )
@@ -1901,7 +1901,7 @@ class LogitsProcessor(nn.Module):
     def deferred_local_argmax(
         self, logits: torch.Tensor, *, torch_compatible: bool = False
     ) -> torch.Tensor:
-        """This rank's row maxima of a target-verify vocab shard: fp32 [num_tokens, 2]
+        """This rank's row maxima of a deferred vocab shard: fp32 [num_tokens, 2]
         (the (softcapped) max, its global vocab index)."""
         group = get_parallel().tp_group
         shard_width = logits.shape[1]

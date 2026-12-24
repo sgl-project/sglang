@@ -29,8 +29,6 @@ class ShardedGreedyConfiguration:
     def freeze(
         self,
         *,
-        # A Torch model's processors are bound through modules(); any other model
-        # (the MLX stub) keeps full logits.
         model: object,
         sampling_pipeline: Optional[SamplingPipeline],
         sampling_observer,

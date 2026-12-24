@@ -1,6 +1,7 @@
 """Native decode shards cross real TP collectives and changed-input graph replay.
 
-Only the terminal LM-head computation is substituted. The producing-model
+The model body and LM head, the logits gatherer, DP-attention hidden-state
+gathering and the forward/parallel accessors are substituted. The producing-model
 contract, logits processing, startup agreement and sampling run their actual
 implementations.
 """

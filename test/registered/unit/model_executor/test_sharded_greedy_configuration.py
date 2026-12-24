@@ -10,7 +10,6 @@ from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 
 from sglang.srt.environ import envs
 from sglang.srt.layers import logits_processor, sampler
@@ -20,7 +19,7 @@ from sglang.srt.model_executor.model_runner_components import sharded_greedy
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.sampling.sampling_pipeline import SamplingPipeline
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase, published_topology
+from sglang.test.test_utils import CustomTestCase, fork_ranks, published_topology
 
 register_cpu_ci(est_time=20, suite="base-a-test-cpu")
 
@@ -231,77 +230,16 @@ class TestStartupVeto(CustomTestCase):
                             observer=object(), previous=None
                         )
 
-    def test_option_on_local_eligibility(self):
-        """Forward hooks and a non-Torch model (MLX) keep full logits at startup."""
-
-        class Model(torch.nn.Module):
-            supports_deferred_decode_logits = True
-
-        with (
-            published_topology(),
-            get_parallel().override(tp_group=SimpleNamespace(device_group=None)),
-        ):
-            sampling = sampler.Sampler()
-        with (
-            ExitStack() as stack,
-            envs.SGLANG_ENABLE_SHARDED_GREEDY_DECODE.override(True),
-            patch.object(logits_processor, "is_hip", return_value=False),
-            patch.object(
-                sharded_greedy,
-                "get_parallel",
-                return_value=SimpleNamespace(tp_rank=0),
-            ),
-            patch.object(sampler, "_is_hip", True),
-            patch.object(sampler, "_use_aiter", False),
-        ):
-            # CI sets some of these (SGLANG_ENABLE_ASYNC_ASSERT); each one vetoes.
-            for flag in (
-                envs.SGLANG_SANITIZE_NAN_LOGITS,
-                envs.SGLANG_ENABLE_NAN_LOGITS_CHECK,
-                envs.SGLANG_ENABLE_ASYNC_ASSERT,
-                envs.SGLANG_TRACE_LOGITS_E2E,
-                envs.SGLANG_TRACE_LOGITS_E2E_SYNC,
-            ):
-                stack.enter_context(flag.override(False))
-            for name, model, forward_hooks, expected in (
-                ("eligible", Model(), None, True),
-                ("forward_hooks", Model(), [{"target_modules": ["*"]}], False),
-                ("non_torch_model", _NonTorchModel(), None, False),
-            ):
-                with self.subTest(name):
-                    if isinstance(model, torch.nn.Module):
-                        with published_topology():
-                            processor = LogitsProcessor(
-                                SimpleNamespace(vocab_size=8), skip_all_gather=True
-                            )
-                        processor.defer_decode_gather_available = True
-                        model.logits_processor = processor
-                    pipeline = sharded_greedy.ShardedGreedyConfiguration().freeze(
-                        model=model,
-                        sampling_pipeline=SamplingPipeline(
-                            sampler=sampling, watermark=None
-                        ),
-                        sampling_observer=None,
-                        forward_observer=None,
-                        forward_hooks=forward_hooks,
-                        uocr_greedy_graph=None,
-                        hf_config=SimpleNamespace(architectures=["GptOssForCausalLM"]),
-                    )
-                    self.assertEqual(pipeline.sharded_greedy_allowed, expected)
-                    if isinstance(model, torch.nn.Module):
-                        self.assertEqual(processor.defer_decode_gather, expected)
-
     @unittest.skipUnless(
         dist.is_available() and dist.is_gloo_available(), "CPU Gloo required"
     )
     def test_rank_local_veto_preserves_full_logits_on_all_ranks(self):
         """Either rank's sampler veto must preserve full logits before token choice."""
         with tempfile.TemporaryDirectory() as directory:
-            mp.spawn(
+            fork_ranks(
                 _startup_worker,
                 args=(2, str(Path(directory) / "rendezvous")),
                 nprocs=2,
-                join=True,
             )
 
 

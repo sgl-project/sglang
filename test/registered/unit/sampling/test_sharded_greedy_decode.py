@@ -10,7 +10,6 @@ from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 from transformers import Gemma4Config, Gemma4TextConfig
 
 from sglang.srt.environ import envs
@@ -25,7 +24,7 @@ from sglang.srt.models.gemma4_mm import Gemma4ForConditionalGeneration
 from sglang.srt.models.gemma4_unified import Gemma4UnifiedForConditionalGeneration
 from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase, published_topology
+from sglang.test.test_utils import CustomTestCase, fork_ranks, published_topology
 
 register_cpu_ci(est_time=20, suite="base-a-test-cpu")
 
@@ -162,11 +161,10 @@ class TestProducingModelCapability(CustomTestCase):
     def test_actual_suppression_model_under_tp2_flag(self):
         """Global ids 2/6 must be masked so token 7 wins on both TP ranks."""
         with tempfile.TemporaryDirectory() as directory:
-            mp.spawn(
+            fork_ranks(
                 _suppression_worker,
                 args=(2, str(Path(directory) / "rendezvous")),
                 nprocs=2,
-                join=True,
             )
 
 
