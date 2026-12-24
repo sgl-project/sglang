@@ -266,11 +266,12 @@ def _mc_gather_keys(keys: torch.Tensor, tp_group) -> Optional[torch.Tensor]:
         keys = torch.stack((keys, keys), dim=1)
     width = keys.shape[1]
     if _mc_state is None:
+        if torch.cuda.is_current_stream_capturing():
+            return None
         _mc_state = _mc_build(tp_group, 4 * width * world, keys.device)
         _mc_width = width
-    if _mc_state is False:
+    if _mc_state is False or width != _mc_width:
         return None
-    assert width == _mc_width, (width, _mc_width)
     out = triton_symm_mem_ag.all_gather_inner(
         _mc_state, keys.view(torch.bfloat16), 4 * width * world, safe=False
     )
@@ -565,6 +566,8 @@ def _ll_keys(keys: torch.Tensor, tp_group) -> Optional[torch.Tensor]:
     when the LL exchange is unavailable."""
     global _ll_state
     if _ll_state is None:
+        if torch.cuda.is_current_stream_capturing():
+            return None
         _ll_state = _ll_build(tp_group, keys.device)
     if _ll_state is False:
         return None
@@ -600,6 +603,26 @@ def _ll_keys(keys: torch.Tensor, tp_group) -> Optional[torch.Tensor]:
         num_warps=4,
     )
     return tokens
+
+
+def prebuild_sharded_verify(
+    tp_group,
+    *,
+    shard_width: int,
+    device: torch.device | str,
+) -> None:
+    """Eagerly initialize LL and multimem key-exchange symmetric memory before
+    CUDA-graph capture so capture never triggers a collective rendezvous or sync."""
+    global _ll_state, _mc_state, _mc_width
+    world = tp_group.world_size
+    if world <= 1 or (world & (world - 1)) != 0:
+        return
+    if world <= 16 and _ll_state is None:
+        _ll_state = _ll_build(tp_group, device)
+    if _mc_state is None:
+        width = max(2, key_splits(shard_width))
+        _mc_state = _mc_build(tp_group, 4 * width * world, device)
+        _mc_width = width
 
 
 def sharded_target_tokens(
