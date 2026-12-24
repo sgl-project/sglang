@@ -236,6 +236,8 @@ class MiMoV2ModelNextN(nn.Module):
 
 
 class MiMoV2MTP(MiMoV2ForCausalLM):
+    vision_weight_prefixes = ()
+
     def __init__(
         self,
         config: PretrainedConfig,

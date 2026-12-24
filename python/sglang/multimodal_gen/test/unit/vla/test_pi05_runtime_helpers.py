@@ -37,14 +37,14 @@ from sglang.multimodal_gen.runtime.vla.cuda_graph import (
 )
 from sglang.multimodal_gen.runtime.vla.observation import VLAObservationBatch
 from sglang.multimodal_gen.runtime.vla.parallel import VLASplitGroup
-from sglang.multimodal_gen.runtime.vla.prefix_cache import (
-    PrefixContext,
-    VLADensePrefixCache,
-)
-from sglang.multimodal_gen.runtime.vla.prompt_bucketing import (
+from sglang.multimodal_gen.runtime.vla.pi05.prompt_bucketing import (
     bucket_prompt_tokens,
     effective_token_length,
     select_prompt_token_bucket,
+)
+from sglang.multimodal_gen.runtime.vla.prefix_cache import (
+    PrefixContext,
+    VLADensePrefixCache,
 )
 from sglang.srt.models.siglip import SiglipVisionModel
 from sglang.srt.runtime_context import get_context
