@@ -130,23 +130,65 @@ export const SpecBundleDeployment = () => {
     setValues(prev => ({ ...prev, [itemId]: checked }));
   };
 
-  // Generate command - matching original logic
+  const quoteShellArg = (raw) => {
+    const val = String(raw ?? '').trim();
+    if (!val) return '';
+    if (!new RegExp('[\\s\\x22\\x27\\\\$\\x60!]').test(val)) return val;
+    const sq = String.fromCharCode(39);
+    return sq + val.split(sq).join(sq + '\\' + sq + sq) + sq;
+  };
+
+  const getValidationErrors = () => {
+    const errs = {};
+    const { mode, modelPath, port, tpSize, memFraction } = values;
+    if (!String(modelPath ?? '').trim()) {
+      errs.modelPath = 'Enter a target model path or Hugging Face ID.';
+    }
+    const portStr = String(port ?? '').trim();
+    if (portStr) {
+      const p = Number(portStr);
+      if (!/^\d+$/.test(portStr) || !Number.isInteger(p) || p < 1 || p > 65535) {
+        errs.port = 'Port must be a whole number between 1 and 65535.';
+      }
+    }
+    if (mode !== 'without-server') {
+      const tpStr = String(tpSize ?? '').trim();
+      if (tpStr) {
+        const tp = Number(tpStr);
+        if (!/^\d+$/.test(tpStr) || !Number.isInteger(tp) || tp < 1) {
+          errs.tpSize = 'Tensor parallel size must be a whole number of at least 1.';
+        }
+      }
+      const memStr = String(memFraction ?? '').trim();
+      if (memStr) {
+        const mf = Number(memStr);
+        if (!Number.isFinite(mf) || mf <= 0 || mf > 1) {
+          errs.memFraction = 'Memory fraction must be greater than 0 and at most 1.';
+        }
+      }
+    }
+    return errs;
+  };
+  const validationErrors = getValidationErrors();
+  const hasValidationErrors = Object.keys(validationErrors).length > 0;
+
+  // Generate command - matching original logic, safely shell-quoting paths with spaces.
   const generateCommand = () => {
     const { mode, modelPath, port, configList, benchmarkList, draftModelPath, tpSize, memFraction, attentionBackend, trustRemoteCode } = values;
 
     let cmd = 'python bench_eagle3.py';
-    if (modelPath) cmd += ` \\\n  --model-path ${modelPath}`;
-    if (port) cmd += ` \\\n  --port ${port}`;
-    if (configList) cmd += ` \\\n  --config-list ${configList}`;
-    if (benchmarkList) cmd += ` \\\n  --benchmark-list ${benchmarkList.replace(/\n/g, ' ')}`;
+    if (String(modelPath ?? '').trim()) cmd += ` \\\n  --model-path ${quoteShellArg(modelPath)}`;
+    if (String(port ?? '').trim()) cmd += ` \\\n  --port ${String(port).trim()}`;
+    if (String(configList ?? '').trim()) cmd += ` \\\n  --config-list ${quoteShellArg(configList)}`;
+    if (String(benchmarkList ?? '').trim()) cmd += ` \\\n  --benchmark-list ${String(benchmarkList).replace(/\n/g, ' ').trim()}`;
 
     if (mode === 'without-server') {
       cmd += ' \\\n  --skip-launch-server';
     } else {
-      if (draftModelPath) cmd += ` \\\n  --speculative-draft-model-path ${draftModelPath}`;
-      if (tpSize) cmd += ` \\\n  --tp-size ${tpSize}`;
-      if (memFraction) cmd += ` \\\n  --mem-fraction-static ${memFraction}`;
-      if (attentionBackend) cmd += ` \\\n  --attention-backend ${attentionBackend}`;
+      if (String(draftModelPath ?? '').trim()) cmd += ` \\\n  --speculative-draft-model-path ${quoteShellArg(draftModelPath)}`;
+      if (String(tpSize ?? '').trim()) cmd += ` \\\n  --tp-size ${String(tpSize).trim()}`;
+      if (String(memFraction ?? '').trim()) cmd += ` \\\n  --mem-fraction-static ${String(memFraction).trim()}`;
+      if (String(attentionBackend ?? '').trim()) cmd += ` \\\n  --attention-backend ${quoteShellArg(attentionBackend)}`;
       if (trustRemoteCode) cmd += ` \\\n  --trust-remote-code`;
     }
 
@@ -260,9 +302,15 @@ export const SpecBundleDeployment = () => {
               value={values[item.id]}
               placeholder={item.placeholder}
               step={item.step}
+              aria-invalid={validationErrors[item.id] ? 'true' : undefined}
               onChange={(e) => handleInputChange(item.id, e.target.value)}
               style={inputStyle}
             />
+          )}
+          {validationErrors[item.id] && (
+            <div role="alert" style={{ color: isDark ? '#f87171' : '#b91c1c', fontSize: '11.5px', marginTop: '4px', lineHeight: 1.35 }}>
+              {validationErrors[item.id]}
+            </div>
           )}
           {item.description && <small style={descStyle}>{item.description}</small>}
         </div>
@@ -319,9 +367,10 @@ export const SpecBundleDeployment = () => {
             <button
               type="button"
               className="sg-command-action-btn"
+              disabled={hasValidationErrors}
               data-copied={copied === 'copied' || copied === true ? 'true' : undefined}
               data-copy-failed={copied === 'failed' ? 'true' : undefined}
-              style={copyBtnStyle}
+              style={{ ...copyBtnStyle, ...(hasValidationErrors ? { opacity: 0.45, cursor: 'not-allowed' } : {}) }}
               onClick={handleCopyCommand}
             >
               <span style={{ display: 'inline-grid', alignItems: 'center', justifyItems: 'center' }}>

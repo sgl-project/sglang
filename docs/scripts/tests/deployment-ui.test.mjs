@@ -651,7 +651,7 @@ test("custom.css enforces tonal hover, single-ring search, full-width popover co
 
   assert.match(darkDirCss, /body:has\(#chat-assistant-sheet\[aria-hidden="false"\]\) #content-side-layout\s*\{[^}]*display:\s*none;/);
   assert.match(darkDirCss, /body:has\(#chat-assistant-sheet\[aria-hidden="false"\]\) #content-area\s*\{[^}]*width:\s*100%;/);
-  assert.match(darkDirCss, /:has\(> #chat-assistant-sheet\[aria-hidden="false"\]\)\s*\{[^}]*clamp\(27\.5rem,\s*100vw - 62\.5rem,\s*36rem\)/);
+  assert.match(darkDirCss, /:has\(> #chat-assistant-sheet\[aria-hidden="false"\]\)\s*\{[^}]*max-width:\s*max\(27\.5rem,\s*100vw - 54rem\)/);
 });
 
 test("Round 2 rating stability, Playground Inherited base layout, AgentX badges, and icon parity invariants hold", () => {
@@ -1104,10 +1104,11 @@ test("Cross-component universal visual regression gate enforces container querie
   assert.match(playgroundSource, /boxShadow:\s*"inset 3px 0 0 #10b981"/);
   assert.doesNotMatch(playgroundSource, /borderLeft:\s*"3px solid #10b981"/);
 
-  // 6. Universal prose tables, Community Light-mode <pre> contrast, PopularModels SVG chevrons, SpecBundle Copy, Dark-mode logos
+  // 6. Universal prose tables, Community Light-mode <pre> contrast, PopularModels SVG chevrons, SpecBundle Copy, themed provider marks
   assert.match(cssSource, /\.prose table:not\(\.sg-bench-table\):not\(\.not-prose table\)\s*\{[^}]*table-layout:\s*auto !important;/);
   assert.match(cssSource, /\.prose table:not\(\.sg-bench-table\):not\(\.not-prose table\) thead th\s*\{[^}]*white-space:\s*normal !important;/);
-  assert.match(cssSource, /:is\(html\.dark, \[data-theme="dark"\]\) \.card > img:is\(\[src\^="\/cards\/logos\/"\], \[src\*="cards\/logos\/"\], \[src\*="cards%2Flogos%2F"\]\)\s*\{[^}]*background-color:\s*#ffffff;/);
+  assert.doesNotMatch(cssSource, /img[^{]*cards\/logos[^{]*\{[^}]*background-color/);
+  assert.match(cssSource, /\.sgc-mark > \.sgc-mark-dark,\s*:is\(html\.dark, \[data-theme="dark"\]\) \.sgc-mark > \.sgc-mark-light\s*\{[^}]*display:\s*none;/);
   assert.match(communitySrc, /<pre[\s\S]{0,200}color:\s*text/);
   assert.match(communitySrc, /className="sg-community-list"/);
   assert.match(communitySrc, /className="sg-checkbox-row"/);
@@ -1127,7 +1128,7 @@ test("Cross-component universal visual regression gate enforces container querie
   const indexMdx = readFileSync(new URL("index.mdx", root), "utf8");
   assert.match(indexMdx, /minmax\(min\(100%,\s*300px\),\s*1fr\)/);
   assert.match(cssSource, /\.sg-command-visualizer \.sg-modal-box:not\(dialog\),[\s\S]{0,220}max-height:\s*min\(85dvh,\s*calc\(100% - 24px\)\) !important;/);
-  assert.match(cssSource, /\.code-block \.base-ui-disable-scrollbar,[\s\S]{0,160}scrollbar-width:\s*auto !important;/);
+  assert.match(cssSource, /:is\(\.code-block, \.code-group\) \.base-ui-disable-scrollbar\s*\{[^}]*scrollbar-width:\s*none !important;/);
   assert.match(cssSource, /\.prose table:not\(\.sg-bench-table\):not\(\.not-prose table\) :is\(th, td\)\s*\{[^}]*min-width:\s*0 !important;/);
   assert.doesNotMatch(cssSource, /\.prose table:not\(\.sg-bench-table\):not\(\.not-prose table\) thead th:nth-child/);
   assert.match(cssSource, /\.prose :not\(pre\) > code:not\(\[class\*="language-"\]\):not\(\.not-prose \*\)\s*\{[^}]*padding:\s*1px 4px;/);
@@ -1185,7 +1186,7 @@ test("Cross-component universal visual regression gate enforces container querie
   // 8. Round-4 site-wide gates: Base-UI scrollbar visibility, raw HTML table full width & code wrap,
   // trimmed ellipsis descender guard, Playground crash guard, focus rings, ARIA combobox/tablist semantics,
   // Home GitHub button hygiene, and WCAG AA brand palette.
-  assert.match(cssSource, /\.prose \.base-ui-disable-scrollbar::-webkit-scrollbar,[\s\S]{0,160}display:\s*block !important;/);
+  assert.match(cssSource, /:is\(\.code-block, \.code-group\) \[data-component-part="scroll-area-scrollbar"\]:is\(\[data-has-overflow-x\], \[data-has-overflow-y\]\)\s*\{\s*opacity:\s*0\.72;\s*\}/);
   assert.match(cssSource, /\.prose table:not\(\.sg-bench-table\):not\(\.not-prose table\) :is\(th, td\) code\s*\{[^}]*overflow-wrap:\s*break-word;[^}]*white-space:\s*inherit;/);
   assert.match(cssSource, /@media \(max-width: 640px\)\s*\{\s*\.prose table:not\(\.sg-bench-table\):not\(\.not-prose table\) :is\(th, td\) code\s*\{[^}]*overflow-wrap:\s*anywhere !important;[^}]*white-space:\s*normal !important;/);
   assert.match(cssSource, /\.prose :where\(p, li, strong, em, a\):not\(\.not-prose \*\)\s*\{[^}]*overflow-wrap:\s*break-word;/);
@@ -1272,4 +1273,10 @@ test("Cross-component universal visual regression gate enforces container querie
   for (const expectedTag of ['"14 platforms"', '"5 platforms"', '"13 platforms"', '"7 platforms"', '"9 platforms"', '"10 platforms"', '"23 platforms"']) {
     assert.ok(popularModelsCfg.includes(expectedTag), `popular-models.jsx missing ${expectedTag}`);
   }
+  const customJs = readFileSync(new URL("custom.js", root), "utf8");
+  assert.match(customJs, /feedback-toolbar/);
+  assert.match(customJs, /sgBarHidden/);
+  assert.match(customJs, /mintlify:navigate/);
+  assert.match(customJs, /Close navigation/);
+  assert.match(cssSource, /\[data-assistant-bar\]\[data-sg-bar-hidden="true"\]/);
 });

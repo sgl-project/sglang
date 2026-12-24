@@ -125,11 +125,17 @@ export const CommunityNotes = () => {
     window.addEventListener("message", onMessage);
     if (!popup) setError("Allow pop-ups for this site to sign in with GitHub.");
   };
+  const submitSeqRef = useRef(0);
   const openForm = (note) => {
+    submitSeqRef.current += 1;
     setError("");
     setForm(note
       ? { editing: note.id, title: note.title, body: note.body, tags: { ...note.tags }, version: note.sglangVersion || "", license: false, error: "", busy: false }
       : { editing: null, title: "", body: "", tags: { ...recipe.tags }, version: "", license: false, error: "", busy: false });
+  };
+  const closeForm = () => {
+    submitSeqRef.current += 1;
+    setForm(null);
   };
   const submit = () => {
     if (!form || form.busy) return;
@@ -137,7 +143,8 @@ export const CommunityNotes = () => {
     if (!f.title.trim() || !f.body.trim()) return setForm({ ...f, error: "Add a title and a note." });
     if (f.body.includes("```") && !f.version.trim()) return setForm({ ...f, error: "A note with a command needs the SGLang version you ran." });
     if (!f.license) return setForm({ ...f, error: "Accept the content license to submit." });
-    setForm({ ...f, busy: true, error: "" });
+    const reqId = ++submitSeqRef.current;
+    setForm((prev) => (prev ? { ...prev, busy: true, error: "" } : prev));
     const body = { title: f.title, body: f.body, tags: f.tags, sglangVersion: f.version.trim(), license: true };
     fetch(f.editing ? `${ENDPOINT}notes/${f.editing}` : `${ENDPOINT}notes`, {
       method: f.editing ? "PATCH" : "POST",
@@ -146,14 +153,18 @@ export const CommunityNotes = () => {
     })
       .then((r) => r.json().then((data) => ({ ok: r.ok, status: r.status, data })))
       .then(({ ok, status, data }) => {
+        if (submitSeqRef.current !== reqId) return;
         if (status === 401) signOut();
-        if (!ok) return setForm({ ...f, busy: false, error: (data && data.error) || "Could not submit; try again." });
+        if (!ok) return setForm((prev) => (prev ? { ...prev, busy: false, error: (data && data.error) || "Could not submit; try again." } : prev));
         setForm(null);
         setScope("page");
         setLimit(PAGE_SIZE);
         loadNotes(page, token);
       })
-      .catch(() => setForm({ ...f, busy: false, error: "Could not reach the notes service; try again." }));
+      .catch(() => {
+        if (submitSeqRef.current !== reqId) return;
+        setForm((prev) => (prev ? { ...prev, busy: false, error: "Could not reach the notes service; try again." } : prev));
+      });
   };
   const remove = (id) => {
     if (!window.confirm("Delete this note? This cannot be undone.")) return;
@@ -412,7 +423,10 @@ export const CommunityNotes = () => {
         {recipe.command && (
           <div style={{ minWidth: 0 }}>
             <button type="button" className="sg-community-btn" style={button}
-              onClick={() => set({ body: `${f.body}${f.body && !f.body.endsWith("\n") ? "\n" : ""}\`\`\`\n${recipe.command}\n\`\`\`\n` })}>
+              onClick={() => set({
+                body: `${f.body}${f.body && !f.body.endsWith("\n") ? "\n" : ""}\`\`\`\n${recipe.command}\n\`\`\`\n`,
+                tags: { ...recipe.tags },
+              })}>
               {renderIcon("curl", 14)}
               <span>Insert the command from Deployment</span>
             </button>
@@ -441,7 +455,7 @@ export const CommunityNotes = () => {
             style={{ ...primaryButton, opacity: f.busy ? 0.6 : 1 }}>
             <span>{f.editing ? "Submit edit for review" : "Submit for review"}</span>
           </button>
-          <button type="button" className="sg-community-btn" style={button} onClick={() => setForm(null)}><span>Cancel</span></button>
+          <button type="button" className="sg-community-btn" style={button} onClick={closeForm}><span>Cancel</span></button>
         </div>
       </div>
     );
@@ -471,7 +485,7 @@ export const CommunityNotes = () => {
     <div className="not-prose sg-community-notes" style={{ border: `1px solid ${line}`, borderRadius: "8px", color: text, background: isDark ? "#0b1220" : "#fafafa", lineHeight: 1.5 }}>
       <div style={{ display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap", padding: "10px 14px" }}>
         <button type="button" onClick={() => setOpen(!open)} aria-expanded={open}
-          style={{ background: "none", border: "none", padding: 0, cursor: "pointer", color: text, fontSize: "14px", display: "inline-flex", flexWrap: "wrap", gap: "4px 6px", alignItems: "center", textAlign: "left", maxWidth: "100%" }}>
+          style={{ background: "none", border: "none", padding: "6px 0", minHeight: "36px", cursor: "pointer", color: text, fontSize: "14px", display: "inline-flex", flexWrap: "wrap", gap: "4px 6px", alignItems: "center", textAlign: "left", maxWidth: "100%" }}>
           <span style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", width: "14px", flexShrink: 0 }}>
             {renderIcon("chevron", 12, { transform: open ? "rotate(0deg)" : "rotate(-90deg)", transition: "transform 150ms ease" })}
           </span>
