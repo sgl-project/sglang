@@ -47,6 +47,7 @@ class DsparkDraftSampler:
     """The eager path's markov block, run as the draft cuda graph's tail."""
 
     verify_ids = None
+    _m31_owner = None
 
     def __init__(
         self,
@@ -244,6 +245,10 @@ class DsparkDraftSampler:
                 gamma=self.gamma,
             )
         anchor = input_ids.view(bs, self.query_token_num)[:, 0]
+        if self._m31_owner is not None and self._m31_owner.walk.propose(
+            self, model_hidden, anchor
+        ):
+            return
         draft_tokens, confidence_features = self._draft_strategy.run(
             model_hidden=model_hidden,
             sample_hidden=sample_hidden,
@@ -273,7 +278,7 @@ class DsparkDraftSampler:
                 out=self.verify_ids[:bs],
             )
 
-    def _markov_block(self, model_hidden, sample_hidden, anchor, bs: int):
+    def _base_logits(self, model_hidden):
         # A TARGET_LAYOUT draft keeps global MoE participation, while its DP
         # LM-head gather stays within attention TP via the layout resolved once
         # in target scope. Standalone callers leave base_logits_layout as None.
@@ -283,9 +288,10 @@ class DsparkDraftSampler:
             else draft_tp_context(self._base_logits_layout)
         )
         with logits_context:
-            base_logits, confidence_features = self.model.compute_base_logits(
-                model_hidden
-            )
+            return self.model.compute_base_logits(model_hidden)
+
+    def _markov_block(self, model_hidden, sample_hidden, anchor, bs: int):
+        base_logits, confidence_features = self._base_logits(model_hidden)
         base_logits = base_logits.view(bs, self.gamma, -1)
         # bs is the padded graph bucket, a Python int: fixed per captured graph.
         if self._markov_walker is not None and self._markov_walker.supports(bs):

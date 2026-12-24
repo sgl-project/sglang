@@ -276,6 +276,34 @@ def _accept_sampling_core(
             max_top_k=draft_input.max_top_k,
             uniform_top_k_value=draft_input.uniform_top_k_value,
         )
+    return accept_sampling_from_probs(
+        candidates=candidates,
+        target_probs=target_probs,
+        draft_probs=draft_probs,
+        gamma=gamma,
+        verify_num_draft_tokens=verify_num_draft_tokens,
+        cutoff_verify_lens=cutoff_verify_lens,
+        block_verification=block_verification,
+        uniform_samples=uniform_samples,
+        uniform_samples_final=uniform_samples_final,
+    )
+
+
+def accept_sampling_from_probs(
+    *,
+    candidates: torch.Tensor,
+    target_probs: torch.Tensor,
+    draft_probs: torch.Tensor,
+    gamma: int,
+    verify_num_draft_tokens: int,
+    cutoff_verify_lens: Optional[torch.Tensor] = None,
+    block_verification: bool = False,
+    uniform_samples: Optional[torch.Tensor] = None,
+    uniform_samples_final: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Verify a local batch whose target distribution is already normalized."""
+    bs = candidates.shape[0]
+    device = candidates.device
     (
         retrieve_index,
         retrieve_next_token,
@@ -499,6 +527,20 @@ def _accept_sampling_rows(
     )
 
 
+def draw_shared_uniform_samples(
+    group, bs: int, gamma: int, device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor]:
+    # Advance each rank's RNG exactly as in the unsplit path, but use rank 0's
+    # coins for every request even if another rank's stream has drifted.
+    coins = torch.empty(bs * (gamma + 1), dtype=torch.float32, device=device)
+    uniform_samples = coins[: bs * gamma].view(bs, gamma)
+    uniform_samples_final = coins[bs * gamma :]
+    uniform_samples.uniform_()
+    uniform_samples_final.uniform_()
+    group.broadcast(coins, src=0)
+    return uniform_samples, uniform_samples_final
+
+
 def _accept_sampling_split(
     *,
     group,
@@ -515,14 +557,9 @@ def _accept_sampling_split(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     bs = candidates.shape[0]
     device = candidates.device
-    # Advance each rank's RNG exactly as in the unsplit path, but use rank 0's
-    # coins for every request even if another rank's stream has drifted.
-    coins = torch.empty(bs * (gamma + 1), dtype=torch.float32, device=device)
-    uniform_samples = coins[: bs * gamma].view(bs, gamma)
-    uniform_samples_final = coins[bs * gamma :]
-    uniform_samples.uniform_()
-    uniform_samples_final.uniform_()
-    group.broadcast(coins, src=0)
+    uniform_samples, uniform_samples_final = draw_shared_uniform_samples(
+        group, bs, gamma, device
+    )
     chunk = (bs + group.world_size - 1) // group.world_size
     start = min(group.rank_in_group * chunk, bs)
     end = min(start + chunk, bs)
@@ -818,11 +855,17 @@ def _softmax_temp_write_kernel(
         tl.store(out_base + offs, tl.exp(x - row_max) / sum_exp, mask=vmask)
 
 
+def softmax_temp_split_count(rows: int) -> int:
+    """Number of reduction splits before rounding to whole vocabulary blocks."""
+    return max(1, min(64, triton.cdiv(1024, rows)))
+
+
 def softmax_temp_triton(
     *,
     logits: torch.Tensor,
     temperatures: torch.Tensor,
     rows_per_request: int,
+    reduction_rows: Optional[int] = None,
 ) -> torch.Tensor:
     num_rows, vocab = logits.shape[0], logits.shape[-1]
     bs = num_rows // rows_per_request
@@ -849,7 +892,11 @@ def softmax_temp_triton(
     # A verify has only bs x block rows: split each row over enough programs to fill the GPU. One pass writes
     # per-chunk max / sum-exp, the second combines them and writes its normalized chunk.
     BLOCK_V = 2048
-    num_splits = max(1, min(64, triton.cdiv(1024, num_rows)))
+    # When ranks own different requests, match the unsliced batch's reduction
+    # order. Even small rounding differences can change an acceptance decision.
+    num_splits = softmax_temp_split_count(
+        num_rows if reduction_rows is None else reduction_rows
+    )
     chunk = triton.cdiv(triton.cdiv(vocab, num_splits), BLOCK_V) * BLOCK_V
     num_splits = triton.cdiv(vocab, chunk)
     stats = torch.empty(
