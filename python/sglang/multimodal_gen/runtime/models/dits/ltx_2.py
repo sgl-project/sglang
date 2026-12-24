@@ -11,6 +11,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.diffusion import (
     FUSED_LINEAR_GELU,
     LTX2_QKNORM_SPLIT_ROPE,
@@ -48,6 +49,10 @@ from sglang.multimodal_gen.runtime.layers.layernorm import RMSNorm, RMSNormNoWei
 from sglang.multimodal_gen.runtime.layers.linear import (
     ColumnParallelLinear,
     RowParallelLinear,
+    UnquantizedLinearMethod,
+    apply_unquantized_linear,
+    pack_rows_into_one_buffer,
+    rows_of_one_buffer,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
     QuantizationConfig,
@@ -760,6 +765,9 @@ class LTX2Attention(nn.Module):
         super().__init__()
 
         is_cross_attention = context_dim is not None
+        self.is_cross_attention = is_cross_attention
+        self._qkv_packed = False
+        self._kv_packed = False
         self.query_dim = int(query_dim)
         self.context_dim = int(query_dim if context_dim is None else context_dim)
         self.heads = int(heads)
@@ -892,6 +900,72 @@ class LTX2Attention(nn.Module):
                 capture_dense_attention=True,
             )
 
+    @staticmethod
+    def _can_pack_unquantized(layers: tuple[nn.Module, ...]) -> bool:
+        first = layers[0]
+        if not all(type(layer) is ColumnParallelLinear for layer in layers):
+            return False
+        if not all(
+            isinstance(layer.quant_method, UnquantizedLinearMethod)
+            and not layer.gather_output
+            and not layer.skip_bias_add
+            and layer.weight.dim() == 2
+            and layer.weight.dtype == first.weight.dtype
+            and layer.weight.shape[1] == first.weight.shape[1]
+            for layer in layers
+        ):
+            return False
+        biases = [layer.bias for layer in layers]
+        if all(b is None for b in biases):
+            return True
+        return all(
+            b is not None and b.dim() == 1 and b.dtype == first.weight.dtype
+            for b in biases
+        )
+
+    def fuse_projection_weights(self) -> None:
+        """Pack self-attention Q/K/V or cross-attention K/V into consecutive rows
+        of one weight and one bias buffer so a single GEMM projects them."""
+        if not self.is_cross_attention:
+            layers: tuple[nn.Module, ...] = (self.to_q, self.to_k, self.to_v)
+            if self._can_pack_unquantized(layers):
+                pack_rows_into_one_buffer([layer.weight for layer in layers])
+                if self.to_q.bias is not None:
+                    pack_rows_into_one_buffer([layer.bias for layer in layers])
+                self._qkv_packed = True
+                return
+        kv_layers: tuple[nn.Module, ...] = (self.to_k, self.to_v)
+        if self._can_pack_unquantized(kv_layers):
+            pack_rows_into_one_buffer([layer.weight for layer in kv_layers])
+            if self.to_k.bias is not None:
+                pack_rows_into_one_buffer([layer.bias for layer in kv_layers])
+            self._kv_packed = True
+
+    def _fused_projections(
+        self, layers: tuple[nn.Module, ...], device: torch.device
+    ) -> tuple[torch.Tensor, torch.Tensor | None] | None:
+        if (
+            torch.compiler.is_compiling()
+            or not current_arch().is_sm_at_least(9)
+            or not all(type(layer) is ColumnParallelLinear for layer in layers)
+            or any(layer._forward_hooks or layer._forward_pre_hooks for layer in layers)
+            or layers[0].weight.device != device
+        ):
+            return None
+        weight = rows_of_one_buffer([layer.weight for layer in layers])
+        if weight is None:
+            return None
+        if layers[0].bias is None:
+            if not all(layer.bias is None for layer in layers):
+                return None
+            return weight, None
+        if any(layer.bias is None for layer in layers):
+            return None
+        bias = rows_of_one_buffer([layer.bias for layer in layers])
+        if bias is None:
+            return None
+        return weight, bias
+
     def forward(
         self,
         x: torch.Tensor,
@@ -908,17 +982,49 @@ class LTX2Attention(nn.Module):
     ) -> torch.Tensor:
         gate_input = x
         context_ = x if context is None else context
-        if context_kv is None:
-            v, _ = self.to_v(context_)
-        else:
-            k, v = context_kv
         use_attention = not all_perturbed
+        allow_packed = LTX2_QKNORM_SPLIT_ROPE.is_enabled(self)
+
+        if use_attention and context_kv is None:
+            packed_qkv = (
+                self._fused_projections((self.to_q, self.to_k, self.to_v), x.device)
+                if (self._qkv_packed and context is None and allow_packed)
+                else None
+            )
+            if packed_qkv is not None:
+                qkv = apply_unquantized_linear(x, packed_qkv[0], packed_qkv[1])
+                q, k, v = qkv.split(
+                    (
+                        self.to_q.weight.shape[0],
+                        self.to_k.weight.shape[0],
+                        self.to_v.weight.shape[0],
+                    ),
+                    dim=-1,
+                )
+            else:
+                q, _ = self.to_q(x)
+                packed_kv = (
+                    self._fused_projections((self.to_k, self.to_v), context_.device)
+                    if (self._kv_packed and allow_packed)
+                    else None
+                )
+                if packed_kv is not None:
+                    kv = apply_unquantized_linear(context_, packed_kv[0], packed_kv[1])
+                    k, v = kv.split(
+                        (self.to_k.weight.shape[0], self.to_v.weight.shape[0]), dim=-1
+                    )
+                else:
+                    v, _ = self.to_v(context_)
+                    k, _ = self.to_k(context_)
+        else:
+            if context_kv is None:
+                v, _ = self.to_v(context_)
+            else:
+                k, v = context_kv
+            if use_attention:
+                q, _ = self.to_q(x)
 
         if use_attention:
-            q, _ = self.to_q(x)
-            if context_kv is None:
-                k, _ = self.to_k(context_)
-
             fused_qk = None
             if pe is not None:
                 cos, sin = pe
@@ -1055,8 +1161,21 @@ class LTX2Attention(nn.Module):
         self, context: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """The normed K and the V that ``forward`` projects from an unrotated ``context``."""
-        v, _ = self.to_v(context)
-        k, _ = self.to_k(context)
+        packed_kv = (
+            self._fused_projections((self.to_k, self.to_v), context.device)
+            if (self._kv_packed and LTX2_QKNORM_SPLIT_ROPE.is_enabled(self))
+            else None
+        )
+        if packed_kv is not None:
+            kv = apply_unquantized_linear(context, packed_kv[0], packed_kv[1])
+            k, v = kv.split(
+                (self.to_k.weight.shape[0], self.to_v.weight.shape[0]), dim=-1
+            )
+            k = k.contiguous()
+            v = v.contiguous()
+        else:
+            v, _ = self.to_v(context)
+            k, _ = self.to_k(context)
         if self.qk_norm:
             assert self.k_norm is not None
             k_dtype = k.dtype
@@ -2009,6 +2128,19 @@ class LTX2VideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         return video_timestep, audio_timestep_for_ca
 
     @torch.no_grad()
+    def post_load_weights(self) -> None:
+        super().post_load_weights()
+        for block in self.transformer_blocks:
+            for attn in (
+                block.attn1,
+                block.audio_attn1,
+                block.attn2,
+                block.audio_attn2,
+                block.audio_to_video_attn,
+                block.video_to_audio_attn,
+            ):
+                attn.fuse_projection_weights()
+
     def prepare_prompt_kv(
         self,
         encoder_hidden_states: torch.Tensor,
