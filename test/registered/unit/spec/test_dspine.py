@@ -2,6 +2,7 @@
 # Licensed under the Apache License, Version 2.0.
 
 import copy
+import itertools
 import json
 import math
 import unittest
@@ -234,10 +235,11 @@ class TestDSpineConfig(unittest.TestCase):
             dcp_size=1,
             speculative_num_draft_tokens=4,
         )
-        for tp_size in (1, 2):
-            with self.subTest(tp_size=tp_size):
+        for device, tp_size in itertools.product(("cuda", "xpu"), (1, 2)):
+            with self.subTest(device=device, tp_size=tp_size):
                 validate_dspine_runtime(
-                    SimpleNamespace(**(valid | {"tp_size": tp_size})), bridge_config()
+                    SimpleNamespace(**(valid | {"device": device, "tp_size": tp_size})),
+                    bridge_config(),
                 )
         for key, value in (
             ("device", "npu"),
