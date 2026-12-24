@@ -38,6 +38,11 @@ maybe_stub_sgl_kernel()
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
+def tearDownModule():
+    # pytest runs module teardown but omits unittest's module cleanup stack.
+    unittest.doModuleCleanups()
+
+
 def setUpModule():
     # Window rows retire at once here; the scheduler's window retirement is
     # priced in test_request_demand.py.
@@ -318,12 +323,9 @@ class TestSchedulerInitReqMaxNewTokens(CustomTestCase):
             )
             with cache.prefill_scan(adder.memory_budget, num_candidates=1) as scan:
                 with scan.match(req) as scope:
-                    outcome = DllmAdmission(req.dllm_config, adder).add_incoming(
-                        req, truncation_align_size=None
+                    return DllmAdmission(req.dllm_config, adder).add_incoming(
+                        req, truncation_align_size=None, match=scope
                     )
-                    if outcome.admitted:
-                        scope.keep()
-                    return outcome
 
         blocked = try_admit()
         self.assertFalse(blocked.admitted)

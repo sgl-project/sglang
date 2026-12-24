@@ -73,6 +73,7 @@ from sglang.srt.runtime_context import (
     get_spec,
     mamba_track_grid,
 )
+from sglang.srt.sampling.grammar_mask import grammar_commit_limit
 from sglang.srt.sampling.host_verify_tree import HostVerifyTree
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.srt.sampling.sampling_params_pool import SamplingParamsTable
@@ -89,6 +90,7 @@ from sglang.srt.speculative.dflash_draft_l2_prefetch import (
 )
 from sglang.srt.speculative.dflash_draft_ring import (
     DFlashDraftKVRing,
+    draft_kv_ring_holds_whole_heads,
     draft_kv_ring_is_paged,
     draft_kv_ring_rows_per_req_from_config,
 )
@@ -1310,6 +1312,9 @@ class DFlashWorkerV2(BaseSpecWorker):
             pool=pool,
             page_size=(
                 pool.page_size if draft_kv_ring_is_paged(draft_hf_config) else None
+            ),
+            whole_heads=draft_kv_ring_holds_whole_heads(
+                pool, self.draft_model_runner.model_config
             ),
         )
         self.draft_kv_ring.warm_block_locs(req_to_token_rows, self.block_size)
@@ -3576,6 +3581,8 @@ class DFlashWorkerV2(BaseSpecWorker):
                     if tok in stop_ids:
                         limit = idx + 1
                         break
+        if req.grammar is not None and limit > 1:
+            return grammar_commit_limit(req.grammar, accepted_tokens[:limit])
         return limit
 
     def _clamp_eviction_verify_accept(
