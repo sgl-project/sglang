@@ -28,6 +28,41 @@ def _page_table(req_to_token, request_ids, max_seqlen):
     return torch.div(slots, 128, rounding_mode="floor").to(torch.int32).contiguous()
 
 
+_PREFILL_OP = "indexer.minimax_m31.nvfp4.d128_p128_top16.prefill_top16"
+_REFERENCE_OP = "indexer.minimax_m31.nvfp4.d128_p128_top16.reference"
+# Scores of 4 heads x 8192 rows at 1M tokens take 1 GiB.
+_MAX_PREFILL_SCORE_BYTES = 2 << 30
+_PREFILL_SCORES: dict[torch.device, torch.Tensor] = {}
+
+
+def prefill_scores_fit(num_heads: int, num_rows: int, max_seq_len: int) -> bool:
+    """Whether the score workspace of a prompt chunk stays under the memory bound."""
+    from sglang.kernels.plugin_kernels.amd.ops import require_op
+
+    width = require_op(_REFERENCE_OP).score_width(max_seq_len)
+    return num_heads * num_rows * width * 4 <= _MAX_PREFILL_SCORE_BYTES
+
+
+def warm_up_prefill_indexer(device: torch.device, num_heads: int) -> None:
+    """Compile every variant before serving, not at the first long prompt."""
+    from sglang.kernels.plugin_kernels.amd.ops import require_op
+
+    require_op(_PREFILL_OP).warm_up(device, num_heads)
+
+
+def _prefill_score_buffer(shape: tuple[int, int, int], device: torch.device):
+    # A cached plan outlives its step, so the plans of a device share one workspace: the
+    # layers write and read it in stream order. A captured graph owns its memory instead.
+    if torch.cuda.is_current_stream_capturing():
+        return torch.empty(shape, dtype=torch.float32, device=device)
+    numel = shape[0] * shape[1] * shape[2]
+    buf = _PREFILL_SCORES.get(device)
+    if buf is None or buf.numel() < numel:
+        buf = torch.empty(numel, dtype=torch.float32, device=device)
+        _PREFILL_SCORES[device] = buf
+    return buf[:numel].view(shape)
+
+
 @functools.cache
 def _report_fp8_dispatch():
     logging.getLogger(__name__).info("M3.1 consuming FP8 prefill index queries and NVFP4 pages")
@@ -113,7 +148,10 @@ class AmdFp8VerifyIndexer:
 
 
 class AmdFp8PrefillIndexer:
-    """Compute the causal page counts once per ragged prompt chunk."""
+    """Compute the causal page counts once per ragged prompt chunk.
+
+    ``num_heads`` index heads share the one index-K head; each selects for its own KV head.
+    """
 
     def __init__(
         self,
@@ -125,7 +163,9 @@ class AmdFp8PrefillIndexer:
         num_rows,
         max_query_len,
         max_seq_len,
+        num_heads=1,
     ):
+        self.num_heads = num_heads
         self.table = _page_table(req_to_token, request_ids, max_seq_len)
         self.cu_seqlens = cu_seqlens.contiguous()
         self.seq_lens = seq_lens.contiguous()
@@ -138,24 +178,28 @@ class AmdFp8PrefillIndexer:
         req = torch.searchsorted(self.cu_seqlens[1:], rows, right=True)
         positions = rows + (prefix_lens - self.cu_seqlens[:-1])[req]
         self.num_valid_pages = (positions + 128) // 128
-        from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
-        score_width = _require_amd_op("indexer.minimax_m31.nvfp4.d128_p128_top16.reference").score_width
+        from sglang.kernels.plugin_kernels.amd.ops import require_op
+
+        width = require_op(_REFERENCE_OP).score_width(max_seq_len)
         self.score = (
-            torch.empty((1, num_rows, score_width(max_seq_len)), dtype=torch.float32, device=req_to_token.device)
-            if num_rows > 0 else None
+            _prefill_score_buffer((num_heads, num_rows, width), req_to_token.device)
+            if num_rows > 0
+            else None
         )
 
     def __call__(
         self, q: torch.Tensor, cache: Nvfp4Cache, init_blocks: int, local_blocks: int
     ) -> torch.Tensor:
-        from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
-        index_prefill_top16 = _require_amd_op("indexer.minimax_m31.nvfp4.d128_p128_top16.prefill_top16").index_prefill_top16
+        from sglang.kernels.plugin_kernels.amd.ops import require_op
+
+        index_prefill_top16 = require_op(_PREFILL_OP).index_prefill_top16
 
         _report_fp8_dispatch()
-        # Return logical ids for the native sparse attention. Keep the
-        # potentially large score buffer local to this layer.
-        out = torch.empty((1, q.size(0), 16), dtype=torch.int32, device=q.device)
-        q_fp8 = q if (q.dtype == torch.float8_e4m3fn and q.is_contiguous()) else q.to(torch.float8_e4m3fn).contiguous()
+        # Return logical ids for the native sparse attention.
+        out = torch.empty(
+            (self.num_heads, q.size(0), 16), dtype=torch.int32, device=q.device
+        )
+        q_fp8 = q.to(torch.float8_e4m3fn).contiguous()
         return index_prefill_top16(
             q_fp8,
             _index_pages(cache),

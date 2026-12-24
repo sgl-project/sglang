@@ -112,8 +112,8 @@ class TestMiniMaxPrefillMerge(CustomTestCase):
 
 
 @unittest.skipUnless(
-    is_gfx95_supported() and importlib.util.find_spec("amd_kernels"),
-    "requires gfx950 and amd-kernels",
+    is_gfx95_supported() and importlib.util.find_spec("sgl_amd_mono"),
+    "requires gfx950 and sgl-amd-mono",
 )
 class TestMiniMaxAmdVerify(CustomTestCase):
     def test_direct_query_bytes(self):
@@ -176,7 +176,52 @@ class TestMiniMaxAmdVerify(CustomTestCase):
                     self.assertTrue(torch.equal(a.scales, b.scales))
 
     def test_ragged_prefill(self):
-        from amd_kernels.indexer.indexer_nvfp4_d128_p128_top16.reference import (
+        # One index head per TP4 rank, four on a TP1 pipeline stage.
+        for heads in (1, 4):
+            with self.subTest(heads=heads):
+                self._check_ragged_prefill(heads)
+
+    def test_prefill_plans_share_scores(self):
+        """Plans stay cached across forwards, so layers of two chunks may interleave."""
+        from sgl_amd_mono.ops.indexer.minimax_m31.nvfp4.d128_p128_top16.reference import (
+            nvfp4_index_pages,
+        )
+
+        from sglang.kernels.ops.attention.minimax_sparse.common.nvfp4 import Nvfp4Cache
+        from sglang.srt.layers.attention.minimax_sparse_ops.amd_verify import (
+            AmdFp8PrefillIndexer,
+        )
+
+        gen = torch.Generator(device="cuda").manual_seed(91)
+        flat = nvfp4_index_pages(
+            torch.randn((128 * 128, 128), generator=gen, device="cuda")
+        ).flatten(1)
+        cache = Nvfp4Cache(
+            flat[:, :8192].view(-1, 128, 64), flat[:, 8192:].view(-1, 128, 8)
+        )
+        table = torch.arange(128 * 128, device="cuda", dtype=torch.int32)[None]
+
+        def plan(prefix, rows):
+            def ints(*xs):
+                return torch.tensor(xs, device="cuda", dtype=torch.int32)
+
+            q = torch.randn(
+                (rows, 4, 128), device="cuda", dtype=torch.bfloat16, generator=gen
+            )
+            step = AmdFp8PrefillIndexer(
+                table, ints(0), ints(0, rows), ints(prefix + rows), ints(prefix),
+                rows, rows, prefix + rows, num_heads=4,
+            )  # fmt: skip
+            return lambda: step(q, cache, 0, 1)
+
+        small, large = plan(4096, 300), plan(12000, 2000)
+        want = small(), large()
+        for _ in range(3):
+            for got, ref in zip((small(), large()), want):
+                torch.testing.assert_close(got, ref, rtol=0, atol=0)
+
+    def _check_ragged_prefill(self, heads):
+        from sgl_amd_mono.ops.indexer.minimax_m31.nvfp4.d128_p128_top16.reference import (
             nvfp4_index_pages,
             prefill_scores_reference,
             request_keys,
@@ -211,7 +256,7 @@ class TestMiniMaxAmdVerify(CustomTestCase):
         ids = ints([2, 0, 3, 1])
         prefix = ints(starts)
         q = torch.randn(
-            (sum(sizes), 1, 128), device="cuda", dtype=torch.bfloat16, generator=gen
+            (sum(sizes), heads, 128), device="cuda", dtype=torch.bfloat16, generator=gen
         )
 
         def run():
@@ -224,6 +269,7 @@ class TestMiniMaxAmdVerify(CustomTestCase):
                 sum(sizes),
                 max(sizes),
                 4096,
+                num_heads=heads,
             )
             return plan(q, cache, 0, 1), plan.num_valid_pages
 
@@ -238,7 +284,7 @@ class TestMiniMaxAmdVerify(CustomTestCase):
                 starts = [3001, 2301, 100, 119]
                 prefix.copy_(ints(starts))
             g.replay()
-            want = torch.full((1, sum(sizes), 64), -torch.inf, device="cuda")
+            want = torch.full((heads, sum(sizes), 64), -torch.inf, device="cuda")
             positions = []
             begin = 0
             blocks = table[ids.long(), ::128] // 128
@@ -258,7 +304,7 @@ class TestMiniMaxAmdVerify(CustomTestCase):
             )
 
     def test_paged_verify(self):
-        from amd_kernels.indexer.indexer_nvfp4_d128_p128_top16.reference import (
+        from sgl_amd_mono.ops.indexer.minimax_m31.nvfp4.d128_p128_top16.reference import (
             decode_scores_reference,
             nvfp4_index_pages,
             topk_reference,
