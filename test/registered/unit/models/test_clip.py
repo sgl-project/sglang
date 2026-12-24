@@ -4,6 +4,8 @@ HF applies post_layernorm only to the pooled CLS token: VLM adaptors read the
 tower's per-token states un-normed, while CLIPModel norms just the CLS vector.
 """
 
+import os
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -15,6 +17,7 @@ from transformers import CLIPVisionConfig
 from transformers import CLIPVisionModel as HFCLIPVisionModel
 from transformers.models.auto.modeling_auto import AutoModel
 
+from sglang.srt.configs.load_config import LoadConfig
 from sglang.srt.model_loader.loader import DefaultModelLoader
 from sglang.srt.models import clip
 from sglang.srt.runtime_context import reset_context
@@ -105,6 +108,39 @@ class TestClipAgainstHF(CustomTestCase):
         entries = entries if isinstance(entries, list) else [entries]
         registered = {cls.__name__: cls for cls in entries}
         self.assertIs(registered.get(arch), clip.CLIPVisionModel)
+
+    def test_weight_loader_keeps_safetensors_and_drops_open_clip(self):
+        """A safetensors-only CLIP checkpoint must load as safetensors, and
+        the open_clip weights shipped beside HF CLIP repos must stay out."""
+        loader = DefaultModelLoader(LoadConfig(load_format="auto"))
+        with patch.object(
+            DefaultModelLoader, "_prepare_weights", DefaultModelLoader._prepare_weights
+        ), patch(
+            "sglang.srt.model_loader.loader.get_server_args", return_value=None
+        ):
+            clip.monkey_patch_weight_loader()
+            # Installing twice must not stack another wrapper.
+            clip.monkey_patch_weight_loader()
+            for filenames, expected, use_safetensors in (
+                (["model.safetensors"], ["model.safetensors"], True),
+                (
+                    ["pytorch_model.bin", "open_clip_model.bin"],
+                    ["pytorch_model.bin"],
+                    False,
+                ),
+            ):
+                with tempfile.TemporaryDirectory() as folder:
+                    for name in filenames:
+                        open(os.path.join(folder, name), "wb").close()
+                    _, files, resolved = loader._prepare_weights(folder, None, True)
+                    self.assertEqual(
+                        [os.path.basename(file) for file in files], expected
+                    )
+                    self.assertEqual(resolved, use_safetensors)
+            with tempfile.TemporaryDirectory() as folder:
+                open(os.path.join(folder, "open_clip_model.bin"), "wb").close()
+                with self.assertRaises(RuntimeError):
+                    loader._prepare_weights(folder, None, True)
 
 
 if __name__ == "__main__":
