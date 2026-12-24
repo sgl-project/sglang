@@ -35,6 +35,7 @@ class TestGdnDecodeGfx942(CustomTestCase):
         a_stride=HV,
         dt_dtype=torch.bfloat16,
         state_dtype=torch.float32,
+        top_slots=False,
     ):
         gen = torch.Generator(device="cuda").manual_seed(seed)
         r = lambda *s: torch.randn(*s, device="cuda", generator=gen)
@@ -45,7 +46,10 @@ class TestGdnDecodeGfx942(CustomTestCase):
         A_log = r(HV)
         dt_bias = r(HV).to(dt_dtype)
         state = (r(slots, HV, D, D) * 0.1).to(state_dtype)
-        idx = torch.randperm(slots, device="cuda", generator=gen)[:B].to(torch.int32)
+        if top_slots:
+            idx = torch.arange(slots - 1, slots - 1 - B, -1, device="cuda").int()
+        else:
+            idx = torch.randperm(slots, device="cuda", generator=gen)[:B].int()
         idx[1::5] = -1
         return mixed, a, b, A_log, dt_bias, state, idx
 
@@ -123,6 +127,25 @@ class TestGdnDecodeGfx942(CustomTestCase):
             if handled:
                 torch.testing.assert_close(o_new, o_ref, rtol=0, atol=0)
                 torch.testing.assert_close(view, s_ref, rtol=0, atol=0)
+
+    def test_top_slots_of_large_pool(self):
+        for dtype in STATE_DTYPES:
+            hips, tritons = self.tables(dtype)
+            limit = 2**31 // (HV * D * D * dtype.itemsize)
+            for B, slots, expected in (
+                (tritons[-1][0], limit - 1, True),
+                (tritons[-1][0], limit, False),
+                (hips[-1][1], 2 * limit + 1, True),
+            ):
+                with self.subTest(B=B, slots=slots, state=dtype):
+                    handled, ref, new, before = self.run_both(
+                        B, B, slots=slots, state_dtype=dtype, top_slots=True
+                    )
+                    self.assertEqual(handled, expected)
+                    if handled:
+                        self.assertTrue(torch.equal(new[0], ref[0]))
+                        self.assertTrue(torch.equal(new[1], ref[1]))
+                        self.assertFalse(torch.equal(new[1][-1], before[-1]))
 
     def test_fallback(self):
         for dtype in STATE_DTYPES:

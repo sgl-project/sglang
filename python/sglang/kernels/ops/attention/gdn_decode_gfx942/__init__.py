@@ -155,6 +155,9 @@ def try_packed_decode(
         )
     ):
         return False
+    pool_bytes = initial_state.shape[0] * s_h * initial_state.element_size()
+    if hip is None and pool_bytes >= 2**31:
+        return False
     strides = (mixed_qkv.stride(0), a.stride(0), b.stride(0), s_h, s_h)
     if hip is not None:
         align = 16 // initial_state.element_size()
