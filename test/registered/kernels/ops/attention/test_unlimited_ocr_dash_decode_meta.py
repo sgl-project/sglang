@@ -86,8 +86,10 @@ def _prefilled_state(prompts, with_marker: bool):
     return page_state, coord_state, bt, lens.to(torch.int32)
 
 
+# Past the block table, and past several 64-column scan chunks of it.
+@pytest.mark.parametrize("max_block", [WIDTH + 3, 3 * 64 + 7])
 @pytest.mark.parametrize("with_marker", [True, False])
-def test_fused_decode_meta_matches_torch_path(with_marker):
+def test_fused_decode_meta_matches_torch_path(with_marker, max_block):
     # Prompt ends land mid-block, exactly on a block edge, and one past it.
     prompts = [_prompt(2, 60, with_marker), _prompt(3, 40, with_marker)]
     prompts.append([1] * (2 * BS - 1))
@@ -117,7 +119,7 @@ def test_fused_decode_meta_matches_torch_path(with_marker):
             page_state=fused_page,
             q_page=q_page,
             seq_lens=seq,
-            max_block=WIDTH + 3,
+            max_block=max_block,
             num_blocks=NUM_BLOCKS,
             block_size=BS,
         )
@@ -129,7 +131,7 @@ def test_fused_decode_meta_matches_torch_path(with_marker):
             seq_lens=seq,
             slot_mapping=slots,
             num_slots=num_slots,
-            max_block=WIDTH + 3,
+            max_block=max_block,
             num_blocks=NUM_BLOCKS,
         )
         assert torch.equal(q_page, ref_q_page)
