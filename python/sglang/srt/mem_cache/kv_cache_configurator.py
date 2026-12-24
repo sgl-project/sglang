@@ -3384,7 +3384,10 @@ class KVCacheConfigurator:
                 f"--qsa-indexer-dtype {qsa_indexer_dtype} needs a model with a "
                 "compressed QSA indexer (Qwen4-Exp); this model has none"
             )
-        from sglang.srt.configs.nemotron_shortcut import sdsa_index_head_dim
+        from sglang.srt.configs.nemotron_shortcut import (
+            sdsa_index_dtype,
+            sdsa_index_head_dim,
+        )
 
         sdsa_head_dim = sdsa_index_head_dim(self.model_config.hf_config)
         if sdsa_head_dim is not None:
@@ -3392,6 +3395,28 @@ class KVCacheConfigurator:
 
             pool_class = SdsaTokenToKVPool
             extra_args["sdsa_index_head_dim"] = sdsa_head_dim
+            extra_args["sdsa_index_dtype"] = sdsa_index_dtype(
+                self.model_config.hf_config
+            )
+            if quant_method is not None and not self.is_draft_worker:
+                from sglang.srt.layers.attention.sdsa_cake import (
+                    cake_nvfp4_available,
+                )
+
+                # FlashInfer's Cake kernels attend NVFP4 pages directly, from the
+                # fused page layout (see NVFP4KVCacheMethod.create_buffers).
+                quant_method.fused_page_layout = (
+                    quant_method.name == "nvfp4"
+                    and cake_nvfp4_available(
+                        torch.device(self.device),
+                        head_dim=self.model_config.head_dim,
+                        num_heads=self.model_config.get_num_attention_heads(
+                            get_parallel().attn_tp_size
+                        ),
+                        index_topk=self.model_config.hf_text_config.index_topk,
+                        page_size=self.pool_page_size,
+                    )
+                )
         elif qsa_profile is None:
             pool_class = HybridLinearKVPool
             extra_args["use_mla"] = self.use_mla_backend
