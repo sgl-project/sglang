@@ -27,7 +27,7 @@ from torch import nn
 
 from sglang.srt.weight_cache.schema import LoadSpec
 
-_HEADER = b"SGV\x02"
+_HEADER = b"SGV\x03"
 _PARTS = ("Python state", "tensor layout", "storage bytes")
 _SIZE = 32
 # These helpers only hold ordinary Python fields. Other native/opaque holders
@@ -107,8 +107,6 @@ def _describe(model, spec, fetched):
         walk.visit(model, "model")
         if spec.role == "target":
             walk.visit(_expert_map(), "expert_map")
-        if walk.registered & walk.local:
-            raise ValidationError("Registered tensor declared as scratch")
         layout, contents = _tensor_digests(walk.tensors, walk.local, fetched)
         return walk.state.digest(), layout, contents
     except ValidationError:
@@ -130,19 +128,21 @@ def _local_fields(cls):
 
 
 class _Walk:
-    """Stream self-delimiting, typed records. Ordinals are local to one walk."""
+    """Walk live instance fields, including registries, in observable order.
+
+    Never enumerate named modules or replay paths. Ordinals belong to this graph.
+    """
 
     def __init__(self):
         self.state = blake3.blake3()
         self.seen = {}
         self.tensors = []
         self.local = set()
-        self.registered = set()
 
     def emit(self, *record):
         self.state.update(msgspec.msgpack.encode(record))
 
-    def visit(self, obj, path, depth=0):
+    def visit(self, obj, path, depth=0, *, scratch=False):
         if depth > 96:
             raise ValidationError(f"{path}: nesting too deep")
         cls = type(obj)
@@ -180,6 +180,12 @@ class _Walk:
                 self.visit(value, f"{path}[{i}]", depth + 1)
             return
         if id(obj) in self.seen:
+            # Replay promotes every alias of a scratch tensor to scratch. Here
+            # each reference must independently permit discarding its bytes.
+            if cls is torch.Tensor and scratch != (id(obj) in self.local):
+                raise ValidationError(
+                    f"{path}: Registered tensor or ordinary field aliases scratch"
+                )
             self.emit("ref", self.seen[id(obj)])
             return
         self.seen[id(obj)] = len(self.seen)
@@ -261,6 +267,8 @@ class _Walk:
                 raise ValidationError(f"{path}: lock held during snapshot")
             return
         if cls in (torch.Tensor, nn.Parameter):
+            if scratch:
+                self.local.add(id(obj))
             self.emit("tensor", len(self.tensors))
             self.tensors.append((path, obj))
             # Continue into attributes, e.g. FP8 scale.format_ue8m0.
@@ -276,9 +284,6 @@ class _Walk:
 
         fields = vars(obj)
         local = _local_fields(cls)
-        if isinstance(obj, nn.Module):
-            for registry in ("_parameters", "_buffers"):
-                self.registered.update(id(t) for t in fields[registry].values())
         self.emit("fields", len(fields))
         # Forward code can iterate vars(self). Sorting would hide reordering.
         for name, value in fields.items():
@@ -290,12 +295,12 @@ class _Walk:
                 and value
             ):
                 raise ValidationError(f"{where}: active hooks are unsupported")
+            self.emit("field", name)
             if name in local and value is not None:
                 if type(value) is not torch.Tensor:
                     raise ValidationError(f"{where}: expected a scratch tensor")
-                self.local.add(id(value))
-            self.emit("field", name)
-            if kind == _GATHERER and name == "_state" and value is cls._UNINIT:
+                self.visit(value, where, depth + 1, scratch=True)
+            elif kind == _GATHERER and name == "_state" and value is cls._UNINIT:
                 self.emit("uninitialized")
             else:
                 self.visit(value, where, depth + 1)
@@ -400,6 +405,7 @@ def _tensor_digests(tensors, local, fetched):
                         str(t.dtype),
                         t.device.type,
                         t.requires_grad,
+                        t.is_inference(),
                     )
                 )
             )

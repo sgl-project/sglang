@@ -14,6 +14,11 @@ import torch
 from torch import nn
 
 from sglang.srt.weight_cache import load_diff, validator
+from sglang.srt.weight_cache.load_diff.format import (
+    decode_manifest,
+    encode_manifest,
+    storage_digests,
+)
 from sglang.srt.weight_cache.schema import SnapshotManifest, StorageMeta
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -38,6 +43,13 @@ def _owner(folder):
     model.head.weight = model.embed.weight
     model.view = model.embed.weight.detach()[:2]
     model.eval()
+    storages, manifest = _export(model, constructed)
+    (folder / "manifest").write_bytes(msgspec.msgpack.encode(manifest))
+    for name, data in storages.items():
+        (folder / name).write_bytes(data.numpy().tobytes())
+
+
+def _export(model, constructed):
     attestation = validator.attest(model=model, spec=SPEC)
     storages, payload = load_diff.export(
         model=model, constructed=constructed, spec=SPEC
@@ -53,12 +65,66 @@ def _owner(folder):
             for name, data in storages.items()
         },
     )
-    (folder / "manifest").write_bytes(msgspec.msgpack.encode(manifest))
-    for name, data in storages.items():
-        (folder / name).write_bytes(data.numpy().tobytes())
+    return storages, manifest
 
 
 class TestValidatorRoundtrip(CustomTestCase):
+    def test_self_consistent_replay_can_disagree_with_owner(self):
+        def build():
+            m = nn.Module()
+            m.register_buffer("table", torch.ones(4))
+            m.window = m.table[:2]
+            m.scale = 1
+            return m
+
+        owner = build()
+        constructed = load_diff.record_construction(owner)
+        owner.scale = 2
+        data, original = _export(owner, constructed)
+
+        # Change replay alone. Each bad plan must pass load_diff's own checks
+        # before we ask the independent validator about the original raw load.
+        for fault in (None, "Python state", "tensor layout", "storage bytes"):
+            with self.subTest(fault=fault):
+                plan = decode_manifest(original.load_diff)
+                storages = {name: t.clone() for name, t in data.items()}
+                if fault == "Python state":
+                    self.assertEqual(len(plan.ops), 1)
+                    plan.ops.clear()
+                elif fault == "tensor layout":
+                    # Move the view one element. All visible values stay equal.
+                    i = next(i for i, t in enumerate(plan.tensors) if t.shape == [2])
+                    plan.tensors[i] = msgspec.structs.replace(
+                        plan.tensors[i], offset=owner.table.element_size()
+                    )
+                elif fault == "storage bytes":
+                    storages["0"][0] ^= 1
+                    plan.storages[0] = msgspec.structs.replace(
+                        plan.storages[0], digest=storage_digests([storages["0"]])[0]
+                    )
+                manifest = msgspec.structs.replace(
+                    original, load_diff=encode_manifest(plan)
+                )
+                with torch.device("meta"):
+                    reader = build()
+                load_diff.check_install(skeleton=reader, manifest=manifest, spec=SPEC)
+                model = load_diff.install(
+                    skeleton=reader, manifest=manifest, storages=storages, spec=SPEC
+                )
+                kwargs = dict(
+                    model=model,
+                    storages=storages,
+                    attestation=original.attestation,
+                    spec=SPEC,
+                )
+                if fault is None:
+                    validator.validate(**kwargs)
+                else:
+                    with self.assertRaisesRegex(
+                        validator.ValidationError, f"^Snapshot mismatch in {fault}$"
+                    ):
+                        validator.validate(**kwargs)
+
     def test_tied_weight_and_view(self):
         with tempfile.TemporaryDirectory() as folder:
             subprocess.run(
@@ -109,12 +175,12 @@ class TestValidatorRoundtrip(CustomTestCase):
 
 
 class _Scratch(nn.Module):
-    _process_local_fields = {"workspace"}
+    _process_local_fields = {"workspace", "other"}
 
     def __init__(self, data):
         super().__init__()
         self.workspace = data
-        self.other = [data]
+        self.other = data
 
 
 class TestFinalState(CustomTestCase):
@@ -130,6 +196,7 @@ class TestFinalState(CustomTestCase):
         for invalid in (
             b"",
             b"SGV\x01" + data[4:],
+            b"SGV\x02" + data[4:],
             data[:-1],
             data + b"x",
             b"SGV\\xff" + data[4:],
@@ -137,16 +204,19 @@ class TestFinalState(CustomTestCase):
             with self.assertRaises(validator.ValidationError):
                 validator.check_format(attestation=invalid)
 
-    def test_constructor_only_flag(self):
+    @mock.patch.object(nn.Module, "named_modules", side_effect=AssertionError)
+    def test_constructor_only_flag(self, named_modules):
         def build():
             m = nn.Module()
-            m.flag = torch.empty(0).device.type != "meta"
+            m.child = nn.Module()
+            m.child.flag = torch.empty(0).device.type != "meta"
             return m
 
         with torch.device("meta"):
             reader = build()
         with self.assertRaisesRegex(validator.ValidationError, "Python state"):
             self.check(build(), reader)
+        named_modules.assert_not_called()
 
     def test_fields_references_and_cycles(self):
         def build():
@@ -200,6 +270,14 @@ class TestFinalState(CustomTestCase):
             b.view = view
             with self.assertRaisesRegex(validator.ValidationError, "tensor layout"):
                 self.check(a, b)
+
+    def test_inference_tensor_has_different_mutation_semantics(self):
+        owner, reader = nn.Module(), nn.Module()
+        with torch.inference_mode():
+            owner.weight = torch.ones(1)
+        reader.weight = torch.ones(1)
+        with self.assertRaisesRegex(validator.ValidationError, "tensor layout"):
+            self.check(owner, reader)
 
     def test_contained_wrapper_is_an_offset_view(self):
         raw = bytearray(32)
@@ -269,6 +347,16 @@ class TestFinalState(CustomTestCase):
         m.register_buffer("table", m.workspace)
         with self.assertRaisesRegex(validator.ValidationError, "Registered tensor"):
             validator.attest(model=m, spec=SPEC)
+
+    def test_undeclared_scratch_alias_refused_in_either_order(self):
+        for nested in (False, True):
+            m = _Scratch(torch.full((1,), 7.0))
+            m.scale = [m.workspace] if nested else m.workspace
+            if nested:
+                m.workspace = vars(m).pop("workspace")
+                m.other = vars(m).pop("other")
+            with self.assertRaisesRegex(validator.ValidationError, "aliases scratch"):
+                validator.attest(model=m, spec=SPEC)
 
     def test_unsupported_state_refused(self):
         m = nn.Module()
