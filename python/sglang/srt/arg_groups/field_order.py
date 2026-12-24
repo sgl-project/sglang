@@ -628,5 +628,6 @@ POSITIONAL_FIELD_ORDER = (
     "routed_experts_encoding",
     "enable_routed_experts_forcing",
     "routed_experts_forcing_max_tokens",
+    "remote_instance_weight_loader_start_seed_via_mori",
 )
 # fmt: on
