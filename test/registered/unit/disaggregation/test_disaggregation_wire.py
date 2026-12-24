@@ -3348,11 +3348,21 @@ class TestStagingScatterLifecycle(CustomTestCase):
         handler.num_writers_for = Mock(return_value=2)
         return handler, request, receiver
 
+    def test_staging_counts_distinct_prefill_ranks_once_per_chunk(self):
+        handler, _, _ = self.make_deferred_handler()
+        for rank, ready in [(0, False), (0, False), (1, True), (0, False), (1, False)]:
+            self.assertEqual(handler.handle_chunk_arrived(7, 0, 0, 3, rank), ready)
+        self.assertEqual(len(handler._pending_scatters), 1)
+
+        # A legacy sender has no source rank to deduplicate.
+        self.assertFalse(handler.handle_chunk_arrived(7, 1, 3, 3, None))
+        self.assertTrue(handler.handle_chunk_arrived(7, 1, 3, 3, None))
+
     @patch("sglang.srt.disaggregation.common.staging_handler.create_device_event")
     def test_deferred_fanin_uses_forward_stream_and_waits_before_free(self, make_event):
         handler, request, receiver = self.make_deferred_handler()
-        self.assertFalse(handler.handle_chunk_arrived(7, 0, 0, 3, "writer-0"))
-        self.assertTrue(handler.handle_chunk_arrived(7, 0, 0, 3, "writer-1"))
+        self.assertFalse(handler.handle_chunk_arrived(7, 0, 0, 3, 0))
+        self.assertTrue(handler.handle_chunk_arrived(7, 0, 0, 3, 1))
         handler._scatter_region.assert_not_called()
         stream = Mock()
         handler.flush_pending_scatters(stream)
@@ -3377,7 +3387,7 @@ class TestStagingScatterLifecycle(CustomTestCase):
     def test_disabled_scatter_submits_on_background_stream(self, make_event):
         handler, _, _ = self.make_deferred_handler(defer=False)
         handler.num_writers_for.return_value = 1
-        self.assertTrue(handler.handle_chunk_arrived(7, 0, 0, 3, "writer"))
+        self.assertTrue(handler.handle_chunk_arrived(7, 0, 0, 3, 0))
         handler._scatter_region.assert_called_once()
         make_event.return_value.record.assert_called_once_with(
             handler.staging_allocator._scatter_stream

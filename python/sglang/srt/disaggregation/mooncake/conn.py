@@ -3609,6 +3609,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 )
                                 break
 
+                        if kv_chunk.staging_sent and peer in kv_chunk.staging_sent:
+                            # Rebuild the final status fan-out without writing KV, state
+                            # or aux again to a peer that has already completed.
+                            if kv_chunk.is_last_chunk:
+                                polls.append(True)
+                                dst_ranks_infos.append((req.endpoint, req.dst_port))
+                            continue
+
                         layout = peer.layout
                         try:
                             self.validate_aux_buffers_by_count(
@@ -3661,6 +3669,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         skip_kv, skip_state = self._get_dsa_cache_transfer_skip_flags(
                             layout
                         )
+                        staged = False
                         if (
                             len(kv_chunk.prefill_kv_indices) == 0
                             or not self.kv_args.kv_data_ptrs
@@ -3732,6 +3741,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             and staging_strategy is not None
                             and layout.staging_total_size > 0
                         ):
+                            staged = True
                             ret, deferred = self._do_staging_transfer(
                                 staging_strategy,
                                 kv_chunk,
@@ -3849,6 +3859,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                         else f"Failed to send aux data of {req.room}"
                                     ),
                                 )
+                        if staged and ret == 0:
+                            if kv_chunk.staging_sent is None:
+                                kv_chunk.staging_sent = set()
+                            kv_chunk.staging_sent.add(peer)
                     else:
                         # Dummy request means the decode instance is not used, so its status can be marked as success directly
                         # Dummy request does not need to sync status to decode endpoint

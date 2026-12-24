@@ -31,7 +31,7 @@ from sglang.srt.disaggregation.utils import is_abort_failure_reason
 from sglang.srt.environ import envs
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.mooncake_utils import attach_mooncake_transport
+from sglang.test.mooncake_utils import attach_mooncake_transport, peer_layout
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
@@ -163,7 +163,7 @@ class TestMooncakeAbortNotification(
         self.assertIn("Transfer worker failed", manager.failure_records[ROOM])
         manager.check_status = lambda room: manager.request_status[room]
 
-    def _prepare_worker(self, manager, num_dsts: int = 1) -> None:
+    def _prepare_worker(self, manager, num_dsts: int = 1, *, layout=None) -> None:
         """Wire transfer_worker to num_dsts decode ranks that all need the room."""
         manager.enable_trace = False
         manager.enable_staging = False
@@ -187,6 +187,7 @@ class TestMooncakeAbortNotification(
             manager,
             MagicMock(),
             peer_aux=[0] * 8,
+            layout=layout,
             sessions=tuple(f"{DECODE_IP}:{DECODE_PORT + i}" for i in range(num_dsts)),
         )
         manager.transfer_infos = {ROOM: {}}
@@ -279,6 +280,46 @@ class TestMooncakeAbortNotification(
 
         self.assertEqual(manager._sent, [])
         self.assertIn(ROOM, manager._deferred_ack_poisoned_rooms)
+
+    def test_deferred_second_peer_does_not_replay_completed_writes(self):
+        manager = _manager()
+        self._prepare_worker(
+            manager,
+            num_dsts=2,
+            layout=peer_layout(attn_tp_size=2, staging_total_size=4096),
+        )
+        manager.attn_tp_size = 1
+        manager.is_mla_backend = False
+        manager.kv_args.main_kv_page_row = False
+        manager.enable_staging = True
+        manager._staging_ctx = MagicMock()
+        manager.send_chunk_ready = MagicMock()
+        strategy = MagicMock()
+        manager._try_create_staging_strategy = lambda _: strategy
+        peers = list(manager.transfer_infos[ROOM])
+        # Peer 0 accepts its write before peer 1 has a staging offset.
+        ready = (True, 0, 0, 0, 0)
+        strategy.check_ready.side_effect = [ready, (False, 0, None, 0, 0), ready, ready]
+        strategy.transfer.return_value = 0
+        queue = FastQueue()
+        queue.put(_last_chunk())
+        for _ in range(2):
+            # A deferred chunk lands behind the stop sentinel.
+            queue.put(None)
+            manager.transfer_worker(queue, MagicMock(), staging_buffer=object())
+
+        sent = [c.args[0].session_id for c in strategy.transfer.call_args_list]
+        self.assertEqual(sent, [peer.session_id for peer in peers])
+        self.assertEqual(manager.send_chunk_ready.call_count, 2)
+        self.assertEqual(manager.maybe_send_extra.call_count, 2)
+        self.assertEqual(manager.send_aux.call_count, 2)
+        manager.conclude_transfer.assert_called_once()
+        result = manager.conclude_transfer.call_args.kwargs
+        self.assertEqual(result["status"], KVPoll.Success)
+        self.assertCountEqual(
+            result["targets"], [(DECODE_IP, DECODE_PORT), (DECODE_IP, DECODE_PORT + 1)]
+        )
+        self.assertNotIn(ROOM, manager._staging_outstanding)
 
     def test_failed_aux_to_one_decode_rank_never_acks(self):
         """An aux send that fails for the first decode rank must withhold the
