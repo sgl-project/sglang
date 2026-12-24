@@ -20,7 +20,7 @@ import msgspec
 import numpy as np
 import torch
 
-from sglang.multimodal_gen.runtime.vla.praxis_geometry import (
+from sglang.multimodal_gen.runtime.vla.praxis.geometry import (
     ACTION_CHUNK,
     ASPECT_TOL,
     FPS,
