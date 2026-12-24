@@ -317,12 +317,6 @@ def unified_fp8_for_dsv4_pool(*, is_draft_worker: bool, spec_algorithm) -> bool:
     return is_unified_kv_fp8() and not (is_draft_worker and spec_algorithm.is_dspark())
 
 
-def _should_enable_lazy_compaction() -> bool:
-    """Whether the unified memory pool compacts lazily: always, since startup
-    refuses `SGLANG_DISABLE_LAZY_COMPACTION=1` with unified memory."""
-    return not envs.SGLANG_DISABLE_LAZY_COMPACTION.get()
-
-
 def mm_runtime_reservation_gb(
     *, is_multimodal: bool, mm_feature_transport: Optional[str]
 ) -> float:
@@ -1439,7 +1433,6 @@ class KVCacheConfigurator:
                 end_layer=self.layer_info.end_layer,
                 enable_memory_saver=get_exec().features.enable_memory_saver,
                 need_sort=get_disagg().disaggregation_mode in ("decode", "prefill"),
-                lazy_compaction=_should_enable_lazy_compaction(),
                 # A settle of pending pages whose forward recorded no event
                 # waits this stream.
                 forward_stream=self.forward_stream,

@@ -529,7 +529,6 @@ class DSparkWorkerV2(BaseSpecWorker):
             and is_cuda()
             and get_spec().speculative_dflash_draft_kv_ring
             and isinstance(self.draft_model, MLADSparkModel)
-            and envs.SGLANG_ML4_DSPARK_STATIC_RUNTIME.get()
         )
         if self._enable_ring_static_epilogue:
             self._prepare_inputs_once = True
