@@ -49,6 +49,7 @@ def _make_req(origin_input_ids=None, output_ids=None):
     req.output_ids = array("q", output_ids or [])
     # A real Req declares these as None; a MagicMock would hand out a Mock.
     req.page_guard_state = None
+    req.thinking_budget_state = None
     req.uocr_doc = None
     return req
 
@@ -953,6 +954,171 @@ class TestUncommittedOutputIdsMalformed(CustomTestCase):
             uncommitted,
         )
         self.assertEqual(_uncommitted_output_ids({UNCOMMITTED_OUTPUT_IDS_KEY: 1}), ())
+
+
+class TestThinkingBudgetIncrementalState(CustomTestCase):
+    """Tests for incremental ThinkingBudgetState across long thinking, overlap, retraction, and multi-turn."""
+
+    def _run_reference(
+        self, proc, origin_ids, output_ids, uncommitted, budget, vocab=200000
+    ):
+        logits = torch.zeros(1, vocab)
+        req = _make_req(origin_ids, output_ids)
+        params = {"__req__": req, "thinking_budget": budget}
+        if uncommitted is not None:
+            params[UNCOMMITTED_OUTPUT_IDS_KEY] = uncommitted
+        # Force fresh state scan equivalent to full history check
+        req.thinking_budget_state = None
+        return proc(logits, [params])
+
+    def test_incremental_matches_full_scan_through_budget_and_multiturn(self):
+        proc = Qwen3ThinkingBudgetLogitProcessor()
+        start, end, nl = (
+            proc.THINKING_START_TOKEN_ID,
+            proc.THINKING_END_TOKEN_ID,
+            proc.NEW_LINE_TOKEN_ID,
+        )
+        # Prompt ends with <think>
+        prompt = [10, 20, start]
+        req = _make_req(prompt, [])
+        budget = 4
+        # Walk through thinking tokens -> forced newline -> forced </think> -> answer -> second <think> -> budget
+        generated = [
+            100,
+            101,
+            102,
+            103,
+            nl,
+            end,
+            200,
+            201,
+            start,
+            300,
+            301,
+            302,
+            303,
+            nl,
+            end,
+            400,
+        ]
+        for tok in generated:
+            logits_inc = torch.zeros(1, 200000)
+            proc(logits_inc, [{"__req__": req, "thinking_budget": budget}])
+            logits_ref = self._run_reference(
+                proc, prompt, list(req.output_ids), None, budget
+            )
+            self.assertTrue(torch.equal(logits_inc, logits_ref))
+            req.output_ids.append(tok)
+
+    def test_uncommitted_does_not_mutate_committed_state(self):
+        proc = Qwen3ThinkingBudgetLogitProcessor()
+        start, end, nl = (
+            proc.THINKING_START_TOKEN_ID,
+            proc.THINKING_END_TOKEN_ID,
+            proc.NEW_LINE_TOKEN_ID,
+        )
+        req = _make_req([start], [100, 101])
+        # Step with uncommitted tokens crossing budget and closing thinking
+        for uncommitted in (
+            [102],
+            [102, 103],
+            [102, 103, nl],
+            [end, 50],
+            [end, start, 1, 2, 3, 4],
+        ):
+            logits_inc = torch.zeros(1, 200000)
+            proc(
+                logits_inc,
+                [
+                    {
+                        "__req__": req,
+                        "thinking_budget": 4,
+                        UNCOMMITTED_OUTPUT_IDS_KEY: uncommitted,
+                    }
+                ],
+            )
+            logits_ref = self._run_reference(proc, [start], [100, 101], uncommitted, 4)
+            self.assertTrue(torch.equal(logits_inc, logits_ref))
+            # Committed state must remain at seen=2, open_start=0
+            st = req.thinking_budget_state
+            self.assertEqual((st.seen, st.open_start), (2, 0))
+
+    def test_retraction_and_inplace_recovery_resync_state(self):
+        proc = Qwen3ThinkingBudgetLogitProcessor()
+        start, end, nl = (
+            proc.THINKING_START_TOKEN_ID,
+            proc.THINKING_END_TOKEN_ID,
+            proc.NEW_LINE_TOKEN_ID,
+        )
+        prompt = [5, start]
+        req = _make_req(prompt, [10, 11, 12, nl, end, 99])
+        logits = torch.zeros(1, 200000)
+        proc(logits, [{"__req__": req, "thinking_budget": 3}])
+        # Closed because end appeared in output_ids
+        self.assertEqual(req.thinking_budget_state.open_start, -1)
+        self.assertTrue(torch.equal(logits, torch.zeros(1, 200000)))
+
+        # Retract back before end token -> thinking block from prompt re-opens!
+        req.output_ids = array("q", [10, 11, 12, nl])
+        logits2 = torch.zeros(1, 200000)
+        proc(logits2, [{"__req__": req, "thinking_budget": 3}])
+        self.assertEqual(req.thinking_budget_state.open_start, 1)
+        self.assertEqual(logits2[0, end].item(), 0.0)
+        self.assertEqual(logits2[0, 0].item(), -float("inf"))
+
+        # In-place recovery edit: replace last token with end token at same length
+        req.output_ids[-1] = end
+        logits3 = torch.zeros(1, 200000)
+        proc(logits3, [{"__req__": req, "thinking_budget": 3}])
+        self.assertEqual(req.thinking_budget_state.open_start, -1)
+        self.assertTrue(torch.equal(logits3, torch.zeros(1, 200000)))
+
+        # Retract past a second thinking block opened in output
+        req.output_ids = array("q", [10, end, 20, start, 30, 31])
+        proc(torch.zeros(1, 200000), [{"__req__": req, "thinking_budget": 5}])
+        self.assertEqual(req.thinking_budget_state.open_start, 5)  # 2 (prompt) + 3
+        req.output_ids = array("q", [10, end, 20])
+        proc(torch.zeros(1, 200000), [{"__req__": req, "thinking_budget": 5}])
+        # Prompt block was closed by output_ids[1] == end
+        self.assertEqual(req.thinking_budget_state.open_start, -1)
+
+    def test_malformed_uncommitted_and_mixed_batch(self):
+        proc = Qwen3ThinkingBudgetLogitProcessor()
+        start, nl = proc.THINKING_START_TOKEN_ID, proc.NEW_LINE_TOKEN_ID
+        req_hit = _make_req([start], [10, 11])
+        req_miss = _make_req([start], [10])
+        logits = torch.zeros(3, 200000)
+        proc(
+            logits,
+            [
+                {
+                    "__req__": req_hit,
+                    "thinking_budget": 2,
+                    UNCOMMITTED_OUTPUT_IDS_KEY: [1, "bad"],
+                },
+                None,
+                {
+                    "__req__": req_miss,
+                    "thinking_budget": 2,
+                    UNCOMMITTED_OUTPUT_IDS_KEY: [2**70],
+                },
+            ],
+        )
+        # Row 0 ignores malformed uncommitted and forces newline at budget=2
+        self.assertEqual(logits[0, nl].item(), 0.0)
+        self.assertEqual(logits[0, 0].item(), -float("inf"))
+        # Rows 1 & 2 untouched
+        self.assertTrue(torch.equal(logits[1], torch.zeros(200000)))
+        self.assertTrue(torch.equal(logits[2], torch.zeros(200000)))
+
+    def test_zero_budget_and_empty_output(self):
+        proc = DeepSeekR1ThinkingBudgetLogitProcessor()
+        start, nl = proc.THINKING_START_TOKEN_ID, proc.NEW_LINE_TOKEN_ID
+        req = _make_req([start], [])
+        logits = torch.zeros(1, 130000)
+        proc(logits, [{"__req__": req, "thinking_budget": 0}])
+        self.assertEqual(logits[0, nl].item(), 0.0)
+        self.assertEqual(logits[0, 0].item(), -float("inf"))
 
 
 if __name__ == "__main__":

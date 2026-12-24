@@ -139,14 +139,129 @@ def supports_sampling_mask(serialized_processor: str) -> bool:
         return False
 
 
-def _open_thinking_start(ids: list[int], start_id: int, end_id: int) -> int:
+def _open_thinking_start(ids: Sequence[int], start_id: int, end_id: int) -> int:
     """Return the index of the start token of the currently open thinking block, or -1."""
-    for idx in reversed(range(len(ids))):
-        if ids[idx] == start_id:
+    for idx in range(len(ids) - 1, -1, -1):
+        tok = ids[idx]
+        if tok == start_id:
             return idx
-        if ids[idx] == end_id:
+        if tok == end_id:
             return -1
     return -1
+
+
+def _valid_uncommitted_output_ids(params: Dict[str, Any]) -> Sequence[int]:
+    """Return validated uncommitted int token ids without copying req.output_ids."""
+    uncommitted = _uncommitted_output_ids(params)
+    if not uncommitted:
+        return ()
+    if isinstance(uncommitted, array):
+        return uncommitted
+    # Match output_ids_with_uncommitted: reject malformed non-int64 values safely.
+    for tok in uncommitted:
+        if (
+            not isinstance(tok, int)
+            or isinstance(tok, bool)
+            or not -(1 << 63) <= tok < (1 << 63)
+        ):
+            return ()
+    return uncommitted
+
+
+class ThinkingBudgetState(msgspec.Struct):
+    """Incremental committed thinking-segment state for one request; mutable."""
+
+    start_id: int
+    end_id: int
+    prompt_len: int
+    prompt_open_start: int
+    # Number of committed output_ids scanned into open_start.
+    seen: int = 0
+    # Index in (origin_input_ids + output_ids) of the currently open start token, or -1.
+    open_start: int = -1
+    # Lightweight anchors to detect in-place history edits or recovery rewrites.
+    last_token: int = -1
+    prompt_last_token: int = -1
+
+
+def _sync_thinking_budget_state(
+    req: Req, start_id: int, end_id: int
+) -> ThinkingBudgetState:
+    """Return req's committed thinking state advanced to req.output_ids in O(delta)."""
+    origin_ids = req.origin_input_ids
+    output_ids = req.output_ids
+    prompt_len = len(origin_ids)
+    prompt_last = origin_ids[-1] if prompt_len > 0 else -1
+
+    st = getattr(req, "thinking_budget_state", None)
+    if (
+        not isinstance(st, ThinkingBudgetState)
+        or st.start_id != start_id
+        or st.end_id != end_id
+        or st.prompt_len != prompt_len
+        or st.prompt_last_token != prompt_last
+        or (
+            0 <= st.prompt_open_start < prompt_len
+            and origin_ids[st.prompt_open_start] != start_id
+        )
+    ):
+        prompt_open = _open_thinking_start(origin_ids, start_id, end_id)
+        st = ThinkingBudgetState(
+            start_id=start_id,
+            end_id=end_id,
+            prompt_len=prompt_len,
+            prompt_open_start=prompt_open,
+            seen=0,
+            open_start=prompt_open,
+            last_token=-1,
+            prompt_last_token=prompt_last,
+        )
+        req.thinking_budget_state = st
+
+    n_out = len(output_ids)
+    # Detect retraction/truncation or in-place history modification.
+    needs_rescan = (
+        st.seen > n_out
+        or (st.seen > 0 and output_ids[st.seen - 1] != st.last_token)
+        or (
+            st.open_start >= prompt_len
+            and (
+                st.open_start - prompt_len >= n_out
+                or output_ids[st.open_start - prompt_len] != start_id
+            )
+        )
+    )
+    if needs_rescan:
+        out_open = _open_thinking_start(output_ids, start_id, end_id)
+        if out_open >= 0:
+            st.open_start = prompt_len + out_open
+        else:
+            # _open_thinking_start returns -1 either because end_id appeared or
+            # because neither start_id nor end_id appeared in output_ids.
+            # Check if end_id occurred in output_ids; if not, inherit prompt_open_start.
+            closed = False
+            for idx in range(n_out - 1, -1, -1):
+                if output_ids[idx] == end_id:
+                    closed = True
+                    break
+            st.open_start = -1 if closed else st.prompt_open_start
+        st.seen = n_out
+        st.last_token = output_ids[n_out - 1] if n_out > 0 else -1
+        return st
+
+    if n_out > st.seen:
+        open_start = st.open_start
+        for idx in range(st.seen, n_out):
+            tok = output_ids[idx]
+            if tok == start_id:
+                open_start = prompt_len + idx
+            elif tok == end_id:
+                open_start = -1
+        st.open_start = open_start
+        st.seen = n_out
+        st.last_token = output_ids[n_out - 1]
+
+    return st
 
 
 class ThinkingBudgetLogitProcessor(CustomLogitProcessor):
@@ -161,6 +276,10 @@ class ThinkingBudgetLogitProcessor(CustomLogitProcessor):
     def __call__(self, logits, custom_param_list: list[dict[str, Any]]):
         if custom_param_list is None or not custom_param_list:
             return logits
+        start_id = self.THINKING_START_TOKEN_ID
+        end_id = self.THINKING_END_TOKEN_ID
+        newline_id = self.NEW_LINE_TOKEN_ID
+
         for i, param_dict in enumerate(custom_param_list):
             if param_dict is None:
                 continue
@@ -175,31 +294,50 @@ class ThinkingBudgetLogitProcessor(CustomLogitProcessor):
             ):
                 continue
             req: Req = param_dict.get("__req__")
-            output_ids = output_ids_with_uncommitted(req, param_dict)
-            cur_ids: list[int] = [*req.origin_input_ids, *output_ids]
+            st = _sync_thinking_budget_state(req, start_id, end_id)
+
+            # Evaluate uncommitted tokens on local state without mutating req state:
+            # overlap decode pending tokens commit later and speculative drafts may reject.
+            uncommitted = _valid_uncommitted_output_ids(param_dict)
+            open_start = st.open_start
+            total_len = st.prompt_len + st.seen
+            if uncommitted:
+                for offset, tok in enumerate(uncommitted):
+                    if tok == start_id:
+                        open_start = total_len + offset
+                    elif tok == end_id:
+                        open_start = -1
+                total_len += len(uncommitted)
 
             # Check if out of thinking stage
-            start_index = _open_thinking_start(
-                cur_ids, self.THINKING_START_TOKEN_ID, self.THINKING_END_TOKEN_ID
-            )
-            if start_index < 0:
+            if open_start < 0:
                 continue
 
             # Count the number of tokens after the thinking start token
-            num_tokens_after_start = len(cur_ids) - start_index - 1
+            num_tokens_after_start = total_len - open_start - 1
 
             if num_tokens_after_start < thinking_budget:
                 continue
 
             # Ensure new line token before thinking end token
-            if not output_ids or output_ids[-1] != self.NEW_LINE_TOKEN_ID:
+            if uncommitted:
+                last_output_tok = uncommitted[-1]
+                has_output = True
+            elif st.seen > 0:
+                last_output_tok = st.last_token
+                has_output = True
+            else:
+                last_output_tok = -1
+                has_output = False
+
+            if not has_output or last_output_tok != newline_id:
                 logits[i, :] = -float("inf")
-                logits[i, self.NEW_LINE_TOKEN_ID] = 0.0
+                logits[i, newline_id] = 0.0
                 continue
 
             # Assign highest probability to the thinking end token
             logits[i, :] = -float("inf")
-            logits[i, self.THINKING_END_TOKEN_ID] = 0.0
+            logits[i, end_id] = 0.0
 
         return logits
 

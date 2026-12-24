@@ -102,7 +102,10 @@ if TYPE_CHECKING:
     from sglang.srt.managers.scheduler_components.request_list import ReqList
     from sglang.srt.mem_cache.storage_prefetch import StagedPrefetchPlan
     from sglang.srt.models.unlimited_ocr_v2_support.document_reuse import UocrReqState
-    from sglang.srt.sampling.custom_logit_processor import PageGuardState
+    from sglang.srt.sampling.custom_logit_processor import (
+        PageGuardState,
+        ThinkingBudgetState,
+    )
     from sglang.srt.session.session_controller import Session
     from sglang.srt.session.streaming_session import SessionCut
 
@@ -1750,6 +1753,8 @@ class Req(ReqDllmMixin):
 
         # DeepseekOCRNoRepeatNGramLogitProcessor counts markers in the generated prefix.
         self.page_guard_state: Optional[PageGuardState] = None
+        # ThinkingBudgetLogitProcessor tracks the open thinking block incrementally.
+        self.thinking_budget_state: Optional[ThinkingBudgetState] = None
 
         if self.return_logprob:
             self.logprob.reset_output()
