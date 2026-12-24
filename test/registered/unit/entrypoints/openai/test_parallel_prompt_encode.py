@@ -10,12 +10,13 @@ and pin the refusals: every tokenizer configuration outside that pipeline, and
 every gate, must reach the original encode instead.
 
 The tests never assert that the rayon pool actually ran the chunks in
-parallel. The helper probes for a serial `encode_batch` once and then disables
-itself for the process, which is a correctness-preserving decision a CPU
-runner is free to make; `_parallel_ok` is pinned per test so the id
-comparisons do not depend on it.
+parallel. The helper probes for a serial `encode_batch` once and then uses its
+own threads, which is a correctness-preserving decision a CPU runner is free to
+make; `_parallel_ok` is pinned per test so the id comparisons do not depend on
+it.
 """
 
+import os
 import random
 import sys
 import threading
@@ -23,6 +24,7 @@ import time
 import unittest
 import unittest.mock
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 
 import pytest
@@ -216,25 +218,50 @@ class TestSafePipelineIdsAreIdentical(_EncodeCase):
             )
             self._assert_matches_encode(self.tokenizer, text)
 
-    def _run_probe(self, process_cpu, thread_cpu):
+    def _run_probe(self, thread_cpu):
         ppe._parallel_ok = None
         text = "hello world, this is a test\n" * 4000
         with (
+            unittest.mock.patch.dict(os.environ),
             unittest.mock.patch.object(
                 ppe.time, "perf_counter", side_effect=(1.0, 1.01)
             ),
             unittest.mock.patch.object(
                 ppe.time, "thread_time", side_effect=(1.0, 1.0 + thread_cpu)
             ),
-            unittest.mock.patch.object(
-                ppe.time,
-                "process_time",
-                side_effect=(1.0, 1.0 + process_cpu),
-                create=True,
-            ),
         ):
+            os.environ.pop("TOKENIZERS_PARALLELISM", None)
             ppe.parallel_prompt_encode(self.tokenizer, text, {})
         return ppe._parallel_ok
+
+    def test_a_caller_that_does_the_encoding_itself_means_no_rayon(self):
+        self.assertIs(self._run_probe(thread_cpu=0.0095), False)
+        self.assertIs(self._run_probe(thread_cpu=0.0005), True)
+
+    def test_concurrent_requests_all_use_our_threads_when_the_pool_is_off(self):
+        ppe._parallel_ok = ppe._threads = None
+        backend, seen = self.tokenizer._tokenizer, set()
+
+        class Backend:
+            def encode_batch(self, chunks, **kwargs):
+                seen.add(threading.current_thread().name)
+                return backend.encode_batch(chunks, **kwargs)
+
+        chunks = [f"hello world {i} " * 300 for i in range(40)]
+        expected = [
+            e.ids for e in backend.encode_batch(chunks, add_special_tokens=False)
+        ]
+        with (
+            unittest.mock.patch.dict(os.environ, TOKENIZERS_PARALLELISM="false"),
+            ThreadPoolExecutor(6, thread_name_prefix="request") as requests,
+        ):
+            encodes = [
+                requests.submit(ppe._encode_batch_ids, Backend(), chunks)
+                for _ in range(24)
+            ]
+            for encode in encodes:
+                self.assertEqual(encode.result(), expected)
+        self.assertTrue(all(name.startswith("prompt-encode") for name in seen), seen)
 
     def test_without_rayon_a_long_prompt_is_shared_among_threads(self):
         ppe._parallel_ok = False

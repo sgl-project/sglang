@@ -103,10 +103,12 @@ _O200K_SPLIT_REGEX = (
 )
 _O200K_CUT = re.compile(r"(?<=[A-Za-z])(?= [A-Za-z]{2})|(?<=\n)(?=[A-Za-z]{2})")
 
+_RAYON_OFF = ("", "off", "false", "f", "no", "n", "0")
+
 _plans = weakref.WeakKeyDictionary()
 _segment_encoders = weakref.WeakKeyDictionary()
-# None: not yet checked; False: encode_batch consumed only one CPU (rayon
-# disabled, e.g. after a fork). The PID prevents inheriting the parent's result.
+# None: not yet checked; False: encode_batch did its work on the calling thread
+# (rayon disabled, e.g. after a fork). The PID prevents inheriting the parent's result.
 _parallel_pid = os.getpid()
 _parallel_ok = None
 _threads = None
@@ -301,37 +303,47 @@ def split_prompt(
     return chunks
 
 
+def _rayon_switched_off():
+    """Whether tokenizers reads its own switch as off (its ``get_env_parallelism``)."""
+    value = os.environ.get("TOKENIZERS_PARALLELISM")
+    return value is not None and value.lower() in _RAYON_OFF
+
+
 def _encode_batch_ids(backend, chunks):
-    """The ids of each chunk, encoded in parallel."""
+    """The ids of each chunk, encoded in parallel. HTTP workers call this on several
+    executor threads at once."""
     global _parallel_ok, _parallel_pid, _threads
     pid = os.getpid()
     if pid != _parallel_pid:
         # Neither rayon's threads nor ours survive a fork.
         _parallel_pid, _parallel_ok, _threads = pid, None, None
     size = sum(map(len, chunks))
-    if _parallel_ok is not False or size < 2 * _MIN_CHUNK_CHARS or len(chunks) < 2:
-        check = _parallel_ok is None
+    serial = _parallel_ok is False or _rayon_switched_off()
+    if not serial or size < 2 * _MIN_CHUNK_CHARS or len(chunks) < 2:
+        check = not serial and _parallel_ok is None
         if check:
-            w0, c0 = time.perf_counter(), time.process_time()
+            w0, c0 = time.perf_counter(), time.thread_time()
         encodings = backend.encode_batch(chunks, add_special_tokens=False)
         if check:
-            wall, cpu = time.perf_counter() - w0, time.process_time() - c0
-            # Rayon worker CPU adds up well beyond wall time. Serial stays near 1.0;
-            # 1.5 leaves headroom for scheduler and measurement noise.
+            wall, cpu = time.perf_counter() - w0, time.thread_time() - c0
+            # The caller sleeps while rayon's threads encode. The process's CPU time
+            # would also count other requests' encodes.
             # A shorter call shows nothing; the next one is measured instead.
             if wall > 0.005:
-                _parallel_ok = cpu >= 1.5 * wall
-            if _parallel_ok is False:
-                logger.info(
-                    "parallel_prompt_encode: tokenizers encode_batch runs serially in "
-                    "this process (TOKENIZERS_PARALLELISM off or process forked after "
-                    "tokenizers used its pool); encoding on up to %d Python threads.",
-                    _MAX_THREADS,
-                )
+                _parallel_ok = cpu < 0.5 * wall
         return [e.ids for e in encodings]
 
-    if _threads is None:
-        _threads = ThreadPoolExecutor(_MAX_THREADS, thread_name_prefix="prompt-encode")
+    pool = _threads
+    if pool is None:
+        logger.info(
+            "parallel_prompt_encode: tokenizers encode_batch runs serially in this "
+            "process (TOKENIZERS_PARALLELISM off or process forked after tokenizers "
+            "used its pool); encoding on up to %d Python threads.",
+            _MAX_THREADS,
+        )
+        pool = _threads = ThreadPoolExecutor(
+            _MAX_THREADS, thread_name_prefix="prompt-encode"
+        )
     share = max(_MIN_CHUNK_CHARS, -(-size // _MAX_THREADS))
     groups, group, chars = [], [], 0
     for chunk in chunks:
@@ -346,7 +358,7 @@ def _encode_batch_ids(backend, chunks):
     def encode(group):
         return [e.ids for e in backend.encode_batch(group, add_special_tokens=False)]
 
-    return list(chain.from_iterable(_threads.map(encode, groups)))
+    return list(chain.from_iterable(pool.map(encode, groups)))
 
 
 def parallel_prompt_encode(tokenizer, text, encode_kwargs=None):
