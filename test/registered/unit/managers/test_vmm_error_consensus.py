@@ -15,13 +15,12 @@ from unittest.mock import patch
 
 import torch
 import torch.distributed
-import torch.multiprocessing
 
 from sglang.srt.environ import envs
 from sglang.srt.managers import scheduler as scheduler_module
 from sglang.srt.managers.scheduler_components import shm_tag_exchange
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, fork_ranks
 
 register_cpu_ci(est_time=60, suite="base-a-test-cpu")
 
@@ -119,11 +118,10 @@ class TestVmmErrorExchangeAtStartup(CustomTestCase):
 class TestVmmErrorConsensus(CustomTestCase):
     def _spawn(self, shm_sync: bool) -> None:
         with TemporaryDirectory() as directory:
-            torch.multiprocessing.spawn(
+            fork_ranks(
                 _agree_on_errors,
                 args=(str(Path(directory) / "gloo-init"), shm_sync),
                 nprocs=2,
-                join=True,
             )
 
     def test_one_rank_failure_rejects_the_request_on_every_rank_over_gloo(self):
