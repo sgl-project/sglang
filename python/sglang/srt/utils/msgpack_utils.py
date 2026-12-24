@@ -303,6 +303,18 @@ def dec_hook(tp: type, obj: object) -> object:
 
 
 def ext_hook(code: int, data: memoryview) -> object:
+    # msgspec may expose an Ext payload as a memoryview whose element count
+    # does not match its byte length. Ext payloads are byte-oriented, so
+    # normalize unusual views before indexing or passing them to frombytes.
+    if (
+        data.format != "B"
+        or data.itemsize != 1
+        or data.ndim != 1
+        or not data.c_contiguous
+        or len(data) != data.nbytes
+    ):
+        data = memoryview(data.tobytes())
+
     if code == _MSGPACK_EXT_ARRAY:
         if len(data) >= 6 and data[:5] == _ARRAY_EXT_PREFIX:
             res = array(chr(data[5]))
