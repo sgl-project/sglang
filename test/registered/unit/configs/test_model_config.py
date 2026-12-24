@@ -477,17 +477,25 @@ class TestDecisionCheckpointConfig(CustomTestCase):
             )
             model_config = ModelConfig(model_path=checkpoint)
 
+        rocm_platform = dict(
+            is_hip=True,
+            is_cuda=False,
+            is_mlu=False,
+            is_sail=False,
+            is_hopper_with_cuda_12_3=False,
+            is_sm100=False,
+        )
         for backend in (None, "aiter"):
             with (
                 self.subTest(backend=backend),
-                override_platform(is_hip=True, is_cuda=False),
+                override_platform(**rocm_platform),
             ):
                 args = ServerArgs(model_path=checkpoint, attention_backend=backend)
                 args._model_config = model_config
                 with self.assertRaisesRegex(ValueError, "aiter.*triton"):
                     handle_attention_backend_compatibility(args)
 
-        with override_platform(is_hip=True, is_cuda=False):
+        with override_platform(**rocm_platform):
             args = ServerArgs(model_path=checkpoint, attention_backend="triton")
             args._model_config = model_config
             handle_attention_backend_compatibility(args)
