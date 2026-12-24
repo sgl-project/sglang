@@ -143,7 +143,7 @@ class EncoderPreprocessor:
             use_image_processor_gpu and get_mm().image_processor_backend != "pil"
         )
 
-        self._load_mm_processor(server_args)
+        self._load_mm_processor()
         self._supported_modalities = frozenset(
             modality
             for modality, processor in (
@@ -168,7 +168,7 @@ class EncoderPreprocessor:
     # HF Processor Loading
     # ------------------------------------------------------------------
 
-    def _load_mm_processor(self, server_args: ServerArgs):
+    def _load_mm_processor(self):
         from transformers import AutoImageProcessor, AutoVideoProcessor
 
         image_processor_backend = get_mm().image_processor_backend

@@ -12,7 +12,7 @@ from unittest import mock
 
 import torch
 
-from sglang.multimodal_gen.runtime.layers import usp
+from sglang.multimodal_gen.runtime.layers.attention.parallel import usp
 
 
 class TestIpcInputA2AQkvGuard(unittest.TestCase):

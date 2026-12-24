@@ -259,7 +259,7 @@ class TestMambaSlotTransfer(CustomTestCase):
         with self.assertRaisesRegex(RuntimeError, "Mamba slot size mismatch"):
             MooncakeKVManager._send_mamba_state(
                 manager,
-                req=SimpleNamespace(mooncake_session_id="session"),
+                peer=manager._peers["session"],
                 prefill_mamba_index=[1],
                 src_state_item_lens=[16],
                 dst_mamba_index=[1],

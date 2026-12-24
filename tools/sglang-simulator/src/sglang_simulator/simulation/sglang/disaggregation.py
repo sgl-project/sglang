@@ -385,17 +385,15 @@ class _RoomConnection:
         self.send(b"abort", room)
 
 
-def _full_model_page_bytes(kv_item_lens, pp_rank: int, pp_size: int) -> int:
-    local_page_bytes = sum(kv_item_lens)
-    if pp_size <= 1:
-        return local_page_bytes
-    from sglang_simulator.simulation.manager import ConfigManager
-    from sglang_simulator.time_predictor.base import stage_layer_weight
-
-    model_info = ConfigManager.get_model_info()
-    num_layers = model_info.num_hidden_layers if model_info is not None else None
-    stage_weight = stage_layer_weight(num_layers, pp_rank, pp_size)
-    return round(local_page_bytes / stage_weight)
+def _pp_page_bytes(kv_item_lens, parallel):
+    """Bottleneck bytes per page for concurrent, equal-bandwidth PP links."""
+    local = sum(kv_item_lens)
+    if parallel.pp_size == 1:
+        return local
+    # All Prefill stages must join at manager initialization with the same
+    # transfer config, even stages without KV layers. A per-request gather
+    # would stall the pipeline while a later stage waits for its activation.
+    return max(parallel.pp_group.all_gather_object(local))
 
 
 def _wall_clock_endpoints(fake_sender, fake_receiver):
@@ -475,12 +473,7 @@ def _wall_clock_endpoints(fake_sender, fake_receiver):
             )
             self.wave_index = 0
             self.estimator = mgr.estimator
-            parallel = get_parallel()
-            self.page_bytes = _full_model_page_bytes(
-                kv_item_lens=mgr.kv_args.kv_item_lens,
-                pp_rank=parallel.pp_rank,
-                pp_size=parallel.pp_size,
-            )
+            self.page_bytes = mgr.page_bytes
 
         def clear(self):
             super().clear()
@@ -598,8 +591,14 @@ def install_transport_hooks():
                 self.connections = {}
                 if disaggregation_mode.value == "prefill":
                     self.estimator = None
+                    self.page_bytes = 0
                     config = ConfigManager.get_kv_transfer_config()
                     if config:
+                        from sglang.srt.runtime_context import get_parallel
+
+                        self.page_bytes = _pp_page_bytes(
+                            self.kv_args.kv_item_lens, get_parallel()
+                        )
                         nominal = (
                             ConfigManager.get_accelerator_info().inter_node_bandwidth_gb
                         )
@@ -611,9 +610,9 @@ def install_transport_hooks():
     # need endpoints that gate completion on the wall-clock link model.
     classes = {
         utils.KVClassType.MANAGER: SimulationKVManager,
-        utils.KVClassType.BOOTSTRAP_SERVER: _PrefillBootstrapServer
-        if blocking
-        else _FakeBootstrapServer,
+        utils.KVClassType.BOOTSTRAP_SERVER: (
+            _PrefillBootstrapServer if blocking else _FakeBootstrapServer
+        ),
     }
     if blocking:
         classes[utils.KVClassType.RECEIVER] = receiver
@@ -685,6 +684,29 @@ class C_PrefillBootstrapQueueHook(BaseHook):
             return created
 
         target.create_sender = wrapped_create_sender
+
+
+class C_DecodeRetractionHook(BaseHook):
+    """Keep the native cpu_tensor retraction lifecycle for simulated KV."""
+
+    HOOK_CLASS_NAME = "Req"
+    HOOK_MODULE_NAME = "sglang.srt.managers.req"
+
+    @classmethod
+    def hook(cls, target) -> None:
+        def offload_kv_cache(self, req_to_token_pool, token_to_kv_pool_allocator):
+            from sglang.srt.mem_cache.common import RetractionBackup
+
+            # KV and recurrent payloads live on meta. The scheduler still
+            # releases the slots and needs a backup marker to resume the request.
+            self.kv.retraction_backup = RetractionBackup()
+
+        def load_kv_cache(self, req_to_token_pool, token_to_kv_pool_allocator):
+            assert self.kv.retraction_backup is not None
+            self.kv.retraction_backup = None
+
+        target.offload_kv_cache = offload_kv_cache
+        target.load_kv_cache = load_kv_cache
 
 
 class C_DecodeReceiverHook(BaseHook):
