@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import torch
 
+from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.mem_cache.kv.requests import RequestTable, StateTracking
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -30,18 +31,8 @@ def _table(*, size=8, pre_alloc_size=0, state=False):
     )
 
 
-class _Kv:
-    def __init__(self):
-        self.req_pool_idx = None
-        self.kv_allocated_len = 1
-
-    @property
-    def holds_kv(self):
-        return self.req_pool_idx is not None
-
-
 def _req():
-    return SimpleNamespace(kv=_Kv())
+    return SimpleNamespace(kv=ReqKvInfo())
 
 
 class TestRequestTable(CustomTestCase):
@@ -75,6 +66,7 @@ class TestRequestTable(CustomTestCase):
         first, later = _req(), _req()
         rows = table.alloc([first])
         self.assertEqual(rows, [first.kv.req_pool_idx])
+        first.kv.set_row_len(1)
         rows = table.alloc([first, later])
         self.assertEqual(rows[0], first.kv.req_pool_idx)
         self.assertNotEqual(rows[1], rows[0])

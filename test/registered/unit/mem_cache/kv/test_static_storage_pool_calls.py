@@ -90,6 +90,18 @@ class TestStaticStorageRowResets(CustomTestCase):
 
 
 class TestRetractionBackup(CustomTestCase):
+    def test_a_pending_result_prevents_either_snapshot(self):
+        pool = _Pool()
+        allocator = SimpleNamespace(state=None, get_kvcache=lambda: pool)
+        req = _req("pending")
+        req.inflight_steps = 1
+        for backend in ("cpu_tensor", "host_pool"):
+            with (
+                self.subTest(backend=backend),
+                self.assertRaisesRegex(AssertionError, "pending result"),
+            ):
+                backup_kv_cache(req, None, _table(), allocator, backend)
+
     def test_a_host_pool_backup_tells_the_pool_before_it_copies_the_pages(self):
         pool, calls = _Pool(), []
         pool.prepare_backup = lambda reqs: calls.append(list(reqs))
