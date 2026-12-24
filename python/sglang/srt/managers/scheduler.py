@@ -2095,6 +2095,7 @@ class Scheduler(
                 corrector_context=corrector_context,
                 corrector_on_wire=corrector_on_wire,
             )
+            self.request_retirer.kv_release_gate = self._release_codec_source
             self.enable_staging = envs.SGLANG_DISAGG_STAGING_BUFFER.get()
 
         # Init mm receiver for EPD disaggregation mode

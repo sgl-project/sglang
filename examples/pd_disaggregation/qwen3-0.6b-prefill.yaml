@@ -1,0 +1,62 @@
+schema_version: "1.0"
+role: "prefill"
+
+model:
+  name: "qwen3-0.6b"
+
+service:
+  parallel:
+    dp: 1
+    tp: 1
+    ep: 1
+  page_size: 16
+  kv_cache_dtype: "bf16"
+  speculative:
+    enabled: false
+
+handoff:
+  # One in-flight chunk occupies ceil(28 / layers_per_group) slots per
+  # component; 16 keeps two chunks resident (7 groups each + slack).
+  ring_slots:
+    plain_k: 16
+    plain_v: 16
+
+transfer:
+  block_tokens: 1536
+  # 4 layers per wire envelope: a full 1536-token group is 12 MiB
+  # (the whole-chunk single envelope would be 84 MiB). D's decode YAML
+  # must carry the same common segment (contract hash gates it).
+  layers_per_group: 4
+  min_message_bytes: 262144
+  max_message_bytes: 46137344
+  mix_components: false
+
+integrity:
+  payload_crc32c: false
+
+decode:
+  parallel:
+    dp: 1
+    tp: 1
+    ep: 1
+  page_size: 16
+  kv_cache_dtype: "bf16"
+  components:
+    plain_k: {dtype: "bf16"}
+    plain_v: {dtype: "bf16"}
+
+conversion:
+  is_converter: true
+  components:
+    plain_k:
+      dtype: "bf16"
+      dims: 1024
+      heads: 8
+      page_tokens: 1536
+      axis: "token-major"
+    plain_v:
+      dtype: "bf16"
+      dims: 1024
+      heads: 8
+      page_tokens: 1536
+      axis: "token-major"

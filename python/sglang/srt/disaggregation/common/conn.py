@@ -520,10 +520,21 @@ class CommonKVManager(BaseKVManager):
         self._zmq_ctx.set(
             zmq.MAX_SOCKETS, envs.SGLANG_DISAGGREGATION_ZMQ_MAX_SOCKETS.get()
         )
-        self.rank_port, self.server_socket = get_zmq_socket_on_host(
-            self._zmq_ctx, zmq.PULL, host=self.local_ip
+        rank_bind_host = (
+            envs.SGLANG_DISAGGREGATION_ZMQ_RANK_BIND_HOST.get()
+            or self.local_ip
         )
-        logger.debug(f"kv manager bind to {self.local_ip}:{self.rank_port}")
+        self.rank_port, self.server_socket = get_zmq_socket_on_host(
+            self._zmq_ctx,
+            zmq.PULL,
+            host=rank_bind_host,
+            min_port=envs.SGLANG_DISAGGREGATION_ZMQ_RANK_PORT_MIN.get(),
+            max_port=envs.SGLANG_DISAGGREGATION_ZMQ_RANK_PORT_MAX.get(),
+        )
+        logger.debug(
+            f"kv manager bind to {rank_bind_host}:{self.rank_port} "
+            f"(advertise {self.local_ip})"
+        )
 
         self.request_status: Union[Dict[int, KVPoll], PPConsensusStore] = {}
         self._status_lock = threading.Lock()

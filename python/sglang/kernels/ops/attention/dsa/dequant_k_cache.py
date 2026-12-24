@@ -164,12 +164,15 @@ def dequantize_k_cache_paged_dsa(
     quant_k_cache: torch.Tensor,
     page_table_1_flattened: torch.Tensor,
     group_size: int = 128,
+    out: torch.Tensor | None = None,  # 原地写，避免d2d拷贝
 ) -> torch.Tensor:
     """
     De-quantize the k-cache with paged layout
     Args:
         quant_k_cache: [total_num_tokens, 1, dim_quant] or [num_blocks, block_size, 1, dim_quant], the quantized k-cache in paged layout; the blocks may lie further apart than block_size rows (`paged_layout`)
         page_table_1_flattened: [num_tokens], the flattened page_table_1 with the page indices in each requests concatenated together
+        out: optional pre-allocated [num_tokens, 1, dim_nope + dim_rope] bf16
+            destination; lets a persistent transfer buffer avoid a per-call alloc.
     Returns:
         output: [num_tokens, 1, dim_nope + dim_rope], the de-quantized k-cache
     """
@@ -182,11 +185,21 @@ def dequantize_k_cache_paged_dsa(
     assert quant_k_cache.dtype == torch.float8_e4m3fn
     num_tiles = dim_nope // group_size
 
-    output = torch.empty(
-        (num_tokens, 1, dim_nope + dim_rope),
-        dtype=torch.bfloat16,
-        device=quant_k_cache.device,
-    )
+    if out is None:
+        output = torch.empty(
+            (num_tokens, 1, dim_nope + dim_rope),
+            dtype=torch.bfloat16,
+            device=quant_k_cache.device,
+        )
+    else:
+        assert out.dtype == torch.bfloat16
+        assert out.device == quant_k_cache.device
+        assert out.is_contiguous()
+        assert out.numel() == num_tokens * (dim_nope + dim_rope), (
+            f"out has {out.numel()} elements, expected {num_tokens} x "
+            f"{dim_nope + dim_rope}"
+        )
+        output = out.view(num_tokens, 1, dim_nope + dim_rope)
 
     num_blocks_per_token = num_tiles + triton.cdiv(dim_rope, group_size)
 

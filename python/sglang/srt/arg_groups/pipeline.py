@@ -430,6 +430,10 @@ def run_resolution_pipeline(server_args: Any) -> None:
     run_hook(handle_other_validations, server_args)
     run_hook(validate_cuda_graph_persistence, server_args)
 
+    from sglang.srt.arg_groups.pd_disaggregation_hook import handle_pd_contract
+
+    run_hook(handle_pd_contract, server_args)
+
     # Apply model-capability constraints after backend selection.
     run_hook(handle_model_capability_adjustments, server_args)
 

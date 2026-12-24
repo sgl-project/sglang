@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 import os
 from typing import TYPE_CHECKING, Any
@@ -432,3 +433,79 @@ def handle_encoder_disaggregation(server_args: Any):
             f"{model_arch} language-only servers do not load local encoders; "
             "--enable-adaptive-dispatch-to-encoder is not supported."
         )
+
+
+def _normalize_kv_dtype(value: Any) -> str:
+    dtype = str(value).lower()
+    if dtype in ("bf16", "bfloat16"):
+        return "bf16"
+    if dtype in ("fp16", "float16"):
+        return "fp16"
+    if dtype in ("fp32", "float32"):
+        return "fp32"
+    if dtype.startswith("fp8"):
+        return "fp8"
+    return dtype
+
+
+def handle_pd_contract(server_args: ServerArgs) -> None:
+    """Load the prefill contract, store its typed fields, and report drift."""
+    cfg = resolving_view(server_args)
+    if not cfg.pd_config:
+        return
+    if cfg.disaggregation_mode != "prefill":
+        raise ValueError("--pd-config currently supports prefill servers only")
+
+    from sglang.srt.configs.pd_contract import load_pd_contract
+
+    contract = load_pd_contract(cfg.pd_config, expected_role="prefill")
+    fields = contract.fields
+    if fields is None:
+        raise ValueError("PD contract fields were not built")
+
+    # Keep the YAML snapshot in the resolved config bag; do not overwrite
+    # SGLang fields and never let SGLang resolution overwrite the contract.
+    declare_resolution(
+        server_args,
+        "handle_pd_contract",
+        pd_contract=contract,
+    )
+
+    drift: list[str] = []
+    parallel = fields.service.parallel
+    for key, actual in (
+        ("tp", cfg.tp_size),
+        ("dp", cfg.dp_size),
+        ("ep", cfg.ep_size),
+    ):
+        expected = getattr(parallel, key)
+        if expected != actual:
+            drift.append(
+                f"service.parallel.{key}: contract={expected}, "
+                f"server_args={actual}"
+            )
+
+    if fields.service.page_size != cfg.page_size:
+        drift.append(
+            f"service.page_size: contract={fields.service.page_size}, "
+            f"server_args={cfg.page_size}"
+        )
+
+    expected_dtype = _normalize_kv_dtype(fields.service.kv_cache_dtype)
+    actual_dtype = _normalize_kv_dtype(cfg.kv_cache_dtype)
+    if expected_dtype != actual_dtype:
+        drift.append(
+            f"service.kv_cache_dtype: contract={expected_dtype}, "
+            f"server_args={actual_dtype}"
+        )
+
+    if drift:
+        for item in drift:
+            logger.warning("PD contract drift: %s", item)
+    else:
+        logger.info("PD contract matches resolved server args")
+
+    logger.info(
+        "PD contract fields: %s",
+        json.dumps(contract.to_dict(), sort_keys=True, ensure_ascii=False),
+    )

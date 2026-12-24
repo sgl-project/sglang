@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import (
+    Any,
     List,
     Literal,
     Optional,
@@ -61,6 +62,36 @@ class Disagg(msgspec.Struct):
         Literal["null", "prefill", "decode"],
         'Only used for PD disaggregation. "prefill" for prefill-only server, and "decode" for decode-only server. If not specified, it is not PD disaggregated',
     ] = "null"
+    pd_config: A[
+        Optional[str],
+        "Path to a PD disaggregation contract YAML for the prefill side. "
+        "The contract is validated against the resolved server arguments.",
+    ] = None
+    pd_contract: A[
+        Optional[Any],
+        Arg(
+            help="Resolved PD contract object; populated from --pd-config.",
+            no_cli=True,
+            resolvable=True,
+        ),
+    ] = None
+    disaggregation_kv_transfer_dtype: A[
+        Literal["auto", "bfloat16"],
+        'Wire dtype of the KV a PD prefill sends. "auto" sends bytes in the '
+        'local KV cache dtype. "bfloat16" makes an fp8 MLA/index-K prefill '
+        "dequantize each transferred entry to bf16 on the GPU before sending, so "
+        "a bf16 decode peer can receive it. Set only on the prefill role; the "
+        "decode keeps its native pool dtype.",
+    ] = "auto"
+    pd_data_plane: A[
+        Literal["native", "codec-staging"],
+        'PD prefill data plane within the mooncake transfer backend. "native" '
+        "uses SGLang's official bootstrap/KV transfer path for raw KV pages. "
+        "\"codec-staging\" converts "
+        "KV and state to PDW2 frames and writes them into decode's stock "
+        "staging grant; requires SGLANG_DISAGG_STAGING_BUFFER=1, --pd-config "
+        "and --disaggregation-kv-transfer-dtype bfloat16. Prefill only.",
+    ] = "codec-staging"
     disaggregation_decode_allocation_policy: A[
         Literal["early", "prefill_complete", "prefill_start"],
         "When to reserve per-request decode KV in disaggregated serving. "

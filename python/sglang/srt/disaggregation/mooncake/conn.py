@@ -4,6 +4,7 @@ import concurrent.futures
 import dataclasses
 import itertools
 import logging
+import zlib
 import os
 import threading
 import time
@@ -60,6 +61,7 @@ from sglang.srt.disaggregation.common.staging_handler import (
     DecodeStagingContext,
     PrefillStagingContext,
     StagingManagerMixin,
+    _apply_pending_staging,
     handle_staging_rsp,
     handle_watermark_msg,
 )
@@ -322,6 +324,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             envs.SGLANG_MOONCAKE_ENABLE_ROOM_QUEUE_SHARDING.get()
         )
         self.draft_kv_tensors = None
+        self.codec_service = None
+        self._codec_sink = None
         self._draft_head_packer = None
         self._draft_head_packer_lock = threading.Lock()
         # PP and CP-TP group sharing keep the per-token TP-up path.
@@ -1112,6 +1116,45 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             )
         else:
             logger.debug("Registered KVArgs from %s", peer.session_id)
+            self._maybe_attach_codec_sink(registration)
+
+    def _maybe_attach_codec_sink(self, registration: KVArgsRegisterInfo) -> None:
+        """Attach the codec sink once decode's registration gives its buffers."""
+        if (
+            self.codec_service is None
+            or os.environ.get("SGLANG_PD_CODEC_REGISTRATION")
+        ):
+            return
+        try:
+            from sglang.srt.disaggregation.codec.service_init import attach_sink
+            from sglang.srt.utils.network import get_local_ip_auto
+
+            dst_addrs = list(registration.desc.bases[:1])
+            dst_lengths = list(registration.layout.kv_item_lens[:1])
+            if not dst_lengths and registration.layout.kv_item_len:
+                dst_lengths = [int(registration.layout.kv_item_len)]
+            hostname = get_local_ip_auto()
+            self._codec_sink = attach_sink(
+                session_id=registration.session_id,
+                dst_addrs=dst_addrs,
+                dst_lengths=dst_lengths,
+                ib_device=self.kv_args.ib_device or "",
+                hostname=hostname,
+                metadata_server=os.environ.get(
+                    "SGLANG_PD_CODEC_METADATA_SERVER", "P2PHANDSHAKE"
+                ),
+                protocol=os.environ.get("MOONCAKE_PROTOCOL", "rdma"),
+            )
+            logger.info(
+                "codec sink attached: session=%s host=%s",
+                registration.session_id,
+                hostname,
+            )
+        except Exception:  # noqa: BLE001
+            logger.exception(
+                "codec sink attach failed: session=%s",
+                registration.session_id,
+            )
 
     def _import_peer(self, registration: KVArgsRegisterInfo) -> MooncakePeer:
         layout = registration.layout
@@ -3745,6 +3788,23 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 staging_deferred = True
                                 # Chunk re-enqueued; stop processing remaining reqs for this chunk
                                 break
+                        elif (
+                            self.is_mla_backend
+                            or self.is_hybrid_mla_backend
+                            or self.attn_tp_size
+                            == target_rank_registration_info.dst_attn_tp_size
+                        ):
+                            ret = self.send_kvcache(
+                                req.mooncake_session_id,
+                                kv_chunk.prefill_kv_indices,
+                                target_rank_registration_info.dst_kv_ptrs,
+                                chunked_dst_kv_indice,
+                                executor,
+                                dst_layer_ids=target_rank_registration_info.dst_kv_layer_ids,
+                                dst_device_kv_indices=chunked_dst_device_kv_indice,
+                                dst_kv_item_len=target_rank_registration_info.dst_kv_item_len,
+                                dst_attn_tp_size=target_rank_registration_info.dst_attn_tp_size,
+                            )
                         else:
                             ret = self.send_kvcache_slice(
                                 peer,
@@ -4052,12 +4112,26 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         if peer is None:
             self.fail_unregistered_transfer(room, info.endpoint, info.dst_port)
             return
-        peers = self.transfer_infos.get(room, ())
+        peers = self.transfer_infos.get(room, {})
         # A retry after re-registration is still the same rank in this room.
         if any(p.session_id == peer.session_id for p in peers):
             return
+        # A decode restart re-registers the same room with a new session name;
+        # keep only the newest required_dst_info_num sessions so stale data
+        # ports are not used.
+        if info.required_dst_info_num and len(peers) >= info.required_dst_info_num:
+            for stale in list(peers)[
+                : len(peers) - info.required_dst_info_num + 1
+            ]:
+                peers.pop(stale, None)
+                logger.info(
+                    "TransferInfo: drop stale decode session %s for room=%s",
+                    stale.session_id,
+                    room,
+                )
         if self.kv_shard_state_peer_only:
             self._reject_decode_without_fan_in(peer, info.required_dst_info_num)
+        _apply_pending_staging(room, peer.session_id, info)
         self._record_transfer_info(room, peer, info, info.required_dst_info_num)
 
     def _staging_infos(self, room: int) -> dict:
@@ -4264,9 +4338,16 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             # requests with the same dst_sessions will be added into the same
             # queue, which enables early abort with failed sessions.
             dst_infos = self.transfer_infos.get(kv_chunk.room, {})
-            session_port_sum = sum(
-                int(peer.session_id.rsplit(":", 1)[1]) for peer in dst_infos
-            )
+            # A decode session named without a ":port" suffix (e.g. a Mooncake
+            # segment id) has no port to shard by; hash it deterministically so
+            # the room stays on one queue and retries reach the same session.
+            def _session_shard(session: str) -> int:
+                parts = session.rsplit(":", 1)
+                if len(parts) == 2 and parts[1].isdigit():
+                    return int(parts[1])
+                return zlib.crc32(session.encode("ascii", errors="ignore"))
+
+            session_port_sum = sum(_session_shard(peer.session_id) for peer in dst_infos)
             shard_idx = session_port_sum % len(self.transfer_queues)
         self.transfer_queues[shard_idx].put(kv_chunk)
 

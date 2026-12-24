@@ -61,6 +61,9 @@ class RequestRetirer:
         self.stream_output = stream_output
         # Called once per ended request; gamma-Ada records its latency.
         self.release_observer: Optional[Callable[[Req], None]] = None
+        # Optional admission gate before freeing KV: returning False parks the
+        # request's KV rows because a backend may still read them.
+        self.kv_release_gate: Optional[Callable[[Req], bool]] = None
 
     def abort(
         self,
@@ -120,7 +123,8 @@ class RequestRetirer:
         if req.kv.holds_kv and self.hisparse_coordinator is not None:
             self.hisparse_coordinator.release_request(req)
         if holds_kv_resources(req):
-            release_kv_cache(req, self.tree_cache, checkpoint=checkpoint)
+            if self.kv_release_gate is None or self.kv_release_gate(req):
+                release_kv_cache(req, self.tree_cache, checkpoint=checkpoint)
 
         # The terminal outcome belongs to the append even when it has no row.
         # Returning a row for a retry never passes this boundary.

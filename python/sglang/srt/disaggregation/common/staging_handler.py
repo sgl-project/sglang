@@ -659,6 +659,18 @@ def handle_watermark_msg(staging_ctx, watermark: Watermark) -> None:
         staging_ctx.watermark_cv.notify_all()
 
 
+# STAGING_RSP may arrive before the window's TransferInfo (decode PUSH order
+# is STAGING_RSP -> WATERMARK -> TransferInfo repush). Stash the allocation
+# and apply it when the TransferInfo lands, instead of dropping it.
+_PENDING_STAGING: dict = {}
+
+
+def _apply_pending_staging(room, session, tinfo) -> None:
+    pending = _PENDING_STAGING.pop((int(room), session), None)
+    if pending is not None and tinfo.staging is None:
+        tinfo.staging = pending
+
+
 def handle_staging_rsp(rsp: StagingRsp, transfer_infos: dict) -> None:
     """Update transfer info with a STAGING_RSP allocation."""
     tinfo = transfer_infos.get(rsp.room, {}).get(rsp.session_id)
@@ -667,11 +679,20 @@ def handle_staging_rsp(rsp: StagingRsp, transfer_infos: dict) -> None:
             tinfo.staging = StagingTransferInfo()
         tinfo.staging.set_chunk(rsp.chunk_idx, rsp.offset, rsp.round, rsp.end)
     else:
-        logger.warning(
-            "STAGING_RSP RECV but tinfo=None room=%s chunk=%d session=%s",
+        key = (rsp.room, rsp.session_id)
+        pending = _PENDING_STAGING.get(key)
+        if pending is None:
+            pending = StagingTransferInfo()
+            _PENDING_STAGING[key] = pending
+        pending.set_chunk(rsp.chunk_idx, rsp.offset, rsp.round, rsp.end)
+        logger.info(
+            "STAGING_RSP stashed until TransferInfo arrives room=%s chunk=%d "
+            "session=%s offset=%d round=%d",
             rsp.room,
             rsp.chunk_idx,
             rsp.session_id,
+            rsp.offset,
+            rsp.round,
         )
 
 

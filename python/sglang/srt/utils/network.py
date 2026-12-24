@@ -312,6 +312,8 @@ def get_zmq_socket_on_host(
     socket_type: zmq.SocketType,
     host: Optional[str] = None,
     restrict_peers: bool = False,
+    min_port: Optional[int] = None,
+    max_port: Optional[int] = None,
 ) -> Tuple[int, zmq.Socket]:
     """Create and configure a ZeroMQ socket.
 
@@ -324,9 +326,15 @@ def get_zmq_socket_on_host(
             cross-machine reachability must pass an explicit host.
         restrict_peers: Apply `restrict_zmq_peers`. Off by default because
             disaggregation sockets accept peers from other jobs.
+        min_port: Lower bound (inclusive) of the local TCP port range. Both
+            `min_port` and `max_port` must be set to restrict the range so
+            it can be forwarded statically; otherwise pyzmq's default range
+            is used.
+        max_port: Upper bound (inclusive) of the local TCP port range.
 
     Returns:
-        Tuple of (port, socket) where port is the randomly assigned TCP port.
+        Tuple of (port, socket) where port is the randomly assigned TCP port,
+        within [min_port, max_port] when both bounds are set.
     """
     socket = context.socket(socket_type)
     config_socket(socket, socket_type)
@@ -339,7 +347,16 @@ def get_zmq_socket_on_host(
         bind_host = f"tcp://[{host}]"
     else:
         bind_host = f"tcp://{host}"
-    port = socket.bind_to_random_port(bind_host)
+    if min_port is None or max_port is None:
+        if min_port is not None or max_port is not None:
+            raise ValueError("min_port and max_port must be set together")
+        port = socket.bind_to_random_port(bind_host)
+    else:
+        if not 0 < min_port <= max_port <= 65535:
+            raise ValueError(f"invalid ZMQ port range [{min_port}, {max_port}]")
+        port = socket.bind_to_random_port(
+            bind_host, min_port=min_port, max_port=max_port
+        )
     return port, socket
 
 

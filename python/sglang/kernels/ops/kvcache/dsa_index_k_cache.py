@@ -1,4 +1,4 @@
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 
 import torch
 import triton
@@ -432,3 +432,79 @@ def _get_k_and_s_triton_kernel(
     s_dst_base_offset = s_dst_token_offset * 4
     s_store_addr = s_out_ptr + s_dst_base_offset[:, None] + s_offsets[None, :]
     tl.store(s_store_addr, s_data, mask=s_mask)
+
+
+def dequant_index_k_paged_bf16(
+    buf: torch.Tensor,
+    page_table_1_flattened: torch.Tensor,
+    page_size: int,
+    index_head_dim: int,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Gather fp8 index-K rows by token slot and dequantize them to bf16.
+
+    ``buf`` keeps the DSA index-K page layout ``[key fp8 bytes | scale fp32]``
+    (``GetKAndS`` reads the same layout); each output row is one token's
+    ``index_head_dim`` bf16 values ``key * scale``. Mirrors
+    ``dequantize_k_cache_paged_dsa`` but for the 128-key / 1-scale indexer
+    buffer a PD prefill ships to a bf16 decode.
+    """
+    num_tokens = page_table_1_flattened.shape[0]
+    if out is None:
+        out = torch.empty(
+            (num_tokens, index_head_dim), dtype=torch.bfloat16, device=buf.device
+        )
+    else:
+        assert out.dtype == torch.bfloat16
+        assert out.device == buf.device
+        assert out.is_contiguous()
+        assert out.numel() == num_tokens * index_head_dim, (
+            f"out has {out.numel()} elements, expected {num_tokens} x "
+            f"{index_head_dim}"
+        )
+        out = out.view(num_tokens, index_head_dim)
+    if num_tokens == 0:
+        return out
+    fp8_dtype = torch.float8_e4m3fnuz if _is_fp8_fnuz else torch.float8_e4m3fn
+    buf_numel_per_page = buf.shape[1]
+    _dequant_index_k_paged_kernel[(num_tokens,)](
+        buf.view(fp8_dtype),
+        buf.view(torch.float32),
+        page_table_1_flattened,
+        out,
+        out.stride(0),
+        PAGE_SIZE=page_size,
+        BUF_NUMEL_PER_PAGE=buf_numel_per_page,
+        S_OFFSET_IN_PAGE=page_size * index_head_dim,
+        NUM_K_ELEMS_PER_TOKEN=index_head_dim,
+    )
+    return out
+
+
+@triton.jit
+def _dequant_index_k_paged_kernel(
+    buf_fp8_ptr,
+    buf_fp32_ptr,
+    page_table_ptr,
+    out_ptr,
+    out_stride_0: int,
+    PAGE_SIZE: tl.constexpr,
+    BUF_NUMEL_PER_PAGE: tl.constexpr,
+    S_OFFSET_IN_PAGE: tl.constexpr,
+    NUM_K_ELEMS_PER_TOKEN: tl.constexpr,
+):
+    token_id = tl.program_id(0).to(tl.int64)
+    slot = tl.load(page_table_ptr + token_id).to(tl.int64)
+    page, in_page = slot // PAGE_SIZE, slot % PAGE_SIZE
+
+    cols = tl.arange(0, NUM_K_ELEMS_PER_TOKEN)
+    src = buf_fp8_ptr + page * BUF_NUMEL_PER_PAGE + in_page * NUM_K_ELEMS_PER_TOKEN + cols
+    # "//4" because the scale region is viewed as fp32, not uint8.
+    scale = tl.load(
+        buf_fp32_ptr
+        + page * (BUF_NUMEL_PER_PAGE // 4)
+        + S_OFFSET_IN_PAGE // 4
+        + in_page
+    )
+    dq = tl.load(src).to(tl.float32) * scale
+    tl.store(out_ptr + token_id * out_stride_0 + cols, dq.to(tl.bfloat16))

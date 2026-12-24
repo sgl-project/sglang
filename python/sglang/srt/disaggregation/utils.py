@@ -45,6 +45,8 @@ from sglang.srt.runtime_context import (
 from sglang.srt.utils import is_npu
 from sglang.srt.utils.msgpack_utils import enc_hook, ext_hook
 
+logger = logging.getLogger(__name__)
+
 if TYPE_CHECKING:
     from sglang.srt.disaggregation.base.conn import KVArgs, StateType
     from sglang.srt.disaggregation.common.conn import (
@@ -74,6 +76,20 @@ def defers_decode_allocation(policy: Optional[str] = None) -> bool:
     if policy is None:
         policy = get_disagg().disaggregation_decode_allocation_policy
     return policy in DEFERRED_DECODE_ALLOCATION_POLICIES
+
+
+
+def resolve_kv_transfer_dtype(*, local_dtype_str: str) -> str:
+    """Wire dtype a prefill advertises and serializes for PD transfer.
+
+    ``bfloat16`` only means an fp8 pool is dequantized before transfer; a pool
+    already in bf16 (or any other dtype) keeps its local dtype, because the flag
+    exists to bridge fp8 prefill to a bf16 decode peer, not to force a cast.
+    """
+    requested = get_disagg().disaggregation_kv_transfer_dtype
+    if requested == "bfloat16" and local_dtype_str in ("fp8_e4m3", "fp8_e5m2"):
+        return "bfloat16"
+    return local_dtype_str
 
 
 def pp_sync_polls(
@@ -229,6 +245,14 @@ def _poll_prefill_pp0(
     return reduced[: len(polls)]
 
 
+def _apply_success_blocked(polls, success_blocked):
+    if success_blocked is not None:
+        for i, (poll, blocked) in enumerate(zip(polls, success_blocked, strict=True)):
+            if blocked and poll == KVPoll.Success:
+                polls[i] = KVPoll.Transferring
+    return polls
+
+
 def poll_and_all_reduce_transfer_release_pp(
     pollers: List[CommonKVSender],
     attn_cp_cpu_group: dist.ProcessGroup,
@@ -238,12 +262,14 @@ def poll_and_all_reduce_transfer_release_pp(
     pp_size: int,
     pp_poll_send_window: PPSyncSendWindow,
     p2p_tag: P2PTag,
+    success_blocked: Optional[Sequence[bool]] = None,
 ) -> Tuple[List[int], FrozenSet[int]]:
     """PP0 decides which transfers conclude and which failures are requested
     aborts; every stage applies that one decision."""
     decision = None
     if pp_rank == 0:
         local_polls = _poll_with_failure_injection_pp(pollers, release=True)
+        local_polls = _apply_success_blocked(local_polls, success_blocked)
         decision = _agree_transfer_release(
             local_polls, pollers, attn_cp_cpu_group, attn_tp_cpu_group
         )
@@ -689,10 +715,23 @@ def poll_and_all_reduce_attn_cp_tp_group(
     pollers,
     attn_cp_cpu_group: dist.ProcessGroup,
     attn_tp_cpu_group: dist.ProcessGroup,
+    *,
+    success_blocked: Optional[Sequence[bool]] = None,
 ):
+    """Poll in queue order and share transfer readiness across attention ranks.
+
+    A true success_blocked entry keeps the corresponding successful request
+    in flight on every rank until the local readiness gates all clear.
+    """
+    polls = _poll_with_failure_injection(pollers)
+    if success_blocked is not None:
+        for i, (poll, blocked) in enumerate(zip(polls, success_blocked, strict=True)):
+            if blocked and poll == KVPoll.Success:
+                polls[i] = KVPoll.Transferring
+
     # First sync across attn-tp ranks so all TP participants for a given (dp, cp)
     # shard observe the same status transitions.
-    polls = poll_and_all_reduce(pollers, attn_tp_cpu_group)
+    polls = _all_reduce_polls(polls, attn_tp_cpu_group)
 
     # Then sync across attn-cp ranks, so all TPxCP participants in one DP shard
     # converge to the same global status.
@@ -703,10 +742,12 @@ def poll_and_all_reduce_transfer_release(
     pollers,
     attn_cp_cpu_group: dist.ProcessGroup,
     attn_tp_cpu_group: dist.ProcessGroup,
+    success_blocked: Optional[Sequence[bool]] = None,
 ) -> Tuple[List[int], FrozenSet[int]]:
     """Reduced polls, plus the indices of the failed transfers that every attn
     TP/CP rank saw as a requested abort."""
     local_polls = _poll_with_failure_injection(pollers)
+    local_polls = _apply_success_blocked(local_polls, success_blocked)
     return _agree_transfer_release(
         local_polls, pollers, attn_cp_cpu_group, attn_tp_cpu_group
     )
@@ -1027,6 +1068,12 @@ class MetadataBuffers:
         ptrs = [buf.data_ptr() for buf in bufs]
         data_lens = [buf.nbytes for buf in bufs]
         item_lens = [buf[0].nbytes for buf in bufs]
+        if not getattr(self, "_aux_layout_logged", False):
+            self._aux_layout_logged = True
+            logger.warning(
+                "AUX_LAYOUT count=%d item_lens=%s bootstrap_index=%d",
+                len(ptrs), item_lens, len(ptrs) - 1,
+            )
         return ptrs, data_lens, item_lens
 
     def get_buf(self, idx: int):
@@ -1268,6 +1315,30 @@ def get_kv_class(
             KVClassType.RECEIVER: MooncakeKVReceiver,
             KVClassType.BOOTSTRAP_SERVER: MooncakeKVBootstrapServer,
         }
+        # The codec data plane rides the mooncake backend: same handshake,
+        # same transfer engine, different KV wire. Only the prefill-side
+        # manager/sender are swapped. Read the plane switch directly so the
+        # default native path never imports the codec package.
+        if class_type in (KVClassType.MANAGER, KVClassType.SENDER):
+            from sglang.srt.runtime_context import get_disagg
+
+            cfg = get_disagg()
+            mode = cfg.pd_data_plane
+            if (
+                mode == "codec-staging"
+                and DisaggregationMode(cfg.disaggregation_mode)
+                == DisaggregationMode.PREFILL
+            ):
+                from sglang.srt.disaggregation.codec.backend import (
+                    CodecStagingKVManager,
+                    CodecStagingKVSender,
+                )
+
+                return (
+                    CodecStagingKVManager
+                    if class_type == KVClassType.MANAGER
+                    else CodecStagingKVSender
+                )
     elif transfer_backend == TransferBackend.MORI:
         from sglang.srt.disaggregation.mori import (
             MoriKVBootstrapServer,

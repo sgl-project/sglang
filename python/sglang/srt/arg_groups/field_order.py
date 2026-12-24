@@ -630,5 +630,9 @@ POSITIONAL_FIELD_ORDER = (
     "speculative_clover_accept_rule",
     "speculative_clover_accept_ratio",
     "speculative_clover_accept_delta",
+    "pd_config",
+    "pd_contract",
+    "disaggregation_kv_transfer_dtype",
+    "pd_data_plane",
 )
 # fmt: on

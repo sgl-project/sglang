@@ -1652,6 +1652,15 @@ class MambaPool:
             item_lens.append(state_tensor[0].nbytes)
         return data_ptrs, data_lens, item_lens
 
+    def iter_transfer_state_entries(self):
+        """``(field, per-layer tensor, slice axis, layer id)`` per transfer
+        entry, aligned element-wise with ``get_contiguous_buf_infos()``.
+
+        A transfer path that gathers a TP slice out of the source needs the
+        tensor itself, not just the raw pointer the buffer info publishes.
+        """
+        yield from self._iter_transfer_state_entries()
+
     def get_state_dim_per_tensor(self):
         """Get the sliceable dimension size for each state tensor.
 
@@ -5056,6 +5065,15 @@ class HybridLinearKVPool(KVCache):
     def get_state_dim_per_tensor(self):
         """Get the sliceable dimension size for each mamba state tensor."""
         return self.mamba_pool.get_state_dim_per_tensor()
+
+    def get_state_entry_infos(self):
+        """``(field, per-layer tensor, slice axis, layer id)`` per mamba state
+        transfer entry, aligned with ``get_state_buf_infos()``.
+
+        A converted transfer gathers a TP slice out of the source, so it needs
+        the tensor itself rather than the published pointer.
+        """
+        return list(self.mamba_pool.iter_transfer_state_entries())
 
     def get_state_layer_ids(self):
         """Global layer id per mamba state entry, aligned with get_state_buf_infos()."""

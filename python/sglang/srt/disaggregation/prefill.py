@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import time
 from functools import partial
 from http import HTTPStatus
@@ -667,6 +668,10 @@ class PrefillBootstrapQueue:
         self.queue = IndexedReqList(ListKind.PD_BOOTSTRAP, abort=self._abort)
         # Requests decode reserved KV for that wait on a metadata buffer.
         self.num_reserved_reqs = 0
+        # D-side advertised page size from the PD contract (16 for
+        # qwen3); the P server native page size may differ (default 1).
+        # _num_pages_to_send must count pages over the contract grid.
+        self._contract_page_size: Optional[int] = None
         self.scheduler = scheduler
         self.request_retirer = request_retirer
         self.scheduler_stage_metrics = scheduler_stage_metrics
@@ -681,6 +686,11 @@ class PrefillBootstrapQueue:
             shard_size=self.scheduler.kv_shard_widening,
         )
         self.transfer_backend = transfer_backend
+        # Heterogeneous PD codec: lazily create the conversion service after
+        # the KV pool exists. No-op unless --pd-config is set and the wire
+        # dtype is bfloat16; the native send path is unchanged otherwise.
+        self.codec_service = None
+        self._maybe_init_codec_service()
         # The PP loop runs pp_size + pp_async_batch_depth rounds deep; the poll
         # forwards must stay un-waited that long or they lock the ranks together.
         self.pp_poll_send_window = PPSyncSendWindow(
@@ -694,7 +704,10 @@ class PrefillBootstrapQueue:
             req_of=lambda waiter: waiter[0],
         )
         if envs.SGLANG_DISAGG_STAGING_BUFFER.get():
-            if self.is_mla_backend:
+            if (
+                self.is_mla_backend
+                and get_disagg().pd_data_plane != "codec-staging"
+            ):
                 raise RuntimeError(
                     "SGLANG_DISAGG_STAGING_BUFFER is designed for non-MLA models "
                     "(e.g. GQA, MHA). MLA models should not set this flag."
@@ -718,6 +731,14 @@ class PrefillBootstrapQueue:
                     "supported by Mooncake."
                 )
         self.kv_manager = self._init_kv_manager()
+        if self.codec_service is not None:
+            # The Mooncake manager owns the bootstrap registration hook; the
+            # codec service owns conversion/export. Wire them together after
+            # both exist (codec init intentionally runs before kv_manager).
+            self.kv_manager.codec_service = self.codec_service
+            self.codec_service.set_completion_callback(
+                self._on_codec_transfer_done
+            )
         kv_storage_of(
             self.scheduler.req_to_token_pool, self.scheduler.token_to_kv_pool_allocator
         ).set_network_waiter(_send_waiter(self.scheduler))
@@ -873,6 +894,15 @@ class PrefillBootstrapQueue:
             self.scheduler.server_args,
             self.is_mla_backend,
         )
+        # Codec data plane: hand the serving pool views to a backend that
+        # reads pages itself; stock managers ignore this.
+        kv_manager.bind_kv_source(
+            kv_pool=self.scheduler.token_to_kv_pool_allocator.get_kvcache(),
+            req_to_token_pool=self.scheduler.req_to_token_pool,
+            hf_text_config=(
+                self.scheduler.tp_worker.model_runner.model_config.hf_config
+            ),
+        )
         # main_kv_page_row implies the Mooncake manager, the only one that packs.
         if kv_args.main_kv_page_row and kv_args.draft_kv_head_num:
             kv_manager.set_draft_kv_tensors(
@@ -955,9 +985,17 @@ class PrefillBootstrapQueue:
         req.disagg_kv_sender.init(num_pages, req.metadata_buffer_index)
 
     def _num_pages_to_send(self, req: Req, decode_prefix_len: int) -> int:
+        # Count over the PD-contract page grid (D side advertises e.g. 16),
+        # not the P server native page size (--page-size default 1). Mixing
+        # the two makes staging requests claim 16x the pages and blow the
+        # decode staging pool.
+        page_size = (
+            self._contract_page_size
+            or self.scheduler.token_to_kv_pool_allocator.page_size
+        )
         return kv_to_page_num(
             len(req.origin_input_ids) - decode_prefix_len,
-            self.scheduler.token_to_kv_pool_allocator.page_size,
+            page_size,
         )
 
     def add(self, req: Req, num_kv_heads: int) -> None:
@@ -1136,6 +1174,212 @@ class PrefillBootstrapQueue:
     def resume_memory_occupation(self):
         if hasattr(self.kv_manager, "register_buffer_to_engine"):
             self.kv_manager.register_buffer_to_engine()
+
+    def _maybe_init_codec_service(self) -> None:
+        """Create the codec conversion service if configured (bf16 wire)."""
+        try:
+            from sglang.srt.disaggregation.codec.service_init import init_codec_service
+            from sglang.srt.disaggregation.codec.startup import session_config_from_fields
+            from sglang.srt.disaggregation.utils import resolve_kv_transfer_dtype
+            from sglang.srt.runtime_context import get_disagg
+            cfg = get_disagg()
+            if cfg.pd_data_plane in ("codec", "codec-staging"):
+                # The plugin manager/sender own the codec service now.
+                return
+            if getattr(cfg, "disaggregation_kv_transfer_dtype", "auto") != "bfloat16":
+                return
+            contract = getattr(cfg, "pd_contract", None)
+            fields = getattr(contract, "fields", None)
+            if fields is None:
+                logger.warning(
+                    "--disaggregation-kv-transfer-dtype=bfloat16 without "
+                    "--pd-config: codec service not created"
+                )
+                return
+            integrity = fields.integrity
+            self._contract_page_size = int(fields.service.page_size)
+            native_page_size = (
+                self.scheduler.token_to_kv_pool_allocator.page_size
+            )
+            if fields.service.page_size != native_page_size:
+                logger.warning(
+                    "codec native page: contract=%s effective=%s; using "
+                    "effective page for source addressing (wire pool page is "
+                    "chunk-sized separately)",
+                    fields.service.page_size,
+                    native_page_size,
+                )
+            session_config = session_config_from_fields(
+                fields,
+                contract_hash=bytes.fromhex(contract.contract_hash())[:16],
+                payload_crc32c=(
+                    integrity.payload_crc32c if integrity is not None else False
+                ),
+                page_size=native_page_size,
+            )
+            text_config = self.scheduler.tp_worker.model_runner.model_config.hf_config
+            self.codec_service = init_codec_service(
+                scheduler=self.scheduler,
+                session_config=session_config,
+                text_config=text_config,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.error("codec service init failed: %s", exc)
+
+    def _on_codec_transfer_done(self, job) -> None:
+        """Tell decode the request is complete once the final chunk is sent."""
+        room = getattr(job, "bootstrap_room", -1)
+        if room is None or room < 0:
+            return
+        try:
+            kv_mgr = self.kv_manager
+            targets = kv_mgr._room_notify_targets(room)
+            kv_mgr.send_kv_status_message(
+                targets=targets,
+                bootstrap_room=room,
+                status=KVPoll.Success,
+            )
+            kv_mgr.update_status(room, KVPoll.Success)
+            logger.info(
+                "codec transfer complete room=%s rid=%s", room, job.request_id
+            )
+        except Exception:  # noqa: BLE001
+            logger.exception("codec completion notify failed room=%s", room)
+
+    def _maybe_attach_real_codec_grant(self, req: Req) -> None:
+        """Attach D's staging slots for one real request to the codec sink.
+
+        Native bootstrap metadata carries D's page ids. One codec pack
+        consumes one granted destination page.
+        """
+        if os.environ.get("SGLANG_PD_CODEC_FAKE_D"):
+            return
+        room = getattr(req, "bootstrap_room", None)
+        sink = getattr(self.kv_manager, "_codec_sink", None)
+        if room is None or sink is None:
+            return
+        attached = getattr(self, "_codec_grant_rids", None)
+        if attached is None:
+            attached = set()
+            self._codec_grant_rids = attached
+        if req.rid in attached:
+            return
+        infos = getattr(self.kv_manager, "transfer_infos", {}).get(room)
+        if not infos:
+            return
+        peer = next(iter(infos))
+        info = infos[peer]
+        if not peer.keys.kv:
+            return
+        base = int(peer.remote.bases[peer.keys.kv[0]])
+        item_len = (
+            int(peer.layout.kv_item_lens[0])
+            if peer.layout.kv_item_lens
+            else int(peer.layout.kv_item_len)
+        )
+        slots = [int(i) for i in info.dst_kv_indices]
+        if base <= 0 or item_len <= 0 or not slots:
+            logger.warning(
+                "codec grant skipped: room=%s base=%s item_len=%s slots=%d",
+                room,
+                base,
+                item_len,
+                len(slots),
+            )
+            return
+        addrs = [base + slot * item_len for slot in slots]
+        lengths = [item_len] * len(addrs)
+        sink.attach_grant(req.rid, addrs, lengths)
+        attached.add(req.rid)
+        logger.info(
+            "codec grant attached: rid=%s room=%s pages=%d item_len=%d",
+            req.rid,
+            room,
+            len(addrs),
+            item_len,
+        )
+
+    def _maybe_attach_fake_codec_sink(self, req: Req) -> None:
+        """Debug hook: attach a Mooncake sink backed by fake_codec_d.py.
+
+        No-op unless SGLANG_PD_CODEC_FAKE_D is set. Value:
+        "<session_id>,<base_addr>,<stride_bytes>,<slots_per_rank>".
+        """
+        dump_dir = os.environ.get("SGLANG_PD_CODEC_DUMP_DIR")
+        if dump_dir:
+            if self.codec_service is None:
+                return
+            attached = getattr(self, "_codec_fake_grant_rids", None)
+            if attached is None:
+                attached = set()
+                self._codec_fake_grant_rids = attached
+            if req.rid in attached:
+                return
+            from sglang.srt.disaggregation.codec.service_init import (
+                attach_dump_sink,
+            )
+            attach_dump_sink(dump_dir)
+            attached.add(req.rid)
+            logger.info("codec dump sink attached for rid=%s dir=%s",
+                        req.rid, dump_dir)
+            return
+        spec = os.environ.get("SGLANG_PD_CODEC_FAKE_D")
+        if not spec or self.codec_service is None:
+            return
+        attached = getattr(self, "_codec_fake_grant_rids", None)
+        if attached is None:
+            attached = set()
+            self._codec_fake_grant_rids = attached
+        if req.rid in attached:
+            return
+        session_id, base, stride, slots = spec.split(",")
+        base, stride, slots = int(base, 0), int(stride), int(slots)
+        from sglang.srt.disaggregation.codec.service_init import attach_sink
+
+        sink = attach_sink(
+            session_id=session_id,
+            dst_addrs=[0],
+            dst_lengths=[0],
+            hostname=session_id.split(":", 1)[0],
+        )
+        rank = self.tp_rank
+        addrs = [base + (rank * slots + i) * stride for i in range(slots)]
+        sink.attach_grant(req.rid, addrs, [stride] * slots)
+        attached.add(req.rid)
+        logger.info(
+            "codec fake-D sink attached: session=%s rank=%d slots=%d",
+            session_id,
+            rank,
+            slots,
+        )
+
+    def _submit_codec_chunk(self, req: Req, last_chunk: bool) -> None:
+        """Submit the chunk to the codec conversion worker (bf16 wire path)."""
+        try:
+            self._maybe_attach_fake_codec_sink(req)
+            self._maybe_attach_real_codec_grant(req)
+            room = getattr(req, "bootstrap_room", None)
+            ok = self.codec_service.submit_chunk(
+                request_id=req.rid,
+                chunk_start=req.disagg_decode_prefix_len,
+                chunk_end=req.extend_end,
+                last_chunk=last_chunk,
+                req_pool_idx=int(req.kv.req_pool_idx),
+                epoch=1,
+                src_rank=self.tp_rank,
+                # The wire header's request identity is the bootstrap room
+                # (numeric, what the D receiver keys its ScatterPlan on).
+                room=int(req.bootstrap_room or 0),
+                first_token=(int(req.output_ids[-1])
+                             if getattr(req, "output_ids", None) else -1),
+                prompt_ids=(list(req.origin_input_ids)
+                            if getattr(req, "origin_input_ids", None)
+                            else []),
+            )
+            if not ok:
+                logger.error("codec chunk submit queue full: rid=%s", req.rid)
+        except Exception as exc:  # noqa: BLE001
+            logger.error("codec chunk submit failed rid=%s: %s", req.rid, exc)
 
 
 class SchedulerDisaggregationPrefillMixin:
@@ -1953,6 +2197,11 @@ class SchedulerDisaggregationPrefillMixin:
                             self.send_kv(req, send_aux=False)
                     else:
                         held_final_sends.append(req)
+                    # Heterogeneous PD codec: submit the completed chunk to the
+                    # conversion worker when the service is active.
+                    queue = self.disagg_prefill_bootstrap_queue
+                    if queue.codec_service is not None:
+                        queue._submit_codec_chunk(req, last_chunk=True)
                 req.time_stats.set_prefill_transfer_queue_entry_time()
 
             else:
@@ -2065,6 +2314,12 @@ class SchedulerDisaggregationPrefillMixin:
             if not transfer_queue:
                 return []
         senders = [req.disagg_kv_sender for req in transfer_queue]
+        # Source holds are rank-local. Include them in the poll consensus so
+        # peers retire the same requests and keep matching collective inputs.
+        success_blocked = [
+            not req.pending_bootstrap and self._codec_src_still_read(req)
+            for req in transfer_queue
+        ]
         if parallel.pp_size > 1:
             # PP0 decides from every stage's status; each stage applies the
             # decision so all stages release the same requests the same way.
@@ -2077,6 +2332,7 @@ class SchedulerDisaggregationPrefillMixin:
                 parallel.pp_size,
                 self.pp_transfer_poll_send_window,
                 P2PTag.DISAGG_TRANSFER_PP_SYNC,
+                success_blocked=success_blocked,
             )
             if parallel.pp_rank > 0:
                 for sender, poll in zip(senders, polls):
@@ -2089,6 +2345,7 @@ class SchedulerDisaggregationPrefillMixin:
                 senders,
                 self.attn_cp_cpu_group,
                 self.attn_tp_cpu_group,
+                success_blocked=success_blocked,
             )
 
         # Check .poll() for the reqs in disagg_prefill_transfer_queue. If Success, respond to the client and remove it from the queue
@@ -2112,6 +2369,9 @@ class SchedulerDisaggregationPrefillMixin:
                 # Parked: prefill finished before bootstrap completed.
                 if self.handle_pending_bootstrap(req, poll):
                     self.send_kv(req)
+                    queue = self.disagg_prefill_bootstrap_queue
+                    if queue.codec_service is not None:
+                        queue._submit_codec_chunk(req, last_chunk=True)
                 elif (
                     poll == KVPoll.Bootstrapping
                     and not defers_decode_allocation()
@@ -2286,6 +2546,41 @@ class SchedulerDisaggregationPrefillMixin:
         self.release_prefill_sender(req, abort_sender=True)
         self.request_retirer.release(req, checkpoint=False)
         return True
+
+    def _codec_src_still_read(self: Scheduler, req: Req) -> bool:
+        """True while the codec conversion may still read this request's
+        source KV; the release path must keep the slot parked until clear,
+        or a reused slot would feed another request's data to the wire."""
+        svc = self.disagg_prefill_bootstrap_queue.codec_service
+        if svc is None or not req.kv.holds_kv:
+            return False
+        return svc.src_held(int(req.kv.req_pool_idx))
+
+    def _codec_cancel_src(self: Scheduler, req: Req) -> bool:
+        """Abort/failure paths: drop the request's queued codec conversions
+        and wait (bounded) for the running one to stop reading the source.
+        True when the source is confirmed free (or codec is not active)."""
+        svc = self.disagg_prefill_bootstrap_queue.codec_service
+        if svc is None or not req.kv.holds_kv:
+            return True
+        report = svc.cancel_request(int(req.kv.req_pool_idx))
+        if not report["cleared"]:
+            logger.warning("codec source cancel incomplete rid=%s: %s",
+                           req.rid, report)
+            return False
+        return True
+
+    def _release_codec_source(self: Scheduler, req: Req) -> bool:
+        """Release the request's source slot whichever codec path is active:
+        the queue-owned service (``pd_data_plane=codec``) or the plugin sender
+        (``codec-staging``, bound source slot)."""
+        queue = getattr(self, "disagg_prefill_bootstrap_queue", None)
+        if queue is not None and queue.codec_service is not None:
+            return self._codec_cancel_src(req)
+        sender = req.disagg_kv_sender
+        if sender is None:
+            return True
+        return sender.release_source()
 
     def handle_bootstrap_failure(self: Scheduler, req: Req) -> None:
         error_message = (
@@ -2729,6 +3024,18 @@ class SchedulerDisaggregationPrefillMixin:
         else:
             segments = [(start_idx, end_idx)]
 
+        sender = req.disagg_kv_sender
+        sender.bind_source_slot(int(req.kv.req_pool_idx))
+        # Native-bootstrap codec mode: the stock handshake still runs, but the
+        # codec worker carries this chunk's KV as PDW2 frames. A native send
+        # would write raw KV into the same staging addresses and corrupt them.
+        # The FAKE backend is excluded: its send only marks has_sent, which
+        # the fake sender's poll needs.
+        codec_carries_kv = (
+            self.disagg_prefill_bootstrap_queue.codec_service is not None
+            and req.bootstrap_host != FAKE_BOOTSTRAP_HOST
+        )
+
         for seg_start, seg_end in segments:
             is_final_segment = seg_end == end_idx
             indices_event = None
@@ -2745,6 +3052,15 @@ class SchedulerDisaggregationPrefillMixin:
                     indices_event = self.device_module.Event()
                     indices_event.record(self.device_module.current_stream())
             segment_is_last = last and is_final_segment
+            if codec_carries_kv:
+                if last and is_final_segment:
+                    self._enqueue_codec_aux_only(sender, req)
+                logger.debug(
+                    "codec carries KV: skip native send rid=%s room=%s "
+                    "segment=[%d,%d)", req.rid, req.bootstrap_room,
+                    seg_start, seg_end,
+                )
+                continue
             # The last send goes out even when empty: it carries the metadata
             # and state, and the sender concludes on it.
             if len(page_indices) == 0 and not segment_is_last:
@@ -2778,6 +3094,36 @@ class SchedulerDisaggregationPrefillMixin:
                     **aux_kwargs,
                 )
         req.start_send_idx = end_idx
+
+    def _enqueue_codec_aux_only(self, sender, req: Req) -> None:
+        """Send the first-token/aux metadata through the stock transfer path
+        while the codec carries the KV bytes.
+
+        The stock worker sends aux in the last chunk; codec mode skips the
+        native KV send entirely, so enqueue an aux-only request with no KV
+        indices. send_kvcache sees an empty index list, the aux write still
+        runs, and conclude_transfer marks the room done.
+        """
+        room = getattr(req, "bootstrap_room", None)
+        aux_index = getattr(sender, "aux_index", None)
+        if room is None or aux_index is None:
+            return
+        try:
+            self.disagg_prefill_bootstrap_queue.kv_manager.add_transfer_request(
+                bootstrap_room=room,
+                kv_indices=np.empty(0, dtype=np.int32),
+                index_slice=slice(0, 0),
+                is_last_chunk=True,
+                aux_index=aux_index,
+                state_indices=None,
+                num_kv_tokens=0,
+            )
+            logger.info(
+                "codec aux-only enqueued: rid=%s room=%s aux_index=%s",
+                req.rid, room, aux_index,
+            )
+        except Exception:  # noqa: BLE001 - aux is best effort here
+            logger.exception("codec aux-only enqueue failed rid=%s", req.rid)
 
     def optimistic_release_and_requeue(self: Scheduler, req: Req) -> None:
         """Release KV cache and requeue an optimistic prefill request."""
@@ -2815,6 +3161,7 @@ class SchedulerDisaggregationPrefillMixin:
         self.tree_cache.finish(req.cache_request_handle, CacheRequestOutcome.ABORT)
         # The checkpoint above already handed the prefill KV to the tree; the
         # request is not finished, so the release only frees the rest.
+        self._release_codec_source(req)
         release_kv_cache(req, self.tree_cache, checkpoint=False)
         req.discard_unsent_output()
         req.reset_for_retract()

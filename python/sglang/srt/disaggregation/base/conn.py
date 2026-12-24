@@ -224,6 +224,12 @@ class BaseKVManager(ABC):
             f"{type(self).__name__} does not support PD role switch teardown"
         )
 
+    def bind_kv_source(self, **source) -> None:
+        """Hand the serving KV pool views to a backend that reads pages
+        itself (KV pool, req_to_token table, model text config). Default:
+        the stock backends address pages through kv_args and need nothing."""
+        pass
+
 
 class BaseKVSender(ABC):
     @abstractmethod
@@ -257,6 +263,19 @@ class BaseKVSender(ABC):
     def signal_decode_readiness(self) -> None:
         """Signal decode to reserve destination KV for a deferred allocation policy."""
         raise NotImplementedError
+
+    def bind_source_slot(self, req_pool_idx: int) -> None:
+        """Remember the request row whose KV the next send() reads. Only a
+        backend whose data plane reads the pool by row (not by page id) needs
+        it; the row is assigned after the sender exists, hence a bind at the
+        send site rather than a constructor argument. Default: no-op."""
+
+    def release_source(self) -> bool:
+        """Whether the request row's KV is free to release: True when no
+        backend work may still read it. Abort/failure/retract paths call
+        this before handing the row back to the allocator; False means the
+        caller must keep the row parked until the backend confirms."""
+        return True
 
     def mark_prefill_complete(self) -> None:
         """Compatibility alias for signal_decode_readiness."""

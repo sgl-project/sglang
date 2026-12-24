@@ -1,0 +1,87 @@
+schema_version: "1.0"
+role: "prefill"
+
+model:
+  name: "glm5.3-flash"
+
+service:
+  parallel:
+    dp: 2
+    tp: 4
+    ep: 8
+  page_size: 256  # native MLA-KV page in tokens; codec source addressing follows the serving pool
+  kv_cache_dtype: "fp8"
+  speculative:
+    enabled: false
+
+handoff:
+  ring_slots:
+    c_KV: 22
+    idx_k: 22
+    idx_tail: 11
+    kda_conv: 34
+    kda_state: 34
+
+transfer:
+  block_tokens: 4096  # NOTE: D-side decode.yaml uses 1536; align when the wire protocol is frozen
+  layers_per_group: 4
+  min_message_bytes: 262144
+  max_message_bytes: 46137344
+  mix_components: false
+
+# D-side-declared payload integrity requirement, executed by the P sender.
+# payload_crc32c=true makes P compute CRC32C per frame payload and set
+# flags bit2; defaults to false (cost is one full payload scan).
+# The header CRC is always on (fixed PDW2 field) and is not configurable.
+integrity:
+  payload_crc32c: false
+
+# Optional decode deployment description consumed by the codec framework:
+# parallelism selects the TP shard plan and per-component precisions select
+# conversion operators (these may also be generated from the decode YAML).
+decode:
+  parallel:
+    dp: 1
+    tp: 8
+    ep: 8
+  page_size: 1536
+  kv_cache_dtype: "bf16"
+  components:
+    c_KV:      {dtype: "bf16"}
+    idx_k:     {dtype: "bf16"}
+    idx_tail:  {dtype: "bf16"}
+    kda_conv:  {dtype: "bf16"}
+    kda_state: {dtype: "fp32"}
+
+conversion:
+  is_converter: true
+  components:
+    c_KV:
+      dtype: "bf16"
+      dims: 512
+      heads: 1
+      page_tokens: 4096  # NOTE: D-side uses 1536 (one wire block); align with block_tokens above
+      axis: "token-major"
+    idx_k:
+      dtype: "bf16"
+      dims: 128
+      heads: 1
+      page_tokens: 4096  # NOTE: D-side uses 1536 (one wire block); align with block_tokens above
+      axis: "token-major"
+    idx_tail:
+      dtype: "bf16"
+      dims: 128
+      banks: 2
+      tokens: 4
+      axis: "bank-token"
+    kda_conv:
+      dtype: "bf16"
+      dims: 24576
+      heads: 3
+      axis: "head-major"
+    kda_state:
+      dtype: "fp32"
+      dims: 128
+      heads: 64
+      inner: 128
+      axis: "head-major"

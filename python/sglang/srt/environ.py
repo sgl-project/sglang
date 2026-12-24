@@ -926,6 +926,24 @@ class Envs:
     SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT = EnvInt(300)
     SGLANG_DISAGGREGATION_BOOTSTRAP_LISTEN_BACKLOG = EnvInt(4096)
     SGLANG_DISAGGREGATION_ZMQ_SEND_TIMEOUT = EnvInt(1)
+    # Decode-side TP the codec session plans frames for (P contract carries
+    # only the P TP). Must divide as dst_tp % src_tp == 0.
+    SGLANG_PD_CODEC_DECODE_TP = EnvInt(8)
+    # Prefill-side TP for codec rank mapping; defaults to the contract value.
+    # Needed when the serving pool's TP differs from the contract (e.g. TP1
+    # smoke runs against the TP4/TP8 contract profile).
+    SGLANG_PD_CODEC_SRC_TP = EnvInt(None)
+    # P chunked-prefill chunk size; one chunk's MLA payload defines the pool
+    # unit (44 MiB for GLM-5.3-Flash at 4096 tokens).
+    SGLANG_PD_CODEC_CHUNK_TOKENS = EnvInt(4096)
+    # Conversion backend name (pd.conversion.backend from the startup plan).
+    SGLANG_PD_CODEC_BACKEND = EnvStr("")
+    # Mooncake metadata server that resolves the decode segment for the
+    # sink, e.g. "http://120.133.79.41:18080/metadata".
+    SGLANG_PD_CODEC_METADATA_SERVER = EnvStr(None)
+    # Debug hook: static grant spec "<session_id>,<base_addr>,<stride>,<slots>"
+    # backed by fake_codec_d.py.
+    SGLANG_PD_CODEC_FAKE_D = EnvStr(None)
     SGLANG_DISAGGREGATION_HEARTBEAT_INTERVAL = EnvFloat(5.0)
     SGLANG_DISAGGREGATION_HEARTBEAT_MAX_FAILURE = EnvInt(2)
     SGLANG_DISAGGREGATION_WAITING_TIMEOUT = EnvInt(300)
@@ -943,6 +961,14 @@ class Envs:
     # Other micro-batches keep the output ring. Set to 0 as a kill switch.
     SGLANG_ENABLE_PP_PD_LOCAL_RESULT = EnvBool(True)
     SGLANG_DISAGGREGATION_ZMQ_MAX_SOCKETS = EnvInt(16384)
+    # Optional bind host for the PD rank PULL socket. The advertised rank_ip
+    # (SGLANG_HOST_IP) may be a NAT alias; binding the listener to 0.0.0.0 or
+    # a local address keeps DNAT-rewritten packets arriving.
+    SGLANG_DISAGGREGATION_ZMQ_RANK_BIND_HOST = EnvStr(None)
+    # Restrict the PD rank PULL socket to a fixed local port range (both bounds
+    # or neither) so the ports can be forwarded statically across hosts.
+    SGLANG_DISAGGREGATION_ZMQ_RANK_PORT_MIN = EnvInt(None)
+    SGLANG_DISAGGREGATION_ZMQ_RANK_PORT_MAX = EnvInt(None)
     SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER = EnvBool(False)
     SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK = EnvBool(False)
     SGLANG_DISAGGREGATION_BOOTSTRAP_ENTRY_CLEANUP_INTERVAL = EnvInt(120)
@@ -1079,6 +1105,10 @@ class Envs:
     # Staging buffer for heterogeneous TP KV transfer
     SGLANG_DISAGG_STAGING_BUFFER = EnvBool(False)
     SGLANG_DISAGG_STAGING_POOL_SIZE_MB = EnvInt(4096)
+    # Fail a room whose codec staging allocation never lands (offset=-1
+    # defer/requeue loop) after this many seconds, instead of deferring
+    # until every downstream timeout fires. 0 disables the fast-fail.
+    SGLANG_DISAGG_STAGING_DEFER_FAIL_S = EnvFloat(30.0)
     SGLANG_ENABLE_NIXL_KV_PACKING = EnvBool(False)
     SGLANG_NIXL_KV_PACK_BUFFER_SIZE_MB = EnvInt(64)
     # Queue incoming KV scatters between forwards; disabled by default.
