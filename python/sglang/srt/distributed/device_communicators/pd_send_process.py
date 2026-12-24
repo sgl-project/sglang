@@ -179,9 +179,45 @@ def _expand(job, src, dst, arrays):
     target = np.frombuffer(dst, dtype=np.int64)
     if source.size != target.size or np.any(source < 0) or np.any(target < 0):
         raise ValueError("Inconsistent PD page indices")
-    job["segments"] = [layout.HeadSliceSegment(**row) for row in job["segments"]]
+    job = dict(
+        job, segments=[layout.HeadSliceSegment(**row) for row in job["segments"]]
+    )
     plan = layout.paged_segment_arrays if arrays else layout.paged_segment_addresses
     return _columns(plan(**job, src_page_indices=source, dst_page_indices=target))
+
+
+def _layer_groups(template, bases, source, target, arrays):
+    """Expand page offsets once for each bounded group, in layer-major order."""
+    if len(source) != len(target) or len(source) % 8:
+        raise ValueError("Malformed PD page columns")
+    regions = np.asarray(bases, dtype=np.uint64)
+    if regions.ndim != 2 or regions.shape[1] != 2 or not len(regions):
+        raise ValueError("Expected paired PD layer bases")
+    spans = len(template["segments"]) * len(regions)
+    if not 0 < spans <= _MAX_RANGES:
+        raise ValueError("Invalid PD page group layout")
+    # Each page index is an int64. Bound temporary host descriptors as well
+    # as the GPU staging storage, including on long, unchunked prefixes.
+    stride = 8 * (_MAX_RANGES // spans)
+    for start in range(0, len(source), stride):
+        part = slice(start, start + stride)
+        src, dst, lengths = _expand(template, source[part], target[part], arrays)
+        columns = (
+            (regions[:, 0, None] + src).ravel(),
+            (regions[:, 1, None] + dst).ravel(),
+            np.tile(lengths, len(regions)),
+        )
+        yield columns, len(lengths)
+
+
+def _page_runs(packed, remote, sizes, per_layer, offset):
+    """A gathered slot is contiguous. Merge only within the same layer MR."""
+    starts = np.empty(len(sizes), dtype=bool)
+    starts[0] = True
+    starts[1:] = remote[1:] != remote[:-1] + sizes[:-1]
+    starts[(-offset) % per_layer :: per_layer] = True
+    cuts = np.flatnonzero(starts)
+    return packed[cuts], remote[cuts], np.add.reduceat(sizes, cuts)
 
 
 class _Sender:
@@ -253,14 +289,23 @@ class _Sender:
         # fence, never a device-wide sync on the producer's compute stream.
         stream.synchronize()
 
-    def write(self, lane, session, columns):
+    def write(self, lane, session, columns, *, per_layer=None):
         src, dst, lengths = columns
         mapped = self.views.translate(src, lengths)
         if np.any(dst == 0) or np.any(dst + lengths < dst):
             raise ValueError("Invalid PD destination span")
+        # Oversize spans may be split into multiple batches, so their row
+        # offsets no longer identify layer boundaries. Keep those unmerged.
+        merge = per_layer is not None and not np.any(lengths > _SLOT)
+        offset = 0
         for local, remote, sizes in _batches(mapped, dst, lengths):
             packed = sizes.cumsum() - sizes + (self.staging.data_ptr() + lane * _SLOT)
             self._gather(lane, local, packed, sizes)
+            if merge:
+                packed, remote, sizes = _page_runs(
+                    packed, remote, sizes, per_layer, offset
+                )
+                offset += len(local)
             if self.arrays:
                 status = self.engine.write_array_batch(session, packed, remote, sizes)
             else:
@@ -289,6 +334,13 @@ class _Sender:
         if op == "pages":
             session, job, source, target = args
             return self.write(lane, session, _expand(job, source, target, self.arrays))
+        if op == "page_group":
+            session, template, bases, source, target = args
+            for columns, per_layer in _layer_groups(
+                template, bases, source, target, self.arrays
+            ):
+                self.write(lane, session, columns, per_layer=per_layer)
+            return 0
         if op == "write":
             session, *columns = args
             return self.write(
@@ -482,6 +534,25 @@ class ProcessRailTransferEngine(MatchedRailTransferEngine):
             "pages",
             session_id,
             job,
+            np.asarray(src_pages, np.int64).tobytes(),
+            np.asarray(dst_pages, np.int64).tobytes(),
+        )
+
+    def write_page_group(self, session_id, jobs, src_pages, dst_pages):
+        # The PP main layers use one shared head cut. Send just that geometry
+        # and the base pointer pairs, never a layer-sized array of descriptors.
+        template = dict(jobs[0], src_base_ptr=0, dst_base_ptr=0)
+        for job in jobs:
+            if any(
+                job[key] != template[key]
+                for key in ("src_page_bytes", "dst_page_bytes", "segments")
+            ):
+                raise ValueError("Incompatible PD layer layouts")
+        return self._transfer(
+            "page_group",
+            session_id,
+            template,
+            [(job["src_base_ptr"], job["dst_base_ptr"]) for job in jobs],
             np.asarray(src_pages, np.int64).tobytes(),
             np.asarray(dst_pages, np.int64).tobytes(),
         )

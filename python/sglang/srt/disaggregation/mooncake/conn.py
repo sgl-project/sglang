@@ -2723,10 +2723,25 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 )
             )
 
-        futures = [
-            executor.submit(transfer_segments, job, prefill_kv_indices, dst_kv_indices)
-            for job in segment_jobs
-        ]
+        if segment_jobs and getattr(self.engine, "supports_process_pages", False) is True:
+            # Main KV layers share a page layout and page IDs. One IPC request
+            # owns their lane through the last synchronous write for this peer.
+            futures = [
+                executor.submit(
+                    self.engine.write_page_group,
+                    mooncake_session_id,
+                    segment_jobs,
+                    prefill_kv_indices,
+                    dst_kv_indices,
+                )
+            ]
+        else:
+            futures = [
+                executor.submit(
+                    transfer_segments, job, prefill_kv_indices, dst_kv_indices
+                )
+                for job in segment_jobs
+            ]
         draft_src_pages = prefill_kv_indices[draft_start:]
         draft_dst_pages = dst_kv_indices[draft_start:]
         if len(draft_src_pages) > 0:

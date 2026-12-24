@@ -39,6 +39,11 @@ def _child():
             if op == "pages":
                 src, dst, lengths = pd._expand(*args[1:], arrays=False)
                 return [v.tolist() for v in (src, dst, lengths)]
+            if op == "page_group":
+                return [
+                    [col.tolist() for col in cols]
+                    for cols, _ in pd._layer_groups(*args[1:], arrays=True)
+                ]
             if op == "probe":
                 if args[0] == "die":
                     os._exit(7)
@@ -227,6 +232,154 @@ class TestPDProcess(unittest.TestCase):
             flatten((src, dst, sizes)),
         )
 
+    def test_grouped_main_layers_per_peer(self):
+        from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
+
+        manager = MooncakeKVManager.__new__(MooncakeKVManager)
+        manager.enable_deferred_decode_kv_release = True
+        jobs = [dict(_job(), src_base_ptr=8192 * i) for i in range(1, 17)]
+        manager._plan_head_sliced_entries = Mock(return_value=(jobs, [], []))
+        manager.engine = Mock(supports_process_pages=True)
+        src = np.arange(66)
+        dst = src[::-1]
+        with ThreadPoolExecutor(2) as pool:
+            for status in (0, -1):
+                manager.engine.reset_mock()
+                manager.engine.write_page_group.return_value = status
+                self.assertEqual(
+                    manager.send_kvcache_page_row_slice(
+                        mooncake_session_id="peer",
+                        prefill_kv_indices=src,
+                        dst_kv_indices=dst,
+                        dst_kv_ptrs=[],
+                        dst_tp_rank=2,
+                        dst_attn_tp_size=4,
+                        dst_kv_item_lens=[],
+                        dst_layer_ids=[],
+                        executor=pool,
+                    ),
+                    status,
+                )
+                manager.engine.write_page_group.assert_called_once_with(
+                    "peer", jobs, src, dst
+                )
+                manager.engine.write_page_batch.assert_not_called()
+
+    def test_group_write_merges_runs_only_inside_a_layer(self):
+        # Two physically adjacent registrations, fragmented sources, and a
+        # destination page gap. Simulate the slot's bytes via source addresses.
+        job = dict(_job(), src_base_ptr=0, dst_base_ptr=0, dst_page_bytes=24)
+        job["segments"][1] = HeadSliceSegment(src_offset=80, dst_offset=16, num_bytes=8)
+        bases = [(1000, 2000), (3000, 2096)]
+        src, dst = np.array([8, 1, 7]), np.array([0, 2, 3])
+        args = msgspec.msgpack.decode(
+            msgspec.msgpack.encode(("peer", job, bases, src.tobytes(), dst.tobytes()))
+        )
+        expected = [
+            (
+                int(local + page * 96 + seg.src_offset + i),
+                int(remote + target * 24 + seg.dst_offset + i),
+            )
+            for local, remote in bases
+            for page, target in zip(src, dst)
+            for seg in job["segments"]
+            for i in range(seg.num_bytes)
+        ]
+        sender = pd._Sender.__new__(pd._Sender)
+        sender.views = SimpleNamespace(translate=lambda src, sizes: src)
+        sender.staging = SimpleNamespace(data_ptr=lambda: 10000)
+        slot = {}
+
+        def gather(lane, addresses, packed, sizes):
+            for addr, offset, size in zip(addresses, packed, sizes):
+                for i in range(int(size)):
+                    slot[int(offset) + i] = int(addr) + i
+
+        sender._gather = Mock(side_effect=gather)
+        actual = []
+
+        def write(session, addresses, targets, sizes, *rest):
+            for addr, target, size in zip(addresses, targets, sizes):
+                for i in range(int(size)):
+                    actual.append((slot[int(addr) + i], int(target) + i))
+            return 0
+
+        batches = pd._batches
+        for sender.arrays in (True, False):
+            actual.clear()
+            writer = Mock(side_effect=write)
+            sender.engine = SimpleNamespace(
+                write_array_batch=writer, batch_transfer_sync=writer
+            )
+            self.assertEqual(sender.dispatch(3, "page_group", args), 0)
+            self.assertEqual(actual, expected)
+            self.assertEqual(writer.call_count, 1)
+            np.testing.assert_array_equal(
+                writer.call_args[0][2], [2000, 2048, 2096, 2144]
+            )
+            np.testing.assert_array_equal(writer.call_args[0][3], [24, 48, 24, 48])
+            # Force host and staging splits, including a partial layer.
+            actual.clear()
+            writer.reset_mock()
+            with (
+                patch.object(pd, "_MAX_RANGES", 8),
+                patch.object(pd, "_batches", lambda *args: batches(*args, capacity=56)),
+            ):
+                self.assertEqual(sender.dispatch(3, "page_group", args), 0)
+                # Independent layers can interleave when split by page count.
+                self.assertCountEqual(actual, expected)
+                self.assertGreater(writer.call_count, 2)
+                writer.side_effect = [0, -1]
+                with self.assertRaisesRegex(RuntimeError, "staging write failed"):
+                    sender.dispatch(3, "page_group", args)
+
+    def test_pp4_main_burst_reduces_wire_descriptors(self):
+        # 8,414 tokens with 128-token pages, 16 layers, four NVFP4 components.
+        from sglang.srt.disaggregation.common.head_slice_layout import (
+            page_row_head_segments,
+        )
+
+        segments, src_step, dst_step = page_row_head_segments(
+            total_kv_heads=4,
+            head_dim=128,
+            page_size=128,
+            src_attn_tp_size=1,
+            dst_attn_tp_size=4,
+            src_tp_rank=0,
+            dst_tp_rank=2,
+        )
+        template = {
+            "src_base_ptr": 0,
+            "dst_base_ptr": 0,
+            "src_page_bytes": src_step,
+            "dst_page_bytes": dst_step,
+            "segments": segments,
+        }
+        self.assertEqual(dst_step, 18432)
+        bases = [(i << 30, i << 31) for i in range(1, 17)]
+        src = np.arange(66, dtype=np.int64)[::-1]
+        dst = np.arange(66, dtype=np.int64)
+        (group,) = pd._layer_groups(
+            msgspec.msgpack.decode(msgspec.msgpack.encode(template)),
+            bases,
+            src.tobytes(),
+            dst.tobytes(),
+            arrays=True,
+        )
+        (local, remote, sizes), per_layer = group
+        self.assertEqual(len(local), 4224)
+        self.assertLess(sizes.sum(), pd._SLOT)
+        packed = sizes.cumsum() - sizes
+        starts, targets, lengths = pd._page_runs(packed, remote, sizes, per_layer, 0)
+        self.assertTrue(
+            all(
+                col.flags.c_contiguous and col.dtype == np.uint64
+                for col in (starts, targets, lengths)
+            )
+        )
+        np.testing.assert_array_equal(targets, [d for s, d in bases])
+        np.testing.assert_array_equal(lengths, [66 * dst_step] * 16)
+
     def test_child_writes_only_its_own_staging(self):
         s = pd._Sender.__new__(pd._Sender)
         s.staging = Mock()
@@ -279,6 +432,19 @@ class TestPDProcess(unittest.TestCase):
                 )
             ),
         )
+        jobs = [_job(), dict(_job(), src_base_ptr=123, dst_base_ptr=543)]
+        expected = [
+            paged_segment_addresses(**job, src_page_indices=src, dst_page_indices=dst)
+            for job in jobs
+        ]
+        self.assertEqual(
+            engine.write_page_group("session", jobs, src, dst),
+            [[a + b for a, b in zip(*expected)]],
+        )
+        with self.assertRaises(ValueError):
+            engine.write_page_group(
+                "session", [_job(), dict(_job(), src_page_bytes=1)], src, dst
+            )
         self.assertEqual(engine.send_probe("peer"), 0)
         with self.assertLogs(pd.logger, "ERROR"):
             self.assertEqual(engine.send_probe("die"), -1)
