@@ -107,18 +107,27 @@ class TestDeepEPSM100Topology(CustomTestCase):
 
     def test_local_device_ineligible_cases_still_participate_in_gather(self):
         cases = (
-            ("b300_sm103", dict(major=10, minor=3)),
             ("hopper_sm90", dict(major=9, minor=0)),
-            ("too_few_sms", dict(sm_count=108)),
+            ("sm120_blackwell_pcie", dict(major=12, minor=0)),
+            ("too_few_sms_sm100", dict(major=10, minor=0, sm_count=108)),
+            ("too_few_sms_sm103", dict(major=10, minor=3, sm_count=108)),
         )
         for name, kwargs in cases:
             with self.subTest(name=name):
                 cfg, gather, captured = self._run_resolve(**kwargs)
                 gather.assert_called_once()
-                self.assertEqual(captured, [(("host0", "boot0"), False)])
+                self.assertEqual(captured, [(("host0", "boot0"), None)])
                 self.assertEqual(cfg.num_sms, 20)
                 self.assertIsNone(cfg.normal_dispatch_config)
                 self.assertIsNone(cfg.normal_combine_config)
+
+    def test_sm103_single_host_selects_80_sms_with_64_slot_nvl_buffer(self):
+        cfg, gather, captured = self._run_resolve(major=10, minor=3, sm_count=148)
+        gather.assert_called_once()
+        self.assertEqual(captured, [(("host0", "boot0"), (10, 3))])
+        self.assertEqual(cfg.num_sms, 80)
+        self.assertEqual(cfg.normal_dispatch_config, ("cfg", (80, 12, 64, 6, 128)))
+        self.assertEqual(cfg.normal_combine_config, ("cfg", (80, 6, 64, 6, 128)))
 
     def test_heterogeneous_b200_and_b300_tp8_group_all_ranks_gather_and_fallback(self):
         cases = (
@@ -143,7 +152,7 @@ class TestDeepEPSM100Topology(CustomTestCase):
                     local_entries.append(captured[0])
                 self.assertEqual(
                     [entry[1] for entry in local_entries],
-                    [True] * 4 + [False] * 4,
+                    [(10, 0)] * 4 + [(10, 3)] * 4,
                 )
 
                 for spec in rank_specs:
@@ -162,7 +171,7 @@ class TestDeepEPSM100Topology(CustomTestCase):
 
         _, gather_normal, captured = self._run_resolve(cfg=cfg, enable_normal=True)
         gather_normal.assert_called_once()
-        self.assertEqual(captured, [(("host0", "boot0"), True)])
+        self.assertEqual(captured, [(("host0", "boot0"), (10, 0))])
         self.assertEqual(cfg.num_sms, 64)
 
     def test_sm100_single_vs_multi_host_and_missing_boot_id(self):
@@ -172,7 +181,7 @@ class TestDeepEPSM100Topology(CustomTestCase):
 
         deepep._SINGLE_HOST_B200_TP_GROUPS.clear()
         cfg_multi, gather_multi, _ = self._run_resolve(
-            entries=[(("h0", "b0"), True)] * 4 + [(("h1", "b1"), True)] * 4
+            entries=[(("h0", "b0"), (10, 0))] * 4 + [(("h1", "b1"), (10, 0))] * 4
         )
         gather_multi.assert_called_once()
         self.assertEqual(cfg_multi.num_sms, 20)
@@ -185,7 +194,7 @@ class TestDeepEPSM100Topology(CustomTestCase):
 
         deepep._SINGLE_HOST_B200_TP_GROUPS.clear()
         cfg_malformed, gather_malformed, _ = self._run_resolve(
-            entries=[(("h0", "b0"), True)] * 7 + [("bad-entry",)]
+            entries=[(("h0", "b0"), (10, 0))] * 7 + [("bad-entry",)]
         )
         gather_malformed.assert_called_once()
         self.assertEqual(cfg_malformed.num_sms, 20)
