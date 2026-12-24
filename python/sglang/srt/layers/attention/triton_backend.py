@@ -297,7 +297,6 @@ class TritonAttnBackend(AttentionBackend):
         # verify degrades linearly with prefix length.
         self.use_verify_splitkv = (_is_cuda or is_gfx95_supported()) and self.topk == 1
         self.use_mla = model_runner.model_config.attention_arch == AttentionArch.MLA
-        self.kv_cache_dtype = model_runner.kv_cache_dtype
         # The grouped-head verify kernel is tuned for Kimi-K3 MLA and Qwen3.5
         # GQA with exactly one TP-local KV head.
         self.use_verify_shared_kv = _should_use_verify_shared_kv(
@@ -1774,11 +1773,11 @@ class TritonAttnBackend(AttentionBackend):
 
     def _kv_descales(self, layer: RadixAttention, q: torch.Tensor):
         # The pool divides K/V by the layer's KV-cache scales only when it casts
-        # them to another dtype (e.g. FP8), so a cache in q's dtype is unscaled.
+        # them to its own dtype (e.g. FP8), so a cache in q's dtype is unscaled.
         # The MLA path divides K by its scale itself before storing it.
         if layer.k_scale is None or layer.v_scale is None:
             return 1.0, 1.0
-        if not self.use_mla and self.kv_cache_dtype == q.dtype:
+        if not self.use_mla and self.token_to_kv_pool.dtype == q.dtype:
             return 1.0, 1.0
         return layer.k_scale_float, layer.v_scale_float
 
