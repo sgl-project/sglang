@@ -419,6 +419,7 @@ class TestFp4IndexKHip(CustomTestCase):
         )
         indexer = SimpleNamespace(
             index_topk=topk,
+            _fp4_topk=None,
             _mask_init_and_local_tokens=lambda logits, lengths: (
                 dsa_indexer.Indexer._mask_init_and_local_tokens(
                     SimpleNamespace(num_init_tokens=1, num_local_tokens=0),
