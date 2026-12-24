@@ -2507,7 +2507,9 @@ class KVCacheConfigurator:
             )
 
             pool_cls = DSV4NPUTokenToKVPool
-            kv_layout_kwargs = {}
+            kv_layout_kwargs = {
+                "indexer_kv_cache_dtype": self.server_args.indexer_kv_cache_dtype
+            }
             if self.is_draft_worker:
                 # Draft rows are read by the V4 sparse-attention op, so pin the
                 # pool generation instead of relying on ``compression_ratios``

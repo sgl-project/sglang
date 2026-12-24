@@ -174,7 +174,7 @@ def configure_kv_cache_dtype(
     elif server_args_kv_cache_dtype in ("bf16", "bfloat16"):
         kv_cache_dtype = torch.bfloat16
     elif server_args_kv_cache_dtype == "int8":
-        # Startup checks and the NPU capability admit it for DSA on A2 only.
+        # Startup checks and the NPU pool admit it for DSA and V4.1 on A3.
         kv_cache_dtype = torch.int8
     elif server_args_kv_cache_dtype in ("nvfp4", "fp4_mx_block16", "fp4_e4m3_block16"):
         if hasattr(torch, "float4_e2m1fn_x2"):
@@ -218,8 +218,8 @@ def configure_kv_cache_dtype(
         # "auto" is the tag for an unquantized pool; backends gate descale on it.
         kv_cache_dtype_str = "auto"
 
-    # INT8 only exists as the packed DSA record. A draft with any other layout
-    # would cast its K/V to INT8 without scales, so it gets its own
+    # INT8 only exists as a packed main-KV record. A draft with any other
+    # layout would cast its K/V to INT8 without scales, so it gets its own
     # compute-dtype KV.
     if (
         is_draft_worker
@@ -230,7 +230,7 @@ def configure_kv_cache_dtype(
         )
     ):
         logger.info(
-            "Draft cannot read the target's packed INT8 DSA KV record: "
+            "Draft cannot read the target's packed INT8 KV record: "
             "overriding its KV cache dtype %s -> %s.",
             kv_cache_dtype,
             model_dtype,

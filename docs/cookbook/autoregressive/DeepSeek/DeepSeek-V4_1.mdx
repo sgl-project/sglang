@@ -197,6 +197,19 @@ import { agentxMi355x } from "/src/snippets/agentx/deepseek-ai/deepseek-v4_1-mi3
 
 Overriding them is the most common cause of a disappointing measurement: it leaves the 32-wide ue8m0 blocks on the Triton `_w8a8_block_fp8_matmul` fallback, which dominates the decode step and costs most of the model's bs=1 throughput. If your decode rate looks like a small fraction of what you expected, check the resolved backends first.
 
+### Ascend A3 KV cache
+
+On Ascend A3, DeepSeek-V4.1 stores main KV and index keys in BF16 by default. `--kv-cache-dtype int8` uses a 608-byte row for both sliding-window and compressed KV: 64 BF16 RoPE values, 448 signed INT8 values, seven BF16 scales, and 18 padding bytes. The fused reader normalizes both sides with the attention sink in one call. This requires the A3 INT8 operators in a CANN 9.2 build of `sgl-kernel-npu`. DSpark draft KV stays BF16.
+
+To also store index keys as INT8, use both flags below. `--indexer-kv-cache-dtype int8` works independently with BF16 main KV and requires an A3 CANN 9.2 build of `sgl-kernel-npu` with candidate generation and sparse rescoring support.
+
+```bash
+--kv-cache-dtype int8 \
+--indexer-kv-cache-dtype int8
+```
+
+Validate accuracy and throughput on your workload. V4.1 does not support `--enable-dsa-cache-layer-split`.
+
 ### RTX PRO 6000 (SM120)
 
 The RTX PRO 6000 cell serves the 1017 checkpoint on eight 96 GB cards with TP8 and EP8. The cards are connected over PCIe only, without NVLink. The base Flash checkpoint has not been run on this hardware.

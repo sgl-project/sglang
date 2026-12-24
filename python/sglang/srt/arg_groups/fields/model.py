@@ -296,7 +296,8 @@ class Model(msgspec.Struct):
                 'on Blackwell only; "auto" selects it for Qwen4 checkpoints there). '
                 "All require CUDA 12.8+ and PyTorch 2.8.0+. "
                 '"int8" stores the DSA MLA KV as a packed INT8 record and is '
-                "supported for DSA models on Ascend A2 NPUs only. Out-of-tree "
+                "supported for DSA models on Ascend A2 NPUs only, or for "
+                "DeepSeek-V4.1 as 608-byte C8 rows on Ascend A3 NPUs. Out-of-tree "
                 "platform plugins can register further values for KV cache formats "
                 "that only their KV pool implements; in-tree platforms reject them."
             ),
@@ -322,8 +323,10 @@ class Model(msgspec.Struct):
         Optional[str],
         Arg(
             help=(
-                "Quantization recipe for the DSA lightning-indexer KV cache "
-                "(Ascend NPU only). None inherits from --kv-cache-dtype: an "
+                "Quantization recipe for the lightning-indexer KV cache "
+                "(Ascend NPU only). DeepSeek-V4.1 on A3 defaults to BF16; "
+                '"int8" enables independent INT8 indexing. For DSA models, '
+                "None inherits from --kv-cache-dtype: an "
                 "FP8 KV cache uses block-32 MXFP8 with E8M0 scales "
                 "(quant_lightning_indexer quant_mode 3, the default behavior); "
                 "an INT8 KV cache uses the INT8 indexer (v1 "
