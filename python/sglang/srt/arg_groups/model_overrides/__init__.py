@@ -10,6 +10,7 @@ the order of the imports below. Keep each field owned by one family module.
 
 from sglang.srt.arg_groups.model_overrides import bailing_moe_v3  # noqa: F401
 from sglang.srt.arg_groups.model_overrides import beam  # noqa: F401
+from sglang.srt.arg_groups.model_overrides import clover_moe  # noqa: F401
 from sglang.srt.arg_groups.model_overrides import cohere2_moe  # noqa: F401
 from sglang.srt.arg_groups.model_overrides import deepseek_v2  # noqa: F401
 from sglang.srt.arg_groups.model_overrides import deepseek_v4  # noqa: F401
@@ -30,6 +31,7 @@ from sglang.srt.arg_groups.model_overrides import gpt_oss  # noqa: F401
 from sglang.srt.arg_groups.model_overrides import granitemoehybrid  # noqa: F401
 from sglang.srt.arg_groups.model_overrides import inkling  # noqa: F401
 from sglang.srt.arg_groups.model_overrides import iquest_q1  # noqa: F401
+from sglang.srt.arg_groups.model_overrides import jina_ocr  # noqa: F401
 from sglang.srt.arg_groups.model_overrides import kimi_k3  # noqa: F401
 from sglang.srt.arg_groups.model_overrides import lfm2  # noqa: F401
 from sglang.srt.arg_groups.model_overrides import lfm3  # noqa: F401

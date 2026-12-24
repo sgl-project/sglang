@@ -9,7 +9,7 @@ from cutlass.cute import FastDivmodDivisor
 from cutlass.cute.nvgpu import cpasync
 from quack.cute_dsl_utils import ParamsBase
 
-from sglang.kernels.ops.attention.flash_attn.cute import utils
+from sglang.kernels.ops.attention.flash_attn.cute_legacy import utils
 
 
 @dataclass

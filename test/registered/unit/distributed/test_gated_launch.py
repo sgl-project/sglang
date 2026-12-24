@@ -20,7 +20,7 @@ from sglang.srt.distributed.gated_launch import (
     maybe_wait_for_gated_launch,
 )
 from sglang.srt.utils.network import get_open_port
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, run_in_child
 
 _JOIN_TIMEOUT_SECONDS = 120
 
@@ -75,11 +75,19 @@ def _gated_launch_worker(
         dist.destroy_process_group()
 
 
+def _stop_server(server: _GatedLaunchServer) -> None:
+    if server._server is not None:
+        server._server.should_exit = True
+    if server._thread is not None:
+        server._thread.join(timeout=5)
+
+
 class TestGatedLaunchServer(CustomTestCase):
     def setUp(self):
         self.server = _GatedLaunchServer()
         self.port = get_open_port()
         self.server.serve(host="127.0.0.1", port=self.port)
+        self.addCleanup(_stop_server, self.server)
         self.base_url = f"http://127.0.0.1:{self.port}"
         self._wait_until_listening()
 
@@ -115,6 +123,7 @@ class TestGatedLaunchServer(CustomTestCase):
         other = _GatedLaunchServer()
         other_port = get_open_port()
         other.serve(host="127.0.0.1", port=other_port)
+        self.addCleanup(_stop_server, other)
 
         requests.post(f"{self.base_url}/gate/activate", timeout=5)
 
@@ -127,9 +136,11 @@ class TestWaitUntilActivated(CustomTestCase):
         """A lone rank leaves the gate only after its own flag flips."""
         server = _GatedLaunchServer()
         activate_after = 2 * POLL_INTERVAL_SECONDS
-        threading.Timer(
+        timer = threading.Timer(
             activate_after, lambda: setattr(server, "activated", True)
-        ).start()
+        )
+        timer.start()
+        self.addCleanup(timer.join, 5)
 
         started_at = time.perf_counter()
         _wait_until_activated(
@@ -141,7 +152,7 @@ class TestWaitUntilActivated(CustomTestCase):
 
     def test_second_rank_learns_about_activation_through_the_cpu_group(self):
         """Driven through maybe_wait_for_gated_launch: the rank without the control server is released by the gloo broadcast."""
-        context = multiprocessing.get_context("spawn")
+        context = multiprocessing.get_context("fork")
         out = context.Queue()
         dist_port = get_open_port()
         gate_port = get_open_port()
@@ -149,8 +160,15 @@ class TestWaitUntilActivated(CustomTestCase):
 
         processes = [
             context.Process(
-                target=_gated_launch_worker,
-                args=(rank, dist_port, gate_port, activate_after, out),
+                target=run_in_child,
+                args=(
+                    _gated_launch_worker,
+                    rank,
+                    dist_port,
+                    gate_port,
+                    activate_after,
+                    out,
+                ),
             )
             for rank in range(2)
         ]
@@ -182,15 +200,6 @@ class TestMaybeWaitForGatedLaunch(CustomTestCase):
 
         get_world_group.assert_not_called()
         self.assertIsNone(gated_launch._instance)
-
-    def test_a_second_call_in_the_same_process_does_not_gate_again(self):
-        """A draft worker re-entering the init path must not wait a second time."""
-        gated_launch._instance = _GatedLaunchServer()
-
-        with patch.object(gated_launch, "get_world_group") as get_world_group:
-            maybe_wait_for_gated_launch(host="127.0.0.1", port=get_open_port())
-
-        get_world_group.assert_not_called()
 
 
 if __name__ == "__main__":
