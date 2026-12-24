@@ -30,8 +30,14 @@ for _op in (
     "elementwise.fused_qwen4_gate_value",
     "elementwise.fused_qwen4_gate_reduce",
 ):
-    register_op(_op, KernelBackend.TRITON, spec.CUDA_ONLY, module="qwen4_gate")
+    register_op(_op, KernelBackend.TRITON, spec.CUDA_OR_HIP, module="qwen4_gate")
 del _op
+register_op(
+    "elementwise.fused_qwen4_norm_gate_norm",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY,
+    module="qwen4_gate",
+)
 register_op(
     "elementwise.row_scale_bf16", KernelBackend.JIT, spec.CUDA_ONLY, module="row_scale"
 )

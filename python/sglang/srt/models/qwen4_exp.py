@@ -20,6 +20,14 @@ from torch import nn
 from transformers.utils import cached_file
 
 from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
+from sglang.kernels.ops.elementwise.qwen4_gate import (
+    can_fuse_qwen4_gate_reduce,
+    can_fuse_qwen4_gate_value,
+    can_fuse_qwen4_norm_gate_norm,
+    fused_qwen4_gate_reduce,
+    fused_qwen4_gate_value,
+    fused_qwen4_norm_gate_norm,
+)
 from sglang.kernels.ops.quantization.fp4_fake_quant import fake_quant_compressed_kv
 from sglang.srt.configs.model_config import load_joint_head_config
 from sglang.srt.configs.qwen4_exp import (
@@ -651,6 +659,24 @@ def _use_qwen4_varlen_prefill(
         req_indices,
         token_offsets,
         dilation,
+    )
+
+
+def _is_standard_ple_norm(
+    norm: Optional[nn.Module], hidden_size: int, hc_count: int
+) -> bool:
+    """Return whether ``norm`` computes per-``hidden_size`` Gemma RMSNorm.
+
+    Matches both the JIT (``group_size % 512 == 0``) and pure-PyTorch branches
+    of :class:`Qwen4ExpPLEGroupedNorm`, which implement the same formula.
+    """
+    return (
+        isinstance(norm, Qwen4ExpPLEGroupedNorm)
+        and norm.weight is not None
+        and (
+            norm.group_size == hidden_size
+            or (norm.group_size is None and hc_count == 1)
+        )
     )
 
 
@@ -1664,38 +1690,58 @@ class Qwen4ExpPLELayer(nn.Module):
             )
         key = key.reshape(token_count, hc_count, hidden_size)
         query = hidden_states.reshape(token_count, hc_count, hidden_size)
-        key_normed = self._apply_ple_norm(self.norm_key, key)
-        query_normed = self._apply_ple_norm(self.norm_query, query)
-        from sglang.kernels.ops.elementwise.qwen4_gate import (
-            can_fuse_qwen4_gate_reduce,
-            fused_qwen4_gate_reduce,
-        )
-
-        fused_gate_reduce = (
-            self.ple_embedding.enable_ple_fusion
-            and batch.mode.is_target_verify()
-            and can_fuse_qwen4_gate_reduce(key_normed, query_normed, value)
-        )
-        if fused_gate_reduce:
-            gated_value = fused_qwen4_gate_reduce(key_normed, query_normed, value)
+        if (
+            _is_cuda
+            and self.ple_embedding.enable_ple_fusion
+            and _is_standard_ple_norm(self.norm_key, hidden_size, hc_count)
+            and _is_standard_ple_norm(self.norm_query, hidden_size, hc_count)
+            and _is_standard_ple_norm(self.norm_conv, hidden_size, hc_count)
+            and can_fuse_qwen4_norm_gate_norm(
+                key,
+                query,
+                value,
+                self.norm_key.weight,
+                self.norm_query.weight,
+                self.norm_conv.weight,
+            )
+        ):
+            gated_value, gated_value_normed = fused_qwen4_norm_gate_norm(
+                key,
+                query,
+                value,
+                self.norm_key.weight,
+                self.norm_query.weight,
+                self.norm_conv.weight,
+                key_eps=self.norm_key.eps,
+                query_eps=self.norm_query.eps,
+                conv_eps=self.norm_conv.eps,
+                validate=False,
+            )
         else:
-            gate = (key_normed * query_normed).sum(dim=-1, keepdim=True)
-            gate = gate / math.sqrt(hidden_size)
-            fused_gate_value = False
-            if batch.use_decode_fast_path:
-                from sglang.kernels.ops.elementwise.qwen4_gate import (
-                    can_fuse_qwen4_gate_value,
-                    fused_qwen4_gate_value,
+            key_normed = self._apply_ple_norm(self.norm_key, key)
+            query_normed = self._apply_ple_norm(self.norm_query, query)
+            if (
+                self.ple_embedding.enable_ple_fusion
+                and batch.mode.is_target_verify()
+                and can_fuse_qwen4_gate_reduce(key_normed, query_normed, value)
+            ):
+                gated_value = fused_qwen4_gate_reduce(
+                    key_normed, query_normed, value, validate=False
                 )
-
-                fused_gate_value = can_fuse_qwen4_gate_value(gate, value)
-            if fused_gate_value:
-                gated_value = fused_qwen4_gate_value(gate, value)
             else:
-                gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
-                gate = torch.sigmoid(gate)
-                gated_value = gate * value.unsqueeze(-2)
-        gated_value_normed = self._apply_ple_norm(self.norm_conv, gated_value)
+                gate = (key_normed * query_normed).sum(dim=-1, keepdim=True)
+                gate = gate / math.sqrt(hidden_size)
+                if (
+                    self.ple_embedding.enable_ple_fusion
+                    and batch.use_decode_fast_path
+                    and can_fuse_qwen4_gate_value(gate, value)
+                ):
+                    gated_value = fused_qwen4_gate_value(gate, value, validate=False)
+                else:
+                    gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
+                    gate = torch.sigmoid(gate)
+                    gated_value = gate * value.unsqueeze(-2)
+            gated_value_normed = self._apply_ple_norm(self.norm_conv, gated_value)
         gated_value = gated_value.flatten(-2)
         gated_value_normed = gated_value_normed.flatten(-2)
         if (
