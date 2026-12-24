@@ -16,8 +16,9 @@ from msgspec.structs import replace
 
 from sglang.kernels.plugin_kernels.megakernel import spec as registry
 from sglang.kernels.plugin_kernels.megakernel.spec import Step
-from sglang.srt.kernel_plugins.megakernel import binding, install_megakernel
+from sglang.srt.kernel_plugins.megakernel import binding
 from sglang.srt.kernel_plugins.megakernel.binding import MegakernelBinding
+from sglang.srt.kernel_plugins.megakernel.lifecycle import install_megakernel
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.speculative.eagle_draft_cuda_graph_runner import (
@@ -102,7 +103,8 @@ def capture_draft_graphs(spec, capture_bs, steps=2):
         patch.object(binding, "deadline_s", return_value=30.0),
         patch.object(binding, "_gather_tp", side_effect=lambda x, group=None: [x]),
         patch(
-            "sglang.srt.kernel_plugins.megakernel._gather_tp", side_effect=lambda x: [x]
+            "sglang.srt.kernel_plugins.megakernel.lifecycle._gather_tp",
+            side_effect=lambda x: [x],
         ),
         patch.object(binding, "_tokens_per_request", return_value=4),
         patch.object(binding, "_decode_graphs_enabled", return_value=True),

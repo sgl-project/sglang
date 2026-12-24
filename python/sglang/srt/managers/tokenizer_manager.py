@@ -892,7 +892,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.maybe_init_router_registration()
 
     def init_model_config(self):
-        from sglang.srt.kernel_plugins.megakernel import (
+        from sglang.srt.kernel_plugins.megakernel.lifecycle import (
             make_oot_megakernel_request_validator,
         )
 

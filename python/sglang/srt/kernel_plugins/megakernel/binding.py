@@ -38,7 +38,7 @@ from sglang.kernels.plugin_kernels.megakernel.spec import (
 )
 from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
 from sglang.srt.environ import envs
-from sglang.srt.kernel_plugins.megakernel import (
+from sglang.srt.kernel_plugins.megakernel.lifecycle import (
     InstalledMegakernel,
     MegakernelBuild,
     ProviderBinding,

@@ -113,7 +113,7 @@ from sglang.srt.eplb.expert_location_updater import ExpertLocationUpdater
 from sglang.srt.kernel_plugins.amd.binding import (
     install_monokernel_forward,
 )
-from sglang.srt.kernel_plugins.megakernel import (
+from sglang.srt.kernel_plugins.megakernel.lifecycle import (
     install_megakernel,
     megakernel_state,
     oot_megakernel_dispatch,

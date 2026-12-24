@@ -24,7 +24,7 @@ from sglang.srt.kernel_plugins.amd.binding import (
     monokernel_disable_reasons,
     selected_monokernel,
 )
-from sglang.srt.kernel_plugins.megakernel import resolve_megakernel
+from sglang.srt.kernel_plugins.megakernel.lifecycle import resolve_megakernel
 from sglang.srt.platforms.cuda import CudaSRTPlatform
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
