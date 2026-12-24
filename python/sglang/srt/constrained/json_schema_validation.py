@@ -200,6 +200,29 @@ def validate_xgrammar_json_schema(schema: Any) -> None:
             )
 
 
+def _iter_format_schemas(node: Any) -> Iterator[Any]:
+    """Walk a structural tag format without entering the schemas it carries."""
+    if isinstance(node, dict):
+        if node.get("type") in ("json_schema", "qwen_xml_parameter"):
+            yield node["json_schema"]
+            return
+        node = node.values()
+    elif not isinstance(node, (list, tuple)):
+        return
+    for child in node:
+        yield from _iter_format_schemas(child)
+
+
+def validate_xgrammar_structural_tag(structural_tag: dict[str, Any]) -> None:
+    """Apply `validate_xgrammar_json_schema` to every schema in a structural tag."""
+    if "structures" in structural_tag:
+        schemas = [structure["schema"] for structure in structural_tag["structures"]]
+    else:
+        schemas = _iter_format_schemas(structural_tag["format"])
+    for schema in schemas:
+        validate_xgrammar_json_schema(schema)
+
+
 def validate_outlines_json_schema(schema: Any) -> None:
     """Reject constraints Outlines Core 0.1.x accepts without preserving."""
     for subschema, pointer in _iter_subschemas(schema):

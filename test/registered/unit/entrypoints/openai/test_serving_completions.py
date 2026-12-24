@@ -147,6 +147,27 @@ class ServingCompletionTestCase(unittest.TestCase):
                         error, f"logprobs must be in [0, 32000], got {logprobs}."
                     )
 
+    def test_structural_tag_schemas_get_the_json_schema_checks(self):
+        """A client's structural tag must not drop a schema constraint without an
+        error."""
+        self.sc.tokenizer_manager.config_value.side_effect = get_context().config_leaf
+        request = CompletionRequest(
+            model="x",
+            prompt="Hi",
+            response_format={
+                "type": "structural_tag",
+                "format": {
+                    "type": "json_schema",
+                    "json_schema": {"type": "array", "uniqueItems": True},
+                },
+            },
+        )
+        with get_context().override_server_args(grammar_backend="xgrammar"):
+            self.assertIn(
+                "uniqueItems would be ignored",
+                self.sc._validate_request(request) or "",
+            )
+
     # ---------- prompt-handling ----------
 
     def test_cache_salt_and_extra_key_remain_distinct(self):

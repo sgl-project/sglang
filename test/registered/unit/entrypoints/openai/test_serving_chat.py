@@ -1967,6 +1967,54 @@ class ServingChatTestCase(CustomTestCase):
             "return_sampling_mask requires return_meta_info=true.",
         )
 
+    def test_structural_tag_schemas_get_the_json_schema_checks(self):
+        """A client's structural tag must not drop a schema constraint without an
+        error, wherever the schema is in the tag."""
+        json_format = {
+            "type": "json_schema",
+            "json_schema": {
+                "type": "object",
+                "properties": {"a": {"type": "array", "uniqueItems": True}},
+            },
+        }
+        tag = {"type": "tag", "begin": "<a>", "content": json_format, "end": "</a>"}
+        structure = {
+            "begin": "<a>",
+            "schema": json_format["json_schema"],
+            "end": "</a>",
+        }
+        rejected = {
+            "legacy": {"structures": [structure], "triggers": ["<a>"]},
+            "tag": {"format": tag},
+            "xml style": {"format": {**json_format, "style": "qwen_xml"}},
+            "triggered": {
+                "format": {"type": "triggered_tags", "triggers": ["<a>"], "tags": [tag]}
+            },
+            "dispatch": {"format": {"type": "dispatch", "rules": [["<b>", tag]]}},
+        }
+        self.tm._config_overrides["grammar_backend"] = "xgrammar"
+        for name, fields in rejected.items():
+            with self.subTest(name):
+                request = _user_request(
+                    "Hi", response_format={"type": "structural_tag", **fields}
+                )
+                self.assertIn(
+                    "#/properties/a is not supported by xgrammar: "
+                    "keyword(s) uniqueItems would be ignored",
+                    self.chat._validate_request(request) or "",
+                )
+
+        # A property may have the name of an unsupported keyword.
+        named = {"type": "object", "properties": {"not": {"type": "string"}}}
+        supported = {**tag, "content": {"type": "json_schema", "json_schema": named}}
+        for backend, content in (("xgrammar", supported), ("llguidance", tag)):
+            with self.subTest(backend):
+                request = _user_request(
+                    "Hi", response_format={"type": "structural_tag", "format": content}
+                )
+                self.tm._config_overrides["grammar_backend"] = backend
+                self.assertIsNone(self.chat._validate_request(request))
+
     def test_validate_request_bounds_top_logprobs_to_vocab(self):
         """top_logprobs outside [0, vocab_size] must be a 400, not a topk that
         kills the scheduler."""
