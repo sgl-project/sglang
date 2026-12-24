@@ -647,6 +647,16 @@ enum class FP8ScaleMode {
   PerTensor,
 };
 
+at::Tensor fp8_scaled_mm_cpu(
+    at::Tensor& mat1,
+    at::Tensor& mat2,
+    at::Tensor& scales2,
+    std::vector<int64_t> block_size,
+    const std::optional<at::Tensor>& bias,
+    at::ScalarType out_dtype,
+    bool is_vnni,
+    const std::optional<at::Tensor>& input_scale);
+
 // fp8 weight-only quantization (block-wise, per-channel, or per-tensor)
 template <typename scalar_t, typename out_t = scalar_t, FP8ScaleMode scale_mode = FP8ScaleMode::BlockWise>
 void tinygemm_kernel(

@@ -137,12 +137,50 @@ void bmm_kernel_impl(
 }  // anonymous namespace
 
 // mat1 : [B, M, K]
-// mat2 : [B, N, K] or [B, OC, IC]
+// mat2: 3D VNNI2 weights or 5D VNNI4 FP8 weights.
 // out  : [B, M, N]
-// scale: [] 0-dim tensor for per tensor quant
+// scale: scalar for W8A16 or packed 4D scales for FP8 W8A8.
 //
 void bmm_cpu(
     at::Tensor& out, at::Tensor& mat1, at::Tensor& mat2, bool is_vnni, const std::optional<at::Tensor>& scale) {
+  if (mat2.dim() == 5) {
+    TORCH_CHECK(is_vnni, "FP8 W8A8 bmm requires prepacked weights.");
+    TORCH_CHECK(scale.has_value(), "FP8 W8A8 bmm requires packed weight scales.");
+    CHECK_LAST_DIM_CONTIGUOUS_INPUT(mat1);
+    CHECK_LAST_DIM_CONTIGUOUS_INPUT(out);
+    CHECK_INPUT(mat2);
+    CHECK_INPUT(scale.value());
+    CHECK_DIM(3, out);
+    CHECK_DIM(3, mat1);
+    CHECK_DIM(5, mat2);
+    CHECK_DIM(4, scale.value());
+    TORCH_CHECK(mat1.scalar_type() == at::kBFloat16 && out.scalar_type() == at::kBFloat16);
+    TORCH_CHECK(mat2.scalar_type() == at::kFloat8_e4m3fn && scale->scalar_type() == at::kFloat);
+
+    const int64_t batch = mat1.size(0);
+    const int64_t rows = mat1.size(1);
+    const int64_t cols = mat2.size(1) * mat2.size(4);
+    const int64_t k = mat1.size(2);
+    TORCH_CHECK(
+        mat2.size(0) == batch && mat2.size(2) * mat2.size(3) == k, "FP8 W8A8 bmm: packed weight shape mismatch.");
+    TORCH_CHECK(
+        scale->size(0) == batch && scale->size(1) == mat2.size(1) && scale->size(2) == mat2.size(2) &&
+            scale->size(3) == mat2.size(4),
+        "FP8 W8A8 bmm: packed weight scale shape mismatch.");
+    TORCH_CHECK(
+        out.size(0) == batch && out.size(1) == rows && out.size(2) == cols, "FP8 W8A8 bmm: output shape mismatch.");
+
+    for (int64_t b = 0; b < batch; ++b) {
+      auto input_b = mat1.select(0, b);
+      auto weight_b = mat2.select(0, b);
+      auto scales_b = scale->select(0, b);
+      auto output_b =
+          fp8_scaled_mm_cpu(input_b, weight_b, scales_b, {}, std::nullopt, out.scalar_type(), true, std::nullopt);
+      out.select(0, b).copy_(output_b);
+    }
+    return;
+  }
+
   auto packed_w = is_vnni ? mat2 : convert_weight_packed(mat2);
 
   // input and out could be non-contiguous

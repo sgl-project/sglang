@@ -442,7 +442,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> qkv_proj_with_rope(
   CHECK_EQ(positions.scalar_type(), at::kLong);
   CHECK_EQ(cos_sin_cache.scalar_type(), st);
   CHECK_DIM(2, hidden_states);
-  CHECK_DIM(3, w_kc);
+  TORCH_CHECK(w_kc.dim() == 3 || w_kc.dim() == 5, "Expected 3D or packed 5D w_kc");
   CHECK_DIM(1, q_a_layernorm_weight);
   CHECK_DIM(1, kv_a_layernorm_weight);
   CHECK_DIM(1, positions);
@@ -455,9 +455,9 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> qkv_proj_with_rope(
   int64_t hidden_size = hidden_states.size(1);
   int64_t q_lora_rank = q_a_proj_weight.size(0);
   int64_t num_heads = w_kc.size(0);
-  int64_t kv_lora_rank = w_kc.size(1);
+  int64_t kv_lora_rank = w_kc.dim() == 5 ? w_kc.size(1) * w_kc.size(4) : w_kc.size(1);
   int64_t qk_head_dim = q_b_proj_weight.size(0) / num_heads;
-  int64_t qk_nope_head_dim = w_kc.size(2);
+  int64_t qk_nope_head_dim = w_kc.dim() == 5 ? w_kc.size(2) * w_kc.size(3) : w_kc.size(2);
   int64_t qk_rope_head_dim = kv_a_proj_weight.size(0) - kv_lora_rank;
   int64_t rotary_dim = cos_sin_cache.size(1);
 

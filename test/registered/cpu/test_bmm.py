@@ -32,6 +32,43 @@ class TestBmm(CustomTestCase):
     B = [1, 16, 17]
     chunk = [True, False]
 
+    def test_fp8_w8a8_bmm(self):
+        batch, rows, cols, k = 3, 5, 128, 256
+        x = torch.randn(rows, batch, k + 32, dtype=torch.bfloat16)[..., :k].transpose(
+            0, 1
+        )
+        x[:, 0].zero_()
+        weight = torch.randn(batch, cols, k).to(torch.float8_e4m3fn)
+        weight_scales = torch.rand(batch, cols, k // 128, dtype=torch.float32) * 0.02
+        packed = [
+            torch.ops.sgl_kernel.fp8_linear_prepack_cpu(
+                weight[b], weight_scales[b], [1, 128], False
+            )
+            for b in range(batch)
+        ]
+        if packed[0][0].ndim != 4:
+            self.skipTest("CPU FP8 BRGEMM is unavailable")
+        packed_weight = torch.stack([item[0] for item in packed])
+        packed_scales = torch.stack([item[1] for item in packed])
+
+        input_scale = x.float().abs().amax(dim=-1, keepdim=True) / 448
+        inv_scale = torch.where(input_scale == 0, 0, input_scale.reciprocal())
+        quantized_x = (x.float() * inv_scale).clamp(-448, 448).to(torch.float8_e4m3fn)
+        expanded_weight_scales = weight_scales.repeat_interleave(128, dim=-1)
+        expected = (
+            torch.bmm(
+                quantized_x.float(),
+                (weight.float() * expanded_weight_scales).transpose(1, 2),
+            )
+            * input_scale
+        ).to(torch.bfloat16)
+
+        output_storage = torch.full((rows, batch, cols + 16), 73, dtype=torch.bfloat16)
+        output = output_storage[..., :cols].transpose(0, 1)
+        torch.ops.sgl_kernel.bmm_cpu(output, x, packed_weight, True, packed_scales)
+        torch.testing.assert_close(output, expected, atol=0.003, rtol=0.01)
+        self.assertTrue(torch.all(output_storage[..., cols:] == 73))
+
     def _get_bmm_inputs(self, B, M, N, K, chunk, dtype):
         if chunk:
             mat1 = (

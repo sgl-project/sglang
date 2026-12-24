@@ -271,9 +271,59 @@ class PackWeightMethod:
         self.is_conv1d = is_conv1d
 
     def process_weights_after_loading(self, module) -> None:
+        if self.transpose_dims and self._try_pack_fp8_w8a8(module):
+            return
         _amx_process_weight_after_loading(
             module,
             self.weight_names,
             self.transpose_dims,
             is_conv1d=self.is_conv1d,
         )
+
+    def _try_pack_fp8_w8a8(self, module) -> bool:
+        weights = [getattr(module, name) for name in self.weight_names]
+        if self.transpose_dims and len(self.transpose_dims) != len(self.weight_names):
+            raise ValueError(
+                "Weight names and transpose dimensions must have equal lengths."
+            )
+        if module.w_scale is None:
+            return False
+
+        from sglang.kernels.ops.quantization import fp8_linear_prepack_cpu
+
+        packed = []
+        for index, (name, weight) in enumerate(zip(self.weight_names, weights)):
+            if weight.dtype != torch.float8_e4m3fn or weight.device.type != "cpu":
+                return False
+            if self.transpose_dims and self.transpose_dims[index]:
+                weight = weight.transpose(*self.transpose_dims[index])
+            weight = weight.contiguous()
+            if weight.ndim != 3 or weight.size(1) % 32 or weight.size(2) % 128:
+                return False
+            scale = torch.as_tensor(
+                module.w_scale, dtype=torch.float32, device=weight.device
+            )
+            if scale.numel() != 1:
+                return False
+            scales = scale.expand(weight.size(1), weight.size(2) // 128).contiguous()
+            head_weights = []
+            head_scales = []
+            for head in weight:
+                packed_weight, packed_scale = fp8_linear_prepack_cpu(
+                    head, scales, [1, 128]
+                )
+                if packed_weight.ndim != 4:
+                    return False
+                head_weights.append(packed_weight)
+                head_scales.append(packed_scale)
+            packed.append((name, torch.stack(head_weights), torch.stack(head_scales)))
+
+        for name, weight, scales in packed:
+            setattr(module, name, torch.nn.Parameter(weight, requires_grad=False))
+            setattr(
+                module,
+                f"{name}_scale",
+                torch.nn.Parameter(scales, requires_grad=False),
+            )
+        module.use_intel_amx_backend = True
+        return True
