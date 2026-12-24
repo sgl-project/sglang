@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING, Generator, Iterator, List, Optional, Tuple
 
 import msgspec
 import torch
+import triton
+import triton.language as tl
 
 from sglang.kernels.ops.attention.dsv4.candidate_scores import (
     can_use_candidate_scores,
@@ -212,6 +214,43 @@ def get_deep_gemm_decode_data(
     return DeepGEMMDecodeData(q_fp4, q_sf, weights, k_cache)
 
 
+@triton.jit
+def _prefill_k_slots_kernel(
+    req_to_token_ptr,
+    req_pool_indices_ptr,
+    meta_ptr,
+    out_ptr,
+    r2t_stride_0,
+    num_reqs,
+    RATIO: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    pid_chunk = tl.program_id(0)
+    pid_req = tl.program_id(1)
+    req_len = tl.load(meta_ptr + num_reqs + pid_req)
+    pos_start = pid_chunk.to(tl.int64) * BLOCK_SIZE
+    if pos_start >= req_len:
+        return
+    req_start = tl.load(meta_ptr + pid_req)
+    pool_row = tl.load(req_pool_indices_ptr + pid_req).to(tl.int64)
+    offs = pos_start + tl.arange(0, BLOCK_SIZE).to(tl.int64)
+    mask = offs < req_len
+    tok = tl.load(
+        req_to_token_ptr + pool_row * r2t_stride_0 + offs * RATIO,
+        mask=mask,
+        other=0,
+    ).to(tl.int64)
+    if RATIO == 1:
+        slot = tok
+    elif RATIO == 2:
+        slot = tok >> 1
+    else:
+        q = tok // RATIO
+        r = tok - q * RATIO
+        slot = tl.where((tok < 0) & (r != 0), q - 1, q)
+    tl.store(out_ptr + req_start + offs, slot, mask=mask)
+
+
 def prefill_k_slots(
     *,
     req_to_token: torch.Tensor,
@@ -224,7 +263,34 @@ def prefill_k_slots(
     device = req_pool_indices.device
     lens_per_request = [s // ratio for s in seq_lens_cpu]
     columns = sum(lens_per_request)
+    if columns == 0:
+        return torch.empty(0, dtype=torch.int64, device=device)
     starts = list(itertools.accumulate(lens_per_request, initial=0))[:-1]
+    if (
+        device.type == "cuda"
+        and req_to_token.device == device
+        and req_to_token.ndim == 2
+        and req_to_token.stride(1) == 1
+        and req_pool_indices.is_contiguous()
+    ):
+        num_reqs = len(lens_per_request)
+        max_len = max(lens_per_request)
+        meta = async_h2d(starts + lens_per_request, dtype=torch.int64, device=device)
+        out = torch.empty(columns, dtype=torch.int64, device=device)
+        block_size = 1024
+        grid = (triton.cdiv(max_len, block_size), num_reqs)
+        _prefill_k_slots_kernel[grid](
+            req_to_token,
+            req_pool_indices,
+            meta,
+            out,
+            req_to_token.stride(0),
+            num_reqs,
+            RATIO=ratio,
+            BLOCK_SIZE=block_size,
+            num_warps=4,
+        )
+        return out
     lens = async_h2d(lens_per_request, dtype=torch.int64, device=device)
     starts_dev = async_h2d(starts, dtype=torch.int64, device=device)
     request = torch.repeat_interleave(
