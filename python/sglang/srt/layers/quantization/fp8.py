@@ -13,6 +13,8 @@ import torch.nn.functional as F
 from torch.nn import Module
 from torch.nn.parameter import Parameter
 
+# Import the implementations directly: the registry wrappers resolve lazily,
+# which torch.compile cannot trace.
 from sglang.kernels.ops.gemm.fused_a_gemm import (
     fp8_small_m_eligible,
     fp8_small_m_linear,
@@ -32,6 +34,7 @@ from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers.amx_utils import (
     CPUQuantMethod,
     _amx_process_weight_after_loading,
+    dim_is_supported,
 )
 from sglang.srt.layers.dp_attention import is_allocation_symmetric
 from sglang.srt.layers.moe import MoeRunner, MoeRunnerBackend, MoeRunnerConfig
@@ -823,6 +826,9 @@ class Fp8LinearMethod(LinearMethodBase):
         skip_block_quant_check: bool = False,
         **extra_weight_attrs,
     ):
+        # Models whose fused CPU kernels need 2D W8A16 weights set this to True.
+        layer.cpu_w8a16_only = False
+        layer.cpu_fp8_packed = False
         Fp8LinearMethod.create_fp8_weight_(
             layer,
             block_quant=self.block_quant,
@@ -931,10 +937,7 @@ class Fp8LinearMethod(LinearMethodBase):
             assert _is_cpu_amx_available, (
                 "Fp8LinearMethod on CPU requires that CPU has AMX support"
             )
-            _amx_process_weight_after_loading(layer, ["weight"])
-            layer.weight_scale_inv = torch.nn.Parameter(
-                layer.weight_scale_inv.data, requires_grad=False
-            )
+            self._pack_cpu_linear(layer, layer.weight_scale_inv, self.weight_block_size)
             return
         else:
             # Requantize block scales to UE8M0 when DeepGEMM is the active runner.
@@ -1359,12 +1362,97 @@ class Fp8LinearMethod(LinearMethodBase):
         self._process_mxfp8_linear_weight_scale(layer)
         layer.input_scale = None
 
+    def _pack_cpu_linear(
+        self, layer: Module, scales: torch.Tensor, block_size: List[int]
+    ) -> None:
+        layer.use_intel_amx_backend = layer.weight.size(0) >= 16 and dim_is_supported(
+            layer.weight
+        )
+        if not layer.use_intel_amx_backend:
+            return
+        import sgl_kernel  # noqa: F401
+
+        weight, packed_scales = torch.ops.sgl_kernel.fp8_linear_prepack_cpu(
+            layer.weight, scales, block_size, layer.cpu_w8a16_only
+        )
+        layer.weight.data = weight
+        scale_param = layer.weight_scale_inv if block_size else layer.weight_scale
+        scale_param.data = packed_scales
+        layer.cpu_fp8_packed = True
+
+    def restore_weights_before_loading(self, layer: Module) -> None:
+        if not _is_cpu or not layer.cpu_fp8_packed:
+            return
+
+        # Filtered reloads also repack untouched layers, so invert both VNNI layouts.
+        weight = layer.weight.data
+        if weight.ndim == 4:
+            nc, kc, bk, bn = weight.shape
+            n, k = nc * bn, kc * bk
+            layer.weight.data = (
+                weight.view(nc, kc, bk // 4, bn, 4).permute(0, 3, 1, 2, 4).reshape(n, k)
+            )
+            if self.block_quant:
+                scales = layer.weight_scale_inv.data.transpose(1, 2).reshape(n, -1)
+                layer.weight_scale_inv.data = scales[
+                    :: self.weight_block_size[0]
+                ].contiguous()
+        else:
+            n, k = weight.shape
+            full = n // 32 * 32
+            rows = (
+                weight[:full]
+                .view(full // 32, k // 2, 32, 2)
+                .transpose(1, 2)
+                .reshape(full, k)
+            )
+            if full != n:
+                tail = (
+                    weight[full:]
+                    .view(k // 2, n - full, 2)
+                    .transpose(0, 1)
+                    .reshape(n - full, k)
+                )
+                rows = torch.cat((rows, tail))
+            layer.weight.data = rows
+        if not self.block_quant:
+            layer.weight_scale.data = layer.cpu_weight_scales
+            layer.input_scale.data = layer.cpu_input_scales
+        layer.cpu_fp8_packed = False
+
     def process_weights_after_loading(self, layer: Module) -> None:
         if self.block_quant:
             self.process_weights_after_loading_block_quant(layer)
             # Only LinearBase defines this; an MXFP8 ParallelLMHead does not.
             if getattr(layer, "deepgemm_mxfp8_input", False):
                 layer.deepgemm_mxfp8_input = self.prepare_deepgemm_mxfp8_input(layer)
+        elif (
+            _is_cpu
+            and self.quant_config.is_checkpoint_fp8_serialized
+            and self.quant_config.activation_scheme == "static"
+            and layer.weight.size(0) >= 16
+            and dim_is_supported(layer.weight)
+        ):
+            assert _is_cpu_amx_available, (
+                "Fp8LinearMethod on CPU requires that CPU has AMX support"
+            )
+            # Dequant -> Quant with max scale so we can run per tensor.
+            weight_scale, weight = requantize_with_max_scale(
+                weight=layer.weight.data,
+                weight_scale=layer.weight_scale.data,
+                logical_widths=layer.logical_widths,
+            )
+            # Requantized shards share one scale; retain unset slots for fused checkpoints.
+            layer.cpu_weight_scales = torch.where(
+                layer.weight_scale == torch.finfo(torch.float32).min,
+                layer.weight_scale.data,
+                weight_scale,
+            )
+            layer.cpu_input_scales = layer.input_scale.data
+            layer.weight.data = weight
+            self._pack_cpu_linear(layer, weight_scale, [])
+            layer.input_scale.data = layer.input_scale.max()
+            return
         else:
             layer.weight = Parameter(layer.weight.data, requires_grad=False)
 
@@ -1623,6 +1711,20 @@ class Fp8LinearMethod(LinearMethodBase):
             )
             return out
 
+        if use_intel_amx_backend(layer):
+            scales = layer.weight_scale_inv if self.block_quant else layer.weight_scale
+            block = self.weight_block_size if self.block_quant else []
+            return torch.ops.sgl_kernel.fp8_scaled_mm_cpu(
+                x,
+                layer.weight,
+                scales,
+                block,
+                bias,
+                x.dtype,
+                True,
+                None if self.block_quant else layer.input_scale,
+            )
+
         if self.block_quant:
             if self.use_npu_block_fp8:
                 return self.w8a8_block_fp8_linear(
@@ -1630,17 +1732,6 @@ class Fp8LinearMethod(LinearMethodBase):
                     weight=layer.weight,
                     weight_scale=layer.weight_scale_inv,
                     bias=bias,
-                )
-
-            if use_intel_amx_backend(layer):
-                return torch.ops.sgl_kernel.fp8_scaled_mm_cpu(
-                    x,
-                    layer.weight,
-                    layer.weight_scale_inv,
-                    self.weight_block_size,
-                    bias,
-                    x.dtype,
-                    True,  # is_vnni
                 )
 
             if layer.small_m_w8a16 and bias is None and not isinstance(x, tuple):
@@ -1676,17 +1767,6 @@ class Fp8LinearMethod(LinearMethodBase):
                 bias=bias,
                 **extra_kwargs,
             )
-
-        if use_intel_amx_backend(layer):
-            output = torch.ops.sgl_kernel.fp8_per_tensor_scaled_mm_cpu(
-                x,
-                layer.weight,
-                layer.weight_scale,
-                bias,
-                x.dtype,
-                True,  # is_vnni
-            )
-            return output.view(*x.shape[:-1], layer.weight.shape[0])
 
         if isinstance(x, tuple):
             # Pre-quantized activation from a fused RMSNorm+FP8 quant kernel:
@@ -1800,6 +1880,19 @@ def _rocm_deterministic_fp8_moe_on_triton() -> bool:
 # runs on Triton (gfx950); other callers of create_fp8_moe_weight_, such as Quark's
 # FP8 staging for MXFP4 requantization, keep AITER's layout.
 _rocm_triton_expert_layout = False
+
+
+def zero_pad_w13_bias(layer: Module) -> None:
+    # AITER pads the w13 rows but the bias keeps the checkpoint width; the triton kernel
+    # loads the bias unmasked, so padded rows would read the next expert's bias.
+    bias = getattr(layer, "w13_weight_bias", None)
+    padded_width = layer.w13_weight.shape[1]
+    if bias is None or bias.shape[1] >= padded_width:
+        return
+    layer.w13_weight_bias = torch.nn.Parameter(
+        F.pad(bias.data, (0, padded_width - bias.shape[1])),
+        requires_grad=False,
+    )
 
 
 def _block_fp8_experts_on_triton(
@@ -3709,8 +3802,13 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             layer.w2_weight_scale1[expert_id] *= layer.w2_weight_scale[expert_id]
 
     def process_weights_hip_scale_padding(self, layer: Module):
+        zero_pad_w13_bias(layer)
         padding_size = get_moe_padding_size(_use_aiter)
-        if _use_aiter:
+        # Only aiter-shuffle when the MoE runner is aiter: on gfx1250 fp8 MoE runs on the triton
+        # runner, which reads un-shuffled weights and (with aiter enabled) expects no padding.
+        runner_backend = self.get_moe_runner_backend(layer)
+        runner_is_aiter = runner_backend is not None and runner_backend.is_aiter()
+        if _use_aiter and runner_is_aiter:
             layer.w13_weight = torch.nn.Parameter(
                 shuffle_weight(layer.w13_weight.data, (16, 16)),
                 requires_grad=False,
@@ -3730,7 +3828,9 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             # ROCm (_use_aiter): using column-wise scaling
             layer.w13_weight_scale1 *= layer.w13_weight_scale.unsqueeze(-1)
             layer.w2_weight_scale1 *= layer.w2_weight_scale.unsqueeze(-1)
-        elif padding_size:
+        elif padding_size and not _use_aiter:
+            # padding_size is non-zero whenever aiter is on, so `not _use_aiter` is what
+            # keeps non-aiter runners (e.g. triton on gfx1250) un-padded.
             # If ROCm, apply weight padding (min. Mem channel contention) only if set
             layer.w13_weight = torch.nn.Parameter(
                 F.pad(layer.w13_weight.data, (0, padding_size), "constant", 0),
