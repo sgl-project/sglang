@@ -7,6 +7,9 @@ import torch
 
 from sglang.kernels.ops.attention.minimax_sparse.common.nvfp4 import Nvfp4Cache
 
+# The packer addresses its output with 32-bit byte offsets, 9,216 bytes per tile.
+_MAX_TILES = (2**31 - 1) // 9216 // 2 * 2
+
 _PACK_OUT: ContextVar[torch.Tensor | None] = ContextVar("m31_pack_out", default=None)
 
 
@@ -71,7 +74,7 @@ def try_prefill(q, k, v, top, slots, which, seq, workspace: PrefillWorkspace, sc
             and t.device == q.device
             for t in (seq, which, req, pos)
         )
-        and 0 < span <= 65536
+        and 0 < span <= _MAX_TILES
         and span % 2 == 0
         and top.shape == (1, q.size(0), 16)
         and top.dtype == torch.int32
