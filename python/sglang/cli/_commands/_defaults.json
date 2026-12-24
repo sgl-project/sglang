@@ -38,6 +38,7 @@
   "https://docs.sglang.io/cookbook/autoregressive/Tencent/Hy3": {"order":["tencent/Hy3","tencent/Hy3-FP8"],"4x h200":"tencent/Hy3-FP8","2x b300":"tencent/Hy3-FP8","2x gb300":"tencent/Hy3-FP8","2x gb200":"tencent/Hy3-FP8"},
   "https://docs.sglang.io/cookbook/autoregressive/Tencent/Hy4-flash": {"order":["tencent/Hy4-flash-FP8","tencent/Hy4-flash"],"8x h200":"tencent/Hy4-flash"},
   "https://docs.sglang.io/cookbook/autoregressive/Tencent/Hy4-Preview": {"order":["tencent/Hy4-preview-FP8","tencent/Hy4-preview"],"8x b300":"tencent/Hy4-preview"},
+  "https://docs.sglang.io/cookbook/autoregressive/Tencent/Hy4.1-flash": {"order":["RadixArk/Hy4.1-flash-NVFP4","tencent/Hy4.1-flash","tencent/Hy4.1-flash-INT4"],"8x h200":"tencent/Hy4.1-flash"},
   "https://docs.sglang.io/cookbook/autoregressive/ThinkingMachines/Inkling-2-Small": {"order":["thinkingmachines/Inkling-2-Small","thinkingmachines/Inkling-2-Small-MXFP8"],"8x b200":"thinkingmachines/Inkling-2-Small-MXFP8"},
   "https://docs.sglang.io/cookbook/autoregressive/ThinkingMachines/Inkling-Small": {"order":["thinkingmachines/Inkling-Small-NVFP4","thinkingmachines/Inkling-Small"],"8x mi350x":"thinkingmachines/Inkling-Small","8x mi355x":"thinkingmachines/Inkling-Small"},
   "https://docs.sglang.io/cookbook/autoregressive/ThinkingMachines/Inkling": {"order":["thinkingmachines/Inkling-NVFP4","thinkingmachines/Inkling"],"8x mi350x":"thinkingmachines/Inkling","8x mi355x":"thinkingmachines/Inkling"},
