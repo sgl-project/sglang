@@ -1074,7 +1074,10 @@ class Fp8LinearMethod(LinearMethodBase):
             if (
                 not use_aiter_triton_gemm_w8a8_tuned_gfx950(n, k)
                 if _use_aiter_bpreshuffle_gfx95
-                else use_aiter_bpreshuffle_gemm(n)
+                else (
+                    k % self.weight_block_size[1] == 0
+                    and use_aiter_bpreshuffle_gemm(n, k)
+                )
             ):
                 # TODO(1am9trash), to deal with case that this branch chance
                 # drops as use_aiter_triton_gemm_w8a8_tuned_gfx950() expands
@@ -1472,8 +1475,11 @@ class Fp8LinearMethod(LinearMethodBase):
                     weight_scale = weight_scale.t().contiguous()
                     if _use_aiter and self.use_aiter_fp8_per_token:
                         self.use_per_token_if_dynamic = True
-                        if use_aiter_bpreshuffle_gemm(qweight.shape[0]):
+                        if use_aiter_bpreshuffle_gemm(*qweight.shape):
                             qweight = shuffle_weight(qweight.contiguous(), (16, 16))
+                        else:
+                            # The rowwise fallback transposes column scales for scaled_mm.
+                            weight_scale = weight_scale.reshape(-1, 1)
                 else:
                     # per-tensor quantization
                     qweight, weight_scale = input_to_float8(layer.weight)
@@ -1538,7 +1544,7 @@ class Fp8LinearMethod(LinearMethodBase):
                                 weight=weight,
                                 weight_scale=weight_scale,
                             )
-                        if use_aiter_bpreshuffle_gemm(weight.shape[0]):
+                        if use_aiter_bpreshuffle_gemm(*weight.shape):
                             weight = shuffle_weight(weight.contiguous(), (16, 16))
                 else:
                     # Dequant -> Quant with max scale so we can run per tensor.

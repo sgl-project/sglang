@@ -2350,10 +2350,24 @@ def aiter_w8a8_block_fp8_linear(
     else:
         use_triton = True
 
+    partial_gfx942_group = (
+        _use_aiter_gfx942
+        and not use_bp_gemm
+        and block_size[0] == block_size[1] == 128
+        and k % 128 != 0
+    )
+    if partial_gfx942_group:
+        use_triton = True
+
     # if input_scale not None, input is quanted
     if input_scale is not None:
         q_input = input_2d
         x_scale = input_scale
+        if partial_gfx942_group and x_scale.shape != (
+            input_2d.shape[0],
+            (k + 127) // 128,
+        ):
+            raise ValueError("FP8 activation scales must include the partial K group")
         if use_bp_gemm and not use_triton:
             x_scale = materialize_bpreshuffle_fp8_scale(x_scale)
         # On ROCm >= 7.2, scale is in bpreshuffle's transposed layout.
@@ -2369,11 +2383,16 @@ def aiter_w8a8_block_fp8_linear(
         emit_bpreshuffle_scale = (
             materialize_bpreshuffle_scale and input_2d.shape[0] >= 2
         )
+        quant_input = input_2d
+        if partial_gfx942_group:
+            quant_input = torch.nn.functional.pad(input_2d, (0, -k % 128))
         q_input, x_scale = aiter_per1x128_quant(
-            input_2d,
+            quant_input,
             quant_dtype=aiter.dtypes.fp8,
             transpose_scale=emit_bpreshuffle_scale,
         )
+        if partial_gfx942_group:
+            q_input = q_input[:, :k].contiguous()
         if emit_bpreshuffle_scale:
             x_scale = view_aiter_fused_rms_transposed_fp8_scale(x_scale)
         elif materialize_bpreshuffle_scale:
@@ -3317,24 +3336,25 @@ def _apply_fallback_scaled_mm(
         out_dtype=torch.float32,
     )
 
-    output = _process_scaled_mm_output(output, input_2d_shape, output_shape)
+    output = _process_scaled_mm_output(output, input_2d_shape, (-1, weight.shape[1]))
     # A single scale has no row dimension to trim, regardless of its shape.
     if x_scale.numel() > 1:
-        x_scale = torch.narrow(x_scale, 0, 0, input_2d_shape[0])
+        x_scale = x_scale.reshape(-1, 1)[: input_2d_shape[0]]
 
-    output = output * x_scale * weight_scale.t()
+    output = (output * x_scale * weight_scale.t()).view(*output_shape)
     if bias is not None:
         output = output + bias
     return output.to(dtype=input_dtype)
 
 
-def use_aiter_bpreshuffle_gemm(output_size: int) -> bool:
+def use_aiter_bpreshuffle_gemm(output_size: int, input_size: int) -> bool:
     # aiter's CK gemm_a8w8_bpreshuffle instances are GemmSpecialization::Default
     # (pre-shuffled weights are never N-padded) with NPerBlock=64, so any N that
     # is not a multiple of 64 raises "This GEMM is not supported!". Measured on
     # gfx950 for M=16384/N=32/K=4096, torch._scaled_mm rowwise runs that shape in
     # 14us against 90us for the cktile instance that does accept it.
-    return _use_aiter_ck and output_size % 64 == 0
+    # AITER shuffle_weight(layout=(16, 16)) requires FP8 K to be a multiple of 32.
+    return _use_aiter_ck and output_size % 64 == 0 and input_size % 32 == 0
 
 
 def _triton_scaled_mm_deterministic(
@@ -3467,6 +3487,7 @@ def apply_fp8_linear(
     pad_output: Optional[bool] = None,
     compressed_tensor_quant: bool = False,
     pre_quant_output_dtype: Optional[torch.dtype] = None,
+    allow_aiter_preshuffle: bool = True,
 ) -> torch.Tensor:
     # Note: we pad the input because torch._scaled_mm is more performant
     # for matrices with batch dimension > 16.
@@ -3670,6 +3691,31 @@ def apply_fp8_linear(
     # When the number of token is 1,
     # per-token scale has shape (1, 1), per-tensor scale has shape (1) or ().
     per_tensor_activations = (x_scale.numel() == 1) and x_scale.dim() < 2
+    # Match the load-time layout before choosing a GEMM backend.
+    use_preshuffle = allow_aiter_preshuffle and use_aiter_bpreshuffle_gemm(
+        weight.shape[1], weight.shape[0]
+    )
+    # hipBLASLt's rowwise FP8 path only supports BF16 output.
+    rowwise_output_supported = (
+        not _is_hip or output_dtype == torch.bfloat16 or use_preshuffle
+    )
+    if (
+        per_tensor_activations
+        and rowwise_output_supported
+        and _use_aiter_ck
+        and USE_ROWWISE_TORCH_SCALED_MM
+        and compressed_tensor_quant
+        and not allow_aiter_preshuffle
+        and use_per_token_if_dynamic
+        and not per_tensor_weights
+        and weight_scale.numel() == weight.shape[1]
+        and weight.shape[0] % 16 == 0
+        and weight.shape[1] % 16 == 0
+    ):
+        # Rowwise GEMM needs one copy of the original scale per quantized row,
+        # including any rows added by activation padding.
+        x_scale = x_scale.reshape(1, 1).expand(qinput.shape[0], 1).contiguous()
+        per_tensor_activations = False
     rowwise_scale_layout_supported = not _is_xpu or (
         x_scale.ndim == 2
         and x_scale.shape[1] == 1
@@ -3679,7 +3725,8 @@ def apply_fp8_linear(
         and weight_scale.t().is_contiguous()
     )
     if (
-        use_per_token_if_dynamic
+        rowwise_output_supported
+        and use_per_token_if_dynamic
         and not per_tensor_weights
         and not per_tensor_activations
         and (
@@ -3687,13 +3734,7 @@ def apply_fp8_linear(
             or _use_aiter_ck
         )
     ):
-        # into this sector means use dynamic per-token-per-channel quant
-        # per-token scale quant for input matrix, every row(one token) have one scale factor
-        # per-channel scale quant for weight matrix, every col(one channel) have one scale factor
-        # Must agree with the load-time predicate that decides whether the
-        # weight was pre-shuffled; an unshuffled weight through the aiter path
-        # (or a shuffled one through torch._scaled_mm) silently returns garbage.
-        if use_aiter_bpreshuffle_gemm(weight.shape[1]):
+        if use_preshuffle:
             # gemm_a8w8_bpreshuffle(XQ, WQ, x_scale, w_scale, dtype)
             # XQ -> input tensor, shape = (m, k)
             # WQ -> weight tensor, shape = (n, k), with preshuffe get better perf
@@ -3728,7 +3769,7 @@ def apply_fp8_linear(
                 weight,
                 out_dtype=output_dtype,
                 scale_a=x_scale,
-                scale_b=weight_scale.t(),
+                scale_b=weight_scale.reshape(1, -1),
                 bias=bias,
             )
             return _process_scaled_mm_output(output, input_2d.shape, output_shape)

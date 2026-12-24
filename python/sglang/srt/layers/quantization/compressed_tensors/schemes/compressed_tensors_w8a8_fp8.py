@@ -27,6 +27,7 @@ from sglang.srt.layers.quantization.fp8_utils import (
     normalize_e4m3fn_to_e4m3fnuz,
     prepare_xpu_block_scale_for_scaled_mm,
     requant_block_scale_ue8m0_for_deepgemm,
+    use_aiter_bpreshuffle_gemm,
     validate_fp8_block_shape,
 )
 from sglang.srt.layers.quantization.utils import requantize_with_max_scale
@@ -183,8 +184,12 @@ class CompressedTensorsW8A8Fp8(CompressedTensorsLinearScheme):
             else:
                 weight_scale = layer.weight_scale.data
 
-            if _use_aiter:
-                # keep the weight as (N, K)
+            layer.aiter_fp8_preshuffled = (
+                _use_aiter
+                and not self.is_static_input_scheme
+                and use_aiter_bpreshuffle_gemm(*weight.shape)
+            )
+            if layer.aiter_fp8_preshuffled:
                 layer.weight = Parameter(
                     shuffle_weight(weight, (16, 16)), requires_grad=False
                 )
@@ -304,15 +309,23 @@ class CompressedTensorsW8A8Fp8(CompressedTensorsLinearScheme):
             # orig_dtype (when present) sets the GEMM output dtype.
             qx, x_scale = x[0], x[1]
             out_dtype = x[2] if len(x) > 2 else None
+            weight = layer.weight
+            preshuffled = getattr(layer, "aiter_fp8_preshuffled", False)
+            if preshuffled:
+                weight = weight.t()
+                x_scale = x_scale.reshape(-1, 1)
+                if x_scale.shape[0] == 1:
+                    x_scale = x_scale.repeat(qx.numel() // qx.shape[-1], 1)
             return apply_fp8_linear(
                 input=qx,
-                weight=layer.weight,
+                weight=weight,
                 weight_scale=layer.weight_scale,
                 input_scale=x_scale,
                 bias=bias,
                 use_per_token_if_dynamic=True,
                 compressed_tensor_quant=True,
                 pre_quant_output_dtype=out_dtype,
+                allow_aiter_preshuffle=preshuffled,
             )
         if self.weight_block_size is not None:
             return self._block_fp8_linear_into(
@@ -325,7 +338,7 @@ class CompressedTensorsW8A8Fp8(CompressedTensorsLinearScheme):
                 bias=bias,
             )
 
-        if _use_aiter and self.strategy == QuantizationStrategy.CHANNEL:
+        if getattr(layer, "aiter_fp8_preshuffled", False):
             return apply_fp8_ptpc_linear(
                 input=x,
                 weight=layer.weight,
@@ -344,4 +357,5 @@ class CompressedTensorsW8A8Fp8(CompressedTensorsLinearScheme):
                 bias=bias,
                 use_per_token_if_dynamic=True,
                 compressed_tensor_quant=True,
+                allow_aiter_preshuffle=False,
             )
