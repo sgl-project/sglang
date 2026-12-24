@@ -14,8 +14,8 @@ ones: no power telemetry, the server and router addresses, and the image.
 The image is the day's sglang CI image (``image`` in the record), not the one
 the row names (``inferencex_image``). A point is comparable with the one
 InferenceX publishes only when the two are the same ROCm and sglang build;
-InferenceX runs some rows on another ROCm (the Qwen3.5 and GLM-5.2 MXFP4 rows on
-rocm720, while the nightly runs rocm10).
+InferenceX runs some rows on another ROCm (the GLM-5.2 MXFP4 row on rocm720, while
+the nightly runs rocm10).
 
 Reports rather than gates: a point fails only when the server, router or client
 fails, including InferenceX's result validation.
