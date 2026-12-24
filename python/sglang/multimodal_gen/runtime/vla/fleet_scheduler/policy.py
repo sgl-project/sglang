@@ -105,14 +105,14 @@ def _select_buffer_aware_members(
     can_admit: Callable[[list[int], int], bool] | None,
     is_batch_full: Callable[[list[int]], bool] | None,
 ) -> list[FleetCandidate]:
-    """Select the next batch using batch-aware Moore-Hodgson scheduling.
+    """Select the next batch using Lawler-Moore exact batch-aware scheduling.
 
     Under feasible load, dispatches in earliest-deadline-first (Jackson EDD)
     order, which guarantees zero underruns whenever any zero-underrun schedule
-    exists. Under overload, packs deadline-safe compatible batches and evicts
-    the highest GPU-cost-per-robot bottleneck from any overflowing prefix
-    (weighted Moore-Hodgson), maximizing the number of robots finishing before
-    buffer underrun.
+    exists. Under overload, packs deadline-safe compatible batches and runs
+    exact Lawler-Moore dynamic programming (``1 || sum w_b U_b`` with batch
+    weight ``w_b = len(members)``), maximizing the exact number of robots
+    finishing before buffer underrun while minimizing cumulative GPU time.
     """
     feasible: list[FleetCandidate] = []
     unbounded: list[FleetCandidate] = []
@@ -220,17 +220,52 @@ def _select_buffer_aware_members(
             )
         )
 
-    # Weighted Moore-Hodgson over batches ordered by deadline.
+    # Exact Lawler-Moore DP for 1 || sum w_b U_b (w_b = len(b.members)) over
+    # deadline-ordered batches: maximizes total robots finishing before underrun,
+    # tie-breaking by minimum cumulative GPU time, then earliest deadline.
     batches.sort(
         key=lambda b: (b.deadline_ms, b.earliest_arrival_s, b.earliest_sequence)
     )
+    total_robots = sum(len(b.members) for b in batches)
+    if total_robots <= 128:
+        inf = math.inf
+        dp = [inf] * (total_robots + 1)
+        dp[0] = 0.0
+        # Backpointer per batch index and robot count: True if batch b was taken.
+        taken: list[list[bool]] = []
+        max_w = 0
+        for batch in batches:
+            row = [False] * (total_robots + 1)
+            w_b = len(batch.members)
+            p_b = batch.cost_ms
+            d_b = batch.deadline_ms
+            for w in range(max_w, -1, -1):
+                if dp[w] == inf:
+                    continue
+                cand_t = dp[w] + p_b
+                if cand_t <= d_b and cand_t < dp[w + w_b]:
+                    dp[w + w_b] = cand_t
+                    row[w + w_b] = True
+            max_w += w_b
+            taken.append(row)
+
+        best_w = max(w for w in range(total_robots + 1) if dp[w] < inf)
+        surviving: list[_PlannedBatch] = []
+        rem_w = best_w
+        for idx in range(len(batches) - 1, -1, -1):
+            if taken[idx][rem_w]:
+                surviving.append(batches[idx])
+                rem_w -= len(batches[idx].members)
+        surviving.reverse()
+        return list(surviving[0].members)
+
+    # Fallback for very large queues (>128 feasible robots): weighted Moore-Hodgson.
     accepted: list[_PlannedBatch] = []
     cum_gpu_ms = 0.0
     for batch in batches:
         accepted.append(batch)
         cum_gpu_ms += batch.cost_ms
         while cum_gpu_ms > batch.deadline_ms:
-            # Evict the highest GPU cost per robot saved, tie-breaking by total cost.
             worst = max(
                 accepted,
                 key=lambda b: (b.cost_ms / len(b.members), b.cost_ms, b.deadline_ms),
@@ -260,9 +295,9 @@ def select_fleet_batch(
     Invariants:
     - Under ``fifo``, preserves arrival order.
     - Under ``edf``, dispatches by earliest absolute deadline/buffer expiry.
-    - Under ``buffer_aware``, runs batch-aware Moore-Hodgson scheduling:
-      earliest-deadline order when feasible, and bottleneck eviction
-      (highest predicted GPU time per robot saved) under overload.
+    - Under ``buffer_aware``, runs exact Lawler-Moore weighted batch DP:
+      earliest-deadline order when feasible, and exact robot-count-maximizing
+      batch selection under overload.
     - Never grows a ``buffer_aware`` batch if the extra GPU time would push
       any feasible member into underrun.
     - Caps batching delay to the tightest selected robot's remaining slack and

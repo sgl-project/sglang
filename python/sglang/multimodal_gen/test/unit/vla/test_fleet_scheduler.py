@@ -305,6 +305,57 @@ def test_buffer_aware_zero_underrun_edd_beats_greedy_lsf() -> None:
     assert dec.selected_indices == (1,)
 
 
+def test_buffer_aware_lawler_moore_dp_prefers_larger_feasible_batch_over_singleton() -> (
+    None
+):
+    """Exact Lawler-Moore DP saves a 2-robot batch over a 1-robot batch on conflict."""
+    pred = GpuTimePredictor(initial_ms=50.0, batch_slope=0.35)
+    pred.observe(1, 2, 25.0)
+    pred.observe(1, 10, 48.0)
+    pred.observe(2, 10, 65.0)
+
+    # Batch of two 10-step robots (w=2, cost=65ms, d=75ms) conflicts with one 2-step robot
+    # (w=1, cost=25ms, d=85ms) since 65 + 25 = 90 > 85. Even though cost-per-robot is higher
+    # for the 10-step batch (32.5 > 25.0), keeping it saves 2 robots instead of 1.
+    cands = [
+        FleetCandidate(
+            0,
+            arrival_s=10.0,
+            sequence=0,
+            num_inference_steps=10,
+            buffer_remaining_ms=75.0,
+        ),
+        FleetCandidate(
+            1,
+            arrival_s=10.0,
+            sequence=1,
+            num_inference_steps=10,
+            buffer_remaining_ms=120.0,
+        ),
+        FleetCandidate(
+            2,
+            arrival_s=10.0,
+            sequence=2,
+            num_inference_steps=2,
+            buffer_remaining_ms=85.0,
+        ),
+    ]
+
+    def can_b(i: int, j: int) -> bool:
+        return cands[i].num_inference_steps == cands[j].num_inference_steps
+
+    dec = select_fleet_batch(
+        cands,
+        now_s=10.0,
+        policy="buffer_aware",
+        predictor=pred,
+        dynamic_batching_enabled=True,
+        max_batch_size=4,
+        can_batch=can_b,
+    )
+    assert dec.selected_indices == (0, 1)
+
+
 def test_buffer_aware_blocks_batch_growth_that_would_cause_head_underrun() -> None:
     pred = GpuTimePredictor(initial_ms=50.0)
     pred.observe(1, 10, 80.0)
