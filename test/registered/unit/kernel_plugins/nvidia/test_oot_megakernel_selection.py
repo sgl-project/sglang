@@ -369,7 +369,7 @@ class TestOutOfTreeMegakernelSelection(unittest.TestCase):
             ):
                 lifecycle.install_megakernel(runner)
             self.platform.install_megakernel_dispatch.assert_not_called()
-            self.assertIsNone(lifecycle.oot_built_megakernel(runner.model))
+            self.assertIsNone(lifecycle.built_megakernel(runner.model))
 
     def test_cohort_opt_in_requires_rank_agreement_before_dispatch(self):
         runner = self.runner()
@@ -395,7 +395,7 @@ class TestOutOfTreeMegakernelSelection(unittest.TestCase):
         self.platform.install_megakernel_dispatch.return_value = None
         with self.assertRaisesRegex(ValueError, "dispatch installation failed"):
             lifecycle.install_megakernel(runner)
-        self.assertIsNone(lifecycle.oot_megakernel_dispatch(runner.model))
+        self.assertIsNone(lifecycle.megakernel_dispatch(runner.model))
 
     def test_install_and_prepare_platform_delegate_once(self):
         runner = self.runner()
@@ -408,9 +408,8 @@ class TestOutOfTreeMegakernelSelection(unittest.TestCase):
         lifecycle.install_megakernel(runner)
         built = self.provider.SPEC.build.return_value
         self.assertIs(lifecycle.installed_megakernel(runner.model).built, built)
-        self.assertIsNone(binding.built_megakernel(runner.model))
-        self.assertIs(lifecycle.oot_built_megakernel(runner.model), built)
-        self.assertIs(lifecycle.oot_megakernel_dispatch(runner.model), dispatch)
+        self.assertIs(lifecycle.built_megakernel(runner.model), built)
+        self.assertIs(lifecycle.megakernel_dispatch(runner.model), dispatch)
         self.assertEqual(calls, [])
         lifecycle.prepare_megakernel(runner)
         lifecycle.prepare_megakernel(runner)
@@ -428,6 +427,39 @@ class TestOutOfTreeMegakernelSelection(unittest.TestCase):
                 runner,
             ],
         )
+
+    def test_shared_accessors_do_not_enable_forward_binding_features(self):
+        runner = self.runner()
+        runner.spec_algorithm = SimpleNamespace(is_speculative=lambda: False)
+        self.platform.activate_megakernel_pool_layout = Mock()
+        built = self.provider.SPEC.build.return_value
+        built.pool_layout = object()
+        built.draft_sampler = Mock()
+        built.graph_variants = {"target_verify": object()}
+        built.speculative_runtime_hooks = Mock()
+        model = runner.model
+        self.assertIsNone(lifecycle.megakernel_pool_layout(model))
+        lifecycle.install_megakernel(runner)
+        self.assertIs(lifecycle.built_megakernel(model), built)
+        self.assertIs(lifecycle.megakernel_pool_layout(model), built.pool_layout)
+        self.assertIsNone(binding.megakernel_draft_sampler(model))
+        self.assertIsNone(binding.megakernel_entry(model, "draft_loop"))
+        self.assertIsNone(
+            binding.megakernel_graph_variants(model, "target_verify", batch_sizes=[1])
+        )
+        self.assertEqual(
+            binding.megakernel_verify_variants(
+                model, capture_bs=[1], tokens_per_request=1
+            ),
+            (None, None),
+        )
+        defaults = object()
+        with patch.object(binding, "megakernel_agree"):
+            self.assertIs(
+                binding.bind_speculative_runtime_hooks(model, defaults, enabled=True),
+                defaults,
+            )
+        built.speculative_runtime_hooks.assert_not_called()
 
     def test_eager_delegate_gets_extend_arguments_only_on_extend(self):
         from sglang.srt.model_executor.model_runner import ModelRunner

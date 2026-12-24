@@ -115,8 +115,8 @@ from sglang.srt.kernel_plugins.amd.binding import (
 )
 from sglang.srt.kernel_plugins.megakernel.lifecycle import (
     install_megakernel,
+    megakernel_dispatch,
     megakernel_state,
-    oot_megakernel_dispatch,
     prepare_megakernel,
 )
 from sglang.srt.kv_canary.api import install_canary
@@ -1600,7 +1600,7 @@ class ModelRunner:
     def init_cuda_graphs(self, capture_decode_cuda_graph: bool = True):
         # Whole-step delegates also serve platform graphs. Forward wrappers
         # prepare later in BaseRunner, after CUDA warmup resources exist.
-        if oot_megakernel_dispatch(self.model) is not None:
+        if megakernel_dispatch(self.model) is not None:
             prepare_megakernel(self)
         # from sglang.srt.layers.moe.utils import get_moe_runner_backend
 
