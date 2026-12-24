@@ -1,6 +1,7 @@
 """The MHA layout: per-layer K and V rows in one token-major entry, and the
 typed view that reads and stores them over a band of a `KVArena`."""
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import cached_property
 from typing import TYPE_CHECKING, ClassVar, List, Optional, Tuple
@@ -256,7 +257,6 @@ class MHAView(MHAKVView):
     # Retraction moves state separately; this view copies token KV only.
     cpu_copy_carries_mamba = False
     layer_shard_enabled = False
-    post_capture_active = False
     use_hnd = False
     kv_cache_layout = "page_major"
     # Host sizing reads these when a view's rows are not its token capacity.
@@ -326,6 +326,7 @@ class MHAView(MHAKVView):
     ) -> None:
         self._arena = arena
         self._sub_pool_name = sub_pool
+        self._backed_view_rows: Optional[int] = None
         self.k_buffer, self.v_buffer = k_buffer, v_buffer
         # The pages the view spans, and one page envelope's bytes (all layers).
         self.num_pages = (
@@ -422,15 +423,81 @@ class MHAView(MHAKVView):
 
     # -- reads --
 
+    @property
+    def post_capture_active(self) -> bool:
+        return self._arena.backed_after_capture
+
+    @property
+    def backing_owner(self):
+        return self._arena
+
+    def _backed_row_count(self) -> int:
+        return self._arena.backed_entries(self._sub_pool_name) * getattr(
+            self, "token_replicas", 1
+        )
+
+    def narrow_to_backed(self) -> None:
+        """Narrow per-layer buffer views to the finalized backed prefix without
+        changing data pointers or strides (keeps captured CUDA graphs valid)."""
+        rows = self._backed_row_count()
+        self.k_buffer = [
+            buf[:rows] if buf.shape[0] > rows else buf for buf in self.k_buffer
+        ]
+        self.v_buffer = [
+            buf[:rows] if buf.shape[0] > rows else buf for buf in self.v_buffer
+        ]
+        if self.is_mxfp8:
+            self.k_scale_buffer = [
+                buf[:rows] if buf.shape[0] > rows else buf
+                for buf in self.k_scale_buffer
+            ]
+            self.v_scale_buffer = [
+                buf[:rows] if buf.shape[0] > rows else buf
+                for buf in self.v_scale_buffer
+            ]
+        self._backed_view_rows = None
+        entries = self._arena.num_entries(self._sub_pool_name) * getattr(
+            self, "token_replicas", 1
+        )
+        self.num_pages = entries // self.page_size
+        self.size = self.num_pages * self.page_size - self.page_size
+
+    def refresh_after_backing_finalize(self) -> None:
+        self.narrow_to_backed()
+
+    @contextmanager
+    def backed_prefix_view(self, num_tokens: int):
+        """Expose only the backed prefix of this view to whole-buffer reads."""
+        if not self.post_capture_active:
+            yield
+            return
+        band = self._arena.band(self._sub_pool_name)
+        units = max(1, (int(num_tokens) + band.unit_entries - 1) // band.unit_entries)
+        self._arena.ensure_prefix_bytes(
+            min(self._arena.total_bytes, units * band.unit_bytes)
+        )
+        prev = self._backed_view_rows
+        self._backed_view_rows = self._backed_row_count()
+        try:
+            yield
+        finally:
+            self._backed_view_rows = prev
+
     def get_key_buffer(self, layer_id: int) -> torch.Tensor:
         if self.layer_transfer_counter is not None:
             self.layer_transfer_counter.wait_until(layer_id - self.start_layer)
-        return self._typed(self.k_buffer[layer_id - self.start_layer])
+        buf = self.k_buffer[layer_id - self.start_layer]
+        if self._backed_view_rows is not None:
+            buf = buf[: self._backed_view_rows]
+        return self._typed(buf)
 
     def get_value_buffer(self, layer_id: int) -> torch.Tensor:
         if self.layer_transfer_counter is not None:
             self.layer_transfer_counter.wait_until(layer_id - self.start_layer)
-        return self._typed(self.v_buffer[layer_id - self.start_layer])
+        buf = self.v_buffer[layer_id - self.start_layer]
+        if self._backed_view_rows is not None:
+            buf = buf[: self._backed_view_rows]
+        return self._typed(buf)
 
     def get_kv_buffer(self, layer_id: int) -> Tuple[torch.Tensor, torch.Tensor]:
         return self.get_key_buffer(layer_id), self.get_value_buffer(layer_id)
@@ -442,7 +509,12 @@ class MHAView(MHAKVView):
         from sglang.srt.mem_cache.layout.paged_view import paged_view
 
         return tuple(
-            paged_view(family[idx], self.page_size)
+            paged_view(
+                family[idx][: self._backed_view_rows]
+                if self._backed_view_rows is not None
+                else family[idx],
+                self.page_size,
+            )
             for family in (self.k_scale_buffer, self.v_scale_buffer)
         )
 

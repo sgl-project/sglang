@@ -10,6 +10,7 @@ spaces are the allocator's (`ChainAllocator.id_spaces`).
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from typing import Any, Dict, Optional, Sequence, Tuple
 
 import torch
@@ -115,6 +116,54 @@ class RoutedKVCache(KVCache):
     def post_capture_backed_bytes(self) -> int:
         return self._arena.backed_bytes
 
+    def ensure_backed_tokens(self, num_tokens: int) -> None:
+        """Ensure the first ``num_tokens`` owner entries are physically backed."""
+        if not self.post_capture_active:
+            return
+        owner_band = self._arena.band(self._owner)
+        units = max(
+            1,
+            (int(num_tokens) + owner_band.unit_entries - 1) // owner_band.unit_entries,
+        )
+        self._arena.ensure_prefix_bytes(
+            min(self._arena.total_bytes, units * owner_band.unit_bytes)
+        )
+
+    def _narrowable_views(self):
+        layer_maps = getattr(self, "_layer_maps", ())
+        if not layer_maps:
+            return []
+        views = [view for _, view, _ in layer_maps]
+        index_view = self._index_view()
+        if index_view is not None:
+            views.append(index_view)
+        return views
+
+    @contextmanager
+    def backed_prefix_view(self, num_tokens: int):
+        """Expose only the backed prefix of every routed view to whole-buffer reads."""
+        if not self.post_capture_active:
+            yield
+            return
+        self.ensure_backed_tokens(num_tokens)
+        views = self._narrowable_views()
+        saved = [(v, v._backed_view_rows) for v in views]
+        for v in views:
+            v._backed_view_rows = v._backed_row_count()
+        try:
+            yield
+        finally:
+            for v, prev in saved:
+                v._backed_view_rows = prev
+
+    def refresh_after_backing_finalize(self) -> None:
+        """Narrow all routed views to the finalized arena size without moving
+        data pointers or strides."""
+        for view in self._narrowable_views():
+            view.narrow_to_backed()
+        if hasattr(self, "_owner"):
+            self.size = self._arena.num_entries(self._owner) - 1
+
     def finalize_backing(self, config) -> None:
         """Back the final byte budget the configurator chose after capture."""
         total_bytes = config.unified_memory_pool_bytes
@@ -129,6 +178,7 @@ class RoutedKVCache(KVCache):
             where="RoutedKVCache.finalize_backing",
         )
         self._arena.finalize_backing(int(total_bytes))
+        self.refresh_after_backing_finalize()
 
     # -- answers of the owner's view --
 

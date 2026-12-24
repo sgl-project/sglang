@@ -302,6 +302,31 @@ class KVArena:
 
     # -- backing --
 
+    def backed_entries(self, name: str) -> int:
+        """The band's entries in the whole units of the currently backed bytes."""
+        return _whole_units(self._by_name[name], self.accessible_bytes)
+
+    @property
+    def granularity(self) -> int:
+        """CUDA VMM allocation granularity in bytes (1 when eagerly allocated)."""
+        return 1 if self._vmm_owner is None else self._vmm_owner._arena.granularity
+
+    def ensure_prefix_bytes(self, nbytes: int) -> None:
+        """Back at least ``[0, nbytes)`` of the arena before finalization."""
+        if self._vmm_owner is None:
+            return
+        target = int(nbytes)
+        if target > self.total_bytes:
+            raise ValueError(
+                f"requested prefix {target} exceeds reserved arena {self.total_bytes}"
+            )
+        if target <= self.accessible_bytes:
+            return
+        prev = self.accessible_bytes
+        self._vmm_owner.ensure_prefix(target)
+        self._initialize(self.raw[prev:target])
+        self.accessible_bytes = target
+
     @property
     def backed_bytes(self) -> int:
         """Bytes backed so far when the arena is backed after capture, else 0."""
@@ -324,6 +349,9 @@ class KVArena:
         self._initialize(self.raw[:total_bytes])
         self.total_bytes = total_bytes
         self.accessible_bytes = total_bytes
+        self._extent = {
+            band.name: total_bytes // band.entry_bytes for band in self.bands
+        }
         self._num_entries = {
             band.name: _whole_units(band, total_bytes) for band in self.bands
         }

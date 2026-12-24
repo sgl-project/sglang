@@ -733,11 +733,9 @@ def _json_cache_autotune(model_runner: ModelRunner):
 
 
 def _post_capture_kv_view_ctx(model_runner: ModelRunner):
-    """Expose only backed MLA pages to decode autotuning before finalize."""
-    from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool
-
+    """Expose only backed pages to decode autotuning before finalize."""
     pool = model_runner.token_to_kv_pool
-    if not (isinstance(pool, MLATokenToKVPool) and pool.post_capture_active):
+    if not (pool is not None and getattr(pool, "post_capture_active", False)):
         return empty_context()
     decode_max_bs = get_exec().graph.cuda_graph_config.decode.max_bs or 1
     return pool.backed_prefix_view(decode_max_bs * pool.page_size)

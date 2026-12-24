@@ -178,13 +178,13 @@ class TestAutoKVSizingDecision(CustomTestCase):
         uno = dict(env_switch=True, speculative_algorithm=SpeculativeAlgorithm.UNO)
         for name, case in {
             "pp": dict(pp_size=2, **dflash),
-            "unified memory": dict(enable_unified_memory=True, **dflash),
             "uno with dp attention": dict(attn_dp_size=2, **uno),
         }.items():
             with self.subTest(case=name):
                 decision = _decide(**case)
                 self.assertFalse(decision.active)
                 self.assertIn("speculative step", decision.reason)
+        self.assertTrue(_decide(enable_unified_memory=True, **dflash).active)
         self.assertTrue(_decide(**uno).active)
         self.assertTrue(
             _decide(pp_size=2, disaggregation_mode="prefill", **dflash).active

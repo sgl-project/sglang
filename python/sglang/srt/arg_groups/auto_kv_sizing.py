@@ -217,13 +217,11 @@ def _static_capability_miss(inputs: AutoKVSizingInputs) -> Optional[str]:
     if (
         inputs.disaggregation_mode != "prefill"
         and not spec.is_none()
-        and (
-            inputs.pp_size > 1
-            or inputs.enable_unified_memory
-            or (spec.is_uno() and inputs.attn_dp_size > 1)
-        )
+        and (inputs.pp_size > 1 or (spec.is_uno() and inputs.attn_dp_size > 1))
     ):
-        return "the speculative step cannot be measured with PP, unified memory or UNO with DP attention"
+        return (
+            "the speculative step cannot be measured with PP or UNO with DP attention"
+        )
     return None
 
 

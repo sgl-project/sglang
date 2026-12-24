@@ -1,6 +1,7 @@
 """The MLA layout: one latent row per layer in a token-major entry, and the
 typed view that reads and stores it over a band of a `KVArena`."""
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import cached_property
 from typing import TYPE_CHECKING, ClassVar, List, Optional, Tuple
@@ -185,7 +186,6 @@ class MLAView(MLAKVView):
     cpu_copy_carries_mamba = False
     layer_shard_enabled = False
     hicache_write_back_staging = None
-    post_capture_active = False
     host_capacity_tokens: Optional[int] = None
     host_capacity_bytes: Optional[int] = None
     # Set by HiCache when it stages write-backs for this view.
@@ -237,6 +237,7 @@ class MLAView(MLAKVView):
         )
         self._arena = arena
         self._sub_pool_name = spec.name
+        self._backed_view_rows: Optional[int] = None
         self.kv_buffer = spec.views(arena)
         self.num_pages = arena.extent_entries(spec.name) // page_size
         self.page_bytes = page_size * spec.entry_bytes()
@@ -300,15 +301,69 @@ class MLAView(MLAKVView):
 
     # -- reads --
 
+    @property
+    def post_capture_active(self) -> bool:
+        return self._arena.backed_after_capture
+
+    @property
+    def backing_owner(self):
+        return self._arena
+
+    def _backed_row_count(self) -> int:
+        return self._arena.backed_entries(self._sub_pool_name) * getattr(
+            self, "token_replicas", 1
+        )
+
+    def narrow_to_backed(self) -> None:
+        """Narrow per-layer buffer views to the finalized backed prefix without
+        changing data pointers or strides (keeps captured CUDA graphs valid)."""
+        rows = self._backed_row_count()
+        self.kv_buffer = [
+            buf[:rows] if buf.shape[0] > rows else buf for buf in self.kv_buffer
+        ]
+        self._backed_view_rows = None
+        entries = self._arena.num_entries(self._sub_pool_name) * getattr(
+            self, "token_replicas", 1
+        )
+        self.num_pages = entries // self.page_size
+        self.size = self.num_pages * self.page_size - self.page_size
+
+    def refresh_after_backing_finalize(self) -> None:
+        self.narrow_to_backed()
+
+    @contextmanager
+    def backed_prefix_view(self, num_tokens: int):
+        """Expose only the backed prefix of this view to whole-buffer reads."""
+        if not self.post_capture_active:
+            yield
+            return
+        band = self._arena.band(self._sub_pool_name)
+        units = max(1, (int(num_tokens) + band.unit_entries - 1) // band.unit_entries)
+        self._arena.ensure_prefix_bytes(
+            min(self._arena.total_bytes, units * band.unit_bytes)
+        )
+        prev = self._backed_view_rows
+        self._backed_view_rows = self._backed_row_count()
+        try:
+            yield
+        finally:
+            self._backed_view_rows = prev
+
     def get_key_buffer(self, layer_id: int) -> torch.Tensor:
         if self.layer_transfer_counter is not None:
             self.layer_transfer_counter.wait_until(layer_id)
-        return self._typed(self.kv_buffer[layer_id])
+        buf = self.kv_buffer[layer_id]
+        if self._backed_view_rows is not None:
+            buf = buf[: self._backed_view_rows]
+        return self._typed(buf)
 
     def get_value_buffer(self, layer_id: int) -> torch.Tensor:
         if self.layer_transfer_counter is not None:
             self.layer_transfer_counter.wait_until(layer_id)
-        return self._typed(self.kv_buffer[layer_id][..., : self.kv_lora_rank])
+        buf = self.kv_buffer[layer_id]
+        if self._backed_view_rows is not None:
+            buf = buf[: self._backed_view_rows]
+        return self._typed(buf[..., : self.kv_lora_rank])
 
     def get_kv_buffer(self, layer_id: int) -> Tuple[torch.Tensor, torch.Tensor]:
         return self.get_key_buffer(layer_id), self.get_value_buffer(layer_id)
@@ -551,6 +606,7 @@ class LayerMajorMLAView(MLAView):
         self.storage_rank_replicated = True
         self._arena = arena
         self._sub_pool_name = spec.name
+        self._backed_view_rows: Optional[int] = None
         self.kv_buffer = spec.part_views(arena, KV_PART)
         self.num_pages = arena.extent_entries(spec.name) // page_size
         self.page_bytes = spec.page_bytes()
@@ -576,6 +632,9 @@ class LayerMajorMLAView(MLAView):
         self.dsa_kv_cache_store_fp8 = True
         self.kv_scale_ue8m0 = row_format.scale_ue8m0
         self.quant_block_size = 128
+
+    def _backed_row_count(self) -> int:
+        return self._arena.backed_entries(self._sub_pool_name) // self.page_size
 
     def get_value_buffer(self, layer_id: int) -> torch.Tensor:
         raise NotImplementedError(
@@ -663,6 +722,7 @@ class DraftMLAView(MLAView):
         self._has_draft_parts = True
         self._arena = arena
         self._sub_pool_name = host_spec.name
+        self._backed_view_rows: Optional[int] = None
         self.layer_lanes = dict(layer_lanes)
         self.kv_buffer = [views[lane] for lane in lanes]
         self.page_size = page_size

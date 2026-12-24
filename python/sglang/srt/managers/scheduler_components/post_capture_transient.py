@@ -17,6 +17,7 @@ from sglang.srt.mem_cache.allocation_sizing import (
     get_max_decode_ahead,
     get_spec_decode_headroom,
 )
+from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator
 from sglang.srt.model_executor.cuda_graph_config import cuda_graph_fully_disabled
 from sglang.srt.model_executor.model_runner import _all_ranks
 from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
@@ -69,6 +70,9 @@ def _back_used_slots(
     # hands out the lowest free pages, so back the most a request can hold past
     # its committed tokens, for every request, after the used slots.
     page_size = batch.token_to_kv_pool_allocator.page_size
+    if isinstance(batch.token_to_kv_pool_allocator, ChainAllocator):
+        # probe_capacity_ctx already backed [0, probe_bytes) for every band.
+        return page_size
     new_pages = 0
     if decode_step:
         ahead = get_max_decode_ahead(page_size) + get_spec_decode_headroom(page_size)
@@ -205,36 +209,51 @@ def _speculative_step(scheduler: Scheduler) -> int:
         device=model_runner.device,
     )
     worker = scheduler.draft_worker
-    try:
-        batch.prepare_for_extend()
-        model_runner.sampling_params_pool.write(reqs)
-        _prepare_launch(batch, model_runner)
-        if batch.input_ids is None and batch.prefill_input_ids_cpu is not None:
-            batch.input_ids = batch.prefill_input_ids_cpu.to(
-                batch.device, non_blocking=True
-            )
-            batch.prefill_input_ids_cpu = None
-        with _backed_slots_ctx(scheduler, batch):
-            result = worker.forward_batch_generation(batch)
-        # As the scheduler carries a round's result into the next decode round.
-        batch.spec_info = result.next_draft_input
-        if (
-            result.new_seq_lens is not None
-            and result.new_seq_lens is not batch.seq_lens
-        ):
-            batch.seq_lens = result.new_seq_lens
-            if batch.seq_lens_cpu is not None:
-                batch.seq_lens_cpu = result.new_seq_lens.to("cpu")
-                batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
-        batch.input_ids = None
-        batch.prepare_for_decode()
-        _prepare_launch(batch, model_runner)
-        with _backed_slots_ctx(scheduler, batch, decode_step=True):
-            return _peak_growth(lambda: worker.forward_batch_generation(batch))
-    finally:
-        model_runner.req_to_token_pool.clear()
-        model_runner.token_to_kv_pool_allocator.clear()
-        worker.clear_cache_pool()
+    allocator = model_runner.token_to_kv_pool_allocator
+    if (
+        isinstance(allocator, ChainAllocator)
+        and model_runner.token_to_kv_pool.post_capture_active
+    ):
+        ahead = get_max_decode_ahead(page_size) + get_spec_decode_headroom(page_size)
+        probe_bytes = allocator.probe_bytes_for(
+            num_reqs=decode_runner.max_bs,
+            prompt_len=prompt_len,
+            decode_ahead_tokens=ahead,
+        )
+        probe_ctx = allocator.probe_capacity_ctx(probe_bytes)
+    else:
+        probe_ctx = nullcontext()
+    with probe_ctx:
+        try:
+            batch.prepare_for_extend()
+            model_runner.sampling_params_pool.write(reqs)
+            _prepare_launch(batch, model_runner)
+            if batch.input_ids is None and batch.prefill_input_ids_cpu is not None:
+                batch.input_ids = batch.prefill_input_ids_cpu.to(
+                    batch.device, non_blocking=True
+                )
+                batch.prefill_input_ids_cpu = None
+            with _backed_slots_ctx(scheduler, batch):
+                result = worker.forward_batch_generation(batch)
+            # As the scheduler carries a round's result into the next decode round.
+            batch.spec_info = result.next_draft_input
+            if (
+                result.new_seq_lens is not None
+                and result.new_seq_lens is not batch.seq_lens
+            ):
+                batch.seq_lens = result.new_seq_lens
+                if batch.seq_lens_cpu is not None:
+                    batch.seq_lens_cpu = result.new_seq_lens.to("cpu")
+                    batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
+            batch.input_ids = None
+            batch.prepare_for_decode()
+            _prepare_launch(batch, model_runner)
+            with _backed_slots_ctx(scheduler, batch, decode_step=True):
+                return _peak_growth(lambda: worker.forward_batch_generation(batch))
+        finally:
+            model_runner.req_to_token_pool.clear()
+            model_runner.token_to_kv_pool_allocator.clear()
+            worker.clear_cache_pool()
 
 
 @torch.no_grad()
