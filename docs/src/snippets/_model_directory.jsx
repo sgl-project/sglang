@@ -1,18 +1,22 @@
 // Shared by the cookbook browse pages and section overviews.
 // Mintlify isolates exports at hydration, so helpers live here and the
-// generated cookbookModelIndex arrives via the `index` prop.
+// generated cookbookModelIndex arrives via the `index` prop. Section overviews also
+// pass `marks` (/src/snippets/cookbook/provider-marks.jsx) to show the provider shelf.
 
-export const ModelDirectory = ({ index, mode = "modalities", section }) => {
+export const ModelDirectory = ({ index, mode = "modalities", section, marks }) => {
   const allModels = index?.models || [];
   const models = section ? allModels.filter((m) => m.section === section) : allModels;
   const vocab = (index && index.vocabulary) || {};
   const modLabels = vocab.modalities || {};
   const useCaseLabels = vocab.use_cases || {};
   const isUseCases = mode === "use-cases";
-  const tagPage = section ? "" : "/cookbook/browse/by-modality";
 
   const hasOwn = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
   const textPreviewLimit = 24;
+  const phoneProviderLimit = 12; // Matches :nth-child(n + 13) in custom.css.
+  // A short section, such as Omni, reads as a plain list: nothing to filter or browse.
+  const isShort = Boolean(section) && models.length < 8;
+  const tagPage = section && !isShort ? "" : "/cookbook/browse/by-modality";
   const modOrderBase = ["text", "image", "video", "action", "audio", "3d"];
   const modKeys = [
     ...modOrderBase.filter((k) => hasOwn(modLabels, k)),
@@ -23,6 +27,8 @@ export const ModelDirectory = ({ index, mode = "modalities", section }) => {
   const [hash, setHash] = useState("");
   const [query, setQuery] = useState("");
   const [filters, setFilters] = useState([]);
+  const [provider, setProvider] = useState(null);
+  const [showAllProviders, setShowAllProviders] = useState(false);
   const [suggestOpen, setSuggestOpen] = useState(false);
   const [cursor, setCursor] = useState(0);
   const [showAllText, setShowAllText] = useState(false);
@@ -71,6 +77,7 @@ export const ModelDirectory = ({ index, mode = "modalities", section }) => {
   const popoverStateRef = useRef(popoverState);
   popoverStateRef.current = popoverState;
   const lastPointerRef = useRef({ x: null, y: null });
+  const lastProviderRef = useRef(null);
 
   useEffect(() => {
     if (!mobileSelectOpen) return;
@@ -89,6 +96,11 @@ export const ModelDirectory = ({ index, mode = "modalities", section }) => {
       }
     };
     const onResize = () => {
+      const trig = mobileSelectTriggerRef.current;
+      if (!trig || trig.offsetWidth === 0) {
+        setMobileSelectOpen(false);
+        return;
+      }
       const menu = document.getElementById("sgc-dir-mobile-menu");
       const count = menu ? menu.querySelectorAll("[role=\"option\"]").length : 8;
       syncMobileMenuLayout(count);
@@ -318,8 +330,8 @@ export const ModelDirectory = ({ index, mode = "modalities", section }) => {
   useEffect(() => {
     cancelPopoverClose();
     dispatchPopover({ type: "reset" });
-  }, [index, query, selected, roleModality, filterSignature, showAllText, mode, section]);
-  const hasFilters = Boolean(selected || roleModality || trimmedQuery || filters.length);
+  }, [index, query, selected, roleModality, provider, filterSignature, showAllText, mode, section]);
+  const hasFilters = Boolean(selected || roleModality || provider || trimmedQuery || filters.length);
   const capabilities = vocab.capabilities || {};
   const tags = [
     ...Object.entries(capabilities).map(([id, terms]) => ({
@@ -331,13 +343,25 @@ export const ModelDirectory = ({ index, mode = "modalities", section }) => {
       id, terms: [useCaseLabels[id], ...(id === "reranking" ? ["reranker"] : [])], field: "use_cases",
     })),
   ];
+  // Most recipes first, so the providers a reader most likely wants lead the shelf.
+  const providers = [];
+  if (marks && !isShort) {
+    for (const m of models) {
+      const entry = providers.find((p) => p.name === m.vendor);
+      if (entry) entry.count += 1;
+      else providers.push({ name: m.vendor, count: 1 });
+    }
+    providers.sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+  }
   // Keep the existing modality, use-case and robotics deep links. Repeated
   // tag parameters narrow the result set without taking over the fragment.
   useEffect(() => {
     const sync = () => {
       const url = new URL(window.location.href);
       const ids = new Set(url.searchParams.getAll("tag"));
+      const vendor = url.searchParams.get("provider");
       setHash(url.hash);
+      setProvider(providers.some((p) => p.name === vendor) ? vendor : null);
       setFilters([...ids].map((id) => tags.find((t) => t.id === id)).filter(Boolean));
     };
     sync();
@@ -349,14 +373,44 @@ export const ModelDirectory = ({ index, mode = "modalities", section }) => {
     };
   }, [isUseCases, index]);
 
-  const navigate = (nextHash, nextFilters) => {
+  const navigate = (nextHash, nextFilters, nextProvider = provider) => {
     const url = new URL(window.location.href);
     url.hash = nextHash;
     url.searchParams.delete("tag");
+    url.searchParams.delete("provider");
+    if (nextProvider) url.searchParams.set("provider", nextProvider);
     for (const tag of nextFilters) url.searchParams.append("tag", tag.id);
     if (url.href !== window.location.href) window.history.pushState(window.history.state, "", url);
     setHash(url.hash);
     setFilters(nextFilters);
+    setProvider(nextProvider);
+  };
+  // Leaving a provider by any route returns focus to the tile that opened it.
+  useEffect(() => {
+    if (provider) {
+      lastProviderRef.current = provider;
+      if (providers.findIndex((p) => p.name === provider) >= phoneProviderLimit) setShowAllProviders(true);
+      return;
+    }
+    const name = lastProviderRef.current;
+    lastProviderRef.current = null;
+    if (!name || !dirRef.current || document.activeElement !== document.body) return;
+    const tile = [...dirRef.current.querySelectorAll(".sgc-provider")]
+      .find((a) => a.getAttribute("href") === `?provider=${encodeURIComponent(name)}`);
+    if (tile) tile.focus();
+  }, [provider]);
+  // The shelf gives way to the provider's recipes in place, so bring them into view and
+  // move focus to their heading. Browser Back returns to the shelf.
+  const openProvider = (event, name) => {
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    navigate(hash, filters, name);
+    requestAnimationFrame(() => {
+      if (!dirRef.current) return;
+      dirRef.current.scrollIntoView({ block: "start" });
+      const heading = dirRef.current.querySelector(".sgc-provider-head h2");
+      if (heading) heading.focus({ preventScroll: true });
+    });
   };
   const toggleTag = (id) => navigate(selected === id && !roleModality ? "" : id, filters);
   const clearSearch = () => {
@@ -365,7 +419,7 @@ export const ModelDirectory = ({ index, mode = "modalities", section }) => {
     setCursor(0);
   };
   const resetAll = () => {
-    navigate("", []);
+    navigate("", [], null);
     clearSearch();
   };
   // Card tags link to all matches. A fragment-only or same-URL navigation
@@ -374,11 +428,11 @@ export const ModelDirectory = ({ index, mode = "modalities", section }) => {
     if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
     closePopoverNow();
     clearSearch();
-    if (section) {
+    if (!tagPage) {
       event.preventDefault();
       const { hash, searchParams } = new URL(event.currentTarget.href);
       const id = searchParams.get("tag");
-      navigate(hash, hash ? [] : tags.filter((tag) => tag.id === id));
+      navigate(hash, hash ? [] : tags.filter((tag) => tag.id === id), null);
     }
   };
 
@@ -408,7 +462,9 @@ export const ModelDirectory = ({ index, mode = "modalities", section }) => {
   const facetField = isUseCases ? "use_cases" : "modalities";
   const inPreset = (m) => (!selected || m[facetField].includes(selected))
     && (!roleModality || m.modalities.includes(roleModality));
-  const available = baseModels.filter((m) => filters.every((tag) => hasTag(m, tag)));
+  const available = baseModels.filter(
+    (m) => (!provider || m.vendor === provider) && filters.every((tag) => hasTag(m, tag)),
+  );
   const matches = available.filter(matchesQuery);
   for (const m of matches) for (const id of m[facetField]) counts[id] += 1;
   const filtered = matches.filter(inPreset);
@@ -484,7 +540,7 @@ export const ModelDirectory = ({ index, mode = "modalities", section }) => {
     if (tag === "audio") {
       return (
         <div className="sgc-dir-blurb">
-          Models that output audio alongside video (generated jointly or muxed from a driving soundtrack) or end-to-end speech (excludes standalone ASR and TTS pipelines).
+          Models that output audio alongside video (generated jointly or muxed from a driving soundtrack) or speech on its own, from end-to-end conversation to text-to-speech.
         </div>
       );
     }
@@ -620,7 +676,10 @@ export const ModelDirectory = ({ index, mode = "modalities", section }) => {
               <div className="sgc-model-card">
                 <a className="sgc-model-card-link" href={m.href}>
                   <span className="sgc-model-card-top">
-                    <span className="sgc-model-card-vendor">{m.vendor}</span>
+                    <span className="sgc-model-card-vendor">
+                      {renderMark(m.vendor)}
+                      {m.vendor}
+                    </span>
                     <svg
                       className="sgc-model-card-arrow"
                       width="14"
@@ -732,6 +791,66 @@ export const ModelDirectory = ({ index, mode = "modalities", section }) => {
     );
   };
 
+  // Providers that publish no brand mark get a neutral initial. Names sit beside every
+  // mark, so the artwork is decorative. Both variants load up front: a lazy image that the
+  // theme hides would leave a gap after a theme change.
+  const renderMark = (name) => {
+    if (!marks) return null;
+    const mark = hasOwn(marks, name) ? marks[name] : null;
+    if (!mark) return <span className="sgc-mark sgc-mark-initial" aria-hidden="true">{name.slice(0, 1)}</span>;
+    return (
+      <span className="sgc-mark" aria-hidden="true">
+        <img className={mark.dark ? "sgc-mark-light" : undefined} src={mark.light} alt="" style={{ aspectRatio: `auto ${mark.ratio}` }} />
+        {mark.dark ? <img className="sgc-mark-dark" src={mark.dark} alt="" style={{ aspectRatio: `auto ${mark.ratio}` }} /> : null}
+      </span>
+    );
+  };
+
+  const renderProviderShelf = () => {
+    if (!providers.length || hasFilters) return null;
+    return (
+      <section className="sgc-provider-shelf" aria-label="Providers" data-expanded={showAllProviders ? "true" : undefined}>
+        <div className="sgc-dir-head">
+          <h2 className="sgc-dir-title">Providers</h2>
+          <span className="sgc-dir-count">{providers.length}</span>
+        </div>
+        <ul className="sgc-provider-grid">
+          {providers.map((p) => (
+            <li key={p.name}>
+              <a className="sgc-provider" href={`?provider=${encodeURIComponent(p.name)}`} onClick={(e) => openProvider(e, p.name)}>
+                {renderMark(p.name)}
+                <span className="sgc-provider-name">{p.name}</span>
+                <span className="sgc-provider-count">{p.count === 1 ? "1 recipe" : `${p.count} recipes`}</span>
+              </a>
+            </li>
+          ))}
+        </ul>
+        {providers.length > phoneProviderLimit ? (
+          <button
+            type="button"
+            className="sgc-dir-btn sgc-provider-more"
+            aria-expanded={showAllProviders ? "true" : "false"}
+            onClick={(event) => {
+              const button = event.currentTarget;
+              const top = button.getBoundingClientRect().top;
+              setShowAllProviders(!showAllProviders);
+              // Collapsing removes rows above the button, so scroll with it to keep it in place.
+              if (showAllProviders) {
+                requestAnimationFrame(() => window.scrollBy({ top: button.getBoundingClientRect().top - top, behavior: "instant" }));
+              }
+            }}
+          >
+            <span>{showAllProviders ? "Show fewer providers" : `Show all ${providers.length} providers`}</span>
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"
+              style={{ display: "block", flexShrink: 0, transform: showAllProviders ? "rotate(180deg)" : "none" }}>
+              <path d="M4 6.25 8 10.25l4-4" />
+            </svg>
+          </button>
+        ) : null}
+      </section>
+    );
+  };
+
   const renderRoleBlurb = (isAction) =>
     isAction ? (
       <div className="sgc-dir-blurb">
@@ -768,7 +887,7 @@ export const ModelDirectory = ({ index, mode = "modalities", section }) => {
               <span className="sgc-dir-count">{audioOnlyList.length}</span>
             </div>
             <div className="sgc-dir-blurb">
-              End-to-end speech and voice generation models.
+              End-to-end speech, voice generation, and text-to-speech models.
             </div>
             {renderGrid(audioOnlyList, highlightTag, "audio-speech")}
           </section>
@@ -908,6 +1027,21 @@ export const ModelDirectory = ({ index, mode = "modalities", section }) => {
       );
     }
 
+    if (provider) {
+      return (
+        <section className="sgc-dir-section" aria-label={provider}>
+          <div className="sgc-dir-head sgc-provider-head">
+            {renderMark(provider)}
+            <h2 className="sgc-dir-title" tabIndex={-1}>{provider}</h2>
+            <span className="sgc-dir-count">{filtered.length}</span>
+          </div>
+          {renderGrid(filtered, null)}
+        </section>
+      );
+    }
+
+    if (isShort) return renderGrid(filtered, null);
+
     if (trimmedQuery || filters.length) {
       return renderGrid(filtered, isUseCases ? null : selected);
     }
@@ -1025,6 +1159,10 @@ export const ModelDirectory = ({ index, mode = "modalities", section }) => {
     : isUseCases && !hasFilters ? `${baseModels.length} models across featured use cases`
     : `Showing ${filtered.length} of ${baseModels.length} ${isUseCases ? "featured " : ""}models`;
 
+  if (isShort) {
+    return <div ref={dirRef} className="not-prose sgc-dir">{renderContent()}</div>;
+  }
+
   return (
     <div ref={dirRef} className="not-prose sgc-dir">
       <section className="sgc-dir-bar" aria-label={isUseCases ? "Filter models by use case" : "Filter models by modality"}>
@@ -1126,8 +1264,18 @@ export const ModelDirectory = ({ index, mode = "modalities", section }) => {
           ) : null}
         </div>
 
-        {filters.length > 0 && (
-          <div className="sgc-dir-pills" role="group" aria-label="Selected tags">
+        {(filters.length > 0 || provider) && (
+          <div className="sgc-dir-pills" role="group" aria-label={marks ? "Selected filters" : "Selected tags"}>
+            {provider ? (
+              <button type="button" className="sgc-pill" data-active="true" aria-label={`Remove ${provider} filter`}
+                onClick={() => navigate(hash, filters, null)}>
+                <span>{provider}</span>
+                <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M4.25 4.25 11.75 11.75" />
+                  <path d="M11.75 4.25 4.25 11.75" />
+                </svg>
+              </button>
+            ) : null}
             {filters.map((tag) => (
               <button key={tag.id} type="button" className="sgc-pill" data-active="true" aria-label={`Remove ${tag.terms[0]} filter`}
                 onClick={() => navigate(hash, filters.filter((f) => f.id !== tag.id))}>
@@ -1305,6 +1453,8 @@ export const ModelDirectory = ({ index, mode = "modalities", section }) => {
           </div>
         </div>
       </section>
+
+      {renderProviderShelf()}
 
       <div className="sgc-dir-status-bar">
         <div className="sgc-dir-status" aria-live="polite">
