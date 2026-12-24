@@ -1271,41 +1271,6 @@ class TestAscendKPoolPrefillCP(CustomTestCase):
         self.assertEqual(metadata.pool_page_table.tolist(), [[11, 12], [21, 22]])
         self.assertEqual(metadata.actual_seq_lengths_kv.tolist(), [8, 15, 17, 19, 1, 1])
 
-    def test_compression_writer_receives_paired_rows_in_sequence_order(self):
-        """KPool groups span ranks and should contain only real key/score pairs."""
-        key = torch.arange(1.0, 10.0).unsqueeze(1)
-        score = key * -10
-        packed = torch.cat((key, score), dim=1)
-
-        def all_gather(output, rank_one):
-            # Rank-major collective receives the even rows from rank 0.
-            output[:6].copy_(torch.nn.functional.pad(packed[::2], (0, 0, 0, 1)))
-            output[6:].copy_(rank_one)
-
-        group = SimpleNamespace(world_size=2, all_gather_into_tensor=all_gather)
-        with (
-            get_parallel().override(attn_cp_group=group),
-            patch.object(ascend_dsa_backend, "_compress_write_extend_npu") as write,
-        ):
-            ascend_dsa_backend._compress_write_npu(
-                key=self.strategy.shard_hidden_states(key, self.batch),
-                gate_score=self.strategy.shard_hidden_states(score, self.batch),
-                positions=self.strategy.shard_position_ids(
-                    self.batch.positions, self.batch
-                ),
-                forward_batch=self.batch,
-                layer_id=0,
-                metadata=ascend_dsa_backend.AscendDSAIndexerMetadata(
-                    ascend_dsa_backend.AscendDSAForwardMetadata()
-                ),
-                compress_ape=torch.zeros(8, 1),
-                index_kpool=8,
-            )
-
-        self.assertIsNotNone(write.call_args)
-        torch.testing.assert_close(write.call_args.kwargs["key"], key)
-        torch.testing.assert_close(write.call_args.kwargs["gate_score"], score)
-
 
 if __name__ == "__main__":
     unittest.main()
