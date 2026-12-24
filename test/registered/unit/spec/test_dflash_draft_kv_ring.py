@@ -246,8 +246,33 @@ def _ml4_config() -> PretrainedConfig:
     )
 
 
+def _m31_quark_config() -> PretrainedConfig:
+    """MiniMax M3.1's Quark export, as far as the target and its draft are read."""
+    weight = {"dtype": "fp8_e4m3", "block_size": [1, 32], "scale_type": "e8m0"}
+    return PretrainedConfig(
+        architectures=["DSparkMiniMaxDraftModel"],
+        quantization_config={
+            "quant_method": "quark",
+            "layer_quant_config": {"*self_attn*": {"weight": weight}},
+        },
+        sliding_window=4096,
+        dspark_config={"use_dense_ffn": True, "ffn_hidden_size": 128},
+        dspark_block_size=7,
+        dspark_markov_rank=8,
+        dspark_noise_token_id=1,
+        dflash_config={
+            "num_hidden_layers": 5,
+            "num_target_layers": 60,
+            "target_layer_ids": [1, 30, 59],
+            "layer_types": ["sliding_attention"] * 5,
+        },
+    )
+
+
 class TestResolveDSparkDraftKVRing(CustomTestCase):
-    def _resolve(self, target, *, sm100=True, load_draft=False, **overrides):
+    def _resolve(
+        self, target, *, sm100=True, gfx950=False, load_draft=False, **overrides
+    ):
         args = ServerArgs(
             model_path="dummy",
             speculative_algorithm="DSPARK",
@@ -264,8 +289,8 @@ class TestResolveDSparkDraftKVRing(CustomTestCase):
                 if load_draft
                 else AssertionError("draft config loaded"),
             ),
-            override_platform(is_sm100=sm100),
-            patch.object(current_platform, "is_cuda", return_value=True),
+            override_platform(is_sm100=sm100, is_gfx95=gfx950, is_hip=gfx950),
+            patch.object(current_platform, "is_cuda", return_value=not gfx950),
         ):
             _resolve_dspark_draft_kv_ring(args)
         return (
@@ -303,6 +328,27 @@ class TestResolveDSparkDraftKVRing(CustomTestCase):
                 if error:
                     with _switch(True), self.assertRaisesRegex(ValueError, error):
                         self._resolve(ml4, **overrides)
+
+    def test_minimax_m31_on_gfx950_runs_it_on_request(self):
+        m31 = _m31_quark_config()
+        gfx950 = dict(sm100=False, gfx950=True, page_size=128, load_draft=True)
+        for switch, on in ((None, False), (False, False), (True, True)):
+            for mode in ("null", "prefill", "decode"):
+                with self.subTest(switch=switch, mode=mode), _switch(switch):
+                    self.assertEqual(
+                        self._resolve(m31, disaggregation_mode=mode, **gfx950),
+                        (on, "triton" if on else None),
+                    )
+        for overrides, error in (
+            ({"speculative_draft_attention_backend": "flashinfer"}, "a triton draft"),
+            ({"attn_dp_size": 2}, "DP attention"),
+        ):
+            with (
+                self.subTest(**overrides),
+                _switch(True),
+                self.assertRaisesRegex(ValueError, error),
+            ):
+                self._resolve(m31, **gfx950, **overrides)
 
     def test_other_dspark_drafts_keep_a_full_pool(self):
         other = PretrainedConfig(architectures=["Qwen3ForCausalLM"])
@@ -475,6 +521,25 @@ class TestPagedDraftKVRing(CustomTestCase):
         rel = ring.relative_seq_lens(torch.tensor([1, 2, 0]), seq_lens)
         self.assertEqual(rel.tolist(), [50, 0, 40])
         self.assertEqual(rel.dtype, torch.int64)
+
+    def test_window_indices_are_the_rows_locs_write(self):
+        ring = _paged_ring()
+        reqs = torch.tensor([3, 0, 2, 1])
+        floors = [0, 777, 5000, 40]
+        ring.min_pos[reqs] = torch.tensor(floors, dtype=torch.int32)
+        for window in (1, MHA_WINDOW_LEFT):
+            for past in (1, 2047, 2048, 9001):
+                # The last request's slot still carries another one's floor.
+                ends = torch.tensor([floors[0] + past, 777, 5000 + past, 7])
+                indptr, rows, first = ring.window_indices(reqs, ends, window)
+                expected, lens = [], []
+                for req, floor, end in zip(reqs.tolist(), floors, ends.tolist()):
+                    keys = torch.tensor(range(max(floor, end - window), end)).long()
+                    expected.append(ring.locs(torch.full_like(keys, req), keys))
+                    lens.append(keys.numel())
+                self.assertEqual(indptr.diff().tolist(), lens)
+                self.assertEqual(first.tolist(), (ends - torch.tensor(lens)).tolist())
+                self.assertTrue(torch.equal(rows, torch.cat(expected)))
 
     def test_extend_starts_at_the_floor(self):
         ring = _paged_ring()

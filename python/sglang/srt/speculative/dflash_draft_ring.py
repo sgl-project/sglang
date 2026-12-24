@@ -80,9 +80,11 @@ def draft_kv_ring_unsupported_reason(
     enable_dp_attention: bool = False,
     draft_window_size: Optional[int] = None,
     is_cuda: bool = True,
+    triton_reads_paged_ring: bool = False,
 ) -> Optional[str]:
     """Why a ring cannot serve this draft, or None. Loads the draft config only
-    once the launch flags allow a ring."""
+    once the launch flags allow a ring. ``triton_reads_paged_ring`` admits an MHA
+    draft on ROCm's triton backend."""
     if disaggregation_mode != "null" and disaggregation_transfer_backend not in (
         "mooncake",
         "nixl",
@@ -95,7 +97,8 @@ def draft_kv_ring_unsupported_reason(
         return "decode host KV buffering receives only SWA state"
     if enable_unified_memory:
         return "--enable-unified-memory places the draft KV in the target's pool"
-    if draft_backend in DFLASH_MHA_RING_DRAFT_BACKENDS:
+    paged_on_triton = triton_reads_paged_ring and draft_backend == "triton"
+    if paged_on_triton or draft_backend in DFLASH_MHA_RING_DRAFT_BACKENDS:
         return _mha_ring_unsupported_reason(
             load_draft_hf_config,
             draft_backend=draft_backend,
@@ -106,7 +109,7 @@ def draft_kv_ring_unsupported_reason(
             enable_cp_tp_group_sharing=enable_cp_tp_group_sharing,
             enable_dp_attention=enable_dp_attention,
             draft_window_size=draft_window_size,
-            is_cuda=is_cuda,
+            platform_reads_ring=is_cuda or paged_on_triton,
         )
     if not dflash_draft_reads_rows_by_position(draft_backend, dcp_size):
         return f"draft backend {draft_backend!r} has no window index path"
@@ -144,9 +147,9 @@ def _mha_ring_unsupported_reason(
     enable_cp_tp_group_sharing: bool,
     enable_dp_attention: bool,
     draft_window_size: Optional[int],
-    is_cuda: bool,
+    platform_reads_ring: bool,
 ) -> Optional[str]:
-    if not is_cuda:
+    if not platform_reads_ring:
         return f"draft backend {draft_backend!r} reads a paged ring only on CUDA"
     if draft_backend == "trtllm_mha" and page_size is not None and page_size > 128:
         return f"trtllm_mha splits {page_size}-token pages into 64-token kernel pages"
@@ -221,8 +224,8 @@ def draft_kv_ring_rows_per_req_from_config(draft_hf_config) -> int:
         get_dflash_attention_sliding_window_size,
     )
 
-    window_left = get_dflash_attention_sliding_window_size(draft_hf_config)
     block_size = int(get_spec().speculative_num_draft_tokens)
+    window_left = get_dflash_attention_sliding_window_size(draft_hf_config)
     if draft_kv_ring_is_paged(draft_hf_config):
         return draft_kv_ring_paged_rows_per_req(
             window_left=window_left,
@@ -352,6 +355,24 @@ class DFlashDraftKVRing:
         rel = seq_lens - self.min_pos[req_pool_indices].to(seq_lens.dtype)
         # A padded row's slot may carry another request's floor.
         return torch.clamp_min(rel, 0)
+
+    def window_indices(
+        self, req_pool_indices: torch.Tensor, seq_lens: torch.Tensor, window: int
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """``(indptr, ring rows, first position)`` of each request's last ``window``
+        keys past its floor, for a backend that reads a packed index stream."""
+        rel_lens = self.relative_seq_lens(req_pool_indices, seq_lens).to(torch.int64)
+        lens = rel_lens.clamp_max(window)
+        indptr = torch.nn.functional.pad(lens.cumsum(0), (1, 0))
+        rows = torch.repeat_interleave(lens)
+        rel = torch.arange(rows.numel(), device=rows.device) - indptr[rows]
+        rel = rel + (rel_lens - lens)[rows]
+        base = self.sink_rows + req_pool_indices.to(torch.int64) * self.rows_per_req
+        return (
+            indptr.to(torch.int32),
+            base[rows] + rel % self.rows_per_req,
+            (seq_lens - lens).to(torch.int32),
+        )
 
     def fill_page_table(
         self,

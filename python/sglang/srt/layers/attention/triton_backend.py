@@ -211,6 +211,8 @@ class TritonAttnBackend(AttentionBackend):
     verify_mla_draft_fwd: Optional[Callable[..., bool]] = None
     runs_decode: bool = True
     mla_dcp_window_verify: Optional[MlaDcpWindowVerify] = None
+    # The paged ring a DSpark MHA draft keeps its window KV in.
+    draft_kv_ring: Optional[DFlashDraftKVRing] = None
     # Every window rail this backend builds: the sub-pool the window layers
     # read, with the window they attend over; set per instance in __init__.
     window_lengths: Mapping[str, int] = MappingProxyType({})
@@ -726,6 +728,18 @@ class TritonAttnBackend(AttentionBackend):
         CUDA-graph buffers when ``graph``; ``aligned`` adds the tile-aligned rail."""
         rails = {}
         for name, window in self.window_lengths.items():
+            if self.draft_kv_ring is not None:
+                # The captured verify step fills its buffers in one launch instead.
+                assert not (graph or aligned), "the draft KV ring has no such rail"
+                kv_indptr, kv_indices, kv_offsets = self.draft_kv_ring.window_indices(
+                    req_pool_indices[:bs], lens[:bs], window
+                )
+                rails[name] = WindowRail(
+                    kv_indptr=kv_indptr,
+                    kv_indices=kv_indices,
+                    kv_offsets=kv_offsets if with_offsets else None,
+                )
+                continue
             kv_indptr, kv_indices, kv_lens, kv_offsets = update_sliding_window_buffer(
                 self.window_kv_indptr[name],
                 self.runner_ids,
@@ -876,6 +890,7 @@ class TritonAttnBackend(AttentionBackend):
             and bs <= 1024
             and (
                 not self.verify_reads_window_kv_only
+                or self.draft_kv_ring is not None
                 or (
                     self._tp4_fp8_draft
                     and _hip.can_fill_tp4_window(
@@ -910,6 +925,7 @@ class TritonAttnBackend(AttentionBackend):
                 window_kv_offsets=(
                     self.cuda_graph_window_kv_offsets[name] if swa else None
                 ),
+                ring=self.draft_kv_ring,
             )
             return (
                 self.qo_indptr[: bs + 1],
@@ -1155,10 +1171,16 @@ class TritonAttnBackend(AttentionBackend):
         return rails
 
     def set_draft_kv_ring(self, ring: DFlashDraftKVRing) -> None:
-        """Read a DFLASH MLA draft's window keys from its per-request KV ring; only
-        ROCm's DCP window verify admits the ring on this backend."""
-        assert self.mla_dcp_window_verify is not None, "no reader for the draft KV ring"
-        self.mla_dcp_window_verify.draft_kv_ring = ring
+        """Read the draft's window keys from its per-request KV ring: a DFLASH MLA
+        draft's under ROCm's DCP window verify, a DSpark MHA draft's from a paged
+        ring through the window indices."""
+        if self.mla_dcp_window_verify is not None:
+            self.mla_dcp_window_verify.draft_kv_ring = ring
+            return
+        assert ring.paged and self._use_dflash_draft_verify, (
+            "no reader for the draft KV ring"
+        )
+        self.draft_kv_ring = ring
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Init auxiliary variables for triton attention backend."""

@@ -1420,37 +1420,46 @@ def _resolve_dflash_draft_kv_ring(server_args: ServerArgs) -> None:
 
 
 def _resolve_dspark_draft_kv_ring(server_args: ServerArgs) -> None:
-    """Mistral Large 4's all-sliding-window DSpark draft keeps its KV in the DFLASH
-    ring on SM100 with a trtllm_mha draft; other DSpark drafts never do."""
+    """All-sliding-window DSpark drafts that keep their KV in the DFLASH ring:
+    Mistral Large 4's on SM100 with a trtllm_mha draft, and MiniMax M3.1 Quark's on
+    gfx950 with a triton draft, there only when asked for. Others never do."""
+    from sglang.srt.arg_groups.model_overrides.minimax_m3_hip import (
+        is_m31_quark_export,
+    )
     from sglang.srt.configs.model_config import is_mistral_large_4
     from sglang.srt.speculative.dspark_components.dspark_config import (
         normalize_dspark_draft_hf_config,
     )
 
     switch = envs.SGLANG_ENABLE_DFLASH_DRAFT_KV_RING
-    if not switch.get() or not is_mistral_large_4(
-        model_config_of(server_args).hf_config
-    ):
+    if not switch.get():
+        return
+    hf_config = model_config_of(server_args).hf_config
+    on_gfx95 = get_platform().is_gfx95 and is_m31_quark_export(hf_config)
+    if not on_gfx95 and not is_mistral_large_4(hf_config):
         return
     cfg = resolving_view(server_args)
     # PD peers resolve the ring on their own flags, so a pair must ask for it on both.
-    if not switch.is_set() and cfg.disaggregation_mode != "null":
+    if not switch.is_set() and (on_gfx95 or cfg.disaggregation_mode != "null"):
         logger.info(
             "DSpark draft KV ring: off; SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=1 asks "
             "for it under disaggregation mode %s.",
             cfg.disaggregation_mode,
         )
         return
-    draft_backend = cfg.speculative_draft_attention_backend or "trtllm_mha"
+    reader = "triton" if on_gfx95 else "trtllm_mha"
+    draft_backend = cfg.speculative_draft_attention_backend or reader
     reason = (
-        "the DSpark draft KV ring runs only on SM100 with a trtllm_mha draft"
-        if not get_platform().is_sm100 or draft_backend != "trtllm_mha"
+        f"the DSpark draft KV ring runs only on SM100 or gfx950, here with a {reader} "
+        "draft"
+        if not (on_gfx95 or get_platform().is_sm100) or draft_backend != reader
         else _draft_kv_ring_unsupported_reason(
             cfg,
             draft_backend=draft_backend,
             load_draft_hf_config=lambda: normalize_dspark_draft_hf_config(
                 _load_draft_hf_config(cfg)
             ),
+            triton_reads_paged_ring=on_gfx95,
         )
     )
     if reason is not None:
@@ -1477,6 +1486,7 @@ def _draft_kv_ring_unsupported_reason(
     *,
     draft_backend: Optional[str],
     load_draft_hf_config: Callable[[], Any],
+    triton_reads_paged_ring: bool = False,
 ) -> Optional[str]:
     from sglang.srt.speculative.dflash_draft_ring import (
         draft_kv_ring_unsupported_reason,
@@ -1498,6 +1508,7 @@ def _draft_kv_ring_unsupported_reason(
         enable_dp_attention=attn_dp_enabled_of(cfg),
         draft_window_size=cfg.speculative_draft_window_size,
         is_cuda=current_platform.is_cuda(),
+        triton_reads_paged_ring=triton_reads_paged_ring,
     )
 
 

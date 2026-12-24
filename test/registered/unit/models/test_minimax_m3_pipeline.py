@@ -53,6 +53,11 @@ class TestMiniMaxM3DSparkPipeline(CustomTestCase):
         with "DSpark target hidden features do not match checkpoint projection".
         Every stage now captures its share and relays it downstream, and the PP
         proxy buffers are sized for what a stage receives."""
+        for boundaries in ((0, 15, 30, 45, 60), (0, 16, 32, 48, 60)):
+            with self.subTest(boundaries=boundaries):
+                self._check_relay(boundaries)
+
+    def _check_relay(self, boundaries):
         hidden = 2
         residual = SimpleNamespace(
             start=lambda forward_batch: None,
@@ -67,7 +72,7 @@ class TestMiniMaxM3DSparkPipeline(CustomTestCase):
             patch.object(minimax_m3, "residual_batch", residual),
             patch.object(minimax_m3, "check_cuda_graph_backend", return_value=True),
         ):
-            for pp_rank, start in enumerate(range(0, NUM_LAYERS, 15)):
+            for pp_rank, start in enumerate(boundaries[:-1]):
                 pp_group = SimpleNamespace(
                     is_first_rank=pp_rank == 0, is_last_rank=pp_rank == 3
                 )
@@ -79,7 +84,7 @@ class TestMiniMaxM3DSparkPipeline(CustomTestCase):
                     model=SimpleNamespace(
                         layers=[_Layer() for _ in range(NUM_LAYERS)],
                         start_layer=start,
-                        end_layer=start + 15,
+                        end_layer=boundaries[pp_rank + 1],
                         layers_to_capture=[],
                         pp_group=pp_group,
                         norm=None,
@@ -111,6 +116,7 @@ class TestMiniMaxM3DSparkPipeline(CustomTestCase):
                     pp_proxy_tensors=proxy,
                 )
         _, aux_hidden_states = proxy
+        self.assertEqual(len(aux_hidden_states), len(DSPARK_TARGET_LAYERS))
         self.assertEqual(
             torch.cat(aux_hidden_states, dim=-1)[0].tolist(),
             [layer + 1.0 for layer in DSPARK_TARGET_LAYERS for _ in range(hidden)],

@@ -2481,12 +2481,18 @@ class MiniMaxM3Model(nn.Module):
             )
 
         aux_hidden_states = AuxHiddenStateList()
-        # Earlier PP stages' DSpark captures, concatenated in layer order.
+        # Earlier PP stages' DSpark captures, concatenated in layer order. The last
+        # stage's consumers count one entry per capture.
         if (
             not self.pp_group.is_first_rank
             and "dspark_hidden_states" in pp_proxy_tensors.tensors
         ):
-            aux_hidden_states.capture(pp_proxy_tensors["dspark_hidden_states"])
+            prior = pp_proxy_tensors["dspark_hidden_states"]
+            if self.pp_group.is_last_rank:
+                for feature in prior.split(hidden_states.shape[-1], dim=-1):
+                    aux_hidden_states.capture(feature)
+            else:
+                aux_hidden_states.capture(prior)
         if forward_batch.can_run_tbo:
             hidden_states = model_forward_stages(
                 layers=self.layers,

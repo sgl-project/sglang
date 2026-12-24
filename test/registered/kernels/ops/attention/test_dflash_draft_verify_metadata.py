@@ -2,12 +2,14 @@
 metadata against the per-request reference."""
 
 import unittest
+from types import SimpleNamespace
 
 import torch
 
 from sglang.kernels.ops.attention.dflash_draft_verify_metadata import (
     fill_draft_verify_metadata,
 )
+from sglang.srt.speculative.dflash_draft_ring import DFlashDraftKVRing
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -64,6 +66,56 @@ class TestDFlashDraftVerifyMetadata(CustomTestCase):
             torch.testing.assert_close(offsets, seq - lens)
             torch.testing.assert_close(indices[: expected.numel()], expected.long())
             self.assertEqual(indices[expected.numel()].item(), -1)
+
+    def test_paged_ring_window(self):
+        # The kernel and the ring's own window indices name the same rows.
+        window = 4095
+        ring = DFlashDraftKVRing(
+            rows_per_req=34 * 128,
+            dcp_size=1,
+            req_to_token_rows=258,
+            device=DEV,
+            window_left=window,
+            dcp_rank=0,
+            pool=SimpleNamespace(maybe_get_custom_mem_pool=lambda: None),
+            page_size=128,
+        )
+        for bs in (1, 3, 8, 65, 128):
+            slots = torch.arange(bs, 0, -1, device=DEV)
+            seq = torch.tensor(
+                [1048573, 0, 3, 4095, 4096, 4352, 4353, 8828, 69217],
+                device=DEV,
+                dtype=torch.int32,
+            ).repeat(15)[:bs]
+            # From position 0, just behind the end, and another request's floor.
+            floors = torch.stack([seq * 0, (seq - 121).clamp_min(0), seq + 5])
+            ring.min_pos[slots] = floors.gather(0, (slots % 3)[None])[0]
+            qo = torch.empty(bs + 1, dtype=torch.int64, device=DEV)
+            full = torch.empty(bs + 1, dtype=torch.int32, device=DEV)
+            indptr, offsets = torch.empty_like(full), torch.empty_like(seq)
+            indices = torch.full((bs * window + 1,), -1, device=DEV)
+            fill_draft_verify_metadata(
+                bs=bs,
+                seq_lens=seq,
+                req_pool_indices=slots,
+                # Too small to read: ring rows come from the slot alone.
+                req_to_token=torch.zeros((1, 1), device=DEV, dtype=torch.int32),
+                num_tokens_per_req=7,
+                qo_indptr=qo,
+                kv_indptr=full,
+                kv_indices=None,
+                mask_indptr=torch.empty_like(qo),
+                window_size=window,
+                window_kv_indptr=indptr,
+                window_kv_indices=indices,
+                window_kv_offsets=offsets,
+                ring=ring,
+            )
+            want_ptr, want, first = ring.window_indices(slots, seq, window)
+            torch.testing.assert_close(indptr, want_ptr)
+            torch.testing.assert_close(offsets, first)
+            torch.testing.assert_close(indices[: want.numel()], want)
+            self.assertEqual(indices[want.numel()].item(), -1)
 
     def test_matches_reference(self):
         torch.manual_seed(0)
