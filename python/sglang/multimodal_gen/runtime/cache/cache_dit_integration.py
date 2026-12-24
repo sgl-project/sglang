@@ -12,7 +12,6 @@ from typing import List, Optional
 import torch
 import torch.distributed as dist
 
-from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_classifier_free_guidance_world_size,
     get_ring_parallel_world_size,
@@ -20,6 +19,7 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_ulysses_parallel_world_size,
 )
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.srt.environ import envs
 
 logger = init_logger(__name__)
 
@@ -55,6 +55,7 @@ except ImportError:
     # DMD calibrator requires cache-dit >= 1.5.0; guarded at enable time
     DMDCalibratorConfig = None
 
+from sglang.multimodal_gen.runtime.cache.adaptive_rdt import AdaptiveRDT
 from sglang.multimodal_gen.runtime.distributed.parallel_state import get_dit_group
 
 _original_similarity = None
@@ -655,7 +656,7 @@ def enable_cache_on_transformer(
         transformer, has_separate_cfg=has_separate_cfg
     )
     # TODO: Remove the temporary Adaptive RDT flag once threshold tuning is stable.
-    adaptive_rdt = config.enable_taylorseer and envs.SGLANG_CACHE_DIT_ADAPTIVE_RDT
+    adaptive_rdt = config.enable_taylorseer and envs.SGLANG_CACHE_DIT_ADAPTIVE_RDT.get()
     if adaptive_rdt:
         blocks = getattr(transformer, "blocks", None)
         if (
@@ -781,8 +782,6 @@ def enable_cache_on_transformer(
     )
 
     if adaptive_rdt:
-        from sglang.multimodal_gen.runtime.cache.adaptive_rdt import AdaptiveRDT
-
         blocks = transformer.blocks
         fn = config.Fn_compute_blocks
         bn = config.Bn_compute_blocks

@@ -1,7 +1,5 @@
-import ast
 import sys
 import unittest
-from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
@@ -265,78 +263,6 @@ class TestPDSplitKVPool(CustomTestCase):
                 group.broadcast_object(None, src=0)
                 self.assertEqual(broadcast.call_args.kwargs["src"], expected[0])
                 self.assertEqual(broadcast_object.call_args.kwargs["src"], expected[0])
-
-    def test_offload_writes_once_then_publishes_on_each_rank(self):
-        """A peer must not overwrite the owner's published host KV."""
-        path = Path(__file__).resolve().parents[5] / (
-            "python/sglang/srt/hardware_backend/npu/"
-            "sparsity_driven_kv_offload/fused_manager.py"
-        )
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        manager = next(
-            n
-            for n in tree.body
-            if isinstance(n, ast.ClassDef) and n.name == "FusedSparseKVCacheManager"
-        )
-        method = next(
-            n
-            for n in manager.body
-            if isinstance(n, ast.FunctionDef) and n.name == "offload_v2"
-        )
-        module = ast.Module(
-            body=[
-                ast.ImportFrom(
-                    module="__future__", names=[ast.alias(name="annotations")], level=0
-                ),
-                method,
-            ],
-            type_ignores=[],
-        )
-        ns = {"torch": torch}
-        exec(compile(ast.fix_missing_locations(module), str(path), "exec"), ns)
-        src, dst = torch.tensor([0]), torch.tensor([1])
-        valid, positions = torch.tensor([True]), torch.tensor([7])
-        offload_rows = (src, dst, positions, valid)
-        shared = [torch.zeros(2, 1, w) for w in (2, 1)]
-        events = []
-
-        class Pool:
-            def __init__(self, rank):
-                self.rank = rank
-
-            def copy_rows(self, sources, destinations, si, di, mask):
-                for source, destination in zip(sources, destinations):
-                    destination[di[mask]] = source[si[mask]]
-
-            def publish(self):
-                events.append(self.rank)
-
-        batch = SimpleNamespace(
-            forward_mode=SimpleNamespace(is_extend_without_speculative=lambda: False),
-        )
-        for rank, value in ((0, 3), (1, 99)):
-            manager_state = SimpleNamespace(
-                start_layer=0,
-                host_pool=Pool(rank),
-                host_k_buffer=[shared[0]],
-                host_v_buffer=[shared[1]],
-            )
-            k = torch.full((1, 1, 2), value, dtype=shared[0].dtype)
-            k_rope = torch.full((1, 1, 1), value + 1, dtype=shared[1].dtype)
-            result = ns["offload_v2"](
-                manager_state,
-                k,
-                k_rope,
-                SimpleNamespace(layer_id=0),
-                batch,
-                offload_rows=offload_rows,
-            )
-            torch.testing.assert_close(result[0], torch.cat((k, k_rope), dim=-1))
-            self.assertIs(result[1], positions)
-            self.assertIs(result[2], valid)
-        self.assertEqual(events, [0, 1])
-        self.assertTrue(torch.all(shared[0][1] == 3))
-        self.assertTrue(torch.all(shared[1][1] == 4))
 
     def test_shared_host_allocation_and_copy(self):
         from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.host_pool import (

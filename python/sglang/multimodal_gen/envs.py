@@ -130,7 +130,6 @@ if TYPE_CHECKING:
     SGLANG_CACHE_DIT_RDT: float
     SGLANG_CACHE_DIT_MC: int
     SGLANG_CACHE_DIT_TAYLORSEER: bool
-    SGLANG_CACHE_DIT_ADAPTIVE_RDT: bool
     SGLANG_CACHE_DIT_TS_ORDER: int
     SGLANG_CACHE_DIT_DMD: bool
     SGLANG_CACHE_DIT_DMD_HISTORY: int
@@ -436,7 +435,6 @@ _register_number("SGLANG_CACHE_DIT_RDT", float, 0.24)
 _register_number("SGLANG_CACHE_DIT_MC", int, 3)
 # Enable TaylorSeer calibrator
 _register_bool("SGLANG_CACHE_DIT_TAYLORSEER")
-_register_bool("SGLANG_CACHE_DIT_ADAPTIVE_RDT")
 # TaylorSeer order (1 or 2)
 _register_number("SGLANG_CACHE_DIT_TS_ORDER", int, 1)
 # Enable DMD (Dynamic Mode Decomposition) calibrator (mutually exclusive
