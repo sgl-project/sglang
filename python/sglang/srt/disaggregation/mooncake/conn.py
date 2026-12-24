@@ -1526,25 +1526,22 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             ]
             return self._await_transfer_futures(futures)
         else:
-            # Combining all layers' params in one batch transfer is more efficient
-            # compared to using multiple threads. Preserve this legacy path unless
-            # users explicitly opt in to bounded index batches.
-            max_batch_indices = self.max_transfer_batch_indices
-            if max_batch_indices <= 0 or prefill_data_indices.size <= max_batch_indices:
+            # One call covers all layers. By default it also covers all pages;
+            # users can opt in to bounded batches, which the queue's threads
+            # send side by side.
+            step = self.max_transfer_batch_indices
+            if step <= 0 or prefill_data_indices.size <= step:
                 return process_layers(layers_params, units)
-
-            for start in range(
-                0,
-                prefill_data_indices.size,
-                max_batch_indices,
-            ):
-                ret = process_layers(
-                    layers_params,
-                    units_for(slice(start, start + max_batch_indices)),
-                )
-                if ret != 0:
-                    return ret
-            return 0
+            return self._await_transfer_futures(
+                [
+                    executor.submit(
+                        process_layers,
+                        layers_params,
+                        units_for(slice(start, start + step)),
+                    )
+                    for start in range(0, prefill_data_indices.size, step)
+                ]
+            )
 
     def _generic_entry_pairs(
         self,

@@ -280,7 +280,7 @@ class TestMooncakeScatteredPages(unittest.TestCase):
             for device_dst in (False, True):
                 with self.subTest(max_batch=max_batch, device_dst=device_dst):
                     step = max_batch or self.SRC.size
-                    self.assertEqual(
+                    self.assertCountEqual(
                         self._sent(
                             custom_pool=False,
                             max_batch=max_batch,
