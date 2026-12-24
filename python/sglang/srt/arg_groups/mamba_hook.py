@@ -159,6 +159,17 @@ def validate_mamba_extra_buffer(view, hf_config: Any, *, mamba_cache_chunk_size_
 
 
 def validate_mamba_no_buffer(view, model_arch: str):
+    dcp_size = getattr(view, "dcp_size", 1) or 1
+    if dcp_size > 1:
+        effective_page_size = (view.page_size or 1) * dcp_size
+        raise ValueError(
+            f"mamba_radix_cache_strategy='no_buffer' requires an effective "
+            f"radix-cache page_size=1, but --dcp-size/--decode-context-parallel-size "
+            f"{dcp_size} widens the KV allocator page size to "
+            f"{effective_page_size} for {model_arch}. Use "
+            "--mamba-radix-cache-strategy extra_buffer (when supported), set "
+            "--dcp-size 1, or pass --disable-radix-cache."
+        )
     assert view.page_size in (1, None), "no_buffer only supports page_size=1."
     assert view.disable_overlap_schedule, (
         "no_buffer do not support overlap schedule. Try to set disable_overlap_schedule=True."
