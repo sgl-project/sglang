@@ -160,6 +160,38 @@ def cp_sequence_to_interleave_order(hidden_states, forward_batch, gathered_rows)
     )
 
 
+def cp_interleave_gather_heads(
+    core_attn_out: torch.Tensor, forward_batch, gathered_rows: int
+) -> torch.Tensor:
+    """Exchange head-sharded outputs into full-head local-token rows.
+
+    On an interleave CP extend, reorders sequence-order rows to rank-major
+    order and runs ``all_to_all_single`` over ``attn_cp_group``. On ordinary
+    (non-CP) batches, falls back to ``attn_cp_all_gather_into_tensor``.
+    """
+    parallel = get_parallel()
+    cp_size = parallel.attn_cp_size
+    local_proj = core_attn_out.shape[-1]
+    core_attn_out = core_attn_out.contiguous()
+    if is_interleave_extend(forward_batch):
+        send_buf = cp_sequence_to_interleave_order(
+            core_attn_out, forward_batch, gathered_rows
+        )
+        gathered = torch.empty_like(send_buf)
+        parallel.attn_cp_group.all_to_all_single(gathered, send_buf)
+        rows = gathered_rows // cp_size
+    else:
+        rows = core_attn_out.shape[0]
+        gathered = core_attn_out.new_empty((cp_size * rows, local_proj))
+        attn_cp_all_gather_into_tensor(gathered, core_attn_out)
+    return (
+        gathered.view(cp_size, rows, local_proj)
+        .transpose(0, 1)
+        .reshape(rows, cp_size * local_proj)
+        .contiguous()
+    )
+
+
 class InterleaveCPStrategy(ContextParallelStrategy):
     name = "interleave"
     kind = ContextParallelStrategyKind.INTERLEAVE

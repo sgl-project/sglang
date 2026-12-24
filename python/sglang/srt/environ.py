@@ -996,6 +996,10 @@ class Envs:
     # default (GPU prefill on MoE-TP keeps the MAX_LEN path); turn on for EP
     # prefill (e.g. Ascend ascend_ops).
     SGLANG_ENABLE_PREFILL_GRAPH_IDLE_RANK_EAGER = EnvBool(False)
+    # Interleave-CP optimization for KDA layers: replace RowParallelLinear o_proj
+    # + ReduceScatter with head-dim AllToAll and a replicated local o_proj.
+    # Currently gated to NPU only.
+    SGLANG_OPT_KDA_CP_O_PROJ_ALLTOALL = EnvBool(False)
     # Gated background transfers (distributed/device_communicators/
     # gated_transfer.py): force open a transfer gate whose pause has been held
     # this long, logging an error. A pause that never resumes means work the

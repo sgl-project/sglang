@@ -42,6 +42,7 @@ from sglang.srt.layers.attention.dsa.utils import (
 from sglang.srt.layers.attention.vision import VisionAttention
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
 from sglang.srt.layers.conv import Conv2dLayer
+from sglang.srt.layers.cp import interleave as _cp_interleave
 from sglang.srt.layers.cp.async_projection import (
     kda_cp_async_tp_enabled,
     prepare_kda_cp_async_graph,
@@ -276,6 +277,30 @@ def _kda_fp8_modules() -> frozenset:
         )
     _warn_kda_fp8_experimental()
     return modules
+
+
+def _kda_cp_o_proj_alltoall_enabled() -> bool:
+    """Whether KDA interleave-CP AllToAll o_proj applies.
+
+    Currently gated to NPU only. Disabled for pre-sharded or raw-copy load
+    formats whose tensors may not match the replicated ``o_proj`` layout.
+    """
+    if not (envs.SGLANG_OPT_KDA_CP_O_PROJ_ALLTOALL.get() and is_npu()):
+        return False
+    model = get_model()
+    if (
+        model.load_format in _KDA_FP8_UNSUPPORTED_LOAD_FORMATS
+        or model.remote_instance_weight_loader_start_seed_via_transfer_engine
+    ):
+        return False
+    p = get_parallel()
+    return (
+        p.enable_prefill_cp
+        and p.enable_cp_tp_group_sharing
+        and p.cp_strategy == "interleave"
+        and p.attn_cp_size == p.tp_size
+        and p.attn_cp_size > 1
+    )
 
 
 @functools.cache  # once per process (each rank logs it); the check runs for every KDA layer
@@ -649,6 +674,7 @@ class Glm5NextLinearAttention(nn.Module):
         rms_norm_eps: float = 1e-5,
         prefix: str = "",
         reduce_results: bool = False,
+        o_proj_alltoall: bool = False,
         **kwargs,
     ) -> None:
         super().__init__()
@@ -840,17 +866,29 @@ class Glm5NextLinearAttention(nn.Module):
         self.o_norm = FusedRMSNormGated(
             self.head_dim, eps=rms_norm_eps, activation="sigmoid"
         )
-        self.o_proj = RowParallelLinear(
-            projection_size,
-            self.hidden_size,
-            bias=False,
-            quant_config=(
-                fp8_online_config if "o_proj" in fp8_modules else quant_config
-            ),
-            prefix=f"{prefix}.o_proj",
-            reduce_results=reduce_results,
-            parallel_group=head_parallel_group,
-        )
+        self._o_proj_alltoall = bool(o_proj_alltoall and head_shard_size > 1)
+        if self._o_proj_alltoall:
+            self.o_proj = ReplicatedLinear(
+                projection_size,
+                self.hidden_size,
+                bias=False,
+                quant_config=(
+                    fp8_online_config if "o_proj" in fp8_modules else quant_config
+                ),
+                prefix=f"{prefix}.o_proj",
+            )
+        else:
+            self.o_proj = RowParallelLinear(
+                projection_size,
+                self.hidden_size,
+                bias=False,
+                quant_config=(
+                    fp8_online_config if "o_proj" in fp8_modules else quant_config
+                ),
+                prefix=f"{prefix}.o_proj",
+                reduce_results=reduce_results,
+                parallel_group=head_parallel_group,
+            )
 
         conv_weights = self.qkv_conv1d.weight.squeeze(1)
         bias = self.qkv_conv1d.bias
@@ -1004,29 +1042,24 @@ class Glm5NextLinearAttention(nn.Module):
         if forward_batch.forward_mode.is_idle():
             return hidden_states
 
-        from sglang.srt.layers.cp.interleave import (
-            attn_cp_interleave_gather,
-            cp_interleave_to_sequence_order,
-            cp_sequence_to_interleave_order,
-            is_interleave_extend,
-        )
-
         gathered_rows = hidden_states.shape[0]
         projected_states = None
-        if self.kda_cp_async_input_gather and is_interleave_extend(forward_batch):
+        if self.kda_cp_async_input_gather and _cp_interleave.is_interleave_extend(
+            forward_batch
+        ):
             gathered_rows *= get_parallel().attn_cp_size
             weight = self.kda_cp_async_projection_weight()
             if weight is not None:
                 projected_states = try_kda_cp_async_projection(hidden_states, weight)
             if projected_states is None:
-                hidden_states = attn_cp_interleave_gather(hidden_states)
+                hidden_states = _cp_interleave.attn_cp_interleave_gather(hidden_states)
         if projected_states is None:
-            hidden_states = cp_interleave_to_sequence_order(
+            hidden_states = _cp_interleave.cp_interleave_to_sequence_order(
                 hidden_states, forward_batch
             )
         else:
             # A bias-free row-wise projection commutes with the CP token reorder.
-            projected_states = cp_interleave_to_sequence_order(
+            projected_states = _cp_interleave.cp_interleave_to_sequence_order(
                 projected_states, forward_batch
             )
 
@@ -1069,7 +1102,14 @@ class Glm5NextLinearAttention(nn.Module):
             core_attn_out = self.o_norm(core_attn_out, norm_gate)
         core_attn_out = core_attn_out.squeeze(0).flatten(-2)
 
-        return cp_sequence_to_interleave_order(
+        if self._o_proj_alltoall:
+            return self.o_proj(
+                _cp_interleave.cp_interleave_gather_heads(
+                    core_attn_out, forward_batch, gathered_rows
+                )
+            )[0]
+
+        return _cp_interleave.cp_sequence_to_interleave_order(
             self.o_proj(core_attn_out)[0], forward_batch, gathered_rows
         )
 
@@ -1085,6 +1125,7 @@ class Glm5NextDecoderLayer(nn.Module):
         prefix: str = "",
         alt_stream: Optional[torch.cuda.Stream] = None,
         cp_moe_fp8_transport: bool = False,
+        kda_cp_o_proj_alltoall: bool = False,
     ) -> None:
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -1111,6 +1152,7 @@ class Glm5NextDecoderLayer(nn.Module):
                 prefix=f"{prefix}.self_attn",
                 rms_norm_eps=config.rms_norm_eps,
                 reduce_results=False,
+                o_proj_alltoall=kda_cp_o_proj_alltoall,
             )
         else:
             self.self_attn = DeepseekV2AttentionMLA(
@@ -1213,6 +1255,7 @@ class Glm5NextDecoderLayer(nn.Module):
             mhc=mhc,
             cp_moe_fp8_transport=cp_moe_fp8_transport,
             moe=self.mlp,
+            kda_cp_o_proj_alltoall=kda_cp_o_proj_alltoall,
         )
         if self.is_linear_attn:
             # Reuse the boundary's ownership decision; decode must not query
@@ -1241,6 +1284,7 @@ class Glm5NextDecoderLayer(nn.Module):
         mhc=None,
         cp_moe_fp8_transport=False,
         moe=None,
+        kda_cp_o_proj_alltoall=False,
     ):
         """The attention and FFN stages the layer at ``layer_id`` declares:
         the model's shared declaration function (see make_layers), which the
@@ -1259,17 +1303,18 @@ class Glm5NextDecoderLayer(nn.Module):
             row_transport = cp_moe_fp8_row_transport(
                 CpMoeFp8Bind(moe) if moe is not None else None
             )
+        is_kda = config.is_kda_layer(layer_id)
+        kda_output_alltoall = is_kda and kda_cp_o_proj_alltoall
         return (
             declare_attn(
                 read=residual.attn_readout,
                 update=residual.attn_update,
-                gathers_attn_cp_input=(
-                    config.is_kda_layer(layer_id) and kda_cp_async_tp_enabled()
-                ),
+                gathers_attn_cp_input=is_kda and kda_cp_async_tp_enabled(),
                 tp_group=SumGroup.TP
-                if config.is_kda_layer(layer_id)
-                and linear_attn_parallel_group() == "tp"
+                if is_kda and linear_attn_parallel_group() == "tp"
                 else SumGroup.ATTN_TP,
+                output_complete=kda_output_alltoall,
+                output_on_cp_shards=kda_output_alltoall,
             ),
             declare_ffn(
                 sparse=sparse,
@@ -1563,6 +1608,7 @@ class Glm5NextModel(nn.Module):
         )
 
         cp_moe_fp8_transport = cp_moe_fp8_transport_supported()
+        kda_cp_o_proj_alltoall = _kda_cp_o_proj_alltoall_enabled()
         self.layers, self.start_layer, self.end_layer = make_pp_layers(
             config.num_hidden_layers,
             lambda idx, prefix: Glm5NextDecoderLayer(
@@ -1572,10 +1618,14 @@ class Glm5NextModel(nn.Module):
                 prefix=prefix,
                 alt_stream=self.alt_stream,
                 cp_moe_fp8_transport=cp_moe_fp8_transport,
+                kda_cp_o_proj_alltoall=kda_cp_o_proj_alltoall,
             ),
             prefix=add_prefix("layers", prefix),
             stage_facts=lambda idx: Glm5NextDecoderLayer.stage_facts(
-                config, idx, cp_moe_fp8_transport=cp_moe_fp8_transport
+                config,
+                idx,
+                cp_moe_fp8_transport=cp_moe_fp8_transport,
+                kda_cp_o_proj_alltoall=kda_cp_o_proj_alltoall,
             ),
         )
         # Layer split: each KDA layer kicks the next full-attention layer's

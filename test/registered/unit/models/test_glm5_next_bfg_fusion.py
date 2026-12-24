@@ -424,5 +424,694 @@ class TestGlm5NextKdaFp8Switch(CustomTestCase):
                     )
 
 
+class TestGlm5NextKdaCpTransport(CustomTestCase):
+    """Tests for KDA CP o_proj AllToAll transport optimization."""
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(torch.set_default_dtype, torch.get_default_dtype())
+        torch.set_default_dtype(torch.float32)
+        self.enterContext(envs.SGLANG_OPT_GLM53_KDA_PTPC_MODULES.override(""))
+        self.enterContext(envs.SGLANG_OPT_KDA_CP_O_PROJ_ALLTOALL.override(False))
+        override = get_context().override_server_args(
+            device="cpu", enable_lora=False, lora_paths=None
+        )
+        override.install()
+        self.addCleanup(override.restore)
+
+    def test_feature_gating(self):
+        base_parallel = dict(
+            tp_size=16,
+            tp_rank=0,
+            attn_dp_size=1,
+            attn_dp_rank=0,
+            attn_cp_size=16,
+            attn_cp_rank=0,
+            attn_tp_size=1,
+            attn_tp_rank=0,
+            moe_ep_size=16,
+            moe_dp_size=1,
+            moe_tp_size=1,
+            enable_prefill_cp=True,
+            cp_strategy="interleave",
+            cp_decode_attn_mode=None,
+            enable_attn_tp_input_scattered=False,
+            enable_cp_tp_group_sharing=True,
+        )
+        # Off by default
+        with (
+            patch.object(glm5_next, "is_npu", return_value=True),
+            get_parallel().override(**base_parallel),
+        ):
+            self.assertFalse(glm5_next._kda_cp_o_proj_alltoall_enabled())
+
+        # Flag on: CP16 supported; non-NPU, attn_dp>1, and cp=1 gated out
+        with envs.SGLANG_OPT_KDA_CP_O_PROJ_ALLTOALL.override(True):
+            with (
+                patch.object(glm5_next, "is_npu", return_value=True),
+                get_parallel().override(**base_parallel),
+            ):
+                self.assertTrue(glm5_next._kda_cp_o_proj_alltoall_enabled())
+
+            for bad_load_format in (
+                "remote_instance",
+                "sharded_state",
+                "presharded",
+                "remote",
+            ):
+                with self.subTest(load_format=bad_load_format):
+                    fmt_override = get_context().override_server_args(
+                        device="cpu",
+                        load_format=bad_load_format,
+                        enable_lora=False,
+                        lora_paths=None,
+                    )
+                    fmt_override.install()
+                    try:
+                        with (
+                            patch.object(glm5_next, "is_npu", return_value=True),
+                            get_parallel().override(**base_parallel),
+                        ):
+                            self.assertFalse(
+                                glm5_next._kda_cp_o_proj_alltoall_enabled()
+                            )
+                    finally:
+                        fmt_override.restore()
+
+            te_override = get_context().override_server_args(
+                device="cpu",
+                load_format="auto",
+                remote_instance_weight_loader_start_seed_via_transfer_engine=True,
+                enable_lora=False,
+                lora_paths=None,
+            )
+            te_override.install()
+            try:
+                with (
+                    patch.object(glm5_next, "is_npu", return_value=True),
+                    get_parallel().override(**base_parallel),
+                ):
+                    self.assertFalse(glm5_next._kda_cp_o_proj_alltoall_enabled())
+            finally:
+                te_override.restore()
+
+            with (
+                patch.object(glm5_next, "is_npu", return_value=False),
+                get_parallel().override(**base_parallel),
+            ):
+                self.assertFalse(glm5_next._kda_cp_o_proj_alltoall_enabled())
+
+            with (
+                patch.object(glm5_next, "is_npu", return_value=True),
+                get_parallel().override(
+                    **{**base_parallel, "attn_dp_size": 2, "attn_cp_size": 8}
+                ),
+            ):
+                self.assertFalse(glm5_next._kda_cp_o_proj_alltoall_enabled())
+
+            with (
+                patch.object(glm5_next, "is_npu", return_value=True),
+                get_parallel().override(
+                    **{
+                        **base_parallel,
+                        "tp_size": 1,
+                        "moe_ep_size": 1,
+                        "attn_cp_size": 1,
+                    }
+                ),
+            ):
+                self.assertFalse(glm5_next._kda_cp_o_proj_alltoall_enabled())
+
+    def test_sharded_state_checkpoint_disables_alltoall_and_loads_cleanly(self):
+        import os
+        import tempfile
+
+        from safetensors.torch import save_file
+
+        from sglang.srt.configs.load_config import LoadConfig
+        from sglang.srt.layers.linear import RowParallelLinear
+        from sglang.srt.model_loader.loader import ShardedStateLoader
+
+        torch.manual_seed(7)
+        cp_size, hidden, heads, dim = 4, 24, 8, 4
+        cfg = SimpleNamespace(
+            linear_attn_config={
+                "head_dim": dim,
+                "num_heads": heads,
+                "short_conv_kernel_size": 4,
+            }
+        )
+        parallel_kwargs = dict(
+            tp_size=cp_size,
+            tp_rank=0,
+            pp_rank=0,
+            attn_cp_size=cp_size,
+            attn_cp_rank=0,
+            attn_tp_size=1,
+            attn_tp_rank=0,
+            attn_dp_size=1,
+            attn_dp_rank=0,
+            moe_ep_size=cp_size,
+            moe_dp_size=1,
+            moe_tp_size=1,
+            enable_prefill_cp=True,
+            cp_strategy="interleave",
+            cp_decode_attn_mode=None,
+            enable_attn_tp_input_scattered=False,
+            enable_cp_tp_group_sharing=True,
+        )
+        with (
+            get_parallel().override(**parallel_kwargs),
+            patch.object(glm5_next, "is_npu", return_value=True),
+            patch.object(glm5_next, "linear_attn_parallel_group", return_value="tp"),
+            patch.object(glm5_next, "linear_attn_tp_size", return_value=cp_size),
+        ):
+            saved = glm5_next.Glm5NextLinearAttention(
+                layer_idx=0,
+                hidden_size=hidden,
+                config=cfg,
+                quant_config=None,
+                prefix=PREFIX,
+                o_proj_alltoall=False,
+            )
+            with torch.no_grad():
+                for param in saved.parameters():
+                    param.copy_(torch.randn_like(param))
+            saved_o_proj = saved.o_proj.weight.detach().clone()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            loader = ShardedStateLoader(LoadConfig(load_format="sharded_state"))
+            to_save = {
+                k: v.detach().contiguous()
+                for k, v in loader._filter_subtensors(saved.state_dict()).items()
+            }
+            save_file(to_save, os.path.join(tmpdir, "model-rank-0-part-0.safetensors"))
+
+            override = get_context().override_server_args(
+                device="cpu",
+                load_format="sharded_state",
+                enable_lora=False,
+                lora_paths=None,
+            )
+            override.install()
+            try:
+                with (
+                    envs.SGLANG_OPT_KDA_CP_O_PROJ_ALLTOALL.override(True),
+                    get_parallel().override(**parallel_kwargs),
+                    patch.object(glm5_next, "is_npu", return_value=True),
+                    patch.object(
+                        glm5_next, "linear_attn_parallel_group", return_value="tp"
+                    ),
+                    patch.object(
+                        glm5_next, "linear_attn_tp_size", return_value=cp_size
+                    ),
+                ):
+                    use_alltoall = glm5_next._kda_cp_o_proj_alltoall_enabled()
+                    self.assertFalse(use_alltoall)
+                    reloaded = glm5_next.Glm5NextLinearAttention(
+                        layer_idx=0,
+                        hidden_size=hidden,
+                        config=cfg,
+                        quant_config=None,
+                        prefix=PREFIX,
+                        o_proj_alltoall=use_alltoall,
+                    )
+                    reloaded.o_proj.weight.data.fill_(float("nan"))
+                    self.assertIsInstance(reloaded.o_proj, RowParallelLinear)
+                    self.assertEqual(reloaded.o_proj.weight.shape, saved_o_proj.shape)
+                    loader._load_sharded_state_files(
+                        reloaded, SimpleNamespace(is_lm_only=False), tmpdir, {}
+                    )
+                    self.assertTrue(torch.equal(reloaded.o_proj.weight, saved_o_proj))
+            finally:
+                override.restore()
+
+    @torch.no_grad()
+    def test_opt2_o_proj_alltoall_numerical_equivalence(self):
+        from sglang.srt.layers.cp import base as cp_base
+        from sglang.srt.layers.cp.interleave import (
+            InterleaveCPStrategy,
+        )
+        from sglang.srt.layers.cp.padding import pad_logical_token_to_physical
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        torch.manual_seed(13)
+        cp_size, hidden, heads, dim = 4, 24, 8, 4
+        local_heads = heads // cp_size
+        local_proj = local_heads * dim
+        proj_size = heads * dim
+        full_o_weight = torch.randn(hidden, proj_size)
+
+        for seq_len in (13, 15):
+            with self.subTest(seq_len=seq_len):
+                strategy = InterleaveCPStrategy(cp_size=cp_size)
+                with (
+                    get_parallel().override(
+                        tp_size=cp_size,
+                        tp_rank=0,
+                        attn_cp_size=cp_size,
+                        attn_cp_rank=0,
+                        attn_tp_size=1,
+                        attn_tp_rank=0,
+                        attn_dp_size=1,
+                        attn_dp_rank=0,
+                        moe_ep_size=cp_size,
+                    ),
+                    patch.object(cp_base, "_STRATEGY", strategy),
+                ):
+                    cp_meta = strategy.build_metadata(seq_len, None, [seq_len])
+                    pad_logical_token_to_physical(cp_meta)
+
+                gathered_rows = cp_size * max(cp_meta.per_rank_actual_token)
+                local_rows = gathered_rows // cp_size
+                seq_x = torch.randn(seq_len, hidden)
+
+                # Reference RowParallelLinear across all cp_size ranks
+                full_core_outs = [
+                    torch.randn(1, seq_len, local_heads, dim) for _ in range(cp_size)
+                ]
+                ref_partials = []
+                for r in range(cp_size):
+                    with (
+                        get_parallel().override(
+                            tp_size=cp_size,
+                            tp_rank=r,
+                            attn_cp_size=cp_size,
+                            attn_cp_rank=r,
+                            attn_tp_size=1,
+                            attn_tp_rank=0,
+                            attn_dp_size=1,
+                            attn_dp_rank=0,
+                            moe_ep_size=cp_size,
+                        ),
+                        patch.object(glm5_next, "is_npu", return_value=True),
+                        patch.object(
+                            glm5_next, "linear_attn_parallel_group", return_value="tp"
+                        ),
+                        patch.object(
+                            glm5_next, "linear_attn_tp_size", return_value=cp_size
+                        ),
+                    ):
+                        ref_attn = glm5_next.Glm5NextLinearAttention(
+                            layer_idx=0,
+                            hidden_size=hidden,
+                            config=SimpleNamespace(
+                                linear_attn_config={
+                                    "head_dim": dim,
+                                    "num_heads": heads,
+                                    "short_conv_kernel_size": 4,
+                                }
+                            ),
+                            quant_config=None,
+                            prefix=PREFIX,
+                            o_proj_alltoall=False,
+                        )
+                        ref_attn.o_proj.weight_loader(
+                            ref_attn.o_proj.weight, full_o_weight
+                        )
+                        flat_core = full_core_outs[r].squeeze(0).flatten(-2)
+                        ref_partials.append(
+                            torch.nn.functional.linear(
+                                flat_core, ref_attn.o_proj.weight
+                            )
+                        )
+                # Reference: reorder seq->rank_major per rank, reduce_scatter sum over head shards
+                with patch.object(cp_base, "_STRATEGY", strategy):
+                    fb0 = SimpleNamespace(
+                        forward_mode=ForwardMode.EXTEND, attn_cp_metadata=cp_meta
+                    )
+                    reordered_partials = []
+                    for r in range(cp_size):
+                        with get_parallel().override(
+                            tp_size=cp_size,
+                            tp_rank=r,
+                            attn_cp_size=cp_size,
+                            attn_cp_rank=r,
+                            attn_tp_size=1,
+                            attn_tp_rank=0,
+                            attn_dp_size=1,
+                            attn_dp_rank=0,
+                            moe_ep_size=cp_size,
+                        ):
+                            reordered_partials.append(
+                                glm5_next._cp_interleave.cp_sequence_to_interleave_order(
+                                    ref_partials[r], fb0, gathered_rows
+                                )
+                            )
+                ref_sum_rank_major = torch.stack(reordered_partials, dim=0).sum(dim=0)
+
+                # Test AllToAll replicated o_proj across all cp_size ranks
+                opt_attns = []
+                for r in range(cp_size):
+                    with (
+                        get_parallel().override(
+                            tp_size=cp_size,
+                            tp_rank=r,
+                            attn_cp_size=cp_size,
+                            attn_cp_rank=r,
+                            attn_tp_size=1,
+                            attn_tp_rank=0,
+                            attn_dp_size=1,
+                            attn_dp_rank=0,
+                            moe_ep_size=cp_size,
+                        ),
+                        patch.object(glm5_next, "is_npu", return_value=True),
+                        patch.object(
+                            glm5_next, "linear_attn_parallel_group", return_value="tp"
+                        ),
+                        patch.object(
+                            glm5_next, "linear_attn_tp_size", return_value=cp_size
+                        ),
+                    ):
+                        a2a_attn = glm5_next.Glm5NextLinearAttention(
+                            layer_idx=0,
+                            hidden_size=hidden,
+                            config=SimpleNamespace(
+                                linear_attn_config={
+                                    "head_dim": dim,
+                                    "num_heads": heads,
+                                    "short_conv_kernel_size": 4,
+                                }
+                            ),
+                            quant_config=None,
+                            prefix=PREFIX,
+                            o_proj_alltoall=True,
+                        )
+                        a2a_attn.o_proj.weight_loader(
+                            a2a_attn.o_proj.weight, full_o_weight
+                        )
+                        opt_attns.append(a2a_attn)
+
+                # Step 1: capture send_buf on each rank before all_to_all_single
+                fb_cp = SimpleNamespace(
+                    forward_mode=ForwardMode.EXTEND,
+                    logical_forward_mode=ForwardMode.EXTEND,
+                    attn_cp_metadata=cp_meta,
+                )
+                # Independently derive rank-major send buffers (without calling production reorder)
+                expected_send_bufs = []
+                for r in range(cp_size):
+                    flat_core = full_core_outs[r].squeeze(0).flatten(-2)
+                    rank_slices = []
+                    for dst in range(cp_size):
+                        sl = flat_core[dst::cp_size]
+                        if sl.shape[0] < local_rows:
+                            sl = F.pad(sl, (0, 0, 0, local_rows - sl.shape[0]))
+                        rank_slices.append(sl)
+                    expected_send_bufs.append(torch.cat(rank_slices, dim=0))
+                # Simulated all_to_all_single exchange matrix: [src_rank][dst_rank]
+                recv_by_dst = [
+                    torch.cat(
+                        [
+                            expected_send_bufs[src][
+                                dst * local_rows : (dst + 1) * local_rows
+                            ]
+                            for src in range(cp_size)
+                        ],
+                        dim=0,
+                    )
+                    for dst in range(cp_size)
+                ]
+
+                captured_sends = []
+                captured_composed_sends = []
+                for r in range(cp_size):
+
+                    def _mock_a2a(out, inp, _r=r, _log=captured_sends):
+                        torch.testing.assert_close(
+                            inp, expected_send_bufs[_r], atol=0, rtol=0
+                        )
+                        _log.append(_r)
+                        out.copy_(recv_by_dst[_r])
+
+                    mock_group = SimpleNamespace(all_to_all_single=_mock_a2a)
+                    with (
+                        get_parallel().override(
+                            tp_size=cp_size,
+                            tp_rank=r,
+                            attn_cp_size=cp_size,
+                            attn_cp_rank=r,
+                            attn_tp_size=1,
+                            attn_tp_rank=0,
+                            attn_dp_size=1,
+                            attn_dp_rank=0,
+                            moe_ep_size=cp_size,
+                            attn_cp_group=mock_group,
+                        ),
+                        patch.object(cp_base, "_STRATEGY", strategy),
+                        patch.object(
+                            opt_attns[r],
+                            "forward_qkvbfg_fused",
+                            return_value=(seq_x, seq_x, seq_x, seq_x),
+                        ),
+                        patch.object(
+                            opt_attns[r].attn, "forward", return_value=full_core_outs[r]
+                        ),
+                        patch.object(
+                            opt_attns[r].o_norm, "forward", side_effect=lambda x, _g: x
+                        ),
+                        patch.object(
+                            glm5_next._cp_interleave,
+                            "cp_interleave_to_sequence_order",
+                            side_effect=lambda h, fb: h[:seq_len],
+                        ),
+                    ):
+                        opt_attns[r].do_fuse_qkvbfg = False
+                        with patch.object(
+                            opt_attns[r],
+                            "forward_qkvbfg",
+                            return_value=(seq_x, seq_x, seq_x, seq_x),
+                        ):
+                            out_r = opt_attns[r].forward(
+                                torch.zeros(gathered_rows, hidden), fb_cp
+                            )
+                    ref_r = ref_sum_rank_major[r * local_rows : (r + 1) * local_rows]
+                    torch.testing.assert_close(out_r, ref_r, atol=1e-5, rtol=1e-5)
+
+                    def _mock_a2a_composed(
+                        out, inp, _r=r, _log=captured_composed_sends
+                    ):
+                        torch.testing.assert_close(
+                            inp, expected_send_bufs[_r], atol=0, rtol=0
+                        )
+                        _log.append(_r)
+                        out.copy_(recv_by_dst[_r])
+
+                    composed_group = SimpleNamespace(
+                        all_to_all_single=_mock_a2a_composed
+                    )
+                    # Also verify composing kda_cp_async_input_gather with o_proj_alltoall
+                    with (
+                        get_parallel().override(
+                            tp_size=cp_size,
+                            tp_rank=r,
+                            attn_cp_size=cp_size,
+                            attn_cp_rank=r,
+                            attn_tp_size=1,
+                            attn_tp_rank=0,
+                            attn_dp_size=1,
+                            attn_dp_rank=0,
+                            moe_ep_size=cp_size,
+                            attn_cp_group=composed_group,
+                        ),
+                        patch.object(cp_base, "_STRATEGY", strategy),
+                        patch.object(
+                            opt_attns[r],
+                            "kda_cp_async_projection_weight",
+                            return_value=None,
+                        ),
+                        patch.object(
+                            glm5_next._cp_interleave,
+                            "attn_cp_interleave_gather",
+                            return_value=torch.zeros(gathered_rows, hidden),
+                        ) as mock_gather,
+                        patch.object(
+                            opt_attns[r],
+                            "forward_qkvbfg",
+                            return_value=(seq_x, seq_x, seq_x, seq_x),
+                        ),
+                        patch.object(
+                            opt_attns[r].attn, "forward", return_value=full_core_outs[r]
+                        ),
+                        patch.object(
+                            opt_attns[r].o_norm, "forward", side_effect=lambda x, _g: x
+                        ),
+                        patch.object(
+                            glm5_next._cp_interleave,
+                            "cp_interleave_to_sequence_order",
+                            side_effect=lambda h, fb: h[:seq_len],
+                        ),
+                    ):
+                        opt_attns[r].kda_cp_async_input_gather = True
+                        try:
+                            out_composed = opt_attns[r].forward(
+                                torch.zeros(local_rows, hidden), fb_cp
+                            )
+                        finally:
+                            opt_attns[r].kda_cp_async_input_gather = False
+                    mock_gather.assert_called_once()
+                    torch.testing.assert_close(
+                        out_composed, ref_r, atol=1e-5, rtol=1e-5
+                    )
+                self.assertEqual(captured_sends, list(range(cp_size)))
+                self.assertEqual(captured_composed_sends, list(range(cp_size)))
+
+        # Also test non-CP BatchVariant.ORDINARY fallback head-gather
+        ord_tokens = 3
+        ord_fb = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE,
+            logical_forward_mode=ForwardMode.DECODE,
+            attn_cp_metadata=None,
+        )
+        full_head_tensor = torch.cat(
+            [
+                full_core_outs[src].squeeze(0).flatten(-2)[:ord_tokens]
+                for src in range(cp_size)
+            ],
+            dim=0,
+        )
+        expected_ord = F.linear(
+            full_head_tensor.view(cp_size, ord_tokens, local_proj)
+            .transpose(0, 1)
+            .reshape(ord_tokens, proj_size),
+            full_o_weight,
+        )
+        with (
+            get_parallel().override(
+                tp_size=cp_size,
+                tp_rank=0,
+                attn_cp_size=cp_size,
+                attn_cp_rank=0,
+                attn_tp_size=1,
+                attn_tp_rank=0,
+                attn_dp_size=1,
+                attn_dp_rank=0,
+                moe_ep_size=cp_size,
+            ),
+            patch.object(
+                glm5_next._cp_interleave,
+                "attn_cp_all_gather_into_tensor",
+                side_effect=lambda dst, _src: dst.copy_(full_head_tensor),
+            ),
+            patch.object(
+                opt_attns[0],
+                "forward_qkvbfg",
+                return_value=(
+                    torch.zeros(ord_tokens, hidden),
+                    torch.zeros(ord_tokens, hidden),
+                    torch.zeros(ord_tokens, hidden),
+                    torch.zeros(ord_tokens, hidden),
+                ),
+            ),
+            patch.object(
+                opt_attns[0].attn,
+                "forward",
+                return_value=full_core_outs[0][:, :ord_tokens],
+            ),
+            patch.object(opt_attns[0].o_norm, "forward", side_effect=lambda x, _g: x),
+        ):
+            opt_attns[0].do_fuse_qkvbfg = False
+            ord_out = opt_attns[0].forward(torch.zeros(ord_tokens, hidden), ord_fb)
+        torch.testing.assert_close(ord_out, expected_ord, atol=1e-5, rtol=1e-5)
+
+    def test_stage_facts_and_layer_stack_all_combinations(self):
+        from sglang.srt.layers.layer_boundary import (
+            BatchVariant,
+            TokenAxis,
+            append_stages,
+            layer_stack,
+        )
+        from sglang.srt.layers.layer_boundary.facts import facts_of
+        from sglang.test import boundary_fixtures as fixture
+
+        cfg = SimpleNamespace(
+            mhc=True,
+            hc_mult=4,
+            n_routed_experts=288,
+            first_k_dense_replace=0,
+            moe_layer_freq=1,
+            is_kda_layer=lambda idx: idx % 4 != 3,
+        )
+        parallel = fixture.parallel_of(
+            attn_dp=1,
+            attn_tp=1,
+            attn_cp=16,
+            attn_dp_rank=0,
+            attn_cp_rank=0,
+            tp_rank=0,
+            enable_prefill_cp=True,
+            enable_cp_tp_group_sharing=True,
+            cp_strategy="interleave",
+            moe_dense_tp_size=1,
+            moe_ep_size=16,
+            moe_tp_size=1,
+        )
+        for o_a2a in (False, True):
+            for async_in in (False, True):
+                with self.subTest(o_a2a=o_a2a, async_in=async_in):
+                    norm = fixture.Norm()
+                    with (
+                        fixture.planning(parallel, a2a=True, dsa_cp=True),
+                        patch.object(
+                            glm5_next, "kda_cp_async_tp_enabled", return_value=async_in
+                        ),
+                        patch.object(
+                            glm5_next, "linear_attn_parallel_group", return_value="tp"
+                        ),
+                        layer_stack(),
+                    ):
+                        kda_facts = glm5_next.Glm5NextDecoderLayer.stage_facts(
+                            cfg,
+                            0,
+                            kda_cp_o_proj_alltoall=o_a2a,
+                        )
+
+                        def _noop(*args, **kwargs):
+                            return None
+
+                        bound_mhc = glm5_next.MHCState(
+                            hc_mult=cfg.hc_mult,
+                            hc_attn_pre=_noop,
+                            hc_ffn_pre=_noop,
+                            hc_post=_noop,
+                            hc_ffn_post_pre=None,
+                            is_last_layer=False,
+                        ).residual_ops()
+                        attn_decl, ffn_decl = (
+                            glm5_next.Glm5NextDecoderLayer.stage_facts(
+                                cfg,
+                                0,
+                                mhc=bound_mhc,
+                                kda_cp_o_proj_alltoall=o_a2a,
+                            )
+                        )
+                        self.assertEqual(
+                            [facts_of(d) for d in kda_facts],
+                            [facts_of(attn_decl), facts_of(ffn_decl)],
+                        )
+                        self.assertEqual(attn_decl.gathers_attn_cp_input, async_in)
+                        b_attn, b_ffn = append_stages(
+                            (attn_decl, norm), (ffn_decl, norm)
+                        )
+                    self.assertIsNone(b_attn.declaration.row_transport)
+                    cp_edge = b_attn.plan.edges[BatchVariant.CONTEXT_PARALLEL].outgoing
+                    ord_edge = b_attn.plan.edges[BatchVariant.ORDINARY].outgoing
+                    if o_a2a:
+                        self.assertTrue(b_attn.declaration.output_complete)
+                        self.assertTrue(b_attn.declaration.output_on_cp_shards)
+                        self.assertIsNone(cp_edge.produced.group)
+                        self.assertFalse(cp_edge.produced.always_partial)
+                        self.assertIn(
+                            TokenAxis.ATTN_CP, cp_edge.produced.layout.sharded
+                        )
+                        self.assertIsNone(ord_edge.produced.group)
+                        self.assertFalse(ord_edge.produced.always_partial)
+                    else:
+                        self.assertFalse(b_attn.declaration.output_complete)
+                        self.assertFalse(b_attn.declaration.output_on_cp_shards)
+                        self.assertIsNotNone(cp_edge.produced.group)
+                    self.assertIsNotNone(b_ffn.plan)
+
+
 if __name__ == "__main__":
     unittest.main()
