@@ -172,8 +172,13 @@ class RotaryEmbedding(BaseFusedOp):
 
     def can_fuse_kv_store(self, head_dim: int) -> bool:
         """Whether forward() can also write K/V for heads of this size (fused_set_kv_buffer_arg)."""
-        # The fused store covers only the rotated part of each head.
-        return self.rotary_dim == head_dim
+        # The fused store covers only the rotated part of each head, and
+        # forward_native / non-HIP fallback kernels reject fused_set_kv_buffer_arg.
+        return (
+            self.rotary_dim == head_dim
+            and not self._force_native
+            and not (self.use_fallback_kernel and not _is_hip)
+        )
 
     def try_bf16_rope_store(
         self,
