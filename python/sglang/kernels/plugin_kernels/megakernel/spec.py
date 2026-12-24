@@ -67,7 +67,7 @@ class BuildContext(msgspec.Struct, frozen=True):
     widths: tuple[int, ...]  # decode step rows to build, ascending
     tokens_per_request: int
     deadline_s: float  # every cross-device wait's deadline, below --watchdog-timeout
-    # SGLang's runtime state for this model (sglang.srt.kernel_plugins.nvidia.binding)
+    # SGLang's runtime state for this model (sglang.srt.kernel_plugins.megakernel.binding)
     binding: Any = None
 
 
@@ -177,7 +177,7 @@ class BuiltMegakernel(Protocol):
     noise.offset once per sampled block.
 
     SGLang's runtime state reaches a build as BuildContext.binding and a covered
-    step as Step.view (sglang.srt.kernel_plugins.nvidia.binding, which also lists
+    step as Step.view (sglang.srt.kernel_plugins.megakernel.binding, which also lists
     what else may be called, written or read). The binding is MegakernelBinding
     unless SGLang has one for the model's architecture. A build may move weights into
     storage of its own layout with MegakernelBinding.relayout_weights (WeightRelayout);

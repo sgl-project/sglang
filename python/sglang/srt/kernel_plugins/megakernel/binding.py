@@ -1,26 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""SGLang's binding to the NVIDIA megakernel plugins behind --enable-megakernel.
-
-It checks a plugin's spec against the resolved configuration at startup, builds it
-once the model is prepared, and installs the whole-step dispatch on the model. It is
-also the one place a megakernel reads SGLang's runtime state: the KV pool, the
-attention metadata of the running forward, the DSA (sparse MLA) backend's layout and
-buffers and the Engram tables. A spec's build gets a ``MegakernelBinding`` as
-``BuildContext.binding``; a covered forward gets the running forward's
-``ForwardView`` as ``Step.view`` (a draft entry asks ``binding.forward_view()``).
-Everything else a megakernel touches is the model it replaces, SGLang's kernel ops,
-and the reads listed below.
-"""
+"""SRT model-forward binding, worker agreement and access to live runtime state."""
 
 from __future__ import annotations
 
-import functools
-import importlib
 import logging
 import time
 from dataclasses import dataclass
 from importlib.metadata import entry_points
-from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -34,7 +20,6 @@ from typing import (
     runtime_checkable,
 )
 
-import msgspec
 import torch
 
 from sglang.kernels.plugin_kernels.megakernel.spec import (
@@ -44,40 +29,31 @@ from sglang.kernels.plugin_kernels.megakernel.spec import (
     BuiltMegakernel,
     MegakernelSpec,
     SpeculativeRuntimeHooks,
-    Step,
     SupportsDecodeTensorEntry,
     SupportsPrefillBody,
     WeightRelayout,
     find_spec,
     find_spec_with_path,
-    registered_architectures,
     spec_registered,
 )
 from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
 from sglang.srt.environ import envs
-from sglang.srt.kernel_plugins.amd.binding import msa_serves
 from sglang.srt.kernel_plugins.megakernel import (
     InstalledMegakernel,
     MegakernelBuild,
+    ProviderBinding,
     _gather_tp,
     _local_phase,
     apply_provider_hooks,
     installed_megakernel,
     megakernel_state,
 )
-from sglang.srt.kernel_plugins.megakernel_validation import (
+from sglang.srt.kernel_plugins.megakernel.validation import (
     deadline_s as wait_deadline_s,
 )
-from sglang.srt.kernel_plugins.megakernel_validation import (
-    dtype_reasons,
+from sglang.srt.kernel_plugins.megakernel.validation import (
     megakernel_config_disable_reasons,
     requirement_reasons,
-)
-from sglang.srt.kernel_plugins.nvidia.eagle_binding import EagleBinding
-from sglang.srt.kernel_plugins.nvidia.settings import (
-    ENTRY_POINT,
-    FLAG,
-    FLAG_SETS_ENV,
 )
 from sglang.srt.layers.attention.linear.utils import (
     pp_spec_stable_rows_enabled,
@@ -85,25 +61,20 @@ from sglang.srt.layers.attention.linear.utils import (
 )
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_context import get_attn_backend
-from sglang.srt.platforms import current_platform
 from sglang.srt.plugins import GENERAL_PLUGINS_GROUP
 from sglang.srt.plugins.hook_registry import HookSource
 from sglang.srt.runtime_context import (
-    get_context,
     get_device,
-    get_disagg,
     get_exec,
     get_memory,
     get_model,
     get_parallel,
-    get_schedule,
     get_spec,
 )
 
 if TYPE_CHECKING:
     from transformers import PretrainedConfig
 
-    from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
     from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
     from sglang.srt.layers.attention.graph_variants import AttentionGraphVariants
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -112,20 +83,25 @@ if TYPE_CHECKING:
         DecodeCudaGraphRunner,
     )
 
-logger = logging.getLogger(__name__)
+from sglang.srt.kernel_plugins.megakernel.dispatch import _Dispatch
+from sglang.srt.kernel_plugins.megakernel.views import (
+    _VIEW_DTYPES,
+    DsaView,
+    ForwardView,
+    HybridForwardView,
+    HybridPoolView,
+    HybridStepView,
+    IndexerPoolView,
+    KdaPoolView,
+    KdaStateView,
+    KdaStepView,
+    MlaPoolView,
+    MlaStepView,
+    PreparationView,
+)
 
-# HF architecture -> the binding its megakernel gets; every other architecture gets
-# MegakernelBinding.
-_BINDINGS: dict[str, type] = {
-    arch: EagleBinding
-    for arch in (
-        "Qwen3_5ForConditionalGeneration",
-        "Qwen3_5MoeForConditionalGeneration",
-        "Qwen3_5ForCausalLM",
-        "Qwen3_5MoeForCausalLM",
-        "Qwen3_5ForCausalLMMTP",
-    )
-}
+logger = logging.getLogger(__name__)
+FLAG = "--enable-megakernel"
 
 # Called by a megakernel, tolerated until offered as data (its contract test pins
 # both lists).
@@ -167,408 +143,13 @@ TOLERATED_DSA_WRITES = (
 )
 
 
-_VIEW_DTYPES = {
-    0: torch.uint8,
-    1: torch.float8_e4m3fn,
-    2: torch.bfloat16,
-    3: torch.float16,
-}
-
-
-@dataclass(frozen=True)
-class MlaPoolView:
-    reserved_capacity: int
-    serving_capacity: int
-    post_capture_active: bool
-    page_size: int
-    logical_dtype_code: int
-    storage_dtype_code: int
-    layer_mapping: dict[int, int]
-    caches: dict[int, torch.Tensor]
-
-    @property
-    def logical_dtype(self) -> torch.dtype:
-        return _VIEW_DTYPES[self.logical_dtype_code]
-
-    @property
-    def storage_dtype(self) -> torch.dtype:
-        return _VIEW_DTYPES[self.storage_dtype_code]
-
-    def cache(self, layer_id: int) -> torch.Tensor:
-        return self.caches[layer_id]
-
-
-@dataclass(frozen=True)
-class KdaStateView:
-    conv: tuple[torch.Tensor, ...]
-    temporal: torch.Tensor
-    # The target-verify scratch (one convolution window and the per-draft-token SSM
-    # states), indexed by KdaStepView.verify_scratch_indices; empty without it.
-    intermediate_conv_window: tuple[torch.Tensor, ...] = ()
-    intermediate_ssm: Optional[torch.Tensor] = None
-
-
-@dataclass(frozen=True)
-class KdaPoolView:
-    capacity: int
-    layer_mapping: dict[int, int]
-    states: dict[int, KdaStateView]
-
-    def state(self, layer_id: int) -> KdaStateView:
-        return self.states[layer_id]
-
-
-@dataclass(frozen=True)
-class IndexerPoolView:
-    page_size: int
-    caches: dict[int, torch.Tensor]
-
-
-@dataclass(frozen=True)
-class HybridPoolView:
-    mla: MlaPoolView
-    kda: KdaPoolView
-    indexer: Optional[IndexerPoolView] = None
-
-
-@dataclass(frozen=True)
-class PreparationView:
-    hybrid: Optional[HybridPoolView] = None
-
-
-@dataclass(frozen=True)
-class MlaStepView:
-    block_table: torch.Tensor
-    sequence_lengths: torch.Tensor
-    write_slots: torch.Tensor
-    # Token rows per request: 1 for a decode step, the draft tokens for a target verify.
-    tokens_per_request: int = 1
-
-
-@dataclass(frozen=True)
-class KdaStepView:
-    state_indices: torch.Tensor
-    # [requests] int32: each request's row in the verify scratch; None outside a
-    # target verify.
-    verify_scratch_indices: Optional[torch.Tensor] = None
-
-    def track_decode_state(self, layer_id: int) -> None:
-        # SGLang snapshots the completed states once after the fused forward.
-        pass
-
-
-@dataclass(frozen=True)
-class HybridStepView:
-    mla: MlaStepView
-    kda: KdaStepView
-    # [tokens, width] the DFlash-family draft's input taps a target verify writes;
-    # None outside a target verify.
-    aux_hidden_states: Optional[torch.Tensor] = None
-
-
-@dataclass(frozen=True)
-class HybridForwardView:
-    hybrid: HybridStepView
-
-
-class KvPoolView:
-    """The running forward's KV pool, under the pool's own names: its layout and
-    per-layer key buffers (a pool offers the ones of its kind)."""
-
-    def __init__(self, pool: Any, seal_cache: Optional[Callable] = None):
-        self.pool = pool
-        self._seal_cache = seal_cache
-
-    def get_key_buffer(self, layer_id: int) -> torch.Tensor:
-        value = self.pool.get_key_buffer(layer_id)
-        if self._seal_cache is not None:
-            self._seal_cache(layer_id, value)
-        return value
-
-    @property
-    def uniform_fp8(self) -> bool:
-        return self.pool.uniform_fp8
-
-    @property
-    def request_window(self) -> Any:
-        return self.pool.request_window
-
-    def get_swa_key_buffer_radix(self, layer_id: int) -> torch.Tensor:
-        return self.pool.get_swa_key_buffer_radix(layer_id)
-
-    def get_swa_key_layout(self) -> KVLayout:
-        return self.pool.get_swa_key_layout()
-
-    def get_swa_key_page_size(self) -> int:
-        return self.pool.get_swa_key_page_size()
-
-    def get_swa_key_bytes_per_token(self) -> int:
-        return self.pool.get_swa_key_bytes_per_token()
-
-    def get_extra_key_buffer(self, layer_id: int) -> Optional[torch.Tensor]:
-        return self.pool.get_extra_key_buffer(layer_id)
-
-    def get_extra_key_page_size(self, layer_id: int) -> int:
-        return self.pool.get_extra_key_page_size(layer_id)
-
-    def get_extra_key_bytes_per_token(self, layer_id: int) -> int:
-        return self.pool.get_extra_key_bytes_per_token(layer_id)
-
-    @property
-    def set_swa_key_buffer_radix_fused_norm_rope(self) -> Callable[..., None]:
-        return self.pool.set_swa_key_buffer_radix_fused_norm_rope
-
-    # MLA / DSA pools
-    def get_index_k_with_scale_buffer(self, layer_id: int) -> torch.Tensor:
-        return self.pool.get_index_k_with_scale_buffer(layer_id)
-
-    @property
-    def index_page_size(self) -> Optional[int]:
-        """Tokens per page of the index-K buffer; None for a pool without one."""
-        return getattr(self.pool, "index_page_size", None)
-
-    def set_mla_kv_buffer(self, *args: Any, **kwargs: Any) -> None:
-        # Forwards the loc argument untouched, as a pool write door must.
-        return self.pool.set_mla_kv_buffer(*args, **kwargs)
-
-
-class DsaView:
-    """The running DSA (sparse MLA) backend's layout and the buffers its decode
-    uses, under names a megakernel can rely on."""
-
-    def __init__(self, backend: Any):
-        self._backend = backend
-
-    @property
-    def kv_lora_rank(self) -> int:
-        return self._backend.kv_lora_rank
-
-    @property
-    def qk_nope_head_dim(self) -> int:
-        return self._backend.qk_nope_head_dim
-
-    @property
-    def qk_rope_head_dim(self) -> int:
-        return self._backend.qk_rope_head_dim
-
-    @property
-    def kv_cache_dim(self) -> int:
-        return self._backend.kv_cache_dim
-
-    @property
-    def physical_page_size(self) -> int:
-        return self._backend.physical_page_size
-
-    @property
-    def decode_impl(self) -> str:
-        return self._backend.dsa_decode_impl
-
-    @property
-    def use_mha(self) -> bool:
-        """Whether the running forward takes the MHA path instead of MLA."""
-        return self._backend.use_mha
-
-    @property
-    def kv_cache_dtype(self) -> torch.dtype:
-        return self._backend.kv_cache_dtype
-
-    @property
-    def use_fused_topk(self) -> bool:
-        return self._backend.use_fused_topk
-
-    @property
-    def topk_backend(self) -> Any:
-        return self._backend.dsa_topk_backend
-
-    @property
-    def dcp_size(self) -> int:
-        return self._backend.attn_dcp_size
-
-    @property
-    def index_kpool(self) -> int:
-        return self._backend.dsa_index_kpool
-
-    @property
-    def hisparse(self) -> bool:
-        return self._backend.hisparse_coordinator is not None
-
-    @property
-    def workspace_buffer(self) -> Optional[torch.Tensor]:
-        """The decode kernels' workspace, or None when the backend has none."""
-        return self._backend.workspace_buffer
-
-    @property
-    def multi_ctas_kv_counter_buffer(self) -> Optional[torch.Tensor]:
-        """The TRT-LLM decode's multi-CTA KV counter, sized before the decode graphs
-        are captured; None when the backend has none."""
-        return self._backend._multi_ctas_kv_counter_buffer
-
-    @property
-    def indexer_metadata(self) -> Callable[[int, Any], Any]:
-        """The backend's indexer metadata of the running forward, by
-        (layer_id, forward_batch)."""
-        return self._backend.get_indexer_metadata
-
-    @property
-    def kv_store_layout(self) -> KvStoreLayoutView:
-        """The byte layout of one token's KV row in the pool."""
-        backend = self._backend
-        return kv_store_layout(
-            nope=backend.kv_lora_rank,
-            rope=backend.qk_rope_head_dim,
-            row_elements=backend.kv_cache_dim,
-            dtype=backend.kv_cache_dtype,
-            scaled=backend.dsa_kv_cache_store_fp8,
-            scale_ue8m0=backend.kv_scale_ue8m0,
-        )
-
-
-class KvStoreLayoutView(msgspec.Struct, frozen=True):
-    """One token's MLA KV row, in bytes: [nope | per-group scales | rope]."""
-
-    row_bytes: int
-    nope_width: int
-    nope_dtype: torch.dtype
-    rope_width: int
-    rope_dtype: torch.dtype
-    rope_offset: int  # bytes
-    scale_count: int  # 0 without per-group scales (raw FP8 or BF16 rows)
-    scale_group: int  # nope values per scale, 0 without scales
-    scale_dtype: Optional[torch.dtype]
-    scale_offset: int  # bytes
-    scale_ue8m0: bool  # scales rounded to powers of two
-    raw_fp8: bool  # FP8 rows without scales
-
-
-def kv_store_layout(
-    *,
-    nope: int,
-    rope: int,
-    row_elements: int,
-    dtype: torch.dtype,
-    scaled: bool,
-    scale_ue8m0: bool,
-) -> KvStoreLayoutView:
-    """The layout of a pool row of row_elements elements of dtype. Scaled rows are
-    fp8_ds_mla: FP8 nope, one FP32 scale per group of nope values, BF16 rope; the
-    group follows from the row width."""
-    if scaled:
-        scale_count, rest = divmod(row_elements - nope - 2 * rope, 4)
-        if rest or scale_count <= 0 or nope % scale_count:
-            raise ValueError(
-                f"a {row_elements}-byte fp8_ds_mla row does not hold {nope} nope "
-                f"values with per-group FP32 scales and {rope} BF16 rope values"
-            )
-        return KvStoreLayoutView(
-            row_bytes=row_elements,
-            nope_width=nope,
-            nope_dtype=torch.float8_e4m3fn,
-            rope_width=rope,
-            rope_dtype=torch.bfloat16,
-            rope_offset=nope + 4 * scale_count,
-            scale_count=scale_count,
-            scale_group=nope // scale_count,
-            scale_dtype=torch.float32,
-            scale_offset=nope,
-            scale_ue8m0=scale_ue8m0,
-            raw_fp8=False,
-        )
-    if row_elements != nope + rope:
-        raise ValueError(
-            f"a {row_elements}-element KV row is not {nope} nope + {rope} rope values"
-        )
-    return KvStoreLayoutView(
-        row_bytes=row_elements * dtype.itemsize,
-        nope_width=nope,
-        nope_dtype=dtype,
-        rope_width=rope,
-        rope_dtype=dtype,
-        rope_offset=nope * dtype.itemsize,
-        scale_count=0,
-        scale_group=0,
-        scale_dtype=None,
-        scale_offset=0,
-        scale_ue8m0=False,
-        raw_fp8=dtype == torch.float8_e4m3fn,
-    )
-
-
-class WriteView(msgspec.Struct, frozen=True):
-    """Where the running forward writes its KV rows: one pool slot a token. Index-K
-    rows go to the same slots, paged by KvPoolView.index_page_size."""
-
-    out_cache_loc: Optional[torch.Tensor]
-    physical: bool  # slots address the physical pool rather than virtual pages
-
-
-class ForwardView:
-    """The running forward's attention data, read from its attention backend; built
-    at capture for a graph step, so its tensors are the ones the graph replays.
-    Without a forward batch (an eager prefill, a draft entry) write is None."""
-
-    def __init__(
-        self,
-        backend: Any,
-        seal_cache: Optional[Callable] = None,
-        *,
-        forward_batch: Any = None,
-    ):
-        self._backend = backend
-        self.kv_pool = KvPoolView(backend.token_to_kv_pool, seal_cache)
-        self.write: Optional[WriteView] = (
-            None
-            if forward_batch is None
-            else WriteView(
-                out_cache_loc=forward_batch.out_cache_loc,
-                physical=bool(forward_batch.out_cache_loc_is_physical),
-            )
-        )
-
-    @property
-    def metadata(self) -> Any:
-        # Read on use: a composite backend keeps it in its children.
-        return self._backend.forward_metadata
-
-    @property
-    def use_fused_topk(self) -> bool:
-        return bool(getattr(self._backend, "use_fused_topk", False))
-
-    @property
-    def trtllm_attn(self) -> bool:
-        return self._backend.trtllm_attn
-
-    @property
-    def attention(self) -> Callable[..., Any]:
-        return self._backend.forward
-
-    @property
-    def store_cache(self) -> Callable[..., None]:
-        return self._backend.store_cache
-
-    @property
-    def swa_out_cache_loc(self) -> Callable[[Any], torch.Tensor]:
-        return self._backend.get_swa_out_cache_loc
-
-    @property
-    def low_ratio_sources(self) -> Callable[..., Any]:
-        return self._backend.forward_low_ratio_sources
-
-    @property
-    def core_compressor(self) -> Callable[..., Any]:
-        return self._backend.forward_core_compressor
-
-    @property
-    def dsa(self) -> Optional[DsaView]:
-        """The DSA backend's view, or None when the running backend is not DSA."""
-        return _dsa_view(self._backend)
-
-
 class MegakernelBinding:
     """Built at install, before the KV pools exist; read at build or forward. Each
     source is sealed at the first read that finds it; ``assert_live`` (after the
     decode graphs are captured) raises once one was reallocated."""
 
     def __init__(self, *, model: torch.nn.Module, role: str = "target"):
+        self.is_capturing: Callable[[], bool] = lambda: False
         self.model = model
         self.role = role  # "target" or "draft"
         self._sealed: dict[str, tuple] = {}
@@ -757,7 +338,7 @@ class MegakernelBinding:
             raise ValueError("megakernel verify scratch table is too small")
         aux = batch.aux_hidden_states_buffer
         shape = (rows, self._verify_aux_width)
-        capturing = torch.cuda.is_current_stream_capturing()
+        capturing = self.is_capturing()
         if aux is None:
             if capturing:
                 raise RuntimeError(
@@ -1071,13 +652,6 @@ def _relayout_params(
     return params
 
 
-def _dsa_view(backend: Any) -> Optional[DsaView]:
-    # only the DSA backend resolves a DSA decode implementation
-    if getattr(backend, "dsa_decode_impl", None) is None:
-        return None
-    return DsaView(backend)
-
-
 def _dsa_buffers(dsa: DsaView) -> dict[str, Optional[torch.Tensor]]:
     """The DSA backend's buffers a captured step reads by address, sealed per backend."""
     return {
@@ -1109,177 +683,9 @@ def _identity(value: Any) -> tuple:
     return (id(value),)
 
 
-PLUGIN_URL = "https://github.com/sgl-project/sgl-nvidia-mega"
-
-
 def deadline_s(watchdog_timeout: Optional[float]) -> float:
     """Public binding entry used by GLM to check its compiled wait timeout."""
     return wait_deadline_s(watchdog_timeout)
-
-
-def get_device_target(gpu_id: Optional[int] = None) -> Optional[str]:
-    """Return the supplied CUDA device target, defaulting to the current device."""
-    if not torch.cuda.is_available():
-        return None
-    props = torch.cuda.get_device_properties(gpu_id)
-    return f"sm_{props.major}{props.minor}"
-
-
-def _device_target_before_cuda(gpu_id: int) -> Optional[str]:
-    """GPU ``gpu_id``'s target as get_device_sm() reads it, which tries NVML first
-    while CUDA has not started."""
-    from sglang.srt.utils.device import get_device_sm
-
-    sm = get_device_sm(gpu_id)
-    return f"sm_{sm}" if sm else None
-
-
-def plugin_reasons() -> list[str]:
-    """Why the plugin that registers the specs will not load ([] when it will)."""
-    if ENTRY_POINT not in {ep.name for ep in entry_points(group=GENERAL_PLUGINS_GROUP)}:
-        return [
-            f"the {ENTRY_POINT!r} plugin is not installed; install sgl-nvidia-mega "
-            f"({PLUGIN_URL})"
-        ]
-    allowed = envs.SGLANG_PLUGINS.get()
-    if allowed and ENTRY_POINT not in {x.strip() for x in allowed.split(",")}:
-        return [f"SGLANG_PLUGINS={allowed!r} does not list the {ENTRY_POINT!r} plugin"]
-    return []
-
-
-@runtime_checkable
-class _CudaOptions(Protocol):
-    """Extra fields the CUDA binding reads from a provider's own spec."""
-
-    binding: str
-    prefill_graph: bool
-    tensor_verify_binding_kind: int
-    tensor_verify_build: Callable[[Any, float], BuiltMegakernel] | None
-
-
-@runtime_checkable
-class _GridRequirements(Protocol):
-    resident_blocks: int
-
-
-def _nvidia_spec(
-    spec: MegakernelSpec | None, reason: str
-) -> tuple[MegakernelSpec | None, str]:
-    """Check the binding's inputs before launch or worker rank agreement."""
-    if spec is None:
-        return None, reason
-    if not isinstance(spec, _CudaOptions):
-        return None, f"{spec.name} lacks CUDA binding, prefill or tensor verify options"
-    if not isinstance(spec.requires, _GridRequirements):
-        return None, f"{spec.name} lacks requires.resident_blocks for the CUDA binding"
-    return spec, ""
-
-
-def megakernel_disable_reasons(
-    *, cfg: Any, hf_config: Any, isa: Optional[str]
-) -> tuple[Optional[MegakernelSpec], list[str]]:
-    """The spec for this model and every reason it cannot serve this configuration."""
-    if isa is None:
-        return None, ["no GPU is visible"]
-    spec, why = find_spec(architectures=hf_config.architectures, isa=isa)
-    spec, why = _nvidia_spec(spec, why)
-    if spec is None and not registered_architectures():
-        # the plugin loader logs and skips a plugin that fails, so nothing registered
-        why = (
-            f"the {ENTRY_POINT!r} plugin is installed but registered no spec; see "
-            "'Failed to load plugin' or 'Failed to execute general plugin' above"
-        )
-    if spec is None:
-        return None, [why]
-    return spec, megakernel_config_disable_reasons(
-        spec=spec, cfg=cfg, hf_config=hf_config
-    )
-
-
-def set_flag_env(spec: Optional[MegakernelSpec]) -> list[str]:
-    """Set each variable of FLAG_SETS_ENV that the spec requires and the user left
-    unset to the spec's value; return their names."""
-    if spec is None:
-        return []
-    names = [
-        name
-        for name in spec.requires.env
-        if name in FLAG_SETS_ENV and not getattr(envs, name).is_set()
-    ]
-    for name in names:
-        getattr(envs, name).set(spec.requires.env[name])
-    return names
-
-
-def handle_nvidia_megakernel(server_args: Any) -> None:
-    """Resolution step: fail before the weights load when the flag cannot be served,
-    listing every reason. The model processes, started after it, inherit what it sets
-    for the spec (FLAG_SETS_ENV)."""
-    cfg = resolving_view(server_args)
-    if not (cfg.enable_megakernel and current_platform.is_cuda()):
-        return
-    archs = model_config_of(server_args).hf_config.architectures
-    if msa_serves(archs) and not cfg.enable_amd_monokernel:
-        return  # handle_monokernel checks the MSA plugin's spec
-    env_set = []
-    reasons = plugin_reasons()
-    if not reasons:
-        model_config = model_config_of(server_args)
-        hf_config = model_config.hf_config
-        target = get_device_target(cfg.base_gpu_id)
-        selected, path, _ = find_spec_with_path(
-            architectures=hf_config.architectures, isa=target
-        )
-        env_set = set_flag_env(selected)
-        spec, reasons = megakernel_disable_reasons(
-            cfg=cfg, hf_config=hf_config, isa=target
-        )
-        reasons += dtype_reasons(spec, model_config)
-    if cfg.enable_amd_monokernel:
-        # both replace the model's forward, which would fail only after weights load
-        reasons.append("--enable-amd-monokernel is also set; use one of the two")
-    if getattr(cfg, "enable_xpu_monokernel", False):
-        reasons.append("--enable-xpu-monokernel is also set; use one of the two")
-    if reasons:
-        # a refused setup leaves the environment as it was
-        for name in env_set:
-            getattr(envs, name).clear()
-        raise ValueError(
-            f"{FLAG} cannot run this setup:\n  - " + "\n  - ".join(reasons)
-        )
-    logger.warning("%s is experimental. Its kernels and coverage may change.", FLAG)
-    server_args._nvidia_megakernel_provider = (path, spec.name, spec.api_version)
-    logger.info("%s: %s on %s", FLAG, spec.name, target)
-    for name in env_set:
-        logger.info(
-            "%s: set %s=%s for %s", FLAG, name, getattr(envs, name).get(), spec.name
-        )
-
-
-def install_megakernel_hooks(server_args: Any, *, gpu_id: int) -> None:
-    """Register the served spec's hooks on SGLang's code and apply them; runs in each
-    model process before its workers and model are built, and only with the flag."""
-    if not megakernel_enabled():
-        return
-    archs = model_config_of(server_args).hf_config.architectures
-    if msa_serves(archs):
-        return
-    spec, _ = find_spec(architectures=archs, isa=_device_target_before_cuda(gpu_id))
-    if spec is None or spec.register_hooks is None:
-        return
-    apply_provider_hooks(spec, _plugin_source())
-
-
-def _plugin_source() -> HookSource:
-    dist = next(
-        (
-            ep.dist.name
-            for ep in entry_points(group=GENERAL_PLUGINS_GROUP)
-            if ep.name == ENTRY_POINT and ep.dist
-        ),
-        None,
-    )
-    return HookSource(plugin_name=ENTRY_POINT, dist_name=dist)
 
 
 @dataclass(kw_only=True)
@@ -1304,7 +710,7 @@ class _InstalledMegakernel(InstalledMegakernel):
         }
 
     def prepare_resources(self, runner: ModelRunner) -> None:
-        # CUDA warmup can reset and run again on recapture.
+        # Graph warmup can reset and run again on recapture.
         if self.prepare is not None:
             view = (
                 self.binding.preparation_view(runner)
@@ -1317,209 +723,6 @@ class _InstalledMegakernel(InstalledMegakernel):
         own_state = megakernel_state(runner.model)
         if own_state is not None:
             runner.token_to_kv_pool_allocator.state.own_state = own_state
-
-
-def megakernel_enabled() -> bool:
-    """Whether this server uses the in-tree megakernel path."""
-    # the model loader also runs without a server's config (tools, unit tests)
-    if not get_context().is_config_namespace_published("exec"):
-        return False
-    return get_exec().kernel.enable_megakernel and current_platform.is_cuda()
-
-
-def _kimi_build_widths(
-    max_rows: int, tokens: int, architectures: Any, *, is_draft: bool
-) -> tuple[int, ...]:
-    """Omit unreachable q6 widths without changing eager or graph dispatch.
-
-    Preparation precedes KV sizing. For ordinary TP8, the resolved request
-    limit bounds the eventual pool, and unaligned graph buckets are clamped
-    to that pool. Keep every intervening width for eager execution and buckets
-    added during sizing. Unknown bounds or other layouts retain full preparation.
-    """
-    widths = tuple(range(tokens, max_rows + 1, tokens))
-    if is_draft or tuple(architectures or ()) != ("KimiK3ForConditionalGeneration",):
-        return widths
-    from sglang.srt.layers.dp_attention import get_cuda_graph_batch_size_alignment
-
-    config, parallel, disagg = get_spec(), get_parallel(), get_disagg()
-    graph = get_exec().graph.cuda_graph_config
-    request_limit = get_schedule().max_running_requests
-    if (
-        tokens == 6
-        and config.speculative_algorithm == "DSPARK"
-        and not config.speculative_adaptive
-        and type(request_limit) is int
-        and request_limit > 0
-        and parallel.tp_size == 8
-        and parallel.pp_size
-        == parallel.dp_size
-        == parallel.attn_cp_size
-        == parallel.dcp_size
-        == 1
-        and disagg.disaggregation_mode == "null"
-        and not disagg.enable_pd_role_switch
-        and graph is not None
-        and graph.decode.backend == Backend.FULL
-        and get_cuda_graph_batch_size_alignment() == 1
-    ):
-        widths = tuple(range(tokens, min(max_rows, request_limit * tokens) + 1, tokens))
-    # Every target rank participates, including ranks retaining full preparation.
-    megakernel_agree(widths, what="Kimi preparation widths")
-    return widths
-
-
-def plan_megakernel_build(
-    model_runner: ModelRunner,
-) -> MegakernelBuild[_InstalledMegakernel] | None:
-    """Validate the CUDA worker and describe how to bind the selected provider."""
-    model = model_runner.model
-    hf_config = model_runner.model_config.hf_config
-    is_draft = model_runner.is_draft_worker
-    launch_provider = getattr(
-        model_runner.server_args, "_nvidia_megakernel_provider", None
-    )
-    if not megakernel_enabled() or msa_serves(hf_config.architectures):
-        return
-    spec = _find_spec_on_every_rank(
-        hf_config=hf_config, is_draft=is_draft, launch_provider=launch_provider
-    )
-    if spec is None:
-        return
-    # Argument resolution checks the target against launch settings. Installation
-    # checks the selected provider against this worker and its loaded model.
-    options = cast(_CudaOptions, spec)
-
-    def requirements():
-        reasons = _requirement_reasons(spec=spec, hf_config=hf_config)
-        if is_draft:
-            reasons += _residency_reasons(spec)
-        return reasons
-
-    reasons = _local_phase("worker requirements", requirements)
-    if is_draft:
-        # All ranks decline an optional draft together, before model validation.
-        unmet = sorted(set().union(*_gather_tp(reasons)))
-        if unmet:
-            if get_parallel().tp_rank == 0:
-                logger.info(
-                    "NVIDIA megakernel: %s does not serve this setup (%s); the draft "
-                    "keeps its own forward",
-                    spec.name,
-                    "; ".join(unmet),
-                )
-            return
-
-    def preflight():
-        tokens = _tokens_per_request()
-        tensor_verify = tokens > 1 and options.tensor_verify_build is not None
-        errors = reasons + _layout_reasons()
-        if not tensor_verify:
-            errors += _model_disable_reasons(
-                spec=spec, model=model, hf_config=hf_config
-            )
-        _refuse(errors)
-        binding = _binding_class(hf_config.architectures, kind=options.binding)(
-            model=model, role="draft" if is_draft else "target"
-        )
-        return (
-            tokens,
-            tensor_verify,
-            binding,
-            deadline_s(get_device().watchdog_timeout),
-            torch.cuda.mem_get_info()[0],
-        )
-
-    tokens, tensor_verify, binding, timeout, free_before = _local_phase(
-        "model validation", preflight
-    )
-    context = BuildContext(
-        widths=_kimi_build_widths(
-            spec.max_rows, tokens, hf_config.architectures, is_draft=is_draft
-        ),
-        tokens_per_request=tokens,
-        deadline_s=timeout,
-        binding=None if tokens > 1 and options.tensor_verify_binding_kind else binding,
-    )
-    start = time.perf_counter()
-    tensor_entry = None
-
-    def build_verify():
-        nonlocal tensor_entry
-        tensor_entry = _tensor_entry(options.tensor_verify_binding_kind, binding)
-        weights = tensor_entry.weights_view(
-            int(get_model().context_length), query_width=tokens
-        )
-        return options.tensor_verify_build(weights, float(context.deadline_s))
-
-    def bind(built):
-        entry = tensor_entry
-        if entry is None and _decode_entry_kind(built):
-            entry = _tensor_entry(built.tensor_binding_kind, binding)
-        return _InstalledMegakernel(
-            built=built, binding=binding, prepare=spec.prepare, tensor_entry=entry
-        )
-
-    def stage_dispatch(installed):
-        built = installed.built
-        built_s = time.perf_counter() - start
-        used_mib = (free_before - torch.cuda.mem_get_info()[0]) / 2**20
-        if not built.widths:
-            # A spec may cover no step while offering only draft-side entries.
-            entries = _offered_entries(built)
-            if built.draft_sampler is not None:
-                offers = "draft sampler"
-            elif entries:
-                offers = "entries " + ", ".join(entries)
-            else:
-                offers = "no step and no draft sampler"
-            logger.info("NVIDIA megakernel: %s: %s", spec.name, offers)
-            return
-        logger.info(
-            "NVIDIA megakernel: active (%s: %s; widths %s; %s numerics; built in %.1f s, "
-            "%.1f MiB; wait deadline %.0f s)",
-            spec.name,
-            built.summary(),
-            list(built.widths),
-            spec.numerics.kind.value,
-            built_s,
-            used_mib,
-            context.deadline_s,
-        )
-        dispatch = _Dispatch(
-            built=built,
-            original=model.forward,
-            binding=binding,
-            tensor_entry=installed.tensor_entry,
-        )
-        forward = dispatch.wrapped()
-        prefill = (
-            _stage_prefill_body(model, spec=spec, dispatch=dispatch)
-            if options.prefill_graph
-            else None
-        )
-        capture = (
-            _CaptureCheck(spec=spec, dispatch=dispatch)
-            if _decode_graphs_enabled()
-            else None
-        )
-
-        def publish():
-            model.forward = forward
-            if prefill is not None:
-                prefill()
-            if capture is not None:
-                model_runner.capture_tail_hooks.append(capture)
-
-        return publish
-
-    return MegakernelBuild(
-        spec=spec,
-        context=context,
-        bind=bind,
-        stage_dispatch=stage_dispatch,
-        build_override=build_verify if tensor_verify else None,
-    )
 
 
 def _installed(model: Optional[torch.nn.Module]) -> Optional[_InstalledMegakernel]:
@@ -1547,6 +750,8 @@ def refresh_megakernel_pool_view(
 def bind_speculative_runtime_hooks(
     model: torch.nn.Module,
     defaults: SpeculativeRuntimeHooks,
+    *,
+    enabled: bool,
 ) -> SpeculativeRuntimeHooks:
     """Resolve the target-side speculative runtime hooks once, at binding.
 
@@ -1554,7 +759,7 @@ def bind_speculative_runtime_hooks(
     switch is off or the built provider has no factory. Provider presence must agree
     across ranks before any rank can call it.
     """
-    if not envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get():
+    if not enabled:
         return defaults
 
     built = built_megakernel(model)
@@ -1609,8 +814,7 @@ def megakernel_graph_variants(
     if variants is None or not batch_sizes:
         return None
     logger.info(
-        "NVIDIA megakernel: the %s graphs of batch sizes %s capture the attention "
-        "variants %s",
+        "megakernel: the %s graphs of batch sizes %s capture the attention variants %s",
         runner,
         sorted(batch_sizes),
         list(variants.capture_labels),
@@ -1652,120 +856,10 @@ def _offered_graph_variants(
     return {} if built is None or built.graph_variants is None else built.graph_variants
 
 
-# Provider binding key -> the binding SGLang builds for that spec.
-BINDING_KINDS: Mapping[str, type] = MappingProxyType(
-    {"default": MegakernelBinding, "eagle_hybrid": EagleBinding}
-)
-
-# Tensor-entry kind (a spec's tensor_verify_binding_kind or a build's
-# tensor_binding_kind) -> "module:class" of its host adapter, imported lazily.
-TENSOR_ENTRY_KINDS: Mapping[int, str] = MappingProxyType(
-    {
-        31: "sglang.srt.kernel_plugins.nvidia.kimi_k31_verify_dsa_binding"
-        ":K31SparseVerifyHostBinding",
-        32: "sglang.srt.kernel_plugins.nvidia.kimi_k31_decode_binding"
-        ":K31DecodeHostBinding",
-    }
-)
-
-
 def _decode_entry_kind(built: BuiltMegakernel) -> int:
     return (
         built.tensor_binding_kind if isinstance(built, SupportsDecodeTensorEntry) else 0
     )
-
-
-def _tensor_entry(kind: int, binding: MegakernelBinding) -> Any:
-    if kind not in TENSOR_ENTRY_KINDS:
-        raise ValueError(f"unknown megakernel tensor binding {kind}")
-    module, name = TENSOR_ENTRY_KINDS[kind].split(":")
-    return getattr(importlib.import_module(module), name)(binding)
-
-
-def _binding_class(architectures: Optional[list[str]], kind: str = "") -> type:
-    """Return the binding the spec names, else that of the first known architecture."""
-    if kind:
-        return BINDING_KINDS[kind]
-    for arch in architectures or ():
-        if arch in _BINDINGS:
-            return _BINDINGS[arch]
-    return MegakernelBinding
-
-
-def _find_spec_on_every_rank(
-    *,
-    hf_config: PretrainedConfig,
-    is_draft: bool,
-    launch_provider: tuple[str, str, int] | None = None,
-) -> Optional[MegakernelSpec]:
-    """The spec every rank found; for a draft model, None when no rank has one
-    registered; else raise on every rank."""
-    archs = hf_config.architectures
-    gpu_id = get_device().gpu_id
-    target = get_device_target(gpu_id)
-    spec, path, why = find_spec_with_path(architectures=archs, isa=target)
-    spec, why = _nvidia_spec(spec, why)
-    identity = None if spec is None else (path, spec.name, spec.api_version)
-    if (
-        identity is not None
-        and not is_draft
-        and launch_provider not in (None, identity)
-    ):
-        why = (
-            f"GPU {gpu_id} ({target}) selected {identity!r}, "
-            f"but launch validated {launch_provider!r}"
-        )
-        identity = None
-    # Ranks branch together; one skipping the collectives below would hang its peers.
-    lookups = _gather_tp(
-        (
-            spec_registered(archs, target=target) or spec_registered(archs),
-            why,
-            identity,
-        )
-    )
-    if not any(is_registered for is_registered, _, _ in lookups):
-        if is_draft:
-            # A draft model may have no registered spec.
-            logger.info("NVIDIA megakernel: %s; %s keeps its own forward", why, archs)
-            return None
-        # resolution found the target's spec, so the plugin failed to load here
-        _refuse(
-            [
-                f"{why} in the model workers, though argument resolution found it; "
-                "see 'Failed to load plugin' or 'Failed to execute general plugin' "
-                "above"
-            ]
-        )
-    _refuse(
-        [
-            f"rank {rank}: {why}"
-            for rank, (_, why, identity) in enumerate(lookups)
-            if identity is None
-        ]
-    )
-    if len({identity for *_, identity in lookups}) > 1:
-        raise ValueError(
-            f"{FLAG}: the ranks load different specs: "
-            + "; ".join(f"rank {r}: {ident}" for r, (*_, ident) in enumerate(lookups))
-        )
-    return spec
-
-
-def _requirement_reasons(
-    *, spec: MegakernelSpec, hf_config: PretrainedConfig
-) -> list[str]:
-    """The spec's requirements this runner can check without the server arguments."""
-    reasons = requirement_reasons(
-        spec=spec,
-        hf_config=hf_config,
-        tp_size=get_parallel().tp_size,
-        graph=get_exec().graph.cuda_graph_config,
-    )
-    kind = cast(_CudaOptions, spec).binding
-    if kind and kind not in BINDING_KINDS:
-        reasons.append(f"binding {kind!r} is not one of {sorted(BINDING_KINDS)}")
-    return reasons
 
 
 def _layout_reasons() -> list[str]:
@@ -1794,99 +888,405 @@ def _model_disable_reasons(
         reasons += spec.model_disable_reasons(model, hf_config)
     if "forward" in model.__dict__:
         reasons.append("the model's forward is already replaced on this instance")
-    return reasons + _residency_reasons(spec)
+    return reasons
 
 
-def _residency_reasons(spec: MegakernelSpec) -> list[str]:
-    """This rank's GPU cannot keep the spec's persistent grids resident."""
-    sms = torch.cuda.get_device_properties(get_device().gpu_id).multi_processor_count
-    required = cast(_GridRequirements, spec.requires).resident_blocks
-    if sms < required:
-        return [f"partitioned GPUs: {sms} SMs, the persistent grids need {required}"]
-    return []
+@runtime_checkable
+class ForwardOptions(Protocol):
+    """Extra fields the forward binding reads from a provider's own spec."""
+
+    binding: str
+    prefill_graph: bool
+    tensor_verify_binding_kind: int
+    tensor_verify_build: Callable[[Any, float], BuiltMegakernel] | None
 
 
-class _Dispatch:
-    """The installed forward: covered steps run the built megakernel."""
+class ForwardAdapters(Protocol):
+    """Host adapters exposed by a forward provider for its supported models."""
 
-    def __init__(
+    BINDING_KINDS: Mapping[str, type]
+
+    def binding_class(
+        self, architectures: Optional[list[str]], kind: str = ""
+    ) -> type: ...
+    def tensor_entry(self, kind: int, binding: MegakernelBinding) -> Any: ...
+    def build_widths(
+        self, max_rows: int, tokens: int, architectures: Any, *, is_draft: bool
+    ) -> tuple[int, ...]: ...
+
+
+class ForwardBinding(ProviderBinding):
+    """Model-forward integration. The provider supplies device operations and model adapters."""
+
+    entry_point: str
+    log_prefix: str = ""
+    flag_sets_env: frozenset[str] = frozenset()
+    adapters: ForwardAdapters
+
+    def get_device_target(self, device_id: int) -> str | None:
+        raise NotImplementedError
+
+    def target_before_init(self, device_id: int) -> str | None:
+        raise NotImplementedError
+
+    def device_reasons(self, spec: MegakernelSpec, device_id: int) -> list[str]:
+        return []
+
+    def free_memory(self) -> int:
+        raise NotImplementedError
+
+    def is_capturing(self) -> bool:
+        raise NotImplementedError
+
+    def check_spec(self, spec, why):
+        if spec is None:
+            return None, [
+                why or f"{self.entry_point} did not register a matching provider"
+            ]
+        if not isinstance(spec, ForwardOptions):
+            return None, [
+                f"{spec.name} lacks forward binding, prefill or tensor verify options"
+            ]
+        return spec, []
+
+    def megakernel_disable_reasons(self, *, cfg, hf_config, isa):
+        spec, why = find_spec(architectures=hf_config.architectures, isa=isa)
+        spec, reasons = self.check_spec(spec, why)
+        if spec is not None:
+            reasons += megakernel_config_disable_reasons(
+                spec=spec, cfg=cfg, hf_config=hf_config
+            )
+        return spec, reasons
+
+    def set_flag_env(self, spec: Optional[MegakernelSpec]) -> list[str]:
+        """Set each variable of self.flag_sets_env that the spec requires and the user left
+        unset to the spec's value; return their names."""
+        if spec is None:
+            return []
+        names = [
+            name
+            for name in spec.requires.env
+            if name in self.flag_sets_env and not getattr(envs, name).is_set()
+        ]
+        for name in names:
+            getattr(envs, name).set(spec.requires.env[name])
+        return names
+
+    def resolve(self, server_args: Any) -> None:
+        """Resolution step: fail before the weights load when the flag cannot be served,
+        listing every reason. The model processes, started after it, inherit what it sets
+        for the spec (flag_sets_env)."""
+        cfg = resolving_view(server_args)
+        env_set = []
+        model_config = model_config_of(server_args)
+        hf_config = model_config.hf_config
+        target = self.get_device_target(cfg.base_gpu_id)
+        if target is None:
+            raise ValueError(
+                f"{FLAG}: no device target is visible for {self.entry_point}"
+            )
+        selected, path, why = find_spec_with_path(
+            architectures=hf_config.architectures, isa=target
+        )
+        spec, reasons = self.check_spec(selected, why)
+        if spec is not None:
+            env_set = self.set_flag_env(spec)
+            try:
+                reasons += megakernel_config_disable_reasons(
+                    spec=spec, cfg=cfg, hf_config=hf_config, model_config=model_config
+                )
+            except Exception:
+                for name in env_set:
+                    getattr(envs, name).clear()
+                raise
+        if cfg.enable_amd_monokernel:
+            # both replace the model's forward, which would fail only after weights load
+            reasons.append("--enable-amd-monokernel is also set; use one of the two")
+        if getattr(cfg, "enable_xpu_monokernel", False):
+            reasons.append("--enable-xpu-monokernel is also set; use one of the two")
+        if reasons:
+            # a refused setup leaves the environment as it was
+            for name in env_set:
+                getattr(envs, name).clear()
+            raise ValueError(
+                f"{FLAG} cannot run this setup:\n  - " + "\n  - ".join(reasons)
+            )
+        logger.warning("%s is experimental. Its kernels and coverage may change.", FLAG)
+        server_args._megakernel_provider = (path, spec.name, spec.api_version)
+        logger.info("%s: %s on %s", FLAG, spec.name, target)
+        for name in env_set:
+            logger.info(
+                "%s: set %s=%s for %s", FLAG, name, getattr(envs, name).get(), spec.name
+            )
+
+    def install_hooks(self, server_args: Any, *, gpu_id: int) -> None:
+        """Register the served spec's hooks on SGLang's code and apply them; runs in each
+        model process before its workers and model are built, and only with the flag."""
+        archs = model_config_of(server_args).hf_config.architectures
+        spec, path, _ = find_spec_with_path(
+            architectures=archs, isa=self.target_before_init(gpu_id)
+        )
+        expected = getattr(server_args, "_megakernel_provider", None)
+        if (
+            spec is not None
+            and expected is not None
+            and (path, spec.name, spec.api_version) != expected
+        ):
+            raise ValueError(
+                f"{FLAG}: worker hook provider {path!r} differs from launch selection {expected!r}"
+            )
+        if spec is None or spec.register_hooks is None:
+            return
+        apply_provider_hooks(spec, self._plugin_source())
+
+    def _plugin_source(self) -> HookSource:
+        dist = next(
+            (
+                ep.dist.name
+                for ep in entry_points(group=GENERAL_PLUGINS_GROUP)
+                if ep.name == self.entry_point and ep.dist
+            ),
+            None,
+        )
+        return HookSource(plugin_name=self.entry_point, dist_name=dist)
+
+    def find_spec_on_every_rank(
         self,
         *,
-        built: BuiltMegakernel,
-        original: Callable,
-        binding: Any,
-        tensor_entry: Any = None,
-    ):
-        # MegakernelBinding, or the model-specific binding in _BINDINGS.
-        self.built, self.original, self.binding = built, original, binding
-        self.tensor_entry = tensor_entry
-        # batch size -> the step planned while capturing its decode graphs; plan reads
-        # only the mode and rows, so every graph variant of a batch size plans alike
-        self.captured: dict[int, Optional[Step]] = {}
-
-    def wrapped(self) -> Callable:
-        # Graph runners and supports_pp inspect the original forward's signature.
-        @functools.wraps(self.original)
-        def forward(input_ids, positions, forward_batch, *args, **kwargs):
-            entry = self.tensor_entry
-            if entry is None:
-                step = self.built.plan(input_ids, forward_batch, *args, **kwargs)
-            else:
-                step = entry.plan(self.built, input_ids, forward_batch, *args, **kwargs)
-            if torch.cuda.is_current_stream_capturing():
-                self.captured[int(forward_batch.batch_size)] = step
-            if step is None:
-                return self.original(
-                    input_ids, positions, forward_batch, *args, **kwargs
+        hf_config: PretrainedConfig,
+        is_draft: bool,
+        launch_provider: tuple[str, str, int] | None = None,
+    ) -> Optional[MegakernelSpec]:
+        """The spec every rank found; for a draft model, None when no rank has one
+        registered; else raise on every rank."""
+        archs = hf_config.architectures
+        gpu_id = get_device().gpu_id
+        target = self.get_device_target(gpu_id)
+        spec, path, why = find_spec_with_path(architectures=archs, isa=target)
+        spec, errors = self.check_spec(spec, why)
+        why = "; ".join(errors)
+        identity = None if spec is None else (path, spec.name, spec.api_version)
+        if (
+            identity is not None
+            and not is_draft
+            and launch_provider not in (None, identity)
+        ):
+            why = (
+                f"device {gpu_id} ({target}) selected {identity!r}, "
+                f"but launch validated {launch_provider!r}"
+            )
+            identity = None
+        # Ranks branch together; one skipping the collectives below would hang its peers.
+        lookups = _gather_tp(
+            (
+                spec_registered(archs, target=target) or spec_registered(archs),
+                why,
+                identity,
+            )
+        )
+        if not any(is_registered for is_registered, _, _ in lookups):
+            if is_draft:
+                # A draft model may have no registered spec.
+                logger.info("megakernel: %s; %s keeps its own forward", why, archs)
+                return None
+            # resolution found the target's spec, so the plugin failed to load here
+            _refuse(
+                [
+                    f"{why} in the model workers, though argument resolution found it; "
+                    "see 'Failed to load plugin' or 'Failed to execute general plugin' "
+                    "above"
+                ]
+            )
+        _refuse(
+            [
+                f"rank {rank}: {why}"
+                for rank, (_, why, identity) in enumerate(lookups)
+                if identity is None
+            ]
+        )
+        if len({identity for *_, identity in lookups}) > 1:
+            raise ValueError(
+                f"{FLAG}: the ranks load different specs: "
+                + "; ".join(
+                    f"rank {r}: {ident}" for r, (*_, ident) in enumerate(lookups)
                 )
-            if entry is not None:
-                return entry.forward(
-                    self.built,
-                    step,
-                    input_ids,
-                    positions,
-                    forward_batch,
-                    *args,
-                    **kwargs,
+            )
+        return spec
+
+    def requirement_reasons(
+        self, *, spec: MegakernelSpec, hf_config: PretrainedConfig
+    ) -> list[str]:
+        """The spec's requirements this runner can check without the server arguments."""
+        reasons = requirement_reasons(
+            spec=spec,
+            hf_config=hf_config,
+            tp_size=get_parallel().tp_size,
+            graph=get_exec().graph.cuda_graph_config,
+        )
+        kind = cast(ForwardOptions, spec).binding
+        if kind and kind not in self.adapters.BINDING_KINDS:
+            reasons.append(
+                f"binding {kind!r} is not one of {sorted(self.adapters.BINDING_KINDS)}"
+            )
+        return reasons
+
+    def plan(
+        self,
+        model_runner: ModelRunner,
+    ) -> MegakernelBuild[_InstalledMegakernel] | None:
+        """Validate the worker and describe how to bind the selected provider."""
+        model = model_runner.model
+        hf_config = model_runner.model_config.hf_config
+        is_draft = model_runner.is_draft_worker
+        launch_provider = getattr(
+            model_runner.server_args, "_megakernel_provider", None
+        )
+        spec = self.find_spec_on_every_rank(
+            hf_config=hf_config, is_draft=is_draft, launch_provider=launch_provider
+        )
+        if spec is None:
+            return
+        # Argument resolution checks the target against launch settings. Installation
+        # checks the selected provider against this worker and its loaded model.
+        options = cast(ForwardOptions, spec)
+
+        def requirements():
+            reasons = self.requirement_reasons(spec=spec, hf_config=hf_config)
+            reasons += self.device_reasons(spec, get_device().gpu_id)
+            return reasons
+
+        reasons = _local_phase("worker requirements", requirements)
+        if is_draft:
+            # All ranks decline an optional draft together, before model validation.
+            unmet = sorted(set().union(*_gather_tp(reasons)))
+            if unmet:
+                if get_parallel().tp_rank == 0:
+                    logger.info(
+                        "megakernel: %s does not serve this setup (%s); the draft "
+                        "keeps its own forward",
+                        spec.name,
+                        "; ".join(unmet),
+                    )
+                return
+
+        def preflight():
+            tokens = _tokens_per_request()
+            tensor_verify = tokens > 1 and options.tensor_verify_build is not None
+            errors = reasons + _layout_reasons()
+            if not tensor_verify:
+                errors += _model_disable_reasons(
+                    spec=spec, model=model, hf_config=hf_config
                 )
-            view = (
-                self.binding.prefill_view()
-                if step.mode == "prefill"
-                else self.binding.forward_view(forward_batch)
-            )
-            out = self.built.forward(
-                msgspec.structs.replace(step, view=view),
-                self.original,
-                input_ids,
-                positions,
-                forward_batch,
-                *args,
-                **kwargs,
-            )
-            if step.mode == "decode" and isinstance(self.binding, MegakernelBinding):
-                self.binding.finish_step(forward_batch)
-            return out
-
-        return forward
-
-    def wrapped_body(self, original: Callable) -> Callable:
-        # The prefill graph runner inspects the layer module's forward signature.
-        @functools.wraps(original)
-        def forward(input_ids, positions, forward_batch, *args, **kwargs):
-            step = self.built.plan_body(input_ids, forward_batch, *args, **kwargs)
-            if step is None:
-                return original(input_ids, positions, forward_batch, *args, **kwargs)
-            return self.built.forward_body(
-                msgspec.structs.replace(step, view=self.binding.prefill_view()),
-                original,
-                input_ids,
-                positions,
-                forward_batch,
-                *args,
-                **kwargs,
+            _refuse(errors)
+            binding = self.adapters.binding_class(
+                hf_config.architectures, kind=options.binding
+            )(model=model, role="draft" if is_draft else "target")
+            if isinstance(binding, MegakernelBinding):
+                binding.is_capturing = self.is_capturing
+            return (
+                tokens,
+                tensor_verify,
+                binding,
+                deadline_s(get_device().watchdog_timeout),
+                self.free_memory(),
             )
 
-        return forward
+        tokens, tensor_verify, binding, timeout, free_before = _local_phase(
+            "model validation", preflight
+        )
+        context = BuildContext(
+            widths=self.adapters.build_widths(
+                spec.max_rows, tokens, hf_config.architectures, is_draft=is_draft
+            ),
+            tokens_per_request=tokens,
+            deadline_s=timeout,
+            binding=None
+            if tokens > 1 and options.tensor_verify_binding_kind
+            else binding,
+        )
+        start = time.perf_counter()
+        tensor_entry = None
+
+        def build_verify():
+            nonlocal tensor_entry
+            tensor_entry = self.adapters.tensor_entry(
+                options.tensor_verify_binding_kind, binding
+            )
+            weights = tensor_entry.weights_view(
+                int(get_model().context_length), query_width=tokens
+            )
+            return options.tensor_verify_build(weights, float(context.deadline_s))
+
+        def bind(built):
+            entry = tensor_entry
+            if entry is None and _decode_entry_kind(built):
+                entry = self.adapters.tensor_entry(built.tensor_binding_kind, binding)
+            return _InstalledMegakernel(
+                built=built, binding=binding, prepare=spec.prepare, tensor_entry=entry
+            )
+
+        def stage_dispatch(installed):
+            built = installed.built
+            built_s = time.perf_counter() - start
+            used_mib = (free_before - self.free_memory()) / 2**20
+            if not built.widths:
+                # A spec may cover no step while offering only draft-side entries.
+                entries = _offered_entries(built)
+                if built.draft_sampler is not None:
+                    offers = "draft sampler"
+                elif entries:
+                    offers = "entries " + ", ".join(entries)
+                else:
+                    offers = "no step and no draft sampler"
+                logger.info("megakernel: %s: %s", spec.name, offers)
+                return
+            logger.info(
+                self.log_prefix
+                + "megakernel: active (%s: %s; widths %s; %s numerics; built in %.1f s, "
+                "%.1f MiB; wait deadline %.0f s)",
+                spec.name,
+                built.summary(),
+                list(built.widths),
+                spec.numerics.kind.value,
+                built_s,
+                used_mib,
+                context.deadline_s,
+            )
+            dispatch = _Dispatch(
+                built=built,
+                original=model.forward,
+                binding=binding,
+                tensor_entry=installed.tensor_entry,
+                is_capturing=self.is_capturing,
+            )
+            forward = dispatch.wrapped()
+            prefill = (
+                _stage_prefill_body(model, spec=spec, dispatch=dispatch)
+                if options.prefill_graph
+                else None
+            )
+            capture = (
+                _CaptureCheck(spec=spec, dispatch=dispatch, log_prefix=self.log_prefix)
+                if _decode_graphs_enabled()
+                else None
+            )
+
+            def publish():
+                model.forward = forward
+                if prefill is not None:
+                    prefill()
+                if capture is not None:
+                    model_runner.capture_tail_hooks.append(capture)
+
+            return publish
+
+        return MegakernelBuild(
+            spec=spec,
+            context=context,
+            bind=bind,
+            stage_dispatch=stage_dispatch,
+            build_override=build_verify if tensor_verify else None,
+        )
 
 
 def _stage_prefill_body(
@@ -1906,7 +1306,7 @@ def _stage_prefill_body(
     def publish():
         layer_model.forward = forward
         set_external_prefill_body(model, dispatch.built)
-        logger.info("NVIDIA megakernel: %s plans the prefill body", spec.name)
+        logger.info("megakernel: %s plans the prefill body", spec.name)
 
     return publish
 
@@ -1915,7 +1315,10 @@ class _CaptureCheck:
     """Once every decode graph is captured, log the ones that run the megakernel and
     refuse a runner none of whose graphs do."""
 
-    def __init__(self, *, spec: MegakernelSpec, dispatch: _Dispatch):
+    def __init__(
+        self, *, spec: MegakernelSpec, dispatch: _Dispatch, log_prefix: str = ""
+    ):
+        self.log_prefix = log_prefix
         self.spec, self.dispatch = spec, dispatch
         self.is_done = False
 
@@ -1940,7 +1343,8 @@ class _CaptureCheck:
                 f"(batch sizes {sorted(captured)}) runs {self.spec.name}"
             )
         logger.info(
-            "NVIDIA megakernel: %s runs the decode graphs of batch sizes %s (%d of "
+            self.log_prefix
+            + "megakernel: %s runs the decode graphs of batch sizes %s (%d of "
             "%d); every other step runs the standard forward",
             self.spec.name,
             routed,
