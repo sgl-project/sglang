@@ -1,6 +1,7 @@
 """Which block-FP8 linears the DCP owned route takes: --dcp-replicate-q-proj
 gathers q_b_proj only when an aiter-preshuffled weight can be unshuffled, and
-project-before-merge admits the same block-FP8 o_proj (not Marlin or MXFP8)."""
+project-before-merge admits the same block-FP8 o_proj (not Marlin or MXFP8).
+A layer that took the route also refuses online weight updates."""
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
@@ -17,6 +18,9 @@ import torch  # noqa: E402
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod  # noqa: E402
 from sglang.srt.layers.quantization.fp8_utils import is_block_fp8_linear  # noqa: E402
 from sglang.srt.model_executor.model_runner import _is_block_fp8  # noqa: E402
+from sglang.srt.model_executor.model_runner_components.weight_updater import (  # noqa: E402
+    _unsupported_derived_weight_cache_error,
+)
 
 
 def _method(*, marlin=False, mxfp8=False):
@@ -71,6 +75,19 @@ class TestDcpQrepBlockFp8(CustomTestCase):
         # gfx1250 preshuffles with an e8m0 scale the replica cannot re-prepare.
         e8m0 = _layer(preshuffled=True, scale_dtype=torch.float8_e8m0fnu)
         self.assertFalse(_is_block_fp8(e8m0))
+
+
+class TestDcpQrepRejectsOnlineUpdates(CustomTestCase):
+    def test_a_prepared_layer_rejects_an_online_weight_update(self):
+        model = torch.nn.Module()
+        model.layer = torch.nn.Module()
+        self.assertIsNone(_unsupported_derived_weight_cache_error(model))
+        model.layer._derived_weight_cache_error = (
+            "Online weight updates are not supported with --dcp-replicate-q-proj"
+        )
+        reason = _unsupported_derived_weight_cache_error(model)
+        self.assertIsNotNone(reason)
+        self.assertIn("--dcp-replicate-q-proj", reason)
 
 
 if __name__ == "__main__":
