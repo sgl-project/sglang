@@ -8,17 +8,27 @@ import fcntl
 import gc
 import os
 import pickle
+import socket
+import sys
 import tempfile
+import time
 import unittest
+import weakref
 from array import array
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 
 from sglang.srt.managers import io_struct, mm_utils
-from sglang.srt.managers.io_struct import RequestBatchWire, TokenizedEmbeddingReqInput
+from sglang.srt.managers.io_struct import (
+    MMInputsProcessError,
+    RequestBatchWire,
+    TokenizedEmbeddingReqInput,
+)
 from sglang.srt.managers.mm_utils import (
     ShmPointerMMData,
     discard_shm_features,
@@ -28,6 +38,10 @@ from sglang.srt.managers.mm_utils import (
     wrap_shm_features,
 )
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
+from sglang.srt.managers.scheduler_components import request_receiver as rr_mod
+from sglang.srt.managers.scheduler_components.request_receiver import (
+    SchedulerRequestReceiver,
+)
 from sglang.srt.multimodal.cache.preprocess_cache import (
     ADMIT_ALL,
     ADMIT_ON_REUSE,
@@ -51,13 +65,16 @@ from sglang.test.test_utils import maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=15, suite="base-a-test-cpu")
 
 
 @dataclasses.dataclass(frozen=True)
 class _DummyArtifact:
     artifact_key: str
     feature: torch.Tensor
+
+    def cache_size_items(self):
+        return (self.feature,)
 
 
 def _ident(tag: int) -> bytes:
@@ -77,7 +94,117 @@ def _tensor(seed: int, shape: tuple[int, ...] = (64, 64), dtype=torch.float32):
 
 
 def _shm_files(d: str) -> list[str]:
-    return sorted(n for n in os.listdir(d) if n.startswith(psc._CACHE_SHM_PREFIX))
+    return sorted(
+        n
+        for n in os.listdir(d)
+        if n.startswith((psc._CACHE_SHM_PREFIX, psc._TEMP_SHM_PREFIX))
+    )
+
+
+def _make_item(tensor: torch.Tensor, tag: int | None = None) -> MultimodalDataItem:
+    item = MultimodalDataItem(modality=Modality.IMAGE, feature=tensor)
+    if tag is not None:
+        item.set_identity(_ident(tag))
+    return item
+
+
+def _make_req(items: list[MultimodalDataItem], rid: str = "r1"):
+    return TokenizedEmbeddingReqInput(
+        rid=rid,
+        input_text="",
+        input_ids=array("q", [1]),
+        mm_inputs=MultimodalProcessorOutput(mm_items=items),
+        token_type_ids=None,
+        sampling_params=SamplingParams(max_new_tokens=1),
+        time_stats=APIServerReqTimeStats(),
+    )
+
+
+def _gloo_finalize_worker(
+    rank: int,
+    port: int,
+    shm_dirs: tuple[str, str],
+    batches_bytes: tuple[bytes, bytes, bytes],
+    expected_bytes: bytes,
+    ready_q,
+    release_ev,
+    out_q,
+):
+    """Run real 2-rank Gloo _finalize_shm_features checks with a delayed rank 1."""
+    dist.init_process_group(
+        backend="gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=2
+    )
+    try:
+        group = dist.new_group(ranks=[0, 1], backend="gloo")
+        receiver = ShmFeatureReceiverCache(
+            max_bytes=8 << 20, shm_dir=shm_dirs[rank], async_remove=False
+        )
+        req_recv = SchedulerRequestReceiver(
+            recv_from_tokenizer=None,
+            recv_skipper=None,
+            input_blocker=None,
+            mm_receiver=None,
+            model_config=SimpleNamespace(is_multimodal=True),
+            max_recv_per_poll=-1,
+            request_retirer=None,
+            get_last_batch=lambda: None,
+            rust_server_mode=False,
+        )
+        expected = pickle.loads(expected_bytes)
+        parallel = SimpleNamespace(
+            attn_dp_enabled=False, tp_size=2, tp_group=SimpleNamespace(cpu_group=group)
+        )
+        barrier_calls = [0]
+        real_barrier = rr_mod.barrier
+
+        def counting_barrier(*args, **kwargs):
+            barrier_calls[0] += 1
+            return real_barrier(*args, **kwargs)
+
+        with (
+            patch.object(mm_utils, "_get_is_default_transport", return_value=False),
+            patch.object(
+                mm_utils,
+                "get_serving",
+                return_value=SimpleNamespace(skip_tokenizer_init=False),
+            ),
+            patch.object(mm_utils, "get_mm_shm_receiver_cache", return_value=receiver),
+            patch.object(rr_mod, "get_parallel", return_value=parallel),
+            patch.object(rr_mod, "barrier", side_effect=counting_barrier),
+        ):
+            # 1. cached-only batch skips barrier; delayed rank 1 still opens pinned file
+            cached_batch = pickle.loads(batches_bytes[0])
+            if rank == 1:
+                time.sleep(0.05)
+            req_recv._finalize_shm_features(cached_batch)
+            b1 = barrier_calls[0]
+            ok1 = torch.equal(
+                cached_batch[0].mm_inputs.mm_items[0].feature, expected[0]
+            )
+            ready_q.put(rank)
+            release_ev.wait(timeout=10.0)
+
+            # 2. mixed batch (cached + one-shot) keeps pre-unlink barrier for delayed rank 1
+            mixed_batch = pickle.loads(batches_bytes[1])
+            if rank == 1:
+                time.sleep(0.05)
+            req_recv._finalize_shm_features(mixed_batch)
+            b2 = barrier_calls[0] - b1
+            ok2 = torch.equal(
+                mixed_batch[0].mm_inputs.mm_items[0].feature, expected[0]
+            ) and torch.equal(mixed_batch[1].mm_inputs.mm_items[0].feature, expected[1])
+
+            # 3. rank-1-only open failure rejects bad request on both ranks via all_reduce
+            fail_batch = pickle.loads(batches_bytes[2])
+            req_recv._finalize_shm_features(fail_batch)
+            ok3 = torch.equal(
+                fail_batch[0].mm_inputs.mm_items[0].feature, expected[0]
+            ) and isinstance(fail_batch[1].mm_inputs, MMInputsProcessError)
+
+            receiver.clear()
+            out_q.put((rank, b1, b2, ok1, ok2, ok3))
+    finally:
+        dist.destroy_process_group()
 
 
 class TestPairedShmFeatureCache(unittest.TestCase):
@@ -101,6 +228,28 @@ class TestPairedShmFeatureCache(unittest.TestCase):
             f_frsize=4096, f_blocks=total // 4096, f_bavail=avail // 4096
         )
         with patch.object(psc.os, "statvfs", return_value=st):
+            yield
+
+    @contextmanager
+    def _mm_shm_env(self, receiver: ShmFeatureReceiverCache | None = None):
+        with ExitStack() as stack:
+            stack.enter_context(
+                patch.object(mm_utils, "_get_is_default_transport", return_value=False)
+            )
+            stack.enter_context(
+                patch.object(
+                    mm_utils,
+                    "get_serving",
+                    return_value=SimpleNamespace(skip_tokenizer_init=False),
+                )
+            )
+            if receiver is not None:
+                stack.enter_context(
+                    patch.object(
+                        mm_utils, "get_mm_shm_receiver_cache", return_value=receiver
+                    )
+                )
+            stack.enter_context(self._statvfs())
             yield
 
     def _sender(self, **kw) -> ShmFeatureSenderCache:
@@ -132,6 +281,7 @@ class TestPairedShmFeatureCache(unittest.TestCase):
         t: torch.Tensor,
         admit=True,
         leases=None,
+        gen=None,
     ):
         return s.try_wrap_tensor(
             cache_key=self._key(tag, t),
@@ -139,6 +289,7 @@ class TestPairedShmFeatureCache(unittest.TestCase):
             precomputed_hash=tag,
             admit_new=admit,
             leases=[] if leases is None else leases,
+            expected_generation=gen,
         )
 
     @staticmethod
@@ -147,9 +298,15 @@ class TestPairedShmFeatureCache(unittest.TestCase):
             lease.release()
 
     def _fake_shm(
-        self, suffix: str, payload: bytes, pid: int | None = None, lock: bool = False
+        self,
+        suffix: str,
+        payload: bytes,
+        *,
+        pid: int | None = None,
+        lock: bool = False,
+        temp: bool = False,
     ):
-        tmp = os.path.join(self.shm_dir, f".{suffix}")
+        tmp = os.path.join(self.shm_dir, f".raw_{suffix}")
         fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
         if lock:
             fcntl.flock(fd, fcntl.LOCK_SH)
@@ -158,7 +315,12 @@ class TestPairedShmFeatureCache(unittest.TestCase):
         if not lock:
             os.close(fd)
             fd = -1
-        name = f"{psc._CACHE_SHM_PREFIX}{ino}_{pid or os.getpid()}_{suffix}"
+        use_pid = pid or os.getpid()
+        name = (
+            f"{psc._TEMP_SHM_PREFIX}{use_pid}_{suffix}"
+            if temp
+            else f"{psc._CACHE_SHM_PREFIX}{ino}_{use_pid}_{suffix}"
+        )
         path = os.path.join(self.shm_dir, name)
         os.rename(tmp, path)
         return name, path, ino, fd
@@ -177,14 +339,18 @@ class TestPairedShmFeatureCache(unittest.TestCase):
                 (_shm_files(self.shm_dir), s.stats()["promotions"]), ([], 0)
             )
 
-            img1 = _tensor(0, (32, 32), torch.bfloat16)
-            img4 = _tensor(40, (16, 48), torch.uint8)
+            img1, img4 = (
+                _tensor(0, (32, 32), torch.bfloat16),
+                _tensor(40, (16, 48), torch.uint8),
+            )
             admit = s.begin_request([self._key(1, img1), self._key(4, img4)])
             self.assertTrue(admit)
 
             l2 = []
-            r1 = self._wrap(s, 1, img1, admit, l2)
-            r4 = self._wrap(s, 4, img4, admit, l2)
+            r1, r4 = (
+                self._wrap(s, 1, img1, admit, l2),
+                self._wrap(s, 4, img4, admit, l2),
+            )
             self.assertIsInstance(r1, CachedShmFeatureRef)
             self.assertIsInstance(r4, CachedShmFeatureRef)
             self.assertEqual(len(_shm_files(self.shm_dir)), 2)
@@ -198,8 +364,10 @@ class TestPairedShmFeatureCache(unittest.TestCase):
 
             self.assertTrue(s.begin_request([self._key(1, img1), self._key(4, img4)]))
             l3 = []
-            r1_b = self._wrap(s, 1, img1, True, l3)
-            r4_b = self._wrap(s, 4, img4, True, l3)
+            r1_b, r4_b = (
+                self._wrap(s, 1, img1, True, l3),
+                self._wrap(s, 4, img4, True, l3),
+            )
             self.assertEqual((r1_b.shm_name, r4_b.shm_name), (r1.shm_name, r4.shm_name))
             self.assertEqual(len(_shm_files(self.shm_dir)), 2)
             self.assertEqual(tp0.resolve(r1_b).data_ptr(), v0_1.data_ptr())
@@ -207,8 +375,8 @@ class TestPairedShmFeatureCache(unittest.TestCase):
             self.assertEqual((tp0.stats()["hits"], tp1.stats()["hits"]), (1, 1))
             self._release(l3)
 
-    def test_multi_worker_isolation_and_independent_clear(self):
-        """Two tokenizer workers sharing a scheduler receiver never collide on the same identity."""
+    def test_multi_sender_isolation_and_independent_clear(self):
+        """Two distinct senders sharing a receiver never collide on identical item keys."""
         wa = self._sender(admission=ADMIT_ALL, tokenizer_worker_num=2)
         wb = self._sender(admission=ADMIT_ALL, tokenizer_worker_num=2)
         r = self._receiver()
@@ -220,13 +388,15 @@ class TestPairedShmFeatureCache(unittest.TestCase):
                 self._wrap(wb, 99, tb, leases=l1),
             )
             self.assertNotEqual(ra.sender_id, rb.sender_id)
-            self.assertTrue(torch.equal(r.resolve(ra), ta))
-            self.assertTrue(torch.equal(r.resolve(rb), tb))
+            self.assertTrue(
+                torch.equal(r.resolve(ra), ta) and torch.equal(r.resolve(rb), tb)
+            )
             self._release(l1)
 
             wa.clear(drain=True)
-            ra2 = self._wrap(wa, 100, ta2, leases=l2)
-            self.assertTrue(torch.equal(r.resolve(ra2), ta2))
+            self.assertTrue(
+                torch.equal(r.resolve(self._wrap(wa, 100, ta2, leases=l2)), ta2)
+            )
             self.assertEqual((r.stats()["pruned"], r.stats()["entries"]), (1, 2))
             self.assertTrue(
                 torch.equal(r.resolve(self._wrap(wb, 99, tb, leases=l2)), tb)
@@ -238,12 +408,13 @@ class TestPairedShmFeatureCache(unittest.TestCase):
         """Pinned entries resist eviction so max_budget_bytes is never exceeded; live views survive."""
         t1, t2, t3 = _tensor(1), _tensor(2), _tensor(3)
         nb = t1.nbytes
-        s = self._sender(max_budget_bytes=2 * nb, admission=ADMIT_ALL)
-        r = self._receiver(max_bytes=4 * nb)
+        s, r = (
+            self._sender(max_budget_bytes=2 * nb, admission=ADMIT_ALL),
+            self._receiver(max_bytes=4 * nb),
+        )
         with self._statvfs():
             l1, l2, l3 = [], [], []
-            r1 = self._wrap(s, 1, t1, leases=l1)
-            r2 = self._wrap(s, 2, t2, leases=l2)
+            r1, r2 = self._wrap(s, 1, t1, leases=l1), self._wrap(s, 2, t2, leases=l2)
             v1 = r.resolve(r1)
             self.assertTrue(torch.equal(r.resolve(r2), t2))
 
@@ -262,46 +433,70 @@ class TestPairedShmFeatureCache(unittest.TestCase):
             self.assertTrue(torch.equal(v1, t1))
             self._release(l2 + l3)
 
-    def test_preprocess_cache_swap_and_demotion_avoid_double_storage(self):
-        """Promotion swaps preprocess-cache heap tensors to SHM; eviction demotes them back."""
+    def test_preprocess_cache_swap_rebind_on_hit_and_demotion(self):
+        """Promotion swaps heap->SHM, hits rebind fresh heap copies after A/B/A eviction,
+        and eviction demotes retained entries back to host heap."""
         t1, t2 = _tensor(11), _tensor(22)
-        pc = MultimodalPreprocessCache(
-            max_size_bytes=4 * t1.nbytes, admission=ADMIT_ALL
-        )
-        pc.put("a1", _DummyArtifact("a1", t1))
-        pc.put("a2", _DummyArtifact("a2", t2))
+        nb = t1.nbytes
+        pc = MultimodalPreprocessCache(max_size_bytes=nb + nb // 2, admission=ADMIT_ALL)
+        pc.put("a", _DummyArtifact("a", t1))
         s = self._sender(
-            max_budget_bytes=t1.nbytes, admission=ADMIT_ALL, preprocess_cache=pc
+            max_budget_bytes=nb + nb // 2, admission=ADMIT_ALL, preprocess_cache=pc
+        )
+
+        with self._statvfs():
+            la, lb, la2 = [], [], []
+            ref_a = self._wrap(s, 11, t1, leases=la)
+            shm_view_a = pc.get("a").feature
+            self.assertIsNot(shm_view_a, t1)
+
+            pc.put("b", _DummyArtifact("b", t2))
+            self.assertIsNone(pc.get("a"))
+            self.assertIsNone(self._wrap(s, 22, t2, leases=lb))
+            la[0].release()
+
+            t1_fresh = _tensor(11)
+            pc.put("a", _DummyArtifact("a", t1_fresh))
+            ref_a_hit = self._wrap(s, 11, t1_fresh, leases=la2)
+            self.assertEqual(ref_a_hit.shm_name, ref_a.shm_name)
+            rebound = pc.get("a").feature
+            self.assertIsNot(rebound, t1_fresh)
+            self.assertEqual(rebound.data_ptr(), shm_view_a.data_ptr())
+            la2[0].release()
+
+        pc2 = MultimodalPreprocessCache(max_size_bytes=4 * nb, admission=ADMIT_ALL)
+        pc2.put("a1", _DummyArtifact("a1", t1))
+        pc2.put("a2", _DummyArtifact("a2", t2))
+        s2 = self._sender(
+            max_budget_bytes=nb, admission=ADMIT_ALL, preprocess_cache=pc2
         )
         with self._statvfs():
             l1, l2 = [], []
-            r1 = self._wrap(s, 11, t1, leases=l1)
-            self.assertIsNotNone(r1)
-            swapped = pc.get("a1").feature
-            self.assertIsNot(swapped, t1)
-            self.assertTrue(torch.equal(swapped, t1))
+            r1 = self._wrap(s2, 11, t1, leases=l1)
+            swapped = pc2.get("a1").feature
             l1[0].release()
-
-            self.assertIsNotNone(self._wrap(s, 22, t2, leases=l2))
+            self.assertIsNotNone(self._wrap(s2, 22, t2, leases=l2))
             self.assertFalse(os.path.exists(os.path.join(self.shm_dir, r1.shm_name)))
-            demoted = pc.get("a1").feature
+            demoted = pc2.get("a1").feature
             self.assertIsNot(demoted, swapped)
             self.assertTrue(torch.equal(demoted, t1))
             demoted[0, 0] = -99.0
             self.assertEqual(float(demoted[0, 0]), -99.0)
             l2[0].release()
 
-    def test_clear_defers_unlink_for_in_flight_entries_and_heals_flush(self):
-        """clear() keeps in-flight segments alive until leases release, healing receiver flush."""
+    def test_clear_defers_unlink_and_preflush_generation_bypasses_cache(self):
+        """clear() keeps in-flight segments alive; pre-flush work routes to one-shot SHM under admit=all."""
         s, r, t = (
             self._sender(admission=ADMIT_ALL),
             self._receiver(),
             _tensor(5, (32, 32)),
         )
-        with self._statvfs():
+        with self._mm_shm_env():
             leases = []
             ref = self._wrap(s, 5, t, leases=leases)
             p = os.path.join(self.shm_dir, ref.shm_name)
+            stale_gen = s.generation
+
             r.clear()
             s.clear(drain=True)
             self.assertTrue(os.path.exists(p))
@@ -313,20 +508,59 @@ class TestPairedShmFeatureCache(unittest.TestCase):
                 (s.stats()["deferred_unlink"], s.stats()["live_bytes"]), (0, 0)
             )
 
-    def test_flock_crash_reclaim_works_across_pid_namespaces(self):
-        """Reclaim uses flock(LOCK_EX|LOCK_NB), not the PID in the filename."""
-        _, dead_path, _, _ = self._fake_shm("dead0001", b"x" * 128)
-        _, live_path, _, live_fd = self._fake_shm(
+            stale_req, stale_leases = (
+                _make_req([_make_item(_tensor(6, (32, 32)), 6)], rid="stale"),
+                [],
+            )
+            wrap_shm_features(
+                stale_req,
+                shm_cache_sender=s,
+                shm_cache_leases=stale_leases,
+                shm_cache_generation=stale_gen,
+            )
+            self.assertIsInstance(
+                stale_req.mm_inputs.mm_items[0].feature, ShmPointerMMData
+            )
+            self.assertEqual(
+                (stale_leases, s.stats()["entries"], _shm_files(self.shm_dir)),
+                ([], 0, []),
+            )
+            discard_shm_features(stale_req)
+
+            fresh_req, fresh_leases = (
+                _make_req([_make_item(_tensor(6, (32, 32)), 6)], rid="fresh"),
+                [],
+            )
+            wrap_shm_features(
+                fresh_req,
+                shm_cache_sender=s,
+                shm_cache_leases=fresh_leases,
+                shm_cache_generation=s.generation,
+            )
+            self.assertIsInstance(
+                fresh_req.mm_inputs.mm_items[0].feature, CachedShmFeatureRef
+            )
+            self._release(fresh_leases)
+
+    def test_flock_crash_reclaim_covers_published_and_hidden_temp_files(self):
+        """Reclaim sweeps published segments and hidden fallback temp files by flock, not PID."""
+        _, dead_pub, _, _ = self._fake_shm("dead0001", b"x" * 128)
+        _, dead_tmp, _, _ = self._fake_shm("dead0002", b"t" * 64, temp=True)
+        _, live_pub, _, live_pub_fd = self._fake_shm(
             "live0001", b"y" * 256, pid=999999, lock=True
         )
+        _, live_tmp, _, live_tmp_fd = self._fake_shm(
+            "live0002", b"z" * 32, pid=999999, lock=True, temp=True
+        )
         try:
-            self.assertEqual(reclaim_stale_cached_shm(self.shm_dir), (1, 128))
-            self.assertFalse(os.path.exists(dead_path))
-            self.assertTrue(os.path.exists(live_path))
+            self.assertEqual(reclaim_stale_cached_shm(self.shm_dir), (2, 192))
+            self.assertFalse(os.path.exists(dead_pub) or os.path.exists(dead_tmp))
+            self.assertTrue(os.path.exists(live_pub) and os.path.exists(live_tmp))
         finally:
-            os.close(live_fd)
-        self.assertEqual(reclaim_stale_cached_shm(self.shm_dir), (1, 256))
-        self.assertFalse(os.path.exists(live_path))
+            os.close(live_pub_fd)
+            os.close(live_tmp_fd)
+        self.assertEqual(reclaim_stale_cached_shm(self.shm_dir), (2, 288))
+        self.assertFalse(os.path.exists(live_pub) or os.path.exists(live_tmp))
 
     def test_wire_roundtrip_wrap_unwrap_and_discard_safety(self):
         """CachedShmFeatureRef round-trips across msgpack and pickle IPC; discard never unlinks it."""
@@ -336,35 +570,8 @@ class TestPairedShmFeatureCache(unittest.TestCase):
             _tensor(8, (16, 16), torch.float32),
         )
 
-        def make_req(with_oneshot: bool):
-            item = MultimodalDataItem(modality=Modality.IMAGE, feature=ct)
-            item.set_identity(_ident(7))
-            items = [item] + (
-                [MultimodalDataItem(modality=Modality.IMAGE, feature=one_t)]
-                if with_oneshot
-                else []
-            )
-            return TokenizedEmbeddingReqInput(
-                rid="r1",
-                input_text="",
-                input_ids=array("q", [1]),
-                mm_inputs=MultimodalProcessorOutput(mm_items=items),
-                token_type_ids=None,
-                sampling_params=SamplingParams(max_new_tokens=1),
-                time_stats=APIServerReqTimeStats(),
-            )
-
-        with (
-            patch.object(mm_utils, "_get_is_default_transport", return_value=False),
-            patch.object(
-                mm_utils,
-                "get_serving",
-                return_value=SimpleNamespace(skip_tokenizer_init=False),
-            ),
-            patch.object(mm_utils, "get_mm_shm_receiver_cache", return_value=r),
-            self._statvfs(),
-        ):
-            req, leases = make_req(False), []
+        with self._mm_shm_env(r):
+            req, leases = _make_req([_make_item(ct, 7)]), []
             wrap_shm_features(req, shm_cache_sender=s, shm_cache_leases=leases)
             self.assertTrue(
                 has_shm_features([req]) and not has_oneshot_shm_features([req])
@@ -383,7 +590,7 @@ class TestPairedShmFeatureCache(unittest.TestCase):
             self.assertTrue(torch.equal(dec.mm_inputs.mm_items[0].feature, ct))
             self._release(leases)
 
-            mixed, ml = make_req(True), []
+            mixed, ml = _make_req([_make_item(ct, 7), _make_item(one_t)]), []
             wrap_shm_features(mixed, shm_cache_sender=s, shm_cache_leases=ml)
             self.assertTrue(has_oneshot_shm_features([mixed]))
             self.assertIsInstance(mixed.mm_inputs.mm_items[1].feature, ShmPointerMMData)
@@ -421,23 +628,53 @@ class TestPairedShmFeatureCache(unittest.TestCase):
         with self.assertRaises(OSError):
             r.resolve(CachedShmFeatureRef(shm_name=sym, **kw))
 
-    def test_transient_vs_permanent_errno_and_non_colocated_bypass(self):
-        """Transient ENOSPC retries; permanent EPERM disables; non-colocated modes bypass."""
+    def test_warm_cooldown_permanent_errno_and_factory_gates(self):
+        """Warm probe/statvfs honor transient cooldown; permanent EPERM disables;
+        multi-worker / non-colocated / EPD modes bypass factory."""
         s, t = self._sender(admission=ADMIT_ALL), _tensor(1, (32, 32))
+        self.assertTrue(s._probe_ok)
+        now = [100.0]
+
         with (
-            patch.object(psc.os, "statvfs", side_effect=OSError(errno.ENOSPC, "full")),
-            patch.object(psc.time, "monotonic", return_value=100.0),
+            self._statvfs(),
+            patch.object(
+                s, "_create_segment", side_effect=OSError(errno.ENOSPC, "full")
+            ) as mc,
+            patch.object(psc.time, "monotonic", side_effect=lambda: now[0]),
         ):
-            s._statvfs._total_bytes = None
             self.assertIsNone(self._wrap(s, 1, t))
+            now[0] = 110.0
+            self.assertIsNone(self._wrap(s, 1, t))
+            self.assertEqual(mc.call_count, 1)
             self.assertTrue(s.enabled)
 
-        leases = []
-        with self._statvfs(), patch.object(psc.time, "monotonic", return_value=131.0):
+        leases, now[0] = [], 131.0
+        with (
+            self._statvfs(),
+            patch.object(psc.time, "monotonic", side_effect=lambda: now[0]),
+        ):
             self.assertIsInstance(
                 self._wrap(s, 1, t, leases=leases), CachedShmFeatureRef
             )
         leases[0].release()
+
+        now[0] = 200.0
+        with (
+            patch.object(
+                psc.os, "statvfs", side_effect=OSError(errno.ENOSPC, "full")
+            ) as msv,
+            patch.object(psc.time, "monotonic", side_effect=lambda: now[0]),
+        ):
+            self.assertEqual(s._statvfs.total_and_available_bytes(), (0, 0))
+            now[0] = 210.0
+            self.assertEqual(s._statvfs.total_and_available_bytes(), (0, 0))
+            self.assertEqual(msv.call_count, 1)
+        now[0] = 231.0
+        with (
+            self._statvfs(),
+            patch.object(psc.time, "monotonic", side_effect=lambda: now[0]),
+        ):
+            self.assertGreater(s._statvfs.total_and_available_bytes()[0], 0)
 
         sp = self._sender(admission=ADMIT_ALL)
         with (
@@ -453,7 +690,11 @@ class TestPairedShmFeatureCache(unittest.TestCase):
         self.assertIsNone(
             create_mm_shm_sender_cache(preprocess_cache=MultimodalPreprocessCache(0))
         )
-        for mode, enc in (("default", False), ("cuda_ipc", True)):
+        for mode, enc, workers in (
+            ("default", False, 1),
+            ("cuda_ipc", True, 1),
+            ("cuda_ipc", False, 2),
+        ):
             with (
                 patch.object(psc.sys, "platform", "linux"),
                 patch.object(psc, "determine_tensor_transport_mode", return_value=mode),
@@ -461,7 +702,7 @@ class TestPairedShmFeatureCache(unittest.TestCase):
                     psc,
                     "get_serving",
                     return_value=SimpleNamespace(
-                        skip_tokenizer_init=False, tokenizer_worker_num=1
+                        skip_tokenizer_init=False, tokenizer_worker_num=workers
                     ),
                 ),
                 patch.object(
@@ -472,9 +713,46 @@ class TestPairedShmFeatureCache(unittest.TestCase):
             ):
                 self.assertIsNone(create_mm_shm_sender_cache(preprocess_cache=on))
 
-    def test_async_remover_thread_limit_fallback_and_full_cache_churn(self):
-        """Thread.start failure falls back inline; full-cache async churn promotes cleanly under cap."""
+    def test_async_remover_idle_release_fallback_and_full_cache_churn(self):
+        """Idle remover drops last evicted tensor without drain(); Thread.start falls back inline;
+        full-cache async churn promotes cleanly under cap."""
         t1, t2 = _tensor(101), _tensor(102)
+
+        pc = MultimodalPreprocessCache(
+            max_size_bytes=4 * t1.nbytes, admission=ADMIT_ALL
+        )
+        pc.put("k1", _DummyArtifact("k1", t1))
+        s_idle = self._sender(
+            max_budget_bytes=t1.nbytes,
+            admission=ADMIT_ALL,
+            preprocess_cache=pc,
+            async_remove=True,
+        )
+        with self._statvfs():
+            l1, l2 = [], []
+            r1 = self._wrap(s_idle, 101, t1, leases=l1)
+            entry1 = s_idle._entries[self._key(101, t1)]
+            tensor_wref, mapping_wref = (
+                weakref.ref(entry1.tensor),
+                weakref.ref(entry1.mapping),
+            )
+            del entry1
+            l1[0].release()
+
+            self._wrap(s_idle, 102, t2, leases=l2)
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and (
+                s_idle.stats()["pending_removal_bytes"] > 0
+                or os.path.exists(os.path.join(self.shm_dir, r1.shm_name))
+            ):
+                time.sleep(0.005)
+            time.sleep(0.02)
+            gc.collect()
+            self.assertIsNone(tensor_wref())
+            self.assertIsNone(mapping_wref())
+            self.assertTrue(s_idle._remover._thread.is_alive())
+            self._release(l2)
+
         sfb = self._sender(
             max_budget_bytes=t1.nbytes, admission=ADMIT_ALL, async_remove=True
         )
@@ -493,7 +771,7 @@ class TestPairedShmFeatureCache(unittest.TestCase):
             )
             self.assertFalse(os.path.exists(pa))
             self.assertEqual(sfb.stats()["pending_removal_bytes"], 0)
-            l2[0].release()
+            self._release(l2)
 
         cap = 6
         sc = self._sender(
@@ -519,17 +797,113 @@ class TestPairedShmFeatureCache(unittest.TestCase):
                 (sc.stats()["promotions"], sc.stats()["skips_over_budget"]), (12, 0)
             )
 
+    @unittest.skipUnless(
+        sys.platform == "linux" and dist.is_available() and os.path.isdir("/dev/shm"),
+        "requires Linux Gloo and /dev/shm",
+    )
+    def test_two_process_gloo_finalize_shm_features_consensus_and_lifetime(self):
+        """Two real Gloo ranks verify barrier skipping, mixed barrier sync, lease lifetime,
+        and rank-local failure consensus through _finalize_shm_features."""
+        s = self._sender(admission=ADMIT_ALL)
+        t_ok = _tensor(31, (32, 32), torch.bfloat16)
+        t_one = _tensor(32, (16, 16), torch.float32)
+        t_bad = _tensor(33, (32, 32), torch.bfloat16)
+        with self._mm_shm_env():
+            leases = []
+            req_cached = _make_req([_make_item(t_ok, 31)], rid="cached")
+            wrap_shm_features(req_cached, shm_cache_sender=s, shm_cache_leases=leases)
+            ok_ref = req_cached.mm_inputs.mm_items[0].feature
+            self.assertIsInstance(ok_ref, CachedShmFeatureRef)
+
+            req_mix_cached = _make_req([_make_item(t_ok, 31)], rid="mix-cached")
+            wrap_shm_features(
+                req_mix_cached, shm_cache_sender=s, shm_cache_leases=leases
+            )
+            req_mix_one = _make_req([_make_item(t_one)], rid="mix-one")
+            wrap_shm_features(req_mix_one)
+
+            req_f_ok = _make_req([_make_item(t_ok, 31)], rid="f-ok")
+            req_f_bad = _make_req([_make_item(t_bad, 33)], rid="f-bad")
+            wrap_shm_features(req_f_ok, shm_cache_sender=s, shm_cache_leases=leases)
+            wrap_shm_features(req_f_bad, shm_cache_sender=s, shm_cache_leases=leases)
+
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(self.shm_dir)) as r1_dir:
+            os.link(
+                os.path.join(self.shm_dir, ok_ref.shm_name),
+                os.path.join(r1_dir, ok_ref.shm_name),
+            )
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                sock.bind(("127.0.0.1", 0))
+                port = sock.getsockname()[1]
+
+            ctx = mp.get_context("spawn")
+            ready_q, out_q, release_ev = ctx.Queue(), ctx.Queue(), ctx.Event()
+            batches = (
+                pickle.dumps([req_cached]),
+                pickle.dumps([req_mix_cached, req_mix_one]),
+                pickle.dumps([req_f_ok, req_f_bad]),
+            )
+            expected = pickle.dumps((t_ok, t_one))
+            procs = [
+                ctx.Process(
+                    target=_gloo_finalize_worker,
+                    args=(
+                        rank,
+                        port,
+                        (self.shm_dir, r1_dir),
+                        batches,
+                        expected,
+                        ready_q,
+                        release_ev,
+                        out_q,
+                    ),
+                )
+                for rank in (0, 1)
+            ]
+            for p in procs:
+                p.start()
+            try:
+                self.assertEqual(
+                    {ready_q.get(timeout=15), ready_q.get(timeout=15)}, {0, 1}
+                )
+                self.assertTrue(
+                    os.path.exists(os.path.join(self.shm_dir, ok_ref.shm_name))
+                )
+                release_ev.set()
+                results = sorted(out_q.get(timeout=15) for _ in (0, 1))
+                for p in procs:
+                    p.join(timeout=15)
+                    self.assertEqual(p.exitcode, 0)
+            finally:
+                for p in procs:
+                    if p.is_alive():
+                        p.terminate()
+                        p.join(timeout=5)
+                self._release(leases)
+
+            for rank, b1, b2, ok1, ok2, ok3 in results:
+                self.assertEqual((b1, b2), (0, 1), f"rank {rank} barrier counts")
+                self.assertTrue(ok1 and ok2 and ok3, f"rank {rank} checks failed")
+            self.assertTrue(os.path.exists(os.path.join(self.shm_dir, ok_ref.shm_name)))
+            s.clear(drain=True)
+            self.assertFalse(
+                os.path.exists(os.path.join(self.shm_dir, ok_ref.shm_name))
+            )
+
     @unittest.skipUnless(os.path.isdir("/dev/shm"), "requires /dev/shm")
     def test_real_dev_shm_roundtrip_and_cleanup(self):
-        """Real /dev/shm promotion, receiver mmap, and shutdown leave zero files behind."""
+        """Real /dev/shm promotion, receiver mmap, clear hook drain, and shutdown leave zero files."""
+        pc = MultimodalPreprocessCache(max_size_bytes=4 << 20, admission=ADMIT_ALL)
         s = ShmFeatureSenderCache(
             max_budget_bytes=4 << 20,
             admission=ADMIT_ALL,
+            preprocess_cache=pc,
             shm_dir="/dev/shm",
             min_tensor_bytes=16,
             async_remove=True,
             run_startup_reclaim=False,
         )
+        pc.register_clear_hook(lambda: s.clear(drain=True))
         r = ShmFeatureReceiverCache(
             max_bytes=4 << 20, shm_dir="/dev/shm", async_remove=True
         )
@@ -542,9 +916,10 @@ class TestPairedShmFeatureCache(unittest.TestCase):
         self.assertTrue(os.path.exists(p))
         self.assertTrue(torch.equal(r.resolve(ref), t))
         leases[0].release()
+        pc.clear()
+        self.assertFalse(os.path.exists(p))
         r.clear()
         s.shutdown()
-        self.assertFalse(os.path.exists(p))
 
 
 if __name__ == "__main__":

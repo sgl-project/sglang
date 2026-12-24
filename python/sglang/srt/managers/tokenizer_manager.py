@@ -390,6 +390,9 @@ class ReqState:
     # Sender-side pins keeping cached /dev/shm feature files named until the
     # scheduler emits the first output (or aborts/fails dispatch).
     mm_shm_leases: Optional[List[ShmCacheLease]] = None
+    # Sender cache generation observed before async multimodal preprocessing, so
+    # work that predates /flush_cache cannot repopulate the new SHM generation.
+    mm_shm_cache_gen: Optional[int] = None
 
     def release_mm_shm_leases(self) -> None:
         leases = self.mm_shm_leases
@@ -1799,6 +1802,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         published_mm_inputs = None
         try:
             if should_run_mm_processor:
+                if self._mm_shm_sender_cache is not None:
+                    req_state = self.rid_to_state.get(obj.rid)
+                    if isinstance(req_state, ReqState):
+                        req_state.mm_shm_cache_gen = (
+                            self._mm_shm_sender_cache.generation
+                        )
                 if obj.image_data is not None and not isinstance(obj.image_data, list):
                     obj.image_data = [obj.image_data]
                 if obj.video_data is not None and not isinstance(obj.video_data, list):
@@ -3077,6 +3086,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 pending_handles=pending_handles,
                 shm_cache_sender=self._mm_shm_sender_cache if use_paired_shm else None,
                 shm_cache_leases=shm_cache_leases if use_paired_shm else None,
+                shm_cache_generation=(
+                    state.mm_shm_cache_gen if use_paired_shm else None
+                ),
             )
             time_stats = tokenized_obj.time_stats
             tokenized_obj.wrap_pickle_fields()
@@ -3743,6 +3755,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 # request's unsent count moves to the warmup and ends when the
                 # warmup is sent.
                 initial_state = request_states[objs[i].rid]
+                state.mm_shm_cache_gen = initial_state.mm_shm_cache_gen
                 state.unsent_dp_rank = initial_state.unsent_dp_rank
                 state.unsent_tokens = initial_state.unsent_tokens
                 initial_state.unsent_dp_rank = None
@@ -3779,6 +3792,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     tokenized_obj.rid = tmp_obj.regenerate_rid()
                     self._init_req_state(tmp_obj)
                     state = self.rid_to_state[tmp_obj.rid]
+                    state.mm_shm_cache_gen = request_states[
+                        objs[i].rid
+                    ].mm_shm_cache_gen
                     # Initial states own the references until every sample exists.
                     state.lora_released = True
                     request_states[tmp_obj.rid] = state
@@ -4476,9 +4492,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     or first_output_time
                 )
                 state.time_stats.set_last_time(ts=first_output_time)
-            # Once any output arrives from the scheduler, every rank has already
-            # materialized this request's cached SHM feature references.
-            state.release_mm_shm_leases()
+                # Once the first output arrives from the scheduler, every rank has
+                # already materialized this request's cached SHM feature references.
+                state.release_mm_shm_leases()
 
             if state.finished:
                 span_attrs = (

@@ -50,7 +50,6 @@ from sglang.srt.multimodal.transport.host_copy import (
 )
 from sglang.srt.multimodal.transport.paired_shm_cache import (
     FIELD_FEATURE,
-    FIELD_MODEL_SPECIFIC_DATA,
     FIELD_PRECOMPUTED_EMBEDDINGS,
     CachedShmFeatureRef,
     ShmFeatureSenderCache,
@@ -1655,15 +1654,16 @@ class _ShmWrapContext:
     sender: ShmFeatureSenderCache
     leases: list
     admit_new: bool
+    expected_generation: Optional[int] = None
 
 
-def _model_specific_shm_values(item, handle_types=_ANY_SHM_HANDLE_TYPES):
-    """Yield the ``model_specific_data`` entries matching ``handle_types``."""
+def _model_specific_shm_values(item):
+    """Yield the ``model_specific_data`` entries that are SHM pointers."""
     data = item.model_specific_data
     if not data:
         return
     for key, value in data.items():
-        if isinstance(value, handle_types):
+        if isinstance(value, ShmPointerMMData):
             yield key, value
 
 
@@ -1713,6 +1713,7 @@ def _wrap_shm_or_inline(
             precomputed_hash=precomputed_hash,
             admit_new=cache_ctx.admit_new,
             leases=cache_ctx.leases,
+            expected_generation=cache_ctx.expected_generation,
         )
         if cached_ref is not None:
             return cached_ref
@@ -1808,11 +1809,7 @@ def _placeholder_crop(tensor: torch.Tensor) -> torch.Tensor:
 _SHM_MODEL_DATA_MIN_BYTES = 1 << 20
 
 
-def _wrap_model_specific_data(
-    item,
-    pending_handles: Optional[list] = None,
-    cache_ctx: Optional[_ShmWrapContext] = None,
-) -> None:
+def _wrap_model_specific_data(item, pending_handles: Optional[list] = None) -> None:
     """Wrap large ``model_specific_data`` tensors, in a fresh dict.
 
     The dict is replaced rather than mutated: ``copy.copy`` on an item shares
@@ -1823,7 +1820,6 @@ def _wrap_model_specific_data(
     if not data:
         return
     placeholder = _is_placeholder_crop(item)
-    can_cache = cache_ctx is not None and item.identity is not None
     wrapped = None
     for key, value in data.items():
         if not isinstance(value, torch.Tensor) or not value.is_cpu:
@@ -1835,26 +1831,13 @@ def _wrap_model_specific_data(
         if placeholder and key == "images_crop":
             wrapped[key] = _placeholder_crop(value)
         else:
-            cache_key = (
-                make_feature_cache_key(
-                    item.identity,
-                    FIELD_MODEL_SPECIFIC_DATA,
-                    value.shape,
-                    value.dtype,
-                    extra_key=key,
-                )
-                if can_cache
-                else None
-            )
-            wrapped[key] = _wrap_shm_or_inline(
-                value, None, pending_handles, cache_ctx, cache_key
-            )
+            wrapped[key] = _wrap_shm_or_inline(value, pending_handles=pending_handles)
     if wrapped is not None:
         item.model_specific_data = wrapped
 
 
 def _collect_request_shm_cache_keys(
-    mm_items: Sequence[MultimodalDataItem], *, wrap_model_data: bool
+    mm_items: Sequence[MultimodalDataItem],
 ) -> list[bytes]:
     keys: list[bytes] = []
     for item in mm_items:
@@ -1883,25 +1866,6 @@ def _collect_request_shm_cache_keys(
                                 elem_index=idx,
                             )
                         )
-        if wrap_model_data and item.model_specific_data:
-            placeholder = _is_placeholder_crop(item)
-            for key, value in item.model_specific_data.items():
-                if (
-                    isinstance(value, torch.Tensor)
-                    and value.is_cpu
-                    and value.numel() * value.element_size()
-                    >= _SHM_MODEL_DATA_MIN_BYTES
-                    and not (placeholder and key == "images_crop")
-                ):
-                    keys.append(
-                        make_feature_cache_key(
-                            identity,
-                            FIELD_MODEL_SPECIFIC_DATA,
-                            value.shape,
-                            value.dtype,
-                            extra_key=key,
-                        )
-                    )
     return keys
 
 
@@ -1911,6 +1875,7 @@ def wrap_shm_features(
     pending_handles: Optional[list] = None,
     shm_cache_sender: Optional[ShmFeatureSenderCache] = None,
     shm_cache_leases: Optional[list] = None,
+    shm_cache_generation: Optional[int] = None,
 ):
     """Wrap multimodal features in SHM pointers, or compact inline CPU storage."""
     use_shm = not (_get_is_default_transport() or get_serving().skip_tokenizer_init)
@@ -1929,13 +1894,14 @@ def wrap_shm_features(
             and shm_cache_leases is not None
             and shm_cache_sender.enabled
         ):
-            candidate_keys = _collect_request_shm_cache_keys(
-                obj.mm_inputs.mm_items, wrap_model_data=wrap_model_data
-            )
+            candidate_keys = _collect_request_shm_cache_keys(obj.mm_inputs.mm_items)
             cache_ctx = _ShmWrapContext(
                 shm_cache_sender,
                 shm_cache_leases,
-                shm_cache_sender.begin_request(candidate_keys),
+                shm_cache_sender.begin_request(
+                    candidate_keys, expected_generation=shm_cache_generation
+                ),
+                shm_cache_generation,
             )
         for item in obj.mm_inputs.mm_items:
             item_hash, item_identity = item.hash, item.identity
@@ -1968,7 +1934,7 @@ def wrap_shm_features(
                     )
                 )
             if wrap_model_data:
-                _wrap_model_specific_data(item, pending_handles, cache_ctx)
+                _wrap_model_specific_data(item, pending_handles=pending_handles)
             # Compact remaining inline tensors after the optional SHM wrapping.
             # SHM pointers and shape-only placeholder crops stay unchanged.
             item.model_specific_data = _compact_inline_tensors(
@@ -1998,8 +1964,7 @@ def _has_shm_handle_type(recv_reqs, handle_types) -> bool:
                 if (
                     _feature_has_shm(item.feature, handle_types)
                     or _feature_has_shm(item.precomputed_embeddings, handle_types)
-                    or next(_model_specific_shm_values(item, handle_types), None)
-                    is not None
+                    or next(_model_specific_shm_values(item), None) is not None
                 ):
                     return True
     return False
@@ -2042,7 +2007,7 @@ def discard_shm_features(obj) -> None:
         # Rejecting a request must release its crop segments too, or each one
         # leaks a multi-megabyte /dev/shm allocation. Cached SHM refs are
         # sender-owned and are never unlinked by receivers.
-        for _key, value in _model_specific_shm_values(item, ShmPointerMMData):
+        for _key, value in _model_specific_shm_values(item):
             value.close_and_unlink()
 
 
@@ -2086,9 +2051,6 @@ def _collect_cached_ref_keys(mm_inputs) -> set[tuple[str, bytes]]:
                 for elem in field:
                     if isinstance(elem, CachedShmFeatureRef):
                         protected.add((elem.sender_id, elem.cache_key))
-        for _key, value in _model_specific_shm_values(item):
-            if isinstance(value, CachedShmFeatureRef):
-                protected.add((value.sender_id, value.cache_key))
     return protected
 
 
@@ -2162,9 +2124,7 @@ def unwrap_shm_mm_inputs(mm_inputs):
         for key, value in _model_specific_shm_values(item):
             if unwrapped is None:
                 unwrapped = dict(item.model_specific_data)
-            unwrapped[key] = _materialize_shm_handle(
-                value, protected_keys=protected_keys
-            )
+            unwrapped[key] = value.materialize()
         if unwrapped is not None:
             item.model_specific_data = unwrapped
     return mm_inputs
