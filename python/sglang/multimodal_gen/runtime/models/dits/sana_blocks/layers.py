@@ -389,7 +389,7 @@ class GLUMBConvTemp(nn.Module):
             or type(layer.conv) is not nn.Conv2d
             or layer.act is not None
             or torch.version.hip is not None
-            or torch.cuda.get_device_capability(hidden.device) != (10, 0)
+            or torch.cuda.get_device_capability(hidden.device) not in ((10, 0), (10, 3))
         ):
             return reference()
         conv = layer.conv

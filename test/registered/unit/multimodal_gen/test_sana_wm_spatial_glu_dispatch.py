@@ -68,6 +68,27 @@ class TestSanaWMSpatialGLUDispatch(unittest.TestCase):
                 self.assertTrue(torch.equal(run(x), module._spatial_glu_reference(x)))
             fused.assert_not_called()
 
+    @torch.inference_mode()
+    def test_dispatches_fused_kernel_on_sm100_and_sm103(self):
+        module = wm.GLUMBConvTemp(8, 16).cuda().bfloat16()
+        x = torch.randn((1, 32, 512, 1024), device="cuda", dtype=torch.bfloat16)
+        expected = wm.diffusion_ops.fused_bias_glu(module.depth_conv(x), None)
+
+        for cc, should_fuse in (((10, 0), True), ((10, 3), True), ((9, 0), False)):
+            with (
+                patch.object(torch.cuda, "get_device_capability", return_value=cc),
+                patch.object(
+                    wm.diffusion_ops,
+                    "sana_wm_spatial_glu",
+                    wraps=wm.diffusion_ops.sana_wm_spatial_glu,
+                ) as kernel,
+            ):
+                actual = module._depthwise_glu(x, ("sm_gate_test", cc))
+                self.assertEqual(kernel.called, should_fuse)
+                self.assertTrue(
+                    torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
