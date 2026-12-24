@@ -8,6 +8,7 @@ import torch.nn.functional as F
 from sglang.test.ci.ci_register import register_amd_ci
 
 register_amd_ci(est_time=15, stage="base-b", runner_config="1-gpu-small-amd")
+register_amd_ci(est_time=15, stage="base-b", runner_config="1-gpu-small-amd-mi35x")
 
 HEADS = 8
 HEAD_DIM = 128
@@ -40,11 +41,24 @@ class TestRocmMhaV4Dispatch(unittest.TestCase):
         out = F.scaled_dot_product_attention(q, k, v, scale=scale)
         return out.permute(0, 2, 1, 3)
 
+    def _forward(self, impl, *, v4):
+        # Both kernels can match SDPA, so also rule out silent fallback.
+        if v4:
+            target, forbidden = self.backend.aiter, "flash_attn_func"
+        else:
+            target, forbidden = self.backend, "_flash"
+        with (
+            mock.patch.object(self.backend, "_ROCM_MHA_V4_ENABLED", v4),
+            mock.patch.object(
+                target, forbidden, side_effect=AssertionError(f"unexpected {forbidden}")
+            ),
+        ):
+            return impl._forward_bf16(self.q, self.k, self.v)
+
     def test_flag_on_matches_fp32_sdpa_reference(self):
         if self.backend._MHA_V4 is None:
             self.skipTest("MHA v4 is not available in this aiter build")
-        with mock.patch.object(self.backend, "_ROCM_MHA_V4_ENABLED", True):
-            out = self.impl._forward_bf16(self.q, self.k, self.v)
+        out = self._forward(self.impl, v4=True)
         torch.testing.assert_close(
             out.float(), self._sdpa_reference(), atol=3e-2, rtol=3e-2
         )
@@ -58,19 +72,12 @@ class TestRocmMhaV4Dispatch(unittest.TestCase):
         ref = self._sdpa_reference(scale)
         flags = (False, True) if self.backend._MHA_V4 is not None else (False,)
         for enabled in flags:
-            with (
-                self.subTest(v4=enabled),
-                mock.patch.object(self.backend, "_ROCM_MHA_V4_ENABLED", enabled),
-            ):
-                out = impl._forward_bf16(self.q, self.k, self.v)
+            with self.subTest(v4=enabled):
+                out = self._forward(impl, v4=enabled)
                 torch.testing.assert_close(out.float(), ref, atol=3e-2, rtol=3e-2)
 
     def test_flag_off_keeps_the_fmha_v3_path(self):
-        with mock.patch.object(self.backend, "_ROCM_MHA_V4_ENABLED", False):
-            with mock.patch.object(
-                self.backend, "_flash", side_effect=AssertionError("v4 used")
-            ):
-                out = self.impl._forward_bf16(self.q, self.k, self.v)
+        out = self._forward(self.impl, v4=False)
         torch.testing.assert_close(
             out.float(), self._sdpa_reference(), atol=3e-2, rtol=3e-2
         )
