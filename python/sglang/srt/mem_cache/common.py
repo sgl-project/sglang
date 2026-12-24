@@ -230,6 +230,7 @@ def match_kv_cache(
     match_scope: MatchScope | None = None,
     max_prefix_len: Optional[int] = None,
     probe_external: bool = True,
+    resume_from: Optional[tuple[int, int]] = None,
 ) -> MatchResult:
     """Adopt the matched prefix. Only prefill modes stage a working copy."""
     if token_ids is None:
@@ -246,6 +247,7 @@ def match_kv_cache(
             probe_external=probe_external,
             is_probe=match_mode is PrefixMatchMode.PROBE,
             match_scope=match_scope,
+            resume_from=resume_from,
         )
     )
     if envs.SGLANG_RADIX_FORCE_MISS.get():
