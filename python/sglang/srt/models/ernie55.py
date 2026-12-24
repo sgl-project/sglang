@@ -46,7 +46,6 @@ from sglang.srt.configs.ernie55 import (
 )
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.environ import envs
-from sglang.srt.kernel_plugins.nvidia.binding import megakernel_enabled
 from sglang.srt.kernel_plugins.nvidia.ernie55_low_latency_binding import (
     bind_low_latency_mhc,
     bind_low_latency_moe,
@@ -54,6 +53,7 @@ from sglang.srt.kernel_plugins.nvidia.ernie55_low_latency_binding import (
     low_latency_moe_enabled,
     register_linear_hooks,
 )
+from sglang.srt.kernel_plugins.nvidia.settings import megakernel_enabled
 from sglang.srt.layers.activation import SituAndMul
 from sglang.srt.layers.cp.utils import is_cp_active
 from sglang.srt.layers.deep_gemm_wrapper.configurer import DEEPGEMM_SCALE_UE8M0

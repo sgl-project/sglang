@@ -36,11 +36,11 @@ from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecutio
 from sglang.srt.configs.ernie55 import Ernie5_5_MoeConfig
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
-from sglang.srt.kernel_plugins.nvidia.binding import megakernel_enabled
 from sglang.srt.kernel_plugins.nvidia.ernie55_low_latency_binding import (
     bind_low_latency_mhc,
     has_low_latency_gemm_plan,
 )
+from sglang.srt.kernel_plugins.nvidia.settings import megakernel_enabled
 from sglang.srt.layers.attention.dsv4.unified_kv_gate import is_unified_kv_triton
 from sglang.srt.layers.layernorm import RMSNorm, exact_rms_norm
 from sglang.srt.layers.linear import ReplicatedLinear
