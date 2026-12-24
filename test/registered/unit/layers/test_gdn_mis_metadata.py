@@ -159,6 +159,47 @@ class TestGDNMISMetadata(CustomTestCase):
         torch.testing.assert_close(pooled[0][1:], torch.tensor([[3.0], [8.0]]))
         torch.testing.assert_close(pooled[1][1:], torch.tensor([[15.0]]))
 
+    def test_build_gdn_mis_chunk_tables_boundaries_and_empty(self):
+        from sglang.srt.layers.attention.linear.gdn_backend import (
+            _build_gdn_mis_chunk_tables,
+        )
+
+        empty = _build_gdn_mis_chunk_tables([], torch.device("cpu"))
+        self.assertTrue(empty.single_chunk_only)
+        torch.testing.assert_close(
+            empty.cu_seqlens, torch.tensor([0], dtype=torch.int32)
+        )
+        self.assertEqual(tuple(empty.indices.shape), (0, 2))
+        torch.testing.assert_close(empty.offsets, torch.tensor([0], dtype=torch.int32))
+
+        single = _build_gdn_mis_chunk_tables([1, 63, 64], torch.device("cpu"))
+        self.assertTrue(single.single_chunk_only)
+        torch.testing.assert_close(
+            single.cu_seqlens, torch.tensor([0, 1, 64, 128], dtype=torch.int32)
+        )
+        torch.testing.assert_close(
+            single.indices,
+            torch.tensor([[0, 0], [1, 0], [2, 0]], dtype=torch.int32),
+        )
+        torch.testing.assert_close(
+            single.offsets, torch.tensor([0, 1, 2, 3], dtype=torch.int32)
+        )
+
+        multi = _build_gdn_mis_chunk_tables([64, 65, 129], torch.device("cpu"))
+        self.assertFalse(multi.single_chunk_only)
+        torch.testing.assert_close(
+            multi.cu_seqlens, torch.tensor([0, 64, 129, 258], dtype=torch.int32)
+        )
+        torch.testing.assert_close(
+            multi.indices,
+            torch.tensor(
+                [[0, 0], [1, 0], [1, 1], [2, 0], [2, 1], [2, 2]], dtype=torch.int32
+            ),
+        )
+        torch.testing.assert_close(
+            multi.offsets, torch.tensor([0, 1, 3, 6], dtype=torch.int32)
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

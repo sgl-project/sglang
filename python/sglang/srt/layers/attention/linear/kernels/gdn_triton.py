@@ -335,6 +335,8 @@ class TritonGDNKernel(LinearAttnKernelBase):
                 "chunk_indices": kwargs["chunk_indices"],
                 "chunk_offsets": kwargs["chunk_offsets"],
             }
+        if kwargs.get("single_chunk_only"):
+            graph_table_args["single_chunk_only"] = True
         if is_cpu():
             if not inplace_update:
                 raise NotImplementedError(
