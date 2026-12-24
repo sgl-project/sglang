@@ -20,9 +20,10 @@
 //!   `tokenizer` and `mm` (the worker pools'), `scheduler` (the scheduler's
 //!   request ring);
 //! * `sglang:frontend_queue_full_total` (counter, `stage`): generations failed
-//!   as overloaded (503, or a 503 error item in a stream or batch) because a
+//!   as overloaded (503 by default; 429 for `mm` with `SGLANG_MM_QUEUE_FULL_SHED`) because a
 //!   stage queue was full: `tokenizer`, `mm` or `scheduler` (intake waits for
-//!   room instead);
+//!   room instead); and, as `mm_family`, those MM family admission turned
+//!   away above the MM queue's high-water mark (429, or a 429 error item);
 //! * `sglang:frontend_media_fetch_slot_wait_seconds` (histogram): how long a
 //!   media fetch waited for one of the process's fetch slots.
 //!
@@ -32,7 +33,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -474,12 +475,26 @@ struct RequestSeries {
     uncached_prompt_tokens_histogram: Arc<Histogram>,
     generation_tokens_histogram: Arc<Histogram>,
     e2e_request_latency: Arc<Histogram>,
-    /// None of these on a PD prefill server.
-    time_to_first_token: Option<Arc<Histogram>>,
-    time_per_output_token: Option<Arc<Histogram>>,
-    inter_token_latency: Option<Arc<Histogram>>,
+    /// Registered on the first request that can decode (never while in PD
+    /// prefill mode).
+    time_to_first_token: OnceLock<Arc<Histogram>>,
+    time_per_output_token: OnceLock<Arc<Histogram>>,
+    inter_token_latency: OnceLock<Arc<Histogram>>,
     /// The label set, which `cached_tokens` extends with its `cache_source`.
     labels: Labels,
+    /// `labels` plus `is_streaming`, for TTFT and TPOT series.
+    stream_labels: Labels,
+}
+
+impl RequestSeries {
+    fn ensure_decode_latencies(&self, metrics: &FrontendMetrics) {
+        self.time_to_first_token
+            .get_or_init(|| metrics.time_to_first_token.series(&self.stream_labels));
+        self.time_per_output_token
+            .get_or_init(|| metrics.time_per_output_token.series(&self.stream_labels));
+        self.inter_token_latency
+            .get_or_init(|| metrics.inter_token_latency.series(&self.labels));
+    }
 }
 
 /// The frontend's metric families and where they are written.
@@ -490,7 +505,7 @@ pub(crate) struct FrontendMetrics {
     /// request's priority.
     priority_label: bool,
     /// A PD prefill server never observes TTFT, inter-token latency or TPOT.
-    prefill: bool,
+    prefill: AtomicBool,
     num_requests: CounterFamily,
     prompt_tokens: CounterFamily,
     generation_tokens: CounterFamily,
@@ -540,7 +555,7 @@ impl FrontendMetrics {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
             priority_label: config.priority_label,
-            prefill: disaggregation_mode == DisaggregationMode::Prefill,
+            prefill: AtomicBool::new(disaggregation_mode == DisaggregationMode::Prefill),
             num_requests: CounterFamily::new(
                 "sglang:num_requests_total",
                 "Number of requests processed.",
@@ -617,7 +632,8 @@ impl FrontendMetrics {
             )?,
             queue_full: CounterFamily::new(
                 "sglang:frontend_queue_full_total",
-                "Generations the frontend failed as overloaded because a stage queue was full.",
+                "Generations the frontend failed as overloaded because a stage queue was full \
+                 (stage mm_family: turned away above the MM queue's high-water mark).",
             ),
             fetch_slot_wait: HistogramFamily::new(
                 "sglang:frontend_media_fetch_slot_wait_seconds",
@@ -690,6 +706,15 @@ impl FrontendMetrics {
         }
     }
 
+    /// Update whether this server is currently in PD prefill mode.
+    pub(crate) fn set_prefill(&self, prefill: bool) {
+        self.prefill.store(prefill, Ordering::Release);
+    }
+
+    fn is_prefill(&self) -> bool {
+        self.prefill.load(Ordering::Acquire)
+    }
+
     /// `/v1/loads` time spent reading the snapshots.
     pub(crate) fn observe_get_loads(&self, elapsed: Duration) {
         self.get_loads_duration
@@ -705,7 +730,11 @@ impl FrontendMetrics {
             .unwrap_or_else(PoisonError::into_inner)
             .get(&(priority, stream))
         {
-            return series.clone();
+            let series = series.clone();
+            if !self.is_prefill() {
+                series.ensure_decode_latencies(self);
+            }
+            return series;
         }
         // Python's `collect_metrics` labels, `is_streaming` added where the
         // family takes it.
@@ -717,7 +746,6 @@ impl FrontendMetrics {
         }
         let mut stream_labels = labels.clone();
         stream_labels.push(("is_streaming".into(), stream.to_string()));
-        let decodes = !self.prefill;
         let series = Arc::new(RequestSeries {
             num_requests: self.num_requests.series(&stream_labels),
             prompt_tokens: self.prompt_tokens.series(&stream_labels),
@@ -729,18 +757,23 @@ impl FrontendMetrics {
             uncached_prompt_tokens_histogram: self.uncached_prompt_tokens_histogram.series(&labels),
             generation_tokens_histogram: self.generation_tokens_histogram.series(&labels),
             e2e_request_latency: self.e2e_request_latency.series(&stream_labels),
-            time_to_first_token: decodes.then(|| self.time_to_first_token.series(&stream_labels)),
-            time_per_output_token: decodes
-                .then(|| self.time_per_output_token.series(&stream_labels)),
-            inter_token_latency: decodes.then(|| self.inter_token_latency.series(&labels)),
+            time_to_first_token: OnceLock::new(),
+            time_per_output_token: OnceLock::new(),
+            inter_token_latency: OnceLock::new(),
             labels,
+            stream_labels,
         });
-        self.by_label_set
+        let series = self
+            .by_label_set
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .entry((priority, stream))
             .or_insert(series)
-            .clone()
+            .clone();
+        if !self.is_prefill() {
+            series.ensure_decode_latencies(self);
+        }
+        series
     }
 
     fn counters(&self) -> [&CounterFamily; 7] {
@@ -876,6 +909,14 @@ impl RequestMetrics {
                 self.terminal = true;
                 self.metrics.queue_full(*stage).inc(1);
             }
+            Some(ResponseItem::Error(Error::MmOffloadFull)) => {
+                self.terminal = true;
+                self.metrics.queue_full(QueueStage::Mm).inc(1);
+            }
+            Some(ResponseItem::Error(Error::MmFamilyShed)) => {
+                self.terminal = true;
+                self.metrics.queue_full(QueueStage::MmFamily).inc(1);
+            }
             Some(_) | None => self.terminal = true,
         }
     }
@@ -912,7 +953,7 @@ impl RequestMetrics {
             .as_ref()
             .and_then(FinishReason::kind_name);
         if !self.ttft_observed {
-            if finish_type != Some("abort") && !self.metrics.prefill {
+            if finish_type != Some("abort") && !self.metrics.is_prefill() {
                 self.ttft_observed = true;
                 self.last_at = now;
                 self.last_completion_tokens = self.completion_tokens;
@@ -928,8 +969,11 @@ impl RequestMetrics {
         } else if self.completion_tokens > self.last_completion_tokens {
             let new_tokens = self.completion_tokens - self.last_completion_tokens;
             let interval = (now - self.last_at).as_secs_f64();
-            if let Some(histogram) = &self.series.inter_token_latency {
-                histogram.observe_many(interval, interval / new_tokens as f64, new_tokens);
+            if !self.metrics.is_prefill() {
+                self.series
+                    .inter_token_latency
+                    .get_or_init(|| self.metrics.inter_token_latency.series(&self.series.labels))
+                    .observe_many(interval, interval / new_tokens as f64, new_tokens);
             }
             self.last_at = now;
             self.last_completion_tokens = self.completion_tokens;
@@ -953,9 +997,16 @@ impl RequestMetrics {
     }
 
     fn observe_first_token(&self, first_token_at: Instant) {
-        if let Some(histogram) = &self.series.time_to_first_token {
+        if !self.metrics.is_prefill() {
             let latency = first_token_at.saturating_duration_since(self.created_at);
-            histogram.observe(self.since_prefill_received + latency.as_secs_f64());
+            self.series
+                .time_to_first_token
+                .get_or_init(|| {
+                    self.metrics
+                        .time_to_first_token
+                        .series(&self.series.stream_labels)
+                })
+                .observe(self.since_prefill_received + latency.as_secs_f64());
         }
     }
 
@@ -1000,13 +1051,20 @@ impl RequestMetrics {
         series
             .e2e_request_latency
             .observe((now - self.created_at).as_secs_f64());
-        if let Some(histogram) = &series.time_per_output_token
+        if !self.metrics.is_prefill()
             && matches!(finish_type, Some("stop" | "length"))
             && self.completion_tokens > 1
         {
             let decode = now.saturating_duration_since(first_token_at).as_secs_f64();
             if decode > 0.0 {
-                histogram.observe(decode / (self.completion_tokens - 1) as f64);
+                series
+                    .time_per_output_token
+                    .get_or_init(|| {
+                        self.metrics
+                            .time_per_output_token
+                            .series(&series.stream_labels)
+                    })
+                    .observe(decode / (self.completion_tokens - 1) as f64);
             }
         }
         series
@@ -1279,7 +1337,7 @@ mod tests {
     }
 
     fn stop() -> Option<FinishReason> {
-        Some(FinishReason::Known(FinishKind::Stop { matched: None }))
+        Some(FinishReason::Known(FinishKind::stop(None)))
     }
 
     /// A terminal chunk with the given extras metadata.
@@ -1543,6 +1601,8 @@ mod tests {
                 message: None,
                 status_code: None,
                 err_type: None,
+                error_frame: None,
+                extra: Default::default(),
             },
         ))));
         let mut aborted = metrics.start_request(&request(true, None), Instant::now());
@@ -1771,13 +1831,19 @@ mod tests {
                 ))
             })
         };
-        assert_eq!(refused(), [Some(0.0); 3]);
+        assert_eq!(refused(), [Some(0.0); 4]);
         let mut call = metrics.start_request(&request(false, None), Instant::now());
         call.observe(Some(&ResponseItem::Error(Error::Disconnected)));
-        assert_eq!(refused(), [Some(0.0); 3]);
+        assert_eq!(refused(), [Some(0.0); 4]);
         let mut call = metrics.start_request(&request(true, None), Instant::now());
         call.observe(Some(&ResponseItem::Error(Error::QueueFull(QueueStage::Mm))));
-        assert_eq!(refused(), [Some(0.0), Some(1.0), Some(0.0)]);
+        assert_eq!(refused(), [Some(0.0), Some(1.0), Some(0.0), Some(0.0)]);
+        let mut call = metrics.start_request(&request(true, None), Instant::now());
+        call.observe(Some(&ResponseItem::Error(Error::MmFamilyShed)));
+        assert_eq!(refused(), [Some(0.0), Some(1.0), Some(0.0), Some(1.0)]);
+        let mut call = metrics.start_request(&request(true, None), Instant::now());
+        call.observe(Some(&ResponseItem::Error(Error::MmOffloadFull)));
+        assert_eq!(refused(), [Some(0.0), Some(2.0), Some(0.0), Some(1.0)]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

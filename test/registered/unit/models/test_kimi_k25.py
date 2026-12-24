@@ -97,7 +97,6 @@ from sglang.srt.multimodal.transport.feature_transport import (
 from sglang.srt.runtime_context import get_context, get_parallel, publish, reset_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.utils.serialization import safe_pickle_loads
 from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -835,8 +834,9 @@ def test_kimi_k3_epd_rebuild_uses_the_same_media_contract(config_cls, model_cls)
         embedding=embeddings,
         **_build_mm_aux_data(prepared.mm_inputs, encoder.model_type),
     )
-    header = safe_pickle_loads(pickle.dumps(part.copy_without_embedding()))
-    header.embedding = part.embedding
+    frames = [part.encode_metadata(), embeddings.numpy()]
+    header = EmbeddingData.decode_metadata(frames[0])
+    header.load_zmq_embedding(frames)
     aggregate = _aggregate_embedding_part(None, header, encoder.model_type)
 
     output = processor.get_validated_mm_data(
@@ -1012,6 +1012,7 @@ def test_kimi_k3_normal_cache_path_connects_real_producer_to_model_consumer():
         mm_processor_worker_num=0,
         tokenizer_worker_num=1,
         mm_preprocess_cache_size_mb=1,
+        mm_preprocess_cache_admission="all",
     )
     publish(server_args, role="tokenizer")
     try:
