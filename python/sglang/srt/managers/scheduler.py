@@ -5726,7 +5726,9 @@ class Scheduler(
                 req.init_next_round_input(
                     self.tree_cache, defer_cow_slot=defer_cow_slot
                 )
-            if self._must_load_ahead(req):
+            if self.enable_unified_cache_external_linker and self._must_load_ahead(
+                req
+            ):
                 if defer_cow_slot:
                     self._drop_unadmitted_match(req)
                 if bounded_active:
