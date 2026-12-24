@@ -21,17 +21,22 @@ logger = logging.getLogger(__name__)
 def _gpt_oss_overrides(server_args: Any, hf_config: Any) -> dict:
     cfg = resolving_view(server_args)
     overrides: Dict[str, Any] = {}
+    quantization_config = getattr(hf_config, "quantization_config", None)
+    is_mxfp4_quant_format = (
+        quantization_config is not None
+        and quantization_config.get("quant_method") == "mxfp4"
+    )
     # Set attention backend for GPT-OSS
     if is_attention_backend_not_set(cfg):
         if get_platform().is_sm100:
             overrides["attention_backend"] = "trtllm_mha"
         elif get_platform().is_sm90 or is_sail():
             overrides["attention_backend"] = "fa3"
-        # FA4 on SM120 fails to start with an FP8 KV cache (#45871).
-        elif get_platform().is_sm120 and cfg.kv_cache_dtype in (
-            "auto",
-            "bf16",
-            "bfloat16",
+        # FA4 on SM120 fails to start with an FP8 KV cache (#45871). "auto" is BF16
+        # for MXFP4 checkpoints, while others can declare an FP8 cache.
+        elif get_platform().is_sm120 and (
+            cfg.kv_cache_dtype in ("bf16", "bfloat16")
+            or (cfg.kv_cache_dtype == "auto" and is_mxfp4_quant_format)
         ):
             overrides["attention_backend"] = "fa4"
         elif is_cpu() and get_platform().has_amx:
@@ -56,11 +61,6 @@ def _gpt_oss_overrides(server_args: Any, hf_config: Any) -> dict:
                 f"GptOssForCausalLM on Intel XPU only supports bfloat16 dtype, "
                 f"but got '{cfg.dtype}'. Please use --dtype bfloat16 or remove --dtype to use auto."
             )
-    quantization_config = getattr(hf_config, "quantization_config", None)
-    is_mxfp4_quant_format = (
-        quantization_config is not None
-        and quantization_config.get("quant_method") == "mxfp4"
-    )
     if is_mxfp4_quant_format:
         # use bf16 for mxfp4 triton kernels
         overrides["dtype"] = "bfloat16"

@@ -1721,36 +1721,54 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             (self._publish(sa), self._leaf("attention_backend"))[1], "triton"
         )
 
-    def test_gpt_oss_sm120_default_fa4_needs_bf16_kv(self):
-        """FA4 on SM120 fails to start with an FP8 KV cache, so those stay on triton."""
-        cases = (
-            ("auto", "fa4"),
-            ("bf16", "fa4"),
-            ("bfloat16", "fa4"),
-            ("fp8_e4m3", "triton"),
-            ("fp8_e5m2", "triton"),
-        )
-        for kv_cache_dtype, expected in cases:
+    def test_gpt_oss_sm120_defaults_to_fa4_only_with_a_bf16_kv_cache(self):
+        """FA4 on SM120 can't read an FP8 KV cache, so gpt-oss defaults to it only
+        for checkpoints where the runner resolves kv_cache_dtype "auto" to BF16."""
+        import torch
+
+        from sglang.srt.layers.quantization.modelopt_quant import ModelOptFp4Config
+        from sglang.srt.layers.quantization.mxfp4 import Mxfp4Config
+        from sglang.srt.mem_cache.kv_cache_dtype import configure_kv_cache_dtype
+
+        fp8_kv_checkpoint = {
+            "quant_method": "modelopt",
+            "quant_algo": "NVFP4",
+            "group_size": 16,
+            "kv_cache_scheme": {"type": "float", "num_bits": 8, "dynamic": False},
+        }
+        for config, quant_cls in (
+            ({"quant_method": "mxfp4"}, Mxfp4Config),
+            (fp8_kv_checkpoint, ModelOptFp4Config),
+        ):
+            _, kv_dtype = configure_kv_cache_dtype(
+                server_args_kv_cache_dtype="auto",
+                quant_config=quant_cls.from_config(config),
+                model_dtype=torch.bfloat16,
+                is_draft_worker=False,
+                is_dflash=False,
+                speculative_draft_attention_backend="",
+            )
             args = SimpleNamespace(
                 dtype="auto",
-                kv_cache_dtype=kv_cache_dtype,
+                kv_cache_dtype="auto",
                 moe_runner_backend="triton",
                 attention_backend=None,
                 prefill_attention_backend=None,
                 decode_attention_backend=None,
             )
             with (
-                self.subTest(kv_cache_dtype=kv_cache_dtype),
+                self.subTest(quant_method=config["quant_method"]),
                 override_platform(is_sm100=False, is_sm90=False, is_sm120=True),
             ):
-                declared = {
-                    field: value
-                    for _, declaration in collect_model_override_declarations(
-                        "GptOssForCausalLM", args, hf_config=None
-                    )
-                    for field, value in declaration.items()
-                }
-                self.assertEqual(declared["attention_backend"], expected)
+                declarations = collect_model_override_declarations(
+                    "GptOssForCausalLM",
+                    args,
+                    hf_config=SimpleNamespace(quantization_config=config),
+                )
+                declared = {k: v for _, d in declarations for k, v in d.items()}
+                self.assertEqual(
+                    declared["attention_backend"] == "fa4", kv_dtype == torch.bfloat16
+                )
 
     def test_backend_page_size_preserves_dsa_target_with_trtllm_mha_draft(self):
         from sglang.srt.arg_groups import overrides as overrides_module
