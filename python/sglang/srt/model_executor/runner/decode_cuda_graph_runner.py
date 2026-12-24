@@ -1737,7 +1737,6 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 padded_tokens = self.bs * self.captured_req_width
                 slot.buffer[: self.raw_num_token].copy_(source)
                 slot.reset_padding(self.raw_num_token, padded_tokens)
-                self.buffers.input_ids[self.raw_num_token : padded_tokens].zero_()
             # Pre-planned (plan-stream load_batch already ran).
             # In speculative decoding, these two fields are still needed.
             graph_size_key = (
@@ -1861,8 +1860,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             and forward_batch.input_embeds is not None
         ):
             buffers.input_embeds[:raw_num_token].copy_(forward_batch.input_embeds)
-        # Padded tokens aren't read, so skip zeroing. Ragged input_ids arrive
-        # from the planner already padded to the tier, invalid slots zeroed.
+        # Ragged input_ids arrive from the planner already padded to the tier,
+        # invalid slots zeroed.
         self._set_dp_real_num_tokens(raw_num_token)
         self._set_dp_real_rows(forward_batch)
         if self.enable_two_batch_overlap:
