@@ -21,7 +21,7 @@ import msgspec
 import torch
 
 # bumped on any breaking change to the contracts in this module
-MEGAKERNEL_API_VERSION = 5
+MEGAKERNEL_API_VERSION = 6
 
 # The EAGLE draft graph runners run a draft model's capture check (Step).
 EAGLE_DRAFT_CAPTURE_CHECK = True

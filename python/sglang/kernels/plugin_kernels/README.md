@@ -60,7 +60,7 @@ resolved value for that key. Use `config_disable_reasons` for constraints
 involving multiple settings and `model_disable_reasons` for loaded-model
 checks.
 
-API v5 uses `Requirements.device_targets` for device targeting and replaces
+API v5 introduced `Requirements.device_targets` for device targeting and replaced
 `MegakernelSpec.features` with these argument-level requirements. Use `Requirements.ragged_verify_modes` to declare supported
 speculative verify modes.
 
@@ -93,8 +93,16 @@ bindings produce a `MegakernelBuild` plan for the same installer.
 Providers can extend `MegakernelSpec` and `Requirements` in their own packages.
 For example, `sgl-nvidia-mega` supplies the binding key, tensor verify entry,
 prefill graph support and SM residency requirement. Only the CUDA binding
-checks these extra fields. All providers use the shared registry and API v5
-callbacks.
+checks these extra fields.
+
+API v6 removes `resident_blocks` from `Requirements` and `binding`,
+`tensor_verify_binding_kind`, `tensor_verify_build` and `prefill_graph` from
+`MegakernelSpec`. Declare provider-specific fields on subclasses. The binding
+supplies the view passed to `prepare`. Upgrade the NVIDIA provider before
+switching to v6. The registry rejects a spec whose declared API version
+differs from the host's version.
+
+The installation sequence is shared across providers.
 
 1. The scheduler applies the selected provider's optional `register_hooks()`
    before constructing workers.
