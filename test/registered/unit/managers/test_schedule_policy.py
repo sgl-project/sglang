@@ -306,6 +306,44 @@ class TestShortestPrefillFirst(_ServerArgsTestCase):
         queue = self.planner.calc_priority([long, other, short])
         self.assertEqual([req.rid for req in queue], ["short", "other", "long"])
 
+    def test_pp_stages_rank_by_the_prefix_pp0_published(self):
+        def queue():
+            reqs = [
+                self.make_req("fresh", 4096),
+                self.make_req("cached", 9000),
+                self.make_req("short", 512),
+            ]
+            for req, hit in zip(reqs, (0, 8960, 0)):
+                req.external_cache_hit_length = hit
+            return reqs
+
+        def order(planner):
+            waiting = planner.calc_priority(queue())
+            continuation = self.make_req("continuation", 16384)
+            cap = planner.next_chunk_tokens(
+                continuation, waiting, 8192, 128, processed_tokens=0
+            )
+            return [r.rid for r in waiting], cap
+
+        expected = (["cached", "short", "fresh"], 8192 - 128 - 512 - 4096)
+        with self.subTest("the published hit is cached work"):
+            self.assertEqual(order(self.planner), expected)
+        with self.subTest("a stage whose tree holds more ranks alike"):
+            planner = _make_planner("shortest-prefill-first")
+            ids = array("q", range(4096))
+            planner.tree_cache.insert(InsertParams(key=RadixKey(ids, None)))
+            self.assertEqual(order(planner), expected)
+        with self.subTest("no stage matches, but the prefixes are refreshed"):
+            with (
+                patch(
+                    "sglang.srt.managers.schedule_policies.planner.match_kv_cache"
+                ) as match,
+                patch.object(self.planner, "_touch_waiting_prefixes") as touch,
+            ):
+                self.planner.calc_priority(queue())
+            match.assert_not_called()
+            touch.assert_called_once()
+
     def test_aging_bounds_a_wait(self):
         planner = _make_planner(
             "shortest-prefill-first", shortest_prefill_aging_factor=0.5
