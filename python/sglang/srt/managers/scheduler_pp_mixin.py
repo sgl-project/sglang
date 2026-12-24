@@ -32,7 +32,7 @@ from sglang.srt.managers.io_struct import (
 )
 from sglang.srt.managers.mm_utils import strip_mm_features_for_pp_relay
 from sglang.srt.managers.overlap_utils import RelayPayload
-from sglang.srt.managers.req import Req
+from sglang.srt.managers.req import LaunchedPrefillKV, Req
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler_components.state_check import CheckPhase
@@ -87,8 +87,16 @@ _PP_FAILED_LOAD_KEY = "pp_failed_load_rids"
 # Layouts a token-exact PD check covered with SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND
 # on: no transferred state but these, and no MLA beside them. Others keep the
 # result path.
-# Mamba's send reads the request's own slot, which only its release frees.
-_PP_PD_EARLY_SEND_STATE_TYPES: frozenset = frozenset({StateType.MAMBA})
+# Mamba, the draft ring and the request row are the request's own slots, which only
+# its release frees. MiniMax index rows share the KV's pages, whose frees are held.
+_PP_PD_EARLY_SEND_STATE_TYPES: frozenset = frozenset(
+    {
+        StateType.MAMBA,
+        StateType.MINIMAX_INDEX_K,
+        StateType.DRAFT_RING,
+        StateType.REQUEST_ROW,
+    }
+)
 
 
 def _pp_batch_layout(batch: ScheduleBatch, launch_seq: int) -> tuple:
@@ -352,34 +360,46 @@ class SchedulerPPMixin:
             and isinstance(self.tree_cache, UnifiedRadixCache)
             and not kv_mgr.is_hybrid_mla_backend
             and set(kv_mgr.kv_args.state_types) <= _PP_PD_EARLY_SEND_STATE_TYPES
-            and not defers_decode_allocation()
             and self.kv_checksum_computer is None
             and not self.enable_staging
-            and not self.enable_unified_cache_external_linker
             and not self.spec_algorithm.is_eagle()
             and not _is_npu
         )
 
     def _pp_pd_early_send_eligible(self: Scheduler, batch: ScheduleBatch, req: Req):
         """Whether req finishes its prefill in batch and its last chunk can leave
-        before the result: bootstrapped, not aborted, aux needs only the token."""
+        before the result: not aborted, its KV is good, aux needs only the token."""
         return (
             req is not batch.chunked_req
             and req.extend_end >= len(req.origin_input_ids)
-            and not req.pending_bootstrap
             and req.metadata_buffer_index >= 0
             and req.discard_output_reason is None
+            # The verdict that fails it on every stage is still on its way.
+            and not req.pp_linker_load_failed
             and not is_aborted(req)
             and _may_send_last_chunk_early(req)
         )
 
     def _pp_pd_early_send_last_chunks(
-        self: Scheduler, batch: ScheduleBatch, result, launch_event
+        self: Scheduler,
+        batch: ScheduleBatch,
+        result,
+        launch_event,
+        prev_launch_event=None,
     ) -> None:
         """Send the last KV chunk of each request batch finishes when this stage's
         forward of it ends, not when its result returns pp_size - 1 micro-batches
         later. A non-last stage sends now, fenced on the forward, without aux; the
-        last stage sends with the first token once its D2H lands."""
+        last stage sends with the first token once its D2H lands. A request decode
+        has not answered yet sends once it does (_resolve_launched_bootstrap)."""
+        for req in batch.reqs:
+            if req.pending_bootstrap:
+                # A HiCache load of this batch may still be writing the prefix.
+                loading = batch.hicache_consumer_index >= 0
+                req.launched_prefill_kv = LaunchedPrefillKV(
+                    cached_end=0 if loading else req.kv.cache_protected_len,
+                    cached_ready=prev_launch_event,
+                )
         reqs = [
             (i, req)
             for i, req in enumerate(batch.reqs)
@@ -388,20 +408,8 @@ class SchedulerPPMixin:
         if not reqs:
             return
         if not self.pp_group.is_last_rank:
-            pp_size = get_parallel().pp_size
-            last_stage_layers = range(
-                *get_pp_indices(
-                    self.model_config.num_hidden_layers, pp_size - 1, pp_size
-                )
-            )
             for _, req in reqs:
-                # A decode rank that never pulls the last stage (decode runs PP)
-                # reads its aux from this stage, so it keeps the result path.
-                sender = req.disagg_kv_sender
-                if sender.kv_mgr.decode_pulls_last_pp_stage(
-                    sender.bootstrap_room, last_stage_layers
-                ):
-                    self._pp_pd_send_last_chunk_early(req, launch_event, None)
+                self._pp_pd_offer_last_chunk(req, launch_event, None)
             return
         logits_output = result.logits_output
         # Auxiliary output can add customized_info only when the result is
@@ -446,7 +454,28 @@ class SchedulerPPMixin:
             for i, req in reqs:
                 # Aborted since launch: its result retires it instead.
                 if not is_aborted(req):
-                    self._pp_pd_send_last_chunk_early(req, None, int(first_tokens[i]))
+                    self._pp_pd_offer_last_chunk(req, None, int(first_tokens[i]))
+
+    def _pp_pd_offer_last_chunk(
+        self: Scheduler, req: Req, wait_event, first_output_id: Optional[int]
+    ) -> None:
+        """Send the last chunk, or leave it for when decode answers."""
+        if req.pending_bootstrap:
+            req.launched_prefill_kv.last_chunk = (wait_event, first_output_id)
+        elif self.pp_group.is_last_rank or self._pp_pd_last_stage_sends_aux(req):
+            self._pp_pd_send_last_chunk_early(req, wait_event, first_output_id)
+
+    def _pp_pd_last_stage_sends_aux(self: Scheduler, req: Req) -> bool:
+        """A decode rank that never pulls the last stage (decode runs PP) reads its
+        aux from this stage, so the request keeps the result path."""
+        pp_size = get_parallel().pp_size
+        last_stage_layers = range(
+            *get_pp_indices(self.model_config.num_hidden_layers, pp_size - 1, pp_size)
+        )
+        sender = req.disagg_kv_sender
+        return sender.kv_mgr.decode_pulls_last_pp_stage(
+            sender.bootstrap_room, last_stage_layers
+        )
 
     def _pp_pd_send_last_chunk_early(
         self: Scheduler, req: Req, wait_event, first_output_id: Optional[int]
@@ -602,7 +631,10 @@ class SchedulerPPMixin:
                     )
                     if early_send:
                         self._pp_pd_early_send_last_chunks(
-                            cur_batch, result, self.launch_event
+                            cur_batch,
+                            result,
+                            self.launch_event,
+                            self.disagg_prefill_result_wait_event,
                         )
                 if early_send:
                     self._pp_pd_flush_early_sends()
@@ -1082,7 +1114,9 @@ class SchedulerPPMixin:
 
     def process_bootstrapped_queue(self: Scheduler):
         # All deferred requests wait for the same PP-wide bootstrap decision.
-        if defers_decode_allocation(get_disagg().disaggregation_decode_allocation_policy):
+        if defers_decode_allocation(
+            get_disagg().disaggregation_decode_allocation_policy
+        ):
             self.move_bootstrapped_and_resolve_parked_pp(self.waiting_queue)
         else:
             self.disagg_prefill_bootstrap_queue.move_bootstrapped(self.waiting_queue)
@@ -2288,9 +2322,16 @@ class SchedulerPPMixin:
                     result.pp_failed_load_rids = tuple(
                         dict.fromkeys((*earlier_failures, *result.pp_failed_load_rids))
                     )
+                if result.pp_failed_load_rids:
+                    for req in cur_batch.reqs:
+                        if req.rid in result.pp_failed_load_rids:
+                            req.pp_linker_load_failed = True
                 if snapshots is not None:
                     for req in cur_batch.reqs:
-                        if req.rid not in result.pp_failed_load_rids and not req.finished():
+                        if (
+                            req.rid not in result.pp_failed_load_rids
+                            and not req.finished()
+                        ):
                             snapshots.save(req)
                 self._pp_attach_proxy_metadata(result, layout)
                 set_time_batch(

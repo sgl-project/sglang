@@ -13,7 +13,7 @@ from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
 from sglang.srt.disaggregation.utils import MetadataBuffers, TransferBackend
 from sglang.srt.environ import envs
-from sglang.srt.managers.req import Req, ReqKvInfo
+from sglang.srt.managers.req import LaunchedPrefillKV, Req, ReqKvInfo
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
@@ -438,7 +438,9 @@ class TestEarlySentLastChunkResult(CustomTestCase):
         override.install()
         self.addCleanup(override.restore)
 
-    def _process_result(self, early_sent, tree_cache, early_send_on=True):
+    def _process_result(
+        self, early_sent, tree_cache, early_send_on=True, pending_bootstrap=False
+    ):
         scheduler = _Scheduler()
         del scheduler.send_kv  # the real one, over a stub transfer
         scheduler._send_kv = Mock()
@@ -450,7 +452,10 @@ class TestEarlySentLastChunkResult(CustomTestCase):
         req = _Req()
         req.to_finish = None
         req.extend_end = len(req.origin_input_ids)
-        req.pending_bootstrap = False
+        req.pending_bootstrap = pending_bootstrap
+        req.prefill_attempt_count = 0
+        req.is_retracted = False
+        req.launched_prefill_kv = LaunchedPrefillKV(cached_end=0, cached_ready=None)
         req.return_sampling_mask = False
         req.bootstrap_host = "10.0.0.1"
         req.disagg_kv_sender = SimpleNamespace(
@@ -466,7 +471,9 @@ class TestEarlySentLastChunkResult(CustomTestCase):
         scheduler.process_batch_result_disagg_prefill(_batch(req), _result())
         self.assertIn(req, scheduler.disagg_prefill_transfer_queue)
         # A stage that did not send early sends the last chunk from the result.
-        self.assertEqual(scheduler._send_kv.called, not early_sent)
+        self.assertEqual(
+            scheduler._send_kv.called, not early_sent and not pending_bootstrap
+        )
         self.assertFalse(scheduler.disagg_prefill_early_sent_rids)
         return scheduler, req
 
@@ -476,6 +483,17 @@ class TestEarlySentLastChunkResult(CustomTestCase):
         cache = Mock(spec=RadixCache)
         scheduler, req = self._process_result(False, cache, early_send_on=False)
         checkpoint.assert_called_once_with(req, cache)
+        self.assertEqual(scheduler.disagg_prefill_early_send_stats["deferred"], 0)
+        self.assertFalse(scheduler.disagg_prefill_deferred_frees)
+
+    @patch("sglang.srt.disaggregation.prefill.checkpoint_kv_cache")
+    def test_unanswered_request_parks_without_held_frees(self, checkpoint):
+        # Decode never answered, so nothing was sent, and a parked request can fail
+        # its bootstrap without the release that applies held frees.
+        cache = Mock(spec=RadixCache)
+        scheduler, req = self._process_result(False, cache, pending_bootstrap=True)
+        checkpoint.assert_called_once_with(req, cache)
+        self.assertIsNone(req.launched_prefill_kv)
         self.assertEqual(scheduler.disagg_prefill_early_send_stats["deferred"], 0)
         self.assertFalse(scheduler.disagg_prefill_deferred_frees)
 

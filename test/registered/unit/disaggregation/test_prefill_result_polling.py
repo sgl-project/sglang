@@ -1084,6 +1084,8 @@ class _PPEarlySendScheduler(SchedulerDisaggregationPrefillMixin, SchedulerPPMixi
         self.disagg_prefill_early_sent_rids = set()
         self.disagg_prefill_early_send_pending = deque()
         self.disagg_prefill_early_send_stats = {"early": 0, "deferred": 0}
+        self.disagg_prefill_early_send_on = True
+        self.disagg_prefill_bootstrap_queue = SimpleNamespace(finalize_bootstrap=Mock())
         self.sent = []
 
         def send(req, end_idx, **kwargs):
@@ -1112,6 +1114,12 @@ def _early_req(
         origin_input_ids=[1] * 8,
         extend_end=8,
         pending_bootstrap=False,
+        launched_prefill_kv=None,
+        start_send_idx=0,
+        kv=SimpleNamespace(cache_protected_len=0),
+        prefill_attempt_count=0,
+        is_retracted=False,
+        pp_linker_load_failed=False,
         metadata_buffer_index=0,
         discard_output_reason=None,
         to_finish=None,
@@ -1133,7 +1141,10 @@ def _early_req(
 
 def _launched(reqs, forward_iter, chunked_req=None):
     return SimpleNamespace(
-        reqs=reqs, forward_iter=forward_iter, chunked_req=chunked_req
+        reqs=reqs,
+        forward_iter=forward_iter,
+        chunked_req=chunked_req,
+        hicache_consumer_index=-1,
     )
 
 
@@ -1155,7 +1166,11 @@ class TestPPPrefillEarlySend(CustomTestCase):
         chunked = _early_req("chunked", 2, extend_end=4)
         logprob = _early_req("logprob", 3, return_logprob=True)
         aborted = _early_req("aborted", 4, to_finish=FINISH_ABORT("abort"))
-        batch = _launched([done, chunked, logprob, aborted], 5, chunked_req=chunked)
+        # This stage failed to load part of its KV: the ring's verdict aborts it.
+        failed = _early_req("failed", 5, pp_linker_load_failed=True)
+        batch = _launched(
+            [done, chunked, logprob, aborted, failed], 5, chunked_req=chunked
+        )
         launch_event = _ForwardEvent()
 
         # A stage before the last sends now, fenced on its forward, without aux.
@@ -1169,7 +1184,9 @@ class TestPPPrefillEarlySend(CustomTestCase):
 
         # The last stage waits for its forward's first token, then sends it as aux.
         last = _PPEarlySendScheduler(is_last_rank=True)
-        last._pp_pd_early_send_last_chunks(batch, _sampled(7, 8, 9, 10), launch_event)
+        last._pp_pd_early_send_last_chunks(
+            batch, _sampled(7, 8, 9, 10, 11), launch_event
+        )
         last._pp_pd_flush_early_sends()
         self.assertEqual(last.sent, [])
         ((_, ready, _, _),) = last.disagg_prefill_early_send_pending
@@ -1191,7 +1208,7 @@ class TestPPPrefillEarlySend(CustomTestCase):
         # Customized info only exists with the result: that batch keeps its path.
         last = _PPEarlySendScheduler(is_last_rank=True)
         last._pp_pd_early_send_last_chunks(
-            batch, _sampled(7, 8, 9, 10, customized_info={"k": [1]}), launch_event
+            batch, _sampled(7, 8, 9, 10, 11, customized_info={"k": [1]}), launch_event
         )
         self.assertFalse(last.disagg_prefill_early_send_pending)
 
@@ -1208,6 +1225,105 @@ class TestPPPrefillEarlySend(CustomTestCase):
         last._pp_pd_flush_early_sends(block_upto_forward_iter=6)
         self.assertEqual([s[0] for s in last.sent], ["done"])
         self.assertEqual(last.sent[0][2], dict(first_output_id=3, send_aux=True))
+
+    def _answered(self, stage, *reqs, decode_prefix=0):
+        """The consensus poll on which decode's destinations are complete."""
+
+        def finalize(req):
+            req.pending_bootstrap = False
+            req.start_send_idx = decode_prefix
+            return True
+
+        stage.disagg_prefill_bootstrap_queue.finalize_bootstrap.side_effect = finalize
+        stage._resolve_launched_bootstrap(
+            launched=list(reqs), polls=[KVPoll.WaitingForInput] * len(reqs)
+        )
+
+    def test_request_decode_answers_mid_flight_sends_its_prefix_then_last_chunk(self):
+        # A deferred allocation answers while the prompt is computed. The prefix the
+        # tree held waits only for the forward before it, the last chunk for its own.
+        self.enterContext(published_topology(pp_size=2))
+        no_aux = dict(first_output_id=None, send_aux=False)
+        before, own = _ForwardEvent(), _ForwardEvent()
+        for decode_prefix, prefix_sent in ((0, True), (4, False), (6, False)):
+            with self.subTest(decode_prefix=decode_prefix):
+                stage = _PPEarlySendScheduler(is_last_rank=False)
+                req = _early_req(
+                    "r",
+                    1,
+                    pending_bootstrap=True,
+                    kv=SimpleNamespace(cache_protected_len=4),
+                )
+                stage._pp_pd_early_send_last_chunks(
+                    _launched([req], 5), None, own, before
+                )
+                self.assertEqual(stage.sent, [])
+                self._answered(stage, req, decode_prefix=decode_prefix)
+                prefix = [("r", 4, {}, before)] if prefix_sent else []
+                self.assertEqual(stage.sent, [*prefix, ("r", 8, no_aux, own)])
+                self.assertEqual(stage.disagg_prefill_early_sent_rids, {"r"})
+                self.assertIsNone(req.launched_prefill_kv)
+
+        # A prompt still being chunked sends its prefix; its chunks keep their path.
+        stage = _PPEarlySendScheduler(is_last_rank=False)
+        chunked = _early_req(
+            "chunked",
+            2,
+            extend_end=6,
+            pending_bootstrap=True,
+            kv=SimpleNamespace(cache_protected_len=4),
+        )
+        stage._pp_pd_early_send_last_chunks(
+            _launched([chunked], 5, chunked_req=chunked), None, own, before
+        )
+        self._answered(stage, chunked)
+        self.assertEqual(stage.sent, [("chunked", 4, {}, before)])
+        self.assertFalse(stage.disagg_prefill_early_sent_rids)
+
+    def test_last_stage_needs_both_the_first_token_and_decodes_answer(self):
+        self.enterContext(published_topology(pp_size=2))
+        for token_first in (True, False):
+            with self.subTest(token_first=token_first):
+                last = _PPEarlySendScheduler(is_last_rank=True)
+                req = _early_req("r", 1, pending_bootstrap=True)
+                last._pp_pd_early_send_last_chunks(
+                    _launched([req], 5), _sampled(7), _ForwardEvent()
+                )
+                ((_, ready, _, _),) = last.disagg_prefill_early_send_pending
+                if token_first:
+                    ready.ready = True
+                    last._pp_pd_flush_early_sends()
+                    self.assertEqual(last.sent, [])
+                    self._answered(last, req)
+                else:
+                    self._answered(last, req)
+                    self.assertEqual(last.sent, [])
+                    ready.ready = True
+                    last._pp_pd_flush_early_sends()
+                self.assertEqual(
+                    last.sent, [("r", 8, dict(first_output_id=7, send_aux=True), None)]
+                )
+
+    def test_only_a_successful_answer_resolves_a_launched_request(self):
+        # A failed one is retired from its result, after its forward.
+        stage = _PPEarlySendScheduler(is_last_rank=False)
+        for poll in (KVPoll.Bootstrapping, KVPoll.Failed):
+            req = _early_req("r", 1, pending_bootstrap=True)
+            stage._resolve_launched_bootstrap(launched=[req], polls=[poll])
+            self.assertTrue(req.pending_bootstrap)
+        self.assertEqual(stage.sent, [])
+
+        chunked, launched, answered, aborted = (
+            _early_req(rid, room, pending_bootstrap=rid != "answered")
+            for room, rid in enumerate(("chunked", "launched", "answered", "aborted"))
+        )
+        aborted.to_finish = FINISH_ABORT("abort")
+        stage.chunked_reqs = [chunked]
+        stage.prefill_launched_reqs = [launched, answered, aborted]
+        self.assertEqual(stage._launched_awaiting_decode(), [chunked, launched])
+        # Without early send every pending request parks first, as before.
+        stage.disagg_prefill_early_send_on = False
+        self.assertEqual(stage._launched_awaiting_decode(), [])
 
     def test_last_stage_keeps_auxiliary_output_on_the_result_path(self):
         self.enterContext(published_topology(pp_size=2))
@@ -1307,7 +1423,6 @@ class TestPPPrefillEarlySend(CustomTestCase):
             )
             stage.kv_checksum_computer = None
             stage.enable_staging = False
-            stage.enable_unified_cache_external_linker = False
             stage.spec_algorithm = SimpleNamespace(is_eagle=lambda: False)
             return stage._pp_pd_early_send_enabled()
 
@@ -1330,9 +1445,15 @@ class TestPPPrefillEarlySend(CustomTestCase):
         # Layouts no token-exact check covered keep the result path: MLA KV beside
         # Mamba state, and of the transferred state all but Mamba's.
         self.assertFalse(enabled(is_hybrid_mla=True, state_types=[StateType.MAMBA]))
-        self.assertEqual(_PP_PD_EARLY_SEND_STATE_TYPES, {StateType.MAMBA})
+        minimax = [
+            StateType.MINIMAX_INDEX_K,
+            StateType.DRAFT_RING,
+            StateType.REQUEST_ROW,
+        ]
+        self.assertEqual(_PP_PD_EARLY_SEND_STATE_TYPES, {StateType.MAMBA, *minimax})
         for state_types, expected in (
             ([StateType.MAMBA], True),
+            (minimax, True),
             ([StateType.SWA], False),
             ([StateType.DSA], False),
             ([StateType.MAMBA, StateType.SWA], False),
