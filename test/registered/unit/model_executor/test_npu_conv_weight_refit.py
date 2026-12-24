@@ -108,6 +108,31 @@ class TestNpuConvWeightRefit(CustomTestCase):
         self.assertEqual(self.model._weights_invalid_error, "previous update failed")
         self._check_new_weights()
 
+    def test_session_marks_invalid_when_refresh_fails(self):
+        with (
+            patch.object(
+                weight_updater,
+                "torch",
+                SimpleNamespace(device=lambda _: torch.device("cpu")),
+            ),
+            patch.object(
+                weight_updater.DefaultModelLoader,
+                "postprocess_weights",
+                side_effect=self._replace_storage,
+            ),
+            patch.object(
+                self.platform,
+                "on_weights_updated",
+                side_effect=RuntimeError("simulated refresh failure"),
+            ),
+        ):
+            err = self.updater.end_weight_update(run_post_load=False)
+
+        self.assertIn("simulated refresh failure", err)
+        self.assertIn(
+            "Reload weights before serving", self.model._weights_invalid_error
+        )
+
     def test_kda_refreshes_qkv_conv_with_bf16_cache(self):
         self.model.qkv_conv1d = self.model.conv1d
         del self.model.conv1d
@@ -240,6 +265,21 @@ class TestNpuConvWeightRefit(CustomTestCase):
         self.assertTrue(success, message)
         self.assertIsNone(self.model._weights_invalid_error)
         self._check_new_weights()
+
+    def test_ipc_marks_invalid_when_refresh_fails(self):
+        self.model._weights_invalid_error = "previous update failed"
+        with patch.object(
+            self.platform,
+            "on_weights_updated",
+            side_effect=RuntimeError("simulated refresh failure"),
+        ):
+            success, message = self._update_from_ipc()
+
+        self.assertFalse(success)
+        self.assertIn("simulated refresh failure", message)
+        self.assertIn(
+            "Reload weights before serving", self.model._weights_invalid_error
+        )
 
     def test_ipc_refreshes_when_a_fused_pair_is_incomplete(self):
         self.model.discard_pending_weight_halves = Mock(

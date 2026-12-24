@@ -451,10 +451,27 @@ class WeightUpdater:
         err = _unpaired_weight_halves_error(model)
         # Tensor and distributed refits may load multiple buckets per session.
         # Other weights can have been written even if a fused pair is incomplete.
-        current_platform.on_weights_updated(model)
+        refresh_error = self._refresh_after_weight_update(model)
+        if err is None:
+            err = refresh_error
+        elif refresh_error is not None:
+            err = f"{err} | {refresh_error}"
         if err is None:
             model._weights_invalid_error = None
         return err
+
+    def _refresh_after_weight_update(self, model: torch.nn.Module) -> Optional[str]:
+        try:
+            current_platform.on_weights_updated(model)
+        except Exception as e:
+            error = (
+                f"Model weights are inconsistent after a failed weight-update refresh "
+                f"(tp_rank={self.tp_rank}): {e}. Reload weights before serving."
+            )
+            logger.error(error)
+            model._weights_invalid_error = error
+            return error
+        return None
 
     @_in_weight_scope
     def load_weights_from_distributed(
@@ -604,9 +621,13 @@ class WeightUpdater:
                 logger.error(error)
             if loaded:
                 # Other weights can have been written even if a fused pair is incomplete.
-                current_platform.on_weights_updated(model)
-                if error is None:
+                refresh_error = self._refresh_after_weight_update(model)
+                if error is None and refresh_error is None:
                     model._weights_invalid_error = None
+                if refresh_error is not None:
+                    return False, (
+                        refresh_error if error is None else f"{error} | {refresh_error}"
+                    )
             return True, "IPC weight update completed successfully"
         except ImportError as e:
             return False, f"IPC weight update failed: ImportError {e}"
