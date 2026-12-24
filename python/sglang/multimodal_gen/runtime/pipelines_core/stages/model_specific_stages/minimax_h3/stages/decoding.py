@@ -416,12 +416,7 @@ class MiniMaxH3DecodingStage(DecodingStage):
             if audio_latent.is_cuda
             else nullcontext()
         )
-        use_fast_audio = bool(getattr(self, "_audio_fast_path_enabled", False))
-        with (
-            _deterministic_audio_decode_context(),
-            autocast_context,
-            use_vae_fast_path(audio_vae, use_fast_audio),
-        ):
+        with _deterministic_audio_decode_context(), autocast_context:
             audio_decode = self._get_vae_decode_fn(
                 audio_vae,
                 server_args,
@@ -552,61 +547,17 @@ class MiniMaxH3DecodingStage(DecodingStage):
         return payload, waveform, None
 
     @staticmethod
-    def _is_sm10_plus_cuda() -> bool:
-        if not current_platform.is_cuda() or current_platform.is_rocm():
-            return False
-        try:
-            return (
-                torch.cuda.is_available()
-                and torch.cuda.get_device_capability()[0] >= 10
-            )
-        except Exception:
-            return False
-
-    @staticmethod
-    def _overlap_audio_tile_budget(
-        decode_world_size: int,
-        *,
-        fast_audio: bool,
-        audio_latent_frames: int,
-        sm10_plus: bool | None = None,
-    ) -> int:
-        """Tiles handed from the audio rank to its ``decode_world_size - 1``
-        peers so the audio decode overlaps without stalling later windows.
-
-        Handing ``k`` tiles from the audio rank to ``W - 1`` peers shifts the
-        audio rank by ``-k`` tiles and each peer by ``+k / (W - 1)`` tiles,
-        creating a net ``k * W / (W - 1)`` tile head start.
-
-        On SM90 and earlier GPUs, fused FP32 audio (~32 ms per 5 s / 207-frame
-        clip) vs ~19 ms per video tile needs ~2 tiles of head start (``k=1`` on
-        2 GPUs, avoiding post-Window-0 AllGather stalls across later windows).
-        On SM10x+ GPUs, FP16 video tiles run ~2.5x faster relative to
-        deterministic FP32 audio, requiring ~12 tiles of head start (``k=9`` on
-        4 GPUs, ``k=10`` on 8 GPUs) so peers do not stall waiting on audio.
-        """
-        if decode_world_size <= 1:
-            return 0
-        is_sm10_plus = (
-            MiniMaxH3DecodingStage._is_sm10_plus_cuda()
-            if sm10_plus is None
-            else sm10_plus
-        )
-        if is_sm10_plus:
-            base = 12.0 if fast_audio else 16.0
-            floor = 10.0 if fast_audio else 12.0
-        else:
-            base = 2.0 if fast_audio else 8.0
-            floor = 2.0 if fast_audio else 6.0
-        scale = max(audio_latent_frames, 1) / 207.0
-        target_head_start = max(floor, base * scale)
-        budget = round(target_head_start * (decode_world_size - 1) / decode_world_size)
-        return max(1, min(_OVERLAP_AUDIO_TILES, budget))
-
-    def _audio_tile_plan(self, overlap: bool) -> tuple[int | None, int, int]:
+    def _audio_tile_plan(overlap: bool) -> tuple[int | None, int, int]:
         """Decode-group rank of the replica rank that decodes the audio, how
         many of its video tiles the other ranks take over meanwhile, and how
         many it keeps per tiled decode until then.
+
+        ROCm decodes the audio before the video and lightens the first tile
+        group, keeping one tile (measured on MI350X: the audio decode costs
+        about six tiles). CUDA decodes it alongside the video, where sharing
+        the GPU with the rank's own tiles gains nothing over running them in
+        turn, so the rank keeps none until the tiles that fit beside the audio
+        are spent (``_OVERLAP_AUDIO_TILES``).
         """
         if not model_parallel_is_initialized() or not (
             overlap or current_platform.is_rocm()
@@ -618,12 +569,7 @@ class MiniMaxH3DecodingStage(DecodingStage):
             return None, 0, 1
         if not overlap:
             return decode_ranks.index(owner), 1, 1
-        budget = self._overlap_audio_tile_budget(
-            len(decode_ranks),
-            fast_audio=bool(getattr(self, "_audio_fast_path_enabled", False)),
-            audio_latent_frames=int(getattr(self, "_audio_latent_frames", 207)),
-        )
-        return decode_ranks.index(owner), budget, 0
+        return decode_ranks.index(owner), _OVERLAP_AUDIO_TILES, 0
 
     @staticmethod
     def _finish_visual_frames(
@@ -737,10 +683,6 @@ class MiniMaxH3DecodingStage(DecodingStage):
                 waveform = _trim_audio_to_video_duration(waveform, batch, sample_rate)
             return waveform
 
-        self._audio_fast_path_enabled = quality_allows(
-            batch.sampling_params.quality, "lossless"
-        )
-        self._audio_latent_frames = int(audio_latent.shape[-1])
         # Replica rank 0 decodes the audio, alongside its video tiles on CUDA
         # or before them while the other ranks start theirs; everyone else
         # receives it after the video decode.
