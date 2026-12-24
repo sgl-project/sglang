@@ -148,6 +148,46 @@ class TestResolveHybridSWALayerIds(CustomTestCase):
         self.assertEqual(layer_info.swa_attention_layer_ids, [0])
         self.assertEqual(layer_info.full_attention_layer_ids, [])
 
+    def test_loop_hybrid_swa_expands_once_and_owns_all_loop_passes(self):
+        num_hidden, loop_num = 8, 2
+        full_all = list(range(num_hidden))
+        swa_all = list(range(num_hidden, num_hidden * loop_num))
+        model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(
+                architectures=["IQuestLoopCoderForCausalLM"], loop_num=loop_num
+            ),
+            num_hidden_layers=num_hidden,
+            num_attention_layers=num_hidden * loop_num,
+            num_nextn_predict_layers=None,
+            is_hybrid_swa=True,
+            full_attention_layer_ids=list(full_all),
+            swa_attention_layer_ids=list(swa_all),
+        )
+
+        for model in (
+            SimpleNamespace(),
+            SimpleNamespace(start_layer=0, end_layer=num_hidden),
+        ):
+            info = resolve_layer_indices(
+                model=model, model_config=model_config, is_draft_worker=False
+            )
+            self.assertEqual(info.num_effective_layers, num_hidden * loop_num)
+            self.assertEqual(info.full_attention_layer_ids, full_all)
+            self.assertEqual(info.swa_attention_layer_ids, swa_all)
+
+        seen_full, seen_swa = [], []
+        for start, end in ((0, 4), (4, 8)):
+            info = resolve_layer_indices(
+                model=SimpleNamespace(start_layer=start, end_layer=end),
+                model_config=model_config,
+                is_draft_worker=False,
+            )
+            self.assertEqual(info.num_effective_layers, (end - start) * loop_num)
+            seen_full.extend(info.full_attention_layer_ids)
+            seen_swa.extend(info.swa_attention_layer_ids)
+        self.assertEqual(seen_full, full_all)
+        self.assertEqual(seen_swa, swa_all)
+
 
 def _attention_layers(windows):
     """A model whose RadixAttention layers have the given {layer_id: window}."""

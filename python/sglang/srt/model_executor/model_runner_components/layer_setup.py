@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Collection
 from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 
 import msgspec
@@ -166,9 +167,9 @@ def resolve_layer_indices(
     pp_range = _resolve_pp_layer_range(model=model, model_num_layers=model_num_layers)
     num_effective_layers = pp_range.end_layer - pp_range.start_layer
 
-    # For LoopCoder models, each loop has its own layer_id, so we need to multiply by loop_num
+    # Expand physical layers by loop_num once (skip if pp_range already spans all loops).
     loop_num = _get_loop_num(model_config.hf_config)
-    if loop_num > 1:
+    if loop_num > 1 and num_effective_layers <= model_config.num_hidden_layers:
         num_effective_layers = num_effective_layers * loop_num
 
     draft_owns_its_depth = (
@@ -176,11 +177,17 @@ def resolve_layer_indices(
         and draft_model_idx is not None
         and getattr(model, "mtp_layer_id_is_depth", False)
     )
-    owned_layers = (
-        range(draft_model_idx, draft_model_idx + 1)
-        if draft_owns_its_depth
-        else range(pp_range.start_layer, pp_range.end_layer)
-    )
+    if draft_owns_its_depth:
+        owned_layers: Collection[int] = range(draft_model_idx, draft_model_idx + 1)
+    elif loop_num > 1:
+        physical_end = min(pp_range.end_layer, model_config.num_hidden_layers)
+        owned_layers = {
+            loop_idx * model_config.num_hidden_layers + i
+            for loop_idx in range(loop_num)
+            for i in range(pp_range.start_layer, physical_end)
+        }
+    else:
+        owned_layers = range(pp_range.start_layer, pp_range.end_layer)
     swa_attention_layer_ids, full_attention_layer_ids = (
         _resolve_local_hybrid_swa_layer_ids(
             model_config=model_config, owned_layers=owned_layers
@@ -223,7 +230,7 @@ def check_layer_types_hybrid_swa_split(*, model: nn.Module, model_config: ModelC
 def _resolve_local_hybrid_swa_layer_ids(
     *,
     model_config: ModelConfig,
-    owned_layers: range,
+    owned_layers: Collection[int],
 ) -> tuple[Optional[list[int]], Optional[list[int]]]:
     if model_config.swa_attention_layer_ids is None:
         return None, None
