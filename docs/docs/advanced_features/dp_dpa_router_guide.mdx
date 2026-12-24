@@ -69,7 +69,7 @@ For MoE models like DeepSeek, DPA is **often** paired with Expert Parallelism (E
 ### Recommended setup for DeepSeek
 
 ```bash
-python -m sglang.launch_server \
+sglang serve \
     --model-path deepseek-ai/DeepSeek-V3 \
     --tp 8 \
     --attn-dp-size 8 \
@@ -104,7 +104,7 @@ To enable DPA, add `--attn-dp-size N` (N > 1) to your server launch command.
 DPA is enabled explicitly via server arguments (CLI or config) with `--attn-dp-size` (alias `--attention-data-parallel-size`). It creates N attention data-parallel groups inside the TP group, one scheduler each, while the FFN stays tensor parallel:
 
 ```bash
-python -m sglang.launch_server \
+sglang serve \
     --model-path deepseek-ai/DeepSeek-V3 \
     --tp 8 \
     --attn-dp-size 8
@@ -129,7 +129,7 @@ Therefore, all-to-all can be applied to eliminate the heavy allgather while reta
 This optimization is **enabled by default for decode node and pure DPA**. Users can use `--no-enable-tp-lm-head-all-to-all` to opt out, or `--enable-tp-lm-head-all-to-all` for force enabling.
 
 ```bash
-python -m sglang.launch_server \
+sglang serve \
     --model-path MODEL_PATH \
     --disaggregation-mode decode \
     --tp 8 \
@@ -150,7 +150,7 @@ Native DP (built-in Data Parallelism) in SGLang creates multiple worker processe
 
 ```bash
 # Native DP mode
-python -m sglang.launch_server \
+sglang serve \
     --model-path meta-llama/Meta-Llama-3.1-8B-Instruct \
     --dp-size 4
 ```
@@ -317,14 +317,14 @@ Launch one SGLang server per replica, on one or more nodes. `--kv-events-config`
 
 ```bash
 # Node 1
-python -m sglang.launch_server \
+sglang serve \
     --model-path meta-llama/Meta-Llama-3.1-8B-Instruct \
     --kv-events-config '{"publisher":"zmq","endpoint":"tcp://*:5557","topic":"kv"}' \
     --load-publish-endpoint auto \
     --port 8000
 
 # Node 2
-python -m sglang.launch_server \
+sglang serve \
     --model-path meta-llama/Meta-Llama-3.1-8B-Instruct \
     --kv-events-config '{"publisher":"zmq","endpoint":"tcp://*:5557","topic":"kv"}' \
     --load-publish-endpoint auto \
@@ -467,7 +467,7 @@ If you are unsure, start with `--affinity-mode prefer` (the default), note the c
 ### Best Practices
 
 1. **Start with `cache_aware` policy** - It provides the best balance between cache locality and load distribution for most workloads
-2. **Use sgl-router for production** - Prefer separate servers behind `sgl-router` over a single `sglang.launch_server --dp-size` for better reliability and observability
+2. **Use sgl-router for production** - Prefer separate servers behind `sgl-router` over a single `sglang serve --dp-size` for better reliability and observability
 3. **Enable retries and keep the circuit breaker** - `--retry-max-attempts` resends a request that failed before any response to another worker, and a worker leaves routing after `--cb-threshold` consecutive failures until it recovers
 
 **Recommended command with best practices applied:**

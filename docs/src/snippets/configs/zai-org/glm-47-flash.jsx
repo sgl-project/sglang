@@ -71,7 +71,7 @@ export const config = (() => {
     const isArcB = hardware === 'arc_b';
     const tpValue = isArcB ? 4 : 1;
 
-    let cmd = 'python -m sglang.launch_server \\\n ';
+    let cmd = 'sglang serve \\\n ';
     cmd += `  --model ${modelName}`;
     if (isArcB) {
       cmd += ` \\\n   --device xpu \\\n   --attention-backend intel_xpu`;

@@ -81,7 +81,7 @@ test('A3 server commands explicitly adapt the reference flags to single-node CP1
     const command = node(role, rank);
     const script = role === 'prefill' ? prefillScript : decodeScript;
     const label = `${role} node ${rank}`;
-    assert.ok(command.includes('python3 -m sglang.launch_server'), label);
+    assert.ok(command.includes('sglang serve'), label);
     assert.deepEqual(flags(command), flags(localize(script, rank, role)), `${label} flags`);
     assert.deepEqual(exportsOf(command), exportsOf(localize(commonScript + script, rank, role)), `${label} env`);
     assert.deepEqual(unsets(command), unsets(commonScript), `${label} unset`);
@@ -104,7 +104,7 @@ test('the router registers all two prefill and two decode instances in PD mode',
     '--port 6688',
     '--request-timeout-secs 1800'
   ]);
-  assert.doesNotMatch(router, /--worker-urls|--model-id|--no-tokenizer|sglang\.launch_server/);
+  assert.doesNotMatch(router, /--worker-urls|--model-id|--no-tokenizer|sglang serve|sglang\.launch_server/);
 });
 
 test('each instance owns 16 dies and its own rendezvous while sharing the MemFabric store', () => {
@@ -137,7 +137,7 @@ test('each instance owns 16 dies and its own rendezvous while sharing the MemFab
 test('unsupported selections do not emit a launch command', () => {
   for (const invalid of [{ modelname: 'v32exp' }, { modelname: 'v32speciale' }, { npuDeployment: 'unknown' },
     { npuRole: 'unknown' }, { npuRole: 'decode', npuInstance: '2' }]) {
-    assert.doesNotMatch(build(invalid), /sglang\.launch_server|sglang_router/, JSON.stringify(invalid));
+    assert.doesNotMatch(build(invalid), /sglang serve|sglang\.launch_server|sglang_router/, JSON.stringify(invalid));
   }
 });
 
@@ -160,14 +160,14 @@ test('every generated role shows placeholders and is valid Bash once they are re
 
 test('the real generated server scripts export the store URL and pass the expected argv', shellTests, () => {
   const stubs = 'tee() { cat >/dev/null; }; sysctl() { :; }; source() { :; };\n'
-    + 'python3() { printf "MF=%s\\n" "$ASCEND_MF_STORE_URL"; printf "%s\\n" "$@"; };\n';
+    + 'sglang() { printf "MF=%s\\n" "$ASCEND_MF_STORE_URL"; printf "%s\\n" "$@"; };\n';
   for (const [role, rank] of servers) {
     const result = spawnSync('bash', ['-c', stubs + fill(node(role, rank))], { encoding: 'utf8' });
     assert.equal(result.status, 0, result.stderr);
     const [store, ...argv] = result.stdout.trim().split('\n');
     const arg = (name) => argv[argv.indexOf(name) + 1];
     assert.equal(store, 'MF=tcp://10.0.0.1:24670');
-    assert.deepEqual(argv.slice(0, 2), ['-m', 'sglang.launch_server']);
+    assert.equal(argv[0], 'serve');
     assert.equal(arg('--model-path'), '/models/DeepSeek-V3.2-W8A8');
     assert.equal(arg('--disaggregation-mode'), role);
     assert.equal(arg('--node-rank'), '0');

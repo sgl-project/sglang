@@ -113,7 +113,7 @@ export const config = (() => {
       modelName = 'zai-org/GLM-4.7-FP8';
     }
 
-    let cmd = 'python -m sglang.launch_server \\\n';
+    let cmd = 'sglang serve \\\n';
     cmd += `  --model ${modelName}`;
 
     if (isAMD) {

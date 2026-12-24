@@ -105,7 +105,7 @@ do
     if [[ "$LOCAL_HOST1" == "${NODE_IPS[$i]}" || "$LOCAL_HOST2" == "${NODE_IPS[$i]}" ]];
     then
         echo "${NODE_IPS[$i]}"
-        python3 -m sglang.launch_server \
+        sglang serve \
         --model-path $MODEL_PATH \
         --host ${NODE_IPS[$i]} --port 6688 \
         --nnodes 2 \

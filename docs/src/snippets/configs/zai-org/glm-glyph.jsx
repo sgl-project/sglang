@@ -79,11 +79,11 @@ export const config = (() => {
 
     let cmd = '';
     if (isAMD) {
-      cmd = 'python3 -m sglang.launch_server \\\n';
+      cmd = 'sglang serve \\\n';
       cmd += `  --model-path ${modelName}`;
       cmd += ` \\\n  --tp ${hwConfig.tp}`;
     } else {
-      cmd = 'python -m sglang.launch_server \\\n';
+      cmd = 'sglang serve \\\n';
       cmd += `  --model ${modelName}`;
       if (hardware === 'xeon') {
         cmd += ' \\\n  --device cpu \\\n  --disable-overlap-schedule';

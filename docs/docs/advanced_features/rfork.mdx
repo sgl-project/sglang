@@ -59,13 +59,13 @@ The client asks the seed's admin endpoints to send the weights, so start both in
 seed instance:
 ```shell Command
 export SGLANG_ADMIN_API_KEY=[admin_api_key]
-python -m sglang.launch_server [args]
+sglang serve [args]
 ```
 
 client instance:
 ```shell Command
 export SGLANG_ADMIN_API_KEY=[admin_api_key]
-python -m sglang.launch_server [args] \
+sglang serve [args] \
   --load-format remote_instance \
   --remote-instance-weight-loader-seed-instance-ip [seed_instance_ip] \
   --remote-instance-weight-loader-seed-instance-service-port [seed_instance_service_port] \
@@ -77,12 +77,12 @@ python -m sglang.launch_server [args] \
 
 seed instance:
 ```shell Command
-python -m sglang.launch_server [args] \
+sglang serve [args] \
   --remote-instance-weight-loader-start-seed-via-transfer-engine
 ```
 
 ```shell Command
-python -m sglang.launch_server [args] \
+sglang serve [args] \
   --load-format remote_instance \
   --remote-instance-weight-loader-seed-instance-ip [seed_instance_ip] \
   --remote-instance-weight-loader-seed-instance-service-port [seed_instance_service_port] \
@@ -97,7 +97,7 @@ A running ModelExpress server is required. See the [ModelExpress documentation](
 
 server instance:
 ```bash Command
-python -m sglang.launch_server [args] \
+sglang serve [args] \
   --load-format remote_instance \
   --remote-instance-weight-loader-backend modelexpress \
   --modelexpress-config '{"url": "[modelexpress_grpc_host:port]", "transport": "nixl"}'

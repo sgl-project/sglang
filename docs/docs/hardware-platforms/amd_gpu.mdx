@@ -95,7 +95,7 @@ The steps below show how to build and use an image.
        -v ~/.cache/huggingface:/root/.cache/huggingface \
        --env "HF_TOKEN=<secret>" \
        sglang_image \
-       python3 -m sglang.launch_server \
+       sglang serve \
        --model-path NousResearch/Meta-Llama-3.1-8B \
        --host 0.0.0.0 \
        --port 30000
@@ -136,7 +136,7 @@ export SGLANG_USE_AITER=1
 Example -- serving an AWQ model:
 
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path hugging-quants/Mixtral-8x7B-Instruct-v0.1-AWQ-INT4 \
     --trust-remote-code \
     --port 30000 --host 0.0.0.0
@@ -145,7 +145,7 @@ python3 -m sglang.launch_server \
 Example -- FP8 online quantization:
 
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path meta-llama/Meta-Llama-3.1-8B-Instruct \
     --quantization fp8 \
     --port 30000 --host 0.0.0.0
@@ -163,7 +163,7 @@ drun -p 30000:30000 \
     --ipc=host \
     --env "HF_TOKEN=<secret>" \
     sglang_image \
-    python3 -m sglang.launch_server \
+    sglang serve \
     --model-path deepseek-ai/DeepSeek-V3 \ # <- here
     --tp 8 \
     --trust-remote-code \
@@ -183,7 +183,7 @@ drun -p 30000:30000 \
     --ipc=host \
     --env "HF_TOKEN=<secret>" \
     sglang_image \
-    python3 -m sglang.launch_server \
+    sglang serve \
     --model-path meta-llama/Meta-Llama-3.1-8B-Instruct \ # <- here
     --tp 8 \
     --trust-remote-code \

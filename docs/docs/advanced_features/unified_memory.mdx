@@ -80,7 +80,7 @@ If the FULL prefill CUDA-graph backend is configured with an attention backend o
 Platform: NVIDIA CUDA. On other platforms, read [Known limitations](#known-limitations) first.
 
 ```bash
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path MODEL_PATH \
   --tp 2 \
   --enable-unified-memory

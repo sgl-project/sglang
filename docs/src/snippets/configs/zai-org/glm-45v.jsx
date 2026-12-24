@@ -81,11 +81,11 @@ export const config = (() => {
 
     let cmd = '';
     if (isAMD) {
-      cmd = 'SGLANG_USE_AITER=0 python3 -m sglang.launch_server \\\n';
+      cmd = 'SGLANG_USE_AITER=0 sglang serve \\\n';
       cmd += `  --model-path ${modelName}`;
       cmd += ` \\\n  --tp-size ${hwConfig.tp}`;
     } else {
-      cmd = 'python -m sglang.launch_server \\\n';
+      cmd = 'sglang serve \\\n';
       cmd += `  --model ${modelName}`;
       if (isXeon) {
         cmd += ` \\\n  --device cpu \\\n  --disable-overlap-schedule`;

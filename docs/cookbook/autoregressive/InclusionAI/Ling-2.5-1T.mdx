@@ -67,7 +67,7 @@ export PORT=30000
 export DIST_PORT=50000
 
 # Node 0:
-python3 -m sglang.launch_server \
+sglang serve \
 --model-path inclusionAI/Ling-2.5-1T \
 --trust-remote-code \
 --tp-size 8 \
@@ -83,7 +83,7 @@ python3 -m sglang.launch_server \
 
 
 # Node 1:
-python3 -m sglang.launch_server \
+sglang serve \
 --model-path inclusionAI/Ling-2.5-1T \
 --trust-remote-code \
 --tp-size 8 \

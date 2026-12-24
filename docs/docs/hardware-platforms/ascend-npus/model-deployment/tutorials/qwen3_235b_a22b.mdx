@@ -150,7 +150,7 @@ MODEL_PATH=/path/to/Qwen3-235B-A22B-Instruct-2507
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 source /usr/local/Ascend/nnal/atb/set_env.sh
 
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path $MODEL_PATH \
     --host 127.0.0.1 --port 6688 \
     --trust-remote-code \
@@ -206,7 +206,7 @@ export DEEPEP_NORMAL_LONG_SEQ_ROUND=128
 export DEEPEP_NORMAL_COMBINE_ENABLE_LONG_SEQ=1
 export DEEP_NORMAL_MODE_USE_INT8_QUANT=1
 
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path ${MODEL_PATH} \
     --disaggregation-mode prefill \
     --disaggregation-transfer-backend ascend \
@@ -241,7 +241,7 @@ export HCCL_BUFFSIZE=4000
 export DEEPEP_NORMAL_LONG_SEQ_PER_ROUND_TOKENS=4096
 export DEEPEP_NORMAL_LONG_SEQ_ROUND=16
 
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path ${MODEL_PATH} \
     --disaggregation-mode decode \
     --disaggregation-transfer-backend ascend \
@@ -309,7 +309,7 @@ export SGLANG_SET_CPU_AFFINITY=1
 export ASCEND_MF_STORE_URL="tcp://<PREFILL_HOST_IP>:23456"
 export ASCEND_USE_FIA=True
 
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path ${MODEL_PATH} \
     --trust-remote-code \
     --disaggregation-mode prefill \
@@ -358,7 +358,7 @@ Key parameters for PCP:
 export ASCEND_MF_STORE_URL="tcp://<PREFILL_HOST_IP>:23456"
 export ASCEND_USE_FIA=True
 
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path ${MODEL_PATH} \
     --trust-remote-code \
     --disaggregation-mode decode \

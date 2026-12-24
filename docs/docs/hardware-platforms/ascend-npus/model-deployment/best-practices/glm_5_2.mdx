@@ -95,7 +95,7 @@ do
         export SGLANG_PP_LAYER_PARTITION=18,20,24,16
         export TASK_QUEUE_ENABLE=2
 
-        python3 -m sglang.launch_server \
+        sglang serve \
         --model-path ${MODEL_PATH} \
         --disaggregation-mode prefill \
         --host ${P_IP[$i]} \
@@ -147,7 +147,7 @@ do
         export SGLANG_NPU_USE_MULTI_STREAM=1
         export TASK_QUEUE_ENABLE=0
 
-        python3 -m sglang.launch_server \
+        sglang serve \
         --model-path ${MODEL_PATH} \
         --disaggregation-mode decode \
         --host ${D_IP[$i]} \

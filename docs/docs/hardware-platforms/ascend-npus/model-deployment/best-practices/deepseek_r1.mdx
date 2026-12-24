@@ -108,7 +108,7 @@ do
         export HCCL_SOCKET_IFNAME=<network-interface>
         export TASK_QUEUE_ENABLE=2
 
-        python3 -m sglang.launch_server \
+        sglang serve \
         --model-path ${MODEL_PATH} \
         --disaggregation-mode prefill \
         --host ${P_IP[$i]} \
@@ -157,7 +157,7 @@ do
         export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
         export TASK_QUEUE_ENABLE=1
 
-        python3 -m sglang.launch_server \
+        sglang serve \
         --model-path ${MODEL_PATH} \
         --disaggregation-mode decode \
         --host ${D_IP[$i]} \
@@ -285,7 +285,7 @@ export SGLANG_NPU_USE_MLAPO=1
 export SGLANG_USE_FIA_NZ=1
 export STREAMS_PER_DEVICE=32
 
-python3 -m sglang.launch_server \
+sglang serve \
     --enable-prefill-delayer \
     --prefill-delayer-max-delay-passes 200 \
     --model-path $MODEL_PATH \
@@ -410,7 +410,7 @@ do
         export HCCL_SOCKET_IFNAME=<network-interface>
         export TASK_QUEUE_ENABLE=2
 
-        python3 -m sglang.launch_server \
+        sglang serve \
         --model-path ${MODEL_PATH} \
         --disaggregation-mode prefill \
         --host ${P_IP[$i]} \
@@ -460,7 +460,7 @@ do
         export SGLANG_SCHEDULER_SKIP_ALL_GATHER=1
         export TASK_QUEUE_ENABLE=1
 
-        python3 -m sglang.launch_server \
+        sglang serve \
         --model-path ${MODEL_PATH} \
         --disaggregation-mode decode \
         --host ${D_IP[$i]} \
@@ -615,7 +615,7 @@ do
         export SGLANG_USE_AG_AFTER_QLORA=1
         export TASK_QUEUE_ENABLE=2
 
-        python3 -m sglang.launch_server \
+        sglang serve \
         --model-path ${MODEL_PATH} \
         --disaggregation-mode prefill \
         --host ${P_IP[$i]} \
@@ -665,7 +665,7 @@ do
         export SGLANG_NPU_FUSED_MOE_MODE=1
         export TASK_QUEUE_ENABLE=1
 
-        python3 -m sglang.launch_server \
+        sglang serve \
         --model-path ${MODEL_PATH} \
         --disaggregation-mode decode \
         --host ${D_IP[$i]} \
@@ -814,7 +814,7 @@ do
         export HCCL_SOCKET_IFNAME=<network-interface>
         export TASK_QUEUE_ENABLE=2
 
-        python3 -m sglang.launch_server \
+        sglang serve \
         --model-path ${MODEL_PATH} \
         --disaggregation-mode prefill \
         --host ${P_IP[$i]} \
@@ -864,7 +864,7 @@ do
         export SGLANG_SCHEDULER_SKIP_ALL_GATHER=1
         export TASK_QUEUE_ENABLE=1
 
-        python3 -m sglang.launch_server \
+        sglang serve \
         --model-path ${MODEL_PATH} \
         --disaggregation-mode decode \
         --host ${D_IP[$i]} \
@@ -1014,7 +1014,7 @@ do
         export HCCL_SOCKET_IFNAME=<network-interface>
         export TASK_QUEUE_ENABLE=2
 
-        python3 -m sglang.launch_server \
+        sglang serve \
         --model-path ${MODEL_PATH} \
         --disaggregation-mode prefill \
         --host ${P_IP[$i]} \
@@ -1064,7 +1064,7 @@ do
         export SGLANG_SCHEDULER_SKIP_ALL_GATHER=1
         export TASK_QUEUE_ENABLE=1
 
-        python3 -m sglang.launch_server \
+        sglang serve \
         --model-path ${MODEL_PATH} \
         --disaggregation-mode decode \
         --host ${D_IP[$i]} \
@@ -1214,7 +1214,7 @@ do
         export HCCL_SOCKET_IFNAME=<network-interface>
         export TASK_QUEUE_ENABLE=2
 
-        python3 -m sglang.launch_server \
+        sglang serve \
         --model-path ${MODEL_PATH} \
         --disaggregation-mode prefill \
         --host ${P_IP[$i]} \
@@ -1263,7 +1263,7 @@ do
         export SGLANG_SCHEDULER_SKIP_ALL_GATHER=1
         export TASK_QUEUE_ENABLE=1
 
-        python3 -m sglang.launch_server \
+        sglang serve \
         --model-path ${MODEL_PATH} \
         --disaggregation-mode decode \
         --host ${D_IP[$i]} \

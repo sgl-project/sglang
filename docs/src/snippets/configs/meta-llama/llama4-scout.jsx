@@ -58,7 +58,7 @@ export const config = (() => {
   const generateCommand = (values) => {
     const { hardware, quantization, toolcall, speculative, host, port } = values;
 
-    let cmd = 'python -m sglang.launch_server \\\n';
+    let cmd = 'sglang serve \\\n';
     cmd += `  --model-path meta-llama/Llama-4-Scout-17B-16E-Instruct`;
 
     if (hardware === 'h100' || hardware === 'h200') {

@@ -120,7 +120,7 @@ sglang serve \
 SGLang supports Llama 4 Maverick (400B) with [EAGLE speculative decoding](../../../docs/advanced_features/speculative_decoding). Enable with the EAGLE3 algorithm and the SGLang EAGLE3 draft model:
 
 ```shell Command
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path meta-llama/Llama-4-Maverick-17B-128E-Instruct \
   --speculative-algorithm EAGLE3 \
   --speculative-draft-model-path lmsys/sglang-EAGLE3-Llama-4-Maverick-17B-128E-Instruct-v1 \
@@ -550,7 +550,7 @@ pip install sgl-eval==0.1.0
 
 ```bash Command
 # Start the server
-python -m sglang.launch_server \
+sglang serve \
   --model-path meta-llama/Llama-4-Scout-17B-16E-Instruct \
   --port 30000 \
   --tp 8 \
@@ -569,7 +569,7 @@ sgl-eval run mmlu_pro \
 
 ```bash Command
 # Start the server
-python -m sglang.launch_server \
+sglang serve \
   --model-path meta-llama/Llama-4-Maverick-17B-128E-Instruct \
   --port 30000 \
   --tp 8 \

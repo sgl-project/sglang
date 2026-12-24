@@ -70,7 +70,7 @@ For basic API usage and request examples, please refer to:
 Llama 3.3 70B Instruct supports native tool calling. Enable the tool parser during deployment:
 
 ```shell Command
-python -m sglang.launch_server \
+sglang serve \
   --model-path meta-llama/Llama-3.3-70B-Instruct \
   --tool-call-parser llama3 \
   --tp 1 \

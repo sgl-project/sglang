@@ -79,7 +79,7 @@ export const config = (() => {
     const quantSuffix = quantization === 'fp8' ? '-FP8' : '';
     const modelName = `stepfun-ai/Step3-VL-10B${quantSuffix}`;
 
-    let cmd = 'python -m sglang.launch_server \\\n';
+    let cmd = 'sglang serve \\\n';
     cmd += `  --model ${modelName}`;
 
     if (hwConfig.tp > 1) {

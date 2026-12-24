@@ -288,7 +288,7 @@ The Los Angeles Dodgers won the 2020 World Series, defeating the Tampa Bay Ray
 MiniMax-M2.5 supports Thinking mode. Enable the reasoning parser during deployment to separate the thinking and the content sections:
 
 ```shell Command
-python -m sglang.launch_server \
+sglang serve \
   --model-path MiniMaxAI/MiniMax-M2.5 \
   --tp 4 \
   --reasoning-parser minimax-append-think \
@@ -412,7 +412,7 @@ We can add step-by-step. That's it.
 MiniMax-M2.5 supports tool calling capabilities. Enable the tool call parser:
 
 ```shell Command
-python -m sglang.launch_server \
+sglang serve \
   --model-path MiniMaxAI/MiniMax-M2.5 \
   --tp 4 \
   --tool-call-parser minimax-m2 \
@@ -1259,7 +1259,7 @@ After downloading the W8A8 main model listed above, the final tested service set
 export HCCL_BUFFSIZE=128
 export OMP_NUM_THREADS=1
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-python -m sglang.launch_server \
+sglang serve \
   --model-path /workspace/issue1215/model \
   --tokenizer-path /workspace/issue1215/metadata \
   --device npu --tp-size 8 --quantization modelslim --dtype bfloat16 \
@@ -1323,7 +1323,7 @@ This benchmark used a separate server configuration: `--mem-fraction-static 0.97
 export HCCL_BUFFSIZE=128
 export OMP_NUM_THREADS=1
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-python -m sglang.launch_server \
+sglang serve \
   --model-path /workspace/issue1215/model \
   --tokenizer-path /workspace/issue1215/metadata \
   --device npu --tp-size 8 --quantization modelslim --dtype bfloat16 \

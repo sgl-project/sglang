@@ -97,7 +97,7 @@ For basic API usage and request examples, please refer to:
 DeepSeek-V3.1 supports reasoning mode. Enable the reasoning parser during deployment to separate the thinking and content sections:
 
 ```shell Command
-python -m sglang.launch_server \
+sglang serve \
   --model deepseek-ai/DeepSeek-V3.1-Terminus \
   --reasoning-parser deepseek-v3 \
   --tp 8 \
@@ -200,7 +200,7 @@ DeepSeek-V3.1 and DeepSeek-V3.1-Terminus support tool calling capabilities. Enab
 **Deployment Command:**
 
 ```shell Command
-python -m sglang.launch_server \
+sglang serve \
   --model deepseek-ai/DeepSeek-V3.1-Terminus \
   --tool-call-parser deepseekv31 \
   --reasoning-parser deepseek-v3 \
@@ -458,7 +458,7 @@ For each concurrency level, configure `num_prompts` to simulate realistic user l
 - **Model Deployment**
 
 ```bash Command
-python -m sglang.launch_server \
+sglang serve \
   --model-path deepseek-ai/DeepSeek-V3.1 \
   --tp 8
 ```

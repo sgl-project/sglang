@@ -121,7 +121,7 @@ For DSA models, such as the GLM-5 series and DeepSeek V3.2, use `interleave`; `z
 This Qwen3 configuration uses four Hopper GPUs, with attention TP=2, CP=2, and EP=4 for the MoE layers. The model is a Hugging Face repository ID passed to `--model-path`.
 
 ```bash
-python -m sglang.launch_server \
+sglang serve \
   --model-path Qwen/Qwen3-30B-A3B-FP8 \
   --tp 4 \
   --ep 4 \
@@ -136,7 +136,7 @@ python -m sglang.launch_server \
 This GLM-5.2 configuration uses eight H200 GPUs with attention CP=8 and attention TP=1. The DSA backend is selected automatically for this model; the command makes that choice explicit.
 
 ```bash
-python -m sglang.launch_server \
+sglang serve \
   --model-path zai-org/GLM-5.2-FP8 \
   --tp 8 \
   --attn-cp-size 8 \

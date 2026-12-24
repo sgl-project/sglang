@@ -37,7 +37,7 @@ the time, so such a runner is refused with `--enable-deterministic-inference`. S
 ## Usage
 
 ```bash
-python -m sglang.launch_server \
+sglang serve \
   --model-path Qwen/Qwen3-30B-A3B-GPTQ-Int4 \
   --enable-paged-experts
 ```
@@ -281,7 +281,7 @@ RAM, as measured (about 14 tok/s decode; with the default `--mem-fraction-static
 leave no room for the KV cache on this card):
 
 ```bash
-SGLANG_OPT_FP8_WO_A_GEMM=1 python -m sglang.launch_server \
+SGLANG_OPT_FP8_WO_A_GEMM=1 sglang serve \
   --model-path deepseek-ai/DeepSeek-V4-Flash-0731 \
   --enable-paged-experts --paged-experts-enable-disk --paged-experts-host-memory-gb 45 \
   --moe-runner-backend marlin --mem-fraction-static 0.92 --max-running-requests 1 \

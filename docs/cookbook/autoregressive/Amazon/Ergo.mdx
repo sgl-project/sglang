@@ -595,7 +595,7 @@ Point `SGLANG_NEURON_ERGO_PACK` at the pack on every node and, on decode nodes, 
 ```bash Aggregated (1× trn3.48xlarge)
 SGLANG_PLATFORM=neuron \
 SGLANG_NEURON_ERGO_PACK=<pack-dir> \
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path <model-path> \
   --tp-size 128 \
   --chunked-prefill-size 16384 \
@@ -623,7 +623,7 @@ Each prefill and decode node runs its own `--tp-size 128` server. The plugin mov
 SGLANG_PLATFORM=neuron \
 SGLANG_NEURON_ERGO_PACK=<pack-dir> \
 SGLANG_NEURON_ERGO_DECODE_PACK=<decode-pack-dir> \
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path <model-path> \
   --disaggregation-mode decode \
   --disaggregation-transfer-backend nixl \
@@ -639,7 +639,7 @@ python3 -m sglang.launch_server \
 ```bash Prefill node
 SGLANG_PLATFORM=neuron \
 SGLANG_NEURON_ERGO_PACK=<pack-dir> \
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path <model-path> \
   --disaggregation-mode prefill \
   --disaggregation-transfer-backend nixl \
@@ -661,7 +661,7 @@ python3 -m sglang.launch_server \
 SGLANG_PLATFORM=neuron \
 SGLANG_NEURON_ERGO_PACK=<pack-dir> \
 SGLANG_NEURON_ERGO_DECODE_PACK=<decode-pack-dir> \
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path <model-path> \
   --disaggregation-mode decode \
   --disaggregation-transfer-backend nixl \
@@ -677,7 +677,7 @@ python3 -m sglang.launch_server \
 ```bash Prefill node
 SGLANG_PLATFORM=neuron \
 SGLANG_NEURON_ERGO_PACK=<pack-dir> \
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path <model-path> \
   --disaggregation-mode prefill \
   --disaggregation-transfer-backend nixl \

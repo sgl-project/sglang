@@ -62,7 +62,7 @@ export const config = (() => {
     // Model path
     let modelPath = 'deepseek-ai/DeepSeek-OCR';
 
-    let cmd = 'python3 -m sglang.launch_server \\\n';
+    let cmd = 'sglang serve \\\n';
     cmd += `  --model-path ${modelPath}`;
     if (hardware === 'xeon') {
       cmd += ` \\\n  --device cpu \\\n  --disable-overlap-schedule`;
