@@ -49,6 +49,7 @@ from sglang.srt.disaggregation.common.staging_handler import (
     handle_staging_req,
 )
 from sglang.srt.disaggregation.common.utils import (
+    AuxDataCodec,
     FastQueue,
     TransferKVChunk,
     contiguous_runs,
@@ -5467,6 +5468,7 @@ def _construct_common_kv_manager(
     mode=DisaggregationMode.DECODE,
     aux_item_lens=(),
     aux_data_ptrs=(),
+    aux_data_lens=(),
     page_size=4,
     exchange_aux_item_lens=None,
     transfer_backend="mooncake",
@@ -5482,6 +5484,7 @@ def _construct_common_kv_manager(
         pp_rank=0,
         page_size=page_size,
         aux_data_ptrs=list(aux_data_ptrs),
+        aux_data_lens=list(aux_data_lens),
         aux_item_lens=list(aux_item_lens),
     )
 
@@ -5561,6 +5564,7 @@ class TestTcpDroppedAuxRow(CustomTestCase):
             self,
             manager_cls=manager_type,
             aux_data_ptrs=[ctypes.addressof(rows), ctypes.addressof(markers)],
+            aux_data_lens=[ctypes.sizeof(rows), ctypes.sizeof(markers)],
             aux_item_lens=[8, 8],
             transfer_backend=transfer_backend,
         )
@@ -5570,6 +5574,7 @@ class TestTcpDroppedAuxRow(CustomTestCase):
             13: KVPoll.Failed,
             15: KVPoll.Success,
             17: KVPoll.Success,
+            19: KVPoll.Success,
         }
         receiver = receiver_type(manager, "prefill:8998", 0)
         other = receiver_type(manager, "prefill:8998", 13)
@@ -5619,6 +5624,10 @@ class TestTcpDroppedAuxRow(CustomTestCase):
         receive(17, 2, 0, struct.pack("Q", 17))
         self.assertEqual(manager.request_status[17], KVPoll.Failed)
         self.assertIn("out of range", manager.failure_records[17])
+        # Out-of-range aux_index fails the room without writing out of bounds.
+        receive(19, 1, 3, struct.pack("Q", 19))
+        self.assertEqual(manager.request_status[19], KVPoll.Failed)
+        self.assertIn("slot index", manager.failure_records[19])
         self.assertNotIn(9, manager.failure_records)
         self.assertEqual((list(rows), list(markers)), ([0, 0, 5], [0, 11, 0]))
         self.assertTrue(receiver._dropped_aux_row())
@@ -5627,6 +5636,30 @@ class TestTcpDroppedAuxRow(CustomTestCase):
         replacement = receiver_type(manager, "prefill:8998", 0)
         self.assertFalse(replacement._dropped_aux_row())
         self.assertNotIn(0, manager.failure_records)
+
+    def test_deserialize_data_to_buffer_rejects_out_of_range_aux_index(self):
+        buf = (ctypes.c_uint64 * 3)()
+        kv_args = SimpleNamespace(
+            aux_data_ptrs=[ctypes.addressof(buf)],
+            aux_data_lens=[ctypes.sizeof(buf)],
+            aux_item_lens=[8],
+        )
+        payload = struct.pack("Q", 0xDEADBEEF)
+        for bad_index in (-1, -100, 3, 1 << 34):
+            with self.subTest(aux_index=bad_index):
+                with self.assertRaisesRegex(ValueError, "slot index.*out of range"):
+                    AuxDataCodec.deserialize_data_to_buffer(
+                        kv_args, 0, bad_index, payload
+                    )
+        zero_stride = SimpleNamespace(
+            aux_data_ptrs=[ctypes.addressof(buf)],
+            aux_data_lens=[ctypes.sizeof(buf)],
+            aux_item_lens=[0],
+        )
+        with self.assertRaisesRegex(ValueError, "0 slots"):
+            AuxDataCodec.deserialize_data_to_buffer(zero_stride, 0, 0, b"")
+        AuxDataCodec.deserialize_data_to_buffer(kv_args, 0, 2, payload)
+        self.assertEqual(list(buf), [0, 0, 0xDEADBEEF])
 
 
 if __name__ == "__main__":
