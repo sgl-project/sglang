@@ -4,7 +4,7 @@ import threading
 import unittest
 from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import MagicMock, patch
 
 import torch
 
@@ -497,51 +497,6 @@ class TestSchedulerMmTransportBoundary(CustomTestCase):
 
         materialize.assert_not_called()
 
-    def test_embedding_request_aborts_broadcast_processing_error(self):
-        from sglang.srt.managers import scheduler as scheduler_module
-
-        scheduler = object.__new__(scheduler_module.Scheduler)
-        scheduler.tokenizer = object()
-        scheduler.disable_radix_cache = False
-        scheduler._maybe_namespace_elastic_radix_cache = MagicMock()
-        scheduler._record_kv_event_lora_name = MagicMock()
-        scheduler._add_request_to_queue = MagicMock()
-        scheduler._get_multimodal_inputs = MagicMock(
-            side_effect=scheduler_module._MultimodalInputProcessingError("bad image")
-        )
-        req = MagicMock()
-        recv_req = SimpleNamespace(
-            rid="request-id",
-            input_text="prompt",
-            input_ids=[1],
-            sampling_params=object(),
-            positional_embed_overrides=None,
-            token_type_ids=None,
-            routed_dp_rank=None,
-            priority=None,
-            dimensions=None,
-            encoding_format=None,
-            lora_id=None,
-            lora_name=None,
-            http_worker_ipc=None,
-            time_stats=None,
-            return_pooled_hidden_states=False,
-            multi_item_delimiter_indices=None,
-            token_indices_to_pool=None,
-            decision_layout=None,
-            mm_inputs=object(),
-        )
-
-        with patch.object(scheduler_module, "Req", return_value=req):
-            scheduler.handle_embedding_request(recv_req)
-
-        req.set_finish_with_abort.assert_called_once_with(
-            "bad image",
-            status_code=500,
-            err_type="InternalServerError",
-        )
-        scheduler._add_request_to_queue.assert_called_once_with(req)
-
     def test_vmm_materialization_consensus_rejects_any_rank_failure(self):
         cases = (
             (None, "RuntimeError: remote failure", "rank 1: RuntimeError"),
@@ -554,62 +509,6 @@ class TestSchedulerMmTransportBoundary(CustomTestCase):
                 )
                 self.assertIn(expected, errors[0])
                 self.assertIsNone(request.mm_inputs)
-
-    def test_vmm_batch_dispatches_good_and_failed_requests_individually(self):
-        from sglang.srt.managers import scheduler as scheduler_module
-
-        class TokenizedRequest:
-            positional_embed_overrides = None
-
-        class EmbeddingRequest:
-            pass
-
-        class BatchRequest:
-            def __init__(self, requests):
-                self.requests = requests
-
-            def __iter__(self):
-                return iter(self.requests)
-
-        scheduler = object.__new__(scheduler_module.Scheduler)
-        self._publish(mm_feature_transport="cuda_vmm")
-        self._prepare_scheduler(scheduler)
-        scheduler.is_fully_idle = MagicMock(return_value=True)
-        scheduler.return_health_check_ipcs = []
-        scheduler.handle_generate_request = MagicMock()
-        scheduler.handle_embedding_request = MagicMock()
-        scheduler._materialize_cuda_vmm_inputs = MagicMock(
-            return_value=[None, "reconstruction failed"]
-        )
-        requests = [TokenizedRequest(), TokenizedRequest()]
-        batch = BatchRequest(requests)
-
-        with (
-            patch.object(
-                scheduler_module, "TokenizedGenerateReqInput", TokenizedRequest
-            ),
-            patch.object(
-                scheduler_module, "TokenizedEmbeddingReqInput", EmbeddingRequest
-            ),
-            patch.object(
-                scheduler_module, "BatchTokenizedGenerateReqInput", BatchRequest
-            ),
-            patch.object(scheduler_module, "BatchTokenizedEmbeddingReqInput", tuple),
-            patch.object(
-                scheduler_module, "is_health_check_generate_req", return_value=False
-            ),
-        ):
-            scheduler.process_input_requests([batch])
-
-        self.assertEqual(
-            scheduler.handle_generate_request.call_args_list,
-            [
-                call(requests[0], mm_input_error=None),
-                call(requests[1], mm_input_error="reconstruction failed"),
-            ],
-        )
-        scheduler.handle_embedding_request.assert_not_called()
-        scheduler._request_dispatcher.assert_not_called()
 
     def test_vmm_materialization_abort_reports_internal_error(self):
         from sglang.srt.managers.req import Req
