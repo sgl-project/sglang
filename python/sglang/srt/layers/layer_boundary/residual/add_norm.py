@@ -286,6 +286,8 @@ def _update_and_read_residual_cuda_fp8_group(
         or norm.variance_size_override is not None
         or (norm._forward_method or norm._resolve_forward_method()) != norm.forward_cuda
         or norm.is_torch_compile
+        or bool(norm._forward_hooks)
+        or bool(norm._forward_pre_hooks)
         or getattr(norm, "x_pad_to_multiple", 0) > 0
         or get_fused_op_backend() is not None
         or norm.weight.dtype != torch.bfloat16
@@ -306,6 +308,7 @@ def _update_and_read_residual_cuda_fp8_group(
                 or residual.stride(1) != 1
                 or residual.data_ptr() % 32 != 0
                 or residual.stride(0) % 16 != 0
+                or (residual.shape[0] > 1 and residual.stride(0) < residual.shape[1])
             )
         )
     ):

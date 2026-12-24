@@ -63,9 +63,20 @@ class TestDenseSiluAndMulQuant(CustomTestCase):
                 self.assertTrue(mlp.activation_quant.enabled)
                 self.assertIsNone(mlp.dual_gemm.mode)
                 self.assertIsNone(mlp.act_fn._forward_method)
-                for mode in (ForwardMode.DECODE, ForwardMode.EXTEND):
+                for mode in (
+                    ForwardMode.DECODE,
+                    ForwardMode.EXTEND,
+                    ForwardMode.MIXED,
+                    ForwardMode.TARGET_VERIFY,
+                    ForwardMode.DLLM_EXTEND,
+                ):
                     batch = SimpleNamespace(forward_mode=mode)
-                    for m in (1, 3, 32, 128):
+                    ms = (
+                        (1, 3, 32, 128)
+                        if mode in (ForwardMode.DECODE, ForwardMode.EXTEND)
+                        else (4, 32)
+                    )
+                    for m in ms:
                         with self.subTest(model=model, mode=mode, m=m):
                             x = torch.randn(m, 512, device="cuda", dtype=torch.bfloat16)
                             gate_up, _ = mlp.gate_up_proj(x)
@@ -776,6 +787,135 @@ class TestDenseSiluAndMulQuant(CustomTestCase):
                         residual_stream=ResidualStream(),
                     ),
                 )
+
+    @torch.inference_mode()
+    def test_forward_hooks_bypass_fusion_in_eager_extend(self):
+        """Post-warmup PyTorch forward hooks on RMSNorm and SiluAndMul must run
+        and preserve hook output modifications instead of being bypassed by fusion."""
+        from types import SimpleNamespace as NS
+
+        from sglang.srt.layers.layer_boundary import layer_stack
+        from sglang.srt.layers.layer_boundary.residual.stream import ResidualStream
+        from sglang.srt.models.qwen3 import Qwen3DecoderLayer
+        from sglang.srt.runtime_context import get_exec
+
+        config = Fp8Config(
+            is_checkpoint_fp8_serialized=True,
+            activation_scheme="dynamic",
+            weight_block_size=[128, 128],
+        )
+        model_cfg = NS(
+            hidden_size=512,
+            intermediate_size=768,
+            num_attention_heads=8,
+            num_key_value_heads=8,
+            head_dim=64,
+            hidden_act="silu",
+            rms_norm_eps=1e-6,
+            max_position_embeddings=2048,
+            rope_theta=10000.0,
+            rope_scaling=None,
+            attention_bias=False,
+            bias=False,
+            model_type="qwen3",
+        )
+        cg_cfg = NS(prefill=NS(tc_compiler="none"))
+        torch.manual_seed(77)
+        with set_default_torch_dtype(torch.bfloat16), layer_stack():
+            layer = Qwen3DecoderLayer(model_cfg, layer_id=0, quant_config=config).cuda()
+        with torch.no_grad():
+            for lin in (
+                layer.self_attn.qkv_proj,
+                layer.self_attn.o_proj,
+                layer.mlp.gate_up_proj,
+                layer.mlp.down_proj,
+            ):
+                w = (
+                    torch.randn(lin.weight.shape, device="cuda", dtype=torch.bfloat16)
+                    * 0.02
+                )
+                lin.weight.copy_(w.to(torch.float8_e4m3fn))
+                lin.weight_scale_inv.fill_(1.0)
+                lin.quant_method.process_weights_after_loading(lin)
+        layer.self_attn.attn.forward = lambda q, k, v, fb, **kw: q.contiguous()
+
+        seen_types = {}
+        for tag, mod in (
+            ("qkv", layer.self_attn.qkv_proj),
+            ("gate_up", layer.mlp.gate_up_proj),
+            ("down", layer.mlp.down_proj),
+        ):
+            orig = mod.forward
+
+            def _make_wrap(name, fn):
+                def _wrapped(inp, *args, **kwargs):
+                    seen_types[name] = type(inp)
+                    return fn(inp, *args, **kwargs)
+
+                return _wrapped
+
+            mod.forward = _make_wrap(tag, orig)
+
+        x = torch.randn(32, 512, device="cuda", dtype=torch.bfloat16)
+        pos = torch.arange(32, device="cuda", dtype=torch.long)
+
+        def _run(det: bool = False):
+            fb = NS(
+                forward_mode=ForwardMode.EXTEND,
+                attn_cp_metadata=None,
+                residual_stream=ResidualStream(),
+            )
+            with (
+                get_exec().graph.override(cuda_graph_config=cg_cfg),
+                get_exec().deterministic.override(enable_deterministic_inference=det),
+            ):
+                out = layer(pos, x.clone(), fb)
+            return out, fb.residual_stream.residual
+
+        # 1. Warm pass confirms all 3 sites fuse when no hooks are attached.
+        seen_types.clear()
+        _run(det=False)
+        for tag in ("qkv", "gate_up", "down"):
+            self.assertEqual(seen_types[tag], tuple, tag)
+
+        # 2. Register forward hooks after warmup (matching --forward-hooks lifecycle).
+        hook_calls = {"in_norm": 0, "post_norm": 0, "act": 0}
+
+        def _scale_hook(name, factor):
+            def _hook(_mod, _inp, out):
+                hook_calls[name] += 1
+                if isinstance(out, tuple):
+                    return (out[0] * factor, *out[1:])
+                return out * factor
+
+            return _hook
+
+        handles = [
+            layer.input_layernorm.register_forward_hook(_scale_hook("in_norm", 0.5)),
+            layer.post_attention_layernorm.register_forward_hook(
+                _scale_hook("post_norm", 0.5)
+            ),
+            layer.mlp.act_fn.register_forward_hook(_scale_hook("act", 0.5)),
+        ]
+        try:
+            out_ref, res_ref = _run(det=True)
+            hook_calls = {k: 0 for k in hook_calls}
+            seen_types.clear()
+            out_hooked, res_hooked = _run(det=False)
+            self.assertEqual(hook_calls, {"in_norm": 1, "post_norm": 1, "act": 1})
+            for tag in ("qkv", "gate_up", "down"):
+                self.assertEqual(seen_types[tag], torch.Tensor, tag)
+            torch.testing.assert_close(out_hooked, out_ref, rtol=0, atol=0)
+            torch.testing.assert_close(res_hooked, res_ref, rtol=0, atol=0)
+        finally:
+            for h in handles:
+                h.remove()
+
+        # 3. Removing hooks resumes fusion cleanly.
+        seen_types.clear()
+        _run(det=False)
+        for tag in ("qkv", "gate_up", "down"):
+            self.assertEqual(seen_types[tag], tuple, tag)
 
 
 if __name__ == "__main__":

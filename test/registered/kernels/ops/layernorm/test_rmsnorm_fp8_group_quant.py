@@ -69,10 +69,24 @@ class TestRMSNormFP8GroupQuant(CustomTestCase):
         """Fused kernel must match unfused RMSNorm + per_token_group_quant bit-for-bit."""
         torch.manual_seed(42)
         eps = 1e-6
-        # Include both G % 4 == 0 and G % 4 in {1, 2, 3} (128, 256, 384, 640).
-        dims = (128, 256, 384, 512, 640, 1536, 2048, 4096, 5120, 7168, 8192)
-        # Cover empty, unaligned TMA M, decode schedule (< 512), and prefill schedule (>= 512).
-        ms = (0, 1, 3, 4, 16, 64, 513, 1024)
+        # Include G % 4 in {0, 1, 2, 3}, B200 schedule overrides (1536, 3072), and max H=16384.
+        dims = (
+            128,
+            256,
+            384,
+            512,
+            640,
+            1536,
+            2048,
+            3072,
+            4096,
+            5120,
+            7168,
+            8192,
+            16384,
+        )
+        # Cover empty, unaligned TMA M, decode/prefill schedule thresholds (128/129, 512/513).
+        ms = (0, 1, 3, 4, 16, 64, 128, 129, 512, 513, 1024)
         for dim in dims:
             self.assertTrue(is_supported_rmsnorm_fp8_group_quant_hidden_size(dim))
             weight = torch.randn(dim, device="cuda", dtype=torch.bfloat16) * 0.5 + 1.0
@@ -173,18 +187,10 @@ class TestRMSNormFP8GroupQuant(CustomTestCase):
             linear.quant_method.process_weights_after_loading(linear)
 
         weight = torch.randn(dim, device="cuda", dtype=torch.bfloat16) + 1.0
-        for m in (1, 17, 64, 513):
+        for m in (0, 1, 17, 64, 128, 129, 513):
             with self.subTest(m=m):
                 x = torch.randn(m, dim, device="cuda", dtype=torch.bfloat16)
                 res = torch.randn(m, dim, device="cuda", dtype=torch.bfloat16)
-
-                # Reference: unfused fused_add_rmsnorm + DeepGEMM quantizing internally.
-                x_ref = x.clone()
-                res_ref = res.clone()
-                fused_add_rmsnorm(x_ref, res_ref, weight, eps)
-                expected = deepgemm_w8a8_block_fp8_linear_with_fallback(
-                    x_ref, linear.weight, [128, 128], linear.weight_scale_inv
-                )
 
                 # Fused: one-shot RMSNorm+quant -> DeepGEMM packed input path.
                 res_fused = res.clone()
@@ -202,6 +208,18 @@ class TestRMSNormFP8GroupQuant(CustomTestCase):
                     [128, 128],
                     linear.weight_scale_inv,
                     input_scale=s,
+                )
+                if m == 0:
+                    self.assertEqual(actual.shape, (0, out_dim))
+                    self.assertEqual(actual.dtype, torch.bfloat16)
+                    continue
+
+                # Reference: unfused fused_add_rmsnorm + DeepGEMM quantizing internally.
+                x_ref = x.clone()
+                res_ref = res.clone()
+                fused_add_rmsnorm(x_ref, res_ref, weight, eps)
+                expected = deepgemm_w8a8_block_fp8_linear_with_fallback(
+                    x_ref, linear.weight, [128, 128], linear.weight_scale_inv
                 )
                 torch.testing.assert_close(actual, expected, rtol=0, atol=0)
                 torch.testing.assert_close(r_out, res_ref, rtol=0, atol=0)
@@ -287,6 +305,41 @@ class TestRMSNormFP8GroupQuant(CustomTestCase):
             self.assertIsInstance(out_torch, torch.Tensor)
         finally:
             set_fused_op_backend(old_backend)
+
+        # Broadcast residual (stride(0) == 0 < D) must be rejected by the kernel
+        # and fall back cleanly at the layer boundary without aliasing writes.
+        broadcast_res = torch.zeros(1, dim, device="cuda", dtype=torch.bfloat16).expand(
+            2, -1
+        )
+        with self.assertRaises(RuntimeError):
+            fused_rmsnorm_fp8_group_quant_ue8m0(
+                x[:2], norm.weight.data, norm.variance_epsilon, residual=broadcast_res
+            )
+        out_bcast, _ = NORM_QUANT_READOUT.update_and_read(
+            PLAIN_ADD,
+            x[:2].clone(),
+            broadcast_res.clone(),
+            norm,
+            quant_format="fp8_ue8m0",
+        )
+        self.assertIsInstance(out_bcast, tuple)
+        out_bcast_view, _ = NORM_QUANT_READOUT.update_and_read(
+            PLAIN_ADD,
+            x[:2].clone(),
+            broadcast_res,
+            norm,
+            quant_format="fp8_ue8m0",
+        )
+        self.assertIsInstance(out_bcast_view, torch.Tensor)
+
+        # Kernel registry lookup must resolve the registered JIT op.
+        from sglang.kernels import select_kernel
+
+        spec = select_kernel(
+            "layernorm.fused_rmsnorm_fp8_group_quant_ue8m0",
+            backend=KernelBackend.JIT,
+        )
+        self.assertIs(spec.load(), fused_rmsnorm_fp8_group_quant_ue8m0)
 
 
 if __name__ == "__main__":

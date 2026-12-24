@@ -308,6 +308,12 @@ struct RMSNormFP8GroupQuantKernel {
 
     const auto num_tokens = static_cast<uint32_t>(N.unwrap());
     if (num_tokens == 0) return;
+    CHECK_HOST(num_tokens == 1 || params.output_q_stride >= D)
+        << "output_q stride(0) must be >= hidden_size when num_tokens > 1";
+    if constexpr (kFusedAdd) {
+      CHECK_HOST(num_tokens == 1 || params.residual_stride >= D)
+          << "residual stride(0) must be >= hidden_size when num_tokens > 1";
+    }
     CHECK_HOST(params.scale_group_stride >= static_cast<int64_t>(num_tokens))
         << "scale_group_stride must be >= num_tokens";
     params.num_tokens = num_tokens;

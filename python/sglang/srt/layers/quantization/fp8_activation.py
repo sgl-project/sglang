@@ -353,6 +353,8 @@ class DenseSiluAndMulQuant:
         is_decode: bool = True,
     ) -> torch.Tensor | tuple[torch.Tensor, ...]:
         """Try fused activation+FP8 quantization; fall back to ``act_fn(x)``."""
+        if act_fn._forward_hooks or act_fn._forward_pre_hooks:
+            return act_fn(x)
         # On ROCm, enabled marks a per-tensor down_proj; the aiter group-quant
         # path is for block-FP8 ones, so the two never apply to the same layer.
         if self.aiter and not self.enabled:
