@@ -84,6 +84,34 @@ def _dsa_indexer_logits_reserve_bytes(model_runner: ModelRunner) -> int:
     return mqa_logits_static_budget_bytes(device_index=torch.cuda.current_device())
 
 
+def _mla_kv_cast_reserve_bytes(
+    model_runner: ModelRunner, kv_budget_bytes: int
+) -> int:
+    """Reserve one layer's cast buffer when MLA paged prefill converts KV to q.dtype.
+
+    FlashInfer / FlashAttention MLA paged prefill casts the whole layer KV
+    buffer via ``kv_buffer[layer].to(q.dtype)``. During the post-capture
+    transient probe, ``backed_prefix_view`` shrinks the view to one page so
+    that full-pool allocation is not seen until serving.
+    """
+    if kv_budget_bytes <= 0 or not getattr(model_runner, "use_mla_backend", False):
+        return 0
+    pool = model_runner.token_to_kv_pool
+    kv_dtype = getattr(pool, "dtype", None)
+    q_dtype = getattr(model_runner, "dtype", None)
+    layer_num = getattr(pool, "layer_num", 0)
+    if (
+        kv_dtype is None
+        or q_dtype is None
+        or kv_dtype == q_dtype
+        or not isinstance(layer_num, int)
+        or layer_num <= 0
+    ):
+        return 0
+    ratio = q_dtype.itemsize / kv_dtype.itemsize / layer_num
+    return int(kv_budget_bytes * (ratio / (1.0 + ratio)))
+
+
 def _agreed_min(value: int) -> int:
     """The smallest ``value`` any rank chose."""
     # Local import: model_runner imports this module.
@@ -335,6 +363,13 @@ def compute_post_capture_kv_resize(
     if state_pools:
         # Before the KV pool: its request cap reads the final state slot count.
         budget_bytes -= finalize_post_capture_state(state_pools, budget_bytes)
+    mla_cast_bytes = _mla_kv_cast_reserve_bytes(model_runner, budget_bytes)
+    if mla_cast_bytes:
+        logger.info(
+            "Post-capture KV sizing: MLA KV-to-query cast reserve %.2f GB",
+            mla_cast_bytes / (1 << 30),
+        )
+        budget_bytes -= mla_cast_bytes
     config = model_runner.kv_cache_configurator.config_from_budget(
         budget_bytes, cap_tokens=model_runner.max_total_num_tokens
     )
