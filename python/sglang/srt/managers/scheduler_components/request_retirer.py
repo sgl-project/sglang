@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from functools import partial
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Callable, List, Optional, Sequence
 
@@ -73,7 +74,17 @@ class RequestRetirer:
         """Abort a request no launched step reports: one aborted in a queue or
         the chunked slot, or refused at the waiting-queue door. ``reason`` is the
         request's own finish reason and ``finished_reason`` what the tokenizer
-        receives."""
+        receives. A client abort (no ``finished_reason``) of a request that has
+        output ends in the output stream, which sends the tokens still unsent."""
+        if finished_reason is None and _abort_returns_output(req):
+            # The message the tokenizer gives an abort output without a reason.
+            req.finish_outside_step(FINISH_ABORT("Abort in waiting queue"))
+            stream_then_release(
+                stream=partial(self.stream_output, [req], req.return_logprob),
+                reqs=[req],
+                release_ops=[partial(self.release, req, checkpoint=checkpoint)],
+            )
+            return
         # Finished in place, so a later abort in the same intake skips it.
         if req.finished_reason is None:
             req.finish_outside_step(reason or FINISH_ABORT())
@@ -292,6 +303,12 @@ def run_release_ops(release_ops: List[Callable[[], None]]) -> None:
     for op in release_ops:
         op()
     release_ops.clear()
+
+
+def _abort_returns_output(req: Req) -> bool:
+    # A retraction drops the routed experts, and TokenizerManager._handle_abort_req
+    # answers a non-streaming request that asked for them without output tokens.
+    return len(req.output_ids) > 0 and (req.stream or not req.return_routed_experts)
 
 
 def _leave_owner_list(req: Req) -> None:
