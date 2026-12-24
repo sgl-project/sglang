@@ -559,8 +559,6 @@ class DSparkWorkerV2(BaseSpecWorker):
             and (is_cuda() or _is_npu or (is_cuda_alike() and target_is_dsv41))
         ):
             max_bs = max(get_exec().graph.cuda_graph_config.decode.bs)
-            # Padded or idle DP ranks must not update request state in the graph.
-            accept_only = self._npu_static_accept and parallel.attn_dp_enabled
             self._verify_epilogue = DsparkVerifyEpilogue(
                 max_bs=max_bs,
                 verify_num_draft_tokens=self.verify_num_draft_tokens,
@@ -571,14 +569,13 @@ class DSparkWorkerV2(BaseSpecWorker):
                 simulate_fold=envs.SGLANG_DSPARK_SIMULATE_FOLD.get(),
                 post_fold=(
                     static_epilogue_supported
-                    and not accept_only
                     and (
                         envs.SGLANG_OPT_DSV41_DSPARK_POST_FOLD.get()
                         or self._enable_ring_static_epilogue
                     )
                 ),
                 commit_ctx=None
-                if accept_only
+                if self._npu_static_accept and parallel.attn_dp_enabled
                 else CommitInjectCtx(
                     draft_model=self.draft_model,
                     block_pos_offsets=self._block_pos_offsets,
