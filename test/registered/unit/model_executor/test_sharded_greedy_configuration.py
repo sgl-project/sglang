@@ -243,6 +243,7 @@ class TestStartupVeto(CustomTestCase):
         ):
             sampling = sampler.Sampler()
         with (
+            ExitStack() as stack,
             envs.SGLANG_ENABLE_SHARDED_GREEDY_DECODE.override(True),
             patch.object(logits_processor, "is_hip", return_value=False),
             patch.object(
@@ -253,6 +254,15 @@ class TestStartupVeto(CustomTestCase):
             patch.object(sampler, "_is_hip", True),
             patch.object(sampler, "_use_aiter", False),
         ):
+            # CI sets some of these (SGLANG_ENABLE_ASYNC_ASSERT); each one vetoes.
+            for flag in (
+                envs.SGLANG_SANITIZE_NAN_LOGITS,
+                envs.SGLANG_ENABLE_NAN_LOGITS_CHECK,
+                envs.SGLANG_ENABLE_ASYNC_ASSERT,
+                envs.SGLANG_TRACE_LOGITS_E2E,
+                envs.SGLANG_TRACE_LOGITS_E2E_SYNC,
+            ):
+                stack.enter_context(flag.override(False))
             for name, model, forward_hooks, expected in (
                 ("eligible", Model(), None, True),
                 ("forward_hooks", Model(), [{"target_modules": ["*"]}], False),
