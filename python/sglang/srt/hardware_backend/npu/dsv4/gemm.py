@@ -229,8 +229,10 @@ def _normalize_activation_scale(scale, qx_shape, qx2, input_size):
 def apply_fp8_projection(layer, x):
     """Use prepared FP8 weights; preserve the ordinary linear API otherwise."""
     weight = getattr(layer, "_npu_deepgemm_weight", None)
-    if weight is None or hasattr(layer, "base_layer") or getattr(
-        layer, "lora_active", False
+    if (
+        weight is None
+        or hasattr(layer, "base_layer")
+        or getattr(layer, "lora_active", False)
     ):
         return _fallback_projection(layer, x)
     if not _cached_weight_matches_layer(layer, weight):

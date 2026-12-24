@@ -377,9 +377,7 @@ class TestDSV41DeepGemm(CustomTestCase):
             with envs.SGLANG_NPU_DSV41_BF16_LM_HEAD.override(True):
                 self.assertTrue(projection_enabled(config, projection="lm_head"))
         # Missing deep_gemm warns once per process, not once per layer.
-        with patch.dict(
-            sys.modules, {hardware.__name__: hardware, "deep_gemm": None}
-        ):
+        with patch.dict(sys.modules, {hardware.__name__: hardware, "deep_gemm": None}):
             gemm_mod._WARNED_KEYS.clear()
             with envs.SGLANG_NPU_DSV41_FP8_WQ_B.override(True):
                 with patch.object(gemm_mod.logger, "warning") as warn:
@@ -603,9 +601,7 @@ class TestDSV41DeepGemm(CustomTestCase):
                 ("ue8m0", (128, 128), False),
                 ("ue8m0", (32, 32), True),
             ):
-                layer = self._make_v41f_layer(
-                    raw=True, scale_fmt=sf_fmt, block=block
-                )
+                layer = self._make_v41f_layer(raw=True, scale_fmt=sf_fmt, block=block)
                 if bad_shapes:
                     layer.wo_a.weight_scale_inv = torch.full(
                         (256, 128), 0.3, dtype=torch.float32
@@ -776,9 +772,7 @@ class TestDSV41DeepGemm(CustomTestCase):
                     lambda: SimpleNamespace(speculative_num_draft_tokens=None),
                 ),
                 patch.object(lp, "lm_head_vp_group", lambda: None),
-                patch.object(
-                    lp, "is_batch_invariant_mode_enabled", lambda: batch_inv
-                ),
+                patch.object(lp, "is_batch_invariant_mode_enabled", lambda: batch_inv),
                 patch.object(
                     lp.triton_symm_mem_ag, "recommended_max_tokens", lambda **k: 1
                 ),
@@ -846,9 +840,7 @@ class TestDSV41DeepGemm(CustomTestCase):
         head, latent = make_head(npu=False)
         bias, _ = head.step_bias(prev, hidden_states=None, state=None)
         self.assertEqual(bias.dtype, torch.float32)
-        torch.testing.assert_close(
-            bias, (latent @ head.markov_w2.weight.T).float()
-        )
+        torch.testing.assert_close(bias, (latent @ head.markov_w2.weight.T).float())
         head, latent = make_head(npu=False, shard=shard)
         bias, _ = head.step_bias(prev, hidden_states=None, state=None)
         self.assertEqual(bias.dtype, torch.bfloat16)
@@ -858,9 +850,7 @@ class TestDSV41DeepGemm(CustomTestCase):
         head.markov_w2 = torch.nn.Linear(64, 15, bias=False).to(torch.bfloat16)
         bias = head.project_bias(latent)
         self.assertEqual(bias.dtype, torch.float32)
-        torch.testing.assert_close(
-            bias, (latent @ head.markov_w2.weight.T).float()
-        )
+        torch.testing.assert_close(bias, (latent @ head.markov_w2.weight.T).float())
 
 
 if __name__ == "__main__":

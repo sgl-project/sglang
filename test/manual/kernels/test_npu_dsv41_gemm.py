@@ -14,8 +14,8 @@ import torch
 
 from sglang.kernels.ops.gemm.npu_deep_gemm import npu_bf16_gemm
 from sglang.srt.hardware_backend.npu.dsv4.gemm import (
-    prepare_fp8_projection,
     apply_fp8_projection,
+    prepare_fp8_projection,
 )
 
 

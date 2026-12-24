@@ -1770,9 +1770,7 @@ class MQALayer(MqaAttentionBase):
             # BaseLayerWithLoRA wraps the base linear and exposes a property
             # that queries the backend; checking base_layer first is side-effect
             # free and catches the wrapper before the property runs.
-            if hasattr(module, "base_layer") or getattr(
-                module, "lora_active", False
-            ):
+            if hasattr(module, "base_layer") or getattr(module, "lora_active", False):
                 return True
         return False
 
@@ -1928,9 +1926,7 @@ class MQALayer(MqaAttentionBase):
         if raw_layout:
             if not _raw_block_ok(self.wo_a) or not _raw_block_ok(self.wo_b):
                 return
-            transform = getattr(
-                deep_gemm, "transform_sf_into_required_layout", None
-            )
+            transform = getattr(deep_gemm, "transform_sf_into_required_layout", None)
             if not callable(transform):
                 return
             wv_sf_f32 = _sf_to_fp32(wv_sf.detach())
@@ -1967,15 +1963,10 @@ class MQALayer(MqaAttentionBase):
                 return
             wv_data = wv.detach().transpose(1, 2).contiguous()
             wv_scale = (
-                wv_sf_u8.contiguous()
-                .view(torch.int16)
-                .squeeze(-1)
-                .permute(0, 2, 1)
+                wv_sf_u8.contiguous().view(torch.int16).squeeze(-1).permute(0, 2, 1)
             )
             o_data = o_w.detach().transpose(0, 1).contiguous()
-            o_scale = (
-                o_sf_u8.contiguous().view(torch.int16).squeeze(-1).transpose(0, 1)
-            )
+            o_scale = o_sf_u8.contiguous().view(torch.int16).squeeze(-1).transpose(0, 1)
 
         if (
             tuple(wv_data.shape) != (G, R, D)
@@ -3688,9 +3679,7 @@ class MQALayer(MqaAttentionBase):
             qk_nope_dim=self.qk_nope_head_dim,
         )
         o = o.view(o.shape[0], self.n_local_groups, -1)
-        x_fp8, x_scale = npu_quant_ops.dynamic_mx_quant(
-            o, dst_type=torch.float8_e4m3fn
-        )
+        x_fp8, x_scale = npu_quant_ops.dynamic_mx_quant(o, dst_type=torch.float8_e4m3fn)
         # [T, G, D/64, 2] u8 -> int16 [T, G, D/64], then MN-major for the kernel.
         x_sf = x_scale.contiguous().view(torch.int16).squeeze(-1)
         x_sf = x_sf.permute(1, 2, 0).contiguous().permute(2, 0, 1)
@@ -3738,9 +3727,7 @@ class MQALayer(MqaAttentionBase):
             qk_nope_dim=self.qk_nope_head_dim,
         )
         o = o.view(o.shape[0], self.n_local_groups, -1)
-        x_fp8, x_scale = npu_quant_ops.dynamic_mx_quant(
-            o, dst_type=torch.float8_e4m3fn
-        )
+        x_fp8, x_scale = npu_quant_ops.dynamic_mx_quant(o, dst_type=torch.float8_e4m3fn)
         # [T, G, D/64, 2] u8 -> int16 [T, G, D/64], then MN-major for the kernel.
         x_sf = x_scale.contiguous().view(torch.int16).squeeze(-1)
         x_sf = x_sf.permute(1, 2, 0).contiguous().permute(2, 0, 1)
@@ -3764,9 +3751,7 @@ class MQALayer(MqaAttentionBase):
             (mid_fp8, mid_sf),
             recipe=(1, 1, 32),
         )
-        mid_sf_u8 = mid_sf.contiguous().view(torch.uint8).view(
-            t, mid_dim // 64, 2
-        )
+        mid_sf_u8 = mid_sf.contiguous().view(torch.uint8).view(t, mid_dim // 64, 2)
         e8m0 = torch.float8_e8m0fnu
         return npu_matmul_ops.quant_matmul(
             mid_fp8.flatten(1, 2),
