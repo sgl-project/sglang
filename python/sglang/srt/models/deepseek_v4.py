@@ -2881,9 +2881,7 @@ class MQALayer(MqaAttentionBase):
                 and can_use_fp8_projection(idx_wq_b)
             ):
                 q_lora_quant = quantize_fp8_activation(q_lora)
-            q, _ = self._project_q_b(
-                q_lora if q_lora_quant is None else q_lora_quant
-            )
+            q, _ = self._project_q_b(q_lora if q_lora_quant is None else q_lora_quant)
             q = q.view(-1, self.n_local_heads, self.head_dim)
             # V4 normalizes each query head before RoPE; V4.1 (q_head_norm
             # False) does not -- its only q norm is the q_lora one above.
@@ -5622,6 +5620,9 @@ def _v41_vision_a2a_supported() -> bool:
 class DeepseekV4ForCausalLM(
     nn.Module, LanguageModelInputPreparation, CPBoundedTailLogits
 ):
+    # Draft workers may live on only the last PP stage; they override this to
+    # avoid a world barrier that non-draft ranks would never join.
+    _npu_projections_precompile_barrier: bool = True
     supports_cuda_vmm_feature_transport = True
     vision_weight_prefixes = (
         "vision.",
@@ -6197,12 +6198,15 @@ class DeepseekV4ForCausalLM(
                 [m.wo_b for m in self.modules() if isinstance(m, MQALayer)]
             )
 
-        if _is_npu:
+        if _is_npu and getattr(self, "lm_head", None) is not None:
             from sglang.srt.hardware_backend.npu.dsv4.gemm import (
                 precompile_dsv41_projections,
             )
 
-            precompile_dsv41_projections(self)
+            precompile_dsv41_projections(
+                self,
+                barrier=getattr(self, "_npu_projections_precompile_barrier", True),
+            )
 
     def _prewarm_mhc_kernels(self) -> None:
         """One-shot MHC JIT prewarm at load time, synced across ranks.

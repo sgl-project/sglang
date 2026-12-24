@@ -280,9 +280,7 @@ def quantize_fp8_activation(x: torch.Tensor):
     ):
         return None
     x_2d = x if x.is_contiguous() else x.contiguous()
-    qx, scale = torch.ops.npu.npu_dynamic_mx_quant(
-        x_2d, dst_type=torch.float8_e4m3fn
-    )
+    qx, scale = torch.ops.npu.npu_dynamic_mx_quant(x_2d, dst_type=torch.float8_e4m3fn)
     if not torch.is_tensor(qx) or qx.ndim != 2 or qx.shape != x.shape:
         return None
     if not qx.is_contiguous():
@@ -455,36 +453,39 @@ def _collect_bf16_precompile_shapes(model) -> set[tuple[int, int, torch.dtype]]:
                 getattr(lp, "use_fp32_lm_head", False)
                 or getattr(lp, "use_fp32_lm_head_output", False)
             )
-            out_dtype = (
-                lm_weight.dtype if gather_in_weight_dtype else torch.float32
-            )
+            out_dtype = lm_weight.dtype if gather_in_weight_dtype else torch.float32
             shapes.add((int(lm_weight.shape[0]), int(lm_weight.shape[1]), out_dtype))
         elif getattr(model, "_use_npu_bf16_lm_head", False):
             shapes.add(
-                (int(lm_weight.shape[0]), int(lm_weight.shape[1]), torch.float32)
+                (int(lm_weight.shape[0]), int(lm_weight.shape[1]), torch.bfloat16)
             )
 
     markov = getattr(model, "markov_head", None)
     if (
         markov is not None
+        and getattr(model, "lm_head", None) is not None
         and getattr(markov, "_use_npu_bf16_lm_head", False)
         and getattr(markov, "_opt_markov_w2_bf16", False)
     ):
+        # A shared-vocab DSpark draft configures its lm_head and TP shard in
+        # attach_shared_modules(); skipping until then avoids compiling the
+        # unsharded shape.
+        shard = getattr(markov, "_tp_shard", None)
         w2 = getattr(getattr(markov, "markov_w2", None), "weight", None)
         if torch.is_tensor(w2) and w2.dtype == torch.bfloat16 and w2.ndim == 2:
-            shard = getattr(markov, "_tp_shard", None)
             n_rows = (
                 int(shard.org_vocab_end - shard.org_vocab_start)
                 if shard is not None
                 else int(w2.shape[0])
             )
             k_cols = int(w2.shape[1])
+            out_dtype = torch.bfloat16 if shard is not None else torch.float32
             if n_rows > 0 and n_rows % 16 == 0 and k_cols % 64 == 0:
-                shapes.add((n_rows, k_cols, torch.float32))
+                shapes.add((n_rows, k_cols, out_dtype))
     return shapes
 
 
-def precompile_dsv41_projections(model) -> int:
+def precompile_dsv41_projections(model, *, barrier: bool = True) -> int:
     """Dry-run compile DSV4.1 DeepGEMM kernels across local ranks at load time.
 
     Uses ``device="meta"`` operands under ``deep_gemm._C.set_dry_run(True)``
@@ -687,7 +688,11 @@ def precompile_dsv41_projections(model) -> int:
             time.perf_counter() - tic,
         )
 
-    if torch.distributed.is_available() and torch.distributed.is_initialized():
+    if (
+        barrier
+        and torch.distributed.is_available()
+        and torch.distributed.is_initialized()
+    ):
         if torch.distributed.get_world_size() > 1:
             torch.distributed.barrier()
     return len(my_jobs)

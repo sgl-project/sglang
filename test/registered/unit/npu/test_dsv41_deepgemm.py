@@ -830,12 +830,15 @@ class TestDSV41DeepGemm(CustomTestCase):
             bias, latent.float() @ head.markov_w2.weight.float().T
         )
 
-        # TP-sharded Markov w2 uses the local vocab slice.
+        # TP-sharded Markov w2 uses the local vocab slice and stays BF16.
         shard = SimpleNamespace(org_vocab_start=4, org_vocab_end=20)
         head, latent = make_head(npu=True, shard=shard)
         bias, _ = head.step_bias(prev, hidden_states=None, state=None)
         local_w = head.markov_w2.weight[4:20]
-        torch.testing.assert_close(bias, latent.float() @ local_w.float().T)
+        self.assertEqual(bias.dtype, torch.bfloat16)
+        torch.testing.assert_close(
+            bias, (latent.float() @ local_w.float().T).bfloat16()
+        )
 
         # Non-NPU fallback keeps the original BF16/FP32 behavior.
         head, latent = make_head(npu=False)
@@ -852,6 +855,27 @@ class TestDSV41DeepGemm(CustomTestCase):
         bias = head.project_bias(latent)
         self.assertEqual(bias.dtype, torch.float32)
         torch.testing.assert_close(bias, (latent @ head.markov_w2.weight.T).float())
+
+        # The DSpark draft LM head uses the native BF16 epilogue too.
+        from sglang.srt.models import deepseek_v4_dspark
+        from sglang.srt.models.deepseek_v4_dspark import DeepseekV4ForCausalLMDSpark
+
+        draft = DeepseekV4ForCausalLMDSpark.__new__(DeepseekV4ForCausalLMDSpark)
+        torch.nn.Module.__init__(draft)
+        draft.lm_head = torch.nn.Linear(64, 128, bias=False).to(torch.bfloat16)
+        stage = torch.nn.Module()
+        stage.norm = torch.nn.Identity()
+        draft.stages = torch.nn.ModuleList([stage])
+        draft._use_fp32_lm_head = False
+        draft._use_npu_bf16_lm_head = True
+        draft._opt_markov_w2_tp_shard = True
+        x = torch.randn(2, 64, dtype=torch.bfloat16)
+        with patch.object(deepseek_v4_dspark, "_is_npu", True):
+            logits = draft._logits_from_x_post_hc(x)
+        self.assertEqual(logits.dtype, torch.bfloat16)
+        torch.testing.assert_close(
+            logits, (x.float() @ draft.lm_head.weight.float().T).bfloat16()
+        )
 
     def test_m1_and_sliced_scale_strides_satisfy_check_sf_layout(self):
         from sglang.srt.hardware_backend.npu.dsv4.gemm import apply_fp8_projection
@@ -893,9 +917,7 @@ class TestDSV41DeepGemm(CustomTestCase):
         # Sliced MN-major scales with wider underlying stride(1) must repack.
         parent_sf = torch.empty_strided((8, 2), (1, 8), dtype=torch.int16)
         parent_sf.copy_(
-            torch.tensor([125, 128], dtype=torch.uint8)
-            .view(torch.int16)
-            .expand(8, 2)
+            torch.tensor([125, 128], dtype=torch.uint8).view(torch.int16).expand(8, 2)
         )
         qx4 = torch.randn(4, 64).to(torch.float8_e4m3fn)
         apply_fp8_projection(layer, (qx1, parent_sf[:1]))
@@ -1002,8 +1024,10 @@ class TestDSV41DeepGemm(CustomTestCase):
             )
         )
         fake_matmul_ops = SimpleNamespace(
-            quant_matmul=lambda *a, **kw: quant_mm_calls.append(a[0].shape)
-            or torch.full((a[0].shape[0], 5120), 2.5, dtype=torch.bfloat16)
+            quant_matmul=lambda *a, **kw: (
+                quant_mm_calls.append(a[0].shape)
+                or torch.full((a[0].shape[0], 5120), 2.5, dtype=torch.bfloat16)
+            )
         )
         layer._v41f_fp8_gemm_nt = fake_fp8
         layer._v41f_deep_gemm.fp8_einsum = fake_einsum
@@ -1068,6 +1092,53 @@ class TestDSV41DeepGemm(CustomTestCase):
         self.assertEqual(res_fp32.dtype, torch.float32)
         self.assertEqual(out_dtypes[-1], torch.float32)
         torch.testing.assert_close(res_fp32, reference)
+
+    def test_precompile_dsv41_projections_dspark_bf16_shapes(self):
+        from sglang.srt.environ import envs
+        from sglang.srt.hardware_backend.npu.dsv4.gemm import (
+            precompile_dsv41_projections,
+        )
+
+        vendor = sys.modules["deep_gemm"]
+        recorded = []
+        vendor._C = SimpleNamespace(set_dry_run=lambda value: None)
+        vendor.bf16_gemm_nt = lambda a, b, d: recorded.append(
+            (tuple(a.shape), tuple(b.shape), d.dtype)
+        )
+
+        model = torch.nn.Module()
+        model.lm_head = SimpleNamespace(
+            weight=torch.empty(128, 64, dtype=torch.bfloat16, device="meta")
+        )
+        model._use_npu_bf16_lm_head = True
+        markov = torch.nn.Module()
+        markov._use_npu_bf16_lm_head = True
+        markov._opt_markov_w2_bf16 = True
+        markov._tp_shard = SimpleNamespace(org_vocab_start=4, org_vocab_end=20)
+        markov.markov_w2 = SimpleNamespace(
+            weight=torch.empty(32, 64, dtype=torch.bfloat16, device="meta")
+        )
+        model.markov_head = markov
+
+        with envs.SGLANG_NPU_DSV41_DEEPGEMM_PRECOMPILE.override(True):
+            with patch.dict(os.environ, {"LOCAL_RANK": "0", "LOCAL_WORLD_SIZE": "1"}):
+                precompile_dsv41_projections(model, barrier=False)
+        shapes = {(item[0][1], item[1], item[2]) for item in recorded}
+        self.assertEqual(
+            shapes, {(64, (128, 64), torch.bfloat16), (64, (16, 64), torch.bfloat16)}
+        )
+        self.assertEqual({item[2] for item in recorded}, {torch.bfloat16})
+
+        # Without a TP shard the unsharded Markov path keeps FP32 output.
+        recorded.clear()
+        markov._tp_shard = None
+        with envs.SGLANG_NPU_DSV41_DEEPGEMM_PRECOMPILE.override(True):
+            with patch.dict(os.environ, {"LOCAL_RANK": "0", "LOCAL_WORLD_SIZE": "1"}):
+                precompile_dsv41_projections(model, barrier=False)
+        shapes = {(item[0][1], item[1], item[2]) for item in recorded}
+        self.assertEqual(
+            shapes, {(64, (128, 64), torch.bfloat16), (64, (32, 64), torch.float32)}
+        )
 
     def test_precompile_dsv41_projections_dry_run_and_sharding(self):
         from sglang.srt.environ import envs

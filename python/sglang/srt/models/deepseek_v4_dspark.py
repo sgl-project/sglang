@@ -498,13 +498,18 @@ class DSparkV4MarkovHead(BaseDSparkMarkovHead):
     def project_bias(
         self, latent_states: torch.Tensor, *, weight: Optional[torch.Tensor] = None
     ) -> torch.Tensor:
+        # Preserve the upstream dtype contract: an explicitly sliced (TP-sharded)
+        # weight keeps BF16 bias, while the whole-vocab path keeps FP32.
+        sharded = weight is not None
         weight = self.markov_w2.weight if weight is None else weight
         if self._opt_markov_w2_bf16:
             if self._use_npu_bf16_lm_head:
                 latent_bf16 = latent_states.to(weight.dtype)
                 if can_use_bf16_head(latent_bf16, weight):
-                    return npu_bf16_gemm(latent_bf16, weight)
-            return F.linear(latent_states.to(weight.dtype), weight).float()
+                    out_dtype = torch.bfloat16 if sharded else torch.float32
+                    return npu_bf16_gemm(latent_bf16, weight, out_dtype=out_dtype)
+            out = F.linear(latent_states.to(weight.dtype), weight)
+            return out if sharded else out.float()
         return F.linear(latent_states.float(), weight)
 
     def step_bias(
@@ -530,7 +535,7 @@ class DSparkV4MarkovHead(BaseDSparkMarkovHead):
         return F.linear(latent.float(), weight_local), state
 
     def step_logits_dtype(self, base_dtype: torch.dtype) -> torch.dtype:
-        # The bias is FP32 or upcast into an FP32 add, sharded or not.
+        # The step add upcasts bf16 base logits / bias and keeps FP32 logits.
         del base_dtype
         return torch.float32
 
@@ -690,7 +695,7 @@ def _uses_stage_local_draft_weights() -> bool:
 
 class DeepseekV4ForCausalLMDSpark(nn.Module):
     draft_parallel_spec = DraftParallelSpec(tp_execution=DraftTPExecution.TARGET_LAYOUT)
-
+    _npu_projections_precompile_barrier = False
     precompile_kernels_after_loading = (
         DeepseekV4ForCausalLM.precompile_kernels_after_loading
     )
@@ -869,6 +874,12 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             self.embed_tokens = embed_tokens
             self.lm_head = lm_head
         self.markov_head.configure_tp_shard(lm_head=self.lm_head)
+        if _is_npu and self.lm_head is not None:
+            from sglang.srt.hardware_backend.npu.dsv4.gemm import (
+                precompile_dsv41_projections,
+            )
+
+            precompile_dsv41_projections(self, barrier=False)
 
     def setup_npu_main_proj(self) -> None:
         from sglang.srt.hardware_backend.npu.dsv4.gemm import (
@@ -1119,12 +1130,8 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             local_logits = F.linear(x.float(), weight.float())
         else:
             local_logits = None
-            if (
-                _is_npu
-                and self._use_npu_bf16_lm_head
-                and can_use_bf16_head(x, weight)
-            ):
-                local_logits = npu_bf16_gemm(x, weight)
+            if _is_npu and self._use_npu_bf16_lm_head and can_use_bf16_head(x, weight):
+                local_logits = npu_bf16_gemm(x, weight, out_dtype=torch.bfloat16)
             if local_logits is None:
                 local_logits = project_through_lm_head(x, self.lm_head)
         if self._opt_markov_w2_tp_shard:
