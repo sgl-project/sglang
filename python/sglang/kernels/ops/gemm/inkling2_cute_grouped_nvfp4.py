@@ -1965,9 +1965,32 @@ def routed_swap_matmul(
     )
 
 
+def _resolve_max_active_clusters(
+    cluster_shape_mn: Tuple[int, int],
+    device: int | None = None,
+) -> int:
+    cluster_size = cluster_shape_mn[0] * cluster_shape_mn[1]
+    current = torch.cuda.current_device()
+    dev = current if device is None else device
+    if cluster_size == 1:
+        return torch.cuda.get_device_properties(dev).multi_processor_count
+    from sglang.kernels.jit.utils.occupancy import get_max_active_clusters
+
+    if dev != current:
+        with torch.cuda.device(dev):
+            return get_max_active_clusters(cluster_size, 1)
+    return get_max_active_clusters(cluster_size, 1)
+
+
 class _RoutedSwapMxfp8Gemm:
     def __init__(
-        self, experts: int, n: int, k: int, sm_version: str, token_tile: int = 128
+        self,
+        experts: int,
+        n: int,
+        k: int,
+        sm_version: str,
+        token_tile: int = 128,
+        max_active_clusters: int | None = None,
     ):
         if token_tile not in (32, 64, 128):
             raise ValueError("token_tile must be 32, 64, or 128")
@@ -1981,8 +2004,10 @@ class _RoutedSwapMxfp8Gemm:
             cluster_shape_mn=cluster_shape_mn,
             sm_version=sm_version,
         )
-        self.max_active_clusters = utils.HardwareInfo().get_max_active_clusters(
-            cluster_shape_mn[0] * cluster_shape_mn[1]
+        self.max_active_clusters = (
+            _resolve_max_active_clusters(cluster_shape_mn)
+            if max_active_clusters is None
+            else max_active_clusters
         )
 
     @cute.jit
@@ -2035,7 +2060,12 @@ class _RoutedSwapMxfp8Gemm:
 
 @functools.cache
 def _compile_mxfp8(experts: int, n: int, k: int, token_tile: int = 128):
-    major, minor = torch.cuda.get_device_capability()
+    device = torch.cuda.current_device()
+    major, minor = torch.cuda.get_device_capability(device)
+    use_2cta = token_tile >= 64 and n >= 256 and n % 256 == 0
+    max_active_clusters = _resolve_max_active_clusters(
+        (2, 1) if use_2cta else (1, 1), device
+    )
     rows, scale_rows, out_rows = cute.sym_int64(), cute.sym_int64(), cute.sym_int64()
     blocks = cute.sym_int64()
 
@@ -2048,7 +2078,14 @@ def _compile_mxfp8(experts: int, n: int, k: int, token_tile: int = 128):
         )
 
     return cute.compile(
-        _RoutedSwapMxfp8Gemm(experts, n, k, f"sm_{major}{minor}", token_tile),
+        _RoutedSwapMxfp8Gemm(
+            experts,
+            n,
+            k,
+            f"sm_{major}{minor}",
+            token_tile,
+            max_active_clusters=max_active_clusters,
+        ),
         fake(cutlass.Uint8, (experts, n, k)),
         fake(cutlass.Uint8, (experts * ((n + 127) // 128 * 128) * (k // 32),)),
         fake(cutlass.Uint8, (rows, k)),

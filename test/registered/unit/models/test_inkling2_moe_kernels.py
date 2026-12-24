@@ -797,5 +797,49 @@ def test_mxfp8_reload_reaches_captured_cuda_graph(monkeypatch):
     assert torch.equal(captured.view(torch.uint8), expected.view(torch.uint8))
 
 
+def test_cute_mxfp8_resolves_max_active_clusters_without_hardware_info(monkeypatch):
+    """_RoutedSwapMxfp8Gemm queries the active device without HardwareInfo()."""
+    pytest.importorskip("cutlass")
+    from sglang.kernels.jit.utils import occupancy
+    from sglang.kernels.ops.gemm import inkling2_cute_grouped_nvfp4 as mod
+
+    def _forbid_hw_info(*args, **kwargs):
+        raise AssertionError("cutlass.utils.HardwareInfo should not be called")
+
+    monkeypatch.setattr(mod.utils, "HardwareInfo", _forbid_hw_info)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 3)
+
+    seen_props = []
+
+    def _fake_props(device):
+        seen_props.append(device)
+        return SimpleNamespace(multi_processor_count=148)
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", _fake_props)
+
+    seen_occupancy = []
+
+    def _fake_get_max_active_clusters(cluster_size, blocks_per_sm):
+        seen_occupancy.append((cluster_size, blocks_per_sm))
+        return 74
+
+    monkeypatch.setattr(
+        occupancy, "get_max_active_clusters", _fake_get_max_active_clusters
+    )
+
+    gemm_1cta = mod._RoutedSwapMxfp8Gemm(96, 4608, 4608, "sm_100", token_tile=32)
+    assert gemm_1cta.max_active_clusters == 148
+    assert seen_props == [3]
+
+    gemm_2cta = mod._RoutedSwapMxfp8Gemm(96, 4608, 4608, "sm_100", token_tile=128)
+    assert gemm_2cta.max_active_clusters == 74
+    assert seen_occupancy == [(2, 1)]
+
+    gemm_explicit = mod._RoutedSwapMxfp8Gemm(
+        96, 4608, 4608, "sm_100", token_tile=128, max_active_clusters=60
+    )
+    assert gemm_explicit.max_active_clusters == 60
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
