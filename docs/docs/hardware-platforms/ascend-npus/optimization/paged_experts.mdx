@@ -1,0 +1,94 @@
+---
+title: "Paged Experts on Ascend"
+sidebarTitle: "Paged Experts"
+description: "Run a host-backed MoE model on one Ascend NPU, size the expert cache, and enable full decode graphs."
+---
+
+Use Paged Experts when the routed experts of a mixture-of-experts (MoE) model
+exceed the memory budget of a **single Ascend NPU**. Each paged layer stores
+all its routed experts in host memory and keeps **K expert slots** on the NPU.
+Before each expert computation, SGLang copies missing weights and quantization
+parameters into those slots. Routing and expert computation stay on the NPU.
+
+## Start in eager mode
+
+Follow the [Ascend installation guide](/docs/hardware-platforms/ascend-npus/getting-started/installation).
+Choose a checkpoint compatible with the Ascend MoE runner, such as a
+[ModelSlim W8A8 checkpoint](/docs/hardware-platforms/ascend-npus/optimization/quantization).
+Set `MODEL_PATH` to its local directory. The host must have enough memory to
+pin all routed expert weights and scales for the paged layers.
+
+The example uses 16 slots per layer. Increase this value if the router selects
+more than 16 experts per token. Set `SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT=1`
+so the host and NPU use the same ND weight layout.
+
+```bash
+export MODEL_PATH=/path/to/model
+export SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT=1
+
+python3 -m sglang.launch_server \
+  --model-path "$MODEL_PATH" \
+  --device npu \
+  --tp-size 1 \
+  --moe-a2a-backend none \
+  --disable-shared-experts-fusion \
+  --enable-paged-experts \
+  --paged-experts-num-resident 16 \
+  --disable-prefill-cuda-graph \
+  --disable-decode-cuda-graph
+```
+
+## Choose the number of resident experts
+
+In eager mode, the CPU plans which experts to load and evicts the least recently
+used experts. When a batch needs more than K distinct experts, SGLang processes
+them in waves and adds the partial outputs. Increasing K can reduce transfers
+and waves, but leaves less NPU memory for the KV cache.
+
+- **Fixed K.** Set `--paged-experts-num-resident` to at least the router's
+  `top_k`. Lowering K saves NPU memory. The host still holds all experts.
+- **Automatic sizing.** Omit the flag or set it to `auto` to use the remaining
+  static memory after KV cache allocation. Look for `Paged experts: K=` in the
+  startup log. If post-capture KV sizing is active, set an explicit K or use
+  `--mem-fraction-static` to select fraction-based KV sizing.
+
+## Enable full decode graphs
+
+For a compatible layout, replace `--disable-decode-cuda-graph` in the example
+with `--cuda-graph-backend-decode full`. Keep `--disable-prefill-cuda-graph`.
+Ascend uses the same graph flags as CUDA.
+
+During replay the NPU updates the slot mapping and loads missing experts.
+A captured step must fit in one wave. For ordinary decode, the batch size
+is bounded by `K // top_k` because each routed entry needs a slot in the
+worst case. With K = 16 and `top_k = 4`, up to four requests fit, even if
+some requests select the same experts. Larger batches run eagerly.
+
+## Supported configurations and limitations
+
+| Setting | Ascend behavior |
+| --- | --- |
+| Expert format | Unquantized BF16/FP16 or ModelSlim MoE with schemes for both the gate/up and down projections. The checkpoint must also work with the Ascend runner. |
+| MX kernels | MXFP8, W4A4 MXFP4 and W4A8 MXFP4 use transposed views. Set an explicit K and disable both prefill and decode graphs. |
+| Graph layout | Device-side page-in requires contiguous expert rows with an even number of bytes. MemFabric graph copies require each row to be smaller than 4 GiB. |
+| Parallelism | Set TP, EP, PP and DP to 1. Disable expert load balancing, shared expert fusion and fused MoE sum all-reduce. |
+| Host memory | Ascend rejects `--paged-experts-enable-disk`. If you set `--paged-experts-host-memory-gb`, the budget must cover all paged experts. |
+| Determinism | Multi-wave accumulation can change rounding. The Ascend runner rejects `--enable-deterministic-inference`. |
+
+## Check the transfer backend
+
+Check the startup log to see how SGLang loads missing experts. Both paths
+support eager execution and full decode graphs for compatible layouts.
+
+| Log fragment | Transfer path |
+| --- | --- |
+| `reserved ... with MemFabric` | SGLang initialized a local pool through `memfabric_hybrid` and verified `sparse_copy`. |
+| `using ACL host memory` | MemFabric was unavailable or its initialization or copy probe failed. SGLang uses ACL-registered memory and Triton gather. The log includes the reason. |
+
+The ACL path requires `sgl-kernel-npu` with `register_acl_host_memory` and
+`resolve_host_dva`. If a MemFabric allocation or transfer fails after the
+pool has initialized, SGLang reports the error. It only selects the fallback
+during initialization.
+
+For the shared slot and eviction algorithms, see
+[How Paged Experts works](/docs/advanced_features/paged_experts#how-it-works).

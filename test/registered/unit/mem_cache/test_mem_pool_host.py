@@ -1034,6 +1034,42 @@ class TestHostPoolGroup(CustomTestCase):
         self.assertEqual(group.available_size(PoolName.KV), 0)
         self.assertEqual(group.available_size(PoolName.MAMBA), 0)
 
+    def test_alloc_reclaims_shortfall_instead_of_full_need_size(self):
+        """Reclaim only the slot shortfall on a partially free host pool."""
+        group = self._group(kv=4, swa=4)
+        held = group.alloc(3, pool=PoolName.SWA)
+        self.assertEqual(group.available_size(PoolName.SWA), 1)
+
+        reclaimed: list[int] = []
+
+        def reclaim(count: int) -> int:
+            reclaimed.append(count)
+            return group.free(held[:count], pool=PoolName.SWA)
+
+        allocated = group.alloc(3, pool=PoolName.SWA, reclaim=reclaim)
+        self.assertIsNotNone(allocated)
+        self.assertEqual(reclaimed, [2])
+        self.assertEqual(group.available_size(PoolName.SWA), 0)
+
+        # Sharded pools can fail alloc() with free slots elsewhere;
+        # fall back to need_size when shortfall is non-positive.
+        group_sharded = self._group(kv=4, swa=4)
+        fallback_reclaimed: list[int] = []
+        swa_pool = group_sharded.get_pool(PoolName.SWA)
+        real_alloc = swa_pool.alloc
+        attempts = [0]
+
+        def fail_once(size: int):
+            attempts[0] += 1
+            return None if attempts[0] == 1 else real_alloc(size)
+
+        with unittest.mock.patch.object(swa_pool, "alloc", side_effect=fail_once):
+            allocated = group_sharded.alloc(
+                2, pool=PoolName.SWA, reclaim=fallback_reclaimed.append
+            )
+        self.assertIsNotNone(allocated)
+        self.assertEqual(fallback_reclaimed, [2])
+
     def test_write_rolls_back_unsubmitted_pools_on_side_allocation_failure(self):
         from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
             HybridCacheController,
@@ -1142,6 +1178,7 @@ class TestDSAIndexerPoolInfo(CustomTestCase):
         pool = object.__new__(DSATokenToKVPool)
         pool.__dict__.update(
             layer_num=5,
+            skip_kv_layers=[False] * 5,
             device="cpu",
             layer_shard_enabled=False,
             store_dtype=torch.bfloat16,
@@ -1295,6 +1332,44 @@ class TestDSAIndexerPoolInfo(CustomTestCase):
             torch.testing.assert_close(pool.kv_buffer[layer], expected)
         self.assertEqual(pool.kv_buffer[1].shape[0], 0)
         pool.index_key_cache.move.assert_called_once_with(tgt, src)
+
+    def test_kv_sharing_compacts_mla_and_indexer_layers(self):
+        pool = self._stub()
+        for i in (2, 4):
+            pool.skip_kv_layers[i] = True
+            pool.kv_buffer[i] = pool.kv_buffer[i][:0]
+            pool.data_ptrs[i] = 0
+        for i in (1, 3):
+            pool.skip_topk_layers[i] = True
+            pool.index_key_cache.buffer[i] = pool.index_key_cache.buffer[i][:0]
+
+        kv, indexer = pool.get_device_pool_infos()
+        self.assertEqual(kv.layer_ids, (0, 1, 3))
+        self.assertEqual(indexer.layer_ids, (0, 2, 4))
+        self.assertEqual(
+            kv.buffer_info.data_ptrs.tolist(),
+            [pool.kv_buffer[i].data_ptr() for i in kv.layer_ids],
+        )
+
+        kwargs = dict(
+            host_to_device_ratio=2,
+            host_size=0,
+            page_size=pool.page_size,
+            layout="layer_first",
+            pin_memory=False,
+            device="cpu",
+            device_capacity_tokens=pool.size,
+            start_layer=pool.start_layer,
+            end_layer=pool.end_layer,
+        )
+        with self.assertRaisesRegex(ValueError, "target_layer_num=3"):
+            MLATokenToKVPoolHost(
+                kv.buffer_info, target_layer_num=pool.layer_num, **kwargs
+            )
+
+        host = MLATokenToKVPoolHost(kv.buffer_info, target_layer_num=3, **kwargs)
+        self.addCleanup(host.destroy)
+        self.assertEqual(host.layer_num, 3)
 
 
 class TestHostPagePadding(CustomTestCase):
