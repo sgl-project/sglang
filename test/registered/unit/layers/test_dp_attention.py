@@ -9,6 +9,8 @@ import torch
 from sglang.srt.layers.dp_attention import (
     DpPaddingMode,
     _DpGatheredBufferWrapper,
+    dp_gather_partial,
+    dp_gather_replicate,
     dp_scatter,
     get_dp_global_num_tokens,
     get_global_dp_buffer_len,
@@ -187,6 +189,101 @@ class TestDpScatterFusedZeroTail(CustomTestCase):
         self.assertTrue(
             torch.equal(local_tokens[1:], torch.zeros((3, 4), dtype=torch.bfloat16))
         )
+
+
+class TestDpGatherFusedZeroRest(CustomTestCase):
+    """The gather by all-reduce must hand over zeros outside this rank's rows."""
+
+    def _gather(self, gather, local_tokens, cp_shard_counts=None, **par):
+        layout = dict(
+            attn_dp_rank=1,
+            attn_dp_size=3,
+            attn_tp_rank=0,
+            attn_tp_size=2,
+            attn_cp_rank=0,
+            attn_cp_size=1,
+        )
+        layout.update(par)
+        layout["tp_size"] = (
+            layout["attn_dp_size"] * layout["attn_tp_size"] * layout["attn_cp_size"]
+        )
+        rows = torch.tensor([2, local_tokens.shape[0], 3])
+        batch = SimpleNamespace(
+            dp_local_start_pos=None,
+            dp_local_num_tokens=None,
+            dp_padding_mode=DpPaddingMode.SUM_LEN,
+            global_num_tokens_cpu=rows.tolist(),
+            global_num_tokens_gpu=rows,
+        )
+        global_tokens = torch.full((int(rows.sum()), 4), 77.0)
+        handed, fills = [], []
+        orig_fill = torch.Tensor.fill_
+
+        def spy_fill(tensor, value):
+            fills.append(tuple(tensor.shape))
+            return orig_fill(tensor, value)
+
+        def all_reduce(tensor):
+            handed.append(tensor.clone())
+            return tensor
+
+        with (
+            get_parallel().override(**layout),
+            patch.multiple(
+                "sglang.srt.layers.dp_attention",
+                memcpy_func=memcpy_cpu,
+                world_dp_gather_enabled=lambda: False,
+                dp_gather_is_variable=lambda batch: False,
+                _note_dp_gather_in_prefill_graph=lambda: None,
+                tensor_model_parallel_all_reduce=all_reduce,
+            ),
+            patch.object(torch.Tensor, "fill_", spy_fill),
+        ):
+            gather(global_tokens, local_tokens, batch, cp_shard_counts)
+        self.assertEqual(len(handed), 1)
+        return handed[0], fills
+
+    def test_writing_rank_zeroes_both_sides_without_a_fill(self):
+        local_tokens = torch.arange(1.0, 17.0).view(4, 4)
+        handed, fills = self._gather(dp_gather_partial, local_tokens, attn_tp_rank=1)
+        expected = torch.zeros(9, 4)
+        expected[2:6] = local_tokens
+        self.assertTrue(torch.equal(handed, expected))
+        self.assertEqual(fills, [])
+
+    def test_ranks_that_write_nothing_hand_over_zeros(self):
+        rows = torch.ones(4, 4)
+        for name, gather, local_tokens, par in (
+            (
+                "replicate, second TP rank",
+                dp_gather_replicate,
+                rows,
+                {"attn_tp_rank": 1},
+            ),
+            (
+                "second CP rank",
+                dp_gather_partial,
+                rows,
+                {"attn_cp_rank": 1, "attn_cp_size": 2},
+            ),
+            ("idle DP rank", dp_gather_partial, rows[:0], {}),
+        ):
+            with self.subTest(name):
+                handed, _ = self._gather(gather, local_tokens, **par)
+                self.assertTrue(torch.equal(handed, torch.zeros_like(handed)))
+
+    def test_cp_shard_places_only_its_own_rows(self):
+        local_tokens = torch.arange(1.0, 17.0).view(4, 4)
+        handed, _ = self._gather(
+            dp_gather_partial,
+            local_tokens,
+            cp_shard_counts=[3, 1],
+            attn_cp_rank=1,
+            attn_cp_size=2,
+        )
+        expected = torch.zeros(9, 4)
+        expected[5] = local_tokens[0]
+        self.assertTrue(torch.equal(handed, expected))
 
 
 if __name__ == "__main__":

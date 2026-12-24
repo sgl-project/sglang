@@ -702,10 +702,9 @@ from sglang.srt.distributed.utils import all_gather_single
 
 
 # TODO: write c++ kernel for cpu
-def memcpy_cpu(dst, src, dim, offset, sz, offset_src, zero_tail=False):
+def memcpy_cpu(dst, src, dim, offset, sz, offset_src, zero_rest=False):
     assert dim == 0, "Only dim=0 supported"
     assert src.shape[1:] == dst.shape[1:], "src and dst must have same trailing shape"
-    assert not (zero_tail and not offset_src), "zero_tail requires offset_src=True"
 
     total_rows_dst, total_rows_src = dst.shape[0], src.shape[0]
     dst_start, src_start = 0, 0
@@ -727,15 +726,16 @@ def memcpy_cpu(dst, src, dim, offset, sz, offset_src, zero_tail=False):
         dst[dst_start : dst_start + actual_sz].copy_(
             src[src_start : src_start + actual_sz]
         )
-    if zero_tail and actual_sz < total_rows_dst:
-        dst[actual_sz:].zero_()
+    if zero_rest:
+        dst[:dst_start].zero_()
+        dst[dst_start + actual_sz :].zero_()
 
 
 memcpy_func = memcpy_cpu if _is_cpu else memcpy_triton
 
 
-def memcpy(dst, src, dim, offset, sz, offset_src, zero_tail=False):
-    memcpy_func(dst, src, dim, offset, sz, offset_src, zero_tail=zero_tail)
+def memcpy(dst, src, dim, offset, sz, offset_src, zero_rest=False):
+    memcpy_func(dst, src, dim, offset, sz, offset_src, zero_rest=zero_rest)
 
 
 def _cp_shard_rows(
@@ -757,7 +757,6 @@ def _dp_gather_via_all_reduce(
 ):
     local_start_pos, local_num_tokens = get_dp_local_info(forward_batch)
 
-    global_tokens.fill_(0)
     assert local_tokens.is_contiguous()
     assert global_tokens.is_contiguous()
 
@@ -774,11 +773,20 @@ def _dp_gather_via_all_reduce(
 
         if cp_shard_counts is None:
             memcpy(
-                global_tokens, local_tokens, 0, local_start_pos, local_num_tokens, False
+                global_tokens,
+                local_tokens,
+                0,
+                local_start_pos,
+                local_num_tokens,
+                False,
+                zero_rest=True,
             )
         else:
+            global_tokens.fill_(0)
             start, length = _cp_shard_rows(forward_batch, cp_shard_counts)
             global_tokens[start : start + length].copy_(local_tokens[:length])
+    else:
+        global_tokens.fill_(0)
 
     if world_dp_gather_enabled():
         torch.distributed.all_reduce(
@@ -1313,7 +1321,7 @@ def dp_scatter(
                 local_start_pos,
                 local_num_tokens,
                 True,
-                zero_tail=True,
+                zero_rest=True,
             )
         else:
             local_tokens.fill_(0)
