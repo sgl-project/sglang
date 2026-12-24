@@ -437,6 +437,29 @@ impl<'a> ModelRouting<'a> {
                 forward_request(ctx, &mut request, workers, headers.clone(), start, duration)
                     .await?;
             if attempt.retry_excluding.is_empty() {
+                if let Self::Reorg(resolver) = self {
+                    if let Some(affinity) = ctx.config.model.affinity.as_ref() {
+                        let end_requested = headers
+                            .get(&affinity.session_end_header)
+                            .and_then(|v| v.to_str().ok())
+                            .is_some_and(|v| {
+                                matches!(
+                                    v.trim().to_ascii_lowercase().as_str(),
+                                    "1" | "true" | "yes"
+                                )
+                            });
+                        if end_requested {
+                            if let Some(sid) = headers
+                                .get(&affinity.session_id_header)
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::trim)
+                                .filter(|v| !v.is_empty())
+                            {
+                                resolver.release_session(&request.model, sid);
+                            }
+                        }
+                    }
+                }
                 return Ok(attempt.response);
             }
             excluded.extend(attempt.retry_excluding);
