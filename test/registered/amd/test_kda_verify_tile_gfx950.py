@@ -24,6 +24,9 @@ _TILES = {
 @unittest.skipUnless(_ARCH in _TILES, "gfx950 (MI35x) or gfx942 (MI300X/MI325X) only")
 class TestKDAVerifyTileGfx950(CustomTestCase):
     def test_launch_config_boundaries(self):
+        """Red if a tier boundary of this architecture's KDA verify branch in
+        ``_select_recurrent_launch_config`` moves (``n <= 2`` to ``n < 2``), or if the
+        branch drops a condition: 16 value heads, K = V = 128, KDA, target verify."""
         from sglang.kernels.ops.attention.linear import (
             fused_sigmoid_gating_recurrent as recurrent,
         )

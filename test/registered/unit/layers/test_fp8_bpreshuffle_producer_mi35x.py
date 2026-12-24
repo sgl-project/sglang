@@ -162,6 +162,9 @@ class TestBpreshuffleProducerScaleNoCopy(CustomTestCase):
 
     @unittest.skipUnless(is_gfx942_supported(), "gfx942 preshuffled CK GEMM")
     def test_gfx942_preshuffled_linear_reads_the_no_copy_scale(self):
+        """Red if the transposed no-copy scale view stops being the layout the
+        preshuffled CK GEMM reads (the output then differs from the row-major path),
+        or if this linear stops reaching ``gemm_a8w8_blockscale_bpreshuffle``."""
         from aiter import dtypes
         from aiter.ops.shuffle import shuffle_weight
 
