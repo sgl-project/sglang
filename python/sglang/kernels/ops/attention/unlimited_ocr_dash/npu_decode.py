@@ -56,9 +56,9 @@ def _dash_dec_npu_kernel(
     local_start = tl.maximum(0, q_pos - LB * BK + 1)
     od = tl.arange(0, D)
     ok = tl.arange(0, BK)
-    q = tl.load(
-        q_ptr + row * stride_qn + head * stride_qh + od * stride_qd
-    ).to(tl.float32)
+    q = tl.load(q_ptr + row * stride_qn + head * stride_qh + od * stride_qd).to(
+        tl.float32
+    )
 
     m_i = -float("inf")
     l_i = 0.0
@@ -110,12 +110,7 @@ def _dash_dec_npu_kernel(
         blk_safe = tl.maximum(blk, 0)
         page = tl.load(bt_ptr + row * stride_bt + blk_safe).to(tl.int64)
         pos = blk_safe * BK + ok
-        mask = (
-            (blk >= 0)
-            & (pos >= local_start)
-            & (pos <= q_pos)
-            & (pos < seq_len)
-        )
+        mask = (blk >= 0) & (pos >= local_start) & (pos <= q_pos) & (pos < seq_len)
         k = tl.load(
             k_ptr
             + page * stride_kp

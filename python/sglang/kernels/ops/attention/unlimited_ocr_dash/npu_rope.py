@@ -51,7 +51,9 @@ def apply_page2d_rope_pair(x, y, cos, sin, head_dim):
     return _single(x, cos, sin, head_dim), _single(y, cos, sin, head_dim)
 
 
-def apply_page2d_rope_quad(x1, y1, cos1, sin1, head_dim1, x2, y2, cos2, sin2, head_dim2):
+def apply_page2d_rope_quad(
+    x1, y1, cos1, sin1, head_dim1, x2, y2, cos2, sin2, head_dim2
+):
     return (
         _single(x1, cos1, sin1, head_dim1),
         _single(y1, cos1, sin1, head_dim1),
