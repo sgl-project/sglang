@@ -448,12 +448,14 @@ def build_eagle_verify_input(
     num_draft_tokens: int,
     tree_mask_mode: TreeMaskMode,
     device: str,
+    skip_cache_loc: bool = False,
 ) -> EagleVerifyInput:
     """Shared draft() tail: idle input, tree-mask build, EagleVerifyInput assembly.
 
     ``draft_probs`` is the caller's source of draft distributions (single-layer
     eagle: this round's draft_forward output; multi-layer eagle: the ones the
     draft input carried).
+    Set ``skip_cache_loc`` when the caller supplies the draft's planned verify slots.
     """
     if batch.forward_mode.is_idle():
         return EagleVerifyInput.create_idle_input(
@@ -487,7 +489,7 @@ def build_eagle_verify_input(
     prepared_out_cache_loc = None
     prepared_mrope_positions = None
     if (
-        batch.seq_lens.is_cuda
+        (batch.seq_lens.is_cuda or batch.seq_lens.device.type == "mlu")
         and topk == 1
         and num_draft_tokens == num_steps + 1
         and draft_tokens.shape == (bs, num_steps)
@@ -499,7 +501,9 @@ def build_eagle_verify_input(
             batch.seq_lens,
             tree_mask_buf,
             req_pool_indices=batch.req_pool_indices,
-            req_to_token=batch.req_to_token_pool.req_to_token,
+            req_to_token=(
+                None if skip_cache_loc else batch.req_to_token_pool.req_to_token
+            ),
             with_mrope=target_worker.model_runner.model_config.model_is_mrope
             and all(x is None for x in batch.multimodal_inputs),
         )
@@ -648,7 +652,7 @@ def run_eagle_verify(
     device: str,
     finalize_tree_path: bool,
     pp_proxy_tensors: Optional[PPProxyTensors] = None,
-    grammar_barrier=None,
+    sampling_barrier=None,
     uno_target_max_top_k: Optional[int] = None,
     post_verify_graphs: Optional[EaglePostVerifyGraphs] = None,
     simulated_acc_len_rng: Optional[torch.Generator] = None,
@@ -754,7 +758,7 @@ def run_eagle_verify(
     clears_c128 = isinstance(kvcache, DeepSeekV4TokenToKVPool)
 
     logits, sampling_info = verify.adjust(
-        logits_output, host_tree=host_tree, barrier=grammar_barrier
+        logits_output, host_tree=host_tree, barrier=sampling_barrier
     )
     # The post-verify graphs skip the c128 cleanup below. They replay only rounds
     # no stage edits, so commit never cuts their accept.

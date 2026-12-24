@@ -172,6 +172,8 @@ class TestAcceptedPathStateCapture(CustomTestCase):
     def test_non_overlap_verify_defers_capture_until_accepted_path_move(self):
         out_cache_loc, req_to_token = self._verify_layout()
         capturer = object.__new__(BaseTopkCapturer)
+        capturer.device_cache = object()
+        capturer.no_copy_to_cpu = False
         capturer.host_cache = SimpleNamespace(
             buffer=torch.zeros((NUM_SLOTS, NUM_LAYERS, TOPK_SIZE), dtype=torch.int32)
         )
@@ -182,13 +184,17 @@ class TestAcceptedPathStateCapture(CustomTestCase):
         )
         runner = SimpleNamespace(
             forward_pass_id=0,
+            model=None,
             msprobe_debugger=None,
             is_draft_worker=False,
             canary_manager=None,
             enable_elastic_ep=False,
             decode_cuda_graph_runner=None,
             eplb_manager=None,
-            _forward_raw=Mock(return_value=SimpleNamespace(can_run_graph=False)),
+            _reset_new_request_rows=Mock(),
+            _forward_raw=Mock(
+                return_value=SimpleNamespace(can_run_graph=False, logits_output=None)
+            ),
         )
         forward_batch = SimpleNamespace(
             apply_deprecated_skip_attn_backend_init=Mock(),
@@ -211,11 +217,17 @@ class TestAcceptedPathStateCapture(CustomTestCase):
             get_global_indexer_capturer=Mock(return_value=None),
             get_global_expert_distribution_recorder=Mock(
                 return_value=SimpleNamespace(
-                    with_forward_pass=Mock(side_effect=lambda *args: nullcontext({}))
+                    with_forward_pass=Mock(side_effect=lambda *args: nullcontext({})),
                 )
             ),
             build_step_span_name=Mock(return_value="verify"),
-            profile_range=Mock(side_effect=lambda *args: nullcontext()),
+            forward_nvtx_range=Mock(return_value=nullcontext()),
+            get_forward=Mock(
+                return_value=SimpleNamespace(scoped=Mock(return_value=nullcontext()))
+            ),
+            KvWeightVersionRecord=SimpleNamespace(
+                maybe_capture=Mock(return_value=None)
+            ),
             dumper=SimpleNamespace(may_enable=False),
         ):
             output = ModelRunner.forward(runner, forward_batch)
