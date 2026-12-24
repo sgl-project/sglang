@@ -780,6 +780,31 @@ def _fused_moe_kernel_sequence(
             topk_ids,
         )
 
+    # The fused FP8 tail activation quantizes GEMM2's input (a2), so it must
+    # match GEMM2's K block (down_block_shape), not GEMM1's block_shape.
+    down_block_shape = w2_block_shape or block_shape
+    # Count routed rows before TMA padding so padding cannot promote decode
+    # batches into the prefill path.
+    fuse_clamped_fp8 = (
+        swiglu_limit == 10.0
+        and _is_cuda
+        and is_gated
+        and activation == "silu"
+        and gemm1_alpha is None
+        and gemm1_limit is None
+        and not fuse_swiglu_interleaved
+        and not filter_expert
+        and hooks is None
+        and not is_batch_invariant_mode_enabled()
+        and hidden_states.dtype == torch.bfloat16
+        and use_fp8_w8a8
+        and w2.dtype == torch.float8_e4m3fn
+        and down_block_shape is not None
+        and tuple(down_block_shape) == (128, 128)
+        and a2_scale is None
+        and N == 1024
+        and 8192 <= num_tokens * topk <= 294912
+    )
     use_native_fused_fp8_tail = (
         not is_batch_invariant_mode_enabled()
         and not fuse_swiglu_interleaved
@@ -789,9 +814,9 @@ def _fused_moe_kernel_sequence(
         and _is_cuda
         and hidden_states.dtype in (torch.bfloat16, torch.float16)
         and use_fp8_w8a8
-        and block_shape is not None
-        and len(block_shape) == 2
-        and block_shape[1] == 128
+        and down_block_shape is not None
+        and len(down_block_shape) == 2
+        and down_block_shape[1] == 128
         and a2_scale is None
         and swiglu_limit is None
         and hooks is None
@@ -801,7 +826,7 @@ def _fused_moe_kernel_sequence(
     if not fuse_swiglu_interleaved:
         intermediate_cache2 = (
             None
-            if use_native_fused_fp8_tail
+            if use_native_fused_fp8_tail or fuse_clamped_fp8
             else torch.empty(
                 (total_tokens, N // 2),
                 device=hidden_states.device,
@@ -849,10 +874,33 @@ def _fused_moe_kernel_sequence(
                     gemm1_alpha,
                     gemm1_limit,
                 )
+        elif fuse_clamped_fp8:
+            from sglang.kernels.ops.activation.silu_and_mul_clamp import (
+                silu_and_mul_contig_post_quant,
+            )
+
+            # GEMM2 consumes prequantized rows with one FP32 scale per group.
+            width = N // 2
+            group_size = down_block_shape[1]
+            intermediate_cache2 = intermediate_cache1.new_empty(
+                (total_tokens, width), dtype=torch.float8_e4m3fn
+            )
+            a2_scale = intermediate_cache1.new_empty(
+                (total_tokens, width // group_size), dtype=torch.float32
+            )
+            silu_and_mul_contig_post_quant(
+                intermediate_cache1,
+                intermediate_cache2,
+                a2_scale,
+                group_size,
+                swiglu_limit=swiglu_limit,
+                round_to_bf16=True,
+                rows_per_cta=4,
+            )
         elif use_native_fused_fp8_tail:
             intermediate_cache2, a2_scale = silu_and_mul_block_quant_two_group(
                 intermediate_cache1.view(-1, N),
-                block_shape[1],
+                down_block_shape[1],
                 expert_ids=(
                     (expert_ids if down_moe_use_tma else topk_ids.view(-1))
                     if filter_expert
@@ -1001,7 +1049,6 @@ def _fused_moe_kernel_sequence(
         out_slice = out_hidden_states
         out_slice.zero_()
 
-    down_block_shape = w2_block_shape or block_shape
     if (
         _is_cuda
         and down_moe_use_tma
@@ -1374,7 +1421,9 @@ def fused_moe(
     if _is_xpu and not get_moe_runner_backend().is_triton():
         topk_weight, topk_ids, _ = topk_output
         topk_weight, topk_ids = route_dropped_experts_to_local(
-            topk_weights=topk_weight, topk_ids=topk_ids
+            topk_weights=topk_weight,
+            topk_ids=topk_ids,
+            moe_runner_config=moe_runner_config,
         )
         from sgl_kernel import fused_experts as sgl_fused_experts
 

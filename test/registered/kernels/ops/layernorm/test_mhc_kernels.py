@@ -143,7 +143,6 @@ def test_mhc_fused_post_pre_matches_unfused(
 
 
 def _check_glm_boundary(x, residual, post, comb, fn, scale, base, *, use_norm):
-    from sglang.srt.environ import envs
     from sglang.srt.layers.layer_boundary import MHCState
     from sglang.srt.layers.layernorm import RMSNorm
     from sglang.srt.models.glm5_next import Glm5NextDecoderLayer
@@ -177,26 +176,25 @@ def _check_glm_boundary(x, residual, post, comb, fn, scale, base, *, use_norm):
     # mirror that stays green when the cutoff moves. None is the empty batch,
     # which update_and_read_ffn_input short-circuits before reaching the callback.
     fused_expected = {1: True, 6: True, 17: False}[x.shape[0]] if x.shape[0] else None
-    with envs.SGLANG_OPT_FUSE_MHC_POST_PRE.override(True):
-        if x.shape[0] > 0:
-            declined = (
-                layer.hc_ffn_post_pre(
-                    hidden_states=x,
-                    residual=residual.flatten(1),
-                    h_res=comb.flatten(1),
-                    h_post=post.flatten(1),
-                    out_norm_weight=None,
-                    out_norm_eps=None,
-                )
-                is None
+    if x.shape[0] > 0:
+        declined = (
+            layer.hc_ffn_post_pre(
+                hidden_states=x,
+                residual=residual.flatten(1),
+                h_res=comb.flatten(1),
+                h_post=post.flatten(1),
+                out_norm_weight=None,
+                out_norm_eps=None,
             )
-            assert declined is not fused_expected, (
-                f"num_tokens={x.shape[0]} fused={not declined}, "
-                f"expected fused={fused_expected}"
-            )
-        outputs = [
-            s.update_and_read_ffn_input(x, residual.flatten(1), norm) for s in states
-        ]
+            is None
+        )
+        assert declined is not fused_expected, (
+            f"num_tokens={x.shape[0]} fused={not declined}, "
+            f"expected fused={fused_expected}"
+        )
+    outputs = [
+        s.update_and_read_ffn_input(x, residual.flatten(1), norm) for s in states
+    ]
     torch.testing.assert_close(outputs[0][0], outputs[1][0], atol=2e-2, rtol=2e-2)
     torch.testing.assert_close(outputs[0][1], outputs[1][1], atol=0, rtol=0)
     torch.testing.assert_close(states[0].h_res, states[1].h_res, atol=1e-3, rtol=1e-3)
@@ -375,7 +373,7 @@ def test_hopper_combine_norm(num_tokens):
     torch.testing.assert_close(actual, expected, rtol=1 / 128, atol=1e-5)
 
 
-@pytest.mark.parametrize("num_tokens", [1, 4, 16, 64])
+@pytest.mark.parametrize("num_tokens", [1, 4, 16, 64, 128])
 def test_hopper_mhc_stats_stream_graph(num_tokens):
     from sglang.srt.layers.layernorm import RMSNorm
     from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -395,9 +393,13 @@ def test_hopper_mhc_stats_stream_graph(num_tokens):
     layer = _hopper_mhc_layer(norm, w, scale, base)
     layer.hc_stats_stream = torch.cuda.Stream()
     DeepseekV4DecoderLayer.refresh_mhc_norm_weight_cache(layer)
-    assert model_mhc.use_stats_stream(
-        layer.hc_cfg, SimpleNamespace(forward_mode=ForwardMode.DECODE), x
-    )
+    for mode in (ForwardMode.DECODE, ForwardMode.TARGET_VERIFY):
+        assert model_mhc.use_stats_stream(
+            layer.hc_cfg, SimpleNamespace(forward_mode=mode), x
+        )
+        assert not model_mhc.use_stats_stream(
+            layer.hc_cfg, SimpleNamespace(forward_mode=mode), x.new_empty(129, 4, 5120)
+        )
     stream = layer.hc_stats_stream
 
     def run(stats_stream):

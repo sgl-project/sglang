@@ -13,9 +13,9 @@ from sglang.srt.weight_cache import transport, vmm_driver
 from sglang.srt.weight_cache.protocol import UnsupportedQuantForIPCError, recv_msg
 from sglang.srt.weight_cache.transport import VmmFdTransportBackend
 from sglang.srt.weight_cache.vmm_driver import HipVmmDriver
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_amd_ci
 
-register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+register_amd_ci(est_time=3, stage="base-b", runner_config="1-gpu-small-amd")
 
 
 class HipVmmCompatibilityTest(unittest.TestCase):
@@ -85,9 +85,9 @@ class HipDriverTest(unittest.TestCase):
             mock.patch("sglang.srt.weight_cache.transport.is_hip", return_value=True),
             mock.patch("torch.cuda.current_device", return_value=3),
         ):
-            backend = VmmFdTransportBackend()
+            storage = transport.VmmWeightStorage()
             with self.assertRaisesRegex(RuntimeError, "hipMemSetAccess"):
-                backend._map_imported(self.fds, [512, 512])
+                storage._map_imported(self.fds, [512, 512])
         self.assertEqual(self.lib.hipMemRelease.call_count, 2)
         self.assertEqual(self.lib.hipMemUnmap.call_count, 2)
         self.lib.hipMemAddressFree.assert_called_once()
@@ -101,8 +101,8 @@ class HipDriverTest(unittest.TestCase):
             mock.patch("torch.cuda.current_device", return_value=3),
         ):
             exporter = VmmFdTransportBackend()
-            exporter._handles = [123, 124]
-            exporter._alloc_sizes = [512, 1024]
+            exporter.storage._handles = [123, 124]
+            exporter.storage._alloc_sizes = [512, 1024]
             client = VmmFdTransportBackend()
             sender, receiver = socket.socketpair()
             with sender, receiver:
@@ -124,7 +124,7 @@ class HipDriverTest(unittest.TestCase):
 
     def test_rechecks_headroom_before_packing_each_allocation(self):
         with mock.patch.object(transport, "is_hip", return_value=True):
-            backend = VmmFdTransportBackend(
+            storage = transport.VmmWeightStorage(
                 device=torch.device("cpu"),
                 prop=self.prop,
                 granularity=512,
@@ -154,11 +154,11 @@ class HipDriverTest(unittest.TestCase):
                     vmm_driver, "pack_slot", wraps=transport.pack_slot
                 ) as spill,
             ):
-                backend.prepare_export(inputs)
+                storage.prepare_export(inputs)
                 spill.assert_called_once()
             self.assertEqual([tensor.unique().item() for tensor in packed], [1, 2])
         finally:
-            backend.close()
+            storage.close()
 
 
 if __name__ == "__main__":
