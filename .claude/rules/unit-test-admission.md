@@ -68,6 +68,12 @@ These patterns do not qualify, even when the code they touch is hard to reach:
   `scripts/lint/check_test_anti_patterns.py` rejects new `base-a-test-cpu`
   registrations under `test/registered/unit/npu/` and
   `test/registered/unit/hardware_backend/{musa,mlu,mlx}/`.
+- **`mp.spawn` / `get_context("spawn")` in `register_cpu_ci` tests.** Spawning
+  fresh Python interpreters re-imports `torch` and `sglang` in every rank and
+  dominates CPU CI runtime. Use `fork_ranks` or `get_context("fork")` with
+  `run_in_child` from `sglang.test.test_utils` instead (joining any parent
+  background threads before forking). `scripts/lint/check_test_anti_patterns.py`
+  rejects new spawn calls in `register_cpu_ci` files.
 
 ## Counterexamples
 
