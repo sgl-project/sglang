@@ -590,6 +590,10 @@ void weight_packed_linear_kernel_impl(
     if constexpr (std::is_same_v<scalar_t, at::BFloat16>) {
       if (use_brgemm && M >= BLOCK_M && N >= BLOCK_N && K >= 32 && (K % 32 == 0)) {
         const bool use_nt_store = (M * N * static_cast<int64_t>(sizeof(at::BFloat16))) >= (4 * 1024 * 1024);
+        const bool use_k_block = (K > 2048);
+        const int64_t BK = use_k_block ? 2048 : K;
+        const int64_t max_cache_nb = std::max<int64_t>(
+            1, get_l2_weight_budget_bytes() / (BLOCK_N * BK * static_cast<int64_t>(sizeof(at::BFloat16))));
         AT_DISPATCH_BOOL(use_nt_store, use_nt, [&] {
         parallel_2d_balanced(
             MB,
@@ -608,52 +612,145 @@ void weight_packed_linear_kernel_impl(
 
               alignas(64) float Ctmp[BLOCK_M * BLOCK_N];
 
-              loop_2d<scalar_t>(mb0, mb1, nb0, nb1, BLOCK_N * K, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
-                int64_t mb_start = mb * BLOCK_M;
-                int64_t mb_size = std::min(M - mb_start, BLOCK_M);
-                int64_t nb_start = nb * BLOCK_N;
-                int64_t nb_size = std::min(N - nb_start, BLOCK_N);
+              const int64_t nb_len = nb1 - nb0;
+              const int64_t num_nb_passes = div_up(nb_len, max_cache_nb);
+              const int64_t cache_nb = div_up(nb_len, num_nb_passes);
 
-                if (mb_size == BLOCK_M && nb_size == BLOCK_N) {
-                  if (amx_cfg_dirty) {
-                    _tile_loadconfig(&cfg);
-                    amx_cfg_dirty = false;
+              if (!use_k_block) {
+                for (int64_t nbb = nb0; nbb < nb1; nbb += cache_nb) {
+                  const int64_t nb_end = std::min(nbb + cache_nb, nb1);
+                  for (int64_t mb = mb0; mb < mb1; ++mb) {
+                    const int64_t mb_start = mb * BLOCK_M;
+                    const int64_t mb_size = std::min(M - mb_start, BLOCK_M);
+                    for (int64_t nb = nbb; nb < nb_end; ++nb) {
+                      const int64_t nb_start = nb * BLOCK_N;
+                      const int64_t nb_size = std::min(N - nb_start, BLOCK_N);
+                      if (mb_size == BLOCK_M && nb_size == BLOCK_N) {
+                        if (amx_cfg_dirty) {
+                          _tile_loadconfig(&cfg);
+                          amx_cfg_dirty = false;
+                        }
+                        _tile_zero(0);
+                        _tile_zero(1);
+                        _tile_zero(2);
+                        _tile_zero(3);
+                        amx_bf16_32x32_kloop(
+                            mat1 + mb_start * mat1_strideM,
+                            mat1_strideM,
+                            mat2 + nb_start * K,
+                            K);
+                        _tile_stored(0, Ctmp, 32 * 4);
+                        _tile_stored(1, Ctmp + 16, 32 * 4);
+                        store_c_bf16_16rows<has_bias, use_nt>(
+                            out + mb_start * out_strideM + nb_start, Ctmp, bias + nb_start, out_strideM);
+                        _tile_stored(2, Ctmp, 32 * 4);
+                        _tile_stored(3, Ctmp + 16, 32 * 4);
+                        store_c_bf16_16rows<has_bias, use_nt>(
+                            out + (mb_start + 16) * out_strideM + nb_start, Ctmp, bias + nb_start, out_strideM);
+                      } else {
+                        tinygemm_kernel<scalar_t, has_bias>(
+                            mat1 + mb_start * mat1_strideM,
+                            mat2 + nb_start * K,
+                            out + mb_start * out_strideM + nb_start,
+                            Ctmp,
+                            bias + nb_start,
+                            mb_size,
+                            nb_size,
+                            K,
+                            mat1_strideM,
+                            nb_size,
+                            out_strideM,
+                            use_brgemm);
+                        amx_cfg_dirty = true;
+                        used_brgemm = true;
+                      }
+                    }
                   }
-                  _tile_zero(0);
-                  _tile_zero(1);
-                  _tile_zero(2);
-                  _tile_zero(3);
-                  amx_bf16_32x32_kloop(
-                      mat1 + mb_start * mat1_strideM,
-                      mat1_strideM,
-                      mat2 + nb_start * K,
-                      K);
-                  _tile_stored(0, Ctmp, 32 * 4);
-                  _tile_stored(1, Ctmp + 16, 32 * 4);
-                  store_c_bf16_16rows<has_bias, use_nt>(
-                      out + mb_start * out_strideM + nb_start, Ctmp, bias + nb_start, out_strideM);
-                  _tile_stored(2, Ctmp, 32 * 4);
-                  _tile_stored(3, Ctmp + 16, 32 * 4);
-                  store_c_bf16_16rows<has_bias, use_nt>(
-                      out + (mb_start + 16) * out_strideM + nb_start, Ctmp, bias + nb_start, out_strideM);
-                } else {
-                  tinygemm_kernel<scalar_t, has_bias>(
-                      mat1 + mb_start * mat1_strideM,
-                      mat2 + nb_start * K,
-                      out + mb_start * out_strideM + nb_start,
-                      Ctmp,
-                      bias + nb_start,
-                      mb_size,
-                      nb_size,
-                      K,
-                      mat1_strideM,
-                      nb_size,
-                      out_strideM,
-                      use_brgemm);
-                  amx_cfg_dirty = true;
-                  used_brgemm = true;
                 }
-              });
+              } else {
+                static thread_local std::vector<float> Cbuf;
+                for (int64_t nbb = nb0; nbb < nb1; nbb += cache_nb) {
+                  const int64_t nb_end = std::min(nbb + cache_nb, nb1);
+                  const int64_t nb_cur = nb_end - nbb;
+                  // Bound per-thread FP32 accumulator buffer to <= 1 MB (256 tiles) for large-M safety.
+                  const int64_t cache_mb = std::max<int64_t>(1, 256 / nb_cur);
+                  for (int64_t mbb = mb0; mbb < mb1; mbb += cache_mb) {
+                    const int64_t mb_end = std::min(mbb + cache_mb, mb1);
+                    const int64_t mb_cur = mb_end - mbb;
+                    const size_t need = static_cast<size_t>(mb_cur) * static_cast<size_t>(nb_cur) * (BLOCK_M * BLOCK_N);
+                    if (Cbuf.size() < need) {
+                      Cbuf.resize(need);
+                    }
+                    for (int64_t kb = 0; kb < K; kb += BK) {
+                      const int64_t bk_end = std::min(kb + BK, K);
+                      const int64_t bk_len = bk_end - kb;
+                      for (int64_t mb = mbb; mb < mb_end; ++mb) {
+                        const int64_t mb_start = mb * BLOCK_M;
+                        const int64_t mb_size = std::min(M - mb_start, BLOCK_M);
+                        for (int64_t p = 0; p < nb_cur; ++p) {
+                          const int64_t nb = nbb + p;
+                          const int64_t nb_start = nb * BLOCK_N;
+                          const int64_t nb_size = std::min(N - nb_start, BLOCK_N);
+                          if (mb_size == BLOCK_M && nb_size == BLOCK_N) {
+                            if (amx_cfg_dirty) {
+                              _tile_loadconfig(&cfg);
+                              amx_cfg_dirty = false;
+                            }
+                            float* c_acc = Cbuf.data() + ((mb - mbb) * nb_cur + p) * (BLOCK_M * BLOCK_N);
+                            if (kb == 0) {
+                              _tile_zero(0);
+                              _tile_zero(1);
+                              _tile_zero(2);
+                              _tile_zero(3);
+                            } else {
+                              _tile_loadd(0, c_acc, 32 * 4);
+                              _tile_loadd(1, c_acc + 16, 32 * 4);
+                              _tile_loadd(2, c_acc + 16 * 32, 32 * 4);
+                              _tile_loadd(3, c_acc + 16 * 32 + 16, 32 * 4);
+                            }
+                            amx_bf16_32x32_kloop(
+                                mat1 + mb_start * mat1_strideM + kb,
+                                mat1_strideM,
+                                mat2 + nb_start * K + kb * BLOCK_N,
+                                bk_len);
+                            if (bk_end == K) {
+                              _tile_stored(0, Ctmp, 32 * 4);
+                              _tile_stored(1, Ctmp + 16, 32 * 4);
+                              store_c_bf16_16rows<has_bias, use_nt>(
+                                  out + mb_start * out_strideM + nb_start, Ctmp, bias + nb_start, out_strideM);
+                              _tile_stored(2, Ctmp, 32 * 4);
+                              _tile_stored(3, Ctmp + 16, 32 * 4);
+                              store_c_bf16_16rows<has_bias, use_nt>(
+                                  out + (mb_start + 16) * out_strideM + nb_start, Ctmp, bias + nb_start, out_strideM);
+                            } else {
+                              _tile_stored(0, c_acc, 32 * 4);
+                              _tile_stored(1, c_acc + 16, 32 * 4);
+                              _tile_stored(2, c_acc + 16 * 32, 32 * 4);
+                              _tile_stored(3, c_acc + 16 * 32 + 16, 32 * 4);
+                            }
+                          } else if (bk_end == K) {
+                            tinygemm_kernel<scalar_t, has_bias>(
+                                mat1 + mb_start * mat1_strideM,
+                                mat2 + nb_start * K,
+                                out + mb_start * out_strideM + nb_start,
+                                Ctmp,
+                                bias + nb_start,
+                                mb_size,
+                                nb_size,
+                                K,
+                                mat1_strideM,
+                                nb_size,
+                                out_strideM,
+                                use_brgemm);
+                            amx_cfg_dirty = true;
+                            used_brgemm = true;
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
 
               if constexpr (use_nt) {
                 _mm_sfence();
@@ -663,7 +760,7 @@ void weight_packed_linear_kernel_impl(
               }
               _tile_release();
             },
-            fallback_max_cache_nb);
+            max_cache_nb);
         });
         return;
       }
