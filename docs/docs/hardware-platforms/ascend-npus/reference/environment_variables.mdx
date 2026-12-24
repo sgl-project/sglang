@@ -225,6 +225,11 @@ These settings apply to SGLang processes that use `--hicache-storage-backend moo
 
 See [Mooncake Store deployment on Ascend NPU](/docs/advanced_features/hicache_best_practices#deployment-with-mooncake-on-ascend-npu) for the Store configuration and launch command.
 
+## Experimental video encoding
+
+Set `SGLANG_USE_PYAV_VIDEO_ENCODER=1` to encode MP4 video and optional audio in process with PyAV. The default (`0`) uses the FFmpeg subprocess.
+This flag is temporary and may be removed once the feature is stable.
+
 ## Others
 
 <table>
