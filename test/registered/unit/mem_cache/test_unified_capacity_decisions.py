@@ -25,7 +25,7 @@ from sglang.srt.mem_cache.capacity import (
     create_prefill_budget,
     evict_to_free_tokens,
 )
-from sglang.srt.mem_cache.kv.alloc.demand import WindowRetirement
+from sglang.srt.mem_cache.kv.alloc.demand import PrefillWrite, WindowRetirement
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.prefill_budget import DecodeProjection, DecodingRequest
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
@@ -42,6 +42,11 @@ from sglang.test.unified_allocator_fixtures import (
 )
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+
+
+def tearDownModule():
+    # pytest runs module teardown but omits unittest's module cleanup stack.
+    unittest.doModuleCleanups()
 
 
 def setUpModule():
@@ -157,7 +162,7 @@ class TestPrefillBudgetPricesDemands(CustomTestCase):
                 now=now,
             )
 
-        self.budget.reserve(12, 4, chunk_limit=16)
+        self.budget.reserve(self.budget.price(PrefillWrite(12, 4, chunk_limit=16)))
         for now in (False, True):
             with self.subTest(now=now):
                 largest = self.budget.largest_chunk_tokens(4096, now=now)

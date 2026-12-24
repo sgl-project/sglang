@@ -466,8 +466,6 @@ class NPUCudaGraphBackend(BaseGraphBackend):
             if post_warmup_hook is not None:
                 post_warmup_hook()
 
-        runner = self._decode_runner
-
         graph = torch.npu.NPUGraph()
 
         graph_ctx: Callable[..., AbstractContextManager]

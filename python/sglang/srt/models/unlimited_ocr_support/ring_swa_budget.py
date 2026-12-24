@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+from types import MappingProxyType
 from typing import Mapping, Optional
+
+import msgspec
 
 from sglang.srt.hardware_backend.npu.ring_swa import ring_regions_of
 from sglang.srt.layers.cp.base import is_cp_sharded_padded
 from sglang.srt.layers.cp.utils import from_cp_sharded
+from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
+from sglang.srt.mem_cache.kv.alloc.demand import KVDemand, PrefillCost, PrefillWrite
 from sglang.srt.mem_cache.prefill_budget import PrefillBudget, SWAPrefillBudget
 
 
@@ -42,6 +47,42 @@ class UocrRingSWAPrefillBudget(SWAPrefillBudget):
         need_pages = regions.pages_for(prompt_len)
         return regions.can_fit_pages(need_pages, self._uocr_ring_pending_pages)
 
+    def _uocr_region_tokens(self, prompt_len: int) -> int:
+        regions = self.uocr_ring_regions
+        return regions.pages_for(prompt_len) * regions.page_size
+
+    def price(self, write: PrefillWrite) -> PrefillCost:
+        # The ring pool is a pure-SWA pool: the full-pool offsets are unused,
+        # while the window demand carries the whole packed prompt+window region.
+        full = PrefillBudget.price(
+            self,
+            msgspec.structs.replace(write, commit_unfinished=False)
+            if self.all_swa and write.commit_unfinished
+            else write,
+        )
+        region_tokens = 0
+        if not write.is_chunked_continuation:
+            region_tokens = self._uocr_region_tokens(
+                write.extend_input_len + write.unfinished_input_len
+            )
+        # A cached prefix already owns its region and only pays for its chunk.
+        required_tokens = region_tokens if write.cached_tokens == 0 else 0
+        window = BaseSWAKVPool.WINDOW_SUB_POOL
+
+        def with_window(demand: KVDemand, tokens: int) -> KVDemand:
+            return KVDemand(
+                demand.full_tokens,
+                MappingProxyType({window: tokens}),
+                demand.state_slots,
+                demand.request_rows,
+            )
+
+        return PrefillCost(
+            step=with_window(full.step, region_tokens),
+            committed=with_window(full.committed, region_tokens),
+            required=with_window(full.required, required_tokens),
+        )
+
     def check_prefill(
         self,
         *,
@@ -72,60 +113,24 @@ class UocrRingSWAPrefillBudget(SWAPrefillBudget):
 
     def can_allocate_prefill(
         self,
-        *,
-        paged_input: int,
-        extend_input_len: int,
-        max_new_tokens: int,
-        chunk_limit: int | None,
-        state_slots: int = 0,
-        request_rows: int = 0,
-        window_host_hit_lengths: Optional[Mapping[str, int]] = None,
-        admitted_chunk_limit: int | None = None,
-        cached_tokens: int = 0,
-        credited_window_tokens: Optional[Mapping[str, int]] = None,
+        cost: PrefillCost,
     ) -> bool:
-        if not self.state_slots_fit(state_slots):
+        if not self.state_slots_fit(cost.required.state_slots):
             return False
-        if cached_tokens > 0:
+        tokens = max(cost.required.window_tokens.values(), default=0)
+        if tokens <= 0:
             # A continuation already owns its region.
             return True
-        return self._uocr_ring_fits(extend_input_len)
-
-    def reserve(
-        self,
-        extend_input_len: int,
-        max_new_tokens: int,
-        *,
-        extra_tokens: int = 0,
-        state_slots: int = 0,
-        request_rows: int = 0,
-        chunk_limit: int | None = None,
-        is_chunked_continuation: bool = False,
-        unfinished_input_len: int = 0,
-        deferred_max_new_tokens: int = 0,
-        admitted_chunk_limit: int | None = None,
-        cached_tokens: int = 0,
-        credited_window_tokens: Optional[Mapping[str, int]] = None,
-        commit_unfinished: bool = False,
-        raw_extend_input_len: int | None = None,
-    ) -> None:
-        PrefillBudget.reserve(
-            self,
-            extend_input_len,
-            max_new_tokens,
-            extra_tokens=extra_tokens,
-            state_slots=state_slots,
-            request_rows=request_rows,
-            unfinished_input_len=unfinished_input_len,
-            deferred_max_new_tokens=deferred_max_new_tokens,
-            commit_unfinished=commit_unfinished and not self.all_swa,
+        regions = self.uocr_ring_regions
+        return regions.can_fit_pages(
+            tokens // regions.page_size, self._uocr_ring_pending_pages
         )
-        if not is_chunked_continuation:
-            prompt_len = (
-                raw_extend_input_len
-                if raw_extend_input_len is not None
-                else extend_input_len
-            ) + unfinished_input_len
-            need_pages = self.uocr_ring_regions.pages_for(prompt_len)
-            self._uocr_ring_pending_pages.append(need_pages)
-            self.swa_offset += need_pages * self.uocr_ring_regions.page_size
+
+    def reserve(self, cost: PrefillCost) -> None:
+        PrefillBudget.reserve(self, cost)
+        tokens = max(cost.committed.window_tokens.values(), default=0)
+        if tokens > 0:
+            self._uocr_ring_pending_pages.append(
+                tokens // self.uocr_ring_regions.page_size
+            )
+            self.swa_offset += tokens
