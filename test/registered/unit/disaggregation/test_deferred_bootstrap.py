@@ -2,8 +2,10 @@
 
 import itertools
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
-from sglang.srt.disaggregation.common.bootstrap import DeferredBootstrap
+from sglang.srt.disaggregation.common.bootstrap import DeferredBootstrap, Destinations
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
@@ -45,7 +47,10 @@ class TestDeferredBootstrap(unittest.TestCase):
         self.assertEqual(
             self.table.register(1, self.endpoint), ([self.endpoint], False)
         )
-        self.assertIsNone(self.table.register(1, self.endpoint))
+        # Decode repeats a registration only when it heard no answer.
+        self.assertEqual(
+            self.table.register(1, self.endpoint), ([self.endpoint], False)
+        )
         self.assertIsNone(self.table.complete(1, self.owner))
         other = ("other", 9999)
         self.assertEqual(self.table.register(1, other), ([other], True))
@@ -113,6 +118,58 @@ class TestDeferredBootstrap(unittest.TestCase):
         self.table.cancel(1)
         self.table.close(1, self.owner, success=True)
         self.assertTrue(self.table.open(1, object()).failed)
+
+    def test_destinations_are_admitted_only_for_the_rooms_current_request(self):
+        table, peer = self.table, ("decode", 5678)
+        admit = table.admit_destinations
+        # Decode may hear another stage's readiness before this stage opens.
+        self.assertIs(admit(1, self.endpoint), Destinations.ACCEPT)
+        table.open(1, self.owner)
+        table.register(1, self.endpoint, fan_in=2)
+        table.complete(1, self.owner)
+        for endpoint in (self.endpoint, peer):
+            self.assertIs(admit(1, endpoint), Destinations.ACCEPT)
+        table.conclude(1)
+        self.assertIs(admit(1, peer), Destinations.SUCCEEDED)
+        table.close(1, self.owner, success=True)
+        self.assertIs(admit(1, peer), Destinations.SUCCEEDED)
+        # The next request: a late copy from a rank that has not joined it.
+        table.register(1, self.endpoint, fan_in=2)
+        self.assertIs(admit(1, self.endpoint), Destinations.ACCEPT)
+        self.assertIs(admit(1, peer), Destinations.IGNORE)
+        table.fail(1)
+        self.assertIs(admit(1, self.endpoint), Destinations.FAILED)
+
+    def test_early_destinations_wait_for_the_previous_release(self):
+        self.table.open(1, self.owner)
+        self.table.register(1, self.endpoint)
+        self.table.conclude(1)
+        self.table.register(1, self.endpoint)
+        self.assertIs(
+            self.table.admit_destinations(1, self.endpoint), Destinations.IGNORE
+        )
+        self.table.close(1, self.owner, success=True)
+        self.assertIs(
+            self.table.admit_destinations(1, self.endpoint), Destinations.ACCEPT
+        )
+
+    def test_finished_rooms_are_forgotten(self):
+        clock = SimpleNamespace(now=0.0)
+        with patch(
+            "sglang.srt.disaggregation.common.bootstrap.time.monotonic",
+            lambda: clock.now,
+        ):
+            table = DeferredBootstrap(timeout=10)
+            for room in (1, 2):
+                clock.now += 4
+                table.open(room, self.owner)
+                table.close(room, self.owner, success=True)
+            clock.now = 15
+            self.assertIs(
+                table.admit_destinations(1, self.endpoint), Destinations.ACCEPT
+            )
+            table.open(3, self.owner)
+            self.assertEqual(list(table.finished), [2])
 
     def test_success_cannot_reset_cancelled_room(self):
         self.table.open(1, self.owner)

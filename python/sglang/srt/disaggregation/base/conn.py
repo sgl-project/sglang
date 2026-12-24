@@ -262,6 +262,10 @@ class BaseKVSender(ABC):
         """Compatibility alias for signal_decode_readiness."""
         self.signal_decode_readiness()
 
+    def report_stalled_bootstrap(self) -> None:
+        """Called while a prefilled request waits for decode's destinations."""
+        pass
+
     def pop_decode_prefix_len(self) -> int:
         return 0
 
@@ -353,6 +357,10 @@ class BaseKVReceiver(ABC):
         Resolve bootstrap metadata and mark the receiver ready for transfer metadata.
         """
         ...
+
+    def poll_without_metadata(self) -> KVPoll:
+        """The poll of a request whose KV arrived and whose metadata row did not."""
+        return KVPoll.Transferring
 
     @abstractmethod
     def send_metadata(
