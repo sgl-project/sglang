@@ -40,9 +40,11 @@ from sglang.srt.layers.linear import (
     RowParallelLinear,
 )
 from sglang.srt.layers.logits_processor import LogitsProcessor
+from sglang.srt.layers.qk_norm import apply_qk_norm
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
+from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -50,16 +52,18 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 from sglang.srt.managers.mm_utils import (
     general_mm_embed_routine,
     pad_mm_tokens,
+    require_vision_tower,
 )
-from sglang.srt.managers.schedule_batch import MultimodalDataItem, MultimodalInputs
+from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_loader.auto_loader import STANDARD_STACKED_MAPPING, WeightsMapper
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
 )
-from sglang.srt.models.utils import WeightsMapper, apply_qk_norm, permute_inv
-from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import add_prefix, is_cpu, is_cuda
+from sglang.srt.models.utils import permute_inv
+from sglang.srt.runtime_context import get_parallel, should_skip_vision_tower
+from sglang.srt.utils import is_cpu, is_cuda
 
 _is_cuda = is_cuda()
 _is_cpu = is_cpu()
@@ -86,12 +90,12 @@ _OFFSET_NORM_SUFFIXES = (
     "post_ffn_norm.weight",
 )
 
-_VISION_NAME_FRAGMENTS = (
-    "vision_encoder",
-    "vision_tower",
-    "vision_adapter",
-    "vision_projection",
-    "perception_emb_norm",
+_VISION_WEIGHT_PREFIXES = (
+    "vision_encoder.",
+    "vision_tower.",
+    "vision_adapter.",
+    "vision_projection.",
+    "perception_emb_norm.",
 )
 
 # Shared by _vendor_weight_name and hf_to_sglang_mapper;
@@ -439,7 +443,9 @@ def muse_glimmer_bilinear_pos_embed_lookup(
     weight_parts: List[List[torch.Tensor]] = [[] for _ in range(4)]
 
     for t, h, w in grid_thw.tolist():
-        t, h, w = int(t), int(h), int(w)
+        # Matches the trainer reference, which samples the position grid with
+        # `meshgrid(pos_h, pos_w, indexing="xy")`: height and width swap roles.
+        t, h, w = int(t), int(w), int(h)
         h_grid = (torch.arange(h, device=device).float() + 0.5) * (side / h) - 0.5
         w_grid = (torch.arange(w, device=device).float() + 0.5) * (side / w) - 0.5
 
@@ -879,14 +885,7 @@ class MuseGlimmerForCausalLM(nn.Module):
         self.model.layers_to_capture = list(layer_ids)
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
-        stacked_params_mapping = [
-            # (param_name, shard_name, shard_id)
-            ("qkv_proj", "q_proj", "q"),
-            ("qkv_proj", "k_proj", "k"),
-            ("qkv_proj", "v_proj", "v"),
-            ("gate_up_proj", "gate_proj", 0),
-            ("gate_up_proj", "up_proj", 1),
-        ]
+        stacked_params_mapping = STANDARD_STACKED_MAPPING.mappings
         params_dict = dict(self.named_parameters())
         loaded = 0
 
@@ -894,8 +893,8 @@ class MuseGlimmerForCausalLM(nn.Module):
             # SGLang derives RoPE itself; the checkpoint ships a cached freqs buffer.
             if "rotary_emb.freqs" in name or "rotary_emb.inv_freq" in name:
                 continue
-            if not self.builds_vision_tower and any(
-                fragment in name for fragment in _VISION_NAME_FRAGMENTS
+            if not self.builds_vision_tower and name.removeprefix("model.").startswith(
+                _VISION_WEIGHT_PREFIXES
             ):
                 continue
 
@@ -948,6 +947,7 @@ class MuseGlimmerForConditionalGeneration(MuseGlimmerForCausalLM):
     hf_to_sglang_mapper = _VENDOR_TO_SGLANG
     checkpoint_uses_vendor_names = True
     builds_vision_tower = True
+    vision_weight_prefixes = _VISION_WEIGHT_PREFIXES
 
     def __init__(
         self,
@@ -957,7 +957,7 @@ class MuseGlimmerForConditionalGeneration(MuseGlimmerForCausalLM):
     ):
         super().__init__(config, quant_config=quant_config, prefix=prefix)
         self.language_model_only = bool(config.language_model_only)
-        if self.language_model_only:
+        if should_skip_vision_tower(config):
             self.builds_vision_tower = False
             self.vision_tower = None
             self.vision_adapter = None
@@ -994,12 +994,13 @@ class MuseGlimmerForConditionalGeneration(MuseGlimmerForCausalLM):
         return pad_mm_tokens(input_ids, mm_inputs)
 
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
+        vision_tower = require_vision_tower(self.vision_tower, type(self).__name__)
         pixel_values = torch.cat([item.feature for item in items], dim=0)
         image_grid_thw = torch.cat([item.image_grid_thw for item in items], dim=0).cpu()
         assert pixel_values.dim() == 2, pixel_values.dim()
         assert image_grid_thw.dim() == 2, image_grid_thw.dim()
 
-        features = self.vision_tower(pixel_values, image_grid_thw)
+        features = vision_tower(pixel_values, image_grid_thw)
         features = self.vision_adapter(features)
         features, _ = self.vision_projection(features)
         return self.perception_emb_norm(features)

@@ -7,15 +7,15 @@ from unittest.mock import MagicMock
 import torch
 
 from sglang.srt.disaggregation.decode import DecodeReqToTokenPool
+from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.mem_cache.allocation import alloc_req_slots
 from sglang.srt.mem_cache.deepseek_v4_compress_state import KVAndScore
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
-from sglang.srt.model_executor.pool_configurator import DSV4PoolConfigurator
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 def _storage(req_pool):
@@ -23,23 +23,8 @@ def _storage(req_pool):
     return StaticKVStorage(req_pool, SimpleNamespace(state=None, storage=None))
 
 
-def _request(req_pool_idx=None, *, reused=False):
-    return SimpleNamespace(
-        kv=SimpleNamespace(
-            req_pool_idx=req_pool_idx,
-            kv_committed_len=1 if reused else 0,
-            kv_allocated_len=1 if reused else 0,
-            holds_kv=reused,
-        ),
-        inflight_middle_chunks=1 if reused else 0,
-    )
-
-
-def _mark_reused(req):
-    req.kv.kv_committed_len = 1
-    req.kv.kv_allocated_len = 1
-    req.kv.holds_kv = True
-    req.inflight_middle_chunks = 1
+def _request():
+    return SimpleNamespace(kv=ReqKvInfo())
 
 
 def _c4_pool(rows: int, width: int, ring_size: int):
@@ -69,14 +54,6 @@ def _token_pool(unified: bool, ring_size: int = 8):
 
 
 class TestUnifiedC4StateLifecycle(unittest.TestCase):
-    def test_pool_size_is_exact_request_ring_product(self):
-        configurator = object.__new__(DSV4PoolConfigurator)
-        configurator.disaggregation_mode = "decode"
-        configurator.disaggregation_decode_extra_slots = 3
-        configurator.ring_sizes = {4: 16}
-
-        self.assertEqual(configurator._unified_c4_state_pool_size(10), 14 * 16)
-
     def test_clear_resets_only_selected_request_rings(self):
         ring_size = 8
         token_pool, attn, indexer, c128, logical_rows = _token_pool(
@@ -123,7 +100,7 @@ class TestUnifiedC4StateLifecycle(unittest.TestCase):
         # Chunked continuation reuses the same slot -- clearing it here would
         # wipe the state captured by the previous chunk.
         hook.reset_mock()
-        _mark_reused(reused)
+        reused.kv.set_row_len(1)
         self.assertEqual(
             alloc_req_slots(_storage(req_pool), None, [reused], None), [reused_idx]
         )
@@ -150,7 +127,7 @@ class TestUnifiedC4StateLifecycle(unittest.TestCase):
         hook.assert_called_once_with([first_idx])
 
         hook.reset_mock()
-        _mark_reused(first)
+        first.kv.set_row_len(1)
         second = _request()
         indices = req_pool.alloc([first, second])
         self.assertEqual(indices[0], first_idx)
@@ -159,11 +136,6 @@ class TestUnifiedC4StateLifecycle(unittest.TestCase):
         hook.reset_mock()
         self.assertEqual(req_pool.alloc([first]), [first_idx])
         hook.assert_not_called()
-
-    def test_req_pool_without_hook_is_unchanged(self):
-        req_pool = ReqToTokenPool(2, 16, "cpu", enable_memory_saver=False)
-        (idx,) = alloc_req_slots(_storage(req_pool), None, [_request()], None)
-        self.assertGreater(idx, 0)
 
 
 if __name__ == "__main__":

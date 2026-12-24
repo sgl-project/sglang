@@ -6,15 +6,13 @@ import torch
 
 from sglang.kernels.ops.memory import small_field_copy as small_field_copy_module
 from sglang.kernels.ops.memory.small_copy import _small_copy_kernel, try_small_copy
-from sglang.kernels.ops.memory.small_field_copy import (
-    SmallFieldCopyPlan,
-    small_field_copy,
-)
+from sglang.kernels.ops.memory.small_field_copy import SmallFieldCopyPlan
 from sglang.srt.environ import envs
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=10, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_cuda_ci(est_time=10, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_amd_ci(est_time=25, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 _DTYPES = (
     torch.bool,
@@ -152,6 +150,36 @@ class TestSmallCopy(CustomTestCase):
         self.assertTrue(bool((backing[13:16] == -1).all()))
         self.assertTrue(bool((mrope[:, 4:] == -1).all()))
 
+    def test_batch_size_compiles_one_kernel(self):
+        """The same fields at every batch size compile one kernel, not one each for
+        bs == 1, the first other bs and bs % 16 == 0."""
+        kernel_cache = _small_copy_kernel.device_caches[torch.cuda.current_device()][0]
+        saved = dict(kernel_cache)
+        # CI retries a failed method in the same process: start each attempt from an
+        # empty cache, or the variants a failed attempt compiled make the retry pass.
+        kernel_cache.clear()
+        try:
+            cuda = dict(device="cuda")
+            ids = torch.full((64,), -1, dtype=torch.int64, **cuda)
+            seq_lens = torch.full((64,), -1, dtype=torch.int32, **cuda)
+            mrope = torch.full((3, 64), -1, dtype=torch.int64, **cuda)
+            counts = []
+            for bs in (1, 2, 3, 16, 17, 32, 64):
+                srcs = [
+                    torch.arange(bs, **cuda) + 5,
+                    torch.arange(bs, **cuda) + 7,
+                    torch.arange(3 * bs, **cuda).view(3, bs),
+                ]
+                dsts = [ids[:bs], seq_lens[:bs], mrope[:, :bs]]
+                self.assertTrue(try_small_copy(dsts, srcs))
+                for dst, src in zip(dsts, srcs):
+                    self.assertTrue(torch.equal(dst, src.to(dst.dtype)))
+                counts.append(len(kernel_cache))
+            self.assertEqual(counts, [1] * len(counts))
+        finally:
+            kernel_cache.clear()
+            kernel_cache.update(saved)
+
     def test_dynamic_metadata_has_bounded_specializations(self):
         kernel_cache = _small_copy_kernel.device_caches[torch.cuda.current_device()][0]
         initial_count = len(kernel_cache)
@@ -191,7 +219,7 @@ def _raw_bits(tensor):
 
 @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
 class TestSmallFieldCopy(CustomTestCase):
-    """small_field_copy must match try_small_copy: same bytes, same refusals."""
+    """SmallFieldCopyPlan must match try_small_copy: same bytes, same refusals."""
 
     def test_bits_match_reference_copy(self):
         for n, strided in itertools.product((0, 1, 8, 128, 4096), (False, True)):
@@ -212,7 +240,7 @@ class TestSmallFieldCopy(CustomTestCase):
                     refs.append(torch.zeros_like(dsts[-1]))
                 for chunk in range(0, len(dsts), 5):
                     self.assertTrue(
-                        small_field_copy(
+                        SmallFieldCopyPlan()(
                             dsts[chunk : chunk + 5], srcs[chunk : chunk + 5]
                         )
                     )
@@ -232,10 +260,10 @@ class TestSmallFieldCopy(CustomTestCase):
                 d0 = torch.empty(n, device="cuda", dtype=torch.int32)
                 backing = torch.full((3, n + 5), -7, device="cuda", dtype=torch.int64)
                 d1 = backing[:, :n]
-                self.assertTrue(small_field_copy([d0, d1], [s0, s1]))
+                self.assertTrue(SmallFieldCopyPlan()([d0, d1], [s0, s1]))
                 graph = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(graph):
-                    self.assertTrue(small_field_copy([d0, d1], [s0, s1]))
+                    self.assertTrue(SmallFieldCopyPlan()([d0, d1], [s0, s1]))
                 for _ in range(3):
                     s0.add_(17)
                     s1.add_(13)
@@ -247,20 +275,20 @@ class TestSmallFieldCopy(CustomTestCase):
     def test_refusals_leave_destinations_untouched(self):
         x = torch.arange(17, device="cuda")
         y = torch.full_like(x, -1)
-        self.assertFalse(small_field_copy([x[1:], y[:16]], [x[:-1], x[:16]]))
-        self.assertFalse(small_field_copy([x, y], [y, x]))
-        self.assertFalse(small_field_copy([x[:8], x[4:12]], [y[:8], y[:8]]))
+        self.assertFalse(SmallFieldCopyPlan()([x[1:], y[:16]], [x[:-1], x[:16]]))
+        self.assertFalse(SmallFieldCopyPlan()([x, y], [y, x]))
+        self.assertFalse(SmallFieldCopyPlan()([x[:8], x[4:12]], [y[:8], y[:8]]))
         self.assertTrue(torch.equal(x, torch.arange(17, device="cuda")))
         self.assertTrue(bool((y == -1).all()))
         self.assertFalse(
-            small_field_copy(
+            SmallFieldCopyPlan()(
                 [torch.empty(2, dtype=torch.complex64, device="cuda")] * 2,
                 [torch.empty(2, dtype=torch.complex64, device="cuda")] * 2,
             )
         )
         a = torch.empty(2)
-        self.assertFalse(small_field_copy([a, a], [a, a]))
-        self.assertTrue(small_field_copy([x, y], [x, y]))
+        self.assertFalse(SmallFieldCopyPlan()([a, a], [a, a]))
+        self.assertTrue(SmallFieldCopyPlan()([x, y], [x, y]))
 
     def test_plan_refreshes_sources_and_revalidates(self):
         """A plan copies from each call's sources, re-validates a source whose layout
@@ -286,6 +314,31 @@ class TestSmallFieldCopy(CustomTestCase):
         self.assertTrue(torch.equal(d0, before0) and torch.equal(d1, before1))
         self.assertTrue(plan([d0, d1], [s0, s1]))
         self.assertTrue(torch.equal(d0, s0.long()))
+
+    @unittest.skipIf(torch.version.cuda is None, "cached_small_field_copy is CUDA-only")
+    def test_cached_plans_follow_each_call(self):
+        """cached_small_field_copy keeps one plan per destination layout: new sources,
+        a source with another stride, and a destination reallocated at the same
+        address all write what torch._foreach_copy_ writes."""
+        cuda = dict(device="cuda")
+        base = torch.empty(16, dtype=torch.int64, **cuda)
+        dsts = [base[:8], torch.empty((2, 4), dtype=torch.int32, **cuda)]
+        for step in range(5):
+            n = 4 if step == 4 else 8
+            srcs = [
+                torch.randint(0, 1000, (n,), **cuda),
+                torch.randint(0, 100, (2, 4), dtype=torch.int32, **cuda),
+            ]
+            if step == 2:
+                srcs[1] = torch.randint(0, 100, (4, 4), dtype=torch.int32, **cuda)[::2]
+            if step >= 3:
+                # A new view at the same address: same layout, then a shorter one.
+                dsts[0] = base.view(-1)[:n]
+            want = [torch.empty_like(d) for d in dsts]
+            torch._foreach_copy_(want, srcs)
+            self.assertTrue(small_field_copy_module.cached_small_field_copy(dsts, srcs))
+            for dst, ref in zip(dsts, want):
+                self.assertTrue(torch.equal(_raw_bits(dst), _raw_bits(ref)))
 
     def test_plan_reads_pinned_host_sources_only_when_allowed(self):
         """The post-verify graphs stage a host-drawn scalar with their device inputs
@@ -390,7 +443,6 @@ class TestSmallFieldCopy(CustomTestCase):
                         srcs.append(src if rows > 1 else src.reshape(cols))
                         backings.append(b)
                     with mock.patch.object(small_field_copy_module, "_VEC", vec):
-                        self.assertTrue(small_field_copy(dsts, srcs))
                         plan = SmallFieldCopyPlan()
                         self.assertTrue(plan(dsts, srcs))
                         self.assertTrue(plan(dsts, srcs))
@@ -402,8 +454,8 @@ class TestSmallFieldCopy(CustomTestCase):
         with mock.patch.object(small_field_copy_module, "_VEC", True):
             x = torch.arange(17, device="cuda")
             y = torch.full_like(x, -1)
-            self.assertFalse(small_field_copy([x[1:], y[:16]], [x[:-1], x[:16]]))
-            self.assertFalse(small_field_copy([x, y], [y, x]))
+            self.assertFalse(SmallFieldCopyPlan()([x[1:], y[:16]], [x[:-1], x[:16]]))
+            self.assertFalse(SmallFieldCopyPlan()([x, y], [y, x]))
             self.assertTrue(torch.equal(x, torch.arange(17, device="cuda")))
             self.assertTrue(bool((y == -1).all()))
             src = torch.randn(56, 4096, device="cuda").bfloat16()

@@ -8,6 +8,9 @@ innocuous-looking rewrite:
 2. The epilogue reproduces the `silu_and_mul` it replaces bit for bit (that
    kernel keeps silu at float until the multiply; rounding to bf16 first
    double-rounds and diverges on many inputs).
+3. With `gemm1_alpha` set the epilogue takes a second branch -- clamped
+   sigmoid-alpha instead of silu -- which must likewise reproduce the
+   standalone `swiglu_gpt_oss_sigmoid_alpha` it replaces.
 
 Hence bitwise assertions: a tolerance would accept exactly the errors these
 tests exist to catch.
@@ -21,7 +24,7 @@ import torch
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import publish_build_topology
 
-register_cuda_ci(est_time=12, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_cuda_ci(est_time=12, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
@@ -66,20 +69,7 @@ def _interleave_w13_rows(w13: torch.Tensor) -> torch.Tensor:
     return w13[:, idx].contiguous()
 
 
-@pytest.mark.parametrize(
-    "num_tokens,hidden,inter,num_experts,topk",
-    [
-        (1, 256, 128, 8, 2),  # bs=1 decode, the shape this path exists for
-        (13, 512, 256, 16, 4),  # ragged token count, forces the BLOCK_M tail
-    ],
-)
-def test_fused_matches_unfused_bitwise(num_tokens, hidden, inter, num_experts, topk):
-    """The fused epilogue reproduces the standalone activation path exactly.
-
-    This is the production contract: flipping the flag must not move a single
-    bit of the MoE output. It exercises claims 1 and 2 together through the
-    real `fused_experts` entry point rather than a hand-rolled harness.
-    """
+def _moe_case(num_tokens, hidden, inter, num_experts, topk, *, w13_divisor):
     from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
     from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe import fused_experts
     from sglang.srt.layers.moe.topk import StandardTopKOutput
@@ -87,7 +77,10 @@ def test_fused_matches_unfused_bitwise(num_tokens, hidden, inter, num_experts, t
     torch.manual_seed(0)
     dtype = torch.bfloat16
     x = torch.randn(num_tokens, hidden, dtype=dtype, device="cuda")
-    w13 = torch.randn(num_experts, 2 * inter, hidden, dtype=dtype, device="cuda") / 16
+    w13 = (
+        torch.randn(num_experts, 2 * inter, hidden, dtype=dtype, device="cuda")
+        / w13_divisor
+    )
     w2 = torch.randn(num_experts, hidden, inter, dtype=dtype, device="cuda") / 16
 
     router_logits = torch.randn(num_tokens, num_experts, dtype=dtype, device="cuda")
@@ -95,7 +88,7 @@ def test_fused_matches_unfused_bitwise(num_tokens, hidden, inter, num_experts, t
     topk_weights = torch.softmax(topk_weights, dim=-1)
     topk_ids = topk_ids.to(torch.int32)
 
-    def _run(w1, fuse):
+    def run(w1, fuse, **activation_params):
         topk_output = StandardTopKOutput(
             topk_weights=topk_weights.clone(),
             topk_ids=topk_ids.clone(),
@@ -109,6 +102,7 @@ def test_fused_matches_unfused_bitwise(num_tokens, hidden, inter, num_experts, t
             params_dtype=dtype,
             activation="silu",
             inplace=False,
+            **activation_params,
         )
         return fused_experts(
             x.clone(),
@@ -119,11 +113,35 @@ def test_fused_matches_unfused_bitwise(num_tokens, hidden, inter, num_experts, t
             fuse_swiglu_interleaved=fuse,
         )
 
-    ref = _run(w13, False)
-    got = _run(_interleave_w13_rows(w13), True)
+    return w13, run
 
+
+def _assert_bitwise_equal(got, ref):
     mismatch = (got.view(torch.int16) != ref.view(torch.int16)).sum().item()
     assert mismatch == 0, f"{mismatch}/{ref.numel()} output elements differ"
+
+
+_MOE_SHAPES = pytest.mark.parametrize(
+    "num_tokens,hidden,inter,num_experts,topk",
+    [
+        (1, 256, 128, 8, 2),  # bs=1 decode, the shape this path exists for
+        (13, 512, 256, 16, 4),  # ragged token count, forces the BLOCK_M tail
+    ],
+)
+
+
+@_MOE_SHAPES
+def test_fused_matches_unfused_bitwise(num_tokens, hidden, inter, num_experts, topk):
+    """The fused epilogue reproduces the standalone activation path exactly.
+
+    This is the production contract: flipping the flag must not move a single
+    bit of the MoE output. It exercises claims 1 and 2 together through the
+    real `fused_experts` entry point rather than a hand-rolled harness.
+    """
+    w13, run = _moe_case(num_tokens, hidden, inter, num_experts, topk, w13_divisor=16)
+    ref = run(w13, False)
+    got = run(_interleave_w13_rows(w13), True)
+    _assert_bitwise_equal(got, ref)
 
 
 def test_epilogue_matches_silu_and_mul_bitwise():
@@ -198,6 +216,42 @@ def test_epilogue_matches_silu_and_mul_bitwise():
 
     mismatch = (got.view(torch.int16) != ref[0].view(torch.int16)).sum().item()
     assert mismatch == 0, f"{mismatch}/{inter} elements differ from silu_and_mul"
+
+
+# MAGI-2's swiglu7, the only production caller of the epilogue's alpha branch.
+_SWIGLU7_ALPHA = 1.702
+_SWIGLU7_LIMIT = 7.0
+
+
+@_MOE_SHAPES
+def test_fused_swiglu_alpha_matches_unfused_bitwise(
+    num_tokens, hidden, inter, num_experts, topk
+):
+    """Both arms feed the SAME interleaved W13 here, because the standalone
+    reference `swiglu_gpt_oss_sigmoid_alpha` also reads `[..., ::2]` /
+    `[..., 1::2]`; only the flag differs.
+    """
+    # At /16 the pre-activation never reaches the +/-7 clamps.
+    w13, run = _moe_case(num_tokens, hidden, inter, num_experts, topk, w13_divisor=4)
+    w13_interleaved = _interleave_w13_rows(w13)
+
+    def _run(fuse, limit):
+        return run(
+            w13_interleaved, fuse, gemm1_alpha=_SWIGLU7_ALPHA, gemm1_clamp_limit=limit
+        )
+
+    ref = _run(False, _SWIGLU7_LIMIT)
+    got = _run(True, _SWIGLU7_LIMIT)
+
+    # Guard the premise: at a limit this shape cannot reach, the clamps are
+    # no-ops, so an unchanged output would mean these cases never clamped and
+    # would pass even if the kernel dropped the clamps entirely.
+    unclamped = _run(True, 1.0e30)
+    assert not torch.equal(got, unclamped), (
+        "clamp never engaged; raise the weight scale"
+    )
+
+    _assert_bitwise_equal(got, ref)
 
 
 if __name__ == "__main__":

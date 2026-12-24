@@ -34,7 +34,8 @@ register_cuda_ci(
 )
 register_amd_ci(
     est_time=90,
-    suite="stage-b-test-1-gpu-small-amd",
+    suite="nightly-test-1-gpu-amd",
+    nightly=True,
 )
 
 BASE_MODEL = "meta-llama/Llama-2-7b-hf"
@@ -70,7 +71,7 @@ class TestLoRAHFSGLLogprobDifference(CustomTestCase):
                 model_type="generation",
                 tp_size=1,
                 lora_paths=[LORA_PATH],
-                max_loras_per_batch=1,
+                max_device_loras=1,
                 disable_cuda_graph=False,
                 disable_radix_cache=True,
                 port=DEFAULT_PORT_FOR_SRT_TEST_RUNNER,

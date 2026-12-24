@@ -8,11 +8,13 @@ whatever the slot held before.
 """
 
 import unittest
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
 
+from sglang.srt.mem_cache.kv.track_slots import StateTrackMetadata
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import maybe_stub_sgl_kernel
 
@@ -21,12 +23,17 @@ maybe_stub_sgl_kernel()
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import (  # noqa: E402
     MambaAttnBackendBase,
 )
-from sglang.srt.managers import schedule_batch as sb  # noqa: E402
 from sglang.srt.managers.schedule_batch import ScheduleBatch  # noqa: E402
-from sglang.srt.model_executor.forward_batch_info import ForwardMode  # noqa: E402
+from sglang.srt.mem_cache import decode_tracking  # noqa: E402
+from sglang.srt.mem_cache import prefill_checkpoint  # noqa: E402
+from sglang.srt.mem_cache.decode_tracking import (  # noqa: E402
+    DecodeBoundaries,
+    DecodeTracking,
+)
+from sglang.srt.model_executor.forward_mode import ForwardMode  # noqa: E402
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm  # noqa: E402
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 GRID = 128
 STATE_CHUNK = 64
@@ -52,6 +59,7 @@ class _Pool:
     @staticmethod
     def set_mamba_ping_pong_slot(req, idx, value):
         req.kv.mamba_ping_pong_track_buffer[idx] = value
+        req.kv.mamba_ping_pong_empty[idx] = value == -1
 
     @staticmethod
     def get_mamba_ping_pong_other_idx(idx):
@@ -67,13 +75,15 @@ class _Req:
         self.prefix_len = 0
         self.extend_end = origin_len
         self.mamba_branching_seqlen = None
+        self.shares_history = False
         self.decode_batch_idx = 3
+        self.bidir_prefix_len = -1
         self.kv = SimpleNamespace(
             mamba_ping_pong_track_buffer=torch.tensor(buf, dtype=torch.int64),
+            mamba_ping_pong_empty=[slot == -1 for slot in buf],
             mamba_next_track_idx=next_idx,
             mamba_last_track_idx=last_idx,
             mamba_last_track_seqlen=None,
-            mamba_untracked_decode_batch_idx=None,
         )
 
     def refresh_fill_ids(self):
@@ -121,7 +131,7 @@ class TestMixWithRunningMambaTrack(unittest.TestCase):
             ("mamba_cache_chunk_size", lambda: STATE_CHUNK),
             ("mamba_checkpoint_grid", lambda page_size: GRID),
         ):
-            p = patch.object(sb, name, value)
+            p = patch.object(prefill_checkpoint, name, value)
             p.start()
             self.addCleanup(p.stop)
 
@@ -148,21 +158,12 @@ class TestMixWithRunningMambaTrack(unittest.TestCase):
             return_logprob=False,
             is_prefill_only=True,
         )
-        with patch.object(sb, "get_exec", return_value=_settings(lazy)):
-            entries = [
-                extend._mamba_radix_cache_v2_req_prepare_for_extend(r)
-                for r in extend.reqs
-            ]
-        # The assembly at the end of prepare_for_extend.
-        extend.mamba_prefill_track_mask_cpu = [e.track_mask for e in entries]
-        extend.mamba_track_seqlens_cpu = [e.track_seqlen for e in entries]
-        extend.mamba_track_indices = sb._gather_mamba_track_indices(
-            torch.stack([r.kv.mamba_ping_pong_track_buffer for r in extend.reqs]),
-            extend.req_pool_indices,
-            torch.tensor([e.track_position for e in entries]),
+        pool.req_index_to_mamba_ping_pong_track_buffer_mapping = torch.stack(
+            [r.kv.mamba_ping_pong_track_buffer for r in extend.reqs]
         )
-        extend.mamba_track_mask = torch.tensor([e.track_mask for e in entries])
-        extend.mamba_track_seqlens = torch.tensor([e.track_seqlen for e in entries])
+        extend.device = "cpu"
+        with patch.object(prefill_checkpoint, "get_exec", return_value=_settings(lazy)):
+            extend._prepare_prefill_tracking()
 
         # Decode tails after prepare_for_decode. d0 sits on a track boundary
         # (seq_len 640); in lazy mode the prealloc handed it slot 11 and moved
@@ -180,13 +181,15 @@ class TestMixWithRunningMambaTrack(unittest.TestCase):
             seq_lens=torch.tensor([640, 203]),
             seq_lens_cpu=torch.tensor([640, 203]),
             return_logprob=False,
-            mamba_track_indices=torch.tensor([11 if lazy else 12, 6]),
-            mamba_track_buffer_indices=[1, 0],
-            mamba_track_mask=torch.tensor([True, False]),
-            mamba_track_mask_cpu=[True, False],
+            state_track_metadata=StateTrackMetadata(
+                indices=torch.tensor([11 if lazy else 12, 6]),
+                mask=torch.tensor([True, False]),
+            ),
+            decode_tracking=DecodeTracking(
+                (1, 0), DecodeBoundaries((True, False), (1, 1), lazy=lazy)
+            ),
         )
-        with patch.object(sb, "get_exec", return_value=_settings(lazy)):
-            extend.mix_with_running(running)
+        extend.mix_with_running(running)
         return extend, pool
 
     def test_mixed_batch_tracks_prefill_rows_into_the_donated_slot(self):
@@ -203,7 +206,7 @@ class TestMixWithRunningMambaTrack(unittest.TestCase):
                 )
                 self.assertEqual(batch.mamba_track_seqlens.tolist(), [428, -1, -1, -1])
                 self.assertEqual(batch.mamba_track_indices.tolist()[:2], [7, 9])
-                self.assertEqual(batch.mamba_track_indices.tolist()[2:], [-1, -1])
+                self.assertEqual(batch.mamba_track_indices.tolist()[2:], [0, 0])
 
                 # The slot checkpoint_kv_cache donates (donate_mamba_ping_pong_slot)
                 # for the tracked prefill row ...
@@ -239,68 +242,57 @@ class TestMixWithRunningMambaTrack(unittest.TestCase):
         self.assertEqual(d0.kv.mamba_ping_pong_track_buffer.tolist(), [5, -1])
         self.assertEqual(d0.kv.mamba_next_track_idx, 0)
         self.assertEqual(d0.kv.mamba_last_track_idx, 0)
-        self.assertEqual(d0.kv.mamba_untracked_decode_batch_idx, d0.decode_batch_idx)
         self.assertEqual(d1.kv.mamba_ping_pong_track_buffer.tolist(), [6, -1])
         self.assertEqual(d1.kv.mamba_next_track_idx, 0)
-        self.assertIsNone(d1.kv.mamba_untracked_decode_batch_idx)
-
-    def test_lazy_undo_keeps_the_slot_when_the_prealloc_failed(self):
-        pool = _Pool()
-        req = _Req("d0", 600, 40, [5, -1], next_idx=0, last_idx=0)
-        running = _batch([req], pool, mamba_track_mask_cpu=[True])
-        running.mamba_lazy_undo_prealloc_at_boundary()
-        self.assertEqual(pool.freed, [])
-        self.assertEqual(req.kv.mamba_ping_pong_track_buffer.tolist(), [5, -1])
-        self.assertEqual(req.kv.mamba_next_track_idx, 0)
-        self.assertEqual(req.kv.mamba_untracked_decode_batch_idx, req.decode_batch_idx)
-
-    def test_non_lazy_decode_tails_keep_their_slots(self):
-        batch, pool = self._mix(lazy=False)
-        self.assertEqual(pool.freed, [])
-        self.assertEqual(batch.reqs[2].kv.mamba_next_track_idx, 1)
 
 
-class TestLazyFinishBeforeMixedBoundary(unittest.TestCase):
-    """A request finishes at grid - 1 in step N while overlapped step N + 1, its
-    boundary step, is mixed. The keep slot is untouched, so the radix insert must
-    still happen; only an in-place boundary write may skip it."""
+class TestLazyFinishBeforeBoundary(unittest.TestCase):
+    """A request finishes at grid - 1 in step N while overlapped step N + 1 is its
+    boundary step. A boundary step never writes the keep slot (without a second
+    slot it skips the snapshot), so the radix insert must still happen."""
 
-    def _finish(self, untracked):
+    def _finish(self):
         from sglang.srt.managers.scheduler_components import (
             batch_result_processor as brp,
         )
 
+        released = []
         req = SimpleNamespace(
             rid="r",
             decode_batch_idx=5,
-            mamba_lazy_checkpoint=True,
+            skip_radix_cache_insert=False,
             multimodal_inputs=None,
             finished=lambda: True,
             time_stats=MagicMock(),
             kv=SimpleNamespace(
                 mamba_next_track_idx=0,
                 mamba_last_track_idx=0,
-                mamba_untracked_decode_batch_idx=5 if untracked else None,
             ),
         )
         batch = SimpleNamespace(
-            mamba_track_mask_cpu=[False],
-            mamba_track_mask_next_cpu=[True],
-            mamba_decode_batch_idx_cpu=[4],
+            decode_tracking=DecodeTracking(
+                (0,), DecodeBoundaries((False,), (4,), lazy=True)
+            ),
         )
         processor = SimpleNamespace(
             draft_worker=None,
             model_worker=None,
             tree_cache=object(),
-            _mamba_can_cache_finished_req=lambda req, result, i: True,
             _prepare_kv_cache_release=lambda req: None,
             _maybe_collect_routed_experts=lambda req: None,
             _maybe_collect_indexer_topk=lambda req: None,
             _maybe_collect_customized_info=lambda i, req, out, n: None,
+            request_retirer=SimpleNamespace(
+                release=lambda req, checkpoint: released.append(checkpoint)
+            ),
         )
-        released = []
+        processor._release_finished_req = partial(
+            brp.SchedulerBatchResultProcessor._release_finished_req, processor
+        )
         with (
-            patch.object(brp, "get_exec", return_value=_settings(lazy=True)),
+            patch.object(
+                decode_tracking, "get_exec", return_value=_settings(lazy=True)
+            ),
             patch.object(
                 brp,
                 "get_disagg",
@@ -308,25 +300,19 @@ class TestLazyFinishBeforeMixedBoundary(unittest.TestCase):
                     disaggregation_decode_enable_offload_kvcache=False
                 ),
             ),
-            patch.object(
-                brp, "get_memory", return_value=SimpleNamespace(enable_hisparse=False)
-            ),
-            patch.object(
-                brp,
-                "release_kv_cache",
-                lambda req, cache, checkpoint: released.append(checkpoint),
-            ),
         ):
             brp.SchedulerBatchResultProcessor._handle_finish_state_updated_req(
-                processor, req, batch, None, 0, None
+                processor,
+                req,
+                batch,
+                SimpleNamespace(num_correct_drafts_per_req_cpu=None),
+                0,
+                None,
             )
         return released
 
-    def test_mixed_boundary_step_keeps_the_radix_insert(self):
-        self.assertEqual(self._finish(untracked=True), [True])
-
-    def test_in_place_boundary_write_skips_the_radix_insert(self):
-        self.assertEqual(self._finish(untracked=False), [False])
+    def test_boundary_step_without_a_second_slot_keeps_the_radix_insert(self):
+        self.assertEqual(self._finish(), [True])
 
 
 if __name__ == "__main__":

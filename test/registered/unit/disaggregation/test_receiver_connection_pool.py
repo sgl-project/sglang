@@ -2,17 +2,16 @@
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
-import importlib.util
+import ctypes
 import struct
-import sys
 import threading
 import unittest
 from collections import defaultdict
 from itertools import product
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import msgspec
@@ -20,24 +19,23 @@ import numpy as np
 import zmq
 
 from sglang.srt.disaggregation.base.conn import KVPoll
+from sglang.srt.disaggregation.common import legacy
 from sglang.srt.disaggregation.common.conn import (
-    CommonKVBootstrapServer,
     CommonKVManager,
     CommonKVReceiver,
 )
 from sglang.srt.disaggregation.common.staging_handler import DecodeStagingHandler
-from sglang.srt.disaggregation.mooncake.conn import (
-    KVArgsRegisterInfo as MooncakeKVArgsRegisterInfo,
-)
+from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.mooncake.conn import (
     MooncakeKVManager,
 )
-from sglang.srt.disaggregation.nixl.conn import (
-    KVArgsRegisterInfo as NixlKVArgsRegisterInfo,
-)
+from sglang.srt.disaggregation.mooncake.wire import legacy as mooncake_legacy
 from sglang.srt.disaggregation.nixl.conn import (
     NixlKVManager,
 )
+from sglang.srt.disaggregation.nixl.wire import legacy as nixl_legacy
+from sglang.srt.runtime_context import get_context
+from sglang.test.mori_stub import mori_stub
 from sglang.test.test_utils import CustomTestCase
 
 
@@ -61,6 +59,8 @@ def _manager(manager_class=CommonKVManager):
     manager._deferred_ack_poisoned_rooms = set()
     manager.enable_staging = False
     manager.customized_info_enabled = False
+    manager.exchange_aux_item_lens = False
+    manager.decode_enable_radix_cache = False
     return manager
 
 
@@ -139,36 +139,52 @@ class TestReceiverConnectionPool(CustomTestCase):
         self.assertEqual(receiver._check_waiting_timeout(), KVPoll.Failed)
         self.assertEqual(receiver.kv_mgr.connection_pool, {})
 
+    def test_replacement_rank_lookup_validates_watermark_policy(self):
+        prefill_info = object()
+        prefill_info_table = {"prefill:8998": prefill_info}
+        receiver = _receiver({}, {})
+        receiver.bootstrap_addr = "prefill:8998"
+        receiver.prefill_info = prefill_info
+        receiver.kv_mgr.prefill_info_table = prefill_info_table
+        receiver.invalidate_cached_bootstrap_infos()
+        self.assertIs(prefill_info_table["prefill:8998"], prefill_info)
+
+        for local_policy, remote_policy, expected_ok in (
+            (None, None, True),
+            ("wm-a", "wm-a", True),
+            ("wm-a", "wm-b", False),
+            ("wm-a", None, False),
+            (None, "wm-a", False),
+        ):
+            receiver.kv_mgr.kv_args = SimpleNamespace(watermark_policy=local_policy)
+            payload = {"rank_ip": "10.0.0.2", "rank_port": 2002}
+            if remote_policy is not None:
+                payload["watermark_policy"] = remote_policy
+            resp = SimpleNamespace(status_code=200, json=lambda p=payload: dict(p))
+            session = SimpleNamespace(get=lambda *args, **kwargs: resp)
+            with patch(
+                "sglang.srt.disaggregation.common.conn._get_bootstrap_session",
+                return_value=session,
+            ):
+                got = receiver._get_bootstrap_info_from_server(0, 0, 0, 0)
+            if expected_ok:
+                self.assertEqual(got["rank_port"], 2002)
+            else:
+                self.assertIsNone(got)
+
 
 class TestReceiverControlMessages(CustomTestCase):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
-        if "mori" not in sys.modules and importlib.util.find_spec("mori") is None:
-            package = ModuleType("mori")
-            cpp = ModuleType("mori.cpp")
-            cpp.TransferStatus = type("TransferStatus", (), {})
-            io = ModuleType("mori.io")
-            for name in (
-                "BackendType",
-                "EngineDesc",
-                "IOEngine",
-                "IOEngineConfig",
-                "MemoryDesc",
-                "MemoryLocationType",
-                "PollCqMode",
-                "RdmaBackendConfig",
-            ):
-                setattr(io, name, type(name, (), {}))
-            io.StatusCode = SimpleNamespace(SUCCESS=0, IN_PROGRESS=1)
-            package.cpp, package.io = cpp, io
-            stub = patch.dict(
-                sys.modules, {"mori": package, "mori.cpp": cpp, "mori.io": io}
-            )
+        stub = mori_stub()
+        if stub is not None:
             stub.start()
             cls.addClassCleanup(stub.stop)
         from sglang.srt.disaggregation.mori.conn import MoriKVManager
+        from sglang.srt.disaggregation.mori.wire import legacy as mori_legacy
 
+        cls.mori_legacy = mori_legacy
         cls.backends = {
             "mooncake": MooncakeKVManager,
             "nixl": NixlKVManager,
@@ -186,6 +202,7 @@ class TestReceiverControlMessages(CustomTestCase):
             kv_data_lens=[256],
             kv_item_lens=[16],
             kv_data_mem_kinds=["VRAM"],
+            dsa_kv_format=None,
             kv_layer_ids=[7],
             aux_data_ptrs=[0x2000],
             aux_item_lens=[64],
@@ -196,17 +213,26 @@ class TestReceiverControlMessages(CustomTestCase):
             state_layer_ids=[[7]],
             engine_rank=0,
             gpu_id=0,
+            draft_rows_dcp_collapsed=True,
+            num_draft_entries=0,
         )
-        manager.agent = SimpleNamespace(
-            name="nixl-peer", get_agent_metadata=lambda: b"agent-desc"
+        # The mori package imports conn.py, so this needs the stub of setUpClass.
+        from sglang.srt.disaggregation.mori.buffers import BufferKeys, BufferKind
+
+        manager._local_keys = BufferKeys.for_buffers([0x1000], [0x2000], [[0x3000]])
+        mori_descs = {
+            BufferKind.KV: b"kv-desc",
+            BufferKind.AUX: b"aux-desc",
+            BufferKind.STATE: b"state-desc",
+        }
+        manager.transport = SimpleNamespace(
+            session_id="mooncake-peer",
+            agent_name="nixl-peer",
+            agent_metadata=b"agent-desc",
+            engine_key="mori-peer",
+            engine_desc_blob=b"engine-desc",
+            mem_desc_blobs=lambda keys: [mori_descs[key.kind] for key in keys],
         )
-        manager.engine_desc = SimpleNamespace(
-            key="mori-peer", pack=lambda: b"engine-desc"
-        )
-        manager.kv_mem_descs = [SimpleNamespace(pack=lambda: b"kv-desc")]
-        manager.aux_mem_descs = [SimpleNamespace(pack=lambda: b"aux-desc")]
-        manager.state_mem_descs = [[SimpleNamespace(pack=lambda: b"state-desc")]]
-        manager.engine = SimpleNamespace(get_session_id=lambda: "mooncake-peer")
         receiver = CommonKVReceiver(manager, "prefill:8998", 17)
         receiver.required_dst_info_num = 3
         receiver.bootstrap_infos = [
@@ -223,6 +249,128 @@ class TestReceiverControlMessages(CustomTestCase):
 
         receiver._connect_to_bootstrap_server = connect
         return receiver, sent
+
+    def _parse_mori_registration(self, frames):
+        fake_engine = SimpleNamespace(unpack=lambda b: SimpleNamespace(key=b.decode()))
+        with patch.object(self.mori_legacy, "EngineDesc", fake_engine):
+            return self.mori_legacy.parse_register(frames[1:])
+
+    def test_mori_validates_aux_layout_once_per_peer(self):
+        sender, _ = self._make_receiver("mori")
+        prefill = sender.kv_mgr
+        prefill.disaggregation_mode = DisaggregationMode.PREFILL
+        prefill.decode_kv_args_table = {}
+        prefill._peers = {}
+        prefill.transport.import_registration = Mock()
+        prefill.transfer_lock = threading.Lock()
+        prefill.request_status[17] = KVPoll.WaitingForInput
+        prefill.send_kvcache = Mock(return_value=[])
+        prefill.validate_aux_buffers = Mock(wraps=prefill.validate_aux_buffers)
+        indices = np.array([0], dtype=np.int32)
+
+        def register_peer(width):
+            receiver, _ = self._make_receiver("mori")
+            decode = receiver.kv_mgr
+            decode.transport.engine_key = f"mori-peer-{width}"
+            decode.transport.engine_desc_blob = f"mori-peer-{width}".encode("ascii")
+            decode.kv_args.aux_item_lens = [width]
+            info = self._parse_mori_registration(
+                decode.build_receiver_registration_message()
+            )
+            prefill._add_remote_peer(info)
+            return SimpleNamespace(
+                engine_key=info.engine_key, is_dummy=False, dst_kv_indices=indices
+            )
+
+        with get_context().override_server_args(
+            disaggregation_enable_kv_checksum=False
+        ):
+            good = register_peer(64)
+            bad = register_peer(32)
+            self.assertEqual(prefill.validate_aux_buffers.call_count, 2)
+            prefill.transfer_infos = {17: {good.engine_key: good}}
+            for _ in range(2):
+                prefill._submit_kv_transfer(17, indices, slice(0, 1), False)
+            self.assertEqual(prefill.send_kvcache.call_count, 2)
+
+            prefill.transfer_infos[17][bad.engine_key] = bad
+            prefill.send_kvcache.reset_mock()
+            with self.assertRaisesRegex(ValueError, "metadata buffer layout mismatch"):
+                prefill._submit_kv_transfer(17, indices, slice(0, 1), False)
+            prefill.send_kvcache.assert_not_called()
+            self.assertEqual(prefill.validate_aux_buffers.call_count, 2)
+
+    def test_mori_rdma_uses_registered_decode_stride(self):
+        receiver, _ = self._make_receiver("mori")
+        decode = receiver.kv_mgr
+        decode.kv_args.aux_item_lens = [128]
+        info = self._parse_mori_registration(
+            decode.build_receiver_registration_message()
+        )
+
+        sender, _ = self._make_receiver("mori")
+        prefill = sender.kv_mgr
+        prefill._peers = {
+            info.engine_key: SimpleNamespace(keys=decode._local_keys, remote=object())
+        }
+        prefill._submission_local = SimpleNamespace(statuses=None)
+        prefill.transport.write_all = Mock(return_value=[])
+        prefill.send_aux_rdma(info, prefill_aux_index=2, dst_aux_index=3, room=17)
+        (copy,) = prefill.transport.write_all.call_args.kwargs["copies"]
+        self.assertEqual(copy.ranges.tolist(), [[128, 384, 64]])
+
+        # Legacy decode omitting dst_aux_item_lens falls back to TCP rather than
+        # guessing prefill's stride, and sends all AUX_DATA rows (including a
+        # trailing checksum) over the same locked socket ahead of Success.
+        from sglang.srt.disaggregation.mori.buffers import BufferKeys
+
+        marker = (ctypes.c_uint64 * 1)(17)
+        checksum = (ctypes.c_uint64 * 2)(0x1234, 0x5678)
+        prefill.kv_args.aux_data_ptrs = [
+            ctypes.addressof(marker),
+            ctypes.addressof(checksum),
+        ]
+        prefill.kv_args.aux_item_lens = [8, 16]
+        prefill._local_keys = BufferKeys.for_buffers(
+            [0x1000], prefill.kv_args.aux_data_ptrs, [[0x3000]]
+        )
+        prefill.attn_tp_rank = prefill.pp_rank = prefill.attn_cp_rank = 0
+        prefill.pp_size = prefill.attn_cp_size = 1
+        legacy_info = self._parse_mori_registration(
+            decode.build_receiver_registration_message()[:-1]
+        )
+        legacy_info.dst_aux_mem_descs = [b"aux-0", b"aux-1"]
+        sent = []
+        prefill._send_multipart_locked = lambda endpoint, parts, is_ipv6=False: (
+            sent.append((endpoint, parts))
+        )
+        prefill.transport.write_all.reset_mock()
+        prefill.send_aux_rdma(
+            legacy_info, prefill_aux_index=0, dst_aux_index=3, room=17
+        )
+        prefill.send_kv_status_message(
+            targets=[(legacy_info.endpoint, legacy_info.dst_port)],
+            bootstrap_room=17,
+            status=KVPoll.Success,
+        )
+        prefill.transport.write_all.assert_not_called()
+        self.assertEqual([ep for ep, _ in sent], ["tcp://127.0.0.1:5000"] * 3)
+        self.assertEqual(
+            self.mori_legacy.parse_aux_data(sent[0][1]),
+            self.mori_legacy.AuxData(
+                room=17, buffer_index=0, aux_index=3, data=bytes(marker)
+            ),
+        )
+        self.assertEqual(
+            self.mori_legacy.parse_aux_data(sent[1][1]),
+            self.mori_legacy.AuxData(
+                room=17, buffer_index=1, aux_index=3, data=bytes(checksum)
+            ),
+        )
+        status = prefill.parse_legacy_kv_status(sent[2][1])
+        self.assertIsNotNone(status)
+        self.assertEqual(status.room, 17)
+        self.assertEqual(status.status, int(KVPoll.Success))
 
     def test_registration_wire_is_preserved_for_all_peers(self):
         """Registration refactors must preserve each backend's legacy frame layout."""
@@ -255,6 +403,9 @@ class TestReceiverControlMessages(CustomTestCase):
                 b"0",
                 b"",
                 struct.pack("Q", 16),
+                b"1",
+                b"0",
+                b"0",
             ],
             "nixl": [
                 b"NixlMsgGuard",
@@ -282,6 +433,7 @@ class TestReceiverControlMessages(CustomTestCase):
                 b"1",
                 b"0",
                 struct.pack("<IIQ", 1, 8, 512),
+                b"1",
             ],
             "mori": [
                 b"MoriMsgGuard",
@@ -304,33 +456,53 @@ class TestReceiverControlMessages(CustomTestCase):
                 layer,
             ],
         }
-        for backend, enabled in product(self.backends, (False, True)):
-            with self.subTest(backend=backend, customized_info=enabled):
+        for backend, (enabled, exchange) in product(
+            self.backends, ((False, False), (True, True), (False, True))
+        ):
+            with self.subTest(
+                backend=backend, customized_info=enabled, exchange=exchange
+            ):
                 receiver, sent = self._make_receiver(backend)
                 receiver.kv_mgr.customized_info_enabled = enabled
+                receiver.kv_mgr.exchange_aux_item_lens = exchange
                 expected_frames = list(expected[backend])
-                if backend != "mori":
-                    # aux_item_lens follows aux_ptrs; empty when disabled.
+                if backend == "mori":
+                    expected_frames.append(struct.pack("<Q", 64))
+                else:
+                    aux_item_lens = struct.pack("Q", 64) if exchange else b""
                     expected_frames.insert(
-                        expected_frames.index(aux) + 1,
-                        struct.pack("Q", 64) if enabled else b"",
+                        expected_frames.index(aux) + 1, aux_item_lens
                     )
                 self.assertTrue(receiver._register_kv_args())
                 self.assertEqual(
                     sent, [(port, expected_frames) for port in (6000, 6001, 6002)]
                 )
-                if backend == "mori":
-                    continue
                 frames = sent[0][1]
+                if backend == "mori":
+                    info = self._parse_mori_registration(frames)
+                    legacy = self._parse_mori_registration(frames[:-1])
+                    self.assertEqual(info.dst_aux_item_lens, [64])
+                    self.assertIsNone(legacy.dst_aux_item_lens)
+                    self.assertEqual(info.dst_kv_layer_ids, [7])
+                    continue
                 if backend == "nixl":
                     frames = frames[1:]
-                    registration_type = NixlKVArgsRegisterInfo
+                    parse_register = nixl_legacy.parse_register
                 else:
-                    registration_type = MooncakeKVArgsRegisterInfo
-                info = registration_type.from_zmq(frames)
-                self.assertEqual(info.dst_aux_item_lens, [64] if enabled else None)
+                    parse_register = mooncake_legacy.parse_register
+                info = parse_register(frames)
+                self.assertEqual(info.dst_aux_item_lens, [64] if exchange else None)
                 self.assertEqual(info.dst_kv_item_lens, [16])
                 self.assertEqual(info.dst_state_item_lens, [[32]])
+                self.assertTrue(info.dst_draft_rows_dcp_collapsed)
+                if backend == "mooncake":
+                    self.assertEqual(info.num_draft_entries, 0)
+                    # A peer that predates the draft-count field parses None.
+                    legacy_info = parse_register(frames[:-2])
+                    self.assertIsNone(legacy_info.num_draft_entries)
+                    self.assertEqual(legacy_info.dst_kv_item_lens, [16])
+                    with_draft = parse_register(frames[:-2] + [b"1"])
+                    self.assertEqual(with_draft.num_draft_entries, 1)
                 if backend == "nixl":
                     self.assertEqual(info.dst_state_data_lens, [[512]])
 
@@ -394,18 +566,6 @@ class TestReceiverControlMessages(CustomTestCase):
                             )
                         self.assertEqual(frames, expected)
 
-    def test_mooncake_device_indices_are_forwarded(self):
-        receiver, sent = self._make_receiver("mooncake")
-        receiver.send_metadata(
-            np.array([2, 4], dtype=np.int32),
-            aux_index=9,
-            device_kv_indices=np.array([11, 13], dtype=np.int32),
-        )
-        self.assertEqual(
-            [frames[-1] for _, frames in sent],
-            [struct.pack("<ii", 11, 13), b"", struct.pack("<ii", 11, 13)],
-        )
-
     def test_failed_metadata_send_drops_cached_bootstrap_infos(self):
         """A failed metadata send must make the next request refetch prefill
         bootstrap infos instead of reusing the stale cached ones."""
@@ -413,12 +573,16 @@ class TestReceiverControlMessages(CustomTestCase):
         receiver.kv_mgr.failure_lock = threading.Lock()
         receiver.kv_mgr.failure_records = {}
         receiver._connect_to_bootstrap_server = Mock(side_effect=zmq.ZMQError())
-        receiver.invalidate_cached_bootstrap_infos = Mock()
+        receiver.kv_mgr.connection_lock = threading.Lock()
+        receiver.kv_mgr.connection_pool = {
+            "prefill:8998_0_0_0": receiver.bootstrap_infos
+        }
+        receiver._connection_pool_entries = dict(receiver.kv_mgr.connection_pool)
 
         receiver.send_metadata(np.array([2], dtype=np.int32), aux_index=9)
 
         self.assertEqual(receiver.conclude_state, KVPoll.Failed)
-        receiver.invalidate_cached_bootstrap_infos.assert_called_once()
+        self.assertEqual(receiver.kv_mgr.connection_pool, {})
 
 
 class TestCommonReceiverLifecycle(CustomTestCase):
@@ -468,7 +632,7 @@ class TestCommonReceiverLifecycle(CustomTestCase):
                 b"3",
             ],
         )
-        self.assertTrue(manager.handle_chunk_ready(frames))
+        manager.on_chunk_ready(legacy.parse_chunk_ready(frames))
         manager._staging_handler.handle_chunk_arrived.assert_called_once_with(
             17, 2, 8, 4, "peer_name_with_underscores"
         )
@@ -513,16 +677,10 @@ class TestCommonReceiverLifecycle(CustomTestCase):
         receiver, _ = self._make_receiver()
         handler = object.__new__(DecodeStagingHandler)
         handler.staging_allocator = SimpleNamespace(_scatter_stream=None)
+        handler._defer_scatter = False
         decode_req = SimpleNamespace(_chunk_events=[])
         handler.release_room(17, decode_req, receiver)
         self.assertEqual(receiver.chunk_staging_infos, [])
-
-
-class TestBootstrapServerClose(CustomTestCase):
-    def test_close_before_server_thread_runs(self):
-        with patch.object(threading.Thread, "start"):
-            server = CommonKVBootstrapServer("127.0.0.1", 0)
-        server.close()
 
 
 if __name__ == "__main__":

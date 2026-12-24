@@ -53,7 +53,7 @@ SGLang's EP integrates diverse, highly efficient backends for different use case
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>AMD GPU deployments.</td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`flashinfer`</td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`flashinfer_nvlink_one_sided`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Flashinfer implementation of all-to-all.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Large-scale EP deployments.</td>
     </tr>
@@ -164,7 +164,7 @@ This design supports multiple backends via `--moe-a2a-backend` and `--moe-runner
 [input_hidden_states]
           |
           v
-     TopK.forward -> select_experts / triton_kernels.routing / bypass
+     TopK.forward -> select_experts / bypass
           |
           v
      [TopKOutput]
@@ -252,11 +252,13 @@ For more details, refer to the [EPLB Section in the Large-Scale EP Blog](https:/
 
 ## Ascend NPU Guidance
 ### Guidance on SGLang configuration in Ascend NPU
-- `--moe-a2a-backend` only supports `deepep` and `ascend_fuseep` backends,
+- `--moe-a2a-backend` supports `deepep`, `ascend_fuseep`, and `ascend_ops` backends.
 
     - `deepep`: The mechanism is consistent with the above description.
 
     - `ascend_fuseep`: Offer a large fused operator which integrates all operations between dispatch and combine to boost MoE computation. Only used for decode stage in PD Disaggregation Mode.
+
+    - `ascend_ops`: Use NPU-native prefill and decode paths. The optional `--moe-ascend-ops-config` selects prefill (`alltoallv` or `allgather`) and decode (`low_latency`) behavior; either phase can use MegaMoE `fused_op`. Defaults are `alltoallv` prefill plus `low_latency` decode. See [Supported Features](/docs/hardware-platforms/ascend-npus/reference/support_features#expert-parallelism) for the configuration and constraints.
 
 - `--moe-runner-backend` parameter does not need to be configured.
 
