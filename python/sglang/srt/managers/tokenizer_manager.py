@@ -32,6 +32,7 @@ import time
 import traceback
 import uuid
 from array import array
+from bisect import bisect_left
 from collections import deque
 from contextlib import nullcontext
 from datetime import datetime
@@ -1777,6 +1778,23 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 and contains_mm_input
                 and self.mm_processor.generates_input_ids_from_raw_prompt
                 and self._will_process_mm_in_tokenizer(obj)
+                # Token-space can overlap a plain generation prompt with media.
+                # Keep embedding options, dynamic batching and EPD on their
+                # original ID-producing paths.
+                and (
+                    not self.mm_processor.prefer_tokenized_input
+                    or (
+                        isinstance(obj, GenerateReqInput)
+                        and isinstance(input_text, str)
+                        and input_text
+                        # Leave the IO pool to concurrent image loads.
+                        and not (
+                            isinstance(obj.image_data, list) and len(obj.image_data) > 1
+                        )
+                        and not get_disagg().language_only
+                        and self.async_dynamic_batch_tokenizer is None
+                    )
+                )
             ):
                 input_ids = None
             # For audio-only requests (e.g., Whisper), text may be empty.
@@ -3517,7 +3535,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self, mm_inputs_list, *, keep_mm_inputs=None
     ) -> None:
         """Return published CUDA IPC feature slices for undispatched mm_inputs."""
-        pool = getattr(self.mm_processor, "cudaipc_mmfeature_pool", None)
+        pool = getattr(
+            getattr(self, "mm_processor", None), "cudaipc_mmfeature_pool", None
+        )
         if pool is None:
             return
         keep_keys = (
@@ -4140,7 +4160,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                                 )
                             rids.append(tmp_obj.rid)
                 except BaseException:
-                    self._cancel_cuda_ipc_features(deferred_tokenized_objs)
+                    if deferred_tokenized_objs:
+                        self._cancel_cuda_ipc_features(deferred_tokenized_objs)
                     raise
         else:
             # FIXME: When using batch and parallel_sample_num together, the perf is not optimal.
@@ -4693,6 +4714,16 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             customized_info = None
         pending_notify: dict[str, ReqState] = {}
         batch_notify_size = get_serving().batch_notify_size
+        can_batch_itl = (
+            self.enable_metrics
+            and not self.enable_priority_scheduling
+            and type(self.metrics_collector) is TokenizerMetricsCollector
+            and self.metrics_collector._histogram_cls is None
+        )
+        itl_hist = None
+        itl_batch_bounds = None
+        itl_batch_sum = 0.0
+        itl_batch_buckets: Optional[dict[int, int]] = None
         for i, rid in enumerate(recv_obj.rids):
             state = self.rid_to_state.get(rid, None)
             if state is None:
@@ -5013,9 +5044,49 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     await asyncio.sleep(0)
 
             if self.enable_metrics and state.obj.log_metrics:
-                self.collect_metrics(state, recv_obj, i, request_stats)
+                if (
+                    can_batch_itl
+                    and state.ttft_observed
+                    and not state.finished
+                    and not getattr(state.obj, "custom_labels", None)
+                ):
+                    completion_tokens = (
+                        recv_obj.completion_tokens[i]
+                        if getattr(recv_obj, "completion_tokens", None)
+                        else 0
+                    )
+                    num_new_tokens = completion_tokens - state.last_completion_tokens
+                    if num_new_tokens > 0:
+                        if itl_hist is None:
+                            itl_hist = self.metrics_collector.histogram_inter_token_latency.labels(
+                                **self.metrics_collector.labels
+                            )
+                            itl_batch_bounds = itl_hist._upper_bounds
+                            itl_batch_buckets = {}
+                        interval = state.time_stats.get_interval()
+                        state.time_stats.set_last_time()
+                        state.last_completion_tokens = completion_tokens
+                        itl_batch_sum += interval
+                        b_idx = bisect_left(itl_batch_bounds, interval / num_new_tokens)
+                        if b_idx < len(itl_batch_bounds):
+                            itl_batch_buckets[b_idx] = (
+                                itl_batch_buckets.get(b_idx, 0) + num_new_tokens
+                            )
+                    elif num_new_tokens < 0:
+                        state.time_stats.set_last_time()
+                        state.last_completion_tokens = completion_tokens
+                else:
+                    self.collect_metrics(state, recv_obj, i, request_stats)
             if self.crash_dump_folder and dumpable:
                 self.record_request_for_crash_dump(state, out_dict)
+
+        if itl_hist is not None:
+            self.metrics_collector.observe_inter_token_latency_batch(
+                self.metrics_collector.labels,
+                itl_batch_sum,
+                itl_batch_buckets,
+                histogram=itl_hist,
+            )
 
         # handle_loop awaits next recv immediately
         for s in pending_notify.values():

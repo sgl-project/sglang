@@ -14,7 +14,7 @@ from sglang.kernels.ops.quantization import ulysses_fp8
 from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend import (
     UlyssesQKVFormat,
 )
-from sglang.multimodal_gen.runtime.layers.usp import (
+from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
     _a2a_staging_buffer,
     _usp_all_to_all_single,
 )
