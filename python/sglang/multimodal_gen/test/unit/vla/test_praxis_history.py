@@ -10,7 +10,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.p
     PraxisState,
 )
 from sglang.multimodal_gen.runtime.realtime.session import RealtimeSessionCache
-from sglang.multimodal_gen.runtime.vla.praxis_geometry import ContiguousStreamContext
+from sglang.multimodal_gen.runtime.vla.praxis.geometry import ContiguousStreamContext
 
 
 @pytest.mark.parametrize("chunks", [1, 2, 3])
