@@ -899,27 +899,75 @@ def handle_staging_req(
     prefill_attn_tp_size: int,
     room_receivers: dict,
     room_bootstrap: dict,
+    lifecycle_lock: threading.Condition,
 ):
     """Allocate staging for a chunk on-demand and send STAGING_RSP to prefill.
 
     Deduplicates: multiple prefill TP ranks requesting the same (room, chunk_idx)
     only allocate once.  Sends ALLOC_OVERSIZED on permanent failure.
     """
+    if staging_allocator is None:
+        logger.warning(
+            "STAGING_REQ ignored: allocator is None room=%s chunk=%s",
+            req.room,
+            req.chunk_idx,
+        )
+        return
+
+    # Teardown frees the receiver's allocations under this lock; an assign that
+    # slips past it leaks an alloc_id that pins the ring watermark.
+    with lifecycle_lock:
+        reservation = _reserve_staging_chunk(
+            req=req,
+            staging_allocator=staging_allocator,
+            kv_args=kv_args,
+            attn_tp_size=attn_tp_size,
+            prefill_attn_tp_size=prefill_attn_tp_size,
+            room_receivers=room_receivers,
+            room_bootstrap=room_bootstrap,
+        )
+    if reservation is None:
+        return
+    receiver, offset, rnd, end, bootstrap_infos = reservation
+    if not bootstrap_infos:
+        return
+
+    frames = receiver.encode_to_prefill(
+        StagingRsp(
+            room=req.room,
+            chunk_idx=req.chunk_idx,
+            offset=offset,
+            round=rnd,
+            end=end,
+            session_id=req.session_id,
+        )
+    )
+    for bi in bootstrap_infos:
+        if req.pp_rank is not None and bi["pp_rank"] != req.pp_rank:
+            continue
+        try:
+            sock, lock = receiver._connect_to_bootstrap_server(bi)
+            with lock:
+                sock.send_multipart(frames)
+        except Exception:
+            pass
+
+
+def _reserve_staging_chunk(
+    req: StagingReq,
+    staging_allocator,
+    kv_args,
+    attn_tp_size: int,
+    prefill_attn_tp_size: int,
+    room_receivers: dict,
+    room_bootstrap: dict,
+):
+    """Return (receiver, offset, round, end, bootstrap_infos), or None to skip."""
     from sglang.srt.disaggregation.common.staging_buffer import StagingAllocator
 
     room = req.room
     chunk_idx = req.chunk_idx
     chunk_num_pages = req.num_pages
-    session_id = req.session_id
-    requester_pp_rank = req.pp_rank
-
-    if staging_allocator is None:
-        logger.warning(
-            "STAGING_REQ ignored: allocator is None room=%s chunk=%s",
-            room,
-            chunk_idx,
-        )
-        return
 
     receiver = room_receivers.get(room)
     if receiver is None:
@@ -927,9 +975,9 @@ def handle_staging_req(
             "STAGING_REQ dropped: no receiver for room=%s chunk=%s session=%s",
             room,
             chunk_idx,
-            session_id,
+            req.session_id,
         )
-        return
+        return None
     infos = receiver.chunk_staging_infos
 
     if chunk_idx < len(infos) and infos[chunk_idx][0] >= 0:
@@ -941,7 +989,7 @@ def handle_staging_req(
         # Another prefill writer's request (sent on a separate socket) can land
         # after this chunk already scattered; a fresh allocation would never be
         # scattered and would pin the ring until the room times out.
-        return
+        return None
     elif (
         chunk_idx < len(infos)
         and infos[chunk_idx][1] == StagingAllocator.ALLOC_OVERSIZED
@@ -999,27 +1047,7 @@ def handle_staging_req(
                 infos.append((-1, -1, 0, -1, 0))
             infos[chunk_idx] = (alloc_id, offset, rnd, end, chunk_num_pages)
 
-    bootstrap_infos = room_bootstrap.get(room)
-    if bootstrap_infos:
-        frames = receiver.encode_to_prefill(
-            StagingRsp(
-                room=room,
-                chunk_idx=chunk_idx,
-                offset=offset,
-                round=rnd,
-                end=end,
-                session_id=session_id,
-            )
-        )
-        for bi in bootstrap_infos:
-            if requester_pp_rank is not None and bi["pp_rank"] != requester_pp_rank:
-                continue
-            try:
-                sock, lock = receiver._connect_to_bootstrap_server(bi)
-                with lock:
-                    sock.send_multipart(frames)
-            except Exception:
-                pass
+    return receiver, offset, rnd, end, room_bootstrap.get(room)
 
 
 class StagingManagerMixin:
@@ -1058,22 +1086,27 @@ class StagingManagerMixin:
         assert handler is not None, (
             "STAGING_REQ received before staging handler initialized"
         )
-        decode_req = handler._room_to_decode_req.get(room)
-        if decode_req is None:
-            logger.warning(
-                "STAGING_REQ received for unregistered room=%s, skipping",
-                room,
-            )
-            return
-        prefill_tp = decode_req.kv_receiver.prefill_info.attn_tp_size
+        # Teardown nulls decode_req.kv_receiver before unregistering the room;
+        # the stashed receiver stays valid until unregister pops it.
+        with handler._staging_lifecycle:
+            receiver = handler._room_to_receiver.get(room)
+            if receiver is None:
+                logger.warning(
+                    "STAGING_REQ received for unregistered room=%s, skipping",
+                    room,
+                )
+                return
+            prefill_tp = receiver.prefill_info.attn_tp_size
+        # Revalidates the room under the lock in case teardown ran in between.
         handle_staging_req(
-            req,
-            self._staging_ctx.allocator,
-            self.kv_args,
-            self.attn_tp_size,
-            prefill_tp,
-            self._staging_ctx.room_receivers,
-            self._staging_ctx.room_bootstrap,
+            req=req,
+            staging_allocator=self._staging_ctx.allocator,
+            kv_args=self.kv_args,
+            attn_tp_size=self.attn_tp_size,
+            prefill_attn_tp_size=prefill_tp,
+            room_receivers=handler._room_to_receiver,
+            room_bootstrap=self._staging_ctx.room_bootstrap,
+            lifecycle_lock=handler._staging_lifecycle,
         )
 
         receiver = self._staging_ctx.room_receivers.get(room)
