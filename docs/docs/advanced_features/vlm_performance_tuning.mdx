@@ -147,7 +147,7 @@ For OCR, captioning, or VQA where every image is unique (0% repeat rate):
 
 ```bash
 SGLANG_VLM_CACHE_SIZE_MB=0 \
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path Qwen/Qwen3-VL-30B-A3B-Instruct \
   --tp 2 \
   --mm-enable-dp-encoder \
@@ -164,7 +164,7 @@ For multi-turn visual assistants and coding/research agents that append images w
 - For **hybrid linear-attention VLMs** (such as Qwen3.5 / Qwen3.6 with Gated DeltaNet), size the recurrent state pool (`--max-mamba-cache-size` or `--mamba-full-memory-ratio`) so both active requests and idle-session checkpoints fit without capping `max_running_requests`, and keep `--hybrid-cache-checkpoints-level 2` (default). See [Hybrid Model Memory Pools](/docs/advanced_features/hybrid_model_memory) and [Hybrid Model Prefix-Cache Checkpoints](/docs/advanced_features/hybrid_cache_checkpoints).
 
 ```bash
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path Qwen/Qwen3.6-35B-A3B \
   --quantization fp8 \
   --kv-cache-dtype fp8_e4m3 \
@@ -188,7 +188,7 @@ CUA loops attach a new screenshot on every GUI step and resend either the full h
 ```bash
 SGLANG_VLM_CACHE_SIZE_MB=1000 \
 SGLANG_TIMEOUT_KEEP_ALIVE=900 \
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path deepseek-ai/DeepSeek-V4.1-Flash \
   --tp 4 --ep-size 4 \
   --max-running-requests 256 \
@@ -214,7 +214,7 @@ Long video clips and high-concurrency multi-image bursts stress three pools simu
 - **Size `/dev/shm` and GPU 0 headroom:** Launch containers with adequate `--shm-size` (e.g., `32g`–`64g` for high-concurrency multi-image servers). SGLang automatically reduces `--mem-fraction-static` for VLM vision towers when unset (including an `8 GiB` fixed reserve for flattened towers like DeepSeek-V4.1), but when using `cuda_ipc` or tight-memory GPUs, set `--mem-fraction-static` explicitly (e.g., `0.85`–`0.88`) or offload shared HF preprocessing with `--mm-preprocessing-device cpu`.
 
 ```bash
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path Qwen/Qwen3-VL-30B-A3B-Instruct \
   --tp 2 \
   --mm-preprocessing-device cpu \
