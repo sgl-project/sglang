@@ -31,7 +31,10 @@ from sglang.kernels.ops.attention.flash_attn.cute.cute_dsl_utils import (
 )
 from sglang.kernels.ops.attention.flash_attn.cute.mask import AttentionMask
 from sglang.kernels.ops.attention.flash_attn.cute.named_barrier import NamedBarrierFwd
-from sglang.kernels.ops.attention.flash_attn.cute.pack_gqa import PackGQA
+from sglang.kernels.ops.attention.flash_attn.cute.pack_gqa import (
+    PackGQA,
+    pack_gqa_layout,
+)
 from sglang.kernels.ops.attention.flash_attn.cute.seqlen_info import SeqlenInfoQK
 from sglang.kernels.ops.attention.flash_attn.cute.softmax import (
     Softmax,
@@ -907,6 +910,15 @@ class FlashAttentionForwardSm80(FlashAttentionForwardBase):
             mLSE = cute.make_tensor(
                 mLSE.iterator, cute.select(mLSE.layout, mode=LSE_layout_transpose)
             )
+        # Fold query groups into the row mode before scheduling and addressing Q/O.
+        if const_expr(self.pack_gqa):
+            nheads_kv = mK.shape[2]
+            mQ = pack_gqa_layout(mQ, self.qhead_per_kvhead, nheads_kv, head_idx=2)
+            mO = pack_gqa_layout(mO, self.qhead_per_kvhead, nheads_kv, head_idx=2)
+            if const_expr(mLSE is not None):
+                mLSE = pack_gqa_layout(
+                    mLSE, self.qhead_per_kvhead, nheads_kv, head_idx=1
+                )
         # TileScheduler for varlen, simple grid for non-varlen
         if const_expr(mCuSeqlensQ is not None or mSeqUsedQ is not None):
             TileScheduler = SingleTileVarlenScheduler
@@ -918,7 +930,7 @@ class FlashAttentionForwardSm80(FlashAttentionForwardBase):
             else mQ.shape[3]
         )
         tile_sched_args = TileSchedulerArguments(
-            num_block=cute.ceil_div(mQ.shape[0], self.tile_m),
+            num_block=cute.ceil_div(cute.size(mQ.shape[0]), self.tile_m),
             num_head=cute.size(mQ.shape[2]),
             num_batch=num_batch,
             num_splits=1,
@@ -1037,7 +1049,9 @@ class FlashAttentionForwardSm80(FlashAttentionForwardBase):
         )
         seqlen = SeqlenInfoQK.create(
             batch_idx=batch_size,
-            seqlen_q_static=mQ.shape[0],
+            seqlen_q_static=(
+                mQ.shape[0] if const_expr(not self.pack_gqa) else mQ.shape[0][1]
+            ),
             seqlen_k_static=mK.shape[0],
             mCuSeqlensQ=mCuSeqlensQ,
             mCuSeqlensK=mCuSeqlensK,
@@ -1057,11 +1071,10 @@ class FlashAttentionForwardSm80(FlashAttentionForwardBase):
         blkQ_shape = (self.tile_m, self.tile_hdim)
         blkK_shape = (self.tile_n, self.tile_hdim)
         blkV_shape = (self.tile_n, self.tile_hdimv)
-        num_head_kv = num_head // self.qhead_per_kvhead
-        if const_expr(not seqlen.has_cu_seqlens_q):
-            mQ_cur = mQ[None, None, num_head, batch_size]
-        else:
-            mQ_cur = cute.domain_offset((seqlen.offset_q, 0), mQ[None, None, num_head])
+        num_head_kv = (
+            num_head if const_expr(self.pack_gqa) else num_head // self.qhead_per_kvhead
+        )
+        mQ_cur = seqlen.offset_batch_Q(mQ, batch_size, dim=3)[None, None, num_head]
         if const_expr(not seqlen.has_cu_seqlens_k):
             mK_cur = mK[None, None, num_head_kv, batch_size]
             mV_cur = mV[None, None, num_head_kv, batch_size]
@@ -1072,7 +1085,6 @@ class FlashAttentionForwardSm80(FlashAttentionForwardBase):
             mV_cur = cute.domain_offset(
                 (seqlen.offset_k, 0), mV[None, None, num_head_kv]
             )
-        gQ = cute.local_tile(mQ_cur, blkQ_shape, (m_block, 0))
         gK = cute.local_tile(mK_cur, blkK_shape, (None, 0))
         gV = cute.local_tile(mV_cur, blkV_shape, (None, 0))
 
@@ -1225,15 +1237,23 @@ class FlashAttentionForwardSm80(FlashAttentionForwardBase):
         # Prologue
         # ///////////////////////////////////////////////////////////////////////////////
         # Start async loads of the last mn-tile, where we take care of the mn residue
-        gmem_thr_copy_Q = gmem_tiled_copy_Q.get_slice(tidx)
-        self.load_Q(
-            gmem_thr_copy_Q,
-            gQ,
-            sQ,
-            m_block,
-            seqlen=seqlen.seqlen_q,
-            headdim=mQ.shape[1],
-        )
+        if const_expr(self.pack_gqa):
+            pack_gqa = PackGQA(
+                self.tile_m, self.tile_hdim, self.check_hdim_oob, self.qhead_per_kvhead
+            )
+            pack_gqa.load_Q(
+                mQ_cur, sQ, gmem_tiled_copy_Q, tidx, m_block, seqlen.seqlen_q
+            )
+        else:
+            gQ = cute.local_tile(mQ_cur, blkQ_shape, (m_block, 0))
+            self.load_Q(
+                gmem_tiled_copy_Q.get_slice(tidx),
+                gQ,
+                sQ,
+                m_block,
+                seqlen=seqlen.seqlen_q,
+                headdim=mQ.shape[1],
+            )
         cute.arch.cp_async_commit_group()
 
         def preprocess_Q():
