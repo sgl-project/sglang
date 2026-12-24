@@ -72,6 +72,12 @@ def _make_v41_single(layout, **overrides):
     return DSV41NPUSingleKVPool(**kwargs, layout=layout, kernel_page_size=128)
 
 
+# Another suite may have imported the real CANN-dependent quant path before
+# maybe_stub_modules ran. Keep the same 608-byte fixture in either test order.
+@patch(
+    "sgl_kernel_npu.operators.mem_cache.get_npu_kv_quant_path",
+    new=_MEM_CACHE.get_npu_kv_quant_path,
+)
 class TestNPUSingleKVPool(CustomTestCase):
     def test_bf16_buffer_is_pa_nd(self):
         pool = _make_single(NPUDSV4KVLayout.V4_BF16)
@@ -226,6 +232,38 @@ class TestNPUIndexerPool(CustomTestCase):
         self.assertEqual(pool.index_k_buffer[0].shape[-1], 64)
         self.assertEqual(pool.index_scale_buffer[0].shape[-1], 4)
         self.assertEqual(pool.index_k_buffer[0].dtype, torch.uint8)
+
+    def test_v41_packed_writes_across_a_page_boundary(self):
+        pool = self._make(DSV41NPUIndexerPool, size=512, use_fp4_indexer=True)
+        loc = torch.tensor([-1, 255, 256])
+        keys = torch.arange(3 * 64, dtype=torch.uint8).reshape(3, 64)
+        scales = torch.arange(3 * 4, dtype=torch.uint8).reshape(3, 4)
+        pool.set_index_k_scale(0, loc, keys, scales)
+        pages = pool.get_index_k_with_scale_buffer(0)
+        self.assertFalse(pages[0].any())
+        for row, (page, offset) in enumerate(((1, 127), (2, 0)), 1):
+            key = pages[page, : 128 * 64].view(128, 64)[offset]
+            scale = pages[page, 128 * 64 :].view(128, 4)[offset]
+            torch.testing.assert_close(key, keys[row])
+            torch.testing.assert_close(scale, scales[row])
+
+    def test_v41_packed_pages_alias_prefill_and_transfer_views(self):
+        pool = self._make(DSV41NPUIndexerPool, size=512, use_fp4_indexer=True)
+        packed = pool.get_index_k_with_scale_buffer(0)
+        k, scale = pool.get_index_k(0), pool.get_index_scale(0)
+        self.assertEqual(packed.size(1), 128 * 68)
+        self.assertEqual(k.stride(0), 128 * 68)
+        self.assertEqual(scale.stride(0), 128 * 68)
+        k[1].fill_(12)
+        scale[1].fill_(34)
+        self.assertTrue((packed[1, : 128 * 64] == 12).all())
+        self.assertTrue((packed[1, 128 * 64 :] == 34).all())
+        self.assertTrue((packed[0] == 0).all())
+        self.assertIs(pool.contiguous_page_row_buffers()[0], packed)
+        info = pool.indexer_buffer_info()
+        self.assertIs(info.key.buffers[0], packed)
+        self.assertEqual(info.key.page_bytes, 128 * 68)
+        self.assertIsNone(info.scale)
 
     def test_v41_rejects_zero_head_dim(self):
         with self.assertRaises(AssertionError):
@@ -622,16 +660,16 @@ class TestBufferInfos(CustomTestCase):
             1: SimpleNamespace(kv_buffer=[torch.zeros(2, 4, 1, 8)]),
             2: SimpleNamespace(kv_buffer=[torch.zeros(2, 4, 1, 8)]),
         }
-        # Ratio r indexes one page per page_size // r slots.
-        indexers = {1: self._indexer(128), 2: self._indexer(64)}
+        # One full page covers two native C1 pages or one C2 page.
+        indexers = {r: self._indexer(64) for r in (1, 2)}
+        for index in indexers.values():
+            index.contiguous_page_row_buffers = MagicMock(
+                return_value=[torch.zeros(4, 64 * 68, dtype=torch.uint8)]
+            )
         self.pool._indexer_pool = MagicMock(side_effect=lambda ratio: indexers[ratio])
         ptrs, lens, items = self.pool.get_contiguous_buf_infos()
-        # Each ratio contributes KV + index K + index scale.
-        self.assertEqual(len(ptrs), 6)
-        # Ratio 1: one full page tiles exactly one index page.
-        self.assertEqual(items[1], indexers[1].index_k_buffer[0][0].nbytes)
-        # Ratio 2: a 64-slot full page holds one 64-slot index page.
-        self.assertEqual(items[4], indexers[2].index_k_buffer[0][0].nbytes)
+        self.assertEqual(len(ptrs), 4)
+        self.assertEqual(items[1::2], [128 * 68, 64 * 68])
 
     def test_contiguous_infos_rejects_untiled_index_pages(self):
         self.pool.c4_kv_pool = None
@@ -868,17 +906,6 @@ class TestDSV4PoolHelpers(CustomTestCase):
         self.assertEqual(rows[0].dtype, torch.uint8)
         self.assertEqual(tuple(rows[0].shape), (4, 32))
         self.assertEqual(rows[0].data_ptr(), buf.data_ptr())
-
-        sentinel = [torch.empty((4, 16), dtype=torch.uint8)]
-        pool.use_fp4_indexer = True
-        with patch.object(
-            NPUDeepSeekV4IndexerPool,
-            "contiguous_page_row_buffers",
-            return_value=sentinel,
-        ) as super_fn:
-            arch35_rows = pool.contiguous_page_row_buffers()
-        self.assertIs(arch35_rows, sentinel)
-        super_fn.assert_called_once()
 
     def test_dsv4_kv_pool_get_kv_layer_ids(self):
         pool = object.__new__(DSV4NPUTokenToKVPool)
