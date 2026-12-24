@@ -257,6 +257,7 @@ from sglang.srt.model_executor.runner import (
     PrefillCudaGraphRunner,
     get_batch_sizes_to_capture,
 )
+from sglang.srt.model_executor.runner_utils.pp_proxy import unpack_mm_input_embeds
 from sglang.srt.model_executor.weight_checker import WeightChecker
 from sglang.srt.models.unlimited_ocr_v2_support.greedy_graph import UocrGreedyGraph
 from sglang.srt.observability.profile_utils import build_step_span_name
@@ -2467,6 +2468,13 @@ class ModelRunner:
             and len(forward_batch.mamba_cow_src_indices) > 0
         ):
             state = self.token_to_kv_pool_allocator.state
+            if forward_batch.mamba_cow_rows:
+                state.reset_request_rows(
+                    forward_batch.mamba_cow_rows,
+                    device=forward_batch.mamba_cow_src_indices.device,
+                    request_ids=self.runner_ids.request_ids(),
+                )
+                forward_batch.mamba_cow_rows = ()
             if state.ckpt_pool is not None:
                 # int8 checkpoints: dequantize src int8 ckpt slot into the active bf16 dst.
                 state.ckpt_pool.load_to_active(
@@ -2505,6 +2513,9 @@ class ModelRunner:
         err = getattr(getattr(self, "model", None), "_weights_invalid_error", None)
         if isinstance(err, str):
             raise RuntimeError(err)
+        if (unpacked := unpack_mm_input_embeds(pp_proxy_tensors)) is not None:
+            pp_proxy_tensors, forward_batch.mm_input_embeds = unpacked
+
         # The model's hooks must see this model's values.
         prepare = getattr(self.model, "prepare_for_forward", None)
         if prepare is not None:
