@@ -410,6 +410,7 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
             "images_spatial_crop": Modality.IMAGE,
             "images_crop": Modality.IMAGE,
             "has_local_crops": Modality.IMAGE,
+            "spatial_crop_shapes": Modality.IMAGE,
             "has_images": Modality.IMAGE,
             "tgt_size": Modality.IMAGE,
             "image_grid_hws": Modality.IMAGE,

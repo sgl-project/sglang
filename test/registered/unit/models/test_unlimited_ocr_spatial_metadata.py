@@ -169,5 +169,152 @@ class TestUnlimitedOCRCropTransfer(CustomTestCase):
         self.assertEqual(transfer.reserved_items, 1)
 
 
+class TestUnlimitedOCRV1CropMetadataAndAssembly(CustomTestCase):
+    def _make_v1_model(self, device="cpu", dtype=torch.float32):
+        from sglang.srt.models.unlimited_ocr import UnlimitedOCRForCausalLM
+
+        class _TestUnlimitedOCRV1(UnlimitedOCRForCausalLM):
+            def __init__(self):
+                torch.nn.Module.__init__(self)
+                self.image_newline = torch.nn.Parameter(
+                    torch.full((4,), -1.0, device=device, dtype=dtype),
+                    requires_grad=False,
+                )
+                self.view_seperator = torch.nn.Parameter(
+                    torch.full((4,), -2.0, device=device, dtype=dtype),
+                    requires_grad=False,
+                )
+
+        return _TestUnlimitedOCRV1()
+
+    def test_five_page_layouts_exact_order_and_separators(self):
+        """All 5 gundam layouts match reference feature order and separator positions."""
+        model = self._make_v1_model()
+        h = w = 2  # 4 global tokens
+        h2 = w2 = 2  # 4 tokens per local tile
+        n_dim = 4
+        layouts = [
+            ("no_crop", 1, 1, False),
+            ("single_row", 3, 1, True),
+            ("portrait", 1, 3, True),
+            ("landscape", 3, 2, True),
+            ("multi_row", 2, 3, True),
+        ]
+        for name, cols, rows, use_local in layouts:
+            with self.subTest(layout=name):
+                gf = torch.arange(1, 1 + h * w * n_dim, dtype=torch.float32).view(
+                    1, h * w, n_dim
+                )
+                lf = (
+                    torch.arange(
+                        100, 100 + rows * cols * h2 * w2 * n_dim, dtype=torch.float32
+                    ).view(rows * cols, h2 * w2, n_dim)
+                    if use_local
+                    else None
+                )
+                ref_g = model._format_ocr1_global_features(gf)
+                if use_local:
+                    ref_l = model._format_ocr1_local_features(lf, (cols, rows))
+                    ref = torch.cat(
+                        [ref_l, ref_g, model.view_seperator[None, :]], dim=0
+                    )
+                else:
+                    ref = torch.cat([ref_g, model.view_seperator[None, :]], dim=0)
+
+                # Test host tuple metadata path
+                actual_host = model._assemble_ocr1_page_features(
+                    gf,
+                    local_features=lf,
+                    crop_shape=(cols, rows) if use_local else None,
+                )
+                self.assertTrue(torch.equal(actual_host, ref))
+
+                # Test legacy tensor crop_shape fallback path
+                if use_local:
+                    actual_legacy = model._assemble_ocr1_page_features(
+                        gf,
+                        local_features=lf,
+                        crop_shape=torch.tensor([cols, rows], dtype=torch.long),
+                    )
+                    self.assertTrue(torch.equal(actual_legacy, ref))
+
+                # Check separator positions explicitly
+                local_tokens = (rows * h2) * (cols * w2 + 1) if use_local else 0
+                global_tokens = h * (w + 1)
+                self.assertEqual(
+                    actual_host.shape, (local_tokens + global_tokens + 1, n_dim)
+                )
+                self.assertTrue(torch.equal(actual_host[-1], model.view_seperator))
+                if use_local:
+                    for r in range(rows * h2):
+                        nl_pos = r * (cols * w2 + 1) + cols * w2
+                        self.assertTrue(
+                            torch.equal(actual_host[nl_pos], model.image_newline)
+                        )
+                for r in range(h):
+                    nl_pos = local_tokens + r * (w + 1) + w
+                    self.assertTrue(
+                        torch.equal(actual_host[nl_pos], model.image_newline)
+                    )
+
+    def test_host_metadata_avoids_gpu_scalar_sync_and_preserves_legacy_fallback(self):
+        """Host spatial_crop_shapes path keeps shapes on host and avoids GPU->CPU sync."""
+        from sglang.srt.managers.req_types import MultimodalDataItem
+        from sglang.srt.multimodal.modality import Modality
+
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        model = self._make_v1_model(device=device, dtype=torch.bfloat16)
+        model.vision_model = Mock()
+        model.vision_model.dtype = torch.bfloat16
+
+        def fake_encode(images):
+            b = images.shape[0]
+            return torch.ones((b, 4, 4), device=images.device, dtype=torch.bfloat16)
+
+        item_host = MultimodalDataItem(
+            modality=Modality.IMAGE,
+            feature=torch.ones((1, 3, 4, 4), device=device, dtype=torch.bfloat16),
+        )
+        item_host.set("images_crop", torch.ones((1, 6, 3, 4, 4), dtype=torch.bfloat16))
+        item_host.set("images_spatial_crop", torch.tensor([[[3, 2]]], dtype=torch.long))
+        item_host.set("has_local_crops", [True])
+        item_host.set("spatial_crop_shapes", [(3, 2)])
+
+        item_legacy = MultimodalDataItem(
+            modality=Modality.IMAGE,
+            feature=torch.ones((1, 3, 4, 4), device=device, dtype=torch.bfloat16),
+        )
+        item_legacy.set(
+            "images_crop", torch.ones((1, 6, 3, 4, 4), dtype=torch.bfloat16)
+        )
+        item_legacy.set(
+            "images_spatial_crop", torch.tensor([[[3, 2]]], dtype=torch.long)
+        )
+
+        with patch.object(model, "_encode_ocr1_features", side_effect=fake_encode):
+            out_host = model._process_image_input([item_host])
+            out_legacy = model._process_image_input([item_legacy])
+            self.assertTrue(torch.equal(out_host, out_legacy))
+
+            if device.type == "cuda":
+                # Verify _pixel_values_to_embedding with host shapes triggers ZERO CUDA syncs
+                pv = item_host.feature.unsqueeze(0)
+                crops = item_host.images_crop.unsqueeze(0).to(device=device)
+                sc_gpu = item_host.images_spatial_crop.to(device=device)
+                torch.cuda.synchronize()
+                torch.cuda.set_sync_debug_mode("error")
+                try:
+                    res = model._pixel_values_to_embedding(
+                        pv,
+                        crops,
+                        sc_gpu,
+                        has_local_crops=[True],
+                        spatial_crop_shapes=[(3, 2)],
+                    )
+                finally:
+                    torch.cuda.set_sync_debug_mode("default")
+                self.assertTrue(torch.equal(res[0], out_host))
+
+
 if __name__ == "__main__":
     unittest.main()

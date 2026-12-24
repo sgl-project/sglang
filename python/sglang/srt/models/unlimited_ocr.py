@@ -40,6 +40,38 @@ NestedTensors: TypeAlias = Union[
 logger = logging.getLogger(__name__)
 
 
+def _parse_spatial_crop_shape(
+    crop_shape: Union[torch.Tensor, Tuple[int, int], List[int]],
+) -> Tuple[int, int]:
+    """Extract host (width_tiles, height_tiles) from host metadata or fallback tensor."""
+    if isinstance(crop_shape, (tuple, list)):
+        return int(crop_shape[0]), int(crop_shape[1])
+    return int(crop_shape[0]), int(crop_shape[1])
+
+
+def _collect_spatial_crop_shapes(
+    items: List[MultimodalDataItem],
+) -> Optional[List[Tuple[int, int]]]:
+    """Collect host (width_tiles, height_tiles) metadata across multimodal items."""
+    shapes: List[Tuple[int, int]] = []
+    for item in items:
+        value = getattr(item, "spatial_crop_shapes", None)
+        if value is None:
+            return None
+        if (
+            isinstance(value, (list, tuple))
+            and len(value) == 2
+            and not isinstance(value[0], (list, tuple))
+        ):
+            shapes.append((int(value[0]), int(value[1])))
+        elif isinstance(value, (list, tuple)):
+            for entry in value:
+                shapes.append((int(entry[0]), int(entry[1])))
+        else:
+            return None
+    return shapes
+
+
 class UnlimitedOCRForCausalLM(nn.Module):
     """Standalone UNLIMITED-OCR model (SAM + CLIP ViT) with prefill-aware SWA."""
 
@@ -126,12 +158,14 @@ class UnlimitedOCRForCausalLM(nn.Module):
         return features.view(-1, n_dim)
 
     def _format_ocr1_local_features(
-        self, features: torch.Tensor, crop_shape: torch.Tensor
+        self,
+        features: torch.Tensor,
+        crop_shape: Union[torch.Tensor, Tuple[int, int]],
     ) -> torch.Tensor:
         """Reshape local crop features into a flat sequence with newline tokens."""
         _, hw2, n_dim2 = features.shape
         h2 = w2 = int(hw2**0.5)
-        width_crop_num, height_crop_num = int(crop_shape[0]), int(crop_shape[1])
+        width_crop_num, height_crop_num = _parse_spatial_crop_shape(crop_shape)
         features = (
             features.view(height_crop_num, width_crop_num, h2, w2, n_dim2)
             .permute(0, 2, 1, 3, 4)
@@ -164,12 +198,67 @@ class UnlimitedOCRForCausalLM(nn.Module):
                 values.append(bool(value))
         return values
 
+    def _assemble_ocr1_page_features(
+        self,
+        global_features: torch.Tensor,
+        local_features: Optional[torch.Tensor] = None,
+        crop_shape: Optional[Union[torch.Tensor, Tuple[int, int]]] = None,
+    ) -> torch.Tensor:
+        """Write reordered local tiles, row separators, global view, and view separator directly into one output buffer."""
+        _, hw, n_dim = global_features.shape
+        h = w = int(hw**0.5)
+        global_tokens = h * (w + 1)
+
+        local_tokens = 0
+        if local_features is not None:
+            assert crop_shape is not None
+            _, hw2, n_dim2 = local_features.shape
+            h2 = w2 = int(hw2**0.5)
+            width_crop_num, height_crop_num = _parse_spatial_crop_shape(crop_shape)
+            local_rows = height_crop_num * h2
+            local_cols = width_crop_num * w2
+            local_tokens = local_rows * (local_cols + 1)
+
+        out_dtype = global_features.dtype
+        if self.image_newline.dtype != out_dtype:
+            out_dtype = torch.result_type(global_features, self.image_newline)
+        if self.view_seperator.dtype != out_dtype:
+            out_dtype = torch.result_type(
+                torch.empty((), dtype=out_dtype), self.view_seperator
+            )
+
+        out = torch.empty(
+            (local_tokens + global_tokens + 1, n_dim),
+            dtype=out_dtype,
+            device=global_features.device,
+        )
+
+        if local_features is not None:
+            local_view = out[:local_tokens].view(local_rows, local_cols + 1, n_dim)
+            local_view[:, :local_cols].view(
+                height_crop_num, h2, width_crop_num, w2, n_dim2
+            ).copy_(
+                local_features.view(
+                    height_crop_num, width_crop_num, h2, w2, n_dim2
+                ).permute(0, 2, 1, 3, 4)
+            )
+            local_view[:, local_cols].copy_(self.image_newline)
+
+        global_view = out[local_tokens : local_tokens + global_tokens].view(
+            h, w + 1, n_dim
+        )
+        global_view[:, :w].copy_(global_features.view(h, w, n_dim))
+        global_view[:, w].copy_(self.image_newline)
+        out[-1].copy_(self.view_seperator)
+        return out
+
     def _pixel_values_to_embedding(
         self,
         pixel_values: torch.Tensor,
         images_crop: torch.Tensor,
         images_spatial_crop: torch.Tensor,
         has_local_crops: Optional[List[bool]] = None,
+        spatial_crop_shapes: Optional[List[Tuple[int, int]]] = None,
     ) -> NestedTensors:
         """Encode pixel values into per-image embedding sequences."""
         images_in_this_batch = []
@@ -178,7 +267,11 @@ class UnlimitedOCRForCausalLM(nn.Module):
             for jdx in range(images_spatial_crop.size(0)):
                 patches = images_crop[jdx][0].to(torch.bfloat16)
                 image_ori = pixel_values[jdx]
-                crop_shape = images_spatial_crop[jdx][0]
+                crop_shape = (
+                    spatial_crop_shapes[jdx]
+                    if spatial_crop_shapes is not None
+                    else images_spatial_crop[jdx][0]
+                )
                 use_local_crops = (
                     has_local_crops[jdx]
                     if has_local_crops is not None
@@ -186,25 +279,14 @@ class UnlimitedOCRForCausalLM(nn.Module):
                 )
 
                 global_features = self._encode_ocr1_features(image_ori)
-                global_features = self._format_ocr1_global_features(global_features)
-
-                if use_local_crops:
-                    local_features = self._encode_ocr1_features(patches)
-                    local_features = self._format_ocr1_local_features(
-                        local_features, crop_shape
-                    )
-                    global_local_features = torch.cat(
-                        [
-                            local_features,
-                            global_features,
-                            self.view_seperator[None, :],
-                        ],
-                        dim=0,
-                    )
-                else:
-                    global_local_features = torch.cat(
-                        [global_features, self.view_seperator[None, :]], dim=0
-                    )
+                local_features = (
+                    self._encode_ocr1_features(patches) if use_local_crops else None
+                )
+                global_local_features = self._assemble_ocr1_page_features(
+                    global_features,
+                    local_features=local_features,
+                    crop_shape=crop_shape if use_local_crops else None,
+                )
 
                 images_in_this_batch.append(global_local_features)
 
@@ -218,17 +300,19 @@ class UnlimitedOCRForCausalLM(nn.Module):
         target_dtype: torch.dtype,
         device: torch.device,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Stack the items' local crops and their crop shapes, both on ``device``."""
-        images_crop = (
-            torch.stack([item.images_crop for item in mm_items], dim=0)
-            .type(target_dtype)
-            .to(device=device)
-        )
-        images_spatial_crop = (
-            torch.cat([item.images_spatial_crop for item in mm_items], dim=0)
-            .type(torch.long)
-            .to(device=device)
-        )
+        """Stack local crops on ``device`` and keep crop-shape metadata on host."""
+        if has_local_crops is not None and not any(has_local_crops):
+            shape = (len(mm_items),) + tuple(mm_items[0].images_crop.shape)
+            images_crop = torch.zeros(shape, dtype=target_dtype, device=device)
+        else:
+            images_crop = (
+                torch.stack([item.images_crop for item in mm_items], dim=0)
+                .type(target_dtype)
+                .to(device=device)
+            )
+        images_spatial_crop = torch.cat(
+            [item.images_spatial_crop for item in mm_items], dim=0
+        ).type(torch.long)
         return images_crop, images_spatial_crop
 
     def _process_image_input(self, mm_items: List[MultimodalDataItem]) -> torch.Tensor:
@@ -242,6 +326,7 @@ class UnlimitedOCRForCausalLM(nn.Module):
             )
         target_dtype = self.vision_model.dtype
         has_local_crops = self._collect_mm_flag(mm_items, "has_local_crops")
+        spatial_crop_shapes = _collect_spatial_crop_shapes(mm_items)
         pixel_values = torch.stack([item.feature for item in mm_items], dim=0).type(
             target_dtype
         )
@@ -267,12 +352,21 @@ class UnlimitedOCRForCausalLM(nn.Module):
         assert images_crop.dim() == 6
         assert images_spatial_crop.dim() == 3
 
+        embed_kwargs = {}
+        if spatial_crop_shapes is not None:
+            embed_kwargs["spatial_crop_shapes"] = spatial_crop_shapes
         vision_feature_lists = self._pixel_values_to_embedding(
             pixel_values=pixel_values,
             images_crop=images_crop,
             images_spatial_crop=images_spatial_crop,
             has_local_crops=has_local_crops,
+            **embed_kwargs,
         )
+        if len(vision_feature_lists) == 1:
+            vision_features = vision_feature_lists[0]
+            if vision_features.dtype != target_dtype:
+                vision_features = vision_features.type(target_dtype)
+            return vision_features
         vision_features = torch.cat(vision_feature_lists, dim=0).type(target_dtype)
         return vision_features
 
