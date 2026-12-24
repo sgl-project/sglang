@@ -44,6 +44,7 @@ from sglang.kernels.ops.kvcache.cache_move import (
     copy_all_layer_kv_cache_func,
     set_kv_buffer_prefix_valid_tiled,
     set_kv_buffer_prefix_valid_tiled_fp8,
+    store_cache_fp8,
 )
 from sglang.kernels.ops.kvcache.cache_ops import launch_reshape_and_cache_flash
 from sglang.kernels.ops.kvcache.kvcache import can_use_store_cache, store_cache
@@ -141,8 +142,8 @@ _is_cpu = is_cpu()
 _is_xpu = is_xpu()
 
 
-# The fused FP8 prefix-valid commit kernel (set_kv_buffer_prefix_valid_tiled_fp8)
-# compiles fp8e4nv in Triton, which only lowers on SM89+ (Ada/Hopper). sm_86
+# The fused FP8 stores (set_kv_buffer_prefix_valid_tiled_fp8, store_cache_fp8)
+# compile fp8e4nv in Triton, which only lowers on SM89+ (Ada/Hopper). sm_86
 # (Ampere, e.g. RTX 3090) cannot build it and must fall back to the eager
 # quantization path below instead of crashing. ROCm's fp8 types are unaffected,
 # so gate by HIP first and apply the SM89+ threshold only on CUDA. Evaluated
@@ -503,6 +504,19 @@ def _resolve_fused_scale(
         return float(layer_scale_float)
 
     return None
+
+
+def _split_store_scale(scale) -> Optional[Tuple[Optional[torch.Tensor], float]]:
+    """``scale`` as store_cache_fp8's (tensor, host) pair, or None when only the
+    eager division matches (e.g. a 1-D tensor, which promotes it to fp32)."""
+    if scale is None:
+        return None, 1.0
+    if isinstance(scale, torch.Tensor) and scale.is_cuda:
+        if scale.ndim == 0 and scale.is_floating_point():
+            return scale, 1.0
+        return None
+    host = _resolve_fused_scale(scale, None, None)
+    return None if host is None else (None, host)
 
 
 class ReqToTokenPool:
@@ -3505,6 +3519,25 @@ class MHATokenToKVPool(KVCache, MHAKVView):
             return
 
         if cache_k.dtype != self.dtype:
+            if self._can_cast_store(cache_k, cache_v, dcp_kv_mask):
+                k_store_scale = _split_store_scale(k_scale)
+                v_store_scale = _split_store_scale(v_scale)
+                if k_store_scale is not None and v_store_scale is not None:
+                    # one kernel: divide by the scale, cast to fp8, scatter the rows
+                    k_cache, v_cache = self._layer_rows(layer_id - self.start_layer)
+                    store_cache_fp8(
+                        cache_k,
+                        cache_v,
+                        k_cache,
+                        v_cache,
+                        loc,
+                        k_store_scale[0],
+                        v_store_scale[0],
+                        k_scale_host=k_store_scale[1],
+                        v_scale_host=v_store_scale[1],
+                        size_limit=self.size + self.page_size,
+                    )
+                    return
             if k_scale is not None:
                 cache_k.div_(k_scale)
             if v_scale is not None:
@@ -3565,6 +3598,41 @@ class MHATokenToKVPool(KVCache, MHAKVView):
 
         self._store_kv_layer(layer_id - self.start_layer, loc, cache_k, cache_v)
 
+    def _can_cast_store(
+        self,
+        cache_k: torch.Tensor,
+        cache_v: torch.Tensor,
+        dcp_kv_mask,
+    ) -> bool:
+        """fp8 pool fed bf16/fp16 K/V on the plain NHD slot layout: the cast can
+        run inside the scatter (store_cache_fp8) instead of two aten casts."""
+        return (
+            _is_cuda
+            and _fp8_fused_prefix_valid_supported()
+            # e4m3 only: Triton's cast saturates as the eager one does there, but
+            # for e5m2 the eager cast overflows to inf
+            and self.dtype == torch.float8_e4m3fn
+            and cache_k.dtype in (torch.bfloat16, torch.float16)
+            and cache_v.dtype == cache_k.dtype
+            and dcp_kv_mask is None
+            and not self.use_hnd
+            and self.kv_cache_layout != "vectorized_5d"
+            and cache_k.dim() == 3
+            and cache_v.dim() == 3
+            and cache_k.stride(-1) == 1
+            and cache_v.stride(-1) == 1
+            and (self.head_dim & (self.head_dim - 1)) == 0
+            and (self.v_head_dim & (self.v_head_dim - 1)) == 0
+        )
+
+    def _layer_rows(self, layer_idx: int) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Layer ``layer_idx``'s K and V slot rows, for a store op to write."""
+        if self._kv_fused is not None and torch.compiler.is_compiling():
+            # Slice here: two pre-made views of one tensor make Inductor clone it.
+            fused = self._kv_fused[layer_idx]
+            return fused[0, : self._kv_rows], fused[1, : self._kv_rows]
+        return self.k_buffer[layer_idx], self.v_buffer[layer_idx]
+
     def _store_kv_layer(
         self,
         layer_idx: int,
@@ -3598,11 +3666,7 @@ class MHATokenToKVPool(KVCache, MHAKVView):
             )
             return
 
-        k_cache, v_cache = self.k_buffer[layer_idx], self.v_buffer[layer_idx]
-        if self._kv_fused is not None and torch.compiler.is_compiling():
-            # Slice here: two pre-made views of one tensor make Inductor clone it.
-            fused = self._kv_fused[layer_idx]
-            k_cache, v_cache = fused[0, : self._kv_rows], fused[1, : self._kv_rows]
+        k_cache, v_cache = self._layer_rows(layer_idx)
         _set_kv_buffer_impl(
             cache_k,
             cache_v,
