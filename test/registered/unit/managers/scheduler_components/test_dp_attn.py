@@ -94,6 +94,152 @@ class TestDPAttnSchedulerMetadata(CustomTestCase):
         with envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.override(True):
             self.assertTrue(dp_attn.should_skip_scheduler_all_gather(num_dp_ranks=2))
 
+    def test_draft_logprob_counts_track_request_rows_not_prompt_logprobs(self):
+        info_dp0 = dp_attn.MLPSyncBatchInfo(
+            num_dp_ranks=2,
+            tp_size=1,
+            cp_size=1,
+            num_tokens=1024,
+            num_tokens_for_logprob=1,
+            num_tokens_for_draft_logprob=1,
+            can_run_decode_cuda_graph=False,
+            can_run_draft_cuda_graph=False,
+            can_run_prefill_cuda_graph=True,
+            is_extend_in_batch=True,
+            local_can_run_tbo=True,
+            local_forward_mode=ForwardMode.EXTEND.value,
+        )
+        info_dp1 = dp_attn.MLPSyncBatchInfo(
+            num_dp_ranks=2,
+            tp_size=1,
+            cp_size=1,
+            num_tokens=1024,
+            num_tokens_for_logprob=1024,
+            num_tokens_for_draft_logprob=1,
+            can_run_decode_cuda_graph=False,
+            can_run_draft_cuda_graph=False,
+            can_run_prefill_cuda_graph=True,
+            is_extend_in_batch=True,
+            local_can_run_tbo=True,
+            local_forward_mode=ForwardMode.EXTEND.value,
+        )
+        self.assertEqual(info_dp1._get_local_tensor("cpu")[17].item(), 1)
+        self.assertEqual(info_dp1._get_fallback_tensor("cpu")[17].item(), 0)
+
+        rows = torch.stack(
+            [info._get_local_tensor("cpu") for info in (info_dp0, info_dp1)]
+        )
+        with (
+            dp_attn.get_parallel().override(
+                tp_group=SimpleNamespace(
+                    active_ranks_cpu=torch.ones(2, dtype=torch.int64)
+                )
+            ),
+            patch.object(
+                dp_attn,
+                "exchange_sync_rows",
+                side_effect=lambda output, local, group: output.copy_(rows.flatten()),
+            ),
+        ):
+            for info in (info_dp0, info_dp1):
+                info.all_gather(device="cpu", group=object())
+                self.assertEqual(info.global_num_tokens, [1024, 1024])
+                self.assertEqual(info.global_num_tokens_for_logprob, [1, 1024])
+                self.assertEqual(info.global_num_tokens_for_draft_logprob, [1, 1])
+
+        for draft_gather, expected_draft_lp in (
+            (None, [1, 1]),
+            (True, [1, 1]),
+            (False, [1]),
+        ):
+            with self.subTest(draft_gather=draft_gather):
+                batch = SimpleNamespace()
+                dp_attn._update_gather_batch(
+                    batch,
+                    info_dp1,
+                    require_mlp_tp_gather=True,
+                    draft_require_mlp_tp_gather=draft_gather,
+                )
+                self.assertEqual(batch.global_num_tokens_for_logprob, [1, 1024])
+                self.assertEqual(
+                    batch.draft_global_num_tokens_for_logprob, expected_draft_lp
+                )
+
+    def test_prepare_mlp_sync_batch_raw_separates_prompt_and_draft_logprobs(self):
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            batch_size=lambda: 1,
+            extend_num_tokens=1024,
+            extend_lens=[1024],
+            extend_logprob_start_lens=[0],
+            prefix_lens=[0],
+            return_logprob=True,
+            encoder_swa_reset=None,
+            spec_info=None,
+            reqs=[SimpleNamespace(rid="req-0", seqlen=1024)],
+            seq_lens_cpu=None,
+            dp_balance_stats=None,
+        )
+        tbo_preparer = Mock()
+        tbo_preparer.prepare_all_gather.return_value = (True, ForwardMode.EXTEND.value)
+        tbo_preparer.compute_output.return_value = (None, ForwardMode.EXTEND)
+
+        def fake_exchange(output, local, group, **_):
+            peer = local.clone()
+            peer[0] = 1024
+            peer[1] = 1
+            peer[17] = 1
+            output.copy_(torch.stack([peer, local]).flatten())
+
+        with (
+            envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.override(False),
+            patch.object(dp_attn, "TboDPAttentionPreparer", return_value=tbo_preparer),
+            patch.object(dp_attn, "world_dp_gather_enabled", return_value=False),
+            patch.object(dp_attn, "check_cuda_graph_backend", return_value=False),
+            patch.object(
+                dp_attn,
+                "get_schedule",
+                return_value=SimpleNamespace(
+                    runs_ahead_of_forwards=False,
+                    disable_overlap_schedule=True,
+                ),
+            ),
+            patch.object(
+                dp_attn,
+                "get_parallel",
+                return_value=SimpleNamespace(
+                    num_dp_ranks=2,
+                    attn_dp_rank=1,
+                    attn_tp_size=1,
+                    attn_cp_size=1,
+                    tp_group=SimpleNamespace(
+                        device_group=_DEVICE_GROUP,
+                        device="cpu",
+                        cpu_group=_CPU_GROUP,
+                        active_ranks_cpu=torch.ones(2, dtype=torch.int64),
+                    ),
+                ),
+            ),
+            patch.object(dp_attn, "exchange_sync_rows", side_effect=fake_exchange),
+        ):
+            out = dp_attn.prepare_mlp_sync_batch_raw(
+                batch,
+                model_runner=SimpleNamespace(
+                    prefill_cuda_graph_runner=None,
+                    spec_algorithm=SpeculativeAlgorithm.EAGLE,
+                    model_config=object(),
+                ),
+                get_idle_batch=Mock(
+                    side_effect=AssertionError("local batch must not be replaced")
+                ),
+                disable_cuda_graph=False,
+                require_mlp_tp_gather=True,
+                offload_tags=set(),
+            )
+        self.assertEqual(out.global_num_tokens, [1024, 1024])
+        self.assertEqual(out.global_num_tokens_for_logprob, [1, 1024])
+        self.assertEqual(out.draft_global_num_tokens_for_logprob, [1, 1])
+
 
 class TestDPBalanceStats(CustomTestCase):
     def _prepare_dp2_batch(

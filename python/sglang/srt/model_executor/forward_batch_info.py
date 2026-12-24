@@ -1019,15 +1019,14 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         global_num_tokens_source = batch.global_num_tokens
         global_num_tokens_for_logprob_source = batch.global_num_tokens_for_logprob
         # A DP spec/prefill coordination plan already wrote this phase's counts.
-        if (
-            is_draft_worker
-            and batch.draft_global_num_tokens is not None
-            and not batch.dp_spec_prefill_coordination_applied
-        ):
-            global_num_tokens_source = batch.draft_global_num_tokens
-            global_num_tokens_for_logprob_source = (
-                batch.draft_global_num_tokens_for_logprob
+        if is_draft_worker and not batch.dp_spec_prefill_coordination_applied:
+            if batch.draft_global_num_tokens is not None:
+                global_num_tokens_source = batch.draft_global_num_tokens
+            draft_logprob_counts = getattr(
+                batch, "draft_global_num_tokens_for_logprob", None
             )
+            if draft_logprob_counts is not None:
+                global_num_tokens_for_logprob_source = draft_logprob_counts
 
         if global_num_tokens_source is None:
             return
@@ -1202,7 +1201,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             replace_embeds=batch.replace_embeds,
             replace_positions=batch.replace_positions,
             # Scalar config / flags
-            return_logprob=batch.return_logprob,
+            return_logprob=(
+                False if model_runner.is_draft_worker else batch.return_logprob
+            ),
             is_extend_in_batch=batch.is_extend_in_batch,
             can_run_decode_cuda_graph=batch.can_run_decode_cuda_graph,
             can_run_dp_draft_cuda_graph=batch.can_run_dp_draft_cuda_graph,
@@ -1220,7 +1221,11 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             input_ids_from_graph=input_ids_from_graph,
             # Host-side metadata
             top_logprobs_nums=batch.top_logprobs_nums,
-            input_candidate_selectors=input_candidate_selectors(batch),
+            input_candidate_selectors=(
+                None
+                if model_runner.is_draft_worker
+                else input_candidate_selectors(batch)
+            ),
             token_ids_logprobs=batch.token_ids_logprobs,
             mm_inputs=batch.multimodal_inputs,
             encoder_cached=batch.encoder_cached,
@@ -1280,7 +1285,10 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 batch.reqs
             )
 
-        if batch.extend_input_logprob_token_ids is not None:
+        if (
+            not model_runner.is_draft_worker
+            and batch.extend_input_logprob_token_ids is not None
+        ):
             ret.extend_input_logprob_token_ids_gpu = (
                 batch.extend_input_logprob_token_ids.to(device, non_blocking=True)
             )

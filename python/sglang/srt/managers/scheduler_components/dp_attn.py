@@ -185,6 +185,8 @@ class MLPSyncBatchInfo:
     profiler_decode_hold: bool = False
     # A scheduler extension's word for this rank (see DPExtensionWord).
     extension_word: int = 0
+    # Per-rank logits rows for draft forwards (which never compute input logprobs).
+    num_tokens_for_draft_logprob: Optional[int] = None
 
     # some gathered elements
     tp0_info_cpu: torch.Tensor = None
@@ -199,10 +201,16 @@ class MLPSyncBatchInfo:
     sync_wait_seconds: float = 0.0
     global_num_tokens: list[int] = None
     global_num_tokens_for_logprob: list[int] = None
+    global_num_tokens_for_draft_logprob: list[int] = None
     global_attention_pairs: list[int] = None
     tbo_split_seq_index: torch.Tensor = None
     global_forward_mode: int = None
     dp_cooperation_info: Optional[DPCooperationInfo] = None
+
+    def _local_draft_logprob_tokens(self) -> int:
+        if self.num_tokens_for_draft_logprob is None:
+            return self.num_tokens_for_logprob
+        return self.num_tokens_for_draft_logprob
 
     def _get_local_tensor(self, device, dtype=torch.int64) -> torch.Tensor:
         from sglang.srt.elastic_ep.elastic_ep import departure_pending
@@ -226,6 +234,7 @@ class MLPSyncBatchInfo:
                 int(self.full_gc_vote),
                 int(self.profiler_decode_hold),
                 self.extension_word,
+                self._local_draft_logprob_tokens(),
                 # Read as the last column; new fields go before it.
                 int(departure_pending()),
             ],
@@ -253,6 +262,7 @@ class MLPSyncBatchInfo:
                 0,  # full_gc_vote
                 1,  # profiler_decode_hold: an absent slot holds the start.
                 0,  # extension_word
+                0,  # num_tokens_for_draft_logprob
                 0,  # departure_pending: an absent slot cannot post an mlp_sync.
             ],
             device=device,
@@ -268,6 +278,7 @@ class MLPSyncBatchInfo:
         self.tp0_info_cpu = self._get_local_tensor(device="cpu").view(1, -1)
         self.global_num_tokens = [self.num_tokens]
         self.global_num_tokens_for_logprob = [self.num_tokens_for_logprob]
+        self.global_num_tokens_for_draft_logprob = [self._local_draft_logprob_tokens()]
         self.global_attention_pairs = [self.attention_pairs]
         self.any_health_check = self.is_health_check
         self.any_shutting_down = self.is_shutting_down
@@ -348,11 +359,20 @@ class MLPSyncBatchInfo:
         departure_observe(int(tp0_info_cpu[:, -1].sum()) == 0)
         self.global_num_tokens = tp0_info_cpu[:, 0].tolist()
         self.global_num_tokens_for_logprob = tp0_info_cpu[:, 1].tolist()
+        self.global_num_tokens_for_draft_logprob = tp0_info_cpu[:, 17].tolist()
         if use_all_reduce:
             # Retiree slots can carry all-reduce garbage across a mask flip.
-            self.global_num_tokens, self.global_num_tokens_for_logprob = (
+            (
+                self.global_num_tokens,
+                self.global_num_tokens_for_logprob,
+                self.global_num_tokens_for_draft_logprob,
+            ) = (
                 [t if 0 <= t <= 1 << 30 else 0 for t in col]
-                for col in (self.global_num_tokens, self.global_num_tokens_for_logprob)
+                for col in (
+                    self.global_num_tokens,
+                    self.global_num_tokens_for_logprob,
+                    self.global_num_tokens_for_draft_logprob,
+                )
             )
         self.can_run_decode_cuda_graph = bool(tp0_info_cpu[:, 2].min())
         self.is_extend_in_batch = bool(tp0_info_cpu[:, 3].max())
@@ -381,6 +401,15 @@ def _update_gather_batch(
     draft_require_mlp_tp_gather: Optional[bool] = None,
     skip_global_metadata=False,
 ):
+    draft_logprob_local = getattr(mlp_sync_info, "num_tokens_for_draft_logprob", None)
+    if draft_logprob_local is None:
+        draft_logprob_local = mlp_sync_info.num_tokens_for_logprob
+    draft_logprob_global = getattr(
+        mlp_sync_info, "global_num_tokens_for_draft_logprob", None
+    )
+    if draft_logprob_global is None:
+        draft_logprob_global = mlp_sync_info.global_num_tokens_for_logprob
+
     if not require_mlp_tp_gather:
         batch.global_num_tokens = [mlp_sync_info.num_tokens]
         batch.global_num_tokens_for_logprob = [mlp_sync_info.num_tokens_for_logprob]
@@ -390,18 +419,20 @@ def _update_gather_batch(
             mlp_sync_info.global_num_tokens_for_logprob
         )
     # Reuse the same all-gather result for a draft model whose A2A backend
-    # requires a different local/full token-count representation.
+    # requires a different local/full token-count representation. Draft
+    # forwards never compute input logprobs, so their logprob row counts track
+    # request counts rather than target prompt-logprob token counts.
     if draft_require_mlp_tp_gather is not None:
         if draft_require_mlp_tp_gather:
             batch.draft_global_num_tokens = mlp_sync_info.global_num_tokens
-            batch.draft_global_num_tokens_for_logprob = (
-                mlp_sync_info.global_num_tokens_for_logprob
-            )
+            batch.draft_global_num_tokens_for_logprob = draft_logprob_global
         else:
             batch.draft_global_num_tokens = [mlp_sync_info.num_tokens]
-            batch.draft_global_num_tokens_for_logprob = [
-                mlp_sync_info.num_tokens_for_logprob
-            ]
+            batch.draft_global_num_tokens_for_logprob = [draft_logprob_local]
+    else:
+        batch.draft_global_num_tokens_for_logprob = (
+            draft_logprob_global if require_mlp_tp_gather else [draft_logprob_local]
+        )
     if envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.get():
         # Fresh counts have not yet been adjusted by the coordination plan.
         batch.dp_spec_prefill_coordination_applied = False
@@ -412,6 +443,7 @@ def _update_gather_batch(
             mlp_sync_info.global_num_tokens_for_logprob,
             info[:, 3],
         )
+        batch.dp_spec_prefill_coordination_draft_logprob_counts = draft_logprob_global
     if not skip_global_metadata:
         batch.is_extend_in_batch = mlp_sync_info.is_extend_in_batch
         batch.tbo_split_seq_index = mlp_sync_info.tbo_split_seq_index
@@ -765,9 +797,11 @@ def prepare_mlp_sync_batch_raw(
     ):
         num_tokens = 0
         num_tokens_for_logprob = 0
+        num_tokens_for_draft_logprob = 0
     elif local_batch.forward_mode.is_decode():
         num_tokens = local_batch.batch_size()
         num_tokens_for_logprob = num_tokens
+        num_tokens_for_draft_logprob = num_tokens
     else:
         num_tokens = local_batch.extend_num_tokens
         if (
@@ -783,9 +817,10 @@ def prepare_mlp_sync_batch_raw(
                 local_batch.extend_lens,
             )
         )
+        num_tokens_for_draft_logprob = local_batch.batch_size()
         assert (
             local_batch.return_logprob
-            or num_tokens_for_logprob == local_batch.batch_size()
+            or num_tokens_for_logprob == num_tokens_for_draft_logprob
         )
 
     can_run_decode_cuda_graph = _local_decode_cuda_graph_vote(
@@ -880,6 +915,7 @@ def prepare_mlp_sync_batch_raw(
             profiler_decode_hold is not None and profiler_decode_hold.local
         ),
         extension_word=extension_word.local if extension_word is not None else 0,
+        num_tokens_for_draft_logprob=num_tokens_for_draft_logprob,
     )
 
     if num_dp_ranks == 1:

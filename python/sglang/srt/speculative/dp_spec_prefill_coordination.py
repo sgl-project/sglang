@@ -15,6 +15,7 @@ class DPSpecPrefillCoordinationPlan(msgspec.Struct, frozen=True):
     verify_width: int
     dspark_prefill_mask: Optional[List[bool]] = None
     dspark_draft_mask: Optional[List[bool]] = None
+    draft_logprob_counts: Optional[List[int]] = None
 
     @classmethod
     def for_dspark(cls, counts, logprob_counts, prefills, draft_width, verify_width):
@@ -42,6 +43,11 @@ class DPSpecPrefillCoordinationPlan(msgspec.Struct, frozen=True):
             return tokens, tokens
         if phase not in ("target", "draft_extend"):
             raise ValueError("Unknown DP speculative phase")
+        logprob_source = (
+            self.draft_logprob_counts
+            if phase == "draft_extend" and self.draft_logprob_counts is not None
+            else self.logprob_counts
+        )
         return (
             [
                 n if p else n * self.verify_width
@@ -49,7 +55,7 @@ class DPSpecPrefillCoordinationPlan(msgspec.Struct, frozen=True):
             ],
             [
                 n if p else n * self.verify_width
-                for p, n in zip(self.prefills, self.logprob_counts)
+                for p, n in zip(self.prefills, logprob_source)
             ],
         )
 
