@@ -1766,8 +1766,6 @@ class Envs:
     SGLANG_TRITON_FP8_PREFILL_ATTN = EnvBool(True)
     SGLANG_ENABLE_TORCH_COMPILE = EnvBool(False)
     SGLANG_TORCH_COMPILE_MODE = EnvStr("max-autotune-no-cudagraphs")
-    # Default backend override for get_compiler_backend() when no accelerator-specific backend applies.
-    SGLANG_COMPILER_BACKEND = EnvStr("")
     SGLANG_TORCH_DYNAMIC_SHAPE = EnvBool(False)
     # torch.compile backend for CPU graphs (defaults to "inductor"; "eager" or "aot_eager" for debugging)
     SGLANG_CPU_GRAPH_COMPILE_BACKEND = EnvStr("inductor")
