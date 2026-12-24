@@ -693,9 +693,23 @@ def _uses_stage_local_draft_weights() -> bool:
     return _model_ops is not None and _model_ops.uses_stage_local_draft_weights()
 
 
+def _project_dspark_lm_head(
+    x: torch.Tensor,
+    lm_head: nn.Module,
+    *,
+    use_fp32_lm_head: bool,
+    use_npu_bf16_lm_head: bool,
+) -> torch.Tensor:
+    weight = lm_head.weight
+    if use_fp32_lm_head and weight.is_floating_point():
+        return F.linear(x.float(), weight.float())
+    if _is_npu and use_npu_bf16_lm_head and can_use_bf16_head(x, weight):
+        return npu_bf16_gemm(x, weight, out_dtype=torch.bfloat16)
+    return project_through_lm_head(x, lm_head)
+
+
 class DeepseekV4ForCausalLMDSpark(nn.Module):
     draft_parallel_spec = DraftParallelSpec(tp_execution=DraftTPExecution.TARGET_LAYOUT)
-    _npu_projections_precompile_barrier = False
     precompile_kernels_after_loading = (
         DeepseekV4ForCausalLM.precompile_kernels_after_loading
     )
@@ -853,7 +867,10 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             self._use_npu_fp8_main_proj = projection_enabled(
                 config, projection="dspark_main"
             )
-        self.markov_head._use_npu_bf16_lm_head = self._use_npu_bf16_lm_head
+        self.markov_head._use_npu_bf16_lm_head = (
+            self._use_npu_bf16_lm_head
+            and envs.SGLANG_NPU_DSV41_BF16_MARKOV_W2.get()
+        )
         self._opt_markov_w2_tp_shard = envs.SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD.get()
         if self.lm_head is not None:
             self.markov_head.configure_tp_shard(lm_head=self.lm_head)
@@ -879,7 +896,7 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
                 precompile_dsv41_projections,
             )
 
-            precompile_dsv41_projections(self, barrier=False)
+            precompile_dsv41_projections(self)
 
     def setup_npu_main_proj(self) -> None:
         from sglang.srt.hardware_backend.npu.dsv4.gemm import (
@@ -1125,15 +1142,12 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             )
         last = self.stages[-1]
         x = last.norm(x_post_hc)
-        weight = self.lm_head.weight
-        if self._use_fp32_lm_head and weight.is_floating_point():
-            local_logits = F.linear(x.float(), weight.float())
-        else:
-            local_logits = None
-            if _is_npu and self._use_npu_bf16_lm_head and can_use_bf16_head(x, weight):
-                local_logits = npu_bf16_gemm(x, weight, out_dtype=torch.bfloat16)
-            if local_logits is None:
-                local_logits = project_through_lm_head(x, self.lm_head)
+        local_logits = _project_dspark_lm_head(
+            x,
+            self.lm_head,
+            use_fp32_lm_head=self._use_fp32_lm_head,
+            use_npu_bf16_lm_head=self._use_npu_bf16_lm_head,
+        )
         if self._opt_markov_w2_tp_shard:
             return local_logits
         vp_group = lm_head_vp_group()

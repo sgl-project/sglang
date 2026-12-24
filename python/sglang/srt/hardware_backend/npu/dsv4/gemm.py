@@ -4,7 +4,7 @@ import logging
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
-from typing import Literal
+from typing import Any, Literal
 
 import torch
 
@@ -411,27 +411,54 @@ def _configured_graph_bs() -> set[int]:
     return bs
 
 
-def _resolve_local_rank_sharding() -> tuple[int, int]:
-    rank_str = os.environ.get("LOCAL_RANK")
+def _resolve_precompile_sharding() -> tuple[int, int, Any]:
+    local_world: int | None = None
     world_str = os.environ.get("LOCAL_WORLD_SIZE")
+    if world_str is not None:
+        try:
+            parsed = int(world_str)
+            if parsed > 0:
+                local_world = parsed
+        except ValueError:
+            pass
+    if local_world is None:
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            dev_count = (
+                torch.npu.device_count()
+                if hasattr(torch, "npu") and torch.npu.is_available()
+                else 1
+            )
+            world_size = torch.distributed.get_world_size()
+            local_world = max(1, min(world_size, max(1, dev_count)))
+        else:
+            local_world = 1
+
+    if torch.distributed.is_available() and torch.distributed.is_initialized():
+        tp_group = None
+        try:
+            from sglang.srt.runtime_context import get_parallel
+
+            tp_group = get_parallel().tp_group
+        except Exception:
+            tp_group = None
+        if tp_group is not None and int(getattr(tp_group, "world_size", 0)) >= 1:
+            tp_size = int(tp_group.world_size)
+            tp_rank = int(tp_group.rank_in_group)
+            shard_world = max(1, min(tp_size, local_world))
+            return tp_rank % shard_world, shard_world, tp_group
+
+    rank_str = os.environ.get("LOCAL_RANK")
     if rank_str is not None and world_str is not None:
         try:
             local_rank = int(rank_str)
-            local_world = int(world_str)
-            if 0 <= local_rank < local_world:
-                return local_rank, local_world
+            env_world = int(world_str)
+            if 0 <= local_rank < env_world:
+                return local_rank, env_world, None
         except ValueError:
             pass
     if torch.distributed.is_available() and torch.distributed.is_initialized():
-        world_size = torch.distributed.get_world_size()
-        dev_count = (
-            torch.npu.device_count()
-            if hasattr(torch, "npu") and torch.npu.is_available()
-            else 1
-        )
-        local_world = max(1, min(world_size, max(1, dev_count)))
-        return torch.distributed.get_rank() % local_world, local_world
-    return 0, 1
+        return torch.distributed.get_rank() % local_world, local_world, None
+    return 0, 1, None
 
 
 def _collect_bf16_precompile_shapes(model) -> set[tuple[int, int, torch.dtype]]:
@@ -642,15 +669,15 @@ def precompile_dsv41_projections(model, *, barrier: bool = True) -> int:
 
             jobs.append(_job_einsum)
 
-    local_rank, local_world = _resolve_local_rank_sharding()
-    my_jobs = jobs[local_rank::local_world]
+    shard_rank, shard_world, barrier_group = _resolve_precompile_sharding()
+    my_jobs = jobs[shard_rank::shard_world]
     has_npu_stream = hasattr(torch, "npu") and torch.npu.is_available()
 
     tic = time.perf_counter()
     if my_jobs:
         if has_npu_stream:
             torch.npu.current_stream()
-        default_workers = max(1, (os.cpu_count() or 1) // local_world)
+        default_workers = max(1, (os.cpu_count() or 1) // shard_world)
         try:
             env_workers = int(os.environ.get("DG_PRECOMPILE_WORKERS", default_workers))
         except ValueError:
@@ -681,18 +708,18 @@ def precompile_dsv41_projections(model, *, barrier: bool = True) -> int:
 
         logger.info(
             "DSV4.1 DeepGEMM precompile: rank_slice=%d/%d jobs=%d/%d in %.2fs",
-            local_rank,
-            local_world,
+            shard_rank,
+            shard_world,
             len(my_jobs),
             len(jobs),
             time.perf_counter() - tic,
         )
 
-    if (
-        barrier
-        and torch.distributed.is_available()
-        and torch.distributed.is_initialized()
-    ):
-        if torch.distributed.get_world_size() > 1:
-            torch.distributed.barrier()
+    if barrier:
+        if barrier_group is not None:
+            if int(getattr(barrier_group, "world_size", 1)) > 1:
+                barrier_group.barrier()
+        elif torch.distributed.is_available() and torch.distributed.is_initialized():
+            if torch.distributed.get_world_size() > 1:
+                torch.distributed.barrier()
     return len(my_jobs)

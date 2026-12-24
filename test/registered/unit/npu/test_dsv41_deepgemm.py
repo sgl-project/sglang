@@ -1,4 +1,4 @@
-"""CPU checks for Ascend projection layouts and output precision."""
+"""Guards Ascend DeepGEMM projection layouts, epilogues, and precompile contracts."""
 
 import os
 import sys
@@ -9,10 +9,10 @@ from unittest.mock import patch
 import torch
 import torch.distributed.tensor  # Load registrations before scoped sys.modules patches.
 
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_npu_ci(est_time=5, suite="extra-a-test-npu")
 
 
 def _unpack_scale(sf):
@@ -497,10 +497,12 @@ class TestDSV41DeepGemm(CustomTestCase):
 
     @staticmethod
     def _make_v41f_layer(*, raw=True, scale_fmt="ue8m0", block=(32, 32)):
-        from sglang.srt.models.deepseek_v4 import MQALayer
+        from sglang.srt.models.deepseek_v4 import V41FWvOProjMixin
 
-        layer = MQALayer.__new__(MQALayer)
-        torch.nn.Module.__init__(layer)
+        class _V41FModule(torch.nn.Module, V41FWvOProjMixin):
+            pass
+
+        layer = _V41FModule()
         layer.is_dsv41 = True
         layer.use_npu_arch35_mxfp8_wo_a = True
         layer.attn_tp_size = 1
@@ -689,21 +691,73 @@ class TestDSV41DeepGemm(CustomTestCase):
             layer.wo_b = SimpleNamespace()
             self.assertTrue(layer._can_use_v41f_wv_o_proj(o, decode, None, None, False))
 
-    def test_logits_processor_npu_head_gates_and_fallback(self):
+    @staticmethod
+    def _make_logits_processor(*, rl=None, batch_inv=False, tp_size=1):
         from sglang.srt.layers import logits_processor as lp
         from sglang.srt.layers.logits_processor import LogitsProcessor
+
+        fake_exec = SimpleNamespace(
+            deterministic=SimpleNamespace(rl_on_policy_target=rl),
+            features=SimpleNamespace(
+                enable_fp32_lm_head=False,
+                aux_hidden_state_capture=None,
+                return_aux_hidden_state_layer_ids=None,
+            ),
+            graph=SimpleNamespace(cuda_graph_config=None),
+        )
+        fake_parallel = SimpleNamespace(
+            enable_dp_lm_head=False,
+            enable_tp_lm_head_all_to_all=False,
+            tp_size=tp_size,
+            attn_dp_size=1,
+            tp_group=SimpleNamespace(cpu_group=None),
+            attn_tp_group=None,
+        )
+        dummy_gatherer = SimpleNamespace()
+        dummy_logprob = type(
+            "DummyLogprob", (), {"__init__": lambda self, *a, **k: None}
+        )
+        with (
+            patch.object(lp, "_is_npu", True),
+            patch.object(lp, "get_exec", lambda: fake_exec),
+            patch.object(lp, "get_parallel", lambda: fake_parallel),
+            patch.object(
+                lp,
+                "get_spec",
+                lambda: SimpleNamespace(speculative_num_draft_tokens=None),
+            ),
+            patch.object(lp, "lm_head_vp_group", lambda: None),
+            patch.object(lp, "is_batch_invariant_mode_enabled", lambda: batch_inv),
+            patch.object(
+                lp.triton_symm_mem_ag, "recommended_max_tokens", lambda **k: 1
+            ),
+            patch.object(
+                lp.triton_symm_mem_ag,
+                "MultimemAllGatherer",
+                lambda **k: dummy_gatherer,
+            ),
+            patch.object(
+                LogitsProcessor,
+                "input_logprob_processor_cls",
+                dummy_logprob,
+            ),
+            patch(
+                "sglang.srt.hardware_backend.npu.dsv4.gemm.projection_enabled",
+                lambda *a, **k: True,
+            ),
+        ):
+            return LogitsProcessor(
+                SimpleNamespace(vocab_size=128, final_logit_softcapping=None)
+            )
+
+    def test_logits_processor_npu_head_gates_and_fallback(self):
+        from sglang.srt.layers import logits_processor as lp
 
         head = torch.nn.Linear(64, 128, bias=False).to(torch.bfloat16)
         x = torch.randn(2, 64, dtype=torch.bfloat16)
         reference = x.float() @ head.weight.float().T
 
-        target = LogitsProcessor.__new__(LogitsProcessor)
-        torch.nn.Module.__init__(target)
-        target.use_npu_bf16_lm_head = True
-        target.use_fp32_lm_head = False
-        target.use_fp32_lm_head_output = True
-        target.rl_on_policy_target = None
-        target.do_tensor_parallel_all_gather = False
+        target = self._make_logits_processor(rl=None, tp_size=1)
         out = torch.empty_like(reference)
         result = target._compute_lm_head(x, head, out=out)
         self.assertIs(result, out)
@@ -720,9 +774,8 @@ class TestDSV41DeepGemm(CustomTestCase):
         torch.testing.assert_close(result, (x @ narrow.weight.T).float())
 
         # All-gather without an explicit FP32 request gathers in weight dtype.
-        target.do_tensor_parallel_all_gather = True
-        target.use_fp32_lm_head_output = False
-        result = target._compute_lm_head(x, head)
+        target_ag = self._make_logits_processor(rl=None, tp_size=2)
+        result = target_ag._compute_lm_head(x, head)
         self.assertEqual(result.dtype, torch.bfloat16)
         torch.testing.assert_close(result, reference.bfloat16())
 
@@ -740,81 +793,36 @@ class TestDSV41DeepGemm(CustomTestCase):
             result = target._compute_lm_head(x, head)
             self.assertEqual(result.dtype, torch.bfloat16)
 
-        # Init gating: disable for RL/batch-invariant, force FP32 only without AG.
-        def make_processor(*, rl=None, batch_inv=False, tp_size=1):
-            fake_exec = SimpleNamespace(
-                deterministic=SimpleNamespace(rl_on_policy_target=rl),
-                features=SimpleNamespace(
-                    enable_fp32_lm_head=False,
-                    aux_hidden_state_capture=None,
-                    return_aux_hidden_state_layer_ids=None,
-                ),
-                graph=SimpleNamespace(cuda_graph_config=None),
-            )
-            fake_parallel = SimpleNamespace(
-                enable_dp_lm_head=False,
-                enable_tp_lm_head_all_to_all=False,
-                tp_size=tp_size,
-                attn_dp_size=1,
-                tp_group=SimpleNamespace(cpu_group=None),
-                attn_tp_group=None,
-            )
-            dummy_gatherer = SimpleNamespace()
-            dummy_logprob = type(
-                "DummyLogprob", (), {"__init__": lambda self, *a, **k: None}
-            )
-            with (
-                patch.object(lp, "_is_npu", True),
-                patch.object(lp, "get_exec", lambda: fake_exec),
-                patch.object(lp, "get_parallel", lambda: fake_parallel),
-                patch.object(
-                    lp,
-                    "get_spec",
-                    lambda: SimpleNamespace(speculative_num_draft_tokens=None),
-                ),
-                patch.object(lp, "lm_head_vp_group", lambda: None),
-                patch.object(lp, "is_batch_invariant_mode_enabled", lambda: batch_inv),
-                patch.object(
-                    lp.triton_symm_mem_ag, "recommended_max_tokens", lambda **k: 1
-                ),
-                patch.object(
-                    lp.triton_symm_mem_ag,
-                    "MultimemAllGatherer",
-                    lambda **k: dummy_gatherer,
-                ),
-                patch.object(
-                    LogitsProcessor,
-                    "input_logprob_processor_cls",
-                    dummy_logprob,
-                ),
-                patch(
-                    "sglang.srt.hardware_backend.npu.dsv4.gemm.projection_enabled",
-                    lambda *a, **k: True,
-                ),
-            ):
-                return LogitsProcessor(
-                    SimpleNamespace(vocab_size=128, final_logit_softcapping=None)
-                )
-
-        proc = make_processor(rl=None, tp_size=1)
+        proc = self._make_logits_processor(rl=None, tp_size=1)
         self.assertTrue(proc.use_npu_bf16_lm_head)
         self.assertTrue(proc.use_fp32_lm_head_output)
-        proc = make_processor(rl=None, tp_size=2)
+        proc = self._make_logits_processor(rl=None, tp_size=2)
         self.assertTrue(proc.use_npu_bf16_lm_head)
         self.assertFalse(proc.use_fp32_lm_head_output)
-        proc = make_processor(rl="fsdp", tp_size=1)
+        proc = self._make_logits_processor(rl="fsdp", tp_size=1)
         self.assertFalse(proc.use_npu_bf16_lm_head)
-        proc = make_processor(batch_inv=True, tp_size=1)
+        proc = self._make_logits_processor(batch_inv=True, tp_size=1)
         self.assertFalse(proc.use_npu_bf16_lm_head)
 
     def test_dspark_markov_step_bias_npu_and_fallback(self):
-        from sglang.srt.models.deepseek_v4_dspark import DSparkV4MarkovHead
+        from sglang.srt.environ import envs
+        from sglang.srt.models import deepseek_v4_dspark
+        from sglang.srt.models.deepseek_v4_dspark import (
+            DSparkV4MarkovHead,
+            _project_dspark_lm_head,
+        )
 
         def make_head(*, npu=True, shard=None):
-            head = DSparkV4MarkovHead.__new__(DSparkV4MarkovHead)
-            torch.nn.Module.__init__(head)
-            head.markov_w2 = torch.nn.Linear(64, 32, bias=False).to(torch.bfloat16)
-            head._opt_markov_w2_bf16 = True
+            with (
+                envs.SGLANG_DSPARK_OPT_MARKOV_W2_BF16.override(True),
+                envs.SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD.override(False),
+                patch.object(
+                    deepseek_v4_dspark,
+                    "VocabParallelEmbedding",
+                    lambda v, r, **kw: torch.nn.Embedding(v, r),
+                ),
+            ):
+                head = DSparkV4MarkovHead(vocab_size=32, markov_rank=64, is_dsv41=True)
             head._use_npu_bf16_lm_head = npu
             head._tp_shard = shard
             latent = torch.randn(2, 64, dtype=torch.bfloat16)
@@ -857,24 +865,18 @@ class TestDSV41DeepGemm(CustomTestCase):
         torch.testing.assert_close(bias, (latent @ head.markov_w2.weight.T).float())
 
         # The DSpark draft LM head uses the native BF16 epilogue too.
-        from sglang.srt.models import deepseek_v4_dspark
-        from sglang.srt.models.deepseek_v4_dspark import DeepseekV4ForCausalLMDSpark
-
-        draft = DeepseekV4ForCausalLMDSpark.__new__(DeepseekV4ForCausalLMDSpark)
-        torch.nn.Module.__init__(draft)
-        draft.lm_head = torch.nn.Linear(64, 128, bias=False).to(torch.bfloat16)
-        stage = torch.nn.Module()
-        stage.norm = torch.nn.Identity()
-        draft.stages = torch.nn.ModuleList([stage])
-        draft._use_fp32_lm_head = False
-        draft._use_npu_bf16_lm_head = True
-        draft._opt_markov_w2_tp_shard = True
+        lm_head = torch.nn.Linear(64, 128, bias=False).to(torch.bfloat16)
         x = torch.randn(2, 64, dtype=torch.bfloat16)
         with patch.object(deepseek_v4_dspark, "_is_npu", True):
-            logits = draft._logits_from_x_post_hc(x)
+            logits = _project_dspark_lm_head(
+                x,
+                lm_head,
+                use_fp32_lm_head=False,
+                use_npu_bf16_lm_head=True,
+            )
         self.assertEqual(logits.dtype, torch.bfloat16)
         torch.testing.assert_close(
-            logits, (x.float() @ draft.lm_head.weight.float().T).bfloat16()
+            logits, (x.float() @ lm_head.weight.float().T).bfloat16()
         )
 
     def test_m1_and_sliced_scale_strides_satisfy_check_sf_layout(self):
@@ -1059,8 +1061,6 @@ class TestDSV41DeepGemm(CustomTestCase):
             self.assertEqual(y_fb[0, 0].item(), 2.5)
 
     def test_logits_processor_all_gather_uses_native_bf16_epilogue(self):
-        from sglang.srt.layers.logits_processor import LogitsProcessor
-
         vendor = sys.modules["deep_gemm"]
         out_dtypes = []
         orig_bf16 = vendor.bf16_gemm_nt
@@ -1074,22 +1074,14 @@ class TestDSV41DeepGemm(CustomTestCase):
         x = torch.randn(2, 64, dtype=torch.bfloat16)
         reference = x.float() @ head.weight.float().T
 
-        target = LogitsProcessor.__new__(LogitsProcessor)
-        torch.nn.Module.__init__(target)
-        target.use_npu_bf16_lm_head = True
-        target.use_fp32_lm_head = False
-        target.rl_on_policy_target = None
-
-        target.do_tensor_parallel_all_gather = True
-        target.use_fp32_lm_head_output = False
-        res_bf16 = target._compute_lm_head(x, head)
+        target_bf16 = self._make_logits_processor(rl=None, tp_size=2)
+        res_bf16 = target_bf16._compute_lm_head(x, head)
         self.assertEqual(res_bf16.dtype, torch.bfloat16)
         self.assertEqual(out_dtypes[-1], torch.bfloat16)
         torch.testing.assert_close(res_bf16, reference.bfloat16())
 
-        target.do_tensor_parallel_all_gather = False
-        target.use_fp32_lm_head_output = True
-        res_fp32 = target._compute_lm_head(x, head)
+        target_fp32 = self._make_logits_processor(rl=None, tp_size=1)
+        res_fp32 = target_fp32._compute_lm_head(x, head)
         self.assertEqual(res_fp32.dtype, torch.float32)
         self.assertEqual(out_dtypes[-1], torch.float32)
         torch.testing.assert_close(res_fp32, reference)
@@ -1234,6 +1226,68 @@ class TestDSV41DeepGemm(CustomTestCase):
         # Missing set_dry_run skips cleanly.
         vendor._C = SimpleNamespace()
         self.assertEqual(precompile_dsv41_projections(model), 0)
+
+    def test_precompile_dsv41_projections_tp_sharding_and_barrier(self):
+        from sglang.srt import runtime_context
+        from sglang.srt.environ import envs
+        from sglang.srt.hardware_backend.npu.dsv4.gemm import (
+            precompile_dsv41_projections,
+        )
+
+        vendor = sys.modules["deep_gemm"]
+        seen = []
+        vendor._C = SimpleNamespace(set_dry_run=lambda value: None)
+        vendor.bf16_gemm_nt = lambda a, b, d: seen.append((a.shape[0], d.dtype))
+
+        model = torch.nn.Module()
+        model.lm_head = SimpleNamespace(
+            weight=torch.empty(128, 64, dtype=torch.bfloat16, device="meta")
+        )
+        model._use_npu_bf16_lm_head = True
+
+        tp_barriers = []
+        world_barriers = []
+
+        with (
+            envs.SGLANG_NPU_DSV41_DEEPGEMM_PRECOMPILE.override(True),
+            patch.dict(
+                os.environ, {"LOCAL_RANK": "0", "LOCAL_WORLD_SIZE": "1"}, clear=False
+            ),
+        ):
+            count_all = precompile_dsv41_projections(model)
+        seen.clear()
+
+        def run_for_tp_rank(tp_rank):
+            tp_group = SimpleNamespace(
+                world_size=2,
+                rank_in_group=tp_rank,
+                barrier=lambda: tp_barriers.append(tp_rank),
+            )
+            fake_parallel = SimpleNamespace(tp_group=tp_group)
+            with (
+                envs.SGLANG_NPU_DSV41_DEEPGEMM_PRECOMPILE.override(True),
+                patch.dict(os.environ, {"LOCAL_WORLD_SIZE": "4"}, clear=False),
+                patch.object(torch.distributed, "is_available", lambda: True),
+                patch.object(torch.distributed, "is_initialized", lambda: True),
+                patch.object(torch.distributed, "get_world_size", lambda: 4),
+                patch.object(
+                    torch.distributed,
+                    "barrier",
+                    lambda: world_barriers.append(tp_rank),
+                ),
+                patch.object(runtime_context, "get_parallel", lambda: fake_parallel),
+            ):
+                return precompile_dsv41_projections(model)
+
+        count_r0 = run_for_tp_rank(0)
+        count_r1 = run_for_tp_rank(1)
+        self.assertGreater(count_r0, 0)
+        self.assertGreater(count_r1, 0)
+        self.assertEqual(count_r0 + count_r1, count_all)
+        self.assertEqual(len(seen), count_all)
+        self.assertEqual(len({s[0] for s in seen}), count_all)
+        self.assertEqual(tp_barriers, [0, 1])
+        self.assertEqual(world_barriers, [])
 
 
 if __name__ == "__main__":

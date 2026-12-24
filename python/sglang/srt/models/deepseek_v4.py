@@ -1044,12 +1044,6 @@ class MqaAttentionBase(nn.Module):
     wo_a_fp8_block128: bool = False
     use_mega_attention: bool = False
     enable_decode_dp_for_prefill_cp: bool = False
-    use_v41f_wv_o_proj: bool = False
-    use_v41f_fp8_einsum: bool = False
-    _v41f_wv = None
-    _v41f_o = None
-    _v41f_deep_gemm = None
-    _v41f_fp8_gemm_nt = None
     # ROCm q_norm state, read by _normalize_q_lora through _hip.q_norm_for_wq_b.
     # __init__ resolves it from the quant config on HIP.
     fused_rmsnorm_fake_quant: bool = False
@@ -1554,236 +1548,15 @@ class MqaAttentionBase(nn.Module):
                 yield
 
 
-class MQALayer(MqaAttentionBase):
-    is_dsv41: bool = False
+class V41FWvOProjMixin:
+    """Fused DeepGEMM WV+O projection state and helpers for V4.1-Flash."""
 
-    def __init__(
-        self,
-        config: DeepSeekV4Config,
-        layer_id: int,
-        quant_config: Optional[QuantizationConfig] = None,
-        prefix: str = "",
-        alt_streams: Optional[List[torch.cuda.Stream]] = None,
-        compress_ratio_override: Optional[int] = None,
-    ) -> None:
-        super().__init__(
-            config,
-            layer_id,
-            quant_config,
-            prefix,
-            compress_ratio=compress_ratio_override,
-        )
-
-        active_rope_scaling = None
-        if self.compress_ratio:
-            active_rope_scaling = dict(self.rope_scaling or {})
-            active_rope_scaling["rope_type"] = "deepseek_yarn"
-        self.rotary_emb = get_rope_wrapper(
-            head_size=self.rope_head_dim,
-            rotary_dim=self.rope_head_dim,
-            max_position=config.max_position_embeddings,
-            base=self.rope_base,
-            rope_scaling=active_rope_scaling,
-            is_neox_style=False,
-            device=get_device().device,
-        )
-
-        if _is_npu:
-            rope = Dsv4NpuRoPE.for_freqs(
-                self.freqs_cis, getattr(self, "rotary_emb", None)
-            )
-            # fp32 tables feed the compressor gather; bf16 tables make the
-            # activation-dtype gathers cast-free. Bit-identical values:
-            # rounding the table once equals rounding each gathered element.
-            rope.ensure_tables(torch.float32)
-            rope.ensure_tables(torch.bfloat16)
-            # npu_rms_norm has no weight-free overload; the per-head q norm
-            # reads this cached ones vector instead of paying a per-call
-            # alloc + fill.
-            self.register_buffer(
-                "q_rms_norm_ones",
-                torch.ones(self.head_dim, dtype=torch.bfloat16),
-                persistent=False,
-            )
-
-        if _is_hip:
-            cos_cache = (
-                self.freqs_cis.real.to(torch.bfloat16).unsqueeze(-2).unsqueeze(-2)
-            )
-            sin_cache = (
-                self.freqs_cis.imag.to(torch.bfloat16).unsqueeze(-2).unsqueeze(-2)
-            )
-            self.register_buffer("cos_cache", cos_cache, persistent=False)
-            self.register_buffer("sin_cache", sin_cache, persistent=False)
-
-        if alt_streams is not None and (
-            (
-                # the gfx950 overlap is validated on V4.1 only; DSv4 on ROCm keeps one stream
-                (_is_cuda or (_is_gfx95_supported and self.is_dsv41))
-                and envs.SGLANG_OPT_USE_MULTI_STREAM_OVERLAP.get()
-            )
-            or (_is_npu and envs.SGLANG_NPU_USE_MULTI_STREAM.get())
-        ):
-            self.alt_streams = alt_streams[:3]
-            self.alt_streams_indexer = alt_streams[-2:]
-        else:
-            self.alt_streams = None
-            self.alt_streams_indexer = None
-
-        self._multi_stream_bs_limit = 128 if get_platform().is_blackwell else 64
-
-        self.compressor = None
-        self.indexer = None
-        if self.compress_ratio in (4, 128):
-            expert_pack_quant_config = (
-                quant_config
-                if quant_config is not None and quant_config.get_name() == "expert_pack"
-                else None
-            )
-            self.compressor = Compressor(
-                config,
-                layer_id=self.layer_id,
-                is_in_indexer=False,
-                freqs_cis=self.freqs_cis,
-                compress_ratio=self.compress_ratio,
-                head_dim=self.head_dim,
-                rotate=False,
-                prefix=add_prefix("compressor", prefix),
-                quant_config=expert_pack_quant_config,
-                rotary_emb=self.rotary_emb,
-            )
-            if self.compress_ratio == 4:
-                self.indexer = C4Indexer(
-                    config,
-                    freqs_cis=self.freqs_cis,
-                    layer_id=layer_id,
-                    quant_config=quant_config,
-                    prefix=add_prefix("indexer", prefix),
-                    alt_streams=self.alt_streams_indexer,
-                    rotary_emb=self.rotary_emb,
-                    fp4_cos=(self.cos_cache[:, 0, 0, :] if _is_hip else None),
-                    fp4_sin=(self.sin_cache[:, 0, 0, :] if _is_hip else None),
-                )
-        elif self.compress_ratio in (1, 2):
-            # The layers in between read both through the attention backend.
-            if self.layer_id in config.kv_source_layer_ids:
-                self.compressor = DeepseekV41Compressor(
-                    hidden_size=config.hidden_size,
-                    head_dim=self.head_dim,
-                    compress_ratio=self.compress_ratio,
-                    eps=config.rms_norm_eps,
-                )
-            if self.layer_id in config.index_source_layer_ids:
-                self.indexer = DeepseekV41Indexer(
-                    config,
-                    layer_id=self.layer_id,
-                    head_dim=self.head_dim,
-                    quant_config=quant_config,
-                    prefix=add_prefix("indexer", prefix),
-                )
-
-        self.attn_mqa = RadixAttention(
-            self.n_local_heads,
-            self.head_dim,
-            self.softmax_scale,
-            num_kv_heads=1,
-            layer_id=layer_id,
-            quant_config=quant_config,
-            prefix=add_prefix("attn_mqa", prefix),
-        )
-
-        self.use_mega_attention = (
-            self.is_dsv41
-            and _is_cuda
-            and get_exec().kernel.dsv4_attn_backend == "flashmla_mega"
-        )
-        self.mega_cos_sin_cache = None
-        if self.use_mega_attention:
-            from sglang.kernels.ops.attention.dsv4.rope import (
-                precompute_cos_sin_table,
-            )
-
-            self.mega_cos_sin_cache = precompute_cos_sin_table(**self.rope_kwargs)
-        self.mega_wo_a = None
-        self.mega_wq_b_permuted = False
-        if self.use_mega_attention:
-            self.wo_b.deepgemm_mxfp8_input = (
-                self.n_local_groups * self.o_lora_rank == self.wo_b.weight.shape[-1]
-            )
-            if self.fuse_wqa_wkv:
-                self.wqkv_a.deepgemm_mxfp8_input = True
-
-        self.use_fused_qk_norm_rope = _is_hip and _hip.use_fused_qk_norm_rope(self)
-        # Static eligibility; token count and wo_b's output format are checked
-        # in forward, after weights have loaded.
-        self.use_fused_wo_a = (
-            self.is_dsv41
-            and _fused_wo_a_arch_supported()
-            and not self.wo_a_fp8
-            and not self.use_npu_arch35_mxfp8_wo_a
-            and self.wo_a.weight.dtype == torch.bfloat16
-            and self.wo_a.weight.shape == (self.n_local_groups * self.o_lora_rank, 4096)
-            and can_use_fused_wo_a(self.n_local_groups, self.o_lora_rank)
-        )
-        self.use_fused_rope_quant = (
-            envs.SGLANG_OPT_FP8_WO_A_FUSED_INVROPE.get()
-            and self.wo_a_fp8
-            and _FP8_WO_A_UE8M0
-            and not _is_npu
-            and not _is_hip
-            and self.qk_rope_head_dim == 64
-            and self.head_dim == 512
-        )
-        # KV cache write is always fused into the K kernel
-        # (`_compute_kv_to_cache`), so the legacy "overlap store cache" flag
-        # has no effect here -- the fused path is on by default.
-
-    def _apply(self, fn, recurse=True):
-        result = super()._apply(fn, recurse=recurse)
-        if isinstance(self.indexer, C4Indexer) and hasattr(
-            self.indexer.compressor, "fp4_cos"
-        ):
-            self.indexer.compressor.fp4_cos = self.cos_cache[:, 0, 0, :]
-            self.indexer.compressor.fp4_sin = self.sin_cache[:, 0, 0, :]
-        return result
-
-    def setup_mega_attention(self) -> None:
-        if not self.use_mega_attention:
-            return
-        from sglang.srt.layers.attention.deepseek_v4_mega_backend import (
-            interleave_output_columns,
-            interleave_query_rows,
-            quantize_wo_a,
-        )
-
-        self.mega_wq_b_permuted = (
-            self.n_local_heads in (64, 128) and self._wq_b_uses_flashinfer_mxfp8()
-        )
-        if self.mega_wq_b_permuted:
-            method = self.wq_b.quant_method
-            if method.use_mxfp8:
-                for param in (self.wq_b.weight, self.wq_b.weight_scale_inv):
-                    param.data.copy_(
-                        interleave_query_rows(param.data, self.n_local_heads)
-                    )
-                method._process_mxfp8_linear_weight_scale(self.wq_b)
-            else:
-                block_n, block_k = method.weight_block_size
-                sf = self.wq_b.weight_scale_inv.data.repeat_interleave(
-                    block_n // 16, dim=0
-                )
-                sf = (
-                    sf.view(self.n_local_heads, 32, -1)
-                    .transpose(0, 1)
-                    .reshape(sf.shape)
-                )
-                self.wq_b.weight.data.copy_(
-                    interleave_query_rows(self.wq_b.weight.data, self.n_local_heads)
-                )
-                self.wq_b.weight_scale_inv.data = sf.contiguous()
-                method.weight_block_size = [16, block_k]
-        wo_a = self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1)
-        self.mega_wo_a = quantize_wo_a(interleave_output_columns(wo_a))
+    use_v41f_wv_o_proj: bool = False
+    use_v41f_fp8_einsum: bool = False
+    _v41f_wv = None
+    _v41f_o = None
+    _v41f_deep_gemm = None
+    _v41f_fp8_gemm_nt = None
 
     def _v41f_has_lora(self) -> bool:
         for module in (getattr(self, "wo_a", None), getattr(self, "wo_b", None)):
@@ -2013,6 +1786,368 @@ class MQALayer(MqaAttentionBase):
             self.use_v41f_wv_o_proj = True
             mark_derived_weight_cache(self.wo_a, True)
             mark_derived_weight_cache(self.wo_b, True)
+
+    def _can_use_v41f_wv_o_proj(
+        self, o, forward_batch, inv_rope, wo_a_quant_freqs, defer_all_reduce
+    ) -> bool:
+        return (
+            self.use_v41f_wv_o_proj
+            and forward_batch.forward_mode.is_decode()
+            and self._v41f_wv is not None
+            and self._v41f_o is not None
+            and not defer_all_reduce
+            and inv_rope is None
+            and wo_a_quant_freqs is None
+            and isinstance(o, torch.Tensor)
+            and o.shape[0] > 0
+            and o.dtype == torch.bfloat16
+            and self._v41f_runtime_gate_ok()
+        )
+
+    def _project_wv_o_fused(self, o, positions, forward_batch):
+        # Fused path consumes the post-attention output exactly like the NPU
+        # wo_a branch: inverse RoPE in place, then view to [T, G, D].
+        cos4, sin4 = self._get_npu_rope_position_cache(
+            forward_batch, positions, o.dtype, inverse=True
+        )
+        Dsv4NpuRoPE.apply_rotary_mul_inplace(
+            o,
+            None,
+            cos4,
+            sin4,
+            qk_nope_dim=self.qk_nope_head_dim,
+        )
+        o = o.view(o.shape[0], self.n_local_groups, -1)
+        x_fp8, x_scale = npu_quant_ops.dynamic_mx_quant(o, dst_type=torch.float8_e4m3fn)
+        x_sf = _pack_v41f_activation_scale(x_scale)
+        y = torch.empty(
+            (x_fp8.shape[0], self.hidden_size),
+            dtype=torch.bfloat16,
+            device=x_fp8.device,
+        )
+        deep_gemm = self._v41f_deep_gemm
+        if deep_gemm is None:
+            import deep_gemm
+        deep_gemm.experimental.v41f_wv_o_proj(
+            (x_fp8, x_sf), self._v41f_wv, self._v41f_o, y
+        )
+        return y
+
+    def _can_use_v41f_fp8_einsum(
+        self, o, forward_batch, inv_rope, wo_a_quant_freqs, defer_all_reduce
+    ) -> bool:
+        return (
+            self.use_v41f_fp8_einsum
+            and forward_batch.forward_mode == ForwardMode.EXTEND
+            and self._v41f_wv is not None
+            and not defer_all_reduce
+            and inv_rope is None
+            and wo_a_quant_freqs is None
+            and isinstance(o, torch.Tensor)
+            and o.shape[0] > 0
+            and o.dtype == torch.bfloat16
+            and self._v41f_runtime_gate_ok()
+        )
+
+    def _project_wv_o_einsum(self, o, positions, forward_batch):
+        # Prefill counterpart of _project_wv_o_fused: keep the two GEMMs separate
+        # but let fp8_einsum emit the intermediate MXFP8 + int16 UE8M0 so wo_b
+        # never sees a BF16 `mid`.
+        cos4, sin4 = self._get_npu_rope_position_cache(
+            forward_batch, positions, o.dtype, inverse=True
+        )
+        Dsv4NpuRoPE.apply_rotary_mul_inplace(
+            o,
+            None,
+            cos4,
+            sin4,
+            qk_nope_dim=self.qk_nope_head_dim,
+        )
+        o = o.view(o.shape[0], self.n_local_groups, -1)
+        x_fp8, x_scale = npu_quant_ops.dynamic_mx_quant(o, dst_type=torch.float8_e4m3fn)
+        x_sf = _pack_v41f_activation_scale(x_scale)
+        t = x_fp8.shape[0]
+        mid_dim = self.n_local_groups * self.o_lora_rank
+        mid_fp8 = torch.empty(
+            (t, self.n_local_groups, self.o_lora_rank),
+            dtype=torch.float8_e4m3fn,
+            device=x_fp8.device,
+        )
+        mid_sf = torch.empty_strided(
+            (t, mid_dim // 64), (1, t), dtype=torch.int16, device=x_fp8.device
+        )
+        deep_gemm = self._v41f_deep_gemm
+        if deep_gemm is None:
+            import deep_gemm
+        deep_gemm.fp8_einsum(
+            "bhr,hdr->bhd",
+            (x_fp8, x_sf),
+            self._v41f_wv,
+            (mid_fp8, mid_sf),
+            recipe=(1, 1, 32),
+        )
+        fp8_gemm_nt = self._v41f_fp8_gemm_nt
+        if fp8_gemm_nt is None and deep_gemm is not None:
+            candidate = getattr(deep_gemm, "fp8_gemm_nt", None)
+            if callable(candidate):
+                fp8_gemm_nt = candidate
+        if self._v41f_o is not None and fp8_gemm_nt is not None:
+            y = torch.empty(
+                (t, self.hidden_size),
+                dtype=torch.bfloat16,
+                device=x_fp8.device,
+            )
+            fp8_gemm_nt(
+                (mid_fp8.flatten(1, 2), mid_sf),
+                self._v41f_o,
+                y,
+                recipe=(1, 1, 32),
+            )
+            return y
+        mid_sf_u8 = mid_sf.contiguous().view(torch.uint8).view(t, mid_dim // 64, 2)
+        e8m0 = torch.float8_e8m0fnu
+        return npu_matmul_ops.quant_matmul(
+            mid_fp8.flatten(1, 2),
+            self.wo_b.weight,
+            scale=self.wo_b.weight_scale_inv,
+            scale_dtype=e8m0,
+            pertoken_scale=mid_sf_u8,
+            pertoken_scale_dtype=e8m0,
+            output_dtype=torch.bfloat16,
+            group_sizes=(1, 1, 32),
+        )
+
+
+class MQALayer(MqaAttentionBase, V41FWvOProjMixin):
+    is_dsv41: bool = False
+
+    def __init__(
+        self,
+        config: DeepSeekV4Config,
+        layer_id: int,
+        quant_config: Optional[QuantizationConfig] = None,
+        prefix: str = "",
+        alt_streams: Optional[List[torch.cuda.Stream]] = None,
+        compress_ratio_override: Optional[int] = None,
+    ) -> None:
+        super().__init__(
+            config,
+            layer_id,
+            quant_config,
+            prefix,
+            compress_ratio=compress_ratio_override,
+        )
+
+        active_rope_scaling = None
+        if self.compress_ratio:
+            active_rope_scaling = dict(self.rope_scaling or {})
+            active_rope_scaling["rope_type"] = "deepseek_yarn"
+        self.rotary_emb = get_rope_wrapper(
+            head_size=self.rope_head_dim,
+            rotary_dim=self.rope_head_dim,
+            max_position=config.max_position_embeddings,
+            base=self.rope_base,
+            rope_scaling=active_rope_scaling,
+            is_neox_style=False,
+            device=get_device().device,
+        )
+
+        if _is_npu:
+            rope = Dsv4NpuRoPE.for_freqs(
+                self.freqs_cis, getattr(self, "rotary_emb", None)
+            )
+            # fp32 tables feed the compressor gather; bf16 tables make the
+            # activation-dtype gathers cast-free. Bit-identical values:
+            # rounding the table once equals rounding each gathered element.
+            rope.ensure_tables(torch.float32)
+            rope.ensure_tables(torch.bfloat16)
+            # npu_rms_norm has no weight-free overload; the per-head q norm
+            # reads this cached ones vector instead of paying a per-call
+            # alloc + fill.
+            self.register_buffer(
+                "q_rms_norm_ones",
+                torch.ones(self.head_dim, dtype=torch.bfloat16),
+                persistent=False,
+            )
+
+        if _is_hip:
+            cos_cache = (
+                self.freqs_cis.real.to(torch.bfloat16).unsqueeze(-2).unsqueeze(-2)
+            )
+            sin_cache = (
+                self.freqs_cis.imag.to(torch.bfloat16).unsqueeze(-2).unsqueeze(-2)
+            )
+            self.register_buffer("cos_cache", cos_cache, persistent=False)
+            self.register_buffer("sin_cache", sin_cache, persistent=False)
+
+        if alt_streams is not None and (
+            (
+                # the gfx950 overlap is validated on V4.1 only; DSv4 on ROCm keeps one stream
+                (_is_cuda or (_is_gfx95_supported and self.is_dsv41))
+                and envs.SGLANG_OPT_USE_MULTI_STREAM_OVERLAP.get()
+            )
+            or (_is_npu and envs.SGLANG_NPU_USE_MULTI_STREAM.get())
+        ):
+            self.alt_streams = alt_streams[:3]
+            self.alt_streams_indexer = alt_streams[-2:]
+        else:
+            self.alt_streams = None
+            self.alt_streams_indexer = None
+
+        self._multi_stream_bs_limit = 128 if get_platform().is_blackwell else 64
+
+        self.compressor = None
+        self.indexer = None
+        if self.compress_ratio in (4, 128):
+            expert_pack_quant_config = (
+                quant_config
+                if quant_config is not None and quant_config.get_name() == "expert_pack"
+                else None
+            )
+            self.compressor = Compressor(
+                config,
+                layer_id=self.layer_id,
+                is_in_indexer=False,
+                freqs_cis=self.freqs_cis,
+                compress_ratio=self.compress_ratio,
+                head_dim=self.head_dim,
+                rotate=False,
+                prefix=add_prefix("compressor", prefix),
+                quant_config=expert_pack_quant_config,
+                rotary_emb=self.rotary_emb,
+            )
+            if self.compress_ratio == 4:
+                self.indexer = C4Indexer(
+                    config,
+                    freqs_cis=self.freqs_cis,
+                    layer_id=layer_id,
+                    quant_config=quant_config,
+                    prefix=add_prefix("indexer", prefix),
+                    alt_streams=self.alt_streams_indexer,
+                    rotary_emb=self.rotary_emb,
+                    fp4_cos=(self.cos_cache[:, 0, 0, :] if _is_hip else None),
+                    fp4_sin=(self.sin_cache[:, 0, 0, :] if _is_hip else None),
+                )
+        elif self.compress_ratio in (1, 2):
+            # The layers in between read both through the attention backend.
+            if self.layer_id in config.kv_source_layer_ids:
+                self.compressor = DeepseekV41Compressor(
+                    hidden_size=config.hidden_size,
+                    head_dim=self.head_dim,
+                    compress_ratio=self.compress_ratio,
+                    eps=config.rms_norm_eps,
+                )
+            if self.layer_id in config.index_source_layer_ids:
+                self.indexer = DeepseekV41Indexer(
+                    config,
+                    layer_id=self.layer_id,
+                    head_dim=self.head_dim,
+                    quant_config=quant_config,
+                    prefix=add_prefix("indexer", prefix),
+                )
+
+        self.attn_mqa = RadixAttention(
+            self.n_local_heads,
+            self.head_dim,
+            self.softmax_scale,
+            num_kv_heads=1,
+            layer_id=layer_id,
+            quant_config=quant_config,
+            prefix=add_prefix("attn_mqa", prefix),
+        )
+
+        self.use_mega_attention = (
+            self.is_dsv41
+            and _is_cuda
+            and get_exec().kernel.dsv4_attn_backend == "flashmla_mega"
+        )
+        self.mega_cos_sin_cache = None
+        if self.use_mega_attention:
+            from sglang.kernels.ops.attention.dsv4.rope import (
+                precompute_cos_sin_table,
+            )
+
+            self.mega_cos_sin_cache = precompute_cos_sin_table(**self.rope_kwargs)
+        self.mega_wo_a = None
+        self.mega_wq_b_permuted = False
+        if self.use_mega_attention:
+            self.wo_b.deepgemm_mxfp8_input = (
+                self.n_local_groups * self.o_lora_rank == self.wo_b.weight.shape[-1]
+            )
+            if self.fuse_wqa_wkv:
+                self.wqkv_a.deepgemm_mxfp8_input = True
+
+        self.use_fused_qk_norm_rope = _is_hip and _hip.use_fused_qk_norm_rope(self)
+        # Static eligibility; token count and wo_b's output format are checked
+        # in forward, after weights have loaded.
+        self.use_fused_wo_a = (
+            self.is_dsv41
+            and _fused_wo_a_arch_supported()
+            and not self.wo_a_fp8
+            and not self.use_npu_arch35_mxfp8_wo_a
+            and self.wo_a.weight.dtype == torch.bfloat16
+            and self.wo_a.weight.shape == (self.n_local_groups * self.o_lora_rank, 4096)
+            and can_use_fused_wo_a(self.n_local_groups, self.o_lora_rank)
+        )
+        self.use_fused_rope_quant = (
+            envs.SGLANG_OPT_FP8_WO_A_FUSED_INVROPE.get()
+            and self.wo_a_fp8
+            and _FP8_WO_A_UE8M0
+            and not _is_npu
+            and not _is_hip
+            and self.qk_rope_head_dim == 64
+            and self.head_dim == 512
+        )
+        # KV cache write is always fused into the K kernel
+        # (`_compute_kv_to_cache`), so the legacy "overlap store cache" flag
+        # has no effect here -- the fused path is on by default.
+
+    def _apply(self, fn, recurse=True):
+        result = super()._apply(fn, recurse=recurse)
+        if isinstance(self.indexer, C4Indexer) and hasattr(
+            self.indexer.compressor, "fp4_cos"
+        ):
+            self.indexer.compressor.fp4_cos = self.cos_cache[:, 0, 0, :]
+            self.indexer.compressor.fp4_sin = self.sin_cache[:, 0, 0, :]
+        return result
+
+    def setup_mega_attention(self) -> None:
+        if not self.use_mega_attention:
+            return
+        from sglang.srt.layers.attention.deepseek_v4_mega_backend import (
+            interleave_output_columns,
+            interleave_query_rows,
+            quantize_wo_a,
+        )
+
+        self.mega_wq_b_permuted = (
+            self.n_local_heads in (64, 128) and self._wq_b_uses_flashinfer_mxfp8()
+        )
+        if self.mega_wq_b_permuted:
+            method = self.wq_b.quant_method
+            if method.use_mxfp8:
+                for param in (self.wq_b.weight, self.wq_b.weight_scale_inv):
+                    param.data.copy_(
+                        interleave_query_rows(param.data, self.n_local_heads)
+                    )
+                method._process_mxfp8_linear_weight_scale(self.wq_b)
+            else:
+                block_n, block_k = method.weight_block_size
+                sf = self.wq_b.weight_scale_inv.data.repeat_interleave(
+                    block_n // 16, dim=0
+                )
+                sf = (
+                    sf.view(self.n_local_heads, 32, -1)
+                    .transpose(0, 1)
+                    .reshape(sf.shape)
+                )
+                self.wq_b.weight.data.copy_(
+                    interleave_query_rows(self.wq_b.weight.data, self.n_local_heads)
+                )
+                self.wq_b.weight_scale_inv.data = sf.contiguous()
+                method.weight_block_size = [16, block_k]
+        wo_a = self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1)
+        self.mega_wo_a = quantize_wo_a(interleave_output_columns(wo_a))
 
     def accepts_deepgemm_mxfp8_input(self) -> bool:
         return self.fuse_wqa_wkv and self.wqkv_a.deepgemm_mxfp8_input
@@ -3689,136 +3824,6 @@ class MQALayer(MqaAttentionBase):
                     )
 
         return o
-
-    def _can_use_v41f_wv_o_proj(
-        self, o, forward_batch, inv_rope, wo_a_quant_freqs, defer_all_reduce
-    ) -> bool:
-        return (
-            self.use_v41f_wv_o_proj
-            and forward_batch.forward_mode.is_decode()
-            and self._v41f_wv is not None
-            and self._v41f_o is not None
-            and not defer_all_reduce
-            and inv_rope is None
-            and wo_a_quant_freqs is None
-            and isinstance(o, torch.Tensor)
-            and o.shape[0] > 0
-            and o.dtype == torch.bfloat16
-            and self._v41f_runtime_gate_ok()
-        )
-
-    def _project_wv_o_fused(self, o, positions, forward_batch):
-        # Fused path consumes the post-attention output exactly like the NPU
-        # wo_a branch: inverse RoPE in place, then view to [T, G, D].
-        cos4, sin4 = self._get_npu_rope_position_cache(
-            forward_batch, positions, o.dtype, inverse=True
-        )
-        Dsv4NpuRoPE.apply_rotary_mul_inplace(
-            o,
-            None,
-            cos4,
-            sin4,
-            qk_nope_dim=self.qk_nope_head_dim,
-        )
-        o = o.view(o.shape[0], self.n_local_groups, -1)
-        x_fp8, x_scale = npu_quant_ops.dynamic_mx_quant(o, dst_type=torch.float8_e4m3fn)
-        x_sf = _pack_v41f_activation_scale(x_scale)
-        y = torch.empty(
-            (x_fp8.shape[0], self.hidden_size),
-            dtype=torch.bfloat16,
-            device=x_fp8.device,
-        )
-        deep_gemm = self._v41f_deep_gemm
-        if deep_gemm is None:
-            import deep_gemm
-        deep_gemm.experimental.v41f_wv_o_proj(
-            (x_fp8, x_sf), self._v41f_wv, self._v41f_o, y
-        )
-        return y
-
-    def _can_use_v41f_fp8_einsum(
-        self, o, forward_batch, inv_rope, wo_a_quant_freqs, defer_all_reduce
-    ) -> bool:
-        return (
-            self.use_v41f_fp8_einsum
-            and forward_batch.forward_mode == ForwardMode.EXTEND
-            and self._v41f_wv is not None
-            and not defer_all_reduce
-            and inv_rope is None
-            and wo_a_quant_freqs is None
-            and isinstance(o, torch.Tensor)
-            and o.shape[0] > 0
-            and o.dtype == torch.bfloat16
-            and self._v41f_runtime_gate_ok()
-        )
-
-    def _project_wv_o_einsum(self, o, positions, forward_batch):
-        # Prefill counterpart of _project_wv_o_fused: keep the two GEMMs separate
-        # but let fp8_einsum emit the intermediate MXFP8 + int16 UE8M0 so wo_b
-        # never sees a BF16 `mid`.
-        cos4, sin4 = self._get_npu_rope_position_cache(
-            forward_batch, positions, o.dtype, inverse=True
-        )
-        Dsv4NpuRoPE.apply_rotary_mul_inplace(
-            o,
-            None,
-            cos4,
-            sin4,
-            qk_nope_dim=self.qk_nope_head_dim,
-        )
-        o = o.view(o.shape[0], self.n_local_groups, -1)
-        x_fp8, x_scale = npu_quant_ops.dynamic_mx_quant(o, dst_type=torch.float8_e4m3fn)
-        x_sf = _pack_v41f_activation_scale(x_scale)
-        t = x_fp8.shape[0]
-        mid_dim = self.n_local_groups * self.o_lora_rank
-        mid_fp8 = torch.empty(
-            (t, self.n_local_groups, self.o_lora_rank),
-            dtype=torch.float8_e4m3fn,
-            device=x_fp8.device,
-        )
-        mid_sf = torch.empty_strided(
-            (t, mid_dim // 64), (1, t), dtype=torch.int16, device=x_fp8.device
-        )
-        deep_gemm = self._v41f_deep_gemm
-        if deep_gemm is None:
-            import deep_gemm
-        deep_gemm.fp8_einsum(
-            "bhr,hdr->bhd",
-            (x_fp8, x_sf),
-            self._v41f_wv,
-            (mid_fp8, mid_sf),
-            recipe=(1, 1, 32),
-        )
-        fp8_gemm_nt = self._v41f_fp8_gemm_nt
-        if fp8_gemm_nt is None and deep_gemm is not None:
-            candidate = getattr(deep_gemm, "fp8_gemm_nt", None)
-            if callable(candidate):
-                fp8_gemm_nt = candidate
-        if self._v41f_o is not None and fp8_gemm_nt is not None:
-            y = torch.empty(
-                (t, self.hidden_size),
-                dtype=torch.bfloat16,
-                device=x_fp8.device,
-            )
-            fp8_gemm_nt(
-                (mid_fp8.flatten(1, 2), mid_sf),
-                self._v41f_o,
-                y,
-                recipe=(1, 1, 32),
-            )
-            return y
-        mid_sf_u8 = mid_sf.contiguous().view(torch.uint8).view(t, mid_dim // 64, 2)
-        e8m0 = torch.float8_e8m0fnu
-        return npu_matmul_ops.quant_matmul(
-            mid_fp8.flatten(1, 2),
-            self.wo_b.weight,
-            scale=self.wo_b.weight_scale_inv,
-            scale_dtype=e8m0,
-            pertoken_scale=mid_sf_u8,
-            pertoken_scale_dtype=e8m0,
-            output_dtype=torch.bfloat16,
-            group_sizes=(1, 1, 32),
-        )
 
     def _project_wo_b(self, o, defer_all_reduce: bool = False):
         from sglang.srt.layers.moe.utils import should_skip_mlp_all_reduce
@@ -5620,9 +5625,6 @@ def _v41_vision_a2a_supported() -> bool:
 class DeepseekV4ForCausalLM(
     nn.Module, LanguageModelInputPreparation, CPBoundedTailLogits
 ):
-    # Draft workers may live on only the last PP stage; they override this to
-    # avoid a world barrier that non-draft ranks would never join.
-    _npu_projections_precompile_barrier: bool = True
     supports_cuda_vmm_feature_transport = True
     vision_weight_prefixes = (
         "vision.",
@@ -6203,10 +6205,7 @@ class DeepseekV4ForCausalLM(
                 precompile_dsv41_projections,
             )
 
-            precompile_dsv41_projections(
-                self,
-                barrier=getattr(self, "_npu_projections_precompile_barrier", True),
-            )
+            precompile_dsv41_projections(self)
 
     def _prewarm_mhc_kernels(self) -> None:
         """One-shot MHC JIT prewarm at load time, synced across ranks.
