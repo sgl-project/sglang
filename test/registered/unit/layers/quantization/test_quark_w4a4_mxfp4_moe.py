@@ -71,6 +71,28 @@ def test_apply_weights_forwards_swiglu_limit_when_clamped(monkeypatch):
     assert store["quant_info"].swiglu_limit == 7.0
 
 
+@pytest.mark.parametrize(
+    "config, limit",
+    [
+        ({"gemm1_clamp_limit": 7.0}, 7.0),  # Step-3.5, Ling-3: no alpha
+        ({"gemm1_clamp_limit": 0.0}, 0.0),  # their layers without a limit
+        ({"swiglu_limit": 10.0}, 10.0),
+        ({}, 0.0),
+        ({"activation": "situ", "gemm1_clamp_limit": 7.0}, 0.0),
+    ],
+)
+def test_apply_weights_forwards_the_silu_limit(monkeypatch, config, limit):
+    monkeypatch.delattr(torch, "float4_e2m1fn_x2", raising=False)
+    scheme = _make_scheme()
+    scheme.moe_runner_config = MoeRunnerConfig(**{"activation": "silu", **config})
+    store = {}
+    scheme.runner = _capturing_runner(store)
+
+    scheme.apply_weights(_fake_layer(), dispatch_output=object())
+
+    assert store["quant_info"].swiglu_limit == limit
+
+
 def _deterministic_mode(monkeypatch, enabled):
     monkeypatch.setattr(
         "sglang.srt.layers.moe.moe_runner.aiter.deterministic_inference_enabled",

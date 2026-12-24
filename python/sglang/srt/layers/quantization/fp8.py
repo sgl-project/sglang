@@ -4377,6 +4377,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         from sglang.srt.layers.moe.moe_runner.aiter import (
             AiterMoeQuantInfo,
             AiterQuantType,
+            aiter_silu_limit,
         )
 
         w13_weight = layer.w13_weight
@@ -4433,7 +4434,11 @@ class Fp8MoEMethod(FusedMoEMethodBase):
 
         fused_moe_kwargs = None
         gate_up_interleaved = getattr(layer, "_aiter_gate_up_interleaved", None)
-        swiglu_limit = self.moe_runner_config.swiglu_limit or 0.0
+        swiglu_limit = (
+            aiter_silu_limit(self.moe_runner_config)
+            if self.is_fp4_expert
+            else self.moe_runner_config.swiglu_limit or 0.0
+        )
         if gate_up_interleaved is not None and (self.is_fp4_expert or swiglu_limit > 0):
             from aiter.ops.flydsl.moe_common import GateMode
 
@@ -4450,7 +4455,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             fp8_activations = (
                 _is_shuffle_moe_mxfp4
                 and gate_up_interleaved is True
-                and swiglu_limit == 0.0
+                and not self.moe_runner_config.swiglu_limit
             )
 
         return AiterMoeQuantInfo(

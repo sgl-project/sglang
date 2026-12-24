@@ -1236,6 +1236,7 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         from sglang.srt.layers.moe.moe_runner.aiter import (
             AiterMoeQuantInfo,
             AiterQuantType,
+            aiter_silu_limit,
             aiter_swiglu_oai_limit,
         )
 
@@ -1283,9 +1284,7 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             intermediate_pad=self._aiter_intermediate_pad(
                 layer, self.moe_runner_config
             ),
-            swiglu_limit=(
-                swiglu_oai_limit or self.moe_runner_config.swiglu_limit or 0.0
-            ),
+            swiglu_limit=swiglu_oai_limit or aiter_silu_limit(self.moe_runner_config),
             fused_moe_kwargs=_fused_moe_kwargs,
         )
         return quant_info

@@ -415,6 +415,9 @@ class TestFp8MoEAiterQuantInfo(CustomTestCase):
         ):
             method.moe_runner_config = MoeRunnerConfig(swiglu_limit=10.0)
             clamped_quant_info = method.maybe_get_hip_aiter_quant_info(layer)
+            # Step-3.5 and Ling-3 give their limit without an alpha.
+            method.moe_runner_config = MoeRunnerConfig(gemm1_clamp_limit=7.0)
+            gemm1_quant_info = method.maybe_get_hip_aiter_quant_info(layer)
             method.moe_runner_config = MoeRunnerConfig(swiglu_limit=0.0)
             quant_info = method.maybe_get_hip_aiter_quant_info(layer)
             layer.fp8_activations = False
@@ -423,6 +426,9 @@ class TestFp8MoEAiterQuantInfo(CustomTestCase):
         self.assertIsNotNone(clamped_quant_info)
         self.assertEqual(clamped_quant_info.swiglu_limit, 10.0)
         self.assertFalse(clamped_quant_info.fp8_activations)
+        self.assertEqual(gemm1_quant_info.swiglu_limit, 7.0)
+        # AITER's BF16-activation kernels have no clamp, so FP8 stays forced.
+        self.assertTrue(gemm1_quant_info.fp8_activations)
         self.assertEqual(
             clamped_quant_info.fused_moe_kwargs, {"gate_mode": "interleave"}
         )
