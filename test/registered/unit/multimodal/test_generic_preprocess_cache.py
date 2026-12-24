@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import io
+import threading
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -12,7 +14,7 @@ from unittest.mock import patch
 import numpy as np
 import torch
 import transformers
-from PIL import Image
+from PIL import ExifTags, Image
 from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import Glm4vImageProcessor as HfGlm4vImageProcessor
 from transformers import (
@@ -29,12 +31,14 @@ from transformers import (
     PreTrainedTokenizerFast,
 )
 
+from sglang.srt.environ import envs
 from sglang.srt.multimodal.cache import (
     ADMIT_ALL,
     ADMIT_ON_REUSE,
     MultimodalPreprocessCache,
     snapshot_media,
 )
+from sglang.srt.multimodal.cache.identity import fast_uncached_media_identity
 from sglang.srt.multimodal.media_artifacts.base import (
     MediaArtifactInput,
     build_image_artifact,
@@ -397,6 +401,15 @@ class TestGlm4vPreprocessCache(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "no <|image|> placeholder"):
             asyncio.run(cached.process_mm_data_async([img_a], "describe screen", req))
 
+        # unmatched video markers with image-only inputs must be rejected, not left in ids
+        vid_tok = "<|begin_of_video|><|video|><|end_of_video|>"
+        mixed_str = f"describe {img_tok} and {vid_tok}"
+        mixed_ids = uncached._encode_image_prompt(mixed_str)
+        for bad_prompt in (mixed_str, mixed_ids):
+            with self.subTest(prompt_type=type(bad_prompt).__name__):
+                with self.assertRaises(ValueError):
+                    asyncio.run(cached.process_mm_data_async([img_a], bad_prompt, req))
+
 
 class TestMiniMaxM3PreprocessCache(CustomTestCase):
     def setUp(self):
@@ -551,6 +564,61 @@ class TestMiniMaxM3PreprocessCache(CustomTestCase):
                     req,
                 )
             )
+
+    def test_minimax_m3_rejects_unmatched_video_markers_and_honors_worker_limit(self):
+        img_a = _png_bytes(320, 224, 23)
+        img_b = _png_bytes(320, 224, 24)
+        img_tok = "]<]image[>["
+        vid_tok = "]<]video[>["
+        cached = self._build_minimax(m31=False, cache_mb=64, admission=ADMIT_ALL)
+        mixed_str = f"describe {img_tok} and {vid_tok}"
+        mixed_ids = cached._tokenizer.encode(mixed_str)
+        for bad_prompt in (mixed_str, mixed_ids):
+            with self.subTest(prompt_type=type(bad_prompt).__name__):
+                with self.assertRaises(ValueError):
+                    asyncio.run(
+                        cached.process_mm_data_async(
+                            [img_a], None, bad_prompt, _NO_VIDEO
+                        )
+                    )
+
+        # with mm_processor_worker_num=1, concurrent misses must not overlap on io threads
+        self.assertIsNone(cached.mm_processor_executor)
+        lock = threading.Lock()
+        active = 0
+        max_active = 0
+        orig_preprocess = cached._processor.image_processor.preprocess
+
+        def tracked_preprocess(*args, **kwargs):
+            nonlocal active, max_active
+            with lock:
+                active += 1
+                max_active = max(max_active, active)
+            try:
+                time.sleep(0.03)
+                return orig_preprocess(*args, **kwargs)
+            finally:
+                with lock:
+                    active -= 1
+
+        async def run_two():
+            return await asyncio.gather(
+                cached.process_mm_data_async(
+                    [img_a], None, f"describe {img_tok}", _NO_VIDEO
+                ),
+                cached.process_mm_data_async(
+                    [img_b], None, f"describe {img_tok}", _NO_VIDEO
+                ),
+            )
+
+        with patch.object(
+            cached._processor.image_processor,
+            "preprocess",
+            side_effect=tracked_preprocess,
+        ):
+            outs = asyncio.run(run_two())
+        self.assertEqual(len(outs), 2)
+        self.assertEqual(max_active, 1)
 
 
 class TestGenericBaseProcessorImageCache(CustomTestCase):
@@ -1038,16 +1106,20 @@ class TestGenericPreprocessCacheSafetyAndOomGates(CustomTestCase):
         self.assertFalse(cache.put("raw-device", retained))
         self.assertTrue(cache.put("host-copy", cached))
 
-    def test_gpu_oom_cpu_fallback_does_not_pollute_cache(self):
+    def test_gpu_oom_cpu_fallback_does_not_pollute_cache_or_reuse_gpu_identity(self):
         proc = self._build_gemma3(cache_mb=64, admission=ADMIT_ALL)
         raw = _png_bytes(112, 112, 401)
         orig_process_images = proc._processor._process_images
         calls: list[str | None] = []
+        fail_cuda = True
 
-        def oom_on_cuda(images, **kwargs):
+        def maybe_oom_on_cuda(images, **kwargs):
             calls.append(kwargs.get("device"))
             if kwargs.get("device") == "cuda:0":
-                raise torch.OutOfMemoryError("CUDA out of memory")
+                if fail_cuda:
+                    raise torch.OutOfMemoryError("CUDA out of memory")
+                kwargs.pop("device", None)
+                return orig_process_images(images, **kwargs)
             kwargs.pop("device", None)
             return orig_process_images(images, **kwargs)
 
@@ -1058,18 +1130,137 @@ class TestGenericPreprocessCacheSafetyAndOomGates(CustomTestCase):
                 "_temporary_fast_processor_cuda_pool",
                 side_effect=lambda _dev: contextlib.nullcontext(),
             ),
-            patch.object(proc._processor, "_process_images", side_effect=oom_on_cuda),
+            patch.object(
+                proc._processor, "_process_images", side_effect=maybe_oom_on_cuda
+            ),
         ):
-            out = asyncio.run(
+            fallback_out = asyncio.run(
                 proc.process_mm_data_async(
                     [raw],
                     "describe <start_of_image>",
                     _NO_VIDEO,
                 )
             )
-        self.assertEqual(calls, ["cuda:0", "cpu"])
-        self.assertEqual(len(out.mm_items), 1)
-        self.assertEqual(len(proc.mm_preprocess_cache), 0)
+            self.assertEqual(calls, ["cuda:0", "cpu"])
+            self.assertEqual(len(proc.mm_preprocess_cache), 0)
+
+            fail_cuda = False
+            gpu_out = asyncio.run(
+                proc.process_mm_data_async(
+                    [raw],
+                    "describe <start_of_image>",
+                    _NO_VIDEO,
+                )
+            )
+        self.assertEqual(len(proc.mm_preprocess_cache), 1)
+        # CPU OOM fallback item identity must not collide with the primary GPU identity
+        self.assertNotEqual(
+            fallback_out.mm_items[0].identity, gpu_out.mm_items[0].identity
+        )
+        self.assertNotEqual(
+            fallback_out.mm_items[0].pad_value, gpu_out.mm_items[0].pad_value
+        )
+
+        # decode_fallback also marks the artifact uncacheable and hashes actual pixels
+        fake_key = "sha256:" + "b" * 64
+        primary = build_image_artifact(
+            MediaArtifactInput(fake_key, fake_key, Modality.IMAGE, None, retain=True),
+            [(torch.ones((2, 2)), {}, 1)],
+            max_cache_size_bytes=1024 * 1024,
+        )
+        fallback_a = build_image_artifact(
+            MediaArtifactInput(
+                fake_key,
+                fake_key,
+                Modality.IMAGE,
+                None,
+                retain=True,
+                decode_fallback=True,
+            ),
+            [(torch.ones((2, 2)), {}, 1)],
+            max_cache_size_bytes=1024 * 1024,
+        )
+        fallback_b = build_image_artifact(
+            MediaArtifactInput(
+                fake_key,
+                fake_key,
+                Modality.IMAGE,
+                None,
+                retain=True,
+                decode_fallback=True,
+            ),
+            [(torch.zeros((2, 2)), {}, 1)],
+            max_cache_size_bytes=1024 * 1024,
+        )
+        self.assertIsNone(fallback_a.cache_value())
+        self.assertEqual(
+            len(
+                {primary.feature_hash, fallback_a.feature_hash, fallback_b.feature_hash}
+            ),
+            3,
+        )
+
+    def test_pil_exif_orientation_separates_cache_keys_and_preserves_rotation(self):
+        pixels = np.zeros((32, 32, 3), dtype=np.uint8)
+        pixels[:16, :, 0] = 255
+        pixels[16:, :, 2] = 255
+
+        def pil_with_orientation(orientation: int) -> Image.Image:
+            img = Image.fromarray(pixels.copy())
+            exif = img.getexif()
+            exif[ExifTags.Base.Orientation] = orientation
+            img.info["exif"] = exif.tobytes()
+            return img
+
+        img_ori1 = pil_with_orientation(1)
+        img_ori3 = pil_with_orientation(3)
+        self.assertNotEqual(
+            snapshot_media(img_ori1).content_digest,
+            snapshot_media(img_ori3).content_digest,
+        )
+        self.assertNotEqual(
+            fast_uncached_media_identity(img_ori1, artifact_key="k"),
+            fast_uncached_media_identity(img_ori3, artifact_key="k"),
+        )
+
+        uncached = self._build_gemma3(cache_mb=0, admission=ADMIT_ALL)
+        cached = self._build_gemma3(cache_mb=64, admission=ADMIT_ALL)
+        prompt = "describe <start_of_image> and <start_of_image>"
+        want = asyncio.run(
+            uncached.process_mm_data_async([img_ori1, img_ori3], prompt, _NO_VIDEO)
+        )
+        got = asyncio.run(
+            cached.process_mm_data_async([img_ori1, img_ori3], prompt, _NO_VIDEO)
+        )
+        _assert_outputs_bit_exact(self, got, want)
+        self.assertFalse(torch.equal(got.mm_items[0].feature, got.mm_items[1].feature))
+        self.assertEqual(len(cached.mm_preprocess_cache), 2)
+        self.assertNotEqual(got.mm_items[0].identity, got.mm_items[1].identity)
+
+    def test_skip_compute_hash_assigns_fresh_identity_on_cache_hit(self):
+        proc = self._build_gemma3(cache_mb=64, admission=ADMIT_ALL)
+        raw = _png_bytes(112, 112, 455)
+        with envs.SGLANG_MM_SKIP_COMPUTE_HASH.override(True):
+            first = asyncio.run(
+                proc.process_mm_data_async(
+                    [raw], "describe <start_of_image>", _NO_VIDEO
+                )
+            )
+            proc.finalize_cache_identities(first)
+            self.assertEqual(len(proc.mm_preprocess_cache), 1)
+            with patch.object(
+                proc._processor,
+                "_process_images",
+                side_effect=AssertionError("cache hit must not call _process_images"),
+            ):
+                second = asyncio.run(
+                    proc.process_mm_data_async(
+                        [raw], "describe <start_of_image>", _NO_VIDEO
+                    )
+                )
+            proc.finalize_cache_identities(second)
+        self.assertNotEqual(first.mm_items[0].identity, second.mm_items[0].identity)
+        self.assertNotEqual(first.mm_items[0].pad_value, second.mm_items[0].pad_value)
 
     def test_trusted_content_hash_via_context_skips_reading_source(self):
         proc = self._build_gemma3(

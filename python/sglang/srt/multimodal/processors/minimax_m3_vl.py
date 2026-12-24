@@ -594,16 +594,10 @@ class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
                 kwargs["max_long_side_pixel"] = limit
         return kwargs
 
-    async def _run_preprocess_and_build_artifact_batch(self, entries):
-        if self.mm_processor_executor is not None:
-            return await super()._run_preprocess_and_build_artifact_batch(entries)
-        # match the uncached path: concurrent requests stay off the event loop,
-        # while a lone request avoids an extra thread hop
-        if self._requests_in_flight > 1:
-            return await asyncio.get_running_loop().run_in_executor(
-                self.io_executor, self._prepare_artifacts, entries
-            )
-        return self._prepare_artifacts(entries)
+    def _prompt_has_video_marker(self, input_text: str | list[int]) -> bool:
+        if isinstance(input_text, str):
+            return self.VIDEO_TOKEN in input_text
+        return self.VIDEO_TOKEN_ID in input_text
 
     def prepare_artifact_batch(
         self,
@@ -708,7 +702,8 @@ class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
                 {
                     self.IM_TOKEN_ID: [
                         list(artifact.replacement_token_ids) for artifact in artifacts
-                    ]
+                    ],
+                    self.VIDEO_TOKEN_ID: [],
                 },
                 im_start_id=self.IM_START_TOKEN_ID,
             )
@@ -884,6 +879,7 @@ class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
             and not any(
                 item is None or self._is_preprocessed_input(item) for item in image_data
             )
+            and not self._prompt_has_video_marker(input_text)
             and (
                 isinstance(input_text, list)
                 or (

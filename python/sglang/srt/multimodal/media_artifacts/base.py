@@ -48,13 +48,15 @@ from sglang.srt.multimodal.cache import (
     build_artifact_key,
     media_preprocess_kwargs,
     parse_content_hash,
-    resolve_multimodal_item_hash,
     snapshot_media,
 )
 from sglang.srt.multimodal.cache.digest import structured_digest
 from sglang.srt.multimodal.cache.identity import (
     fast_uncached_media_identity,
+    next_uncached_identity,
     read_media_bytes,
+    resolve_multimodal_item_hashes,
+    should_skip_mm_content_hash,
     should_use_batch_only_media_identity,
 )
 from sglang.srt.multimodal.media_budget import (
@@ -151,6 +153,8 @@ class MediaArtifactInput:
     uncached_identity: Optional[bytes] = None
     # per-item request options included in artifact_key (e.g. max_long_side_pixel)
     preprocess_kwargs: Mapping[str, Any] = dataclasses.field(default_factory=dict)
+    # True when GPU JPEG decode fell back to CPU PIL for this miss
+    decode_fallback: bool = False
 
 
 class _MediaProbe(msgspec.Struct, frozen=True):
@@ -1168,6 +1172,24 @@ class _MediaArtifactCacheCore:
             self.validate_artifact(artifact, entry)
         return artifacts
 
+    def _effective_gpu_image_decode(self) -> Any:
+        if "gpu_image_decode" in self.__dict__:
+            return self.__dict__["gpu_image_decode"]
+        for cls in type(self).__mro__:
+            if "gpu_image_decode" in cls.__dict__:
+                return cls.__dict__["gpu_image_decode"]
+        return False
+
+    def _decoded_on_fallback_backend(
+        self, snapshot: MediaSnapshot, media: Any, modality: Modality
+    ) -> bool:
+        return (
+            modality == Modality.IMAGE
+            and isinstance(snapshot.data, bytes)
+            and is_jpeg_with_cuda(snapshot.data, self._effective_gpu_image_decode())
+            and not (isinstance(media, torch.Tensor) and media.device.type != "cpu")
+        )
+
     async def _compute_cache_misses(
         self,
         claimed: Sequence[_ClaimedMiss],
@@ -1200,21 +1222,26 @@ class _MediaArtifactCacheCore:
             for claim, future in zip(undecoded, decodes):
                 failing_key = claim.miss.key
                 decoded_media[claim.miss.key] = await worker_result(future, decodes)
-            entries = [
-                MediaArtifactInput(
-                    content_digest=claim.snapshot.content_digest,
-                    artifact_key=claim.miss.key,
-                    modality=modality,
-                    media=(
-                        claim.media
-                        if claim.media is not None
-                        else decoded_media[claim.miss.key]
-                    ),
-                    retain=claim.retain,
-                    preprocess_kwargs=claim.preprocess_kwargs,
+            entries = []
+            for claim in claimed:
+                media = (
+                    claim.media
+                    if claim.media is not None
+                    else decoded_media[claim.miss.key]
                 )
-                for claim in claimed
-            ]
+                entries.append(
+                    MediaArtifactInput(
+                        content_digest=claim.snapshot.content_digest,
+                        artifact_key=claim.miss.key,
+                        modality=modality,
+                        media=media,
+                        retain=claim.retain,
+                        preprocess_kwargs=claim.preprocess_kwargs,
+                        decode_fallback=self._decoded_on_fallback_backend(
+                            claim.snapshot, media, modality
+                        ),
+                    )
+                )
 
             # 2. preprocess all decoded misses as one model batch
             failing_key = claimed[0].miss.key if len(claimed) == 1 else None
@@ -1445,12 +1472,13 @@ def build_image_artifact(
     2. When ``entry.retain`` is False (for example 0%-hit under reuse
        admission), skip slice copies and D2H copies entirely.
     """
+    effective_cacheable = cacheable and not entry.decode_fallback
     artifact_items: list[ImageArtifactItem] = []
     for feature, model_specific_data, num_offsets in items:
         cache_feature = None
         cache_msd = None
         msd = dict(model_specific_data)
-        if entry.retain and cacheable:
+        if entry.retain and effective_cacheable:
             if isinstance(feature, torch.Tensor) and feature.device.type != "cpu":
                 cache_feature = detach_shared_cpu_tensor(
                     copy_to_host(feature), max_cache_size_bytes
@@ -1473,16 +1501,37 @@ def build_image_artifact(
             )
         )
     items_tuple = tuple(artifact_items)
+    if effective_cacheable:
+        # compute deterministically from the verified artifact key; per-request
+        # SGLANG_MM_SKIP_COMPUTE_HASH handling happens in build_image_mm_items
+        feature_hash = resolve_multimodal_item_hashes(
+            [{"namespace": entry.artifact_key}], force_compute=True
+        )[0]
+    else:
+        # fallback decode/preprocess pixels may differ from the primary backend,
+        # so hash the actual produced tensors and metadata into the item identity
+        feature_hash = resolve_multimodal_item_hashes(
+            [
+                {
+                    "modality": "image",
+                    "namespace": entry.artifact_key,
+                    "feature": [
+                        (item.feature, item.model_specific_data) for item in items_tuple
+                    ],
+                }
+            ],
+            force_compute=True,
+        )[0]
     return ImagePreprocessArtifact(
         content_digest=entry.content_digest,
         artifact_key=entry.artifact_key,
-        feature_hash=resolve_multimodal_item_hash(namespace=entry.artifact_key),
+        feature_hash=feature_hash,
         feature=items_tuple[0].feature if items_tuple else None,
         items=items_tuple,
         replacement_text=replacement_text,
         num_image_tokens=num_image_tokens,
         replacement_token_ids=replacement_token_ids,
-        cacheable=cacheable,
+        cacheable=effective_cacheable,
     )
 
 
@@ -1550,6 +1599,7 @@ def build_image_mm_items(
 
     mm_items: list[MultimodalDataItem] = []
     offset_cursor = 0
+    skip_hash = should_skip_mm_content_hash(preprocess_cache_enabled=True)
     for artifact in artifacts:
         total_items = len(artifact.items)
         for item_index, template in enumerate(artifact.items):
@@ -1565,9 +1615,14 @@ def build_image_mm_items(
                     template.model_specific_data
                 ),
             )
-            mm_item.set_identity(
-                _artifact_item_identity(artifact.feature_hash, item_index, total_items)
-            )
+            if skip_hash:
+                mm_item.set_identity(next_uncached_identity())
+            else:
+                mm_item.set_identity(
+                    _artifact_item_identity(
+                        artifact.feature_hash, item_index, total_items
+                    )
+                )
             mm_items.append(mm_item)
     return mm_items
 

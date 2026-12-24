@@ -737,6 +737,13 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
             )
         ]
 
+    def _prompt_has_video_marker(self, input_text: Union[str, list]) -> bool:
+        if isinstance(input_text, str):
+            return self.VIDEO_TOKEN in input_text
+        return (
+            self.VIDEO_TOKEN_ID in input_text or self.VIDEO_START_TOKEN_ID in input_text
+        )
+
     async def _process_cached_images(
         self,
         image_data: List[Union[str, bytes]],
@@ -778,6 +785,8 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
         if (
             placeholder_id is None
             or any(count is None for count in counts)
+            or self.VIDEO_TOKEN_ID in prompt_ids
+            or self.VIDEO_START_TOKEN_ID in prompt_ids
             or prompt_ids.count(placeholder_id) != len(counts)
         ):
             return None
@@ -844,6 +853,7 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
             and self.mm_preprocess_cache is not None
             and self.mm_preprocess_cache.enabled
             and isinstance(input_text, (str, list))
+            and not self._prompt_has_video_marker(input_text)
             and not any(
                 item is None or self._is_preprocessed_input(item) for item in image_data
             )
