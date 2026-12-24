@@ -1,4 +1,5 @@
-# Updated from SemiAnalysisAI/InferenceX#5511 (2f46089ea8) for Wave-11A-E k3.1-amd-agentX:
+# C48 uses the Kimi K3.1 DFlash L6 UniBoost configuration on the paired AgentX branches.
+# The other overrides retain the Wave-11A-E settings from SemiAnalysisAI/InferenceX#5511:
 #   - sgl-project/sglang:k3.1-amd-agentX @ ad009a9c4c
 #   - sgl-project/sgl-amd-mono:k3.1-amd-agentX @ bc12fd4c3c
 # Keeps only strict Pareto-frontier rungs on (tot tok/s/GPU, InferenceX P90 = 1000 / ITL_p90)
@@ -181,28 +182,45 @@ override_tp8_dcp8_c48:
         page-size: 8
         mem-fraction-static: 0.890
         mamba-full-memory-ratio: 0.65
-        max-mamba-cache-size: 320
+        max-mamba-cache-size: 256
         enable-hierarchical-cache: true
-        hicache-ratio: 2.95
+        hicache-ratio: 3.5
         hicache-io-backend: kernel
         hicache-mem-layout: page_first
         hicache-write-policy: write_back
         radix-eviction-policy: state_cost
-        schedule-policy: lpm
+        schedule-policy: uniboost
+        uniboost-gamma: 1.25
         schedule-conservativeness: 0.35
         min-free-slots-delay: 1
-        # DSpark-interactivity Pareto point (InfX P90 >= 52; Wave-6G measured 22,718.6 @ 52.27 P90,
-        # Wave-11E projected >25-27k @ 52-60 P90 beating TokenSpeed DSpark on both axes).
         max-running-requests: 48
-        cuda-graph-bs-decode: [1, 2, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48]
+        cuda-graph-bs-decode: [1, 2, 4, 6, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 30, 32, 36, 40, 44, 48]
         cuda-graph-backend-prefill: disabled
-        prefill-decode-interval: 64
-        prefill-decode-interval-min-bs: 12
+        chunked-prefill-size: 24576
+        max-prefill-tokens: 24576
+        prefill-decode-interval: 58
+        prefill-decode-interval-min-bs: 19
+        prefill-decode-interval-min-steps: 4
         speculative-num-draft-tokens: 6
+        pre-warm-nccl: true
       env:
         SGLANG_HICACHE_MAMBA_HOST_DTYPE: int8
         SGLANG_HICACHE_MAMBA_HOST_RATIO: '5.5'
         SGLANG_ROCM_RUNTIME_RESERVE_GB: '12'
+        SGLANG_ROCM_K3_A4W4_MIN_TOKENS: '4096'
+        SGLANG_ROCM_SPARSE_MLA_PREFILL_FP8: '0'
+        SGLANG_ENABLE_ROCM_K3_REPLICATED_PREFILL_SHARED_EXPERTS: '1'
+        SGLANG_ROCM_K3_PREFILL_SHARED_EXPERTS_START_LAYER: '39'
+        SGLANG_ROCM_KDA_COMPACT_SPEC_RING: '1'
+        SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND: python
+        SGLANG_AMD_MONO_K31_WIDE_OPT: '130943'
+        SGLANG_ROCM_FP4_INDEXER_FRONT_HIP: '1'
+        SGLANG_ROCM_MLA_ABSORB_BMM_TRITON: '1'
+        SGLANG_ROCM_FP4_MQA_WIDE_PLAN: '1'
+        SGLANG_ROCM_ATTN_RES_HIP: '0'
+        SGLANG_ROCM_K3_FUSED_DECODE_A8W4: '0'
+        SGLANG_ROCM_K3_PREFILL_ZEROCOPY: hip
+        K31_C48_WARM_METADATA: '1'
   benchmark:
     env:
       CONC: '48'

@@ -775,6 +775,17 @@ class Scheduler(
         )
         self.disable_radix_cache = result.disable_radix_cache
         self.tree_cache = result.tree_cache
+        if (
+            _is_hip
+            and os.getenv("K31_C48_WARM_METADATA") == "1"
+            and self.spec_algorithm.is_dflash()
+            and "KimiK31ForConditionalGeneration"
+            in (self.model_config.hf_config.architectures or ())
+        ):
+            from sglang.srt.managers.c48_metadata_warmup import warm_c48_metadata
+
+            warm_c48_metadata(torch.device("cuda", torch.cuda.current_device()))
+            logger.info("K31_C48_WARM_METADATA verified DFlash B1..48 and KDA slots")
         self.mm_prefix_page_size = self._mm_cache_proof_page_size()
         if self.enable_hierarchical_cache:
             cache_controller = self.tree_cache.cache_controller
