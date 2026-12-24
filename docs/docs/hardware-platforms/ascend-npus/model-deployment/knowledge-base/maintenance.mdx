@@ -1,0 +1,54 @@
+---
+title: Maintaining This Knowledge Base
+description: How to add a model page, record a benchmark and keep the index in sync.
+---
+
+# Maintaining This Knowledge Base
+
+The value of a knowledge base is that it stays true. This page is the checklist
+for everyone who touches it.
+
+## Update cadence
+
+| Section | Cadence | Owner |
+| --- | --- | --- |
+| Model support matrix | Per model page added | contributor adding the page |
+| Deployment / quantization / hardware pages | Per CANN major release | docs maintainer |
+| Performance benchmarks | Per measured model | contributor adding the number |
+| Troubleshooting | On every new confirmed root cause | whoever fixes it |
+
+## Adding a model page
+
+1. Create `model-deployment/best-practices/<model>.mdx` with a frontmatter
+   `title` and `description`, plus a copy-paste launch command for a named
+   hardware shape.
+2. Add a row to the [Model support matrix](./model-matrix) linking to the page.
+3. If you measured it, add a row to
+   [Performance benchmarks](./performance-benchmarks) with the full
+   "what to hold constant" fields.
+4. Add the page to the docs nav (`docs/docs.json`) if the section uses explicit
+   navigation.
+
+## Recording a benchmark
+
+- Use the protocol in [Performance benchmarks](./performance-benchmarks)
+  exactly: 20 warm-up, 200 prompts, fixed shape, fixed seed.
+- Record the environment tuple: chip, CANN, torch_npu, SGLang commit.
+- If you cannot hold a field constant, leave the cell blank rather than mixing
+  conditions.
+
+## Reviewing a change
+
+- A model page without a matrix row is incomplete.
+- A benchmark without an environment tuple is not reproducible — reject it.
+- A flag that no longer exists in `launch_server --help` must be removed.
+
+## Keeping links alive
+
+The tables in `index.mdx` and `model-matrix.mdx` are the entry points; a broken
+link there is worse than a missing page. When renaming or moving a page, update
+every table in the same PR.
+
+## Update cadence
+
+This page itself is reviewed once per documentation release.
