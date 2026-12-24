@@ -15,15 +15,9 @@ from typing import Any
 import numpy as np
 from PIL import Image
 
-from sglang.multimodal_gen.configs.pipeline_configs.cosmos3 import Cosmos3Config
 from sglang.multimodal_gen.configs.pipeline_configs.pi05 import Pi05PipelineConfig
 from sglang.multimodal_gen.configs.sample.action import ActionSamplingParams
-from sglang.multimodal_gen.configs.sample.cosmos3 import Cosmos3SamplingParams
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
-from sglang.multimodal_gen.runtime.entrypoints.action.cosmos3 import (
-    build_cosmos3_action_sampling_params,
-    cosmos3_action_metadata,
-)
 from sglang.multimodal_gen.runtime.entrypoints.local_media import admit_media
 from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
     async_scheduler_client,
@@ -228,8 +222,6 @@ def images_from_observation(
 
 def action_metadata(server_args: ServerArgs) -> dict[str, Any]:
     pipeline_config = server_args.pipeline_config
-    if isinstance(pipeline_config, Cosmos3Config):
-        return cosmos3_action_metadata(server_args)
     metadata = pipeline_config.action_metadata(server_args)
     if metadata is not None:
         return metadata
@@ -515,18 +507,14 @@ def build_action_sampling_params(
             server_args,
             sampling_params_cls,
         )
-    if issubclass(sampling_params_cls, Cosmos3SamplingParams):
-        observation = _action_request_to_observation(payload)
-        if (payload.get("parameters") or {}).get("rtc_guidance") is not None or (
-            observation.get("rtc_guidance") is not None
-        ):
-            raise ValueError("This policy does not support rtc_guidance")
-        return build_cosmos3_action_sampling_params(
-            payload,
-            observation,
-            server_args,
-            sampling_params_cls,
-        )
+    observation = _action_request_to_observation(payload)
+    sampling_params = sampling_params_cls.from_action_request(
+        payload,
+        observation,
+        server_args,
+    )
+    if sampling_params is not None:
+        return sampling_params
     raise ValueError(
         f"Action endpoint is not implemented for {sampling_params_cls.__name__}"
     )
@@ -595,10 +583,7 @@ def action_generation_response(
     action_shape = data[0]["action"]["shape"]
 
     pipeline_config = server_args.pipeline_config
-    if isinstance(pipeline_config, Cosmos3Config):
-        default_num_inference_steps = Cosmos3SamplingParams().num_inference_steps
-    else:
-        default_num_inference_steps = pipeline_config.default_num_inference_steps
+    default_num_inference_steps = pipeline_config.action_default_num_inference_steps()
 
     response = {
         "id": output.get("request_id") or f"act_{uuid.uuid4().hex}",

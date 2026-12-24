@@ -353,6 +353,13 @@ class ComposedPipelineBase(ABC):
                 f"{self.pipeline_name} does not support separate prompt/image encoder roles"
             )
 
+    def extra_allowed_modules_for_role(
+        self, role: RoleType, task_name: str
+    ) -> set[str]:
+        """Return extra checkpoint module names retained for a disaggregation role."""
+        del role, task_name
+        return set()
+
     def _get_extra_allowed_modules_for_role(
         self, role: RoleType, task_name: str
     ) -> set[str]:
@@ -365,7 +372,6 @@ class ComposedPipelineBase(ABC):
                 "QwenImage21Pipeline": {"vae"},
                 "QwenImageLayeredPipeline": {"vae", "transformer"},
                 "LongCatImageEditPipeline": {"vae"},
-                "GlmImagePipeline": {"vae", "transformer"},
                 "WanImageToVideoPipeline": {"vae"},
                 "WanImageToVideoDmdPipeline": {"vae"},
                 "MOVA": {"video_vae", "audio_vae"},
@@ -377,12 +383,9 @@ class ComposedPipelineBase(ABC):
         extra_allowed_modules = set(
             role_to_pipeline_modules.get(role, {}).get(self.pipeline_name, set())
         )
-        if (
-            role == RoleType.DENOISER
-            and self.pipeline_name == "GlmImagePipeline"
-            and getattr(self.server_args, "srt_encoder_url", None) is not None
-        ):
-            extra_allowed_modules.update({"text_encoder", "tokenizer", "vae"})
+        extra_allowed_modules.update(
+            self.extra_allowed_modules_for_role(role, task_name)
+        )
 
         if role == RoleType.DENOISER and task_name == "ti2v":
             if self.pipeline_name in {
