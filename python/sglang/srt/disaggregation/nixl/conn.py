@@ -3812,7 +3812,9 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         elif isinstance(body, StagingRsp):
             # Staging: decode replies with allocated staging offset
             if self.enable_staging:
-                handle_staging_rsp(body, self.transfer_infos)
+                handle_staging_rsp(
+                    body, self.transfer_infos, self._staging_ctx.prefetch_requested
+                )
         elif isinstance(body, AbortNotification):
             self._on_abort_notification(body)
         elif isinstance(body, KVArgsRegisterInfo):

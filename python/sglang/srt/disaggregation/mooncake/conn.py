@@ -4075,7 +4075,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             handle_watermark_msg(self._staging_ctx, body)
         elif isinstance(body, StagingRsp):
             # Staging: decode replies with allocated staging offset
-            handle_staging_rsp(body, self._staging_infos(body.room))
+            handle_staging_rsp(
+                body,
+                self._staging_infos(body.room),
+                self._staging_ctx.prefetch_requested,
+            )
         elif isinstance(body, AbortNotification):
             self._on_abort_notification(body)
         elif isinstance(body, KVArgsRegisterInfo):

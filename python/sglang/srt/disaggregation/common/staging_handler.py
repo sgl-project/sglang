@@ -659,8 +659,19 @@ def handle_watermark_msg(staging_ctx, watermark: Watermark) -> None:
         staging_ctx.watermark_cv.notify_all()
 
 
-def handle_staging_rsp(rsp: StagingRsp, transfer_infos: dict) -> None:
+def handle_staging_rsp(
+    rsp: StagingRsp, transfer_infos: dict, staging_requested: set
+) -> None:
     """Update transfer info with a STAGING_RSP allocation."""
+    # Only requested chunks may grow the staging lists to chunk_idx + 1.
+    if (rsp.room, rsp.chunk_idx, rsp.session_id) not in staging_requested:
+        logger.warning(
+            "STAGING_RSP dropped: chunk was never requested room=%s chunk=%d session=%s",
+            rsp.room,
+            rsp.chunk_idx,
+            rsp.session_id,
+        )
+        return
     tinfo = transfer_infos.get(rsp.room, {}).get(rsp.session_id)
     if tinfo is not None:
         if tinfo.staging is None:

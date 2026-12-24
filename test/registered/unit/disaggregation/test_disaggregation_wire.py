@@ -3695,7 +3695,8 @@ class TestMooncakeWireHv1Tv1(CustomTestCase):
         manager._staging_ctx = SimpleNamespace(
             allocator=SimpleNamespace(
                 get_base_ptr=lambda: 0x9000, get_total_size=lambda: 4096
-            )
+            ),
+            prefetch_requested=set(),
         )
         manager.kv_buffer_tensors = {"slot_layer_ids": [0, 1]}
         manager.exchange_aux_item_lens = True
@@ -3835,6 +3836,7 @@ class TestMooncakeWireHv1Tv1(CustomTestCase):
                     manager._on_transfer_info_ready_locked.call_args_list,
                     [call(1), call(2)],
                 )
+                manager._staging_ctx.prefetch_requested.add((1, 0, old.session_id))
                 receive(
                     manager.encode_shared(
                         StagingRsp(
@@ -3901,6 +3903,9 @@ class TestMooncakeWireHv1Tv1(CustomTestCase):
                     )
 
                 def staging_rsp(room, peer, rnd):
+                    manager._staging_ctx.prefetch_requested.add(
+                        (room, 0, peer.session_id)
+                    )
                     receive(
                         manager.encode_shared(
                             StagingRsp(
@@ -4286,7 +4291,8 @@ class TestNixlWireHv1Tv1(CustomTestCase):
         manager._staging_ctx = SimpleNamespace(
             allocator=SimpleNamespace(
                 get_base_ptr=lambda: 0x9000, get_total_size=lambda: 4096
-            )
+            ),
+            prefetch_requested=set(),
         )
         manager.enable_unified_memory = unified
         manager.exchange_aux_item_lens = True
