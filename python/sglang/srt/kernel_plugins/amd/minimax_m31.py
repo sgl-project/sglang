@@ -123,7 +123,6 @@ def _compatible(cfg, hf_config, quantization) -> bool:
         or cfg.attn_dp_size != 1
         or cfg.attn_cp_size != 1
         or cfg.dcp_size != 1
-        or cfg.disaggregation_mode != "null"
         or cfg.enable_lora
         or cfg.lora_paths
         or cfg.enable_amd_monokernel
@@ -167,12 +166,16 @@ def _compatible(cfg, hf_config, quantization) -> bool:
     if isinstance(graph, dict):
         # A raw JSON graph request has not passed the normal resolver yet.
         return False
-    if graph is None and (cfg.disable_cuda_graph or cfg.disable_prefill_cuda_graph):
+    if graph is None and cfg.disable_cuda_graph:
         return False
-    backend = graph.prefill.backend if graph else cfg.cuda_graph_backend_prefill
-    limit = graph.prefill.max_bs if graph else cfg.cuda_graph_max_bs_prefill
-    if backend not in (None, "breakable") or limit not in (None, 2048):
-        return False
+    # A PD decode server never prefills the target.
+    if cfg.disaggregation_mode != "decode":
+        if graph is None and cfg.disable_prefill_cuda_graph:
+            return False
+        backend = graph.prefill.backend if graph else cfg.cuda_graph_backend_prefill
+        limit = graph.prefill.max_bs if graph else cfg.cuda_graph_max_bs_prefill
+        if backend not in (None, "breakable") or limit not in (None, 2048):
+            return False
     return _is_m31_quark(hf_config)
 
 

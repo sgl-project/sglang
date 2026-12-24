@@ -94,6 +94,27 @@ class TestMiniMaxM31TP4(CustomTestCase):
         )
         self.assertFalse(_compatible(resolved_view(args), hf, "quark"))
 
+    def test_pd_decode_servers_need_no_prefill_graph(self):
+        hf = _checkpoint()
+        for field, value in (
+            ("disable_prefill_cuda_graph", True),
+            ("cuda_graph_backend_prefill", "disabled"),
+            ("cuda_graph_max_bs_prefill", 8192),
+        ):
+            with self.subTest(field=field):
+                args = {field: value}
+                self.assertFalse(_compatible(_args(**args), hf, "quark"))
+                args["disaggregation_mode"] = "decode"
+                self.assertTrue(_compatible(_args(**args), hf, "quark"))
+        no_graph = _args(disaggregation_mode="decode", disable_cuda_graph=True)
+        self.assertFalse(_compatible(no_graph, hf, "quark"))
+
+    def test_pd_prefill_servers_keep_the_prefill_graph(self):
+        hf = _checkpoint()
+        self.assertTrue(_compatible(_args(disaggregation_mode="prefill"), hf, "quark"))
+        no_graph = _args(disaggregation_mode="prefill", disable_prefill_cuda_graph=True)
+        self.assertFalse(_compatible(no_graph, hf, "quark"))
+
     def test_unsupported_layouts(self):
         hf = _checkpoint()
         for field, value in (
@@ -101,7 +122,6 @@ class TestMiniMaxM31TP4(CustomTestCase):
             ("pp_size", 2),
             ("attn_dp_size", 2),
             ("ep_size", 4),
-            ("disaggregation_mode", "prefill"),
             ("enable_lora", True),
             ("chunked_prefill_size", 65536),
             ("chunked_prefill_size", -1),
