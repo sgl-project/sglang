@@ -5,8 +5,8 @@ import sys
 import pytest
 import torch
 
-from sglang.multimodal_gen.runtime.distributed import sp_shard_utils as sps
-from sglang.multimodal_gen.runtime.distributed.sp_shard_utils import (
+from sglang.multimodal_gen.runtime.distributed.parallelism import sequence as sps
+from sglang.multimodal_gen.runtime.distributed.parallelism.sequence import (
     SpShard,
     shard_like,
     tail_attn_meta,

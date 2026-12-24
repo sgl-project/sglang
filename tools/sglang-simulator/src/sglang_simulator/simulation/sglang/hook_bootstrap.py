@@ -46,6 +46,7 @@ def install_simulator_hooks() -> None:
             scheduler.C_SglangPrefillAdderHook,
             scheduler.C_SchedulerRequestReceiver,
             disaggregation.C_PrefillBootstrapQueueHook,
+            disaggregation.C_DecodeRetractionHook,
             disaggregation.C_DecodeReceiverHook,
             disaggregation.C_DecodeTransferQueueHook,
             model_runner.C_ForwardBatchHook,

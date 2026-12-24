@@ -38,6 +38,10 @@ def advance_tracking(storage, req, update: TrackingAdvance) -> None:
             storage.release_tracking_slot(req, position)
     if update.preserve_previous:
         kv.mamba_prev_track_seqlen = kv.mamba_last_track_seqlen
+    elif update.last_position is not None:
+        # A new checkpoint (including a prefill on a reused row) can
+        # overwrite the position that used to hold the previous depth.
+        kv.mamba_prev_track_seqlen = None
     if update.boundary is not msgspec.UNSET:
         kv.mamba_last_track_seqlen = update.boundary
     if update.last_position is not None:
@@ -48,6 +52,31 @@ def advance_tracking(storage, req, update: TrackingAdvance) -> None:
         kv.mamba_prev_track_seqlen = None
 
 
+def tracking_at_park(table: ReqToTokenPool, kv) -> Optional[TrackingAdvance]:
+    """Release lazy lookahead, keeping readable eager checkpoints for the next key."""
+    position = kv.mamba_last_track_idx
+    if kv.mamba_ping_pong_track_buffer is None or position is None:
+        return None
+    last = kv.mamba_last_track_seqlen
+    end = kv.kv_committed_len
+    if table.enable_mamba_extra_buffer_lazy:
+        return TrackingAdvance(
+            boundary=(
+                last
+                if last is not None
+                and last <= end
+                and not kv.mamba_ping_pong_empty[position]
+                else None
+            ),
+            next_position=position,
+            forget_previous=True,
+            release_positions=(1 - position,),
+        )
+    if last is not None and last > end:
+        return tracking_up_to(table, kv, end)
+    return None
+
+
 def tracking_up_to(table: ReqToTokenPool, kv, up_to: int) -> TrackingAdvance:
     """The tracking of a record cut at ``up_to`` while a forward may still be in
     flight: its latest checkpoint at or before ``up_to``, or none. That forward
@@ -56,7 +85,11 @@ def tracking_up_to(table: ReqToTokenPool, kv, up_to: int) -> TrackingAdvance:
     if kv.mamba_ping_pong_track_buffer is None or position is None:
         return TrackingAdvance()
     last_len = kv.mamba_last_track_seqlen
-    if last_len is None or last_len <= up_to:
+    if (
+        last_len is not None
+        and last_len <= up_to
+        and not kv.mamba_ping_pong_empty[position]
+    ):
         return TrackingAdvance(forget_previous=True)
     other = table.get_mamba_ping_pong_other_idx(position)
     prev_len = kv.mamba_prev_track_seqlen

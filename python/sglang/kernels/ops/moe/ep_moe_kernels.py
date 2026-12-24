@@ -1299,8 +1299,15 @@ def _fp8_quant_expert_rows_kernel(
     in_base = inp + eid * tl.cast(s_in0, tl.int64) + offs
     out_base = out + eid * tl.cast(s_out0, tl.int64) + offs
     s_in1, s_out1 = tl.cast(s_in1, tl.int64), tl.cast(s_out1, tl.int64)
+    num_groups = n // GS
+    g_offs = hb * NG + tl.arange(0, NG)
+    g_mask = g_offs < num_groups
     sc_col = hb * (NG // 4 if UE8M0 else NG)
     sc_base = sc_ptr + eid * tl.cast(s_sc0, tl.int64) + sc_col * s_sc2
+    if UE8M0:
+        num_sc_cols = (num_groups + 3) // 4
+        sc_offs = tl.arange(0, NG // 4)
+        sc_mask = (sc_col + sc_offs) < num_sc_cols
     for t in tl.range(tid, ntok, step, num_stages=NS):
         r = tl.load(in_base + t * s_in1, mask=mask, other=0.0).to(tl.float32)
         x = tl.maximum(r, 0.0)
@@ -1310,6 +1317,7 @@ def _fp8_quant_expert_rows_kernel(
             bits = (amax * tl.div_rn(1.0, fp8_max)).to(tl.int32, bitcast=True)
             exp = ((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0).to(tl.int32)
             mul = ((254 - exp) << 23).to(tl.float32, bitcast=True)
+            exp = tl.where(g_mask, exp, 0)
         else:
             b = (tl.div_rn(fp8_max, amax).to(tl.int32, bitcast=True) >> 23) << 23
             mul = b.to(tl.float32, bitcast=True)
@@ -1320,9 +1328,11 @@ def _fp8_quant_expert_rows_kernel(
         sc_row = sc_base + t * s_sc1
         if UE8M0:
             w = tl.reshape(exp, (NG // 4, 4)) << (tl.arange(0, 4)[None, :] * 8)
-            tl.store(sc_row + tl.arange(0, NG // 4) * s_sc2, tl.sum(w, axis=1))
+            tl.store(sc_row + sc_offs * s_sc2, tl.sum(w, axis=1), mask=sc_mask)
         else:
-            tl.store(sc_row + tl.arange(0, NG) * s_sc2, tl.div_rn(1.0, mul))
+            tl.store(
+                sc_row + tl.arange(0, NG) * s_sc2, tl.div_rn(1.0, mul), mask=g_mask
+            )
 
 
 def relu2_masked_post_quant(x, *, masked_m, group_size, scale_tma_aligned, scale_ue8m0):
@@ -1338,17 +1348,131 @@ def relu2_masked_post_quant(x, *, masked_m, group_size, scale_tma_aligned, scale
     )
     if m == 0 or ne == 0:
         return out, out_sc
-    gpb = max(1, 512 // group_size)
-    while gpb > 1 and (n // group_size) % gpb:
-        gpb //= 2
-    if scale_ue8m0 and gpb % 4:
-        raise ValueError(f"packed UE8M0 scales need N % {4 * group_size} == 0")
+    if scale_ue8m0:
+        # Packed UE8M0 stores 4 group exponents per int32; keep gpb a multiple
+        # of 4 and zero-pad trailing out-of-range group exponents in the kernel.
+        gpb = max(4, 512 // group_size)
+    else:
+        gpb = max(1, 512 // group_size)
+        while gpb > 1 and (n // group_size) % gpb:
+            gpb //= 2
     bn = group_size * gpb
     bpe = min(triton.cdiv(m, 8), 1024) if ne == 1 else (64 if ne < 4 else 32)
     args = (x, *x.stride()[:2], out, *out.stride()[:2], out_sc, *out_sc.stride())
     kargs = (*args, masked_m, n, _FP8_E4M3_MAX, group_size, bn, 2, scale_ue8m0)
     grid = (triton.cdiv(n, bn), min(bpe, m), ne)
     _fp8_quant_expert_rows_kernel[grid](*kargs, num_warps=4)
+    return out, out_sc
+
+
+@triton.jit
+def _relu2_contig_post_quant_kernel(
+    inp,
+    s_in0,
+    out,
+    s_out0,
+    sc_ptr,
+    s_sc0,
+    s_sc1,
+    m_indices,
+    n,
+    fp8_max,
+    GS: tl.constexpr,
+    BN: tl.constexpr,
+    UE8M0: tl.constexpr,
+    HAS_M_INDICES: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    hb = tl.program_id(1)
+    if HAS_M_INDICES:
+        if tl.load(m_indices + row) < 0:
+            return
+    NG: tl.constexpr = BN // GS
+    offs = hb * BN + tl.arange(0, BN)
+    mask = offs < n
+    r = tl.load(inp + row * tl.cast(s_in0, tl.int64) + offs, mask=mask, other=0.0).to(
+        tl.float32
+    )
+    x = tl.maximum(r, 0.0)
+    x_2d = tl.reshape((x * x).to(tl.bfloat16).to(tl.float32), (NG, GS))
+    amax = tl.maximum(tl.max(tl.abs(x_2d), axis=1), 1e-10)
+    num_groups = n // GS
+    g_offs = hb * NG + tl.arange(0, NG)
+    g_mask = g_offs < num_groups
+    if UE8M0:
+        bits = (amax * tl.div_rn(1.0, fp8_max)).to(tl.int32, bitcast=True)
+        exp = ((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0).to(tl.int32)
+        mul = ((254 - exp) << 23).to(tl.float32, bitcast=True)
+        exp = tl.where(g_mask, exp, 0)
+    else:
+        scale = tl.div_rn(amax, fp8_max)
+        mul = tl.div_rn(1.0, scale)
+    q = tl.reshape(tl.clamp(x_2d * tl.reshape(mul, (NG, 1)), -fp8_max, fp8_max), (BN,))
+    tl.store(
+        out + row * tl.cast(s_out0, tl.int64) + offs,
+        q.to(out.dtype.element_ty),
+        mask=mask,
+    )
+    sc_col = hb * (NG // 4 if UE8M0 else NG)
+    s_sc1_i64 = tl.cast(s_sc1, tl.int64)
+    sc_row = sc_ptr + row * tl.cast(s_sc0, tl.int64) + sc_col * s_sc1_i64
+    if UE8M0:
+        num_sc_cols = (num_groups + 3) // 4
+        sc_offs = tl.arange(0, NG // 4)
+        sc_mask = (sc_col + sc_offs) < num_sc_cols
+        w = tl.reshape(exp, (NG // 4, 4)) << (tl.arange(0, 4)[None, :] * 8)
+        tl.store(sc_row + sc_offs * s_sc1_i64, tl.sum(w, axis=1), mask=sc_mask)
+    else:
+        tl.store(sc_row + tl.arange(0, NG) * s_sc1_i64, scale, mask=g_mask)
+
+
+def relu2_contig_post_quant(
+    x: torch.Tensor,
+    *,
+    m_indices: Optional[torch.Tensor] = None,
+    group_size: int,
+    scale_tma_aligned: bool,
+    scale_ue8m0: bool,
+):
+    from sglang.kernels.ops.quantization import fp8_kernel as _fk
+
+    assert x.ndim == 2 and x.is_contiguous() and x.shape[1] % group_size == 0
+    m, n = x.shape
+    out = torch.empty_like(x, dtype=torch.float8_e4m3fn)
+    mk_kw = {"group_size": group_size, "column_major_scales": scale_tma_aligned}
+    mk_kw |= {"scale_tma_aligned": scale_tma_aligned, "scale_ue8m0": scale_ue8m0}
+    out_sc = _fk.create_per_token_group_quant_fp8_output_scale(
+        x_shape=x.shape, device=x.device, **mk_kw
+    )
+    if m == 0:
+        return out, out_sc
+    if scale_ue8m0:
+        gpb = max(4, 512 // group_size)
+    else:
+        gpb = max(1, 512 // group_size)
+        while gpb > 1 and (n // group_size) % gpb:
+            gpb //= 2
+    bn = group_size * gpb
+    has_m_indices = m_indices is not None
+    m_idx_arg = m_indices if has_m_indices else out_sc
+    grid = (m, triton.cdiv(n, bn))
+    _relu2_contig_post_quant_kernel[grid](
+        x,
+        x.stride(0),
+        out,
+        out.stride(0),
+        out_sc,
+        out_sc.stride(0),
+        out_sc.stride(1),
+        m_idx_arg,
+        n,
+        _FP8_E4M3_MAX,
+        group_size,
+        bn,
+        scale_ue8m0,
+        has_m_indices,
+        num_warps=4,
+    )
     return out, out_sc
 
 
@@ -2852,7 +2976,7 @@ def moe_ep_deepgemm_preprocess(
 
         num_groups = hidden_states.size(1) // block_k
         gateup_input_scale = torch.empty(
-            (gateup_input.size(0), num_groups // 4, m_max),
+            (gateup_input.size(0), ceil_div(num_groups, 4), m_max),
             device=hidden_states.device,
             dtype=torch.int32,
         )

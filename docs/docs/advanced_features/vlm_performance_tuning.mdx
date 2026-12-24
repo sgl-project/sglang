@@ -1,0 +1,273 @@
+---
+title: "VLM Serving & Performance Tuning"
+metatags:
+    description: "Tune vision-language model (VLM) serving in SGLang across the three multimodal cache layers, preprocess-cache sizing, feature transport, vision attention backends, CUA workloads, and OOM prevention."
+---
+
+Serving vision-language models (VLMs) adds two host/GPU stages ahead of LLM prefill: **media preprocessing** (download/decode, resize, patchify, and feature transport in the tokenizer process) and **vision encoding** (ViT forward in the scheduler). On single-turn traffic, decode latency and feature transport dominate; on multi-turn chat and computer-use agents (CUA) that resend history images on every turn, redundant preprocessing and broken prefix caches become the main bottleneck.
+
+## The Three VLM Cache Layers
+
+SGLang accelerates repeated visual inputs through three distinct cache layers that run in sequence. Each layer protects against a different failure mode:
+
+```text
+Request (text + media)
+  │
+  ▼
+[Layer 1: Preprocess Cache]  Tokenizer process (CPU RAM, keyed by raw media sha256)
+  │  hit  ─▶ skip decode + resize/patchify + scheduler BLAKE3 hashing
+  │  miss ─▶ decode + preprocess + hash; admit on reuse (default)
+  ▼
+Feature Transport (/dev/shm for CPU transport, or GPU pool for cuda_ipc / cuda_vmm)
+  │
+  ▼
+[Layer 2: RadixTree Prefix KV Cache]  Scheduler (GPU KV pool, deterministic media token sentinels)
+  │  hit  ─▶ skip BOTH ViT forward and LLM prefill for matched history turns
+  │  miss ─▶ prefix diverged or KV evicted; fall through to Layer 3
+  ▼
+[Layer 3: ViT Embedding Cache]  Scheduler (GPU, carved from KV pool, SGLANG_VLM_CACHE_SIZE_MB)
+  │  hit  ─▶ skip ViT forward; run LLM prefill only
+  │  miss ─▶ run ViT forward + LLM prefill
+```
+
+| Layer | Flag / Env Var | Location | Default | What a Hit Skips | Primary Role |
+|---|---|---|---|---|---|
+| **1. Preprocess Cache** | `--mm-preprocess-cache-size-mb`, `--mm-preprocess-cache-admission` | Tokenizer process (host CPU RAM) | Model default (`256 MiB` for Kimi-K3 / Muse Spark; `0` off for others) | Media decode, resize/patchify, and scheduler BLAKE3 hashing | Removes host CPU and preprocessing latency when clients resend history media |
+| **2. RadixTree Prefix KV** | On by default (`--disable-radix-cache` disables) | Scheduler (GPU KV pool; optional HiCache L2/L3) | Enabled | Both **ViT forward** and **LLM prefill** for matched turns | Primary speedup for multi-turn chat and agentic loops |
+| **3. ViT Embedding Cache** | `SGLANG_VLM_CACHE_SIZE_MB` (or `--enable-mm-global-cache` on disaggregated [EPD encoder servers](/docs/advanced_features/epd_disaggregation#global-multimodal-embedding-cache-with-mooncake)) | Scheduler (GPU memory carved from KV pool) | `100` MiB per GPU (`0` on large Hopper Qwen3-VL defaults) | **ViT forward** only (LLM prefill still runs) | Fallback whenever the RadixTree prefix breaks (sliding windows, trims, KV eviction) |
+
+### How the Layers Interact
+
+- **Layer 1 (Preprocess Cache)** is keyed by the raw media `sha256` digest, a processor fingerprint (model config, preprocess backend, and vision planner fields), and per-item request options. Concurrent misses for the same key share one computation via single-flight deduplication.
+  - With `--mm-preprocess-cache-admission reuse` (the default), an item is retained only when its key has been seen before, or when it arrives in a request alongside another item the cache has already seen (such as a multi-turn conversation resending history). Single-turn 0%-hit traffic therefore retains 0 bytes and avoids both memory bloat and throughput regression. Pass `--mm-preprocess-cache-admission all` only if you want first-sight retention across unrelated single-image requests.
+  - Caller-provided `mm_content_hashes` can skip reading source media on a hot cache hit only when `--trust-mm-content-hashes` is set. Keep it disabled for untrusted clients.
+- **Layer 2 (RadixTree Prefix KV Cache)** pads each media span with deterministic sentinels derived from the item's full 256-bit multimodal identity (see [Multimodal cache identity](/docs/advanced_features/vlm_query#multimodal-cache-identity)). When earlier turns match, neither ViT nor LLM prefill runs for those images. Enable `--enable-cache-report` to inspect `prompt_tokens_details.cached_tokens` (Chat Completions) or `cache_read_input_tokens` (Messages), or scrape `sglang:cached_tokens_total` with `--enable-metrics`.
+- **Layer 3 (ViT Embedding Cache)** is reserved out of the KV pool at startup, so raising `SGLANG_VLM_CACHE_SIZE_MB` trades KV pool capacity for cached visual embeddings without increasing peak GPU memory. It matters most when **Layer 2 cannot match the full prompt** — for example, sliding-window CUA that drops the oldest screenshot on each turn, truncated outputs, omitted reasoning blocks, or KV eviction under load. Even when LLM prefill must rerun from the divergence point, unchanged screenshots still hit Layer 3 and skip ViT.
+
+<Note>
+**`/dev/shm` usage on preprocess cache hits:** With CPU feature transport (`--mm-feature-transport cpu`), the tokenizer still writes hit feature tensors into `/dev/shm` when dispatching a request to the scheduler, so the scheduler has the features available if its KV cache or GPU embedding cache has evicted that image. Size the container's `--shm-size` for in-flight requests multiplied by live images per request (see [Long Video and High-Concurrency OOM Prevention](#long-video-and-high-concurrency-oom-prevention)).
+</Note>
+
+## Sizing the Preprocess Cache
+
+### Working-Set Formula
+
+Size `--mm-preprocess-cache-size-mb` above the active host working set across all concurrent sessions:
+
+```text
+working_set ≈ active_sessions × live_images_per_session × cached_bytes_per_image
+```
+
+Typical cached tensor sizes per image on `main`:
+
+| Model Family | Example Resolution | Cached Representation | Approximate Size / Image |
+|---|---|---|---|
+| **DeepSeek-V4.1** | 1708 × 961 screenshot | Lossless packed `uint8` patches (Rust/PIL backends; unpacked on GPU via a 256-entry BF16 LUT only on ViT miss) | **~4.7 MiB** (~9.4 MiB unpacked BF16) |
+| **Qwen-VL family** (`Qwen2.5-VL`, `Qwen3-VL`, `Qwen3.5`, `Qwen3.6`) | 1920 × 1080 screenshot | Model-dtype `pixel_values` (`[8160, 1536]`) | **~24 MiB** (BF16) / **~48 MiB** (FP32) |
+
+Worked examples:
+
+- **DeepSeek-V4.1 CUA (32 sessions, ~18 live 1708×961 screenshots/session):** `32 × 18 × 4.7 MiB ≈ 2.7 GiB`. For 128 concurrent sessions or 200-step long-horizon sessions, set `--mm-preprocess-cache-size-mb 16384` to `24576`.
+- **Qwen3.6 multi-turn (96 sessions, 8 live 1080p screenshots/session):** `96 × 8 × 24 MiB ≈ 18.4 GiB`. Set `--mm-preprocess-cache-size-mb 20480` or `24576` to stay above the working set with margin.
+
+### Avoiding the LRU Working-Set Cliff
+
+In multi-turn conversations that resend all history images on every turn, each turn touches every older image in sequence. If the LRU budget is smaller than `active_sessions × live_images_per_session × cached_bytes_per_image`, the oldest images are evicted right before that session's next turn arrives — causing the hit rate to drop sharply rather than degrade smoothly.
+
+Two additional limits apply to the cache budget:
+
+- **Split across tokenizer workers:** `--mm-preprocess-cache-size-mb` is a service-wide budget divided equally across `--tokenizer-worker-num` worker processes (`total_mb // tokenizer_worker_num` per worker, each capped at `8,192` entries). With `--tokenizer-worker-num > 1`, turns from the same session can hit different workers, so keep `--tokenizer-worker-num 1` (default) for maximum cache locality or scale the budget accordingly.
+- **Host heap reclamation:** On Linux, glibc heap pages freed by LRU eviction (every 256 MiB of turnover) or by `/flush_cache` are returned to the OS via `malloc_trim(0)`.
+
+### Supported Processors
+
+Only processors that opt into the media-artifact pipeline (`uses_preprocess_cache = True`) allocate and read the preprocess cache:
+
+| Processor | Models | Default Budget (Unset) | Notes |
+|---|---|---|---|
+| `DeepseekV41ImageProcessor` | DeepSeek-V4.1 (`DeepseekV4ForCausalLM`) | `0` (off) | Stores packed `uint8` patches on CPU/Rust backends; unpacks on GPU only when an image misses KV and embedding caches. |
+| `QwenVLImageProcessor` (and `PaddleOCRVLImageProcessor`) | Qwen2-VL, Qwen2.5-VL, Qwen3-VL / MoE, Qwen3.5 / Qwen3.6 (`Qwen3_5*`), Qwen3-Omni, Qwen4, Intern-S2, Cosmos3, PaddleOCR-VL | `0` (off) | Caches model-dtype image `pixel_values` on classic image-only requests and preserves `cuda_ipc` when enabled. Bypassed by `--enable-token-space-processor` and by mixed requests containing video or audio. Excludes `InternS1_1ImageProcessor` and `POINTSV15ChatProcessor`, which disable `uses_preprocess_cache`. |
+| `KimiK3ImageProcessor` | Kimi-K3, Kimi-K3.1 | `256` MiB | Enabled by default at `256` MiB; increase for high-concurrency multi-turn traffic. |
+| `MuseSpark1xOmniMultimodalProcessor` | Muse Spark | `256` MiB | Enabled by default at `256` MiB; increase for high-concurrency multi-turn traffic. |
+| All other multimodal processors | Other VLMs (`uses_preprocess_cache = False`) | `0` (unsupported) | Passing a non-zero `--mm-preprocess-cache-size-mb` logs a warning and ignores the flag. |
+
+## Feature Transport & Vision Encoder Backends
+
+### Feature Transport (`--mm-feature-transport`)
+
+`--mm-feature-transport` controls how preprocessed feature tensors travel from the tokenizer process to the scheduler:
+
+| Mode | Behavior | When to Use |
+|---|---|---|
+| `cpu` (default on single-node CUDA, except large Hopper Qwen3-VL below) | Copies CPU feature tensors through `/dev/shm`. | Lowest GPU 0 memory footprint; safest default for tight VRAM or high-concurrency multi-image servers. |
+| `cuda_ipc` | Keeps preprocessed features in a bounded GPU pool on the base GPU (`SGLANG_MM_FEATURE_CACHE_MB`, default `1024` MiB) shared via CUDA IPC, falling back to CPU transport if the pool fills. Auto-selected on single-node large Hopper GPUs (H100/H200) for Qwen3-VL when the GPU embedding cache is off, with the pool raised to `3072` MiB when `--max-running-requests >= 400`. | Single-node latency-sensitive image serving with sufficient GPU 0 VRAM headroom. Cuts D2H/SHM/H2D copy overhead and tokenizer CPU usage. |
+| `cuda_vmm` | Bounded CUDA VMM pool over multi-node NVLink. | Automatically selected when unset on validated multi-node GB200/GB300 MNNVL deployments with an IMEX channel. |
+
+- **Compatibility with the preprocess cache:** Enabling `--mm-preprocess-cache-size-mb` does **not** disable `cuda_ipc`. On a cache miss, the current request keeps its GPU feature on the IPC path while the preprocessing worker makes a host copy only if the admission policy retains that item.
+- **Preprocessing device is independent:** `--mm-feature-transport cpu` does not disable GPU image preprocessing. To move shared HuggingFace preprocessing and GPU JPEG/video decode off GPU 0 as well, pass `--mm-preprocessing-device cpu` (see [Choosing preprocessing settings](/docs/basic_usage/openai_api_vision#choosing-preprocessing-settings)).
+
+<Warning>
+**GPU 0 dynamic VRAM headroom with `cuda_ipc`:** Both GPU preprocessing and the `cuda_ipc` pool allocate on the **base GPU (GPU 0)**, which also holds TP rank 0's KV cache and ViT activations. At high concurrency, dynamic VRAM spikes on GPU 0 can exceed static reservations — in 96-session Qwen3.6 multi-turn tests on a 96 GiB GPU, peak GPU 0 usage rose by ~9 GiB over single-request baseline (leaving under 400 MiB headroom at `--mem-fraction-static 0.85`–`0.87`). Always verify per-GPU NVML peaks under worst-case concurrency and lower `--mem-fraction-static` if needed.
+</Warning>
+
+### Vision Attention Backends (`--mm-attention-backend`)
+
+When `--mm-attention-backend` is unset, CUDA selects the platform default:
+
+- **Hopper (SM90):** `fa3`
+- **Blackwell (SM100 / SM103 / SM120 / SM121):** `fa4` (`fa3` is unsupported on Blackwell and raises an error if forced)
+- **Other CUDA GPUs:** `triton_attn` (ROCm MI3xx with AITER uses `aiter_attn`; Ascend NPU uses `ascend_attn`)
+
+Passing `--mm-attention-backend auto` on CUDA benchmarks the platform default against eligible kernels during the vision model's first forward (startup warmup) across representative image, video, and window layouts. Per shape bucket, it switches only to a kernel that is at least 5% faster back-to-back and no slower at the bucket's extremes. Decisions persist in `SGLANG_VISION_ATTENTION_AUTO_CACHE_DIR`. Multi-rank DP encoders always keep the platform default.
+
+### Encoder Data Parallelism and ViT CUDA Graphs
+
+- **Encoder DP (`--mm-enable-dp-encoder`):** Because ViTs are much smaller than the LLM decoder, tensor-sharding the ViT adds per-layer all-reduce overhead with little compute gain. `--mm-enable-dp-encoder` replicates the ViT across TP ranks (`dp_size = tp_size`) to lower TTFT and increase throughput on multi-GPU deployments. See [DP for Multi-Modal Encoder](/docs/advanced_features/dp_for_multi_modal_encoder).
+- **ViT CUDA Graphs (`SGLANG_VIT_ENABLE_CUDA_GRAPH=1`):** Captures ViT blocks and mergers per sequence length to reduce kernel-launch overhead on small-batch / low-latency workloads (note extra VRAM for graph pools when input resolutions vary widely). See [Cuda Graph for Multi-Modal Encoder](/docs/advanced_features/cuda_graph_for_multi_modal_encoder).
+
+### Deferred Preprocessing and Feature Reconstruction
+
+SGLang also applies two automatic internal optimizations that defer host/GPU work from request arrival to just before ViT forward. Neither requires a separate deferral flag, but both matter when attributing profiler time, sizing GPU 0 VRAM, and evaluating `--mm-enable-dp-encoder`:
+
+- **Deferred GPU image preprocessing:** Instead of resizing, normalizing, and patchifying every image eagerly in the tokenizer process on GPU 0, supported paths stage `uint8` pixels plus resize metadata and run the GPU transform on the assigned scheduler rank right before ViT forward:
+  - **Kimi-K3 / K3.1** automatically defers GPU preprocessing on NVIDIA CUDA with `--mm-feature-transport cpu` whenever `raw_bytes <= processed_bytes`, which guarantees staging raw `uint8` pixels does not increase `/dev/shm` or H2D payload size compared to float32 patches. Note that Kimi-K3's custom image path does not follow `--mm-preprocessing-device cpu` (see [Choosing preprocessing settings](/docs/basic_usage/openai_api_vision#choosing-preprocessing-settings)).
+  - **DeepSeek-V4.1** defers GPU resize, padding, normalization, and patchification to `get_image_feature` when `SGLANG_ENCODER_IMAGE_PROCESSOR_USE_GPU=1` is set (and `--image-processor-backend` is not `pil`). Unlike Kimi-K3, `prepare_image_gpu` stages the full-resolution source RGB `uint8` pixels without a byte-size guard, so high-resolution images that require heavy downscaling can use **more** `/dev/shm` and H2D bandwidth than the default Rust/PIL path (which transports resized BF16 patches, or packed `uint8` patches unpacked on GPU on ViT miss when the preprocess cache is enabled); size `/dev/shm` for the source resolution when using `SGLANG_ENCODER_IMAGE_PROCESSOR_USE_GPU=1`.
+  - Deferral pairs with `--mm-enable-dp-encoder` to distribute preprocessing off GPU 0 across vision-DP ranks, skips preprocessing entirely whenever Layer 2 (RadixTree KV) or Layer 3 (ViT embedding cache) hits, and reduces `/dev/shm` and H2D bandwidth where the staged payload is smaller (guaranteed by Kimi-K3's size check).
+- **Deferred CUDA IPC / VMM feature reconstruction:** Under `--mm-feature-transport cuda_ipc` or `cuda_vmm`, supported models keep a lightweight transport proxy on scheduler receipt instead of eagerly copying feature tensors onto every rank — enabled automatically for **Qwen3-VL / Qwen3.5 / Qwen3.6** and **Kimi-K2.5** with `--mm-enable-dp-encoder`, for **Qwen3-VL** at `tp_size = 1`, and for **Kimi-K3 / K3.1** whenever GPU feature transport is active. Just before ViT runs, only the rank assigned to encode each item materializes its tensor via `reconstruct()`; non-encoding ranks and items satisfied by KV or embedding caches release their transport pool leases without allocating or copying extra VRAM.
+
+## Workload Recipes
+
+### Single-Turn High-Throughput Images
+
+For OCR, captioning, or VQA where every image is unique (0% repeat rate):
+
+- Leave `--mm-preprocess-cache-size-mb` at `0` (or rely on default `--mm-preprocess-cache-admission reuse` if the server also handles multi-turn traffic, since `reuse` retains 0 bytes on unique inputs).
+- Set `SGLANG_VLM_CACHE_SIZE_MB=0` so the KV cache reclaims the default 100 MiB/GPU embedding cache.
+- Use `--mm-feature-transport cuda_ipc` when GPU 0 has sufficient VRAM headroom, and `--mm-enable-dp-encoder` on supported TP >= 2 models.
+
+```bash
+SGLANG_VLM_CACHE_SIZE_MB=0 \
+sglang serve \
+  --model-path Qwen/Qwen3-VL-30B-A3B-Instruct \
+  --tp 2 \
+  --mm-enable-dp-encoder \
+  --mm-feature-transport cuda_ipc \
+  --mm-preprocess-cache-size-mb 0
+```
+
+### Multi-Turn Chat & Agentic VLMs
+
+For multi-turn visual assistants and coding/research agents that append images while resending conversation history:
+
+- Size `--mm-preprocess-cache-size-mb` above `active_sessions × live_images_per_session × cached_bytes_per_image`, keeping default `--mm-preprocess-cache-admission reuse`.
+- Pass `--enable-cache-report` to verify prefix-cache hit rates in API `usage` payloads.
+- For **hybrid linear-attention VLMs** (such as Qwen3.5 / Qwen3.6 with Gated DeltaNet), size the recurrent state pool (`--max-mamba-cache-size` or `--mamba-full-memory-ratio`) so both active requests and idle-session checkpoints fit without capping `max_running_requests`, and keep `--hybrid-cache-checkpoints-level 2` (default). See [Hybrid Model Memory Pools](/docs/advanced_features/hybrid_model_memory) and [Hybrid Model Prefix-Cache Checkpoints](/docs/advanced_features/hybrid_cache_checkpoints).
+
+```bash
+sglang serve \
+  --model-path Qwen/Qwen3.6-35B-A3B \
+  --quantization fp8 \
+  --kv-cache-dtype fp8_e4m3 \
+  --context-length 65536 \
+  --max-mamba-cache-size 490 \
+  --mm-preprocess-cache-size-mb 20480 \
+  --mm-preprocess-cache-admission reuse \
+  --enable-cache-report
+```
+
+### Computer-Use Agents (CUA)
+
+CUA loops attach a new screenshot on every GUI step and resend either the full history or a sliding window of recent screenshots.
+
+**Server flags:**
+
+- Set `--mm-preprocess-cache-size-mb` above the screenshot working set (e.g., `16384`–`24576` for 32–128 concurrent DeepSeek-V4.1 sessions).
+- Raise `SGLANG_VLM_CACHE_SIZE_MB=1000` (especially for sliding-window CUA, where dropping the oldest screenshot breaks Layer 2 RadixTree prefixes while keeping later screenshots unchanged for Layer 3 embedding hits).
+- Keep `SGLANG_TIMEOUT_KEEP_ALIVE` (default `75` s) higher than the client HTTP pool's idle timeout (for example `900` s when clients or replay harnesses keep idle connections open for 300 s) to prevent broken-pipe / `Server disconnected` errors between slow GUI steps.
+
+```bash
+SGLANG_VLM_CACHE_SIZE_MB=1000 \
+SGLANG_TIMEOUT_KEEP_ALIVE=900 \
+sglang serve \
+  --model-path deepseek-ai/DeepSeek-V4.1-Flash \
+  --tp 4 --ep-size 4 \
+  --max-running-requests 256 \
+  --mm-preprocess-cache-size-mb 24576 \
+  --enable-cache-report
+```
+
+**Client rules (preserving RadixTree prefix reuse):**
+
+Any byte change in an earlier turn forces LLM prefill to rerun everything after the first modified token:
+
+1. **Resend history screenshots byte-for-byte unchanged.** Decoding and re-encoding history screenshots as JPEG changes their bytes and visual tokens. On DeepSeek-V4.1 CUA (32 concurrent sessions), re-encoding history dropped `cached/prompt` from `0.96` to `0.03`, cut throughput from `2.16` to `1.29 req/s`, and increased TTFT p50 from `1.05 s` to `2.63 s`.
+2. **Return assistant reasoning verbatim.** Pass `reasoning_content` (Chat Completions) or `thinking` blocks (Messages) back on subsequent turns whenever the model's prompt format preserves reasoning across tool calls; dropping reasoning truncates prefix matching at the previous prompt boundary.
+3. **Avoid mutating the prompt prefix every turn.** Dropping the screenshot in the first user message changes tokens immediately after the system prompt and invalidates the entire cached context. When bounding history length, preserve the opening user turn, replace older tool-result screenshots, and trim in coarse batches rather than sliding on every turn.
+
+### Long Video and High-Concurrency OOM Prevention
+
+Long video clips and high-concurrency multi-image bursts stress three pools simultaneously: **host RAM** (decoded frames + preprocess cache), **`/dev/shm`** (CPU-transport features in flight), and **GPU 0 VRAM** (GPU preprocessing + `cuda_ipc` + ViT activations).
+
+- **Cap concurrent decoded video frames with `--mm-decode-slots`:** Limits how many requests may hold decoded media simultaneously while decoding or waiting for preprocessing (`0` selects the model default: `2` with CPU transport and `1` with `cuda_ipc` on Qwen-VL classic video; `1` per processor worker on MiniMax-M3). Lower to `1` if concurrent long videos cause host RAM or GPU OOMs.
+- **Token-space vs. classic video preprocessing:** For supported Qwen-VL models, `--enable-token-space-processor` enables the token-space path (which does not use `--mm-decode-slots`). Pass `--mm-process-config '{"video_preprocessing_device": "cpu"}'` to keep token-space video decode and preprocessing off the GPU.
+- **Cap per-request visual budgets:** Use `--mm-process-config` to bound `max_pixels`, `fps`, and `max_frames`, and `--limit-mm-data-per-request` to cap media counts per request.
+- **Size `/dev/shm` and GPU 0 headroom:** Launch containers with adequate `--shm-size` (e.g., `32g`–`64g` for high-concurrency multi-image servers). SGLang automatically reduces `--mem-fraction-static` for VLM vision towers when unset (including an `8 GiB` fixed reserve for flattened towers like DeepSeek-V4.1), but when using `cuda_ipc` or tight-memory GPUs, set `--mem-fraction-static` explicitly (e.g., `0.85`–`0.88`) or offload shared HF preprocessing with `--mm-preprocessing-device cpu`.
+
+```bash
+sglang serve \
+  --model-path Qwen/Qwen3-VL-30B-A3B-Instruct \
+  --tp 2 \
+  --mm-preprocessing-device cpu \
+  --mm-feature-transport cpu \
+  --mm-decode-slots 1 \
+  --mm-process-config '{"image":{"max_pixels":1048576},"video":{"fps":2,"max_pixels":602112,"max_frames":64}}' \
+  --limit-mm-data-per-request '{"image": 16, "video": 2}' \
+  --mem-fraction-static 0.85
+```
+
+## Verified Benchmark Highlights
+
+The measurements below compare SGLang configurations on matched hardware and deterministic request streams.
+
+### DeepSeek-V4.1-Flash CUA: Preprocess Cache (`4× B300`, TP4/EP4)
+
+Measured with DeepSeek-V4.1-Flash-1214, `1708×961` JPEG screenshots, `--mm-preprocess-cache-size-mb 24576` with default `--mm-preprocess-cache-admission reuse` versus cache off (`0`):
+
+| Workload | Metric | Cache Off (`0`) | Cache On (`24 GiB`, `reuse`) | Delta |
+|---|---|---:|---:|---:|
+| Closed-loop CUA, 32 sessions | req/s | 2.23 | **2.57** | **+15%** |
+| | TTFT p50 / p90 (s) | 0.900 / 2.046 | **0.548 / 0.907** | **−39% / −56%** |
+| Closed-loop CUA, 128 sessions | req/s | 4.25 | **4.78** | **+13%** |
+| | TTFT p50 / p90 (s) | 1.360 / 3.928 | **0.812 / 2.211** | **−40% / −44%** |
+| 200-step long-horizon CUA, 8 sessions (up to 145 images/req) | req/s | 1.02 | **1.60** | **+56%** |
+| | TTFT p50 / p90 (s) | 2.702 / 6.153 | **1.694 / 3.290** | **−37% / −47%** |
+| 5-step sliding-window CUA, 32 sessions | req/s | 2.67 | **2.78** | **+4%** |
+| | TTFT p50 / p90 (s) | 0.479 / 0.949 | **0.378 / 0.791** | **−21% / −17%** |
+| Re-encoded history, 32 sessions (0% cache hit) | req/s | 1.31 | **1.33** | No regression |
+| | TTFT p50 (s) | 2.618 | **2.562** | No regression |
+
+### DeepSeek-V4.1-Flash Sliding-Window CUA: ViT Embedding Cache (`4× B300`, TP4/EP4)
+
+Measured on 5-step sliding-window CUA replay (32 concurrent sessions, 3 alternating pairs) comparing `SGLANG_VLM_CACHE_SIZE_MB=1000` against the `100` MiB default:
+
+| Setting | req/s | TTFT p50 | TTFT p90 | ViT Images / Req | Peak GPU Memory |
+|---|---|---|---|---|---|
+| `SGLANG_VLM_CACHE_SIZE_MB=100` (default) | 1.00× | 1.00× | 1.00× | 1.70 (1.00×) | Unchanged (carved from KV pool) |
+| `SGLANG_VLM_CACHE_SIZE_MB=1000` | **1.08×** (+8.2%, range 1.07–1.09×) | **0.85×** (−15%) | **0.69×** (−31%) | **0.53** (0.31×) | Unchanged (KV peak usage 7%) |
+
+### Qwen-VL Single-Turn (0%-Hit) & Multi-Turn Verification (Single Blackwell GPU)
+
+- **0%-hit zero-regression with `cuda_ipc` + `reuse` admission:**
+  - On `1× RTX 5090` with `Qwen3-VL-8B` (unique 1080p JPEGs, `c1`, `--mm-preprocess-cache-size-mb 4096`): `cpu` TTFT p50 stays at `348 ms` (cache off: `348 ms`, RSS `1.7 GiB`); `cuda_ipc` TTFT p50 stays at `314 ms` (cache off: `315 ms`, RSS `1.6 GiB`).
+  - On `1× RTX PRO 6000 Blackwell 96 GB` with `Qwen3.6-35B-A3B` FP8 (unique 1080p screenshots, `c1`): same-transport `cpu` + `16 GiB` `reuse` cache stays at `160.6 ms` TTFT p50 (`4.10 req/s`) versus `162.6 ms` (`4.06 req/s`) on `cpu` cache-off. As a combined transport + cache configuration, `cuda_ipc` + `16 GiB` `reuse` delivers **`137.2 ms`** TTFT p50 (`4.64 req/s`, `0 MiB` `/dev/shm` delta, zero cache retention); at `c64`, tokenizer RSS stays at `1.99 GiB` (versus `9.61 GiB` with `all` admission).
+- **8-turn history resend at high concurrency (`Qwen3.6-35B-A3B` FP8, `1× RTX PRO 6000 Blackwell 96 GB`, 96 sessions, 1–8 1080p screenshots/req):**
+  - Enabling `--mm-preprocess-cache-size-mb 16384` (`reuse`) with `--mm-feature-transport cuda_ipc` (evaluated with asynchronous SHM dispatch) increased throughput from `5.98` to **`6.80 req/s`** (+14%), cut TTFT p50 from `10.27 s` to **`5.95 s`** (−42%), and reduced mean tokenizer CPU from `10.50` to **`0.73` cores** (−93%) with event-loop `/v1/models` probe p99 latency dropping from `1,418 ms` to **`85 ms`** (−94%).
+
+## Related Documentation
+
+- [Query VLM with Offline Engine (Multimodal Cache Identity)](/docs/advanced_features/vlm_query#multimodal-cache-identity)
+- [OpenAI APIs — Vision (Choosing Preprocessing Settings)](/docs/basic_usage/openai_api_vision#choosing-preprocessing-settings)
+- [DP for Multi-Modal Encoder](/docs/advanced_features/dp_for_multi_modal_encoder)
+- [Cuda Graph for Multi-Modal Encoder](/docs/advanced_features/cuda_graph_for_multi_modal_encoder)
+- [Hybrid Model Memory Pools](/docs/advanced_features/hybrid_model_memory) and [Hybrid Model Prefix-Cache Checkpoints](/docs/advanced_features/hybrid_cache_checkpoints)
+- [Server Arguments](/docs/advanced_features/server_arguments) and [Environment Variables](/docs/references/environment_variables)

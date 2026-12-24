@@ -1,11 +1,16 @@
 """The grouped verify indexer must select each draft row's per-row decode top-k."""
 
 import sys
+from contextlib import nullcontext
+from unittest.mock import patch
 
 import pytest
 import torch
 
 from sglang.kernels.ops.attention.minimax_sparse.common.nvfp4 import Nvfp4Cache
+from sglang.kernels.ops.attention.minimax_sparse.decode import (
+    flash_with_topk_idx as decode_module,
+)
 from sglang.kernels.ops.attention.minimax_sparse.decode import (
     verify_topk_idx as verify_module,
 )
@@ -15,7 +20,6 @@ from sglang.kernels.ops.attention.minimax_sparse.decode.flash_with_topk_idx impo
 from sglang.kernels.ops.attention.minimax_sparse.decode.verify_topk_idx import (
     verify_topk_idx,
 )
-from sglang.srt.environ import envs
 from sglang.srt.layers.attention.minimax_sparse_ops.minimax_sparse import (
     minimax_sparse_decode,
 )
@@ -89,7 +93,12 @@ def _build(
 
 
 def _assert_matches_per_row(inputs, *, num_draft, local_blocks=1, radix_topk=True):
-    with envs.SGLANG_OPT_USE_MINIMAX_DECODE_TOPK_RADIX.override(radix_topk):
+    # The grouped and per-row implementations share this dispatch limit.
+    with (
+        nullcontext()
+        if radix_topk
+        else patch.object(decode_module, "_JIT_TOPK_MAX_NUM_BLOCKS", 0)
+    ):
         _, ref_idx, _ = flash_decode_with_topk_idx(
             sink=None,
             v_cache=None,

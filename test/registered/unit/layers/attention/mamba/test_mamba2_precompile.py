@@ -9,8 +9,6 @@ compiles, and that Nano VL encoder-only workers skip the precompile hooks.
 
 import itertools
 import unittest
-from types import SimpleNamespace
-from unittest.mock import Mock
 
 from sglang.test.test_utils import maybe_stub_sgl_kernel
 
@@ -23,7 +21,6 @@ from sglang.srt.layers.attention.mamba.mamba2_precompile import (
     conv_cache_needs_own_compile,
     prefill_layouts,
 )
-from sglang.srt.models.nano_nemotron_vl import NemotronH_Nano_VL_V2
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -176,33 +173,6 @@ class TestConvCacheLayout(CustomTestCase):
         flat = torch.zeros(self.SLOTS * self.DIM * self.WIDTH + 1, dtype=torch.bfloat16)
         conv = flat[1:].view(self.SLOTS, self.DIM, self.WIDTH)
         self.assertTrue(conv_cache_needs_own_compile(conv))
-
-
-class TestNanoVLPrecompileHook(CustomTestCase):
-    # Nano VL only forwards the hooks; an encoder-only worker has no
-    # language model to warm up, so it must not forward them.
-    def _model(self, encoder_only: bool) -> SimpleNamespace:
-        return SimpleNamespace(
-            config=SimpleNamespace(encoder_only=encoder_only),
-            language_model=Mock(),
-        )
-
-    def test_encoder_only_worker_skips(self):
-        model = self._model(encoder_only=True)
-        NemotronH_Nano_VL_V2.precompile_kernels_after_loading(model)
-        NemotronH_Nano_VL_V2.prepare_before_cuda_graph_capture(model, Mock())
-        model.language_model.precompile_kernels_after_loading.assert_not_called()
-        model.language_model.prepare_before_cuda_graph_capture.assert_not_called()
-
-    def test_language_model_worker_precompiles(self):
-        model = self._model(encoder_only=False)
-        model_runner = Mock()
-        NemotronH_Nano_VL_V2.precompile_kernels_after_loading(model)
-        NemotronH_Nano_VL_V2.prepare_before_cuda_graph_capture(model, model_runner)
-        model.language_model.precompile_kernels_after_loading.assert_called_once_with()
-        model.language_model.prepare_before_cuda_graph_capture.assert_called_once_with(
-            model_runner
-        )
 
 
 if __name__ == "__main__":

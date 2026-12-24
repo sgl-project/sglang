@@ -9,7 +9,7 @@ from safetensors.torch import save_file
 
 from sglang.multimodal_gen.configs.models.dits.wanvideo import WanVideoArchConfig
 from sglang.multimodal_gen.runtime.layers.linear import ReplicatedLinear
-from sglang.multimodal_gen.runtime.layers.quantization.comfy_fp8 import (
+from sglang.multimodal_gen.runtime.layers.quantization.comfy.fp8 import (
     ComfyLegacyFp8LinearMethod,
     build_comfy_legacy_fp8_config,
     comfy_legacy_fp8_weights,

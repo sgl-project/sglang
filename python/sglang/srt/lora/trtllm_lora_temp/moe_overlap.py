@@ -1,9 +1,7 @@
 """Two-stream MoE LoRA dispatch (O1).
 
-Monkey-patches ``fused_experts_none_to_experimental_sgl_trtllm_fp8_lora`` in
-``layers/moe/moe_runner/flashinfer_trtllm.py`` (when
-``SGLANG_LORA_TWO_STREAM=1``) so the gate_up LoRA shrink+expand runs on a
-side stream concurrent with the main-stream FP8 quant.
+With ``SGLANG_EXPERIMENTAL_LORA_OPTI=1``, the gate_up LoRA shrink and expand
+run on a side stream alongside main-stream FP8 quantization.
 
 Batches that don't qualify for two-stream (prefill / non-virtual-lora /
 batch without active LoRA) fall through to the saved-original function so
@@ -387,14 +385,8 @@ def fused_experts_none_to_experimental_sgl_trtllm_fp4_lora_two_stream(
     token_lora_mapping = lora_info.token_lora_mapping
     fused_lora_routing_cache: dict = {}
 
-    # Down-proj LoRA runs serially on the main stream (after the trtllm op) by default. The old
-    # side-stream down-overlap was removed: bench-verified net-neutral-to-negative (the extra
-    # side-stream all-reduce cancels any overlap gain), AND its act_ready_event cross-stream sync
-    # corrupted decode state under sustained heavy LoRA load (cuda-graph replay -> persistent
-    # garbage). SGLANG_OPT_LORA_DOWN_FINALIZE_OVERLAP=1 re-introduces a more conservative variant:
-    # fork at gemm2_done (not act_ready), and only the SHRINK (gemm A) overlaps the finalize
-    # kernel -- the expand-add (gemm B) stays on the MAIN stream post-finalize (it writes the
-    # same `output` finalize writes), so its kernels/numerics match the serial path exactly.
+    # Keep down-projection LoRA on the main stream after the TRT-LLM op.
+    # The old cross-stream act_ready_event corrupted decode during graph replay.
     inter = quant_info.intermediate_size_per_partition
     side_stream = get_lora_side_stream()
 

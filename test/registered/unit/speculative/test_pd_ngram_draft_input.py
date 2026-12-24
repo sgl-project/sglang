@@ -86,7 +86,7 @@ class TestPdNgramDraftInput(CustomTestCase):
         spec = SimpleNamespace(speculative_num_draft_tokens=DRAFT_TOKEN_NUM)
         with (
             patch.object(ngram_disaggregation, "get_spec", return_value=spec),
-            patch.object(decode_schedule_batch_mixin, "checkpoint_kv_cache"),
+            patch.object(decode_schedule_batch_mixin, "checkpoint_prebuilt_kv_cache"),
         ):
             ScheduleBatchDisaggregationDecodeMixin.process_prebuilt(batch, future_map)
 

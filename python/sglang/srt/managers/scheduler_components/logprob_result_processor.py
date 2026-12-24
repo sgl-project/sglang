@@ -22,7 +22,7 @@ from sglang.srt.runtime_context import get_exec
 logger = logging.getLogger(__name__)
 
 
-def _joined_rows(spans: list, dtype) -> np.ndarray:
+def _joined_rows(spans: list, dtype=None) -> np.ndarray:
     """The rows of ``[rows, k]`` CPU spans as one new array, without the last
     (the sampling token's). Always a copy: a span is a view of its forward's
     host buffer, which holds the whole batch's rows, and the request keeps
@@ -118,6 +118,13 @@ class SchedulerLogprobResultProcessor:
             req.logprob.input_top_logprobs_weights = _joined_rows(
                 req.temp_input_top_logprobs_weights, np.float32
             )
+
+        if req.temp_input_logprob_columns:
+            req.logprob.input_logprob_columns = {
+                name: _joined_rows(spans)
+                for name, spans in req.temp_input_logprob_columns.items()
+            }
+            req.temp_input_logprob_columns = None
 
         # Clean up temp storage
         req.temp_input_top_logprobs_idx = None
@@ -343,15 +350,29 @@ class SchedulerLogprobResultProcessor:
             req.temp_input_top_logprobs_val.append(output.input_top_logprobs_val[i])
             req.temp_input_top_logprobs_idx.append(output.input_top_logprobs_idx[i])
             if req.logprob.input_candidate_selector is not None:
-                if output.input_top_logprobs_weights is None:
-                    # The forward lost the selectors: these rows are the top-k.
-                    raise RuntimeError(
-                        "The forward returned no candidate weights for a request "
-                        "with an input candidate selector"
-                    )
-                req.temp_input_top_logprobs_weights.extend(
-                    output.input_top_logprobs_weights[i]
+                columns = (
+                    output.input_logprob_columns[i]
+                    if output.input_logprob_columns is not None
+                    else {}
                 )
+                weights = (
+                    output.input_top_logprobs_weights[i]
+                    if output.input_top_logprobs_weights is not None
+                    else []
+                )
+                if not weights and not columns and num_input_logprobs:
+                    raise RuntimeError(
+                        "The forward returned no candidate weights or prompt columns "
+                        "for a request with an input candidate selector"
+                    )
+                req.temp_input_top_logprobs_weights.extend(weights)
+                if columns:
+                    if req.temp_input_logprob_columns is None:
+                        req.temp_input_logprob_columns = {}
+                    for name, spans in columns.items():
+                        req.temp_input_logprob_columns.setdefault(name, []).extend(
+                            spans
+                        )
 
         if req.logprob.scores_input_token_ids:
             rows = output.input_token_ids_logprobs_val[i]
@@ -399,6 +420,11 @@ class SchedulerLogprobResultProcessor:
                     # A selector's weights have no entry for the leading None.
                     weights = req.logprob.input_top_logprobs_weights
                     assert weights is None or len(weights) == relevant_tokens_len - 1
+                    if req.logprob.input_logprob_columns is not None:
+                        assert all(
+                            len(column) == relevant_tokens_len - 1
+                            for column in req.logprob.input_logprob_columns.values()
+                        )
                 if req.logprob.scores_input_token_ids:
                     assert (
                         len(req.logprob.input_token_ids_logprobs_val)

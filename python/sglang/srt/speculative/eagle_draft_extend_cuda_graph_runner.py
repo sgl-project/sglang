@@ -706,6 +706,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             bs = self._pad_to_bucket(raw_bs, self.capture_bs)
 
         if bs * self.captured_req_width != num_tokens:
+            buffers.input_ids[num_tokens : bs * self.captured_req_width].zero_()
             buffers.seq_lens.fill_(self.seq_len_fill_value)
             buffers.out_cache_loc.zero_()
             buffers.positions.zero_()

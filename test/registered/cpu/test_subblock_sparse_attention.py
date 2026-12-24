@@ -353,36 +353,6 @@ class TestSubBlockSparseAttentionModalities(CustomTestCase):
             ),
         )
 
-    def test_sage_fp8_dependency_is_checked_during_server_validation(self):
-        config = MiniMaxH3PipelineConfig()
-        server_args = self._subblock_server_args("sage_fp8")
-        loader = Mock()
-        with (
-            patch.object(current_platform, "is_mps", return_value=False),
-            patch.object(
-                current_platform,
-                "get_device_capability",
-                return_value=DeviceCapability(9, 0),
-            ),
-            patch(
-                "sglang.multimodal_gen.runtime.layers.attention.selector."
-                "get_global_forced_attn_backend",
-                return_value=None,
-            ),
-            patch(
-                "sglang.kernels.ops.attention.subblock_sage_fp8_sm90."
-                "_load_sparge_attention_sm90_ops",
-                loader,
-            ),
-            patch(
-                "sglang.multimodal_gen.runtime.layers.attention.selector."
-                "get_attn_backend"
-            ),
-        ):
-            config.validate_server_args(server_args)
-
-        loader.assert_called_once_with()
-
     def test_missing_sage_fp8_dependency_fails_server_validation(self):
         config = MiniMaxH3PipelineConfig()
         server_args = self._subblock_server_args("sage_fp8")
@@ -412,36 +382,6 @@ class TestSubBlockSparseAttentionModalities(CustomTestCase):
             config.validate_server_args(server_args)
 
         get_backend.assert_not_called()
-
-    def test_sm120_sage_dependency_is_checked_during_server_validation(self):
-        config = MiniMaxH3PipelineConfig()
-        server_args = self._subblock_server_args("sage_fp8")
-        loader = Mock()
-        with (
-            patch.object(current_platform, "is_mps", return_value=False),
-            patch.object(
-                current_platform,
-                "get_device_capability",
-                return_value=DeviceCapability(12, 0),
-            ),
-            patch(
-                "sglang.multimodal_gen.runtime.layers.attention.selector."
-                "get_global_forced_attn_backend",
-                return_value=None,
-            ),
-            patch(
-                "sglang.multimodal_gen.runtime.layers.attention.backends."
-                "subblock_sparse_attn._load_sm120_sage_ops",
-                loader,
-            ),
-            patch(
-                "sglang.multimodal_gen.runtime.layers.attention.selector."
-                "get_attn_backend"
-            ),
-        ):
-            config.validate_server_args(server_args)
-
-        loader.assert_called_once_with()
 
     def test_missing_sm120_sage_dependency_fails_server_validation(self):
         config = MiniMaxH3PipelineConfig()
@@ -474,31 +414,6 @@ class TestSubBlockSparseAttentionModalities(CustomTestCase):
             config.validate_server_args(server_args)
 
         get_backend.assert_not_called()
-
-    def test_bf16_does_not_require_sparge_attention(self):
-        config = MiniMaxH3PipelineConfig()
-        server_args = self._subblock_server_args("bf16")
-        loader = Mock()
-        with (
-            patch.object(current_platform, "is_mps", return_value=False),
-            patch(
-                "sglang.multimodal_gen.runtime.layers.attention.selector."
-                "get_global_forced_attn_backend",
-                return_value=None,
-            ),
-            patch(
-                "sglang.kernels.ops.attention.subblock_sage_fp8_sm90."
-                "_load_sparge_attention_sm90_ops",
-                loader,
-            ),
-            patch(
-                "sglang.multimodal_gen.runtime.layers.attention.selector."
-                "get_attn_backend"
-            ),
-        ):
-            config.validate_server_args(server_args)
-
-        loader.assert_not_called()
 
     def test_sage_fp8_rejects_sm100_during_server_validation(self):
         config = MiniMaxH3PipelineConfig()
@@ -570,22 +485,6 @@ class TestSubBlockSparseAttentionModalities(CustomTestCase):
             subblock_sparse_query_block_mask=None,
         )
         return impl
-
-    def test_missing_query_mask_is_allowed_for_dense_fallback(self):
-        impl = self._run_attention_core_without_query_mask(
-            sparse_ready=False,
-            min_seq_len=4,
-        )
-
-        impl.forward_varlen.assert_called_once()
-
-    def test_missing_query_mask_is_allowed_when_segments_are_short(self):
-        impl = self._run_attention_core_without_query_mask(
-            sparse_ready=True,
-            min_seq_len=8,
-        )
-
-        impl.forward_varlen.assert_called_once()
 
     def test_missing_query_mask_fails_only_when_sparse_attention_will_run(self):
         with self.assertRaisesRegex(

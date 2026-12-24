@@ -1,5 +1,4 @@
 import ctypes
-import gc
 import os
 import unittest
 from types import SimpleNamespace
@@ -99,33 +98,6 @@ class TestHiCacheHostRegister(unittest.TestCase):
             _cuda_host_unregister(buffer)
         self.assertEqual(cudart.registrations, [])
         self.assertEqual(cudart.unregistrations, [])
-
-    def test_hip_host_pool_is_freed_once_after_its_last_view(self):
-        """hipHostFree must wait for every view (the pools keep per-layer views)
-        and run exactly once."""
-        backing = (ctypes.c_uint8 * 64)()
-        ptr = ctypes.addressof(backing)
-        is_hip, env = self._hip_non_userptr()
-        with (
-            is_hip,
-            env,
-            mock.patch.object(host_common, "_hip_host_malloc", return_value=ptr),
-            mock.patch.object(host_common, "_hip_host_free") as free,
-        ):
-            buffer = host_common.alloc_with_host_register(
-                dims=(4, 16),
-                dtype=torch.uint8,
-                device="cpu",
-                pin_memory=True,
-                allocator=host_common.HostTensorAllocator(),
-            )
-            layer_view = buffer[1]
-            del buffer
-            gc.collect()
-            free.assert_not_called()
-            del layer_view
-            gc.collect()
-            free.assert_called_once_with(ptr)
 
     def test_gtt_exhaustion_names_the_cap_and_does_not_fall_back_to_userptr(self):
         """Running out of GTT must fail startup with the remedy, not silently

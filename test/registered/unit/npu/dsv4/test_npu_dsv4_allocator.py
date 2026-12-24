@@ -244,12 +244,6 @@ class TestRefcount(CustomTestCase):
             )
         )
 
-    def test_release_ignores_zero_and_empty(self):
-        allocator = _allocator()
-        allocator.release_c128_pages(torch.tensor([0, 0]))
-        allocator.release_c128_pages(torch.tensor([], dtype=torch.int64))
-        allocator.c128_attn_allocator.free.assert_not_called()
-
     def test_replace_prefix_releases_old_and_retains_new(self):
         allocator = _allocator()
         allocator.c128_page_refcount[1] = 1
@@ -366,12 +360,6 @@ class TestSizesAndClear(CustomTestCase):
 
 
 class TestFree(CustomTestCase):
-    def test_free_index_only_delegates(self):
-        allocator = _allocator()
-        with patch.object(mod.SWATokenToKVPoolAllocator, "free") as parent:
-            allocator.free(torch.tensor([1]))
-        parent.assert_called_once()
-
     def test_free_req_releases_c128_and_clears_state(self):
         allocator = _allocator()
         allocator.release_c128_pages = MagicMock()
@@ -391,19 +379,6 @@ class TestFree(CustomTestCase):
         allocator.get_kvcache.return_value.clear_request_scoped_state.assert_called_once_with(
             0
         )
-
-    def test_free_req_without_identity_is_noop(self):
-        allocator = _allocator()
-        allocator.release_c128_pages = MagicMock()
-        allocator.free(
-            req=SimpleNamespace(
-                kv=SimpleNamespace(
-                    kv_committed_len=0, kv_allocated_len=0, req_pool_idx=0
-                )
-            ),
-            req_to_token_pool=MagicMock(),
-        )
-        allocator.release_c128_pages.assert_not_called()
 
 
 _PAGE_SIZE = 4

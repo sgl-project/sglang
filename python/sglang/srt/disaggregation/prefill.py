@@ -108,6 +108,8 @@ from sglang.srt.mem_cache.base_prefix_cache import (
 )
 from sglang.srt.mem_cache.common import (
     checkpoint_kv_cache,
+    has_unprotected_window_branch,
+    holds_kv_resources,
     kv_to_page_indices,
     kv_to_page_num,
     release_kv_cache,
@@ -1044,8 +1046,7 @@ class PrefillBootstrapQueue:
             or defers_decode_allocation(disagg.disaggregation_decode_allocation_policy)
         ) and not (
             _uses_write_through_cache(self.scheduler.tree_cache)
-            and req.swa_branching_seqlen is not None
-            and req.swa_branching_seqlen > req.kv.cache_protected_len
+            and has_unprotected_window_branch(req)
         )
 
     @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_QUEUE)
@@ -2275,9 +2276,7 @@ class SchedulerDisaggregationPrefillMixin:
         # An early-sent last chunk still in flight is released like any other
         # in-flight chunk of an aborted request.
         self._forget_early_sent_last_chunk(req)
-        owns_resources = (
-            req.kv.holds_kv or req.kv.holds_mamba or req.metadata_buffer_index >= 0
-        )
+        owns_resources = holds_kv_resources(req) or req.metadata_buffer_index >= 0
         if not owns_resources:
             # A bootstrap failure or earlier abort already retired it.
             return False

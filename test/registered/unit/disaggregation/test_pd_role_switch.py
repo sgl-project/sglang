@@ -276,6 +276,17 @@ class TestMooncakeTeardownNoThreadLeak(unittest.TestCase):
     """teardown() must stop+join the transfer workers it started, so a P->D->P
     flip loop does not leak transfer threads per cycle."""
 
+    def setUp(self):
+        patcher = patch(
+            "sglang.srt.disaggregation.mooncake.conn.get_parallel",
+            return_value=SimpleNamespace(
+                enable_dsa_cache_layer_split=False,
+                enable_cp_tp_group_sharing=False,
+            ),
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def _manager(self):
         m = MooncakeKVManager.__new__(MooncakeKVManager)
         m.disaggregation_mode = DisaggregationMode.PREFILL

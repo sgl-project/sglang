@@ -195,6 +195,7 @@ def _prefill_batch(runner, extend_lens):
         tree_cache=tree_cache,
         model_config=runner.model_config,
         spec_algorithm=SpeculativeAlgorithm.EAGLE,
+        device=runner.device,
     )
     batch.prepare_for_extend()
     if batch.input_ids is None:

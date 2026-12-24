@@ -698,7 +698,7 @@ export const agentx = {
          "--node-rank": ["$NODE_RANK"],
          "--kv-events-config": ["{\"publisher\":\"zmq\",\"topic\":\"kv-events\",\"endpoint\":\"tcp://*:5557\"}"],
          "--disable-attn-tp-gather": [],
-         "--enable-nvidia-megakernel": [],
+         "--enable-megakernel": [],
          "--enable-torch-symm-mem": [],
          "--fp8-gemm-backend": ["flashinfer_cutedsl"],
          "--page-size": ["128"],
@@ -1960,7 +1960,7 @@ export const agentx = {
         "SGLANG_ENABLE_METRICS_DP_ATTENTION": "1",
         "SGLANG_LINKER_OWNED_DRAIN_AFTER_S": "-1",
         "SGLANG_MINIMAX_M3_PREFILL_AUTOTUNE": "1",
-        "SGLANG_MOONCAKE_CUSTOM_MEM_POOL": "True",
+        "SGLANG_CUSTOM_MEM_POOL": "True",
         "SGLANG_NUMA_BIND_V2": "0",
         "SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK": "32768",
         "SGLANG_TIMEOUT_KEEP_ALIVE": "1800",
@@ -2044,7 +2044,7 @@ export const agentx = {
         "SGLANG_MINIMAX_M3_QKV_FUSED_PREFETCH": "6",
         "SGLANG_MINIMAX_M3_TINY_ROUTER_MAX_TOKENS": "64",
         "SGLANG_MINIMAX_M3_TOPK_ROW_LAYOUT": "1",
-        "SGLANG_MOONCAKE_CUSTOM_MEM_POOL": "True",
+        "SGLANG_CUSTOM_MEM_POOL": "True",
         "SGLANG_NUMA_BIND_V2": "0",
         "SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK": "16384",
         "SGLANG_OPT_MEGAMOE_FUSED_ROUTING": "1",
@@ -2845,7 +2845,7 @@ export const agentx = {
         "args": {
          "--speculative-draft-kv-cache-dtype": ["fp8_e4m3"],
          "--disable-attn-tp-gather": null,
-         "--enable-nvidia-megakernel": null,
+         "--enable-megakernel": null,
          "--page-size": null,
          "--speculative-eagle-topk": null,
          "--speculative-num-draft-tokens": null,
@@ -2862,7 +2862,7 @@ export const agentx = {
         "args": {
          "--speculative-draft-kv-cache-dtype": ["fp8_e4m3"],
          "--disable-attn-tp-gather": null,
-         "--enable-nvidia-megakernel": null,
+         "--enable-megakernel": null,
          "--page-size": null,
          "--speculative-eagle-topk": null,
          "--speculative-num-draft-tokens": null,
@@ -2913,7 +2913,7 @@ export const agentx = {
         "args": {
          "--cuda-graph-max-bs-decode": ["8"],
          "--disable-attn-tp-gather": [],
-         "--enable-nvidia-megakernel": [],
+         "--enable-megakernel": [],
          "--max-running-requests": ["8"],
          "--page-size": ["128"],
          "--speculative-draft-kv-cache-dtype": ["auto"],
@@ -3059,7 +3059,7 @@ export const agentx = {
          "--fp8-gemm-backend": ["flashinfer_cutedsl"],
          "--max-running-requests": ["2"],
          "--stream-interval": ["20"],
-         "--enable-nvidia-megakernel": null,
+         "--enable-megakernel": null,
          "--tool-call-parser": null
         },
         "env": {
@@ -3391,7 +3391,7 @@ export const agentx = {
          "--chunked-prefill-size": null,
          "--cuda-graph-backend-prefill": null,
          "--cuda-graph-max-bs-decode": null,
-         "--enable-nvidia-megakernel": null,
+         "--enable-megakernel": null,
          "--speculative-draft-kv-cache-dtype": null
         }
        },
@@ -4393,7 +4393,7 @@ export const agentx = {
         "NCCL_MNNVL_ENABLE": "1",
         "SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT": "3600",
         "SGLANG_DISAGGREGATION_WAITING_TIMEOUT": "3600",
-        "SGLANG_MOONCAKE_CUSTOM_MEM_POOL": "True",
+        "SGLANG_CUSTOM_MEM_POOL": "True",
         "SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK": "16384",
         "SGLANG_TIMEOUT_KEEP_ALIVE": "1800",
         "WITH_NVIDIA_PEERMEM": "0"
@@ -4461,7 +4461,7 @@ export const agentx = {
         "NCCL_MNNVL_ENABLE": "1",
         "SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT": "3600",
         "SGLANG_DISAGGREGATION_WAITING_TIMEOUT": "3600",
-        "SGLANG_MOONCAKE_CUSTOM_MEM_POOL": "True",
+        "SGLANG_CUSTOM_MEM_POOL": "True",
         "SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK": "16384",
         "SGLANG_TIMEOUT_KEEP_ALIVE": "1800",
         "WITH_NVIDIA_PEERMEM": "0"
@@ -6213,7 +6213,7 @@ export const agentx = {
          "--cuda-graph-max-bs-decode": ["1"],
          "--dyn-reasoning-parser": ["minimax_m3"],
          "--dyn-tool-call-parser": ["minimax_m3"],
-         "--enable-nvidia-megakernel": [],
+         "--enable-megakernel": [],
          "--enable-torch-symm-mem": [],
          "--fp8-gemm-backend": ["flashinfer_cutedsl"],
          "--max-running-requests": ["1"],

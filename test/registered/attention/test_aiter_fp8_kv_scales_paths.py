@@ -259,7 +259,10 @@ class TestAiterFp8KvScalesPaths(CustomTestCase):
             with self.subTest(scaling=scaling):
                 # Keep gfx950 off the HD128 ASM prefill so the NHD path is
                 # exercised on every architecture.
-                with envs.SGLANG_AITER_ASM_PREFILL_HD128.override(False):
+                with patch(
+                    "sglang.srt.layers.attention.aiter_backend._aiter_fp8_asm_supports_gqa",
+                    return_value=False,
+                ):
                     out = backend.forward_extend(
                         q_strided,
                         None,

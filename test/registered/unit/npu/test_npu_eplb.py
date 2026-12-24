@@ -365,22 +365,5 @@ class TestExpertWeightAdapter(CustomTestCase):
         make_view.assert_called_once_with(weight, layout)
 
 
-class TestPrewarmEplbCommunication(CustomTestCase):
-    def test_single_rank_returns_without_transport(self):
-        parallel = SimpleNamespace(
-            tp_group=SimpleNamespace(world_size=1, device_group=SimpleNamespace()),
-            tp_size=1,
-            moe_ep_size=1,
-        )
-        with (
-            patch("sglang.srt.runtime_context.get_parallel", return_value=parallel),
-            patch.object(eplb.dist, "get_world_size", return_value=1),
-            patch.object(eplb, "_validate_migration_topology"),
-            patch.object(torch, "empty") as torch_empty,
-        ):
-            eplb.prewarm_eplb_communication()
-        torch_empty.assert_not_called()
-
-
 if __name__ == "__main__":
     unittest.main()

@@ -36,21 +36,22 @@ class TestTransformerLoaderFallbackAdmission(unittest.TestCase):
             "resolve_component_backend_by_role": mock.Mock(return_value={}),
             "requested_component_attention_backend": mock.Mock(return_value=None),
             "should_direct_gpu_weight_load_component": mock.Mock(return_value=False),
+            "should_configure_layerwise_offload_for_lazy_component": mock.Mock(
+                return_value=False
+            ),
             "should_use_fsdp_for_component": mock.Mock(return_value=fsdp_requested),
         }
         values.update(overrides)
         return SimpleNamespace(**values)
 
     @staticmethod
-    def _mocked_load(loader):
+    def _mocked_load(loader, error=None):
+        if error is None:
+            error = NativeComponentLoaderRequired("native loader required")
         customized_load = mock.patch.object(
-            loader,
-            "_load_customized_with_context",
-            side_effect=NativeComponentLoaderRequired("native loader required"),
+            loader, "load_customized", side_effect=error
         )
-        native_load = mock.patch.object(
-            loader, "_load_native_with_context", return_value=object()
-        )
+        native_load = mock.patch.object(loader, "load_native", return_value=object())
         available_memory = mock.patch(
             "sglang.multimodal_gen.runtime.loader.component_loaders."
             "component_loader.current_platform.get_available_gpu_memory",
@@ -123,16 +124,8 @@ class TestTransformerLoaderFallbackAdmission(unittest.TestCase):
         missing_shard = FileNotFoundError(
             2, "No such file or directory", "/cache/transformer/shard-00002.safetensors"
         )
-        customized_load = mock.patch.object(
-            loader, "_load_customized_with_context", side_effect=missing_shard
-        )
-        native_load = mock.patch.object(
-            loader, "_load_native_with_context", return_value=object()
-        )
-        available_memory = mock.patch(
-            "sglang.multimodal_gen.runtime.loader.component_loaders."
-            "component_loader.current_platform.get_available_gpu_memory",
-            return_value=0.0,
+        customized_load, native_load, available_memory = self._mocked_load(
+            loader, missing_shard
         )
 
         with customized_load, native_load as native, available_memory:

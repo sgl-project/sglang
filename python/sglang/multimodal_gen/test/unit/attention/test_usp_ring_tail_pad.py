@@ -7,7 +7,9 @@ from unittest.mock import patch
 import torch
 
 from sglang.multimodal_gen.runtime.layers.attention.layer import USPAttention
-from sglang.multimodal_gen.runtime.layers.usp import _ring_merge_attention
+from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
+    _ring_merge_attention,
+)
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 
 _LAYER = "sglang.multimodal_gen.runtime.layers.attention.layer"

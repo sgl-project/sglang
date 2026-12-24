@@ -1397,15 +1397,10 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
         if target_module != "down_proj_moe":
             return A
         if isinstance(A, dict):
-            return {
-                eid: self._slice_moe_a(w, tp_rank, target_module)
-                for eid, w in A.items()
-            }
-        return self._slice_moe_a(A, tp_rank, target_module)
+            return {eid: self._slice_moe_a(w, tp_rank) for eid, w in A.items()}
+        return self._slice_moe_a(A, tp_rank)
 
-    def _slice_moe_a(
-        self, A: torch.Tensor, tp_rank: int, target_module: str
-    ) -> torch.Tensor:
+    def _slice_moe_a(self, A: torch.Tensor, tp_rank: int) -> torch.Tensor:
         shard_size = self.intermediate_size_per_partition
         start = tp_rank * shard_size
         end = start + shard_size

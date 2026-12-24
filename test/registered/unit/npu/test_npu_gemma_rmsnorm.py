@@ -1,6 +1,4 @@
-import re
 import sys
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -58,32 +56,6 @@ def test_srt_gemma_residual_reuses_precomputed_weight(
     torch.testing.assert_close(gamma, (1.0 + weight).to(input_dtype))
     if weight_dtype == input_dtype:
         assert gamma is layer.gemma_weight
-
-
-def test_srt_falls_back_to_torch_npu_on_wheels_without_the_provider():
-    """The srt-layer provider import must stay guarded, with a torch_npu fallback.
-
-    ``srt/layers/layernorm.py`` imports the provider at module scope under
-    ``if _is_npu``, which CPU CI never executes -- hence a source-shape check.
-    Turning it back into a hard import would break every NPU deployment running
-    an sgl-kernel-npu wheel from before the staged Gemma provider, at
-    ``import sglang.srt.layers.layernorm`` time and for all models, not just
-    Gemma ones.
-    """
-    from sglang.srt.layers import layernorm as layernorm_module
-
-    source = Path(layernorm_module.__file__).read_text(encoding="utf-8")
-    guarded_import = re.search(
-        r"try:\s*\n"
-        r"\s*from sgl_kernel_npu\.operators\.norm import gemma_rmsnorm"
-        r" as npu_gemma_rms_norm\s*\n"
-        r"\s*except ImportError:\s*\n"
-        r"(?:\s*#.*\n)*"
-        r"\s*npu_gemma_rms_norm = torch_npu\.npu_gemma_rms_norm\s*\n",
-        source,
-    )
-
-    assert guarded_import is not None
 
 
 if __name__ == "__main__":

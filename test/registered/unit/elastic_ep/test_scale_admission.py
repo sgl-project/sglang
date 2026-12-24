@@ -5,7 +5,7 @@ import sys
 import unittest
 from contextlib import ExitStack
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from sglang.srt.arg_groups.parallel_hook import handle_elastic_ep
 from sglang.srt.elastic_ep import elastic_ep as eep
@@ -105,8 +105,8 @@ class TestRecoverWidths(CustomTestCase):
 
 
 class TestMooncakeScaleAdmission(CustomTestCase):
-    def test_shrink_rejects_elastic_mooncake_but_allows_nixl(self):
-        """Reject an unsafe Mooncake shrink without blocking NIXL admission."""
+    def test_shrink_admits_elastic_mooncake_and_nixl(self):
+        """Both elastic transports support the same shrink admission."""
         parallel = SimpleNamespace(
             pp_size=1,
             load_balance_method="round_robin",
@@ -147,25 +147,20 @@ class TestMooncakeScaleAdmission(CustomTestCase):
                 patch.object(EPBuffer, "is_elastic_ep_enabled", return_value=True),
             ):
                 result, request_scale = _admit(2, effective=LAUNCH_EP)
-                if backend == "mooncake":
-                    self.assertFalse(result.success)
-                    self.assertIn("does not support scale-down", result.message)
-                    request_scale.assert_not_called()
-                else:
-                    self.assertTrue(result.success, result.message)
-                    request_scale.assert_called_once_with(2, [])
+                self.assertTrue(result.success, result.message)
+                request_scale.assert_called_once_with(2, [])
 
-    def test_recover_rejects_only_elastic_mooncake_buffer(self):
-        """Recover stays valid for legacy buffers, including fixed capacity."""
+    def test_recover_requires_offset_only_for_elastic_mooncake(self):
         cases = (
-            ("mooncake", None, None, 0, False),
-            ("mooncake", 4, None, 0, False),
-            ("mooncake", 8, 8, 4, False),
-            ("mooncake", 8, None, 0, True),
-            ("mooncake", 8, 4, 0, True),
-            ("nixl", 8, 4, 0, False),
+            ("mooncake", None, None, 0, 4, False),
+            ("mooncake", 4, None, 0, 4, False),
+            ("mooncake", 8, 8, 4, 4, False),
+            ("mooncake", 8, None, 0, 4, True),
+            ("mooncake", 8, 4, 0, 4, True),
+            ("mooncake", 8, 4, 2, 1, False),
+            ("nixl", 8, 4, 0, 4, False),
         )
-        for backend, capacity, initial, offset, rejected in cases:
+        for backend, capacity, initial, offset, tp_size, rejected in cases:
             with self.subTest(backend=backend, capacity=capacity, initial=initial):
                 args = ServerArgs(
                     model_path="dummy",
@@ -175,9 +170,9 @@ class TestMooncakeScaleAdmission(CustomTestCase):
                     ep_join_rank_offset=offset,
                     max_ep_size=capacity,
                     elastic_ep_initial_size=initial,
-                    tp_size=4,
-                    ep_size=4,
-                    attn_dp_size=4,
+                    tp_size=tp_size,
+                    ep_size=tp_size,
+                    attn_dp_size=tp_size,
                     moe_dense_tp_size=1,
                     enable_dp_lm_head=True,
                     load_balance_method="round_robin",
@@ -190,11 +185,111 @@ class TestMooncakeScaleAdmission(CustomTestCase):
                 ):
                     if rejected:
                         with self.assertRaisesRegex(
-                            AssertionError, "join-mode recover"
+                            AssertionError, "join-rank-offset > 0"
                         ):
                             handle_elastic_ep(args)
                     else:
                         handle_elastic_ep(args)
+
+    def test_recover_offset_and_graph_reuse_admission(self):
+        for backend, capacity, initial, offset, tp_size, mode, accepted in (
+            ("mooncake", 8, 4, 0, 4, None, True),
+            ("mooncake", 8, 4, 2, 1, "recover", True),
+            ("mooncake", 4, None, 0, 4, None, False),
+            ("nixl", 8, 4, 2, 1, "recover", True),
+            ("deepep", 8, 4, 2, 1, "recover", False),
+        ):
+            with self.subTest(backend=backend, capacity=capacity):
+                args = ServerArgs(
+                    model_path="dummy",
+                    elastic_ep_backend="mooncake",
+                    moe_a2a_backend=backend,
+                    ep_join_mode=mode,
+                    ep_join_rank_offset=offset,
+                    max_ep_size=capacity,
+                    elastic_ep_initial_size=initial,
+                    elastic_ep_reuse_cuda_graph=True,
+                    tp_size=tp_size,
+                    ep_size=tp_size,
+                    attn_dp_size=tp_size,
+                    moe_dense_tp_size=1,
+                    enable_dp_lm_head=True,
+                    load_balance_method="round_robin",
+                    cuda_graph_config=CudaGraphConfig(
+                        decode=PhaseConfig(), prefill=PhaseConfig()
+                    ),
+                )
+                with patch.object(
+                    envs.SGLANG_SYNC_TOKEN_IDS_ACROSS_TP, "get", return_value=False
+                ):
+                    if accepted:
+                        handle_elastic_ep(args)
+                    else:
+                        with self.assertRaisesRegex(
+                            AssertionError, "reuse-cuda-graph requires"
+                        ):
+                            handle_elastic_ep(args)
+
+    def test_retire_barrier_only_uses_the_elastic_mooncake_buffer(self):
+        for elastic in (False, True):
+            with (
+                self.subTest(elastic=elastic),
+                patch.object(
+                    eep,
+                    "get_exec",
+                    return_value=SimpleNamespace(
+                        moe=SimpleNamespace(moe_a2a_backend="mooncake")
+                    ),
+                ),
+                patch.object(EPBuffer, "is_elastic_ep_enabled", return_value=elastic),
+                patch.object(
+                    EPBuffer, "_state", return_value=SimpleNamespace(buffer=object())
+                ),
+                patch.object(EPBuffer, "on_retire") as on_retire,
+                patch.object(
+                    eep, "_post_retire_barrier", return_value="posted"
+                ) as post,
+                patch("torch.distributed.is_initialized", return_value=True),
+            ):
+                eep._pre_a2a_retire([2, 3])
+                handle = eep.a2a_retire_barrier_post()
+                if elastic:
+                    self.assertEqual(handle, "posted")
+                    on_retire.assert_called_once_with([2, 3])
+                    post.assert_called_once_with("nixl")
+                else:
+                    self.assertIs(handle, eep.BARRIER_SKIP)
+                    on_retire.assert_not_called()
+                    post.assert_not_called()
+
+    def test_nixl_barrier_is_cohort_wide_even_before_buffer_creation(self):
+        state = SimpleNamespace(buffer=None)
+        nixl = SimpleNamespace(_state=lambda: state, on_retire=Mock())
+        with (
+            patch.dict(
+                sys.modules,
+                {
+                    "sglang.srt.layers.moe.token_dispatcher.nixl": SimpleNamespace(
+                        NixlEPBuffer=nixl
+                    )
+                },
+            ),
+            patch.object(
+                eep,
+                "get_exec",
+                return_value=SimpleNamespace(
+                    moe=SimpleNamespace(moe_a2a_backend="nixl")
+                ),
+            ),
+            patch.object(eep, "_post_retire_barrier", return_value="posted"),
+            patch("torch.distributed.is_initialized", return_value=True),
+        ):
+            self.assertEqual(eep.a2a_retire_barrier_post(), "posted")
+            eep._pre_a2a_retire([2, 3])
+            nixl.on_retire.assert_not_called()
+            state.buffer = object()
+            eep._pre_a2a_retire([2, 3])
+            nixl.on_retire.assert_called_once_with([2, 3])
 
 
 if __name__ == "__main__":

@@ -6,7 +6,6 @@ from unittest.mock import patch
 
 import torch
 
-from sglang.srt.environ import envs
 from sglang.srt.layers.moe.token_dispatcher import deepep_v2
 from sglang.srt.layers.moe.utils import (
     DeepEPv2Fp8ScaleFormat,
@@ -141,26 +140,24 @@ class TestDeepEPv2WireDtype(_DeepEPv2WireDtypeBase):
                 self.assertTrue(out.is_expanded)
                 self.assertEqual(out.use_masked_gemm, not is_extend)
 
-    def test_prefill_expand_default_follows_scale_format(self):
-        # Unset, prefill expands only without UE8M0 scales; an explicit value wins.
-        cases = [
-            (False, None, True),
-            (True, None, False),
-            (True, True, True),
-            (False, False, False),
-        ]
-        for ue8m0, setting, want_expanded in cases:
+    def test_expand_layout_follows_scale_format_and_phase(self):
+        for ue8m0, is_extend, expanded in (
+            (False, True, True),
+            (True, True, False),
+            (False, False, True),
+            (True, False, True),
+        ):
             scale_format = DeepEPv2Fp8ScaleFormat(tma_aligned=ue8m0, ue8m0=ue8m0)
-            with (
-                self.subTest(ue8m0=ue8m0, setting=setting),
-                envs.SGLANG_DEEPEP_V2_ENABLE_PREFILL_EXPAND.override(setting),
-                patch.object(
-                    deepep_v2, "get_deepep_v2_fp8_scale_format", lambda: scale_format
-                ),
+            with patch.object(
+                deepep_v2, "get_deepep_v2_fp8_scale_format", return_value=scale_format
             ):
-                _, out = self._dispatch(use_fp8_dispatch=False)
-                self.assertEqual(out.is_expanded, want_expanded)
-                self.assertFalse(out.use_masked_gemm)
+                for fp8 in (False, True):
+                    with self.subTest(ue8m0=ue8m0, is_extend=is_extend, fp8=fp8):
+                        _, out = self._dispatch(
+                            use_fp8_dispatch=fp8, is_extend_in_batch=is_extend
+                        )
+                        self.assertEqual(out.is_expanded, expanded)
+                        self.assertEqual(out.use_masked_gemm, not is_extend)
 
 
 class TestDeepEPv2DispatcherOutputDtype(CustomTestCase):

@@ -18,10 +18,10 @@ from sglang.srt.layers.attention.dsa.dsa_npu_indexer import (
 )
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_parallel
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=4, suite="base-a-test-cpu")
+register_npu_ci(est_time=4, suite="extra-a-test-npu")
 
 
 def _ref_apply_rope(
@@ -322,6 +322,7 @@ class TestNpuFusedIndexerPrep(CustomTestCase):
             indexer_hadamard_128=hadamard,
             index_k_store_dtype=torch.int8,
             index_k_scale_dtype=torch.float16,
+            indexer_quant_mode=npu_indexer.QUANT_MODE_TOKEN_INT8,
             layer_shard_enabled=False,
             get_index_k_buffer=lambda _: k_buf,
             get_index_k_scale_buffer=lambda _: s_buf,

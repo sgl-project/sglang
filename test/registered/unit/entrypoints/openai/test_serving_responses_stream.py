@@ -233,7 +233,6 @@ class NonHarmonyStreamTestCase(CustomTestCase):
                 (full_item,) = serving._make_response_output_items(
                     request,
                     raw,
-                    serving.tokenizer_manager.tokenizer,
                     require_reasoning=False,
                 )
                 events = StreamFixture(serving, request).run(
@@ -280,7 +279,6 @@ class NonHarmonyStreamTestCase(CustomTestCase):
                 (full_item,) = serving._make_response_output_items(
                     request,
                     raw,
-                    serving.tokenizer_manager.tokenizer,
                     require_reasoning=False,
                 )
                 events = StreamFixture(serving, request).run(

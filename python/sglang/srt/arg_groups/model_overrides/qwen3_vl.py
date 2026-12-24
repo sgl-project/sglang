@@ -89,23 +89,20 @@ def _qwen3vl_hopper_serving_overrides(server_args: Any, hf_config: Any) -> dict:
         return {}
 
     cfg = resolving_view(server_args)
-    if not envs.SGLANG_VLM_CACHE_SIZE_MB.is_set():
-        # Repeated-image traffic can opt in to embedding retention. Disable
-        # it by default for streaming traffic, where every image is used once.
-        envs.SGLANG_VLM_CACHE_SIZE_MB.set(0)
+    # Repeated-image traffic can opt in to embedding retention. Disable
+    # it by default for streaming traffic, where every image is used once.
+    envs.SGLANG_VLM_CACHE_SIZE_MB.set_if_unset(0)
 
     updates = {}
-    preprocess_cache_size_mb = cfg.mm_preprocess_cache_size_mb
-    if preprocess_cache_size_mb is None:
-        preprocess_cache_size_mb = 0
+    if cfg.mm_preprocess_cache_size_mb is None:
         updates["mm_preprocess_cache_size_mb"] = 0
-    cache_retention_enabled = (
-        preprocess_cache_size_mb > 0 or envs.SGLANG_VLM_CACHE_SIZE_MB.get() > 0
-    )
+    # The preprocess cache keeps host copies and leaves feature placement alone,
+    # so only the GPU embedding cache competes with GPU-resident features.
+    embedding_cache_enabled = envs.SGLANG_VLM_CACHE_SIZE_MB.get() > 0
     if (
         cfg.mm_feature_transport is None
         and cfg.nnodes == 1
-        and not cache_retention_enabled
+        and not embedding_cache_enabled
     ):
         updates["mm_feature_transport"] = "cuda_ipc"
     resolved_transport = updates.get("mm_feature_transport", cfg.mm_feature_transport)
@@ -113,7 +110,7 @@ def _qwen3vl_hopper_serving_overrides(server_args: Any, hf_config: Any) -> dict:
         not envs.SGLANG_MM_FEATURE_CACHE_MB.is_set()
         and cfg.max_running_requests is not None
         and cfg.max_running_requests >= 400
-        and not cache_retention_enabled
+        and not embedding_cache_enabled
         and resolved_transport == "cuda_ipc"
     ):
         # Keep a full high-concurrency wave GPU-resident instead of

@@ -10,11 +10,11 @@ from typing import TYPE_CHECKING, Iterable, Mapping, Sequence
 
 import torch
 
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
-    release_unused_pinned_memory,
-)
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload_components import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.components import (
     is_dit_component_name,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
+    release_unused_pinned_memory,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.types import (
     ACTIVATION_EXTRAPOLATION_MARGIN,

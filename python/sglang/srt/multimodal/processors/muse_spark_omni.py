@@ -665,8 +665,8 @@ class MuseImagePreprocessArtifact:
     def cache_value(self):
         if self.feature.device.type == "cpu":
             return self
-        # The IO worker prepares this copy. Never synchronize D2H on the
-        # tokenizer event loop, or make a miss request upload the copy again.
+        # The IO worker prepares this copy for a retained input. Never synchronize
+        # D2H on the tokenizer event loop, or make a miss request upload it again.
         assert self.cpu_feature is not None and self.cpu_feature.device.type == "cpu"
         return replace(self, feature=self.cpu_feature, cpu_feature=None)
 
@@ -748,7 +748,7 @@ class MuseSpark1xOmniMultimodalProcessor(
         # Match the uncached path: GPU/CPU preprocessing must not block the
         # tokenizer event loop. The shared cache coordinates concurrent misses.
         return await asyncio.get_running_loop().run_in_executor(
-            self.io_executor, self.prepare_artifact_batch, entries
+            self.io_executor, self._prepare_artifacts, entries
         )
 
     def decode_media_snapshot(self, snapshot, modality):
@@ -770,8 +770,9 @@ class MuseSpark1xOmniMultimodalProcessor(
                     entry.media, self.preprocess_config
                 )
                 feature = self._cast_pixel_values(feature)
-                cpu_feature = feature.cpu()
                 keep_device = self.keep_mm_features_on_device and feature.is_cuda
+                # A device-kept feature needs a host copy only for the cache.
+                cpu_feature = feature.cpu() if entry.retain or not keep_device else None
                 artifacts.append(
                     MuseImagePreprocessArtifact(
                         content_digest=entry.content_digest,

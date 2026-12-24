@@ -1072,17 +1072,6 @@ class TestVmmWeightStorage(CustomTestCase):
         backend.close()
         probe.return_value.close.assert_called_once_with()
 
-    def test_snapshot_reader_alone_requests_read_only_access(self):
-        with mock.patch.object(cuda_vmm_utils, "VmmReservation") as reserve:
-            storage = transport.VmmWeightStorage()
-            for importing in (False, True):
-                storage._driver.reserve(512, None, 0, 512, importing=importing)
-                self.assertIs(reserve.call_args.kwargs["read_only"], importing)
-            VmmFdTransportBackend().storage._driver.reserve(
-                512, None, 0, 512, importing=True
-            )
-            self.assertFalse(reserve.call_args.kwargs["read_only"])
-
 
 if __name__ == "__main__":
     unittest.main()

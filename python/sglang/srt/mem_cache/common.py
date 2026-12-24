@@ -28,7 +28,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
 )
 from sglang.srt.mem_cache.hicache_storage import PoolTransfer
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
-from sglang.srt.mem_cache.prefill_match import PrefixMatchMode
+from sglang.srt.mem_cache.prefill_match import MatchScope, PrefixMatchMode
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.runtime_context import get_disagg, get_serving, get_spec
@@ -151,10 +151,14 @@ def _req_radix_key(
     req: Req,
     token_ids: array[int],
     max_prefix_len: Optional[int] = None,
+    *,
+    shared_only: bool = False,
 ) -> RadixKey:
     # A reused prefix may carry stale or unwritten SWA (the unified_kv ring, decoder
     # bounded replay); cap the match so the window is re-prefilled.
-    reprefill_tail = tree_cache.window_reprefill_tail_tokens(req)
+    reprefill_tail = tree_cache.window_reprefill_tail_tokens(
+        None if shared_only else req
+    )
     key_limit = max(0, len(token_ids) - reprefill_tail) if reprefill_tail else None
     if max_prefix_len is not None:
         key_limit = (
@@ -181,17 +185,17 @@ def storage_prefetch_end(
 ) -> int:
     """Raw-token end of the L3 prefetch span for ``req`` (before page alignment).
 
-    The span must stop where the match key stops. :func:`_req_radix_key` caps
-    the key at ``len - swa_reprefill_tail_tokens()``: a prefetch commits its
-    only SWA host window to the span's last page, so a span reaching past that
-    cap puts the window beyond the boundary the matcher may consume. The
-    boundary node then carries no SWA host value and admission drops the whole
-    transfer, after the L3 read has already been paid for.
+    Even when a private match can use a longer key, stop at the shared
+    replay limit so the last prefetched page carries the SWA window
+    that admission can consume.
 
     ``prefetch_from_storage`` still floors the result to ``page_size``.
     """
     token_ids = req.full_untruncated_fill_ids
-    return len(_req_radix_key(tree_cache, req, token_ids, max_prefix_len))
+    # Storage can only restore shared tree rows, even on a private miss.
+    return len(
+        _req_radix_key(tree_cache, req, token_ids, max_prefix_len, shared_only=True)
+    )
 
 
 def prefill_load_tokens(
@@ -211,7 +215,9 @@ def prefill_load_tokens(
 
 def touch_waiting_prefix(req: Req, tree_cache: BasePrefixCache) -> None:
     tree_cache.touch_prefix(
-        _req_radix_key(tree_cache, req, req.origin_input_ids + req.output_ids)
+        _req_radix_key(
+            tree_cache, req, req.origin_input_ids + req.output_ids, shared_only=True
+        )
     )
 
 
@@ -221,6 +227,7 @@ def match_kv_cache(
     token_ids: Optional[array] = None,
     *,
     match_mode: PrefixMatchMode = PrefixMatchMode.PROBE,
+    match_scope: MatchScope | None = None,
     max_prefix_len: Optional[int] = None,
     probe_external: bool = True,
 ) -> MatchResult:
@@ -228,6 +235,7 @@ def match_kv_cache(
     if token_ids is None:
         token_ids = req.origin_input_ids + req.output_ids
 
+    req.session_cut = None
     match_result = tree_cache.match_prefix(
         MatchPrefixParams(
             key=_req_radix_key(tree_cache, req, token_ids, max_prefix_len),
@@ -236,6 +244,8 @@ def match_kv_cache(
             defer_cow_slot=match_mode is PrefixMatchMode.PREFILL_DEFERRED_SLOT,
             req=req,
             probe_external=probe_external,
+            is_probe=match_mode is PrefixMatchMode.PROBE,
+            match_scope=match_scope,
         )
     )
     if envs.SGLANG_RADIX_FORCE_MISS.get():
@@ -282,6 +292,18 @@ def match_kv_cache(
     if match_result.cache_protected_len is not None:
         req.kv.protect_prefix(match_result.cache_protected_len)
     return match_result
+
+
+def has_unprotected_window_branch(req: Req) -> bool:
+    branch = req.swa_branching_seqlen
+    return branch is not None and branch > req.kv.cache_protected_len
+
+
+def checkpoint_prebuilt_kv_cache(req: Req, tree_cache: BasePrefixCache) -> None:
+    """A prebuilt row has no locally materialized branching window."""
+    if req.swa_branching_seqlen is not None:
+        req.swa_branching_seqlen = None
+    checkpoint_kv_cache(req, tree_cache)
 
 
 def checkpoint_kv_cache(req: Req, tree_cache: BasePrefixCache) -> None:
@@ -541,9 +563,9 @@ def holds_kv_resources(req: Req) -> bool:
 def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool):
     """Give the request's kv row back; with ``checkpoint`` the tree first keeps
     what it can key."""
-    assert (not req.kv.holds_kv) == req.kv.is_kv_released
     # A mamba-capable cache may alloc mamba state before alloc KV cache
     if not req.kv.holds_kv:
+        assert req.kv.is_kv_released
         assert tree_cache.supports_mamba(), (
             "Only a mamba-capable tree cache allows freeing before alloc"
         )
@@ -553,6 +575,8 @@ def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool)
                 tree_cache.req_to_token_pool, tree_cache.token_to_kv_pool_allocator
             ).release_state_slot(req)
         return
+    # A session can lend an empty row and be cancelled before its first write.
+    assert not req.kv.is_kv_released or tree_cache.is_session_owned(req)
     req_pool_idx = req.kv.req_pool_idx
     if tree_cache.claim_kv_row(req):
         # A streaming session can keep its logical row between decode turns.

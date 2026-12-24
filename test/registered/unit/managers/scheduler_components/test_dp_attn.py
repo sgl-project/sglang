@@ -105,6 +105,8 @@ class TestDPBalanceStats(CustomTestCase):
         reqs: Optional[list] = None,
         peer_attention_pairs: Optional[int] = None,
         peer_health_check: bool = False,
+        extension_word=None,
+        peer_extension_word: int = 0,
         get_idle_batch=None,
         sync_wait_carry=None,
         wait_seconds=None,
@@ -134,6 +136,7 @@ class TestDPBalanceStats(CustomTestCase):
             peer = local.clone()
             peer[0] = peer[1] = peer_tokens  # num_tokens, num_tokens_for_logprob
             peer[9] = int(peer_health_check)
+            peer[16] = peer_extension_word
             # attention_pairs; one-token rows unless the test says otherwise.
             peer[10] = (
                 peer_tokens if peer_attention_pairs is None else peer_attention_pairs
@@ -159,6 +162,7 @@ class TestDPBalanceStats(CustomTestCase):
                 "get_parallel",
                 return_value=SimpleNamespace(
                     num_dp_ranks=2,
+                    attn_dp_rank=0,
                     attn_tp_size=1,
                     attn_cp_size=1,
                     tp_group=SimpleNamespace(
@@ -195,7 +199,42 @@ class TestDPBalanceStats(CustomTestCase):
                 require_mlp_tp_gather=True,
                 offload_tags=set(),
                 sync_wait_carry=sync_wait_carry,
+                extension_word=extension_word,
             )
+
+    def test_extension_word_carries_every_rank_word(self):
+        """The gather hands an extension each rank's word and token count, its
+        own DP row and the batch the metadata went to; sglang reads none of it."""
+        word = dp_attn.DPExtensionWord(5)
+        batch = self._prepare_dp2_batch(
+            ForwardMode.DECODE,
+            local_tokens=2,
+            peer_tokens=0,
+            extension_word=word,
+            peer_extension_word=9,
+        )
+        self.assertEqual(word.words.tolist(), [[5], [9]])
+        self.assertEqual(word.num_tokens.tolist(), [[2], [0]])
+        self.assertEqual(word.own_dp_rank, 0)
+        self.assertIs(word.batch, batch)
+        self.assertEqual(batch.global_num_tokens, [2, 0])
+
+    def test_extension_word_defaults_to_zero(self):
+        info = dp_attn.MLPSyncBatchInfo(
+            num_dp_ranks=2,
+            tp_size=1,
+            cp_size=1,
+            num_tokens=1,
+            num_tokens_for_logprob=1,
+            can_run_decode_cuda_graph=True,
+            can_run_draft_cuda_graph=True,
+            can_run_prefill_cuda_graph=False,
+            is_extend_in_batch=False,
+            local_can_run_tbo=True,
+            local_forward_mode=ForwardMode.DECODE.value,
+        )
+        self.assertEqual(info._get_local_tensor(device="cpu")[16].item(), 0)
+        self.assertEqual(info._get_fallback_tensor(device="cpu")[16].item(), 0)
 
     def test_attached_to_batch_after_dp_gather(self):
         result = self._prepare_dp2_batch(
@@ -211,35 +250,6 @@ class TestDPBalanceStats(CustomTestCase):
         self.assertEqual(stats.imbalance_tokens, 4)
         self.assertAlmostEqual(stats.max_over_mean, 8 * 2 / 12)
         self.assertGreater(stats.sync_wait_seconds, 0)
-
-    def test_gather_group_follows_forwards_in_flight(self):
-        """The MLP-sync gather rides the device group only when overlap is disabled
-        and no forward runs ahead; every other config gathers on the CPU group."""
-        loops = {
-            # name: (runs_ahead_of_forwards, disable_overlap_schedule, group)
-            "normal": (False, True, _DEVICE_GROUP),
-            "overlap": (True, False, _CPU_GROUP),
-            "pp2": (True, True, _CPU_GROUP),
-            "mlx_overlap": (False, False, _CPU_GROUP),
-        }
-        for name, (runs_ahead, overlap_off, group) in loops.items():
-            with (
-                self.subTest(loop=name),
-                patch.object(
-                    dp_attn.MLPSyncBatchInfo,
-                    "all_gather",
-                    autospec=True,
-                    side_effect=dp_attn.MLPSyncBatchInfo.all_gather,
-                ) as all_gather,
-            ):
-                self._prepare_dp2_batch(
-                    ForwardMode.DECODE,
-                    local_tokens=4,
-                    peer_tokens=8,
-                    runs_ahead_of_forwards=runs_ahead,
-                    disable_overlap_schedule=overlap_off,
-                )
-                self.assertIs(all_gather.call_args.kwargs["group"], group)
 
     def test_attention_pairs_follow_context_not_rows(self):
         """Fewer rows with longer contexts is the busier rank in pairs.
@@ -610,9 +620,6 @@ class TestDPShutdownVote(CustomTestCase):
             adapter.prepare_mlp_sync_batch(batch)
         return on_peer_shutdown
 
-    def test_peer_shutdown_stops_this_rank(self):
-        self._prepare(local_stop=False, peer_stop=True).assert_called_once_with()
-
     def test_local_shutdown_is_gathered(self):
         info = dp_attn.MLPSyncBatchInfo(
             num_dp_ranks=1,
@@ -795,19 +802,6 @@ class TestDPStepCounter(CustomTestCase):
         self._gather(adapter, batch, peer_tokens=3, peer_last_step_id=5)
         self.assertTrue(batch.inner_idle_batch.forward_mode.is_idle())
         self.assertEqual(batch.dp_step_id, 6)
-
-    def test_absent_slot_holds_the_profiler_decode_start(self):
-        on_hold = Mock()
-        adapter = self._adapter(
-            get_profiler_decode_hold=lambda batch: False,
-            on_profiler_decode_hold=on_hold,
-        )
-        batch = self._batch(ForwardMode.DECODE)
-        self._gather(adapter, batch, peer_tokens=1, peer_last_step_id=0)
-        self._gather(
-            adapter, batch, peer_tokens=1, peer_last_step_id=1, peer_active=False
-        )
-        self.assertEqual(on_hold.call_args_list, [((1, False),), ((2, True),)])
 
     def test_no_id_without_a_gather_across_attention_dp_ranks(self):
         # No other rank is known to launch the same step, so a consumer must

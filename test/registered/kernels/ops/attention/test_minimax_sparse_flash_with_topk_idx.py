@@ -6,7 +6,6 @@ import torch
 from sglang.kernels.ops.attention.minimax_sparse.decode.flash_with_topk_idx import (
     flash_decode_with_topk_idx,
 )
-from sglang.srt.environ import envs
 from sglang.srt.utils import get_device, is_xpu
 from sglang.test.ci.ci_register import register_cuda_ci
 
@@ -330,10 +329,7 @@ def test_flash_decode_jit_topk_trivial_rows_skip_score_writes():
     seq_lens, mkl = make_seq_lens("few_blocks", bs, blk)
 
     inputs = build_inputs(bs, nqh, nkh, hd, seq_lens, max_kv_len=mkl)
-    with envs.SGLANG_OPT_USE_MINIMAX_DECODE_TOPK_RADIX.override(True):
-        o_new, topk_new, real_seq_lens = flash_decode_with_topk_idx(
-            *inputs, blk, tk, 0, 0
-        )
+    o_new, topk_new, real_seq_lens = flash_decode_with_topk_idx(*inputs, blk, tk, 0, 0)
     o_ref, topk_ref = _reference_for_inputs(inputs, blk, tk, 0, 0)
 
     assert real_seq_lens is None

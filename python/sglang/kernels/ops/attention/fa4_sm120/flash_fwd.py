@@ -35,37 +35,43 @@ from sglang.kernels.ops.attention.fa4_sm120.policy import (
 from sglang.kernels.ops.attention.fa4_sm120.scheduler import (
     Sm120UniformBatchScheduler,
 )
-from sglang.kernels.ops.attention.flash_attn.cute import pipeline as pipeline_custom
-from sglang.kernels.ops.attention.flash_attn.cute import utils
-from sglang.kernels.ops.attention.flash_attn.cute.block_info import BlockInfo
-from sglang.kernels.ops.attention.flash_attn.cute.block_sparsity import (
+from sglang.kernels.ops.attention.flash_attn.cute_legacy import (
+    pipeline as pipeline_custom,
+)
+from sglang.kernels.ops.attention.flash_attn.cute_legacy import (
+    utils,
+)
+from sglang.kernels.ops.attention.flash_attn.cute_legacy.block_info import BlockInfo
+from sglang.kernels.ops.attention.flash_attn.cute_legacy.block_sparsity import (
     BlockSparseTensors,
 )
-from sglang.kernels.ops.attention.flash_attn.cute.cute_dsl_utils import (
+from sglang.kernels.ops.attention.flash_attn.cute_legacy.cute_dsl_utils import (
     assume_tensor_aligned,
 )
-from sglang.kernels.ops.attention.flash_attn.cute.flash_fwd import (
+from sglang.kernels.ops.attention.flash_attn.cute_legacy.flash_fwd import (
     FlashAttentionForwardBase,
 )
-from sglang.kernels.ops.attention.flash_attn.cute.mask import AttentionMask
-from sglang.kernels.ops.attention.flash_attn.cute.named_barrier import NamedBarrierFwd
-from sglang.kernels.ops.attention.flash_attn.cute.pack_gqa import (
+from sglang.kernels.ops.attention.flash_attn.cute_legacy.mask import AttentionMask
+from sglang.kernels.ops.attention.flash_attn.cute_legacy.named_barrier import (
+    NamedBarrierFwd,
+)
+from sglang.kernels.ops.attention.flash_attn.cute_legacy.pack_gqa import (
     PackGQA,
     pack_gqa_layout,
 )
-from sglang.kernels.ops.attention.flash_attn.cute.seqlen_info import SeqlenInfoQK
-from sglang.kernels.ops.attention.flash_attn.cute.softmax import (
+from sglang.kernels.ops.attention.flash_attn.cute_legacy.seqlen_info import SeqlenInfoQK
+from sglang.kernels.ops.attention.flash_attn.cute_legacy.softmax import (
     Softmax,
     apply_score_mod_inner,
 )
-from sglang.kernels.ops.attention.flash_attn.cute.tile_scheduler import (
+from sglang.kernels.ops.attention.flash_attn.cute_legacy.tile_scheduler import (
     SchedulingMode,
     SingleTileScheduler,
     SingleTileVarlenScheduler,
     TileSchedulerArguments,
     TileSchedulerProtocol,
 )
-from sglang.kernels.ops.attention.flash_attn.cute.utils import AuxData
+from sglang.kernels.ops.attention.flash_attn.cute_legacy.utils import AuxData
 
 
 class FlashAttentionForwardSm120(FlashAttentionForwardBase):
@@ -1372,10 +1378,9 @@ class FlashAttentionForwardSm120(FlashAttentionForwardBase):
             smem=SharedStorage.size_in_bytes(),
             stream=stream,
             min_blocks_per_mp=1,
-            # The immediately preceding ShearingBias grid releases this
-            # dependent launch before all of its CTAs have retired. Bias
-            # readers synchronize before their first TMA issue below; the
-            # remaining kernel prologue can overlap the tail of the shear.
+            # With a bias, the grid that writes it may release this dependent
+            # launch early: bias readers synchronize before their first TMA
+            # issue below. No caller in this tree passes a bias to this kernel.
             use_pdl=self.has_bias,
         )
 
@@ -2880,6 +2885,8 @@ class FlashAttentionForwardSm120(FlashAttentionForwardBase):
                 smem_thr_copy_q,
                 smem_thr_copy_k,
             )
+        cute.arch.fence_view_async_shared()
+        cute.arch.sync_warp()
         pipeline_k.consumer_release(k_state)
         k_state.advance()
 
@@ -3064,6 +3071,8 @@ class FlashAttentionForwardSm120(FlashAttentionForwardBase):
             sV[None, None, v_state.index],
             smem_thr_copy_v,
         )
+        cute.arch.fence_view_async_shared()
+        cute.arch.sync_warp()
         pipeline_v.consumer_release(v_state)
         v_state.advance()
         return v_state, p_state
@@ -4358,6 +4367,11 @@ class FlashAttentionForwardSm120(FlashAttentionForwardBase):
             smem_copy_params.smem_thr_copy_Q,
             smem_copy_params.smem_thr_copy_K,
         )
+        # Only TMA-loaded stages need the proxy fence; with cp.async paged K/V
+        # every consumer thread arrives itself.
+        if const_expr(not self.paged_kv or self.paged_tma):
+            cute.arch.fence_view_async_shared()
+            cute.arch.sync_warp()
         pipeline_k.consumer_release(consumer_state)
 
         if const_expr(self.has_bias):
@@ -4404,6 +4418,9 @@ class FlashAttentionForwardSm120(FlashAttentionForwardBase):
             smem_copy_params.sV[None, None, consumer_state.index],
             smem_copy_params.smem_thr_copy_V,
         )
+        if const_expr(not self.paged_kv or self.paged_tma):
+            cute.arch.fence_view_async_shared()
+            cute.arch.sync_warp()
         pipeline_v.consumer_release(consumer_state)
         consumer_state.advance()
         return consumer_state

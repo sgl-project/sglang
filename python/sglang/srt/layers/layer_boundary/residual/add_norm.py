@@ -19,6 +19,7 @@ from enum import Enum, auto
 from typing import Optional
 
 import torch
+import torch.nn as nn
 
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.flashinfer_comm_fusion import (
@@ -31,7 +32,7 @@ from sglang.srt.layers.layer_boundary.adapters.attention import (
     get_attn_tp_context,
 )
 from sglang.srt.layers.layer_boundary.residual import LayerResidualOps
-from sglang.srt.layers.layernorm import GemmaRMSNorm
+from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.quantization.fp8_utils import (
     emit_transposed_bpreshuffle_scale,
     materialize_bpreshuffle_fp8_scale_tuple,
@@ -265,11 +266,86 @@ def _update_and_read_residual_aiter_fp8_per_token(
     )
 
 
+def _update_and_read_residual_cuda_fp8_group(
+    norm, hidden_states, residual, post_residual_addition
+):
+    """Blackwell (SM100/SM103) fused (residual-add +) RMSNorm + 1x128 UE8M0
+    FP8 group quant emitting DeepGEMM's native packed int32 column-major scales."""
+    from sglang.kernels.fused_op import get_fused_op_backend
+    from sglang.kernels.ops.layernorm.rmsnorm_fp8_group_quant import (
+        fused_rmsnorm_fp8_group_quant_ue8m0,
+        is_supported_rmsnorm_fp8_group_quant_hidden_size,
+    )
+
+    has_overlapping_residual = (
+        residual is not None
+        and residual.ndim == 2
+        and residual.shape[0] > 1
+        and residual.stride(0) < residual.shape[1]
+    )
+
+    if (
+        post_residual_addition is not None
+        or type(norm) is not RMSNorm
+        or not norm.has_weight
+        or norm.cast_x_before_out_mul
+        or norm.override_orig_dtype is not None
+        or norm.fp32_residual
+        or norm.variance_size_override is not None
+        or (norm._forward_method or norm._resolve_forward_method()) != norm.forward_cuda
+        or norm.is_torch_compile
+        or bool(norm._forward_hooks)
+        or bool(norm._forward_pre_hooks)
+        or bool(nn.modules.module._global_forward_hooks)
+        or bool(nn.modules.module._global_forward_pre_hooks)
+        or getattr(norm, "x_pad_to_multiple", 0) > 0
+        or get_fused_op_backend() is not None
+        or norm.weight.dtype != torch.bfloat16
+        or hidden_states.dtype != torch.bfloat16
+        or not hidden_states.is_cuda
+        or hidden_states.ndim != 2
+        or hidden_states.stride(1) != 1
+        or hidden_states.data_ptr() % 32 != 0
+        or hidden_states.stride(0) % 16 != 0
+        or norm.weight.data_ptr() % 32 != 0
+        or not is_supported_rmsnorm_fp8_group_quant_hidden_size(hidden_states.shape[1])
+        or (
+            residual is not None
+            and (
+                residual.dtype != torch.bfloat16
+                or residual.device != hidden_states.device
+                or residual.shape != hidden_states.shape
+                or residual.stride(1) != 1
+                or residual.data_ptr() % 32 != 0
+                or residual.stride(0) % 16 != 0
+                or has_overlapping_residual
+            )
+        )
+    ):
+        if has_overlapping_residual:
+            # Plain RMSNorm.forward_cuda also updates residual in place per row,
+            # so materialize independent row storage before falling back.
+            residual = residual.contiguous()
+        return _update_and_read_residual_plain(
+            norm, hidden_states, residual, post_residual_addition
+        )
+    return fused_rmsnorm_fp8_group_quant_ue8m0(
+        hidden_states,
+        norm.weight.data,
+        norm.variance_epsilon,
+        residual=residual,
+    )
+
+
 def _norm_quant_kernel(quant_format: str):
     """Add the previous layer's output to the residual and read the attention
     input from it: the input norm, fused with the quantization this format
     wants. Without a residual (the first layer, or one already folded into
     hidden_states) the input itself becomes the residual."""
+    if not quant_format:
+        return _update_and_read_residual_plain
+    if _is_sm100_supported and quant_format == "fp8_ue8m0":
+        return _update_and_read_residual_cuda_fp8_group
     if _use_aiter and _is_gfx95_supported and "mxfp4" in quant_format:
         return _update_and_read_residual_aiter_mxfp4
     if _use_aiter and _is_gfx95_supported and quant_format == "fp8":

@@ -20,7 +20,7 @@ class TestUocrCropTransferMps(CustomTestCase):
     def test_prefetch_stages_host_crops_beside_mps_work(self):
         # torch 2.13 hands out pinned "cpu" memory as an mps tensor, so a staging
         # thread copying into it encoded MPS work beside this thread and aborted.
-        with envs.SGLANG_ENABLE_UOCR_CROP_PREFETCH.override(True):
+        with envs.SGLANG_UOCR_CROP_PREFETCH_MAX_MB.override(1024):
             transfer = UnlimitedOcrCropTransfer(model_dtype=torch.bfloat16)
         self.addCleanup(transfer.close)
         x = torch.randn(1024, 1024, device="mps")
@@ -40,7 +40,7 @@ class TestUocrCropTransferMps(CustomTestCase):
         self.assertGreater(rounds, 0)
 
     def test_stack_without_prefetch_returns_usable_mps_tensor(self):
-        with envs.SGLANG_ENABLE_UOCR_CROP_PREFETCH.override(False):
+        with envs.SGLANG_UOCR_CROP_PREFETCH_MAX_MB.override(0):
             transfer = UnlimitedOcrCropTransfer(model_dtype=torch.bfloat16)
         self.addCleanup(transfer.close)
         crops = [torch.randn(1, 6, 3, 64, 64) for _ in range(2)]

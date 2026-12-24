@@ -512,6 +512,7 @@ class TestDSV4BreakableCudaGraphMetadataContract(CustomTestCase):
         backend = object.__new__(DeepseekV4AttnBackend)
         backend.hisparse_coordinator = hisparse_coordinator
         backend.dsv4_prefill_backend = "auto"
+        backend._prefer_sparse_prefill = True
         backend.forward_metadata = DSV4Metadata(
             self._make_core_metadata(0), indexer_metadata=None
         )
@@ -591,7 +592,6 @@ class TestDSV4BreakableCudaGraphMetadataContract(CustomTestCase):
         )
 
     def test_snapshot_builds_cache_only_for_sparse_prefill(self):
-        from sglang.srt.environ import envs
         from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
         from sglang.srt.layers.attention.dsv4.metadata import (
             _LARGE_INDEXER_QUERY_THRESHOLD,
@@ -621,12 +621,10 @@ class TestDSV4BreakableCudaGraphMetadataContract(CustomTestCase):
                 backend.dsv4_prefill_backend = backend_choice
                 build = backend._build_sparse_prefill_chunk_cache
 
-                with (
-                    envs.SGLANG_OPT_FLASHMLA_SPARSE_PREFILL.override(False),
-                    mock.patch(
-                        "sglang.srt.layers.attention.deepseek_v4_backend.get_platform",
-                        return_value=SimpleNamespace(is_sm120=False),
-                    ),
+                backend._prefer_sparse_prefill = False
+                with mock.patch(
+                    "sglang.srt.layers.attention.deepseek_v4_backend.get_platform",
+                    return_value=SimpleNamespace(is_sm120=False),
                 ):
                     shared_read_ends = backend.resolve_prefill_shared_read_ends(batch)
 
@@ -785,17 +783,16 @@ class TestDSV4BreakableCudaGraphMetadataContract(CustomTestCase):
         spec = SimpleNamespace(
             speculative_algorithm="EAGLE", speculative_num_draft_tokens=4
         )
-        model_runner = SimpleNamespace()
         with (
             mock.patch.object(trtllm, "get_schedule", return_value=schedule),
             mock.patch.object(trtllm, "get_spec", return_value=spec),
             mock.patch.object(trtllm, "max_prefill_buffer_tokens", return_value=4096),
         ):
             # Prefill chunk / max_prefill_tokens dominates.
-            self.assertEqual(trtllm._trtllm_query_row_capacity(model_runner), 16384)
+            self.assertEqual(trtllm._trtllm_query_row_capacity(), 16384)
             # Decode rows = requests x draft tokens dominate.
             schedule.max_running_requests = 8192
-            self.assertEqual(trtllm._trtllm_query_row_capacity(model_runner), 32768)
+            self.assertEqual(trtllm._trtllm_query_row_capacity(), 32768)
 
         with mock.patch.object(trtllm, "_trtllm_semaphore_rows", 64):
             trtllm._check_trtllm_query_rows(64)

@@ -253,6 +253,9 @@ class MlxModelRunnerStub(ModelRunner):
         """
         from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
+        # MLX owns the Metal memory; every Torch table a batch indexes is on the host.
+        self.device = "cpu"
+
         self.memory_saver_adapter = TorchMemorySaverAdapter.create(
             enable=get_exec().features.enable_memory_saver
         )

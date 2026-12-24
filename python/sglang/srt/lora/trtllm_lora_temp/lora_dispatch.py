@@ -1,15 +1,8 @@
-"""experimental_sgl_trtllm MoE LoRA dispatch (original single-stream).
+"""Single-stream MoE LoRA dispatch.
 
-This is the LoRA-enabled fused-experts path added by the trtllm-lora work — it
-was originally a function in ``layers/moe/moe_runner/flashinfer_trtllm.py`` and
-is now hosted here so that file holds only a re-export. The function name
-remains ``fused_experts_none_to_experimental_sgl_trtllm_fp8_lora`` for
-import-site stability.
-
-When ``SGLANG_LORA_TWO_STREAM=1`` is set, this is the function the
-``install_two_stream_overrides()`` monkey-patch swaps for the side-stream
-version in :mod:`sglang.srt.lora.trtllm_lora_temp.moe_overlap`. Otherwise it runs as
-the active path.
+With ``SGLANG_EXPERIMENTAL_LORA_OPTI=1``, ``install_two_stream_overrides``
+installs the side-stream implementations from :mod:`.moe_overlap` and keeps
+these functions as fallbacks.
 """
 
 from __future__ import annotations

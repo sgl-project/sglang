@@ -28,8 +28,12 @@ except ImportError:
     _drv = None
 
 if _drv is None:
+    _MINIMUM_GRANULARITY = 0
     _RECOMMENDED_GRANULARITY = 1
 else:
+    _MINIMUM_GRANULARITY = (
+        _drv.CUmemAllocationGranularity_flags.CU_MEM_ALLOC_GRANULARITY_MINIMUM
+    )
     _RECOMMENDED_GRANULARITY = (
         _drv.CUmemAllocationGranularity_flags.CU_MEM_ALLOC_GRANULARITY_RECOMMENDED
     )
@@ -1081,6 +1085,84 @@ def import_peer_handle(fabric_handle, fd, *, use_fabric: bool, peer_rank: int):
             pass
 
 
+def _map_imported_handle(
+    handle,
+    size: int,
+    device_id: int,
+    read_only: bool = False,
+    check_granularity: bool = False,
+) -> int:
+    drv = _get_cuda_driver()
+    va = None
+    mapped = False
+    handle_released = False
+    int_size = None
+    try:
+        int_size = int(size)
+        int_device = int(device_id)
+        prop = check_drv(
+            drv.cuMemGetAllocationPropertiesFromHandle(handle),
+            "cuMemGetAllocationPropertiesFromHandle",
+        )
+        if check_granularity:
+            min_granularity = get_allocation_granularity(prop, _MINIMUM_GRANULARITY)
+            if int_size <= 0 or int_size % min_granularity:
+                raise ValueError(
+                    f"import size {int_size} is not a positive multiple of {min_granularity}"
+                )
+            rec_granularity = get_allocation_granularity(prop)
+            alignment = (
+                rec_granularity if int_size % rec_granularity == 0 else min_granularity
+            )
+        else:
+            alignment = get_allocation_granularity(prop)
+        va = int(
+            check_drv(
+                drv.cuMemAddressReserve(int_size, int(alignment), 0, 0),
+                "cuMemAddressReserve(import)",
+            )
+        )
+        check_drv(drv.cuMemMap(va, int_size, 0, handle, 0), "cuMemMap(import)")
+        mapped = True
+        access = make_rw_access_desc(int_device)
+        if read_only:
+            access.flags = drv.CUmemAccess_flags.CU_MEM_ACCESS_FLAGS_PROT_READ
+        check_drv(
+            drv.cuMemSetAccess(va, int_size, [access], 1), "cuMemSetAccess(import)"
+        )
+        # The mapping keeps the physical allocation alive; the import handle is not needed.
+        check_drv(drv.cuMemRelease(handle), "cuMemRelease(import)")
+        handle_released = True
+    except BaseException as error:
+        cleanup_errors = []
+        still_mapped = mapped
+        if mapped:
+            try:
+                check_drv(drv.cuMemUnmap(va, int_size), "cuMemUnmap(import rollback)")
+                still_mapped = False
+            except BaseException as cleanup_error:
+                cleanup_errors.append(cleanup_error)
+        if va is not None and not still_mapped:
+            try:
+                check_drv(
+                    drv.cuMemAddressFree(va, int_size),
+                    "cuMemAddressFree(import rollback)",
+                )
+            except BaseException as cleanup_error:
+                cleanup_errors.append(cleanup_error)
+        if not handle_released:
+            try:
+                check_drv(drv.cuMemRelease(handle), "cuMemRelease(import rollback)")
+            except BaseException as cleanup_error:
+                cleanup_errors.append(cleanup_error)
+        if cleanup_errors:
+            error.add_note(
+                f"{len(cleanup_errors)} CUDA VMM import rollback operation(s) also failed"
+            )
+        raise
+    return va
+
+
 def import_and_map_alloc(
     fabric_handle,
     fd,
@@ -1091,23 +1173,16 @@ def import_and_map_alloc(
     peer_rank: int,
 ) -> int:
     """Import a peer allocation, map it at a freshly reserved VA, return the VA."""
-    drv = _get_cuda_driver()
     imp_h = import_peer_handle(
         fabric_handle, fd, use_fabric=use_fabric, peer_rank=peer_rank
     )
-    prop = check_drv(
-        drv.cuMemGetAllocationPropertiesFromHandle(imp_h),
-        "cuMemGetAllocationPropertiesFromHandle",
+    return _map_imported_handle(
+        imp_h,
+        alloc_size,
+        device_id,
+        read_only=False,
+        check_granularity=False,
     )
-    gran = get_allocation_granularity(prop)
-    va = check_drv(
-        drv.cuMemAddressReserve(alloc_size, int(gran), 0, 0), "cuMemAddressReserve"
-    )
-    check_drv(drv.cuMemMap(int(va), alloc_size, 0, imp_h, 0), "cuMemMap")
-    access = make_rw_access_desc(device_id)
-    check_drv(drv.cuMemSetAccess(int(va), alloc_size, [access], 1), "cuMemSetAccess")
-    check_drv(drv.cuMemRelease(imp_h), "cuMemRelease(peer)")
-    return int(va)
 
 
 def map_chunk_into_span(
@@ -1136,6 +1211,69 @@ def map_chunk_into_span(
         "cuMemSetAccess(span)",
     )
     check_drv(drv.cuMemRelease(imp_h), "cuMemRelease(span)")
+
+
+def get_gpu_fabric_clique(device_id: int):
+    """``(cluster_uuid, clique_id)`` of a GPU's NVLink fabric, or ``None`` when
+    NVML is missing or the GPU has not joined a clique."""
+    if pynvml is None:
+        return None
+    try:
+        pynvml.nvmlInit()
+        try:
+            return _gpu_fabric_clique(torch.device("cuda", int(device_id)))
+        finally:
+            pynvml.nvmlShutdown()
+    except Exception as error:
+        logger.warning("GPU fabric clique query failed: %r", error)
+        return None
+
+
+def export_fabric_handle(handle) -> bytes:
+    """Export a FABRIC-exportable allocation handle as its 64 opaque bytes."""
+    drv = _get_cuda_driver()
+    fabric = check_drv(
+        drv.cuMemExportToShareableHandle(
+            handle, drv.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC, 0
+        ),
+        "cuMemExportToShareableHandle(FABRIC)",
+    )
+    return bytes(fabric.data)
+
+
+def map_fabric_import(
+    fabric_handle: bytes,
+    size: int,
+    device_id: int,
+    read_only: bool = True,
+) -> int:
+    """Import a peer FABRIC allocation of ``size`` bytes and map it at a fresh VA.
+
+    Every step is rolled back on failure, so an exception leaves nothing mapped.
+    Undo with :func:`unmap_fabric_import`.
+    """
+    drv = _get_cuda_driver()
+    handle = check_drv(
+        drv.cuMemImportFromShareableHandle(
+            bytes(fabric_handle),
+            drv.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC,
+        ),
+        "cuMemImportFromShareableHandle(FABRIC)",
+    )
+    return _map_imported_handle(
+        handle,
+        size,
+        device_id,
+        read_only=read_only,
+        check_granularity=True,
+    )
+
+
+def unmap_fabric_import(va: int, size: int) -> None:
+    """Undo :func:`map_fabric_import`. The caller must have drained every access."""
+    drv = _get_cuda_driver()
+    check_drv(drv.cuMemUnmap(int(va), int(size)), "cuMemUnmap(import)")
+    check_drv(drv.cuMemAddressFree(int(va), int(size)), "cuMemAddressFree(import)")
 
 
 class VmmGraphInputManager:

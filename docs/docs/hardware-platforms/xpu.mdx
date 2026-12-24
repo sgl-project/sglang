@@ -270,9 +270,9 @@ SGLang enables XPU graph capture to reduce per-step kernel-launch overhead.
 
 | Phase | Backend | Mechanism | Default |
 |---|---|---|---|
-| Decode | `full` | One `torch.xpu.XPUGraph` per batch size, captured on startup | **Off** (opt-in) |
+| Decode | `full` | One `torch.xpu.XPUGraph` per batch size, with context-aware variants where supported | **Off** (opt-in) |
 | Prefill | `full` | One `torch.xpu.XPUGraph` per token-length bucket, capturing the whole prefill forward | **Off** (opt-in) |
-| Prefill | `breakable` | Segmented `torch.xpu.XPUGraph` capture/replay (no `torch.compile`); eager break points at attention / MoE boundaries | **Off** (opt-in) |
+| Prefill | `breakable` | Segmented graph capture/replay (no `torch.compile`), with eager breaks at attention / MoE boundaries | **Off** (opt-in) |
 
 ### Enable Decode Graph
 
@@ -661,7 +661,7 @@ ZE_AFFINITY_MASK=0,1 MC_USE_TENT=1 python -m sglang.launch_server \
 
 Start the router and send a request as shown for NIXL below, using `Qwen/Qwen2.5-1.5B-Instruct` as the model.
 
-`SGLANG_MOONCAKE_CUSTOM_MEM_POOL` (`NVLINK`, `BAREX`, `INTRA_NODE_NVLINK`) selects Mooncake's CUDA allocators and is CUDA-only; do not set it on XPU.
+`SGLANG_CUSTOM_MEM_POOL` (`NVLINK`, `BAREX`, `INTRA_NODE_NVLINK`) selects Mooncake's CUDA allocators and is CUDA-only; do not set it on XPU.
 
 ### NIXL backend
 

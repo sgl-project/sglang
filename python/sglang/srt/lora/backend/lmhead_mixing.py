@@ -32,16 +32,10 @@ class LoRABackendLmHeadMixing:
         Returns None if logprobs chunking is disabled or the pruned token
         count does not exceed the logprobs chunk size.
         """
-        logprobs_chunk_size = envs.SGLANG_LOGPROB_CHUNK_SIZE.get()
-        enable_logprobs_chunk = envs.SGLANG_ENABLE_LOGPROB_CHUNK.get()
-        pruned_total = sum(pruned_lens)
-
-        if not enable_logprobs_chunk or pruned_total <= logprobs_chunk_size:
+        chunk_size = envs.SGLANG_LOGPROB_CHUNK_SIZE.get()
+        if not 0 < chunk_size < sum(pruned_lens):
             return None
-
-        return build_lm_head_pass_segments(
-            weight_indices, pruned_lens, logprobs_chunk_size
-        )
+        return build_lm_head_pass_segments(weight_indices, pruned_lens, chunk_size)
 
     def _prepare_lm_head_batch_info(
         self,

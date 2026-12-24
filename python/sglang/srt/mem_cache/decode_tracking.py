@@ -332,7 +332,25 @@ def _settle_verify(
         return True
     plan = batch.decode_tracking
     position = plan.positions[i] if plan is not None else None
-    boundary = _verify_boundary(verify, mamba_track_grid(tree_cache.page_size))
+    interval = mamba_track_grid(tree_cache.page_size)
+    # The worker writes its last crossing, even when grammar termination
+    # keeps fewer tokens. Never name that write after an earlier boundary
+    # or keep the old name of the position it replaced.
+    if (
+        not verify.fully_committed
+        and verify.device_end // interval > verify.end // interval
+    ):
+        if position is not None and position >= 0:
+            overwritten = position == req.kv.mamba_last_track_idx
+            _storage(batch).advance(
+                req,
+                tracking=TrackingAdvance(boundary=None)
+                if overwritten
+                else TrackingAdvance(forget_previous=True),
+            )
+            return not overwritten
+        return True
+    boundary = _verify_boundary(verify, interval)
     if get_exec().mamba.enable_mamba_extra_buffer_lazy:
         if req.finished():
             # The keep slot must still hold the previously published depth.

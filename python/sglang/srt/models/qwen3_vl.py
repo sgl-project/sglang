@@ -814,10 +814,7 @@ class Qwen3VLMoeVisionModel(nn.Module):
         It drops the per-image loop but has a fixed setup cost, so the loop is
         faster for a handful of images. Both give the same result.
         """
-        return (
-            envs.SGLANG_VIT_ENABLE_VECTORIZED_POS_EMBED.get()
-            and num_images >= _VECTORIZED_VL_POS_EMBED_MIN_IMAGES
-        )
+        return num_images >= _VECTORIZED_VL_POS_EMBED_MIN_IMAGES
 
     def fast_pos_embed_interpolate_vectorized(self, grid_thw):
         """Vectorized fast_pos_embed_interpolate_from_list (no per-image loop).

@@ -10,6 +10,7 @@ from flash_attn_interface import get_scheduler_metadata
 
 from sglang.srt.layers.attention.flashattention_backend import (
     FlashAttentionBackend,
+    FlashAttentionKernels,
     FlashAttentionMetadata,
     FlashAttentionMultiStepBackend,
     merge_state_v2_wrapper,
@@ -238,9 +239,12 @@ class MusaFlashAttentionBackend(FlashAttentionBackend):
         topk=0,
         speculative_num_steps=0,
         fa_impl_ver=3,
+        kernels: Optional[FlashAttentionKernels] = None,
     ):
         if fa_impl_ver != 3:
             raise ValueError("MUSA flash attention backend only supports FA3.")
+        if kernels is not None:
+            raise ValueError("MUSA flash attention backend does not support kernels.")
 
         super().__init__(
             model_runner,

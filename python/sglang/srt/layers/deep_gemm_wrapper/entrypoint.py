@@ -333,7 +333,7 @@ def tf32_hc_prenorm_gemm_dual(
 def update_deep_gemm_config(gpu_id: int):
     # deep_gemm.set_pdl can initialize CUDA state, so run it only after the
     # scheduler/TP worker has been forked and assigned a GPU.
-    if envs.SGLANG_DEEPGEMM_PDL.get() and hasattr(deep_gemm, "set_pdl"):
+    if hasattr(deep_gemm, "set_pdl"):
         deep_gemm.set_pdl(True)
 
     compile_utils.update_deep_gemm_config(gpu_id)

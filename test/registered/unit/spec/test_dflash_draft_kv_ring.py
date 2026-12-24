@@ -20,6 +20,7 @@ from sglang.srt.runtime_context import override_platform
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.dflash_draft_ring import (
     DFlashDraftKVRing,
+    draft_kv_ring_holds_whole_heads,
     draft_kv_ring_paged_rows_per_req,
     draft_kv_ring_pool_rows,
     draft_kv_ring_rows_per_req,
@@ -327,6 +328,24 @@ def _ring(dcp, req_to_token_rows=4, dcp_rank=0, pool=_NO_MEM_POOL):
         dcp_rank=dcp_rank,
         pool=pool,
     )
+
+
+class TestDraftKVRingWholeHeads(CustomTestCase):
+    def test_rows_hold_every_head_only_when_no_rank_splits_them(self):
+        for local, total, expected in (
+            (1, 1, True),
+            (8, 8, True),
+            (1, 8, False),
+            (None, 1, False),
+        ):
+            with self.subTest(local=local, total=total):
+                cfg = SimpleNamespace(get_total_num_kv_heads=lambda total=total: total)
+                pool = (
+                    SimpleNamespace()
+                    if local is None
+                    else SimpleNamespace(head_num=local)
+                )
+                self.assertEqual(draft_kv_ring_holds_whole_heads(pool, cfg), expected)
 
 
 class TestDraftKVRingLayout(CustomTestCase):

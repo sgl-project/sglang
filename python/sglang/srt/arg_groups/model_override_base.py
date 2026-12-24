@@ -493,18 +493,6 @@ def get_default_attn_backend(server_args: Any, use_mla_backend: bool, model_conf
             return "triton"
 
 
-def _dspark_verify_on_decode_backend(backend: Optional[str], q_len: int) -> bool:
-    """Whether the MLA decode backend can serve a q_len-wide target verify."""
-    if backend == "trtllm_mla":
-        return True
-    if backend == "cutedsl_mla":
-        # cute-dsl monolithic MLA decode folds the verify tokens into the head
-        # dim (fold_sq), so it serves any DSPARK verify width. Needs flashinfer
-        # >= 0.6.15 (older builds reject q_len >= 5).
-        return True
-    return False
-
-
 def _is_mxfp4_pack_quantized(hf_config: Any) -> bool:
     qc = getattr(
         getattr(hf_config, "text_config", hf_config), "quantization_config", None

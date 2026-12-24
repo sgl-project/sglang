@@ -191,10 +191,13 @@ at::Tensor conv1d_cpu(
   CHECK_CONTIGUOUS(input);
   CHECK_CPU(input);
   CHECK_DIM(3, input);
+  TORCH_CHECK(stride > 0, "conv1d_cpu: stride must be positive, got ", stride);
+  TORCH_CHECK(padding >= 0, "conv1d_cpu: padding must be non-negative, got ", padding);
 
   const int64_t N = input.size(0);
   const int64_t IC = input.size(1);
   const int64_t L = input.size(2);
+  TORCH_CHECK(IC > 0, "conv1d_cpu: input channels must be positive, got ", IC);
 
   // weight is [OC, IC, kernel_size] or packed [OC, IC * kernel_size]
   int64_t OC, kernel_size;
@@ -212,6 +215,7 @@ at::Tensor conv1d_cpu(
     TORCH_CHECK(weight.size(1) == IC, "conv1d_cpu: weight IC mismatch");
     kernel_size = weight.size(2);
   }
+  TORCH_CHECK(kernel_size > 0, "conv1d_cpu: kernel size must be positive, got ", kernel_size);
 
   const int64_t L_out = (L + 2 * padding - kernel_size) / stride + 1;
   const int64_t K = IC * kernel_size;

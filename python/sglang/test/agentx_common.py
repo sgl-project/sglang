@@ -263,7 +263,7 @@ def _router_cli_args(config: dict) -> list:
 # still set. A recipe's own value for the replacement wins.
 _REMOVED_MONOKERNEL_BACKENDS = {
     "amd": "enable-amd-monokernel",
-    "msa": "enable-nvidia-megakernel",
+    "msa": "enable-megakernel",
 }
 
 
@@ -276,6 +276,9 @@ def _migrate_removed_options(args: dict, env: dict) -> None:
     for key in list(args):
         if "_" in key:
             args.setdefault(key.replace("_", "-"), args.pop(key))
+
+    if "enable-nvidia-megakernel" in args:
+        args.setdefault("enable-megakernel", args.pop("enable-nvidia-megakernel"))
 
     backend = args.pop("monokernel-backend", None)
     if backend is not None:

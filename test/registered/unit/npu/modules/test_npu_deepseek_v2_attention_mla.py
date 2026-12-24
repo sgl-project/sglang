@@ -725,14 +725,6 @@ class TestForwardMlaCore(CustomTestCase):
         self.assertNotIn("topk_indices", attention.call_args.kwargs)
         self.assertNotIn("q_descale", attention.call_args.kwargs)
 
-    def test_quantized_scheme_forwards_descale(self):
-        m = _module(attn_mqa=SimpleNamespace(scheme=object()))
-        descale = torch.ones(_TOKENS, 1, dtype=torch.float32)
-
-        _, attention = self._run(m, q_descale=descale)
-
-        self.assertIs(attention.call_args.kwargs["q_descale"], descale)
-
     def test_gate_is_applied_to_bmm_output(self):
         m = _module()
         m._apply_gated = lambda x, gate: x * gate

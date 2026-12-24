@@ -280,7 +280,6 @@ class TestDeepGemmMaskedActivationContract(CustomTestCase):
     def test_masked_runner_forwards_alpha_and_keeps_legacy_launch_defaults(self):
         """BF16, channel FP8/INT8 and W4A16 must propagate the activation protocol
         down to the actual launch."""
-        from sglang.srt.environ import envs
         from sglang.srt.hardware_backend.sail.moe import activations as sail_activations
         from sglang.srt.hardware_backend.sail.moe import deepgemm_ep as ep_module
         from sglang.srt.layers.moe.moe_runner import deep_gemm as runner_module
@@ -340,11 +339,9 @@ class TestDeepGemmMaskedActivationContract(CustomTestCase):
                         )
                     )
                     stack.enter_context(patch.object(kernels, "_is_sail", True))
-                    stack.enter_context(
-                        envs.SGLANG_SAIL_SILU_MUL_MASKED_QUANT_FP8_CHANNEL_CUDA.override(
-                            False
-                        )
-                    )
+                    if variant == "channel":
+                        # Exercise the Triton launch when the SAIL JIT path is unavailable.
+                        stack.enter_context(patch.object(ep_module, "_is_sail", False))
                     kernel_module, kernel = (
                         (kernels, "_silu_and_mul_post_quant_kernel_sail")
                         if variant in ("channel", "int8")

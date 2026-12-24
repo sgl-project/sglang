@@ -14,7 +14,7 @@ from sglang.multimodal_gen.configs.sample.sampling_params import (
 )
 from sglang.multimodal_gen.runtime.layers.linear import ReplicatedLinear
 from sglang.multimodal_gen.runtime.layers.quantization import step_precision
-from sglang.multimodal_gen.runtime.layers.quantization.modelopt_fp8 import (
+from sglang.multimodal_gen.runtime.layers.quantization.modelopt.fp8 import (
     ModelOptFp8Config,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import (

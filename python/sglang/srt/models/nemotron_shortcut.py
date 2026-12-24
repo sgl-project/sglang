@@ -32,6 +32,17 @@ from torch import nn
 from transformers import PretrainedConfig
 
 from sglang.kernels.ops.attention.fla.layernorm_gated import RMSNorm as RMSNormGated
+from sglang.kernels.ops.communication import fused_all_reduce
+from sglang.kernels.ops.elementwise.wide_residual import wide_residual_norm
+from sglang.kernels.ops.gemm.tiny_gemm import (
+    can_use_tiny_gemm,
+    tiny_gemm_bf16,
+    tiny_router_gemm_max_tokens,
+)
+from sglang.kernels.ops.moe.shortcut import fused_clamped_relu2, fused_sigmoid_bias_topk
+from sglang.srt.configs.mistral_large_5 import (
+    is_mistral_large_5_text_config,
+)
 from sglang.srt.configs.nemotron_shortcut import (
     GDP_LAYER_TYPES,
     MOE_LAYER_TYPES,
@@ -64,6 +75,7 @@ from sglang.srt.layers.moe.utils import (
     get_moe_runner_backend,
 )
 from sglang.srt.layers.quantization import QuantizationConfig
+from sglang.srt.layers.quantization.mxfp8_input import batch_invariant_or_deterministic
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.layers.utils.common import add_prefix
@@ -83,13 +95,21 @@ from sglang.srt.model_executor.cuda_graph_config import (
     check_cuda_graph_backend,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+    is_in_breakable_cuda_graph,
+)
 from sglang.srt.model_loader.weight_utils import default_weight_loader
+from sglang.srt.models.mistral_large_5_indexer import MistralLarge5Indexer
 from sglang.srt.models.nemotron_shortcut_vision import (
     NemotronShortcutMultiModalProjector,
     nemotron_shortcut_image_features,
 )
 from sglang.srt.models.pixtral import PixtralHFVisionModel
-from sglang.srt.runtime_context import get_parallel, should_skip_vision_tower
+from sglang.srt.runtime_context import (
+    get_parallel,
+    get_stream,
+    should_skip_vision_tower,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -111,6 +131,11 @@ def _split_streams(streams: torch.Tensor, num_streams: int) -> torch.Tensor:
     return streams.view(streams.shape[0], num_streams, streams.shape[1] // num_streams)
 
 
+def _read_streams(streams, logits, out_dtype):
+    factors = torch.sigmoid(logits).to(streams.dtype)
+    return torch.matmul(factors, _split_streams(streams, logits.numel())).to(out_dtype)
+
+
 class NemotronShortcutWideResidualRead(nn.Module):
     """sum_k sigmoid(logit_k) * stream_k; the shortcut-MoE routed read and
     the final readout."""
@@ -119,13 +144,12 @@ class NemotronShortcutWideResidualRead(nn.Module):
         super().__init__()
         self.num_streams = config.wide_residual_num_streams
         self.logit = nn.Parameter(torch.empty(self.num_streams, dtype=torch.float32))
+        self.register_buffer("read_weight", None, persistent=False)
         # Branches run in the model dtype also when the streams are FP32.
         self.out_dtype = torch.get_default_dtype()
 
     def forward(self, streams: torch.Tensor) -> torch.Tensor:
-        factors = torch.sigmoid(self.logit).to(streams.dtype)
-        read = torch.matmul(factors, _split_streams(streams, self.num_streams))
-        return read.to(self.out_dtype)
+        return _read_streams(streams, self.logit, self.out_dtype)
 
 
 class NemotronShortcutWideResidualConnection(nn.Module):
@@ -139,12 +163,13 @@ class NemotronShortcutWideResidualConnection(nn.Module):
         self.read_logit = nn.Parameter(torch.empty(shape, dtype=torch.float32))
         self.write_logit = nn.Parameter(torch.empty(shape, dtype=torch.float32))
         self.retention_logit = nn.Parameter(torch.empty(shape, dtype=torch.float32))
+        self.register_buffer("read_weight", None, persistent=False)
+        self.register_buffer("write_scale", None, persistent=False)
+        self.register_buffer("retention", None, persistent=False)
         self.out_dtype = torch.get_default_dtype()
 
     def read(self, streams: torch.Tensor) -> torch.Tensor:
-        factors = torch.sigmoid(self.read_logit).to(streams.dtype)
-        read = torch.matmul(factors, _split_streams(streams, self.num_streams))
-        return read.to(self.out_dtype)
+        return _read_streams(streams, self.read_logit, self.out_dtype)
 
     def write(self, streams: torch.Tensor, update: torch.Tensor) -> torch.Tensor:
         split = _split_streams(streams, self.num_streams)
@@ -172,6 +197,7 @@ class NemotronShortcutMLP(nn.Module):
         parallel_group: Optional[str] = None,
     ):
         super().__init__()
+        self.fuse_activation = is_mistral_large_5_text_config(config)
         self.clamp_value = config.activation_clamp_value
         self.up_proj = ColumnParallelLinear(
             input_size=config.hidden_size,
@@ -193,9 +219,18 @@ class NemotronShortcutMLP(nn.Module):
             prefix=add_prefix("down_proj", prefix),
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, x: torch.Tensor, *, skip_all_reduce: bool = False
+    ) -> torch.Tensor:
         x, _ = self.up_proj(x)
-        x, _ = self.down_proj(clamped_relu2(x, self.clamp_value))
+        activation = (
+            fused_clamped_relu2
+            if self.fuse_activation and x.is_cuda and x.is_contiguous()
+            else clamped_relu2
+        )
+        x, _ = self.down_proj(
+            activation(x, self.clamp_value), skip_all_reduce=skip_all_reduce
+        )
         return x
 
 
@@ -224,6 +259,9 @@ class NemotronShortcutGDPMixer(nn.Module):
         self.value_dim = gdp_value_dim(config) // tp_size
         self.conv_dim = gdp_conv_dim(config) // tp_size
         self.g_clamp_value = config.gdp_g_clamp_value
+        self.fused_gdp = (
+            is_mistral_large_5_text_config(config) and config.gdp_conv_kernel == 4
+        )
         # in_proj rows: [z, V_0..V_{n-1}, K_0..K_{n-1}, Q, b_0..b_{n-1}, a].
         self.split_sizes = [
             self.value_dim,
@@ -273,26 +311,35 @@ class NemotronShortcutGDPMixer(nn.Module):
             A_log=self.A_log,
             dt_bias=self.dt_bias,
         )
+        self.attn.register_buffer("decay_upper", None, persistent=False)
 
     def forward(
-        self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
+        self,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+        *,
+        skip_all_reduce: bool = False,
     ) -> torch.Tensor:
         projected, _ = self.in_proj(hidden_states)
         z, mixed_vkq, b, a = projected.split(self.split_sizes, dim=-1)
-        a = self._clamp_decay_input(a)
-        core = self.attn(forward_batch, mixed_qkv=mixed_vkq.contiguous(), a=a, b=b)
+        if not self.fused_gdp:
+            mixed_vkq = mixed_vkq.contiguous()
+            z = z.contiguous()
+            if self.g_clamp_value is not None:
+                a = torch.minimum(a.float(), self.decay_upper()).to(a.dtype)
+        core = self.attn(forward_batch, mixed_qkv=mixed_vkq, a=a, b=b)
         core = core.reshape(-1, self.value_dim)
-        core = self.norm(core, z.contiguous())
-        out, _ = self.out_proj(core)
+        core = self.norm(core, z)
+        out, _ = self.out_proj(core, skip_all_reduce=skip_all_reduce)
         return out
 
-    def _clamp_decay_input(self, a: torch.Tensor) -> torch.Tensor:
+    def decay_upper(self) -> torch.Tensor:
         """g.clamp_min(-c) applied through a: the kernels form
         g = -exp(A_log) * softplus(a + dt_bias), so g >= -c is exactly
         a <= log(expm1(c * exp(-A_log))) - dt_bias."""
         bound = torch.expm1(self.g_clamp_value * torch.exp(-self.A_log))
         upper = torch.log(bound.clamp_min(torch.finfo(torch.float32).tiny))
-        return torch.minimum(a.float(), upper - self.dt_bias).to(a.dtype)
+        return upper - self.dt_bias
 
 
 def gdp_in_proj_blocks(config: PretrainedConfig) -> list[tuple[int, int]]:
@@ -336,7 +383,7 @@ class NemotronShortcutAttention(nn.Module):
         layer_id: int,
         quant_config: Optional[QuantizationConfig],
         prefix: str,
-        use_sdsa: bool = True,
+        use_indexer: bool = True,
     ):
         super().__init__()
         tp_size = get_parallel().attn_tp_size
@@ -365,13 +412,16 @@ class NemotronShortcutAttention(nn.Module):
             use_dp_attention_reduce=is_dp_attention_enabled(),
             prefix=add_prefix("o_proj", prefix),
         )
-        # SDSA: the indexer's one-head query/key pick each query's top-k keys
-        # (layers/attention/sdsa_backend.py).
+        indexer_cls = (
+            MistralLarge5Indexer
+            if is_mistral_large_5_text_config(config)
+            else NemotronShortcutIndexer
+        )
         self.indexer = (
-            NemotronShortcutIndexer(
+            indexer_cls(
                 config, quant_config=quant_config, prefix=add_prefix("indexer", prefix)
             )
-            if use_sdsa
+            if use_indexer
             else None
         )
         self.attn = RadixAttention(
@@ -384,19 +434,22 @@ class NemotronShortcutAttention(nn.Module):
         )
 
     def forward(
-        self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
+        self,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+        *,
+        skip_all_reduce: bool = False,
+        output_rows: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         if self.indexer is None:
             out = self.attn(q, k, v, forward_batch)
         else:
-            index_q, _ = self.indexer.q_proj(hidden_states)
-            index_k, _ = self.indexer.k_proj(hidden_states)
-            out = self.attn(
-                q, k, v, forward_batch, sdsa_index_q=index_q, sdsa_index_k=index_k
-            )
-        out, _ = self.o_proj(out)
+            out = self.attn(q, k, v, forward_batch, **self.indexer(hidden_states))
+        if output_rows is not None:
+            out = out[output_rows]
+        out, _ = self.o_proj(out, skip_all_reduce=skip_all_reduce)
         return out
 
 
@@ -423,6 +476,11 @@ class NemotronShortcutIndexer(nn.Module):
             prefix=add_prefix("k_proj", prefix),
         )
 
+    def forward(self, hidden_states: torch.Tensor) -> dict[str, torch.Tensor]:
+        index_q, _ = self.q_proj(hidden_states)
+        index_k, _ = self.k_proj(hidden_states)
+        return {"sdsa_index_q": index_q, "sdsa_index_k": index_k}
+
 
 def route_logit_space(
     *,
@@ -442,9 +500,46 @@ def route_logit_space(
     return topk_weights, topk_ids.to(torch.int32)
 
 
+def route_score_space(
+    *,
+    hidden_states: torch.Tensor,
+    gating_output: torch.Tensor,
+    topk: int,
+    renormalize: bool,
+    bias: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Select topk(sigmoid(logits) + bias), weight by the unbiased sigmoid
+    scores (routed_scaling_factor is applied by the caller)."""
+    scores = gating_output.float().sigmoid()
+    topk_ids = torch.topk(scores + bias, k=topk, dim=-1, sorted=False)[1]
+    topk_weights = scores.gather(1, topk_ids)
+    if renormalize:
+        topk_weights = topk_weights / (topk_weights.sum(dim=-1, keepdim=True) + 1e-20)
+    return topk_weights, topk_ids.to(torch.int32)
+
+
+_ROUTE_BY_BIAS_SPACE = {"logit": route_logit_space, "score": route_score_space}
+
+
+def route_mistral5(
+    *, hidden_states, gating_output, topk, renormalize, bias, bias_space, routed_scale
+):
+    # Selection includes the correction bias, but weights always use the unbiased sigmoid.
+    if gating_output.is_cuda:
+        return fused_sigmoid_bias_topk(
+            gating_output, bias, topk, renormalize, bias_space == "logit", routed_scale
+        )
+    weights, ids = _ROUTE_BY_BIAS_SPACE[bias_space](
+        hidden_states=hidden_states,
+        gating_output=gating_output,
+        topk=topk,
+        renormalize=renormalize,
+        bias=bias,
+    )
+    return weights * routed_scale, ids
+
+
 def _check_clamped_relu2_backend() -> None:
-    """The experts' soft-clamped squared ReLU runs on FlashInfer's CuTe-DSL
-    NVFP4 / MXFP8 MoE and on Triton (BF16 experts, as in the MTP head)."""
     backend = get_moe_runner_backend()
     if backend.is_flashinfer_cutedsl() or backend.is_triton():
         return
@@ -494,18 +589,38 @@ class NemotronShortcutMoE(nn.Module):
             routing_method_type=RoutingMethodType.DeepSeekV3,
             routed_scaling_factor=self.routed_scaling_factor,
         )
+        route = _ROUTE_BY_BIAS_SPACE[config.moe_router_bias_space]
+        scale_in_topk = self.experts.should_fuse_routed_scaling_factor_in_topk
+        self.tiny_gate_max_tokens = 0
+        if is_mistral_large_5_text_config(config):
+            route = functools.partial(
+                route_mistral5,
+                bias_space=config.moe_router_bias_space,
+                routed_scale=self.routed_scaling_factor if scale_in_topk else 1.0,
+            )
+            # The custom router has already applied the factor when required.
+            scale_in_topk = False
+            if (
+                tiny_router_gemm_max_tokens(
+                    num_experts=config.n_routed_experts,
+                    hidden_size=config.hidden_size,
+                    weight_dtype=self.gate.weight.dtype,
+                )
+                > 0
+                and torch.cuda.get_device_capability()[0] == 10
+            ):
+                self.tiny_gate_max_tokens = 128 if config.hidden_size <= 4096 else 64
         self.topk = TopK(
             top_k=config.num_experts_per_tok,
             layer_id=layer_id,
             renormalize=config.num_experts_per_tok > 1,
             scoring_func="sigmoid",
             custom_routing_function=functools.partial(
-                route_logit_space, bias=self.gate.e_score_correction_bias
+                route,
+                bias=self.gate.e_score_correction_bias,
             ),
             routed_scaling_factor=self.routed_scaling_factor,
-            apply_routed_scaling_factor_on_output=(
-                self.experts.should_fuse_routed_scaling_factor_in_topk
-            ),
+            apply_routed_scaling_factor_on_output=scale_in_topk,
         )
         self.topk.bind_runner_backend(
             self.experts.runner_backend,
@@ -517,6 +632,11 @@ class NemotronShortcutMoE(nn.Module):
             bias=False,
             quant_config=quant_config,
             prefix=add_prefix("fc1_latent_proj", prefix),
+        )
+        self.tiny_fc1 = (
+            self.tiny_gate_max_tokens > 0
+            and config.moe_latent_size <= 768
+            and can_use_tiny_gemm(config.moe_latent_size, config.hidden_size)
         )
         self.fc2_norm = RMSNorm(config.moe_latent_size, eps=config.rms_norm_eps)
         self.fc2_latent_proj = ReplicatedLinear(
@@ -561,17 +681,45 @@ class NemotronShortcutMoE(nn.Module):
     def _forward(
         self, routed_input: torch.Tensor, shared_input: torch.Tensor
     ) -> torch.Tensor:
-        # Megatron routes in FP32; BF16 operands with FP32 accumulation match it.
-        router_logits = torch.mm(
-            routed_input, self.gate.weight.t(), out_dtype=torch.float32
-        )
+        local = self.routed_local(routed_input)
+        return self.finish_routed(local) + self.shared_experts(shared_input)
+
+    def routed_local(self, routed_input: torch.Tensor) -> torch.Tensor:
+        if (
+            0 < routed_input.shape[0] <= self.tiny_gate_max_tokens
+            and routed_input.is_cuda
+            and routed_input.dtype == torch.bfloat16
+            and not batch_invariant_or_deterministic()
+        ):
+            router_logits = tiny_gemm_bf16(
+                routed_input, self.gate.weight, out_dtype=torch.float32
+            )
+        else:
+            router_logits = torch.mm(
+                routed_input, self.gate.weight.t(), out_dtype=torch.float32
+            )
         topk_output = self.topk(routed_input, router_logits)
-        latent, _ = self.fc1_latent_proj(routed_input)
-        routed = self.experts(latent, topk_output)
+        if (
+            self.tiny_fc1
+            and 16 < routed_input.shape[0] <= 64
+            and routed_input.is_cuda
+            and routed_input.dtype
+            == self.fc1_latent_proj.weight.dtype
+            == torch.bfloat16
+            and not batch_invariant_or_deterministic()
+        ):
+            latent = tiny_gemm_bf16(
+                routed_input.contiguous(), self.fc1_latent_proj.weight
+            )
+        else:
+            latent, _ = self.fc1_latent_proj(routed_input)
+        return self.experts(latent, topk_output)
+
+    def finish_routed(self, routed: torch.Tensor) -> torch.Tensor:
         if self.reduce_routed:
             routed = tensor_model_parallel_all_reduce(routed)
         out, _ = self.fc2_latent_proj(self.fc2_norm(routed))
-        return out + self.shared_experts(shared_input)
+        return out
 
 
 def _gather_dp_tokens(
@@ -636,6 +784,54 @@ class NemotronShortcutSingleBranchLayer(nn.Module):
         return self.residual_connection.write(streams, update)
 
 
+_MISTRAL5_AR_MAX_TOKENS = 1280
+
+
+def _wide_ar_cluster_size(hidden_size: int) -> int:
+    """Whole-warp CTA cluster size for fused push all-reduce + wide residual."""
+    if hidden_size <= 0 or hidden_size % 8 != 0:
+        return 0
+    row_vecs = hidden_size // 8
+    for c in (4, 2, 1):
+        if row_vecs % c == 0:
+            threads = row_vecs // c
+            if threads % 32 == 0 and threads <= 1024:
+                return c
+    return 0
+
+
+def _wide_ar_two_shot(world_size: int, hidden_size: int, num_tokens: int) -> bool:
+    """Empirical 1-shot multicast vs 2-shot push crossover on Blackwell NVLink."""
+    if world_size >= 8:
+        return num_tokens >= 17
+    if world_size == 4:
+        return num_tokens >= (44 if hidden_size >= 4096 else 64)
+    return num_tokens >= 64
+
+
+def _request_mistral5_ar_workspace(hidden_size: int):
+    """Lease TP symmetric push slots for fused AR + wide-residual boundaries."""
+    if not torch.cuda.is_available() or _wide_ar_cluster_size(hidden_size) == 0:
+        return None
+    parallel = get_parallel()
+    if parallel.tp_size not in (2, 4, 8) or parallel.attn_dp_size != 1:
+        return None
+    if torch.cuda.get_device_capability()[0] < 9:
+        return None
+    from sglang.srt.distributed.device_communicators.symm_workspace import (
+        WorkspaceRequest,
+        request_group_workspace,
+    )
+
+    return request_group_workspace(
+        parallel.tp_group,
+        WorkspaceRequest(
+            owner="mistral5_wide_residual_ar",
+            push_slot_bytes=_MISTRAL5_AR_MAX_TOKENS * hidden_size * 2,
+        ),
+    )
+
+
 class ShortcutMoELayer(nn.Module):
     """Mixer + latent MoE. The routed branch reads the block input (before the
     mixer); the shared branch reads the post-mixer streams."""
@@ -678,35 +874,180 @@ class ShortcutMoELayer(nn.Module):
         update = self.moe(routed_input, shared_input, forward_batch)
         return self.moe_residual_connection.write(streams, update)
 
+    def forward_wide(self, streams, first, routed, forward_batch, comm, alt):
+        # A breakable graph can end a segment inside the mixer. Fork after
+        # that boundary so the reduction and both expert branches still overlap.
+        defer_route = alt is not None and is_in_breakable_cuda_graph()
+        if alt is not None and not defer_route:
+            local = _route_async(self.moe, routed, alt)
+
+        mixer = self.mixer if self.uses_gdp else self.self_attn
+        partial = mixer(first, forward_batch, skip_all_reduce=comm is not None)
+        if defer_route:
+            local = _route_async(self.moe, routed, alt)
+        shared, _ = _wide_step(
+            streams,
+            (self.moe_residual_connection.read_weight, self.pre_moe_layernorm),
+            comm=comm,
+            update=partial,
+            connection=self.mixer_residual_connection,
+        )
+        if alt is None:
+            extra = self.moe.finish_routed(self.moe.routed_local(routed))
+            return self.moe.shared_experts(
+                shared, skip_all_reduce=comm is not None
+            ), extra
+
+        # Mixer, latent and shared reductions reuse the same push plane. Only
+        # the latent reduction waits here, so it can run alongside shared GEMMs.
+        main = torch.cuda.current_stream()
+        mixer_done = main.record_event() if comm is not None else None
+        update = self.moe.shared_experts(shared, skip_all_reduce=comm is not None)
+        if comm is None and self.moe.reduce_routed:
+            main.wait_stream(alt)
+            local.record_stream(main)
+            extra = self.moe.finish_routed(local)
+        else:
+            with torch.cuda.stream(alt):
+                if mixer_done is not None:
+                    alt.wait_event(mixer_done)
+                extra = self.moe.finish_routed(local)
+            main.wait_stream(alt)
+            extra.record_stream(main)
+        return update, extra
+
 
 class NemotronShortcutMoEAttentionLayer(nn.Module):
-    """Attention then latent MoE on a plain residual: the MTP block. Routed and
-    shared experts both read the post-attention state; the attention is dense."""
+    """MTP block: attention + latent MoE on a plain residual (routed reads block input when ``shortcut``)."""
 
-    def __init__(self, config, layer_id, quant_config, prefix):
+    def __init__(self, config, layer_id, quant_config, prefix, shortcut=False):
         super().__init__()
+        self.shortcut_input_layernorm = (
+            RMSNorm(config.hidden_size, eps=config.rms_norm_eps) if shortcut else None
+        )
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.self_attn = NemotronShortcutAttention(
             config,
             layer_id,
             quant_config,
             prefix=add_prefix("self_attn", prefix),
-            use_sdsa=False,
+            use_indexer=is_mistral_large_5_text_config(config),
         )
         self.pre_moe_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.moe = NemotronShortcutMoE(
             config, layer_id, quant_config, prefix=add_prefix("moe", prefix)
         )
 
+        self._alt_stream = (
+            get_stream("mistral5_mtp")
+            if is_mistral_large_5_text_config(config)
+            and torch.cuda.is_available()
+            and not self.moe.gather_tokens
+            and get_moe_a2a_backend().is_none()
+            and not batch_invariant_or_deterministic()
+            else None
+        )
+
     def forward(
-        self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
+        self,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+        output_rows: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        if not forward_batch.forward_mode.is_idle():
-            hidden_states = hidden_states + self.self_attn(
-                self.input_layernorm(hidden_states), forward_batch
+        residual = hidden_states if output_rows is None else hidden_states[output_rows]
+        routed_input = (
+            None
+            if self.shortcut_input_layernorm is None
+            else self.shortcut_input_layernorm(residual)
+        )
+        mode = forward_batch.forward_mode
+        alt = (
+            self._alt_stream
+            if not mode.is_idle() and not is_in_breakable_cuda_graph()
+            else None
+        )
+        # Nano routes the pre-attention residual. Flash must wait for attention
+        # and can only overlap the two expert branches.
+        if alt is not None and routed_input is not None:
+            local = _route_async(self.moe, routed_input, alt)
+        if not mode.is_idle():
+            residual = residual + self.self_attn(
+                self.input_layernorm(hidden_states),
+                forward_batch,
+                output_rows=output_rows,
             )
-        moe_input = self.pre_moe_layernorm(hidden_states)
-        return hidden_states + self.moe(moe_input, moe_input, forward_batch)
+        shared = self.pre_moe_layernorm(residual)
+        if alt is None:
+            return residual + self.moe(
+                shared if routed_input is None else routed_input, shared, forward_batch
+            )
+        if routed_input is None:
+            local = _route_async(self.moe, shared, alt)
+        # All TP collectives stay on the main stream in the same order on every rank.
+        update = self.moe.shared_experts(shared)
+        main = torch.cuda.current_stream()
+        main.wait_stream(alt)
+        local.record_stream(main)
+        return residual + (self.moe.finish_routed(local) + update)
+
+
+def _route_async(moe, x, alt):
+    x.record_stream(alt)
+    alt.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(alt):
+        return moe.routed_local(x)
+
+
+def _wide_step(
+    streams, next_layer, *, comm=None, update=None, connection=None, extra=None
+):
+    """Fold the current write into the next read(s), optionally reducing a TP partial."""
+    read2 = norm2 = None
+    eps2 = 0.0
+    if isinstance(next_layer, ShortcutMoELayer):
+        read = next_layer.mixer_residual_connection.read_weight
+        norm = next_layer.input_layernorm
+        read2 = next_layer.shortcut_read.read_weight
+        norm2 = next_layer.shortcut_input_layernorm.weight
+        eps2 = next_layer.shortcut_input_layernorm.variance_epsilon
+    elif isinstance(next_layer, NemotronShortcutSingleBranchLayer):
+        read = next_layer.residual_connection.read_weight
+        norm = next_layer.input_layernorm
+    else:
+        read, norm = next_layer
+
+    if comm is not None:
+        tokens, hidden = update.shape
+        first, second = fused_all_reduce.push.all_reduce_wide_residual(
+            comm,
+            update,
+            streams,
+            connection.write_scale,
+            connection.retention,
+            read,
+            norm.weight,
+            norm.variance_epsilon,
+            extra_update=extra,
+            read_weight2=read2,
+            norm_weight2=norm2,
+            eps2=eps2,
+            cluster_size=_wide_ar_cluster_size(hidden),
+            two_shot=_wide_ar_two_shot(comm.world_size, hidden, tokens),
+        )
+        return first, second
+    return wide_residual_norm(
+        streams,
+        read,
+        norm.weight,
+        norm.variance_epsilon,
+        update=update,
+        extra=extra,
+        write=connection.write_scale if connection is not None else None,
+        retain=connection.retention if connection is not None else None,
+        read2=read2,
+        norm2=norm2,
+        eps2=eps2,
+    )
 
 
 class NemotronShortcutTextModel(nn.Module):
@@ -744,6 +1085,109 @@ class NemotronShortcutTextModel(nn.Module):
         self.layers = nn.ModuleList(layers)
         self.residual_readout = NemotronShortcutWideResidualRead(config)
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.residual_dtype = (
+            torch.float32 if config.residual_in_fp32 else torch.get_default_dtype()
+        )
+
+        self._ar_lease = (
+            _request_mistral5_ar_workspace(config.hidden_size)
+            if is_mistral_large_5_text_config(config)
+            and self.num_streams == 3
+            and self.residual_dtype == torch.float32
+            else None
+        )
+        self._ar_comm = None
+        self._alt_stream = (
+            torch.cuda.Stream()
+            if is_mistral_large_5_text_config(config)
+            and torch.cuda.is_available()
+            and get_parallel().attn_dp_size == 1
+            and get_moe_a2a_backend().is_none()
+            else None
+        )
+
+    @torch.no_grad()
+    def prepare_inference_gates(self):
+        # Recompute the constant gates after every checkpoint load.
+        for module in self.modules():
+            if (
+                isinstance(module, NemotronShortcutGDPMixer)
+                and module.g_clamp_value is not None
+            ):
+                module.attn.decay_upper = module.decay_upper()
+            elif isinstance(module, NemotronShortcutWideResidualConnection):
+                module.read_weight = module.read_logit.sigmoid()
+                module.write_scale = 2.0 * module.write_logit.sigmoid()
+                module.retention = (
+                    1.0 - module.max_forget * (-module.retention_logit).sigmoid()
+                )
+            elif isinstance(module, NemotronShortcutWideResidualRead):
+                module.read_weight = module.logit.sigmoid()
+
+    def _forward_wide(self, streams, forward_batch, comm):
+        first, routed = _wide_step(streams, self.layers[0])
+        for i, layer in enumerate(self.layers):
+            extra = None
+            if isinstance(layer, ShortcutMoELayer):
+                update, extra = layer.forward_wide(
+                    streams, first, routed, forward_batch, comm, self._alt_stream
+                )
+                connection = layer.moe_residual_connection
+            else:
+                update = (
+                    layer.mlp(first, skip_all_reduce=comm is not None)
+                    if layer.is_mlp
+                    else layer.mixer(
+                        first, forward_batch, skip_all_reduce=comm is not None
+                    )
+                )
+                connection = layer.residual_connection
+            following = (
+                self.layers[i + 1]
+                if i + 1 < len(self.layers)
+                else (self.residual_readout.read_weight, self.norm)
+            )
+            first, routed = _wide_step(
+                streams,
+                following,
+                comm=comm,
+                update=update,
+                connection=connection,
+                extra=extra,
+            )
+        return first
+
+    def _prepare_ar_comm(self, input_embeds: torch.Tensor):
+        """Return the TP push communicator when fused AR + wide-residual is eligible."""
+        lease = self._ar_lease
+        if (
+            lease is None
+            or not input_embeds.is_cuda
+            or input_embeds.dtype != torch.bfloat16
+            or not input_embeds.is_contiguous()
+            or input_embeds.data_ptr() % 16 != 0
+            or torch.compiler.is_compiling()
+            or batch_invariant_or_deterministic()
+        ):
+            return None
+        # Check the collective policy on one push, not the entire prefill.
+        # The kernel wrapper slices larger batches to the plane's capacity.
+        chunk = input_embeds[:_MISTRAL5_AR_MAX_TOKENS]
+        if not chunk.numel() or chunk.nbytes > lease.request.push_slot_bytes:
+            return None
+        tp_group = get_parallel().tp_group
+        if (
+            tp_group.ca_comm is None
+            or tp_group.ca_comm.disabled
+            or tp_group._can_use_flashinfer_allreduce(chunk)
+            or tp_group._resolve_outplace_all_reduce_method(chunk) != "ca"
+        ):
+            return None
+        if self._ar_comm is None:
+            if torch.cuda.is_current_stream_capturing():
+                return None
+            self._ar_comm = lease.get_communicator()
+        return self._ar_comm
 
     def get_input_embeddings(self) -> VocabParallelEmbedding:
         return self.embed_tokens
@@ -756,8 +1200,20 @@ class NemotronShortcutTextModel(nn.Module):
     ) -> torch.Tensor:
         if input_embeds is None:
             input_embeds = self.embed_tokens(input_ids)
-        # The wide residual streams are carried in FP32.
-        streams = input_embeds.repeat(1, self.num_streams).float()
+        streams = input_embeds.repeat(1, self.num_streams).to(self.residual_dtype)
+        if (
+            self.residual_readout.read_weight is not None
+            and self.num_streams == 3
+            and streams.is_cuda
+            and streams.dtype == torch.float32
+            and streams.shape[0]
+            and not is_dp_attention_enabled()
+            and not forward_batch.forward_mode.is_idle()
+            and not batch_invariant_or_deterministic()
+        ):
+            return self._forward_wide(
+                streams, forward_batch, self._prepare_ar_comm(input_embeds)
+            )
         for layer in self.layers:
             streams = layer(streams, forward_batch)
         return self.norm(self.residual_readout(streams))

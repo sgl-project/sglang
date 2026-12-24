@@ -24,7 +24,12 @@ from sglang.srt.layers.logprob_processor import (
     OutputLogprobProcessor,
 )
 from sglang.srt.layers.sampling_renorm import request_top_p_renorm
-from sglang.srt.runtime_context import get_exec, get_parallel, get_server_args
+from sglang.srt.runtime_context import (
+    get_device,
+    get_exec,
+    get_parallel,
+    get_server_args,
+)
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
 from sglang.srt.utils.aiter import use_aiter
@@ -138,6 +143,7 @@ class Sampler(nn.Module):
         # In RL on-policy mode, we use log_softmax to compute logprobs to match the trainer.
         self.use_log_softmax_logprob = self.rl_on_policy_target is not None
         self.use_ascend_backend = get_exec().kernel.sampling_backend == "ascend"
+        self.use_mlu_backend = get_device().device == "mlu"
         self.sampling_mask_max_tokens = get_exec().features.sampling_mask_max_tokens
 
         self.output_logprob_processor = OutputLogprobProcessor()
@@ -260,6 +266,21 @@ class Sampler(nn.Module):
                 )
                 if return_logprob and not SGLANG_RETURN_ORIGINAL_LOGPROB:
                     logprobs = logprobs_via_logsoftmax_kernel
+            elif self.use_mlu_backend and sampling_info.sampling_seeds is not None:
+                batch_next_token_ids, logprobs, sampling_mask_capture = (
+                    self._forward_mlu_backend(
+                        logits,
+                        sampling_info,
+                        simple_sampling_case,
+                        return_logprob=(
+                            return_logprob
+                            and not SGLANG_RETURN_ORIGINAL_LOGPROB
+                            and target_logprobs is None
+                        ),
+                        positions=positions,
+                        logprobs=logprobs_via_logsoftmax_kernel,
+                    )
+                )
             else:
                 # Standard path: do softmax and sample from probs.
                 need_log_softmax = (
@@ -654,9 +675,18 @@ class Sampler(nn.Module):
         assert sampling_info.sampling_seeds is not None, (
             "sampling_seeds is required for sampling from logprobs"
         )
-        sampled_index = multinomial_with_seed(
-            logprobs, sampling_info.sampling_seeds, positions
-        )
+        if self.use_mlu_backend:
+            from sglang.srt.hardware_backend.mlu.sampling.gumbel import (
+                multinomial_with_seed as mlu_multinomial_with_seed,
+            )
+
+            sampled_index = mlu_multinomial_with_seed(
+                logprobs, sampling_info.sampling_seeds, positions
+            )
+        else:
+            sampled_index = multinomial_with_seed(
+                logprobs, sampling_info.sampling_seeds, positions
+            )
         return sampled_index.view(-1).to(torch.int32)
 
     def _sample_from_logits(
@@ -700,6 +730,74 @@ class Sampler(nn.Module):
                 )
             )
         return batch_next_token_ids.to(torch.int32), filtered_probs
+
+    def _forward_mlu_backend(
+        self,
+        logits: torch.Tensor,
+        sampling_info: SamplingBatchInfo,
+        simple_sampling_case: bool,
+        return_logprob: bool,
+        positions: torch.Tensor,
+        *,
+        logprobs: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[_SamplingMaskCapture]]:
+        """Handle seeded sampling on MLU.
+
+        Preserve the original logits argmax for greedy rows, then overwrite
+        logits with probabilities after temperature scaling and softmax.
+        Reuse the shared sampler when no probability filtering is needed.
+
+        Returns:
+            A tuple of (batch_next_token_ids, logprobs, sampling_mask_capture).
+            Supplied logprobs are preserved; otherwise they are computed when
+            return_logprob is True and remain None when it is False.
+            sampling_mask_capture is None unless a sampling mask is requested.
+        """
+        from sglang.srt.hardware_backend.mlu.sampling.sampler import (
+            prepare_sampling,
+            sample_seeded_batch,
+        )
+
+        probs, logprobs = prepare_sampling(
+            logits,
+            sampling_info,
+            enable_deterministic=self.enable_deterministic,
+            return_logprob=return_logprob,
+            logprobs=logprobs,
+        )
+        if simple_sampling_case:
+            batch_next_token_ids, sampling_mask_capture = self._sample_from_probs(
+                probs, sampling_info, positions, simple_sampling_case
+            )
+        else:
+            capture_rows = sampling_info.sampling_mask_batch_indices
+            return_sampling_mask = capture_rows is not None
+            sample_result = sample_seeded_batch(
+                probs,
+                sampling_info,
+                positions,
+                return_filtered_probs=return_sampling_mask,
+            )
+            sampling_mask_capture = None
+            if return_sampling_mask:
+                (
+                    batch_next_token_ids,
+                    filtered_probs,
+                    token_ids,
+                    selected_weight,
+                ) = sample_result
+                select_capture_rows = partial(
+                    _select_sampling_mask_rows, batch_indices=capture_rows
+                )
+                sampling_mask_capture = _SamplingMaskCapture(
+                    weights=select_capture_rows(filtered_probs),
+                    token_ids=select_capture_rows(token_ids),
+                    selected_weight=select_capture_rows(selected_weight),
+                    batch_rows=capture_rows,
+                )
+            else:
+                batch_next_token_ids = sample_result
+        return batch_next_token_ids, logprobs, sampling_mask_capture
 
     def _forward_ascend_backend(
         self,
@@ -830,22 +928,24 @@ def create_sampler(backend: Optional[str] = None) -> "Sampler":
 def top_k_top_p_min_p_filter_sorted_probs_torch(
     probs_sort: torch.Tensor,
     top_ks: torch.Tensor,
-    top_ps: torch.Tensor,
+    top_ps: Optional[torch.Tensor],
     min_ps: torch.Tensor,
     need_min_p_sampling: bool,
 ) -> None:
     """Zero, in place, the entries of descending-sorted ``probs_sort`` that
-    top-k, top-p, and min-p remove."""
-    probs_sum = torch.cumsum(probs_sort, dim=-1)
+    top-k, top-p, and min-p remove. Pass top_ps=None when the supplied ranks
+    already account for top-p."""
+    probs_sum = torch.cumsum(probs_sort, dim=-1) if top_ps is not None else None
     probs_sort[
         torch.arange(0, probs_sort.shape[-1], device=probs_sort.device).view(1, -1)
         >= top_ks.view(-1, 1)
     ] = 0.0
-    # In-place: the top-k zeroing above means ``probs_sum`` now holds the prefix
-    # sum, i.e. exactly the operand the subtraction below used to allocate.
-    probs_sum.sub_(probs_sort)
-    probs_sort[probs_sum > top_ps.view(-1, 1)] = 0.0
-    del probs_sum
+    if top_ps is not None:
+        # In-place: the top-k zeroing above means ``probs_sum`` now holds the prefix
+        # sum, i.e. exactly the operand the subtraction below used to allocate.
+        probs_sum.sub_(probs_sort)
+        probs_sort[probs_sum > top_ps.view(-1, 1)] = 0.0
+        del probs_sum
 
     if need_min_p_sampling:
         min_p_thresholds = probs_sort[:, 0] * min_ps
@@ -1079,9 +1179,18 @@ def sampling_from_probs_torch(
             sampled_index = torch.multinomial(probs, num_samples=1)
     else:
         # Deterministic sampling: convert probs to logprobs and use gumbel trick
-        sampled_index = multinomial_with_seed(
-            torch.log(probs), sampling_seeds, positions
-        )
+        if probs.device.type == "mlu":
+            from sglang.srt.hardware_backend.mlu.sampling.gumbel import (
+                multinomial_with_seed as mlu_multinomial_with_seed,
+            )
+
+            sampled_index = mlu_multinomial_with_seed(
+                torch.log(probs), sampling_seeds, positions
+            )
+        else:
+            sampled_index = multinomial_with_seed(
+                torch.log(probs), sampling_seeds, positions
+            )
     batch_next_token_ids = sampled_index.view(-1).to(torch.int32)
     return batch_next_token_ids
 

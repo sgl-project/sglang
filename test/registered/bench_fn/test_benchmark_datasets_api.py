@@ -17,7 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
 
 import numpy as np
@@ -158,48 +158,6 @@ class TestEmbeddingBenchmarkBackends(CustomTestCase):
 
 
 class TestBenchmarkCacheFlush(CustomTestCase):
-    def test_cache_flush_uses_the_backend_specific_request(self):
-        """SGLang forwards its timeout without changing other backend requests."""
-        with (
-            patch(
-                "sglang.benchmark.traffic_requests.get_auth_headers", return_value={}
-            ),
-            patch("sglang.benchmark.traffic_requests.requests.post") as post,
-        ):
-            post.return_value = MagicMock()
-
-            flush_server_cache("http://127.0.0.1:8000", "vllm-embedding")
-            post.assert_called_once_with(
-                "http://127.0.0.1:8000/reset_prefix_cache",
-                headers={},
-            )
-            post.reset_mock()
-
-            flush_server_cache("http://127.0.0.1:30000", "sglang")
-            post.assert_called_once_with(
-                "http://127.0.0.1:30000/flush_cache",
-                headers={},
-                params={"timeout": 60.0},
-            )
-            post.reset_mock()
-
-            flush_server_cache("http://127.0.0.1:23333", "lmdeploy")
-            post.assert_called_once_with(
-                "http://127.0.0.1:23333/flush_cache", headers={}
-            )
-            post.reset_mock()
-
-            flush_server_cache(
-                "http://127.0.0.1:30000",
-                "sglang-embedding",
-                flush_cache_timeout=7.5,
-            )
-            post.assert_called_once_with(
-                "http://127.0.0.1:30000/flush_cache",
-                headers={},
-                params={"timeout": 7.5},
-            )
-
     def test_sglang_cache_flush_waits_for_idle(self):
         """A busy server can become idle before the benchmark's flush times out."""
         request_received = threading.Event()

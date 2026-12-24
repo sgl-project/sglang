@@ -38,6 +38,7 @@ _VALID = dict(
     enable_hisparse=False,
     enable_dsa_cache_layer_split=False,
     kv_cache_dtype="auto",
+    use_fabric_backend=False,
     mooncake_custom_mem_pool=False,
     disaggregation_transfer_backend="mooncake",
     mooncake_protocol="rdma",
@@ -138,6 +139,7 @@ class TestAutoKVSizingDecision(CustomTestCase):
             "memory saver": (dict(enable_memory_saver=True), "memory saver"),
             "prefill only": (dict(prefill_only_disable_kv_cache=True), "prefill-only"),
             "mla layout": (dict(mla_enabled=True, enable_hisparse=True), "MLA"),
+            "fabric pool": (dict(use_fabric_backend=True), "FABRIC-backed"),
             "mooncake pool": (
                 dict(mooncake_custom_mem_pool=True),
                 "custom memory pool",

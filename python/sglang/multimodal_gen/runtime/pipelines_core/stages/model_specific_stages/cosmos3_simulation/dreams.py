@@ -1524,7 +1524,7 @@ class CosmosDreamsRolloutStage(PipelineStage):
             return None
         use_nvenc = False
         if diffusion_envs.SGLANG_USE_NVENC:
-            from sglang.multimodal_gen.runtime.postprocess.nvenc_video_encoder import (
+            from sglang.multimodal_gen.runtime.postprocess.video.nvenc import (
                 supports_nvenc,
             )
 

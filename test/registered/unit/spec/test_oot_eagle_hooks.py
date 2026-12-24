@@ -14,7 +14,15 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 HOOK_MODULE = "sglang.srt.arg_groups.speculative_hook"
 WORKER_MODULE = "sglang.srt.speculative.eagle_worker_v2"
-DEVICE_FLAGS = ("_is_cuda", "_is_hip", "_is_musa", "_is_cpu", "_is_npu", "_is_xpu")
+DEVICE_FLAGS = (
+    "_is_cuda",
+    "_is_hip",
+    "_is_musa",
+    "_is_cpu",
+    "_is_npu",
+    "_is_xpu",
+    "_is_mlu",
+)
 
 
 def _platform(

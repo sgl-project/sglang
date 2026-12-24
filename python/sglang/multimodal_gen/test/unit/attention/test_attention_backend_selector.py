@@ -22,10 +22,12 @@ from sglang.multimodal_gen.runtime.layers.attention.selector import (
     get_component_attn_backend_context,
 )
 from sglang.multimodal_gen.runtime.loader.component_loaders.component_loader import (
-    ComponentLoader,
     GenericComponentLoader,
     NativeComponentLoaderRequired,
     PipelineComponentLoader,
+)
+from sglang.multimodal_gen.runtime.loader.component_loaders.image_encoder_loader import (
+    ImageEncoderLoader,
 )
 from sglang.multimodal_gen.runtime.loader.component_loaders.text_encoder_loader import (
     TextEncoderLoader,
@@ -471,97 +473,61 @@ class TestAttentionBackendFallback(unittest.TestCase):
 
 
 class TestComponentAttentionBackendScope(unittest.TestCase):
-    def _load_with_policy(self, allow_global_backend_fallback: bool):
-        captured_context = None
-
-        class _Loader(ComponentLoader):
-            def load_customized(self, *_args):
-                nonlocal captured_context
-                captured_context = get_component_attn_backend_context()
-                return object()
-
-            def component_attention_backend_context(
-                self,
-                attn_backend,
-                component_attn_name: str | None,
-                require_backend_selection: bool,
-                backend_by_role=None,
-            ):
-                return component_attn_backend_context_manager(
-                    attn_backend,
-                    component_name=component_attn_name,
-                    backend_by_role=backend_by_role,
-                    allow_global_backend_fallback=allow_global_backend_fallback,
-                    require_backend_selection=require_backend_selection,
-                )
-
-        class _Args:
-            component_precisions = {}
-            component_quantizations = {}
-            component_weights_paths = {}
-            pipeline_config = SimpleNamespace(native_only_components=())
-
-            @staticmethod
-            def resolve_component_backend_by_role(*_component_names):
-                return {}
-
-            @staticmethod
-            def requested_component_attention_backend(_component_name):
-                return None
-
-            @staticmethod
-            def should_direct_gpu_weight_load_component(_component_name):
-                return False
-
-            @staticmethod
-            def should_use_fsdp_for_component(_component_name):
-                return False
-
-        with (
-            patch.object(ComponentLoader, "for_component_type", return_value=_Loader()),
-            patch(
-                "sglang.multimodal_gen.runtime.loader.component_loaders.component_loader.current_platform.get_available_gpu_memory",
-                return_value=1.0,
+    @staticmethod
+    def _load(name, library="transformers", *, backend=None, roles=None):
+        args = SimpleNamespace(
+            component_precisions={},
+            component_quantizations={},
+            component_weights_paths={},
+            pipeline_config=SimpleNamespace(
+                native_only_components=(),
+                light_decoder_path=None,
+                text_encoder_precisions=["bf16"],
+                image_encoder_precision="bf16",
             ),
+            resolve_component_backend_by_role=lambda *_: roles or {},
+            requested_component_attention_backend=lambda _: (
+                backend.name.lower() if backend else None
+            ),
+            should_direct_gpu_weight_load_component=lambda _: False,
+            should_use_fsdp_for_component=lambda _: False,
+            should_configure_layerwise_offload_for_lazy_component=lambda _: False,
+        )
+        with patch(
+            "sglang.multimodal_gen.runtime.loader.component_loaders.component_loader.current_platform.get_available_gpu_memory",
+            return_value=1.0,
         ):
-            PipelineComponentLoader.load_component(
-                component_name="text_encoder",
+            return PipelineComponentLoader.load_component(
+                component_name=name,
                 component_model_path="unused",
-                transformers_or_diffusers="transformers",
-                server_args=_Args(),
-                component_attn_name="text_encoder",
+                transformers_or_diffusers=library,
+                server_args=args,
+                component_attn_backend=backend,
+                component_attn_name=name,
             )
-        return captured_context
-
-    def test_auxiliary_loader_enables_global_fallback(self):
-        context = self._load_with_policy(True)
-
-        self.assertIsNotNone(context)
-        self.assertTrue(context.allow_global_backend_fallback)
-
-    def test_dit_loader_keeps_global_backend_strict(self):
-        context = self._load_with_policy(False)
-
-        self.assertIsNotNone(context)
-        self.assertFalse(context.allow_global_backend_fallback)
 
     def test_builtin_loader_scopes(self):
         cases = (
-            (TransformerLoader(), "transformer", False),
-            (GenericComponentLoader(), "custom", False),
-            (TextEncoderLoader(), "text_encoder", True),
-            (VAELoader(), "vae", True),
+            (TransformerLoader, "transformer", "diffusers", False),
+            (GenericComponentLoader, "custom", "transformers", False),
+            (TextEncoderLoader, "text_encoder", "transformers", True),
+            (VAELoader, "vae", "diffusers", True),
         )
-        for loader, component_name, expected_fallback in cases:
+        for loader, name, library, expected_fallback in cases:
             with (
-                self.subTest(loader=loader.__class__.__name__),
-                loader.component_attention_backend_context(None, component_name, False),
+                self.subTest(component=name),
+                patch.object(
+                    loader,
+                    "load_customized",
+                    side_effect=lambda *_: get_component_attn_backend_context(),
+                ),
             ):
-                context = get_component_attn_backend_context()
-                self.assertIsNotNone(context)
+                context, _ = self._load(name, library)
+                self.assertEqual(context.component_name, name)
                 self.assertEqual(
                     context.allow_global_backend_fallback, expected_fallback
                 )
+                self.assertIsNone(get_component_attn_backend_context())
 
     def test_explicit_backend_must_be_consumed(self):
         with self.assertRaisesRegex(
@@ -587,51 +553,30 @@ class TestComponentAttentionBackendScope(unittest.TestCase):
             )
 
     def test_fixed_component_load_rejects_explicit_backend(self):
-        class _Loader(ComponentLoader):
-            def load_customized(self, *_args):
-                return object()
-
-        class _Args:
-            component_precisions = {}
-            component_quantizations = {}
-            component_weights_paths = {}
-            pipeline_config = SimpleNamespace(native_only_components=())
-
-            @staticmethod
-            def resolve_component_backend_by_role(*_component_names):
-                return {}
-
-            @staticmethod
-            def requested_component_attention_backend(_component_name):
-                return "fa"
-
-            @staticmethod
-            def should_direct_gpu_weight_load_component(_component_name):
-                return False
-
-            @staticmethod
-            def should_use_fsdp_for_component(_component_name):
-                return False
-
         with (
-            patch.object(ComponentLoader, "for_component_type", return_value=_Loader()),
-            patch(
-                "sglang.multimodal_gen.runtime.loader.component_loaders.component_loader.current_platform.get_available_gpu_memory",
-                return_value=1.0,
-            ),
+            patch.object(ImageEncoderLoader, "load_customized", return_value=object()),
             self.assertRaisesRegex(
                 ComponentAttentionBackendNotAppliedError,
                 "did not construct any SGLang-selectable attention layers",
             ),
         ):
-            PipelineComponentLoader.load_component(
-                component_name="image_encoder",
-                component_model_path="unused",
-                transformers_or_diffusers="transformers",
-                server_args=_Args(),
-                component_attn_backend=AttentionBackendEnum.FA,
-                component_attn_name="image_encoder",
+            self._load("image_encoder", backend=AttentionBackendEnum.FA)
+        self.assertIsNone(get_component_attn_backend_context())
+
+    def test_role_only_override_must_be_consumed(self):
+        with (
+            patch.object(TextEncoderLoader, "load_customized", return_value=object()),
+            patch.object(TextEncoderLoader, "load_native") as native,
+            self.assertRaisesRegex(
+                ComponentAttentionBackendNotAppliedError,
+                "constructed no cross-attention layers",
+            ),
+        ):
+            self._load(
+                "text_encoder", roles={AttentionRole.CROSS: AttentionBackendEnum.FA}
             )
+        native.assert_not_called()
+        self.assertIsNone(get_component_attn_backend_context())
 
     def test_unexplained_mixed_backend_is_rejected(self):
         with self.assertRaisesRegex(
@@ -650,116 +595,47 @@ class TestComponentAttentionBackendScope(unittest.TestCase):
                 )
 
     def test_explicit_backend_preserves_customized_load_failure(self):
-        native_load_called = False
-
-        class _Loader(ComponentLoader):
-            def load_customized(self, *_args):
-                claim_deferred_component_attn_backend()
-                raise RuntimeError("customized load failed")
-
-            def load_native(self, *_args):
-                nonlocal native_load_called
-                native_load_called = True
-                return object()
-
-        class _Args:
-            component_precisions = {}
-            component_quantizations = {}
-            component_weights_paths = {}
-            pipeline_config = SimpleNamespace(native_only_components=())
-
-            @staticmethod
-            def resolve_component_backend_by_role(*_component_names):
-                return {}
-
-            @staticmethod
-            def requested_component_attention_backend(_component_name):
-                return "fa"
-
-            @staticmethod
-            def should_direct_gpu_weight_load_component(_component_name):
-                return False
-
-            @staticmethod
-            def should_use_fsdp_for_component(_component_name):
-                return False
+        def fail(*_args):
+            claim_deferred_component_attn_backend()
+            raise RuntimeError("customized load failed")
 
         with (
-            patch.object(ComponentLoader, "for_component_type", return_value=_Loader()),
-            patch(
-                "sglang.multimodal_gen.runtime.loader.component_loaders.component_loader.current_platform.get_available_gpu_memory",
-                return_value=1.0,
-            ),
+            patch.object(TextEncoderLoader, "load_customized", side_effect=fail),
+            patch.object(TextEncoderLoader, "load_native") as native,
             self.assertRaisesRegex(RuntimeError, "customized load failed"),
         ):
-            PipelineComponentLoader.load_component(
-                component_name="text_encoder",
-                component_model_path="unused",
-                transformers_or_diffusers="transformers",
-                server_args=_Args(),
-                component_attn_backend=AttentionBackendEnum.FA,
-                component_attn_name="text_encoder",
-            )
-        self.assertFalse(native_load_called)
+            self._load("text_encoder", backend=AttentionBackendEnum.FA)
+        native.assert_not_called()
+        self.assertIsNone(get_component_attn_backend_context())
 
     def test_legacy_fallback_uses_a_fresh_selection_context(self):
         customized_context = None
-        native_context = None
 
-        class _Loader(ComponentLoader):
-            def load_customized(self, *_args):
-                nonlocal customized_context
-                customized_context = get_component_attn_backend_context()
-                _record_component_attn_backend("fa", None)
-                raise NativeComponentLoaderRequired("use native loader")
-
-            def load_native(self, *_args):
-                nonlocal native_context
-                native_context = get_component_attn_backend_context()
-                return object()
-
-        class _Args:
-            component_precisions = {}
-            component_quantizations = {}
-            component_weights_paths = {}
-            pipeline_config = SimpleNamespace(native_only_components=())
-
-            @staticmethod
-            def resolve_component_backend_by_role(*_component_names):
-                return {}
-
-            @staticmethod
-            def requested_component_attention_backend(_component_name):
-                return None
-
-            @staticmethod
-            def should_direct_gpu_weight_load_component(_component_name):
-                return False
-
-            @staticmethod
-            def should_use_fsdp_for_component(_component_name):
-                return False
+        def request_native(*_args):
+            nonlocal customized_context
+            customized_context = get_component_attn_backend_context()
+            _record_component_attn_backend("fa", None)
+            raise NativeComponentLoaderRequired("use native loader")
 
         with (
-            patch.object(ComponentLoader, "for_component_type", return_value=_Loader()),
-            patch(
-                "sglang.multimodal_gen.runtime.loader.component_loaders.component_loader.current_platform.get_available_gpu_memory",
-                return_value=1.0,
+            patch.object(
+                TextEncoderLoader, "load_customized", side_effect=request_native
+            ),
+            patch.object(
+                TextEncoderLoader,
+                "load_native",
+                side_effect=lambda *_: get_component_attn_backend_context(),
             ),
         ):
-            PipelineComponentLoader.load_component(
-                component_name="text_encoder",
-                component_model_path="unused",
-                transformers_or_diffusers="transformers",
-                server_args=_Args(),
-                component_attn_name="text_encoder",
-            )
+            native_context, _ = self._load("text_encoder")
 
         self.assertIsNotNone(customized_context)
         self.assertIsNotNone(native_context)
         self.assertIsNot(customized_context, native_context)
         self.assertEqual(customized_context.selected_backends, {"fa": None})
         self.assertEqual(native_context.selected_backends, {})
+        self.assertTrue(native_context.allow_global_backend_fallback)
+        self.assertIsNone(get_component_attn_backend_context())
 
     def test_diffusers_backend_rejects_component_override(self):
         with self.assertRaisesRegex(

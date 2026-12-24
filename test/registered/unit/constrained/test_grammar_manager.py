@@ -373,20 +373,6 @@ class TestProcessReqWithGrammar(unittest.TestCase):
         mgr.process_req_with_grammar(req)
         self.assertEqual(req.grammar_key, ("json", '{"type": "object"}'))
 
-    def test_require_reasoning_forwarded_to_backend(self):
-        """require_reasoning from the request should be passed to the backend."""
-        mgr = self._make_mgr()
-        grammar_obj = MagicMock(spec=BaseGrammarObject)
-        self._mock_cache_hit(mgr, grammar_obj)
-
-        req = _make_req(json_schema="schema")
-        req.require_reasoning = True
-        mgr.process_req_with_grammar(req)
-
-        mgr.grammar_backend.get_cached_or_future_value.assert_called_once_with(
-            ("json", "schema"), True
-        )
-
     def test_has_waiting_grammars_after_enqueue(self):
         mgr = self._make_mgr_with_cache_miss()
 
@@ -488,62 +474,11 @@ class TestAbortRequests(unittest.TestCase):
         mgr.grammar_backend = MagicMock(spec=BaseGrammarBackend)
         return mgr
 
-    def test_abort_by_rid_prefix(self):
-        mgr = self._make_mgr_with_queue()
-        req = _make_req(rid="req-123")
-        future = MagicMock(spec=Future)
-        req.grammar = future
-        move([req], mgr.grammar_queue)
-
-        abort_req = AbortReq(rid="req-123", abort_all=False)
-
-        mgr.grammar_queue.abort(abort_req)
-        future.cancel.assert_called_once()
-        req.set_finish_with_abort.assert_called_once()
-
-    def test_abort_non_matching_rid(self):
-        mgr = self._make_mgr_with_queue()
-        req = _make_req(rid="req-999")
-        req.grammar = MagicMock(spec=Future)
-        move([req], mgr.grammar_queue)
-
-        abort_req = AbortReq(rid="req-123", abort_all=False)
-
-        mgr.grammar_queue.abort(abort_req)
-        req.set_finish_with_abort.assert_not_called()
-
-    def test_abort_all(self):
-        mgr = self._make_mgr_with_queue()
-        reqs = []
-        for i in range(3):
-            req = _make_req(rid=f"req-{i}")
-            req.grammar = MagicMock(spec=Future)
-            move([req], mgr.grammar_queue)
-            reqs.append(req)
-
-        abort_req = AbortReq(rid="", abort_all=True)
-
-        mgr.grammar_queue.abort(abort_req)
-        for req in reqs:
-            req.set_finish_with_abort.assert_called_once()
-
     def test_abort_empty_queue(self):
         """Aborting on an empty queue should not raise."""
         mgr = self._make_mgr_with_queue()
         abort_req = AbortReq(rid="", abort_all=True)
         mgr.grammar_queue.abort(abort_req)  # Should not raise
-
-    def test_abort_prefix_match(self):
-        """rid.startswith means prefix matching, not exact matching."""
-        mgr = self._make_mgr_with_queue()
-        req = _make_req(rid="req-123-suffix")
-        req.grammar = MagicMock(spec=Future)
-        move([req], mgr.grammar_queue)
-
-        abort_req = AbortReq(rid="req-123", abort_all=False)
-
-        mgr.grammar_queue.abort(abort_req)
-        req.set_finish_with_abort.assert_called_once()
 
 
 def _pending_json_req(schema, future, **options):

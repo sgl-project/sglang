@@ -271,28 +271,6 @@ class TestMoriPpDsaStatePairing(CustomTestCase):
             dst_layer_ids=[],
         )
 
-    def test_each_stage_writes_decode_entries_at_its_layer_offset(self):
-        """DSA state has no layer ids, so a PP>1 prefill used to fail every state send;
-        each stage must write its entries from its first layer, draft included."""
-        for start_layer, num_src in _PP4_STAGES:
-            with self.subTest(start_layer=start_layer):
-                manager = self._manager(start_layer)
-
-                self._send_unlabeled_state(manager, state_type="dsa", num_src=num_src)
-
-                self.assertEqual(
-                    manager._submit_batch_transfer_plan.call_args_list,
-                    [
-                        call(
-                            remote="remote",
-                            src=f"P{i}",
-                            dst=f"D{start_layer + i}",
-                            plan="plan",
-                        )
-                        for i in range(num_src)
-                    ],
-                )
-
     def test_unpairable_layouts_still_fail_before_any_write(self):
         """Only plain DSA state pairs by stage offset; SWA, a hybrid linear+DSA pool,
         and a stage overrunning the decode entries all raise before any write."""

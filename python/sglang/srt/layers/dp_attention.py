@@ -47,6 +47,7 @@ from sglang.srt.utils import (
     is_cpu,
     is_gfx1250_supported,
     is_hip,
+    is_npu,
     is_xpu,
 )
 from sglang.srt.utils.common import ceil_align
@@ -168,6 +169,7 @@ def update_dp_attention_post_scale(new_dp_size: int, new_dp_rank: int):
 
 _is_hip = is_hip()
 _is_gfx1250 = is_gfx1250_supported()
+_is_npu = is_npu()
 _USE_ROCM700A_WA = _is_hip and get_bool_env_var("SGLANG_USE_ROCM700A")
 _is_cpu = is_cpu()
 
@@ -796,7 +798,6 @@ def _dp_gather_via_all_reduce(
 def _dp_gather_via_all_gather(
     global_tokens: torch.Tensor,
     local_tokens: torch.Tensor,
-    forward_batch: ForwardBatch,
     is_partial: bool,
 ):
     use_world = world_dp_gather_enabled()
@@ -1073,8 +1074,6 @@ def _dp_gatherv_sizes(forward_batch) -> Optional[List[int]]:
 def _dp_gather_via_all_gatherv(
     global_tokens: torch.Tensor,
     local_tokens: torch.Tensor,
-    forward_batch: ForwardBatch,
-    is_partial: bool,
     sizes: List[int],
 ):
     # attn_tp_size == 1: each DP rank contributes exactly `sizes[rank]` rows.
@@ -1173,17 +1172,13 @@ def _dp_gather(
         if _gatherv_sizes is None or sum(_gatherv_sizes) != global_tokens.shape[0]:
             _gatherv_sizes = _dp_gatherv_sizes(forward_batch)
         if _gatherv_sizes is not None and sum(_gatherv_sizes) == global_tokens.shape[0]:
-            _dp_gather_via_all_gatherv(
-                global_tokens, local_tokens, forward_batch, is_partial, _gatherv_sizes
-            )
+            _dp_gather_via_all_gatherv(global_tokens, local_tokens, _gatherv_sizes)
             return
     if (
         forward_batch.dp_padding_mode is not None
         and forward_batch.dp_padding_mode.is_max_len()
     ):
-        _dp_gather_via_all_gather(
-            global_tokens, local_tokens, forward_batch, is_partial
-        )
+        _dp_gather_via_all_gather(global_tokens, local_tokens, is_partial)
     else:
         _dp_gather_via_all_reduce(
             global_tokens, local_tokens, forward_batch, is_partial
@@ -1354,9 +1349,7 @@ def dp_reduce_scatter_tensor(output: torch.Tensor, input: torch.Tensor):
                 cp_local_tokens = output.new_empty(
                     (output.shape[0] // parallel.attn_cp_size, *output.shape[1:])
                 )
-                parallel.attn_tp_group.all_gather_into_tensor(
-                    cp_local_tokens, scattered_local_tokens
-                )
+                attn_tp_all_gather_into_tensor(cp_local_tokens, scattered_local_tokens)
             parallel.attn_cp_group.all_gather_into_tensor(output, cp_local_tokens)
         else:
             attn_tp_all_gather_into_tensor(output, scattered_local_tokens)
@@ -1538,8 +1531,14 @@ def attn_tp_all_reduce(input: torch.Tensor):
 
 
 def attn_tp_all_gather_into_tensor(output: torch.Tensor, input: torch.Tensor):
+    """Gather attention-TP rows in rank-major order."""
     if push_all_gather_into_tensor(output, input):
         return output
+
+    if _is_npu:
+        from sglang.srt.hardware_backend.npu.collectives import attn_tp_all_gather
+
+        return attn_tp_all_gather(output, input)
     return get_parallel().attn_tp_group.all_gather_into_tensor(output, input)
 
 

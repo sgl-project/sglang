@@ -19,11 +19,6 @@ from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.disaggregation.scheduler_mixin import (
     SchedulerDisaggMixin,
 )
-from sglang.multimodal_gen.runtime.distributed.ipc_cuda import (
-    materialize_cuda_refs,
-    release_retained_producer_tensors,
-    spill_cuda_tensors,
-)
 from sglang.multimodal_gen.runtime.distributed.utils import broadcast_pyobj
 from sglang.multimodal_gen.runtime.entrypoints.control_requests import (
     GetDisaggStatsReq,
@@ -44,9 +39,14 @@ from sglang.multimodal_gen.runtime.entrypoints.post_training.io_struct import (
     UpdateWeightFromTensorCheckerReqInput,
     UpdateWeightFromTensorReqInput,
 )
-from sglang.multimodal_gen.runtime.ipc_array import (
+from sglang.multimodal_gen.runtime.ipc.array import (
     is_local_endpoint,
     spill_large_arrays_to_file_refs,
+)
+from sglang.multimodal_gen.runtime.ipc.cuda import (
+    materialize_cuda_refs,
+    release_retained_producer_tensors,
+    spill_cuda_tensors,
 )
 from sglang.multimodal_gen.runtime.managers.cpu_worker import CPUWorker
 from sglang.multimodal_gen.runtime.managers.gpu_worker import GPUWorker
@@ -1264,7 +1264,18 @@ class Scheduler(
         output_items = self._count_first_dim(output_batch.output)
         output_path_items = self._count_first_dim(output_batch.output_file_paths)
 
-        if output_items is None and output_path_items is None:
+        # Non-output ranks neither keep tensor outputs nor save files, so an
+        # empty result is expected there; only metadata needs to be split.
+        is_empty_non_output_rank = (
+            output_batch.output is None
+            and output_batch.output_file_paths is None
+            and not self.worker.is_output_rank
+        )
+        if (
+            output_items is None
+            and output_path_items is None
+            and not is_empty_non_output_rank
+        ):
             logger.warning(
                 "Batched output has neither tensor outputs nor output_file_paths; cannot split safely."
             )

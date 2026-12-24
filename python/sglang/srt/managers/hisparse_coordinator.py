@@ -107,7 +107,7 @@ def resolve_shared_index_layers(
 
     Mirrors DeepseekV2AttentionMLA's skip_topk derivation (index_topk_pattern /
     index_topk_freq / cli_factor); None when the model has no sharing or the
-    prefetch cannot run (pipeline parallelism or the kill-switch).
+    prefetch conflicts with shared KV layers or pipeline parallelism.
     """
     if not is_deepseek_dsa(hf_text_config):
         return None
@@ -137,12 +137,6 @@ def resolve_shared_index_layers(
         logger.warning(
             "HiSparse shared-index prefetch is unsupported under pipeline "
             "parallelism; falling back to synchronous swap-in."
-        )
-        return None
-    if envs.SGLANG_DISABLE_HISPARSE_PREFETCH.get():
-        logger.info(
-            "HiSparse shared-index prefetch disabled via "
-            "SGLANG_DISABLE_HISPARSE_PREFETCH; using synchronous swap-in."
         )
         return None
     return pattern

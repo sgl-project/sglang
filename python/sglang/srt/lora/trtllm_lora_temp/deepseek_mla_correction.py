@@ -150,8 +150,7 @@ def apply_v_correction(
 # overlaps the main-stream ``q_nope @ w_kc`` / ``attn_output @ w_vc`` bmm;
 # ``*_apply`` rejoins and runs the B-step.
 #
-# Gated by ``SGLANG_LORA_TWO_STREAM`` (decode batches only) via
-# ``is_two_stream_active``. When inactive, ``*_prepare`` returns None and
+# Above the ``is_two_stream_active`` token limit, ``*_prepare`` returns None and
 # ``*_apply`` falls back to the serial ``apply_*_correction`` (or a no-op when no
 # kv_b adapter is wrapped), so the deepseek call sites stay byte-identical with
 # two-stream off. Same fork/join (``wait_stream``) idiom as the O7/O8 attention

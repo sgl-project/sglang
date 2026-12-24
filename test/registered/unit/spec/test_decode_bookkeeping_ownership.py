@@ -43,7 +43,6 @@ _KV_WATERMARK_METHODS = (
     "commit_prealloc",
     "commit_decode",
     "commit_finished",
-    "truncate_committed",
     "truncate",
 )
 _COUNTED_NAMES = (*_TRACKED_ATTRS, _EVICT_METHOD, *_KV_WATERMARK_METHODS)
@@ -111,13 +110,17 @@ _OWNER_SITES = {
     # disaggregation decode prealloc: kv_allocated_len is settled inside the
     # owned-kv alloc_for_decode_prealloc(_hisparse) functions (op42).
     (
-        "disaggregation/decode.py",
-        "DecodePreallocQueue._pre_alloc",
+        "mem_cache/decode_allocation.py",
+        "allocate_decode_receive",
         "commit_prealloc",
     ): 1,
-    ("disaggregation/decode.py", "alloc_for_decode_prealloc", "allocate_prealloc"): 1,
     (
-        "disaggregation/decode.py",
+        "mem_cache/decode_allocation.py",
+        "alloc_for_decode_prealloc",
+        "allocate_prealloc",
+    ): 1,
+    (
+        "mem_cache/decode_allocation.py",
         "alloc_for_decode_prealloc_hisparse",
         "allocate_prealloc",
     ): 1,
@@ -151,8 +154,6 @@ _OWNER_SITES = {
     (_SS, "StreamingSession._trim_overshoot", "truncate"): 1,
     # Inherit the authoritative finished length (not the lagging req clock).
     (_SS, "StreamingSession.try_cache_finished_req", "commit_finished"): 1,
-    # NPU page-boundary clamp on the shared req/slot clock.
-    (_SS, "StreamingSession.try_match_prefix", "truncate_committed"): 1,
 }
 
 

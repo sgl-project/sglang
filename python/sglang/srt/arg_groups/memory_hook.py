@@ -256,8 +256,7 @@ def handle_gpu_memory_settings(server_args: Any):
     # Symmetric-memory preallocation
     # ------------------------------------------------------------------
 
-    if cfg.enable_symm_mem and not envs.SGLANG_SYMM_MEM_PREALLOC_GB_SIZE.is_set():
-        envs.SGLANG_SYMM_MEM_PREALLOC_GB_SIZE.set(4)
+    if cfg.enable_symm_mem and envs.SGLANG_SYMM_MEM_PREALLOC_GB_SIZE.set_if_unset(4):
         logger.warning(
             "Symmetric memory is enabled, setting symmetric memory prealloc size to 4GB as default."
             "Use environment variable SGLANG_SYMM_MEM_PREALLOC_GB_SIZE to change the prealloc size."

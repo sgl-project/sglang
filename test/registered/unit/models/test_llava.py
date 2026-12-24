@@ -86,7 +86,8 @@ class TestLlavaMultimodalProcessor(CustomTestCase):
 
     def test_cache_flush_reaches_the_vision_processor(self):
         """Flushes and weight updates clear the preprocess cache of the processor built
-        for a Llava architecture; it must not lack the base state and raise instead."""
+        for a Llava architecture; it must not lack the base state and raise instead.
+        A processor that never reads the cache gets no budget for it."""
         server_args = ServerArgs(
             model_path="dummy",
             mm_process_config={},
@@ -101,11 +102,9 @@ class TestLlavaMultimodalProcessor(CustomTestCase):
             transport_mode="default",
         )
         self.addCleanup(processor.shutdown)
-        self.assertTrue(processor.mm_preprocess_cache.put("image", b"pixels"))
+        self.assertFalse(processor.mm_preprocess_cache.enabled)
 
         processor.clear_preprocess_cache()
-
-        self.assertNotIn("image", processor.mm_preprocess_cache)
 
 
 if __name__ == "__main__":

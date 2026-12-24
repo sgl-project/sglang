@@ -81,13 +81,20 @@ def _wait_status_to_returncode(status: int) -> int:
     return 1
 
 
-def run_file_in_fork(filename: str) -> tuple[int, float]:
+def run_file_in_fork(
+    filename: str, output_path: str | None = None
+) -> tuple[int, float]:
     sys.stdout.flush()
     sys.stderr.flush()
     tic = time.perf_counter()
     child_pid = os.fork()
     if child_pid == 0:
         signal.signal(signal.SIGINT, signal.SIG_DFL)
+        if output_path is not None:
+            out_fd = os.open(output_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+            os.dup2(out_fd, 1)
+            os.dup2(out_fd, 2)
+            os.close(out_fd)
         returncode = _run_file(filename)
         sys.stdout.flush()
         sys.stderr.flush()
@@ -114,7 +121,9 @@ def main() -> int:
                 break
 
             filename = command["filename"]
-            returncode, elapsed = run_file_in_fork(filename)
+            returncode, elapsed = run_file_in_fork(
+                filename, output_path=command.get("output_path")
+            )
             result_stream.write(
                 json.dumps(
                     {

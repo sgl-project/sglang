@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
+from sglang.multimodal_gen.configs.cfg_policy import CFGPolicy
 from sglang.multimodal_gen.configs.models.dits.qwenimage import (
     QwenImageDitConfig,
     QwenImageEditPlus_2511_DitConfig,
@@ -17,7 +18,6 @@ from sglang.multimodal_gen.configs.pipeline_configs.qwen_image import (
     QwenImageLayeredPipelineConfig,
     QwenImagePipelineConfig,
 )
-from sglang.multimodal_gen.runtime.distributed.cfg_policy import CFGPolicy
 from sglang.multimodal_gen.runtime.layers.attention import layer as attention_layer
 from sglang.multimodal_gen.runtime.layers.attention.layer import USPAttention
 from sglang.multimodal_gen.runtime.models.dits.qwen_image import (

@@ -4,7 +4,7 @@ import pytest
 import torch
 
 from sglang.kernels.ops.quantization.fp8_kernel import static_quant_fp8
-from sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant import (
+from sglang.multimodal_gen.runtime.layers.quantization.modelopt.config import (
     ModelOptFp8Config,
     ModelOptFp8LinearMethod,
 )

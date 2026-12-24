@@ -11,15 +11,15 @@ from sglang.multimodal_gen.runtime.layers.linear import (
     LinearBase,
     UnquantizedLinearMethod,
 )
+from sglang.multimodal_gen.runtime.layers.quantization.comfy.kitchen_w4a4 import (
+    KitchenW4A4LinearMethod,
+)
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
     QuantizationConfig,
     QuantizeMethodBase,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.configs.convrot_int8_config import (
     ConvRotInt8Config,
-)
-from sglang.multimodal_gen.runtime.layers.quantization.kitchen_w4a4 import (
-    KitchenW4A4LinearMethod,
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
 

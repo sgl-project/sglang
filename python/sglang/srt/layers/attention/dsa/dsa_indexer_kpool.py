@@ -471,7 +471,6 @@ class IndexerKPool(MultiPlatformOp):
         self,
         key,
         gate_score,
-        positions,
         forward_batch,
         layer_id,
         metadata,
@@ -708,7 +707,6 @@ class IndexerKPool(MultiPlatformOp):
             return self._compress_write_extend(
                 key=key,
                 gate_score=gate_score,
-                positions=positions,
                 forward_batch=forward_batch,
                 layer_id=layer_id,
                 metadata=metadata,

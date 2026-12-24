@@ -24,6 +24,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from sglang.srt.disaggregation.decode import DecodeTransferQueue
+from sglang.srt.disaggregation.kv_events import KVSnapshotStats
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.scheduler_components.metrics_reporter import (
     SchedulerMetricsReporter,
@@ -83,6 +84,12 @@ class _RecordingTokenizerMetricsCollector(TokenizerMetricsCollector):
 
 class _RecordingStorageMetricsCollector(StorageMetricsCollector):
     _counter_cls = _RecordingMetric
+    _histogram_cls = _RecordingMetric
+
+
+class _RecordingSchedulerMetricsCollector(SchedulerMetricsCollector):
+    _counter_cls = _RecordingMetric
+    _gauge_cls = _RecordingMetric
     _histogram_cls = _RecordingMetric
 
 
@@ -377,6 +384,65 @@ class TestDeferredKVReleaseMetrics(CustomTestCase):
             self.collector.num_decode_deferred_kv_release_reqs.sets,
             [(self.labels, 2)],
         )
+
+
+class TestKVSnapshotMetrics(CustomTestCase):
+    def setUp(self):
+        self.labels = {"model_name": "test", "moe_ep_rank": 1, "dp_rank": 1}
+        # The constructor also builds a GaugeHistogram and reads the schedule config,
+        # which these tests do not use.
+        module = "sglang.srt.observability.metrics_collector"
+        schedule = SimpleNamespace(
+            prefill_delayer_max_delay_passes=10,
+            prefill_delayer_forward_passes_buckets=None,
+            prefill_delayer_wait_seconds_buckets=None,
+        )
+        with (
+            patch(f"{module}.GaugeHistogram"),
+            patch(f"{module}.get_schedule", return_value=schedule),
+        ):
+            self.collector = _RecordingSchedulerMetricsCollector(
+                labels=self.labels, server_args=None
+            )
+
+    @staticmethod
+    def _stats(**requests):
+        counts = {"ok": 0, "failed": 0, "busy": 0, "too_large": 0, "expired": 0}
+        return KVSnapshotStats(
+            shadow_blocks=7,
+            waiting_requests=2,
+            requests={**counts, **requests},
+            export_durations=[0.002, 0.03],
+        )
+
+    def test_records_a_report(self):
+        self.collector.observe_kv_snapshot_stats(self._stats(ok=3, expired=1))
+        collector = self.collector
+        self.assertEqual(
+            collector.kv_events_snapshot_shadow_blocks.sets, [(self.labels, 7)]
+        )
+        self.assertEqual(
+            collector.kv_events_snapshot_waiting_requests.sets, [(self.labels, 2)]
+        )
+        self.assertEqual(
+            collector.kv_events_snapshot_export_duration_seconds.observations,
+            [(self.labels, 0.002), (self.labels, 0.03)],
+        )
+        self.assertEqual(
+            collector.kv_events_snapshot_requests.increments,
+            [
+                ({**self.labels, "status": "ok"}, 3),
+                ({**self.labels, "status": "expired"}, 1),
+            ],
+        )
+
+    def test_series_are_created_once(self):
+        self.collector.observe_kv_snapshot_stats(self._stats())
+        requests = self.collector.kv_events_snapshot_requests
+        self.assertEqual(requests.name, "sglang:kv_events_snapshot_requests_total")
+        self.collector.observe_kv_snapshot_stats(self._stats(busy=1))
+        self.assertIs(self.collector.kv_events_snapshot_requests, requests)
+        self.assertEqual(requests.increments, [({**self.labels, "status": "busy"}, 1)])
 
 
 class TestRequestTimePerOutputToken(CustomTestCase):

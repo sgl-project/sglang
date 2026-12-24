@@ -32,6 +32,7 @@ import time
 import traceback
 import uuid
 from array import array
+from bisect import bisect_left
 from collections import deque
 from contextlib import nullcontext
 from datetime import datetime
@@ -46,6 +47,7 @@ from typing import (
     Iterable,
     List,
     Optional,
+    Sequence,
     Set,
     Tuple,
     Type,
@@ -114,6 +116,8 @@ from sglang.srt.managers.embedding_truncation import (
 )
 from sglang.srt.managers.io_struct import (
     TENSOR_LORA_PATH,
+    AbortBroadcastReq,
+    AbortConsumedReq,
     AbortReq,
     ActiveRanksOutput,
     BaseBatchReq,
@@ -140,6 +144,7 @@ from sglang.srt.managers.io_struct import (
     ScaleElasticEPReqInput,
     ScaleElasticEPReqOutput,
     SessionParams,
+    ShmWaiterTrackReq,
     ShutdownReq,
     TokenizedEmbeddingReqInput,
     TokenizedGenerateReqInput,
@@ -198,6 +203,11 @@ from sglang.srt.multimodal.transport.feature_transport import (
     move_cuda_ipc_features_to_host,
 )
 from sglang.srt.multimodal.transport.memory_pool import InactivePoolLeaseError
+from sglang.srt.multimodal.transport.shm_writer import (
+    ShmBudgetLease,
+    ShmBudgetRejectedError,
+    ShmFeatureWriter,
+)
 from sglang.srt.observability.cpu_monitor import start_cpu_monitor_thread
 from sglang.srt.observability.metrics_collector import (
     STAT_LOGGER_ROLE_TOKENIZER,
@@ -276,6 +286,7 @@ from sglang.srt.utils.cudacore_pyspy_dump_utils import (
     pyspy_dump_schedulers,
     trigger_cuda_user_coredump,
 )
+from sglang.srt.utils.flatten import is_prompt_column_name
 from sglang.srt.utils.network import await_zmq_send, get_zmq_socket
 from sglang.srt.utils.watchdog import Watchdog
 from sglang.srt.utils.weight_versions import (
@@ -379,6 +390,8 @@ class ReqState:
 
     # Prevent duplicate releases after completion or ownership transfer.
     lora_released: bool = False
+    # The /dev/shm bytes of this request's features, held until it ends.
+    shm_feature_lease: Optional[ShmBudgetLease] = None
 
     # For streaming output
     last_output_offset: int = 0
@@ -391,6 +404,11 @@ class ReqState:
     def append_text(self, chunk: str):
         if chunk:
             self.text_chunks.append(chunk)
+
+    def release_shm_feature_lease(self) -> None:
+        if self.shm_feature_lease is not None:
+            self.shm_feature_lease.release()
+            self.shm_feature_lease = None
 
     def get_text(self) -> str:
         if self.text_chunks:
@@ -458,6 +476,7 @@ class ReqState:
     # sent once at prefill completion, and their cached response fields.
     input_top_logprobs_weights: Optional[np.ndarray] = None
     input_top_logprobs_weights_fields: Optional[Dict[str, Any]] = None
+    input_logprob_columns: Optional[dict[str, list]] = None
 
     # For detokenized logprobs
     input_token_logprobs: List[Any] = dataclasses.field(default_factory=list)
@@ -635,6 +654,21 @@ def _build_top_logprobs_weights_fields(
     return {"input_top_logprobs_weights_flat": weights.reshape(-1).tolist()}
 
 
+def input_logprob_column_fields(columns: dict[str, np.ndarray]) -> dict[str, list]:
+    """Aligned prompt columns: first row -1 for integer columns, null otherwise; log zero is null."""
+    fields = {}
+    for name, array in columns.items():
+        if not is_prompt_column_name(name):
+            continue
+        is_id = np.issubdtype(array.dtype, np.integer)
+        first = -1 if is_id else None
+        if array.ndim == 2:
+            first = [first] * array.shape[1]
+        rows = array if is_id else np.where(np.isneginf(array), None, array)
+        fields[name] = [first, *rows.tolist()]
+    return fields
+
+
 class InputFormat(Enum):
     """Input format types for tokenization handling."""
 
@@ -725,6 +759,22 @@ class HealthCheckRids:
         return len(self._minted)
 
 
+_UOCR_DOC_AFTER_KEY = "uocr_doc_after"
+
+
+def _uocr_doc_after_rid(tokenized_obj) -> Optional[str]:
+    if not isinstance(tokenized_obj, TokenizedGenerateReqInput):
+        return None
+    sampling_params = tokenized_obj.sampling_params
+    if sampling_params is None:
+        return None
+    custom_params = sampling_params.custom_params
+    if not isinstance(custom_params, dict):
+        return None
+    after = custom_params.get(_UOCR_DOC_AFTER_KEY)
+    return after if isinstance(after, str) and after else None
+
+
 # Writes request dumps in order, off the event loop.
 _DUMP_WRITER = concurrent.futures.ThreadPoolExecutor(
     1, thread_name_prefix="dump-writer"
@@ -754,6 +804,17 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     # several tokenizer workers it reads every worker's. Left None with the
     # counts above.
     unsent_to_ranks: Optional[UnsentToRanks] = None
+    # None writes features on the event loop, without a /dev/shm budget.
+    shm_feature_writer: Optional[ShmFeatureWriter] = None
+    disaggregation_mode: DisaggregationMode = DisaggregationMode.NULL
+    load_snapshot_reader = None
+    tokenizer_ipc_name: Optional[str] = None
+    enable_priority_scheduling: bool = False
+    default_priority_value: int = 0
+    _predecessor_waiters: Optional[
+        Dict[str, list[tuple[str, asyncio.Future[bool]]]]
+    ] = None
+    _pending_predecessors: Optional[set[str]] = None
 
     def set_server_stop_hook(self, hook: Callable[[], None]) -> None:
         self._server_stop_hook = hook
@@ -834,6 +895,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
         # Initialize tokenizer and multimodalprocessor
         self.init_tokenizer_and_processor()
+        self.init_shm_feature_writer()
 
         # Init inter-process communication
         self.init_ipc_channels(port_args)
@@ -978,6 +1040,22 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 "--mm-feature-transport=cuda_vmm is not supported by model class "
                 f"{model_class.__name__}"
             )
+
+    def init_shm_feature_writer(self):
+        """Write multimodal features to /dev/shm off the event loop, under a byte budget."""
+        use_shm = (
+            self.mm_processor is not None
+            and not get_serving().skip_tokenizer_init
+            and determine_tensor_transport_mode() != "default"
+        )
+        self.shm_feature_writer = (
+            ShmFeatureWriter.from_config(
+                requested_mb=get_mm().mm_feature_shm_budget_mb,
+                tokenizer_worker_num=get_serving().tokenizer_worker_num,
+            )
+            if use_shm
+            else None
+        )
 
     def init_pd_decode_mm_feature_support(self) -> None:
         self._pd_decode_metadata_only_mm_inputs = (
@@ -1290,6 +1368,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self._result_dispatcher = TypeBasedDispatcher(
             [
                 (AbortReq, self._handle_abort_req),
+                (AbortBroadcastReq, self._handle_abort_broadcast),
                 (OpenSessionReqOutput, self._handle_open_session_req_output),
                 (
                     UpdateWeightFromDiskReqOutput,
@@ -1400,9 +1479,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 # Tokenize the request and send it to the scheduler
                 if obj.is_single:
                     tokenized_obj = await self._tokenize_one_request(obj)
-                    state = self.rid_to_state[obj.rid]
-                    if obj.return_prompt_token_ids:
-                        state.prompt_token_ids = list(tokenized_obj.input_ids)
+                    try:
+                        state = self.rid_to_state[obj.rid]
+                        if obj.return_prompt_token_ids:
+                            state.prompt_token_ids = list(tokenized_obj.input_ids)
+                    except BaseException:
+                        self._cancel_cuda_ipc_features((tokenized_obj,))
+                        raise
                     await self._send_with_disconnect_monitor(
                         self._send_one_request(tokenized_obj), obj, request
                     )
@@ -1437,7 +1520,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
     def finish_health_check(self, rid: str) -> None:
         self._health_check_rids.finish(rid)
-        self.rid_to_state.pop(rid, None)
+        state = self.rid_to_state.pop(rid, None)
+        if state is not None:
+            state.release_shm_feature_lease()
+        self._notify_dispatch_waiters(rid)
 
     def _count_unsent(self, states: Iterable[ReqState]) -> None:
         """Count the newly accepted requests ``states`` in ``unsent_to_ranks``
@@ -1692,6 +1778,23 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 and contains_mm_input
                 and self.mm_processor.generates_input_ids_from_raw_prompt
                 and self._will_process_mm_in_tokenizer(obj)
+                # Token-space can overlap a plain generation prompt with media.
+                # Keep embedding options, dynamic batching and EPD on their
+                # original ID-producing paths.
+                and (
+                    not self.mm_processor.prefer_tokenized_input
+                    or (
+                        isinstance(obj, GenerateReqInput)
+                        and isinstance(input_text, str)
+                        and input_text
+                        # Leave the IO pool to concurrent image loads.
+                        and not (
+                            isinstance(obj.image_data, list) and len(obj.image_data) > 1
+                        )
+                        and not get_disagg().language_only
+                        and self.async_dynamic_batch_tokenizer is None
+                    )
+                )
             ):
                 input_ids = None
             # For audio-only requests (e.g., Whisper), text may be empty.
@@ -1749,109 +1852,123 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             contains_mm_input or is_mossvl
         )
 
-        if should_run_mm_processor:
-            if obj.image_data is not None and not isinstance(obj.image_data, list):
-                obj.image_data = [obj.image_data]
-            if obj.video_data is not None and not isinstance(obj.video_data, list):
-                obj.video_data = [obj.video_data]
-            if obj.audio_data is not None and not isinstance(obj.audio_data, list):
-                obj.audio_data = [obj.audio_data]
-            with media_budget():
-                if contains_mm_input:
-                    self._validate_mm_limits(obj)
-                    # mm_content_hashes is a GenerateReqInput field; EmbeddingReqInput
-                    # has no such attribute.
-                    if isinstance(obj, GenerateReqInput):
-                        self._normalize_mm_content_hashes(obj)
+        mm_inputs = None
+        published_mm_inputs = None
+        try:
+            if should_run_mm_processor:
+                if obj.image_data is not None and not isinstance(obj.image_data, list):
+                    obj.image_data = [obj.image_data]
+                if obj.video_data is not None and not isinstance(obj.video_data, list):
+                    obj.video_data = [obj.video_data]
+                if obj.audio_data is not None and not isinstance(obj.audio_data, list):
+                    obj.audio_data = [obj.audio_data]
+                with media_budget():
+                    if contains_mm_input:
+                        self._validate_mm_limits(obj)
+                        # mm_content_hashes is a GenerateReqInput field; EmbeddingReqInput
+                        # has no such attribute.
+                        if isinstance(obj, GenerateReqInput):
+                            self._normalize_mm_content_hashes(obj)
 
-                mm_inputs = None
-                mm_processor_input = (
-                    input_ids
-                    if self.mm_processor.prefer_tokenized_input
-                    and input_ids is not None
-                    else (input_text or input_ids)
-                )
+                    mm_processor_input = (
+                        input_ids
+                        if self.mm_processor.prefer_tokenized_input
+                        and input_ids is not None
+                        else (input_text or input_ids)
+                    )
 
-                if (
-                    not get_disagg().language_only
-                    or get_disagg().encoder_transfer_backend == "zmq_to_tokenizer"
-                ):
-                    if get_disagg().language_only:
-                        mm_inputs = await self.mm_receiver.recv_mm_data(
-                            request_obj=obj,
-                            mm_processor=self.mm_processor,
-                            prompt=mm_processor_input,
-                            need_wait_for_mm_inputs=obj.need_wait_for_mm_inputs,
-                        )
-                        _reject_missing_dispatched_encoder_embedding(obj, mm_inputs)
-                    if mm_inputs is None:
+                    if (
+                        not get_disagg().language_only
+                        or get_disagg().encoder_transfer_backend == "zmq_to_tokenizer"
+                    ):
                         if get_disagg().language_only:
-                            logger.warning(
-                                "Encoder embedding not available, "
-                                "falling back to local mm processing"
+                            mm_inputs = await self.mm_receiver.recv_mm_data(
+                                request_obj=obj,
+                                mm_processor=self.mm_processor,
+                                prompt=mm_processor_input,
+                                need_wait_for_mm_inputs=obj.need_wait_for_mm_inputs,
                             )
+                            published_mm_inputs = mm_inputs
+                            _reject_missing_dispatched_encoder_embedding(obj, mm_inputs)
+                        if mm_inputs is None:
+                            if get_disagg().language_only:
+                                logger.warning(
+                                    "Encoder embedding not available, "
+                                    "falling back to local mm processing"
+                                )
+                            mm_inputs = await self.mm_processor.process_mm_data_async(
+                                image_data=obj.image_data,
+                                audio_data=obj.audio_data,
+                                input_text=mm_processor_input,
+                                request_obj=obj,
+                            )
+                            published_mm_inputs = mm_inputs
+                    elif (
+                        get_disagg().language_only
+                        and get_disagg().encoder_transfer_backend
+                        in ["zmq_to_scheduler", "mooncake"]
+                        and not obj.need_wait_for_mm_inputs
+                    ):
+                        # In language_only mode with zmq_to_scheduler/mooncake, if we didn't dispatch
+                        # to encoder (e.g., only one image), process locally like non-language_only mode
+                        _reject_local_mm_without_encoder(
+                            mm_needs_remote_encoder=self.mm_needs_remote_encoder
+                        )
                         mm_inputs = await self.mm_processor.process_mm_data_async(
                             image_data=obj.image_data,
                             audio_data=obj.audio_data,
                             input_text=mm_processor_input,
                             request_obj=obj,
                         )
-                elif (
-                    get_disagg().language_only
-                    and get_disagg().encoder_transfer_backend
-                    in ["zmq_to_scheduler", "mooncake"]
-                    and not obj.need_wait_for_mm_inputs
-                ):
-                    # In language_only mode with zmq_to_scheduler/mooncake, if we didn't dispatch
-                    # to encoder (e.g., only one image), process locally like non-language_only mode
-                    _reject_local_mm_without_encoder(
-                        mm_needs_remote_encoder=self.mm_needs_remote_encoder
-                    )
-                    mm_inputs = await self.mm_processor.process_mm_data_async(
-                        image_data=obj.image_data,
-                        audio_data=obj.audio_data,
-                        input_text=mm_processor_input,
-                        request_obj=obj,
-                    )
+                        published_mm_inputs = mm_inputs
 
-                if mm_inputs and mm_inputs.input_ids is not None:
-                    input_ids = mm_inputs.input_ids
-                if mm_inputs and mm_inputs.token_type_ids is not None:
-                    token_type_ids = mm_inputs.token_type_ids
-                    if not isinstance(token_type_ids, list):
-                        token_type_ids = token_type_ids.flatten().tolist()
-                # Routing hints are not proof of feature identity. Actual contents
-                # remain authoritative even if a caller reuses a stale hash.
-                if isinstance(obj, GenerateReqInput) and obj.mm_hashes:
-                    logger.warning(
-                        "mm_hashes no longer override multimodal cache identities; "
-                        "the server hashes actual encoder inputs."
-                    )
-                if mm_inputs and mm_inputs.mm_items:
-                    self.mm_processor.finalize_cache_identities(mm_inputs)
-                if mm_inputs and isinstance(obj, GenerateReqInput):
-                    attach_mm_routing_labels(
-                        mm_inputs.mm_items, obj.mm_routing_labels_by_modality()
-                    )
-                if mm_inputs and mm_inputs.mm_items:
-                    mm_inputs = await self._prepare_mm_features_for_dispatch(
-                        obj, mm_inputs
-                    )
-        else:
-            mm_inputs = None
+                    if mm_inputs and mm_inputs.input_ids is not None:
+                        input_ids = mm_inputs.input_ids
+                    if mm_inputs and mm_inputs.token_type_ids is not None:
+                        token_type_ids = mm_inputs.token_type_ids
+                        if not isinstance(token_type_ids, list):
+                            token_type_ids = token_type_ids.flatten().tolist()
+                    # Routing hints are not proof of feature identity. Actual contents
+                    # remain authoritative even if a caller reuses a stale hash.
+                    if isinstance(obj, GenerateReqInput) and obj.mm_hashes:
+                        logger.warning(
+                            "mm_hashes no longer override multimodal cache identities; "
+                            "the server hashes actual encoder inputs."
+                        )
+                    if mm_inputs and mm_inputs.mm_items:
+                        self.mm_processor.finalize_cache_identities(mm_inputs)
+                    if mm_inputs and isinstance(obj, GenerateReqInput):
+                        attach_mm_routing_labels(
+                            mm_inputs.mm_items, obj.mm_routing_labels_by_modality()
+                        )
+                    if mm_inputs and mm_inputs.mm_items:
+                        mm_inputs = await self._prepare_mm_features_for_dispatch(
+                            obj, mm_inputs
+                        )
 
-        input_ids, token_type_ids, mm_inputs = self._truncate_embedding_input(
-            obj, input_ids, token_type_ids, mm_inputs, special_tokens_mask
-        )
-        is_multimodal = mm_inputs is not None or (
-            isinstance(obj, GenerateReqInput) and bool(obj.need_wait_for_mm_inputs)
-        )
-        self._validate_one_request(
-            obj, input_ids, is_multimodal=is_multimodal, token_type_ids=token_type_ids
-        )
-        return self._create_tokenized_object(
-            obj, input_text, input_ids, input_embeds, mm_inputs, token_type_ids
-        )
+            input_ids, token_type_ids, mm_inputs = self._truncate_embedding_input(
+                obj, input_ids, token_type_ids, mm_inputs, special_tokens_mask
+            )
+            is_multimodal = mm_inputs is not None or (
+                isinstance(obj, GenerateReqInput) and bool(obj.need_wait_for_mm_inputs)
+            )
+            self._validate_one_request(
+                obj,
+                input_ids,
+                is_multimodal=is_multimodal,
+                token_type_ids=token_type_ids,
+            )
+            tokenized_obj = self._create_tokenized_object(
+                obj, input_text, input_ids, input_embeds, mm_inputs, token_type_ids
+            )
+            if published_mm_inputs is not None and mm_inputs is not published_mm_inputs:
+                self._cancel_cuda_ipc_mm_inputs(
+                    (published_mm_inputs,), keep_mm_inputs=mm_inputs
+                )
+            return tokenized_obj
+        except BaseException:
+            self._cancel_cuda_ipc_mm_inputs((published_mm_inputs, mm_inputs))
+            raise
 
     async def _prepare_mm_features_for_dispatch(
         self,
@@ -2802,13 +2919,17 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             and obj[i].contains_mm_input()
             for i in range(batch_size)
         ):
-            return [await self._tokenize_one_request(obj[i]) for i in range(batch_size)]
+            return await self._tokenize_batch_requests(
+                obj[i] for i in range(batch_size)
+            )
 
         # If batch does not have text nothing to tokenize
         # so lets construct the return object
         if not self._batch_has_text(batch_size, obj):
             # All requests already have input_ids, no need to tokenize
-            return [await self._tokenize_one_request(obj[i]) for i in range(batch_size)]
+            return await self._tokenize_batch_requests(
+                obj[i] for i in range(batch_size)
+            )
 
         self._validate_batch_tokenization_constraints(batch_size, obj)
 
@@ -2967,16 +3088,220 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             or bool(self.crash_dump_folder)
         )
 
+    def expect_predecessor_dispatch(self, rid: str) -> None:
+        """Record that ``rid`` is expected to dispatch before any dependent window."""
+        state = self.rid_to_state.get(rid)
+        if state is not None and state.dispatched:
+            return
+        if self._pending_predecessors is None:
+            self._pending_predecessors = set()
+        self._pending_predecessors.add(rid)
+
+    def clear_predecessor_dispatch(self, rid: str) -> None:
+        """Clear a pending predecessor expectation and wake any dependent windows."""
+        self._notify_dispatch_waiters(rid)
+
+    def _notify_dispatch_waiters(self, rid: str) -> None:
+        if self._pending_predecessors is not None:
+            self._pending_predecessors.discard(rid)
+        if self._predecessor_waiters is None:
+            return
+        waiters = self._predecessor_waiters.pop(rid, None)
+        if not waiters:
+            return
+        for _waiter_rid, fut in waiters:
+            if not fut.done():
+                fut.set_result(True)
+
+    def _cancel_predecessor_waiters(self, rids: set[str]) -> None:
+        if self._predecessor_waiters is None or not rids:
+            return
+        empty_preds = []
+        for pred_rid, waiters in self._predecessor_waiters.items():
+            kept = []
+            for waiter_rid, fut in waiters:
+                if waiter_rid in rids:
+                    if not fut.done():
+                        fut.set_result(False)
+                else:
+                    kept.append((waiter_rid, fut))
+            if kept:
+                self._predecessor_waiters[pred_rid] = kept
+            else:
+                empty_preds.append(pred_rid)
+        for pred_rid in empty_preds:
+            self._predecessor_waiters.pop(pred_rid, None)
+
+    def _predecessor_still_undispatched(self, after_rid: str) -> bool:
+        if (
+            self._pending_predecessors is not None
+            and after_rid in self._pending_predecessors
+        ):
+            return True
+        pred = self.rid_to_state.get(after_rid)
+        return pred is not None and not pred.dispatched
+
+    async def _wait_for_predecessor_dispatch(self, after_rid: str, rid: str) -> bool:
+        """Wait until ``after_rid`` has dispatched or ended before claiming SHM budget."""
+        loop = asyncio.get_running_loop()
+        while self._predecessor_still_undispatched(after_rid):
+            state = self.rid_to_state.get(rid)
+            if state is not None and state.abort_sent:
+                return False
+            fut: asyncio.Future[bool] = loop.create_future()
+            entry = (rid, fut)
+            if self._predecessor_waiters is None:
+                self._predecessor_waiters = {}
+            self._predecessor_waiters.setdefault(after_rid, []).append(entry)
+            try:
+                ok = await fut
+            except BaseException:
+                waiters = self._predecessor_waiters.get(after_rid)
+                if waiters is not None and entry in waiters:
+                    waiters.remove(entry)
+                    if not waiters:
+                        self._predecessor_waiters.pop(after_rid, None)
+                raise
+            if not ok:
+                return False
+        return True
+
+    def _scheduler_waiting_reqs(self) -> int:
+        reader = self.load_snapshot_reader
+        if reader is None:
+            return 0
+        return sum(snap.num_waiting_reqs for snap in reader.read_all())
+
+    def _shm_queue_admission_kwargs(
+        self, state: Optional[ReqState], *, in_shm_batch: bool = False
+    ) -> dict:
+        try:
+            schedule = get_schedule()
+            max_queued = schedule.max_queued_requests
+            enable_priority = schedule.enable_priority_scheduling
+            low_priority_first = schedule.schedule_low_priority_values_first
+        except ValueError:
+            max_queued = None
+            enable_priority = self.enable_priority_scheduling
+            low_priority_first = False
+        existing_queued = 0
+        if max_queued is not None:
+            existing_queued = self._scheduler_waiting_reqs()
+            try:
+                worker_num = max(1, get_serving().tokenizer_worker_num)
+            except ValueError:
+                worker_num = 1
+            # Divide remaining queue capacity without rounding each worker
+            # up to one waiter when fewer slots than workers are free.
+            if worker_num > 1:
+                max_queued = max(0, max_queued - existing_queued) // worker_num
+                existing_queued = 0
+        timeout_s = envs.SGLANG_REQ_WAITING_TIMEOUT.get()
+        priority = self.default_priority_value
+        if isinstance(state, ReqState) and isinstance(state.obj, GenerateReqInput):
+            if state.obj.priority is not None:
+                priority = state.obj.priority
+        return {
+            "max_queued": max_queued,
+            "existing_queued": existing_queued,
+            # Decode can reserve KV before prefill. Neither leg may wait
+            # for SHM held by a request waiting on the other leg.
+            "block_on_budget": not in_shm_batch
+            and self.disaggregation_mode == DisaggregationMode.NULL,
+            "priority": priority,
+            "enable_priority_scheduling": enable_priority,
+            "schedule_low_priority_values_first": low_priority_first,
+            "timeout_s": timeout_s if timeout_s > 0 else None,
+        }
+
+    def _shm_waiter_hooks(self, rids: Sequence[str]):
+        ipc_name = self.tokenizer_ipc_name
+        tracked = [rid for rid in rids if rid]
+        if ipc_name is None or not tracked:
+            return None, None, lambda: None
+        active = False
+
+        def on_wait_start() -> None:
+            nonlocal active
+            active = True
+            for rid in tracked:
+                self._dispatch_to_scheduler(
+                    ShmWaiterTrackReq(rid=rid, http_worker_ipc=ipc_name, active=True)
+                )
+
+        def on_wait_end(admitted: bool) -> None:
+            nonlocal active
+            if active and not admitted:
+                active = False
+                for rid in tracked:
+                    self._dispatch_to_scheduler(
+                        ShmWaiterTrackReq(
+                            rid=rid, http_worker_ipc=ipc_name, active=False
+                        )
+                    )
+
+        def clear_tracked() -> None:
+            nonlocal active
+            if active:
+                active = False
+                for rid in tracked:
+                    self._dispatch_to_scheduler(
+                        ShmWaiterTrackReq(
+                            rid=rid, http_worker_ipc=ipc_name, active=False
+                        )
+                    )
+
+        return on_wait_start, on_wait_end, clear_tracked
+
+    def _reject_before_dispatch(
+        self,
+        rid: str,
+        state: Optional[ReqState],
+        *,
+        message: str,
+        status_code: HTTPStatus = HTTPStatus.SERVICE_UNAVAILABLE,
+    ) -> None:
+        if state is not None:
+            self._release_unsent(state)
+            state.time_stats.trace_ctx.abort(abort_info={"reason": message})
+        dispatch_ready = self.encoder_dispatch_ready.pop(rid, None)
+        if dispatch_ready is not None:
+            dispatch_ready.set()
+        self._notify_dispatch_waiters(rid)
+        self._handle_abort_req(
+            AbortReq(
+                rid=rid,
+                abort_message=message,
+                finished_reason={
+                    "type": "abort",
+                    "status_code": status_code,
+                    "message": message,
+                },
+            )
+        )
+
     async def _send_one_request(
         self,
         tokenized_obj: Union[TokenizedGenerateReqInput, TokenizedEmbeddingReqInput],
+        *,
+        preacquired_shm_lease: Optional[ShmBudgetLease] = None,
+        force_inline_shm: bool = False,
+        in_shm_batch: bool = False,
     ):
         prepared_mm_items = []
         prepared_embeds = []
         pending_handles = []
+        shm_lease = preacquired_shm_lease
+        lease_attached = False
         dispatched = False
         state = self.rid_to_state.get(tokenized_obj.rid)
         dispatch_ready = self.encoder_dispatch_ready.get(tokenized_obj.rid)
+        time_stats = tokenized_obj.time_stats
+        dispatch_span_started = False
+        dispatch_span_finished = False
+        on_wait_start, on_wait_end, clear_tracked_waiter = self._shm_waiter_hooks(
+            (tokenized_obj.rid,)
+        )
 
         def mark_dispatched():
             nonlocal dispatched
@@ -2991,26 +3316,76 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             )
             if self._skip_dispatch_if_aborted(tokenized_obj.rid):
                 return
+            after_rid = _uocr_doc_after_rid(tokenized_obj)
+            if (
+                after_rid is not None
+                and self.shm_feature_writer is not None
+                and not in_shm_batch
+            ):
+                if not await self._wait_for_predecessor_dispatch(
+                    after_rid, tokenized_obj.rid
+                ):
+                    self._skip_dispatch_if_aborted(tokenized_obj.rid)
+                    return
+                if self._skip_dispatch_if_aborted(tokenized_obj.rid):
+                    return
+            time_stats.set_api_server_dispatch_time()
+            dispatch_span_started = True
+            if self.shm_feature_writer is None:
+                wrap_shm_features(
+                    tokenized_obj,
+                    pending_handles=pending_handles,
+                    force_inline=force_inline_shm,
+                )
+            else:
+                try:
+                    shm_lease = await self.shm_feature_writer.write(
+                        tokenized_obj,
+                        pending_handles=pending_handles,
+                        rid=tokenized_obj.rid,
+                        is_aborted=lambda: state is not None and state.abort_sent,
+                        preacquired_lease=preacquired_shm_lease,
+                        force_inline=force_inline_shm,
+                        on_wait_start=on_wait_start,
+                        on_wait_end=on_wait_end,
+                        **self._shm_queue_admission_kwargs(
+                            state, in_shm_batch=in_shm_batch
+                        ),
+                    )
+                except ShmBudgetRejectedError as exc:
+                    self._reject_before_dispatch(
+                        tokenized_obj.rid,
+                        state,
+                        message=exc.message,
+                        status_code=exc.status_code,
+                    )
+                    return
+            # A streaming sibling can finish while the writer yields. The
+            # caller may have closed the stream and even reused this RID.
+            if self.rid_to_state.get(tokenized_obj.rid) is not state:
+                return
+            if self._skip_dispatch_if_aborted(tokenized_obj.rid):
+                return
             prepared_embeds = self.positional_embeds_transport.prepare_for_dispatch(
                 (tokenized_obj,)
             )
-            tokenized_obj.time_stats.set_api_server_dispatch_time()
             if (hook := self.canary_info_hook) is not None:
                 hook.on_request_dispatched(
                     rid_to_state=self.rid_to_state, tokenized_obj=tokenized_obj
                 )
-            tokenized_obj = wrap_shm_features(
-                tokenized_obj, pending_handles=pending_handles
-            )
-            time_stats = tokenized_obj.time_stats
             tokenized_obj.wrap_pickle_fields()
             if state is not None:
                 # Counted as sent from here (``_dispatch_to_scheduler``).
                 self._release_unsent(state)
+                # Released with the request's terminal output, after every
+                # scheduler rank drops its mapping of the segments.
+                state.shm_feature_lease = shm_lease
+                lease_attached = True
             send_future = self._dispatch_to_scheduler(tokenized_obj)
             try:
                 tokenized_obj.time_stats = time_stats
-                tokenized_obj.time_stats.set_api_server_dispatch_finish_time()
+                time_stats.set_api_server_dispatch_finish_time()
+                dispatch_span_finished = True
             finally:
                 await await_zmq_send(
                     send_future,
@@ -3020,9 +3395,17 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     ),
                 )
         finally:
+            if dispatch_span_started and not dispatch_span_finished:
+                tokenized_obj.time_stats = time_stats
+                time_stats.set_api_server_dispatch_finish_time()
             if not dispatched:
+                clear_tracked_waiter()
                 for pointer in pending_handles:
                     pointer.close_and_unlink()
+                if shm_lease is not None:
+                    shm_lease.release()
+                    if lease_attached:
+                        state.shm_feature_lease = None
                 self.cuda_vmm_feature_transport.cancel_for_dispatch(prepared_mm_items)
                 self.positional_embeds_transport.cancel_for_dispatch(prepared_embeds)
                 self._cancel_cuda_ipc_features((tokenized_obj,))
@@ -3077,35 +3460,106 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         dispatch_ready = self.encoder_dispatch_ready.pop(rid, None)
         if dispatch_ready is not None:
             dispatch_ready.set()
+        self._notify_dispatch_waiters(rid)
         return True
+
+    async def _tokenize_batch_requests(self, sub_objs):
+        """Tokenize sub-requests sequentially, returning published IPC leases on failure."""
+        tokenized_objs = []
+        try:
+            for sub_obj in sub_objs:
+                tokenized_objs.append(await self._tokenize_one_request(sub_obj))
+        except BaseException:
+            self._cancel_cuda_ipc_features(tokenized_objs)
+            raise
+        return tokenized_objs
+
+    async def _tokenize_batch_requests_concurrent(self, sub_objs):
+        """Tokenize sub-requests concurrently, cancelling published IPC leases on error or cancel."""
+        tasks = [
+            asyncio.create_task(self._tokenize_one_request(sub_obj))
+            for sub_obj in sub_objs
+        ]
+        try:
+            gathered = await asyncio.gather(*tasks, return_exceptions=True)
+        except BaseException:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            drain = asyncio.gather(*tasks, return_exceptions=True)
+            while not drain.done():
+                try:
+                    await asyncio.shield(drain)
+                except asyncio.CancelledError:
+                    continue
+            drained = drain.result()
+            self._cancel_cuda_ipc_features(
+                [item for item in drained if not isinstance(item, BaseException)]
+            )
+            raise
+        first_error = next(
+            (item for item in gathered if isinstance(item, BaseException)), None
+        )
+        if first_error is not None:
+            self._cancel_cuda_ipc_features(
+                [item for item in gathered if not isinstance(item, BaseException)]
+            )
+            raise first_error
+        return gathered
+
+    @staticmethod
+    def _cuda_ipc_proxy_lease_key(proxy: CudaIpcTensorTransportProxy):
+        return (
+            tuple(proxy.proxy_state["ipc_extra"]["pool_handle"]),
+            proxy.ready_byte_offset,
+            proxy.ack_byte_offset,
+            proxy.generation,
+        )
+
+    def _iter_cuda_ipc_proxies(self, mm_inputs_list):
+        seen = set()
+        for raw_mm_inputs in mm_inputs_list:
+            if raw_mm_inputs is None:
+                continue
+            mm_inputs = decode_object_fields(raw_mm_inputs)
+            for item in mm_inputs.mm_items:
+                for tensor in (item.feature, item.precomputed_embeddings):
+                    if isinstance(tensor, CudaIpcTensorTransportProxy):
+                        lease_key = self._cuda_ipc_proxy_lease_key(tensor)
+                        if lease_key in seen:
+                            continue
+                        seen.add(lease_key)
+                        yield lease_key, tensor
+
+    def _cancel_cuda_ipc_mm_inputs(
+        self, mm_inputs_list, *, keep_mm_inputs=None
+    ) -> None:
+        """Return published CUDA IPC feature slices for undispatched mm_inputs."""
+        pool = getattr(self.mm_processor, "cudaipc_mmfeature_pool", None)
+        if pool is None:
+            return
+        keep_keys = (
+            {
+                lease_key
+                for lease_key, _ in self._iter_cuda_ipc_proxies((keep_mm_inputs,))
+            }
+            if keep_mm_inputs is not None
+            else ()
+        )
+        for lease_key, tensor in self._iter_cuda_ipc_proxies(mm_inputs_list):
+            if lease_key in keep_keys:
+                continue
+            try:
+                pool.cancel_proxy(tensor)
+            except InactivePoolLeaseError:
+                continue
 
     def _cancel_cuda_ipc_features(self, tokenized_objs) -> None:
         """Return the CUDA IPC feature slices preprocessing published for
         requests that are never dispatched: no scheduler acknowledges them."""
-        pool = getattr(self.mm_processor, "cudaipc_mmfeature_pool", None)
-        if pool is None:
-            return
-        seen = set()
-        for tokenized_obj in tokenized_objs:
-            if tokenized_obj.mm_inputs is None:
-                continue
-            mm_inputs = decode_object_fields(tokenized_obj.mm_inputs)
-            for item in mm_inputs.mm_items:
-                for tensor in (item.feature, item.precomputed_embeddings):
-                    if isinstance(tensor, CudaIpcTensorTransportProxy):
-                        lease_key = (
-                            tuple(tensor.proxy_state["ipc_extra"]["pool_handle"]),
-                            tensor.ready_byte_offset,
-                            tensor.ack_byte_offset,
-                            tensor.generation,
-                        )
-                        if lease_key in seen:
-                            continue
-                        seen.add(lease_key)
-                        try:
-                            pool.cancel_proxy(tensor)
-                        except InactivePoolLeaseError:
-                            continue
+        self._cancel_cuda_ipc_mm_inputs(
+            tokenized_obj.mm_inputs for tokenized_obj in tokenized_objs
+        )
 
     def _validate_routed_dp_rank(self, obj) -> None:
         """Check an explicit DP pin against the width that is live right now."""
@@ -3173,6 +3627,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             if self.encoder_dispatch_ready.get(rid) is dispatch_ready:
                 del self.encoder_dispatch_ready[rid]
             dispatch_ready.set()
+        self._notify_dispatch_waiters(rid)
 
     async def _send_batch_request(
         self,
@@ -3308,6 +3763,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             del self.rid_to_state[state.obj.rid]
 
         release_task = self._release_lora_once(state)
+        state.release_shm_feature_lease()
         if release_task is not None:
             await release_task
         if not is_stream:
@@ -3486,6 +3942,19 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     )
                 yield out
 
+    async def _send_and_wait_one_response(
+        self,
+        tmp_obj: Union[GenerateReqInput, EmbeddingReqInput],
+        tokenized_obj: Union[TokenizedGenerateReqInput, TokenizedEmbeddingReqInput],
+        state: ReqState,
+        request: Optional[fastapi.Request],
+    ):
+        await self._send_with_disconnect_monitor(
+            self._send_one_request(tokenized_obj), tmp_obj, request
+        )
+        async for response in self._wait_one_response(tmp_obj, request, state=state):
+            yield response
+
     async def _handle_batch_request(
         self,
         obj: Union[GenerateReqInput, EmbeddingReqInput],
@@ -3493,6 +3962,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         request_states: Dict[str, ReqState],
     ):
         batch_size = obj.batch_size
+        is_stream = hasattr(obj, "stream") and obj.stream
 
         generators = []
         rids = []
@@ -3500,11 +3970,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             if self._should_use_batch_tokenization(batch_size, obj):
                 tokenized_objs = await self._batch_tokenize_and_process(batch_size, obj)
 
-                for i in range(batch_size):
-                    tmp_obj = obj[i]
-                    state = request_states[tmp_obj.rid]
-                    if tmp_obj.return_prompt_token_ids:
-                        state.prompt_token_ids = list(tokenized_objs[i].input_ids)
+                try:
+                    for i in range(batch_size):
+                        tmp_obj = obj[i]
+                        state = request_states[tmp_obj.rid]
+                        if tmp_obj.return_prompt_token_ids:
+                            state.prompt_token_ids = list(tokenized_objs[i].input_ids)
+                except BaseException:
+                    self._cancel_cuda_ipc_features(tokenized_objs)
+                    raise
 
                 await self._send_with_disconnect_monitor(
                     self._send_batch_request(tokenized_objs), obj, request
@@ -3519,28 +3993,173 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         )
                     )
                     rids.append(tmp_obj.rid)
-            else:
-                # Sequential tokenization and processing
-                with (
-                    input_blocker_guard_region(
-                        dispatch_to_scheduler=self._dispatch_to_scheduler,
-                    )
-                    if envs.SGLANG_ENABLE_COLOCATED_BATCH_GEN.get()
-                    else nullcontext()
-                ):
+            elif (
+                envs.SGLANG_ENABLE_COLOCATED_BATCH_GEN.get()
+                and self.shm_feature_writer is not None
+            ):
+                # Reserve the whole guarded batch's SHM budget before BLOCK so
+                # a batch larger than the budget cannot deadlock waiting for
+                # earlier guarded requests that the scheduler holds until UNBLOCK.
+                batch_items = []
+                try:
                     for i in range(batch_size):
                         tmp_obj = obj[i]
                         tokenized_obj = await self._tokenize_one_request(tmp_obj)
-                        state = self.rid_to_state[tmp_obj.rid]
-                        if tmp_obj.return_prompt_token_ids:
-                            state.prompt_token_ids = list(tokenized_obj.input_ids)
-                        await self._send_with_disconnect_monitor(
-                            self._send_one_request(tokenized_obj), tmp_obj, request
+                        try:
+                            state = self.rid_to_state[tmp_obj.rid]
+                            if tmp_obj.return_prompt_token_ids:
+                                state.prompt_token_ids = list(tokenized_obj.input_ids)
+                        except BaseException:
+                            self._cancel_cuda_ipc_features((tokenized_obj,))
+                            raise
+                        batch_items.append((tmp_obj, tokenized_obj, state))
+                except BaseException:
+                    self._cancel_cuda_ipc_features([tok for _, tok, _ in batch_items])
+                    raise
+                batch_rids = [tok.rid for _, tok, _ in batch_items]
+                on_wait_start, on_wait_end, clear_tracked_waiter = (
+                    self._shm_waiter_hooks(batch_rids)
+                )
+                first_state = batch_items[0][2] if batch_items else None
+                batch_leases: Optional[list[Optional[ShmBudgetLease]]] = None
+                force_inline = False
+                rejected = False
+                try:
+                    (
+                        batch_leases,
+                        force_inline,
+                    ) = await self._send_with_disconnect_monitor(
+                        self.shm_feature_writer.acquire_batch(
+                            [tok for _, tok, _ in batch_items],
+                            rids=batch_rids,
+                            on_wait_start=on_wait_start,
+                            on_wait_end=on_wait_end,
+                            **self._shm_queue_admission_kwargs(first_state),
+                        ),
+                        obj,
+                        request,
+                    )
+                except ShmBudgetRejectedError as exc:
+                    self._cancel_cuda_ipc_features([tok for _, tok, _ in batch_items])
+                    rejected = True
+                    for tmp_obj, tokenized_obj, state in batch_items:
+                        self._reject_before_dispatch(
+                            tokenized_obj.rid,
+                            state,
+                            message=exc.message,
+                            status_code=exc.status_code,
                         )
                         generators.append(
                             self._wait_one_response(tmp_obj, request, state=state)
                         )
                         rids.append(tmp_obj.rid)
+                except BaseException:
+                    self._cancel_cuda_ipc_features([tok for _, tok, _ in batch_items])
+                    raise
+                if not rejected:
+                    if batch_leases is None and not force_inline:
+                        self._cancel_cuda_ipc_features(
+                            [tok for _, tok, _ in batch_items]
+                        )
+                        for tmp_obj, tokenized_obj, state in batch_items:
+                            self._skip_dispatch_if_aborted(tokenized_obj.rid)
+                            generators.append(
+                                self._wait_one_response(tmp_obj, request, state=state)
+                            )
+                            rids.append(tmp_obj.rid)
+                    else:
+                        consumed = 0
+                        try:
+                            with input_blocker_guard_region(
+                                dispatch_to_scheduler=self._dispatch_to_scheduler,
+                            ):
+                                for idx, (tmp_obj, tokenized_obj, state) in enumerate(
+                                    batch_items
+                                ):
+                                    lease = (
+                                        batch_leases[idx]
+                                        if batch_leases is not None
+                                        else None
+                                    )
+                                    consumed = idx + 1
+                                    await self._send_with_disconnect_monitor(
+                                        self._send_one_request(
+                                            tokenized_obj,
+                                            preacquired_shm_lease=lease,
+                                            force_inline_shm=force_inline,
+                                            # A VMM miss can spill after reservation.
+                                            # Never wait for budget inside BLOCK.
+                                            in_shm_batch=True,
+                                        ),
+                                        tmp_obj,
+                                        request,
+                                    )
+                                    generators.append(
+                                        self._wait_one_response(
+                                            tmp_obj, request, state=state
+                                        )
+                                    )
+                                    rids.append(tmp_obj.rid)
+                        finally:
+                            if batch_leases is not None:
+                                for leftover in batch_leases[consumed:]:
+                                    if leftover is not None:
+                                        leftover.release()
+                            if consumed < len(batch_items):
+                                self._cancel_cuda_ipc_features(
+                                    [tok for _, tok, _ in batch_items[consumed:]]
+                                )
+                                clear_tracked_waiter()
+            else:
+                # Sequential tokenization and processing
+                use_colocated_blocker = envs.SGLANG_ENABLE_COLOCATED_BATCH_GEN.get()
+                deferred_tokenized_objs = []
+                try:
+                    with (
+                        input_blocker_guard_region(
+                            dispatch_to_scheduler=self._dispatch_to_scheduler,
+                        )
+                        if use_colocated_blocker
+                        else nullcontext()
+                    ):
+                        for i in range(batch_size):
+                            tmp_obj = obj[i]
+                            tokenized_obj = await self._tokenize_one_request(tmp_obj)
+                            try:
+                                state = self.rid_to_state[tmp_obj.rid]
+                                if tmp_obj.return_prompt_token_ids:
+                                    state.prompt_token_ids = list(
+                                        tokenized_obj.input_ids
+                                    )
+                            except BaseException:
+                                self._cancel_cuda_ipc_features((tokenized_obj,))
+                                raise
+                            if (
+                                is_stream
+                                and not use_colocated_blocker
+                                and self.shm_feature_writer is not None
+                            ):
+                                deferred_tokenized_objs.append(tokenized_obj)
+                                generators.append(
+                                    self._send_and_wait_one_response(
+                                        tmp_obj, tokenized_obj, state, request
+                                    )
+                                )
+                            else:
+                                await self._send_with_disconnect_monitor(
+                                    self._send_one_request(tokenized_obj),
+                                    tmp_obj,
+                                    request,
+                                )
+                                generators.append(
+                                    self._wait_one_response(
+                                        tmp_obj, request, state=state
+                                    )
+                                )
+                            rids.append(tmp_obj.rid)
+                except BaseException:
+                    self._cancel_cuda_ipc_features(deferred_tokenized_objs)
+                    raise
         else:
             # FIXME: When using batch and parallel_sample_num together, the perf is not optimal.
             if batch_size > 128:
@@ -3552,9 +4171,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
             # Tokenize all requests
             objs = [obj[i] for i in range(batch_size)]
-            tokenized_objs = await asyncio.gather(
-                *(self._tokenize_one_request(obj) for obj in objs)
-            )
+            tokenized_objs = await self._tokenize_batch_requests_concurrent(objs)
             if self.mm_processor is not None:
                 # A CUDA IPC slice is freed once one dispatch consumes it,
                 # but the warmup and each sample below dispatch these features.
@@ -3643,19 +4260,25 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
             for i, samples in enumerate(sample_requests):
                 for tmp_obj, tokenized_obj, state in samples:
-                    await self._send_with_disconnect_monitor(
-                        self._send_one_request(tokenized_obj), tmp_obj, request
-                    )
-                    generators.append(
-                        self._wait_one_response(tmp_obj, request, state=state)
-                    )
+                    if is_stream and self.shm_feature_writer is not None:
+                        generators.append(
+                            self._send_and_wait_one_response(
+                                tmp_obj, tokenized_obj, state, request
+                            )
+                        )
+                    else:
+                        await self._send_with_disconnect_monitor(
+                            self._send_one_request(tokenized_obj), tmp_obj, request
+                        )
+                        generators.append(
+                            self._wait_one_response(tmp_obj, request, state=state)
+                        )
                     rids.append(tmp_obj.rid)
 
                 if objs[i].rid in initial_req_states:
                     initial_req_states[objs[i].rid].time_stats.set_finished_time()
 
         # Wait for all requests
-        is_stream = hasattr(obj, "stream") and obj.stream
         if not is_stream:
             outputs = await self._collect_batch_responses(generators)
             yield outputs
@@ -3736,9 +4359,19 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         if abort_all:
             # The scheduler aborts only the requests it has received. Mark the
             # rest, except those a pause holds, so they are not dispatched.
-            for pending in self.rid_to_state.values():
+            aborted_rids = set()
+            for pending_rid, pending in self.rid_to_state.items():
                 if not pending.dispatched and not pending.waiting_at_pause_gate:
                     pending.abort_sent = True
+                    aborted_rids.add(pending_rid)
+            if self.shm_feature_writer is not None and aborted_rids:
+                self.shm_feature_writer.budget.cancel_waiters(aborted_rids)
+            if aborted_rids:
+                self._cancel_predecessor_waiters(aborted_rids)
+        elif state is not None and not state.dispatched:
+            if self.shm_feature_writer is not None:
+                self.shm_feature_writer.budget.cancel_waiters({rid})
+            self._cancel_predecessor_waiters({rid})
         if self.enable_metrics:
             # TODO: also use custom_labels from the request
             self.metrics_collector.observe_one_aborted_request(
@@ -3802,6 +4435,35 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             await future
         finally:
             self._pause_continue_waiters.pop(control_id, None)
+
+    def _handle_abort_broadcast(self, obj: AbortBroadcastReq) -> None:
+        """Cancel matching local undispatched waiters notified by MultiTokenizerRouter."""
+        aborted_rids: set[str] = set()
+        if obj.abort_all:
+            for pending_rid, pending in self.rid_to_state.items():
+                if (
+                    not pending.dispatched
+                    and not pending.waiting_at_pause_gate
+                    and not pending.abort_sent
+                ):
+                    pending.abort_sent = True
+                    aborted_rids.add(pending_rid)
+        elif obj.rid:
+            for pending_rid, pending in self.rid_to_state.items():
+                if (
+                    not pending.dispatched
+                    and not pending.abort_sent
+                    and pending_rid.startswith(obj.rid)
+                ):
+                    pending.abort_sent = True
+                    aborted_rids.add(pending_rid)
+        if not aborted_rids:
+            return
+        if self.shm_feature_writer is not None:
+            self.shm_feature_writer.budget.cancel_waiters(aborted_rids)
+        self._cancel_predecessor_waiters(aborted_rids)
+        if not obj.abort_all and self.tokenizer_ipc_name is not None:
+            self._dispatch_to_scheduler(AbortConsumedReq(rids=sorted(aborted_rids)))
 
     def _handle_pause_continue_broadcast(self, obj: PauseContinueBroadcastReq):
         """Called from handle_loop when a broadcast arrives from the router."""
@@ -4049,6 +4711,16 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             customized_info = None
         pending_notify: dict[str, ReqState] = {}
         batch_notify_size = get_serving().batch_notify_size
+        can_batch_itl = (
+            self.enable_metrics
+            and not self.enable_priority_scheduling
+            and type(self.metrics_collector) is TokenizerMetricsCollector
+            and self.metrics_collector._histogram_cls is None
+        )
+        itl_hist = None
+        itl_batch_bounds = None
+        itl_batch_sum = 0.0
+        itl_batch_buckets: Optional[dict[int, int]] = None
         for i, rid in enumerate(recv_obj.rids):
             state = self.rid_to_state.get(rid, None)
             if state is None:
@@ -4346,6 +5018,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 del self.rid_to_state[rid]
 
                 self._release_lora_once(state)
+                state.release_shm_feature_lease()
+                self._notify_dispatch_waiters(rid)
 
             dumpable = (
                 state.finished and state.obj.log_metrics and not state.prompt_released
@@ -4367,9 +5041,49 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     await asyncio.sleep(0)
 
             if self.enable_metrics and state.obj.log_metrics:
-                self.collect_metrics(state, recv_obj, i, request_stats)
+                if (
+                    can_batch_itl
+                    and state.ttft_observed
+                    and not state.finished
+                    and not getattr(state.obj, "custom_labels", None)
+                ):
+                    completion_tokens = (
+                        recv_obj.completion_tokens[i]
+                        if getattr(recv_obj, "completion_tokens", None)
+                        else 0
+                    )
+                    num_new_tokens = completion_tokens - state.last_completion_tokens
+                    if num_new_tokens > 0:
+                        if itl_hist is None:
+                            itl_hist = self.metrics_collector.histogram_inter_token_latency.labels(
+                                **self.metrics_collector.labels
+                            )
+                            itl_batch_bounds = itl_hist._upper_bounds
+                            itl_batch_buckets = {}
+                        interval = state.time_stats.get_interval()
+                        state.time_stats.set_last_time()
+                        state.last_completion_tokens = completion_tokens
+                        itl_batch_sum += interval
+                        b_idx = bisect_left(itl_batch_bounds, interval / num_new_tokens)
+                        if b_idx < len(itl_batch_bounds):
+                            itl_batch_buckets[b_idx] = (
+                                itl_batch_buckets.get(b_idx, 0) + num_new_tokens
+                            )
+                    elif num_new_tokens < 0:
+                        state.time_stats.set_last_time()
+                        state.last_completion_tokens = completion_tokens
+                else:
+                    self.collect_metrics(state, recv_obj, i, request_stats)
             if self.crash_dump_folder and dumpable:
                 self.record_request_for_crash_dump(state, out_dict)
+
+        if itl_hist is not None:
+            self.metrics_collector.observe_inter_token_latency_batch(
+                self.metrics_collector.labels,
+                itl_batch_sum,
+                itl_batch_buckets,
+                histogram=itl_hist,
+            )
 
         # handle_loop awaits next recv immediately
         for s in pending_notify.values():
@@ -4533,6 +5247,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         )
                     )
                 meta_info.update(state.input_top_logprobs_weights_fields)
+            if state.input_logprob_columns is not None:
+                for name, values in state.input_logprob_columns.items():
+                    if name not in state.customized_info_accumulated:
+                        meta_info.setdefault(name, values)
             use_flat_output = state.obj.return_flat_raw_output_top_logprobs
             # Built once on the finished response; streaming is rejected and
             # only that response reaches a non-streaming client.
@@ -4656,6 +5374,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     recv_obj.input_top_logprobs_idx_flat[recv_obj_index],
                     recv_obj.input_top_logprobs_flat_null_prefix[recv_obj_index],
                 )
+            if recv_obj.input_logprob_columns is not None:
+                assert len(recv_obj.input_logprob_columns) == len(recv_obj.rids)
+                columns = recv_obj.input_logprob_columns[recv_obj_index]
+                if columns is not None:
+                    state.input_logprob_columns = input_logprob_column_fields(columns)
             # An entry per request of the batch, None without weights.
             assert recv_obj.input_top_logprobs_weights is None or len(
                 recv_obj.input_top_logprobs_weights
@@ -5233,6 +5956,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         del self.rid_to_state[recv_obj.rid]
 
         self._release_lora_once(state)
+        state.release_shm_feature_lease()
+        self._notify_dispatch_waiters(recv_obj.rid)
 
         state.out_list.append(out)
         state.event.set()
@@ -5697,9 +6422,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 else:
                     del self.rid_to_state[rid]
                     self._release_lora_once(state)
+                    state.release_shm_feature_lease()
             dispatch_ready = self.encoder_dispatch_ready.pop(rid, None)
             if dispatch_ready is not None:
                 dispatch_ready.set()
+            self._notify_dispatch_waiters(rid)
 
     def _forward_encoder_dispatch_error(self, error: EncoderDispatchErrorReq) -> None:
         if error.rid in self.rid_to_state:

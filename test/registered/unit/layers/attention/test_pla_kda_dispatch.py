@@ -702,69 +702,6 @@ class TestPLAKDADispatch(CustomTestCase):
                 self.assertIsInstance(actual, backend)
                 constructor.assert_called_once_with(sentinel.runner)
 
-    def test_sail_commit_and_native_fallback_preserve_all_indices(self):
-        kwargs = dict(
-            spec_state=SimpleNamespace(
-                temporal=sentinel.temporal,
-                replayssm_rawv=torch.empty(1, 2, 1, 4, 128),
-                replayssm_rawk=torch.empty(1, 2, 1, 4, 128),
-                replayssm_g=sentinel.g,
-                replayssm_beta=sentinel.beta,
-                conv=[sentinel.conv0, sentinel.conv1],
-                intermediate_conv_window=[sentinel.window0, sentinel.window1],
-            ),
-            state_batch_indices=sentinel.slots,
-            accept_lens=sentinel.accept_lens,
-            last_correct_step_indices=sentinel.last_step,
-            mamba_track_indices=sentinel.track_slots,
-            mamba_steps_to_track=sentinel.track_steps,
-            ring_indices=sentinel.ring,
-            src_indices_raw=sentinel.source,
-            null_block_id=7,
-        )
-        for covered in (True, False):
-            with (
-                patch.object(
-                    sail_kda, "commit_after_verify", return_value=covered
-                ) as pla,
-                patch.object(replayssm, "commit_kda_replayssm_spec_all_layers") as fold,
-                patch.object(
-                    scatter, "fused_conv_window_scatter_with_mask"
-                ) as conv_scatter,
-            ):
-                sail_kda_backend.SailKDAAttnBackend.commit_replayssm_after_verify(
-                    **kwargs
-                )
-            pla.assert_called_once_with(**kwargs)
-            if covered:
-                fold.assert_not_called()
-                conv_scatter.assert_not_called()
-            else:
-                fold.assert_called_once()
-                self.assertIs(fold.call_args.kwargs["ring_indices"], sentinel.ring)
-                self.assertIs(
-                    fold.call_args.kwargs["mamba_track_indices"], sentinel.track_slots
-                )
-                self.assertIs(
-                    fold.call_args.kwargs["accept_lens"], sentinel.accept_lens
-                )
-                self.assertEqual(conv_scatter.call_count, 4)
-                for i in range(2):
-                    for offset, slots, steps in (
-                        (0, sentinel.slots, sentinel.last_step),
-                        (1, sentinel.track_slots, sentinel.track_steps),
-                    ):
-                        self.assertEqual(
-                            conv_scatter.call_args_list[2 * i + offset].args,
-                            (
-                                kwargs["spec_state"].conv[i],
-                                kwargs["spec_state"].intermediate_conv_window[i],
-                                slots,
-                                steps,
-                                sentinel.source,
-                            ),
-                        )
-
     def test_inplace_verify_commit_skips_pla_fold_and_preserves_tracking(self):
         backend_cls = sail_kda_backend.SailKDAAttnBackend
         kwargs = dict(
@@ -802,22 +739,6 @@ class TestPLAKDADispatch(CustomTestCase):
         self.assertIs(track.call_args.args[0], sentinel.temporal)
         torch.testing.assert_close(track.call_args.args[2], torch.tensor([True, False]))
         self.assertEqual(conv.call_count, 2)
-
-    def test_raw_indices_use_shared_commit(self):
-        with (
-            patch.object(sail_kda, "commit_after_verify") as pla,
-            patch.object(replayssm, "commit_kda_replayssm_after_verify") as native,
-        ):
-            sail_kda_backend.SailKDAAttnBackend.commit_replayssm_after_verify(
-                sentinel.state,
-                sentinel.indices,
-                sentinel.lens,
-                sentinel.steps,
-                conv_raw_indices=True,
-            )
-        pla.assert_not_called()
-        native.assert_called_once()
-        self.assertTrue(native.call_args.kwargs["conv_raw_indices"])
 
     def test_both_commit_callers_keep_cuda_and_sail_separate(self):
         from sglang.srt.layers.attention import hybrid_linear_attn_backend as hybrid

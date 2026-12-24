@@ -19,6 +19,7 @@ from transformers import PretrainedConfig
 from sglang.srt.configs.load_config import LoadConfig
 from sglang.srt.configs.model_config import ModelConfig, ModelImpl
 from sglang.srt.layers.linear import (
+    LinearBase,
     MergedColumnParallelLinear,
     QKVParallelLinear,
     ReplicatedLinear,
@@ -1156,6 +1157,83 @@ class TestModelOptMixedPrecisionConfig(CustomTestCase):
         )
         self.assertIsNone(
             quant_config.resolve_quant_algo("model.layers.3.mlp.shared_expert")
+        )
+
+
+class TestModelOptQuantConfigPackedModulesMapping(CustomTestCase):
+    """`packed_modules_mapping` must stay a mapping after `__init__`."""
+
+    def test_missing_or_none_packed_modules_mapping_does_not_break_dispatch(self):
+        """Missing or explicit `None` must default to `{}` and allow dispatch.
+
+        `ModelOptQuantConfig.__init__` assigns the argument verbatim, so a
+        missing or `None` `packed_modules_mapping` reaches `is_layer_skipped`
+        as `None` and raises `TypeError: argument of type 'NoneType' is not
+        iterable` on the first layer. SGLang's loader injects the key before
+        `from_config`, so this guards direct callers and unit tests.
+        """
+        base_config = {
+            "quant_method": "modelopt",
+            "quant_algo": "NVFP4",
+            "group_size": 16,
+            "exclude_modules": [],
+        }
+        cases = [
+            ("missing_key", base_config),
+            ("explicit_none", {**base_config, "packed_modules_mapping": None}),
+        ]
+        linear = LinearBase(16, 16)
+
+        for label, config in cases:
+            with self.subTest(case=label):
+                quant_config = ModelOptFp4Config.from_config(config)
+                self.assertEqual(quant_config.packed_modules_mapping, {})
+                self.assertIsInstance(
+                    quant_config.get_quant_method(
+                        linear, "model.layers.0.self_attn.q_proj"
+                    ),
+                    ModelOptFp4LinearMethod,
+                )
+
+    def test_provided_packed_modules_mapping_is_preserved(self):
+        mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
+        quant_config = ModelOptFp4Config.from_config(
+            {
+                "quant_method": "modelopt",
+                "quant_algo": "NVFP4",
+                "group_size": 16,
+                "exclude_modules": [],
+                "packed_modules_mapping": mapping,
+            }
+        )
+
+        self.assertEqual(quant_config.packed_modules_mapping, mapping)
+
+    def test_empty_mapping_keeps_the_callers_reference(self):
+        """A model that passes `{}` and fills it later must keep that dict.
+
+        Dots3 declares `packed_modules_mapping = {}` on the class and adds
+        `fused_qkv_a_g_proj_with_mqa` inside `__init__`. `or {}` would swap the
+        reference for a fresh dict, so the config would never see the addition
+        and a mixed-precision checkpoint would leave the fused linear
+        unquantized.
+        """
+        caller_mapping: dict[str, list[str]] = {}
+        quant_config = ModelOptFp4Config.from_config(
+            {
+                "quant_method": "modelopt",
+                "quant_algo": "NVFP4",
+                "group_size": 16,
+                "exclude_modules": [],
+                "packed_modules_mapping": caller_mapping,
+            }
+        )
+
+        self.assertIs(quant_config.packed_modules_mapping, caller_mapping)
+        caller_mapping["fused_qkv_a_g_proj_with_mqa"] = ["q_a_proj", "g_proj"]
+        self.assertEqual(
+            quant_config.packed_modules_mapping["fused_qkv_a_g_proj_with_mqa"],
+            ["q_a_proj", "g_proj"],
         )
 
 

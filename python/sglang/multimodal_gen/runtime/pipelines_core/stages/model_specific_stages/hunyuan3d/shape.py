@@ -103,7 +103,7 @@ class Hunyuan3DShapeBeforeDenoisingStage(PipelineStage):
         self.latent_shape = latent_shape
         self.guidance_embed = guidance_embed
 
-    def _validate_input(self, batch: Req, server_args: ServerArgs) -> None:
+    def _validate_input(self, batch: Req) -> None:
         if batch.image_path is None:
             raise ValueError("Hunyuan3D requires 'image_path' input.")
         if isinstance(batch.image_path, list):
@@ -168,7 +168,7 @@ class Hunyuan3DShapeBeforeDenoisingStage(PipelineStage):
 
     def forward(self, batch: Req, server_args: ServerArgs) -> Req:
         # 1. Input validation
-        self._validate_input(batch, server_args)
+        self._validate_input(batch)
 
         # 2. Image preprocessing
         cond_inputs = _prepare_shape_image(self.image_processor, batch.image_path)

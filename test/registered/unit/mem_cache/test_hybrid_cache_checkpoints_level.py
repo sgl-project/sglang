@@ -25,6 +25,7 @@ from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams
 from sglang.srt.mem_cache.kv.advance import TrackingAdvance
 from sglang.srt.mem_cache.prefill_checkpoint import prepare_checkpoint
+from sglang.srt.mem_cache.prefill_match import PendingStateInit, take_pending_state_init
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.static_kv_storage import acquire_rows, kv_storage_of
 from sglang.srt.mem_cache.unified_cache.cache_action import FreeComponentDeviceSlot
@@ -450,6 +451,7 @@ class _SpecRequest:
         the request as the prefill result does: level 3 donates the state, level 2
         keeps it in the request."""
         req = self.req
+        take_pending_state_init([req], previous=PendingStateInit())
         boundary = len(self.prompt) // SPEC_GRID * SPEC_GRID
         position = req.kv.mamba_next_track_idx
         self.storage.advance(

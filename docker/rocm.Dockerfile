@@ -1424,8 +1424,6 @@ RUN if [ "${BUILD_UTLX}" = "1" ]; then \
 # -----------------------
 # Performance environment variable.
 
-# Skip CuDNN compatibility check - not applicable for ROCm (uses MIOpen instead)
-ENV SGLANG_DISABLE_CUDNN_CHECK=1
 ENV HIP_FORCE_DEV_KERNARG=1
 ENV HSA_NO_SCRATCH_RECLAIM=1
 ENV SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1

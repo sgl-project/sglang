@@ -3,6 +3,7 @@ from sglang.srt.configs.bailing_hybrid import BailingHybridConfig, BailingMoeV3V
 from sglang.srt.configs.bailing_moe_v2 import BailingMM2Config
 from sglang.srt.configs.beam import BeamConfig
 from sglang.srt.configs.chatglm import ChatGLMConfig
+from sglang.srt.configs.clover_moe import CloverMoeConfig
 from sglang.srt.configs.cohere2_moe import Cohere2MoeConfig
 from sglang.srt.configs.cosmos3 import (
     Cosmos3Config,
@@ -65,6 +66,10 @@ from sglang.srt.configs.minicpm5 import MiniCPM5Config
 from sglang.srt.configs.minicpmv4_6 import MiniCPMV4_6Config, MiniCPMV4_6VisionConfig
 from sglang.srt.configs.minicpmv4_7 import MiniCPMV4_7Config
 from sglang.srt.configs.minimax_vl import MiniMaxM3VLConfig
+from sglang.srt.configs.mistral_large_5 import (
+    MistralLarge5Config,
+    MistralLarge5TextConfig,
+)
 from sglang.srt.configs.muse_glimmer import (
     MuseGlimmerAssistantConfig,
     MuseGlimmerConfig,
@@ -116,6 +121,7 @@ __all__ = [
     "Ernie5_5_MoeConfig",
     "ExaoneConfig",
     "ChatGLMConfig",
+    "CloverMoeConfig",
     "Cohere2MoeConfig",
     "Cosmos3Config",
     "Cosmos3EdgeConfig",
@@ -195,6 +201,8 @@ __all__ = [
     "MiniCPM5Config",
     "Step3p5Config",
     "MiniMaxM3VLConfig",
+    "MistralLarge5Config",
+    "MistralLarge5TextConfig",
     "Spark2_5Config",
     "Step3p7Config",
     "Step5Config",

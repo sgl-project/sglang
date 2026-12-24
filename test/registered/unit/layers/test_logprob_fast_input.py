@@ -1,6 +1,6 @@
 """Fast input-logprob path must match the log-softmax reference.
 
-The fast path (SGLANG_ENABLE_FAST_INPUT_LOGPROBS) computes token / top-k /
+The fast path computes token / top-k /
 token-ids logprobs directly from logits with a per-row logsumexp normalizer,
 never materializing the full-vocab log-softmax. Same math, so results must
 agree with the reference path to floating-point tolerance, with identical
@@ -85,8 +85,7 @@ def _build_batch(seq_specs, dtype, vocab=VOCAB):
 
 def _run(proc, batch, fast, chunk_size):
     pruned_states, sample_indices, input_logprob_indices, t2s, metadata = batch
-    proc.enable_logprobs_chunk = chunk_size is not None
-    proc.logprobs_chunk_size = chunk_size if chunk_size is not None else 10**9
+    proc.logprobs_chunk_size = chunk_size or 0
     proc.enable_fast_input_logprobs = fast
 
     def get_logits_fn(states, lm_head, logits_metadata, **kwargs):

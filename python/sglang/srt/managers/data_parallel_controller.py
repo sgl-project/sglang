@@ -537,7 +537,7 @@ class DataParallelController:
             time.sleep(30 * 24 * 3600)
 
     def _broadcast_worker_ports(
-        self, server_args: ServerArgs, worker_ports: list[int] | None = None
+        self, worker_ports: list[int] | None = None
     ) -> list[int]:
         """Broadcast worker ports from node 0 to all other nodes.
 
@@ -546,7 +546,6 @@ class DataParallelController:
         connecting to node 0 to receive their copy of the worker ports.
 
         Args:
-            server_args: Server arguments containing node configuration.
             worker_ports: Pre-allocated worker ports to broadcast.
 
         Returns:
@@ -721,9 +720,9 @@ class DataParallelController:
                     slot,
                     bind_host,
                 )
-            broadcasted_ports = self._broadcast_worker_ports(server_args, worker_ports)
+            broadcasted_ports = self._broadcast_worker_ports(worker_ports)
         else:
-            broadcasted_ports = self._broadcast_worker_ports(server_args, None)
+            broadcasted_ports = self._broadcast_worker_ports()
 
         self.launch_tensor_parallel_group(
             server_args, port_args, 0, None, broadcasted_ports

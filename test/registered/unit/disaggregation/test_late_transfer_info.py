@@ -21,6 +21,7 @@ from sglang.srt.disaggregation.nixl.peer_info import TransferInfo as NixlTransfe
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.disaggregation.utils import pp_local_result_key
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.mooncake_utils import attach_mooncake_transport, peer_layout
 from sglang.test.mori_stub import mori_stub
 from sglang.test.test_utils import CustomTestCase
 
@@ -96,9 +97,19 @@ class TestLateTransferInfo(CustomTestCase):
         mgr.sender_trace_module = None
         if manager_class is MooncakeKVManager:
             mgr.kv_shard_state_peer_only = False
+            attach_mooncake_transport(
+                mgr,
+                None,
+                sessions=("peer-0", "old-peer"),
+                layout=peer_layout(kv_layer_ids=list(range(8))),
+            )
         if manager_class is self.mori_manager_class:
             mgr.transfer_lock = threading.Lock()
         return mgr
+
+    @staticmethod
+    def _peer_key(mgr, name):
+        return mgr._peers[name] if isinstance(mgr, MooncakeKVManager) else name
 
     @staticmethod
     def _make_info(spec, room, peer="peer-0", required_dst_info_num=1):
@@ -127,7 +138,7 @@ class TestLateTransferInfo(CustomTestCase):
     def _close_room(self, mgr, room):
         mgr.request_status[room] = KVPoll.Success
         mgr.req_to_decode_prefix_len[room] = 8
-        mgr.transfer_infos[room] = {"old-peer": object()}
+        mgr.transfer_infos[room] = {self._peer_key(mgr, "old-peer"): object()}
         self._bare_sender(mgr, room).clear()
 
     def _assert_room_absent(self, mgr, room):
@@ -181,7 +192,7 @@ class TestLateTransferInfo(CustomTestCase):
                 mgr = self._make_manager(spec.manager_class)
                 mgr.request_status = store1
                 mgr.req_to_decode_prefix_len[room] = 8
-                mgr.transfer_infos[room] = {"old-peer": object()}
+                mgr.transfer_infos[room] = {self._peer_key(mgr, "old-peer"): object()}
 
                 self._bare_sender(mgr, room).clear()
                 self._wait_until(lambda: store0.collect(room) == [KVPoll.Success, None])
@@ -210,7 +221,8 @@ class TestLateTransferInfo(CustomTestCase):
 
                     self.assertEqual(mgr.request_status[104], KVPoll.WaitingForInput)
                     self.assertEqual(mgr.req_to_decode_prefix_len[104], 8)
-                    self.assertEqual(mgr.transfer_infos[104]["peer-0"], info)
+                    key = self._peer_key(mgr, "peer-0")
+                    self.assertEqual(mgr.transfer_infos[104][key], info)
 
         with self.subTest(scenario="explicit bootstrapping reopens a cleared room"):
             for spec in self._backend_specs():
@@ -224,7 +236,8 @@ class TestLateTransferInfo(CustomTestCase):
                     mgr._on_transfer(info)
 
                     self.assertEqual(mgr.request_status[105], KVPoll.WaitingForInput)
-                    self.assertEqual(mgr.transfer_infos[105]["peer-0"], info)
+                    key = self._peer_key(mgr, "peer-0")
+                    self.assertEqual(mgr.transfer_infos[105][key], info)
                     self.assertEqual(mgr.req_to_decode_prefix_len[105], 8)
 
         with self.subTest(
@@ -235,9 +248,6 @@ class TestLateTransferInfo(CustomTestCase):
             mgr.pp_rank = 0
             mgr.pp_size = 2
             mgr.pp_local_result_last_stage_layers = range(4, 8)
-            mgr.decode_kv_args_table = {
-                "peer-0": SimpleNamespace(dst_kv_layer_ids=[0, 1, 2, 3, 4, 5, 6, 7])
-            }
             order = []
 
             class _RecordingStatus(dict):
@@ -289,7 +299,9 @@ class TestLateTransferInfo(CustomTestCase):
                     for room in range(1000, 1032):
                         mgr.request_status[room] = KVPoll.Success
                         mgr.req_to_decode_prefix_len[room] = 8
-                        mgr.transfer_infos[room] = {"old-peer": object()}
+                        mgr.transfer_infos[room] = {
+                            self._peer_key(mgr, "old-peer"): object()
+                        }
                         actions = (
                             self._bare_sender(mgr, room).clear,
                             partial(mgr._on_transfer, self._make_info(spec, room)),

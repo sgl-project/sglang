@@ -2336,7 +2336,9 @@ class TestInputLoading(unittest.TestCase):
 
         from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
         from sglang.multimodal_gen.configs.task_type import DataType
-        from sglang.multimodal_gen.runtime.entrypoints.utils import CudaVideoEncoder
+        from sglang.multimodal_gen.runtime.postprocess.video.encoder import (
+            CudaVideoEncoder,
+        )
 
         self.assertFalse(
             CudaVideoEncoder.can_open("out.mp4", device=torch.device("cpu"))

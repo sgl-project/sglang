@@ -8,8 +8,8 @@ that covers the tensor's storage, odd offsets round outward, and failures
 import pytest
 import torch
 
-from sglang.multimodal_gen.runtime.managers.memory_managers import (
-    layerwise_offload as lo,
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise import (
+    mapped as lo,
 )
 
 

@@ -39,9 +39,7 @@ def _hc_mix_inputs(m: int, *, large_logits: bool = False, seed: int = 100):
 
 @pytest.mark.parametrize("m", [1, 16, 32, 33, 128, 256])
 @pytest.mark.parametrize("large_logits", [False, True])
-def test_hc_mix_sinkhorn_sm103_matches_fallback(
-    m: int, large_logits: bool, monkeypatch: pytest.MonkeyPatch
-):
+def test_hc_mix_sinkhorn_sm103_matches_fallback(m: int, large_logits: bool):
     from sglang.kernels.ops.layernorm import mhc_mix_sinkhorn_sm103 as sm103
     from sglang.kernels.ops.layernorm.mhc import (
         hc_mix_stats_sinkhorn_bf16x3,
@@ -56,13 +54,11 @@ def test_hc_mix_sinkhorn_sm103_matches_fallback(
     with patch.object(
         sm103, "hc_mix_stats_sinkhorn_sm103", wraps=sm103.hc_mix_stats_sinkhorn_sm103
     ) as spy:
-        monkeypatch.setenv("SGLANG_ENABLE_SM103_MHC_MIX", "0")
         pre_ref, post_ref, comb_ref = hc_mix_stats_sinkhorn_bf16x3(
-            x, parts, scale, base, 20, EPS, EPS, decode_grid=True, sm103_packed=w_packed
+            x, parts, scale, base, 20, EPS, EPS, decode_grid=True
         )
         spy.assert_not_called()
 
-        monkeypatch.setenv("SGLANG_ENABLE_SM103_MHC_MIX", "1")
         pre, post, comb = hc_mix_stats_sinkhorn_bf16x3(
             x, parts, scale, base, 20, EPS, EPS, decode_grid=True, sm103_packed=w_packed
         )
@@ -73,16 +69,13 @@ def test_hc_mix_sinkhorn_sm103_matches_fallback(
     torch.testing.assert_close(comb, comb_ref, rtol=1e-4, atol=1e-4)
 
 
-def test_hc_mix_sinkhorn_sm103_repack_and_cuda_graph(
-    monkeypatch: pytest.MonkeyPatch,
-):
+def test_hc_mix_sinkhorn_sm103_repack_and_cuda_graph():
     from sglang.kernels.ops.layernorm import mhc_mix_sinkhorn_sm103 as sm103
     from sglang.kernels.ops.layernorm.mhc import (
         hc_mix_stats_sinkhorn_bf16x3,
         split_bf16_hc_weight,
     )
 
-    monkeypatch.setenv("SGLANG_ENABLE_SM103_MHC_MIX", "1")
     x, w1, scale, base = _hc_mix_inputs(48, seed=31)
     _, w2, _, _ = _hc_mix_inputs(48, seed=53)
 

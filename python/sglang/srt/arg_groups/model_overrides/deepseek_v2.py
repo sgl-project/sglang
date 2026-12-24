@@ -269,7 +269,11 @@ def _deepseek_family_overrides(server_args: Any, hf_config: Any) -> dict:
         if is_attention_backend_not_set(cfg):
             overrides["attention_backend"] = "dsa"
             logger.info("Use dsa attention backend for DeepSeek with DSA.")
-        if not get_platform().is_npu and not get_platform().is_xpu:  # CUDA or ROCm GPU
+        if (
+            not get_platform().is_npu
+            and not get_platform().is_xpu
+            and not get_platform().is_mlu
+        ):  # CUDA or ROCm GPU
             if cfg.enable_prefill_cp:
                 logger.warning(
                     "Context parallel feature is still under experiment. It has only been verified on Hopper platform."
@@ -312,9 +316,7 @@ def _deepseek_family_overrides(server_args: Any, hf_config: Any) -> dict:
             )
 
             if get_platform().is_hip and not aiter_can_use_preshuffle_paged_mqa():
-                # Legacy ROCm DSA path: aiter's gluon paged-MQA kernel is
-                # unavailable (Triton<3.5 and AITER_ENABLE_AOT_GLUON_PA_MQA_LOGITS
-                # not set, or SGLANG_DSA_HIP_DISABLE_PRESHUFFLE=1 / SGLANG_USE_AITER=0).
+                # AITER needs its Gluon paged-MQA kernel for multi-token pages.
                 overrides["page_size"] = 1
                 logger.warning(
                     "Setting page size to 1 for DeepSeek DSA on ROCm "

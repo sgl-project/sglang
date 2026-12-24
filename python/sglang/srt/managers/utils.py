@@ -628,6 +628,11 @@ def get_logprob_dict_from_result(result: GenerationBatchResult) -> dict:
         "input_token_logprobs": result.logits_output.input_token_logprobs,
         "input_top_logprobs_val": result.logits_output.input_top_logprobs_val,
         "input_top_logprobs_idx": result.logits_output.input_top_logprobs_idx,
+        **(
+            {"input_logprob_columns": logits_output.input_logprob_columns}
+            if logits_output.input_logprob_columns is not None
+            else {}
+        ),
         "input_token_ids_logprobs_val": result.logits_output.input_token_ids_logprobs_val,
         "input_token_ids_logprobs_idx": result.logits_output.input_token_ids_logprobs_idx,
     }
@@ -710,6 +715,7 @@ def get_logprob_from_pp_outputs(
         input_token_logprobs=next_pp_outputs["input_token_logprobs"],
         input_top_logprobs_val=next_pp_outputs["input_top_logprobs_val"],
         input_top_logprobs_idx=next_pp_outputs["input_top_logprobs_idx"],
+        input_logprob_columns=next_pp_outputs.tensors.get("input_logprob_columns"),
         input_token_ids_logprobs_val=next_pp_outputs["input_token_ids_logprobs_val"],
         input_token_ids_logprobs_idx=next_pp_outputs["input_token_ids_logprobs_idx"],
     )

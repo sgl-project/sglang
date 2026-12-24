@@ -12,7 +12,12 @@ from sglang.srt.hardware_backend.npu.kv_capability import (
 )
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers.dcp.layout import localize_dcp_indices
-from sglang.srt.mem_cache.kv_cache_dtype import QUANT_MODE_TOKEN_INT8
+from sglang.srt.mem_cache.kv_cache_dtype import (
+    QUANT_MODE_MXFP4,
+    QUANT_MODE_MXFP8,
+    QUANT_MODE_TOKEN_FP8,
+    QUANT_MODE_TOKEN_INT8,
+)
 from sglang.srt.mem_cache.memory_pool import (
     MHATokenToKOnlyPool,
     MHATokenToKVPool,
@@ -1003,6 +1008,18 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
         if self.indexer_kv_store_int8:
             self.index_k_store_dtype = torch.int8
             self.index_k_scale_dtype = torch.float16
+        elif indexer_quant_mode in (
+            QUANT_MODE_TOKEN_FP8,
+            QUANT_MODE_MXFP8,
+            QUANT_MODE_MXFP4,
+        ) and not (kv_capability is not None and kv_capability.indexer_quant):
+            # An explicit v2 recipe over a non-quantized main store (BF16):
+            # the main KV keeps its own layout while the indexer cache is
+            # quantized -- fp8 keys, FP32 scale for mode 1, E8M0 scales for
+            # modes 3/5 (allocated in _create_buffers).
+            self.indexer_quant = True
+            self.index_k_store_dtype = torch.float8_e4m3fn
+            self.index_k_scale_dtype = torch.float32
         else:
             index_k_dtype = (
                 dtype if kv_capability is None else kv_capability.indexer_kv_dtype
@@ -1018,7 +1035,11 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
                 kv_capability.indexer_scale_dtype if self.indexer_quant else None
             )
         logger.info(
-            f"Indexer K Cache type {self.index_k_store_dtype} scale type {self.index_k_scale_dtype}"
+            "Indexer K Cache logical key dtype %s scale dtype %s "
+            "(the resolved quant recipe and physical storage dtype are logged "
+            "after buffer allocation in _create_buffers)",
+            self.index_k_store_dtype,
+            self.index_k_scale_dtype,
         )
 
         self.index_k_scale_buffer = None
@@ -1043,6 +1064,16 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
         self.kv_page_padding = kv_page_padding
         self.index_page_padding = index_page_padding
         self.is_draft_worker = is_draft_worker
+        # quant_lightning_indexer (v2) quant mode of the indexer cache
+        # (1 = token-wise FP8 + FP32 scale, 3 = block-32 MXFP8 + E8M0,
+        # 5 = block-32 MXFP4 + E8M0); None = quantized indexer disabled.
+        self.indexer_quant_mode = None
+        # The explicit --indexer-kv-cache-dtype selection, folded into
+        # self.indexer_quant_mode by _create_buffers. Held on the instance
+        # (not passed as an argument) so subclasses that override
+        # _create_buffers keep the base call signature.
+        self._requested_indexer_quant_mode = indexer_quant_mode
+        self.index_k_view_dtype = None
 
         self.index_kpool = index_kpool
         self.index_kpool_compress = index_kpool_compress
@@ -1094,6 +1125,11 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
         backends) query on every backend."""
         return self.dsa_kv_cache_store_c8
 
+    def _kv_buffer_layer_num(self) -> int:
+        """Rows of the batched KV buffers; CP layer split shrinks this to the
+        owned layer count so the base allocation (and its dtypes) is reused."""
+        return self.layer_num
+
     def _create_buffers(self):
         """Allocate the stacked (layer-first) KV / indexer cache buffers."""
         with self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
@@ -1104,7 +1140,7 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
             elif self.use_combined_kv_buffer:
                 self.kv_buffer = torch.zeros(
                     (
-                        self.layer_num,
+                        self._kv_buffer_layer_num(),
                         self.size // self.page_size + self.kv_page_padding,
                         self.page_size,
                         1,
@@ -1129,7 +1165,7 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
             else:
                 self.k_buffer = torch.zeros(
                     (
-                        self.layer_num,
+                        self._kv_buffer_layer_num(),
                         self.size // self.page_size + self.kv_page_padding,
                         self.page_size,
                         1,
@@ -1140,7 +1176,7 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
                 )
                 self.v_buffer = torch.zeros(
                     (
-                        self.layer_num,
+                        self._kv_buffer_layer_num(),
                         self.size // self.page_size + self.kv_page_padding,
                         self.page_size,
                         1,
@@ -1155,30 +1191,161 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
                 )
             self.index_k_buffer = None
             if self.index_head_dim is not None:
-                self.index_k_buffer = torch.zeros(
-                    (
-                        self.num_indexer_layers,
-                        self.index_size // (self.index_page_size * self.index_kpool)
-                        + self.index_page_padding,
-                        self.index_page_size,
-                        1,
-                        self.index_head_dim,
-                    ),
-                    dtype=self.index_k_store_dtype,
-                    device=self.device,
-                )
-                if self.indexer_quant and self.num_indexer_layers > 0:
+                # The quantized-indexer cache exists on top of the INT8 DSA
+                # packed store (mode 0), of the FP8 DSA packed store (v2
+                # recipes), or, via an explicit --indexer-kv-cache-dtype, on
+                # top of a BF16 main store (v2 recipes); with none of those,
+                # the DSA indexer runs the legacy bf16 lightning-indexer
+                # path. The INT8 recipe is set first: the A2 INT8 record is
+                # also a c8 packed store, so the dsa_kv_cache_store_fp8 flag
+                # alone cannot distinguish it.
+                if self.indexer_kv_store_int8:
+                    # Per-token INT8 keys + FP16 scales, read by the v1
+                    # npu_quant_lightning_indexer.
+                    mode = QUANT_MODE_TOKEN_INT8
+                    self.indexer_quant_mode = mode
+                elif (
+                    self.dsa_kv_cache_store_fp8
+                    or self._requested_indexer_quant_mode
+                    in (
+                        QUANT_MODE_TOKEN_FP8,
+                        QUANT_MODE_MXFP8,
+                        QUANT_MODE_MXFP4,
+                    )
+                ) and self.num_indexer_layers > 0:
+                    mode = (
+                        self._requested_indexer_quant_mode
+                        if self._requested_indexer_quant_mode is not None
+                        # The kpool-compressed indexer (pool_key_indexer)
+                        # reads only the token-wise recipes.
+                        else (
+                            QUANT_MODE_TOKEN_FP8
+                            if self.index_kpool > 1 and self.index_kpool_compress
+                            else QUANT_MODE_MXFP8
+                        )
+                    )
+                    assert mode in (
+                        QUANT_MODE_TOKEN_INT8,
+                        QUANT_MODE_TOKEN_FP8,
+                        QUANT_MODE_MXFP8,
+                        QUANT_MODE_MXFP4,
+                    ), (
+                        f"Unsupported quant_lightning_indexer quant_mode {mode}; "
+                        "expected 0 (int8), 1 (fp8_e4m3), 3 (mxfp8) or 5 (fp4_e2m1)."
+                    )
+                    self.indexer_quant_mode = mode
+                else:
+                    mode = None
+                if mode in (
+                    QUANT_MODE_TOKEN_FP8,
+                    QUANT_MODE_MXFP8,
+                    QUANT_MODE_MXFP4,
+                ):
+                    # quant_lightning_indexer (v2) PA_BBND layout: block_size ==
+                    # index_page_size must lie in [16, 1024] and be a multiple of
+                    # 16. Validated once at init; the v1 INT8 op (mode 0) uses a
+                    # different kernel/layout and has no such constraint.
+                    assert (
+                        16 <= self.index_page_size <= 1024
+                        and self.index_page_size % 16 == 0
+                    ), (
+                        "quant_lightning_indexer (v2) PA_BBND layout requires the "
+                        f"index-k index_page_size in [16, 1024] and a multiple of "
+                        f"16, got {self.index_page_size}. Relaunch with page_size=64 "
+                        "(engine kwarg / --page-size 64)."
+                    )
+                if mode == QUANT_MODE_MXFP4:
+                    assert hasattr(torch, "float4_e2m1fn_x2"), (
+                        "quant_lightning_indexer quant_mode 5 (fp4_e2m1) "
+                        "requires torch.float4_e2m1fn_x2 support "
+                        "(PyTorch 2.8.0+)."
+                    )
+                    # Packed MXFP4: 2 e2m1 values per byte; store raw bytes
+                    # so the scatter writer stays on a generic int dtype.
+                    # Consumers get the e2m1 view via get_index_k_buffer().
+                    self.index_k_buffer = torch.zeros(
+                        (
+                            self.num_indexer_layers,
+                            # index_size (not self.size): under DCP the index KV
+                            # is replicated and written at the allocator-global
+                            # loc (up to index_size == size * dcp_size).
+                            # index_page_size * index_kpool pages of index_page_size:
+                            # the writer stores index_size // index_kpool compressed
+                            # keys (pool_key_lens) with slots_per_page ==
+                            # index_page_size; this is the original layout (the PR
+                            # wrongly used self.page_size for both).
+                            self.index_size // (self.index_page_size * self.index_kpool)
+                            + self.index_page_padding,
+                            self.index_page_size,
+                            1,
+                            self.index_head_dim // 2,
+                        ),
+                        dtype=torch.uint8,
+                        device=self.device,
+                    )
+                    self.index_k_view_dtype = torch.float4_e2m1fn_x2
+                else:
+                    self.index_k_buffer = torch.zeros(
+                        (
+                            self.num_indexer_layers,
+                            # index_page_size * index_kpool pages of
+                            # index_page_size: see the MXFP4 branch above -- the
+                            # writer stores index_size // index_kpool compressed
+                            # keys with slots_per_page == index_page_size.
+                            self.index_size // (self.index_page_size * self.index_kpool)
+                            + self.index_page_padding,
+                            self.index_page_size,
+                            1,
+                            self.index_head_dim,
+                        ),
+                        dtype=self.index_k_store_dtype,
+                        device=self.device,
+                    )
+                    self.index_k_view_dtype = self.dtype
+
+                if mode is not None or self.indexer_quant:
                     from sglang.srt.layers.attention.dsa.dsa_npu_indexer import (
                         create_npu_hadamard_128,
                     )
 
-                    self.index_k_scale_buffer = torch.zeros(
-                        (*self.index_k_buffer.shape[:-2], 1),
-                        dtype=self.index_k_scale_dtype,
-                        device=self.device,
-                    )
+                    if mode in (QUANT_MODE_TOKEN_INT8, QUANT_MODE_TOKEN_FP8):
+                        # Token-wise scale, one per token-head: k_descale
+                        # (block_num, block_size, k_n, 1); FP16 for the INT8
+                        # recipe (mode 0), FP32 for quant_mode 1.
+                        self.index_k_scale_buffer = torch.zeros(
+                            (*self.index_k_buffer.shape[:-2], 1),
+                            dtype=self.index_k_scale_dtype,
+                            device=self.device,
+                        )
+                    else:
+                        # Block-32 MX scales (quant_mode 3/5): one E8M0 byte
+                        # per 32-element block, per-token tail
+                        # (k_n, d/64, 2) == (1, 2, 2). Stored as uint8 so the
+                        # scatter writer stays on a generic int dtype;
+                        # consumers get the E8M0 view via
+                        # get_index_k_scale_buffer().
+                        self.index_k_scale_buffer = torch.zeros(
+                            (
+                                *self.index_k_buffer.shape[:-1],
+                                self.index_head_dim // 64,
+                                2,
+                            ),
+                            dtype=torch.uint8,
+                            device=self.device,
+                        )
                     self.indexer_hadamard_128 = create_npu_hadamard_128(
                         self.index_head_dim, self.device
+                    )
+                    logger.info(
+                        "Indexer K Cache resolved: quant_mode=%s physical key "
+                        "dtype=%s scale dtype=%s (page_size=%d index_page_size=%d)",
+                        self.indexer_quant_mode,
+                        self.index_k_buffer.dtype,
+                        self.index_k_scale_buffer.dtype
+                        if self.index_k_scale_buffer is not None
+                        else None,
+                        self.page_size,
+                        self.index_page_size,
                     )
 
     def get_index_k_with_scale_buffer(self, layer_id: int) -> torch.Tensor:
@@ -1293,25 +1460,32 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
     def physical_page_size(self):
         return self.page_size // self.index_kpool
 
+    def _kpool_physical_kv_view(self, k: torch.Tensor, v: torch.Tensor):
+        """Expose a KPool-compress layer's cache at the original page size.
+
+        Pages are allocated at ``kpool`` times the original page size, so readers
+        see ``physical_page_size`` rows per page (layer-split scratch included).
+        """
+        if not self.kpool_use_compress:
+            return k, v
+        physical_page_size = self.physical_page_size
+
+        def physical_view(cache):
+            return cache.view(
+                cache.shape[0] * cache.shape[1] // physical_page_size,
+                physical_page_size,
+                *cache.shape[2:],
+            )
+
+        return physical_view(k), physical_view(v)
+
     def get_kv_buffer(self, layer_id: int):
         if self.layer_transfer_counter is not None:
             self.layer_transfer_counter.wait_until(layer_id - self.start_layer)
         self._raise_if_native_kv_cache_disabled()
         k = self.k_buffer[self._kv_local_offset(layer_id)]
         v = self.v_buffer[self._kv_local_offset(layer_id)]
-        if self.kpool_use_compress:
-            # Allocate pages at kpool times the original page size; expose KV
-            # through a view with the original page size.
-            physical_page_size = self.physical_page_size
-
-            def physical_view(cache):
-                return cache.view(
-                    cache.shape[0] * cache.shape[1] // physical_page_size,
-                    physical_page_size,
-                    *cache.shape[2:],
-                )
-
-            k, v = physical_view(k), physical_view(v)
+        k, v = self._kpool_physical_kv_view(k, v)
         return k, v
 
     def get_combined_kv_buffer(self, layer_id: int):
@@ -1400,13 +1574,16 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
         if getattr(self, "index_k_buffer", None) is None:
             raise RuntimeError("NPU MLA index KV cache is not allocated.")
 
+        buf = self.index_k_buffer[self._get_indexer_slot(layer_id)]
+        if self.indexer_quant_mode == QUANT_MODE_MXFP4:
+            # Packed MXFP4: byte storage viewed as 2 e2m1 values per byte,
+            # logical head width index_head_dim.
+            return buf.view(self.index_k_view_dtype)
         # Only an indexer that follows the main KV's byte store is viewed back
         # to the KV dtype; one with its own dtype is returned as stored.
         if self.index_k_store_dtype == self.store_dtype != self.dtype:
-            return self.index_k_buffer[self._get_indexer_slot(layer_id)].view(
-                self.dtype
-            )
-        return self.index_k_buffer[self._get_indexer_slot(layer_id)]
+            return buf.view(self.dtype)
+        return buf
 
     def _get_indexer_slot(self, layer_id: int) -> int:
         return self.indexer_layer_id_to_slot[layer_id]
@@ -1426,20 +1603,52 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
     def get_index_k_scale_buffer(self, layer_id: int):
         if self.layer_transfer_counter is not None:
             self.layer_transfer_counter.wait_until(layer_id - self.start_layer)
-        return self.index_k_scale_buffer[self._get_indexer_slot(layer_id)]
+        buf = self.index_k_scale_buffer[self._get_indexer_slot(layer_id)]
+        if self.indexer_quant_mode == QUANT_MODE_TOKEN_INT8:
+            # v1 op (npu_quant_lightning_indexer): per-token FP16 scale,
+            # k_descale (block_num, block_size, k_n, 1) as allocated.
+            return buf
+        if self.indexer_quant_mode == QUANT_MODE_TOKEN_FP8:
+            # v2 op (quant_lightning_indexer, mode 1): per-token FP32 scale,
+            # k_descale (block_num, block_size, k_n). The buffer already
+            # stores one scale per token-head with the last dim being
+            # k_n == 1, so return it as-is (unlike the query descale, whose
+            # TND layout has no k_n dim and is squeezed to (q_t, q_n)).
+            return buf
+        # E8M0 view of the raw byte storage: (block_num, block_size, k_n, d/64, 2),
+        # the k_descale layout quant_lightning_indexer (v2) expects with
+        # quant_mode 3/5 and layout_k PA_BBND.
+        return buf.view(torch.float8_e8m0fnu)
 
     def _scatter_cache(self, cache, indices, updates):
         impl = "ascendc" if self._use_scatter_hp else "auto"
         scatter_nd_update_(cache, indices, updates, impl=impl)
 
     def set_index_k_scale_buffer(self, layer_id: int, loc, scale):
-        assert scale.dtype == self.index_k_scale_dtype, (
-            f"input scale has to be {scale.dtype=} but it is {self.index_k_scale_dtype=}"
-        )
+        # Scatter whole per-token scale rows so the scales keep the layout
+        # the reader expects: one FP16/FP32 per token-head (mode 0 /
+        # quant_mode 1) or (k_n, d/64, 2) E8M0 bytes (quant_mode 3/5).
+        buf = self.index_k_scale_buffer[self._get_indexer_slot(layer_id)]
+        tail = buf.shape[2:]
+        if self.indexer_quant_mode in (
+            QUANT_MODE_TOKEN_INT8,
+            QUANT_MODE_TOKEN_FP8,
+        ):
+            assert scale.dtype == self.index_k_scale_dtype, (
+                f"index_k token-wise scale must be {self.index_k_scale_dtype}, "
+                f"got dtype {scale.dtype}"
+            )
+            row = scale.reshape(-1, *tail)
+        else:
+            assert scale.element_size() == 1, (
+                "index_k scale must be a 1-byte (E8M0) MX scale, "
+                f"got dtype {scale.dtype}"
+            )
+            row = scale.reshape(-1, *tail).view(torch.uint8)
         self._scatter_cache(
-            self.index_k_scale_buffer[self._get_indexer_slot(layer_id)].view(-1, 1),
+            buf.view(-1, *tail),
             loc.view(-1, 1),
-            scale.view(-1, 1),
+            row,
         )
 
     def _get_disagg_buffer_entries(self):
@@ -1665,6 +1874,19 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
         loc: torch.Tensor,
         index_k: torch.Tensor,
     ):
+        if self.indexer_quant_mode == QUANT_MODE_MXFP4:
+            # Packed MXFP4 payload: scatter the raw bytes (2 e2m1 values per
+            # byte) directly.
+            index_k = index_k.view(torch.uint8)
+            torch_npu.npu_scatter_nd_update_(
+                self.index_k_buffer[self._get_indexer_slot(layer_id)].view(
+                    -1, 1, self.index_head_dim // 2
+                ),
+                loc.view(-1, 1),
+                index_k.view(-1, 1, self.index_head_dim // 2),
+            )
+            return
+
         maybe_detect_oob(
             loc,
             -1 if self.shard_index_k else 0,
@@ -1921,17 +2143,14 @@ class NPUDSATokenToKVPool(NPUMLATokenToKVPool):
         self.kv_scale_ue8m0 = kv_scale_ue8m0
         self.fp8_cast_on_write = False
         self.use_fp4_indexer = use_fp4_indexer
-        assert index_kpool == 1, (
-            "The Ascend hybrid DSA pool does not support index_kpool > 1 yet"
-        )
+        # index_kpool > 1 follows the NPU MLA pool's KPool-compress layout: the
+        # base asserts compress is enabled and allocates the per-request tails
+        # (replicated across CP ranks, so layer split needs no tail broadcast).
         unquantized_kv = dtype in (torch.bfloat16, torch.float16)
         self.shard_index_k = (
             enable_index_k_sharding and get_parallel().attn_dcp_size > 1
         )
         self.pd_index_k_with_kv = enable_index_k_sharding and unquantized_kv
-        # Hybrid PD registration also queries the optional compressed-tail state.
-        # Ascend currently only supports the uncompressed index layout above.
-        self.kpool_use_compress = False
         if skip_topk_layers is None:
             # Default (and draft-worker) pools index every full-attention layer.
             indexer_layer_ids = None
@@ -1954,4 +2173,9 @@ class NPUDSATokenToKVPool(NPUMLATokenToKVPool):
             index_page_size=page_size // index_kpool,
             indexer_layer_ids=indexer_layer_ids,
             kv_cache_dim=kv_cache_dim,
+            index_kpool=index_kpool,
+            index_kpool_compress=index_kpool_compress,
+            tail_extra_slots=tail_extra_slots,
+            max_running_requests=max_running_requests,
+            skip_topk_layers=skip_topk_layers,
         )

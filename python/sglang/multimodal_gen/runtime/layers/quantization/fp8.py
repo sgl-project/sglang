@@ -46,7 +46,6 @@ from sglang.multimodal_gen.runtime.utils.common import (
     use_intel_amx_backend,
 )
 from sglang.multimodal_gen.runtime.utils.weight_attrs import set_weight_attrs
-from sglang.srt.environ import envs
 from sglang.srt.layers.amx_utils import _amx_process_weight_after_loading
 from sglang.srt.layers.quantization.fp8 import Fp8Config as SRTFp8Config
 from sglang.srt.layers.quantization.fp8_utils import (
@@ -266,7 +265,6 @@ class Fp8LinearMethod(LinearMethodBase):
             not self.block_quant
             and not self.quant_config.is_checkpoint_fp8_serialized
             and is_gfx1250_supported()
-            and not envs.SGLANG_DISABLE_GFX1250_FP8_GEMM.get()
         )
 
         self.w8a8_block_fp8_linear = dispatch_w8a8_block_fp8_linear()

@@ -9,15 +9,15 @@ from safetensors.torch import save_file
 from torch import nn
 
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
-from sglang.multimodal_gen.runtime.loader.component_loaders.adapter_loader import (
-    AdapterLoader,
-)
 from sglang.multimodal_gen.runtime.loader.component_loaders.component_loader import (
     ComponentCheckpointUnsupportedError,
     ComponentLoader,
     GenericComponentLoader,
     PipelineComponentLoader,
     PlainStateDictComponentLoader,
+)
+from sglang.multimodal_gen.runtime.loader.component_loaders.plain_state_dict_loaders import (
+    AdapterLoader,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
     COMPONENT_OFFLOAD,

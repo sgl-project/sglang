@@ -39,17 +39,25 @@ from torch import nn
 
 from sglang.kernels.ops.diffusion import (
     BitExactFusionGate,
+    can_defer_moss_gated_residual,
     can_use_fused_situ_softcap_mul,
+    can_use_moss_gated_resnorm,
+    can_use_moss_norm_modulate,
+    can_use_moss_qk_rmsnorm_rope,
     can_use_rmsnorm_cast_before_weight,
     can_use_rmsnorm_cast_before_weight_modulate,
     can_use_rmsnorm_cast_before_weight_rope,
     fused_rope_rotate_half_bitexact,
     fused_situ_softcap_mul_bitexact,
     modulate_scale_shift,
+    moss_gated_resnorm_modulate_raw,
+    moss_norm_modulate_raw,
+    moss_qk_rmsnorm_rope_raw,
     residual_gate_add,
     rmsnorm_cast_before_weight_bitexact,
     rmsnorm_cast_before_weight_modulate_bitexact,
     rmsnorm_cast_before_weight_rope_bitexact,
+    tensors_equal,
 )
 from sglang.multimodal_gen.configs.models.dits.moss_image import MOSSImageDiTConfig
 from sglang.multimodal_gen.configs.models.fsdp import is_layer
@@ -57,7 +65,7 @@ from sglang.multimodal_gen.runtime.distributed import (
     get_sp_world_size,
     model_parallel_is_initialized,
 )
-from sglang.multimodal_gen.runtime.distributed.sp_shard_utils import (
+from sglang.multimodal_gen.runtime.distributed.parallelism.sequence import (
     gather_seq,
     shard_like,
     shard_seq,
@@ -65,7 +73,7 @@ from sglang.multimodal_gen.runtime.distributed.sp_shard_utils import (
 )
 from sglang.multimodal_gen.runtime.layers.attention import USPAttention
 from sglang.multimodal_gen.runtime.layers.attention.layer import LocalAttention
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import BaseDiT
@@ -78,6 +86,11 @@ _ROPE_FUSION = BitExactFusionGate("MOSSImage RoPE")
 _RMSNORM_FUSION = BitExactFusionGate("MOSSImage RMSNorm", per_signature=True)
 _NORM_MOD_FUSION = BitExactFusionGate("MOSSImage RMSNorm + modulation")
 _NORM_ROPE_FUSION = BitExactFusionGate("MOSSImage RMSNorm + RoPE")
+_CUDA_GATED_RESNORM_FUSION = BitExactFusionGate(
+    "MOSSImage CUDA gated residual + RMSNorm + modulation"
+)
+_CUDA_NORM_MOD_FUSION = BitExactFusionGate("MOSSImage CUDA RMSNorm + modulation")
+_CUDA_QK_ROPE_FUSION = BitExactFusionGate("MOSSImage CUDA Q/K RMSNorm + RoPE")
 
 
 def validate_skip_layers(skip_layers, num_layers):
@@ -202,6 +215,18 @@ def _attention(q, k, v, rope, heads, attention, attn_mask_meta=None):
 
 
 def _norm_modulate(norm, x, scale, shift):
+    if (
+        type(norm) is _RMSNorm
+        and not norm._forward_pre_hooks
+        and not norm._forward_hooks
+        and can_use_moss_norm_modulate(x, norm.weight, scale, shift)
+        and _CUDA_NORM_MOD_FUSION.can_attempt_once()
+    ):
+        return _CUDA_NORM_MOD_FUSION.run(
+            lambda: moss_norm_modulate_raw(x, norm.weight, scale, shift),
+            lambda: modulate_scale_shift(norm(x), scale, shift),
+            logger=logger,
+        )
     if not can_use_rmsnorm_cast_before_weight_modulate(
         device=x.device,
         dtype=x.dtype,
@@ -217,6 +242,33 @@ def _norm_modulate(norm, x, scale, shift):
         logger=logger,
         reraise=(ValueError,),
     )
+
+
+def _gated_resnorm_modulate(residual, update, gate, norm, scale, shift):
+    if (
+        type(norm) is _RMSNorm
+        and not norm._forward_pre_hooks
+        and not norm._forward_hooks
+        and can_use_moss_gated_resnorm(
+            residual, update, gate, norm.weight, scale, shift
+        )
+        and _CUDA_GATED_RESNORM_FUSION.can_attempt_once()
+    ):
+
+        def _reference():
+            updated = residual_gate_add(residual, update, gate[:, None])
+            return _norm_modulate(norm, updated, scale, shift), updated
+
+        return _CUDA_GATED_RESNORM_FUSION.run(
+            lambda: moss_gated_resnorm_modulate_raw(
+                residual, update, gate, norm.weight, scale, shift
+            ),
+            _reference,
+            equal=tensors_equal,
+            logger=logger,
+        )
+    updated = residual_gate_add(residual, update, gate[:, None])
+    return _norm_modulate(norm, updated, scale, shift), updated
 
 
 def _norm_rope(norm, x, rope, heads):
@@ -235,6 +287,38 @@ def _norm_rope(norm, x, rope, heads):
         logger=logger,
         reraise=(ValueError,),
     ).flatten(2)
+
+
+def _qk_norm_rope(q_norm, k_norm, q, k, rope, heads):
+    q4 = q.unflatten(-1, (heads, -1))
+    k4 = k.unflatten(-1, (heads, -1))
+    sin, cos = (part.flatten(0, 1) for part in rope)
+    if (
+        type(q_norm) is _RMSNorm
+        and type(k_norm) is _RMSNorm
+        and not q_norm._forward_pre_hooks
+        and not q_norm._forward_hooks
+        and not k_norm._forward_pre_hooks
+        and not k_norm._forward_hooks
+        and can_use_moss_qk_rmsnorm_rope(q4, k4, q_norm.weight, k_norm.weight, cos, sin)
+        and _CUDA_QK_ROPE_FUSION.can_attempt_once()
+    ):
+        q_out, k_out = _CUDA_QK_ROPE_FUSION.run(
+            lambda: moss_qk_rmsnorm_rope_raw(
+                q4, k4, q_norm.weight, k_norm.weight, cos, sin
+            ),
+            lambda: (
+                _norm_rope(q_norm, q, rope, heads).unflatten(-1, (heads, -1)),
+                _norm_rope(k_norm, k, rope, heads).unflatten(-1, (heads, -1)),
+            ),
+            equal=tensors_equal,
+            logger=logger,
+        )
+        return q_out, k_out
+    return (
+        _norm_rope(q_norm, q, rope, heads).unflatten(-1, (heads, -1)),
+        _norm_rope(k_norm, k, rope, heads).unflatten(-1, (heads, -1)),
+    )
 
 
 class _TextBlock(nn.Module):
@@ -310,58 +394,129 @@ class _Block(nn.Module):
         self.proj["ffn_up_gate"] = nn.Linear(dim, 2 * ffn_dim, bias=False)
         self.proj["ffn_down"] = nn.Linear(ffn_dim, dim, bias=False)
 
-    def _attention_block(self, x, rope, params, attn_mask_meta=None, fuse_qkv=False):
-        shift_a, scale_a, gate_a = params
-        y = _norm_modulate(self.norm1, x, scale_a, shift_a)
+    def _project_qkv(self, y, fuse_qkv):
         dtype = self.proj["qkv"].weight.dtype
         y = y.to(dtype)
         if fuse_qkv:
-            q, k, v = self.proj["qkv"](y).chunk(3, -1)
-        else:
-            q, k, v = (
-                nn.functional.linear(y, weight)
-                for weight in self.proj["qkv"].weight.chunk(3)
-            )
-        q = _norm_rope(self.q_norm, q, rope, self.heads)
-        k = _norm_rope(self.k_norm, k, rope, self.heads)
-        return residual_gate_add(
-            x,
-            self.proj["o"](
-                _attention(
-                    q,
-                    k,
-                    v,
-                    None,
-                    self.heads,
-                    self.attention,
-                    attn_mask_meta,
-                )
-            ),
-            gate_a[:, None],
+            return self.proj["qkv"](y).chunk(3, -1)
+        return tuple(
+            nn.functional.linear(y, weight)
+            for weight in self.proj["qkv"].weight.chunk(3)
         )
+
+    def _attend_heads(self, q4, k4, v, attn_mask_meta=None):
+        v4 = v.unflatten(-1, (self.heads, -1))
+        kwargs = (
+            {"attn_mask_meta": attn_mask_meta} if attn_mask_meta is not None else {}
+        )
+        return self.attention(q4.to(v4.dtype), k4.to(v4.dtype), v4, **kwargs).flatten(2)
+
+    def _attention_proj(self, x, rope, params, attn_mask_meta=None, fuse_qkv=False):
+        shift_a, scale_a, _gate_a = params
+        if isinstance(x, tuple):
+            y, x = _gated_resnorm_modulate(*x, self.norm1, scale_a, shift_a)
+        else:
+            y = _norm_modulate(self.norm1, x, scale_a, shift_a)
+        q, k, v = self._project_qkv(y, fuse_qkv)
+        q4, k4 = _qk_norm_rope(self.q_norm, self.k_norm, q, k, rope, self.heads)
+        return x, self.proj["o"](self._attend_heads(q4, k4, v, attn_mask_meta))
+
+    def _attention_block(self, x, rope, params, attn_mask_meta=None, fuse_qkv=False):
+        x, attn_out = self._attention_proj(x, rope, params, attn_mask_meta, fuse_qkv)
+        return residual_gate_add(x, attn_out, params[2][:, None])
 
     def _ffn(self, y):
         hidden, gate = self.proj["ffn_up_gate"](y).chunk(2, -1)
         return self.proj["ffn_down"](_situ(hidden, gate))
 
+    def _forward_paired_concat(
+        self,
+        x_pair,
+        pair_rope,
+        n_pos,
+        modulation,
+        *,
+        fuse_qkv=False,
+        defer_output_residual=False,
+    ):
+        shift_a, scale_a, gate_a, shift_f, scale_f, gate_f = modulation.unbind(1)
+        if isinstance(x_pair, tuple):
+            y_pair, x_pair = _gated_resnorm_modulate(
+                *x_pair, self.norm1, scale_a, shift_a
+            )
+        else:
+            y_pair = _norm_modulate(self.norm1, x_pair, scale_a, shift_a)
+        q_pair, k_pair, v_pair = self._project_qkv(y_pair, fuse_qkv)
+        q4_pair, k4_pair = _qk_norm_rope(
+            self.q_norm, self.k_norm, q_pair, k_pair, pair_rope, self.heads
+        )
+        out_pos = self._attend_heads(
+            q4_pair[:, :n_pos], k4_pair[:, :n_pos], v_pair[:, :n_pos]
+        )
+        out_neg = self._attend_heads(
+            q4_pair[:, n_pos:], k4_pair[:, n_pos:], v_pair[:, n_pos:]
+        )
+        o_pair = self.proj["o"](torch.cat((out_pos, out_neg), dim=1))
+        y2_pair, x_pair = _gated_resnorm_modulate(
+            x_pair, o_pair, gate_a, self.norm2, scale_f, shift_f
+        )
+        dtype = self.proj["qkv"].weight.dtype
+        ffn_out = self._ffn(y2_pair.to(dtype))
+        if (
+            defer_output_residual
+            and can_defer_moss_gated_residual(x_pair, ffn_out, gate_f)
+            and _CUDA_GATED_RESNORM_FUSION.can_attempt_once()
+        ):
+            return (x_pair, ffn_out, gate_f)
+        return residual_gate_add(x_pair, ffn_out, gate_f[:, None])
+
     def forward(
-        self, x, rope, modulation, attn_mask_meta=None, fuse_qkv=False, *, uncond=None
+        self,
+        x,
+        rope,
+        modulation,
+        attn_mask_meta=None,
+        fuse_qkv=False,
+        *,
+        uncond=None,
+        defer_output_residual=False,
     ):
         shift_a, scale_a, gate_a, shift_f, scale_f, gate_f = modulation.unbind(1)
         attn_params = shift_a, scale_a, gate_a
-        x = self._attention_block(x, rope, attn_params, attn_mask_meta, fuse_qkv)
-        if uncond is not None:
-            # Attention needs each branch's own RoPE and token count. The FFN
-            # acts on independent rows with the same timestep modulation.
-            neg, neg_rope = uncond
-            neg = self._attention_block(neg, neg_rope, attn_params)
-            sizes = (x.shape[1], neg.shape[1])
-            x = torch.cat((x, neg), dim=1)
-
-        y = _norm_modulate(self.norm2, x, scale_f, shift_f)
         dtype = self.proj["qkv"].weight.dtype
-        x = residual_gate_add(x, self._ffn(y.to(dtype)), gate_f[:, None])
-        return x.split(sizes, dim=1) if uncond is not None else x
+        if uncond is not None:
+            # Attention needs each branch's own RoPE and token count; all four
+            # linear projections and norms act token-wise with shared modulation.
+            neg, neg_rope = uncond
+            n_pos, n_neg = x.shape[1], neg.shape[1]
+            pair_rope = (
+                torch.cat((rope[0], neg_rope[0]), dim=1),
+                torch.cat((rope[1], neg_rope[1]), dim=1),
+            )
+            out = self._forward_paired_concat(
+                torch.cat((x, neg), dim=1),
+                pair_rope,
+                n_pos,
+                modulation,
+                fuse_qkv=fuse_qkv,
+                defer_output_residual=False,
+            )
+            return out.split((n_pos, n_neg), dim=1)
+
+        x, attn_out = self._attention_proj(
+            x, rope, attn_params, attn_mask_meta, fuse_qkv
+        )
+        y, x = _gated_resnorm_modulate(
+            x, attn_out, gate_a, self.norm2, scale_f, shift_f
+        )
+        ffn_out = self._ffn(y.to(dtype))
+        if (
+            defer_output_residual
+            and can_defer_moss_gated_residual(x, ffn_out, gate_f)
+            and _CUDA_GATED_RESNORM_FUSION.can_attempt_once()
+        ):
+            return (x, ffn_out, gate_f)
+        return residual_gate_add(x, ffn_out, gate_f[:, None])
 
 
 class _RoPE(nn.Module):
@@ -597,7 +752,6 @@ class MOSSImageTransformer(BaseDiT, LayerwiseOffloadableModuleMixin):
                 or not uncond_conditioning.is_single_sample
                 or self._sequence_parallel
                 or skip_layers
-                or fuse_qkv
             ):
                 raise ValueError("Paired CFG requires two single-sample conditionings.")
             uncond_skip_layers = validate_skip_layers(
@@ -672,13 +826,90 @@ class MOSSImageTransformer(BaseDiT, LayerwiseOffloadableModuleMixin):
                 layer_kwargs["attn_mask_meta"] = tail_attn_meta(
                     shard, x.shape[0], x.device
                 )
-            for layer_index, layer in enumerate(self.layers):
-                if layer_index in skip_layers:
-                    continue
-                if neg is not None and layer_index not in uncond_skip_layers:
-                    x, neg = layer(x, rope, group_mod, uncond=(neg, other.rope))
-                else:
-                    x = layer(x, rope, group_mod, **layer_kwargs)
+            defer_boundary = self._can_defer_block_boundary(self.layers)
+            if neg is not None:
+                n_pos, n_neg = x.shape[1], neg.shape[1]
+                pair_rope = (
+                    torch.cat((rope[0], other.rope[0]), dim=1),
+                    torch.cat((rope[1], other.rope[1]), dim=1),
+                )
+                paired_state = None
+                for layer_index, layer in enumerate(self.layers):
+                    if layer_index in skip_layers:
+                        continue
+                    if layer_index not in uncond_skip_layers:
+                        if paired_state is None:
+                            if isinstance(x, tuple):
+                                x = residual_gate_add(x[0], x[1], x[2][:, None])
+                            paired_state = torch.cat((x, neg), dim=1)
+                        if defer_boundary:
+                            paired_state = layer._forward_paired_concat(
+                                paired_state,
+                                pair_rope,
+                                n_pos,
+                                group_mod,
+                                fuse_qkv=fuse_qkv,
+                                defer_output_residual=True,
+                            )
+                        else:
+                            if isinstance(paired_state, tuple):
+                                paired_state = residual_gate_add(
+                                    paired_state[0],
+                                    paired_state[1],
+                                    paired_state[2][:, None],
+                                )
+                            x, neg = paired_state.split((n_pos, n_neg), dim=1)
+                            paired_state = None
+                            x, neg = layer(
+                                x,
+                                rope,
+                                group_mod,
+                                fuse_qkv=fuse_qkv,
+                                uncond=(neg, other.rope),
+                            )
+                    else:
+                        if paired_state is not None:
+                            if isinstance(paired_state, tuple):
+                                paired_state = residual_gate_add(
+                                    paired_state[0],
+                                    paired_state[1],
+                                    paired_state[2][:, None],
+                                )
+                            x, neg = paired_state.split((n_pos, n_neg), dim=1)
+                            paired_state = None
+                        x = layer(
+                            x,
+                            rope,
+                            group_mod,
+                            defer_output_residual=defer_boundary,
+                            **layer_kwargs,
+                        )
+                if paired_state is not None:
+                    if isinstance(paired_state, tuple):
+                        paired_state = residual_gate_add(
+                            paired_state[0],
+                            paired_state[1],
+                            paired_state[2][:, None],
+                        )
+                    x, neg = paired_state.split((n_pos, n_neg), dim=1)
+                elif isinstance(x, tuple):
+                    x = residual_gate_add(x[0], x[1], x[2][:, None])
+            else:
+                for layer_index, layer in enumerate(self.layers):
+                    if layer_index in skip_layers:
+                        continue
+                    if defer_boundary:
+                        x = layer(
+                            x,
+                            rope,
+                            group_mod,
+                            defer_output_residual=True,
+                            **layer_kwargs,
+                        )
+                    else:
+                        x = layer(x, rope, group_mod, **layer_kwargs)
+                if isinstance(x, tuple):
+                    x = residual_gate_add(x[0], x[1], x[2][:, None])
             if self._sequence_parallel:
                 x = gather_seq(x, shard.orig_len)
             sample = self._video_head(x, group_head, height, width)
@@ -699,6 +930,21 @@ class MOSSImageTransformer(BaseDiT, LayerwiseOffloadableModuleMixin):
             x.transpose(1, 2)
             .reshape(x.shape[0], -1, height, width)
             .to(dtype=torch.float32, memory_format=torch.contiguous_format)
+        )
+
+    @staticmethod
+    def _can_defer_block_boundary(layers) -> bool:
+        if (
+            torch.compiler.is_compiling()
+            or nn.modules.module._global_forward_pre_hooks
+            or nn.modules.module._global_forward_hooks
+        ):
+            return False
+        return all(
+            type(layer) is _Block
+            and not layer._forward_pre_hooks
+            and not layer._forward_hooks
+            for layer in layers
         )
 
     def post_load_weights(self):

@@ -179,7 +179,6 @@ class TorchFlexAttnBackend(AttentionBackend):
         seq_lens: torch.Tensor,
         scaling=None,
         enable_gqa=False,
-        causal=False,
     ):
         """Run the decode forward by using torch flex attention op.
 
@@ -193,7 +192,6 @@ class TorchFlexAttnBackend(AttentionBackend):
             seq_lens: [num_seqs]
             scaling: float or None
             enable_gqa: bool
-            causal: bool
 
         Returns:
             output: [num_tokens, num_heads, head_size]
@@ -322,7 +320,6 @@ class TorchFlexAttnBackend(AttentionBackend):
             forward_batch.seq_lens,
             scaling=layer.scaling,
             enable_gqa=use_gqa,
-            causal=False,
         )
 
         return o

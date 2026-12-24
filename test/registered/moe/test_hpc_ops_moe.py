@@ -3,7 +3,8 @@
 Compares the hpc_ops fused func (hpc.fuse_moe_blockwise) against the triton
 fused_experts reference and an fp32 exact reference on realistic blockwise
 FP8 quantized weights. Skipped when HPC-Ops (https://github.com/Tencent/hpc-ops)
-is not installed or the GPU is not SM90 (the kernels ship sm90a only).
+is not installed or the GPU is not SM90. SM120 W8A8/W4A8 is covered by
+test_hpc_ops_sm120_layout.py (layout) and test/manual/quant/test_hpc_ops_sm120_moe.py.
 """
 
 import unittest

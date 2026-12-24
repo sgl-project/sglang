@@ -22,15 +22,17 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_ring_ctx,
     get_ulysses_ctx,
 )
-from sglang.multimodal_gen.runtime.layers.attention.backends.hybrid_window_attn_h3 import (
+from sglang.multimodal_gen.runtime.layers.attention.backends.h3.hybrid_window import (
     HybridWindowAttentionH3Metadata,
     HybridWindowAttentionH3MetadataBuilder,
+)
+from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
+    _a2a_staging_buffer,
 )
 from sglang.multimodal_gen.runtime.layers.linear import RowParallelLinear
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
     QuantizationConfig,
 )
-from sglang.multimodal_gen.runtime.layers.usp import _a2a_staging_buffer
 from sglang.multimodal_gen.runtime.managers.forward_context import get_forward_context
 from sglang.multimodal_gen.runtime.models.dits.minimax_h3_vdn import (
     MiniMaxH3VDNLinearBranch,

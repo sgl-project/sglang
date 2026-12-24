@@ -13,8 +13,8 @@ from unittest.mock import MagicMock, Mock, PropertyMock, patch
 
 import torch
 
+from sglang.multimodal_gen.configs.cfg_policy import CFGPolicy
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
-from sglang.multimodal_gen.runtime.distributed.cfg_policy import CFGPolicy
 from sglang.multimodal_gen.runtime.layers import layernorm
 from sglang.multimodal_gen.runtime.layers.attention.backends import flash_attn
 from sglang.multimodal_gen.runtime.layers.attention.backends.sdpa import SDPABackend

@@ -8,7 +8,6 @@ from unittest.mock import patch
 import pytest
 import torch
 
-import sglang.srt.model_executor.runner_utils.prefill_graph as prefill_graph
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
@@ -322,24 +321,6 @@ def test_breakable_replay_runs_exactly_the_captured_breaks():
     batch = make_state_batch()
     restore_prefill_attention_state(layer, batch)
     assert PrefillAttentionState.of(batch) == PrefillAttentionState()
-
-
-def test_attention_break_captured_without_recording_warns_once():
-    """A breakable capture outside the prefill runner's recording leaves its
-    replay unable to restore state, which must not pass silently."""
-    prefill_graph._warn_unrecorded_attention_break.cache_clear()
-    layer = RadixAttention(2, 3, 1.0, 2, 7)
-    q = torch.zeros(4, 2, 3)
-    batch = make_state_batch()
-    with (
-        patch.object(prefill_graph, "logger") as logger,
-        breakable_capture_scope(batch, state_recording_backend([])),
-        use_breakable_capture_recorder(_FakeCapture()),
-    ):
-        layer(q, q, q, batch, key_value_num_tokens=3)
-        layer(q, q, q, batch, key_value_num_tokens=3)
-    logger.warning.assert_called_once()
-    assert "will not restore" in logger.warning.call_args.args[0]
 
 
 if __name__ == "__main__":

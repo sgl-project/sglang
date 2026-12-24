@@ -38,10 +38,8 @@ class GSM8KAscendMixin(ABC):
         "ASCEND_MF_STORE_URL": "tcp://127.0.0.1:24666",
         "HCCL_BUFFSIZE": "200",
         "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "24",
-        "USE_VLLM_CUSTOM_ALLREDUCE": "1",
         "HCCL_EXEC_TIMEOUT": "200",
         "STREAMS_PER_DEVICE": "32",
-        "SGLANG_ENBLE_TORCH_COMILE": "1",
         "AUTO_USE_UC_MEMORY": "0",
         "P2P_HCCL_BUFFSIZE": "20",
     }

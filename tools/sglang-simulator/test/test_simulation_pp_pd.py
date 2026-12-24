@@ -1,145 +1,99 @@
-"""Focused unit tests for PP>1 BLOCKING disaggregation handoff and page bytes."""
+"""Exercise the BLOCKING PP handoff with native endpoints and in-memory replies."""
 
+from collections import deque
 from types import SimpleNamespace
+from unittest.mock import Mock
 
-from sglang_simulator.simulation.manager import ConfigManager
-from sglang_simulator.simulation.sglang.disaggregation import (
-    _full_model_page_bytes,
-    _wall_clock_endpoints,
+import pytest
+from sglang_simulator.simulation.sglang import disaggregation as pd
+
+
+def test_single_stage_page_bytes():
+    assert pd._pp_page_bytes([4096, 4096], SimpleNamespace(pp_size=1)) == 8192
+
+
+@pytest.mark.parametrize(
+    "sizes, expected_ms",
+    [((10, 10), 10), ((10, 30), 30), ((30, 10), 30), ((0, 30), 30)],
 )
-from sglang_simulator.spec import ModelInfo
+def test_pp_transfer_wave(sizes, expected_ms):
+    def gather(local):
+        assert local == sizes[0] * 10**6
+        return [size * 10**6 for size in sizes]
 
-
-def test_pp_full_model_page_bytes(monkeypatch):
-    kv_item_lens = [4096, 4096]
-
-    # Single stage preserves exact local byte size.
-    assert (
-        _full_model_page_bytes(kv_item_lens=kv_item_lens, pp_rank=0, pp_size=1) == 8192
+    parallel = SimpleNamespace(
+        pp_size=2, pp_group=SimpleNamespace(all_gather_object=gather)
     )
-
-    # Even 60-layer PP=2 scales stage 0 (30 layers) by 2x.
-    monkeypatch.setattr(
-        ConfigManager,
-        "get_model_info",
-        classmethod(
-            lambda cls: ModelInfo(
-                model_path="stub", num_hidden_layers=60, hidden_size=8192
-            )
-        ),
-    )
-    assert (
-        _full_model_page_bytes(kv_item_lens=kv_item_lens, pp_rank=0, pp_size=2) == 16384
-    )
-
-    # Uneven 94-layer PP=4 (23, 23, 24, 24) scales stage 0 by 94/23.
-    monkeypatch.setattr(
-        ConfigManager,
-        "get_model_info",
-        classmethod(
-            lambda cls: ModelInfo(
-                model_path="stub", num_hidden_layers=94, hidden_size=8192
-            )
-        ),
-    )
-    assert _full_model_page_bytes(
-        kv_item_lens=kv_item_lens, pp_rank=0, pp_size=4
-    ) == round(8192 / (23 / 94))
+    local = [sizes[0] * 10**6] if sizes[0] else []
+    page_bytes = pd._pp_page_bytes(local, parallel)
+    assert page_bytes / 1e9 == pytest.approx(expected_ms / 1000)
 
 
-def test_blocking_pd_handoff_gates_on_pp_rank_zero(monkeypatch):
+def test_pp_handoff_and_timeout_are_isolated_by_room(monkeypatch):
     from sglang.srt.disaggregation.base.conn import KVPoll
+    from sglang.srt.disaggregation.fake.conn import FakeKVReceiver, FakeKVSender
     from sglang.srt.runtime_context import get_parallel
 
-    created_connections: list[tuple[str, bool]] = []
+    def socket(_):
+        replies = deque()
+        return SimpleNamespace(
+            send_multipart=Mock(),
+            poll=lambda _: bool(replies),
+            recv_multipart=replies.popleft,
+            replies=replies,
+        )
 
-    class _FakeConnection:
-        def __init__(self, address: str, decode: bool = False):
-            created_connections.append((address, decode))
-            self.sent: list[tuple] = []
-
-        def send(self, op, room, *payload):
-            self.sent.append((op, room, *payload))
-            return True
-
-        def abort(self, room):
-            pass
-
-    class _FakeSenderBase:
-        def __init__(self, mgr, bootstrap_addr, bootstrap_room, **kwargs):
-            self.bootstrap_room = bootstrap_room
-            self.conclude_state = None
-            self.has_sent = False
-
-        def send(self, kv_indices, *args, **kwargs):
-            self.has_sent = True
-
-        def abort(self):
-            pass
-
-    class _FakeReceiverBase:
-        def __init__(self, mgr, bootstrap_addr, bootstrap_room, **kwargs):
-            self.bootstrap_room = bootstrap_room
-            self.conclude_state = None
-            self.has_sent_metadata = True
-
-        def abort(self):
-            pass
-
-    monkeypatch.setattr(
-        "sglang_simulator.simulation.sglang.disaggregation._RoomConnection",
-        _FakeConnection,
+    monkeypatch.setattr(pd, "_connect", socket)
+    monkeypatch.setattr(pd, "_decode_endpoint", lambda: "decode")
+    sender, receiver = pd._wall_clock_endpoints(FakeKVSender, FakeKVReceiver)
+    estimator = Mock(alpha=0.0, bandwidth=1e9)
+    estimator.est_excursion.return_value = 0.0
+    prefill = SimpleNamespace(
+        connections={}, estimator=estimator, page_bytes=30 * 10**6
     )
-    monkeypatch.setattr(
-        ConfigManager,
-        "get_model_info",
-        classmethod(
-            lambda cls: ModelInfo(
-                model_path="stub", num_hidden_layers=60, hidden_size=8192
-            )
-        ),
-    )
+    addr = "127.0.0.1:8998"
+    parallel = get_parallel()
 
-    sender_cls, create_receiver = _wall_clock_endpoints(
-        _FakeSenderBase, _FakeReceiverBase
-    )
+    # Two Prefill stages share one control peer with one Decode stage.
+    with parallel.override(attn_tp_rank=0, pp_rank=1, pp_size=2):
+        follower = sender(prefill, addr, 101)
+        assert follower.connection is None
+        assert follower.poll() == KVPoll.WaitingForInput
+        follower.send([0])
+        assert follower.poll() == KVPoll.Success
+    with parallel.override(attn_tp_rank=0, pp_rank=0, pp_size=2):
+        leader = sender(prefill, addr, 101)
+        stalled = sender(prefill, addr, 102)
+    with parallel.override(attn_tp_rank=0, pp_rank=0, pp_size=1):
+        decode = receiver(SimpleNamespace(connections={}), addr, 101)
+        decode.init(0)
+        decode.send_metadata([0])
 
-    class _StubEstimator:
-        alpha = 0.001
-        bandwidth = 1e9
+    link = leader.connection
+    assert stalled.connection is link
+    assert leader.poll() == stalled.poll() == KVPoll.Bootstrapping
+    assert decode.poll() == KVPoll.Transferring
+    stalled.timeout_at = 0
+    assert stalled.poll() == KVPoll.Failed
+    stalled.clear()
+    assert set(link.pending) == {b"101"}
+    assert link.socket.send_multipart.call_args.args[0] == [b"abort", b"102"]
 
-        def est_excursion(self, nbytes, room, wave_index):
-            return 0.0
-
-        def finish_request(self, room):
-            pass
-
-    mgr = SimpleNamespace(
-        connections={},
-        estimator=_StubEstimator(),
-        kv_args=SimpleNamespace(kv_item_lens=[2048, 2048]),
-    )
-
-    # PP rank 0 opens the connection and scales page_bytes to full-model size.
-    with get_parallel().override(attn_tp_rank=0, pp_rank=0, pp_size=2):
-        s0 = sender_cls(mgr, "127.0.0.1:8998", 101)
-        assert s0.connection is not None
-        assert s0.page_bytes == 8192
-        r0 = create_receiver(mgr, "127.0.0.1:8998", 101)
-        assert r0.connection is not None
-    assert len(created_connections) == 1
-
-    # PP rank 1 does not open a duplicate connection or overwrite PP rank 0's peer.
-    mgr_rank1 = SimpleNamespace(
-        connections={},
-        estimator=_StubEstimator(),
-        kv_args=SimpleNamespace(kv_item_lens=[2048, 2048]),
-    )
-    with get_parallel().override(attn_tp_rank=0, pp_rank=1, pp_size=2):
-        s1 = sender_cls(mgr_rank1, "127.0.0.1:8998", 101)
-        assert s1.connection is None
-        assert s1.handoff() == KVPoll.Success
-        r1 = create_receiver(mgr_rank1, "127.0.0.1:8998", 101)
-        assert r1.connection is None
-        assert r1.handoff() == KVPoll.Success
-    assert len(created_connections) == 1
+    link.socket.replies.append((b"101", b"ok"))
+    decode.connection.socket.replies.append((b"101", b"ok"))
+    assert leader.poll() == KVPoll.WaitingForInput
+    assert decode.poll() == KVPoll.Transferring
+    leader.send([0])
+    op, room, payload = link.socket.send_multipart.call_args.args[0]
+    assert (op, room) == (b"wave", b"101")
+    assert pd._WAVE_TIMES.unpack(payload) == pytest.approx((0, 0.030))
+    assert leader.poll() == KVPoll.Transferring
+    for endpoint in (leader, decode):
+        conn = endpoint.connection
+        assert conn.socket.send_multipart.call_args.args[0][-2:] == [b"finish", b"101"]
+        conn.socket.replies.append((b"101", b"ok"))
+        assert endpoint.poll() == KVPoll.Success
+        endpoint.clear()
+        assert not conn.pending
+    estimator.finish_request.assert_any_call("101")
+    estimator.finish_request.assert_any_call("102")

@@ -8,7 +8,11 @@ maybe_stub_sgl_kernel()
 
 from sglang.srt import runtime_context as rc
 from sglang.srt.managers.io_struct import SetInternalStateReq
-from sglang.srt.managers.min_free_slots_delayer import resolve_min_free_slots
+from sglang.srt.managers.min_free_slots_delayer import (
+    MAX_FITTING_HOLD_ROUNDS,
+    MinFreeSlotsDelayer,
+    resolve_min_free_slots,
+)
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.internal_state import (
     SchedulerInternalStateController,
@@ -55,6 +59,64 @@ class TestResolveMinFreeSlots(CustomTestCase):
         )
         self.assertTrue(out.updated)
         self.assertEqual(scheduler.min_free_slots_delayer._min_free_slots, 4)
+
+
+class TestMinFreeSlotsDelayer(CustomTestCase):
+    def _fitting_rounds_held(self, delayer, *, allocatable=1, waiting=1):
+        rounds = 0
+        while delayer.should_delay(
+            running_bs=63, num_allocatable_reqs=allocatable, num_waiting_reqs=waiting
+        ):
+            rounds += 1
+            self.assertLessEqual(rounds, MAX_FITTING_HOLD_ROUNDS)
+        return rounds
+
+    def test_holds_fitting_requests_for_bounded_rounds(self):
+        delayer = MinFreeSlotsDelayer(min_free_slots=16)
+        self.assertEqual(self._fitting_rounds_held(delayer), MAX_FITTING_HOLD_ROUNDS)
+        # The next straggler gets a fresh window instead of being admitted at once.
+        self.assertEqual(
+            self._fitting_rounds_held(delayer, allocatable=5, waiting=5),
+            MAX_FITTING_HOLD_ROUNDS,
+        )
+
+    def test_holds_burst_until_threshold(self):
+        delayer = MinFreeSlotsDelayer(min_free_slots=16)
+        for _ in range(4 * MAX_FITTING_HOLD_ROUNDS):
+            self.assertTrue(
+                delayer.should_delay(
+                    running_bs=60, num_allocatable_reqs=4, num_waiting_reqs=40
+                )
+            )
+        self.assertFalse(
+            delayer.should_delay(
+                running_bs=48, num_allocatable_reqs=16, num_waiting_reqs=40
+            )
+        )
+
+    def test_burst_restarts_the_fitting_window(self):
+        delayer = MinFreeSlotsDelayer(min_free_slots=16)
+        for _ in range(MAX_FITTING_HOLD_ROUNDS - 1):
+            delayer.should_delay(
+                running_bs=63, num_allocatable_reqs=1, num_waiting_reqs=1
+            )
+        self.assertTrue(
+            delayer.should_delay(
+                running_bs=63, num_allocatable_reqs=1, num_waiting_reqs=2
+            )
+        )
+        self.assertEqual(
+            self._fitting_rounds_held(delayer, allocatable=2, waiting=2),
+            MAX_FITTING_HOLD_ROUNDS,
+        )
+
+    def test_no_delay_when_idle(self):
+        delayer = MinFreeSlotsDelayer(min_free_slots=16)
+        self.assertFalse(
+            delayer.should_delay(
+                running_bs=0, num_allocatable_reqs=1, num_waiting_reqs=40
+            )
+        )
 
 
 if __name__ == "__main__":

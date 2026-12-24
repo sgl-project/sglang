@@ -1,0 +1,540 @@
+"""Write a request's multimodal features to /dev/shm under a byte budget.
+
+A segment's pages stay allocated until every scheduler rank drops its mapping,
+which happens when the request finishes or is aborted. The tokenizer learns that
+from the request's terminal output, so a lease taken here is held on the
+request's state until then.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import time
+from collections import deque
+from http import HTTPStatus
+from typing import Callable, Optional, Sequence
+
+from sglang.srt.managers.mm_utils import (
+    shm_feature_writes,
+    wrap_shm_features,
+)
+
+logger = logging.getLogger(__name__)
+
+_SHM_DIR = "/dev/shm"
+# Below this, the tmpfs size is the bound, as on Docker's 64 MiB default. Arbitrary.
+_MIN_AUTO_SHM_BYTES = 1 << 30
+# Room left for other /dev/shm users (NCCL, other servers). Arbitrary.
+_AUTO_SHM_FRACTION = 0.5
+_WAIT_LOG_INTERVAL_S = 60.0
+
+
+class ShmBudgetRejectedError(Exception):
+    """Raised when waiting for SHM budget exceeds queue limits or waiting timeout."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: HTTPStatus = HTTPStatus.SERVICE_UNAVAILABLE,
+    ) -> None:
+        super().__init__(message)
+        self.message = message
+        self.status_code = status_code
+
+
+def resolve_shm_budget_bytes(
+    *, requested_mb: int, tokenizer_worker_num: int
+) -> Optional[int]:
+    """This tokenizer worker's share of the budget; None means unbounded."""
+    if requested_mb < 0:
+        return None
+    if requested_mb > 0:
+        total = requested_mb << 20
+    else:
+        try:
+            stat = os.statvfs(_SHM_DIR)
+        except OSError:
+            return None
+        shm_bytes = stat.f_blocks * stat.f_frsize
+        if shm_bytes < _MIN_AUTO_SHM_BYTES:
+            return None
+        total = int(shm_bytes * _AUTO_SHM_FRACTION)
+    return max(1, total // max(1, tokenizer_worker_num))
+
+
+def _describe_shm_size() -> str:
+    try:
+        stat = os.statvfs(_SHM_DIR)
+    except OSError:
+        return "unavailable"
+    return f"{stat.f_blocks * stat.f_frsize / (1 << 30):.1f} GiB"
+
+
+class ShmBudgetLease:
+    """Bytes a request holds in /dev/shm; ``release`` is idempotent."""
+
+    __slots__ = ("_budget", "nbytes")
+
+    def __init__(self, budget: ShmByteBudget, nbytes: int) -> None:
+        self._budget = budget
+        self.nbytes = nbytes
+
+    def release(self) -> None:
+        budget, self._budget = self._budget, None
+        if budget is not None:
+            budget._release(self.nbytes)
+
+    def __del__(self):
+        # Backstop for a state dropped on a path that never released it;
+        # the finalizer may run on any thread.
+        budget, self._budget = self._budget, None
+        if budget is not None:
+            budget._release_threadsafe(self.nbytes)
+
+
+class _BudgetWaiter:
+    __slots__ = (
+        "rids",
+        "nbytes",
+        "future",
+        "priority",
+        "enqueued_at",
+        "request_count",
+    )
+
+    def __init__(
+        self,
+        *,
+        rids: frozenset[str],
+        nbytes: int,
+        future: asyncio.Future[bool],
+        priority: int,
+        enqueued_at: float,
+        request_count: int,
+    ) -> None:
+        self.rids = rids
+        self.nbytes = nbytes
+        self.future = future
+        self.priority = priority
+        self.enqueued_at = enqueued_at
+        self.request_count = request_count
+
+
+class ShmByteBudget:
+    """A byte-weighted FIFO semaphore on the event loop.
+
+    A request larger than the whole budget is admitted once nothing else is
+    held, so it runs alone and admission never deadlocks.
+    """
+
+    def __init__(self, capacity_bytes: int) -> None:
+        self.capacity_bytes = capacity_bytes
+        self.held_bytes = 0
+        self._waiters: deque[_BudgetWaiter] = deque()
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._last_wait_log = float("-inf")
+
+    def live_waiter_count(self) -> int:
+        return sum(w.request_count for w in self._waiters if not w.future.done())
+
+    def try_acquire(self, nbytes: int) -> Optional[ShmBudgetLease]:
+        if not self._waiters and self._fits(nbytes):
+            self.held_bytes += nbytes
+            return ShmBudgetLease(self, nbytes)
+        return None
+
+    def try_acquire_batch(
+        self, sizes: Sequence[int]
+    ) -> Optional[list[Optional[ShmBudgetLease]]]:
+        total = sum(sizes)
+        if total == 0:
+            return [None for _ in sizes]
+        if not self._waiters and self._fits(total):
+            self.held_bytes += total
+            return [ShmBudgetLease(self, s) if s > 0 else None for s in sizes]
+        return None
+
+    async def acquire(
+        self,
+        nbytes: int,
+        *,
+        rid: Optional[str] = None,
+        max_queued: Optional[int] = None,
+        existing_queued: int = 0,
+        priority: int = 0,
+        enable_priority_scheduling: bool = False,
+        schedule_low_priority_values_first: bool = False,
+        timeout_s: Optional[float] = None,
+        on_wait_start: Optional[Callable[[], None]] = None,
+        on_wait_end: Optional[Callable[[bool], None]] = None,
+    ) -> Optional[ShmBudgetLease]:
+        self._loop = asyncio.get_running_loop()
+        if not self._waiters and self._fits(nbytes):
+            self.held_bytes += nbytes
+            return ShmBudgetLease(self, nbytes)
+        admitted = await self._enqueue_and_wait(
+            nbytes,
+            rids=frozenset((rid,)) if rid is not None else frozenset(),
+            request_count=1,
+            max_queued=max_queued,
+            existing_queued=existing_queued,
+            priority=priority,
+            enable_priority_scheduling=enable_priority_scheduling,
+            schedule_low_priority_values_first=schedule_low_priority_values_first,
+            timeout_s=timeout_s,
+            on_wait_start=on_wait_start,
+            on_wait_end=on_wait_end,
+        )
+        if not admitted:
+            return None
+        return ShmBudgetLease(self, nbytes)
+
+    async def acquire_batch(
+        self,
+        sizes: Sequence[int],
+        *,
+        rids: Sequence[str] = (),
+        max_queued: Optional[int] = None,
+        existing_queued: int = 0,
+        priority: int = 0,
+        enable_priority_scheduling: bool = False,
+        schedule_low_priority_values_first: bool = False,
+        timeout_s: Optional[float] = None,
+        on_wait_start: Optional[Callable[[], None]] = None,
+        on_wait_end: Optional[Callable[[bool], None]] = None,
+    ) -> Optional[list[Optional[ShmBudgetLease]]]:
+        """Acquire bytes for a whole batch atomically and split into per-item leases."""
+        self._loop = asyncio.get_running_loop()
+        total = sum(sizes)
+        if total == 0:
+            return [None for _ in sizes]
+        if not self._waiters and self._fits(total):
+            self.held_bytes += total
+            return [ShmBudgetLease(self, s) if s > 0 else None for s in sizes]
+        admitted = await self._enqueue_and_wait(
+            total,
+            rids=frozenset(rids),
+            request_count=max(1, len(sizes)),
+            max_queued=max_queued,
+            existing_queued=existing_queued,
+            priority=priority,
+            enable_priority_scheduling=enable_priority_scheduling,
+            schedule_low_priority_values_first=schedule_low_priority_values_first,
+            timeout_s=timeout_s,
+            on_wait_start=on_wait_start,
+            on_wait_end=on_wait_end,
+        )
+        if not admitted:
+            return None
+        return [ShmBudgetLease(self, s) if s > 0 else None for s in sizes]
+
+    async def _enqueue_and_wait(
+        self,
+        nbytes: int,
+        *,
+        rids: frozenset[str],
+        request_count: int,
+        max_queued: Optional[int],
+        existing_queued: int,
+        priority: int,
+        enable_priority_scheduling: bool,
+        schedule_low_priority_values_first: bool,
+        timeout_s: Optional[float],
+        on_wait_start: Optional[Callable[[], None]],
+        on_wait_end: Optional[Callable[[bool], None]],
+    ) -> bool:
+        assert self._loop is not None
+        self._prune_done_waiters()
+        if max_queued is not None:
+            live_waiters = self.live_waiter_count()
+            if existing_queued + live_waiters + request_count > max_queued:
+                evicted = False
+                if (
+                    enable_priority_scheduling
+                    and request_count == 1
+                    and live_waiters > 0
+                    and existing_queued + live_waiters <= max_queued
+                ):
+                    direction = 1 if schedule_low_priority_values_first else -1
+                    candidates = [
+                        w
+                        for w in self._waiters
+                        if not w.future.done() and w.request_count == 1
+                    ]
+                    if candidates:
+                        candidate = max(
+                            candidates,
+                            key=lambda w: (direction * w.priority, w.enqueued_at),
+                        )
+                        if direction * priority < direction * candidate.priority:
+                            self._waiters.remove(candidate)
+                            candidate.future.set_exception(
+                                ShmBudgetRejectedError(
+                                    "The request is aborted by a higher priority request."
+                                )
+                            )
+                            evicted = True
+                if not evicted:
+                    raise ShmBudgetRejectedError("The request queue is full.")
+
+        self._log_wait(nbytes)
+        waiter: asyncio.Future[bool] = self._loop.create_future()
+        entry = _BudgetWaiter(
+            rids=rids,
+            nbytes=nbytes,
+            future=waiter,
+            priority=priority,
+            enqueued_at=time.monotonic(),
+            request_count=request_count,
+        )
+        self._waiters.append(entry)
+        admitted = False
+        try:
+            if on_wait_start is not None:
+                on_wait_start()
+            if timeout_s is not None and timeout_s > 0:
+                admitted = await asyncio.wait_for(waiter, timeout=timeout_s)
+            else:
+                admitted = await waiter
+        except asyncio.TimeoutError:
+            self._cleanup_waiter(entry)
+            raise ShmBudgetRejectedError("Request waiting timeout reached.") from None
+        except BaseException:
+            self._cleanup_waiter(entry)
+            raise
+        finally:
+            if on_wait_end is not None:
+                on_wait_end(admitted)
+        return admitted
+
+    def _cleanup_waiter(self, entry: _BudgetWaiter) -> None:
+        waiter = entry.future
+        if (
+            waiter.done()
+            and not waiter.cancelled()
+            and waiter.exception() is None
+            and waiter.result() is True
+        ):
+            # Admitted, then cancelled or timed out before resuming.
+            self._release(entry.nbytes)
+        else:
+            # A release, eviction, or abort may already have dropped the entry.
+            if entry in self._waiters:
+                self._waiters.remove(entry)
+            self._admit_waiters()
+
+    def _prune_done_waiters(self) -> None:
+        while self._waiters and self._waiters[0].future.done():
+            self._waiters.popleft()
+
+    def cancel_waiters(self, rids: set[str]) -> int:
+        """Wake queued waiters covered by ``rids`` without admitting them, then admit peers."""
+        if not self._waiters or not rids:
+            return 0
+        cancelled = 0
+        remaining: deque[_BudgetWaiter] = deque()
+        while self._waiters:
+            entry = self._waiters.popleft()
+            if entry.rids and entry.rids.issubset(rids):
+                if not entry.future.done():
+                    entry.future.set_result(False)
+                cancelled += 1
+            else:
+                remaining.append(entry)
+        self._waiters = remaining
+        if cancelled:
+            self._admit_waiters()
+        return cancelled
+
+    def _fits(self, nbytes: int) -> bool:
+        return self.held_bytes == 0 or self.held_bytes + nbytes <= self.capacity_bytes
+
+    def _release(self, nbytes: int) -> None:
+        self.held_bytes -= nbytes
+        self._admit_waiters()
+
+    def _release_threadsafe(self, nbytes: int) -> None:
+        loop = self._loop
+        try:
+            if loop is not None and not loop.is_closed():
+                loop.call_soon_threadsafe(self._release, nbytes)
+        except RuntimeError:
+            pass  # The loop closed at shutdown.
+
+    def _admit_waiters(self) -> None:
+        while self._waiters:
+            entry = self._waiters[0]
+            if entry.future.done():
+                self._waiters.popleft()
+                continue
+            if not self._fits(entry.nbytes):
+                return
+            self._waiters.popleft()
+            self.held_bytes += entry.nbytes
+            entry.future.set_result(True)
+
+    def _log_wait(self, nbytes: int) -> None:
+        now = time.monotonic()
+        if now - self._last_wait_log < _WAIT_LOG_INTERVAL_S:
+            return
+        self._last_wait_log = now
+        logger.warning(
+            "Multimodal features (%.1f MiB) wait for the /dev/shm budget: "
+            "%.1f of %.1f MiB held by unfinished requests. Raise "
+            "--mm-feature-shm-budget-mb or the /dev/shm size to admit more.",
+            nbytes / (1 << 20),
+            self.held_bytes / (1 << 20),
+            self.capacity_bytes / (1 << 20),
+        )
+
+
+class ShmFeatureWriter:
+    """Writes features under the budget, a request's segments in parallel."""
+
+    @classmethod
+    def from_config(
+        cls, *, requested_mb: int, tokenizer_worker_num: int
+    ) -> Optional[ShmFeatureWriter]:
+        """None without a budget: features are then written on the event loop,
+        whose stall is the only bound on what waits for /dev/shm."""
+        budget_bytes = resolve_shm_budget_bytes(
+            requested_mb=requested_mb, tokenizer_worker_num=tokenizer_worker_num
+        )
+        if budget_bytes is None:
+            logger.info(
+                "Multimodal /dev/shm feature budget: off, features are written on "
+                "the event loop (--mm-feature-shm-budget-mb %d, /dev/shm %s).",
+                requested_mb,
+                _describe_shm_size(),
+            )
+            return None
+        logger.info(
+            "Multimodal /dev/shm feature budget: %.0f MiB per tokenizer worker "
+            "(--mm-feature-shm-budget-mb %d, /dev/shm %s, %d tokenizer workers).",
+            budget_bytes / (1 << 20),
+            requested_mb,
+            _describe_shm_size(),
+            tokenizer_worker_num,
+        )
+        return cls(budget_bytes=budget_bytes)
+
+    def __init__(self, *, budget_bytes: int) -> None:
+        self.budget = ShmByteBudget(budget_bytes)
+
+    async def acquire_batch(
+        self,
+        objs: Sequence,
+        *,
+        rids: Sequence[str] = (),
+        block_on_budget: bool = True,
+        max_queued: Optional[int] = None,
+        existing_queued: int = 0,
+        priority: int = 0,
+        enable_priority_scheduling: bool = False,
+        schedule_low_priority_values_first: bool = False,
+        timeout_s: Optional[float] = None,
+        on_wait_start: Optional[Callable[[], None]] = None,
+        on_wait_end: Optional[Callable[[bool], None]] = None,
+    ) -> tuple[Optional[list[Optional[ShmBudgetLease]]], bool]:
+        """Reserve SHM budget for ``objs`` before entering a guarded batch region.
+
+        Returns ``(leases, force_inline)``. When ``block_on_budget`` is False
+        and the batch does not fit immediately, returns ``(None, True)`` so the
+        caller falls back to inline feature transport without blocking.
+        """
+        sizes = [
+            sum(t.numel() * t.element_size() for t, _ in shm_feature_writes(obj))
+            for obj in objs
+        ]
+        if not block_on_budget:
+            leases = self.budget.try_acquire_batch(sizes)
+            if leases is None:
+                return None, True
+            return leases, False
+        leases = await self.budget.acquire_batch(
+            sizes,
+            rids=rids,
+            max_queued=max_queued,
+            existing_queued=existing_queued,
+            priority=priority,
+            enable_priority_scheduling=enable_priority_scheduling,
+            schedule_low_priority_values_first=schedule_low_priority_values_first,
+            timeout_s=timeout_s,
+            on_wait_start=on_wait_start,
+            on_wait_end=on_wait_end,
+        )
+        return leases, False
+
+    async def write(
+        self,
+        obj,
+        *,
+        pending_handles: list,
+        rid: Optional[str] = None,
+        is_aborted: Optional[Callable[[], bool]] = None,
+        preacquired_lease: Optional[ShmBudgetLease] = None,
+        block_on_budget: bool = True,
+        force_inline: bool = False,
+        max_queued: Optional[int] = None,
+        existing_queued: int = 0,
+        priority: int = 0,
+        enable_priority_scheduling: bool = False,
+        schedule_low_priority_values_first: bool = False,
+        timeout_s: Optional[float] = None,
+        on_wait_start: Optional[Callable[[], None]] = None,
+        on_wait_end: Optional[Callable[[bool], None]] = None,
+    ) -> Optional[ShmBudgetLease]:
+        """Wrap ``obj``'s features; the caller owns the returned lease.
+
+        Segments created here are in ``pending_handles``, also on failure.
+        """
+        if force_inline:
+            if preacquired_lease is not None:
+                preacquired_lease.release()
+            wrap_shm_features(obj, force_inline=True)
+            return None
+        writes = shm_feature_writes(obj)
+        if not writes:
+            if preacquired_lease is not None:
+                preacquired_lease.release()
+            wrap_shm_features(obj, pending_handles=pending_handles)
+            return None
+        total_bytes = sum(t.numel() * t.element_size() for t, _ in writes)
+        if preacquired_lease is not None and total_bytes <= preacquired_lease.nbytes:
+            lease: Optional[ShmBudgetLease] = preacquired_lease
+        elif preacquired_lease is not None or not block_on_budget:
+            # A VMM spill can outgrow the reservation. Try the actual size
+            # without waiting for siblings held until UNBLOCK.
+            if preacquired_lease is not None:
+                preacquired_lease.release()
+            lease = self.budget.try_acquire(total_bytes)
+            if lease is None:
+                wrap_shm_features(obj, force_inline=True)
+                return None
+        else:
+            lease = await self.budget.acquire(
+                total_bytes,
+                rid=rid,
+                max_queued=max_queued,
+                existing_queued=existing_queued,
+                priority=priority,
+                enable_priority_scheduling=enable_priority_scheduling,
+                schedule_low_priority_values_first=schedule_low_priority_values_first,
+                timeout_s=timeout_s,
+                on_wait_start=on_wait_start,
+                on_wait_end=on_wait_end,
+            )
+            if lease is None:
+                return None
+        try:
+            if is_aborted is not None and is_aborted():
+                lease.release()
+                return None
+            wrap_shm_features(obj, pending_handles=pending_handles)
+        except BaseException:
+            lease.release()
+            raise
+        return lease

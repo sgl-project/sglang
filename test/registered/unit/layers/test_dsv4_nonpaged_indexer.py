@@ -50,13 +50,10 @@ class TestDSV4NonPagedIndexer(CustomTestCase):
             use_prefill_cuda_graph=overrides.get("prefill_graph", False)
         )
         with (
-            envs.SGLANG_OPT_DSV4_NONPAGED_INDEXER.override(
-                overrides.get("enabled", True)
-            ),
             envs.SGLANG_OPT_USE_TILELANG_INDEXER.override(False),
             envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.override(False),
-            patch(f"{_INDEXER}.is_cuda", return_value=True),
-            patch(f"{_INDEXER}.is_hip", return_value=False),
+            patch(f"{_INDEXER}.is_cuda", return_value=overrides.get("cuda", True)),
+            patch(f"{_INDEXER}.is_hip", return_value=overrides.get("hip", False)),
             get_parallel().override(attn_cp_size=1),
             patch(
                 f"{_INDEXER}.is_in_tc_piecewise_cuda_graph",
@@ -75,7 +72,8 @@ class TestDSV4NonPagedIndexer(CustomTestCase):
     def test_eligibility_is_fail_closed(self):
         self.assertTrue(self._is_eligible())
         for case in (
-            {"enabled": False},
+            {"cuda": False},
+            {"hip": True},
             {"mode": ForwardMode.DECODE},
             {"original_mode": ForwardMode.DECODE},
             {"batch_size": 2},

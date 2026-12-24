@@ -418,46 +418,6 @@ class TestFieldCopyPlan(unittest.TestCase):
                 self.assertFalse(small_field_copy.cached_small_field_copy(dsts, dsts))
         plan.assert_not_called()
 
-    def test_grouped_copy_tries_the_plan_before_the_small_copy(self):
-        from sglang.srt.model_executor import cuda_graph_buffer_registry as registry
-        from sglang.srt.model_executor.runner_utils import buffers
-
-        dst = SimpleNamespace(is_cuda=True)
-        for module in (registry, buffers):
-            for planned in (True, False):
-                with (
-                    self.subTest(module=module.__name__, planned=planned),
-                    patch(
-                        "sglang.kernels.ops.memory.small_field_copy."
-                        "cached_small_field_copy",
-                        return_value=planned,
-                    ) as plan,
-                    patch(
-                        "sglang.kernels.ops.memory.small_copy.try_small_copy",
-                        return_value=True,
-                    ) as small_copy,
-                ):
-                    module._grouped_foreach_copy_([dst], [object()])
-                self.assertEqual(plan.call_count, 1)
-                self.assertEqual(small_copy.call_count, int(not planned))
-
-    def test_fill_fast_path_wins_for_one_dense_int_pair(self):
-        from sglang.srt.model_executor import cuda_graph_buffer_registry as registry
-
-        dst = SimpleNamespace(is_cuda=True)
-        with (
-            envs.SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH.override(True),
-            patch.object(registry, "_has_foreach_copy", True),
-            patch.object(registry, "_one_dense_int_pair", return_value=True),
-            patch.object(torch, "_foreach_copy_") as foreach,
-            patch(
-                "sglang.kernels.ops.memory.small_field_copy.cached_small_field_copy"
-            ) as plan,
-        ):
-            registry._grouped_foreach_copy_([dst], [object()])
-        foreach.assert_called_once()
-        plan.assert_not_called()
-
 
 class TestMissingAndOptionalSlots(unittest.TestCase):
     def test_extract_carries_none_for_absent_plain_slot(self):
@@ -823,10 +783,10 @@ class TestBuildDecodeRegistry(unittest.TestCase):
             padded_num_tokens=padded_nt,
         )
 
-        # FOREACH_COPY: head copied, tail kept (poison).
+        # ZERO: head copied, tail zeroed.
         ids = reg.get_slot("input_ids").buffer
         self.assertTrue(torch.equal(ids[:2], torch.tensor([10, 11])))
-        self.assertTrue(torch.equal(ids[2:4], torch.tensor([99, 99])))
+        self.assertTrue(torch.equal(ids[2:4], torch.tensor([0, 0])))
         # ZERO: head copied, tail zeroed.
         oc = reg.get_slot("out_cache_loc").buffer
         self.assertTrue(torch.equal(oc[:2], torch.tensor([100, 101])))

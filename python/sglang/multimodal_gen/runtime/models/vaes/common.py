@@ -30,9 +30,36 @@ from sglang.multimodal_gen.runtime.distributed import (
     model_parallel_is_initialized,
 )
 from sglang.multimodal_gen.runtime.distributed.utils import all_gather_single
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
+
+
+def blend_tile_overlap(
+    a: torch.Tensor, b: torch.Tensor, blend_extent: int, dim: int
+) -> torch.Tensor:
+    """Cross-fade `a`'s last `blend_extent` slices into `b`'s first along `dim`, in place.
+
+    Bitwise equal to scaling one slice at a time by the Python floats
+    `1 - i / extent` and `i / extent`: those scalars run in the op-math dtype,
+    so the weights are the same doubles rounded to it, and each product is
+    rounded to `b`'s dtype before the add.
+    """
+    blend_extent = min(a.shape[dim], b.shape[dim], blend_extent)
+    if blend_extent <= 0:
+        return b
+    opmath = torch.float64 if b.dtype == torch.float64 else torch.float32
+    shape = [1] * b.dim()
+    shape[dim] = blend_extent
+    take = (
+        torch.arange(blend_extent, device=b.device, dtype=torch.float64) / blend_extent
+    )
+    keep = (1 - take).to(opmath).view(shape)
+    take = take.to(opmath).view(shape)
+    head = b.narrow(dim, 0, blend_extent)
+    tail = a.narrow(dim, a.shape[dim] - blend_extent, blend_extent)
+    head.copy_((tail * keep).to(b.dtype) + (head * take).to(b.dtype))
+    return b
 
 
 @lru_cache(maxsize=1)
@@ -203,29 +230,7 @@ class ParallelTiledVAE(ABC, nn.Module, LayerwiseOffloadableModuleMixin):
     def _blend(
         a: torch.Tensor, b: torch.Tensor, blend_extent: int, dim: int
     ) -> torch.Tensor:
-        """Cross-fade `a`'s last `blend_extent` slices into `b`'s first along `dim`, in place.
-
-        Bitwise equal to scaling one slice at a time by the Python floats
-        `1 - i / extent` and `i / extent`: those scalars run in the op-math dtype,
-        so the weights are the same doubles rounded to it, and each product is
-        rounded to `b`'s dtype before the add.
-        """
-        blend_extent = min(a.shape[dim], b.shape[dim], blend_extent)
-        if blend_extent <= 0:
-            return b
-        opmath = torch.float64 if b.dtype == torch.float64 else torch.float32
-        shape = [1] * b.dim()
-        shape[dim] = blend_extent
-        take = (
-            torch.arange(blend_extent, device=b.device, dtype=torch.float64)
-            / blend_extent
-        )
-        keep = (1 - take).to(opmath).view(shape)
-        take = take.to(opmath).view(shape)
-        head = b.narrow(dim, 0, blend_extent)
-        tail = a.narrow(dim, a.shape[dim] - blend_extent, blend_extent)
-        head.copy_((tail * keep).to(b.dtype) + (head * take).to(b.dtype))
-        return b
+        return blend_tile_overlap(a, b, blend_extent, dim)
 
     def blend_v(
         self, a: torch.Tensor, b: torch.Tensor, blend_extent: int

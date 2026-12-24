@@ -571,9 +571,7 @@ class DotsSpeechEncoder(DotsSpeechPreTrainedModel):
             chunk = chunk * self._temporal_mask(chunk, chunk_valid_mel_lens)
         return chunk
 
-    def _forward_conv2d_stem(
-        self, input_features, input_seq_lens=None, audio_sample_lens=None
-    ):
+    def _forward_conv2d_stem(self, input_features, audio_sample_lens=None):
         """Conv2D stem: 3x Conv2d(stride=2) → 8x downsample. Returns [B, T/8, embed_dim]."""
         x = input_features.unsqueeze(1)  # [B, 1, 128, T]
 
@@ -640,9 +638,7 @@ class DotsSpeechEncoder(DotsSpeechPreTrainedModel):
             return_dict if return_dict is not None else self.config.use_return_dict
         )
         if self.use_conv2d_stem:
-            inputs_embeds = self._forward_conv2d_stem(
-                input_features, input_seq_lens, audio_sample_lens
-            )
+            inputs_embeds = self._forward_conv2d_stem(input_features, audio_sample_lens)
         elif self.use_latent_input:
             inputs_embeds = self._forward_latent_stem(input_features)
         else:

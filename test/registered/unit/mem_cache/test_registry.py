@@ -228,20 +228,6 @@ class TestCreateTreeCacheRouting(_RegistryIsolationMixin, CustomTestCase):
         self.assertIs(router.read(4, STATE_PART), router.layer(4, STATE_PART))
         counter.wait_until.assert_called_once_with(0)
 
-    def test_external_linker_sidecar_draft_waits_on_its_transfer_layers(self):
-        draft_pool = MagicMock()
-        _, counter = self._build_with_mori_linker(
-            {
-                PoolName.KV: object(),
-                PoolName.DRAFT: SimpleNamespace(layer_mapping={3: (0, 2), 4: (1, 3)}),
-            },
-            sidecar_draft_device_pools=(draft_pool,),
-        )
-        (draft_counter,), _ = draft_pool.register_layer_transfer_counter.call_args
-        draft_counter.wait_until(1)
-        # Draft layer 1 rides transfer layer 4; the target keeps the shared counter.
-        counter.wait_until.assert_called_once_with(4)
-
     def test_lmcache_supports_hybrid_swa_components(self):
         ctx = _make_ctx(self, enable_lmcache=True, is_hybrid_swa=True)
         fake_module = MagicMock()

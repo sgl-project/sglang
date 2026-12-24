@@ -47,6 +47,7 @@ from sglang.srt.model_executor.forward_context import (
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.model_interfaces import prepare_language_model_inputs
 from sglang.srt.model_executor.runner.base_runner import BaseRunner
+from sglang.srt.model_executor.runner_utils.pp_proxy import pack_mm_input_embeds
 from sglang.srt.model_executor.runner_utils.shared_read_event import (
     maybe_publish_prefill_shared_read_done,
 )
@@ -354,7 +355,7 @@ class EagerRunner(BaseRunner):
                     forward_batch,
                     **kwargs,
                 )
-        return ret
+        return pack_mm_input_embeds(output=ret, batch=forward_batch)
 
     def _execute_extend_cp(
         self, forward_batch: ForwardBatch, kwargs: dict

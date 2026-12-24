@@ -75,12 +75,6 @@ class TestKVCacheDtypeSkipLayersArgs(CustomTestCase):
         args._model_config = model_config or _model_config()
         return args
 
-    def test_unset_flag_is_ignored(self):
-        args = ServerArgs(model_path="dummy")
-        with patch.object(kv_cache_hook, "model_config_of") as model_config_of:
-            handle_cache_compatibility(args)
-        model_config_of.assert_not_called()
-
     def test_sliding_window_accepted(self):
         handle_cache_compatibility(self._make_args())
 

@@ -55,7 +55,7 @@ def _require_flydsl():
 _BF16_VERIFY_MAX_M = 320
 
 
-def _pick_flydsl_config(M: int, topk: int, E: int, mxfp4: bool) -> dict:
+def _pick_flydsl_config(M: int, topk: int, mxfp4: bool) -> dict:
     rows = M * topk
     table = (
         {"small": _SMALL_M_FP4, "mid": _MID_M_FP4, "large": _LARGE_M_FP4}
@@ -310,7 +310,7 @@ def muse_moe_flydsl(
     else:
         assert K == kw and I == iw, "shape mismatch between w13/w2/hidden"
     if cfg is None:
-        cfg = _pick_flydsl_config(M, topk, E, mxfp4)
+        cfg = _pick_flydsl_config(M, topk, mxfp4)
     assert (
         K % cfg["BLOCK_K"] == 0 and I % cfg["BLOCK_K"] == 0 and cfg["BLOCK_K"] % 32 == 0
     )

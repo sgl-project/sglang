@@ -237,7 +237,6 @@ class TestZeroSmScratchLayout(CustomTestCase):
     @contextmanager
     def _support(self, *, multicast, same_node):
         with (
-            envs.SGLANG_ENABLE_KV_SHARD_ZERO_SM_GATHER.override(True),
             unittest.mock.patch(
                 "sglang.srt.mem_cache.page_interleave_pool.is_cuda",
                 return_value=True,

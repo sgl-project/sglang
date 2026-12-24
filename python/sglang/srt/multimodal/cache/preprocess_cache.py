@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import ctypes
 import sys
 import threading
 from collections import OrderedDict
@@ -33,6 +34,37 @@ K = TypeVar("K")
 V = TypeVar("V")
 _USE_RESULT = object()
 
+# Retain an item computed after its key was seen before, or one whose request
+# carries another item the cache has seen: a conversation resending its history.
+ADMIT_ON_REUSE = "reuse"
+# Retain every computed item.
+ADMIT_ALL = "all"
+CACHE_ADMISSION_POLICIES = (ADMIT_ON_REUSE, ADMIT_ALL)
+_TRIM_THRESHOLD_BYTES = 256 * 1024 * 1024
+_TRIM_LOCK = threading.Lock()
+_MALLOC_TRIM: Optional[Callable[[int], int]] = None
+if sys.platform == "linux":
+    try:
+        _libc = ctypes.CDLL("libc.so.6")
+        _malloc_trim = _libc.malloc_trim
+        _malloc_trim.argtypes = [ctypes.c_size_t]
+        _malloc_trim.restype = ctypes.c_int
+        _MALLOC_TRIM = _malloc_trim
+    except (OSError, AttributeError):
+        _MALLOC_TRIM = None
+
+
+def _trim_host_heap(*, blocking: bool = False) -> None:
+    """return freed multi-arena glibc heap pages to the os"""
+    if _MALLOC_TRIM is None:
+        return
+    if not _TRIM_LOCK.acquire(blocking=blocking):
+        return
+    try:
+        _MALLOC_TRIM(0)
+    finally:
+        _TRIM_LOCK.release()
+
 
 @dataclass(frozen=True)
 class CacheLookup(Generic[V]):
@@ -55,6 +87,8 @@ class CacheMiss(Generic[K, V]):
     future: concurrent.futures.Future[V]
     generation: int
     should_compute: bool
+    evicted: Optional[V] = None
+    seen_before: bool = False
 
 
 class MissAbandoned(RuntimeError):
@@ -133,25 +167,42 @@ class MultimodalPreprocessCache(Generic[K, V]):
     computations are tracked separately and are not part of the LRU budget.
     ``clear()`` invalidates cache writes from old computations so a flush cannot
     be undone by work that started before it.
+
+    ``admission`` decides which computed values are retained (``admits``). The
+    reuse policy remembers the last ``max_entries`` keys it saw, without values.
     """
 
-    def __init__(self, max_size_bytes: int, max_entries: int = 8192):
+    def __init__(
+        self,
+        max_size_bytes: int,
+        max_entries: int = 8192,
+        *,
+        admission: str = ADMIT_ON_REUSE,
+    ):
         if max_size_bytes < 0:
             raise ValueError("max_size_bytes must be non-negative")
         if max_entries <= 0:
             raise ValueError("max_entries must be positive")
+        if admission not in CACHE_ADMISSION_POLICIES:
+            raise ValueError(
+                f"admission must be one of {CACHE_ADMISSION_POLICIES}, got {admission!r}"
+            )
         self.max_size_bytes = max_size_bytes
         self.max_entries = max_entries
+        self.admission = admission
         self._entries: OrderedDict[K, _Entry[V]] = OrderedDict()
+        self._seen: OrderedDict[K, None] = OrderedDict()
         self._inflight: dict[K, tuple[concurrent.futures.Future[V], int]] = {}
         self._background_tasks: set[asyncio.Task] = set()
         self._lock = threading.Lock()
         self._generation = 0
+        self._bytes_since_trim = 0
         self.current_size_bytes = 0
         self.hits = 0
         self.misses = 0
         self.evictions = 0
         self.singleflight_joins = 0
+        self.declined = 0
 
     @property
     def enabled(self) -> bool:
@@ -202,6 +253,41 @@ class MultimodalPreprocessCache(Generic[K, V]):
             self.hits += 1
             return entry.value
 
+    def _insert_entry_locked(
+        self,
+        key: K,
+        value: V,
+        size_bytes: int,
+        *,
+        generation: Optional[int],
+    ) -> Optional[bool]:
+        """Insert under the lock so replaced/evicted entries drop before trimming."""
+        with self._lock:
+            # A pre-flush computation may finish, but it must not repopulate the
+            # new cache generation.
+            if generation is not None and generation != self._generation:
+                return None
+            reclaimed_bytes = 0
+            old = self._entries.pop(key, None)
+            if old is not None:
+                self.current_size_bytes -= old.size_bytes
+                reclaimed_bytes += old.size_bytes
+            while self._entries and (
+                self.current_size_bytes + size_bytes > self.max_size_bytes
+                or len(self._entries) >= self.max_entries
+            ):
+                _, evicted = self._entries.popitem(last=False)
+                self.current_size_bytes -= evicted.size_bytes
+                reclaimed_bytes += evicted.size_bytes
+                self.evictions += 1
+            self._entries[key] = _Entry(value=value, size_bytes=size_bytes)
+            self.current_size_bytes += size_bytes
+            self._bytes_since_trim += reclaimed_bytes + size_bytes
+            if self._bytes_since_trim >= _TRIM_THRESHOLD_BYTES:
+                self._bytes_since_trim = 0
+                return True
+            return False
+
     def put(
         self,
         key: K,
@@ -223,24 +309,52 @@ class MultimodalPreprocessCache(Generic[K, V]):
         if size_bytes is None or size_bytes < 0 or size_bytes > self.max_size_bytes:
             return False
 
-        with self._lock:
-            # A pre-flush computation may finish, but it must not repopulate the
-            # new cache generation.
-            if _generation is not None and _generation != self._generation:
-                return False
-            old = self._entries.pop(key, None)
-            if old is not None:
-                self.current_size_bytes -= old.size_bytes
-            while self._entries and (
-                self.current_size_bytes + size_bytes > self.max_size_bytes
-                or len(self._entries) >= self.max_entries
-            ):
-                _, evicted = self._entries.popitem(last=False)
-                self.current_size_bytes -= evicted.size_bytes
-                self.evictions += 1
-            self._entries[key] = _Entry(value=value, size_bytes=size_bytes)
-            self.current_size_bytes += size_bytes
+        should_trim = self._insert_entry_locked(
+            key, value, size_bytes, generation=_generation
+        )
+        if should_trim is None:
+            return False
+        if should_trim:
+            _trim_host_heap(blocking=False)
+        return True
+
+    def _record_seen_locked(self, key: K) -> bool:
+        if not self.enabled or self.admission != ADMIT_ON_REUSE:
+            return False
+        if key in self._seen:
+            self._seen.move_to_end(key)
             return True
+        self._seen[key] = None
+        if len(self._seen) > self.max_entries:
+            self._seen.popitem(last=False)
+        return False
+
+    def note_seen(self, key: K, *, generation: Optional[int] = None) -> bool:
+        """Record a key computed by a request; return whether it was seen before.
+
+        When ``generation`` is provided and predates ``clear()``, the stale
+        probe leaves ``_seen`` untouched and returns ``False``.
+        """
+        if not self.enabled or self.admission != ADMIT_ON_REUSE:
+            return False
+        with self._lock:
+            if generation is not None and generation != self._generation:
+                return False
+            return self._record_seen_locked(key)
+
+    def admits(self, *, seen_before: bool, request_seen_any: bool) -> bool:
+        """Whether to retain a computed value, under the admission policy.
+
+        ``request_seen_any``: another input of the same request hit the cache or
+        was seen before.
+        """
+        if not self.enabled:
+            return False
+        admitted = self.admission == ADMIT_ALL or seen_before or request_seen_any
+        if not admitted:
+            with self._lock:
+                self.declined += 1
+        return admitted
 
     def pop(self, key: K) -> Optional[V]:
         """Remove and return one entry without changing hit/miss counters."""
@@ -254,11 +368,16 @@ class MultimodalPreprocessCache(Generic[K, V]):
     def clear(self) -> None:
         """Drop values and prevent older in-flight work from repopulating them."""
         with self._lock:
+            cleared_bytes = self.current_size_bytes
             self._entries.clear()
+            self._seen.clear()
             self.current_size_bytes = 0
+            self._bytes_since_trim = 0
             # Let active requests finish, but prevent work started before this
             # flush from repopulating the cache afterwards.
             self._generation += 1
+        if cleared_bytes > 0:
+            _trim_host_heap(blocking=True)
 
     async def get_or_compute(
         self,
@@ -351,6 +470,7 @@ class MultimodalPreprocessCache(Generic[K, V]):
         predicate: Optional[Callable[[K, V], bool]] = None,
         abandoned_generation: Optional[int] = None,
         join: bool = True,
+        record_seen: bool = False,
     ) -> list[CacheLookup[V] | CacheMiss[K, V]]:
         """Return hits and single-flight miss handles in input-key order.
 
@@ -388,6 +508,7 @@ class MultimodalPreprocessCache(Generic[K, V]):
                     )
                     continue
 
+                rejected = None
                 entry = self._entries.get(key)
                 if entry is not None and (
                     predicate is None or predicate(key, entry.value)
@@ -399,26 +520,48 @@ class MultimodalPreprocessCache(Generic[K, V]):
                 if entry is not None:
                     self._entries.pop(key)
                     self.current_size_bytes -= entry.size_bytes
+                    rejected = entry.value
 
                 self.misses += 1
+                seen_before = self._record_seen_locked(key) if record_seen else False
                 inflight = self._inflight.get(key)
                 if inflight is None or inflight[1] != self._generation:
                     future: concurrent.futures.Future[V] = concurrent.futures.Future()
                     generation = self._generation
                     self._inflight[key] = (future, generation)
                     results.append(
-                        CacheMiss(key, future, generation, should_compute=True)
+                        CacheMiss(
+                            key,
+                            future,
+                            generation,
+                            should_compute=True,
+                            evicted=rejected,
+                            seen_before=seen_before,
+                        )
                     )
                 elif not join:
                     future: concurrent.futures.Future[V] = concurrent.futures.Future()
                     results.append(
-                        CacheMiss(key, future, self._generation, should_compute=True)
+                        CacheMiss(
+                            key,
+                            future,
+                            self._generation,
+                            should_compute=True,
+                            evicted=rejected,
+                            seen_before=seen_before,
+                        )
                     )
                 else:
                     future, generation = inflight
                     self.singleflight_joins += 1
                     results.append(
-                        CacheMiss(key, future, generation, should_compute=False)
+                        CacheMiss(
+                            key,
+                            future,
+                            generation,
+                            should_compute=False,
+                            seen_before=seen_before,
+                        )
                     )
         return results
 
@@ -490,5 +633,7 @@ class MultimodalPreprocessCache(Generic[K, V]):
                 "misses": self.misses,
                 "evictions": self.evictions,
                 "singleflight_joins": self.singleflight_joins,
+                "declined": self.declined,
+                "seen": len(self._seen),
                 "inflight": len(self._inflight),
             }

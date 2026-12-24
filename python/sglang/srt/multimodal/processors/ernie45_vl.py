@@ -220,7 +220,6 @@ class Ernie4_5_VLImageProcessor(SGLangBaseProcessor):
     def _pixel_values_norm(
         self,
         pixel_values: torch.Tensor,
-        mm_kwargs: object,
     ) -> torch.Tensor:
         hf_config = self.hf_config
         vision_config = hf_config.vision_config
@@ -299,7 +298,7 @@ class Ernie4_5_VLImageProcessor(SGLangBaseProcessor):
         if result is not None:
             pixel_values = result["images"]
             if pixel_values is not None:
-                result["images"] = self._pixel_values_norm(pixel_values, kwargs)
+                result["images"] = self._pixel_values_norm(pixel_values)
             for key in list(result.keys()):
                 if result[key] is None:
                     del result[key]

@@ -1,19 +1,8 @@
-"""Local env registry for the experimental TRT-LLM LoRA fast path.
+"""Experimental TRT-LLM LoRA switches.
 
-Every flag here is gated by the single global master switch
-``SGLANG_EXPERIMENTAL_LORA_OPTI`` (defined in ``sglang.srt.environ``). When it is
-off, every local flag reads ``False``.
-
-Fine-grained switches live here beside their consumers.
-
-Default policy (applies only when ``SGLANG_EXPERIMENTAL_LORA_OPTI=1``):
-  * **common** flags — used by BOTH the qwen3.5 (FP8) and kimi (NVFP4) configs —
-    default ``True`` so they need not be repeated on every launch command.
-  * **non-shared** flags default ``False`` and must be set explicitly in the
-    launch environment for the model that needs them.
-
-C++-getenv flags (read via ``getenv`` in the JIT launcher, not in Python) are
-listed at the bottom for documentation only; set them in the launch env.
+With ``SGLANG_EXPERIMENTAL_LORA_OPTI`` off, booleans are false and the token
+limit reads its default. With it on, Qwen3.5 (FP8) and Kimi (NVFP4) share
+the default-on optimizations. Model-specific optimizations are opt-in.
 """
 
 import os
@@ -22,16 +11,19 @@ from sglang.srt.environ import envs
 
 
 def experimental_lora_enabled() -> bool:
-    """Master gate. All flags below are forced off unless this is set."""
     return envs.SGLANG_EXPERIMENTAL_LORA_OPTI.get()
 
 
 _TRUE = {"1", "true", "yes", "on"}
 
 
-class _GatedBool:
-    def __init__(self, name: str, default: bool):
+class _GatedField:
+    def __set_name__(self, owner, name: str):
         self._name = name
+
+
+class _GatedBool(_GatedField):
+    def __init__(self, default: bool):
         self._default = default
 
     def get(self) -> bool:
@@ -43,9 +35,8 @@ class _GatedBool:
         return raw.strip().lower() in _TRUE
 
 
-class _GatedInt:
-    def __init__(self, name: str, default: int):
-        self._name = name
+class _GatedInt(_GatedField):
+    def __init__(self, default: int):
         self._default = default
 
     def get(self) -> int:
@@ -58,54 +49,38 @@ class _GatedInt:
 
 class _LoraEnvs:
     # ---- common (qwen3.5 ∩ kimi): default True when experimental is on ----
-    SGLANG_ENABLE_LORA_SHRINK_SPLIT_K = _GatedBool(
-        "SGLANG_ENABLE_LORA_SHRINK_SPLIT_K", True
-    )
-    SGLANG_OPT_LORA_FUSED_MERGED_ALIGN = _GatedBool(
-        "SGLANG_OPT_LORA_FUSED_MERGED_ALIGN", True
-    )
-    SGLANG_OPT_LORA_FUSED_TOPK_PACK = _GatedBool(
-        "SGLANG_OPT_LORA_FUSED_TOPK_PACK", True
-    )
-    SGLANG_OPT_LORA_QKV_B_STORE = _GatedBool("SGLANG_OPT_LORA_QKV_B_STORE", True)
+    SGLANG_ENABLE_LORA_SHRINK_SPLIT_K = _GatedBool(True)
+    SGLANG_OPT_LORA_FUSED_MERGED_ALIGN = _GatedBool(True)
+    SGLANG_OPT_LORA_FUSED_TOPK_PACK = _GatedBool(True)
+    SGLANG_OPT_LORA_QKV_B_STORE = _GatedBool(True)
     # F1-①: prefill routing reuse — unify the A (shrink) stage's routing BLOCK_SIZE_M with
     # the B stage's at prefill (>=512 tokens) so the per-layer routing_cache key matches
     # across stages and the Triton align/sort runs once per layer-forward instead of once
     # per stage (4x at prefill). Dtype-agnostic (the chain is shared by fp8/nvfp4/bf16).
     # Decode (<512) keeps the opt1 fused merged-align path and its tuned shrink block.
-    SGLANG_OPT_LORA_PREFILL_ROUTING_REUSE = _GatedBool(
-        "SGLANG_OPT_LORA_PREFILL_ROUTING_REUSE", True
-    )
+    SGLANG_OPT_LORA_PREFILL_ROUTING_REUSE = _GatedBool(True)
 
     # ---- non-shared: default False, set explicitly in the launch env ----
     # kimi (NVFP4):
-    SGLANG_OPT_USE_JIT_KERNEL_MOE_ALIGN = _GatedBool(
-        "SGLANG_OPT_USE_JIT_KERNEL_MOE_ALIGN", False
-    )
+    SGLANG_OPT_USE_JIT_KERNEL_MOE_ALIGN = _GatedBool(False)
     # qwen3.5 (FP8):
-    SGLANG_OPT_LORA_OVERLAP_MAIN_ALLOC = _GatedBool(
-        "SGLANG_OPT_LORA_OVERLAP_MAIN_ALLOC", False
-    )
-    # (SGLANG_OPT_LORA_DOWN_FINALIZE_OVERLAP removed: net-neutral + base/decode-corruption hazard; serial down-LoRA only.)
-    SGLANG_OPT_LORA_SHARED_ADD_OVERLAP = _GatedBool(
-        "SGLANG_OPT_LORA_SHARED_ADD_OVERLAP", False
-    )
-    SGLANG_OPT_LORA_CUBLAS = _GatedBool("SGLANG_OPT_LORA_CUBLAS", False)
-    SGLANG_OPT_LORA_CUBLAS_A = _GatedBool("SGLANG_OPT_LORA_CUBLAS_A", False)
-    SGLANG_OPT_LORA_CUBLAS_B = _GatedBool("SGLANG_OPT_LORA_CUBLAS_B", False)
-    SGLANG_OPT_LORA_CUBLAS_GATE_UP = _GatedBool("SGLANG_OPT_LORA_CUBLAS_GATE_UP", False)
-    SGLANG_OPT_LORA_CUBLAS_QKV = _GatedBool("SGLANG_OPT_LORA_CUBLAS_QKV", False)
-    SGLANG_OPT_LORA_CUBLAS_KV_B = _GatedBool("SGLANG_OPT_LORA_CUBLAS_KV_B", False)
+    SGLANG_OPT_LORA_OVERLAP_MAIN_ALLOC = _GatedBool(False)
+    SGLANG_OPT_LORA_SHARED_ADD_OVERLAP = _GatedBool(False)
+    SGLANG_OPT_LORA_CUBLAS = _GatedBool(False)
+    SGLANG_OPT_LORA_CUBLAS_A = _GatedBool(False)
+    SGLANG_OPT_LORA_CUBLAS_B = _GatedBool(False)
+    SGLANG_OPT_LORA_CUBLAS_GATE_UP = _GatedBool(False)
+    SGLANG_OPT_LORA_CUBLAS_QKV = _GatedBool(False)
+    SGLANG_OPT_LORA_CUBLAS_KV_B = _GatedBool(False)
     # diagnostics / tuning:
-    SGLANG_OPT_LORA_SHRINK_TUNE = _GatedBool("SGLANG_OPT_LORA_SHRINK_TUNE", False)
+    SGLANG_OPT_LORA_SHRINK_TUNE = _GatedBool(False)
 
-    # kimi NVFP4 permute+quant fuse — read in kernels/ops/lora/moe/trtllm_lora_temp/core.py (Python) to pass
-    # a bool to the kernel, AND C++-side via getenv in the launcher. Default off (kimi-only).
-    SGLANG_OPT_FUSED_PERMUTE_QUANT = _GatedBool("SGLANG_OPT_FUSED_PERMUTE_QUANT", False)
+    # Kimi NVFP4 permute and quantization fusion.
+    SGLANG_OPT_FUSED_PERMUTE_QUANT = _GatedBool(False)
 
     # ---- integer knob ----
     # decode two-stream token ceiling (consulted only on the experimental path).
-    SGLANG_TWO_STREAM_MAX_TOKENS = _GatedInt("SGLANG_TWO_STREAM_MAX_TOKENS", 256)
+    SGLANG_TWO_STREAM_MAX_TOKENS = _GatedInt(256)
 
 
 lora_envs = _LoraEnvs()

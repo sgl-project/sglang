@@ -22,6 +22,7 @@ from sglang.srt.layers.moe.moe_runner.base import (
     register_pre_permute,
 )
 from sglang.srt.layers.moe.utils import MoeRunnerBackend
+from sglang.srt.runtime_context import get_context, get_exec
 from sglang.srt.utils import get_bool_env_var, is_gfx95_supported
 
 _SMALLM_MOE_ON = envs.SGLANG_ROCM_SMALLM_MOE.get()
@@ -134,6 +135,21 @@ def aiter_swiglu_oai_limit(config: MoeRunnerConfig) -> Optional[float]:
     return float(config.gemm1_clamp_limit)
 
 
+def aiter_deterministic_moe_covers(config: MoeRunnerConfig) -> bool:
+    """Whether AITER's fused_moe(deterministic=True) can run these experts: SwiGLU
+    (incl. SwiGLU-OAI) or gated SiLU, with an AITER build that has the option."""
+    if not (
+        _AITER_ACTIVATIONS.get(config.activation) == "Swiglu"
+        or aiter_swiglu_oai_limit(config) is not None
+        or (config.activation == "silu" and config.is_gated)
+    ):
+        return False
+    if not _aiter_fused_moe_supports_deterministic():
+        _warn_no_deterministic_moe()
+        return False
+    return True
+
+
 def _aiter_activation(config: MoeRunnerConfig):
     from aiter import ActivationType
 
@@ -166,6 +182,114 @@ def _aiter_fused_moe_supports_output() -> bool:
     from aiter.fused_moe import fused_moe
 
     return "output" in inspect.signature(fused_moe).parameters
+
+
+@functools.cache
+def _aiter_fused_moe_supports_deterministic() -> bool:
+    from aiter.fused_moe import fused_moe
+
+    return "deterministic" in inspect.signature(fused_moe).parameters
+
+
+@functools.cache
+def _warn_no_deterministic_moe() -> None:
+    logger.warning(
+        "This AITER build's fused_moe has no deterministic option, so MXFP4 MoE "
+        "results can depend on the batch in deterministic mode."
+    )
+
+
+# AITER's limits for fused_moe(deterministic=True) (_check_deterministic_supported in
+# aiter/fused_moe.py): hidden sizes are validated in multiples of 512 only, and the
+# fused MXFP8 quantize-and-sort kernel it uses takes at most 8,192 columns.
+_AITER_DETERMINISTIC_MOE_HIDDEN_MULTIPLE = 512
+_AITER_DETERMINISTIC_MOE_MAX_COLS = 8192
+
+
+def aiter_deterministic_moe_fits(
+    w13_weight: torch.Tensor,
+    w2_weight: torch.Tensor,
+    *,
+    hidden_pad: int,
+    intermediate_pad: int,
+    has_b13: bool,
+    has_b2: bool,
+) -> bool:
+    """Whether MXFP4 experts of these shapes are within the limits of AITER's
+    fused_moe(deterministic=True); w2 is [experts, hidden, intermediate / 2]."""
+    from aiter.fhmoe_contract import FHMOE_BUFFER_MAX_BYTES
+
+    hidden_size = w2_weight.shape[1]
+    intermediate_size = w2_weight.shape[2] * 2
+    max_weight_bytes = max(
+        w.numel() * w.element_size() for w in (w13_weight, w2_weight)
+    )
+    return (
+        hidden_size % _AITER_DETERMINISTIC_MOE_HIDDEN_MULTIPLE == 0
+        and max(hidden_size, intermediate_size) <= _AITER_DETERMINISTIC_MOE_MAX_COLS
+        # padded output columns are stored only with a stage-2 bias
+        and not (hidden_pad > 0 and not has_b2)
+        and not (intermediate_pad > 0 and has_b2 and not has_b13)
+        # each weight is addressed through one 32-bit buffer descriptor
+        and max_weight_bytes <= FHMOE_BUFFER_MAX_BYTES
+    )
+
+
+def deterministic_inference_enabled() -> bool:
+    """Whether the server runs --enable-deterministic-inference; False for a runner
+    driven without one (kernel tests, tools), which publishes no exec namespace."""
+    return (
+        get_context().is_config_namespace_published("exec")
+        and get_exec().deterministic.enable_deterministic_inference
+    )
+
+
+def _use_aiter_deterministic_moe(
+    config: MoeRunnerConfig,
+    quant_info: AiterMoeQuantInfo,
+    *,
+    gate_mode: Optional[str],
+    a1_scale: Optional[torch.Tensor],
+    output_dtype: torch.dtype,
+    stage2_scatter: Optional[torch.Tensor],
+) -> bool:
+    """Whether to run these experts with AITER's fused_moe(deterministic=True).
+
+    That option uses one fixed configuration with no atomics and no split-K, so a
+    token's result does not depend on its batch. It runs MXFP4 SwiGLU and gated SiLU
+    experts preshuffled gate/up-interleaved, with bf16 output, activations it
+    quantizes itself and no expert-parallel masking; other experts keep the
+    default path.
+    """
+    if not (
+        quant_info.quant_type == AiterQuantType.PER_1X32
+        and gate_mode is not None
+        and a1_scale is None
+        and quant_info.a2_scale is None
+        and stage2_scatter is None
+        and quant_info.expert_mask is None
+        and not quant_info.doweight_stage1
+        and output_dtype == torch.bfloat16
+        and deterministic_inference_enabled()
+        and is_gfx95_supported()
+    ):
+        return False
+    from aiter import dtypes
+    from aiter.ops.flydsl.moe_common import GateMode
+
+    return (
+        quant_info.w13_weight.dtype == dtypes.fp4x2
+        and gate_mode == GateMode.INTERLEAVE.value
+        and aiter_deterministic_moe_covers(config)
+        and aiter_deterministic_moe_fits(
+            quant_info.w13_weight,
+            quant_info.w2_weight,
+            hidden_pad=quant_info.hidden_pad,
+            intermediate_pad=quant_info.intermediate_pad,
+            has_b13=quant_info.b13 is not None,
+            has_b2=quant_info.b2 is not None,
+        )
+    )
 
 
 class AiterRunnerCore(MoeRunnerCore):
@@ -256,6 +380,20 @@ class AiterRunnerCore(MoeRunnerCore):
                 ),
             )
             extra["swiglu_limit"] = quant_info.swiglu_limit
+        if _use_aiter_deterministic_moe(
+            self.config,
+            quant_info,
+            gate_mode=extra.get("gate_mode"),
+            a1_scale=a1_scale,
+            output_dtype=extra.get("dtype", runner_input.hidden_states.dtype),
+            stage2_scatter=extra.get("stage2_scatter"),
+        ):
+            from aiter import dtypes
+
+            extra["deterministic"] = True
+            # Deterministic mode takes one activation dtype for every token
+            # count from the caller: MXFP8.
+            extra["quant_dtype_a"] = dtypes.fp8
         if self.config.no_combine:
             extra["no_combine"] = True
         elif (
@@ -289,6 +427,7 @@ class AiterRunnerCore(MoeRunnerCore):
             _SMALLM_MOE_ON
             and quant_info.w13_weight.element_size() == 1
             and not quant_info.fp8_activations
+            and not extra.get("deterministic")
         ):
             from sglang.kernels.ops.moe import smallm_moe_gfx950 as _smallm
 
@@ -775,8 +914,6 @@ def post_permute_aiter_to_standard(
 
 def _post_permute_aiter_to_deepep(
     runner_output: AiterRunnerOutput,
-    quant_info: AiterMoeQuantInfo,
-    runner_config: MoeRunnerConfig,
     running_state: dict,
     is_normal: bool,
 ) -> CombineInput:
@@ -809,9 +946,7 @@ def post_permute_aiter_to_deepep_normal(
     runner_config: MoeRunnerConfig,
     running_state: dict,
 ) -> CombineInput:
-    return _post_permute_aiter_to_deepep(
-        runner_output, quant_info, runner_config, running_state, is_normal=True
-    )
+    return _post_permute_aiter_to_deepep(runner_output, running_state, is_normal=True)
 
 
 @register_post_permute("aiter", "deepep_ll")
@@ -821,6 +956,4 @@ def post_permute_aiter_to_deepep_ll(
     runner_config: MoeRunnerConfig,
     running_state: dict,
 ) -> CombineInput:
-    return _post_permute_aiter_to_deepep(
-        runner_output, quant_info, runner_config, running_state, is_normal=False
-    )
+    return _post_permute_aiter_to_deepep(runner_output, running_state, is_normal=False)

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import asyncio
 import importlib.util
 import os
 import socket
@@ -12,7 +11,7 @@ import sys
 import tempfile
 import types
 import unittest
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -189,81 +188,6 @@ class TestDedicatedMetricsServer(CustomTestCase):
                     self.assertIn("/metrics", routes)
                 else:
                     self.assertNotIn("/metrics", routes)
-
-    def test_http_server_lifespan_unset_vs_dedicated_port(self):
-        """Unset metrics_server_port mounts /metrics on the main app; setting it skips main-app mount."""
-        from sglang.srt.entrypoints import http_server
-
-        for dedicated_port, expect_main_mount in ((None, True), (9090, False)):
-            with self.subTest(metrics_server_port=dedicated_port):
-                reset_context()
-                sa = ServerArgs(
-                    model_path="dummy",
-                    enable_metrics=True,
-                    metrics_server_port=dedicated_port,
-                )
-                sa.resolve_once()
-                publish(sa, role="http_server")
-
-                fake_app = FastAPI()
-                fake_app.is_single_tokenizer_mode = True
-                fake_app.server_args = sa
-                fake_app.warmup_thread_kwargs = {}
-
-                fake_renderer = SimpleNamespace(aclose=self._noop_async)
-
-                async def run_lifespan():
-                    async with http_server.lifespan(fake_app):
-                        pass
-
-                with (
-                    ExitStack() as handlers,
-                    patch.object(http_server, "app", fake_app),
-                    patch.object(
-                        http_server,
-                        "_global_state",
-                        SimpleNamespace(
-                            tokenizer_manager=None,
-                            template_manager=None,
-                            scheduler_info={},
-                        ),
-                    ),
-                    patch.object(
-                        http_server,
-                        "add_prometheus_middleware",
-                        return_value=fake_renderer,
-                    ) as mock_mount,
-                    patch.object(http_server, "enable_func_timer") as mock_timer,
-                    patch.object(
-                        http_server, "init_http_request_metrics"
-                    ) as mock_http_metrics,
-                    patch.object(http_server, "_wait_and_warmup"),
-                ):
-                    for handler in (
-                        "OpenAIServingCompletion",
-                        "OpenAIServingEmbedding",
-                        "CohereServingEmbedding",
-                        "OpenAIServingClassify",
-                        "OpenAIServingScore",
-                        "OpenAIServingDecisions",
-                        "OpenAIServingRerank",
-                        "OpenAIServingTokenize",
-                        "OpenAIServingDetokenize",
-                        "OpenAIServingTranscription",
-                        "OllamaServing",
-                        "AnthropicServing",
-                        "SystemOneServing",
-                    ):
-                        handlers.enter_context(patch.object(http_server, handler))
-                    # Set serving_chat_class on tokenizer_manager stub so OpenAI handlers initialize cleanly.
-                    http_server._global_state.tokenizer_manager = SimpleNamespace(
-                        serving_chat_class=lambda *a, **kw: SimpleNamespace(),
-                        server_args=sa,
-                    )
-                    asyncio.run(run_lifespan())
-                    self.assertEqual(mock_mount.call_count, int(expect_main_mount))
-                    mock_timer.assert_called_once()
-                    mock_http_metrics.assert_called_once()
 
     @staticmethod
     async def _noop_async():

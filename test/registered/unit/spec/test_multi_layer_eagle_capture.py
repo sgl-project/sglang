@@ -1,4 +1,6 @@
 import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -9,6 +11,7 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 maybe_stub_sgl_kernel()
 
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
+from sglang.srt.speculative import multi_layer_eagle_worker_v2 as eagle
 from sglang.srt.speculative.multi_layer_eagle_worker_v2 import (
     _rotate_mm_input_embeds,
     draft_step_capture_mode,
@@ -16,6 +19,81 @@ from sglang.srt.speculative.multi_layer_eagle_worker_v2 import (
 
 
 class TestMultiLayerEagleCaptureMode(CustomTestCase):
+    def test_combined_graph_needs_metadata_support_at_every_step(self):
+        def backend(captured=False, staged=False):
+            return SimpleNamespace(
+                draft_extend_metadata_captured_in_graph=lambda: captured,
+                supports_draft_extend_metadata_staging=staged,
+            )
+
+        captured, staged = backend(captured=True), backend(staged=True)
+        for backends, npu, expected in (
+            ([captured, staged], False, "combined"),
+            ([captured, backend()], False, "per_step"),
+            ([staged, captured], True, "per_step"),
+        ):
+            worker = SimpleNamespace(
+                draft_runner_list=[SimpleNamespace(attn_backend=b) for b in backends],
+                device="cpu",
+                gpu_id=0,
+                _specialized_graph_memory_usage={},
+                _specialized_graph_time_usage={},
+            )
+            with (
+                self.subTest(npu=npu, expected=expected),
+                eagle.envs.SGLANG_DISABLE_DRAFT_EXTEND_CUDA_GRAPH.override(False),
+                patch.multiple(
+                    eagle,
+                    _is_cpu=False,
+                    _is_npu=npu,
+                    check_cuda_graph_backend=Mock(return_value=False),
+                    get_available_gpu_memory=Mock(return_value=0),
+                    OneGraphMultiLayerEagleMultiStepDraftExtendCudaGraphRunner=Mock(
+                        return_value="combined"
+                    ),
+                    MultiLayerEagleMultiStepDraftExtendCudaGraphRunner=Mock(
+                        return_value="per_step"
+                    ),
+                ),
+            ):
+                eagle.MultiLayerEagleDraftWorker._capture_cuda_graphs(worker)
+                self.assertEqual(worker.cuda_graph_runner_for_draft_extend, expected)
+
+    def test_boundary_kv_repair_needs_matching_hybrid_chain(self):
+        pool = Mock(holds_state_slots=True, req_to_token=torch.empty(4, 16))
+        target = Mock()
+        target.model_config.hidden_size = 8
+        target.token_to_kv_pool.layer_router.part_view.return_value.mamba_cache.conv = [
+            torch.empty(4, 1, 3, 8)
+        ]
+        draft = Mock(dtype=torch.float32)
+        draft.model_config.hidden_size = 8
+        worker = SimpleNamespace(
+            device="cpu",
+            draft_runner_list=[draft],
+            req_to_token_pool=pool,
+            target_worker=SimpleNamespace(model_runner=target),
+        )
+        for topk, steps, hybrid, width, front in (
+            (1, 3, True, 8, 5),
+            (1, 3, False, 8, 0),
+            (1, 3, True, 16, 0),
+            (2, 3, True, 8, 0),
+            (1, 1, True, 8, 0),
+        ):
+            with self.subTest(topk=topk, steps=steps, hybrid=hybrid, width=width):
+                worker.topk, worker.speculative_num_steps = topk, steps
+                pool.holds_state_slots = hybrid
+                target.model_config.hidden_size = width
+                eagle.MultiLayerEagleDraftWorker._init_boundary_kv_fix_state(worker)
+                self.assertEqual(worker.draft_extend_num_front_tokens, front)
+                if front:
+                    self.assertEqual(
+                        worker.boundary_kv_stash_hiddens.shape, (4, front, 8)
+                    )
+                else:
+                    self.assertIsNone(worker.boundary_kv_stash_hiddens)
+
     def test_last_chain_depth_captures_nothing(self):
         modes = [
             draft_step_capture_mode(

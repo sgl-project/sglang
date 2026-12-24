@@ -83,8 +83,7 @@ def apply_muse_spark_env_defaults(server_args: Any) -> None:
     for field, value in MUSE_SPARK_ENV_DEFAULTS + (
         MUSE_SPARK_SM90_ENV_DEFAULTS if sm90 else ()
     ):
-        if not field.is_set():
-            field.set(value)
+        if field.set_if_unset(value):
             applied.append(f"{field.name}={value}")
     if (
         sm90
@@ -98,9 +97,8 @@ def apply_muse_spark_env_defaults(server_args: Any) -> None:
     # The serialized NVFP4 checkpoint carries per-token activation scales.
     if (
         cfg.quantization == "modelopt_fp4"
-        and not envs.SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION.is_set()
+        and envs.SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION.set_if_unset(True)
     ):
-        envs.SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION.set(True)
         applied.append("SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION=True")
     if applied:
         logger.info(f"{arch} environment defaults: {' '.join(applied)}")

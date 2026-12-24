@@ -19,8 +19,10 @@ the original module path bit-for-bit.
 - attention V/proj fold: softmax rows sum to 1, so
   ``A @ (V W_v^T + b_v) W_o^T + b_o == A @ (V W_v'^T + b')``.
 
-The FLUX.2 SM103 decoder also tiles full-context attention at 65536 tokens in
-high mode. BF16 probabilities round differently from SDPA.
+On SM100+ GPUs, both decoders also replace PyTorch's SM80 fallback for the
+512-wide single-head bottleneck attention (>= 4096 tokens) with a 2D L2-resident
+tiled Tensor Core GEMM + FP32 online-softmax path under ``quality="lossless"``
+(matching or improving upon SDPA's fp64-oracle error).
 
 Install is all-or-nothing and fail-closed.
 """
@@ -31,12 +33,15 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from sglang.multimodal_gen.runtime.models.vaes.conv_fold import (
-    fold_upsample2x_conv2d_weight,
-)
 from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
     VaeFastPathGate,
     register_vae_fast_path_gate,
+)
+from sglang.multimodal_gen.runtime.models.vaes.weight_fold import (
+    can_fold_upsample_conv,
+    folded_upsample_weight,
+    folded_vproj,
+    register_weight_fold,
 )
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
@@ -50,6 +55,10 @@ try:
         conv_bias_epilogue,
         group_norm_silu_4d,
         group_norm_silu_rows,
+    )
+    from sglang.kernels.ops.diffusion.norm.group_norm_silu_twopass_triton import (
+        can_use_conv_bias_epilogue_gn_stats,
+        conv_bias_epilogue_gn_stats,
     )
 
     _HAS_TRITON = True
@@ -81,6 +90,7 @@ class FusedGroupNormSiLU(nn.Module):
         self._sgl_gate = gate
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        precomputed = self._sgl_gate.pop_gn_stats(x)
         if (
             self._sgl_gate.enabled
             and x.dim() == 4
@@ -93,10 +103,49 @@ class FusedGroupNormSiLU(nn.Module):
                 self.num_groups,
                 self.eps,
                 apply_silu=True,
+                precomputed_stats=precomputed,
             )
         return F.silu(
             F.group_norm(x, self.num_groups, self.weight, self.bias, self.eps)
         )
+
+    def forward_with_conv_bias(
+        self,
+        x: torch.Tensor,
+        conv_bias: torch.Tensor,
+        *,
+        inplace: bool = False,
+    ) -> torch.Tensor:
+        """Fused ``silu(group_norm((x + conv_bias).to(x.dtype)))``."""
+        self._sgl_gate.clear_gn_stats()
+        if (
+            self._sgl_gate.enabled
+            and x.dim() == 4
+            and not self._forward_hooks
+            and not self._forward_pre_hooks
+            and can_use_group_norm_silu_4d(
+                x, self.weight, self.bias, self.num_groups, conv_bias=conv_bias
+            )
+        ):
+            return group_norm_silu_4d(
+                x,
+                self.weight,
+                self.bias,
+                self.num_groups,
+                self.eps,
+                apply_silu=True,
+                conv_bias=conv_bias,
+                inplace=inplace,
+            )
+        if can_use_conv_bias_epilogue(x, conv_bias, None):
+            x = conv_bias_epilogue(x, conv_bias, None, inplace=inplace)
+        else:
+            x = (
+                x.add_(conv_bias.to(x.dtype).view(1, -1, 1, 1))
+                if inplace
+                else (x + conv_bias.to(x.dtype).view(1, -1, 1, 1))
+            )
+        return self(x)
 
 
 def _plain_biased_conv(conv: nn.Conv2d) -> bool:
@@ -109,13 +158,42 @@ def _plain_biased_conv(conv: nn.Conv2d) -> bool:
     )
 
 
-def _conv_with_bias(conv, x, residual=None):
-    # SM103 cuDNN emits a separate broadcast add for these BF16 convolutions.
+def _conv_with_bias(
+    conv,
+    x,
+    residual=None,
+    *,
+    res_bias=None,
+    gate: VaeFastPathGate | None = None,
+    emit_gn_stats: bool = False,
+):
+    # SM100+ cuDNN emits a separate non-vectorized broadcast add for channels-last
+    # convs. `out` is freshly allocated by `_conv_forward`, so in-place epilogue
+    # is safe. When the next op is a FusedGroupNormSiLU, also compute its Pass-1
+    # partial stats (and any unfused shortcut bias) in the same pass.
     out = conv._conv_forward(x, conv.weight, None)
+    if (
+        emit_gn_stats
+        and gate is not None
+        and can_use_conv_bias_epilogue_gn_stats(out, conv.bias, residual, res_bias)
+    ):
+        out, stats = conv_bias_epilogue_gn_stats(
+            out, conv.bias, residual, res_bias=res_bias, inplace=True
+        )
+        gate.set_gn_stats(out, stats)
+        return out
+    if res_bias is not None and residual is not None:
+        if can_use_conv_bias_epilogue(residual, res_bias, None):
+            residual = conv_bias_epilogue(residual, res_bias, None, inplace=True)
+        else:
+            residual.add_(res_bias.to(residual.dtype).view(1, -1, 1, 1))
     if can_use_conv_bias_epilogue(out, conv.bias, residual):
-        return conv_bias_epilogue(out, conv.bias, residual)
+        return conv_bias_epilogue(out, conv.bias, residual, inplace=True)
     out.add_(conv.bias.to(out.dtype).view(1, -1, 1, 1))
     return out if residual is None else residual + out
+
+
+_VECTORIZED_CONV_BIAS_DTYPES = (torch.bfloat16, torch.float32)
 
 
 def _decoder_resnet_forward(self, input_tensor, temb, *args, **kwargs):
@@ -129,7 +207,7 @@ def _decoder_resnet_forward(self, input_tensor, temb, *args, **kwargs):
         or torch.compiler.is_compiling()
         or torch.is_grad_enabled()
         or not input_tensor.is_cuda
-        or input_tensor.dtype != torch.bfloat16
+        or input_tensor.dtype not in _VECTORIZED_CONV_BIAS_DTYPES
         or not input_tensor.is_contiguous(memory_format=torch.channels_last)
         or (
             torch.is_autocast_enabled("cuda")
@@ -142,16 +220,41 @@ def _decoder_resnet_forward(self, input_tensor, temb, *args, **kwargs):
     ):
         return type(self).forward(self, input_tensor, temb, *args, **kwargs)
 
-    x = _conv_with_bias(self.conv1, self.nonlinearity(self.norm1(input_tensor)))
-    x = self.dropout(self.nonlinearity(self.norm2(x)))
+    h1 = self.nonlinearity(self.norm1(input_tensor))
+    if (
+        type(self.norm2) is FusedGroupNormSiLU
+        and isinstance(self.nonlinearity, nn.Identity)
+        and not self.nonlinearity._forward_hooks
+        and not self.nonlinearity._forward_pre_hooks
+    ):
+        y1 = self.conv1._conv_forward(h1, self.conv1.weight, None)
+        x = self.dropout(
+            self.norm2.forward_with_conv_bias(y1, self.conv1.bias, inplace=True)
+        )
+    else:
+        x = _conv_with_bias(self.conv1, h1)
+        x = self.dropout(self.nonlinearity(self.norm2(x)))
+    emit_gn_stats = _gn_stats_emit_ok(self)
     shortcut = self.conv_shortcut
+    res_bias = None
     if shortcut is None:
         residual = input_tensor
     elif _plain_biased_conv(shortcut):
-        residual = _conv_with_bias(shortcut, input_tensor)
+        if emit_gn_stats:
+            residual = shortcut._conv_forward(input_tensor, shortcut.weight, None)
+            res_bias = shortcut.bias
+        else:
+            residual = _conv_with_bias(shortcut, input_tensor)
     else:
         residual = shortcut(input_tensor)
-    return _conv_with_bias(self.conv2, x, residual)
+    return _conv_with_bias(
+        self.conv2,
+        x,
+        residual,
+        res_bias=res_bias,
+        gate=self._sgl_gate,
+        emit_gn_stats=emit_gn_stats,
+    )
 
 
 def _install_norm_silu(
@@ -194,15 +297,103 @@ def _install_norm_silu(
         module.conv_norm_out = FusedGroupNormSiLU(module.conv_norm_out, gate)
         module.conv_act = nn.Identity()
         count += 1
+    if vectorize_conv_bias:
+        _mark_gn_stats_emitters(module)
     return count
+
+
+def _gn_stats_emit_ok(module: nn.Module) -> bool:
+    guards = getattr(module, "_sgl_gn_stats_guards", None)
+    if not guards:
+        return False
+    if (
+        nn.modules.module._global_forward_hooks
+        or nn.modules.module._global_forward_pre_hooks
+    ):
+        return False
+    return not any(m._forward_hooks or m._forward_pre_hooks for m in guards)
+
+
+def _mark_gn_stats_emitters(decoder) -> None:
+    """Mark ResNet / upsampler exits whose immediate consumer is FusedGroupNormSiLU."""
+    up_blocks = getattr(decoder, "up_blocks", None)
+    if not up_blocks:
+        return
+    # mid_block's last resnet feeds up_blocks[0].resnets[0].norm1
+    mid_block = getattr(decoder, "mid_block", None)
+    mid_resnets = getattr(mid_block, "resnets", None) if mid_block is not None else None
+    first_up_resnets = getattr(up_blocks[0], "resnets", None)
+    if (
+        mid_resnets
+        and first_up_resnets
+        and type(getattr(first_up_resnets[0], "norm1", None)) is FusedGroupNormSiLU
+    ):
+        # Skip mid_resnets[0] if it is followed by Attention (len > 1).
+        mid_resnets[-1]._sgl_gn_stats_guards = (
+            mid_resnets[-1],
+            mid_block,
+            up_blocks[0],
+            first_up_resnets[0],
+            first_up_resnets[0].norm1,
+        )
+
+    out_norm = getattr(decoder, "conv_norm_out", None)
+    has_fused_out_norm = type(out_norm) is FusedGroupNormSiLU
+    for bi, blk in enumerate(up_blocks):
+        resnets = getattr(blk, "resnets", None) or ()
+        upsamplers = getattr(blk, "upsamplers", None) or ()
+        for ri in range(len(resnets) - 1):
+            next_r = resnets[ri + 1]
+            if type(getattr(next_r, "norm1", None)) is FusedGroupNormSiLU:
+                resnets[ri]._sgl_gn_stats_guards = (
+                    resnets[ri],
+                    next_r,
+                    next_r.norm1,
+                )
+        if upsamplers:
+            next_blk = up_blocks[bi + 1] if bi + 1 < len(up_blocks) else None
+            next_resnets = (
+                getattr(next_blk, "resnets", None) if next_blk is not None else None
+            )
+            if (
+                next_resnets
+                and type(getattr(next_resnets[0], "norm1", None)) is FusedGroupNormSiLU
+                and isinstance(upsamplers[-1], FusedUpsample2xConv2d)
+            ):
+                upsamplers[-1]._sgl_gn_stats_guards = (
+                    upsamplers[-1],
+                    blk,
+                    next_blk,
+                    next_resnets[0],
+                    next_resnets[0].norm1,
+                )
+        elif resnets:
+            if bi + 1 < len(up_blocks):
+                next_blk = up_blocks[bi + 1]
+                next_resnets = getattr(next_blk, "resnets", None)
+                if (
+                    next_resnets
+                    and type(getattr(next_resnets[0], "norm1", None))
+                    is FusedGroupNormSiLU
+                ):
+                    resnets[-1]._sgl_gn_stats_guards = (
+                        resnets[-1],
+                        blk,
+                        next_blk,
+                        next_resnets[0],
+                        next_resnets[0].norm1,
+                    )
+            elif has_fused_out_norm:
+                resnets[-1]._sgl_gn_stats_guards = (
+                    resnets[-1],
+                    blk,
+                    out_norm,
+                )
 
 
 # ---------------------------------------------------------------------------
 # Fuse B: nearest-2x upsample + Conv2d(3x3, p1) == ConvTranspose2d(k4, s2, p1)
 # ---------------------------------------------------------------------------
-
-# Which 3x3 conv taps sum into each 4x4 transposed-conv tap (per spatial axis).
-_fold_upsample2x_conv2d_weight = fold_upsample2x_conv2d_weight
 
 
 class FusedUpsample2xConv2d(nn.Module):
@@ -211,7 +402,13 @@ class FusedUpsample2xConv2d(nn.Module):
     in fp32 on first use. Gate off runs the original Upsample2D bit-for-bit.
     """
 
-    def __init__(self, upsample: nn.Module, gate: VaeFastPathGate) -> None:
+    def __init__(
+        self,
+        upsample: nn.Module,
+        gate: VaeFastPathGate,
+        *,
+        vectorize_conv_bias: bool = False,
+    ) -> None:
         super().__init__()
         # Keep ``conv`` registered directly on the wrapper so parameter names
         # remain ``...upsamplers.N.conv.*``. The unregistered original module
@@ -220,7 +417,9 @@ class FusedUpsample2xConv2d(nn.Module):
         self.conv = upsample.conv
         self.channels = upsample.channels
         self._sgl_gate = gate
-        self._fused_weight = None
+        self._vectorize_conv_bias = vectorize_conv_bias
+        self._sgl_gn_stats_guards = ()
+        register_weight_fold(self)
 
     def forward(self, hidden_states, output_size=None, *args, **kwargs):
         if (
@@ -230,14 +429,42 @@ class FusedUpsample2xConv2d(nn.Module):
         ):
             return self._orig(hidden_states, output_size=output_size)
         conv = self.conv
-        w = self._fused_weight
-        if w is None:
-            w = _fold_upsample2x_conv2d_weight(conv)
-            self._fused_weight = w
+        w = folded_upsample_weight(self, conv)
+        if (
+            self._vectorize_conv_bias
+            and conv.bias is not None
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and hidden_states.is_cuda
+            and hidden_states.dtype in _VECTORIZED_CONV_BIAS_DTYPES
+            and not (
+                torch.is_autocast_enabled("cuda")
+                and torch.get_autocast_dtype("cuda") != hidden_states.dtype
+            )
+        ):
+            out = F.conv_transpose2d(hidden_states, w, None, stride=2, padding=1)
+            if _gn_stats_emit_ok(self) and can_use_conv_bias_epilogue_gn_stats(
+                out, conv.bias, None
+            ):
+                out, stats = conv_bias_epilogue_gn_stats(
+                    out, conv.bias, None, inplace=True
+                )
+                self._sgl_gate.set_gn_stats(out, stats)
+                return out
+            if can_use_conv_bias_epilogue(out, conv.bias, None):
+                return conv_bias_epilogue(out, conv.bias, None, inplace=True)
+            out.add_(conv.bias.to(out.dtype).view(1, -1, 1, 1))
+            return out
         return F.conv_transpose2d(hidden_states, w, conv.bias, stride=2, padding=1)
 
 
-def _install_fused_upsample(decoder, upsample_cls, gate: VaeFastPathGate) -> int:
+def _install_fused_upsample(
+    decoder,
+    upsample_cls,
+    gate: VaeFastPathGate,
+    *,
+    vectorize_conv_bias: bool = False,
+) -> int:
     count = 0
     for blk in decoder.up_blocks:
         upsamplers = getattr(blk, "upsamplers", None)
@@ -246,19 +473,17 @@ def _install_fused_upsample(decoder, upsample_cls, gate: VaeFastPathGate) -> int
         for i, up in enumerate(upsamplers):
             if type(up) is not upsample_cls:
                 continue
-            conv = getattr(up, "conv", None)
             if (
                 up.use_conv
                 and not up.use_conv_transpose
                 and up.interpolate
                 and up.norm is None
                 and up.name == "conv"
-                and type(conv) is nn.Conv2d
-                and conv.kernel_size == (3, 3)
-                and conv.stride == (1, 1)
-                and conv.padding == (1, 1)
+                and can_fold_upsample_conv(up.conv)
             ):
-                upsamplers[i] = FusedUpsample2xConv2d(up, gate)
+                upsamplers[i] = FusedUpsample2xConv2d(
+                    up, gate, vectorize_conv_bias=vectorize_conv_bias
+                )
                 count += 1
     return count
 
@@ -266,17 +491,6 @@ def _install_fused_upsample(decoder, upsample_cls, gate: VaeFastPathGate) -> int
 # ---------------------------------------------------------------------------
 # Fuse C: layout-safe single-head attention forward with the V/proj fold
 # ---------------------------------------------------------------------------
-
-
-def _fold_attn_vproj(m) -> tuple[torch.Tensor, torch.Tensor]:
-    w_v = m.to_v.weight.detach().float()
-    b_v = m.to_v.bias.detach().float()
-    w_o = m.to_out[0].weight.detach().float()
-    b_o = m.to_out[0].bias.detach().float()
-    dtype = m.to_v.weight.dtype
-    # Softmax rows sum to 1, so the folded bias broadcasts exactly like the
-    # original output-projection bias.
-    return (w_o @ w_v).to(dtype).contiguous(), (w_o @ b_v + b_o).to(dtype)
 
 
 def _attn_fast_forward(
@@ -321,19 +535,17 @@ def _attn_fast_forward(
 
     query = self.to_q(hs)
     key = self.to_k(hs)
-    folded = self._sgl_folded_v
-    if folded is None:
-        folded = _fold_attn_vproj(self)
-        self._sgl_folded_v = folded
-    value = F.linear(hs, folded[0], folded[1])
+    value = F.linear(hs, *folded_vproj(self))
 
     out = None
     if (
         self._sgl_wide_attention
-        and self._sgl_gate.high
         and not torch.is_grad_enabled()
         and not torch.compiler.is_compiling()
-        and query.shape == (1, 65536, 512)
+        and query.ndim == 3
+        and query.shape[0] >= 1
+        and query.shape[1] >= 4096
+        and query.shape[2] == 512
         and query.is_cuda
         and all(
             t.shape == query.shape
@@ -414,7 +626,11 @@ def _decoder_layout_forward(self, *args, **kwargs):
 
 
 def _install_decoder_fast_paths(
-    vae: nn.Module, label: str, *, sm103_decoder: bool = False
+    vae: nn.Module,
+    label: str,
+    *,
+    vectorize_conv_bias: bool = False,
+    wide_attention: bool = False,
 ) -> nn.Module:
     """Install the quality-gated fast paths on a diffusers ``Decoder`` VAE."""
     from diffusers.models.attention_processor import Attention, AttnProcessor2_0
@@ -462,14 +678,16 @@ def _install_decoder_fast_paths(
     decoder._sgl_label = label
     decoder._sgl_channels_last = False
     decoder.forward = MethodType(_decoder_layout_forward, decoder)
-    n_up = _install_fused_upsample(decoder, Upsample2D, gate)
+    n_up = _install_fused_upsample(
+        decoder, Upsample2D, gate, vectorize_conv_bias=vectorize_conv_bias
+    )
     for m in attn_modules:
         m._sgl_gate = gate
-        m._sgl_wide_attention = sm103_decoder
-        m._sgl_folded_v = None
+        m._sgl_wide_attention = wide_attention
+        register_weight_fold(m)
         m.forward = MethodType(_attn_fast_forward, m)
     n_norm = _install_norm_silu(
-        decoder, ResnetBlock2D, gate, vectorize_conv_bias=sm103_decoder
+        decoder, ResnetBlock2D, gate, vectorize_conv_bias=vectorize_conv_bias
     )
     register_vae_fast_path_gate(vae, gate)
     logger.info(
@@ -501,8 +719,12 @@ def maybe_optimize_flux2_vae(vae: nn.Module) -> nn.Module:
         if _install_norm_silu(vae.encoder, ResnetBlock2D, gate):
             register_vae_fast_path_gate(vae.encoder, gate)
             vae.supports_fast_encode = True
+    arch = current_arch()
     return _install_decoder_fast_paths(
-        vae, "FLUX.2 VAE", sm103_decoder=current_arch().is_sm(10, 3)
+        vae,
+        "FLUX.2 VAE",
+        vectorize_conv_bias=arch.is_sm_at_least(10),
+        wide_attention=arch.is_sm_at_least(10),
     )
 
 
@@ -511,8 +733,14 @@ def maybe_optimize_autoencoder_kl(vae: nn.Module) -> nn.Module:
     ``AutoencoderKL`` decoder (FLUX.1 / Z-Image / SD3)."""
     from diffusers.models.autoencoders.vae import Decoder
 
+    from sglang.kernels.arch import current_arch
     from sglang.multimodal_gen.runtime.models.vaes.autoencoder import AutoencoderKL
 
     if not isinstance(vae, AutoencoderKL) or type(vae.decoder) is not Decoder:
         return vae
-    return _install_decoder_fast_paths(vae, "AutoencoderKL VAE")
+    return _install_decoder_fast_paths(
+        vae,
+        "AutoencoderKL VAE",
+        vectorize_conv_bias=current_arch().is_sm_at_least(10),
+        wide_attention=current_arch().is_sm_at_least(10),
+    )

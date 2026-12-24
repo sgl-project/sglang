@@ -350,6 +350,9 @@ def init_npu_backend():
         torch_npu.npu._lazy_call(configure_internal_format)
     torch_npu.npu.set_compile_mode(jit_compile=False)
 
+    # Register the expert format and runner contract before MoE layer construction.
+    from sglang.srt.hardware_backend.npu.moe import paged_experts  # noqa: F401
+
 
 def _is_nz_aligned(tensor: torch.Tensor) -> bool:
     """Check whether the last two dims satisfy FRACTAL_NZ alignment rules.
@@ -450,6 +453,106 @@ def npu_format_cast(
     from sgl_kernel_npu.operators.data_move import format_cast
 
     return format_cast(tensor, acl_format.value)
+
+
+_NZ_CLONE_LIMIT_BYTES = 64 * 1024 * 1024
+
+
+def _nz_expert_window(dst: torch.Tensor) -> torch.Tensor:
+    """Restrict NZ conversion to this window of complete expert blocks."""
+    import torch_npu
+
+    storage = dst.untyped_storage()
+    full = torch_npu._C._tensor_construct_from_storage(storage)
+    # Keep the original view unless the physical expert boundaries are known.
+    if (
+        full.ndim != 3
+        or len(full) == len(dst)
+        or full.dtype != dst.dtype
+        or not full.is_contiguous()
+        or full.stride() != dst.stride()
+        or full.size(2) != dst.size(2)
+        or not full.numel()
+        or full.stride(0) != full.size(1) * full.size(2)
+    ):
+        return dst
+
+    # Offsets count logical elements, while NZ storage may include padding.
+    first, offset = divmod(dst.storage_offset(), full.stride(0))
+    row, col = divmod(offset, full.size(2))
+    end = first + len(dst)
+    physical = torch.ops.npu.get_storage_size(full)
+    if (
+        col
+        or end > len(full)
+        or row + dst.size(1) > full.size(1)
+        or physical < full.numel()
+        or physical % len(full)
+        or physical * full.element_size() > storage.nbytes()
+    ):
+        return dst
+
+    expert_bytes = physical // len(full) * full.element_size()
+    window = torch_npu._C._construct_NPU_Tensor_From_Storage_And_Metadata(
+        dict(
+            dtype=full.dtype,
+            size=(len(dst), *full.shape[1:]),
+            stride=full.stride(),
+            storage_offset=0,
+            npu_format=NPUACLFormat.ACL_FORMAT_FRACTAL_NZ.value,
+        ),
+        storage[first * expert_bytes : end * expert_bytes],
+    )
+    window = window.narrow(1, row, dst.size(1))
+    logger.info_once("Using expert-windowed NZ conversion for MoE w13 weight updates.")
+    return window
+
+
+def load_moe_w13(
+    expert_data: torch.Tensor,
+    loaded_weight: torch.Tensor,
+    shard_dim: int,
+) -> None:
+    """Zero logical padding before handling the physical NZ layout."""
+    if (
+        loaded_weight.dim() == expert_data.dim()
+        and shard_dim < expert_data.dim()
+        and loaded_weight.shape[shard_dim] < expert_data.shape[shard_dim]
+    ):
+        loaded_size = loaded_weight.shape[shard_dim]
+        expert_data.narrow(
+            shard_dim, loaded_size, expert_data.shape[shard_dim] - loaded_size
+        ).zero_()
+        expert_data = expert_data.narrow(shard_dim, 0, loaded_size)
+
+    copy_moe_w13(dst=expert_data, src=loaded_weight)
+
+
+def copy_moe_w13(dst: torch.Tensor, src: torch.Tensor) -> None:
+    """Materialize flat views before copying into a fused NZ gate/up weight."""
+    if (
+        src.device.type != "npu"
+        or dst.device.type != "npu"
+        or torch.ops.npu.get_npu_format(dst) != NPUACLFormat.ACL_FORMAT_FRACTAL_NZ
+    ):
+        dst.copy_(src)
+        return
+
+    import torch_npu
+
+    # Even a contiguous BF16 view can retain a 1D storage descriptor.
+    base = torch_npu._C._tensor_construct_from_storage(src.untyped_storage())
+    if base.ndim != 1 and base.dtype == src.dtype:
+        dst.copy_(src)
+    elif src.ndim == 3 and src.shape == dst.shape and src.numel():
+        # TP leaves the expert axis intact. Bound both the clone and NZ conversion.
+        count = max(1, _NZ_CLONE_LIMIT_BYTES // src[0].nbytes)
+        for out, weight in zip(dst.split(count), src.split(count), strict=True):
+            _nz_expert_window(out).copy_(
+                weight.clone(memory_format=torch.contiguous_format)
+            )
+    else:
+        dst.copy_(src.clone(memory_format=torch.contiguous_format))
 
 
 def get_indexer_weight_stream():

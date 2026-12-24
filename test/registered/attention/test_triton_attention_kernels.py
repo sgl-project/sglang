@@ -1,6 +1,7 @@
 import itertools
 import random
 import unittest
+from unittest.mock import patch
 
 import torch
 import torch.nn.functional as F
@@ -23,7 +24,6 @@ from sglang.kernels.ops.attention.prefill_attention import (
 from sglang.srt.layers.attention.triton_backend import TritonAttnBackend
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.utils import get_device
-from sglang.srt.utils.common import temp_set_env
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kernels.extend_attention import redundant_attention
 from sglang.test.test_utils import CustomTestCase, is_in_amd_ci
@@ -501,9 +501,9 @@ class TestTritonAttention(CustomTestCase):
         o_legacy = torch.empty_like(q_extend)
         o_compact = torch.empty_like(q_extend)
         for output, use_compact in ((o_legacy, False), (o_compact, True)):
-            with temp_set_env(
-                allow_sglang=True,
-                SGLANG_TRITON_COMPACT_EXTEND_ATTENTION=str(use_compact),
+            with patch(
+                "sglang.kernels.ops.attention.extend_attention._compact_extend_q_tiles_per_head",
+                _compact_extend_q_tiles_per_head if use_compact else lambda **_: None,
             ):
                 extend_attention_fwd(
                     q_extend,

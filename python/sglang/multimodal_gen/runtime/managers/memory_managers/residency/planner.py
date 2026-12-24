@@ -11,7 +11,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.budget.placement imp
     PlacementOption,
     optimize_placement,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload_components import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.components import (
     RESIDENCY_POLICY_STRIDED,
     is_dit_component_name,
 )

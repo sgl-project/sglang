@@ -103,8 +103,8 @@ def _minimax_m3_overrides(server_args: Any, hf_config: Any) -> dict:
             # Draft tokens come from a cross-rank candidate gather and the greedy
             # accept from gathered target logits, so the ranks agree without
             # rank 0's broadcasts; keep only the RNG-dependent sites.
-            if algorithm == "DSPARK" and not envs.SGLANG_SPEC_TP_SYNC.is_set():
-                envs.SGLANG_SPEC_TP_SYNC.set("rng")
+            if algorithm == "DSPARK":
+                envs.SGLANG_SPEC_TP_SYNC.set_if_unset("rng")
         if cfg.page_size not in (None, 128):
             raise ValueError("M3.1 NVFP4 requires --page-size 128")
         if get_platform().is_hip and get_platform().is_gfx95:
@@ -161,8 +161,7 @@ def _minimax_m3_overrides(server_args: Any, hf_config: Any) -> dict:
             overrides["attention_backend"] = "triton"
         if cfg.moe_runner_backend == "auto" and quant_resolved == "mxfp8":
             overrides["moe_runner_backend"] = "triton"
-        if not envs.USE_ROCM_AITER_ROPE_BACKEND.is_set():
-            envs.USE_ROCM_AITER_ROPE_BACKEND.set("0")
+        envs.USE_ROCM_AITER_ROPE_BACKEND.set_if_unset("0")
         aiter_fusion_resolved = cfg.enable_aiter_allreduce_fusion
         if cfg.ep_size > 1 and cfg.moe_a2a_backend == "none" and aiter_fusion_resolved:
             logger.warning(

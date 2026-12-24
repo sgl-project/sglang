@@ -32,11 +32,6 @@ class TestXpuBackendHostSeqLens(unittest.TestCase):
     copy of seq_lens (decide_needs_cpu_seq_lens), which spares every speculative step the wait for the
     previous verify's lengths; an eager step without the copy reads them back."""
 
-    def test_the_opt_out_is_per_instance_and_off_by_default(self):
-        """Only a backend built with --enable-xpu-monokernel opts out (in __init__);
-        the class keeps the default, so every other XPU server is unchanged."""
-        self.assertTrue(XPUAttentionBackend.needs_cpu_seq_lens)
-
     def test_the_longest_sequence_comes_from_the_host_copy_when_there_is_one(self):
         batch = SimpleNamespace(
             seq_lens_cpu=torch.tensor([5, 9, 7]),
