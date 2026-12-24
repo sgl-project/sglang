@@ -804,16 +804,30 @@ class TestScalaModelRunnerSelection(unittest.TestCase):
                 install_runtime.assert_called_once_with(engine)
 
     def test_prefill_runner_does_not_materialize_decode_sizes(self):
+        from sglang.srt.scala import state
+
         runner = self._runner(kimi_config())
         with (
             get_context().override_server_args(disaggregation_mode="prefill"),
+            patch.object(state, "_runtime", None),
             patch(BUILD_TARGET) as build,
             patch(
                 "sglang.srt.model_executor.model_runner.get_batch_sizes_to_capture"
             ) as sizes,
-            patch("sglang.srt.scala.state.install_runtime") as install,
+            patch.object(
+                state, "install_runtime", wraps=state.install_runtime
+            ) as install,
         ):
             ModelRunner.maybe_init_scala_runtime(runner)
+            self.assertIsNotNone(runner.scala_runtime)
+            self.assertIs(state.get_runtime(), runner.scala_runtime)
+            self.assertEqual(
+                runner.capture_tail_hooks,
+                [runner.scala_runtime.finish_decode_graph_capture],
+            )
+            self.assertEqual(
+                runner.pre_launch_hooks, [runner.scala_runtime.launch_unit]
+            )
         sizes.assert_not_called()
         self.assertIsNone(build.call_args.kwargs["capture_batch_sizes"])
         install.assert_called_once_with(build.return_value)

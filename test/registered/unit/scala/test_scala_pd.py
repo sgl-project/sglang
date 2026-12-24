@@ -1953,9 +1953,14 @@ class TestScalaPD(CustomTestCase):
         self.assertEqual(manager._pending_transfers, {})
 
     def test_native_sender_remains_asynchronous(self):
+        status = {1: KVPoll.Transferring}
         manager = SimpleNamespace(
             sender_trace_module=None,
             deferred_bootstrap=None,
+            request_status=status,
+            check_status=status.__getitem__,
+            staging_holds_success=lambda _: False,
+            reports_transfer_latency=False,
             is_dummy_cp_rank=False,
             kv_shard_size=1,
             enable_all_cp_ranks_for_transfer=False,
@@ -1971,6 +1976,13 @@ class TestScalaPD(CustomTestCase):
         self.assertEqual(
             manager.add_transfer_request.call_args.args[2:], (slice(0, 2), True)
         )
+        # Queueing the final chunk must not complete the transfer before the worker.
+        self.assertEqual(sender.poll(), KVPoll.Transferring)
+        self.assertIsNone(sender.conclude_state)
+        status[1] = KVPoll.Success
+        self.assertEqual(sender.poll(), KVPoll.Success)
+        del status[1]
+        self.assertEqual(sender.poll(), KVPoll.Success)
 
     def test_pd_policy_allows_decode_without_radix_staging_or_wrong_backend(self):
         args = SimpleNamespace(

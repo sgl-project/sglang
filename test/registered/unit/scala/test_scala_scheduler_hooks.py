@@ -29,6 +29,7 @@ from sglang.srt.managers.scheduler_components.deferred_responses import (
 from sglang.srt.managers.scheduler_components.internal_state import (
     SchedulerInternalStateController,
 )
+from sglang.srt.managers.scheduler_components.pause_state import PauseState
 from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
     PrefillAdder,
@@ -92,6 +93,17 @@ def _paged_allocator(cls=PagedTokenToKVPoolAllocator):
         kvcache=None,
         need_sort=False,
     )
+
+
+def _allocator_with_quarantined_page():
+    allocator = _paged_allocator(ScalaPagedTokenToKVPoolAllocator)
+    allocator.scala_ledger = MembershipLedger(
+        page_size=allocator.page_size, track_request_slots=False
+    )
+    row = allocator.alloc(allocator.page_size)
+    allocator.free(row, host_page_ids=allocator.take_scala_allocated_pages())
+    allocator.retire_scala_pages = Mock(wraps=allocator.retire_scala_pages)
+    return allocator
 
 
 def _update_batch(scheduler, batch):
@@ -570,15 +582,7 @@ class TestStepRetirement(CustomTestCase):
         ]
         for forward_ct, forward_iter, expected in cases:
             with self.subTest(forward_ct=forward_ct, forward_iter=forward_iter):
-                allocator = _paged_allocator(ScalaPagedTokenToKVPoolAllocator)
-                allocator.scala_ledger = MembershipLedger(
-                    page_size=allocator.page_size, track_request_slots=False
-                )
-                row = allocator.alloc(allocator.page_size)
-                allocator.free(
-                    row, host_page_ids=allocator.take_scala_allocated_pages()
-                )
-                allocator.retire_scala_pages = Mock(wraps=allocator.retire_scala_pages)
+                allocator = _allocator_with_quarantined_page()
                 scheduler = SimpleNamespace(
                     invariant_checker=Mock(),
                     token_to_kv_pool_allocator=allocator,
@@ -640,13 +644,15 @@ class TestNoForwardRetirement(CustomTestCase):
 
     def test_no_forward_retires_scala_before_full_idle_guard(self):
         order = Mock()
-        allocator = _ScalaAllocator()
+        allocator = _allocator_with_quarantined_page()
         scheduler = self._idle_scheduler(allocator)
         order.attach_mock(allocator.retire_scala_pages, "retire")
         order.attach_mock(scheduler.is_fully_idle, "is_fully_idle")
 
         Scheduler.on_idle(scheduler)
 
+        self.assertEqual(allocator.scala_quarantined_size, 0)
+        self.assertEqual(allocator.available_size(), 8)
         self.assertEqual(
             order.mock_calls,
             [call.retire(has_inflight_consumer=False), call.is_fully_idle()],
@@ -667,7 +673,7 @@ class TestNoForwardRetirement(CustomTestCase):
     def _pause_scheduler(self):
         order = Mock()
         scheduler = SimpleNamespace(
-            pause_state=Mock(),
+            pause_state=PauseState(),
             enable_overlap=False,
             enable_overlap_mlx=False,
             running_batch=object(),
@@ -696,13 +702,18 @@ class TestNoForwardRetirement(CustomTestCase):
         """The paused loop never reaches on_idle, so the pause itself releases
         the pages its retraction freed."""
         scheduler, order = self._pause_scheduler()
-        allocator = _ScalaAllocator()
-        allocator.retire_scala_pages = order.retire_scala_pages
+        allocator = _allocator_with_quarantined_page()
+        order.attach_mock(allocator.retire_scala_pages, "retire_scala_pages")
         scheduler.token_to_kv_pool_allocator = allocator
         running_batch, last_batch = scheduler.running_batch, scheduler.last_batch
 
         self._pause(scheduler, "retract")
 
+        self.assertFalse(scheduler.pause_state.may_launch())
+        self.assertIsNone(scheduler.last_batch)
+        self.assertIsNone(scheduler.cur_batch_for_debug)
+        self.assertEqual(allocator.scala_quarantined_size, 0)
+        self.assertEqual(allocator.available_size(), 8)
         self.assertEqual(
             order.mock_calls,
             [
@@ -714,9 +725,14 @@ class TestNoForwardRetirement(CustomTestCase):
 
     def test_in_place_pause_does_not_retire(self):
         scheduler, order = self._pause_scheduler()
-        allocator = _ScalaAllocator()
+        allocator = _allocator_with_quarantined_page()
         scheduler.token_to_kv_pool_allocator = allocator
+        last_batch = scheduler.last_batch
         self._pause(scheduler, "in_place")
+        self.assertFalse(scheduler.pause_state.may_launch())
+        self.assertIs(scheduler.last_batch, last_batch)
+        self.assertEqual(allocator.scala_quarantined_size, 4)
+        self.assertEqual(allocator.available_size(), 4)
         allocator.retire_scala_pages.assert_not_called()
         self.assertEqual(order.mock_calls, [])
 
@@ -726,6 +742,9 @@ class TestNoForwardRetirement(CustomTestCase):
                 scheduler, order = self._pause_scheduler()
                 scheduler.token_to_kv_pool_allocator = allocator
                 self._pause(scheduler, "retract")
+                self.assertFalse(scheduler.pause_state.may_launch())
+                self.assertIsNone(scheduler.last_batch)
+                self.assertIsNone(scheduler.cur_batch_for_debug)
                 self.assertEqual(
                     [name for name, _, _ in order.mock_calls],
                     ["retract_batches", "publish_paused_state"],

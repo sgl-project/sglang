@@ -52,10 +52,28 @@ class TestScalaIntegrationGuards(unittest.TestCase):
         attention = radix_attention.RadixAttention(
             num_heads=2, head_dim=4, scaling=0.5, num_kv_heads=1, layer_id=7
         )
-        q, k, v = torch.zeros(1, 8), torch.zeros(1, 4), torch.zeros(1, 4)
+        q = torch.zeros(1, 8)
+        k = torch.tensor([[1.0, 2.0, 3.0, 4.0]])
+        v = torch.tensor([[5.0, 6.0, 7.0, 8.0]])
         batch = SimpleNamespace(forward_mode=ForwardMode.DECODE)
+        writes = []
+
+        # Model a quarter turn and the two possible writers to the same KV slot.
+        def rotate(positions, query, key, fused_set_kv_buffer_arg=None):
+            left, right = key.chunk(2, dim=-1)
+            rotated = torch.cat((-right, left), dim=-1)
+            if fused_set_kv_buffer_arg is not None:
+                writes.append((rotated, fused_set_kv_buffer_arg.value))
+            return query, rotated
+
+        def attend(query, key, value, layer, batch, save_kv_cache):
+            if save_kv_cache:
+                writes.append((key.flatten(1), value.flatten(1)))
+            return query
+
         for runtime in (None, Mock()):
-            rope = Mock(return_value=(q, k))
+            writes.clear()
+            rope = Mock(side_effect=rotate)
             attention.set_rope(rope)
             with (
                 patch.object(radix_attention, "get_runtime", return_value=runtime),
@@ -66,7 +84,14 @@ class TestScalaIntegrationGuards(unittest.TestCase):
                 patch(f"{fused}.enable_fused_set_kv_buffer", return_value=True),
                 patch(f"{fused}.create_fused_set_kv_buffer_arg") as create,
             ):
+                create.side_effect = lambda value, layer, batch: SimpleNamespace(
+                    value=value
+                )
+                backend.return_value.forward.side_effect = attend
                 attention.forward(q, k, v, batch, positions=torch.zeros(1))
+            self.assertEqual(len(writes), 1)
+            self.assertEqual(writes[0][0].tolist(), [[-3.0, -4.0, 1.0, 2.0]])
+            self.assertEqual(writes[0][1].tolist(), [[5.0, 6.0, 7.0, 8.0]])
             self.assertEqual(create.call_count, int(runtime is None))
             self.assertEqual(
                 "fused_set_kv_buffer_arg" in rope.call_args.kwargs, runtime is None
