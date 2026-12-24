@@ -565,6 +565,7 @@ class TestMegaMoEFastPrepare(CustomTestCase):
         valid_topk_ids=True,
         layers=1,
         fail_compact=False,
+        ccl_buffer_size=200 * 1024 * 1024,
         arch35=False,
         quantized=True,
     ):
@@ -663,7 +664,11 @@ class TestMegaMoEFastPrepare(CustomTestCase):
         recorder = _OpRecorder()
         with (
             patch.object(self.mega_mod, "_mega_moe_ops", return_value=(fake_op, None)),
-            patch.object(self.mega_mod, "_get_symm_buffer", return_value=object()),
+            patch.object(
+                self.mega_mod,
+                "_get_symm_buffer",
+                return_value=SimpleNamespace(ccl_buffer_size=ccl_buffer_size),
+            ),
             patch(
                 "sglang.srt.hardware_backend.npu.utils.is_npu_arch35",
                 return_value=arch35,
@@ -852,6 +857,16 @@ class TestMegaMoEFastPrepare(CustomTestCase):
         shapes = [tuple(call.kwargs["x"].shape) for call in fake_op.call_args_list]
         self.assertEqual(shapes, [(6, _HIDDEN), (96, _HIDDEN), (96, _HIDDEN)])
         self.assertTrue(self.mega_mod._COMPACT_INDEX_DISABLED)
+
+    def test_compact_index_skipped_when_ccl_window_too_small(self):
+        fake_op, recorder, _ = self._run_layers(ccl_buffer_size=0)
+        kw = fake_op.call_args.kwargs
+        self.assertEqual(tuple(kw["x"].shape), (96, _HIDDEN))
+        self.assertEqual(kw["x_active_mask"].shape, (96,))
+        names = self._op_names(recorder)
+        for forbidden in ("aten.where", "aten.all", "aten.any"):
+            self.assertFalse(any(forbidden in n for n in names), names)
+        self.assertFalse(self.mega_mod._COMPACT_INDEX_DISABLED)
 
 
 if __name__ == "__main__":

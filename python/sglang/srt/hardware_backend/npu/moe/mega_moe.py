@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import weakref
+from functools import lru_cache
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -430,6 +431,63 @@ def _supports_compact_index_rows(
     )
 
 
+@lru_cache(maxsize=64)
+def _compact_index_window_bytes(
+    max_tokens: int,
+    hidden: int,
+    num_experts: int,
+    topk: int,
+    ep_size: int,
+) -> int:
+    """Minimum CCL window bytes for the A3 CompactIndex layout.
+
+    Mirrors GetA3CompactIndexWindowLayout / CalcLeastCclBufferSize in the
+    provider. The larger of batched and legacy dispatch is used so the check
+    holds whichever layout the provider selects.
+    """
+
+    def align(value: int, alignment: int) -> int:
+        return (value + alignment - 1) // alignment * alignment
+
+    token_per_expert = ep_size * align(ep_size * 128 + 1, 128) * 4
+    flag_bytes = max(ep_size * 512, 512 * 1024) + ep_size * 512
+    required = 0
+    for batched in (False, True):
+        permute_chunk = 2048 if batched else 1024
+        chunk_tokens = min(max_tokens, permute_chunk)
+        index_bytes = 2 if max_tokens * topk <= 32768 else 4
+        index_rows = chunk_tokens if batched else max_tokens
+        index_stride = align(index_rows * index_bytes, 32)
+        token_bytes = chunk_tokens * (hidden + 512)
+        a_bytes = align(align(token_bytes, 512) + index_stride * num_experts, 512)
+        if batched:
+            a_bytes += align(chunk_tokens * topk * 4, 512)
+        d_bytes = chunk_tokens * topk * hidden * 2
+        tensor_bytes = max(d_bytes, a_bytes) if batched else a_bytes + d_bytes
+        required = max(
+            required,
+            token_per_expert + tensor_bytes + flag_bytes + 10 * 1024 * 1024,
+        )
+    return required
+
+
+def _compact_index_window_fits(
+    sym_buffer,
+    *,
+    max_tokens: int,
+    hidden: int,
+    num_experts: int,
+    topk: int,
+    ep_size: int,
+) -> bool:
+    ccl_buffer_size = getattr(sym_buffer, "ccl_buffer_size", None)
+    if ccl_buffer_size is None:
+        return False
+    return ccl_buffer_size // 2 >= _compact_index_window_bytes(
+        max_tokens, hidden, num_experts, topk, ep_size
+    )
+
+
 def _row_indices(rows: int, device: torch.device) -> torch.Tensor:
     key = (device, rows)
     index = _ROW_INDICES.get(key)
@@ -590,15 +648,36 @@ def run_mega_moe(
         else None
     )
     raw_x = x
+    topk = state.topk_ids.shape[1]
+    sym_buffer = _get_symm_buffer(
+        x.device,
+        config,
+        state.group,
+        state.buffer_capacity,
+        topk,
+        quant_mode,
+        quant_dtype,
+    )
     compact_index = False
     if _can_fast_prepare(x, state, config, is_arch35, num_token_non_padded):
-        compact_index = not _COMPACT_INDEX_DISABLED and _supports_compact_index_rows(
-            state,
-            config.num_experts,
-            state.topk_ids.shape[1],
-            is_arch35=is_arch35,
-            quantized=quantized,
-            int4=int4,
+        compact_index = (
+            not _COMPACT_INDEX_DISABLED
+            and _supports_compact_index_rows(
+                state,
+                config.num_experts,
+                topk,
+                is_arch35=is_arch35,
+                quantized=quantized,
+                int4=int4,
+            )
+            and _compact_index_window_fits(
+                sym_buffer,
+                max_tokens=state.buffer_capacity,
+                hidden=x.shape[1],
+                num_experts=config.num_experts,
+                topk=topk,
+                ep_size=state.ep_size,
+            )
         )
         x, ids, weights, mask = _prepare_inputs_fast(
             x,
@@ -615,15 +694,6 @@ def run_mega_moe(
             state.buffer_capacity,
             is_arch35,
         )
-    sym_buffer = _get_symm_buffer(
-        x.device,
-        config,
-        state.group,
-        state.buffer_capacity,
-        ids.shape[1],
-        quant_mode,
-        quant_dtype,
-    )
     megamoe_kwargs = dict(
         l1_weights=w13,
         l2_weights=w2,
