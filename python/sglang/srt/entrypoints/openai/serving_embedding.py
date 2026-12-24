@@ -80,6 +80,16 @@ class OpenAIServingEmbedding(OpenAIServingBase):
                         return "All items in input list must be integers"
                     if item < 0:
                         return f"Token ID at index {i} must be non-negative"
+            elif isinstance(first_item, list):
+                for batch_index, token_ids in enumerate(input):
+                    if not token_ids:
+                        return f"Input at index {batch_index} cannot be empty"
+                    for token_index, token_id in enumerate(token_ids):
+                        if token_id < 0:
+                            return (
+                                f"Token ID at input {batch_index}, index {token_index} "
+                                "must be non-negative"
+                            )
         return None
 
     def _convert_to_internal_request(
