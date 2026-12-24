@@ -60,7 +60,23 @@ sources = [
     "csrc/elementwise/pos_enc.cu",
 ]
 
-cxx_flags = ["-O3"]
+def _get_cxx_standard() -> str:
+    override = os.environ.get("SGL_KERNEL_CXX_STANDARD", "").strip()
+    if override:
+        return override if override.startswith("c++") else f"c++{override}"
+    # PyTorch 2.14+ headers use C++20 features (std::string_view::starts_with,
+    # std::strong_ordering, requires). Keep C++17 on PyTorch <= 2.13.
+    try:
+        parts = torch.__version__.split("+")[0].split(".")
+        if (int(parts[0]), int(parts[1])) >= (2, 14):
+            return "c++20"
+    except (ValueError, IndexError):
+        pass
+    return "c++17"
+
+
+cxx_std_flag = f"-std={_get_cxx_standard()}"
+cxx_flags = ["-O3", cxx_std_flag]
 libraries = ["hiprtc", "amdhip64", "c10", "torch", "torch_python"]
 extra_link_args = ["-Wl,-rpath,$ORIGIN/../../torch/lib", f"-L/usr/lib/{arch}-linux-gnu"]
 
@@ -114,7 +130,7 @@ hipcc_flags = [
     "-O3",
     "-Xcompiler",
     "-fPIC",
-    "-std=c++17",
+    cxx_std_flag,
     f"--amdgpu-target={amdgpu_target}",
     "-DENABLE_BF16",
     "-DENABLE_FP8",
