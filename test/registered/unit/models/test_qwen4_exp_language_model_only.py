@@ -35,6 +35,7 @@ _ROPE = {
 
 def _hf_config(*, language_model_only):
     return SimpleNamespace(
+        architectures=None,
         language_model_only=language_model_only,
         tie_word_embeddings=False,
         vision_config=SimpleNamespace(deepstack_visual_indexes=[]),
