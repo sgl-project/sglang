@@ -901,6 +901,15 @@ python3 -m sglang.launch_server \
 
 Our team is working on supporting more online quantization methods. SGLang will soon support methods including but not limited to `["awq", "gptq", "marlin", "gptq_marlin", "awq_marlin", "bitsandbytes", "gguf"]`.
 
+### VLM vision encoder FP8 quantization
+
+When `--quantization fp8` is used with a BF16/FP16 VLM checkpoint, SGLang also applies online FP8 quantization to supported vision encoders (Qwen2-VL, Qwen2.5-VL, Qwen3-VL, Qwen3.5, Qwen3.6, GLM-4V / GLM-4.5V / GLM-5 / GLM-OCR, MiniMax-M3-VL, Hunyuan-V4-VL, Kimi-K2.5, and MiMo-V2):
+
+- **Quantized vs. unquantized layers:** Parallel linear layers (`QKVParallelLinear`, `ColumnParallelLinear`, `RowParallelLinear`, and `ReplicatedLinear`) wired into the vision encoder's attention, MLP, and patch-merger blocks run in FP8 (`W8A8` with per-channel weights and dynamic per-token activations on native-FP8 GPUs, or `W8A16` weight-only via Marlin on GPUs without native FP8 compute such as SM80/A100). Patch-embedding convolutions, positional embeddings, normalization layers, and model-specific unquantized submodules (such as Kimi-K2.5's TP=1 `MLP2` / `mm_projector` and Hunyuan-V4-VL's patch-merger) stay in source precision.
+- **Tensor-parallel & backend alignment guard:** Under online FP8, vision linear shards whose local `K` or `N` dimension is not a multiple of 16 (or does not satisfy channelwise Marlin's `(K % 128 == 0 and N % 64 == 0)` or `(K % 64 == 0 and N % 128 == 0)` tile constraints when Marlin is selected) automatically remain in source precision instead of falling onto slow or unsupported kernels (for example, `intermediate_size = 4304` sharded across `tp >= 2` or repacked for Marlin). On native-FP8 GPUs, all eligible vision linear layers run in FP8 at `tp = 1` or when `--mm-enable-dp-encoder` is enabled.
+- **Pre-quantized FP8 checkpoints:** `Qwen3-VL`, `Qwen3.5`, `Qwen3.6`, `MiniMax-M3-VL`, `Hunyuan-V4-VL`, `Kimi-K2.5`, and `MiMo-V2` preserve source vision precision on serialized FP8 checkpoints. Vision encoders that forward serialized FP8 (`Qwen2-VL`, `Qwen2.5-VL`, and `GLM-4V` / `GLM-5` / `GLM-OCR`) honor checkpoint `ignored_layers`, `modules_to_not_convert`, and `ignore` entries (including wildcard `.*` suffixes and Hugging Face `attn.qkv` to `attn.qkv_proj` name mapping).
+- **Keeping the vision encoder in BF16/FP16:** Set `SGLANG_FP8_IGNORED_LAYERS=visual` (or `SGLANG_FP8_IGNORED_LAYERS=vision_tower` for models that mount their vision encoder under `vision_tower`) to keep the vision encoder in source precision under `--quantization fp8`.
+
 ### `nvfp4_online` online quantization method
 
 Use `--quantization nvfp4_online` to convert eligible BF16, FP16, or FP8 MoE expert weights, and the dense linear weights of BF16 or FP16 dense models, to NVFP4 at load time with per-token FP32 activation scales. Use `modelopt_fp4` for serialized NVFP4 checkpoints or the same load-time conversion with per-tensor FP32 activation scales.
