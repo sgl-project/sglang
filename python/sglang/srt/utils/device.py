@@ -118,6 +118,7 @@ __all__ = [
     "is_gfx942_supported",
     "is_gfx115_supported",
     "use_gfx115_kernels",
+    "is_gfx120x_supported",
     "is_gfx1250_supported",
     "get_hip_version",
     "get_nvidia_driver_version",
@@ -1512,6 +1513,17 @@ def use_gfx115_kernels() -> bool:
     from sglang.srt.environ import envs
 
     return is_gfx115_supported() and not envs.SGLANG_DISABLE_GFX115_KERNELS.get()
+
+
+@lru_cache(maxsize=1)
+def is_gfx120x_supported() -> bool:
+    """
+    Returns whether the current platform is consumer AMD RDNA 4 (gfx1200/gfx1201).
+    """
+    if is_hip():
+        gcn_arch = torch.cuda.get_device_properties(0).gcnArchName.split(":")[0]
+        return gcn_arch.startswith("gfx120")
+    return False
 
 
 @lru_cache(maxsize=1)
