@@ -208,7 +208,6 @@ def router_pooler_topk(
     scale,
     eps,
     pooler_tiled=None,
-    pooler_rowmajor=False,
     quant_out=None,
 ):
     """Return (top-8 scores FP32 [M, 8], expert ids int32 [M, 8], normalized expert input BF16 [M, 4096]).
@@ -227,7 +226,6 @@ def router_pooler_topk(
             scale,
             eps,
             pooler_tiled,
-            pooler_rowmajor,
             quant_out,
         )
     n = pooler_weight.shape[0]
@@ -289,7 +287,6 @@ def _router_topk_completed_pooler(
     scale,
     eps,
     pooler_tiled,
-    pooler_rowmajor,
     quant_out,
 ):
     """Share the norm/routing epilogue with a completed BF16 pooler output (tiled GEMM or hipBLASLt)."""
@@ -315,7 +312,7 @@ def _router_topk_completed_pooler(
         num_warps=4,
         num_stages=2,
     )
-    if pooler_rowmajor and rowmajor_gemm_applies(x, pooler_weight):
+    if rowmajor_gemm_applies(x, pooler_weight):
         # the epilogue sums the split-K partials itself (no separate sum kernel)
         dp = rowmajor_gemm_partials(x, pooler_weight)
     elif tiled_gemm_applies(x, pooler_tiled):
@@ -386,6 +383,16 @@ def joint_router_pooler_topk(
         partial = gemm_a16w16(x, packed, dtype=torch.float32, skip_reduce=True)
         sk = partial.shape[0] if partial.ndim == 3 else 1
     else:
+        from sglang.kernels.ops.gemm.splitk_tile import fused_splitk_enabled
+
+        if fused_splitk_enabled(x):
+            from sglang.kernels.ops.moe.joint_router_pooler_topk_fused import (
+                joint_router_pooler_topk_fused,
+            )
+
+            return joint_router_pooler_topk_fused(
+                x, packed, bias, norm, multiplier, scale, eps, quant_out
+            )
         sk = 8
         partial = torch.empty((sk, m, 4608), device=x.device, dtype=torch.float32)
         bf16_splitk_gemm_partials(

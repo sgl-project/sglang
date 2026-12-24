@@ -22,6 +22,12 @@ wait on their events.
 No managed page is freed or allocated between a step's launch and the recording
 of its event (`ForwardSteps.forward_recorded` asserts it), so every pending page
 has an event to wait.
+
+A copy that reads pages about to be freed (a retraction backup) runs behind
+the newest unprocessed forward and registers its end there
+(`ForwardSteps.copy_pending`): until that forward is processed, pages
+freed also wait for the copy when they settle, and processing it makes the
+current stream wait for the copy, ahead of every later reuse.
 """
 
 from __future__ import annotations
@@ -29,6 +35,32 @@ from __future__ import annotations
 from typing import Dict, List, NamedTuple, Optional, Tuple
 
 import torch
+
+from sglang.srt.mem_cache.kv.alloc.signals import wait_signals
+
+
+def record_forward_writes(
+    storage, batch, forward_done, written_tokens: torch.Tensor | None
+) -> None:
+    """Register the slots that compaction must leave alone until this forward ends.
+
+    Speculation writes past the known token range and builds state indices
+    on another stream. Neither write set is safe to gather on this stream.
+    """
+    unknown = not batch.spec_algorithm.is_none()
+    storage.record_forward(
+        forward_done,
+        written_tokens=written_tokens,
+        token_writes_unknown=unknown,
+        req_pool_indices=batch.req_pool_indices,
+        state_slots=()
+        if unknown
+        else (
+            batch.mamba_track_indices,
+            batch.pending_state_init.cow_destinations,
+        ),
+        state_writes_unknown=unknown,
+    )
 
 
 class ForwardLaunch(NamedTuple):
@@ -40,12 +72,14 @@ class ForwardLaunch(NamedTuple):
 class _Batch(NamedTuple):
     """The physical pages freed while ``step`` was the newest unprocessed
     recorded forward, as freed (one chunk per free), the event that forward
-    records, and their host-known count."""
+    records, their host-known count, and the ends of copies still reading
+    some of them."""
 
     step: int
     event: Optional[torch.cuda.Event]
     pages: Tuple[torch.Tensor, ...]
     count: int
+    copies: Tuple[torch.cuda.Event, ...] = ()
 
 
 class PendingPages:
@@ -89,9 +123,9 @@ class PendingPages:
         event they wait, and what stays pending."""
         taken = self._batches[:n]
         events: List[Optional[torch.cuda.Event]] = []
-        for batch in taken:
-            if all(batch.event is not e for e in events):
-                events.append(batch.event)
+        for event in [e for batch in taken for e in (batch.event, *batch.copies)]:
+            if all(event is not e for e in events):
+                events.append(event)
         chunks = [pages for batch in taken for pages in batch.pages]
         return chunks, events, PendingPages(self._batches[n:])
 
@@ -101,17 +135,25 @@ class PendingPages:
         event: Optional[torch.cuda.Event],
         pages: torch.Tensor,
         count: int,
+        copies: Tuple[torch.cuda.Event, ...] = (),
     ) -> PendingPages:
-        """These pages were freed while ``step`` was the key."""
+        """These pages were freed while ``step`` was the key, before the
+        ``copies`` reading them end."""
         batches = self._batches
         if batches and batches[-1].step == step:
             last = batches[-1]
-            merged = _Batch(step, event, last.pages + (pages,), last.count + count)
+            merged = _Batch(
+                step,
+                event,
+                last.pages + (pages,),
+                last.count + count,
+                last.copies + tuple(c for c in copies if c not in last.copies),
+            )
             return PendingPages(batches[:-1] + (merged,))
         assert not batches or batches[-1].step < step, (
             f"pages pending for forward {step} after forward {batches[-1].step}"
         )
-        return PendingPages(batches + (_Batch(step, event, (pages,), count),))
+        return PendingPages(batches + (_Batch(step, event, (pages,), count, copies),))
 
     def processed_through(self, step: int) -> Tuple[List[torch.Tensor], PendingPages]:
         """Detach the batches of forwards up to ``step``, processed: their
@@ -146,6 +188,8 @@ class ForwardSteps:
         self._events: Dict[int, Optional[torch.cuda.Event]] = {}
         # The newest recorded forward processed: the processed prefix.
         self._processed = 0
+        # Copies reading pages being freed, by the forward they run behind.
+        self._copies: List[Tuple[int, torch.cuda.Event]] = []
 
     def forward_launched(self) -> ForwardLaunch:
         """A step was launched; its forward, if it has one, is enqueued next."""
@@ -171,6 +215,25 @@ class ForwardSteps:
         )
         self._events[seq] = event
         self._open = None
+
+    def copy_pending(self, end: torch.cuda.Event) -> None:
+        """A copy that ends at ``end``, queued behind the newest unprocessed
+        forward, reads pages about to be freed."""
+        key = self.pending_key()
+        assert key is not None, "a pending copy needs a forward in flight"
+        self._copies.append((key[0], end))
+
+    @property
+    def copies(self) -> Tuple[torch.cuda.Event, ...]:
+        """The copies a page freed now waits for besides its forward."""
+        return tuple(end for _, end in self._copies)
+
+    def wait_copies(self) -> None:
+        """Order the current stream after every registered copy, and forget
+        them."""
+        if self._copies:
+            wait_signals(self.copies)
+            self._copies = []
 
     def note_activity(self) -> None:
         """A band freed or allocated managed pages."""
@@ -203,6 +266,12 @@ class ForwardSteps:
         )
         event = self._events.pop(oldest)
         self._processed = oldest
+        ended = [end for seq, end in self._copies if seq <= oldest]
+        if ended:
+            # Pages freed from now on are free at once: what writes them next
+            # follows the current stream, which waits for the copies first.
+            self._copies = [(seq, end) for seq, end in self._copies if seq > oldest]
+            wait_signals(tuple(ended))
         for band in self._bands:
             if event is not None:
                 # The same proof retires the forward's ledger records (and every

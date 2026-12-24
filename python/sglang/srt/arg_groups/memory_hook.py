@@ -5,9 +5,14 @@ from __future__ import annotations
 
 import copy
 import logging
-from typing import Any
+from typing import Any, Optional, Sequence
 
 from sglang.srt.arg_groups.arg_utils import with_fallback
+from sglang.srt.arg_groups.auto_kv_sizing import (
+    auto_kv_sizing_candidate,
+    decide_auto_kv_sizing,
+    record_auto_kv_sizing,
+)
 from sglang.srt.arg_groups.model_override_base import (
     model_config_of,
     resolved_view,
@@ -17,8 +22,6 @@ from sglang.srt.arg_groups.model_override_base import (
 from sglang.srt.arg_groups.overrides import (
     caller_supplied,
     declare_resolution,
-    post_capture_kv_sizing_planned,
-    record_post_capture_kv_sizing_plan,
 )
 from sglang.srt.environ import envs
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase
@@ -206,7 +209,7 @@ def handle_gpu_memory_settings(server_args: Any):
     if prefill_cuda_graph_config.max_bs is None:
         if (
             not use_mla_backend(server_args)
-            or envs.SGLANG_ENABLE_POST_CAPTURE_KV_SIZING.get()
+            or auto_kv_sizing_candidate(server_args).active
         ):
             prefill_cuda_graph_config.max_bs = cfg.chunked_prefill_size
         else:
@@ -253,8 +256,7 @@ def handle_gpu_memory_settings(server_args: Any):
     # Symmetric-memory preallocation
     # ------------------------------------------------------------------
 
-    if cfg.enable_symm_mem and not envs.SGLANG_SYMM_MEM_PREALLOC_GB_SIZE.is_set():
-        envs.SGLANG_SYMM_MEM_PREALLOC_GB_SIZE.set(4)
+    if cfg.enable_symm_mem and envs.SGLANG_SYMM_MEM_PREALLOC_GB_SIZE.set_if_unset(4):
         logger.warning(
             "Symmetric memory is enabled, setting symmetric memory prealloc size to 4GB as default."
             "Use environment variable SGLANG_SYMM_MEM_PREALLOC_GB_SIZE to change the prealloc size."
@@ -269,15 +271,12 @@ def handle_mem_fraction_static(server_args: Any):
     cfg = resolving_view(server_args)
     gpu_mem = get_device_memory_capacity(cfg.device)
     decode_cuda_graph_config = cfg.cuda_graph_config.decode
-    use_post_capture_kv_sizing = post_capture_kv_sizing_planned(server_args)
-    record_post_capture_kv_sizing_plan(server_args, use_post_capture_kv_sizing)
+    decision = decide_auto_kv_sizing(server_args)
+    record_auto_kv_sizing(server_args, decision)
+    use_post_capture_kv_sizing = decision.active
 
-    # A model hook's default fraction is tuned for the eager-reserve path;
-    # post-capture sizing replaces it, while a fraction the caller set is kept.
-    if cfg.mem_fraction_static is None or (
-        use_post_capture_kv_sizing
-        and not caller_supplied(server_args, "mem_fraction_static")
-    ):
+    # A model hook's default fraction is tuned for the eager-reserve path.
+    if cfg.mem_fraction_static is None or use_post_capture_kv_sizing:
         model_config = model_config_of(server_args)
         from sglang.srt.arg_groups.model_overrides.nemotron_decision import (
             apply_nemotron_decision_prefill_defaults,
@@ -346,12 +345,22 @@ def handle_mem_fraction_static(server_args: Any):
 
         # Multimodal models need more memory for the image processing.
         if is_vlm:
+            # A fixed reserve needs a capacity; otherwise keep the relative cut.
+            hy4_vl = gpu_mem is not None and _is_hy4_vl(
+                model_config.hf_config.architectures
+            )
             mem_fraction_static = adjust_mem_fraction_for_vlm(
                 mem_fraction_static,
                 model_config,
-                use_post_capture_kv_sizing,
-                gpu_mem,
+                fixed_encoder_headroom=use_post_capture_kv_sizing or hy4_vl,
+                gpu_mem=gpu_mem,
             )
+            # The KV sizer leaves the request table to non-static memory, where it would
+            # eat the encoder reserve. Speculative modes declare their 48 rows later.
+            if hy4_vl and cfg.speculative_algorithm is None:
+                mem_fraction_static -= (
+                    _req_to_token_table_mb(cfg, model_config.context_len) / gpu_mem
+                )
 
         declare_resolution(
             server_args,
@@ -446,23 +455,47 @@ def reserve_for_deepep_a2a_mb(server_args: Any) -> float:
     return 0.0
 
 
+def _is_hy4_vl(architectures: Optional[Sequence[str]]) -> bool:
+    return bool(architectures) and architectures[0] == "HYV4VLForConditionalGeneration"
+
+
+def _req_to_token_table_mb(cfg: Any, context_len: int) -> float:
+    """ReqToTokenPool's int32 table: one row per request plus a padding row."""
+    from sglang.srt.mem_cache.kv_cache_configurator import (
+        MIN_DEFAULT_MAX_RUNNING_REQUESTS,
+    )
+
+    if cfg.max_running_requests is None:
+        rows = MIN_DEFAULT_MAX_RUNNING_REQUESTS
+    else:
+        rows = max(1, cfg.max_running_requests // cfg.attn_dp_size)
+    return (rows + 1) * context_len * 4 / (1 << 20)
+
+
+_VLM_FIXED_RESERVE_MB = 8 * 1024
+
+
 def adjust_mem_fraction_for_vlm(
     mem_fraction_static: float,
     model_config,
-    post_capture_kv_sizing: bool,
+    fixed_encoder_headroom: bool,
     gpu_mem,
 ) -> float:
-    if post_capture_kv_sizing:
-        # Graph and activation memory will be measured after capture, so only
-        # reserve a fixed 8 GiB of VLM headroom for image-encoder execution here.
-        return (
-            mem_fraction_static - 8 * 1024 / gpu_mem
-            if gpu_mem is not None
-            else mem_fraction_static
-        )
+    fixed_reserve = (
+        mem_fraction_static - _VLM_FIXED_RESERVE_MB / gpu_mem
+        if gpu_mem is not None
+        else mem_fraction_static
+    )
+    if fixed_encoder_headroom:
+        # Post-capture sizing measures the rest. A relative cut can leave
+        # Hy4-VL too little static memory for its weights.
+        return fixed_reserve
 
     vision_config = getattr(model_config.hf_config, "vision_config", None)
     if vision_config is None:
+        # DeepSeek-V4.1 flattens its vision tower into top-level fields.
+        if getattr(model_config.hf_config, "vision_n_layers", 0) > 0:
+            return fixed_reserve
         return mem_fraction_static
 
     # roughly reduce the mem_fraction_static base on params of Vit
