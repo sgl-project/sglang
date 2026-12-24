@@ -5,8 +5,8 @@ Runs the point AGENTX_POINT (``tp1-c1``, ``tp1-c12``, ``tp1-c80``, ...) of
 InferenceX's ``qwen3.8next-fp4-mi355x-sglang-agentic-mtp`` row against this
 checkout; see ``sglang.test.agentx_common``. Every point is one TP1 server: c1
 and c2 run the AMD monokernel, c12 and c24 serve from GPU KV, and c48 and c80
-offload KV to host DRAM with HiCache. InferenceX runs this row on an sglang
-release image and the nightly on the day's CI image, both rocm10.
+offload KV to host DRAM with HiCache. InferenceX runs this row on a dated rocm10
+nightly image and this nightly on the day's CI image, so the sglang builds differ.
 
 amd/Qwen3.8-Flash-Next-Quark-MXFP4-AttnFP8-PLEFP8 (~125 GB) must already be in
 the node's HF cache: a cold download may not finish within the server start
