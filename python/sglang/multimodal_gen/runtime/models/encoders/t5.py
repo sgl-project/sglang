@@ -40,6 +40,7 @@ from sglang.multimodal_gen.runtime.layers.linear import (
 from sglang.multimodal_gen.runtime.layers.quantization import QuantizationConfig
 from sglang.multimodal_gen.runtime.layers.utils import get_group_rank, get_group_size
 from sglang.multimodal_gen.runtime.layers.vocab_parallel_embedding import (
+    UnquantizedEmbeddingMethod,
     VocabParallelEmbedding,
 )
 from sglang.multimodal_gen.runtime.loader.weight_utils import load_stacked_weight
@@ -64,7 +65,8 @@ class AttentionType:
 
 @dataclass
 class AttentionMetadata:
-    attn_bias: torch.Tensor
+    attn_bias: torch.Tensor | None
+    relative_buckets: torch.Tensor | None = None
 
 
 class T5LayerNorm(nn.Module):
@@ -77,6 +79,20 @@ class T5LayerNorm(nn.Module):
         self.eps = eps
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if (
+            current_platform.is_cuda()
+            and not torch.compiler.is_compiling()
+            and not torch.is_grad_enabled()
+            and hidden_states.is_cuda
+            and hidden_states.dtype == self.weight.dtype
+            and hidden_states.dtype in (torch.float16, torch.bfloat16)
+            and self.weight.is_contiguous()
+            and hidden_states.shape[-1] <= 8192
+            and hidden_states.numel() > 0
+        ):
+            from sglang.kernels.ops.diffusion.norm.t5_layer_norm import t5_layer_norm
+
+            return t5_layer_norm(hidden_states, self.weight, self.eps)
         hidden_states = hidden_states * torch.rsqrt(
             hidden_states.float().pow(2).mean(dim=-1, keepdim=True) + self.eps
         )
@@ -122,16 +138,9 @@ class T5DenseGatedActDense(nn.Module):
     ):
         super().__init__()
         tp_group = get_folding_tp_group(config)
-        self.wi_0 = MergedColumnParallelLinear(
+        self.gate_up_proj = MergedColumnParallelLinear(
             config.d_model,
-            [config.d_ff],
-            bias=False,
-            quant_config=quant_config,
-            tp_group=tp_group,
-        )
-        self.wi_1 = MergedColumnParallelLinear(
-            config.d_model,
-            [config.d_ff],
+            [config.d_ff, config.d_ff],
             bias=False,
             quant_config=quant_config,
             tp_group=tp_group,
@@ -148,9 +157,9 @@ class T5DenseGatedActDense(nn.Module):
         self.act = get_act_fn(config.dense_act_fn)
 
     def forward(self, hidden_states) -> torch.Tensor:
-        hidden_gelu = self.act(self.wi_0(hidden_states)[0])
-        hidden_linear, _ = self.wi_1(hidden_states)
-        hidden_states = hidden_gelu * hidden_linear
+        gate_up, _ = self.gate_up_proj(hidden_states)
+        hidden_gelu, hidden_linear = gate_up.chunk(2, dim=-1)
+        hidden_states = self.act(hidden_gelu) * hidden_linear
         hidden_states, _ = self.wo(hidden_states)
         return hidden_states
 
@@ -358,16 +367,53 @@ class T5Attention(nn.Module):
         attn_bias = attn_metadata.attn_bias
         # Not compatible with CP here (as all encoder-decoder models),
         # as it assumes homogeneous batch (prefills or decodes).
+        local_bias_ready = False
         if self.has_relative_attention_bias:
             # Self-attention. Compute T5 relative positional encoding.
             # The bias term is computed on longest sequence in batch. Biases
             # for shorter sequences are slices of the longest.
             assert self.attn_type == AttentionType.ENCODER
-            attn_bias = self.compute_bias(seq_len, seq_len).repeat(num_seqs, 1, 1, 1)
+            buckets = attn_metadata.relative_buckets
+            embedding = self.relative_attention_bias
+            weight = getattr(embedding, "weight", None)
+            if (
+                buckets is not None
+                and type(embedding) is VocabParallelEmbedding
+                and isinstance(embedding.quant_method, UnquantizedEmbeddingMethod)
+                and weight is not None
+                and weight.device == q.device == buckets.device
+                and weight.dtype == q.dtype == torch.bfloat16
+                and weight.shape
+                == (self.relative_attention_num_buckets, self.total_num_heads)
+                and weight.is_contiguous()
+            ):
+                from sglang.kernels.ops.diffusion.attention.umt5_relative_bias import (
+                    masked_relative_bias,
+                )
+
+                head_offset = (
+                    get_group_rank(self.tp_group) * self.n_heads
+                    if self.tp_world_size > 1
+                    else 0
+                )
+                attn_bias = masked_relative_bias(
+                    weight,
+                    buckets,
+                    attention_mask,
+                    head_offset=head_offset,
+                    num_heads=self.n_heads,
+                )
+                attention_mask = None  # the kernel already filled the padded keys
+                local_bias_ready = True
+            else:
+                attn_bias = self.compute_bias(seq_len, seq_len).repeat(
+                    num_seqs, 1, 1, 1
+                )
             attn_metadata.attn_bias = attn_bias
         else:
             # Encoder/Decoder Self-Attention Layer, attn bias already cached.
             assert attn_bias is not None
+            local_bias_ready = attn_bias.shape[1] == self.n_heads
 
         if attention_mask is not None:
             attention_mask = (
@@ -378,7 +424,7 @@ class T5Attention(nn.Module):
             mask_val = -1e4 if current_platform.is_mps() else torch.finfo(q.dtype).min
             attn_bias.masked_fill_(attention_mask == 0, mask_val)
 
-        if self.tp_world_size > 1:
+        if self.tp_world_size > 1 and not local_bias_ready:
             rank = get_group_rank(self.tp_group)
             attn_bias = attn_bias[
                 :, rank * self.n_heads : (rank + 1) * self.n_heads, :, :
@@ -584,6 +630,8 @@ class T5EncoderModel(TextEncoder):
             (".qkv_proj", ".q", "q"),
             (".qkv_proj", ".k", "k"),
             (".qkv_proj", ".v", "v"),
+            (".gate_up_proj", ".wi_0", 0),
+            (".gate_up_proj", ".wi_1", 1),
         ]
         params_dict = dict(self.named_parameters())
         loaded_params: set[str] = set()
@@ -639,6 +687,27 @@ class UMT5EncoderModel(TextEncoder):
         **kwargs,
     ) -> BaseEncoderOutput:
         attn_metadata = AttentionMetadata(None)
+        if (
+            current_platform.is_cuda()
+            and not torch.compiler.is_compiling()
+            and not torch.is_grad_enabled()
+            and attention_mask is not None
+            and attention_mask.is_cuda
+            and attention_mask.ndim == 2
+            and input_ids is not None
+            and attention_mask.shape == input_ids.shape
+            and 0 < attention_mask.shape[1] < 65536
+            and 0 < attention_mask.shape[0] * self.config.num_heads < 65536
+        ):
+            # Each layer learns different bias values, but uses the same bucket
+            # for a given key-query offset. Keep the 2L-1 indices for this call.
+            length = attention_mask.shape[1]
+            offsets = torch.arange(1 - length, length, device=attention_mask.device)
+            attn_metadata.relative_buckets = T5Attention._relative_position_bucket(
+                offsets,
+                num_buckets=self.config.relative_attention_num_buckets,
+                max_distance=self.config.relative_attention_max_distance,
+            )
         hidden_states = self.encoder(
             input_ids=input_ids,
             attention_mask=attention_mask,
