@@ -1065,6 +1065,8 @@ def _build_minimax_m3_nvfp4_device_pool_group(
             },
             page_size=page_size,
             rows_are_pages=True,
+            # One index head serves every KV head, so all TP ranks hold its rows.
+            tp_replicated=True,
         ),
         *_sidecar_draft_entries(params, page_size, main_pool.layer_num),
     ]
