@@ -3459,7 +3459,7 @@ class CommonKVReceiver(BaseKVReceiver):
     # generation of the bound rows (written only by _setup_bootstrap_infos);
     # send_metadata's arguments, for _rebind
     _prefill_generation: Optional[int] = None
-    _sent_metadata: Optional[tuple] = None
+    _sent_metadata: Optional[Dict] = None
 
     _ctx = zmq.Context()
     _ctx.set(zmq.MAX_SOCKETS, envs.SGLANG_DISAGGREGATION_ZMQ_MAX_SOCKETS.get())
@@ -3635,7 +3635,7 @@ class CommonKVReceiver(BaseKVReceiver):
         again (an engine leaves the prefill role only when idle: the new ranks wait)."""
         self.init(self.prefill_dp_rank)
         if self._sent_metadata is not None and self.conclude_state != KVPoll.Failed:
-            self.send_metadata(*self._sent_metadata)
+            self.send_metadata(**self._sent_metadata)
 
     def _setup_bootstrap_infos(self):
         all_bootstrap_infos = []
@@ -3910,13 +3910,13 @@ class CommonKVReceiver(BaseKVReceiver):
         if destination != KVTransferDestination.DEVICE:
             raise NotImplementedError("Host KV destinations are not supported")
 
-        self._sent_metadata = (
-            kv_indices,
-            aux_index,
-            state_indices,
-            decode_prefix_len,
-            destination,
-            device_kv_indices,
+        self._sent_metadata = dict(
+            kv_indices=kv_indices,
+            aux_index=aux_index,
+            state_indices=state_indices,
+            decode_prefix_len=decode_prefix_len,
+            destination=destination,
+            device_kv_indices=device_kv_indices,
         )
         self.chunk_staging_infos = []
         if (
