@@ -6,68 +6,70 @@ paths:
 
 # Unit Test Admission Criteria
 
-Every test case must have a concrete answer to: "what future diff would turn
-this case red?" If the only answer is "editing the test itself", delete it.
+Default to **no new unit test**. When a change is straightforward, or integration
+or E2E tests already cover the behavior, do not add a unit case. A new case
+must earn its cost in the per-commit CPU suite; "more coverage" is not a reason.
 
-A new unit test case must fall into one of these categories:
+Admit a new case only when it is one of these four:
 
-1. **Bug regression.** Guards a bug that actually happened (CI failure, issue,
-   incident). Before committing, verify the case fails on the pre-fix code and
-   passes on the fix. Describe the bug mechanism in the docstring in black-box
-   terms. For concurrency bugs, reproduce the exact interleaving
-   deterministically (`create_task` + `sleep(0)` scheduling); do not rely on
-   probabilistic stress -- a stress loop that cannot hit the bug even on the
-   buggy code has zero guard value.
+1. **Bug regression with a concrete failure mechanism.** Guards a bug that
+   actually happened (issue, CI failure, incident). Before committing, verify
+   the case fails on the pre-fix code and passes on the fix. State the
+   black-box behavior that must not come back in the docstring -- the live
+   constraint, not the incident; root cause and repro belong in the issue and
+   PR. For concurrency bugs, reproduce the exact interleaving deterministically
+   (`create_task` + `sleep(0)` scheduling); a stress loop that cannot hit the
+   bug on the buggy code has zero guard value.
 
-2. **Derived property.** Pins down a conclusion that required reasoning to
-   establish -- boundary/alignment math, invariants, protocol semantics (FIFO
-   fairness, idempotency, round-trip). Protects against "looks equivalent"
-   rewrites that silently break the derivation.
+2. **Consistency check or non-trivial invariant.** Round-trips, Python/Rust
+   parity, agreement across ranks, boundary/alignment math, or protocol
+   semantics (FIFO fairness, idempotency). The case must pin down a conclusion
+   that required reasoning, not restate the implementation.
 
-3. **Critical-path bookkeeping.** Defends conventions that are easy to break by
-   forgetting to sync -- registry completeness, field lifecycle, serialization
-   compatibility. Enumerating assertions are fine here; the guarded failure
-   mode is "someone extended X without updating Y". Example:
+3. **Security boundary.** Guards a trust boundary: input validation that must
+   reject, authorization that must deny, path containment, or secret/redaction
+   handling. Name the concrete misuse the case blocks.
+
+4. **Clean repo-wide structural rule.** One enforcement point for a rule that
+   spans the repo and cannot be covered by an integration or E2E test --
+   registry completeness, an import ratchet, a single-owner invariant. The rule
+   holds everywhere and has one place that enforces it; a shape check for one
+   function is not structural. Example:
    `test/registered/unit/test_global_config_read_ratchet.py`.
 
-Not admissible:
+## Explicitly rejected
 
-- Happy-path tautologies that re-assert what the implementation trivially does.
-- Mirror tests that restate the implementation logic as assertions.
-- Probabilistic stress that cannot reproduce the failure it claims to guard.
+These patterns do not qualify, even when the code they touch is hard to reach:
 
-**Distinguishing test — does deletion leave a silent-failure path?** A case
-that *looks* like a tautology/mirror is still admissible when it guards a
-failure mode no other case covers. The criterion is not "is the code under
-test simple?" but "would some regression pass every remaining test if this
-case were deleted?"
+- **`__new__` constructor bypasses.** `X.__new__(X)` or `object.__new__(X)`
+  plus hand-set attributes skips `__init__` and breaks on every new constructor
+  field. Build the object through its real constructor, extract the testable
+  logic into a plain module or function the test constructs directly, or drop
+  the test. `scripts/lint/check_test_anti_patterns.py` rejects new
+  `.__new__(...)` calls in `test/registered/` and `python/sglang/test/`.
+- **Echoed constants and defaults.** Re-asserting a production constant,
+  default, or one-line getter against its own value.
+- **Mock-call or wiring tests.** Cases whose only evidence is `assert_called*`,
+  `assert_called_once_with`, or that a mock was constructed. Mock an external
+  boundary only when the assertion still checks an observable result, state
+  transition, or error. `scripts/lint/check_test_anti_patterns.py` rejects new
+  mock-only test functions in `test/registered/`.
+- **AST or source-string code-shape scans.** Assertions over source text or
+  ASTs that pin how a function body is written, literal code fragments, exact
+  call-site counts, or `eval`-extracted expressions.
+  `scripts/lint/check_test_anti_patterns.py` rejects new `ast.parse`,
+  `inspect.getsource`, and `inspect.getsourcelines` calls in `test/registered/`;
+  genuine repo-wide structural checks belong in `scripts/lint/` as pre-commit
+  hooks.
+- **Single-model or niche-hardware cases in `base-a-test-cpu`.** Model-specific
+  or accelerator-specific behavior belongs in the matching E2E, nightly, or
+  weekly tier; `base-a-test-cpu` is only for CPU-only component contracts.
 
-Keep (bookkeeping, not mirror) when the assertion guards one of:
+If none of the four admitted categories fits, drop the case. Do not rationalize
+it as protecting against some future diff or as silent-failure bookkeeping.
 
-- An **external-source literal** — a value copied from an outside spec
-  (OTel semantic conventions, a protocol field name, a vendor API shape).
-  Deleting it removes the only guard against silently copying the spec wrong.
-  Example: `assertEqual(SpanAttributes.GEN_AI_LATENCY_E2E, "gen_ai.latency.e2e")`
-  stays — the string is dictated by the OTel spec, not by this repo's code.
-- A **completeness / negative-branch contract** — "all builtins are
-  registered", "a non-matching id does *not* trigger", "the default is
-  applied when the input is absent". Even if the code is a one-liner, the
-  failure mode is "someone added X without updating Y" or "a predicate
-  degraded to always-true". Example: `test_abort_non_matching_rid` (asserts
-  an unmatched rid is *not* aborted) stays because no positive-match test
-  covers the no-op branch.
-
-Delete (true mirror/tautology) when the assertion merely echoes an
-**isolated** implementation output — changing it breaks nothing outside the
-line itself, so the test has no independent guard value. Example:
-`assertEqual(MixedPrecisionConfig.get_min_capability(),
-Fp4Config.get_min_capability())` goes — the source body is literally
-`return Fp4Config.get_min_capability()`, and flipping it is an isolated
-change that every dependent test catches anyway.
-
-One strong case beats several weak ones: each additional case must guard a
-distinct failure mode. Ask "which bug escapes if I delete this case?" -- no
-answer means delete it.
+Each additional case in a file must guard a distinct failure mode: one strong
+case beats several weak ones.
 
 New cases join an existing file in the same subsystem by default. Create a new
 file only when it needs a different fixture, dependency, owner, or CI contract;

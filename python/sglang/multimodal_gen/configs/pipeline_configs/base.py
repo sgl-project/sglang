@@ -857,7 +857,8 @@ class PipelineConfig:
     def _unpad_and_unpack_latents(self, latents, audio_latents, batch, vae, audio_vae):
         raise NotImplementedError("not yet implemented")
 
-    def gather_denoising_env_static_for_sp(self, batch, cond_kwargs: dict | None):
+    def prepare_rollout_cond_kwargs(self, batch, cond_kwargs, rotary_emb):
+        """Restore full conditioning for trainer replay after sequence parallelism."""
         return cond_kwargs
 
     @staticmethod
