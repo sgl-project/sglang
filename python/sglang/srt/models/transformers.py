@@ -64,7 +64,6 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTe
 from sglang.srt.model_loader.auto_loader import AutoWeightsLoader, WeightsMapper
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.multimodal.packed_pixels import (
-    PACKED_PIXEL_PATCHES_KEY,
     get_packed_pixel_spec,
     unpack_pixel_patches,
 )
@@ -1468,6 +1467,24 @@ class MultiModalMixin:
             output = output.reshape(-1, output.shape[-1])
         return output
 
+    @staticmethod
+    def _reconstruct_item_if_needed(
+        item: MultimodalDataItem, target_device: Optional[torch.device]
+    ) -> None:
+        if not item.has_cuda_ipc_proxy():
+            return
+        if target_device is not None and target_device.type == "cuda":
+            device_index = (
+                target_device.index
+                if target_device.index is not None
+                else torch.cuda.current_device()
+            )
+        else:
+            device_index = (
+                torch.cuda.current_device() if torch.cuda.is_available() else 0
+            )
+        item.reconstruct(device_index)
+
     def _encode_modality_items(
         self, modality_name: str, items: list[MultimodalDataItem]
     ) -> torch.Tensor:
@@ -1476,8 +1493,13 @@ class MultiModalMixin:
         target_dtype, target_device = self._get_modality_dtype_device(modality_name)
         outputs = []
         for item in items:
-            kwargs_data = dict(item.model_specific_data)
-            packed_spec = kwargs_data.pop(PACKED_PIXEL_PATCHES_KEY, None)
+            self._reconstruct_item_if_needed(item, target_device)
+            packed_spec = get_packed_pixel_spec(item)
+            kwargs_data = {
+                key: value
+                for key, value in item.model_specific_data.items()
+                if not key.startswith("_sglang_")
+            }
             kwargs = self._cast_mm_value(
                 kwargs_data,
                 dtype=target_dtype,
@@ -1550,8 +1572,9 @@ class MultiModalMixin:
                 if mm_input is None:
                     continue
                 for item in mm_input.mm_items or []:
+                    self._reconstruct_item_if_needed(item, target_device)
                     for key, value in (item.model_specific_data or {}).items():
-                        if key == PACKED_PIXEL_PATCHES_KEY:
+                        if key.startswith("_sglang_"):
                             continue
                         if isinstance(value, torch.Tensor):
                             value = value.to(device=target_device)

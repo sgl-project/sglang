@@ -26,8 +26,14 @@ from transformers.models.qwen2_vl.image_processing_qwen2_vl import (
     Qwen2VLImageProcessor,
 )
 
+from sglang.srt.environ import envs
+from sglang.srt.managers import mm_utils as manager_mm_utils
 from sglang.srt.managers.io_struct import GenerateReqInput
-from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
+from sglang.srt.managers.req_types import (
+    MultimodalDataItem,
+    MultimodalInputs,
+    MultimodalProcessorOutput,
+)
 from sglang.srt.models.qwen2_5_vl import Qwen2_5_VLForConditionalGeneration
 from sglang.srt.models.qwen2_vl import Qwen2VLForConditionalGeneration
 from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
@@ -46,6 +52,7 @@ from sglang.srt.multimodal.processors.paddleocr_vlm import PaddleOCRVLImageProce
 from sglang.srt.multimodal.processors.qwen_vl import QwenVLImageProcessor
 from sglang.srt.multimodal.transport.cuda_ipc import (
     BORROW_CUDA_IPC_FEATURE_KEY,
+    DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
     CudaIpcTensorTransportProxy,
 )
 from sglang.srt.runtime_context import publish, reset_context
@@ -189,6 +196,95 @@ def _assert_bitwise_equal(
     )
 
 
+def _pack_reference_patches(
+    ip,
+    ref: torch.Tensor,
+    *,
+    patch_size: int,
+    dtype: torch.dtype,
+):
+    patch_elems = patch_size * patch_size
+    lut_fp32, lut_target, spec = build_channel_lut_from_processor(
+        ip,
+        do_rescale=ip.do_rescale,
+        rescale_factor=ip.rescale_factor,
+        do_normalize=ip.do_normalize,
+        image_mean=ip.image_mean,
+        image_std=ip.image_std,
+        channels=3,
+        temporal_repeat=ip.temporal_patch_size,
+        patch_elems=patch_elems,
+        target_dtype=dtype,
+    )
+    packed = pack_affine_pixel_patches(
+        ref,
+        lut_target=lut_target,
+        lut_fp32=lut_fp32,
+        channels=3,
+        temporal_repeat=ip.temporal_patch_size,
+        patch_elems=patch_elems,
+    )
+    return lut_fp32, lut_target, spec, packed
+
+
+class _CaptureVisual:
+    device = torch.device("cpu")
+    dtype = torch.bfloat16
+    embed_dim = 2048
+
+    def __init__(self):
+        self.seen_pixels = None
+        self.seen_grid = None
+
+    def __call__(self, pixel_values, *, grid_thw):
+        self.seen_pixels = pixel_values
+        self.seen_grid = grid_thw
+        return pixel_values
+
+
+class _Qwen2VLHarness(Qwen2VLForConditionalGeneration):
+    def __init__(self, visual):
+        torch.nn.Module.__init__(self)
+        self.visual = visual
+
+
+class _Qwen25VLHarness(Qwen2_5_VLForConditionalGeneration):
+    def __init__(self, visual):
+        torch.nn.Module.__init__(self)
+        self.visual = visual
+        self.use_data_parallel = False
+
+
+class _Qwen3VLHarness(Qwen3VLForConditionalGeneration):
+    def __init__(self, visual):
+        torch.nn.Module.__init__(self)
+        self.visual = visual
+        self.use_data_parallel = False
+
+
+class _TransformersHarness(TransformersMultiModalForCausalLM):
+    def __init__(self, encoder):
+        torch.nn.Module.__init__(self)
+        self.model = torch.nn.Linear(4, 4, dtype=torch.bfloat16)
+        self._mm_feature_kwarg = {"image": "pixel_values"}
+        self._encoder = encoder
+
+    def _get_modality_encoder(self, _name):
+        return self._encoder
+
+    def _get_modality_dtype_device(self, _name):
+        return torch.bfloat16, torch.device("cpu")
+
+
+class _FakeCudaIpcProxy(CudaIpcTensorTransportProxy):
+    def __init__(self, tensor: torch.Tensor):
+        self.total_consumer_count = 1
+        self.reconstruct_on_target_device = Mock(return_value=tensor)
+        self.borrow_on_target_device = Mock(return_value=tensor)
+        self.release_borrowed_on_current_stream = Mock()
+        self.release_without_reconstruction = Mock()
+
+
 class TestPackedPixelPrimitives(CustomTestCase):
     def test_pack_and_unpack_bit_exact_across_models_backends_dtypes_and_resolutions(
         self,
@@ -219,25 +315,8 @@ class TestPackedPixelPrimitives(CustomTestCase):
             for dtype in (torch.float32, torch.bfloat16, torch.float16):
                 with self.subTest(config=label, dtype=dtype):
                     ref = ref_fp32.to(dtype)
-                    lut_fp32, lut_target, spec = build_channel_lut_from_processor(
-                        ip,
-                        do_rescale=ip.do_rescale,
-                        rescale_factor=ip.rescale_factor,
-                        do_normalize=ip.do_normalize,
-                        image_mean=ip.image_mean,
-                        image_std=ip.image_std,
-                        channels=3,
-                        temporal_repeat=ip.temporal_patch_size,
-                        patch_elems=patch_size * patch_size,
-                        target_dtype=dtype,
-                    )
-                    packed = pack_affine_pixel_patches(
-                        ref,
-                        lut_target=lut_target,
-                        lut_fp32=lut_fp32,
-                        channels=3,
-                        temporal_repeat=ip.temporal_patch_size,
-                        patch_elems=patch_size * patch_size,
+                    _, _, spec, packed = _pack_reference_patches(
+                        ip, ref, patch_size=patch_size, dtype=dtype
                     )
                     self.assertIsNotNone(packed)
                     self.assertEqual(packed.dtype, torch.uint8)
@@ -264,17 +343,8 @@ class TestPackedPixelPrimitives(CustomTestCase):
         ref = ip(images=[_ramp_image(64, 64)], return_tensors="pt")["pixel_values"].to(
             torch.bfloat16
         )
-        lut_fp32, lut_target, _ = build_channel_lut_from_processor(
-            ip,
-            do_rescale=True,
-            rescale_factor=ip.rescale_factor,
-            do_normalize=True,
-            image_mean=ip.image_mean,
-            image_std=ip.image_std,
-            channels=3,
-            temporal_repeat=2,
-            patch_elems=256,
-            target_dtype=torch.bfloat16,
+        lut_fp32, lut_target, _, _ = _pack_reference_patches(
+            ip, ref, patch_size=16, dtype=torch.bfloat16
         )
 
         # Mutate second temporal slice -> simulates multi-frame video where t0 != t1.
@@ -314,25 +384,8 @@ class TestPackedPixelPrimitives(CustomTestCase):
         ref = ip(images=[_ramp_image(128, 128)], return_tensors="pt")[
             "pixel_values"
         ].to(torch.bfloat16)
-        lut_fp32, lut_target, spec = build_channel_lut_from_processor(
-            ip,
-            do_rescale=True,
-            rescale_factor=ip.rescale_factor,
-            do_normalize=True,
-            image_mean=ip.image_mean,
-            image_std=ip.image_std,
-            channels=3,
-            temporal_repeat=2,
-            patch_elems=196,
-            target_dtype=torch.bfloat16,
-        )
-        packed = pack_affine_pixel_patches(
-            ref,
-            lut_target=lut_target,
-            lut_fp32=lut_fp32,
-            channels=3,
-            temporal_repeat=2,
-            patch_elems=196,
+        _, _, spec, packed = _pack_reference_patches(
+            ip, ref, patch_size=14, dtype=torch.bfloat16
         )
         with patch.object(packed_pixels, "_UNPACK_MAX_CHUNK_ELEMS", 3 * 196 * 3):
             chunked = unpack_pixel_patches(
@@ -351,25 +404,8 @@ class TestPackedPixelPrimitives(CustomTestCase):
         ref_b = ip(images=[_ramp_image(64, 96)], return_tensors="pt")[
             "pixel_values"
         ].to(torch.bfloat16)
-        lut_fp32, lut_target, spec = build_channel_lut_from_processor(
-            ip,
-            do_rescale=True,
-            rescale_factor=ip.rescale_factor,
-            do_normalize=True,
-            image_mean=ip.image_mean,
-            image_std=ip.image_std,
-            channels=3,
-            temporal_repeat=2,
-            patch_elems=256,
-            target_dtype=torch.bfloat16,
-        )
-        packed_a = pack_affine_pixel_patches(
-            ref_a,
-            lut_target=lut_target,
-            lut_fp32=lut_fp32,
-            channels=3,
-            temporal_repeat=2,
-            patch_elems=256,
+        _, _, spec, packed_a = _pack_reference_patches(
+            ip, ref_a, patch_size=16, dtype=torch.bfloat16
         )
         item_packed = MultimodalDataItem(
             modality=Modality.IMAGE,
@@ -630,50 +666,6 @@ class TestQwenVLPackedPreprocessCache(CustomTestCase):
             )
         )
 
-        class _CaptureVisual:
-            device = torch.device("cpu")
-            dtype = torch.bfloat16
-            embed_dim = 2048
-
-            def __init__(self):
-                self.seen_pixels = None
-                self.seen_grid = None
-
-            def __call__(self, pixel_values, *, grid_thw):
-                self.seen_pixels = pixel_values
-                self.seen_grid = grid_thw
-                return pixel_values
-
-        class _Qwen2VLHarness(Qwen2VLForConditionalGeneration):
-            def __init__(self, visual):
-                torch.nn.Module.__init__(self)
-                self.visual = visual
-
-        class _Qwen25VLHarness(Qwen2_5_VLForConditionalGeneration):
-            def __init__(self, visual):
-                torch.nn.Module.__init__(self)
-                self.visual = visual
-                self.use_data_parallel = False
-
-        class _Qwen3VLHarness(Qwen3VLForConditionalGeneration):
-            def __init__(self, visual):
-                torch.nn.Module.__init__(self)
-                self.visual = visual
-                self.use_data_parallel = False
-
-        class _TransformersHarness(TransformersMultiModalForCausalLM):
-            def __init__(self, encoder):
-                torch.nn.Module.__init__(self)
-                self.model = torch.nn.Linear(4, 4, dtype=torch.bfloat16)
-                self._mm_feature_kwarg = {"image": "pixel_values"}
-                self._encoder = encoder
-
-            def _get_modality_encoder(self, _name):
-                return self._encoder
-
-            def _get_modality_dtype_device(self, _name):
-                return torch.bfloat16, torch.device("cpu")
-
         # Qwen2VLForConditionalGeneration
         q2_model = _Qwen2VLHarness(_CaptureVisual())
         q2_out = q2_model.get_image_feature(packed_q2.mm_items)
@@ -836,25 +828,8 @@ class TestQwenVLPackedPreprocessCache(CustomTestCase):
         ref = ip(images=[_ramp_image(64, 64)], return_tensors="pt")["pixel_values"].to(
             torch.bfloat16
         )
-        lut_fp32, lut_target, spec = build_channel_lut_from_processor(
-            ip,
-            do_rescale=True,
-            rescale_factor=ip.rescale_factor,
-            do_normalize=True,
-            image_mean=ip.image_mean,
-            image_std=ip.image_std,
-            channels=3,
-            temporal_repeat=2,
-            patch_elems=256,
-            target_dtype=torch.bfloat16,
-        )
-        packed = pack_affine_pixel_patches(
-            ref,
-            lut_target=lut_target,
-            lut_fp32=lut_fp32,
-            channels=3,
-            temporal_repeat=2,
-            patch_elems=256,
+        _, _, spec, packed = _pack_reference_patches(
+            ip, ref, patch_size=16, dtype=torch.bfloat16
         )
 
         visual = Mock()
@@ -862,22 +837,8 @@ class TestQwenVLPackedPreprocessCache(CustomTestCase):
         visual.dtype = torch.bfloat16
         visual.side_effect = lambda pixel_values, *, grid_thw: pixel_values
 
-        class _Qwen3VLReprefillHarness(Qwen3VLForConditionalGeneration):
-            def __init__(self, visual_module):
-                torch.nn.Module.__init__(self)
-                self.visual = visual_module
-                self.use_data_parallel = False
-
-        class _BorrowedIpcProxy(CudaIpcTensorTransportProxy):
-            def __init__(self, borrowed_tensor):
-                self.total_consumer_count = 1
-                self.reconstruct_on_target_device = Mock()
-                self.borrow_on_target_device = Mock(return_value=borrowed_tensor)
-                self.release_borrowed_on_current_stream = Mock()
-                self.release_without_reconstruction = Mock()
-
-        model = _Qwen3VLReprefillHarness(visual)
-        proxy = _BorrowedIpcProxy(packed)
+        model = _Qwen3VLHarness(visual)
+        proxy = _FakeCudaIpcProxy(packed)
 
         item = MultimodalDataItem(
             modality=Modality.IMAGE,
@@ -931,6 +892,156 @@ class TestQwenVLPackedPreprocessCache(CustomTestCase):
         _assert_bitwise_equal(self, first, ref)
         _assert_bitwise_equal(self, second, ref)
         MultimodalInputs(mm_items=[item]).release_features()
+
+    def test_mm_buffer_handoff_preserves_packed_uint8_dtype_and_unpacks_bitwise(self):
+        """With SGLANG_MM_BUFFER_SIZE_MB>0, scheduler handoff must skip the float32
+        hashing buffer for packed uint8 items while still buffering unpacked items."""
+        hf = _make_hf_qwen_processor(
+            patch_size=16, mean=_QWEN3_MEAN, std=_QWEN3_STD, qwen3=True
+        )
+        ip = hf.image_processor
+        ref_packed = ip(images=[_ramp_image(64, 64)], return_tensors="pt")[
+            "pixel_values"
+        ].to(torch.bfloat16)
+        ref_unpacked = ip(images=[_ramp_image(64, 96)], return_tensors="pt")[
+            "pixel_values"
+        ].to(torch.float32)
+        _, _, spec, packed = _pack_reference_patches(
+            ip, ref_packed, patch_size=16, dtype=torch.bfloat16
+        )
+
+        packed_item = MultimodalDataItem(
+            modality=Modality.IMAGE,
+            feature=packed,
+            hash=11,
+            pad_value=11,
+            model_specific_data={
+                "image_grid_thw": torch.tensor([[1, 4, 4]]),
+                PACKED_PIXEL_PATCHES_KEY: spec,
+            },
+        )
+        packed_item.set_identity(b"\x11" * 32)
+        unhashed_packed_item = MultimodalDataItem(
+            modality=Modality.IMAGE,
+            feature=packed.clone(),
+            model_specific_data={
+                "image_grid_thw": torch.tensor([[1, 4, 4]]),
+                PACKED_PIXEL_PATCHES_KEY: spec,
+            },
+        )
+        unpacked_item = MultimodalDataItem(
+            modality=Modality.IMAGE,
+            feature=ref_unpacked,
+            model_specific_data={"image_grid_thw": torch.tensor([[1, 4, 6]])},
+        )
+        output = MultimodalProcessorOutput(
+            input_ids=[1, 2, 3],
+            mm_items=[packed_item, unhashed_packed_item, unpacked_item],
+        )
+
+        fake_float32_buffer = torch.empty(
+            ref_unpacked.numel() + 2 * packed.numel(), dtype=torch.float32
+        )
+        with (
+            envs.SGLANG_MM_BUFFER_SIZE_MB.override(64),
+            patch.object(manager_mm_utils, "_GPU_FEATURE_BUFFER", fake_float32_buffer),
+            patch.object(manager_mm_utils, "_BUFFER_OFFSET", 0),
+            patch(
+                "sglang.srt.managers.mm_utils.try_add_to_buffer",
+                wraps=manager_mm_utils.try_add_to_buffer,
+            ) as add_spy,
+        ):
+            mm_inputs = MultimodalInputs.from_processor_output(output)
+
+        add_spy.assert_called_once()
+        self.assertEqual(mm_inputs.mm_items[0].feature.dtype, torch.uint8)
+        self.assertEqual(mm_inputs.mm_items[1].feature.dtype, torch.uint8)
+        self.assertIsNotNone(mm_inputs.mm_items[1].identity)
+        self.assertTrue(has_packed_pixel_patches(mm_inputs.mm_items[0]))
+        self.assertTrue(has_packed_pixel_patches(mm_inputs.mm_items[1]))
+        self.assertEqual(mm_inputs.mm_items[2].feature.dtype, torch.float32)
+
+        unpacked = materialize_pixel_features(
+            [mm_inputs.mm_items[0], mm_inputs.mm_items[1]],
+            device=torch.device("cpu"),
+            dtype=torch.bfloat16,
+        )
+        _assert_bitwise_equal(
+            self, unpacked, torch.cat([ref_packed, ref_packed], dim=0)
+        )
+
+    def test_transformers_reconstructs_deferred_cuda_ipc_packed_item(self):
+        """TP=1 --model-impl transformers reconstructs deferred CUDA IPC proxies
+        before unpacking packed pixel patches and strips internal _sglang_* keys."""
+        hf = _make_hf_qwen_processor(
+            patch_size=16, mean=_QWEN3_MEAN, std=_QWEN3_STD, qwen3=True
+        )
+        ip = hf.image_processor
+        ref = ip(images=[_ramp_image(64, 64)], return_tensors="pt")["pixel_values"].to(
+            torch.bfloat16
+        )
+        _, _, spec, packed = _pack_reference_patches(
+            ip, ref, patch_size=16, dtype=torch.bfloat16
+        )
+
+        def make_deferred_item():
+            proxy = _FakeCudaIpcProxy(packed)
+            item = MultimodalDataItem(
+                modality=Modality.IMAGE,
+                feature=proxy,
+                hash=22,
+                pad_value=22,
+                model_specific_data={
+                    "image_grid_thw": torch.tensor([[1, 4, 4]]),
+                    PACKED_PIXEL_PATCHES_KEY: spec,
+                    DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY: True,
+                },
+            )
+            item.set_identity(b"\x22" * 32)
+            self.assertTrue(item.can_defer_cuda_ipc_feature_reconstruction())
+            return item, proxy
+
+        # 1. Scheduler handoff keeps the proxy deferred; _collect_mm_kwargs reconstructs & unpacks it.
+        item_collect, proxy_collect = make_deferred_item()
+        mm_inputs = MultimodalInputs.from_processor_output(
+            MultimodalProcessorOutput(input_ids=[1], mm_items=[item_collect])
+        )
+        self.assertIs(mm_inputs.mm_items[0].feature, proxy_collect)
+        proxy_collect.reconstruct_on_target_device.assert_not_called()
+
+        tf_model = _TransformersHarness(lambda pixel_values, **_kw: pixel_values)
+        forward_batch = SimpleNamespace(
+            forward_mode=SimpleNamespace(is_decode=lambda: False),
+            contains_mm_inputs=lambda: True,
+            mm_inputs=[mm_inputs],
+        )
+        mm_kwargs = tf_model._collect_mm_kwargs(forward_batch)
+        proxy_collect.reconstruct_on_target_device.assert_called_once()
+        self.assertNotIn(PACKED_PIXEL_PATCHES_KEY, mm_kwargs)
+        self.assertNotIn(DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY, mm_kwargs)
+        self.assertIn("image_grid_thw", mm_kwargs)
+        _assert_bitwise_equal(self, mm_kwargs["pixel_values"], ref)
+
+        # Second call reuses the already-reconstructed uint8 tensor without re-invoking proxy.
+        mm_kwargs_again = tf_model._collect_mm_kwargs(forward_batch)
+        proxy_collect.reconstruct_on_target_device.assert_called_once()
+        _assert_bitwise_equal(self, mm_kwargs_again["pixel_values"], ref)
+
+        # 2. _encode_modality_items (get_image_feature) also reconstructs & unpacks deferred proxies.
+        item_encode, proxy_encode = make_deferred_item()
+        captured_kwargs = {}
+
+        def capture_encoder(pixel_values, **kwargs):
+            captured_kwargs.update(kwargs)
+            return pixel_values
+
+        tf_encode_model = _TransformersHarness(capture_encoder)
+        encoded = tf_encode_model.get_image_feature([item_encode])
+        proxy_encode.reconstruct_on_target_device.assert_called_once()
+        self.assertNotIn(PACKED_PIXEL_PATCHES_KEY, captured_kwargs)
+        self.assertNotIn(DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY, captured_kwargs)
+        self.assertIn("image_grid_thw", captured_kwargs)
+        _assert_bitwise_equal(self, encoded, ref)
 
 
 if __name__ == "__main__":

@@ -444,10 +444,7 @@ def unpack_pixel_patches_into(
         chunk = packed[start:end]
         if chunk.device != out.device:
             chunk_dev = torch.empty(chunk.shape, dtype=torch.uint8, device=out.device)
-            if chunk.nbytes < MIN_STAGED_H2D_BYTES:
-                chunk_dev.copy_(chunk, non_blocking=True)
-            else:
-                copy_to_device(dst=chunk_dev, src=chunk)
+            chunk_dev.copy_(chunk, non_blocking=True)
             chunk = chunk_dev
         idx = chunk.view(rows, channels, patch_elems).to(torch.int32)
         if ch_offsets is not None:
