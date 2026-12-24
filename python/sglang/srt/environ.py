@@ -1545,6 +1545,9 @@ class Envs:
     SGLANG_NPU_DSV41_FP8_ENGRAM = EnvBool(True)
     # DSpark stage-0 target-hidden projection (Flash: 15360 -> 5120).
     SGLANG_NPU_DSV41_FP8_DSPARK_MAIN_PROJ = EnvBool(True)
+    # Parallel dry-run DeepGEMM JIT precompile at model load (meta tensors,
+    # sharded across local ranks) to avoid serving-time bisheng compile stalls.
+    SGLANG_NPU_DSV41_DEEPGEMM_PRECOMPILE = EnvBool(True)
     SGLANG_NPU_USE_MULTI_STREAM = EnvBool(False)
     SGLANG_NPU_FUSED_INDEXER_PREP = EnvBool(False)
     # Kimi-K3 attention-TP shared experts: overlap AG / MLP / RS with the

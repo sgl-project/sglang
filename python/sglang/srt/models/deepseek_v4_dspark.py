@@ -18,6 +18,7 @@ from sglang.kernels.ops.attention.dsv4.wo_a import (
     fused_rope_wo_a_bf16,
 )
 from sglang.kernels.ops.gemm import low_latency_mxfp8_linear
+from sglang.kernels.ops.gemm.npu_deep_gemm import npu_bf16_gemm
 from sglang.kernels.ops.layernorm.rmsnorm_mxfp8 import rmsnorm_mxfp8
 from sglang.kernels.ops.speculative.dspark.dspark_draft_model import (
     CommitKvProj,
@@ -28,6 +29,10 @@ from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecutio
 from sglang.srt.distributed.device_communicators.vocab_gather import make_vocab_gather
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
+from sglang.srt.hardware_backend.npu.dsv4.gemm import (
+    apply_fp8_projection,
+    can_use_bf16_head,
+)
 from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
     is_unified_kv_triton,
 )
@@ -496,12 +501,8 @@ class DSparkV4MarkovHead(BaseDSparkMarkovHead):
         weight = self.markov_w2.weight if weight is None else weight
         if self._opt_markov_w2_bf16:
             if self._use_npu_bf16_lm_head:
-                from sglang.srt.hardware_backend.npu.dsv4.gemm import can_use_bf16_head
-
                 latent_bf16 = latent_states.to(weight.dtype)
                 if can_use_bf16_head(latent_bf16, weight):
-                    from sglang.kernels.ops.gemm.npu_deep_gemm import npu_bf16_gemm
-
                     return npu_bf16_gemm(latent_bf16, weight)
             return F.linear(latent_states.to(weight.dtype), weight).float()
         return F.linear(latent_states.float(), weight)
@@ -946,8 +947,6 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
 
         proj = self.stages[0].main_proj
         if _is_npu:
-            from sglang.srt.hardware_backend.npu.dsv4.gemm import apply_fp8_projection
-
             projected, _ = apply_fp8_projection(proj, main_hidden)
             return projected
         method = proj.quant_method
@@ -1120,13 +1119,12 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             local_logits = F.linear(x.float(), weight.float())
         else:
             local_logits = None
-            if _is_npu and self._use_npu_bf16_lm_head:
-                from sglang.srt.hardware_backend.npu.dsv4.gemm import can_use_bf16_head
-
-                if can_use_bf16_head(x, weight):
-                    from sglang.kernels.ops.gemm.npu_deep_gemm import npu_bf16_gemm
-
-                    local_logits = npu_bf16_gemm(x, weight)
+            if (
+                _is_npu
+                and self._use_npu_bf16_lm_head
+                and can_use_bf16_head(x, weight)
+            ):
+                local_logits = npu_bf16_gemm(x, weight)
             if local_logits is None:
                 local_logits = project_through_lm_head(x, self.lm_head)
         if self._opt_markov_w2_tp_shard:

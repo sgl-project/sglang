@@ -56,6 +56,7 @@ from sglang.srt.distributed.device_communicators.cuda_wrapper import (
 )
 from sglang.srt.distributed.parallel_state import inplace_all_reduce
 from sglang.srt.environ import envs
+from sglang.srt.hardware_backend.npu.dsv4.gemm import apply_fp8_projection
 from sglang.srt.hf_transformers.tokenizer import get_tokenizer
 from sglang.srt.layers.dp_attention import (
     attn_cp_all_gather_into_tensor,
@@ -2190,8 +2191,6 @@ class Engram(nn.Module):
                 )
 
     def project_wkv(self, rows: torch.Tensor) -> torch.Tensor:
-        from sglang.srt.hardware_backend.npu.dsv4.gemm import apply_fp8_projection
-
         return apply_fp8_projection(self.wkv, rows)[0]
 
     def forward(

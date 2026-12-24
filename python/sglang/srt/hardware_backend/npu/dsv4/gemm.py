@@ -1,10 +1,14 @@
 """DSV4.1-Flash projection selection and load-time DeepGEMM weight preparation."""
 
 import logging
+import os
+import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Literal
 
 import torch
 
+from sglang.kernels.ops.gemm.npu_deep_gemm import npu_fp8_gemm
 from sglang.srt.environ import envs
 
 logger = logging.getLogger(__name__)
@@ -190,6 +194,24 @@ def _cached_weight_matches_layer(layer, weight) -> bool:
     return True
 
 
+def _ensure_mn_major_scale_2d(scale: torch.Tensor) -> torch.Tensor:
+    """Ensure a 2D [M, K/64] int16 scale has strict MN-major stride (1, M).
+
+    PyTorch ignores size-1 dims in ``is_contiguous()``, so
+    ``scale.T.contiguous().T`` is a no-op when ``M == 1`` and leaves
+    ``stride(0) != 1``, triggering DeepGEMM's fallback ``transform_sf``
+    kernel. Sliced MN-major scales with ``stride(1) != M`` fail the same check.
+    """
+    m = scale.shape[0]
+    if scale.stride(0) == 1 and scale.stride(1) == m:
+        return scale
+    if m == 1:
+        if scale.stride(1) != 1:
+            scale = scale.contiguous()
+        return scale.as_strided(scale.shape, (1, 1))
+    return scale.T.contiguous().T
+
+
 def _normalize_activation_scale(scale, qx_shape, qx2, input_size):
     """Normalize a pre-quantized MXFP8 activation scale to [M, K/64] int16.
 
@@ -204,15 +226,24 @@ def _normalize_activation_scale(scale, qx_shape, qx2, input_size):
         torch.int16,
     ):
         return None
+    m = qx2.shape[0]
+    expected_k = input_size // 64
+    if (
+        scale.dtype == torch.int16
+        and scale.ndim == 2
+        and scale.shape == (m, expected_k)
+    ):
+        return scale
     if scale.dtype == torch.float8_e8m0fnu:
-        scale = scale.contiguous().view(torch.uint8)
+        scale = scale.view(torch.uint8)
     if scale.dtype == torch.uint8:
         if scale.ndim < 1 or scale.shape[-1] % 2:
             return None
-        scale = scale.contiguous().view(torch.int16)
+        if not scale.is_contiguous():
+            scale = scale.contiguous()
+        scale = scale.view(torch.int16)
     if scale.ndim < 1:
         return None
-    m = qx2.shape[0]
     if scale.ndim >= 2 and scale.shape[0] == m:
         scale = scale.reshape(m, -1)
     elif len(qx_shape) >= 2 and tuple(scale.shape[: len(qx_shape) - 1]) == tuple(
@@ -221,9 +252,45 @@ def _normalize_activation_scale(scale, qx_shape, qx2, input_size):
         scale = scale.reshape(m, -1)
     else:
         return None
-    if scale.shape[1] != input_size // 64:
+    if scale.shape[1] != expected_k:
         return None
     return scale
+
+
+def can_use_fp8_projection(layer) -> bool:
+    """Whether ``layer`` can execute via its prepared DeepGEMM FP8 weight."""
+    weight = getattr(layer, "_npu_deepgemm_weight", None)
+    return (
+        weight is not None
+        and not hasattr(layer, "base_layer")
+        and not getattr(layer, "lora_active", False)
+        and _cached_weight_matches_layer(layer, weight)
+    )
+
+
+def quantize_fp8_activation(x: torch.Tensor):
+    """Quantize 2D BF16 hidden states to MXFP8 + MN-major int16 scales once so
+    multiple projections (e.g. attention wq_b and indexer wq_b) can share."""
+    if (
+        not torch.is_tensor(x)
+        or x.dtype != torch.bfloat16
+        or x.ndim != 2
+        or not x.numel()
+        or x.shape[1] % 64
+    ):
+        return None
+    x_2d = x if x.is_contiguous() else x.contiguous()
+    qx, scale = torch.ops.npu.npu_dynamic_mx_quant(
+        x_2d, dst_type=torch.float8_e4m3fn
+    )
+    if not torch.is_tensor(qx) or qx.ndim != 2 or qx.shape != x.shape:
+        return None
+    if not qx.is_contiguous():
+        qx = qx.contiguous()
+    scale = _normalize_activation_scale(scale, x.shape, qx, x.shape[1])
+    if scale is None:
+        return None
+    return qx, _ensure_mn_major_scale_2d(scale)
 
 
 def apply_fp8_projection(layer, x):
@@ -237,7 +304,6 @@ def apply_fp8_projection(layer, x):
         return _fallback_projection(layer, x)
     if not _cached_weight_matches_layer(layer, weight):
         return _fallback_projection(layer, x)
-    from sglang.kernels.ops.gemm.npu_deep_gemm import npu_fp8_gemm
 
     input_size = weight[0].shape[1]
     if isinstance(x, tuple):
@@ -250,7 +316,11 @@ def apply_fp8_projection(layer, x):
                 qx.new_empty((*shape[:-1], weight[0].shape[0]), dtype=torch.bfloat16),
                 None,
             )
-        qx2 = qx.reshape(-1, qx.shape[-1]).contiguous()
+        qx2 = (
+            qx
+            if (qx.ndim == 2 and qx.is_contiguous())
+            else qx.reshape(-1, qx.shape[-1]).contiguous()
+        )
         scale = _normalize_activation_scale(scale, shape, qx2, input_size)
         if scale is None:
             return _fallback_projection(layer, x)
@@ -261,22 +331,28 @@ def apply_fp8_projection(layer, x):
         shape = x.shape
         if not x.numel():
             return x.new_empty((*shape[:-1], weight[0].shape[0])), None
+        x_2d = (
+            x
+            if (x.ndim == 2 and x.is_contiguous())
+            else x.reshape(-1, shape[-1]).contiguous()
+        )
         # Retain CANN's existing dynamic quantization algorithm. Only GEMM and
         # its scale layout change; no extra rounding of the activation is added.
         qx, scale = torch.ops.npu.npu_dynamic_mx_quant(
-            x.reshape(-1, shape[-1]).contiguous(), dst_type=torch.float8_e4m3fn
+            x_2d, dst_type=torch.float8_e4m3fn
         )
         if not torch.is_tensor(qx) or qx.ndim != 2:
             return _fallback_projection(layer, x)
-        qx = qx.reshape(-1, qx.shape[-1]).contiguous()
+        if not qx.is_contiguous():
+            qx = qx.contiguous()
         scale = _normalize_activation_scale(scale, shape, qx, input_size)
         if scale is None:
             return _fallback_projection(layer, x)
     # DeepGEMM consumes paired exponent words in MN-major layout.
-    if scale.stride(0) != 1:
-        scale = scale.T.contiguous().T
+    scale = _ensure_mn_major_scale_2d(scale)
     result = npu_fp8_gemm((qx, scale), weight)
-    return result.reshape(*shape[:-1], result.shape[-1]), None
+    out = result if len(shape) == 2 else result.reshape(*shape[:-1], result.shape[-1])
+    return out, None
 
 
 def can_use_bf16_head(x, weight) -> bool:
@@ -287,3 +363,331 @@ def can_use_bf16_head(x, weight) -> bool:
         and weight.shape[1] % 64 == 0
         and weight.shape[0] % 16 == 0
     )
+
+
+_V41F_DECODE_MS = tuple(range(16, 273, 16))
+_FP8_GEMM_MS = (
+    1,
+    16,
+    32,
+    48,
+    64,
+    80,
+    96,
+    112,
+    128,
+    160,
+    192,
+    224,
+    256,
+    320,
+    384,
+    448,
+    512,
+    768,
+    1024,
+    1536,
+    2048,
+    3072,
+    4096,
+)
+_LM_HEAD_MS = (1, 16, 32, 48, 64, 96, 128, 192, 256, 512)
+
+
+def _configured_graph_bs() -> set[int]:
+    bs: set[int] = set()
+    try:
+        from sglang.srt.runtime_context import get_exec
+
+        cfg = get_exec().graph.cuda_graph_config
+    except Exception:
+        return bs
+    if cfg is None:
+        return bs
+    for phase in (getattr(cfg, "decode", None), getattr(cfg, "prefill", None)):
+        values = getattr(phase, "bs", None)
+        if values:
+            for m in values:
+                if isinstance(m, int) and m > 0:
+                    bs.add(m)
+    return bs
+
+
+def _resolve_local_rank_sharding() -> tuple[int, int]:
+    rank_str = os.environ.get("LOCAL_RANK")
+    world_str = os.environ.get("LOCAL_WORLD_SIZE")
+    if rank_str is not None and world_str is not None:
+        try:
+            local_rank = int(rank_str)
+            local_world = int(world_str)
+            if 0 <= local_rank < local_world:
+                return local_rank, local_world
+        except ValueError:
+            pass
+    if torch.distributed.is_available() and torch.distributed.is_initialized():
+        world_size = torch.distributed.get_world_size()
+        dev_count = (
+            torch.npu.device_count()
+            if hasattr(torch, "npu") and torch.npu.is_available()
+            else 1
+        )
+        local_world = max(1, min(world_size, max(1, dev_count)))
+        return torch.distributed.get_rank() % local_world, local_world
+    return 0, 1
+
+
+def _collect_bf16_precompile_shapes(model) -> set[tuple[int, int, torch.dtype]]:
+    shapes: set[tuple[int, int, torch.dtype]] = set()
+    lm_head = getattr(model, "lm_head", None)
+    lm_weight = getattr(lm_head, "weight", None)
+    if (
+        torch.is_tensor(lm_weight)
+        and lm_weight.dtype == torch.bfloat16
+        and lm_weight.ndim == 2
+        and lm_weight.shape[1] % 64 == 0
+        and lm_weight.shape[0] % 16 == 0
+    ):
+        lp = getattr(model, "logits_processor", None)
+        if lp is not None and getattr(lp, "use_npu_bf16_lm_head", False):
+            gather_in_weight_dtype = getattr(
+                lp, "do_tensor_parallel_all_gather", False
+            ) and not (
+                getattr(lp, "use_fp32_lm_head", False)
+                or getattr(lp, "use_fp32_lm_head_output", False)
+            )
+            out_dtype = (
+                lm_weight.dtype if gather_in_weight_dtype else torch.float32
+            )
+            shapes.add((int(lm_weight.shape[0]), int(lm_weight.shape[1]), out_dtype))
+        elif getattr(model, "_use_npu_bf16_lm_head", False):
+            shapes.add(
+                (int(lm_weight.shape[0]), int(lm_weight.shape[1]), torch.float32)
+            )
+
+    markov = getattr(model, "markov_head", None)
+    if (
+        markov is not None
+        and getattr(markov, "_use_npu_bf16_lm_head", False)
+        and getattr(markov, "_opt_markov_w2_bf16", False)
+    ):
+        w2 = getattr(getattr(markov, "markov_w2", None), "weight", None)
+        if torch.is_tensor(w2) and w2.dtype == torch.bfloat16 and w2.ndim == 2:
+            shard = getattr(markov, "_tp_shard", None)
+            n_rows = (
+                int(shard.org_vocab_end - shard.org_vocab_start)
+                if shard is not None
+                else int(w2.shape[0])
+            )
+            k_cols = int(w2.shape[1])
+            if n_rows > 0 and n_rows % 16 == 0 and k_cols % 64 == 0:
+                shapes.add((n_rows, k_cols, torch.float32))
+    return shapes
+
+
+def precompile_dsv41_projections(model) -> int:
+    """Dry-run compile DSV4.1 DeepGEMM kernels across local ranks at load time.
+
+    Uses ``device="meta"`` operands under ``deep_gemm._C.set_dry_run(True)``
+    so bisheng/ld.lld caches are populated in parallel before serving starts.
+    """
+    if not envs.SGLANG_NPU_DSV41_DEEPGEMM_PRECOMPILE.get():
+        return 0
+    try:
+        import deep_gemm
+    except ImportError:
+        return 0
+    set_dry_run = getattr(getattr(deep_gemm, "_C", None), "set_dry_run", None)
+    if not callable(set_dry_run):
+        set_dry_run = getattr(deep_gemm, "set_dry_run", None)
+    if not callable(set_dry_run):
+        return 0
+
+    fp8_shapes: set[tuple[int, int]] = set()
+    has_v41f_decode = False
+    has_v41f_einsum = False
+    has_v41f_o = False
+    for module in model.modules():
+        prepared = getattr(module, "_npu_deepgemm_weight", None)
+        if (
+            isinstance(prepared, (tuple, list))
+            and len(prepared) == 2
+            and torch.is_tensor(prepared[0])
+            and prepared[0].ndim == 2
+        ):
+            fp8_shapes.add((int(prepared[0].shape[0]), int(prepared[0].shape[1])))
+        if getattr(module, "use_v41f_wv_o_proj", False):
+            has_v41f_decode = True
+        if getattr(module, "use_v41f_fp8_einsum", False):
+            has_v41f_einsum = True
+        if getattr(module, "_v41f_o", None) is not None:
+            has_v41f_o = True
+
+    fp8_gemm_nt = getattr(deep_gemm, "fp8_gemm_nt", None)
+    bf16_gemm_nt = getattr(deep_gemm, "bf16_gemm_nt", None)
+    fp8_einsum = getattr(deep_gemm, "fp8_einsum", None)
+    v41f_op = getattr(getattr(deep_gemm, "experimental", None), "v41f_wv_o_proj", None)
+
+    if has_v41f_einsum and has_v41f_o and callable(fp8_gemm_nt):
+        fp8_shapes.add((5120, 8192))
+    bf16_shapes = _collect_bf16_precompile_shapes(model)
+
+    graph_bs = _configured_graph_bs()
+    fp8_ms = sorted(set(_FP8_GEMM_MS) | graph_bs)
+    lm_head_ms = sorted(set(_LM_HEAD_MS) | graph_bs)
+
+    jobs = []
+    if callable(fp8_gemm_nt):
+        for n, k in sorted(fp8_shapes):
+            for m in fp8_ms:
+
+                def _job_fp8(m=m, n=n, k=k):
+                    a = (
+                        torch.empty((m, k), dtype=torch.float8_e4m3fn, device="meta"),
+                        torch.empty_strided(
+                            (m, k // 64), (1, m), dtype=torch.int16, device="meta"
+                        ),
+                    )
+                    b = (
+                        torch.empty((n, k), dtype=torch.float8_e4m3fn, device="meta"),
+                        torch.empty_strided(
+                            (n, k // 64), (1, n), dtype=torch.int16, device="meta"
+                        ),
+                    )
+                    d = torch.empty((m, n), dtype=torch.bfloat16, device="meta")
+                    fp8_gemm_nt(a, b, d, recipe=(1, 1, 32))
+
+                jobs.append(_job_fp8)
+
+    if callable(bf16_gemm_nt):
+        for n, k, out_dtype in sorted(
+            bf16_shapes, key=lambda item: (item[0], item[1], str(item[2]))
+        ):
+            for m in lm_head_ms:
+
+                def _job_bf16(m=m, n=n, k=k, out_dtype=out_dtype):
+                    a = torch.empty((m, k), dtype=torch.bfloat16, device="meta")
+                    b = torch.empty((n, k), dtype=torch.bfloat16, device="meta")
+                    d = torch.empty((m, n), dtype=out_dtype, device="meta")
+                    bf16_gemm_nt(a, b, d)
+
+                jobs.append(_job_bf16)
+
+    if has_v41f_decode and callable(v41f_op):
+        for m in _V41F_DECODE_MS:
+
+            def _job_v41f(m=m):
+                x = (
+                    torch.empty((m, 8, 4096), dtype=torch.float8_e4m3fn, device="meta"),
+                    torch.empty_strided(
+                        (m, 8, 64), (1, 64 * m, m), dtype=torch.int16, device="meta"
+                    ),
+                )
+                wv = (
+                    torch.empty(
+                        (8, 1024, 4096), dtype=torch.float8_e4m3fn, device="meta"
+                    ),
+                    torch.empty_strided(
+                        (8, 1024, 64),
+                        (64 * 1024, 1, 1024),
+                        dtype=torch.int16,
+                        device="meta",
+                    ),
+                )
+                o_w = (
+                    torch.empty((5120, 8192), dtype=torch.float8_e4m3fn, device="meta"),
+                    torch.empty_strided(
+                        (5120, 128), (1, 5120), dtype=torch.int16, device="meta"
+                    ),
+                )
+                y = torch.empty((m, 5120), dtype=torch.bfloat16, device="meta")
+                v41f_op(x, wv, o_w, y)
+
+            jobs.append(_job_v41f)
+
+    if has_v41f_einsum and callable(fp8_einsum):
+        for m in fp8_ms:
+
+            def _job_einsum(m=m):
+                x = (
+                    torch.empty((m, 8, 4096), dtype=torch.float8_e4m3fn, device="meta"),
+                    torch.empty_strided(
+                        (m, 8, 64), (1, 64 * m, m), dtype=torch.int16, device="meta"
+                    ),
+                )
+                wv = (
+                    torch.empty(
+                        (8, 1024, 4096), dtype=torch.float8_e4m3fn, device="meta"
+                    ),
+                    torch.empty_strided(
+                        (8, 1024, 64),
+                        (64 * 1024, 1, 1024),
+                        dtype=torch.int16,
+                        device="meta",
+                    ),
+                )
+                mid_fp8 = torch.empty(
+                    (m, 8, 1024), dtype=torch.float8_e4m3fn, device="meta"
+                )
+                mid_sf = torch.empty_strided(
+                    (m, 128), (1, m), dtype=torch.int16, device="meta"
+                )
+                fp8_einsum(
+                    "bhr,hdr->bhd",
+                    x,
+                    wv,
+                    (mid_fp8, mid_sf),
+                    recipe=(1, 1, 32),
+                )
+
+            jobs.append(_job_einsum)
+
+    local_rank, local_world = _resolve_local_rank_sharding()
+    my_jobs = jobs[local_rank::local_world]
+    has_npu_stream = hasattr(torch, "npu") and torch.npu.is_available()
+
+    tic = time.perf_counter()
+    if my_jobs:
+        if has_npu_stream:
+            torch.npu.current_stream()
+        default_workers = max(1, (os.cpu_count() or 1) // local_world)
+        try:
+            env_workers = int(os.environ.get("DG_PRECOMPILE_WORKERS", default_workers))
+        except ValueError:
+            env_workers = default_workers
+        max_workers = max(1, min(len(my_jobs), env_workers))
+
+        def _run_job(fn):
+            if has_npu_stream:
+                torch.npu.current_stream()
+            try:
+                fn()
+            except Exception as exc:
+                _warn_once(
+                    f"precompile_failed:{type(exc).__name__}",
+                    "DSV4.1 DeepGEMM precompile job failed (%s); "
+                    "continuing with lazy JIT compilation",
+                    exc,
+                )
+
+        set_dry_run(True)
+        try:
+            with ThreadPoolExecutor(
+                max_workers=max_workers, thread_name_prefix="dsv41-dg-precompile"
+            ) as pool:
+                list(pool.map(_run_job, my_jobs))
+        finally:
+            set_dry_run(False)
+
+        logger.info(
+            "DSV4.1 DeepGEMM precompile: rank_slice=%d/%d jobs=%d/%d in %.2fs",
+            local_rank,
+            local_world,
+            len(my_jobs),
+            len(jobs),
+            time.perf_counter() - tic,
+        )
+
+    if torch.distributed.is_available() and torch.distributed.is_initialized():
+        if torch.distributed.get_world_size() > 1:
+            torch.distributed.barrier()
+    return len(my_jobs)

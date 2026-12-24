@@ -62,6 +62,11 @@ from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import (
     prime_rope_cos_sin,
     rope_cos_sin,
 )
+from sglang.srt.hardware_backend.npu.dsv4.gemm import (
+    apply_fp8_projection,
+    can_use_fp8_projection,
+    quantize_fp8_activation,
+)
 from sglang.srt.hardware_backend.npu.utils import (
     use_npu_arch35_mxfp8_wo_a,
 )
@@ -1019,6 +1024,20 @@ bcg_deepseek_v4_exit_late_layer_tail = eager_on_graph(
 )
 
 
+def _pack_v41f_activation_scale(x_scale: torch.Tensor) -> torch.Tensor:
+    """Pack [T, G, D/64, 2] UE8M0 bytes to [T, G, D/64] int16 MN-major
+    strides (1, (D/64)*T, T) for DeepGEMM v41f_wv_o_proj and fp8_einsum."""
+    if x_scale.dtype == torch.float8_e8m0fnu:
+        x_scale = x_scale.view(torch.uint8)
+    if not x_scale.is_contiguous():
+        x_scale = x_scale.contiguous()
+    x_sf = x_scale.view(torch.int16).squeeze(-1)
+    t, g, k64 = x_sf.shape
+    if t == 1:
+        return x_sf.as_strided((1, g, k64), (1, k64, 1))
+    return x_sf.permute(1, 2, 0).contiguous().permute(2, 0, 1)
+
+
 class MqaAttentionBase(nn.Module):
     # Class-level defaults for subclasses that read them without running __init__.
     wo_a_fp8: bool = False
@@ -1030,6 +1049,7 @@ class MqaAttentionBase(nn.Module):
     _v41f_wv = None
     _v41f_o = None
     _v41f_deep_gemm = None
+    _v41f_fp8_gemm_nt = None
     # ROCm q_norm state, read by _normalize_q_lora through _hip.q_norm_for_wq_b.
     # __init__ resolves it from the quant config on HIP.
     fused_rmsnorm_fake_quant: bool = False
@@ -1432,8 +1452,6 @@ class MqaAttentionBase(nn.Module):
 
     def _project_q_b(self, x):
         if _is_npu:
-            from sglang.srt.hardware_backend.npu.dsv4.gemm import apply_fp8_projection
-
             return apply_fp8_projection(self.wq_b, x)
         return self.wq_b(x)
 
@@ -1816,6 +1834,7 @@ class MQALayer(MqaAttentionBase):
         self.use_v41f_wv_o_proj = False
         self.use_v41f_fp8_einsum = False
         self._v41f_deep_gemm = None
+        self._v41f_fp8_gemm_nt = None
         self._v41f_wv = None
         self._v41f_o = None
         mark_derived_weight_cache(self.wo_a, False)
@@ -1989,6 +2008,8 @@ class MQALayer(MqaAttentionBase):
             mark_derived_weight_cache(self.wo_a, True)
         if has_decode_op:
             self._v41f_o = (o_data, o_scale)
+            fp8_gemm_nt = getattr(deep_gemm, "fp8_gemm_nt", None)
+            self._v41f_fp8_gemm_nt = fp8_gemm_nt if callable(fp8_gemm_nt) else None
             self.use_v41f_wv_o_proj = True
             mark_derived_weight_cache(self.wo_a, True)
             mark_derived_weight_cache(self.wo_b, True)
@@ -2853,7 +2874,16 @@ class MQALayer(MqaAttentionBase):
                 kv = None
         elif _is_npu:
             q_lora = self.q_norm(q_lora)
-            q, _ = self._project_q_b(q_lora)
+            idx_wq_b = getattr(self.indexer, "wq_b", None) if self.indexer else None
+            if (
+                idx_wq_b is not None
+                and can_use_fp8_projection(self.wq_b)
+                and can_use_fp8_projection(idx_wq_b)
+            ):
+                q_lora_quant = quantize_fp8_activation(q_lora)
+            q, _ = self._project_q_b(
+                q_lora if q_lora_quant is None else q_lora_quant
+            )
             q = q.view(-1, self.n_local_heads, self.head_dim)
             # V4 normalizes each query head before RoPE; V4.1 (q_head_norm
             # False) does not -- its only q norm is the q_lora one above.
@@ -2981,6 +3011,15 @@ class MQALayer(MqaAttentionBase):
         ):
             if _low_ratio_sources_break(attn_backend, forward_batch):
                 bcg_deepseek_v4_low_ratio_sources(self, x, q_lora, positions)
+            elif _is_npu and q_lora_quant is not None:
+                attn_backend.forward_low_ratio_sources(
+                    layer=self,
+                    x=x,
+                    q_lora=q_lora,
+                    positions=positions,
+                    forward_batch=forward_batch,
+                    q_lora_quant=q_lora_quant,
+                )
             else:
                 attn_backend.forward_low_ratio_sources(
                     layer=self,
@@ -3006,6 +3045,7 @@ class MQALayer(MqaAttentionBase):
                         forward_batch=forward_batch,
                         attn_backend=attn_backend,
                         skip_compressor=True,
+                        q_lora_quant=q_lora_quant,
                     )
                 else:
                     self.indexer(
@@ -3657,16 +3697,16 @@ class MQALayer(MqaAttentionBase):
     ) -> bool:
         return (
             self.use_v41f_wv_o_proj
+            and forward_batch.forward_mode.is_decode()
             and self._v41f_wv is not None
             and self._v41f_o is not None
-            and self._v41f_runtime_gate_ok()
             and not defer_all_reduce
             and inv_rope is None
             and wo_a_quant_freqs is None
             and isinstance(o, torch.Tensor)
             and o.shape[0] > 0
             and o.dtype == torch.bfloat16
-            and forward_batch.forward_mode.is_decode()
+            and self._v41f_runtime_gate_ok()
         )
 
     def _project_wv_o_fused(self, o, positions, forward_batch):
@@ -3684,9 +3724,7 @@ class MQALayer(MqaAttentionBase):
         )
         o = o.view(o.shape[0], self.n_local_groups, -1)
         x_fp8, x_scale = npu_quant_ops.dynamic_mx_quant(o, dst_type=torch.float8_e4m3fn)
-        # [T, G, D/64, 2] u8 -> int16 [T, G, D/64], then MN-major for the kernel.
-        x_sf = x_scale.contiguous().view(torch.int16).squeeze(-1)
-        x_sf = x_sf.permute(1, 2, 0).contiguous().permute(2, 0, 1)
+        x_sf = _pack_v41f_activation_scale(x_scale)
         y = torch.empty(
             (x_fp8.shape[0], self.hidden_size),
             dtype=torch.bfloat16,
@@ -3705,15 +3743,15 @@ class MQALayer(MqaAttentionBase):
     ) -> bool:
         return (
             self.use_v41f_fp8_einsum
+            and forward_batch.forward_mode == ForwardMode.EXTEND
             and self._v41f_wv is not None
-            and self._v41f_runtime_gate_ok()
             and not defer_all_reduce
             and inv_rope is None
             and wo_a_quant_freqs is None
             and isinstance(o, torch.Tensor)
             and o.shape[0] > 0
             and o.dtype == torch.bfloat16
-            and forward_batch.forward_mode == ForwardMode.EXTEND
+            and self._v41f_runtime_gate_ok()
         )
 
     def _project_wv_o_einsum(self, o, positions, forward_batch):
@@ -3732,9 +3770,7 @@ class MQALayer(MqaAttentionBase):
         )
         o = o.view(o.shape[0], self.n_local_groups, -1)
         x_fp8, x_scale = npu_quant_ops.dynamic_mx_quant(o, dst_type=torch.float8_e4m3fn)
-        # [T, G, D/64, 2] u8 -> int16 [T, G, D/64], then MN-major for the kernel.
-        x_sf = x_scale.contiguous().view(torch.int16).squeeze(-1)
-        x_sf = x_sf.permute(1, 2, 0).contiguous().permute(2, 0, 1)
+        x_sf = _pack_v41f_activation_scale(x_scale)
         t = x_fp8.shape[0]
         mid_dim = self.n_local_groups * self.o_lora_rank
         mid_fp8 = torch.empty(
@@ -3755,6 +3791,24 @@ class MQALayer(MqaAttentionBase):
             (mid_fp8, mid_sf),
             recipe=(1, 1, 32),
         )
+        fp8_gemm_nt = self._v41f_fp8_gemm_nt
+        if fp8_gemm_nt is None and deep_gemm is not None:
+            candidate = getattr(deep_gemm, "fp8_gemm_nt", None)
+            if callable(candidate):
+                fp8_gemm_nt = candidate
+        if self._v41f_o is not None and fp8_gemm_nt is not None:
+            y = torch.empty(
+                (t, self.hidden_size),
+                dtype=torch.bfloat16,
+                device=x_fp8.device,
+            )
+            fp8_gemm_nt(
+                (mid_fp8.flatten(1, 2), mid_sf),
+                self._v41f_o,
+                y,
+                recipe=(1, 1, 32),
+            )
+            return y
         mid_sf_u8 = mid_sf.contiguous().view(torch.uint8).view(t, mid_dim // 64, 2)
         e8m0 = torch.float8_e8m0fnu
         return npu_matmul_ops.quant_matmul(
@@ -6142,6 +6196,13 @@ class DeepseekV4ForCausalLM(
             _hip.prepare_fused_wo_b(
                 [m.wo_b for m in self.modules() if isinstance(m, MQALayer)]
             )
+
+        if _is_npu:
+            from sglang.srt.hardware_backend.npu.dsv4.gemm import (
+                precompile_dsv41_projections,
+            )
+
+            precompile_dsv41_projections(self)
 
     def _prewarm_mhc_kernels(self) -> None:
         """One-shot MHC JIT prewarm at load time, synced across ranks.

@@ -35,6 +35,7 @@ from sglang.kernels.ops.activation.softcap import (
 from sglang.kernels.ops.activation.softcap import (
     softcap_to_float32_logits,
 )
+from sglang.kernels.ops.gemm.npu_deep_gemm import npu_bf16_gemm
 from sglang.kernels.ops.sampling.softcap_row_argmax import (
     merge_row_argmax_shards,
     softcap_row_argmax,
@@ -49,6 +50,7 @@ from sglang.srt.distributed.device_communicators.vocab_exchange import (
 )
 from sglang.srt.distributed.device_communicators.vocab_gather import make_vocab_gather
 from sglang.srt.environ import envs
+from sglang.srt.hardware_backend.npu.dsv4.gemm import can_use_bf16_head
 from sglang.srt.layers import layernorm_sp
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStates, pack_aux_hidden_states
 from sglang.srt.layers.dp_attention import (
@@ -1886,26 +1888,23 @@ class LogitsProcessor(nn.Module):
             use_mm_out_dtype = _lm_head_uses_mm_out_dtype(hidden_states, lm_head.weight)
             # A shared FP32 buffer must not change the lm_head's output precision.
             # Keep the same rounding as the unbuffered path unless FP32 is enabled.
-            use_npu_head = False
-            if (
+            use_npu_head = (
                 self.use_npu_bf16_lm_head
                 and not self.use_fp32_lm_head
                 and self.rl_on_policy_target is None
                 and not is_batch_invariant_mode_enabled()
-            ):
-                from sglang.srt.hardware_backend.npu.dsv4.gemm import can_use_bf16_head
-
-                use_npu_head = can_use_bf16_head(hidden_states, lm_head.weight)
+                and can_use_bf16_head(hidden_states, lm_head.weight)
+            )
             if use_npu_head:
-                from sglang.kernels.ops.gemm.npu_deep_gemm import npu_bf16_gemm
-
-                logits = npu_bf16_gemm(hidden_states, lm_head.weight, out=out)
-                if getattr(self, "do_tensor_parallel_all_gather", False) and not (
-                    self.use_fp32_lm_head or self.use_fp32_lm_head_output
-                ):
-                    # Gather in the lm_head weight dtype unless FP32 output
-                    # was explicitly requested; avoid doubling HCCL traffic.
-                    logits = logits.to(lm_head.weight.dtype)
+                gather_in_weight_dtype = getattr(
+                    self, "do_tensor_parallel_all_gather", False
+                ) and not (self.use_fp32_lm_head or self.use_fp32_lm_head_output)
+                target_dtype = (
+                    lm_head.weight.dtype if gather_in_weight_dtype else torch.float32
+                )
+                logits = npu_bf16_gemm(
+                    hidden_states, lm_head.weight, out=out, out_dtype=target_dtype
+                )
             elif use_mm_out_dtype and (
                 self.use_fp32_lm_head or self.use_fp32_lm_head_output
             ):

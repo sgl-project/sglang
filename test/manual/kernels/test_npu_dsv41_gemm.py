@@ -132,6 +132,7 @@ def check_model_entrypoints():
         return instance
 
     x = torch.randn(8, 256, device="npu", dtype=torch.bfloat16)
+    x1 = x[:1]
     head = torch.nn.Linear(256, 128, bias=False, device="npu", dtype=x.dtype)
     reference = x.float() @ head.weight.float().T
     target = shell(LogitsProcessor)
@@ -143,6 +144,7 @@ def check_model_entrypoints():
     result = target._compute_lm_head(x, head, out=output)
     assert result is output and result.dtype == torch.float32
     accuracy(result, reference)
+    accuracy(target._compute_lm_head(x1, head), reference[:1])
 
     draft = shell(DeepseekV4ForCausalLMDSpark)
     draft.lm_head = head
@@ -174,6 +176,9 @@ def check_model_entrypoints():
     expected = apply_fp8_projection(attention.wq_b, x)[0]
     actual, _ = attention._project_q_b(x)
     torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(
+        attention._project_q_b(x1)[0], apply_fp8_projection(attention.wq_b, x1)[0]
+    )
     engram = shell(Engram)
     engram._npu_fp8_wkv = True
     engram.wkv = SimpleNamespace(
@@ -184,6 +189,7 @@ def check_model_entrypoints():
     )
     engram.setup_npu_wkv()
     torch.testing.assert_close(engram.project_wkv(x), expected)
+    torch.testing.assert_close(engram.project_wkv(x1), expected[:1])
     graph, result = capture(lambda: engram.project_wkv(x))
     x.mul_(0.5)
     expected = engram.project_wkv(x).clone()
@@ -204,6 +210,10 @@ def check_model_entrypoints():
     expected = stage.main_norm(apply_fp8_projection(stage.main_proj, x)[0])
     torch.testing.assert_close(
         stage.main_norm(draft._project_main_hidden(x, False)), expected
+    )
+    torch.testing.assert_close(
+        stage.main_norm(draft._project_main_hidden(x1, False)),
+        stage.main_norm(apply_fp8_projection(stage.main_proj, x1)[0]),
     )
     graph, result = capture(
         lambda: stage.main_norm(draft._project_main_hidden(x, False))
@@ -226,7 +236,7 @@ def check_model_entrypoints():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--rows", nargs="+", type=int, default=[8, 32])
+    parser.add_argument("--rows", nargs="+", type=int, default=[1, 8, 32])
     parser.add_argument("--iters", type=int, default=100)
     parser.add_argument("--device", type=int, default=0)
     parser.add_argument("--profile-dir")

@@ -1,5 +1,6 @@
 """CPU checks for Ascend projection layouts and output precision."""
 
+import os
 import sys
 import unittest
 from types import ModuleType, SimpleNamespace
@@ -851,6 +852,316 @@ class TestDSV41DeepGemm(CustomTestCase):
         bias = head.project_bias(latent)
         self.assertEqual(bias.dtype, torch.float32)
         torch.testing.assert_close(bias, (latent @ head.markov_w2.weight.T).float())
+
+    def test_m1_and_sliced_scale_strides_satisfy_check_sf_layout(self):
+        from sglang.srt.hardware_backend.npu.dsv4.gemm import apply_fp8_projection
+
+        vendor = sys.modules["deep_gemm"]
+        seen_scales = []
+        orig_fp8 = vendor.fp8_gemm_nt
+
+        def spy_fp8(a, b, out, **kwargs):
+            sa = a[1]
+            seen_scales.append((tuple(sa.shape), tuple(sa.stride()), sa.data_ptr()))
+            self.assertEqual(sa.dtype, torch.int16)
+            self.assertEqual(sa.stride(0), 1)
+            self.assertEqual(sa.stride(1), sa.shape[0])
+            return orig_fp8(a, b, out, **kwargs)
+
+        vendor.fp8_gemm_nt = spy_fp8
+        w = torch.randn(128, 64).to(torch.float8_e4m3fn)
+        ws = torch.ones(128, 2)
+        layer = SimpleNamespace(_npu_deepgemm_weight=(w, ws))
+
+        # M=1 BF16 input through dynamic quant: scale must get stride (1, 1).
+        qx1 = torch.randn(1, 64).to(torch.float8_e4m3fn)
+        sf1 = torch.tensor([125, 128], dtype=torch.uint8).reshape(1, 1, 2)
+        x1 = (qx1.float() * torch.tensor([0.25, 2.0]).repeat_interleave(32)).bfloat16()
+        npu = SimpleNamespace(npu_dynamic_mx_quant=lambda value, **kw: (qx1, sf1))
+        with patch.object(torch.ops, "npu", npu, create=True):
+            y1, _ = apply_fp8_projection(layer, x1)
+        expected1 = (x1.float() @ w.float().T).bfloat16()
+        torch.testing.assert_close(y1, expected1)
+        self.assertEqual(seen_scales[-1][:2], ((1, 1), (1, 1)))
+
+        # M=1 prequantized int16 row-major scale must re-stride zero-copy.
+        packed1 = sf1.view(torch.int16).reshape(1, 1)
+        y1p, _ = apply_fp8_projection(layer, (qx1, packed1))
+        torch.testing.assert_close(y1p, expected1)
+        self.assertEqual(seen_scales[-1], ((1, 1), (1, 1), packed1.data_ptr()))
+
+        # Sliced MN-major scales with wider underlying stride(1) must repack.
+        parent_sf = torch.empty_strided((8, 2), (1, 8), dtype=torch.int16)
+        parent_sf.copy_(
+            torch.tensor([125, 128], dtype=torch.uint8)
+            .view(torch.int16)
+            .expand(8, 2)
+        )
+        qx4 = torch.randn(4, 64).to(torch.float8_e4m3fn)
+        apply_fp8_projection(layer, (qx1, parent_sf[:1]))
+        self.assertEqual(seen_scales[-1][:2], ((1, 2), (1, 1)))
+        apply_fp8_projection(layer, (qx4, parent_sf[:4]))
+        self.assertEqual(seen_scales[-1][:2], ((4, 2), (1, 4)))
+
+    def test_quantize_fp8_activation_shared_between_projections(self):
+        from sglang.srt.hardware_backend.npu.dsv4.gemm import (
+            apply_fp8_projection,
+            can_use_fp8_projection,
+            quantize_fp8_activation,
+        )
+
+        w_attn = torch.randn(128, 64).to(torch.float8_e4m3fn)
+        w_idx = torch.randn(64, 64).to(torch.float8_e4m3fn)
+        ws_attn = torch.ones(128, 2)
+        ws_idx = torch.ones(64, 2)
+        layer_attn = SimpleNamespace(_npu_deepgemm_weight=(w_attn, ws_attn))
+        layer_idx = SimpleNamespace(_npu_deepgemm_weight=(w_idx, ws_idx))
+        self.assertTrue(can_use_fp8_projection(layer_attn))
+        self.assertTrue(can_use_fp8_projection(layer_idx))
+        self.assertFalse(can_use_fp8_projection(SimpleNamespace()))
+
+        for m in (1, 6):
+            with self.subTest(m=m):
+                qx = torch.randn(m, 64).to(torch.float8_e4m3fn)
+                sf = (
+                    torch.tensor([125, 128], dtype=torch.uint8)
+                    .expand(m, 1, 2)
+                    .contiguous()
+                )
+                x = (
+                    qx.float() * torch.tensor([0.25, 2.0]).repeat_interleave(32)
+                ).bfloat16()
+                quant_calls = 0
+
+                def fake_quant(value, **kw):
+                    nonlocal quant_calls
+                    quant_calls += 1
+                    return qx, sf
+
+                npu = SimpleNamespace(npu_dynamic_mx_quant=fake_quant)
+                with patch.object(torch.ops, "npu", npu, create=True):
+                    shared = quantize_fp8_activation(x)
+                    self.assertIsNotNone(shared)
+                    y_attn, _ = apply_fp8_projection(layer_attn, shared)
+                    y_idx, _ = apply_fp8_projection(layer_idx, shared)
+                self.assertEqual(quant_calls, 1)
+                torch.testing.assert_close(
+                    y_attn, (x.float() @ w_attn.float().T).bfloat16()
+                )
+                torch.testing.assert_close(
+                    y_idx, (x.float() @ w_idx.float().T).bfloat16()
+                )
+
+    def test_v41f_activation_scale_pack_t1_and_batched(self):
+        from sglang.srt.models.deepseek_v4 import _pack_v41f_activation_scale
+
+        raw1 = torch.arange(1 * 8 * 64 * 2, dtype=torch.uint8).reshape(1, 8, 64, 2)
+        packed1 = _pack_v41f_activation_scale(raw1)
+        self.assertEqual(tuple(packed1.shape), (1, 8, 64))
+        self.assertEqual(packed1.dtype, torch.int16)
+        self.assertEqual(packed1.stride(), (1, 64, 1))
+        self.assertEqual(packed1.permute(1, 0, 2).stride(), (64, 1, 1))
+        torch.testing.assert_close(packed1, raw1.view(torch.int16).squeeze(-1))
+
+        raw4 = torch.arange(4 * 8 * 64 * 2, dtype=torch.uint8).reshape(4, 8, 64, 2)
+        packed4 = _pack_v41f_activation_scale(raw4)
+        self.assertEqual(tuple(packed4.shape), (4, 8, 64))
+        self.assertEqual(packed4.stride(), (1, 64 * 4, 4))
+        torch.testing.assert_close(packed4, raw4.view(torch.int16).squeeze(-1))
+
+    def test_v41f_einsum_uses_deepgemm_wo_b_and_falls_back(self):
+        from sglang.srt.models import deepseek_v4
+
+        layer = self._make_v41f_layer(raw=False)
+        layer._get_npu_rope_position_cache = lambda *a, **k: (None, None)
+        layer._v41f_deep_gemm = sys.modules["deep_gemm"]
+        layer._v41f_wv = (torch.empty(1), torch.empty(1))
+        o_w = torch.empty(5120, 8192, dtype=torch.float8_e4m3fn)
+        o_sf = torch.empty_strided((5120, 128), (1, 5120), dtype=torch.int16)
+        layer._v41f_o = (o_w, o_sf)
+
+        einsum_calls = []
+        fp8_calls = []
+        quant_mm_calls = []
+
+        def fake_einsum(expr, a, b, d, **kwargs):
+            einsum_calls.append((expr, a[1].stride(), d[1].stride()))
+            d[0].zero_()
+            d[1].zero_()
+
+        def fake_fp8(a, b, out, **kwargs):
+            fp8_calls.append((tuple(a[0].shape), tuple(a[1].shape), a[1].stride()))
+            out.fill_(1.5)
+
+        fake_quant_ops = SimpleNamespace(
+            dynamic_mx_quant=lambda x, **kw: (
+                torch.zeros(x.shape, dtype=torch.float8_e4m3fn),
+                torch.zeros(
+                    x.shape[0], x.shape[1], x.shape[2] // 64, 2, dtype=torch.uint8
+                ),
+            )
+        )
+        fake_matmul_ops = SimpleNamespace(
+            quant_matmul=lambda *a, **kw: quant_mm_calls.append(a[0].shape)
+            or torch.full((a[0].shape[0], 5120), 2.5, dtype=torch.bfloat16)
+        )
+        layer._v41f_fp8_gemm_nt = fake_fp8
+        layer._v41f_deep_gemm.fp8_einsum = fake_einsum
+
+        o_in = torch.zeros(3, 64, 512, dtype=torch.bfloat16)
+        pos = torch.arange(3, dtype=torch.long)
+        with (
+            patch.object(
+                deepseek_v4.Dsv4NpuRoPE,
+                "apply_rotary_mul_inplace",
+                lambda *a, **k: None,
+            ),
+            patch.object(deepseek_v4, "npu_quant_ops", fake_quant_ops, create=True),
+            patch.object(deepseek_v4, "npu_matmul_ops", fake_matmul_ops, create=True),
+            patch.object(torch, "float8_e8m0fnu", torch.uint8, create=True),
+        ):
+            y_dg = layer._project_wv_o_einsum(o_in, pos, SimpleNamespace())
+            self.assertEqual(len(einsum_calls), 1)
+            self.assertEqual(len(fp8_calls), 1)
+            self.assertEqual(len(quant_mm_calls), 0)
+            self.assertEqual(fp8_calls[0], ((3, 8192), (3, 128), (1, 3)))
+            self.assertEqual(y_dg[0, 0].item(), 1.5)
+
+            layer._v41f_o = None
+            layer._v41f_fp8_gemm_nt = None
+            y_fb = layer._project_wv_o_einsum(o_in, pos, SimpleNamespace())
+            self.assertEqual(len(quant_mm_calls), 1)
+            self.assertEqual(y_fb[0, 0].item(), 2.5)
+
+    def test_logits_processor_all_gather_uses_native_bf16_epilogue(self):
+        from sglang.srt.layers.logits_processor import LogitsProcessor
+
+        vendor = sys.modules["deep_gemm"]
+        out_dtypes = []
+        orig_bf16 = vendor.bf16_gemm_nt
+
+        def spy_bf16(a, b, out):
+            out_dtypes.append(out.dtype)
+            return orig_bf16(a, b, out)
+
+        vendor.bf16_gemm_nt = spy_bf16
+        head = torch.nn.Linear(64, 128, bias=False).to(torch.bfloat16)
+        x = torch.randn(2, 64, dtype=torch.bfloat16)
+        reference = x.float() @ head.weight.float().T
+
+        target = LogitsProcessor.__new__(LogitsProcessor)
+        torch.nn.Module.__init__(target)
+        target.use_npu_bf16_lm_head = True
+        target.use_fp32_lm_head = False
+        target.rl_on_policy_target = None
+
+        target.do_tensor_parallel_all_gather = True
+        target.use_fp32_lm_head_output = False
+        res_bf16 = target._compute_lm_head(x, head)
+        self.assertEqual(res_bf16.dtype, torch.bfloat16)
+        self.assertEqual(out_dtypes[-1], torch.bfloat16)
+        torch.testing.assert_close(res_bf16, reference.bfloat16())
+
+        target.do_tensor_parallel_all_gather = False
+        target.use_fp32_lm_head_output = True
+        res_fp32 = target._compute_lm_head(x, head)
+        self.assertEqual(res_fp32.dtype, torch.float32)
+        self.assertEqual(out_dtypes[-1], torch.float32)
+        torch.testing.assert_close(res_fp32, reference)
+
+    def test_precompile_dsv41_projections_dry_run_and_sharding(self):
+        from sglang.srt.environ import envs
+        from sglang.srt.hardware_backend.npu.dsv4 import gemm as gemm_mod
+        from sglang.srt.hardware_backend.npu.dsv4.gemm import (
+            precompile_dsv41_projections,
+        )
+
+        vendor = sys.modules["deep_gemm"]
+        dry_states = []
+        recorded = []
+        dry_flag = False
+
+        def set_dry_run(value):
+            nonlocal dry_flag
+            dry_flag = bool(value)
+            dry_states.append(dry_flag)
+
+        vendor._C = SimpleNamespace(set_dry_run=set_dry_run)
+        vendor.fp8_gemm_nt = lambda a, b, d, **kw: recorded.append(
+            ("fp8", dry_flag, tuple(a[0].shape), tuple(b[0].shape), a[1].stride())
+        )
+        vendor.bf16_gemm_nt = lambda a, b, d: recorded.append(
+            ("bf16", dry_flag, tuple(a.shape), tuple(b.shape), d.dtype)
+        )
+        vendor.fp8_einsum = lambda expr, a, b, d, **kw: recorded.append(
+            ("einsum", dry_flag, tuple(a[0].shape), d[1].stride())
+        )
+        vendor.experimental = SimpleNamespace(
+            v41f_wv_o_proj=lambda x, wv, o, y: recorded.append(
+                ("v41f", dry_flag, tuple(x[0].shape), x[1].stride())
+            )
+        )
+
+        model = torch.nn.Module()
+        proj = torch.nn.Module()
+        proj._npu_deepgemm_weight = (
+            torch.empty(128, 64, dtype=torch.float8_e4m3fn, device="meta"),
+            torch.empty(128, 1, dtype=torch.int16, device="meta"),
+        )
+        model.proj = proj
+        model.lm_head = SimpleNamespace(
+            weight=torch.empty(128, 64, dtype=torch.bfloat16, device="meta")
+        )
+        model.logits_processor = SimpleNamespace(
+            use_npu_bf16_lm_head=True,
+            do_tensor_parallel_all_gather=True,
+            use_fp32_lm_head=False,
+            use_fp32_lm_head_output=False,
+        )
+        attn = torch.nn.Module()
+        attn.use_v41f_wv_o_proj = True
+        attn.use_v41f_fp8_einsum = True
+        attn._v41f_o = (torch.empty(1), torch.empty(1))
+        model.attn = attn
+
+        with envs.SGLANG_NPU_DSV41_DEEPGEMM_PRECOMPILE.override(False):
+            self.assertEqual(precompile_dsv41_projections(model), 0)
+            self.assertEqual(dry_states, [])
+
+        with envs.SGLANG_NPU_DSV41_DEEPGEMM_PRECOMPILE.override(True):
+            with patch.dict(os.environ, {"LOCAL_RANK": "0", "LOCAL_WORLD_SIZE": "1"}):
+                count_all = precompile_dsv41_projections(model)
+            self.assertGreater(count_all, 0)
+            self.assertEqual(dry_states, [True, False])
+            self.assertTrue(all(item[1] for item in recorded))
+            self.assertIn("fp8", {item[0] for item in recorded})
+            self.assertIn("bf16", {item[0] for item in recorded})
+            self.assertIn("v41f", {item[0] for item in recorded})
+            self.assertIn("einsum", {item[0] for item in recorded})
+            bf16_dtypes = {item[4] for item in recorded if item[0] == "bf16"}
+            self.assertEqual(bf16_dtypes, {torch.bfloat16})
+
+            recorded.clear()
+            dry_states.clear()
+            with patch.dict(os.environ, {"LOCAL_RANK": "0", "LOCAL_WORLD_SIZE": "2"}):
+                count_r0 = precompile_dsv41_projections(model)
+            with patch.dict(os.environ, {"LOCAL_RANK": "1", "LOCAL_WORLD_SIZE": "2"}):
+                count_r1 = precompile_dsv41_projections(model)
+            self.assertEqual(count_r0 + count_r1, count_all)
+
+            # A failing kernel call must still restore set_dry_run(False).
+            dry_states.clear()
+            gemm_mod._WARNED_KEYS.clear()
+            vendor.fp8_gemm_nt = lambda *a, **kw: (_ for _ in ()).throw(
+                RuntimeError("boom")
+            )
+            with patch.object(gemm_mod.logger, "warning"):
+                precompile_dsv41_projections(model)
+            self.assertEqual(dry_states, [True, False])
+
+        # Missing set_dry_run skips cleanly.
+        vendor._C = SimpleNamespace()
+        self.assertEqual(precompile_dsv41_projections(model), 0)
 
 
 if __name__ == "__main__":
