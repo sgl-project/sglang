@@ -111,6 +111,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
         validate_prefill_decode_interval,
         validate_response_store,
         validate_sampling_mask_max_tokens,
+        validate_schedule_policy,
         validate_uocr_document_config,
     )
 
@@ -118,6 +119,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
     run_hook(validate_response_store, server_args)
     run_hook(validate_uocr_document_config, server_args)
     run_hook(validate_sampling_mask_max_tokens, server_args)
+    run_hook(validate_schedule_policy, server_args)
     run_hook(validate_metrics_server_port, server_args)
     # Before any reader of speculative_algorithm: the flag may reset it.
     run_hook(handle_aux_hidden_state_capture, server_args)

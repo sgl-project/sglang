@@ -1177,6 +1177,25 @@ class TestPrepareServerArgs(CustomTestCase):
                 ["--model-path", "dummy", "--sampling-mask-max-tokens", "0"]
             ).resolve_once()
 
+    def test_schedule_policy_rejects_values_the_scheduler_cannot_construct(self):
+        """A schedule_policy outside the scheduler's SchedulePolicy enum must
+        be rejected during argument resolution on the Python API path (the CLI
+        already rejects it while parsing), not crash the scheduler subprocess
+        after weight loading. 'priority' is not a policy; priority scheduling
+        is --enable-priority-scheduling with a supported policy."""
+        with self.assertRaisesRegex(ValueError, "--enable-priority-scheduling"):
+            ServerArgs(model_path="dummy", schedule_policy="priority").resolve_once()
+        with self.assertRaisesRegex(ValueError, "Unknown --schedule-policy"):
+            ServerArgs(
+                model_path="dummy", schedule_policy="totally-bogus"
+            ).resolve_once()
+        ServerArgs(model_path="dummy", schedule_policy="fcfs").resolve_once()
+        ServerArgs(
+            model_path="dummy",
+            schedule_policy="fcfs",
+            enable_priority_scheduling=True,
+        ).resolve_once()
+
     def test_removed_options_name_their_replacement(self):
         """An environment variable that no longer works stops startup with a
         message naming what to use instead; so does a legacy `SGL_` prefix of a
