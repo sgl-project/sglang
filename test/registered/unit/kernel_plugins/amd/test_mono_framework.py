@@ -1,6 +1,7 @@
 """CPU contracts of the monokernel registry, checks, routing, coverage and copies."""
 
 import inspect
+import sys
 import unittest
 from functools import partial
 from types import SimpleNamespace
@@ -9,7 +10,7 @@ from unittest.mock import patch
 import torch
 from msgspec.structs import replace
 
-from sglang.kernels.plugin_kernels.amd import ops
+from sglang.kernels.plugin_kernels.amd import minimax_m31
 from sglang.kernels.plugin_kernels.amd import spec as registry
 from sglang.kernels.plugin_kernels.amd.spec import (
     DeviceLimits,
@@ -179,32 +180,39 @@ def switched(mode="decode", tokens=1, spec=SPEC):
     return lm, built
 
 
-class TestPluginOperators(CustomTestCase):
-    @patch.dict(ops._REGISTRY, clear=True)
-    def test_lazy_resolution_checks_compatibility_even_after_a_cache_hit(self):
-        register = partial(
-            ops.register_op,
-            devices=frozenset({"gfx950"}),
-            api_version=ops.OP_API_VERSION,
-        )
-        register(name="add", path="operator:add")
-        register(name="add", path="operator:add")
-        with self.assertRaises(ValueError):
-            register(name="add", path="operator:sub")
+class TestMiniMaxOperators(CustomTestCase):
+    def setUp(self):
+        minimax_m31._load_tp4.cache_clear()
+        self.addCleanup(minimax_m31._load_tp4.cache_clear)
 
-        self.assertEqual(ops.require_op("add", isa="gfx950")(1, 2), 3)
-        with self.assertRaisesRegex(ImportError, "gfx942"):
-            ops.require_op("add", isa="gfx942")
+    def test_tp4_compatibility_before_import(self):
+        """A packed-weight backend must never be reused for an incompatible ISA."""
+        package = "sgl_amd_mono.minimax_m31.ops"
+        fake = SimpleNamespace(API_VERSION=1, tp4=object())
+        device = SimpleNamespace(hip=SimpleNamespace(gcn_arch="gfx950"))
+        with (
+            patch.object(minimax_m31, "current_arch", return_value=device),
+            patch.dict(sys.modules, {package: fake}),
+        ):
+            self.assertIs(minimax_m31.tp4_ops(), fake.tp4)
+            device.hip.gcn_arch = "gfx942"
+            with self.assertRaisesRegex(ImportError, "gfx942"):
+                minimax_m31.tp4_ops()
+            device.hip = None
+            self.assertIsNone(minimax_m31.draft_prefix())
 
-        # A plugin for an incompatible API can depend on unavailable libraries.
-        register(
-            name="old", path="no_such_module:op", api_version=ops.OP_API_VERSION - 1
-        )
-        with self.assertRaisesRegex(ImportError, "API version"):
-            ops.require_op("old", isa="gfx950")
-        register(name="broken", path="no_such_module:op")
-        with self.assertRaisesRegex(ImportError, "no_such_module"):
-            ops.require_op("broken", isa="gfx950")
+    def test_incompatible_package_keeps_the_original_layout(self):
+        package = "sgl_amd_mono.minimax_m31.ops"
+        device = SimpleNamespace(hip=SimpleNamespace(gcn_arch="gfx950"))
+        with patch.object(minimax_m31, "current_arch", return_value=device):
+            for module in (None, SimpleNamespace(), SimpleNamespace(API_VERSION=2)):
+                with (
+                    self.subTest(module=module),
+                    patch.dict(sys.modules, {package: module}),
+                ):
+                    with self.assertRaises(ImportError):
+                        minimax_m31.tp4_ops()
+                    self.assertIsNone(minimax_m31.draft_prefix())
 
 
 class TestMonokernelFramework(CustomTestCase):
