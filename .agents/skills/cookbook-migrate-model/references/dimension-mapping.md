@@ -209,7 +209,8 @@ Decisions log, in the order they came up:
    Result: 186 cells = 87 low-latency + 87 high-throughput + 12 balanced; the
    page ships the full trio and the engine greys unused chips per selection.
 2. **Verified cell follows the measurement**: H200/397B/BF16/low-latency =
-   `SGLANG_USE_CUDA_IPC_TRANSPORT=1` env + `--speculative-algorithm EAGLE`
+   `--mm-feature-transport cuda_ipc` (the measured run's
+   `SGLANG_USE_CUDA_IPC_TRANSPORT=1`) + `--speculative-algorithm EAGLE`
    (the bench reported NEXTN, an alias of EAGLE — normalized to EAGLE, §2) +
    measured flag set **minus the parser flags** (the measured run had both
    parsers on; cells never carry them — noted in the benchmarks header). All
@@ -233,11 +234,13 @@ Decisions log, in the order they came up:
    sample counts in `notes`) and no `sglang_version`.
 7. **Codegen + audit scripts** (adapt per model): a generator-port script that
    emits the cells literal, and an independent audit that `git show`s the
-   ORIGINAL generator, stubs `useState`/`useEffect`, calls its
-   `generateCommand(values)` per combo via indirect eval, and token-diffs
+   ORIGINAL wrapped-legacy config, imports it, calls its
+   `config.resolveCommand(sel)` per combo, and token-diffs
    against the new cells (expected deltas only). Read the legacy source via
    `git show main:<path>` — NOT `HEAD:` (the migration branch's HEAD has
-   already deleted the file, so the audit breaks after the deletion commit).
+   already rewritten the file in place, so `HEAD:` returns the new cells).
+   The pilot predates the wrapped configs: it read a React picker component
+   and had to stub `useState`/`useEffect`; that step is no longer needed.
    Re-run the audit after ANY later cells revision (renames included). Pilot
    result: 185/185 identical + 1 intentional override. Scripts are archived
    in PR #27848's description (collapsed details block).

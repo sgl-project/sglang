@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import logging
 import re
+from typing import Any, Dict, Optional
 
 import torch
 from torch.nn.parameter import Parameter
@@ -56,13 +57,21 @@ def strict_contiguous(x: torch.Tensor) -> torch.Tensor:
 
 
 def copy_or_rebind_param(
-    module: torch.nn.Module, name: str, new_value: torch.Tensor
+    module: torch.nn.Module,
+    name: str,
+    new_value: torch.Tensor,
+    *,
+    match_stride: bool = False,
 ) -> None:
     """Keep parameter identities stable for CUDA graph reuse and hot reload."""
     new_value = new_value.detach()
     param = getattr(module, name, None)
     if isinstance(param, Parameter):
-        if param.data.shape == new_value.shape and param.data.dtype == new_value.dtype:
+        if (
+            param.shape == new_value.shape
+            and param.dtype == new_value.dtype
+            and (not match_stride or param.stride() == new_value.stride())
+        ):
             param.data.copy_(new_value)
         else:
             param.data = new_value
@@ -125,3 +134,44 @@ class PPMissingLayer(torch.nn.Identity):
         """
         input = args[0] if args else next(iter(kwargs.values()))
         return (input,) if self.return_tuple else input
+
+
+def set_weight_attrs(
+    weight: torch.Tensor,
+    weight_attrs: Optional[Dict[str, Any]],
+):
+    """Set attributes on a weight tensor.
+
+    This method is used to set attributes on a weight tensor. This method
+    will not overwrite existing attributes.
+
+    Args:
+        weight: The weight tensor.
+        weight_attrs: A dictionary of attributes to set on the weight tensor.
+    """
+    if weight_attrs is None:
+        return
+    for key, value in weight_attrs.items():
+        assert not hasattr(weight, key), f"Overwriting existing tensor attribute: {key}"
+        setattr(weight, key, value)
+
+
+def add_prefix(name: str, prefix: str) -> str:
+    """Add a weight path prefix to a module name.
+
+    Args:
+        name: base module name.
+        prefix: weight prefix str to added to the front of `name` concatenated with `.`.
+
+    Returns:
+        The string `prefix.name` if prefix is non-empty, otherwise just `name`.
+    """
+    return name if not prefix else f"{prefix}.{name}"
+
+
+def bind_or_assign(target, source):
+    if target is not None:
+        target.copy_(source)
+        return target
+    else:
+        return source

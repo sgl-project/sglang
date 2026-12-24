@@ -22,15 +22,17 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_ring_ctx,
     get_ulysses_ctx,
 )
-from sglang.multimodal_gen.runtime.layers.attention.backends.hybrid_window_attn_h3 import (
+from sglang.multimodal_gen.runtime.layers.attention.backends.h3.hybrid_window import (
     HybridWindowAttentionH3Metadata,
     HybridWindowAttentionH3MetadataBuilder,
+)
+from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
+    _a2a_staging_buffer,
 )
 from sglang.multimodal_gen.runtime.layers.linear import RowParallelLinear
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
     QuantizationConfig,
 )
-from sglang.multimodal_gen.runtime.layers.usp import _a2a_staging_buffer
 from sglang.multimodal_gen.runtime.managers.forward_context import get_forward_context
 from sglang.multimodal_gen.runtime.models.dits.minimax_h3_vdn import (
     MiniMaxH3VDNLinearBranch,
@@ -301,7 +303,9 @@ def _vdn_window_softmax(
         q_sm, k_sm = _apply_qk_norm(
             q.clone(), k.clone(), attention.q_norm, attention.k_norm, attention.head_dim
         )
-        q_sm, k_sm = _apply_rope_qk(q_sm, k_sm, cos_sin_cache, positions)
+        q_sm, k_sm = _apply_rope_qk(
+            q_sm, k_sm, cos_sin_cache, positions, rotary_emb=attention.rotary_emb
+        )
     return attention._attention_impl.forward_varlen(
         q_sm,
         k_sm,
@@ -361,6 +365,13 @@ def _minimax_h3_hybrid_attention_core_impl(
     max_seqlen: int,
     ulysses_active: bool,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
+    if cu_seqlens_host == ():
+        from sglang.multimodal_gen.runtime.models.dits.minimax_h3 import (
+            _live_attention_bounds,
+        )
+
+        cu_seqlens_host, max_seqlen = _live_attention_bounds()
+        cu_seqlens = cu_seqlens[: len(cu_seqlens_host)]
     meta = _hybrid_attention_metadata()
     layout = meta.layout
     softmax = functools.partial(

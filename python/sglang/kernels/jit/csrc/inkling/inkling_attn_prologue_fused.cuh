@@ -22,6 +22,7 @@
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
+#include <sgl_kernel/activation.cuh>
 #include <sgl_kernel/utils.cuh>
 
 #include <dlpack/dlpack.h>
@@ -107,6 +108,7 @@ struct AttnPrologueParams {
   const void* __restrict__ v_weight;
   void* __restrict__ k_inter;  // [max_bs, q, W-1, Dkv]
   void* __restrict__ v_inter;
+  const int32_t* __restrict__ inter_rows;  // optional int32 [B] inter row per seq
   // norms
   const void* __restrict__ q_gamma;  // [head_dim]
   const void* __restrict__ k_gamma;  // [head_dim]
@@ -286,13 +288,14 @@ __global__ __launch_bounds__(1024, 1) void inkling_attn_prologue_kernel(const __
       acc += tap * __bfloat162float(wt[j][iw]);
     }
     acc += xj * __bfloat162float(wt[j][W1]);
-    if constexpr (USE_SILU) acc = __fdividef(acc, 1.0f + __expf(-acc));
+    if constexpr (USE_SILU) acc = device::activation::silu(acc);
     if constexpr (USE_RESIDUAL) acc += xj;
     y[j] = acc;
   }
 
   if (valid) {  // save_intermediate_conv_windows (raw copies)
-    auto* op = ip + static_cast<int64_t>(seq) * p.inter_stride_b + static_cast<int64_t>(tq) * p.inter_stride_t + ch;
+    const int64_t inter_row = p.inter_rows != nullptr ? p.inter_rows[seq] : static_cast<int64_t>(seq);
+    auto* op = ip + inter_row * p.inter_stride_b + static_cast<int64_t>(tq) * p.inter_stride_t + ch;
 #pragma unroll
     for (int w = 0; w < W1; ++w) {
       const int position = static_cast<int>(tq) + 1 + w;
@@ -395,7 +398,8 @@ struct AttnPrologueKernel {
       int64_t q_num,
       int64_t do_store,
       int64_t page_size,
-      tvm::ffi::TensorView log_tau) {
+      tvm::ffi::TensorView log_tau,
+      tvm::ffi::TensorView inter_rows) {
     using namespace host;
     const uint32_t T = static_cast<uint32_t>(qkvr.size(0));
     const uint32_t B = static_cast<uint32_t>(cache_indices.size(0));
@@ -415,6 +419,15 @@ struct AttnPrologueKernel {
         k_inter.stride(3) == 1 && v_inter.stride(3) == 1 && k_inter.stride(0) == v_inter.stride(0) &&
             k_inter.stride(1) == v_inter.stride(1) && k_inter.stride(2) == v_inter.stride(2),
         "inter buffers must be channel-contiguous with equal strides");
+    RuntimeCheck(
+        std::bit_cast<intptr_t>(k_inter.data_ptr()) % 16 == 0 &&
+            std::bit_cast<intptr_t>(v_inter.data_ptr()) % 16 == 0 && k_inter.stride(0) % kVecElems == 0 &&
+            k_inter.stride(1) % kVecElems == 0 && k_inter.stride(2) % kVecElems == 0,
+        "inter buffers must keep 16B alignment");
+    const bool do_inter_rows = inter_rows.numel() > 0;
+    if (do_inter_rows) {
+      RuntimeCheck(is_type<int32_t>(inter_rows.dtype()) && inter_rows.size(0) == B, "inter_rows must be int32 [B]");
+    }
     const uint32_t lanes = dq / kVecElems + 2 * (dkv / kVecElems);
     RuntimeCheck(lanes <= 1024, "token lanes must fit one block");
     if constexpr (USE_MXFP8) {
@@ -468,6 +481,7 @@ struct AttnPrologueKernel {
         .v_weight = v_weight.data_ptr(),
         .k_inter = k_inter.data_ptr(),
         .v_inter = v_inter.data_ptr(),
+        .inter_rows = do_inter_rows ? static_cast<const int32_t*>(inter_rows.data_ptr()) : nullptr,
         .q_gamma = q_gamma.data_ptr(),
         .k_gamma = k_gamma.data_ptr(),
         .log_tau = do_tau ? log_tau.data_ptr() : nullptr,
@@ -691,7 +705,7 @@ __global__ __launch_bounds__(1024, 1) void inkling_attn_prologue_decode_kernel(
       acc += h * cm * __bfloat162float(wt[j][w]);
     }
     acc += xj * __bfloat162float(wt[j][W1]);
-    if constexpr (USE_SILU) acc = __fdividef(acc, 1.0f + __expf(-acc));
+    if constexpr (USE_SILU) acc = device::activation::silu(acc);
     if constexpr (USE_RESIDUAL) acc += xj;
     y[j] = acc;
   }
@@ -966,6 +980,7 @@ struct AttnPrologueExtendParams {
   int64_t weight_stride_d;
   int64_t kv_buf_stride;
   uint32_t T;
+  uint32_t B;  // real sequences; cu[B] = real tokens
   uint32_t dq;
   uint32_t dkv;
   uint32_t page_size;
@@ -1118,7 +1133,7 @@ __global__ __launch_bounds__(1024, 1) void inkling_attn_prologue_extend_kernel(
       acc += tap * __bfloat162float(wt[j][iw]);
     }
     acc += xj * __bfloat162float(wt[j][W1]);
-    if constexpr (USE_SILU) acc = __fdividef(acc, 1.0f + __expf(-acc));
+    if constexpr (USE_SILU) acc = device::activation::silu(acc);
     if constexpr (USE_RESIDUAL) acc += xj;
     y[j] = acc;
   }
@@ -1151,7 +1166,9 @@ __global__ __launch_bounds__(1024, 1) void inkling_attn_prologue_extend_kernel(
   *reinterpret_cast<uint4*>(out + static_cast<int64_t>(t) * p.dkv + ch) = ov;
   if (DO_STORE) {
     const int64_t kv_slot = static_cast<const int64_t*>(p.loc)[t];
-    if (kv_slot >= 0) {  // SWA full->swa translation can yield -1 sentinels
+    // Graph padding tokens (t >= cu[B]) map to slot 0; do not store them.
+    const bool is_real_token = static_cast<int64_t>(t) < static_cast<const int64_t*>(p.cu)[p.B];
+    if (kv_slot >= 0 && is_real_token) {  // SWA full->swa translation can yield -1 sentinels
       if constexpr (USE_MXFP8) {
         float xo[kVecElems];
 #pragma unroll
@@ -1396,6 +1413,7 @@ struct AttnPrologueExtendKernel {
         .weight_stride_d = k_weight.stride(0),
         .kv_buf_stride = k_buf.stride(0),
         .T = T,
+        .B = B,
         .dq = dq,
         .dkv = dkv,
         .page_size = static_cast<uint32_t>(page_size),

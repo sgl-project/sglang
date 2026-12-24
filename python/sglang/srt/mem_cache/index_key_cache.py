@@ -21,7 +21,19 @@ if TYPE_CHECKING:
 class IndexKeyCache:
     def __init__(self, pool: DSATokenToKVPool, index_buf_size: int):
         self.pool = pool
-        num_pages = (index_buf_size + pool.page_size + 1) // pool.page_size
+        num_pages = self._num_pages(index_buf_size)
+        if pool.post_capture_active:
+            self.buffer = pool._create_post_capture_owner_buffers(
+                [
+                    self._buffer_shape(self._layer_num_pages(i, num_pages))
+                    for i in range(pool.layer_num)
+                ],
+                pool.index_k_with_scale_buffer_dtype,
+                tokens_per_row=pool.page_size,
+                # Under DCP the index keys cover the widened id space, not the rows.
+                tokens_for=pool._index_token_count,
+            )
+            return
         with pool.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
             with (
                 torch.cuda.use_mem_pool(pool.custom_mem_pool)
@@ -37,13 +49,14 @@ class IndexKeyCache:
                     for i in range(pool.layer_num)
                 ]
 
+    def _num_pages(self, index_buf_size: int) -> int:
+        return (index_buf_size + self.pool.page_size + 1) // self.pool.page_size
+
     def _buffer_shape(self, num_pages: int) -> tuple[int, int]:
         pool = self.pool
         return (
             num_pages,
-            pool.page_size
-            // pool.index_kpool
-            * (pool.index_head_dim + pool.index_head_dim // pool.quant_block_size * 4),
+            pool.page_size // pool.index_kpool * pool.index_bytes_per_token,
         )
 
     def _kernel_view(self, buffer: torch.Tensor) -> torch.Tensor:
@@ -72,7 +85,7 @@ class IndexKeyCache:
         src_loc_flat = src_loc.view(-1).long()
         tgt_page, tgt_offset = tgt_loc_flat // page_size, tgt_loc_flat % page_size
         src_page, src_offset = src_loc_flat // page_size, src_loc_flat % page_size
-        key_bytes = page_size * self.pool.index_head_dim
+        key_bytes = page_size * self.pool.index_key_bytes_per_token
         for index_k in self.buffer:
             if index_k.shape[0] == 0:
                 continue
@@ -182,6 +195,10 @@ class IndexKeyCache:
     def state_buf_infos(self):
         layer_num = self.pool.layer_num
         data_ptrs = [self.buffer[i].data_ptr() for i in range(layer_num)]
-        data_lens = [self.buffer[i].nbytes for i in range(layer_num)]
+        num_pages = self._num_pages(self.pool.index_buf_size)
+        data_lens = [
+            self.buffer[i][: self._layer_num_pages(i, num_pages)].nbytes
+            for i in range(layer_num)
+        ]
         item_lens = [self._item_len(i) for i in range(layer_num)]
         return data_ptrs, data_lens, item_lens

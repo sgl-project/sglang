@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Dict, List, Optional, Protocol, TypeVar
+from typing import TYPE_CHECKING, Dict, List, Optional, Protocol, Tuple, TypeVar
 
 import msgspec
 import torch
 
-from sglang.srt.utils.common import async_h2d, ceil_align, ceil_div
+from sglang.srt.utils.common import ceil_align, ceil_div
+from sglang.srt.utils.device import async_h2d
 
 if TYPE_CHECKING:
     from sglang.srt.distributed.parallel_state import GroupCoordinator
@@ -34,7 +35,7 @@ class CandidateMetadata:
 
 
 class RowShard(msgspec.Struct, frozen=True, kw_only=True):
-    """This rank's share of a prefill chunk's query rows across a group whose
+    """This rank's share of query rows across a group whose
     ranks all hold the same rows.
 
     Each rank scores a contiguous share instead of scoring every row, then
@@ -106,6 +107,8 @@ class PrefillInputs(msgspec.Struct, frozen=True, kw_only=True):
     # Set when this rank scores only its share of the dense rows; backends
     # without a sharded path ignore it and score every row.
     row_shard: Optional[RowShard] = None
+    # Rows in pool index order, ending at each request's newest position.
+    rows_grouped: bool = False
 
     def reset_outputs(self) -> None:
         self.out_raw_indices.fill_(-1)
@@ -129,6 +132,9 @@ class DecodeInputs(msgspec.Struct, frozen=True, kw_only=True):
 
     # [rows, topk] int32 index-K pool slots of the selection, unordered, -1 padded.
     out_page_indices: torch.Tensor
+    # (q_fp4, q_sf, weights) of `index_q_and_weights`, when the caller projected
+    # them ahead of the scoring; None projects them at the scoring.
+    index_q: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None
 
     def reset_outputs(self) -> None:
         self.out_page_indices.fill_(-1)
