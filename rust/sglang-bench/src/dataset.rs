@@ -13,7 +13,7 @@ use anyhow::{Context, Result};
 use rand::prelude::*;
 use rand::rngs::StdRng;
 use serde::Deserialize;
-use tokenizers::Tokenizer;
+use tokenizers::pipeline::{DecodeOptions, EncodeOptions, Token, Tokenizer};
 
 use crate::args::{Args, DatasetName};
 
@@ -262,25 +262,29 @@ fn to_prompt(ids: Vec<u32>, return_text: bool, tokenizer: Option<&Tokenizer>) ->
         return Ok(Prompt::TokenIds(ids));
     }
     let text = required(tokenizer)?
-        .decode(&ids, false)
+        .decode(
+            &ids,
+            &DecodeOptions::default().with_skip_special_tokens(false),
+        )
         .map_err(|error| anyhow::anyhow!("decode failed: {error}"))?;
     Ok(Prompt::Text(text))
 }
 
 fn encode(tokenizer: &Tokenizer, text: &str, add_special_tokens: bool) -> Result<Vec<u32>> {
-    let encoding = tokenizer
-        .encode(text, add_special_tokens)
+    let options = EncodeOptions::default()
+        .with_add_special_tokens(add_special_tokens)
+        .without_padding()
+        .without_truncation();
+    let mut tokens = Vec::with_capacity(text.len() / 4);
+    tokenizer
+        .encode_into(text, &options, &mut tokens)
         .map_err(|error| anyhow::anyhow!("encode failed: {error}"))?;
-    Ok(encoding.get_ids().to_vec())
+    Ok(tokens.into_iter().map(Token::id).collect())
 }
 
-/// How many special tokens the tokenizer adds around a prompt, measured the
-/// only way its API allows: encode nothing and count what appears.
+/// How many special tokens the tokenizer adds around a prompt.
 fn num_special_tokens(tokenizer: &Tokenizer) -> usize {
-    tokenizer
-        .encode("", true)
-        .map(|encoding| encoding.len())
-        .unwrap_or(0)
+    tokenizer.get_post_processor().single().n_special()
 }
 
 /// Re-tokenize the generated texts to report the server's token count against
@@ -291,10 +295,18 @@ pub fn retokenized_lens(tokenizer: &Tokenizer, texts: &[&str]) -> Result<Vec<usi
     if texts.is_empty() {
         return Ok(Vec::new());
     }
+    let options = EncodeOptions::default()
+        .with_add_special_tokens(false)
+        .without_padding()
+        .without_truncation();
     let encodings = tokenizer
-        .encode_batch(texts.to_vec(), false)
+        .encode(texts, &options)
+        .wait()
         .map_err(|error| anyhow::anyhow!("batch encode failed: {error}"))?;
-    Ok(encodings.iter().map(tokenizers::Encoding::len).collect())
+    Ok(encodings
+        .iter()
+        .map(|encoding| encoding.ids().len())
+        .collect())
 }
 
 #[cfg(test)]

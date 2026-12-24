@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""SGLang's binding to the NVIDIA megakernel plugins behind --enable-nvidia-megakernel.
+"""SGLang's binding to the NVIDIA megakernel plugins behind --enable-megakernel.
 
 It checks a plugin's spec against the resolved configuration at startup, builds it
 once the model is prepared, and installs the whole-step dispatch on the model. It is
@@ -56,14 +56,20 @@ from sglang.srt.arg_groups.model_override_base import model_config_of, resolving
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.amd.binding import msa_serves
 from sglang.srt.kernel_plugins.nvidia.eagle_binding import EagleBinding
-from sglang.srt.kernel_plugins.nvidia.settings import ENTRY_POINT, FLAG, FLAG_SETS_ENV
+from sglang.srt.kernel_plugins.nvidia.settings import (
+    ENTRY_POINT,
+    FLAG,
+    FLAG_SETS_ENV,
+)
 from sglang.srt.layers.attention.linear.utils import (
     pp_spec_stable_rows_enabled,
     select_verify_intermediate_state_indices,
 )
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_context import get_attn_backend
+from sglang.srt.platforms import current_platform
 from sglang.srt.plugins import GENERAL_PLUGINS_GROUP
+from sglang.srt.plugins.hook_registry import HookRegistry, HookSource
 from sglang.srt.runtime_context import (
     get_context,
     get_device,
@@ -1099,6 +1105,15 @@ def get_device_target(gpu_id: Optional[int] = None) -> Optional[str]:
     return f"sm_{props.major}{props.minor}"
 
 
+def _device_target_before_cuda(gpu_id: int) -> Optional[str]:
+    """GPU ``gpu_id``'s target as get_device_sm() reads it, which tries NVML first
+    while CUDA has not started."""
+    from sglang.srt.utils.device import get_device_sm
+
+    sm = get_device_sm(gpu_id)
+    return f"sm_{sm}" if sm else None
+
+
 def deadline_s(watchdog_timeout: Optional[float]) -> float:
     """The deadline of every cross-GPU wait: half the watchdog, at most MAX_DEADLINE_S."""
     if not watchdog_timeout or watchdog_timeout <= 0:
@@ -1195,6 +1210,15 @@ def megakernel_disable_reasons(
         )
     if spec is None:
         return None, [why]
+    return spec, megakernel_config_disable_reasons(
+        spec=spec, cfg=cfg, hf_config=hf_config
+    )
+
+
+def megakernel_config_disable_reasons(
+    *, spec: MegakernelSpec, cfg: Any, hf_config: Any, model_config: Any = None
+) -> list[str]:
+    """Validate a resolved provider configuration without querying the device."""
     req = spec.requires
     reasons = megakernel_launch_disable_reasons(cfg, spec)
     one_of = [
@@ -1228,7 +1252,9 @@ def megakernel_disable_reasons(
         )
     if spec.config_disable_reasons is not None:
         reasons += spec.config_disable_reasons(cfg, hf_config)
-    return spec, reasons
+    if model_config is not None:
+        reasons += _dtype_reasons(spec, model_config)
+    return reasons
 
 
 def _dtype_reasons(spec: Optional[MegakernelSpec], model_config: Any) -> list[str]:
@@ -1259,7 +1285,7 @@ def handle_nvidia_megakernel(server_args: Any) -> None:
     listing every reason. The model processes, started after it, inherit what it sets
     for the spec (FLAG_SETS_ENV)."""
     cfg = resolving_view(server_args)
-    if not cfg.enable_nvidia_megakernel:
+    if not (cfg.enable_megakernel and current_platform.is_cuda()):
         return
     archs = model_config_of(server_args).hf_config.architectures
     if msa_serves(archs) and not cfg.enable_amd_monokernel:
@@ -1281,6 +1307,8 @@ def handle_nvidia_megakernel(server_args: Any) -> None:
     if cfg.enable_amd_monokernel:
         # both replace the model's forward, which would fail only after weights load
         reasons.append("--enable-amd-monokernel is also set; use one of the two")
+    if getattr(cfg, "enable_xpu_monokernel", False):
+        reasons.append("--enable-xpu-monokernel is also set; use one of the two")
     if reasons:
         # a refused setup leaves the environment as it was
         for name in env_set:
@@ -1297,6 +1325,62 @@ def handle_nvidia_megakernel(server_args: Any) -> None:
         )
 
 
+def install_megakernel_hooks(server_args: Any, *, gpu_id: int) -> None:
+    """Register the served spec's hooks on SGLang's code and apply them; runs in each
+    model process before its workers and model are built, and only with the flag."""
+    if not megakernel_enabled():
+        return
+    archs = model_config_of(server_args).hf_config.architectures
+    if msa_serves(archs):
+        return
+    spec, _ = find_spec(architectures=archs, isa=_device_target_before_cuda(gpu_id))
+    if spec is None or spec.register_hooks is None:
+        return
+    before = HookRegistry.hook_counts()
+    with HookRegistry.registering_as(_plugin_source()):
+        spec.register_hooks()
+    targets = sorted(
+        target
+        for target, count in HookRegistry.hook_counts().items()
+        if count > before.get(target, 0)
+    )
+    # apply_hooks() skips a patched target and only logs one it fails to patch
+    _refuse(
+        [
+            f"{target} was patched at plugin load, before {spec.name} hooked it"
+            for target in targets
+            if target in HookRegistry.applied_targets()
+        ]
+    )
+    HookRegistry.apply_hooks()
+    applied = HookRegistry.applied_targets()
+    _refuse(
+        [
+            f"{spec.name}'s hooks on {target} did not apply; see 'Failed to apply "
+            "hooks' above"
+            for target in targets
+            if target not in applied
+        ]
+    )
+    logger.info(
+        "NVIDIA megakernel: %s hooks %d targets before the model is built",
+        spec.name,
+        len(targets),
+    )
+
+
+def _plugin_source() -> HookSource:
+    dist = next(
+        (
+            ep.dist.name
+            for ep in entry_points(group=GENERAL_PLUGINS_GROUP)
+            if ep.name == ENTRY_POINT and ep.dist
+        ),
+        None,
+    )
+    return HookSource(plugin_name=ENTRY_POINT, dist_name=dist)
+
+
 class _InstalledMegakernel(msgspec.Struct, frozen=True):
     built: BuiltMegakernel
     binding: Any
@@ -1306,11 +1390,11 @@ class _InstalledMegakernel(msgspec.Struct, frozen=True):
 
 
 def megakernel_enabled() -> bool:
-    """Whether this server runs with --enable-nvidia-megakernel."""
+    """Whether this server uses the in-tree megakernel path."""
     # the model loader also runs without a server's config (tools, unit tests)
     if not get_context().is_config_namespace_published("exec"):
         return False
-    return get_exec().kernel.enable_nvidia_megakernel
+    return get_exec().kernel.enable_megakernel and current_platform.is_cuda()
 
 
 def _kimi_build_widths(

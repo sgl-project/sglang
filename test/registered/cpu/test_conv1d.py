@@ -113,6 +113,33 @@ class TestConv1d(CustomTestCase):
             ):
                 self._test_conv1d(N, IC, OC, L, kernel_size, stride, padding, dtype)
 
+    def test_conv1d_invalid_stride_and_padding(self):
+        """Invalid convolution parameters should raise instead of crashing the process."""
+        x = torch.empty(1, 8, 16, dtype=torch.bfloat16)
+        weight = torch.empty(64, 8, 3, dtype=torch.bfloat16)
+        for stride, padding, message in [
+            (0, 1, "stride must be positive"),
+            (-1, 1, "stride must be positive"),
+            (1, -1, "padding must be non-negative"),
+        ]:
+            with self.subTest(stride=stride, padding=padding):
+                with self.assertRaisesRegex(RuntimeError, message):
+                    conv1d_cpu(x, weight, None, stride, padding, False)
+
+    def test_conv1d_empty_channels_or_kernel(self):
+        """Empty input channels or kernel width must raise for both weight layouts."""
+        for channels, width, message in [
+            (0, 3, "input channels must be positive"),
+            (8, 0, "kernel size must be positive"),
+        ]:
+            x = torch.empty(1, channels, 16, dtype=torch.bfloat16)
+            weight = torch.empty(64, channels, width, dtype=torch.bfloat16)
+            for packed in (False, True):
+                with self.subTest(channels=channels, width=width, packed=packed):
+                    w = weight.flatten(1) if packed else weight
+                    with self.assertRaisesRegex(RuntimeError, message):
+                        conv1d_cpu(x, w, None, 1, 1, packed)
+
     def test_conv1d_no_bias(self):
         """Test without bias."""
         for N in [1, 2]:
