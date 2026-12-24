@@ -59,7 +59,6 @@ class TestOutOfTreeMegakernelSelection(unittest.TestCase):
                 requires=registry.Requirements(
                     device_targets=frozenset({TARGET}),
                     tp_sizes=frozenset({4}),
-                    server_args={"speculative_algorithm": frozenset()},
                 ),
                 numerics=registry.Numerics(kind=registry.NumericsKind.BITWISE),
                 build=Mock(return_value=SimpleNamespace(widths=(1, 2))),
@@ -216,6 +215,13 @@ class TestOutOfTreeMegakernelSelection(unittest.TestCase):
             ValueError, f"provider_does_not_exist.*{TARGET}.*does not import"
         ):
             lifecycle.validate_megakernel(self.select())
+
+    def test_omitted_launch_options_do_not_inherit_cuda_restrictions(self):
+        self.register_provider()
+        args = self.select(
+            pp_size=2, nnodes=2, enable_torch_compile=True, enable_lora=True
+        )
+        lifecycle.validate_megakernel(args)
 
     def test_launch_validation_reports_incompatible_config(self):
         self.register_provider()

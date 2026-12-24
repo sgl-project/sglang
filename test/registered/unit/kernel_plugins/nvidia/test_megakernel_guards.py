@@ -18,7 +18,7 @@ from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.megakernel import binding, lifecycle
 from sglang.srt.kernel_plugins.megakernel.lifecycle import install_megakernel
 from sglang.srt.kernel_plugins.megakernel.validation import (
-    megakernel_launch_disable_reasons,
+    megakernel_config_disable_reasons,
 )
 from sglang.srt.kernel_plugins.nvidia import settings
 from sglang.srt.plugins.hook_registry import HookRegistry, HookType
@@ -71,7 +71,32 @@ class TestMegakernelGuards(CustomTestCase):
         self.assertIsNone(selected)
         self.assertIn("requires.resident_blocks", reasons[0])
 
+    def test_cuda_requires_provider_owned_launch_checks(self):
+        provider = SimpleNamespace()
+        with (
+            patch.dict(
+                sys.modules,
+                {"sgl_nvidia_mega.binding": SimpleNamespace(BINDING=provider)},
+            ),
+            patch.object(settings, "plugin_reasons", return_value=[]),
+        ):
+            with self.assertRaisesRegex(ValueError, "updated sgl-nvidia-mega"):
+                settings.load_binding(server_args())
+            provider.validates_launch_options = True
+            self.assertIs(settings.load_binding(server_args()), provider)
+
     def test_launch_checks_use_resolved_settings_and_provider_support(self):
+        spec = replace(
+            SPEC,
+            requires=replace(
+                SPEC.requires,
+                server_args={
+                    "pp_size": frozenset({1}),
+                    "enable_lora": frozenset({False}),
+                    "speculative_algorithm": frozenset(),
+                },
+            ),
+        )
         registry.register(architecture=ARCH, path="_fakes:SPEC")
         args = server_args(enable_megakernel=True, speculative_algorithm=None)
         declare_resolution(
@@ -81,34 +106,40 @@ class TestMegakernelGuards(CustomTestCase):
             hf_config=SimpleNamespace(architectures=[ARCH]), dtype="bfloat16"
         )
         with (
+            patch("_fakes.SPEC", spec),
             patch.object(settings, "plugin_reasons", return_value=[]),
             patch.object(FORWARD, "get_device_target", return_value=ISA),
             patch.object(binding, "model_config_of", return_value=model_config),
             self.assertRaises(ValueError) as error,
         ):
             lifecycle.resolve_megakernel(args)
-        self.assertIn("pp_size=2 is in use", str(error.exception))
-        self.assertIn("enable_lora=True is in use", str(error.exception))
+        self.assertIn("pp_size 2 is not one of", str(error.exception))
+        self.assertIn("enable_lora True is not one of", str(error.exception))
         self.assertNotIn("speculative_algorithm", str(error.exception))
 
     def test_lora_paths_implicitly_enable_lora_even_if_the_provider_accepts_paths(self):
         spec = replace(
             SPEC,
-            requires=replace(SPEC.requires, server_args={"lora_paths": frozenset()}),
+            requires=replace(
+                SPEC.requires,
+                server_args={
+                    "lora_paths": frozenset(),
+                    "enable_lora": frozenset({False}),
+                },
+            ),
         )
         args = server_args(lora_paths=["adapter"], speculative_algorithm=None)
-        reasons = megakernel_launch_disable_reasons(args, spec)
+        reasons = megakernel_config_disable_reasons(spec=spec, cfg=args, hf_config=None)
+        self.assertEqual(reasons, ["enable_lora True is not one of ['False']"])
         self.assertEqual(
-            reasons, ["enable_lora=True is in use and fake does not accept it"]
-        )
-        self.assertEqual(
-            megakernel_launch_disable_reasons(
-                server_args(
+            megakernel_config_disable_reasons(
+                spec=spec,
+                hf_config=None,
+                cfg=server_args(
                     enable_lora=False,
                     lora_paths=["adapter"],
                     speculative_algorithm=None,
                 ),
-                spec,
             ),
             [],
         )

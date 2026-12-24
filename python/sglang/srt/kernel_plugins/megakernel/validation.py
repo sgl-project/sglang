@@ -17,40 +17,6 @@ def deadline_s(watchdog_timeout: Optional[float]) -> float:
     return min(MAX_DEADLINE_S, 0.5 * float(watchdog_timeout))
 
 
-# Reject active launch options unless the provider overrides that argument.
-# Predicates preserve the launcher's unset and disabled values.
-_DEFAULT_LAUNCH_REJECTIONS = {
-    "pp_size": lambda value: value > 1,
-    "nnodes": lambda value: value > 1,
-    "attn_dp_size": lambda value: (value or 1) > 1,
-    "ep_size": lambda value: (value or 1) > 1,
-    "enable_eplb": bool,
-    "attn_cp_size": lambda value: (value or 1) > 1,
-    "dcp_size": lambda value: (value or 1) > 1,
-    "enable_prefill_cp": bool,
-    "speculative_algorithm": lambda value: value is not None,
-    "enable_two_batch_overlap": bool,
-    "enable_single_batch_overlap": bool,
-    "enable_lora": bool,
-    "lora_paths": bool,
-    "disaggregation_mode": lambda value: (value or "null") != "null",
-    "enable_return_routed_experts": bool,
-    "enable_return_indexer_topk": bool,
-    "enable_hierarchical_cache": bool,
-    "disaggregation_decode_enable_offload_kvcache": bool,
-    "enable_lmcache": bool,
-    "enable_flexkv": bool,
-    "enable_hisparse": bool,
-    "enable_memory_saver": bool,
-    "enable_weights_cpu_backup": bool,
-    "cpu_offload_gb": lambda value: (value or 0) > 0,
-    "offload_group_size": lambda value: (value or 0) > 0,
-    "enable_torch_compile": bool,
-    "enable_deterministic_inference": bool,
-    "rl_on_policy_target": bool,
-}
-
-
 def _launch_arg_value(cfg: Any, arg: str) -> Any:
     value = getattr(cfg, arg)
     if arg == "enable_lora" and value is None and cfg.lora_paths:
@@ -59,34 +25,21 @@ def _launch_arg_value(cfg: Any, arg: str) -> Any:
     return value
 
 
-def megakernel_launch_disable_reasons(cfg: Any, spec: MegakernelSpec) -> list[str]:
-    """Check shared megakernel admission against the resolving config."""
-    requires = spec.requires
-    reasons = [
-        f"{arg}={value!r} is in use and {spec.name} does not accept it"
-        for arg, rejects in _DEFAULT_LAUNCH_REJECTIONS.items()
-        if arg not in requires.server_args
-        and rejects(value := _launch_arg_value(cfg, arg))
-    ]
-    if cfg.speculative_algorithm is not None and requires.ragged_verify_modes:
-        mode = envs.SGLANG_RAGGED_VERIFY_MODE.get().lower()
-        if mode not in requires.ragged_verify_modes:
-            reasons.append(
-                f"SGLANG_RAGGED_VERIFY_MODE={mode!r} is not one of "
-                f"{sorted(requires.ragged_verify_modes)}"
-            )
-    return reasons
-
-
 def megakernel_config_disable_reasons(
     *, spec: MegakernelSpec, cfg: Any, hf_config: Any, model_config: Any = None
 ) -> list[str]:
     """Validate a resolved provider configuration without querying the device."""
     req = spec.requires
-    reasons = megakernel_launch_disable_reasons(cfg, spec)
-    reasons += requirement_reasons(
+    reasons = requirement_reasons(
         spec=spec, hf_config=hf_config, tp_size=cfg.tp_size, graph=cfg.cuda_graph_config
     )
+    if cfg.speculative_algorithm is not None and req.ragged_verify_modes:
+        mode = envs.SGLANG_RAGGED_VERIFY_MODE.get().lower()
+        if mode not in req.ragged_verify_modes:
+            reasons.append(
+                f"SGLANG_RAGGED_VERIFY_MODE={mode!r} is not one of "
+                f"{sorted(req.ragged_verify_modes)}"
+            )
     for arg, allowed in req.server_args.items():
         value = _launch_arg_value(cfg, arg)
         if allowed and value not in allowed:
