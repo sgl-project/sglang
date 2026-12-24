@@ -1015,7 +1015,7 @@ def _gluon_sparse_mla_prefill(q_nope, q_rope, kv, indices):
 
     if (
         _GLUON_PREFILL_STATE["disabled"]
-        or not envs.SGLANG_GLUON_SPARSE_MLA_PREFILL.get()
+        or not envs.SGLANG_USE_GLUON_SPARSE_MLA_PREFILL.get()
         or not _gluon_prefill_importable()
     ):
         return None

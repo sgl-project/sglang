@@ -142,7 +142,7 @@ def test_prefill_fp8_h64_matches_reference(topk, q_dtype, gluon, monkeypatch):
     monkeypatch.setattr(tsm, "_triton_sparse_mla_fwd_prefill_fp8_h64", spy_triton)
     monkeypatch.setattr(tsm, "_run_gluon_sparse_mla_prefill", spy_gluon)
 
-    with envs.SGLANG_GLUON_SPARSE_MLA_PREFILL.override(gluon):
+    with envs.SGLANG_USE_GLUON_SPARSE_MLA_PREFILL.override(gluon):
         out, lse = triton_sparse_mla_fwd(
             q_nope, q_rope, kv, idx.unsqueeze(1), _SM_SCALE, _DV, return_lse=True
         )
@@ -171,7 +171,7 @@ def test_gluon_failure_falls_back_to_triton(gluon_state, monkeypatch):
 
     monkeypatch.setattr(gluon_mod, "gluon_sparse_mla_prefill", explode)
 
-    with envs.SGLANG_GLUON_SPARSE_MLA_PREFILL.override(True):
+    with envs.SGLANG_USE_GLUON_SPARSE_MLA_PREFILL.override(True):
         first = triton_sparse_mla_fwd(q_nope, q_rope, kv, idx.unsqueeze(1), _SM_SCALE)
         second = triton_sparse_mla_fwd(q_nope, q_rope, kv, idx.unsqueeze(1), _SM_SCALE)
 
@@ -208,7 +208,7 @@ def test_verify_shaped_batch_takes_the_same_kernels(gluon, monkeypatch):
     monkeypatch.setattr(tsm, "_triton_sparse_mla_fwd_prefill_fp8_h64", spy_triton)
     monkeypatch.setattr(tsm, "_run_gluon_sparse_mla_prefill", spy_gluon)
 
-    with envs.SGLANG_GLUON_SPARSE_MLA_PREFILL.override(gluon):
+    with envs.SGLANG_USE_GLUON_SPARSE_MLA_PREFILL.override(gluon):
         out, lse = triton_sparse_mla_fwd(
             q_nope, q_rope, kv, idx.unsqueeze(1), _SM_SCALE, _DV, return_lse=True
         )
@@ -237,7 +237,7 @@ def test_verify_batch_replays_in_a_cuda_graph(gluon):
             q_nope, q_rope, kv, idx.unsqueeze(1), _SM_SCALE, _DV
         )
 
-    with envs.SGLANG_GLUON_SPARSE_MLA_PREFILL.override(gluon):
+    with envs.SGLANG_USE_GLUON_SPARSE_MLA_PREFILL.override(gluon):
         stream = torch.cuda.Stream()
         with torch.cuda.stream(stream):
             run()
