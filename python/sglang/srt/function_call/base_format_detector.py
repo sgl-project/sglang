@@ -4,6 +4,7 @@ import re
 from abc import ABC, abstractmethod
 from typing import Any, Dict, List, Literal, Optional, Union
 
+import msgspec
 from partial_json_parser.core.exceptions import MalformedJSON
 from partial_json_parser.core.options import Allow
 
@@ -33,6 +34,24 @@ logger = logging.getLogger(__name__)
 # A call takes a few steps; the bound only stops a detector that never idles.
 _MAX_STEPS_PER_CHUNK = 1024
 
+# JSON string content (group 1), then at most one escape cut off by the chunk end.
+_OPEN_STRING_CONTENT = re.compile(
+    r'([^"\\\x00-\x1f]*(?:\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4})[^"\\\x00-\x1f]*)*)'
+    r"(?:\\(?:u[0-9a-fA-F]{0,3})?)?"
+)
+
+
+class _OpenString(msgspec.Struct):
+    """The string value of a streamed tool call that the model is still writing."""
+
+    # Raw JSON of the call, up to the last decoded character.
+    raw: str
+    # container[key] is the decoded value, inside prev_tool_call_arr.
+    container: Union[Dict[str, Any], List[Any]]
+    key: Union[str, int]
+    # Serialized arguments decoded by the last step but not streamed yet.
+    unsent: str
+
 
 class BaseFormatDetector(ABC):
     """Base class providing two sets of interfaces: one-time and streaming incremental."""
@@ -58,6 +77,8 @@ class BaseFormatDetector(ABC):
         # Critical for serving layer to calculate remaining content when streaming ends.
         # Each index corresponds to a tool_id. Example: ['{"location": "San Francisco"', '{"temp": 72']
         self.streamed_args_for_tool: List[str] = []
+        # Lets a chunk that only extends a string value skip the full parse.
+        self._open_string: Optional[_OpenString] = None
 
         # Token configuration (override in subclasses)
         self.bot_token = ""
@@ -138,6 +159,73 @@ class BaseFormatDetector(ABC):
                 return i
         return 0
 
+    def _track_open_string(
+        self, raw: str, call: Dict[str, Any], args_json: str
+    ) -> None:
+        """Set _open_string if `raw` ends inside a string value of the arguments."""
+        open_json = args_json.rstrip("]}")
+        closers = args_json[len(open_json) :]
+        open_json = open_json[:-1]
+        sent = self.streamed_args_for_tool[self.current_tool_id]
+        if not isinstance(call["arguments"], dict) or not open_json.startswith(sent):
+            return
+
+        # One more raw character must extend the arguments by that character. It
+        # does not in a key, another field, or an overwritten duplicate key.
+        raw = raw.rstrip()
+        try:
+            probe = json.loads(raw + 'x"' + closers + "}")
+        except json.JSONDecodeError:
+            return
+        probe_args = probe.get("parameters", probe.get("arguments"))
+        if json.dumps(probe_args, ensure_ascii=False) != open_json + 'x"' + closers:
+            return
+
+        container, key = call, "arguments"
+        while isinstance(container[key], (dict, list)):
+            container = container[key]
+            key = next(reversed(container)) if isinstance(container, dict) else -1
+        self._open_string = _OpenString(
+            raw=raw, container=container, key=key, unsent=open_json[len(sent) :]
+        )
+
+    def _extend_open_string(
+        self, text: str, start_idx: int
+    ) -> Optional[StreamingParseResult]:
+        """Stream a chunk that only extends the open string, else return None."""
+        state = self._open_string
+        if (
+            state is None
+            or not self.current_tool_name_sent
+            # Some detectors rewrite the buffer between chunks.
+            or not text.startswith(state.raw, start_idx)
+        ):
+            return None
+
+        # The partial parser also drops trailing whitespace and a cut-off escape.
+        tail = text[start_idx + len(state.raw) :].rstrip()
+        match = _OPEN_STRING_CONTENT.fullmatch(tail)
+        if match is None:
+            return None
+        content = match.group(1)
+        if not content:
+            return StreamingParseResult()
+        value = state.container[state.key]
+        if "\ud800" <= value[-1:] <= "\udbff":
+            # The next escape can complete this surrogate pair.
+            return None
+
+        added = json.loads('"' + content + '"')
+        state.container[state.key] = value + added
+        # As in the full parse, arguments are streamed one step late.
+        parameters = state.unsent
+        state.raw += content
+        state.unsent = json.dumps(added, ensure_ascii=False)[1:-1]
+        self.streamed_args_for_tool[self.current_tool_id] += parameters
+        return StreamingParseResult(
+            calls=[ToolCallItem(tool_index=self.current_tool_id, parameters=parameters)]
+        )
+
     def parse_streaming_increment(
         self, new_text: str, tools: List[Tool]
     ) -> StreamingParseResult:
@@ -208,6 +296,11 @@ class BaseFormatDetector(ABC):
 
                 if start_idx >= len(current_text):
                     return StreamingParseResult()
+
+                extended = self._extend_open_string(current_text, start_idx)
+                if extended is not None:
+                    return extended
+                self._open_string = None
 
                 try:
                     obj, end_idx = _partial_json_loads(current_text[start_idx:], flags)
@@ -352,6 +445,13 @@ class BaseFormatDetector(ABC):
                             ],
                         )
                         self.streamed_args_for_tool[tool_index_to_use] += argument_diff
+
+                    if not is_current_complete:
+                        self._track_open_string(
+                            raw=current_text[start_idx:],
+                            call=current_tool_call,
+                            args_json=cur_args_json,
+                        )
 
             return res
 
