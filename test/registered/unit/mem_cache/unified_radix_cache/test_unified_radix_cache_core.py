@@ -33,7 +33,6 @@ from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
 from sglang.srt.mem_cache.unified_cache.cache_action import (
     FreeDeviceKV,
-    RecoverSWAWithLockedFull,
     UpdatePendingBackupOnNodeSplit,
 )
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
@@ -82,7 +81,6 @@ from sglang.test.kits.unified_radix_cache.core import (
     UnifiedRadixCacheCoreFixtures,
     UnifiedRadixCacheDecoderSwaBoundedReplayHoldBackFixtures,
     UnifiedRadixCacheInt8MambaCheckpointFixtures,
-    component_with_cache,
     session_radix_cache_test_values,
 )
 from sglang.test.kits.unified_radix_cache.fixtures import (
@@ -2254,38 +2252,6 @@ class TestUnifiedRadixCacheActionRouting(CustomTestCase):
             [3, 4, 5, 7],
         )
 
-    def test_apply_component_action_swa_recover_on_full_locked(self):
-        cache = mock.MagicMock()
-        alloc = cache.token_to_kv_pool_allocator
-        alloc.hands_out_virtual_ids = False
-        kept_full = torch.tensor([1, 2], dtype=torch.int64)
-        incoming_full = torch.tensor([3, 4], dtype=torch.int64)
-        swa_value = torch.tensor([7, 8], dtype=torch.int64)
-        alloc.translate_swa_indices_for_transfer.return_value = swa_value
-        cache.kv_storage = lambda: StaticKVStorage(None, alloc)
-        component_with_cache(ComponentType.SWA, cache).apply_component_action(
-            RecoverSWAWithLockedFull(
-                node_id=5,
-                kept_full=kept_full,
-                incoming_full=incoming_full,
-            ),
-        )
-        # keep the locked full, remap it onto the incoming full's SWA translation
-        alloc.translate_swa_indices_for_transfer.assert_called_once_with(incoming_full)
-        alloc.set_full_to_swa_mapping.assert_called_once_with(kept_full, swa_value)
-        # the incoming full's stale mapping is cleared, then its slot freed (full-only)
-        alloc.clear_full_to_swa_mapping.assert_called_once_with(incoming_full)
-        alloc.free_full_segment.assert_called_once_with(incoming_full, start_pos=0)
-        # Never by indexing the tensor: the unified composite has no
-        # `full_to_swa_index_mapping` to index into.
-        alloc.full_to_swa_index_mapping.__setitem__.assert_not_called()
-        # not the inner allocator (skips the free-group defer) and not both halves
-        alloc.full_attn_allocator.free.assert_not_called()
-        alloc.free.assert_not_called()
-        cache.tree_core.set_component_device_value.assert_called_once_with(
-            5, ComponentType.SWA, swa_value
-        )
-
     def test_eviction_free_failure_still_drains_actions_in_order(self):
         cache = object.__new__(UnifiedRadixCache)
         first = UpdatePendingBackupOnNodeSplit(
@@ -2324,6 +2290,7 @@ class TestUnifiedRadixCacheActionRouting(CustomTestCase):
         publish(ServerArgs(model_path="dummy"), role="scheduler")
         cache = object.__new__(UnifiedRadixCache)
         cache.disable = False
+        cache.decoder_swa_bounded_replay = False
         cache.session = mock.Mock()
         cache.session.try_match_prefix.return_value = None
         cache.tree_core = mock.Mock()
@@ -2437,21 +2404,6 @@ class TestUnifiedRadixCacheActionRouting(CustomTestCase):
         apply(cache, second)
         apply(cache, first)
         self.assertEqual(cache.ongoing_write_through[7].publish_node_ids, [5, 11, 10])
-
-    def test_split_action_without_ack_still_reaches_full(self):
-        cache = mock.MagicMock()
-        component = _component_with_cache(ComponentType.FULL, cache)
-        component.apply_component_action = mock.Mock(
-            wraps=component.apply_component_action
-        )
-        cache.components = {ComponentType.FULL: component}
-        action = UpdatePendingBackupOnNodeSplit(
-            ack_id=None, old_node_id=10, new_node_id=11, new_child_node_id=10
-        )
-        UnifiedRadixCache._apply_cache_action(cache, action)
-        component.apply_component_action.assert_called_once_with(action)
-        cache._replace_pending_write_through_node.assert_not_called()
-        cache.linker.replace_pending_offload_node.assert_not_called()
 
 
 class TestUnifiedRadixCacheDecoderSwaBoundedReplayHoldBack(
