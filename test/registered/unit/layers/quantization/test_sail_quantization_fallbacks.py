@@ -140,6 +140,54 @@ class TestSailQuantizationFallbacks(CustomTestCase):
             with self.assertRaises(NotImplementedError):
                 config.get_quant_method(torch.nn.Module(), "self_attn")
 
+    def test_mxfp4_maps_mixed_precision_layers(self):
+        from sglang.srt.layers.linear import LinearBase
+        from sglang.srt.layers.quantization.w8a8_fp8 import W8A8Fp8LinearMethod
+        from sglang.srt.model_loader.auto_loader import WeightsMapper
+
+        config = mxfp4.Mxfp4Config(
+            ignored_layers=["model.block_sparse_moe.gate"],
+            fp8_channelwise_layers=[
+                "model.block_sparse_moe.shared_experts.gate_proj",
+                "model.block_sparse_moe.shared_experts.up_proj",
+            ],
+            packed_modules_mapping={"gate_up_proj": ["gate_proj", "up_proj"]},
+            is_checkpoint_mxfp4_serialized=True,
+        )
+        config.apply_weight_name_mapper(
+            WeightsMapper(orig_to_new_substr={".block_sparse_moe.": ".mlp."})
+        )
+        for name, method in (
+            ("gate", unquant.UnquantizedLinearMethod),
+            ("shared_experts.gate_up_proj", W8A8Fp8LinearMethod),
+        ):
+            layer = LinearBase(
+                128, 128, quant_config=config, prefix=f"model.mlp.{name}"
+            )
+            self.assertIsInstance(layer.quant_method, method)
+
+    def test_int8_maps_shared_expert_ignore_list(self):
+        from sglang.srt.layers.linear import LinearBase
+        from sglang.srt.layers.quantization.w8a8_int8 import W8A8Int8Config
+        from sglang.srt.model_loader.auto_loader import WeightsMapper
+
+        prefix = "model.block_sparse_moe.shared_experts"
+        config = W8A8Int8Config(
+            {
+                "ignore": [f"{prefix}.{name}_proj" for name in ("gate", "up", "down")],
+                "packed_modules_mapping": {"gate_up_proj": ["gate_proj", "up_proj"]},
+            }
+        )
+        config.apply_weight_name_mapper(
+            WeightsMapper(orig_to_new_substr={".block_sparse_moe.": ".mlp."})
+        )
+        self.assertEqual(config.quant_description["ignore"], config.ignore)
+        for name in ("gate_up_proj", "down_proj"):
+            layer = LinearBase(
+                128, 128, quant_config=config, prefix=f"model.mlp.shared_experts.{name}"
+            )
+            self.assertIsInstance(layer.quant_method, unquant.UnquantizedLinearMethod)
+
     def test_mxfp4_ignored_draft_moe_preserves_bf16_on_sail_only(self):
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
 
