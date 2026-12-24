@@ -410,6 +410,33 @@ def is_dspark_draft(config) -> bool:
     )
 
 
+def translated_dspark_draft_config(config):
+    """A DSpark draft checkpoint's config as ModelConfig builds the draft from it."""
+    from sglang.srt.speculative.dspark_components.dspark_config import (
+        normalize_dspark_draft_hf_config,
+        resolve_namespaced_dspark_draft_config,
+    )
+
+    # First, as in _config_draft_model: until projected, a bundle carries its target's architecture.
+    namespaced = resolve_namespaced_dspark_draft_config(config)
+    if namespaced is not None:
+        config = namespaced
+    if _hf_arch(config) == "DSparkMiniMaxDraftModel":
+        from sglang.srt.configs.minimax_vl import configure_minimax_m3_dspark
+
+        return configure_minimax_m3_dspark(config)
+    if _hf_arch(config) in INKLING2_ARCHS:
+        from sglang.srt.configs.inkling2 import (
+            Inkling2MTPConfig,
+            inkling2_config_from_dict,
+        )
+
+        if isinstance(config, dict):
+            config = inkling2_config_from_dict(config)
+        return Inkling2MTPConfig.from_target(config)
+    return normalize_dspark_draft_hf_config(config)
+
+
 # The decision_config.json attention mode whose full-attention layers read the whole prompt.
 NONCAUSAL_FULL_ATTENTION = "noncausal_full_attention"
 
