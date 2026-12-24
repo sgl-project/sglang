@@ -106,6 +106,7 @@ from sglang.srt.utils import (
     is_gfx95_supported,
     is_gfx1250_supported,
     is_hip,
+    is_mlu,
     is_npu,
     is_xpu,
     next_power_of_2,
@@ -154,6 +155,7 @@ def _fp8_fused_prefix_valid_supported() -> bool:
 
 _cpu_has_amx_support = cpu_has_amx_support()
 _is_hip = is_hip()
+_is_mlu = is_mlu()
 _is_gfx95_supported = is_gfx95_supported()
 # `SGLANG_AITER_KV_CACHE_LAYOUT` is only meaningful on the ROCm AITER backend
 # (HIP + --enable-aiter / SGLANG_USE_AITER=1). On any other platform / backend
@@ -2282,6 +2284,7 @@ class KVCache(abc.ABC):
     # Only the MLA pool's own door can be written by an external kernel.
     supports_external_mla_kv_write: bool = False
     post_capture_active: bool = False
+    use_fabric_backend: bool = False
     rows_are_dcp_collapsed: bool = False
 
     @property
@@ -2677,6 +2680,7 @@ class MHATokenToKVPool(KVCache, MHAKVView):
         quant_method=None,
         post_capture_active: bool = False,
         allocation_label: Optional[str] = None,
+        use_fabric_backend: bool = False,
     ):
         self.k_buffer = None
         self.v_buffer = None
@@ -2763,6 +2767,23 @@ class MHATokenToKVPool(KVCache, MHAKVView):
         self.quant_method = (
             quant_method if quant_method is not None else UnquantizedKVCacheMethod()
         )
+
+        if use_fabric_backend:
+            from sglang.srt.mem_cache.storage.supernode.fabric_kv_backend import (
+                validate_mha_fabric_layout,
+            )
+
+            validate_mha_fabric_layout(
+                pool_type=type(self),
+                post_capture_active=post_capture_active,
+                is_quantized_kv_cache=self.is_quantized_kv_cache,
+                enable_memory_saver=enable_memory_saver,
+                enable_custom_mem_pool=self.enable_custom_mem_pool,
+                use_hnd=self.use_hnd,
+                kv_cache_layout=self.kv_cache_layout,
+            )
+        self.use_fabric_backend = bool(use_fabric_backend)
+        self._fabric_owner = None
 
         self._create_buffers()
 
@@ -3063,6 +3084,18 @@ class MHATokenToKVPool(KVCache, MHAKVView):
             (rows, self.head_num, self.v_head_dim),
         )
 
+    def _allocate_layer_buffers(self, shapes):
+        if self.use_fabric_backend:
+            from sglang.srt.mem_cache.storage.supernode.fabric_kv_backend import (
+                alloc_fabric_buffers,
+            )
+
+            return alloc_fabric_buffers(self, self.device, self.store_dtype, shapes)
+        return [
+            torch.zeros(shape, dtype=self.store_dtype, device=self.device)
+            for shape in shapes
+        ]
+
     def _create_buffers_normal(self):
         with self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
             with (
@@ -3108,11 +3141,6 @@ class MHATokenToKVPool(KVCache, MHAKVView):
                 else:
                     k_shape, v_shape = self._kv_buffer_shapes()
 
-                    def _zeros(shape):
-                        return torch.zeros(
-                            shape, dtype=self.store_dtype, device=self.device
-                        )
-
                     # Only CUDA's trtllm fmha_v2 prefill reads the fused layout,
                     # and same-node Mooncake PD on ROCm decodes garbage when V
                     # sits inside K's allocation, so ROCm allocates them apart.
@@ -3134,16 +3162,18 @@ class MHATokenToKVPool(KVCache, MHAKVView):
                         padded = (
                             rows if self.use_hnd else ceil_align(rows, self.page_size)
                         )
-                        fused = [
-                            _zeros((2, padded, *k_shape[1:]))
-                            for _ in range(self.layer_num)
-                        ]
+                        fused = self._allocate_layer_buffers(
+                            [(2, padded, *k_shape[1:])] * self.layer_num
+                        )
                         self.k_buffer = [buf[0, :rows] for buf in fused]
                         self.v_buffer = [buf[1, :rows] for buf in fused]
                         self._kv_fused, self._kv_rows = fused, rows
                     else:
-                        self.k_buffer = [_zeros(k_shape) for _ in range(self.layer_num)]
-                        self.v_buffer = [_zeros(v_shape) for _ in range(self.layer_num)]
+                        buffers = self._allocate_layer_buffers(
+                            [k_shape] * self.layer_num + [v_shape] * self.layer_num
+                        )
+                        self.k_buffer = buffers[: self.layer_num]
+                        self.v_buffer = buffers[self.layer_num :]
 
     # -- post-capture VA backing (opt-in; overridable per layout) --------------
 
@@ -5365,12 +5395,10 @@ def want_mla_seg_page_layout(
     kv_cache_dim: int,
 ) -> bool:
     """Seg-packed pages for the gfx1250 asm MLA decode (see mla_seg_buffer)."""
-    # with DCP, "asm" stays the DCP asm decode, which reads token-major pages
     if not (
         _is_hip
         and is_gfx1250_supported()
         and envs.SGLANG_AITER_MLA_DECODE_BACKEND.get().lower() == "asm"
-        and not get_parallel().dcp_enabled
     ):
         return False
     ok = (
@@ -5455,7 +5483,14 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         dcp_replicated: bool = False,
         post_capture_active: bool = False,
         rocm_fp8_cast_on_write: bool = False,
+        use_fabric_backend: bool = False,
     ):
+        if use_fabric_backend and post_capture_active:
+            raise ValueError(
+                "The FABRIC backend cannot be combined with post-capture KV sizing"
+            )
+        if use_fabric_backend and type(self) is not DSATokenToKVPool:
+            raise ValueError("The FABRIC backend requires the built-in DSA pool")
         if post_capture_active:
             size = (size + page_size - 1) // page_size * page_size
         super().__init__(
@@ -5473,6 +5508,10 @@ class MLATokenToKVPool(KVCache, MLAKVView):
             Tuple[KvVmmBufferOwner, Callable[[int], int]]
         ] = []
 
+        if use_fabric_backend and self.custom_mem_pool is not None:
+            raise ValueError("The FABRIC backend cannot use a custom memory pool")
+        self.use_fabric_backend = use_fabric_backend
+        self._fabric_owner = None
         self.kv_lora_rank = kv_lora_rank
         self.qk_rope_head_dim = qk_rope_head_dim
         self.use_dsa = use_dsa
@@ -5650,6 +5689,21 @@ class MLATokenToKVPool(KVCache, MLAKVView):
             owner.ensure_prefix(tokens_for(rows))
 
     def _create_buffers(self):
+        if self.use_fabric_backend:
+            from sglang.srt.mem_cache.storage.supernode.fabric_kv_backend import (
+                alloc_fabric_buffers,
+            )
+
+            self.kv_buffer = alloc_fabric_buffers(
+                self,
+                device=self.device,
+                dtype=self.store_dtype,
+                shapes=[
+                    (self.layer_buffer_rows(i), 1, self.kv_cache_dim)
+                    for i in range(self.layer_num)
+                ],
+            )
+            return
         if self.post_capture_active:
             self.kv_buffer = self._create_post_capture_owner_buffers(
                 [
@@ -5790,7 +5844,15 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         cache_k_rope: torch.Tensor,
     ) -> None:
         if self.mla_seg_page_layout:
-            self._seg_write(dst_buffer, loc, cache_k_nope, cache_k_rope)
+            span = self._write_loc_dcp_span
+            self._seg_write(
+                dst_buffer,
+                loc,
+                cache_k_nope,
+                cache_k_rope,
+                dcp_world_size=span,
+                dcp_rank=get_parallel().attn_dcp_rank if span > 1 else 0,
+            )
         elif self.write_loc_is_dcp_resolved or self.dcp_replicated:
             set_mla_kv_buffer_triton(dst_buffer, loc, cache_k_nope, cache_k_rope)
         else:
@@ -5870,6 +5932,8 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         loc: torch.Tensor,
         cache_k_nope: torch.Tensor,
         cache_k_rope: torch.Tensor,
+        dcp_world_size: int = 1,
+        dcp_rank: int = 0,
     ) -> None:
         from sglang.kernels.ops.kvcache.mla_seg_buffer import seg_set_mla_kv_buffer
 
@@ -5877,7 +5941,13 @@ class MLATokenToKVPool(KVCache, MLAKVView):
             cache_k_nope = cache_k_nope.view(dst_buffer.dtype)
             cache_k_rope = cache_k_rope.view(dst_buffer.dtype)
         seg_set_mla_kv_buffer(
-            dst_buffer, loc, cache_k_nope, cache_k_rope, self.page_size
+            dst_buffer,
+            loc,
+            cache_k_nope,
+            cache_k_rope,
+            self.page_size,
+            dcp_world_size=dcp_world_size,
+            dcp_rank=dcp_rank,
         )
 
     def _seg_gather_rows(self, kv_buffer: torch.Tensor, loc: torch.Tensor):
@@ -6371,7 +6441,26 @@ class DSATokenToKVPool(MLATokenToKVPool):
         fp8_cast_on_write: bool = False,
         use_fp4_indexer: bool = False,
         post_capture_active: bool = False,
+        use_fabric_backend: bool = False,
     ):
+        if use_fabric_backend:
+            from sglang.srt.mem_cache.storage.supernode.fabric_kv_backend import (
+                validate_dsa_fabric_layout,
+            )
+
+            validate_dsa_fabric_layout(
+                size=size,
+                page_size=page_size,
+                layer_num=layer_num,
+                index_kpool=index_kpool,
+                index_kpool_compress=index_kpool_compress,
+                tail_extra_slots=tail_extra_slots,
+                skip_topk_layers=skip_topk_layers,
+                index_buf_size=index_buf_size,
+                dcp_replicated=dcp_replicated,
+                enable_memory_saver=enable_memory_saver,
+                use_fp4_indexer=use_fp4_indexer,
+            )
         override_dim = (
             kv_cache_dim if kv_cache_dim != kv_lora_rank + qk_rope_head_dim else None
         )
@@ -6395,6 +6484,7 @@ class DSATokenToKVPool(MLATokenToKVPool):
             use_dsa=True,
             override_kv_cache_dim=override_dim,
             dcp_replicated=dcp_replicated,
+            use_fabric_backend=use_fabric_backend,
             post_capture_active=post_capture_active,
         )
         size = self.size  # page-aligned upper bound under post-capture backing
@@ -6460,6 +6550,10 @@ class DSATokenToKVPool(MLATokenToKVPool):
                 64,
                 128,
             ), f"XPU DSA requires page_size 64 or 128, got {physical_page_size}"
+        elif _is_mlu:
+            assert physical_page_size in (1, 16, 32, 64, 128), (
+                f"MLU DSA requires page_size 1, 16, 32, 64 or 128, got {physical_page_size}"
+            )
         else:
             assert physical_page_size == 64, (
                 f"DSA requires 64-token physical pages, got page_size={self.page_size} "
