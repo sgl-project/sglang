@@ -27,6 +27,7 @@ from sglang.srt.configs.nano_nemotron_vl import NemotronH_Nano_VL_V2_Config
 from sglang.srt.layers.activation import ReLU2
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.managers.mm_utils import (
     general_mm_embed_routine,
     pad_mm_token_pairs,
@@ -34,14 +35,13 @@ from sglang.srt.managers.mm_utils import (
 )
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.nemotron_h import NemotronHForCausalLM
 from sglang.srt.models.parakeet import ProjectedParakeet
 from sglang.srt.models.radio import RadioModel
-from sglang.srt.models.utils import WeightsMapper
 from sglang.srt.multimodal.evs import EVS, EVSConfig
 from sglang.srt.multimodal.modality import Modality
-from sglang.srt.utils import add_prefix
 
 logger = logging.getLogger(__name__)
 
@@ -244,6 +244,19 @@ class NemotronH_Nano_VL_V2(EVS):
 
     def get_input_embeddings(self):
         return self.language_model.get_input_embeddings()
+
+    def precompile_kernels_after_loading(self) -> None:
+        # Encoder-only workers never run the language model, so they skip it.
+        if self.config.encoder_only:
+            return
+        # The loader only looks for this hook on the top-level model.
+        self.language_model.precompile_kernels_after_loading()
+
+    def prepare_before_cuda_graph_capture(self, model_runner) -> None:
+        if self.config.encoder_only:
+            return
+        # Warmup also only looks for this hook on the top-level model.
+        self.language_model.prepare_before_cuda_graph_capture(model_runner)
 
     def set_dflash_layers_to_capture(self, layer_ids: list[int]) -> None:
         self.language_model.set_dflash_layers_to_capture(layer_ids)

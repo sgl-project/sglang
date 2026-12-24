@@ -3,11 +3,13 @@ title: Qwen-Image-Edit-2511
 description: "Deploy Qwen-Image-Edit-2511 with SGLang - 20B image editing model with text rendering, character consistency, and geometric reasoning."
 metatags:
     description: "Deploy Qwen-Image-Edit-2511 with SGLang - 20B image editing model with text rendering, character consistency, and geometric reasoning."
+modalities: [image]
+use_cases: [image-generation]
+capabilities: [image-editing]
+highlights: ["text replacement", "character consistency", "multi-person", "20B"]
 ---
 
-import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
-
-<DiffusionModelTags tags={["image editing", "text replacement", "character consistency", "multi-person", "20B"]} />
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#image">Image</a><a href="/cookbook/browse/by-modality?tag=i2i">I2I</a><a href="/cookbook/browse/by-modality?tag=image-editing">Image Editing</a><span>text replacement</span><span>character consistency</span><span>multi-person</span><span>20B</span></div>
 
 import { Deployment } from '/src/snippets/_deployment.jsx';
 import { config } from '/src/snippets/configs/Qwen/qwen-image-edit.jsx';
@@ -28,6 +30,9 @@ Follow the [SGLang Diffusion installation guide](/docs/sglang-diffusion/installa
 
 Choose it for identity-sensitive portrait edits, multi-person composition, typography replacement, and geometry-aware design work. It is substantially heavier than small specialist editors, and consistency is improved rather than guaranteed; evaluate untouched-region drift on the actual editing workload.
 
+The registry also recognizes `Qwen/Qwen-Image-Edit` and
+`Qwen/Qwen-Image-Edit-2509`. The examples below target 2511.
+
 ## 3. Model Deployment
 
 This section provides deployment configurations optimized for different hardware platforms and use cases.
@@ -42,9 +47,9 @@ Use the [command builder](#1-quick-start) above.
 
 See [Performance Optimization](/docs/sglang-diffusion/performance-optimization) for acceleration features and their runtime requirements.
 
-- `--vae-path`: Path to a custom VAE model or HuggingFace model ID (e.g., fal/FLUX.2-Tiny-AutoEncoder). If not specified, the VAE will be loaded from the main model path.
+- `--vae-path`: Path to a custom VAE model or HuggingFace model ID. If not specified, the VAE will be loaded from the main model path.
 - `--num-gpus`: Number of GPUs to use
-- `--tp-size`: Tensor parallelism size (only for the encoder; should not be larger than 1 if text encoder offload is enabled, as layer-wise offload plus prefetch is faster)
+- `--tp-size`: Tensor parallelism size. Depending on the pipeline it shards the DiT, the encoders, or both.
 - `--sp-degree`: Sequence parallelism size (typically should match the number of GPUs)
 - `--ulysses-degree`: The degree of DeepSpeed-Ulysses-style SP in USP
 - `--ring-degree`: The degree of ring attention-style SP in USP
@@ -97,7 +102,7 @@ For complete API documentation, please refer to the [official API usage guide](/
 import base64
 from openai import OpenAI
 
-client = OpenAI(api_key="EMPTY", base_url="http://localhost:3000/v1")
+client = OpenAI(api_key="EMPTY", base_url="http://localhost:30000/v1")
 
 response = client.images.edit(
     model="Qwen/Qwen-Image-Edit-2511",
@@ -239,6 +244,22 @@ Use `--lora-path` at startup or the [LoRA management API](/docs/sglang-diffusion
 - [`ostris/qwen_image_edit_inpainting`](https://huggingface.co/ostris/qwen_image_edit_inpainting)
 - [`lightx2v/Qwen-Image-Edit-2511-Lightning`](https://huggingface.co/lightx2v/Qwen-Image-Edit-2511-Lightning)
 
+#### 4.2.4 Community GGUF weights
+
+Community GGUF files load with `--transformer-weights-path`; the base repository
+still supplies the text encoder, VAE and configs. See the [GGUF guide](/docs/sglang-diffusion/quantization#community-gguf-files).
+
+```bash
+sglang generate \
+  --model-path Qwen/Qwen-Image-Edit-2511 \
+  --transformer-weights-path unsloth/Qwen-Image-Edit-2511-GGUF/qwen-image-edit-2511-Q4_K_M.gguf \
+  --image-path input.png \
+  --prompt "<your prompt>" \
+  --save-output
+```
+
+Measured on one RTX PRO 6000 Blackwell (the RTX 5090 architecture) for a 1024x1024 edit: `Q4_K_M` (12.0 GiB) runs with the DiT resident at an 18.9 GB peak, 26.2 dB PSNR against BF16 with the same seed.
+
 ## 5. Benchmark
 
 Test Environment:
@@ -249,7 +270,7 @@ Test Environment:
 
 ### 5.1 Speedup Benchmark
 
-#### 5.1.1 Edit a image
+#### 5.1.1 Edit an image
 
 **Server Command**:
 
@@ -288,7 +309,7 @@ Peak Memory Median (MB):                 47959.35
 ============================================================
 ```
 
-#### 5.1.2 Edit a image with high concurrency
+#### 5.1.2 Edit an image with high concurrency
 
 **Benchmark Command**:
 
