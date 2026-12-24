@@ -101,10 +101,8 @@ export const config = (() => {
       commandRule: (value, values) => {
         if (value !== 'enabled') return null;
         // Ascend NPU uses the built-in MTP weights via the NEXTN algorithm.
-        if (values.hardware === 'a3') {
-          return `--speculative-algorithm NEXTN \\\n  --speculative-num-steps 3 \\\n  --speculative-eagle-topk 1 \\\n  --speculative-num-draft-tokens 4`;
-        }
-        return `--speculative-algorithm EAGLE \\\n  --speculative-num-steps 3 \\\n  --speculative-eagle-topk 1 \\\n  --speculative-num-draft-tokens 4 \\\n  --max-running-requests 128`;
+        const algo = values.hardware === 'a3' ? 'NEXTN' : 'EAGLE';
+        return `--speculative-algorithm ${algo} \\\n  --speculative-num-steps 3 \\\n  --speculative-eagle-topk 1 \\\n  --speculative-num-draft-tokens 4`;
       },
     },
     mambaCache: {
@@ -123,21 +121,15 @@ export const config = (() => {
         if (mtpEnabled) {
           return [
             { id: 'v1', label: 'V1', default: false, disabled: true },
-            { id: 'v2', label: 'V2', default: false },
-            { id: 'v2_lazy', label: 'V2 Lazy', default: true },
+            { id: 'v2', label: 'V2', default: true },
           ];
         }
         return [
           { id: 'v1', label: 'V1', default: true },
           { id: 'v2', label: 'V2', default: false },
-          { id: 'v2_lazy', label: 'V2 Lazy', default: false },
         ];
       },
-      commandRule: (value) => {
-        if (value === 'v2_lazy') return '--mamba-radix-cache-strategy extra_buffer_lazy';
-        if (value === 'v2') return '--mamba-radix-cache-strategy extra_buffer';
-        return null;
-      },
+      commandRule: (value) => value === 'v2' ? '--mamba-radix-cache-strategy extra_buffer' : null,
     },
   };
 
@@ -210,10 +202,7 @@ export const config = (() => {
 
     const adjustedValues = {
       ...values,
-      mambaCache:
-        speculative === 'enabled'
-          ? (values.mambaCache === 'v2' ? 'v2' : 'v2_lazy')
-          : values.mambaCache,
+      mambaCache: speculative === 'enabled' ? 'v2' : values.mambaCache,
     };
 
     // RTX Spark (35B-A3B NVFP4 only): single GPU, no --attention-backend,
@@ -243,11 +232,10 @@ export const config = (() => {
       const toolcallRule = options.toolcall.commandRule(values.toolcall);
       if (toolcallRule) cmd += ` \\\n  ${toolcallRule}`;
       if (speculative === 'enabled') {
-        cmd += ` \\\n  --speculative-algorithm EAGLE --speculative-num-steps 3 \\\n  --speculative-eagle-topk 1 --speculative-num-draft-tokens 4 \\\n  --max-running-requests 128`;
+        cmd += ` \\\n  --speculative-algorithm EAGLE --speculative-num-steps 3 \\\n  --speculative-eagle-topk 1 --speculative-num-draft-tokens 4`;
       }
-      const mambaRule = options.mambaCache.commandRule(adjustedValues.mambaCache);
-      if (mambaRule) {
-        cmd += ` \\\n  ${mambaRule}`;
+      if (adjustedValues.mambaCache === 'v2') {
+        cmd += ` \\\n  --mamba-radix-cache-strategy extra_buffer`;
       }
       cmd += ` \\\n  --host 0.0.0.0 --port 30000`;
       return cmd;
@@ -407,10 +395,6 @@ export const config = (() => {
         next.reasoning = 'disabled';
         next.toolcall = 'disabled';
         next.speculative = 'disabled';
-      } else if (optionName === 'hardware' && value === 'rtx-spark') {
-        next.mambaCache = 'v2';
-      } else if (optionName === 'speculative' && value === 'enabled' && next.mambaCache === 'v1') {
-        next.mambaCache = 'v2_lazy';
       }
       return next;
     })(prev);

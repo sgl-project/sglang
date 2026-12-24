@@ -10,6 +10,11 @@ from sglang.srt.arg_groups.auto_kv_sizing import (
     recorded_auto_kv_sizing,
 )
 from sglang.srt.arg_groups.mega_moe_hook import validate_mega_moe_token_budget
+from sglang.srt.arg_groups.moe_hook import (
+    validate_deepep_v2_dispatch_token_budget,
+    validate_deepep_v2_speculative_draft,
+    validate_flashinfer_a2a_token_budget,
+)
 from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.arg_groups.speculative_hook import (
     _handle_dflash,
@@ -64,28 +69,30 @@ class TestSpeculativeMaxRunningRequests(CustomTestCase):
         return resolution_result(args, "max_running_requests")
 
     def test_vram_tiers_and_non_cuda_devices(self):
-        cases = (
-            # unknown / small VRAM stay at legacy 48
-            (None, {}, 48),
-            (16 * 1024, {}, 48),
-            (24 * 1024, {}, 48),
-            (32 * 1024, {}, 48),
-            (46068, {}, 48),  # L40S 48 GB
-            (60 * 1024 - 1, {}, 48),
-            # >=80 GiB datacenter GPUs (H100 ~81,559 MiB, RTX 6000 Pro 96 GB, H200, B200, B300)
-            (60 * 1024, {}, 128),
-            (81559, {}, 128),
-            (97887, {}, 128),
-            (143771, {}, 128),
-            (192 * 1024, {}, 128),
-            # non-CUDA devices stay at 48 regardless of reported capacity
-            (256 * 1024, {"device": "cpu"}, 48),
-            (128 * 1024, {"device": "npu"}, 48),
-            (128 * 1024, {"device": "xpu"}, 48),
-        )
-        for gpu_mem_mb, overrides, expected in cases:
-            with self.subTest(gpu_mem_mb=gpu_mem_mb, overrides=overrides):
-                self.assertEqual(self._resolve_eagle(gpu_mem_mb, **overrides), expected)
+        # VRAM threshold boundary (unknown / <60 GiB stay 48; >=60 GiB get 128)
+        for gpu_mem_mb, expected in (
+            (None, 48),
+            (46068, 48),
+            (60 * 1024 - 1, 48),
+            (60 * 1024, 128),
+            (81559, 128),
+            (143771, 128),
+        ):
+            with self.subTest(gpu_mem_mb=gpu_mem_mb):
+                self.assertEqual(self._resolve_eagle(gpu_mem_mb), expected)
+
+        # non-CUDA devices must return 48 without probing device memory capacity
+        for device in ("cpu", "mlu", "npu", "xpu"):
+            with (
+                self.subTest(device=device),
+                patch(
+                    "sglang.srt.arg_groups.speculative_hook.get_device_memory_capacity",
+                    side_effect=RuntimeError(f"{device} device is not available"),
+                ),
+            ):
+                args = _eagle_args(device=device)
+                handle_speculative_decoding(args)
+                self.assertEqual(resolution_result(args, "max_running_requests"), 48)
 
     def test_token_budget_scales_down_for_wider_drafts(self):
         cases = (
@@ -205,47 +212,56 @@ class TestSpeculativeMaxRunningRequests(CustomTestCase):
             self.assertTrue(recorded_auto_kv_sizing(args).active)
 
     def test_bounded_by_a2a_dispatch_token_budgets(self):
-        # DeepEP v2 default capacity=128, D=4 -> 32 reqs/rank: dp=1 stays 48, dp=2 gets 64, dp=4 gets 128
-        for dp_size, expected in ((1, 48), (2, 64), (4, 128)):
+        cg_64 = CudaGraphConfig(decode=PhaseConfig(backend=Backend.FULL, max_bs=64))
+
+        # DeepEP v2 target (draft disabled so downstream draft check passes):
+        # capacity=128, D=4 -> 32 reqs/rank: dp=2 gets 64, dp=4 gets 128
+        for dp_size, expected in ((2, 64), (4, 128)):
             with (
                 self.subTest(backend="deepep_v2", dp_size=dp_size),
                 envs.SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(128),
+                patch(
+                    "sglang.srt.arg_groups.speculative_hook.get_device_memory_capacity",
+                    return_value=143771,
+                ),
             ):
-                self.assertEqual(
-                    self._resolve_eagle(
-                        143771,
-                        moe_a2a_backend="deepep_v2",
-                        tp_size=max(dp_size, 2),
-                        attn_dp_size=dp_size,
-                    ),
-                    expected,
+                args = _eagle_args(
+                    moe_a2a_backend="deepep_v2",
+                    speculative_moe_a2a_backend="none",
+                    tp_size=dp_size,
+                    ep_size=dp_size,
+                    attn_dp_size=dp_size,
+                    chunked_prefill_size=128,
+                    cuda_graph_config=cg_64,
                 )
+                handle_speculative_decoding(args)
+                self.assertEqual(
+                    resolution_result(args, "max_running_requests"), expected
+                )
+                validate_deepep_v2_speculative_draft(args)
+                validate_deepep_v2_dispatch_token_budget(args)
 
-        # DeepEP v1 default capacity=128, D=4, dp=2 -> 64
-        with envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(128):
-            self.assertEqual(
-                self._resolve_eagle(
-                    143771,
-                    moe_a2a_backend="deepep",
-                    tp_size=2,
-                    attn_dp_size=2,
-                ),
-                64,
+        # FlashInfer one-sided A2A: TP=DP=2, chunk=128, capacity=128, D=4 -> 64 total
+        with (
+            envs.SGLANG_FLASHINFER_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(128),
+            patch(
+                "sglang.srt.arg_groups.speculative_hook.get_device_memory_capacity",
+                return_value=143771,
+            ),
+        ):
+            args = _eagle_args(
+                moe_a2a_backend="flashinfer_nvlink_one_sided",
+                tp_size=2,
+                ep_size=2,
+                attn_dp_size=2,
+                chunked_prefill_size=128,
+                cuda_graph_config=cg_64,
             )
-
-        # FlashInfer one-sided A2A explicit cap=256, D=4, dp=1 -> 64
-        with envs.SGLANG_FLASHINFER_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(256):
-            self.assertEqual(
-                self._resolve_eagle(
-                    143771,
-                    moe_a2a_backend="flashinfer_nvlink_one_sided",
-                    chunked_prefill_size=8192,
-                ),
-                64,
-            )
+            handle_speculative_decoding(args)
+            self.assertEqual(resolution_result(args, "max_running_requests"), 64)
+            validate_flashinfer_a2a_token_budget(args)
 
         # PPLX default capacity=128, TP=DP=2, EAGLE3 D=4 -> 32 reqs/rank -> 64 total
-        cg_64 = CudaGraphConfig(decode=PhaseConfig(backend=Backend.FULL, max_bs=64))
         for pplx_cap, expected in ((128, 64), (256, 128)):
             with (
                 self.subTest(backend="pplx", pplx_cap=pplx_cap),
@@ -257,8 +273,9 @@ class TestSpeculativeMaxRunningRequests(CustomTestCase):
                         speculative_algorithm="EAGLE3",
                         moe_a2a_backend="pplx",
                         tp_size=2,
+                        ep_size=2,
                         attn_dp_size=2,
-                        chunked_prefill_size=256,
+                        chunked_prefill_size=128,
                         cuda_graph_config=cg_64,
                     ),
                     expected,
@@ -274,54 +291,89 @@ class TestSpeculativeMaxRunningRequests(CustomTestCase):
                     143771,
                     moe_a2a_backend="megamoe",
                     tp_size=8,
+                    ep_size=8,
                     attn_dp_size=1,
                 ),
                 72,
             )
 
-    def test_bounded_by_draft_a2a_dispatch_token_budget(self):
-        # TP=DP=2, 256-token DeepEP target + 128-token FlashInfer draft -> 32 reqs/rank -> 64 total
-        with (
-            envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(256),
-            envs.SGLANG_FLASHINFER_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(128),
-        ):
-            self.assertEqual(
-                self._resolve_eagle(
-                    143771,
-                    moe_a2a_backend="deepep",
-                    speculative_moe_a2a_backend="flashinfer_nvlink_one_sided",
-                    tp_size=2,
-                    attn_dp_size=2,
-                    chunked_prefill_size=128,
-                ),
-                64,
-            )
-            # explicit draft backend "none" falls back to target budget alone
-            self.assertEqual(
-                self._resolve_eagle(
-                    143771,
-                    moe_a2a_backend="deepep",
-                    speculative_moe_a2a_backend="none",
-                    tp_size=2,
-                    attn_dp_size=2,
-                ),
+    def test_bounded_by_mooncake_nixl_and_draft_a2a_budgets(self):
+        cg_64 = CudaGraphConfig(decode=PhaseConfig(backend=Backend.FULL, max_bs=64))
+
+        # Qwen3.5-35B-A3B-FP8 repro: TP=EP=DP=2, EAGLE 3/1/4, DeepEP(256) target +
+        # mooncake/nixl(128) draft, or nixl(128) target -> 32 reqs/rank -> 64 total
+        cases = (
+            (
+                "deepep",
+                "mooncake",
+                envs.SGLANG_MOONCAKE_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK,
                 128,
-            )
-
-        # draft-only A2A backend with target="none" still bounds default cap
-        with envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(128):
-            self.assertEqual(
-                self._resolve_eagle(
-                    143771,
-                    moe_a2a_backend="none",
-                    speculative_moe_a2a_backend="deepep",
-                    tp_size=2,
-                    attn_dp_size=2,
-                ),
                 64,
-            )
+            ),
+            (
+                "deepep",
+                "mooncake",
+                envs.SGLANG_MOONCAKE_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK,
+                256,
+                128,
+            ),
+            (
+                "nixl",
+                None,
+                envs.SGLANG_NIXL_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK,
+                128,
+                64,
+            ),
+            (
+                "deepep",
+                "nixl",
+                envs.SGLANG_NIXL_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK,
+                128,
+                64,
+            ),
+            (
+                "nixl",
+                None,
+                envs.SGLANG_NIXL_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK,
+                256,
+                128,
+            ),
+            (
+                "deepep",
+                "flashinfer_nvlink_one_sided",
+                envs.SGLANG_FLASHINFER_NUM_MAX_DISPATCH_TOKENS_PER_RANK,
+                128,
+                64,
+            ),
+            (
+                "deepep",
+                "none",
+                envs.SGLANG_FLASHINFER_NUM_MAX_DISPATCH_TOKENS_PER_RANK,
+                128,
+                128,
+            ),
+        )
+        for target_a2a, draft_a2a, env_var, cap_val, expected in cases:
+            with (
+                self.subTest(target_a2a=target_a2a, draft_a2a=draft_a2a, cap=cap_val),
+                envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(256),
+                env_var.override(cap_val),
+            ):
+                self.assertEqual(
+                    self._resolve_eagle(
+                        143771,
+                        moe_a2a_backend=target_a2a,
+                        speculative_moe_a2a_backend=draft_a2a,
+                        tp_size=2,
+                        ep_size=2,
+                        attn_dp_size=2,
+                        chunked_prefill_size=128,
+                        cuda_graph_config=cg_64,
+                    ),
+                    expected,
+                )
 
-    def test_ernie_megamoe_unsharded_draft_extend_budget(self):
+    def test_ernie_unsharded_draft_extend_a2a_budgets(self):
         cg_64 = CudaGraphConfig(
             decode=PhaseConfig(
                 backend=Backend.FULL,
@@ -329,42 +381,54 @@ class TestSpeculativeMaxRunningRequests(CustomTestCase):
                 max_bs=64,
             )
         )
-        # TP4/DP2 with 256-token MegaMoE budget + MTP width 4: unsharded draft-extend gathers
-        # both DP groups (32 * 4 * 2 = 256), so default resolves to 64 and passes validation
-        for extra_overrides, disable_draft_extend, expected in (
-            ({}, False, 64),
-            ({"speculative_moe_a2a_backend": "none"}, False, 128),
-            ({}, True, 128),
+        # ERNIE-5.5-Flash TP=EP=4, DP=2 with 256-token MegaMoE or PPLX budget + MTP
+        # width 4: unsharded draft-extend gathers both DP groups (32 * 4 * 2 = 256),
+        # so default resolves to 64 (128 when draft-extend A2A is off)
+        for backend, env_var, chunk in (
+            (
+                "megamoe",
+                envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK,
+                256,
+            ),
+            ("pplx", envs.SGLANG_PPLX_NUM_MAX_DISPATCH_TOKENS_PER_RANK, 512),
         ):
-            with (
-                self.subTest(
-                    extra_overrides=extra_overrides,
-                    disable_draft_extend=disable_draft_extend,
-                ),
-                override_platform(is_cuda=True, is_hip=False, is_sm90=True),
-                envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.override(256),
-                envs.SGLANG_DISABLE_DRAFT_EXTEND_CUDA_GRAPH.override(
-                    disable_draft_extend
-                ),
-                patch(
-                    "sglang.srt.arg_groups.speculative_hook.get_device_memory_capacity",
-                    return_value=143771,
-                ),
+            for extra_overrides, disable_draft_extend, expected in (
+                ({}, False, 64),
+                ({"speculative_moe_a2a_backend": "none"}, False, 128),
+                ({}, True, 128),
             ):
-                args = _eagle_args(
-                    model_arch=ERNIE5_5_MOE_ARCH,
-                    moe_a2a_backend="megamoe",
-                    tp_size=4,
-                    attn_dp_size=2,
-                    chunked_prefill_size=256,
-                    cuda_graph_config=cg_64,
-                    **extra_overrides,
-                )
-                handle_speculative_decoding(args)
-                self.assertEqual(
-                    resolution_result(args, "max_running_requests"), expected
-                )
-                validate_mega_moe_token_budget(args, ERNIE5_5_MOE_ARCH)
+                with (
+                    self.subTest(
+                        backend=backend,
+                        extra_overrides=extra_overrides,
+                        disable_draft_extend=disable_draft_extend,
+                    ),
+                    override_platform(is_cuda=True, is_hip=False, is_sm90=True),
+                    env_var.override(256),
+                    envs.SGLANG_DISABLE_DRAFT_EXTEND_CUDA_GRAPH.override(
+                        disable_draft_extend
+                    ),
+                    patch(
+                        "sglang.srt.arg_groups.speculative_hook.get_device_memory_capacity",
+                        return_value=143771,
+                    ),
+                ):
+                    args = _eagle_args(
+                        model_arch=ERNIE5_5_MOE_ARCH,
+                        moe_a2a_backend=backend,
+                        tp_size=4,
+                        ep_size=4,
+                        attn_dp_size=2,
+                        chunked_prefill_size=chunk,
+                        cuda_graph_config=cg_64,
+                        **extra_overrides,
+                    )
+                    handle_speculative_decoding(args)
+                    self.assertEqual(
+                        resolution_result(args, "max_running_requests"), expected
+                    )
+                    if backend == "megamoe":
+                        validate_mega_moe_token_budget(args, ERNIE5_5_MOE_ARCH)
 
     def test_other_speculative_algorithms_follow_same_budget(self):
         with patch(

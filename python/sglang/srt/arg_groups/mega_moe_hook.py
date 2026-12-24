@@ -252,19 +252,20 @@ def _max_ernie_per_rank_requests(
     return max_tokens_per_rank // tokens_per_req
 
 
-def mega_moe_max_running_requests_for_budget(
+def a2a_max_running_requests_for_budget(
     view: Any,
+    backend: str,
     tokens_per_req: int,
     max_tokens_per_rank: int,
     *,
     model_arch: str | None,
 ) -> int:
-    """Largest global request cap whose per-rank MegaMoE decode/verify rows fit the budget."""
+    """Largest global request cap whose per-rank A2A decode/verify rows fit the budget."""
     attn_dp_size = max(int(view.attn_dp_size or 1), 1)
     attn_tp_size = max(int(view.tp_size or 1) // attn_dp_size, 1)
     if model_arch == ERNIE5_5_MOE_ARCH:
         limits: list[int] = []
-        if view.moe_a2a_backend == "megamoe":
+        if view.moe_a2a_backend == backend:
             limits.append(
                 _max_ernie_per_rank_requests(
                     view,
@@ -280,7 +281,7 @@ def mega_moe_max_running_requests_for_budget(
         ) and not envs.SGLANG_DISABLE_DRAFT_EXTEND_CUDA_GRAPH.get()
         if (
             view.speculative_algorithm in ("EAGLE", "EAGLE3", "NEXTN")
-            and draft_a2a_backend == "megamoe"
+            and draft_a2a_backend == backend
             and draft_extend_graph_active
         ):
             limits.append(
@@ -292,9 +293,12 @@ def mega_moe_max_running_requests_for_budget(
                 )
             )
         per_rank = min(limits) if limits else (max_tokens_per_rank // tokens_per_req)
-    else:
-        per_rank = max_tokens_per_rank // tokens_per_req
-    return (per_rank // attn_tp_size) * attn_tp_size * attn_dp_size
+        return (per_rank // attn_tp_size) * attn_tp_size * attn_dp_size
+
+    per_rank = max_tokens_per_rank // tokens_per_req
+    if backend == "megamoe" and not get_platform().is_hip:
+        per_rank = (per_rank // attn_tp_size) * attn_tp_size
+    return per_rank * attn_dp_size
 
 
 def _ernie_moe_decode_rows_per_rank(cfg, decode_tokens: int) -> int:

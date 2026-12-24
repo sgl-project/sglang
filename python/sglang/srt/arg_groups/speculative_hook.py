@@ -11,7 +11,7 @@ from sglang.srt.arg_groups.choices import (
     DRAFT_ATTENTION_BACKEND_CHOICES,
 )
 from sglang.srt.arg_groups.mega_moe_hook import (
-    mega_moe_max_running_requests_for_budget,
+    a2a_max_running_requests_for_budget,
 )
 from sglang.srt.arg_groups.model_override_base import (
     ResolvingConfig,
@@ -58,6 +58,8 @@ _A2A_DISPATCH_TOKEN_ENVS = {
     "deepep_v2": envs.SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK,
     "pplx": envs.SGLANG_PPLX_NUM_MAX_DISPATCH_TOKENS_PER_RANK,
     "mori": envs.SGLANG_MORI_NUM_MAX_DISPATCH_TOKENS_PER_RANK,
+    "mooncake": envs.SGLANG_MOONCAKE_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK,
+    "nixl": envs.SGLANG_NIXL_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK,
 }
 
 
@@ -98,25 +100,25 @@ def _a2a_max_running_requests(
     server_args: ServerArgs,
     view: Any,
     tokens_per_req: int,
-    attn_dp_size: int,
 ) -> Optional[int]:
     """Tightest global request cap across active target and draft MoE A2A backends."""
+    active_backends = _active_a2a_backends(view)
+    if not active_backends:
+        return None
+    architectures = model_config_of(server_args).hf_config.architectures
+    model_arch = architectures[0] if architectures else None
     tightest: Optional[int] = None
-    for backend in _active_a2a_backends(view):
+    for backend in active_backends:
         a2a_token_cap = _a2a_decode_token_cap_per_rank(server_args, backend)
         if a2a_token_cap is None:
             continue
-        if backend == "megamoe" and not get_platform().is_hip:
-            architectures = model_config_of(server_args).hf_config.architectures
-            model_arch = architectures[0] if architectures else None
-            backend_cap = mega_moe_max_running_requests_for_budget(
-                view,
-                tokens_per_req,
-                a2a_token_cap,
-                model_arch=model_arch,
-            )
-        else:
-            backend_cap = (a2a_token_cap // tokens_per_req) * attn_dp_size
+        backend_cap = a2a_max_running_requests_for_budget(
+            view,
+            backend,
+            tokens_per_req,
+            a2a_token_cap,
+            model_arch=model_arch,
+        )
         tightest = backend_cap if tightest is None else min(tightest, backend_cap)
     return tightest
 
@@ -129,12 +131,10 @@ def _default_speculative_max_running_requests(server_args: ServerArgs) -> int:
     staying within decode CUDA graph max_bs and MoE A2A dispatch token limits.
     """
     view = resolved_view(server_args)
+    if not view.device.startswith("cuda"):
+        return _DEFAULT_SPECULATIVE_MAX_RUNNING_REQUESTS
     gpu_mem = get_device_memory_capacity(view.device)
-    if (
-        not view.device.startswith("cuda")
-        or gpu_mem is None
-        or gpu_mem < _LARGE_VRAM_THRESHOLD_MB
-    ):
+    if gpu_mem is None or gpu_mem < _LARGE_VRAM_THRESHOLD_MB:
         return _DEFAULT_SPECULATIVE_MAX_RUNNING_REQUESTS
 
     # 1. keep total verify tokens bounded so wide drafts (DFLASH 16, NGRAM 12,
@@ -170,9 +170,7 @@ def _default_speculative_max_running_requests(server_args: ServerArgs) -> int:
             cap = min(cap, int(cg_config.decode.max_bs) * attn_dp_size)
 
         # 3. stay inside every active target and draft MoE A2A per-rank token budget
-        a2a_cap = _a2a_max_running_requests(
-            server_args, view, tokens_per_req, attn_dp_size
-        )
+        a2a_cap = _a2a_max_running_requests(server_args, view, tokens_per_req)
         if a2a_cap is not None:
             cap = min(cap, a2a_cap)
 
