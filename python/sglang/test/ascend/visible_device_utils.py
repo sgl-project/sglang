@@ -4,6 +4,11 @@ import re
 
 _TRAILING_DIGITS_RE = re.compile(r"(\d+)$")
 
+# A device name may carry no trailing card index at all ("Ascend1980"), which
+# would otherwise derive a port past 65535. Cap the fallback so every derived
+# port stays valid.
+_MAX_DEVICE_NAME_INDEX = 100
+
 
 def parse_visible_device_index(
     value: str | None, first_char_for_numeric: bool = False
@@ -19,7 +24,11 @@ def parse_visible_device_index(
     first = (value or "").split(",", 1)[0].strip()
     if not first:
         return 0
-    if first.isdigit():
+    # isdecimal() accepts only the digits int() also accepts; isdigit() also
+    # matches characters such as "²" that int() rejects.
+    if first.isdecimal():
         return int(first[0]) if first_char_for_numeric else int(first)
     match = _TRAILING_DIGITS_RE.search(first)
-    return int(match.group(1)) if match else 0
+    if not match:
+        return 0
+    return int(match.group(1)) % _MAX_DEVICE_NAME_INDEX
