@@ -32,6 +32,7 @@ class Lfm2VlImageProcessor(SGLangBaseProcessor):
     The HF processor handles NaFlex variable-resolution tiling internally.
     """
 
+    generic_image_preprocess_cache = True
     models = [Lfm2VlForConditionalGeneration]
     gpu_image_decode = False
 

@@ -24,6 +24,7 @@ from sglang.srt.multimodal.processors.base_processor import (
 
 
 class PixtralProcessor(BaseMultimodalProcessor):
+    generic_image_preprocess_cache = True
     models = [PixtralVisionModel, PixtralForConditionalGeneration]
     # Native Pixtral masks vision attention between images; its causal decoder
     # receives their embeddings only at the per-image patch rows. The standalone
@@ -140,6 +141,7 @@ class PixtralProcessor(BaseMultimodalProcessor):
             multimodal_tokens=self.mm_tokens,
             image_data=image_data,
             return_text=True,
+            use_preprocess_cache=False,
         )
         grids = []
         for image in mm_data.images:

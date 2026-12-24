@@ -27,6 +27,7 @@ from sglang.srt.multimodal.processors.base_processor import (
 class Gemma3nSGLangProcessor(SGLangBaseProcessor):
     """Multimodal processor for Gemma3n supporting image and audio inputs."""
 
+    generic_image_preprocess_cache = True
     models = [Gemma3nForConditionalGeneration]
 
     def __init__(self, hf_config, server_args, _processor, *args, **kwargs):

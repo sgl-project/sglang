@@ -40,6 +40,7 @@ from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 
 
 class Lfm3VlImageProcessor(SGLangBaseProcessor):
+    generic_image_preprocess_cache = True
     models = [Lfm3VlForConditionalGeneration]
     gpu_image_decode = False
     gpu_video_decode = False

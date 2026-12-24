@@ -28,15 +28,18 @@ import dataclasses
 import threading
 from collections.abc import Mapping, Sequence
 from concurrent.futures import Future
-from contextlib import nullcontext
-from dataclasses import dataclass
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
+from dataclasses import dataclass, replace
 from typing import Any, Optional, Protocol, runtime_checkable
 
 import msgspec
 import numpy as np
 import torch
 from PIL import Image
+from transformers.image_processing_utils import BatchFeature
 
+from sglang.srt.managers.req_types import MultimodalDataItem
 from sglang.srt.multimodal.cache import (
     CacheLookup,
     CacheMiss,
@@ -45,8 +48,10 @@ from sglang.srt.multimodal.cache import (
     build_artifact_key,
     media_preprocess_kwargs,
     parse_content_hash,
+    resolve_multimodal_item_hash,
     snapshot_media,
 )
+from sglang.srt.multimodal.cache.digest import structured_digest
 from sglang.srt.multimodal.cache.identity import (
     fast_uncached_media_identity,
     read_media_bytes,
@@ -65,10 +70,33 @@ from sglang.srt.multimodal.media_io import (
     smart_to_rgb,
 )
 from sglang.srt.multimodal.modality import Modality
+from sglang.srt.multimodal.transport.host_copy import copy_to_host
 
 # Arbitrary; each retry needs a new owner whose other input fails too. After
 # these, a request computes what is left itself.
 _MISS_CLAIM_ATTEMPTS = 3
+
+# request-scoped mm_content_hashes propagated from TokenizerManager to generic
+# load_mm_data callers without widening every subclass's process_mm_data_async signature
+_ACTIVE_MM_CONTENT_HASHES: ContextVar[Optional[Sequence[Optional[str]]]] = ContextVar(
+    "sglang_active_mm_content_hashes", default=None
+)
+
+
+@contextmanager
+def using_mm_content_hashes(
+    content_hashes: Optional[Sequence[Optional[str]]],
+):
+    """Scope request-level mm_content_hashes for multimodal processing."""
+    token = _ACTIVE_MM_CONTENT_HASHES.set(content_hashes)
+    try:
+        yield
+    finally:
+        _ACTIVE_MM_CONTENT_HASHES.reset(token)
+
+
+def active_mm_content_hashes() -> Optional[Sequence[Optional[str]]]:
+    return _ACTIVE_MM_CONTENT_HASHES.get()
 
 
 @runtime_checkable
@@ -121,6 +149,8 @@ class MediaArtifactInput:
     retain: bool = False
     # optional fast CPU BLAKE3 digest for in-batch ViT dedup when all caches are off
     uncached_identity: Optional[bytes] = None
+    # per-item request options included in artifact_key (e.g. max_long_side_pixel)
+    preprocess_kwargs: Mapping[str, Any] = dataclasses.field(default_factory=dict)
 
 
 class _MediaProbe(msgspec.Struct, frozen=True):
@@ -136,6 +166,7 @@ class _MediaProbe(msgspec.Struct, frozen=True):
     media: Any = None
     previous: Any = None
     seen_before: bool = False
+    preprocess_kwargs: Mapping[str, Any] = msgspec.field(default_factory=dict)
 
     @property
     def hit(self) -> bool:
@@ -154,6 +185,7 @@ class _ClaimedMiss(msgspec.Struct, frozen=True):
     media: Any = None
     previous: Any = None
     retain: bool = False
+    preprocess_kwargs: Mapping[str, Any] = msgspec.field(default_factory=dict)
 
 
 def _with_feature(artifact: MediaArtifact, feature: Any) -> MediaArtifact:
@@ -197,7 +229,7 @@ class _RequestClaims:
                     self._cache.abandon_miss(miss)
 
 
-class MediaArtifactCacheMixin:
+class _MediaArtifactCacheCore:
     """Turn media inputs into ordered artifacts, reusing cached work per item.
 
     The shared layer owns identity, cache lookup, single-flight, partial hits,
@@ -209,7 +241,7 @@ class MediaArtifactCacheMixin:
     """
 
     artifact_modality: Optional[Modality] = None
-    uses_preprocess_cache = True
+    uses_preprocess_cache = False
     artifact_option_defaults: Mapping[str, Any] = {"detail": "auto"}
     artifact_discard_alpha_channel: bool = True
     smart_rgb_conversion: bool = False
@@ -237,16 +269,19 @@ class MediaArtifactCacheMixin:
         source: Any,
         *,
         modality: Optional[Modality] = None,
+        preprocess_kwargs: Optional[Mapping[str, Any]] = None,
     ) -> str:
         """Identify one artifact by media content and all preprocess choices."""
         if self.processor_fingerprint is None:
             raise RuntimeError("Artifact caching requires a processor fingerprint")
         modality = self._resolve_artifact_modality(modality)
+        if preprocess_kwargs is None:
+            preprocess_kwargs = self.artifact_preprocess_kwargs(source, modality)
         return build_artifact_key(
             content_digest,
             modality=modality.name.lower(),
             processor_fingerprint=self.processor_fingerprint,
-            preprocess_kwargs=self.artifact_preprocess_kwargs(source, modality),
+            preprocess_kwargs=preprocess_kwargs,
         )
 
     def decode_media_snapshot(self, snapshot: MediaSnapshot, modality: Modality) -> Any:
@@ -556,6 +591,7 @@ class MediaArtifactCacheMixin:
                             seen_before=probe.seen_before,
                             request_seen_any=request_seen_any,
                         ),
+                        preprocess_kwargs=probe.preprocess_kwargs,
                     )
                 )
         resolved_by_key: dict[str, MediaArtifact] = {}
@@ -638,7 +674,13 @@ class MediaArtifactCacheMixin:
         snapshot = self._snapshot_checked(
             index=index, source=source, modality=modality, caller_hash=caller_hash
         )
-        key = self._artifact_key(snapshot.content_digest, source, modality=modality)
+        preprocess_kwargs = self.artifact_preprocess_kwargs(source, modality)
+        key = self._artifact_key(
+            snapshot.content_digest,
+            source,
+            modality=modality,
+            preprocess_kwargs=preprocess_kwargs,
+        )
 
         def _matches_identity(value: Any) -> bool:
             return (
@@ -696,6 +738,7 @@ class MediaArtifactCacheMixin:
             media=media,
             previous=previous,
             seen_before=seen_before,
+            preprocess_kwargs=preprocess_kwargs,
         )
 
     async def _resolve_joined_claims(
@@ -796,6 +839,7 @@ class MediaArtifactCacheMixin:
                             retain=cache.admits(
                                 seen_before=True, request_seen_any=True
                             ),
+                            preprocess_kwargs=probes_by_key[key].preprocess_kwargs,
                         )
                     )
                 else:
@@ -996,9 +1040,9 @@ class MediaArtifactCacheMixin:
 
         custom_hooks = (
             type(self).decode_media_snapshot
-            is not MediaArtifactCacheMixin.decode_media_snapshot
+            is not _MediaArtifactCacheCore.decode_media_snapshot
             or type(self).snapshot_media_source
-            is not MediaArtifactCacheMixin.snapshot_media_source
+            is not _MediaArtifactCacheCore.snapshot_media_source
         )
         can_skip_snapshot = not custom_hooks and modality == Modality.IMAGE
         compute_uncached_identity = (
@@ -1167,6 +1211,7 @@ class MediaArtifactCacheMixin:
                         else decoded_media[claim.miss.key]
                     ),
                     retain=claim.retain,
+                    preprocess_kwargs=claim.preprocess_kwargs,
                 )
                 for claim in claimed
             ]
@@ -1220,3 +1265,339 @@ class MediaArtifactCacheMixin:
                 else:
                     self.mm_preprocess_cache.abandon_miss(claim.miss)
             raise
+
+
+class MediaArtifactCacheMixin(_MediaArtifactCacheCore):
+    """Explicit opt-in mixin for processors with custom artifact adapters."""
+
+    uses_preprocess_cache = True
+
+
+def _contains_non_cpu_tensor(value: Any) -> bool:
+    if isinstance(value, torch.Tensor):
+        return value.device.type != "cpu"
+    if isinstance(value, Mapping):
+        return any(_contains_non_cpu_tensor(v) for v in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_contains_non_cpu_tensor(v) for v in value)
+    return False
+
+
+def detach_shared_cpu_tensor(value: Any, max_size_bytes: int) -> Any:
+    """Clone CPU tensor views that share a larger batch storage.
+
+    The preprocess cache charges each tensor its full underlying storage and
+    retains that storage until every view is evicted, so retaining a slice of a
+    batched tensor would charge and pin the whole batch.
+    """
+    if isinstance(value, torch.Tensor):
+        if (
+            value.device.type == "cpu"
+            and value.untyped_storage().nbytes() != value.nbytes
+            and value.nbytes <= max_size_bytes
+        ):
+            return value.clone()
+        return value
+    if isinstance(value, dict):
+        return {
+            k: detach_shared_cpu_tensor(v, max_size_bytes) for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [detach_shared_cpu_tensor(v, max_size_bytes) for v in value]
+    if isinstance(value, tuple):
+        return tuple(detach_shared_cpu_tensor(v, max_size_bytes) for v in value)
+    return value
+
+
+def _copy_tensors_to_host(value: Any) -> Any:
+    if isinstance(value, torch.Tensor):
+        return copy_to_host(value) if value.device.type != "cpu" else value
+    if isinstance(value, dict):
+        return {k: _copy_tensors_to_host(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_copy_tensors_to_host(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(_copy_tensors_to_host(v) for v in value)
+    return value
+
+
+def _copy_metadata_containers(value: Any) -> Any:
+    """Copy mutable containers so request-side mutation cannot touch cached state."""
+    if isinstance(value, dict):
+        return {k: _copy_metadata_containers(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_copy_metadata_containers(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(_copy_metadata_containers(v) for v in value)
+    return value
+
+
+@dataclass(frozen=True)
+class ImageArtifactItem:
+    """One ``MultimodalDataItem`` template belonging to a cached image artifact.
+
+    Most VLMs produce one item per image. Tile-splitting models (such as Llama 4,
+    Cohere2Vision, LFM2-VL, or Gemma 3 Pan-and-Scan) produce one item per tile.
+    """
+
+    feature: Optional[torch.Tensor]
+    model_specific_data: dict[str, Any]
+    num_offsets: int = 1
+    # host copies created in the preprocessing worker only for retained GPU items
+    cache_feature: Optional[torch.Tensor] = None
+    cache_model_specific_data: Optional[dict[str, Any]] = None
+
+    def cache_value(self) -> Optional[ImageArtifactItem]:
+        feature = self.feature
+        msd = self.model_specific_data
+        if isinstance(feature, torch.Tensor) and feature.device.type != "cpu":
+            if self.cache_feature is None:
+                return None
+            feature = self.cache_feature
+        if self.cache_model_specific_data is not None:
+            msd = self.cache_model_specific_data
+        elif _contains_non_cpu_tensor(msd):
+            return None
+        if feature is self.feature and msd is self.model_specific_data:
+            return self
+        return replace(
+            self,
+            feature=feature,
+            model_specific_data=msd,
+            cache_feature=None,
+            cache_model_specific_data=None,
+        )
+
+    def cache_size_items(self) -> tuple:
+        return (self.feature, self.model_specific_data, self.num_offsets)
+
+
+@dataclass(frozen=True)
+class ImagePreprocessArtifact:
+    """Prompt-independent preprocessed artifact for one image."""
+
+    content_digest: str
+    artifact_key: str
+    # derived from artifact_key, which commits to raw bytes and all preprocess settings
+    feature_hash: int
+    feature: Optional[torch.Tensor]
+    items: tuple[ImageArtifactItem, ...]
+    replacement_text: Optional[str] = None
+    num_image_tokens: Optional[int] = None
+    replacement_token_ids: Optional[tuple[int, ...]] = None
+    # False on GPU-OOM CPU fallback so a fallback result serves this request
+    # without polluting a cache populated by the primary backend
+    cacheable: bool = True
+
+    @property
+    def has_feature(self) -> bool:
+        return bool(self.items) and all(item.feature is not None for item in self.items)
+
+    def cache_value(self) -> Optional[ImagePreprocessArtifact]:
+        if not self.cacheable:
+            return None
+        cached_items = []
+        changed = False
+        for item in self.items:
+            cached = item.cache_value()
+            if cached is None:
+                return None
+            changed |= cached is not item
+            cached_items.append(cached)
+        if not changed and not (
+            isinstance(self.feature, torch.Tensor) and self.feature.device.type != "cpu"
+        ):
+            return self
+        items_tuple = tuple(cached_items)
+        return replace(
+            self,
+            feature=items_tuple[0].feature if items_tuple else None,
+            items=items_tuple,
+        )
+
+    def cache_size_items(self) -> tuple:
+        return (
+            self.content_digest,
+            self.artifact_key,
+            self.feature_hash,
+            self.replacement_text,
+            self.num_image_tokens,
+            self.replacement_token_ids,
+            tuple(item.cache_size_items() for item in self.items),
+        )
+
+
+def build_image_artifact(
+    entry: MediaArtifactInput,
+    items: Sequence[tuple[Optional[torch.Tensor], dict[str, Any], int]],
+    *,
+    max_cache_size_bytes: int,
+    replacement_text: Optional[str] = None,
+    num_image_tokens: Optional[int] = None,
+    replacement_token_ids: Optional[tuple[int, ...]] = None,
+    cacheable: bool = True,
+) -> ImagePreprocessArtifact:
+    """Package one image's preprocessed items into a cache-safe artifact.
+
+    1. When ``entry.retain`` is True, detach any CPU slice views sharing a
+       larger batch storage and stage host copies for CUDA features inside the
+       preprocessing worker (never on the event loop).
+    2. When ``entry.retain`` is False (for example 0%-hit under reuse
+       admission), skip slice copies and D2H copies entirely.
+    """
+    artifact_items: list[ImageArtifactItem] = []
+    for feature, model_specific_data, num_offsets in items:
+        cache_feature = None
+        cache_msd = None
+        msd = dict(model_specific_data)
+        if entry.retain and cacheable:
+            if isinstance(feature, torch.Tensor) and feature.device.type != "cpu":
+                cache_feature = detach_shared_cpu_tensor(
+                    copy_to_host(feature), max_cache_size_bytes
+                )
+            else:
+                feature = detach_shared_cpu_tensor(feature, max_cache_size_bytes)
+            if _contains_non_cpu_tensor(msd):
+                cache_msd = detach_shared_cpu_tensor(
+                    _copy_tensors_to_host(msd), max_cache_size_bytes
+                )
+            else:
+                msd = detach_shared_cpu_tensor(msd, max_cache_size_bytes)
+        artifact_items.append(
+            ImageArtifactItem(
+                feature=feature,
+                model_specific_data=msd,
+                num_offsets=num_offsets,
+                cache_feature=cache_feature,
+                cache_model_specific_data=cache_msd,
+            )
+        )
+    items_tuple = tuple(artifact_items)
+    return ImagePreprocessArtifact(
+        content_digest=entry.content_digest,
+        artifact_key=entry.artifact_key,
+        feature_hash=resolve_multimodal_item_hash(namespace=entry.artifact_key),
+        feature=items_tuple[0].feature if items_tuple else None,
+        items=items_tuple,
+        replacement_text=replacement_text,
+        num_image_tokens=num_image_tokens,
+        replacement_token_ids=replacement_token_ids,
+        cacheable=cacheable,
+    )
+
+
+def _artifact_item_identity(
+    feature_hash: int, item_index: int, total_items: int
+) -> bytes:
+    if total_items == 1:
+        return feature_hash.to_bytes(32, "big")
+    return structured_digest(("image-artifact-tile", feature_hash, item_index))
+
+
+def _split_adjacent_bare_offsets(
+    artifacts: Sequence[ImagePreprocessArtifact],
+    all_offsets: Sequence[tuple[int, int]],
+) -> Optional[list[tuple[int, int]]]:
+    """Partition merged placeholder runs when bare image tokens are adjacent."""
+    if not all(
+        len(a.items) == 1
+        and a.items[0].num_offsets == 1
+        and a.num_image_tokens is not None
+        and a.num_image_tokens > 0
+        for a in artifacts
+    ):
+        return None
+    split_offsets: list[tuple[int, int]] = []
+    art_idx = 0
+    for start, end in all_offsets:
+        cursor = start
+        while cursor <= end:
+            if art_idx >= len(artifacts):
+                return None
+            count = artifacts[art_idx].num_image_tokens
+            if cursor + count - 1 > end:
+                return None
+            split_offsets.append((cursor, cursor + count - 1))
+            cursor += count
+            art_idx += 1
+    if art_idx != len(artifacts):
+        return None
+    return split_offsets
+
+
+def build_image_mm_items(
+    artifacts: Sequence[ImagePreprocessArtifact],
+    all_offsets: Sequence[tuple[int, int]],
+) -> list[MultimodalDataItem]:
+    """Assemble request-owned ``MultimodalDataItem`` objects from artifacts.
+
+    Every item gets a deterministic 32-byte identity derived from the artifact's
+    ``feature_hash`` so scheduler ranks skip BLAKE3 pixel hashing.
+    """
+    expected_offsets = sum(
+        item.num_offsets for artifact in artifacts for item in artifact.items
+    )
+    resolved_offsets: Sequence[tuple[int, int]] = all_offsets
+    if len(resolved_offsets) < expected_offsets:
+        split = _split_adjacent_bare_offsets(artifacts, resolved_offsets)
+        if split is not None:
+            resolved_offsets = split
+    if len(resolved_offsets) != expected_offsets:
+        raise ValueError(
+            f"Image artifact offsets mismatch: prompt has {len(all_offsets)} "
+            f"offset run(s) but artifacts expect {expected_offsets}"
+        )
+
+    mm_items: list[MultimodalDataItem] = []
+    offset_cursor = 0
+    for artifact in artifacts:
+        total_items = len(artifact.items)
+        for item_index, template in enumerate(artifact.items):
+            item_offsets = list(
+                resolved_offsets[offset_cursor : offset_cursor + template.num_offsets]
+            )
+            offset_cursor += template.num_offsets
+            mm_item = MultimodalDataItem(
+                modality=Modality.IMAGE,
+                feature=template.feature,
+                offsets=item_offsets,
+                model_specific_data=_copy_metadata_containers(
+                    template.model_specific_data
+                ),
+            )
+            mm_item.set_identity(
+                _artifact_item_identity(artifact.feature_hash, item_index, total_items)
+            )
+            mm_items.append(mm_item)
+    return mm_items
+
+
+def build_cached_batch_feature(
+    artifacts: Sequence[ImagePreprocessArtifact],
+    input_ids: torch.Tensor,
+) -> BatchFeature:
+    """Build a ``BatchFeature`` matching HF processor output metadata keys."""
+    ids_2d = input_ids.unsqueeze(0) if input_ids.ndim == 1 else input_ids
+    data: dict[str, Any] = {
+        "input_ids": ids_2d,
+        "attention_mask": torch.ones_like(ids_2d),
+    }
+    by_key: dict[str, list[Any]] = {}
+    for artifact in artifacts:
+        for item in artifact.items:
+            for key, value in item.model_specific_data.items():
+                by_key.setdefault(key, []).append(value)
+
+    for key, values in by_key.items():
+        if all(isinstance(v, torch.Tensor) and v.ndim >= 1 for v in values):
+            if (
+                len({v.shape[1:] for v in values}) == 1
+                and len({v.dtype for v in values}) == 1
+            ):
+                data[key] = values[0] if len(values) == 1 else torch.cat(values, dim=0)
+        elif all(isinstance(v, list) for v in values):
+            merged: list[Any] = []
+            for v in values:
+                merged.extend(v)
+            data[key] = merged
+    return BatchFeature(data=data)

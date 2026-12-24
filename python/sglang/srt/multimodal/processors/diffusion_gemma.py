@@ -29,6 +29,7 @@ from sglang.srt.multimodal.processors.base_processor import (
 class DiffusionGemmaSGLangProcessor(SGLangBaseProcessor):
     """DiffusionGemma image processor."""
 
+    generic_image_preprocess_cache = True
     models = [DiffusionGemmaForBlockDiffusion]
 
     def __init__(self, hf_config, server_args, _processor, *args, **kwargs):

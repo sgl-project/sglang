@@ -183,7 +183,10 @@ class Mm(msgspec.Struct):
                 "budget is divided across tokenizer workers, counts the bytes of "
                 "the stored tensors, and does not reserve GPU memory. Only "
                 "processors that support the cache use it (Qwen-VL family, "
-                "Kimi-K3, Muse Spark, DeepSeek-V4.1)."
+                "Kimi-K3, Muse Spark, DeepSeek-V4.1, GLM-4V/4.6V/5.3/OCR, "
+                "MiniMax-M3/M3.1, and standard HF BaseMultimodalProcessor VLM "
+                "subclasses such as Gemma3/4, Llama4, Pixtral, Cohere2Vision, "
+                "and LFM2/3-VL)."
             ),
             resolvable=True,
         ),

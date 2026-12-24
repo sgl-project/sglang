@@ -91,6 +91,8 @@ class EmbeddingGemma2SGLangProcessor(Gemma4SGLangProcessor):
     """
 
     models: list[Any] = [EmbeddingGemma2Model]  # type: ignore[assignment]  # noqa: RUF012
+    # overrides load_mm_data and process_mm_data without the preprocess cache
+    generic_image_preprocess_cache = False
 
     # Plain nvJPEG skips fancy chroma upsampling and drifts from the PIL decode the
     # checkpoint was validated with (embedding cos ~0.99 vs HF); nvjpeg_fancy matches it.

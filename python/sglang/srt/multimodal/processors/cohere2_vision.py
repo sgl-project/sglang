@@ -15,6 +15,7 @@ from sglang.srt.multimodal.processors.base_processor import (
 
 
 class Cohere2VisionSGLangImageProcessor(SGLangBaseProcessor):
+    generic_image_preprocess_cache = True
     models = [Cohere2VisionForConditionalGeneration]
 
     def __init__(self, hf_config, server_args, _processor, *args, **kwargs):

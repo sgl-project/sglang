@@ -18,6 +18,8 @@ from sglang.srt.multimodal.processors.pixtral import PixtralProcessor
 
 
 class Nemotron35RerankerProcessor(PixtralProcessor):
+    # overrides _call_processor to strip padding tokens from input_ids
+    generic_image_preprocess_cache = False
     models = [Mistral3ForSequenceClassification]
 
     def _call_processor(self, processor, input_text, processor_device, kwargs) -> dict:
