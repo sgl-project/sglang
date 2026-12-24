@@ -484,9 +484,6 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             NixlPeer, _PreparedStatePlan
         ] = weakref.WeakKeyDictionary()
         self._state_layout_indices = itertools.count()
-        self._state_layout_rejections: weakref.WeakKeyDictionary[NixlPeer, str] = (
-            weakref.WeakKeyDictionary()
-        )
         self.enable_kv_packing = envs.SGLANG_ENABLE_NIXL_KV_PACKING.get()
         if self.enable_kv_packing and (
             not self.kv_args.kv_packable
@@ -614,13 +611,12 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             if state_type in _PREPARED_STATE_TYPES
         )
 
-    def _prepare_state_xfer(self, peer: NixlPeer) -> None:
+    def _prepare_state_xfer(self, peer: NixlPeer) -> NixlPeer:
         prev_plan = self._prepared_state_plans.pop(peer, None)
         if prev_plan is not None:
             self.transport.discard_prepared(remote=None, layout=prev_plan.src_layout)
-        self._state_layout_rejections.pop(peer, None)
         if not self._prepared_state_components:
-            return
+            return peer
         if peer.layout.dcp_size != 1 or peer.requires_dcp_relayout:
             reason = "dcp-peer"
         elif not peer.layout.state_data_lens:
@@ -633,7 +629,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 peer.agent_name,
                 reason,
             )
-            return
+            return peer
         planned, skipped, rejected = {}, [], []
         for index in sorted(self._prepared_state_components):
             try:
@@ -647,11 +643,12 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 planned[index] = entries
         if rejected:
             # Every transfer to this peer fails instead of the bootstrap thread.
-            self._state_layout_rejections[peer] = "; ".join(rejected)
             logger.error(
                 "NIXL state layout rejected: peer=%s %s", peer.agent_name, rejected
             )
-            return
+            return msgspec.structs.replace(
+                peer, state_layout_rejection="; ".join(rejected)
+            )
         plan = self._build_prepared_state_plan(peer=peer, planned=planned)
         if plan is not None:
             self._prepared_state_plans[peer] = plan
@@ -661,6 +658,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             sorted(plan.components) if plan is not None else [],
             skipped,
         )
+        return peer
 
     def _plan_prepared_state_component(self, *, index: int, peer: NixlPeer):
         layout = peer.layout
@@ -2123,11 +2121,10 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             try:
                 self.check_peer_aux_buffer_count(peer.agent_name, len(peer.keys.aux))
                 peer = self._prepare_payload_xfer(peer)
-                self._prepare_state_xfer(peer)
+                peer = self._prepare_state_xfer(peer)
             except Exception as exc:
                 # No transfer can use this new peer yet. Allow REGISTER to retry.
                 plan = self._prepared_state_plans.pop(peer, None)
-                self._state_layout_rejections.pop(peer, None)
                 if plan is not None:
                     self.transport.discard_prepared(remote=None, layout=plan.src_layout)
                 self.transport.discard_registration(peer.remote)
@@ -3313,10 +3310,10 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         packed_handles=None,
     ):
         """Yield each state handle to the chunk owner; completion is announced there."""
-        rejection = self._state_layout_rejections.get(peer)
-        if rejection is not None:
+        if peer.state_layout_rejection is not None:
             raise RuntimeError(
-                f"NIXL state layout rejected for {peer.agent_name}: {rejection}"
+                f"NIXL state layout rejected for {peer.agent_name}: "
+                f"{peer.state_layout_rejection}"
             )
         layout = peer.layout
         decode_tp_size = layout.attn_tp_size

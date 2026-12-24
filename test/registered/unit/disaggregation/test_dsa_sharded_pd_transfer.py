@@ -209,7 +209,6 @@ class TestDSANIXLShardedPDTransfer(_FragmentedPagesTestMixin, CustomTestCase):
         mgr = NixlKVManager.__new__(NixlKVManager)
         mgr.kv_shard_rank, mgr.kv_shard_size = rank, size
         mgr.is_mla_backend = True
-        mgr._state_layout_rejections = {}
         mgr._prepared_state_plans = {}
         mgr.kv_args = SimpleNamespace(
             gpu_id=0,

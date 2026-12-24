@@ -2518,7 +2518,6 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
         )
         prefill.enable_kv_packing = False
         prefill._prepared_state_plans = weakref.WeakKeyDictionary()
-        prefill._state_layout_rejections = weakref.WeakKeyDictionary()
         handles = list(
             prefill.maybe_send_extra(
                 prefill._peers["decode"],
@@ -4341,7 +4340,6 @@ class TestNixlWireHv1Tv1(CustomTestCase):
         manager._prepared_state_components = frozenset()
         manager._prepared_state_plans = weakref.WeakKeyDictionary()
         manager._state_layout_indices = count()
-        manager._state_layout_rejections = weakref.WeakKeyDictionary()
         manager.request_status = {}
         manager.transfer_infos = {}
         manager.requires_dcp_relayout = Mock(return_value=False)

@@ -120,7 +120,6 @@ class TestNixlEmptyStateTransfer(CustomTestCase):
                 mgr._prepared_state_components = frozenset({0})
                 mgr._prepared_state_plans = weakref.WeakKeyDictionary()
                 mgr._state_layout_indices = itertools.count()
-                mgr._state_layout_rejections = weakref.WeakKeyDictionary()
                 mgr.kv_args = SimpleNamespace(
                     state_types=[StateType.MAMBA],
                     state_data_ptrs=[[0x10000, 0x11000]],
@@ -144,9 +143,9 @@ class TestNixlEmptyStateTransfer(CustomTestCase):
                 )
 
                 # Registration records the rejection; each transfer to the peer fails.
-                mgr._prepare_state_xfer(peer)
+                peer = mgr._prepare_state_xfer(peer)
 
-                self.assertIn("stride mismatch", mgr._state_layout_rejections[peer])
+                self.assertIn("stride mismatch", peer.state_layout_rejection)
                 self.assertFalse(mgr._prepared_state_plans)
                 agent.prep_xfer_dlist.assert_not_called()
                 with self.assertRaisesRegex(RuntimeError, "stride mismatch"):
@@ -192,7 +191,6 @@ class TestNixlEmptyStateTransfer(CustomTestCase):
                 mgr.is_mla_backend = False
                 mgr._prepared_state_plans = weakref.WeakKeyDictionary()
                 mgr._state_layout_indices = itertools.count()
-                mgr._state_layout_rejections = weakref.WeakKeyDictionary()
                 mgr.kv_args = SimpleNamespace(
                     engine_rank=0,
                     state_types=[StateType.MAMBA],
@@ -265,7 +263,6 @@ class TestNixlDraftRingTransfer(CustomTestCase):
         mgr.attn_cp_size = 1
         mgr.attn_cp_rank = 0
         mgr._prepared_state_plans = weakref.WeakKeyDictionary()
-        mgr._state_layout_rejections = weakref.WeakKeyDictionary()
         mgr.kv_args = SimpleNamespace(
             gpu_id=0,
             prefill_start_layer=0,
@@ -1730,7 +1727,6 @@ class TestNixlInvalidatedPeerReload(CustomTestCase):
         mgr._num_slots_src = 4
         mgr._prepared_state_plans = weakref.WeakKeyDictionary()
         mgr._prepared_state_components = frozenset()
-        mgr._state_layout_rejections = weakref.WeakKeyDictionary()
         mgr._peer_reload_lock = threading.Lock()
         mgr._peer_reload_times = weakref.WeakKeyDictionary()
         mgr.kv_args = SimpleNamespace(
@@ -1972,7 +1968,7 @@ class TestNixlInvalidatedPeerReload(CustomTestCase):
                 ),
             )
             peer = mgr._prepare_payload_xfer(mgr._import_peer(reg))
-            mgr._prepare_state_xfer(peer)
+            peer = mgr._prepare_state_xfer(peer)
             mgr._peers["dropped"] = peer
             return peer
 
@@ -2075,7 +2071,6 @@ class TestNixlUnifiedMemory(CustomTestCase):
         mgr._peer_agents = {}
         mgr._prepared_state_plans = weakref.WeakKeyDictionary()
         mgr._state_layout_indices = itertools.count()
-        mgr._state_layout_rejections = weakref.WeakKeyDictionary()
         return mgr
 
     def _registration(
@@ -2182,7 +2177,7 @@ class TestNixlUnifiedMemory(CustomTestCase):
         mgr.disaggregation_mode = DisaggregationMode.PREFILL
         mgr.requires_dcp_relayout = MagicMock(return_value=False)
         mgr.check_peer_aux_buffer_count = MagicMock()
-        mgr._prepare_state_xfer = MagicMock()
+        mgr._prepare_state_xfer = MagicMock(side_effect=lambda p: p)
         agent = DlistCaptureAgent()
         mgr.transport = NixlTransport(agent=agent)
         mgr._num_slots_src = 4
@@ -2275,7 +2270,7 @@ class TestNixlUnifiedMemory(CustomTestCase):
         mgr.disaggregation_mode = DisaggregationMode.PREFILL
         mgr.check_peer_aux_buffer_count = MagicMock()
         mgr._prepare_payload_xfer = MagicMock(side_effect=lambda p: p)
-        mgr._prepare_state_xfer = MagicMock()
+        mgr._prepare_state_xfer = MagicMock(side_effect=lambda p: p)
         mgr._on_prefill_inbound(peer)
         self.assertIsNotNone(mgr._peers["decode"].layout_rejection)
         self.assertIsNone(mgr._peers["decode"].remote)
@@ -2321,7 +2316,7 @@ class TestNixlUnifiedMemory(CustomTestCase):
         mgr.disaggregation_mode = DisaggregationMode.PREFILL
         mgr.check_peer_aux_buffer_count = MagicMock()
         mgr._prepare_payload_xfer = MagicMock(side_effect=lambda p: p)
-        mgr._prepare_state_xfer = MagicMock()
+        mgr._prepare_state_xfer = MagicMock(side_effect=lambda p: p)
         for field, value in (
             (None, None),
             ("unified_layout", None),

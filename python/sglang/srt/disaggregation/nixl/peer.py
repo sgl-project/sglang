@@ -50,3 +50,4 @@ class NixlPeer(Peer, frozen=True, eq=False):
     dst_homogeneous_mem_kind: Optional[str] = None
     kv_xfer_segments: Optional[List[KVXferPreparedSegment]] = None
     slice_dst: Optional[SliceDstGeometry] = None
+    state_layout_rejection: Optional[str] = None
