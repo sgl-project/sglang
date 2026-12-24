@@ -218,7 +218,6 @@ class MoeRowTransport(ComputeTransport):
                 )
         elif (
             do_shared_local
-            and get_parallel().dp_lane_group is not None
             and not _is_hip
             and hidden_states.is_cuda
             and hidden_states.dtype == torch.bfloat16
@@ -227,6 +226,7 @@ class MoeRowTransport(ComputeTransport):
             and forward_batch.dp_padding_mode.is_max_len()
             and forward_batch.forward_mode.is_decode()
             and get_parallel().attn_tp_size > 1
+            and get_parallel().dp_lane_group is not None
         ):
             gathered = get_global_dp_buffer(get_parallel().tp_group)
             comm = get_dp_tbo_comm_stream()

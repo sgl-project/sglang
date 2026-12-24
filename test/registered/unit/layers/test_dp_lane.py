@@ -1,6 +1,7 @@
 """Check the replicated DP gather mapping and its fallback on CPU."""
 
 import unittest
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
@@ -14,6 +15,23 @@ register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
 
 class TestDpLane(unittest.TestCase):
+    def test_partial_gather_does_not_require_a_lane(self):
+        # This parallel context deliberately has no dp_lane_group.
+        def gather(out, rows):
+            out.copy_(torch.cat((rows, rows + 1)))
+
+        parallel = SimpleNamespace(
+            attn_tp_size=1, tp_group=SimpleNamespace(all_gather_into_tensor=gather)
+        )
+        local = torch.ones((2, 4), dtype=torch.bfloat16)
+        output = torch.empty((4, 4), dtype=local.dtype)
+        with (
+            patch.object(dp_attention, "get_parallel", return_value=parallel),
+            patch.object(dp_attention, "world_dp_gather_enabled", return_value=False),
+        ):
+            dp_attention._dp_gather_via_all_gather(output, local, is_partial=True)
+        torch.testing.assert_close(output, torch.cat((local, local + 1)))
+
     def test_layout(self):
         for dp in (2, 4, 8):
             for width in (2, 4, 8):
@@ -92,7 +110,7 @@ class TestDpLane(unittest.TestCase):
             patch.object(dp_attention, "attn_tp_reduce_scatter_tensor") as scatter,
         ):
             dp_attention._dp_gather_via_all_gather(
-                output, local, None, False, attn_tp_replicated=True
+                output, local, False, attn_tp_replicated=True
             )
             self.assertTrue(torch.equal(output, expected))
             lane.all_gather_into_tensor.assert_called_once_with(output, local)
@@ -100,7 +118,7 @@ class TestDpLane(unittest.TestCase):
             # A nonzero peer contribution distinguishes partial sums from replicas.
             scatter.side_effect = lambda shard, rows: shard.copy_(rows[:1] + 1)
             output.fill_(float("nan"))
-            dp_attention._dp_gather_via_all_gather(output, local.clone(), None, True)
+            dp_attention._dp_gather_via_all_gather(output, local.clone(), True)
             self.assertTrue(torch.equal(output, expected + 1))
             scatter.assert_called_once()
             tp.all_gather_into_tensor.assert_called_once()
@@ -109,7 +127,7 @@ class TestDpLane(unittest.TestCase):
             output.fill_(float("nan"))
             with get_parallel().override(dp_lane_group=None):
                 dp_attention._dp_gather_via_all_gather(
-                    output, local, None, False, attn_tp_replicated=True
+                    output, local, False, attn_tp_replicated=True
                 )
             self.assertTrue(torch.equal(output, expected))
             self.assertEqual(scatter.call_count, 2)

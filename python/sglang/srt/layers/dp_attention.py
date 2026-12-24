@@ -798,27 +798,25 @@ def _dp_gather_via_all_reduce(
 def _dp_gather_via_all_gather(
     global_tokens: torch.Tensor,
     local_tokens: torch.Tensor,
-    forward_batch: ForwardBatch,
     is_partial: bool,
     *,
     attn_tp_replicated: bool = False,
 ):
     use_world = world_dp_gather_enabled()
-    lane = get_parallel().dp_lane_group
     # Only fixed-layout, already replicated rows may use independent lanes.
     # The partial, CP, elastic and variable-length paths are unchanged.
     if (
-        lane is not None
-        and attn_tp_replicated
+        attn_tp_replicated
         and not is_partial
         and not use_world
         and get_flags().dp.scoped_gather_slot is None
         and get_parallel().attn_cp_size == 1
-        and get_parallel().attn_dp_size == lane.world_size
-        and get_parallel().attn_tp_size * lane.world_size == get_parallel().tp_size
         and global_tokens.dtype == torch.bfloat16
         and global_tokens.ndim == 2
         and global_tokens.shape[0] > 0
+        and (lane := get_parallel().dp_lane_group) is not None
+        and get_parallel().attn_dp_size == lane.world_size
+        and get_parallel().attn_tp_size * lane.world_size == get_parallel().tp_size
     ):
         assert local_tokens.shape[0] * lane.world_size == global_tokens.shape[0]
         assert local_tokens.shape[1:] == global_tokens.shape[1:]
@@ -1097,8 +1095,6 @@ def _dp_gatherv_sizes(forward_batch) -> Optional[List[int]]:
 def _dp_gather_via_all_gatherv(
     global_tokens: torch.Tensor,
     local_tokens: torch.Tensor,
-    forward_batch: ForwardBatch,
-    is_partial: bool,
     sizes: List[int],
 ):
     # attn_tp_size == 1: each DP rank contributes exactly `sizes[rank]` rows.
@@ -1199,9 +1195,7 @@ def _dp_gather(
         if _gatherv_sizes is None or sum(_gatherv_sizes) != global_tokens.shape[0]:
             _gatherv_sizes = _dp_gatherv_sizes(forward_batch)
         if _gatherv_sizes is not None and sum(_gatherv_sizes) == global_tokens.shape[0]:
-            _dp_gather_via_all_gatherv(
-                global_tokens, local_tokens, forward_batch, is_partial, _gatherv_sizes
-            )
+            _dp_gather_via_all_gatherv(global_tokens, local_tokens, _gatherv_sizes)
             return
     if (
         forward_batch.dp_padding_mode is not None
@@ -1210,7 +1204,6 @@ def _dp_gather(
         _dp_gather_via_all_gather(
             global_tokens,
             local_tokens,
-            forward_batch,
             is_partial,
             attn_tp_replicated=attn_tp_replicated,
         )

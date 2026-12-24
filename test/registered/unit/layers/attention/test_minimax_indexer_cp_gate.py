@@ -26,7 +26,6 @@ SUPPORTED = dict(
     topk=16,
     score_type="max",
     max_kv_len=1 << 20,
-    radix_topk=True,
     draft_is_chain=True,
     tbo=False,
     hisparse=False,

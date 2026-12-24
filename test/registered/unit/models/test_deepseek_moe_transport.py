@@ -18,6 +18,16 @@ register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
 
 class TestOverlappedTransport(unittest.TestCase):
+    def test_eager_skips_leader_lane_flag(self):
+        from sglang.srt.models import deepseek_v4_boundary as boundary
+
+        with (
+            patch.object(boundary, "get_is_capture_mode", return_value=False),
+            patch.object(boundary, "envs") as flags,
+        ):
+            self.assertFalse(boundary._use_moe_leader_lane(None, cp=False))
+            flags.SGLANG_DSV41_MOE_LEADER_LANE.get.assert_not_called()
+
     def test_interleaved_microbatches_keep_events_and_buffers_separate(self):
         trace = []
         compute = SimpleNamespace(
@@ -304,12 +314,7 @@ class TestV4ReductionPolicy(CustomTestCase):
             patch.object(deepseek_v4, "_use_aiter", False),
             patch.object(deepseek_v4, "_is_hip", False),
             patch.object(deepseek_v4, "is_dsa_enable_prefill_cp", return_value=False),
-            patch.object(
-                deepseek_v4, "is_cross_layer_mhc_fusion_enabled", return_value=False
-            ),
-            patch.object(
-                deepseek_v4, "_is_fused_mhc_post_pre_enabled_xpu", return_value=False
-            ),
+            patch.object(deepseek_v4, "_use_fused_mhc_post_pre", return_value=False),
         ):
             install_model_execution_configs(
                 {

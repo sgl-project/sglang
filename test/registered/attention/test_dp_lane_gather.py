@@ -41,11 +41,9 @@ def worker():
 
     def gather():
         # The old gather may zero its input on nonleaders.
-        _dp_gather_via_all_gather(reference, replica.clone(), None, False)
-        _dp_gather_via_all_gather(
-            candidate, replica, None, False, attn_tp_replicated=True
-        )
-        _dp_gather_via_all_gather(fallback, private.clone(), None, False)
+        _dp_gather_via_all_gather(reference, replica.clone(), False)
+        _dp_gather_via_all_gather(candidate, replica, False, attn_tp_replicated=True)
+        _dp_gather_via_all_gather(fallback, private.clone(), False)
 
     def update(step):
         replica.copy_(rows + dp_rank * 40 + step)
