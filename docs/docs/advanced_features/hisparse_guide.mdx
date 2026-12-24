@@ -65,12 +65,12 @@ With hybrid DSA/KDA models such as GLM-5.3-Flash, decode stores DSA KV in the ho
   </thead>
   <tbody>
     <tr>
-      <td><code>--enable-hisparse</code></td>
+      <td><code>{"--enable-hisparse"}</code></td>
       <td>flag; default: disabled</td>
       <td>Enable HiSparse on the decode instance</td>
     </tr>
     <tr>
-      <td><code>--hisparse-config</code></td>
+      <td><code>{"--hisparse-config"}</code></td>
       <td>JSON string</td>
       <td>Configuration for HiSparse (see below)</td>
     </tr>

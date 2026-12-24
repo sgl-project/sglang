@@ -1,19 +1,36 @@
-"""Kimi-K3 CPU checks: expert layout metadata and the prefill MoE autotune gate."""
+"""Kimi-K3 CPU checks: expert layout metadata, the prefill MoE autotune gate,
+and the MoE top-k format."""
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
 from sglang.srt.configs.kimi_linear import KimiLinearConfig
+from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
-from sglang.srt.layers.moe.utils import MoeA2ABackend
+from sglang.srt.layers.moe.topk import TopKOutputFormat
+from sglang.srt.layers.moe.utils import (
+    MoeA2ABackend,
+    MoeRunnerBackend,
+    RoutingMethodType,
+)
+from sglang.srt.layers.quantization.modelopt_quant import ModelOptFp4Config
 from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod
+from sglang.srt.models import kimi_k3
 from sglang.srt.models.kimi_k3 import (
     KimiK3ForConditionalGeneration,
     KimiK3LinearForCausalLM,
 )
-from sglang.srt.runtime_context import get_context, get_disagg, get_exec, get_flags
+from sglang.srt.runtime_context import (
+    get_context,
+    get_disagg,
+    get_exec,
+    get_flags,
+    get_model,
+    get_parallel,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -106,6 +123,74 @@ class TestKimiK3PrefillMoeAutotune(CustomTestCase):
                 get_exec().kernel.override(flashinfer_autotune_skip_ops=skip_ops),
             ):
                 self.assertEqual(Model.wants_prefill_autotune(model), expected)
+
+
+class _TrtllmRoutedExperts(torch.nn.Module):
+    """Routed experts whose NVFP4 method resolved ``auto`` to TRT-LLM at load."""
+
+    runner_backend = MoeRunnerBackend.FLASHINFER_TRTLLM
+    routing_method_type = RoutingMethodType.DeepSeekV3
+    should_fuse_routed_scaling_factor_in_topk = True
+
+    def __init__(self, **kwargs):
+        super().__init__()
+
+
+class _Gate(torch.nn.Module):
+    def __init__(self, config, **kwargs):
+        super().__init__()
+        self.e_score_correction_bias = torch.zeros(config.num_experts)
+
+
+class TestKimiK3MoeTopKFormat(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        self.enterContext(
+            get_context().override_server_args(ep_num_redundant_experts=0)
+        )
+        self.enterContext(
+            get_flags().moe.override(
+                runner_backend=MoeRunnerBackend.AUTO,
+                a2a_backend=MoeA2ABackend.NONE,
+            )
+        )
+        self.enterContext(get_model().override(shared_experts=SharedExpertsConfig()))
+
+    def test_auto_resolved_to_trtllm_keeps_precomputed_topk(self):
+        """Under auto, a SiTU layer whose experts resolve to TRT-LLM passes precomputed
+        top-k: TRT-LLM cannot route from the fused front's row-strided logits."""
+        config = SimpleNamespace(
+            hidden_size=16,
+            moe_intermediate_size=32,
+            moe_renormalize=True,
+            routed_scaling_factor=2.5,
+            num_shared_experts=0,
+            routed_expert_hidden_size=None,
+            num_experts=8,
+            num_experts_per_token=2,
+            hidden_act="situ",
+            activation_situ_beta=4.0,
+            activation_situ_linear_beta=25.0,
+            num_expert_group=1,
+            topk_group=1,
+            moe_router_activation_func="sigmoid",
+        )
+        with (
+            get_parallel().override(tp_size=1, shared_experts_tp_size=None),
+            patch.object(kimi_k3, "MoEGate", _Gate),
+            patch.object(
+                kimi_k3, "get_moe_impl_class", return_value=_TrtllmRoutedExperts
+            ),
+        ):
+            moe = kimi_k3.KimiK3MoE(
+                config,
+                quant_config=ModelOptFp4Config(
+                    is_checkpoint_nvfp4_serialized=True,
+                    group_size=16,
+                    exclude_modules=[],
+                ),
+            )
+        self.assertIs(moe.topk.topk_config.output_format, TopKOutputFormat.STANDARD)
 
 
 if __name__ == "__main__":

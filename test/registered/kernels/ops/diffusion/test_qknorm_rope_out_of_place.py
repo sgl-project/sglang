@@ -46,6 +46,52 @@ def test_out_of_place_qknorm_rope_matches_inplace_and_keeps_inputs() -> None:
     assert torch.equal(q_out, q_ref) and torch.equal(k_out, k_ref)
 
 
+def _warp_inputs(T, H, D, dtype, g):
+    qkv = (3 * torch.randn(T, 3 * H * D, generator=g)).to("cuda", dtype)
+    q = qkv[:, : H * D].view(T, H, D)
+    k = qkv[:, H * D : 2 * H * D].view(T, H, D)
+    qw = (torch.rand(D, generator=g) + 0.5).to("cuda", dtype)
+    kw = (torch.rand(D, generator=g) + 0.5).to("cuda", dtype)
+    return q, k, qw, kw
+
+
+def _check_warp_parity(
+    qk, cache, pos, *, rope_dim, is_neox, round_norm, full_width, out_of_place, eps
+):
+    from sglang.kernels.ops.diffusion.rope.qknorm_rope_jit import (
+        _jit_qknorm_rope_module,
+    )
+
+    q, k, qw, kw = qk
+    T, H, D = q.shape
+    dtype, cache_dtype = q.dtype, cache.dtype
+    outputs = []
+    for half_warp in (False, True):
+        module = _jit_qknorm_rope_module(
+            D,
+            rope_dim,
+            is_neox,
+            dtype,
+            cache_dtype,
+            round_norm,
+            False,
+            full_width,
+            out_of_place,
+            half_warp=half_warp,
+        )
+        if out_of_place:
+            q_out = torch.empty(T, H, D, device="cuda", dtype=dtype)
+            k_out = torch.empty_like(q_out)
+            module.qknorm_rope_out_of_place(q, k, q_out, k_out, qw, kw, cache, pos, eps)
+            outputs.append((q_out, k_out))
+        else:
+            q2, k2 = q.clone(), k.clone()
+            module.qknorm_rope(q2, k2, qw, kw, cache, pos, eps)
+            outputs.append((q2, k2))
+    (q_ref, k_ref), (q_new, k_new) = outputs
+    assert torch.equal(q_ref, q_new) and torch.equal(k_ref, k_new)
+
+
 # each case JIT-builds two modules, so these cover the branches, not the product:
 # H3's own config both ways, the FP32-cache, FP16, int32 and rope-width paths, then
 # the other layouts that run two rows per warp (FLUX / Qwen-Image / FLUX 3 / Krea2 /
@@ -86,47 +132,23 @@ def test_two_rows_per_warp_match_one_row_per_warp(
     """head_dim 128 runs two rows per warp; its bytes must equal the
     one-row-per-warp kernel's on every arch, RoPE layout and rounding mode.
     A token count above the resident warp count takes the token-major loop."""
-    from sglang.kernels.ops.diffusion.rope.qknorm_rope_jit import (
-        _jit_qknorm_rope_module,
-    )
-
     H, D = 7, 128
     g = torch.Generator(device="cpu").manual_seed(rope_dim)
-    qkv = (3 * torch.randn(T, 3 * H * D, generator=g)).to("cuda", dtype)
-    q = qkv[:, : H * D].view(T, H, D)
-    k = qkv[:, H * D : 2 * H * D].view(T, H, D)
-    qw = (torch.rand(D, generator=g) + 0.5).to("cuda", dtype)
-    kw = (torch.rand(D, generator=g) + 0.5).to("cuda", dtype)
+    qk = _warp_inputs(T, H, D, dtype, g)
     freqs = 50 * torch.randn(T, rope_dim if full_width else rope_dim // 2, generator=g)
     cache = torch.cat((freqs.cos(), freqs.sin()), -1).to("cuda", cache_dtype)
     pos = torch.randperm(T, generator=g).to("cuda", pos_dtype)
-    outputs = []
-    for half_warp in (False, True):
-        module = _jit_qknorm_rope_module(
-            D,
-            rope_dim,
-            is_neox,
-            dtype,
-            cache_dtype,
-            round_norm,
-            False,
-            full_width,
-            out_of_place,
-            half_warp=half_warp,
-        )
-        if out_of_place:
-            q_out = torch.empty(T, H, D, device="cuda", dtype=dtype)
-            k_out = torch.empty_like(q_out)
-            module.qknorm_rope_out_of_place(
-                q, k, q_out, k_out, qw, kw, cache, pos, 1e-5
-            )
-            outputs.append((q_out, k_out))
-        else:
-            q2, k2 = q.clone(), k.clone()
-            module.qknorm_rope(q2, k2, qw, kw, cache, pos, 1e-5)
-            outputs.append((q2, k2))
-    (q_ref, k_ref), (q_new, k_new) = outputs
-    assert torch.equal(q_ref, q_new) and torch.equal(k_ref, k_new)
+    _check_warp_parity(
+        qk,
+        cache,
+        pos,
+        rope_dim=rope_dim,
+        is_neox=is_neox,
+        round_norm=round_norm,
+        full_width=full_width,
+        out_of_place=out_of_place,
+        eps=1e-5,
+    )
 
 
 @pytest.mark.parametrize("T", [1037, 50316])
@@ -137,47 +159,23 @@ def test_four_rows_per_warp_match_one_row_per_warp(
 ) -> None:
     """head_dim 64 (H3's video VAE: 32 heads, rope 48, rounded NeoX) runs four
     rows per warp; its bytes must equal the one-row-per-warp kernel's."""
-    from sglang.kernels.ops.diffusion.rope.qknorm_rope_jit import (
-        _jit_qknorm_rope_module,
-    )
-
     H, D, rope_dim = 32, 64, 48
     g = torch.Generator(device="cpu").manual_seed(T)
-    qkv = (3 * torch.randn(T, 3 * H * D, generator=g)).to("cuda", dtype)
-    q = qkv[:, : H * D].view(T, H, D)
-    k = qkv[:, H * D : 2 * H * D].view(T, H, D)
-    qw = (torch.rand(D, generator=g) + 0.5).to("cuda", dtype)
-    kw = (torch.rand(D, generator=g) + 0.5).to("cuda", dtype)
+    qk = _warp_inputs(T, H, D, dtype, g)
     freqs = 50 * torch.randn(1797, rope_dim // 2, generator=g)
     cache = torch.cat((freqs.cos(), freqs.sin()), -1).to("cuda", dtype)
     pos = torch.randint(0, 1797, (T,), generator=g).to("cuda", torch.int64)
-    outputs = []
-    for four_rows in (False, True):
-        module = _jit_qknorm_rope_module(
-            D,
-            rope_dim,
-            True,
-            dtype,
-            dtype,
-            True,
-            False,
-            False,
-            out_of_place,
-            half_warp=four_rows,
-        )
-        if out_of_place:
-            q_out = torch.empty(T, H, D, device="cuda", dtype=dtype)
-            k_out = torch.empty_like(q_out)
-            module.qknorm_rope_out_of_place(
-                q, k, q_out, k_out, qw, kw, cache, pos, 1e-6
-            )
-            outputs.append((q_out, k_out))
-        else:
-            q2, k2 = q.clone(), k.clone()
-            module.qknorm_rope(q2, k2, qw, kw, cache, pos, 1e-6)
-            outputs.append((q2, k2))
-    (q_ref, k_ref), (q_new, k_new) = outputs
-    assert torch.equal(q_ref, q_new) and torch.equal(k_ref, k_new)
+    _check_warp_parity(
+        qk,
+        cache,
+        pos,
+        rope_dim=rope_dim,
+        is_neox=True,
+        round_norm=True,
+        full_width=False,
+        out_of_place=out_of_place,
+        eps=1e-6,
+    )
 
 
 @pytest.mark.parametrize("out_of_place", [False, True])
