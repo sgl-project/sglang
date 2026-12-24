@@ -2450,6 +2450,8 @@ class DenoisingStage(PipelineStage):
             and dtype in (torch.float16, torch.bfloat16)
         ):
             kept.add(AttentionBackendEnum.FA)
+            if torch.version.hip is None:
+                kept.update(attention_layer._VARLEN_ATTN_IMPL_BACKENDS)
         return all(
             module.backend in kept
             for module in current_model.modules()
