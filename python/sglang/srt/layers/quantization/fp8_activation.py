@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING
 import torch
 
 from sglang.kernels.fused_op import get_fused_op_backend
+from sglang.srt.layers import layernorm_sp
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import (
     get_exec,
     get_forward,
@@ -100,11 +102,17 @@ def deepgemm_takes_fp8_group_input(linear) -> bool:
     )
 
 
-def deepgemm_prefers_bf16_input(linear, num_tokens: int) -> bool:
+def deepgemm_prefers_bf16_input(
+    linear,
+    num_tokens: int,
+    forward_mode: ForwardMode | None = None,
+) -> bool:
     """Whether ``linear`` should keep a BF16 input instead of pre-quantizing:
     sequence-parallel column projections all-gather BF16 first, and small-M
     W8A16 projections bypass FP8 activation quantization for M <= 16."""
-    if get_forward().sp_active:
+    if get_forward().sp_active or (
+        forward_mode is not None and layernorm_sp.runs_sp(forward_mode, num_tokens)
+    ):
         return True
     return bool(
         getattr(linear, "small_m_w8a16", False)
@@ -160,12 +168,23 @@ def resolve_deepgemm_norm_quant_formats(
     if not any(cache) or not fp8_group_quant_fusion_allowed():
         return "", ""
     num_tokens = positions.shape[-1] if positions is not None else 0
+    if get_forward().sp_active or (
+        layernorm_sp.runs_sp(forward_batch.forward_mode, num_tokens)
+        if positions is not None
+        else (
+            forward_batch.forward_mode == ForwardMode.EXTEND
+            and layernorm_sp.layernorm_sp_enabled()
+        )
+    ):
+        return "", ""
     return tuple(
         (
             quant
             if quant
             and boundary.reads_quantized(forward_batch)
-            and not deepgemm_prefers_bf16_input(linear, num_tokens)
+            and not deepgemm_prefers_bf16_input(
+                linear, num_tokens, forward_batch.forward_mode
+            )
             else ""
         )
         for quant, boundary, linear in zip(cache, boundaries, linears)

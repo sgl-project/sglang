@@ -325,7 +325,9 @@ def _norm_quant_kernel(quant_format: str):
     input from it: the input norm, fused with the quantization this format
     wants. Without a residual (the first layer, or one already folded into
     hidden_states) the input itself becomes the residual."""
-    if _is_cuda and get_platform().is_sm100 and quant_format == "fp8_ue8m0":
+    if not quant_format:
+        return _update_and_read_residual_plain
+    if _is_sm100_supported and quant_format == "fp8_ue8m0":
         return _update_and_read_residual_cuda_fp8_group
     if _use_aiter and _is_gfx95_supported and "mxfp4" in quant_format:
         return _update_and_read_residual_aiter_mxfp4

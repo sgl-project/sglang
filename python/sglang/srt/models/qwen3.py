@@ -635,18 +635,16 @@ class Qwen3DecoderLayer(nn.Module):
         """quant_format for the attention and FFN input norms: fuses the 1x128
         fp8 quant of qkv_proj / gate_up_proj into the norm (aiter gfx95 decode,
         or Blackwell SM100/SM103 DeepGEMM decode + extend)."""
+        if self._decode_quant_formats == ("", ""):
+            return "", ""
         use_aiter_fp8 = _use_aiter and _is_gfx95
-        use_cuda_fp8 = not use_aiter_fp8 and _is_cuda and get_platform().is_sm100
         if use_aiter_fp8:
             if not forward_batch.forward_mode.is_decode():
                 return "", ""
-        elif use_cuda_fp8:
-            if not (
-                forward_batch.forward_mode.is_decode()
-                or forward_batch.forward_mode.is_extend()
-            ):
-                return "", ""
-        else:
+        elif not (
+            forward_batch.forward_mode.is_decode()
+            or forward_batch.forward_mode.is_extend()
+        ):
             return "", ""
 
         linears = (self.self_attn.qkv_proj, self.mlp.gate_up_proj)
@@ -673,17 +671,20 @@ class Qwen3DecoderLayer(nn.Module):
         # The layer input may be an opaque OwedOutput; positions has one entry
         # per token (in its last dim under M-RoPE).
         num_tokens = positions.shape[-1]
-        prefers_bf16 = (
-            aiter_prefers_bf16_input if use_aiter_fp8 else deepgemm_prefers_bf16_input
-        )
-        # A read that the input moves after (attention DP, scattered rows)
-        # cannot hand on the quantized input.
+        # A read that the input moves after (attention DP, scattered rows,
+        # layer-norm SP) cannot hand on the quantized input.
         return tuple(
             (
                 quant
                 if quant
                 and boundary.reads_quantized(forward_batch)
-                and not prefers_bf16(linear, num_tokens)
+                and not (
+                    aiter_prefers_bf16_input(linear, num_tokens)
+                    if use_aiter_fp8
+                    else deepgemm_prefers_bf16_input(
+                        linear, num_tokens, forward_batch.forward_mode
+                    )
+                )
                 else ""
             )
             for quant, boundary, linear in zip(

@@ -232,10 +232,10 @@ __global__ __launch_bounds__(kWarpsPerRow* device::kWarpThreads* kRowsPerCTA) vo
 
     // Pack the 4 UE8M0 scale bytes of this warp into a single coalesced int32 store.
     const uint32_t my_byte = (group_idx < kNumGroups) ? static_cast<uint32_t>(exp & 0xFF) : 0u;
-    const uint32_t b0 = __shfl_sync(0xffffffffu, my_byte, 0);
-    const uint32_t b1 = __shfl_sync(0xffffffffu, my_byte, 8);
-    const uint32_t b2 = __shfl_sync(0xffffffffu, my_byte, 16);
-    const uint32_t b3 = __shfl_sync(0xffffffffu, my_byte, 24);
+    const uint32_t b0 = warp::broadcast(my_byte, 0);
+    const uint32_t b1 = warp::broadcast(my_byte, 8);
+    const uint32_t b2 = warp::broadcast(my_byte, 16);
+    const uint32_t b3 = warp::broadcast(my_byte, 24);
     if (valid && lane_id == 0 && packed_g < kPackedGroups) {
       const uint32_t packed = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
       params.output_s[static_cast<int64_t>(packed_g) * params.scale_group_stride + row] = static_cast<int32_t>(packed);
