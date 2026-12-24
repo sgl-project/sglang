@@ -49,6 +49,7 @@ struct Compress4DecodeParams {
   void* __restrict__ kv_output;
   const void* __restrict__ score_bias;
   const PlanD* __restrict__ plan_d;
+  int64_t kv_input_stride;
   uint32_t batch_size;
 };
 
@@ -59,6 +60,7 @@ struct Compress4PrefillParams {
   const void* __restrict__ score_bias;
   const PlanC* __restrict__ plan_c;
   const PlanW* __restrict__ plan_w;
+  int64_t kv_input_stride;
   uint32_t num_compress;
   uint32_t num_write;
 };
@@ -82,6 +84,7 @@ SGL_DEVICE void c4_forward(
     const InputFloat* kv_src,     // ragged pointer at position = 4n + 3
     OutFloat* kv_out,
     const InputFloat* score_bias,
+    const int64_t kv_input_stride,
     const bool should_overlap,
     const int32_t buffer_len) {
   using namespace device;
@@ -99,11 +102,10 @@ SGL_DEVICE void c4_forward(
 
   if constexpr (std::is_same_v<BufferFloat, InputFloat>) {
     if (should_overlap) {
-      const auto kv_start = kv_src - 7 * Trait::kElementSize;  // point to start
+      const auto kv_start = kv_src - 7 * kv_input_stride;  // point to start
 #pragma unroll
       for (int32_t i = 0; i < 4; ++i) {
-        const auto src = i < buffer_len ? kv_buf_0 : kv_start;
-        const auto base = src + i * Trait::kElementSize;
+        const auto base = i < buffer_len ? (kv_buf_0 + i * Trait::kElementSize) : (kv_start + i * kv_input_stride);
         kv[i] = gmem_in.load(base);
         score[i] = gmem_in.load(base + Trait::kScoreOffset);
       }
@@ -117,18 +119,18 @@ SGL_DEVICE void c4_forward(
       }
     }
 
-    const auto kv_start = kv_src - 3 * Trait::kElementSize;  // point to start
+    const auto kv_start = kv_src - 3 * kv_input_stride;  // point to start
 #pragma unroll
     for (int32_t i = 0; i < 4; ++i) {
-      const auto src = i + 4 < buffer_len ? kv_buf_1 : kv_start;
-      const auto base = src + i * Trait::kElementSize + Trait::kOverlapOffset;
+      const auto base = (i + 4 < buffer_len ? (kv_buf_1 + i * Trait::kElementSize) : (kv_start + i * kv_input_stride)) +
+                        Trait::kOverlapOffset;
       kv[i + 4] = gmem_in.load(base);
       score[i + 4] = gmem_in.load(base + Trait::kScoreOffset);
     }
   } else {  // mixed dtype
     using StorageBuffer = AlignedVector<BufferFloat, kTileElements>;
     const auto gmem_buffer = tile::Memory<StorageBuffer>::warp();
-    const auto kv_start_0 = kv_src - 7 * Trait::kElementSize;  // point to start
+    const auto kv_start_0 = kv_src - 7 * kv_input_stride;  // point to start
 
 #pragma unroll
     for (int32_t i = 0; i < 4; ++i) {
@@ -142,7 +144,7 @@ SGL_DEVICE void c4_forward(
           score[i][j] = cast<InputFloat>(score_tmp[j]);
         }
       } else if (should_overlap) {
-        const auto base = kv_start_0 + i * Trait::kElementSize;
+        const auto base = kv_start_0 + i * kv_input_stride;
         kv[i] = gmem_in.load(base);
         score[i] = gmem_in.load(base + Trait::kScoreOffset);
       } else {
@@ -153,7 +155,7 @@ SGL_DEVICE void c4_forward(
       }
     }
 
-    const auto kv_start = kv_src - 3 * Trait::kElementSize;  // point to start
+    const auto kv_start = kv_src - 3 * kv_input_stride;  // point to start
 #pragma unroll
     for (int32_t i = 0; i < 4; ++i) {
       if (i + 4 < buffer_len) {
@@ -166,7 +168,7 @@ SGL_DEVICE void c4_forward(
           score[i + 4][j] = cast<InputFloat>(score_tmp[j]);
         }
       } else {
-        const auto base = kv_start + i * Trait::kElementSize + Trait::kOverlapOffset;
+        const auto base = kv_start + i * kv_input_stride + Trait::kOverlapOffset;
         kv[i + 4] = gmem_in.load(base);
         score[i + 4] = gmem_in.load(base + Trait::kScoreOffset);
       }
@@ -271,7 +273,7 @@ C4_KERNEL void flash_c4_decode(const __grid_constant__ Compress4DecodeParams par
   const auto kv_buffer = static_cast<BufferFloat*>(params.kv_buffer) + split_offset;
   const auto score_bias = static_cast<const InputFloat*>(params.score_bias) + split_offset;
 
-  const auto kv_src = kv_input + global_bid * Trait::kElementSize;
+  const auto kv_src = kv_input + global_bid * params.kv_input_stride;
   const auto kv_out = kv_output + global_bid * Trait::kHeadDim;
   const auto kv_buf_0 = kv_buffer + plan.read_page_0 * Trait::kPageElementSize;
   const auto kv_buf_1 = kv_buffer + plan.read_page_1 * Trait::kPageElementSize;
@@ -282,7 +284,7 @@ C4_KERNEL void flash_c4_decode(const __grid_constant__ Compress4DecodeParams par
   if (plan.seq_len % 4 == 0) {
     const auto need_overlap = plan.seq_len > 4;
     c4_forward<Trait, kUsePDL, BufferFloat, InputFloat, OutFloat>(
-        kv_buf_0, kv_buf_1, kv_src, kv_out, score_bias, need_overlap, 8);
+        kv_buf_0, kv_buf_1, kv_src, kv_out, score_bias, params.kv_input_stride, need_overlap, 8);
   }
 }
 
@@ -305,7 +307,7 @@ C4_KERNEL void flash_c4_prefill(const __grid_constant__ Compress4PrefillParams p
   const auto score_bias = static_cast<const InputFloat*>(params.score_bias) + split_offset;
   if (plan.is_invalid()) return;
 
-  const auto kv_src = kv_input + plan.ragged_id * Trait::kElementSize;
+  const auto kv_src = kv_input + plan.ragged_id * params.kv_input_stride;
   // Compact output: one row per compress plan, indexed by `global_pid`.
   const auto kv_out = kv_output + global_pid * Trait::kHeadDim;
   const auto kv_buf_0 = kv_buffer + plan.read_page_0 * Trait::kPageElementSize;
@@ -313,7 +315,7 @@ C4_KERNEL void flash_c4_prefill(const __grid_constant__ Compress4PrefillParams p
   const bool need_overlap = plan.seq_len > 4;
   PDLWaitPrimary<kUsePDL>();
   c4_forward<Trait, kUsePDL, BufferFloat, InputFloat, OutFloat>(
-      kv_buf_0, kv_buf_1, kv_src, kv_out, score_bias, need_overlap, plan.buffer_len);
+      kv_buf_0, kv_buf_1, kv_src, kv_out, score_bias, params.kv_input_stride, need_overlap, plan.buffer_len);
 }
 
 template <int64_t kHeadDim, typename BufferFloat, typename InputFloat, typename OutFloat, bool kUsePDL>
@@ -337,7 +339,7 @@ WRITE_KERNEL void write_c4_prefill(const __grid_constant__ Compress4PrefillParam
   if (plan.is_invalid()) return;
 
   // each warp will handle a contiguous region
-  const auto kv_src = kv_input + plan.ragged_id * Trait::kElementSize;
+  const auto kv_src = kv_input + plan.ragged_id * params.kv_input_stride;
   const auto kv_buf = kv_buffer + plan.write_loc * Trait::kElementSize;
   const auto gmem_input = tile::Memory<StorageInput>::warp();
 
@@ -394,6 +396,7 @@ struct FlashCompress4Kernel {
     using namespace host;
 
     auto N = SymbolicSize{"batch_size"};
+    auto kv_input_stride = SymbolicSize{"kv_input_stride"};
     auto device_ = SymbolicDevice{};
     device_.set_options<kDLGPU>();
 
@@ -401,7 +404,8 @@ struct FlashCompress4Kernel {
         .with_dtype<BufferFloat>()
         .with_device(device_)
         .verify(kv_buffer);
-    TensorMatcher({N, Trait::kElementSize})  // kv score input
+    TensorMatcher({N, Trait::kElementSize})  // kv score input (row-strided view allowed)
+        .with_strides({kv_input_stride, 1})
         .with_dtype<InputFloat>()
         .with_device(device_)
         .verify(kv_input);
@@ -416,12 +420,20 @@ struct FlashCompress4Kernel {
 
     const auto plan_d = compress::verify_plan_d(plan_d_, N, device_);
     const auto batch_size = static_cast<uint32_t>(N.unwrap());
+    const int64_t row_stride = kv_input_stride.unwrap();
+    RuntimeCheck(
+        batch_size <= 1 || (row_stride >= Trait::kElementSize && row_stride % kTileElements == 0),
+        "kv_input row stride must be >= ",
+        Trait::kElementSize,
+        " and a multiple of ",
+        kTileElements);
     const auto params = Compress4DecodeParams{
         .kv_buffer = kv_buffer.data_ptr(),
         .kv_input = kv_input.data_ptr(),
         .kv_output = kv_output.data_ptr(),
         .score_bias = ape.data_ptr(),
         .plan_d = plan_d,
+        .kv_input_stride = row_stride,
         .batch_size = batch_size,
     };
     const uint32_t num_blocks = div_ceil(batch_size * kNumSplit, kWarpsPerBlock);
@@ -441,6 +453,7 @@ struct FlashCompress4Kernel {
     auto N = SymbolicSize{"num_q_tokens"};
     auto C = SymbolicSize{"num_c_plans"};
     auto W = SymbolicSize{"num_w_plans"};
+    auto kv_input_stride = SymbolicSize{"kv_input_stride"};
     auto device_ = SymbolicDevice{};
     device_.set_options<kDLGPU>();
 
@@ -448,7 +461,8 @@ struct FlashCompress4Kernel {
         .with_dtype<BufferFloat>()
         .with_device(device_)
         .verify(kv_buffer);
-    TensorMatcher({N, Trait::kElementSize})  // kv score input (ragged)
+    TensorMatcher({N, Trait::kElementSize})  // kv score input (ragged, row-strided view allowed)
+        .with_strides({kv_input_stride, 1})
         .with_dtype<InputFloat>()
         .with_device(device_)
         .verify(kv_input);
@@ -466,6 +480,13 @@ struct FlashCompress4Kernel {
     const auto num_q_tokens = static_cast<uint32_t>(N.unwrap());
     const auto num_c = static_cast<uint32_t>(C.unwrap());
     const auto num_w = static_cast<uint32_t>(W.unwrap());
+    const int64_t row_stride = kv_input_stride.unwrap();
+    RuntimeCheck(
+        num_q_tokens <= 1 || (row_stride >= Trait::kElementSize && row_stride % kTileElements == 0),
+        "kv_input row stride must be >= ",
+        Trait::kElementSize,
+        " and a multiple of ",
+        kTileElements);
     const auto params = Compress4PrefillParams{
         .kv_buffer = kv_buffer.data_ptr(),
         .kv_input = kv_input.data_ptr(),
@@ -473,6 +494,7 @@ struct FlashCompress4Kernel {
         .score_bias = ape.data_ptr(),
         .plan_c = plan_c,
         .plan_w = plan_w,
+        .kv_input_stride = row_stride,
         .num_compress = num_c,
         .num_write = num_w,
     };
