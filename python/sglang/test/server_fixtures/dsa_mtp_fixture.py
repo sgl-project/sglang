@@ -53,7 +53,7 @@ class DsaMtpServerBase(CustomTestCase):
     model: str = ""
     tp_size: int = 8
     attn_dp_size: int = 1
-    mem_fraction_static: Optional[float] = 0.7
+    mem_fraction_static: Optional[float] = None
     extra_server_args = ()
 
     # EAGLE MTP config (fixed across DSA-MTP variants).
