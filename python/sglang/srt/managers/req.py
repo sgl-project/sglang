@@ -98,6 +98,7 @@ from sglang.srt.utils.weight_versions import (
 )
 
 if TYPE_CHECKING:
+    from sglang.srt.disaggregation.utils import FirstTokenEvent
     from sglang.srt.dllm.config import DllmConfig
     from sglang.srt.managers.scheduler_components.request_list import ReqList
     from sglang.srt.mem_cache.storage_prefetch import StagedPrefetchPlan
@@ -177,9 +178,8 @@ class LaunchedPrefillKV:
     # The prefix the tree held at launch, and the forward that wrote it last.
     cached_end: int
     cached_ready: Optional[torch.Event]
-    # Set once the last chunk may leave: its forward's event, and the first
-    # token on the last stage, which has seen that forward end.
-    last_chunk: Optional[Tuple[Optional[torch.Event], Optional[int]]] = None
+    # Set once the last chunk may leave: what its transfer waits for.
+    last_chunk: Optional[Union[torch.Event, FirstTokenEvent]] = None
 
 
 @dataclasses.dataclass(slots=True, kw_only=True)

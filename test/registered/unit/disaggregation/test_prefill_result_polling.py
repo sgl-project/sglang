@@ -1068,9 +1068,6 @@ class _ForwardEvent:
     def record(self, stream=None):
         pass
 
-    def query(self):
-        return self.ready
-
     def synchronize(self):
         self.ready = True
 
@@ -1084,7 +1081,9 @@ class _PPEarlySendScheduler(SchedulerDisaggregationPrefillMixin, SchedulerPPMixi
             Event=_ForwardEvent, current_stream=lambda: None
         )
         self.disagg_prefill_early_sent_rids = set()
-        self.disagg_prefill_early_send_pending = deque()
+        self.disagg_metadata_buffers = SimpleNamespace(
+            output_ids=torch.zeros((4, 16), dtype=torch.int32)
+        )
         self.disagg_prefill_early_send_stats = {"early": 0, "deferred": 0}
         self.disagg_prefill_early_send_on = True
         self.disagg_prefill_bootstrap_queue = SimpleNamespace(finalize_bootstrap=Mock())
@@ -1180,55 +1179,38 @@ class TestPPPrefillEarlySend(CustomTestCase):
         # A stage before the last sends now, fenced on its forward, without aux.
         stage = _PPEarlySendScheduler(is_last_rank=False)
         stage._pp_pd_early_send_last_chunks(batch, None, launch_event)
-        no_aux = dict(first_output_id=None, send_aux=False)
+        no_aux = dict(first_token_pending=False, send_aux=False)
         self.assertEqual(
             stage.sent, [("done", len(done.origin_input_ids), no_aux, launch_event)]
         )
         self.assertEqual(stage.disagg_prefill_early_sent_rids, {"done"})
 
-        # The last stage waits for its forward's first token, then sends it as aux.
+        # The last stage sends now too. Its transfer worker puts the forward's first
+        # token of that request in the aux row, once the forward has ended.
         last = _PPEarlySendScheduler(is_last_rank=True)
+        second = _early_req("second", 6, metadata_buffer_index=2)
+        batch.reqs.append(second)
         last._pp_pd_early_send_last_chunks(
-            batch, _sampled(7, 8, 9, 10, 11), launch_event
+            batch, _sampled(7, 8, 9, 10, 11, 12), launch_event
         )
-        last._pp_pd_flush_early_sends()
-        self.assertEqual(last.sent, [])
-        ((_, ready, _, _),) = last.disagg_prefill_early_send_pending
-        ready.ready = True
-        last._pp_pd_flush_early_sends()
+        with_aux = dict(first_token_pending=True, send_aux=True)
         self.assertEqual(
-            last.sent,
-            [
-                (
-                    "done",
-                    len(done.origin_input_ids),
-                    dict(first_output_id=7, send_aux=True),
-                    None,
-                )
-            ],
+            [s[:3] for s in last.sent], [("done", 8, with_aux), ("second", 8, with_aux)]
         )
-        self.assertFalse(last.disagg_prefill_early_send_pending)
+        first_tokens = last.disagg_metadata_buffers.output_ids[:, 0]
+        self.assertEqual(first_tokens.tolist(), [0, 0, 0, 0])
+        for *_, wait_event in last.sent:
+            wait_event.synchronize()
+        self.assertEqual(first_tokens.tolist(), [7, 0, 12, 0])
 
         # Customized info only exists with the result: that batch keeps its path.
         last = _PPEarlySendScheduler(is_last_rank=True)
         last._pp_pd_early_send_last_chunks(
-            batch, _sampled(7, 8, 9, 10, 11, customized_info={"k": [1]}), launch_event
+            batch,
+            _sampled(7, 8, 9, 10, 11, 12, customized_info={"k": [1]}),
+            launch_event,
         )
-        self.assertFalse(last.disagg_prefill_early_send_pending)
-
-        # Before a micro-batch's result its sends are forced out; an abort that
-        # arrived since launch leaves the request to the result path.
-        last = _PPEarlySendScheduler(is_last_rank=True)
-        late = _early_req("late", 5)
-        last._pp_pd_early_send_last_chunks(
-            _launched([done, late], 6), _sampled(3, 4), launch_event
-        )
-        late.to_finish = FINISH_ABORT("abort")
-        last._pp_pd_flush_early_sends(block_upto_forward_iter=5)
         self.assertEqual(last.sent, [])
-        last._pp_pd_flush_early_sends(block_upto_forward_iter=6)
-        self.assertEqual([s[0] for s in last.sent], ["done"])
-        self.assertEqual(last.sent[0][2], dict(first_output_id=3, send_aux=True))
 
     def _answered(self, stage, *reqs, decode_prefix=0):
         """The consensus poll on which decode's destinations are complete."""
@@ -1247,7 +1229,7 @@ class TestPPPrefillEarlySend(CustomTestCase):
         # A deferred allocation answers while the prompt is computed. The prefix the
         # tree held waits only for the forward before it, the last chunk for its own.
         self.enterContext(published_topology(pp_size=2))
-        no_aux = dict(first_output_id=None, send_aux=False)
+        no_aux = dict(first_token_pending=False, send_aux=False)
         before, own = _ForwardEvent(), _ForwardEvent()
         for decode_prefix, prefix_sent in ((0, True), (4, False), (6, False)):
             with self.subTest(decode_prefix=decode_prefix):
@@ -1284,29 +1266,19 @@ class TestPPPrefillEarlySend(CustomTestCase):
         self.assertEqual(stage.sent, [("chunked", 4, {}, before)])
         self.assertFalse(stage.disagg_prefill_early_sent_rids)
 
-    def test_last_stage_needs_both_the_first_token_and_decodes_answer(self):
+    def test_last_stage_holds_its_chunk_until_decode_answers(self):
         self.enterContext(published_topology(pp_size=2))
-        for token_first in (True, False):
-            with self.subTest(token_first=token_first):
-                last = _PPEarlySendScheduler(is_last_rank=True)
-                req = _early_req("r", 1, pending_bootstrap=True)
-                last._pp_pd_early_send_last_chunks(
-                    _launched([req], 5), _sampled(7), _ForwardEvent()
-                )
-                ((_, ready, _, _),) = last.disagg_prefill_early_send_pending
-                if token_first:
-                    ready.ready = True
-                    last._pp_pd_flush_early_sends()
-                    self.assertEqual(last.sent, [])
-                    self._answered(last, req)
-                else:
-                    self._answered(last, req)
-                    self.assertEqual(last.sent, [])
-                    ready.ready = True
-                    last._pp_pd_flush_early_sends()
-                self.assertEqual(
-                    last.sent, [("r", 8, dict(first_output_id=7, send_aux=True), None)]
-                )
+        last = _PPEarlySendScheduler(is_last_rank=True)
+        req = _early_req("r", 1, pending_bootstrap=True)
+        last._pp_pd_early_send_last_chunks(
+            _launched([req], 5), _sampled(7), _ForwardEvent()
+        )
+        self.assertEqual(last.sent, [])
+        self._answered(last, req)
+        ((*sent, wait_event),) = last.sent
+        self.assertEqual(sent, ["r", 8, dict(first_token_pending=True, send_aux=True)])
+        wait_event.synchronize()
+        self.assertEqual(int(last.disagg_metadata_buffers.output_ids[0, 0]), 7)
 
     def test_only_a_successful_answer_resolves_a_launched_request(self):
         # A failed one is retired from its result, after its forward.
@@ -1343,7 +1315,6 @@ class TestPPPrefillEarlySend(CustomTestCase):
                     result.auxiliary_host_output = object()
                 last = _PPEarlySendScheduler(is_last_rank=True)
                 last._pp_pd_early_send_last_chunks(batch, result, _ForwardEvent())
-                self.assertFalse(last.disagg_prefill_early_send_pending)
                 self.assertEqual(last.sent, [])
 
     def test_stage_keeps_the_aux_for_a_decode_that_runs_pp(self):
@@ -1501,24 +1472,6 @@ class TestPPPrefillEarlySend(CustomTestCase):
         ):
             with self.subTest(state_types=state_types):
                 self.assertEqual(enabled(state_types=state_types), expected)
-
-    def test_flush_before_a_result_waits_only_for_that_results_forward(self):
-        # The result of forward 5 is next: its sends must go out first, while the
-        # later forward 6 stays queued on the GPU instead of being waited for.
-        self.enterContext(published_topology(pp_size=4))
-        last = _PPEarlySendScheduler(is_last_rank=True)
-        for rid, forward_iter, token in (("older", 5, 3), ("newer", 6, 4)):
-            last._pp_pd_early_send_last_chunks(
-                _launched([_early_req(rid, forward_iter)], forward_iter),
-                _sampled(token),
-                _ForwardEvent(),
-            )
-        (_, older, _, _), (_, newer, _, _) = last.disagg_prefill_early_send_pending
-        last._pp_pd_flush_early_sends(block_upto_forward_iter=5)
-        self.assertTrue(older.ready)
-        self.assertFalse(newer.ready)
-        self.assertEqual([s[0] for s in last.sent], ["older"])
-        self.assertEqual(len(last.disagg_prefill_early_send_pending), 1)
 
     def test_sender_without_host_indices_keeps_the_result_path(self):
         # CP all-rank transfer or KV sharding reads the indices on the scheduler,
@@ -1768,7 +1721,7 @@ class _PPPrefillStage(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
         self.attn_cp_cpu_group = None
         self.attn_tp_cpu_group = None
         self.scheduler_stage_metrics = None
-        self.disagg_metadata_buffers = SimpleNamespace(set_buf=lambda req: None)
+        self.disagg_metadata_buffers = SimpleNamespace(set_buf=lambda req, **_: None)
         self.disagg_prefill_transfer_queue = _sending()
         self.waiting_queue = IndexedReqList(ListKind.WAITING)
         self.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
