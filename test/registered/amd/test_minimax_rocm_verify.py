@@ -109,29 +109,27 @@ class TestMiniMaxROCmVerify(unittest.TestCase):
         )
         self.assertEqual(self.batch.seq_lens.tolist(), [4095, 255])
 
-    def test_eager_verify_without_host_lengths_bounds_its_last_draft_row(self):
-        """ROCm linear verify runs without host seq_lens, so an eager step bounds its
-        KV reads without them. With a 4096-token context, a 4092-token prefix and 8
-        draft rows, the last row reads 4100 keys; a 4096-key bound sizes the eager
-        indexer's score buffer one block short, and it writes past the buffer."""
-        from sglang.srt.layers.attention.minimax_sparse.rocm_backend import (
-            MiniMaxROCmSparseAttnBackend,
+    def test_a_verify_step_without_host_lengths_bounds_its_last_draft_row(self):
+        """ROCm linear verify runs without host seq_lens, and its KV bound must still
+        reach its last draft row. With a 4096-token context and 8 draft rows, a
+        4092-token prefix reads 4100 keys and a full context 4104. A bound below the
+        req_to_token row width for such a step turns this red: the eager indexer's
+        score buffer would end before the last row's block."""
+        from sglang.srt.layers.attention.minimax_sparse.bf16_backend import (
+            max_seqlen_k_bound,
         )
 
-        class _Backend(MiniMaxROCmSparseAttnBackend):
-            def __init__(self):  # no model runner, see the attributes below
-                pass
-
-        backend = _Backend()
-        backend._linear_verify = True
-        backend.speculative_num_draft_tokens = 8
-        backend.index_cache_enabled = False
-        backend._msa_owns_decode = False
-        backend.max_kv_len = 4096 + 8
-        self.batch.seq_lens = torch.tensor([4092], dtype=torch.int32, device="cuda")
-        self.batch.seq_lens_cpu = None
-        backend.init_forward_metadata_out_graph(self.batch)
-        self.assertGreaterEqual(backend._max_seqlen_k, 4092 + 8)
+        row_width = 4096 + 8
+        without_host_lengths = max_seqlen_k_bound(
+            seq_lens_cpu=None, row_width=row_width, num_verify_draft_tokens=8
+        )
+        for prefix in (4092, 4096):
+            with_host_lengths = max_seqlen_k_bound(
+                seq_lens_cpu=torch.tensor([prefix]),
+                row_width=row_width,
+                num_verify_draft_tokens=8,
+            )
+            self.assertGreaterEqual(without_host_lengths, with_host_lengths)
 
     def test_hybrid_asks_for_host_lengths_only_through_its_backends(self):
         """The scheduler reads needs_cpu_seq_lens from the hybrid backend only: it must
