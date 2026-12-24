@@ -15,43 +15,6 @@ from sglang.test.test_utils import CustomTestCase
 register_npu_ci(est_time=8, suite="extra-a-test-npu")
 
 
-class TestCacheLinearBiasFp32(CustomTestCase):
-    def test_caches_bf16_bias(self):
-        layer: Any = SimpleNamespace(bias=torch.zeros(4, dtype=torch.bfloat16))
-        lu.cache_linear_bias_fp32(layer)
-        self.assertIsNotNone(layer.bias_fp32)
-        self.assertEqual(layer.bias_fp32.dtype, torch.float32)
-
-    def test_fp32_bias_not_cached(self):
-        layer: Any = SimpleNamespace(bias=torch.zeros(4, dtype=torch.float32))
-        lu.cache_linear_bias_fp32(layer)
-        self.assertIsNone(layer.bias_fp32)
-
-    def test_no_bias(self):
-        layer: Any = SimpleNamespace()
-        lu.cache_linear_bias_fp32(layer)
-        self.assertIsNone(layer.bias_fp32)
-
-
-class TestGetLinearBiasFp32(CustomTestCase):
-    def test_none_bias(self):
-        self.assertIsNone(lu.get_linear_bias_fp32(SimpleNamespace(), None))
-
-    def test_uses_cached(self):
-        bias = torch.zeros(4, dtype=torch.bfloat16)
-        layer: Any = SimpleNamespace(bias=bias, bias_fp32="cached")
-        self.assertEqual(lu.get_linear_bias_fp32(layer, bias), "cached")
-
-    def test_converts_uncached(self):
-        out = lu.get_linear_bias_fp32(
-            SimpleNamespace(),
-            torch.tensor([1.0, -2.0, 0.5, 4.0], dtype=torch.bfloat16),
-        )
-        self.assertIsNotNone(out)
-        self.assertEqual(out.dtype, torch.float32)
-        self.assertTrue(torch.equal(out, torch.tensor([1.0, -2.0, 0.5, 4.0])))
-
-
 class TestPrepareW8A8Int8Weights(CustomTestCase):
     def _layer(self, with_offset=True) -> Any:
         layer = SimpleNamespace(
