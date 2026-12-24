@@ -4571,7 +4571,8 @@ class TestNixlWireHv1Tv1(CustomTestCase):
                 staging_rsp(1, old, 6)
                 self.assertEqual(send_chunk(1, old), (None, True, 0))
 
-                # The same decode registers again; its ring and watermark stay.
+                # The same decode re-registers with a new KV buffer; its ring and watermark stay.
+                decode.transport.register(decode._local_keys.kv[0], 0xA000, 1, 3)
                 receive(decode.build_registration_frames(version=version))
                 receive(self._transfer(decode, version, 2))
                 (new,) = prefill.transfer_infos[2]
@@ -4678,6 +4679,107 @@ class TestNixlWireHv1Tv1(CustomTestCase):
             prefill.send_kv_status_message.call_args.kwargs["status"], KVPoll.Failed
         )
         self.assertFalse(prefill.transfer_infos)
+
+    def test_identical_registration_reuses_peer_and_syncs_wire_version(self):
+        """An identical REGISTER reuses the active NixlPeer without re-importing
+        or re-preparing, while still syncing _peer_agents across wire versions;
+        changed layout/addr/devices build a new NixlPeer and differing metadata
+        rejects without blocking later recovery."""
+        decode = self._manager()
+        prefill = self._prefill_manager()
+
+        def receive(frames):
+            parsed = prefill._parse_prefill_inbound(frames)
+            if parsed is not None:
+                prefill._on_prefill_inbound(parsed)
+
+        address = (decode.local_ip, decode.rank_port)
+        receive(decode.build_registration_frames(version=self.HV1_TV1))
+        first = prefill._peers["decode-agent"]
+        self.assertEqual(prefill._peer_agents.get(address), "decode-agent")
+        receive(self._transfer(decode, self.HV1_TV1, 1))
+        self.assertEqual(list(prefill.transfer_infos[1]), [first])
+
+        with (
+            patch.object(
+                prefill.transport,
+                "import_buffers",
+                wraps=prefill.transport.import_buffers,
+            ) as import_spy,
+            patch.object(
+                prefill.transport, "prepare", wraps=prefill.transport.prepare
+            ) as prepare_spy,
+            patch.object(
+                prefill,
+                "_prepare_payload_xfer",
+                wraps=prefill._prepare_payload_xfer,
+            ) as payload_spy,
+            patch.object(
+                prefill,
+                "_prepare_state_xfer",
+                wraps=prefill._prepare_state_xfer,
+            ) as state_spy,
+        ):
+            receive(decode.build_registration_frames(version=self.HV1_TV1))
+            self.assertIs(prefill._peers["decode-agent"], first)
+            self.assertEqual(prefill._peer_agents.get(address), "decode-agent")
+
+            receive(decode.build_registration_frames(version=LEGACY_WIRE))
+            self.assertIs(prefill._peers["decode-agent"], first)
+            self.assertNotIn(address, prefill._peer_agents)
+
+            receive(decode.build_registration_frames(version=self.HV1_TV1))
+            self.assertIs(prefill._peers["decode-agent"], first)
+            self.assertEqual(prefill._peer_agents.get(address), "decode-agent")
+
+            import_spy.assert_not_called()
+            prepare_spy.assert_not_called()
+            payload_spy.assert_not_called()
+            state_spy.assert_not_called()
+
+        # Changed layout (num_slots) builds a new NixlPeer; old room keeps first.
+        decode.kv_args.kv_data_lens = [8192, 8192]
+        receive(decode.build_registration_frames(version=self.HV1_TV1))
+        second = prefill._peers["decode-agent"]
+        self.assertIsNot(second, first)
+        self.assertEqual(second.layout.num_slots, 128)
+        receive(self._transfer(decode, self.HV1_TV1, 2))
+        self.assertEqual(list(prefill.transfer_infos[1]), [first])
+        self.assertEqual(list(prefill.transfer_infos[2]), [second])
+
+        # Changed addr builds a new NixlPeer and updates _peer_agents.
+        decode.rank_port = 7001
+        receive(decode.build_registration_frames(version=self.HV1_TV1))
+        third = prefill._peers["decode-agent"]
+        self.assertIsNot(third, second)
+        self.assertEqual(third.addr, ("10.0.0.2", 7001))
+        self.assertEqual(prefill._peer_agents.get(("10.0.0.2", 7001)), "decode-agent")
+
+        # Changed device builds a new NixlPeer.
+        decode.kv_args.gpu_id = 4
+        decode.transport.register(decode._local_keys.kv[0], 0x1000, 1, 4)
+        for key, ptr in zip(
+            decode._local_keys.state[0], decode.kv_args.state_data_ptrs[0]
+        ):
+            decode.transport.register(key, ptr, 1, 4)
+        receive(decode.build_registration_frames(version=self.HV1_TV1))
+        fourth = prefill._peers["decode-agent"]
+        self.assertIsNot(fourth, third)
+        self.assertEqual(fourth.remote.devices[decode._local_keys.kv[0]], 4)
+
+        # Differing metadata is rejected and does not block recovery.
+        decode.transport._agent.get_agent_metadata.return_value = b"\x00other-metadata"
+        receive(decode.build_registration_frames(version=self.HV1_TV1))
+        rejected = prefill._peers["decode-agent"]
+        self.assertIsNone(rejected.remote)
+        self.assertIn("different metadata", rejected.layout_rejection)
+
+        decode.transport._agent.get_agent_metadata.return_value = b"\x00agent-metadata"
+        receive(decode.build_registration_frames(version=self.HV1_TV1))
+        recovered = prefill._peers["decode-agent"]
+        self.assertIsNot(recovered, rejected)
+        self.assertIsNotNone(recovered.remote)
+        self.assertIsNone(recovered.layout_rejection)
 
     def test_transfer_is_the_same_in_both_versions(self):
         manager = self._manager()

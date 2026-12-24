@@ -2092,6 +2092,23 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 "Rejected NIXL peer %s: %s", peer.agent_name, peer.layout_rejection
             )
             return
+        existing = self._peers.get(registration.agent_name)
+        if (
+            existing is not None
+            and existing.remote is not None
+            and existing.layout_rejection is None
+            and existing.addr == registration.addr
+            and existing.keys == registration.keys
+            and existing.layout == registration.layout
+            and self.transport.matches_remote(
+                remote=existing.remote,
+                desc=registration.desc,
+                keys=registration.export_keys,
+            )
+        ):
+            self._publish_peer(existing)
+            logger.debug("Reused NIXL registration for %s", existing.agent_name)
+            return
         try:
             peer = self._import_peer(registration)
         except Exception as exc:

@@ -293,8 +293,6 @@ class NixlTransport(Transport):
                     f"NIXL agent {desc.agent_name!r} was imported again with "
                     "different metadata"
                 )
-            if not self.is_loaded(existing[-1]):
-                self.reload(existing[-1])
         else:
             self._agent.add_remote_agent(desc.metadata)
         remote = NixlRemoteBuffers(
@@ -305,6 +303,20 @@ class NixlTransport(Transport):
         )
         self._remotes.setdefault(desc.agent_name, []).append(remote)
         return remote
+
+    def matches_remote(
+        self,
+        remote: NixlRemoteBuffers,
+        desc: NixlBufferDesc,
+        keys: Sequence[BufferKey],
+    ) -> bool:
+        return (
+            remote.agent_name == desc.agent_name
+            and remote.metadata == desc.metadata
+            and len(keys) == len(desc.bases) == len(desc.devices)
+            and remote.bases == dict(zip(keys, desc.bases))
+            and remote.devices == dict(zip(keys, desc.devices))
+        )
 
     def is_loaded(self, remote: NixlRemoteBuffers) -> bool:
         """False once NIXL dropped the peer, as it does after a remote disconnect."""

@@ -1494,6 +1494,55 @@ class TestNixlTransportWrites(CustomTestCase):
         self.assertFalse(transport.is_loaded(remote1))
         self.assertFalse(transport.is_prepared(remote=remote1, layout=_KV_LAYOUT))
 
+    def test_import_buffers_does_not_reload_dropped_agent(self):
+        """Re-importing an already-tracked agent whose NIXL metadata was dropped
+        must leave reload() to the transfer worker."""
+        agent = ReloadFakeAgent()
+        transport = NixlTransport(agent=agent)
+        key = NixlBufferKey(BufferKind.KV, 0)
+        transport.register(key, 0x5000, 32, 0)
+        transport.prepare(
+            remote=None,
+            layout=_KV_LAYOUT,
+            runs=[StridedRun(key=key, offset=0, length=16, stride=16, count=2)],
+        )
+        desc1 = NixlBufferDesc(
+            agent_name="decode-0", metadata=b"decode-0", bases=[0x1000], devices=[0]
+        )
+        desc2 = NixlBufferDesc(
+            agent_name="decode-0", metadata=b"decode-0", bases=[0x2000], devices=[0]
+        )
+        remote1 = transport.import_buffers(desc1, [key])
+        transport.prepare(
+            remote=remote1,
+            layout=_KV_LAYOUT,
+            runs=[StridedRun(key=key, offset=0, length=16, stride=16, count=2)],
+        )
+        gen_before = agent.generations
+        del agent.sections["decode-0"]
+        self.assertFalse(transport.is_loaded(remote1))
+
+        with patch.object(transport, "reload", wraps=transport.reload) as reload_spy:
+            remote2 = transport.import_buffers(desc2, [key])
+
+        reload_spy.assert_not_called()
+        self.assertEqual(agent.generations, gen_before)
+        self.assertFalse(transport.is_loaded(remote1))
+        self.assertFalse(transport.is_loaded(remote2))
+
+        transport.reload(remote1)
+        self.assertTrue(transport.is_loaded(remote1))
+        self.assertTrue(transport.is_loaded(remote2))
+        idx = np.array([0], dtype=np.int64)
+        (handle,) = transport.write_prepared(
+            src_layout=_KV_LAYOUT,
+            src_indices=idx,
+            remote=remote1,
+            dst_layout=_KV_LAYOUT,
+            dst_indices=idx,
+        )
+        self.assertEqual(transport.status(handle).status, Status.DONE)
+
 
 class DlistCaptureAgent:
     """Records prep_xfer_dlist descriptor arrays so tests can inspect them."""
