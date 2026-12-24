@@ -36,6 +36,9 @@ also register a realtime adapter and implement the WebSocket session lifecycle.
 | LingBot World | `LingBotWorldCausalDMDPipeline` | Camera actions and prompt updates | Supported |
 | SANA-WM | `SanaWMRealtimePipeline` | Camera actions | Not supported |
 
+For Iris and LingBot World, limit each `camera_actions` script to 512 entries.
+The server rejects longer scripts at initialization or during a session.
+
 Use the model cookbooks for launch commands, request schemas, and control-token
 details:
 

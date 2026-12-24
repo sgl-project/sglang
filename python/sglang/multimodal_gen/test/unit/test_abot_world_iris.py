@@ -146,8 +146,8 @@ def test_iris_server_warmup(cuda_platform, iris_model_path, kwargs):
         assert req.image_path == ["first.png"]
 
 
-def test_iris_realtime_controls(cuda_platform, iris_model_path, tmp_path):
-    """Every chunk must retain the flow shift from the init request."""
+@pytest.fixture
+def iris_realtime_session(cuda_platform, iris_model_path, tmp_path):
     args = ServerArgs.from_kwargs(
         model_path=iris_model_path, input_save_path=str(tmp_path)
     )
@@ -156,6 +156,12 @@ def test_iris_realtime_controls(cuda_platform, iris_model_path, tmp_path):
     adapter = get_realtime_model_adapter(args)
     session = GenerateSession()
     session.set_adapter(adapter)
+    return args, adapter, session
+
+
+def test_iris_realtime_controls(iris_realtime_session):
+    """Every chunk must retain the flow shift from the init request."""
+    args, adapter, session = iris_realtime_session
     request = RealtimeVideoGenerationsRequest(
         type="init", prompt="day", num_frames=81, flow_shift=3.0
     )
@@ -205,6 +211,41 @@ def test_iris_realtime_controls(cuda_platform, iris_model_path, tmp_path):
         5,
     )
     assert sample() == ("snow", ["SL"], 5)
+
+
+def test_iris_realtime_script_limit(iris_realtime_session):
+    """Oversized scripts must not drop the first block or replace active controls."""
+    _, adapter, session = iris_realtime_session
+    script = [["W"]] + [[]] * 510 + [["D"]]
+    oversized = script + [["S"]]
+    request = RealtimeVideoGenerationsRequest(
+        type="init",
+        prompt="day",
+        first_frame=b"image",
+        condition_inputs={"camera_actions": oversized},
+    )
+    with pytest.raises(ValueError, match="camera_actions.*512"):
+        asyncio.run(adapter.on_init(session, request))
+    state = session.adapter_state
+    assert state.sample_camera_actions(1) is None
+
+    request.condition_inputs["camera_actions"] = script
+    asyncio.run(adapter.on_init(session, request))
+    session.set_request(request)
+    composite = {
+        "input_types": ["prompt", "camera_actions"],
+        "prompt": "night",
+        "camera_actions": oversized,
+    }
+    for kind, payload in (
+        ("camera_actions", oversized),
+        ("composite_input", composite),
+    ):
+        event = RealtimeEvent(type="event", kind=kind, payload=payload)
+        with pytest.raises(ValueError, match="camera_actions.*512"):
+            adapter.ingest_event(session, event)
+    assert not state.has_prompt()
+    assert state.sample_camera_actions(512) == script
 
 
 @pytest.mark.parametrize("disable_cache", [False, True])
