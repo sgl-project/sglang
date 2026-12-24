@@ -2951,6 +2951,62 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
         self.assertEqual(wan.residency_mode("transformer_2"), LAYERWISE_OFFLOAD)
         self.assertEqual(h3.residency_mode("transformer"), LAYERWISE_OFFLOAD)
 
+    def test_speed_dual_expert_80gb_uses_snapshot_offload(self):
+        # 80 GiB H100 (79.1 GiB capacity): 2x14B Wan2.2 weights (~59-64 GiB)
+        # leave under 24 GiB of runtime headroom for 720p denoise + FP32 VAE.
+        # Default speed mode swaps the two mutually exclusive experts via
+        # zero-D2H snapshot-offload while keeping the text encoder resident.
+        args = self._wan_args(
+            mode="speed",
+            available_memory_gb=78.5,
+            memory_gb=79.1,
+            num_gpus=2,
+            enable_cfg_parallel=True,
+        )
+        self.assertEqual(args.residency_mode("transformer"), SNAPSHOT_OFFLOAD)
+        self.assertEqual(args.residency_mode("transformer_2"), SNAPSHOT_OFFLOAD)
+        self.assertEqual(args.residency_mode("text_encoder"), RESIDENT)
+        self.assertEqual(args.residency_mode("vae"), RESIDENT)
+        self.assertIsNone(args.layerwise_offload_components)
+
+    def test_speed_dual_expert_80gb_with_explicit_resident_dit_offloads_idle_text_encoder(
+        self,
+    ):
+        # When the caller explicitly pins DiTs resident (--dit-cpu-offload false)
+        # on an 80 GiB card, honor that placement and snapshot-offload the unset
+        # idle text_encoder to reclaim 5-11 GiB for denoise + VAE activations.
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("PYTORCH_CUDA_ALLOC_CONF", None)
+            args = self._wan_args(
+                mode="speed",
+                available_memory_gb=78.5,
+                memory_gb=79.1,
+                num_gpus=2,
+                enable_cfg_parallel=True,
+                dit_cpu_offload=False,
+            )
+            self.assertEqual(args.residency_mode("transformer"), RESIDENT)
+            self.assertEqual(args.residency_mode("transformer_2"), RESIDENT)
+            self.assertEqual(args.residency_mode("text_encoder"), SNAPSHOT_OFFLOAD)
+            self.assertEqual(args.residency_mode("vae"), RESIDENT)
+            if sys.platform == "linux":
+                self.assertEqual(
+                    os.environ.get("PYTORCH_CUDA_ALLOC_CONF"),
+                    "expandable_segments:True",
+                )
+
+            # Explicit text_encoder placement still wins over the default.
+            pinned = self._wan_args(
+                mode="speed",
+                available_memory_gb=78.5,
+                memory_gb=79.1,
+                num_gpus=2,
+                enable_cfg_parallel=True,
+                dit_cpu_offload=False,
+                text_encoder_cpu_offload=False,
+            )
+            self.assertEqual(pinned.residency_mode("text_encoder"), RESIDENT)
+
     def test_speed_keeps_the_resident_placement_wherever_the_weights_fit(self):
         # 63.3 GiB of Wan weights on 94.4 GiB; unsized weights keep it too
         args = self._wan_args(mode="speed", available_memory_gb=94.4)

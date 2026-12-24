@@ -356,13 +356,27 @@ def _apply_local_image_config(processor, token_kwargs: dict):
     return local_processor
 
 
+def _expand_size_pixel_limits(image_config: Optional[dict]) -> dict:
+    limits = dict(image_config or {})
+    size = limits.get("size")
+    if isinstance(size, dict):
+        for key, edge in (
+            ("min_pixels", "shortest_edge"),
+            ("max_pixels", "longest_edge"),
+        ):
+            if key not in limits and edge in size:
+                limits[key] = size[edge]
+    return limits
+
+
 def _call_num_multimodal_tokens(processor, image_sizes, token_kwargs):
     if not token_kwargs:
         return processor._get_num_multimodal_tokens(image_sizes=image_sizes)
     local_processor = _apply_local_image_config(processor, token_kwargs)
     if local_processor is not None:
         return local_processor._get_num_multimodal_tokens(image_sizes=image_sizes)
-    return processor._get_num_multimodal_tokens(image_sizes=image_sizes, **token_kwargs)
+    limits = _expand_size_pixel_limits(token_kwargs)
+    return processor._get_num_multimodal_tokens(image_sizes=image_sizes, **limits)
 
 
 def _count_image_tokens_from_inputs(
@@ -549,6 +563,23 @@ def resolve_hf_image_token_counts(
         )
         for image in images
     ]
+    if processor.__class__.__name__ == "Qwen4VLProcessor":
+        if spatial_merge_size is not None:
+            validate_image_merge_size(
+                processor,
+                image_config,
+                spatial_merge_size,
+                require_saved_merge_size=require_saved_merge_size,
+            )
+        limits = _expand_size_pixel_limits(image_config)
+        # Qwen4VLProcessor subclasses ProcessorMixin directly and omits
+        # _get_num_multimodal_tokens. Match its image_processor patch math.
+        ip = processor.image_processor
+        merge_area = ip.merge_size**2
+        return [
+            int(ip.get_number_of_image_patches(h, w, limits) // merge_area)
+            for h, w in image_sizes
+        ]
     if not image_config and spatial_merge_size is None:
         try:
             saved_do_resize = processor.image_processor.do_resize
