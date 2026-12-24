@@ -50,9 +50,7 @@ if TYPE_CHECKING:
         CombineInput,
         StandardDispatchOutput,
     )
-    from sglang.srt.layers.quantization.modelslim.schemes import (
-        ModelSlimLinearScheme,
-    )
+    from sglang.srt.layers.quantization.modelslim.schemes import ModelSlimLinearScheme
 
 logger = logging.getLogger(__name__)
 

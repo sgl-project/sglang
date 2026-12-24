@@ -83,7 +83,8 @@ class TestMXFP8OAISelection(CustomTestCase):
                 self.assertFalse(ma._uses_non_interleaved_oai(config))
                 self.assertTrue(ma._uses_fused_gmm1(kernel, config))
 
-    def test_runner_selects_grouped_oai_mxfp8_activation(self):
+    def test_split_oai_mxfp8_requires_per_expert_counts(self):
+        """Cumulative expert offsets must not be interpreted as token counts."""
         w13_kernel = ma.NPUMXFP8MoEMethod("w13")
         w2_kernel = ma.NPUMXFP8MoEMethod("w2")
         config = self._config(
@@ -101,7 +102,17 @@ class TestMXFP8OAISelection(CustomTestCase):
             patch.object(ma, "is_npu_arch35", return_value=True),
         ):
             runner = ma.AscendRunnerCore(config)
-        self.assertIsInstance(runner.activation, ma.NPUSwigluOAIMxfp8Quant)
+        with patch.object(w13_kernel, "apply", return_value=torch.empty(3, 128)):
+            for group_list_type in (0, 2):
+                with self.subTest(group_list_type=group_list_type):
+                    inputs = ma.AscendRunnerInput(
+                        hidden_states=torch.zeros(3, 64),
+                        hidden_states_scale=None,
+                        expert_tokens=torch.tensor([1, 3]),
+                        group_list_type=group_list_type,
+                    )
+                    with self.assertRaisesRegex(ValueError, "per-expert token counts"):
+                        runner.run(inputs, quant_info=None, running_state={})
 
 
 class TestRunnerIO(CustomTestCase):
