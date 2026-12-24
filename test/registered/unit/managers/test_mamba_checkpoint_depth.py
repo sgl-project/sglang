@@ -20,6 +20,7 @@ from sglang.kernels.ops.mamba.sconv_tracking import (
     exact_track_seqlen,
     track_window_ends,
 )
+from sglang.srt.arg_groups.overrides import mamba_cache_chunk_size
 from sglang.srt.configs.mamba_utils import SnapshotGrid
 from sglang.srt.layers.attention.mamba.prefill_track_metadata import (
     build_prefill_track_metadata,
@@ -115,6 +116,28 @@ def _track_seqlen(**kwargs) -> int | None:
 
 
 class TestMambaCheckpointDepth(unittest.TestCase):
+    def test_multimodal_checkpoint_uses_text_model_chunk_size(self):
+        # Nano Omni stores the Mamba chunk size on the nested language model.
+        text = SimpleNamespace(mamba_chunk_size=128)
+        model = SimpleNamespace(
+            hf_config=SimpleNamespace(llm_config=text), hf_text_config=text
+        )
+        args = ServerArgs(model_path="dummy", page_size=64)
+        args._model_config = model
+        snapshots = SnapshotGrid.for_model(model)
+        for length, expected in ((85, None), (128, 128), (221, 128), (256, 256)):
+            with self.subTest(length=length):
+                self.assertEqual(
+                    _track_seqlen(
+                        tree_page=64,
+                        prefix_len=0,
+                        extend_len=length,
+                        state_chunk_size=snapshots.chunk_size,
+                        cache_chunk_size=mamba_cache_chunk_size(args),
+                    ),
+                    expected,
+                )
+
     def test_donated_depth_matches_the_selected_state(self):
         # A fork displaces the tail only if another checkpoint fits.
         # The final state and an interior snapshot can have the same depth.
