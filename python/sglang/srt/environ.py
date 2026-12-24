@@ -1627,8 +1627,9 @@ class Envs:
     # Experimental; accuracy is not validated across workloads. GLM-5.3-Flash:
     # quantize the checkpoint's BF16 KDA projections on load (per-channel weights,
     # per-token dynamic activations): FP8 on Hopper SM90 (_KdaFp8Config), or
-    # NZ-aligned W8A8 INT8 on Ascend NPU (_KdaNpuW8A8Config). Any of o_proj and the
-    # fused input projection qkv_proj, f_a_proj, g_a_proj (together; b_proj rides along).
+    # NZ-aligned W8A8 INT8 on Ascend NPU arch22 / A2-A3 (_KdaNpuW8A8Int8Config).
+    # Any of o_proj and the fused input projection qkv_proj, f_a_proj, g_a_proj
+    # (together; b_proj rides along).
     SGLANG_OPT_GLM53_KDA_PTPC_MODULES = EnvTuple(tuple())
     SGLANG_QUANT_ALLOW_DOWNCASTING = EnvBool(False)
     # HIP: convert only MXFP8 dense linears to block-fp8; fused MoE stays MX 1x32,

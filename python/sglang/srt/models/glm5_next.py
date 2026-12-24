@@ -34,6 +34,7 @@ from sglang.srt.eplb.expert_distribution import (
     get_global_expert_distribution_recorder,
 )
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
+from sglang.srt.hardware_backend.npu.utils import is_npu_arch22, is_npu_arch35
 from sglang.srt.layers import layernorm_sp
 from sglang.srt.layers.attention import vision_utils
 from sglang.srt.layers.attention.dsa.utils import (
@@ -237,11 +238,14 @@ def _kda_fp8_modules() -> frozenset:
             "SGLANG_OPT_GLM53_KDA_PTPC_MODULES must select qkv_proj, f_a_proj "
             "and g_a_proj together"
         )
-    if not is_npu():
+    if is_npu():
+        _resolve_kda_npu_quant_config()
+    else:
         # Measured on H200 and H20; the GPU test covers H100, H200 and H20.
         if not cutlass_fp8_supported() or get_device_capability()[0] != 9:
             raise ValueError(
-                "SGLANG_OPT_GLM53_KDA_PTPC_MODULES requires a Hopper GPU (SM90) or NPU"
+                "SGLANG_OPT_GLM53_KDA_PTPC_MODULES requires a Hopper GPU (SM90) "
+                "or Ascend NPU (arch22)"
             )
         if envs.SGLANG_FORCE_FP8_MARLIN.get():
             raise ValueError(
@@ -295,11 +299,34 @@ class _KdaFp8Config(Fp8Config):
         return _KdaFp8LinearMethod(self)
 
 
-class _KdaNpuW8A8Config(QuantizationConfig):
-    """Online per-channel symmetric INT8 weight + dynamic per-token INT8 activation config for KDA on NPU."""
+def _resolve_kda_npu_quant_config() -> QuantizationConfig:
+    """Resolve the on-load KDA quantization config for the active Ascend NPU arch."""
+    if is_npu_arch22():
+        return _KdaNpuW8A8Int8Config()
+    if is_npu_arch35():
+        # Reserved for future Ascend A5 (arch35) online FP8 quantization.
+        raise ValueError(
+            "SGLANG_OPT_GLM53_KDA_PTPC_MODULES online FP8 quantization on Ascend NPU "
+            "arch35 (A5) is not implemented yet; only arch22 (A2/A3) online W8A8 INT8 "
+            "is currently supported"
+        )
+    raise ValueError(
+        "SGLANG_OPT_GLM53_KDA_PTPC_MODULES on Ascend NPU currently supports only "
+        "arch22 (A2/A3) online W8A8 INT8 quantization"
+    )
+
+
+def _resolve_kda_online_quant_config() -> QuantizationConfig:
+    if is_npu():
+        return _resolve_kda_npu_quant_config()
+    return _KdaFp8Config(is_checkpoint_fp8_serialized=False)
+
+
+class _KdaNpuW8A8Int8Config(QuantizationConfig):
+    """Online per-channel symmetric INT8 weight + dynamic per-token INT8 activation config for KDA on Ascend NPU arch22 (A2/A3)."""
 
     def get_name(self) -> str:
-        return "kda_npu_w8a8"
+        return "kda_npu_w8a8_int8"
 
     @classmethod
     def get_supported_act_dtypes(cls) -> List[torch.dtype]:
@@ -314,7 +341,7 @@ class _KdaNpuW8A8Config(QuantizationConfig):
         return []
 
     @classmethod
-    def from_config(cls, config) -> "_KdaNpuW8A8Config":
+    def from_config(cls, config) -> "_KdaNpuW8A8Int8Config":
         return cls()
 
     def get_scaled_act_names(self) -> List[str]:
@@ -322,12 +349,12 @@ class _KdaNpuW8A8Config(QuantizationConfig):
 
     def get_quant_method(
         self, layer: nn.Module, prefix: str
-    ) -> "_KdaNpuW8A8LinearMethod":
-        return _KdaNpuW8A8LinearMethod(self)
+    ) -> "_KdaNpuW8A8Int8LinearMethod":
+        return _KdaNpuW8A8Int8LinearMethod(self)
 
 
-class _KdaNpuW8A8LinearMethod(LinearMethodBase):
-    """Online W8A8 INT8 dynamic quantization for a BF16 KDA projection on NPU."""
+class _KdaNpuW8A8Int8LinearMethod(LinearMethodBase):
+    """Online W8A8 INT8 dynamic quantization for a BF16 KDA projection on Ascend NPU arch22 (A2/A3)."""
 
     # FRACTAL_NZ requires n % 32 == 0 for int8 weights (_is_nz_aligned).
     _NPU_INT8_NZ_N_ALIGN = 32
@@ -825,14 +852,7 @@ class Glm5NextLinearAttention(nn.Module):
                 "SGLANG_OPT_GLM53_KDA_PTPC_MODULES=o_proj needs a BF16 o_proj in the checkpoint"
             )
         # The checkpoint keeps these projections BF16; quantize them on load.
-        if fp8_modules:
-            fp8_online_config = (
-                _KdaNpuW8A8Config()
-                if is_npu()
-                else _KdaFp8Config(is_checkpoint_fp8_serialized=False)
-            )
-        else:
-            fp8_online_config = None
+        fp8_online_config = _resolve_kda_online_quant_config() if fp8_modules else None
         if self.do_fuse_qkvbfg:
             self.qkvb_sizes = [
                 projection_size,

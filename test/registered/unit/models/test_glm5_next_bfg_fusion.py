@@ -521,8 +521,8 @@ class TestGlm5NextKdaFp8Switch(CustomTestCase):
             )
 
 
-class TestGlm5NextKdaNpuW8A8(CustomTestCase):
-    """NPU on-load online W8A8 quantization for GLM-5.3-Flash KDA projections."""
+class TestGlm5NextKdaNpuW8A8Int8(CustomTestCase):
+    """NPU arch22 (A2/A3) on-load online W8A8 INT8 quantization for GLM-5.3-Flash KDA projections, with arch35 (A5) FP8 reserved."""
 
     def setUp(self):
         super().setUp()
@@ -546,10 +546,12 @@ class TestGlm5NextKdaNpuW8A8(CustomTestCase):
             )
         )
 
-    def test_npu_switch_allows_npu_and_wires_w8a8_method(self):
+    def test_npu_arch22_switch_wires_w8a8_int8_method(self):
         with (
             envs.SGLANG_OPT_GLM53_KDA_PTPC_MODULES.override(KDA_FP8_ALL_MODULES),
             patch.object(glm5_next, "is_npu", return_value=True),
+            patch.object(glm5_next, "is_npu_arch22", return_value=True),
+            patch.object(glm5_next, "is_npu_arch35", return_value=False),
             patch.object(glm5_next, "cutlass_fp8_supported", return_value=False),
             patch.object(glm5_next, "get_device_capability", return_value=(0, 0)),
         ):
@@ -572,15 +574,37 @@ class TestGlm5NextKdaNpuW8A8(CustomTestCase):
             )
             self.assertIs(
                 type(attention.fused_qkvbfg_a_proj.quant_method),
-                glm5_next._KdaNpuW8A8LinearMethod,
+                glm5_next._KdaNpuW8A8Int8LinearMethod,
             )
             self.assertIs(
                 type(attention.o_proj.quant_method),
-                glm5_next._KdaNpuW8A8LinearMethod,
+                glm5_next._KdaNpuW8A8Int8LinearMethod,
             )
 
+    def test_npu_non_arch22_is_rejected_and_reserves_arch35_fp8(self):
+        cases = (
+            ("arch35_a5", True, r"FP8.*arch35"),
+            ("other_npu", False, "arch22"),
+        )
+        for name, is_arch35, error_pattern in cases:
+            with (
+                self.subTest(arch=name),
+                patch.object(glm5_next, "is_npu", return_value=True),
+                patch.object(glm5_next, "is_npu_arch22", return_value=False),
+                patch.object(glm5_next, "is_npu_arch35", return_value=is_arch35),
+                patch.object(glm5_next, "cutlass_fp8_supported", return_value=False),
+                patch.object(glm5_next, "get_device_capability", return_value=(0, 0)),
+            ):
+                with envs.SGLANG_OPT_GLM53_KDA_PTPC_MODULES.override("o_proj"):
+                    with self.assertRaisesRegex(ValueError, error_pattern):
+                        glm5_next._kda_fp8_modules()
+                    with self.assertRaisesRegex(ValueError, error_pattern):
+                        glm5_next._resolve_kda_online_quant_config()
+                with envs.SGLANG_OPT_GLM53_KDA_PTPC_MODULES.override(""):
+                    self.assertEqual(glm5_next._kda_fp8_modules(), frozenset())
+
     @torch.no_grad()
-    def test_npu_w8a8_padding_and_accuracy(self):
+    def test_npu_w8a8_int8_padding_and_accuracy(self):
         from sglang.srt.hardware_backend.npu.quantization import linear_method_npu as lm
         from sglang.srt.hardware_backend.npu.quantization import linear_utils as lu
         from sglang.srt.hardware_backend.npu.utils import _is_nz_aligned
@@ -603,8 +627,8 @@ class TestGlm5NextKdaNpuW8A8(CustomTestCase):
             return out.to(output_dtype or torch.bfloat16)
 
         torch.manual_seed(0)
-        cfg = glm5_next._KdaNpuW8A8Config()
-        self.assertEqual(cfg.get_name(), "kda_npu_w8a8")
+        cfg = glm5_next._KdaNpuW8A8Int8Config()
+        self.assertEqual(cfg.get_name(), "kda_npu_w8a8_int8")
         self.assertEqual(cfg.get_min_capability(), 0)
         self.assertEqual(cfg.get_scaled_act_names(), [])
 
