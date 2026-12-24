@@ -4820,6 +4820,108 @@ class TestMoriLegacyControlMessages(_MoriTestCase):
         engine.register_remote_engine.assert_not_called()
 
 
+class TestMoriGroupedIndexPlan(_MoriTestCase):
+    """GroupedIndexPlan.from_indices and materialize match group_concurrent_contiguous + copy_ranges."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        from sglang.srt.disaggregation.mori.buffers import (
+            copy_ranges as mori_copy_ranges,
+        )
+
+        cls.mori_copy_ranges = staticmethod(mori_copy_ranges)
+
+    def test_materialize_matches_legacy_group_ranges(self):
+        GroupedIndexPlan = self.mori_conn.GroupedIndexPlan
+        rng = np.random.default_rng(13)
+
+        paged_offs = np.arange(16, dtype=np.int32)
+        paged_src = (
+            np.array([5, 0, 9, 2], dtype=np.int32)[:, None] * 16 + paged_offs
+        ).ravel()
+        paged_dst = (
+            np.array([3, 7, 1, 8], dtype=np.int32)[:, None] * 16 + paged_offs
+        ).ravel()
+
+        cases = [
+            ("empty", [], []),
+            ("empty_src", [], [1, 2]),
+            ("empty_dst", [3, 4], []),
+            ("single", [4], [9]),
+            ("contiguous", [4, 5, 6, 7], [9, 10, 11, 12]),
+            ("paged", paged_src.tolist(), paged_dst.tolist()),
+            ("stride2", list(range(0, 20, 2)), list(range(10, 30, 2))),
+            ("reversed_jumps", [10, 11, 12, 2, 3, 20, 4], [20, 21, 5, 6, 7, 1, 0]),
+            (
+                "large_offsets",
+                [2**25, 2**25 + 1, 2**25 + 9],
+                [2**24, 2**24 + 1, 2**24 + 5],
+            ),
+        ]
+        for i in range(10):
+            n = int(rng.integers(1, 64))
+            src = np.cumsum(rng.choice([1, 1, 1, 4, -15], size=n)) + 1000
+            dst = np.cumsum(rng.choice([1, 1, 1, 7, -12], size=n)) + 2000
+            cases.append((f"random_{i}", src.tolist(), dst.tolist()))
+
+        for name, src_list, dst_list in cases:
+            for dtype in (np.int32, np.int64):
+                src = np.array(src_list, dtype=dtype)
+                dst = np.array(dst_list, dtype=dtype)
+                plan = GroupedIndexPlan.from_indices(src, dst)
+                src_groups, dst_groups = group_concurrent_contiguous(src, dst)
+                for item_len in (0, 16, 4096, np.int64(4096)):
+                    with self.subTest(case=name, dtype=dtype, item_len=item_len):
+                        actual = plan.materialize(item_len)
+                        expected = self.mori_copy_ranges(
+                            (
+                                int(sg[0]) * int(item_len),
+                                int(dg[0]) * int(item_len),
+                                len(sg) * int(item_len),
+                            )
+                            for sg, dg in zip(src_groups, dst_groups)
+                        )
+                        np.testing.assert_array_equal(actual, expected)
+                        self.assertEqual(actual.dtype, np.dtype(np.uint64))
+                        self.assertEqual(actual.shape, (len(src_groups), 3))
+
+    def test_mismatched_nonempty_lengths_raise(self):
+        GroupedIndexPlan = self.mori_conn.GroupedIndexPlan
+        for src, dst in (([1, 2, 3], [1, 2]), ([1, 2], [1, 2, 3])):
+            with self.subTest(src=src, dst=dst):
+                with self.assertRaisesRegex(ValueError, "equal-length"):
+                    GroupedIndexPlan.from_indices(
+                        np.array(src, dtype=np.int32),
+                        np.array(dst, dtype=np.int32),
+                    )
+
+    def test_negative_indices_and_item_len_raise(self):
+        GroupedIndexPlan = self.mori_conn.GroupedIndexPlan
+        for src, dst in (
+            ([-1], [0]),
+            ([0], [-1]),
+            ([4, 5, -1, 7], [10, 11, 12, 13]),
+            ([10, 11, 12, 13], [4, 5, -2, 7]),
+        ):
+            for dtype in (np.int32, np.int64):
+                with self.subTest(src=src, dst=dst, dtype=dtype):
+                    with self.assertRaises(OverflowError):
+                        GroupedIndexPlan.from_indices(
+                            np.array(src, dtype=dtype),
+                            np.array(dst, dtype=dtype),
+                        )
+
+        plan = GroupedIndexPlan.from_indices(
+            np.array([1, 2], dtype=np.int32),
+            np.array([3, 4], dtype=np.int32),
+        )
+        for bad_item_len in (-1, np.int32(-1), np.int64(-1)):
+            with self.subTest(item_len=bad_item_len):
+                with self.assertRaises(OverflowError):
+                    plan.materialize(bad_item_len)
+
+
 class _FakeMoriDesc(msgspec.Struct, frozen=True):
     """Stands in for mori.io's EngineDesc: unpack keeps the packed bytes as
     the engine key."""

@@ -39,7 +39,7 @@ from sglang.srt.disaggregation.common.utils import (
     AuxDataCodec,
     FastQueue,
     TransferKVChunk,
-    group_concurrent_contiguous,
+    contiguous_units,
     run_on_device,
 )
 from sglang.srt.disaggregation.mode import DisaggregationMode
@@ -110,49 +110,18 @@ class TPSliceConfig:
 
 @dataclasses.dataclass(frozen=True)
 class GroupedIndexPlan:
-    src_starts: List[int]
-    dst_starts: List[int]
-    counts: List[int]
-
-    @classmethod
-    def from_groups(
-        cls, src_groups: List[List[int]], dst_groups: List[List[int]]
-    ) -> GroupedIndexPlan:
-        if len(src_groups) != len(dst_groups):
-            raise ValueError("Source and destination groups must have the same length")
-        return cls(
-            src_starts=[int(group[0]) for group in src_groups],
-            dst_starts=[int(group[0]) for group in dst_groups],
-            counts=[len(group) for group in src_groups],
-        )
+    units: npt.NDArray[np.uint64]
 
     @classmethod
     def from_indices(
         cls,
-        src_indices: npt.NDArray[np.int64],
-        dst_indices: npt.NDArray[np.int64],
+        src_indices: npt.NDArray[np.integer],
+        dst_indices: npt.NDArray[np.integer],
     ) -> GroupedIndexPlan:
-        if src_indices.size != dst_indices.size:
-            raise ValueError("Source and destination indices must have the same length")
-        if src_indices.size == 0:
-            return cls([], [], [])
-        breaks = (
-            np.flatnonzero((np.diff(src_indices) != 1) | (np.diff(dst_indices) != 1))
-            + 1
-        )
-        starts = np.concatenate(([0], breaks))
-        ends = np.concatenate((breaks, [src_indices.size]))
-        return cls(
-            src_starts=src_indices[starts].tolist(),
-            dst_starts=dst_indices[starts].tolist(),
-            counts=(ends - starts).tolist(),
-        )
+        return cls(units=contiguous_units(src_indices, dst_indices))
 
     def materialize(self, item_len: int) -> npt.NDArray[np.uint64]:
-        return copy_ranges(
-            (src * item_len, dst * item_len, count * item_len)
-            for src, dst, count in zip(self.src_starts, self.dst_starts, self.counts)
-        )
+        return self.units * np.uint64(int(item_len))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1177,11 +1146,9 @@ class MoriKVManager(CommonKVManager):
         prefill_kv_indices: npt.NDArray[np.int32],
         dst_kv_indices: npt.NDArray[np.int32],
     ) -> List[MoriHandle]:
-        grouped_plan = GroupedIndexPlan.from_groups(
-            *group_concurrent_contiguous(
-                prefill_kv_indices,
-                dst_kv_indices,
-            )
+        grouped_plan = GroupedIndexPlan.from_indices(
+            prefill_kv_indices,
+            dst_kv_indices,
         )
         statuses: List[MoriHandle] = []
         kv_item_len = self.kv_args.kv_item_lens[0]
@@ -1191,10 +1158,15 @@ class MoriKVManager(CommonKVManager):
             src_keys, dst_keys, layers_current_pp_stage = self._get_mla_kv_key_slices(
                 peer.keys.kv, peer_info.dst_kv_layer_ids
             )
+            plan_cache: Dict[int, npt.NDArray[np.uint64]] = {}
             for layer_id in range(layers_current_pp_stage):
-                layer_plan = self._build_contiguous_transfer_plan(
-                    grouped_plan, self.kv_args.kv_item_lens[layer_id]
-                )
+                item_len = self.kv_args.kv_item_lens[layer_id]
+                layer_plan = plan_cache.get(item_len)
+                if layer_plan is None:
+                    layer_plan = self._build_contiguous_transfer_plan(
+                        grouped_plan, item_len
+                    )
+                    plan_cache[item_len] = layer_plan
                 statuses.extend(
                     self._submit_batch_transfer_plan(
                         remote=peer.remote,
@@ -1724,8 +1696,8 @@ class MoriKVManager(CommonKVManager):
             dst_state_indices = dst_state_indices[:common_len]
 
         # Group contiguous indices and issue per-tensor transfers
-        grouped_plan = GroupedIndexPlan.from_groups(
-            *group_concurrent_contiguous(src_state_indices, dst_state_indices)
+        grouped_plan = GroupedIndexPlan.from_indices(
+            src_state_indices, dst_state_indices
         )
 
         statuses: List[MoriHandle] = []
@@ -1780,6 +1752,7 @@ class MoriKVManager(CommonKVManager):
                     f"{state_type.upper()} layout differs between mapped "
                     f"prefill and decode entries: {mismatches}"
                 )
+        plan_cache: Dict[int, npt.NDArray[np.uint64]] = {}
         for i, j in pairs:
             state_item_len = src_state_item_lens[i]
             if is_elided_entry(
@@ -1794,14 +1767,18 @@ class MoriKVManager(CommonKVManager):
                 # index alignment with the state keys that registration relies on.
                 continue
 
+            layer_plan = plan_cache.get(state_item_len)
+            if layer_plan is None:
+                layer_plan = self._build_contiguous_transfer_plan(
+                    grouped_plan, state_item_len
+                )
+                plan_cache[state_item_len] = layer_plan
             statuses.extend(
                 self._submit_batch_transfer_plan(
                     remote=remote,
                     src=src_keys[i],
                     dst=dst_keys[j],
-                    plan=self._build_contiguous_transfer_plan(
-                        grouped_plan, state_item_len
-                    ),
+                    plan=layer_plan,
                 )
             )
 
