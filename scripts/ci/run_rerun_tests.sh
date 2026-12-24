@@ -71,28 +71,95 @@ done <<< "$TEST_COMMAND"
 total=${#cmds[@]}
 failed=()
 suite_start=$SECONDS
-for idx in "${!cmds[@]}"; do
-  i=$((idx + 1))
-  cmd="${cmds[$idx]}"
-  if [[ "$mode" == "multimodal_gen" ]]; then
-    label="pytest $cmd (multimodal-gen runner)"
-  else
-    label="python3 $cmd"
-  fi
-  echo ""
-  echo "."
-  echo "Begin ($i/$total): $label"
-  echo "."
-  file_start=$SECONDS
-  if ! run_test "$idx" "$cmd"; then
-    failed+=("$cmd")
-  fi
-  elapsed=$(( SECONDS - file_start ))
-  echo "."
-  echo "End ($i/$total): elapsed=${elapsed}s"
-  echo "."
-  echo ""
-done
+if [[ "$mode" == "cpu" && "$total" -gt 1 ]]; then
+  CPU_CONCURRENCY=${RERUN_CPU_CONCURRENCY:-3}
+  failed_file=$(mktemp)
+  trap 'rm -f "$failed_file"' EXIT
+  python3 - "$CPU_CONCURRENCY" "$failed_file" "${cmds[@]}" <<'PYEOF'
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+concurrency = max(1, int(sys.argv[1]))
+failed_file = sys.argv[2]
+cmds = sys.argv[3:]
+total = len(cmds)
+
+env = os.environ.copy()
+for var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
+    env[var] = "1"
+
+lock = threading.Lock()
+failed = []
+
+with tempfile.TemporaryDirectory(prefix="sglang-rerun-cpu-") as log_dir:
+    def run_one(item):
+        idx, cmd = item
+        i = idx + 1
+        out_path = os.path.join(log_dir, f"{idx}.log")
+        with lock:
+            print(f"[CPU rerun] Start ({i}/{total}): python3 {cmd}", flush=True)
+        t0 = time.monotonic()
+        with open(out_path, "wb") as out:
+            proc = subprocess.run(
+                ["python3", *cmd.split(), "-f"],
+                stdout=out,
+                stderr=subprocess.STDOUT,
+                env=env,
+            )
+        elapsed = int(time.monotonic() - t0)
+        with open(out_path, errors="ignore") as f:
+            captured = f.read()
+        with lock:
+            print(f"\n.\nBegin ({i}/{total}): python3 {cmd}\n.", flush=True)
+            if captured:
+                sys.stdout.write(captured)
+                if not captured.endswith("\n"):
+                    sys.stdout.write("\n")
+                sys.stdout.flush()
+            print(f".\nEnd ({i}/{total}): elapsed={elapsed}s\n.\n", flush=True)
+            if proc.returncode != 0:
+                failed.append(cmd)
+
+    with ThreadPoolExecutor(max_workers=min(concurrency, total)) as pool:
+        list(pool.map(run_one, enumerate(cmds)))
+
+with open(failed_file, "w") as f:
+    for cmd in failed:
+        f.write(cmd + "\n")
+PYEOF
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    failed+=("$line")
+  done < "$failed_file"
+else
+  for idx in "${!cmds[@]}"; do
+    i=$((idx + 1))
+    cmd="${cmds[$idx]}"
+    if [[ "$mode" == "multimodal_gen" ]]; then
+      label="pytest $cmd (multimodal-gen runner)"
+    else
+      label="python3 $cmd"
+    fi
+    echo ""
+    echo "."
+    echo "Begin ($i/$total): $label"
+    echo "."
+    file_start=$SECONDS
+    if ! run_test "$idx" "$cmd"; then
+      failed+=("$cmd")
+    fi
+    elapsed=$(( SECONDS - file_start ))
+    echo "."
+    echo "End ($i/$total): elapsed=${elapsed}s"
+    echo "."
+    echo ""
+  done
+fi
 total_elapsed=$(( SECONDS - suite_start ))
 if [ ${#failed[@]} -gt 0 ]; then
   echo "${#failed[@]}/$total test(s) failed in ${total_elapsed}s:"
