@@ -1,48 +1,57 @@
 """Checkpoint FP8 KV-cache scales reach the attention layers of these models.
 
-These models built RadixAttention without the quantization config, so the
-attention had no k_scale/v_scale parameters, and most of their loaders had no
-rule for KV-scale names. An FP8 KV cache then ran with a scale of 1.0 whatever
-the checkpoint stored.
+An attention built without the quantization config has no k_scale/v_scale, and a
+loader without a rule for KV-scale names skips them. Either way an FP8 KV cache
+runs with a scale of 1.0 whatever the checkpoint stores.
 """
 
+import json
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
 from torch import nn
 
+from sglang.srt.hf_transformers.config import get_config
 from sglang.srt.layers.attention import fused_set_kv_buffer
+from sglang.srt.layers.moe.utils import initialize_moe_config
 from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import (
     CompressedTensorsConfig,
 )
 from sglang.srt.layers.quantization.kv_cache import BaseKVCacheMethod
-from sglang.srt.models.exaone_moe import ExaoneMoEAttention, ExaoneMoEForCausalLM
+from sglang.srt.layers.radix_attention import RadixAttention
+from sglang.srt.models.cosmos3 import Cosmos3ForConditionalGeneration
+from sglang.srt.models.exaone_moe import ExaoneMoEForCausalLM
 from sglang.srt.models.exaone_moe_mtp import ExaoneMoEForCausalLMMTP
-from sglang.srt.models.glm4_moe import Glm4MoeAttention, Glm4MoeForCausalLM
+from sglang.srt.models.glm4_moe import Glm4MoeForCausalLM
 from sglang.srt.models.glm4_moe_nextn import Glm4MoeForCausalLMNextN
 from sglang.srt.models.glm4v_moe import Glm4vMoeForConditionalGeneration
-from sglang.srt.models.hunyuan import HunYuanAttention, HunYuanMoEV1ForCausalLM
-from sglang.srt.models.hunyuan_v3 import HYV3Attention, HYV3ForCausalLM
+from sglang.srt.models.hunyuan import HunYuanMoEV1ForCausalLM
+from sglang.srt.models.hunyuan_v3 import HYV3ForCausalLM
 from sglang.srt.models.hunyuan_v3_nextn import HYV3ForCausalLMNextN
-from sglang.srt.models.lfm2 import (
-    Lfm2Attention,
-    Lfm2BidirectionalModel,
-    Lfm2ForCausalLM,
-)
-from sglang.srt.models.lfm2_moe import Lfm2MoeAttention, Lfm2MoeForCausalLM
-from sglang.srt.models.llama4 import Llama4Attention, Llama4ForCausalLM
-from sglang.srt.models.mellum import MellumAttention
+from sglang.srt.models.lfm2 import Lfm2BidirectionalModel, Lfm2ForCausalLM
+from sglang.srt.models.lfm2_moe import Lfm2MoeForCausalLM
+from sglang.srt.models.lightonocr import LightOnOCRForConditionalGeneration
+from sglang.srt.models.llama4 import Llama4ForCausalLM
+from sglang.srt.models.mellum import MellumForCausalLM
 from sglang.srt.models.mllama4 import Llama4ForConditionalGeneration
-from sglang.srt.models.qwen3_moe import Qwen3MoeAttention
-from sglang.srt.runtime_context import reset_context
-from sglang.srt.server_args import ServerArgs
-from sglang.test.ci.ci_register import register_cuda_ci
-from sglang.test.parallel_groups import publish
-from sglang.test.test_utils import CustomTestCase
+from sglang.srt.models.qwen3 import Qwen3ForCausalLM
+from sglang.srt.models.qwen3_asr import Qwen3ASRForConditionalGeneration
+from sglang.srt.models.qwen3_classification import Qwen3ForSequenceClassification
+from sglang.srt.models.qwen3_embedding import Qwen3Model
+from sglang.srt.models.qwen3_moe import Qwen3MoeForCausalLM
+from sglang.srt.models.qwen3_omni_moe import Qwen3OmniMoeForConditionalGeneration
+from sglang.srt.models.qwen3_rm import Qwen3ForRewardModel
+from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
+from sglang.srt.models.qwen3_vl_moe import Qwen3VLMoeForConditionalGeneration
+from sglang.srt.runtime_context import get_parallel
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase, published_topology
 
-register_cuda_ci(est_time=15, stage="base-b", runner_config="1-gpu-small")
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 K_SCALE, V_SCALE = 0.25, 0.0625
 
@@ -59,168 +68,196 @@ KV_CACHE_ONLY = {
     },
 }
 
-CONFIG = dict(
-    hidden_size=64,
+TINY = dict(
+    vocab_size=64,
+    hidden_size=32,
+    intermediate_size=32,
+    num_hidden_layers=1,
     num_attention_heads=4,
-    num_key_value_heads=2,
-    head_dim=16,
-    rms_norm_eps=1e-6,
-    norm_eps=1e-6,
+    num_key_value_heads=4,
+    head_dim=8,
     max_position_embeddings=64,
-    rope_theta=10000.0,
-    rope_scaling=None,
-    num_hidden_layers=2,
-    num_nextn_predict_layers=0,
-    num_experts=2,
-    n_routed_experts=2,
-    num_local_experts=2,
     tie_word_embeddings=False,
-    layer_types=["full_attention", "full_attention"],
-    sliding_window=None,
-    use_qk_norm=False,
-    attn_temperature_tuning=False,
-    floor_scale=8192,
-    attn_scale=0.1,
+    pad_token_id=0,
+    bos_token_id=1,
+    eos_token_id=2,
+    layer_types=["full_attention"],
 )
+TINY_MOE = dict(
+    TINY,
+    num_experts=2,
+    num_local_experts=2,
+    n_routed_experts=2,
+    num_experts_per_tok=1,
+    moe_intermediate_size=32,
+    shared_expert_intermediate_size=32,
+    first_k_dense_replace=0,
+)
+# A target with two layers and one draft layer, stored after them as layer 2.
+TINY_DRAFT = dict(
+    TINY_MOE,
+    num_hidden_layers=2,
+    num_nextn_predict_layers=1,
+    layer_types=["full_attention"] * 2,
+)
+HUNYUAN = dict(
+    TINY_MOE, model_type="hunyuan_v1_moe", moe_topk=1, use_mixed_mlp_moe=False
+)
+HY_V3 = dict(model_type="hy_v3", route_norm=True, num_shared_experts=1)
+EXAONE = dict(
+    TINY_MOE,
+    model_type="exaone_moe",
+    is_moe_layer=[False],
+    num_nextn_predict_layers=1,
+)
+# The modality flags ModelConfig sets on a multimodal model's config.
+TEXT_ONLY = dict(language_model_only=True, encoder_only=False, language_only=False)
 
+LAYER_0 = "model.layers.0.self_attn"
+VLM_LAYER_0 = "model.language_model.layers.0.self_attn"
 
-def build_attention(kind, config, quant_config, prefix):
-    args = dict(quant_config=quant_config, prefix=prefix)
-    if kind == "glm4_moe":
-        return Glm4MoeAttention(64, 4, 2, head_dim=16, **args)
-    if kind == "hunyuan":
-        return HunYuanAttention(config, 64, 4, 2, layer_id=0, **args)
-    if kind == "hunyuan_v3":
-        return HYV3Attention(config, 64, 4, 2, **args)
-    if kind == "exaone_moe":
-        return ExaoneMoEAttention(config, 64, 4, 2, **args)
-    if kind == "lfm2":
-        return Lfm2Attention(config, 0, **args)
-    if kind == "lfm2_moe":
-        return Lfm2MoeAttention(config, 0, **args)
-    if kind == "llama4":
-        return Llama4Attention(config, 0, 64, 4, 2, **args)
-    if kind == "qwen3_moe":
-        return Qwen3MoeAttention(64, 4, 2, head_dim=16, config=config, **args)
-    if kind == "mellum":
-        return MellumAttention(64, 4, 2, head_dim=16, config=config, **args)
-    raise ValueError(kind)
-
-
-# model class: (attention kind, module path of the layer, checkpoint path of the
-#               layer, config overrides)
-LOADERS = {
-    Glm4MoeForCausalLM: ("glm4_moe", "model.layers.0", "model.layers.0", {}),
+# model class: (config.json, module path of the attention, its checkpoint path)
+CASES = {
+    Glm4MoeForCausalLM: (dict(TINY_MOE, model_type="glm4_moe"), LAYER_0, LAYER_0),
     Glm4MoeForCausalLMNextN: (
-        "glm4_moe",
-        "model.decoder",
-        "model.layers.2",
-        {"num_nextn_predict_layers": 1},
+        dict(TINY_DRAFT, model_type="glm4_moe"),
+        "model.decoder.self_attn",
+        "model.layers.2.self_attn",
     ),
     Glm4vMoeForConditionalGeneration: (
-        "glm4_moe",
-        "model.layers.0",
-        "model.language_model.layers.0",
-        {},
+        dict(TEXT_ONLY, model_type="glm4v_moe", text_config=TINY_MOE),
+        LAYER_0,
+        VLM_LAYER_0,
     ),
-    HunYuanMoEV1ForCausalLM: ("hunyuan", "model.layers.0", "model.layers.0", {}),
-    HYV3ForCausalLM: ("hunyuan_v3", "model.layers.0", "model.layers.0", {}),
-    HYV3ForCausalLMNextN: ("hunyuan_v3", "model.decoder", "model.layers.2", {}),
-    ExaoneMoEForCausalLM: ("exaone_moe", "model.layers.0", "model.layers.0", {}),
-    ExaoneMoEForCausalLMMTP: ("exaone_moe", "model.layers.0", "mtp.layers.0", {}),
-    Lfm2ForCausalLM: ("lfm2", "model.layers.0", "model.layers.0", {}),
-    Lfm2BidirectionalModel: ("lfm2", "layers.0", "layers.0", {}),
-    Lfm2MoeForCausalLM: ("lfm2_moe", "model.layers.0", "model.layers.0", {}),
-    Llama4ForCausalLM: ("llama4", "model.layers.0", "model.layers.0", {}),
+    HunYuanMoEV1ForCausalLM: (HUNYUAN, LAYER_0, LAYER_0),
+    HYV3ForCausalLM: (dict(TINY_MOE, **HY_V3), LAYER_0, LAYER_0),
+    HYV3ForCausalLMNextN: (
+        dict(TINY_DRAFT, **HY_V3),
+        "model.decoder.self_attn",
+        "model.layers.2.self_attn",
+    ),
+    ExaoneMoEForCausalLM: (EXAONE, LAYER_0, LAYER_0),
+    ExaoneMoEForCausalLMMTP: (EXAONE, LAYER_0, "mtp.layers.0.self_attn"),
+    Lfm2ForCausalLM: (dict(TINY, model_type="lfm2"), LAYER_0, LAYER_0),
+    Lfm2BidirectionalModel: (
+        dict(TINY, model_type="lfm2"),
+        "layers.0.self_attn",
+        "layers.0.self_attn",
+    ),
+    Lfm2MoeForCausalLM: (dict(TINY_MOE, model_type="lfm2_moe"), LAYER_0, LAYER_0),
+    Llama4ForCausalLM: (dict(TINY_MOE, model_type="llama4_text"), LAYER_0, LAYER_0),
     Llama4ForConditionalGeneration: (
-        "llama4",
-        "language_model.model.layers.0",
-        "language_model.model.layers.0",
-        {},
+        dict(model_type="llama4", text_config=TINY_MOE),
+        f"language_model.{LAYER_0}",
+        f"language_model.{LAYER_0}",
     ),
+    Qwen3ForCausalLM: (dict(TINY, model_type="qwen3"), LAYER_0, LAYER_0),
+    Qwen3Model: (dict(TINY, model_type="qwen3"), LAYER_0, LAYER_0),
+    Qwen3ForSequenceClassification: (
+        dict(TINY, model_type="qwen3"),
+        LAYER_0,
+        LAYER_0,
+    ),
+    Qwen3ForRewardModel: (dict(TINY, model_type="qwen3"), LAYER_0, LAYER_0),
+    Qwen3VLForConditionalGeneration: (
+        dict(TEXT_ONLY, model_type="qwen3_vl", text_config=TINY),
+        LAYER_0,
+        VLM_LAYER_0,
+    ),
+    # diffusers layout, which its WeightsMapper rewrites to the Qwen3-VL names
+    Cosmos3ForConditionalGeneration: (
+        dict(TEXT_ONLY, model_type="cosmos3_omni", text_config=TINY),
+        LAYER_0,
+        "layers.0.self_attn",
+    ),
+    LightOnOCRForConditionalGeneration: (
+        dict(model_type="lighton_ocr", text_config=dict(TINY, model_type="qwen3")),
+        f"language_model.{LAYER_0}",
+        VLM_LAYER_0,
+    ),
+    Qwen3ASRForConditionalGeneration: (
+        dict(model_type="qwen3_asr", thinker_config=dict(text_config=TINY)),
+        f"language_model.{LAYER_0}",
+        f"thinker.{LAYER_0}",
+    ),
+    Qwen3VLMoeForConditionalGeneration: (
+        dict(TEXT_ONLY, model_type="qwen3_vl_moe", text_config=TINY_MOE),
+        LAYER_0,
+        VLM_LAYER_0,
+    ),
+    Qwen3OmniMoeForConditionalGeneration: (
+        dict(
+            model_type="qwen3_omni_moe",
+            enable_audio_output=False,
+            thinker_config=dict(text_config=TINY_MOE),
+        ),
+        f"thinker.{LAYER_0}",
+        f"thinker.{LAYER_0}",
+    ),
+}
+# Their attention takes the scales, but their loader has no rule for the names.
+NO_LOADER_RULE = {
+    Qwen3MoeForCausalLM: dict(TINY_MOE, model_type="qwen3_moe"),
+    MellumForCausalLM: dict(TINY_MOE, model_type="mellum"),
 }
 
 # compressed-tensors (LLM Compressor) and ModelOpt names of the same scales.
 NAMINGS = {
-    "compressed-tensors": ("self_attn.k_scale", "self_attn.v_scale"),
-    "modelopt": ("self_attn.k_proj.k_scale", "self_attn.v_proj.v_scale"),
+    "compressed-tensors": ("k_scale", "v_scale"),
+    "modelopt": ("k_proj.k_scale", "v_proj.v_scale"),
 }
 # HunYuan V1 still raises on the ModelOpt names, before its remap is reached.
 SKIP = {(HunYuanMoEV1ForCausalLM, "modelopt")}
 
 
-def place(root, path, module):
-    node = root
-    parts = path.split(".")
-    for part, nxt in zip(parts, parts[1:]):
-        if part.isdigit():
-            node = node[int(part)]
-            continue
-        if not hasattr(node, part):
-            setattr(
-                node,
-                part,
-                nn.ModuleList([nn.Module()]) if nxt.isdigit() else nn.Module(),
-            )
-        node = getattr(node, part)
-    setattr(node, parts[-1], module)
+def build_model(cls, config):
+    with tempfile.TemporaryDirectory() as path:
+        (Path(path) / "config.json").write_text(json.dumps(config))
+        hf_config = get_config(path, trust_remote_code=False)
+    quant_config = CompressedTensorsConfig.from_config(KV_CACHE_ONLY)
+    return cls(config=hf_config, quant_config=quant_config)
 
 
-def build_model(cls, quant_config):
-    kind, attn_path, _, overrides = LOADERS[cls]
-    config = SimpleNamespace(**{**CONFIG, **overrides})
-    attn = build_attention(kind, config, quant_config, f"{attn_path}.self_attn")
-    model = cls.__new__(cls)
-    nn.Module.__init__(model)
-    model.config = config
-    if cls is Llama4ForConditionalGeneration:
-        model.config = SimpleNamespace(text_config=config)
-        model.has_vision = False
-    model.quant_config = quant_config
-    model.num_fused_shared_experts = 0
-    place(model, f"{attn_path}.self_attn", attn)
-    return model, attn.attn
-
-
-@unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
 class TestAttentionKvCacheScaleLoading(CustomTestCase):
     def setUp(self):
-        reset_context()
-        self.addCleanup(reset_context)
-        publish(ServerArgs(model_path="dummy", device="cuda", tp_size=1), role="test")
-        self.quant_config = CompressedTensorsConfig.from_config(KV_CACHE_ONLY)
+        super().setUp()
+        self.enterContext(published_topology(device="cpu"))
+        group = SimpleNamespace(
+            rank=0,
+            rank_in_group=0,
+            world_size=1,
+            is_first_rank=True,
+            is_last_rank=True,
+            device_group=None,
+        )
+        self.enterContext(get_parallel().override(pp_group=group, tp_group=group))
+        initialize_moe_config()
+        # CPU CI does not enable the CPU engine; keep RoPE on the native path.
+        self.enterContext(
+            patch("sglang.srt.layers.rotary_embedding.base._is_cpu", True)
+        )
+
+    def attention(self, model, path):
+        attention = model.get_submodule(f"{path}.attn")
+        self.assertIsInstance(attention, RadixAttention)
+        self.assertIsInstance(attention.quant_method, BaseKVCacheMethod)
+        self.assertIsInstance(attention.k_scale, nn.Parameter)
+        self.assertIsInstance(attention.v_scale, nn.Parameter)
+        return attention
 
     def test_attention_gets_kv_cache_scales(self):
-        config = SimpleNamespace(**CONFIG)
-        kinds = (
-            "glm4_moe",
-            "hunyuan",
-            "hunyuan_v3",
-            "exaone_moe",
-            "lfm2",
-            "lfm2_moe",
-            "llama4",
-            "qwen3_moe",
-            "mellum",
-        )
-        for kind in kinds:
-            with self.subTest(kind=kind), torch.device("cuda"):
-                attention = build_attention(
-                    kind, config, self.quant_config, "model.layers.0.self_attn"
-                )
-                self.assertIsInstance(attention.attn.quant_method, BaseKVCacheMethod)
-                self.assertIsInstance(attention.attn.k_scale, nn.Parameter)
-                self.assertIsInstance(attention.attn.v_scale, nn.Parameter)
+        for cls, config in NO_LOADER_RULE.items():
+            with self.subTest(model=cls.__name__):
+                self.attention(build_model(cls, config), LAYER_0)
 
     def test_checkpoint_scales_reach_attention(self):
-        for cls, (_, _, ckpt_path, _) in LOADERS.items():
+        for cls, (config, attn_path, ckpt_path) in CASES.items():
             for naming, (k_name, v_name) in NAMINGS.items():
                 if (cls, naming) in SKIP:
                     continue
                 with self.subTest(model=cls.__name__, naming=naming):
-                    with torch.device("cuda"):
-                        model, attn = build_model(cls, self.quant_config)
-                    self.assertIsNotNone(attn.quant_method)
+                    model = build_model(cls, config)
+                    attn = self.attention(model, attn_path)
                     model.load_weights(
                         [
                             (f"{ckpt_path}.{k_name}", torch.tensor(K_SCALE)),
