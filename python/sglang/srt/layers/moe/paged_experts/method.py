@@ -757,7 +757,7 @@ def check_paged_experts_compat(layer, expert_format) -> None:
         for flag, enabled in (
             ("--enable-memory-saver", get_exec().features.enable_memory_saver),
             ("--enable-lora", get_lora().enable_lora),
-            ("--enable-nvidia-megakernel", get_exec().kernel.enable_nvidia_megakernel),
+            ("--enable-megakernel", get_exec().kernel.enable_megakernel),
         ):
             if enabled:
                 problems.append(
