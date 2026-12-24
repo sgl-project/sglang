@@ -6045,8 +6045,6 @@ class TestRemovedToolCallParser(unittest.TestCase):
             FunctionCallParser([], "qwen25")
 
 
-
-
 class TestLfm2HyphenatedIdentifiers(CustomTestCase):
     def setUp(self):
         self.tools = [
@@ -6095,7 +6093,9 @@ class TestLfm2HyphenatedIdentifiers(CustomTestCase):
         )
 
     def test_hyphens_inside_values_are_not_rewritten(self):
-        result = self._parse('get-weather(query="front-end tools", city="Winston-Salem")')
+        result = self._parse(
+            'get-weather(query="front-end tools", city="Winston-Salem")'
+        )
         self.assertEqual(len(result.calls), 1)
         self.assertEqual(
             json.loads(result.calls[0].parameters),
@@ -6113,7 +6113,7 @@ class TestLfm2HyphenatedIdentifiers(CustomTestCase):
     def test_hyphens_in_triple_quoted_values_are_preserved(self):
         result = self._parse(
             'get-weather(query="""front-end tools\n'
-            'fake-tool(fake-arg=1)\n'
+            "fake-tool(fake-arg=1)\n"
             'Winston-Salem""")'
         )
         self.assertEqual(len(result.calls), 1)
@@ -6130,7 +6130,7 @@ class TestLfm2HyphenatedIdentifiers(CustomTestCase):
         source = (
             "get_weather(\n"
             "    # fake-tool(fake-arg=1) must remain a comment\n"
-            "    city_name=\"Paris\"\n"
+            '    city_name="Paris"\n'
             ")"
         )
         rewritten, changed, marker = _rename_hyphenated_identifiers(source)
@@ -6144,7 +6144,9 @@ class TestLfm2HyphenatedIdentifiers(CustomTestCase):
         text = '<|tool_call_start|>[get-weather(city-name="New York")]<|tool_call_end|>'
         calls = []
         for i in range(0, len(text), 3):
-            calls.extend(detector.parse_streaming_increment(text[i:i + 3], self.tools).calls)
+            calls.extend(
+                detector.parse_streaming_increment(text[i : i + 3], self.tools).calls
+            )
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0].name, "get-weather")
         self.assertEqual(json.loads(calls[0].parameters), {"city-name": "New York"})

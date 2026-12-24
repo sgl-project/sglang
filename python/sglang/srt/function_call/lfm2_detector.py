@@ -647,9 +647,7 @@ class Lfm2Detector(BaseFormatDetector):
         """
         function_name = self._get_function_name(call.func)
         if function_name is not None and hyphen_marker is not None:
-            function_name = _restore_hyphenated_identifier(
-                function_name, hyphen_marker
-            )
+            function_name = _restore_hyphenated_identifier(function_name, hyphen_marker)
         if function_name is None:
             logger.warning(
                 f"Tool call function must be a name or dotted name, got: {type(call.func).__name__}"
