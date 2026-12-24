@@ -151,38 +151,6 @@ def paged_segment_addresses(
     )
 
 
-def paged_segment_arrays(
-    *,
-    src_base_ptr: int,
-    dst_base_ptr: int,
-    src_page_indices: npt.NDArray,
-    dst_page_indices: npt.NDArray,
-    src_page_bytes: int,
-    dst_page_bytes: int,
-    segments: List[HeadSliceSegment],
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Contiguous uint64 address and length columns in page-major order."""
-    src = np.asarray(src_page_indices)
-    dst = np.asarray(dst_page_indices)
-    if src.ndim != 1 or dst.shape != src.shape:
-        raise ValueError(
-            "Expected equal-length vectors of source and destination pages"
-        )
-    if src.size and min(src.min(), dst.min()) < 0:
-        raise OverflowError("negative page index in a KV transfer")
-
-    def addresses(base, pages, stride, offsets):
-        rows = np.uint64(base) + pages.astype(np.uint64, copy=False) * np.uint64(stride)
-        return (rows[:, None] + np.asarray(offsets, dtype=np.uint64)).ravel()
-
-    lengths = np.asarray([s.num_bytes for s in segments], dtype=np.uint64)
-    return (
-        addresses(src_base_ptr, src, src_page_bytes, [s.src_offset for s in segments]),
-        addresses(dst_base_ptr, dst, dst_page_bytes, [s.dst_offset for s in segments]),
-        np.tile(lengths, src.size),
-    )
-
-
 def draft_window_chunk_start(
     *, window_pages: int, chunk_page_start: int, total_pages: int
 ) -> int:

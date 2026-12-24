@@ -1193,16 +1193,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                         kv_pool.page_size,
                         slot_layer_ids=slot_layer_ids,
                     )
-                elif hasattr(kv_manager, "set_page_row_staging_info"):
-                    from sglang.srt.disaggregation.common.page_row_staging import (
-                        collect_page_row_staging_entries,
-                    )
-
-                    page_row_info = collect_page_row_staging_entries(
-                        self.token_to_kv_pool, self.draft_token_to_kv_pool
-                    )
-                    if page_row_info is not None:
-                        kv_manager.set_page_row_staging_info(page_row_info)
         return kv_manager
 
     def add(
@@ -2073,7 +2063,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                         )
                 if (
                     not hard_stop
-                    and (exceeds_hard_kv_cap or required_alloc_tokens > long_req_threshold)
+                    and (
+                        exceeds_hard_kv_cap
+                        or required_alloc_tokens > long_req_threshold
+                    )
                     and aging_skips < max_aging_skips
                     and hol_skips_this_tick < max_hol_skips_per_tick
                 ):

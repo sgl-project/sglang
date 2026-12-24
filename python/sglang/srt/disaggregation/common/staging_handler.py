@@ -73,7 +73,6 @@ class PrefillStagingContext:
     # to short-circuit per-room prefetch entry on every chunk after the first.
     prefetched_rooms: set = dataclasses.field(default_factory=set)
     prefetch_sockets: dict = dataclasses.field(default_factory=dict)
-    prefetch_lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)
 
 
 def build_staging_kv_buffer_info(
@@ -158,14 +157,9 @@ class DecodeStagingHandler:
         # Keep each queued chunk tied to its original room generation.
         self._pending_scatters: deque[tuple[object, int, int, int, int]] = deque()
 
-        if kv_buffer_info.get("mode") == "page_row":
-            entries = kv_buffer_info["entries"]
-            assert entries, "page_row entries must not be empty"
-            self.device = entries[0].device
-        else:
-            k_buffers = kv_buffer_info["k_buffers"]
-            assert k_buffers, "k_buffers must not be empty"
-            self.device = k_buffers[0].device
+        k_buffers = kv_buffer_info["k_buffers"]
+        assert k_buffers, "k_buffers must not be empty"
+        self.device = k_buffers[0].device
         assert self.device.index is not None, (
             f"KV buffers must be on an indexed device, got {self.device}; "
             f"scatter would otherwise default to device 0."
@@ -218,14 +212,11 @@ class DecodeStagingHandler:
             )
         decode_tp = kv_manager.attn_tp_size
 
-        if kv_buffer_info.get("mode") == "page_row":
-            total_kv_heads = 0
-        else:
-            from sglang.srt.disaggregation.common.staging_buffer import (
-                resolve_total_kv_heads,
-            )
+        from sglang.srt.disaggregation.common.staging_buffer import (
+            resolve_total_kv_heads,
+        )
 
-            total_kv_heads = resolve_total_kv_heads(kv_manager.kv_args, decode_tp)
+        total_kv_heads = resolve_total_kv_heads(kv_manager.kv_args, decode_tp)
         return cls(
             kv_manager=kv_manager,
             staging_allocator=staging_allocator,
@@ -565,8 +556,10 @@ class DecodeStagingHandler:
             scatter_staging_to_kv,
         )
 
+        k_buffers = self.kv_buffer_info["k_buffers"]
+        v_buffers = self.kv_buffer_info["v_buffers"]
         page_size = self.kv_buffer_info["page_size"]
-        is_page_row = self.kv_buffer_info.get("mode") == "page_row"
+        dst_tp_rank = self.kv_manager.kv_args.engine_rank % self.decode_tp
 
         self.device_module.set_device(self.gpu_id)
 
@@ -588,45 +581,32 @@ class DecodeStagingHandler:
         # prefix); req_to_token rows are absolute.
         prefix_tokens = decode_req.req.kv.cache_protected_len
         token_start = prefix_tokens + page_start * page_size
-        req_to_token = self.scheduler.req_to_token_pool.req_to_token
-        token_end = min(token_start + num_pages * page_size, req_to_token.shape[1])
+        token_end = token_start + num_pages * page_size
+        prefill_tp = receiver.prefill_info.attn_tp_size
 
         with device_stream_context(scatter_stream):
-            kv_indices = req_to_token[req_pool_idx, token_start:token_end]
+            kv_indices = self.scheduler.req_to_token_pool.req_to_token[
+                req_pool_idx, token_start:token_end
+            ]
             if page_size > 1:
                 page_idx_tensor = kv_indices[::page_size] // page_size
             else:
                 page_idx_tensor = kv_indices
 
-            if is_page_row:
-                from sglang.srt.disaggregation.common.page_row_staging import (
-                    scatter_staging_to_page_row,
-                )
-
-                scatter_staging_to_page_row(
-                    staging_view,
-                    self.kv_buffer_info,
-                    page_idx_tensor,
-                )
-            else:
-                k_buffers = self.kv_buffer_info["k_buffers"]
-                v_buffers = self.kv_buffer_info["v_buffers"]
-                dst_tp_rank = self.kv_manager.kv_args.engine_rank % self.decode_tp
-                prefill_tp = receiver.prefill_info.attn_tp_size
-                scatter_staging_to_kv(
-                    staging_view,
-                    k_buffers,
-                    v_buffers,
-                    page_idx_tensor,
-                    page_size,
-                    prefill_tp,
-                    self.decode_tp,
-                    dst_tp_rank,
-                    self.total_kv_heads,
-                    buffers_aligned_16=self.kv_buffer_info.get(
-                        STAGING_COPY_BUFFERS_ALIGNED_16_KEY, False
-                    ),
-                )
+            scatter_staging_to_kv(
+                staging_view,
+                k_buffers,
+                v_buffers,
+                page_idx_tensor,
+                page_size,
+                prefill_tp,
+                self.decode_tp,
+                dst_tp_rank,
+                self.total_kv_heads,
+                buffers_aligned_16=self.kv_buffer_info.get(
+                    STAGING_COPY_BUFFERS_ALIGNED_16_KEY, False
+                ),
+            )
 
         return True
 
@@ -678,18 +658,13 @@ def handle_watermark_msg(staging_ctx, watermark: Watermark) -> None:
         staging_ctx.watermark_cv.notify_all()
 
 
-def handle_staging_rsp(
-    rsp: StagingRsp, transfer_infos: dict, watermark_cv: Optional[threading.Condition] = None
-) -> None:
+def handle_staging_rsp(rsp: StagingRsp, transfer_infos: dict) -> None:
     """Update transfer info with a STAGING_RSP allocation."""
     tinfo = transfer_infos.get(rsp.room, {}).get(rsp.session_id)
     if tinfo is not None:
         if tinfo.staging is None:
             tinfo.staging = StagingTransferInfo()
         tinfo.staging.set_chunk(rsp.chunk_idx, rsp.offset, rsp.round, rsp.end)
-        if watermark_cv is not None:
-            with watermark_cv:
-                watermark_cv.notify_all()
     else:
         logger.warning(
             "STAGING_RSP RECV but tinfo=None room=%s chunk=%d session=%s",
@@ -879,22 +854,10 @@ def init_staging_buffers(
     Sizing to one chunk (``chunked_prefill_size`` tokens of this rank's KV) means
     a chunk can never be too large for the buffer.
     """
-    from sglang.srt.disaggregation.base.conn import StateType
-    from sglang.srt.disaggregation.common.staging_buffer import (
-        StagingBuffer,
-        staging_grid_tokens,
-    )
+    from sglang.srt.disaggregation.common.staging_buffer import StagingBuffer
 
-    full_chunk_pages = (
-        staging_grid_tokens(chunked_prefill_size, kv_args.page_size) // kv_args.page_size
-    )
-    page_bytes = sum(kv_args.kv_item_lens)
-    if getattr(kv_args, "main_kv_page_row", False):
-        state_types = getattr(kv_args, "state_types", []) or []
-        if StateType.MINIMAX_INDEX_K in state_types:
-            idx = state_types.index(StateType.MINIMAX_INDEX_K)
-            page_bytes += sum(kv_args.state_item_lens[idx])
-    size_bytes = full_chunk_pages * page_bytes
+    full_chunk_pages = max(1, chunked_prefill_size // kv_args.page_size)
+    size_bytes = full_chunk_pages * sum(kv_args.kv_item_lens)
     gpu_id = kv_args.gpu_id
     device = f"{_bare_device_type(device_type)}:{gpu_id}"
 
@@ -936,7 +899,6 @@ def handle_staging_req(
     prefill_attn_tp_size: int,
     room_receivers: dict,
     room_bootstrap: dict,
-    kv_buffer_tensors: Optional[dict] = None,
 ):
     """Allocate staging for a chunk on-demand and send STAGING_RSP to prefill.
 
@@ -986,33 +948,30 @@ def handle_staging_req(
     ):
         offset, rnd, end = StagingAllocator.ALLOC_OVERSIZED, 0, -1
     else:
-        if kv_buffer_tensors is not None and kv_buffer_tensors.get("mode") == "page_row":
-            required = chunk_num_pages * int(kv_buffer_tensors["bytes_per_page"])
-        else:
-            from sglang.srt.disaggregation.common.staging_buffer import (
-                compute_staging_layout,
-                resolve_total_kv_heads,
-            )
+        from sglang.srt.disaggregation.common.staging_buffer import (
+            compute_staging_layout,
+            resolve_total_kv_heads,
+        )
 
-            page_size = kv_args.page_size
-            kv_item_lens = kv_args.kv_item_lens
-            num_kv_layers = len(kv_item_lens) // 2
-            decode_bytes_per_token = kv_item_lens[0] // page_size
-            total_kv_heads = resolve_total_kv_heads(kv_args, attn_tp_size)
-            dst_heads_per_rank = max(1, total_kv_heads // max(1, attn_tp_size))
-            bytes_per_head_per_token = decode_bytes_per_token // dst_heads_per_rank
-            dst_tp_rank = kv_args.engine_rank % max(1, attn_tp_size)
+        page_size = kv_args.page_size
+        kv_item_lens = kv_args.kv_item_lens
+        num_kv_layers = len(kv_item_lens) // 2
+        decode_bytes_per_token = kv_item_lens[0] // page_size
+        total_kv_heads = resolve_total_kv_heads(kv_args, attn_tp_size)
+        dst_heads_per_rank = max(1, total_kv_heads // max(1, attn_tp_size))
+        bytes_per_head_per_token = decode_bytes_per_token // dst_heads_per_rank
+        dst_tp_rank = kv_args.engine_rank % max(1, attn_tp_size)
 
-            chunk_tokens = chunk_num_pages * page_size
-            _, _, required = compute_staging_layout(
-                prefill_attn_tp_size,
-                attn_tp_size,
-                dst_tp_rank,
-                total_kv_heads,
-                chunk_tokens,
-                bytes_per_head_per_token,
-                num_kv_layers,
-            )
+        chunk_tokens = chunk_num_pages * page_size
+        _, _, required = compute_staging_layout(
+            prefill_attn_tp_size,
+            attn_tp_size,
+            dst_tp_rank,
+            total_kv_heads,
+            chunk_tokens,
+            bytes_per_head_per_token,
+            num_kv_layers,
+        )
         result = staging_allocator.assign(required)
         if result is None:
             logger.error(
@@ -1087,23 +1046,6 @@ class StagingManagerMixin:
             slot_layer_ids=slot_layer_ids,
         )
 
-    def set_page_row_staging_info(self, info: dict):
-        self.kv_buffer_tensors = info
-        logger.info(
-            "[PageRowStaging] Enabled bulk staging: entries=%d bytes_per_page=%d page_size=%d has_index_k=%s",
-            len(info["entry_ptrs"]),
-            info["bytes_per_page"],
-            info["page_size"],
-            info["has_index_k"],
-        )
-
-    def is_page_row_staging_enabled(self) -> bool:
-        return bool(
-            getattr(self, "enable_staging", False)
-            and self.kv_buffer_tensors is not None
-            and self.kv_buffer_tensors.get("mode") == "page_row"
-        )
-
     def _is_watermark_ready(
         self, session_id: str, alloc_round: int, alloc_end: int
     ) -> bool:
@@ -1132,7 +1074,6 @@ class StagingManagerMixin:
             prefill_tp,
             self._staging_ctx.room_receivers,
             self._staging_ctx.room_bootstrap,
-            kv_buffer_tensors=self.kv_buffer_tensors,
         )
 
         receiver = self._staging_ctx.room_receivers.get(room)
@@ -1150,8 +1091,6 @@ def prefetch_staging_reqs(
     requester_pp_rank: Optional[int] = None,
     upto_tokens: Optional[int] = None,
     encode_request: Optional[Callable[..., List[bytes]]] = None,
-    start_chunk: int = 0,
-    max_chunks: Optional[int] = None,
 ) -> None:
     """Send STAGING_REQ for all chunks before the prefill forward starts.
 
@@ -1181,11 +1120,8 @@ def prefetch_staging_reqs(
             num_chunks = min(
                 num_chunks, (upto_pages + full_chunk_pages - 1) // full_chunk_pages
             )
-        end_chunk = num_chunks
-        if max_chunks is not None:
-            end_chunk = min(end_chunk, max(0, start_chunk) + max_chunks)
 
-        for chunk_idx in range(max(0, start_chunk), end_chunk):
+        for chunk_idx in range(num_chunks):
             stg_key = (room, chunk_idx, session_id)
             if stg_key in staging_requested:
                 continue

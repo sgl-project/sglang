@@ -24,6 +24,9 @@ from sglang.srt.utils.network import NetworkAddress, get_free_port, get_local_ip
 
 logger = logging.getLogger(__name__)
 
+# Below this many writes the list binding is as fast as the array one.
+_MIN_ARRAY_WRITES = 64
+
 # Mooncake's ERR_ADDRESS_OVERLAPPED: the region is already registered.
 _ERR_ADDRESS_OVERLAPPED = -7
 
@@ -134,8 +137,8 @@ class MooncakeTransferEngine(KVTransferEngine):
             ) from e
 
         self.engine = TransferEngine()
-        self.supports_array_writes = hasattr(
-            self.engine, "batch_transfer_sync_write_arrays"
+        self._write_arrays = getattr(
+            self.engine, "batch_transfer_sync_write_arrays", None
         )
         self.hostname = hostname
         self.gpu_id = gpu_id if gpu_id is not None else 0
@@ -279,25 +282,6 @@ class MooncakeTransferEngine(KVTransferEngine):
 
         return ret
 
-    def write_array_batch(
-        self,
-        session_id: str,
-        src: np.ndarray,
-        dst: np.ndarray,
-        lengths: np.ndarray,
-    ) -> int:
-        """Submit uint64 descriptor columns to the classic synchronous engine."""
-        try:
-            return self.engine.batch_transfer_sync_write_arrays(
-                session_id, src, dst, lengths
-            )
-        except Exception:
-            # A write may already be in flight. Never resubmit the batch.
-            logger.debug(
-                "Mooncake array write failed for %s", session_id, exc_info=True
-            )
-            return -1
-
     def batch_transfer_sync(
         self,
         session_id: str,
@@ -332,6 +316,27 @@ class MooncakeTransferEngine(KVTransferEngine):
                 peer_buffer_addresses,
             )
         return ret
+
+    def batch_transfer_sync_arrays(
+        self,
+        session_id: str,
+        buffers: np.ndarray,
+        peer_buffer_addresses: np.ndarray,
+        lengths: np.ndarray,
+        intent: Optional[TransferIntent] = None,
+    ) -> int:
+        if self._write_arrays is None or buffers.size < _MIN_ARRAY_WRITES:
+            return super().batch_transfer_sync_arrays(
+                session_id, buffers, peer_buffer_addresses, lengths, intent
+            )
+        try:
+            return self._write_arrays(
+                session_id, buffers, peer_buffer_addresses, lengths
+            )
+        except Exception:
+            # A write may already be in flight, so the batch is never sent again.
+            logger.debug("Mooncake array write to %s failed", session_id, exc_info=True)
+            return -1
 
     def get_session_id(self):
         return self.session_id
@@ -373,12 +378,6 @@ class MatchedRailTransferEngine(KVTransferEngine):
         self.session_id = self._rails[0].get_session_id()
         self._peer_ranks: Dict[str, int] = {}
         logger.info("PP matched rails on GPU %s in TP rank order: %s", gpu_id, devices)
-        if envs.SGLANG_M31_PD_DESCRIPTORS.get():
-            logger.info(
-                "PP descriptor planning enabled on GPU %s, native array writes=%s",
-                gpu_id,
-                self.supports_array_writes,
-            )
 
     def bind_peer(self, session_id: str, dst_tp_rank: int, dst_attn_tp_size: int):
         if (
@@ -406,16 +405,6 @@ class MatchedRailTransferEngine(KVTransferEngine):
             return self._rails[self._peer_ranks[session_id]]
         except KeyError as exc:
             raise RuntimeError(f"Unregistered decode session {session_id}") from exc
-
-    @property
-    def supports_array_writes(self) -> bool:
-        return all(
-            getattr(rail, "supports_array_writes", False) is True
-            for rail in self._rails
-        )
-
-    def write_array_batch(self, session_id, src, dst, lengths):
-        return self._rail(session_id).write_array_batch(session_id, src, dst, lengths)
 
     def register(self, ptr, length):
         self.batch_register([ptr], [length])
@@ -447,6 +436,13 @@ class MatchedRailTransferEngine(KVTransferEngine):
             session_id, buffers, peer_buffer_addresses, lengths, intent
         )
 
+    def batch_transfer_sync_arrays(
+        self, session_id, buffers, peer_buffer_addresses, lengths, intent=None
+    ):
+        return self._rail(session_id).batch_transfer_sync_arrays(
+            session_id, buffers, peer_buffer_addresses, lengths, intent
+        )
+
     def send_probe(self, peer_session_id):
         return self._rail(peer_session_id).send_probe(peer_session_id)
 
@@ -466,9 +462,10 @@ def init_mooncake_transfer_engine(
     if _mooncake_transfer_engine is not None:
         return _mooncake_transfer_engine
     backend = envs.SGLANG_MOONCAKE_TRANSFER_ENGINE.get()
-    matched = envs.SGLANG_M31_PP_MATCHED_RAILS.get()
-    separate = envs.SGLANG_M31_PD_SEND_PROCESS.get()
-    if (matched or separate) and get_disagg().disaggregation_mode == "prefill":
+    if (
+        envs.SGLANG_M31_PP_MATCHED_RAILS.get()
+        and get_disagg().disaggregation_mode == "prefill"
+    ):
         if (
             backend != "te"
             or get_disagg().disaggregation_transfer_backend != "mooncake"
@@ -478,24 +475,7 @@ def init_mooncake_transfer_engine(
             or get_exec().moe.enable_elastic_expert_backup
         ):
             raise ValueError("Matched rails require PP4/TP1 Mooncake TE prefill")
-        engine_cls = MatchedRailTransferEngine
-        if separate:
-            if (
-                not matched
-                or gpu_id is None
-                or not envs.SGLANG_MOONCAKE_SEND_AUX_TCP.get()
-                or envs.SGLANG_DISAGG_STAGING_BUFFER.get()
-                or envs.SGLANG_HICACHE_MOONCAKE_REUSE_TE.get()
-                or envs.SGLANG_MOONCAKE_CUSTOM_MEM_POOL.get()
-            ):
-                raise ValueError(
-                    "M3.1 PD send process needs matched rails, TCP aux, GPU KV, "
-                    "no PD landing buffers, no custom pool and no Store TE reuse"
-                )
-            from .pd_send_process import ProcessRailTransferEngine
-
-            engine_cls = ProcessRailTransferEngine
-        _mooncake_transfer_engine = engine_cls(
+        _mooncake_transfer_engine = MatchedRailTransferEngine(
             hostname=hostname, gpu_id=gpu_id, ib_device=ib_device
         )
     elif backend == "te":
@@ -514,15 +494,9 @@ def init_mooncake_transfer_engine(
             ),
             gpu_id=gpu_id,
         )
-    elif backend == "xgmi":
-        from sglang.srt.distributed.device_communicators.xgmi_transfer_engine import (
-            XgmiTransferEngine,
-        )
-
-        _mooncake_transfer_engine = XgmiTransferEngine(gpu_id=gpu_id)
     else:
         raise ValueError(
-            f"SGLANG_MOONCAKE_TRANSFER_ENGINE must be 'te', 'tent', or 'xgmi', got {backend!r}"
+            f"SGLANG_MOONCAKE_TRANSFER_ENGINE must be 'te' or 'tent', got {backend!r}"
         )
     return _mooncake_transfer_engine
 

@@ -208,8 +208,7 @@ class TestPageRowPacker(unittest.TestCase):
         manager.engine = SimpleNamespace(
             batch_register=self.register,
             batch_deregister=self.deregister,
-            supports_array_writes=False,
-            batch_transfer_sync=Mock(
+            batch_transfer_sync_arrays=Mock(
                 side_effect=lambda _, src, dst, n, intent: copy_ranges(src, dst, n)
             ),
         )
@@ -223,10 +222,10 @@ class TestPageRowPacker(unittest.TestCase):
         with envs.SGLANG_M31_PD_PACK_ROWS.override(False):
             self.assertIsNone(manager._send_packed_page_rows(*args))
         self.assertIsNone(manager._send_packed_page_rows("peer", [jobs[:1]], *args[2:]))
-        manager.engine.batch_transfer_sync.assert_not_called()
+        manager.engine.batch_transfer_sync_arrays.assert_not_called()
         self.assertEqual(manager._send_packed_page_rows(*args), 0)
         self.addCleanup(manager._page_row_packer.close)
-        manager.engine.batch_transfer_sync.assert_called_once()
+        manager.engine.batch_transfer_sync_arrays.assert_called_once()
         self.assertTrue(torch.equal(dst, self.direct(2)))
 
     def test_index_follows_the_kv_only_at_the_same_pages(self):

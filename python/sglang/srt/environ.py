@@ -1035,7 +1035,6 @@ class Envs:
     # Staging buffer for heterogeneous TP KV transfer
     SGLANG_DISAGG_STAGING_BUFFER = EnvBool(False)
     SGLANG_DISAGG_STAGING_POOL_SIZE_MB = EnvInt(4096)
-    SGLANG_DISAGG_STAGING_MAX_CHUNK_PAGES = EnvInt(0)
     SGLANG_ENABLE_NIXL_KV_PACKING = EnvBool(False)
     SGLANG_NIXL_KV_PACK_BUFFER_SIZE_MB = EnvInt(64)
     # Queue incoming KV scatters between forwards; disabled by default.
@@ -1053,9 +1052,6 @@ class Envs:
     # synchronous all-layer Mooncake batch. Set to a positive value to split
     # larger transfers; 0 preserves the legacy single-batch behavior.
     SGLANG_MOONCAKE_MAX_TRANSFER_BATCH_INDICES = EnvInt(0)
-    # Share Mooncake range plans across layers and use native array writes
-    # when the installed classic transfer engine advertises support.
-    SGLANG_M31_PD_DESCRIPTORS = EnvBool(False)
     # Pack each decode rank's page-row heads on the prefill GPU before the write,
     # and send index K with its KV pages instead of after the last chunk.
     SGLANG_M31_PD_PACK_ROWS = EnvBool(True)
@@ -1064,8 +1060,6 @@ class Envs:
     SGLANG_MOONCAKE_SEND_AUX_TCP = EnvBool(False)
     # PP4/TP1 prefill writes to TP4 decode on four isolated RDMA rails.
     SGLANG_M31_PP_MATCHED_RAILS = EnvBool(False)
-    # PP4/TP1 ROCm only. Give the P->D transport its own process per stage.
-    SGLANG_M31_PD_SEND_PROCESS = EnvBool(False)
     # Small PP producer step. Zero keeps the static prefill budget.
     SGLANG_M31_PP_PREFILL_STEP_TOKENS = EnvInt(0)
     SGLANG_M31_PP_DUAL_CHUNK = EnvBool(False)

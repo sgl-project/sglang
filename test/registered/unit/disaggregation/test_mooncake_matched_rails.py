@@ -6,6 +6,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
+import numpy as np
+
 from sglang.srt.distributed.device_communicators import mooncake_transfer_engine as mc
 from sglang.srt.distributed.device_communicators.kv_transfer_engine import (
     TransferIntent,
@@ -93,6 +95,24 @@ class TestMatchedRailTransferEngine(unittest.TestCase):
                         other.send_probe.assert_not_called()
                     other.reset_mock()
 
+    def test_array_writes_take_the_peer_rail(self):
+        self.engine.bind_peer("decode:16002", 2, 4)
+        arrays = [np.array([value], dtype=np.uint64) for value in (64, 128, 32)]
+        self.rails["ionic_6"].batch_transfer_sync_arrays.return_value = -7
+        self.assertEqual(
+            self.engine.batch_transfer_sync_arrays(
+                "decode:16002", *arrays, TransferIntent.FOREGROUND
+            ),
+            -7,
+        )
+        for name, rail in self.rails.items():
+            self.assertEqual(
+                rail.batch_transfer_sync_arrays.call_args_list,
+                [call("decode:16002", *arrays, TransferIntent.FOREGROUND)]
+                if name == "ionic_6"
+                else [],
+            )
+
     def test_regions_are_visible_to_every_rail(self):
         ptrs, lengths = [64, 128], [16, 32]
         self.engine.batch_register(ptrs, lengths)
@@ -156,6 +176,38 @@ class TestMatchedRailTransferEngine(unittest.TestCase):
         self.assertIsNone(manager._publish_peer_registration(session, peer))
         self.assertEqual(manager._peers[session], 0)
         self.rails["ionic_7"].send_probe.assert_called_once_with(session)
+
+
+class TestArrayWrites(unittest.TestCase):
+    def engine(self, native):
+        engine = mc.MooncakeTransferEngine.__new__(mc.MooncakeTransferEngine)
+        engine._write_arrays = native
+        engine.batch_transfer_sync = Mock(return_value=0)
+        return engine
+
+    @staticmethod
+    def arrays(count):
+        start = np.arange(count, dtype=np.uint64) * 16
+        return start, start + 4096, np.full(count, 8, dtype=np.uint64)
+
+    def test_small_batches_and_older_engines_use_lists(self):
+        native = Mock(return_value=0)
+        for binding, count in ((native, mc._MIN_ARRAY_WRITES - 1), (None, 200)):
+            with self.subTest(native=binding is not None, count=count):
+                engine, arrays = self.engine(binding), self.arrays(count)
+                self.assertEqual(engine.batch_transfer_sync_arrays("peer", *arrays), 0)
+                engine.batch_transfer_sync.assert_called_once_with(
+                    "peer", *(a.tolist() for a in arrays), None
+                )
+        native.assert_not_called()
+
+    def test_failed_array_write_is_not_sent_again(self):
+        native = Mock(side_effect=[0, -1, RuntimeError("post failed")])
+        engine, arrays = self.engine(native), self.arrays(mc._MIN_ARRAY_WRITES)
+        results = [engine.batch_transfer_sync_arrays("peer", *arrays) for _ in range(3)]
+        self.assertEqual(results, [0, -1, -1])
+        self.assertEqual(native.call_args_list, [call("peer", *arrays)] * 3)
+        engine.batch_transfer_sync.assert_not_called()
 
 
 if __name__ == "__main__":

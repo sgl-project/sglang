@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import ctypes
+import functools
 import logging
+import os
 
 import torch
 import torch.distributed as dist
@@ -19,6 +21,30 @@ _READY = 0
 _CONSUMED = 128
 _HEADER = 256
 _U32 = (1 << 32) - 1
+_HIP_MEMCPY_D2D = 3
+_HIP_IPC_LAZY_PEER = 1
+
+
+class _HipIpcMemHandle(ctypes.Structure):
+    _fields_ = [("reserved", ctypes.c_char * 64)]
+
+
+@functools.cache
+def _hip():
+    # Bind the ROCm runtime PyTorch already loaded, never a second copy.
+    lib = ctypes.CDLL(torch._C.__file__, mode=os.RTLD_NOLOAD)
+    ptr, word = ctypes.c_void_p, ctypes.c_uint32
+    lib.hipGetLastError.argtypes = []
+    lib.hipIpcOpenMemHandle.argtypes = [
+        ctypes.POINTER(ptr),
+        _HipIpcMemHandle,
+        ctypes.c_uint,
+    ]
+    lib.hipIpcCloseMemHandle.argtypes = [ptr]
+    lib.hipMemcpyAsync.argtypes = [ptr, ptr, ctypes.c_size_t, ctypes.c_int, ptr]
+    lib.hipStreamWaitValue32.argtypes = [ptr, ptr, word, ctypes.c_uint, word]
+    lib.hipStreamWriteValue32.argtypes = [ptr, ptr, word, ctypes.c_uint]
+    return lib
 
 
 def _check(status, operation):
@@ -72,7 +98,6 @@ class PipelineSDMA:
 
     def __init__(self, group, device):
         from . import custom_all_reduce_ops as ops
-        from .xgmi_transfer_engine import _hip
 
         self.group = group
         self.device = device
@@ -82,10 +107,6 @@ class PipelineSDMA:
         if not 0 < self.minimum <= self.capacity:
             raise ValueError("PP SDMA needs 0 < minimum <= buffer size")
         self.hip = _hip()
-        ptr, word = ctypes.c_void_p, ctypes.c_uint32
-        args = [ptr, ptr, word, ctypes.c_uint]
-        self.hip.hipStreamWaitValue32.argtypes = [*args, word]
-        self.hip.hipStreamWriteValue32.argtypes = args
         self.stream = torch.cuda.Stream(device=device)
         # allocate_meta_buffer zeroes the words and completes the memset before
         # exporting the allocation. Stage zero only needs the acknowledgment.
@@ -97,8 +118,6 @@ class PipelineSDMA:
         self.sent = self.received = 0
 
     def _map(self, rank, handle):
-        from .xgmi_transfer_engine import _HIP_IPC_LAZY_PEER, _HipIpcMemHandle
-
         address = ctypes.c_void_p()
         _check(
             self.hip.hipIpcOpenMemHandle(
@@ -140,8 +159,6 @@ class PipelineSDMA:
         )
 
     def _copy(self, queue, target, source, length):
-        from .xgmi_transfer_engine import _HIP_MEMCPY_D2D
-
         _check(
             self.hip.hipMemcpyAsync(target, source, length, _HIP_MEMCPY_D2D, queue),
             "hipMemcpyAsync",
@@ -174,7 +191,9 @@ class PipelineSDMA:
         for ordinal, offset in offsets.items():
             tensor = tensors[ordinal]
             tensor.record_stream(self.stream)
-            self._copy(queue, remote + _HEADER + offset, tensor.data_ptr(), tensor.nbytes)
+            self._copy(
+                queue, remote + _HEADER + offset, tensor.data_ptr(), tensor.nbytes
+            )
         self.sent = (self.sent + 1) & _U32
         self._signal(queue, remote + _READY, self.sent)
         done = self.stream.record_event()

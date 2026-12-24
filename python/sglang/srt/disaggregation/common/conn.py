@@ -3628,15 +3628,9 @@ class CommonKVReceiver(BaseKVReceiver):
         )
 
         if self.kv_mgr.enable_staging:
-            page_row_staging = getattr(
-                self.kv_mgr, "is_page_row_staging_enabled", lambda: False
-            )()
-            self.require_staging = self.prefill_info.attn_tp_size != 0 and (
-                self.prefill_info.attn_tp_size != self.kv_mgr.attn_tp_size
-                or (
-                    page_row_staging
-                    and self.prefill_info.attn_tp_size == self.kv_mgr.attn_tp_size
-                )
+            self.require_staging = (
+                self.prefill_info.attn_tp_size != 0
+                and self.prefill_info.attn_tp_size != self.kv_mgr.attn_tp_size
             )
 
         self.prefill_dp_rank = prefill_dp_rank

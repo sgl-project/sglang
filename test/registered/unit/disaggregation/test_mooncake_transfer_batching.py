@@ -14,7 +14,6 @@ import torch
 from sglang.srt.disaggregation.base.conn import KVArgs, KVPoll, StateType
 from sglang.srt.disaggregation.common.utils import (
     TransferKVChunk,
-    contiguous_runs,
     contiguous_units,
     group_concurrent_contiguous,
 )
@@ -26,11 +25,6 @@ from sglang.srt.disaggregation.utils import setup_state_kv_args
 from sglang.srt.distributed.device_communicators.kv_transfer_engine import (
     TransferIntent,
 )
-from sglang.srt.distributed.device_communicators.mooncake_transfer_engine import (
-    MatchedRailTransferEngine,
-    MooncakeTransferEngine,
-)
-from sglang.srt.environ import envs
 from sglang.srt.mem_cache.memory_pool import MiniMaxSparseKVPool
 from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -128,26 +122,13 @@ class TestMooncakeTransferQueueSharding(CustomTestCase):
 class TestMooncakeTransferBatching(unittest.TestCase):
     @staticmethod
     def _make_manager(
-        side_effect=None,
-        enable_custom_mem_pool=False,
-        max_batch_indices=0,
-        numpy_engine=False,
+        side_effect=None, enable_custom_mem_pool=False, max_batch_indices=0
     ):
-        # MooncakeTransport discovers the optional NumPy path with hasattr.
-        # An unrestricted MagicMock would advertise methods the engine lacks.
-        methods = ["batch_register", "batch_transfer_sync"]
-        if envs.SGLANG_M31_PD_DESCRIPTORS.get():
-            methods.extend(["supports_array_writes", "write_array_batch"])
-        if numpy_engine:
-            methods.append("batch_transfer_sync_np")
-        engine = MagicMock(spec_set=methods)
-        transfer = (
-            engine.batch_transfer_sync_np if numpy_engine else engine.batch_transfer_sync
-        )
+        engine = MagicMock()
         if side_effect is None:
-            transfer.return_value = 0
+            engine.batch_transfer_sync.return_value = 0
         else:
-            transfer.side_effect = side_effect
+            engine.batch_transfer_sync.side_effect = side_effect
         manager = MooncakeKVManager.__new__(MooncakeKVManager)
         manager.__dict__.update(
             engine=engine,
@@ -202,275 +183,7 @@ class TestMooncakeTransferBatching(unittest.TestCase):
         self.assertEqual(ret, -1)
 
 
-class TestMooncakePDDescriptors(unittest.TestCase):
-    """#60098 backport with matched PP4 rails and the native binding mocked."""
-
-    _make_manager = staticmethod(TestMooncakeTransferBatching._make_manager)
-    _send = staticmethod(TestMooncakeTransferBatching._send)
-
-    def setUp(self):
-        self.enterContext(envs.SGLANG_M31_PD_DESCRIPTORS.override(True))
-
-    def test_tp1_page_rows_match_legacy_on_each_decode_rail(self):
-        from sglang.srt.disaggregation.common.head_slice_layout import (
-            page_row_head_segments,
-            paged_segment_addresses,
-        )
-
-        manager = self._make_manager()
-        engine = MatchedRailTransferEngine.__new__(MatchedRailTransferEngine)
-        engine._rails = tuple(MagicMock(supports_array_writes=True) for _ in range(4))
-        engine._peer_ranks = {}
-        manager.engine = engine
-        src = np.arange(64, dtype=np.int32) * 3
-        dst = src[::-1] + 9
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-            for rank, rail in enumerate(engine._rails):
-                session = f"decode:{rank}"
-                engine.bind_peer(session, rank, 4)
-                segments, src_bytes, dst_bytes = page_row_head_segments(
-                    total_kv_heads=4,
-                    head_dim=128,
-                    page_size=128,
-                    src_attn_tp_size=1,
-                    dst_attn_tp_size=4,
-                    src_tp_rank=0,
-                    dst_tp_rank=rank,
-                )
-                job = dict(
-                    src_base_ptr=1024,
-                    dst_base_ptr=2048,
-                    src_page_bytes=src_bytes,
-                    dst_page_bytes=dst_bytes,
-                    segments=segments,
-                )
-                expected = paged_segment_addresses(
-                    src_page_indices=src, dst_page_indices=dst, **job
-                )
-                manager._plan_head_sliced_entries = MagicMock(
-                    return_value=([job], [], [])
-                )
-                send = partial(
-                    manager.send_kvcache_page_row_slice,
-                    mooncake_session_id=session,
-                    prefill_kv_indices=src,
-                    dst_kv_indices=dst,
-                    dst_kv_ptrs=[2048],
-                    dst_kv_item_lens=[dst_bytes],
-                    dst_layer_ids=[0],
-                    dst_tp_rank=rank,
-                    dst_attn_tp_size=4,
-                    executor=executor,
-                )
-                rail.write_array_batch.return_value = 0
-                rail.batch_transfer_sync.return_value = 0
-                with self.subTest(rank=rank):
-                    self.assertEqual(send(), 0)
-                    rail.write_array_batch.assert_called_once()
-                    peer, *arrays = rail.write_array_batch.call_args.args
-                    self.assertEqual(peer, session)
-                    for array, reference in zip(arrays, expected, strict=True):
-                        self.assertEqual(array.dtype, np.uint64)
-                        self.assertTrue(array.flags.c_contiguous)
-                        self.assertEqual(array.tolist(), reference)
-                    rail.write_array_batch.return_value = -1
-                    self.assertEqual(send(), -1)
-                    self.assertEqual(send(dst_kv_indices=dst[:-1]), -1)
-                    self.assertEqual(send(dst_kv_indices=-dst), -1)
-                    rail.batch_transfer_sync.assert_not_called()
-                    with envs.SGLANG_M31_PD_DESCRIPTORS.override(False):
-                        self.assertEqual(send(), 0)
-                    rail.batch_transfer_sync.assert_called_once_with(
-                        session, *expected, FOREGROUND
-                    )
-                    with patch.object(engine._rails[0], "supports_array_writes", False):
-                        self.assertEqual(send(), 0)
-                    self.assertEqual(rail.batch_transfer_sync.call_count, 2)
-                    self.assertEqual(rail.write_array_batch.call_count, 2)
-
-    def test_shared_ranges_keep_layer_bases_and_batch_offsets(self):
-        manager = self._make_manager(max_batch_indices=3)
-        high = 1 << 63
-        attach_mooncake_transport(
-            manager, manager.engine, kv=[high, high + 1000], peer_kv=[5000, 6000]
-        )
-        with patch.object(
-            manager.transport, "write_all", wraps=manager.transport.write_all
-        ) as write:
-            ret = manager._send_kvcache_generic(
-                "session",
-                [10, 10],
-                np.array([2, 3, 9, 11], dtype=np.int32),
-                np.array([7, 8, 10, 12], dtype=np.int32),
-                executor=None,
-                src_keys=manager._local_keys.kv,
-                dst_keys=manager._peers["session"].keys.kv,
-            )
-        self.assertEqual(ret, 0)
-        self.assertEqual(write.call_count, 2)
-        for call in write.call_args_list:
-            first, second = call.args[1]
-            self.assertIs(first.ranges, second.ranges)
-        self.assertEqual(
-            [
-                call.args[1:4]
-                for call in manager.engine.batch_transfer_sync.call_args_list
-            ],
-            [
-                (
-                    [high + 20, high + 90, high + 1020, high + 1090],
-                    [5070, 5100, 6070, 6100],
-                    [20, 10, 20, 10],
-                ),
-                ([high + 110, high + 1110], [5120, 6120], [10, 10]),
-            ],
-        )
-
-    def test_equal_width_different_page_spaces(self):
-        manager = self._make_manager()
-        ret = manager._send_kvcache_generic(
-            "session",
-            [10, 10],
-            np.array([2, 3], dtype=np.int32),
-            np.array([7, 8], dtype=np.int32),
-            executor=None,
-            dst_device_data_indices=np.array([0, 3], dtype=np.int32),
-            dst_device_entries={1},
-            src_keys=manager._local_keys.kv,
-            dst_keys=manager._peers["session"].keys.kv,
-        )
-        self.assertEqual(ret, 0)
-        manager.engine.batch_transfer_sync.assert_called_once_with(
-            "session", [1020, 2020, 2030], [5070, 6000, 6030], [20, 10, 10], FOREGROUND
-        )
-
-    def test_bounded_transfer_validates_before_first_write(self):
-        manager = self._make_manager(max_batch_indices=2)
-        for indices, error in (([1, 2, -1], OverflowError), ([1, 2, 3, 4], ValueError)):
-            with self.assertRaises(error):
-                manager._send_kvcache_generic(
-                    "session",
-                    [10, 10],
-                    np.array([1, 2, 3], dtype=np.int32),
-                    np.array(indices, dtype=np.int32),
-                    executor=None,
-                    src_keys=manager._local_keys.kv,
-                    dst_keys=manager._peers["session"].keys.kv,
-                )
-        manager.engine.batch_transfer_sync.assert_not_called()
-
-    def test_bounded_transfer_stops_planning_after_failure(self):
-        manager = self._make_manager(side_effect=[-1], max_batch_indices=2)
-        with patch(
-            "sglang.srt.disaggregation.mooncake.conn.contiguous_runs",
-            wraps=contiguous_runs,
-        ) as runs:
-            self.assertEqual(self._send(manager), -1)
-        runs.assert_called_once()
-        self.assertEqual(runs.call_args.args[0].size, 2)
-        manager.engine.batch_transfer_sync.assert_called_once()
-
-    def test_mixed_width_contiguous_ranges(self):
-        manager = self._make_manager()
-        self.assertEqual(self._send(manager), 0)
-        manager.engine.batch_transfer_sync.assert_called_once_with(
-            "session", [1000, 2000], [5100, 6200], [50, 100], FOREGROUND
-        )
-
-    def test_array_writes_preserve_order_and_never_retry(self):
-        manager = self._make_manager()
-        high = 1 << 63
-        attach_mooncake_transport(
-            manager, manager.engine, kv=[high, high + 4096], peer_kv=[5000, 10000]
-        )
-        engine = MooncakeTransferEngine.__new__(MooncakeTransferEngine)
-        engine.engine = MagicMock()
-        engine.supports_array_writes = True
-        manager.transport._engine = engine
-        submit = engine.engine.batch_transfer_sync_write_arrays
-        submit.return_value = 0
-        offsets = np.arange(128, dtype=np.uint64) * 24
-        ranges = np.column_stack((offsets, offsets + 16, offsets % 5 + 1))
-        shared = ranges[:64]
-        for groups in ((ranges,), (shared, shared), (ranges[:60], ranges[60:])):
-            copies = [
-                Copy(
-                    src=manager._local_keys.kv[i],
-                    dst=manager._peers["session"].keys.kv[i],
-                    ranges=rows,
-                )
-                for i, rows in enumerate(groups)
-            ]
-            self.assertEqual(manager._transfer_copies("session", copies), 0)
-            session, *columns = submit.call_args.args
-            self.assertEqual(session, "session")
-            expected = [
-                (high + i * 4096 + src, (i + 1) * 5000 + dst, length)
-                for i, rows in enumerate(groups)
-                for src, dst, length in rows.tolist()
-            ]
-            for column, values in zip(columns, zip(*expected), strict=True):
-                self.assertEqual(column.dtype, np.uint64)
-                self.assertEqual(column.strides, (8,))
-                self.assertEqual(column.tolist(), list(values))
-
-        submit.side_effect = [-1, RuntimeError("post failed")]
-        self.assertEqual(manager._transfer_copies("session", copies), -1)
-        self.assertEqual(manager._transfer_copies("session", copies), -1)
-        self.assertEqual(submit.call_count, 5)
-        engine.engine.batch_transfer_sync_write.assert_not_called()
-
-    def test_array_batch_followed_by_list_tail(self):
-        manager = self._make_manager(max_batch_indices=32)
-        engine = manager.engine
-        engine.supports_array_writes = True
-        engine.write_array_batch.return_value = 0
-        pages = np.arange(33, dtype=np.int32) * 2
-        ret = manager._send_kvcache_generic(
-            "session",
-            [10, 10],
-            pages,
-            pages + 1,
-            executor=None,
-            src_keys=manager._local_keys.kv,
-            dst_keys=manager._peers["session"].keys.kv,
-        )
-        self.assertEqual(ret, 0)
-        engine.write_array_batch.assert_called_once()
-        session, src, dst, lengths = engine.write_array_batch.call_args.args
-        self.assertEqual(session, "session")
-        offsets = np.arange(32) * 20
-        np.testing.assert_array_equal(src, np.r_[1000 + offsets, 2000 + offsets])
-        np.testing.assert_array_equal(dst, np.r_[5010 + offsets, 6010 + offsets])
-        self.assertEqual(lengths.tolist(), [10] * 64)
-        engine.batch_transfer_sync.assert_called_once_with(
-            "session", [1640, 2640], [5650, 6650], [10, 10], FOREGROUND
-        )
-
-    def test_list_submission_for_small_batches_and_older_engines(self):
-        manager = self._make_manager()
-        for enabled, count in ((True, 1), (True, 63), (False, 128)):
-            manager.engine.supports_array_writes = enabled
-            offsets = np.arange(count, dtype=np.uint64) * 20
-            ranges = np.column_stack((offsets, offsets + 70, np.full_like(offsets, 10)))
-            copy = Copy(
-                src=manager._local_keys.kv[0],
-                dst=manager._peers["session"].keys.kv[0],
-                ranges=ranges,
-            )
-            self.assertEqual(manager._transfer_copies("session", [copy]), 0)
-            manager.engine.batch_transfer_sync.assert_called_with(
-                "session",
-                (offsets + 1000).tolist(),
-                (offsets + 5070).tolist(),
-                [10] * count,
-                FOREGROUND,
-            )
-        manager.engine.write_array_batch.assert_not_called()
-
-
 class TestMooncakeScatteredPages(unittest.TestCase):
-    numpy_engine = False
     SRC = np.array([3, 4, 5, 9, 10, 20, 21, 22, 23, 40], dtype=np.int32)
     DST = np.array([0, 1, 2, 3, 4, 8, 9, 10, 11, 12], dtype=np.int32)
     DEVICE_DST = np.array([30, 31, 32, 50, 51, 52, 53, 54, 70, 71], dtype=np.int32)
@@ -478,9 +191,7 @@ class TestMooncakeScatteredPages(unittest.TestCase):
 
     def _sent(self, *, custom_pool, max_batch, device_dst):
         manager = TestMooncakeTransferBatching._make_manager(
-            enable_custom_mem_pool=custom_pool,
-            max_batch_indices=max_batch,
-            numpy_engine=self.numpy_engine,
+            enable_custom_mem_pool=custom_pool, max_batch_indices=max_batch
         )
         with concurrent.futures.ThreadPoolExecutor() as executor:
             ret = MooncakeKVManager._send_kvcache_generic(
@@ -496,24 +207,7 @@ class TestMooncakeScatteredPages(unittest.TestCase):
                 dst_keys=manager._peers["session"].keys.kv,
             )
         self.assertEqual(ret, 0)
-        transfer = manager.engine.batch_transfer_sync
-        if self.numpy_engine:
-            transfer.assert_not_called()
-            transfer = manager.engine.batch_transfer_sync_np
-        batches = []
-        for call in transfer.call_args_list:
-            session, srcs, dsts, lengths, intent = call.args
-            self.assertEqual(session, "session")
-            self.assertEqual(intent, FOREGROUND)
-            values = (srcs, dsts, lengths)
-            if self.numpy_engine:
-                for array in values:
-                    self.assertIsInstance(array, np.ndarray)
-                    self.assertEqual(array.dtype, np.uint64)
-                    self.assertTrue(array.flags.c_contiguous)
-                values = tuple(array.tolist() for array in values)
-            batches.append(values)
-        return batches
+        return [c.args[1:4] for c in manager.engine.batch_transfer_sync.call_args_list]
 
     def _expected(self, *, layers, lo, hi, device_dst):
         srcs, dsts, lens = [], [], []
@@ -573,9 +267,7 @@ class TestMooncakeScatteredPages(unittest.TestCase):
         for dst, device_dst in ((negative, None), (self.DST, negative)):
             with self.subTest(device_dst=device_dst is not None):
                 manager = TestMooncakeTransferBatching._make_manager(
-                    enable_custom_mem_pool=False,
-                    max_batch_indices=0,
-                    numpy_engine=self.numpy_engine,
+                    enable_custom_mem_pool=False, max_batch_indices=0
                 )
                 with concurrent.futures.ThreadPoolExecutor() as executor:
                     with self.assertRaises(OverflowError):
@@ -592,12 +284,6 @@ class TestMooncakeScatteredPages(unittest.TestCase):
                             dst_keys=manager._peers["session"].keys.kv,
                         )
                 manager.engine.batch_transfer_sync.assert_not_called()
-                if self.numpy_engine:
-                    manager.engine.batch_transfer_sync_np.assert_not_called()
-
-
-class TestMooncakeScatteredPagesNumpy(TestMooncakeScatteredPages):
-    numpy_engine = True
 
 
 def _minimax_m3_pool(*, start: int, end: int, kv_heads: int) -> MiniMaxSparseKVPool:
@@ -1371,7 +1057,6 @@ class TestMooncakeEarlySend(CustomTestCase):
             dst_kv_ptrs=[1000],
             dst_kv_layer_ids=[0],
             dst_kv_item_len=16,
-            dst_kv_item_lens=[16],
             dst_attn_tp_size=1,
             dst_aux_ptrs=[2000],
             dst_aux_item_lens=[16],
@@ -1380,7 +1065,6 @@ class TestMooncakeEarlySend(CustomTestCase):
         manager = SimpleNamespace(
             enable_trace=False,
             enable_staging=False,
-            kv_buffer_tensors=None,
             enable_deferred_decode_kv_release=True,
             _staging_outstanding=defaultdict(int),
             request_status={room: KVPoll.WaitingForInput for room in rooms},
@@ -1407,11 +1091,7 @@ class TestMooncakeEarlySend(CustomTestCase):
             note_send_finished=MagicMock(),
         )
         manager.check_status = lambda room: manager.request_status[room]
-        for name in (
-            "_add_staging_outstanding",
-            "_pop_staging_outstanding",
-            "is_page_row_staging_enabled",
-        ):
+        for name in ("_add_staging_outstanding", "_pop_staging_outstanding"):
             setattr(manager, name, partial(getattr(MooncakeKVManager, name), manager))
         return manager, queue
 

@@ -1134,11 +1134,7 @@ def staging_grid_tokens(chunked_prefill_size: Optional[int], page_size: int) -> 
     """Token width of one staging grid slot; shared by prefetch and the
     sender's grid alignment."""
     cps = chunked_prefill_size or 8192
-    grid_pages = max(1, cps // page_size)
-    max_chunk_pages = envs.SGLANG_DISAGG_STAGING_MAX_CHUNK_PAGES.get()
-    if max_chunk_pages > 0:
-        grid_pages = min(grid_pages, max_chunk_pages)
-    return grid_pages * page_size
+    return max(1, cps // page_size) * page_size
 
 
 def compute_grid_segments(
