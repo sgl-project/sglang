@@ -638,6 +638,49 @@ def register_fake_ops(tp_size: int):
         gate_out = q_gate.new_empty((seq_len * num_head, head_dim))
         return q_out, k_out, gate_out
 
+    if hasattr(torch.ops.sgl_kernel, "gemma4_fused_routing_cpu"):
+
+        @register_cpu_compile_fake("gemma4_fused_routing_cpu")
+        def _gemma4_fused_routing_cpu_fake(gating_output, per_expert_scale, topk):
+            output_shape = (gating_output.shape[0], topk)
+            return (
+                gating_output.new_empty(output_shape, dtype=torch.float32),
+                gating_output.new_empty(output_shape, dtype=torch.int32),
+            )
+
+    if hasattr(torch.ops.sgl_kernel, "gemma_routing_post_topk_cpu"):
+
+        @register_cpu_compile_fake("gemma_routing_post_topk_cpu")
+        def _gemma_routing_post_topk_cpu_fake(topk_logits, topk_ids, per_expert_scale):
+            return (
+                topk_logits.new_empty(topk_logits.shape, dtype=torch.float32),
+                topk_ids.new_empty(topk_ids.shape, dtype=torch.int32),
+            )
+
+    if hasattr(torch.ops.sgl_kernel, "gemma_qkv_rmsnorm_cpu"):
+
+        @register_cpu_compile_fake("gemma_qkv_rmsnorm_cpu")
+        def _gemma_qkv_rmsnorm_cpu_fake(
+            q, k, v, q_weight, k_weight, num_q_heads, num_kv_heads, head_dim, eps
+        ):
+            return None
+
+    if hasattr(torch.ops.sgl_kernel, "gemma_rmsnorm_residual_scalar_cpu"):
+
+        @register_cpu_compile_fake("gemma_rmsnorm_residual_scalar_cpu")
+        def _gemma_rmsnorm_residual_scalar_cpu_fake(
+            input, weight, residual, scalar, eps
+        ):
+            return torch.empty_like(input)
+
+    if hasattr(torch.ops.sgl_kernel, "gemma_dual_rmsnorm_residual_scalar_cpu"):
+
+        @register_cpu_compile_fake("gemma_dual_rmsnorm_residual_scalar_cpu")
+        def _gemma_dual_rmsnorm_residual_scalar_cpu_fake(
+            x1, weight1, x2, weight2, weight3, residual, scalar, eps1, eps2, eps3
+        ):
+            return torch.empty_like(x1)
+
     @register_cpu_compile_fake("shm_allgather")
     def _(data, dim):
         return torch.cat([data] * _CPU_COMPILE_FAKE_TP_SIZE, dim=dim)
