@@ -2865,8 +2865,12 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             max(int(local_lens_cpu.max()), 1),
         )
         rows = k_fp8.shape[0]
-        k_bytes = k_fp8.view(torch.uint8).view(rows, -1)
-        s_bytes = k_scale.view(torch.uint8).view(rows, -1)
+        k_u8, s_u8 = k_fp8.view(torch.uint8), k_scale.view(torch.uint8)
+        # Spell the row width out rather than inferring it. A rank whose share of
+        # a short prompt is no rows has nothing to infer a width from, and it
+        # still has to reach the all-gather below, where the others are waiting.
+        k_bytes = k_u8.view(rows, k_u8.shape[1:].numel())
+        s_bytes = s_u8.view(rows, s_u8.shape[1:].numel())
         gathered = dcp_gather_request_rows(
             torch.cat([k_bytes, s_bytes], dim=-1), seq_lens_cpu
         )
