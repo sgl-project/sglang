@@ -623,6 +623,7 @@ class VAELoader(WeightOverrideComponentLoader):
 
     component_names = list(VAE_COMPONENT_TYPES)
     expected_library = "diffusers"
+    cpu_first_for_mps_layerwise_offload = True
 
     def load(self, component_model_path, server_args, component_name, *args, **kwargs):
         result = super().load(
@@ -664,21 +665,6 @@ class VAELoader(WeightOverrideComponentLoader):
         self, server_args: ServerArgs, component_name: str
     ) -> str | None:
         return server_args.component_precisions.get(component_name)
-
-    def customized_load_kwargs_for_component(
-        self, server_args: ServerArgs, component_name: str
-    ) -> dict[str, bool]:
-        if (
-            current_platform.is_mps()
-            and server_args.should_configure_layerwise_offload_for_lazy_component(
-                component_name
-            )
-        ):
-            logger.info(
-                "Loading %s on CPU first for MPS layerwise offload", component_name
-            )
-            return {"cpu_offload_flag": True}
-        return {}
 
     def load_customized(
         self,

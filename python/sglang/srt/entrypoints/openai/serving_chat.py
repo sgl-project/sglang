@@ -142,6 +142,7 @@ from sglang.srt.function_call.utils import (
 )
 from sglang.srt.hf_transformers.mistral_utils import (
     is_mistral_common_tokenizer,
+    mistral_common_reasoning_effort_values,
     mistral_common_supports_thinking,
     mistral_template_renders_null_effort,
     normalize_mistral_reasoning_effort,
@@ -5373,7 +5374,17 @@ class OpenAIServingChat(OpenAIServingBase):
             config is None and self._reasoning_default_mode() == "mistral"
         )
         if is_mistral:
-            # mistral-common accepts only none/high; other Mistral templates keep medium.
+            if not enabled and self._uses_mistral_common_tokenizer:
+                supported = mistral_common_reasoning_effort_values(
+                    self.tokenizer_manager.tokenizer
+                )
+                if supported and "none" not in supported:
+                    raise ValueError(
+                        "This Mistral model requires reasoning "
+                        f"(supported reasoning_effort values: {list(supported)}) "
+                        "and cannot be disabled via Anthropic thinking"
+                    )
+            # mistral-common uses "high" when enabled; Jinja Mistral templates keep "medium".
             on_effort = "high" if self._uses_mistral_common_tokenizer else "medium"
             request.reasoning_effort = on_effort if enabled else "none"
             return
