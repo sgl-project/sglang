@@ -170,6 +170,18 @@ class ReqLogprob:
         )
 
 
+@dataclasses.dataclass(slots=True)
+class LaunchedPrefillKV:
+    """What a PP stage can send of a launched request once decode answers."""
+
+    # The prefix the tree held at launch, and the forward that wrote it last.
+    cached_end: int
+    cached_ready: Optional[torch.Event]
+    # Set once the last chunk may leave: its forward's event, and the first
+    # token on the last stage, which has seen that forward end.
+    last_chunk: Optional[Tuple[Optional[torch.Event], Optional[int]]] = None
+
+
 @dataclasses.dataclass(slots=True, kw_only=True)
 class ReqKvInfo:
     # Device KV a request holds outside the prefix cache. Always present on the Req;
@@ -809,6 +821,8 @@ class Req(ReqDllmMixin):
         # Its last KV send is with the KV manager, queued when decode's transfer
         # info arrives.
         self.kv_sent_on_transfer_info = False
+        # PP prefill: the KV a launched forward leaves for when decode answers.
+        self.launched_prefill_kv: Optional[LaunchedPrefillKV] = None
         # Number of optimistic prefill forward passes started. preserved across retracts.
         self.prefill_attempt_count = 0
 
@@ -1844,6 +1858,7 @@ class Req(ReqDllmMixin):
         self.pp_linker_verdict_end = self.pp_linker_owed_verdict_end()
         self.pp_linker_verdict_pending = False
         self.pp_linker_load_failed = False
+        self.launched_prefill_kv = None
 
         # dLLM selects its phase from the retained output length.
         self.reset_dllm_progress()

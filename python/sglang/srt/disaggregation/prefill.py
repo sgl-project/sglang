@@ -245,9 +245,6 @@ def _sender_takes_host_indices(sender) -> bool:
 def _may_send_last_chunk_early(req: Req) -> bool:
     """The part of early-send eligibility every PP stage and rank sees alike: what
     the request asks for and how its sender takes indices."""
-    # No pending_bootstrap check: held frees are applied only on the inflight
-    # Success/Failed path, which a parked request skips. That relies on optimistic
-    # prefill being off for pp_size > 1, the only setting this loop runs in.
     return (
         not req.return_logprob
         and not req.return_sampling_mask
@@ -1876,8 +1873,13 @@ class SchedulerDisaggregationPrefillMixin:
                 self.batch_result_processor._maybe_collect_customized_info(
                     i, req, logits_output
                 )
-                if self.disagg_prefill_early_send_on and _may_send_last_chunk_early(
-                    req
+                req.launched_prefill_kv = None
+                if (
+                    self.disagg_prefill_early_send_on
+                    # Nothing was sent before decode answered, and a request that
+                    # parks here can end without the release that applies held frees.
+                    and not req.pending_bootstrap
+                    and _may_send_last_chunk_early(req)
                 ):
                     self._checkpoint_holding_frees(req)
                 else:
@@ -2378,8 +2380,8 @@ class SchedulerDisaggregationPrefillMixin:
     def move_bootstrapped_and_resolve_parked_pp(
         self: Scheduler, dst: ReqList
     ) -> List[Req]:
-        """Move bootstrapped requests into `dst` and resolve pending ones on one
-        PP consensus poll.
+        """Move bootstrapped requests into `dst` and resolve pending ones, waiting,
+        launched or parked, on one PP consensus poll.
 
         One poll sync per loop iteration: pp_poll_send_window keeps the PP
         loop's depth of iterations un-waited, and a second sync per iteration
@@ -2388,8 +2390,7 @@ class SchedulerDisaggregationPrefillMixin:
         bootstrap_queue = self.disagg_prefill_bootstrap_queue
         # Before the poll sections are fixed: the queue must match on every stage.
         bootstrap_queue.admit_room_waiters()
-        # A pending chunked_req resolves once parked: freeing it here would race
-        # its earlier chunks still queued on the forward stream.
+        launched = self._launched_awaiting_decode()
         waiting = [
             req
             for req in self.waiting_queue
@@ -2398,7 +2399,7 @@ class SchedulerDisaggregationPrefillMixin:
         parked = [
             req for req in self.disagg_prefill_transfer_queue if req.pending_bootstrap
         ]
-        if not (bootstrap_queue.queue or waiting or parked):
+        if not (bootstrap_queue.queue or waiting or launched or parked):
             return []
         queued = list(bootstrap_queue.queue)
         local_result = None
@@ -2413,11 +2414,11 @@ class SchedulerDisaggregationPrefillMixin:
                     )
                     for req in queued
                 ]
-        queued_polls, waiting_polls, parked_polls = (
+        queued_polls, waiting_polls, launched_polls, parked_polls = (
             poll_and_all_reduce_prefill_pp_sections(
                 [
                     [req.disagg_kv_sender for req in reqs]
-                    for reqs in (queued, waiting, parked)
+                    for reqs in (queued, waiting, launched, parked)
                 ],
                 self.attn_cp_cpu_group,
                 self.attn_tp_cpu_group,
@@ -2434,6 +2435,7 @@ class SchedulerDisaggregationPrefillMixin:
         if local_result is not None:
             for req, eligible in zip(queued, local_result, strict=True):
                 req.disagg_pp_local_result = eligible and not req.pending_bootstrap
+        self._resolve_launched_bootstrap(launched=launched, polls=launched_polls)
         self._resolve_parked_bootstrap(parked=parked, polls=parked_polls)
         return bootstrapped
 
@@ -2444,6 +2446,37 @@ class SchedulerDisaggregationPrefillMixin:
         for req, poll in zip(waiting, polls, strict=True):
             if poll == KVPoll.Failed:
                 self.handle_bootstrap_failure(req)
+
+    def _launched_awaiting_decode(self: Scheduler) -> List[Req]:
+        """Requests in flight whose KV waits only for decode, alike on every stage.
+        A deferred decode allocation answers while the prompt is being computed."""
+        if not self.disagg_prefill_early_send_on:
+            return []
+        return [
+            req
+            for req in (*self.chunked_reqs, *self.prefill_launched_reqs)
+            if req.pending_bootstrap and not is_aborted(req)
+        ]
+
+    def _resolve_launched_bootstrap(
+        self: Scheduler, *, launched: List[Req], polls: List[int]
+    ) -> None:
+        """Start sending the requests decode answered on this consensus poll. The
+        cached prefix leaves at once, the last chunk with this stage's forward."""
+        for req, poll in zip(launched, polls, strict=True):
+            # A failed one stays pending: releasing it here would race its forward.
+            if poll != KVPoll.WaitingForInput or should_force_retry(req):
+                continue
+            finalized = self.disagg_prefill_bootstrap_queue.finalize_bootstrap(req)
+            assert finalized, "the request reserved its metadata buffer when queued"
+            ready, req.launched_prefill_kv = req.launched_prefill_kv, None
+            if ready is None:
+                continue
+            if ready.cached_end > req.start_send_idx:
+                req.disagg_kv_sender._next_send_wait_event = ready.cached_ready
+                self._send_kv(req, end_idx=ready.cached_end)
+            if ready.last_chunk is not None:
+                self._pp_pd_offer_last_chunk(req, *ready.last_chunk)
 
     def _resolve_parked_bootstrap(
         self: Scheduler, *, parked: List[Req], polls: List[int]
