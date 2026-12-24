@@ -541,7 +541,8 @@ def handle_data_parallelism(server_args: Any):
             clamped = {"max_bs": per_rank_prefill_budget}
             if (Phase.PREFILL, "bs") not in server_args._cuda_graph_config_locked:
                 clamped["bs"] = generate_prefill_cuda_graph_batch_sizes(
-                    clamped["max_bs"]
+                    clamped["max_bs"],
+                    enable_mis=bool(getattr(cfg, "enable_mis", False)),
                 )
             declare_resolution(
                 server_args,

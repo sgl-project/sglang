@@ -30,6 +30,10 @@ from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     HybridLinearAttnBackend,
     MambaAttnBackendBase,
 )
+from sglang.srt.layers.attention.linear.gdn_mis_subgraph import (
+    GDNMISGraphTables,
+    GDNMISSubgraphCache,
+)
 from sglang.srt.layers.attention.linear.gdn_prefill_graph import (
     GDNPrefillGraphMetadata,
     buckets_keep_chunk_o_block_size,
@@ -129,11 +133,13 @@ class GDNMISMetadata(msgspec.Struct, frozen=True):
     query_token_indices: torch.Tensor
     query_cu_seqlens: torch.Tensor
     query_src_start_loc: torch.Tensor
+    query_src_starts_cpu: list[int]
     query_seq_lens_cpu: list[int]
     query_request_indices: torch.Tensor
     item_token_indices: torch.Tensor
     item_cu_seqlens: torch.Tensor
     item_src_start_loc: torch.Tensor
+    item_src_starts_cpu: list[int]
     item_seq_lens_cpu: list[int]
     item_request_indices: torch.Tensor
     batch_tensors: Optional[GDNMISBatchTensors] = None
@@ -285,11 +291,13 @@ def build_gdn_mis_metadata(
         query_token_indices=_indices(query_token_indices, torch.int64),
         query_cu_seqlens=_cu_seqlens(query_seq_lens_cpu),
         query_src_start_loc=_indices(query_src_starts, torch.int32),
+        query_src_starts_cpu=query_src_starts,
         query_seq_lens_cpu=query_seq_lens_cpu,
         query_request_indices=query_requests,
         item_token_indices=_indices(item_token_indices, torch.int64),
         item_cu_seqlens=_cu_seqlens(item_seq_lens_cpu),
         item_src_start_loc=_indices(item_src_starts, torch.int32),
+        item_src_starts_cpu=item_src_starts,
         item_seq_lens_cpu=item_seq_lens_cpu,
         item_request_indices=item_requests,
         batch_tensors=batch_tensors,
@@ -702,6 +710,7 @@ class GDNKernelDispatcher:
 
 
 class GDNAttnBackend(MambaAttnBackendBase):
+    _mis_subgraph_cache: Optional[GDNMISSubgraphCache] = None
     """Attention backend for GDN (Gated Delta Network) linear attention."""
 
     supports_request_scratch: bool = True
@@ -792,6 +801,9 @@ class GDNAttnBackend(MambaAttnBackendBase):
         )
         self.enable_mis = get_exec().features.enable_mis
         self.mis_metadata: Optional[GDNMISMetadata] = None
+        self._mis_subgraph_cache: Optional[GDNMISSubgraphCache] = (
+            GDNMISSubgraphCache() if is_cuda() else None
+        )
         self.conv_states_shape = self.state_pool.mamba_cache.conv[0].shape
         if not is_cpu() and not is_npu():
             assert self.conv_states_shape[-1] < FLA_CHUNK_SIZE, (
@@ -1080,6 +1092,24 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 forward_batch,
                 cache_indices=self.forward_metadata.mamba_cache_indices,
             )
+            if (
+                self._mis_subgraph_cache is not None
+                and self.mis_metadata.batch_tensors is not None
+                and isinstance(self.kernel_dispatcher.extend_kernel, TritonGDNKernel)
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                self._mis_subgraph_cache.prepare_batch(
+                    total_tokens=forward_batch.input_ids.numel(),
+                    q_lens_cpu=self.mis_metadata.query_seq_lens_cpu,
+                    q_starts_cpu=self.mis_metadata.query_src_starts_cpu,
+                    item_lens_cpu=self.mis_metadata.item_seq_lens_cpu,
+                    item_starts_cpu=self.mis_metadata.item_src_starts_cpu,
+                    query_cache_indices=self.mis_metadata.batch_tensors.query_cache_indices,
+                    item_ssm_indices=self.mis_metadata.batch_tensors.item_ssm_indices,
+                    has_empty_queries=(
+                        self.mis_metadata.batch_tensors.empty_query_reset_indices is not None
+                    ),
+                )
         if self.forward_metadata.has_mamba_track_mask:
             if getattr(self.forward_metadata, "mamba_track_mask_indices", None) is None:
                 self.forward_metadata.mamba_track_mask_indices = (
@@ -1943,6 +1973,93 @@ class GDNAttnBackend(MambaAttnBackendBase):
 
         return core_attn_out
 
+    def _run_mis_subgraph_body(
+        self,
+        *,
+        layer: RadixLinearAttention,
+        tbl: GDNMISGraphTables,
+        mixed_qkv: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        output: torch.Tensor,
+        conv_states: torch.Tensor,
+        ssm_states: torch.Tensor,
+    ) -> None:
+        zero_len = min(output.shape[1], tbl.q_tok_cap + tbl.item_tok_cap + tbl.item_seq_cap + tbl.q_seq_cap)
+        output[:, :zero_len].zero_()
+        self._forward_mis_segments(
+            layer=layer,
+            mixed_qkv=mixed_qkv,
+            src_start_loc=tbl.q_src_start_loc,
+            out_num_tokens=tbl.q_tok_cap,
+            conv_block_table=tbl.q_conv_block_table,
+            chunk_indices=tbl.q_chunk_indices,
+            chunk_offsets=tbl.q_chunk_offsets,
+            a=a,
+            b=b,
+            conv_states=conv_states,
+            conv_cache_indices=tbl.q_cache_indices,
+            has_initial_states=tbl.q_has_initial_states,
+            query_start_loc=tbl.q_cu_seqlens,
+            seq_lens_cpu=None,
+            ssm_states=ssm_states,
+            ssm_cache_indices=tbl.q_cache_indices,
+            inplace_update=True,
+            use_initial_state=False,
+            out=output,
+            output_indices=tbl.q_token_indices,
+        )
+        self._forward_mis_segments(
+            layer=layer,
+            mixed_qkv=mixed_qkv,
+            src_start_loc=tbl.item_src_start_loc,
+            out_num_tokens=tbl.item_tok_cap,
+            conv_block_table=tbl.item_conv_block_table,
+            chunk_indices=tbl.item_chunk_indices,
+            chunk_offsets=tbl.item_chunk_offsets,
+            a=a,
+            b=b,
+            conv_states=conv_states,
+            conv_cache_indices=tbl.item_ssm_indices,
+            has_initial_states=tbl.item_has_initial_states,
+            query_start_loc=tbl.item_cu_seqlens,
+            seq_lens_cpu=None,
+            ssm_states=ssm_states,
+            ssm_cache_indices=tbl.item_ssm_indices,
+            inplace_update=False,
+            use_initial_state=True,
+            out=output,
+            output_indices=tbl.item_token_indices,
+        )
+
+    def precapture_mis_subgraphs(
+        self,
+        *,
+        model: torch.nn.Module,
+        dtype: torch.dtype,
+        device: torch.device,
+        max_capture_tokens: Optional[int] = None,
+    ) -> tuple[float, float]:
+        if (
+            not self.enable_mis
+            or self._mis_subgraph_cache is None
+            or not isinstance(self.kernel_dispatcher.extend_kernel, TritonGDNKernel)
+        ):
+            return 0.0, 0.0
+        gdn_layers = [
+            m for m in model.modules() if isinstance(m, RadixLinearAttention)
+        ]
+        if not gdn_layers:
+            return 0.0, 0.0
+        return self._mis_subgraph_cache.precapture(
+            layers=gdn_layers,
+            state_layer_cache_fn=self.state_layer_cache,
+            run_segments_fn=self._run_mis_subgraph_body,
+            dtype=dtype,
+            device=device,
+            max_capture_tokens=max_capture_tokens,
+        )
+
     def _forward_extend_mis(
         self,
         *,
@@ -1972,6 +2089,22 @@ class GDNAttnBackend(MambaAttnBackendBase):
             output = linear_attn_output
         else:
             output = mixed_qkv.new_empty(expected_shape)
+
+        if (
+            self._mis_subgraph_cache is not None
+            and self._mis_subgraph_cache.active_tables is not None
+            and not torch.cuda.is_current_stream_capturing()
+            and self._mis_subgraph_cache.replay_batch(
+                layer=layer,
+                mixed_qkv=mixed_qkv,
+                a=a,
+                b=b,
+                output=output,
+                conv_states=conv_states,
+                ssm_states=ssm_states,
+            )
+        ):
+            return output
 
         if batch_tensors.empty_query_reset_indices is not None:
             conv_states.index_fill_(0, batch_tensors.empty_query_reset_indices, 0)
@@ -2026,6 +2159,9 @@ class GDNAttnBackend(MambaAttnBackendBase):
         mixed_qkv: torch.Tensor,
         src_start_loc: Optional[torch.Tensor] = None,
         out_num_tokens: Optional[int] = None,
+        conv_block_table: Optional[torch.Tensor] = None,
+        chunk_indices: Optional[torch.Tensor] = None,
+        chunk_offsets: Optional[torch.Tensor] = None,
         a: torch.Tensor,
         b: torch.Tensor,
         conv_states: torch.Tensor,
@@ -2053,6 +2189,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             inplace_update=inplace_update,
             src_start_loc=src_start_loc,
             out_num_tokens=out_num_tokens,
+            block_table=conv_block_table,
         ).transpose(0, 1)
 
         qkv_dim = layer.q_dim + layer.k_dim + layer.v_dim
@@ -2099,6 +2236,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
             out=out,
             output_indices=output_indices,
             use_qk_l2norm_in_kernel=not qk_normalized,
+            chunk_indices=chunk_indices,
+            chunk_offsets=chunk_offsets,
         )
         return output
 

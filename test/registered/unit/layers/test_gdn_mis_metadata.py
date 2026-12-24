@@ -160,5 +160,254 @@ class TestGDNMISMetadata(CustomTestCase):
         torch.testing.assert_close(pooled[1][1:], torch.tensor([[15.0]]))
 
 
+    def test_mis_subgraph_replay_rejects_bad_rank_truncated_and_mixed_dtype(self):
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock, patch
+        from sglang.srt.layers.attention.linear.gdn_mis_subgraph import (
+            GDNMISSubgraphCache,
+        )
+
+        with patch("torch.cuda.graph_pool_handle", return_value=object()):
+            cache = GDNMISSubgraphCache(
+                buckets=((128, 2, 128, 4),), max_staging_tokens=256, max_graphs=8
+            )
+        cache.static_mixed_qkv = torch.zeros((256, 8), dtype=torch.bfloat16)
+        cache.static_a = torch.zeros((256, 2), dtype=torch.bfloat16)
+        cache.static_b = torch.zeros((256, 2), dtype=torch.bfloat16)
+        cache.static_output = torch.zeros((1, 256, 2, 4), dtype=torch.bfloat16)
+        cache.is_precaptured = True
+        bucket = (128, 2, 128, 4)
+        cache.active_tables = SimpleNamespace(bucket=bucket)
+        cache.active_min_tokens = 20
+
+        layer = SimpleNamespace(
+            layer_id=0,
+            conv_weights=torch.zeros((8, 4)),
+            bias=None,
+            A_log=torch.zeros((2,)),
+            dt_bias=torch.zeros((2,)),
+        )
+        conv_states = torch.zeros((2, 8, 3))
+        ssm_states = torch.zeros((2, 2, 4, 4))
+        good_qkv = torch.zeros((20, 8), dtype=torch.bfloat16)
+        good_a = torch.zeros((20, 2), dtype=torch.bfloat16)
+        good_b = torch.zeros((20, 2), dtype=torch.bfloat16)
+        good_out = torch.zeros((1, 20, 2, 4), dtype=torch.bfloat16)
+
+        dummy_graph = MagicMock()
+        key = cache._make_graph_key(
+            layer_id=layer.layer_id,
+            bucket=bucket,
+            conv_states=conv_states,
+            ssm_states=ssm_states,
+            conv_weights=layer.conv_weights,
+            bias=layer.bias,
+            A_log=layer.A_log,
+            dt_bias=layer.dt_bias,
+        )
+        cache.graphs[key] = dummy_graph
+
+        # Valid inputs must return True and invoke replay().
+        self.assertTrue(
+            cache.replay_batch(
+                layer=layer,
+                mixed_qkv=good_qkv,
+                a=good_a,
+                b=good_b,
+                output=good_out,
+                conv_states=conv_states,
+                ssm_states=ssm_states,
+            )
+        )
+        dummy_graph.replay.assert_called_once()
+        dummy_graph.replay.reset_mock()
+
+        # Scalar / 1D tensors must return False (never IndexError) and skip replay().
+        self.assertFalse(
+            cache.replay_batch(
+                layer=layer,
+                mixed_qkv=torch.tensor(0.0, dtype=torch.bfloat16),
+                a=good_a,
+                b=good_b,
+                output=good_out,
+                conv_states=conv_states,
+                ssm_states=ssm_states,
+            )
+        )
+        # Truncated input (< active_min_tokens=20) must fall back to eager.
+        self.assertFalse(
+            cache.replay_batch(
+                layer=layer,
+                mixed_qkv=torch.zeros((10, 8), dtype=torch.bfloat16),
+                a=torch.zeros((10, 2), dtype=torch.bfloat16),
+                b=torch.zeros((10, 2), dtype=torch.bfloat16),
+                output=torch.zeros((1, 10, 2, 4), dtype=torch.bfloat16),
+                conv_states=conv_states,
+                ssm_states=ssm_states,
+            )
+        )
+        # Mixed-dtype gate tensors must fall back to eager (no silent cast).
+        self.assertFalse(
+            cache.replay_batch(
+                layer=layer,
+                mixed_qkv=good_qkv,
+                a=torch.zeros((20, 2), dtype=torch.float32),
+                b=good_b,
+                output=good_out,
+                conv_states=conv_states,
+                ssm_states=ssm_states,
+            )
+        )
+        self.assertFalse(
+            cache.replay_batch(
+                layer=layer,
+                mixed_qkv=good_qkv,
+                a=good_a,
+                b=torch.zeros((20, 2), dtype=torch.float32),
+                output=good_out,
+                conv_states=conv_states,
+                ssm_states=ssm_states,
+            )
+        )
+        dummy_graph.replay.assert_not_called()
+
+    def test_mis_subgraph_atomic_bucket_cap_64_layers(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from sglang.srt.layers.attention.linear.gdn_mis_subgraph import (
+            GDNMISSubgraphCache,
+        )
+
+        # 64 layers with non-divisible max_graphs=130 allows exactly 2 full buckets (128),
+        # never a partial 3rd bucket.
+        buckets = ((1024, 4, 4544, 208), (512, 4, 2048, 128), (512, 4, 1024, 64))
+        with patch("torch.cuda.graph_pool_handle", return_value=object()):
+            cache = GDNMISSubgraphCache(
+                buckets=buckets, max_staging_tokens=5120, max_graphs=130
+            )
+        layers = [
+            SimpleNamespace(
+                layer_id=i,
+                q_dim=4,
+                k_dim=4,
+                v_dim=4,
+                num_v_heads=2,
+                head_v_dim=2,
+                conv_weights=torch.zeros((12, 4)),
+                bias=None,
+                A_log=torch.zeros((2,)),
+                dt_bias=torch.zeros((2,)),
+            )
+            for i in range(64)
+        ]
+        dummy_cache = SimpleNamespace(
+            conv=[torch.zeros((1, 12, 3))], temporal=torch.zeros((1, 2, 2, 2))
+        )
+
+        class _DummyGraph:
+            pass
+
+        class _DummyGraphCtx:
+            def __init__(self, g, pool=None):
+                self.g = g
+
+            def __enter__(self):
+                return self.g
+
+            def __exit__(self, *args):
+                return False
+
+        with (
+            patch("torch.cuda.synchronize"),
+            patch("torch.cuda.empty_cache"),
+            patch("torch.cuda.mem_get_info", return_value=(10**10, 10**10)),
+            patch("torch.cuda.CUDAGraph", _DummyGraph),
+            patch("torch.cuda.graph", _DummyGraphCtx),
+        ):
+            cache.precapture(
+                layers=layers,
+                state_layer_cache_fn=lambda _: dummy_cache,
+                run_segments_fn=lambda **kw: None,
+                dtype=torch.bfloat16,
+                device=torch.device("cpu"),
+            )
+
+        self.assertTrue(cache.is_precaptured)
+        self.assertEqual(len(cache.tables), 2)
+        self.assertEqual(len(cache.graphs), 128)
+        self.assertIn(buckets[0], cache.tables)
+        self.assertIn(buckets[1], cache.tables)
+        self.assertNotIn(buckets[2], cache.tables)
+
+    def test_mis_precapture_gated_off_for_debug_and_memory_saver(self):
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock, patch
+        from sglang.srt.model_executor.model_runner import ModelRunner
+
+        for debug_flag, backend_debug_eager, mem_saver_flag, expect_called in (
+            (True, False, False, False),
+            (False, True, False, False),
+            (False, False, True, False),
+            (False, False, False, True),
+        ):
+            with self.subTest(
+                debug=debug_flag,
+                backend_debug_eager=backend_debug_eager,
+                mem_saver=mem_saver_flag,
+            ):
+                BreakableCudaGraphBackend = type("BreakableCudaGraphBackend", (), {})
+                backend_inst = BreakableCudaGraphBackend()
+                backend_inst._debug_eager = backend_debug_eager
+                runner = object.__new__(ModelRunner)
+                runner.is_draft_worker = False
+                runner.model = MagicMock()
+                runner.model_context = nullcontext
+                runner.dtype = torch.bfloat16
+                runner.device = "cuda"
+                runner.memory_saver_adapter = SimpleNamespace(enabled=mem_saver_flag)
+                runner._joiner_ready_is_deferred = lambda: False
+                linear_backend = MagicMock()
+                linear_backend.precapture_mis_subgraphs.return_value = (0.38, 0.11)
+                runner.attn_backend = SimpleNamespace(
+                    linear_attn_backend=linear_backend
+                )
+                prefill_runner = SimpleNamespace(
+                    backend=backend_inst,
+                    max_num_tokens=30720,
+                )
+                fake_capture = SimpleNamespace(
+                    eager_runner=MagicMock(),
+                    prefill=SimpleNamespace(runner=prefill_runner),
+                    decode=SimpleNamespace(runner=None),
+                    memory_usage={"prefill": 0.0},
+                    time_usage={"prefill": 0.0},
+                )
+                fake_exec = SimpleNamespace(
+                    moe=SimpleNamespace(is_ep_offset_joiner=False),
+                    graph=SimpleNamespace(debug_cuda_graph=debug_flag),
+                    features=SimpleNamespace(enable_memory_saver=mem_saver_flag),
+                )
+                with (
+                    patch(
+                        "sglang.srt.model_executor.model_runner.get_exec",
+                        return_value=fake_exec,
+                    ),
+                    patch(
+                        "sglang.srt.model_executor.model_runner.capture_cuda_graphs",
+                        return_value=fake_capture,
+                    ),
+                    patch(
+                        "sglang.srt.model_executor.model_runner.prebuild_deepep_v2_buffer"
+                    ),
+                ):
+                    runner.init_cuda_graphs(capture_decode_cuda_graph=False)
+                if expect_called:
+                    linear_backend.precapture_mis_subgraphs.assert_called_once()
+                    self.assertAlmostEqual(runner.graph_memory_usage["prefill"], 0.38)
+                    self.assertAlmostEqual(runner.graph_time_usage["prefill"], 0.11)
+                else:
+                    linear_backend.precapture_mis_subgraphs.assert_not_called()
+
 if __name__ == "__main__":
     unittest.main()
