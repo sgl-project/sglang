@@ -596,7 +596,13 @@ class Flux3ImageTextEncodeStage(PipelineStage):
     def forward(self, batch: Req, server_args: ServerArgs) -> Req:
         return self.run_grouped_requests([batch], server_args)[0]
 
-    def _encode(self, prompts: list[str], negative: set[str]) -> list:
+    def _encode(
+        self,
+        prompts: list[str],
+        negative: set[str],
+        *,
+        encode_misses_individually: bool = False,
+    ) -> list:
         """One conditioning-cache entry per prompt: a negative prompt rarely changes between requests."""
         group = get_tp_group() if model_parallel_is_initialized() else None
         unique = list(dict.fromkeys(prompts))
@@ -604,6 +610,8 @@ class Flux3ImageTextEncodeStage(PipelineStage):
         computed = {}
 
         def compute(prompt: str):
+            if encode_misses_individually:
+                return self.text_encoder.encode_batch([prompt])[0]
             if prompt not in computed:
                 # the first miss encodes every prompt not served yet, one forward per length bucket
                 missing = [text for text in unique if text not in encoded]
@@ -653,7 +661,11 @@ class Flux3ImageTextEncodeStage(PipelineStage):
             phase="text_encode",
         ):
             with torch.inference_mode():
-                encoded = self._encode(prompts, negative)
+                encoded = self._encode(
+                    prompts,
+                    negative,
+                    encode_misses_individually=any(batch.rollout for batch in batches),
+                )
         branches = 1 if self.package_config.dit.flow_map else 2
         for index, batch in enumerate(batches):
             batch.extra["flux3_text"] = encoded[

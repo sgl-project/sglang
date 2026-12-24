@@ -40,6 +40,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages i
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.flux3_image import (
     Flux3ImageDecodeStage,
     Flux3ImageDenoiseStage,
+    Flux3ImageTextEncodeStage,
     build_timesteps,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.flux3_image_rollout import (
@@ -531,3 +532,50 @@ def test_rollout_admission_and_grouped_request_guards(cpu_stage_env):
         assert (
             skipped_output.rollout_trajectory_data is skip_req.rollout_trajectory_data
         )
+
+
+def test_rollout_text_encoding_isolates_cold_cache_misses():
+    """Rollout encodes each missed prompt at batch size 1; serving keeps miss batching."""
+
+    class _RecordingEncoder:
+        def __init__(self):
+            self.calls: list[list[str]] = []
+
+        def encode_batch(self, texts: list[str]):
+            self.calls.append(list(texts))
+            return [
+                (torch.full((2, 4), float(len(t))), torch.zeros(2, 4, dtype=torch.long))
+                for t in texts
+            ]
+
+    package_config = _make_package_config(flow_map=False)
+    server_args = _make_server_args(package_config)
+    server_args.stage_deployment = False
+
+    rollout_encoder = _RecordingEncoder()
+    rollout_stage = Flux3ImageTextEncodeStage(rollout_encoder, package_config)
+    rollout_req = Req(
+        sampling_params=Flux3ImageSamplingParams(),
+        prompt="a red fox",
+        negative_prompt="",
+        height=64,
+        width=64,
+        num_inference_steps=4,
+        rollout=True,
+    )
+    rollout_stage.forward(rollout_req, server_args)
+    assert rollout_encoder.calls == [[""], ["a red fox"]]
+
+    serving_encoder = _RecordingEncoder()
+    serving_stage = Flux3ImageTextEncodeStage(serving_encoder, package_config)
+    serving_req = Req(
+        sampling_params=Flux3ImageSamplingParams(),
+        prompt="a red fox",
+        negative_prompt="",
+        height=64,
+        width=64,
+        num_inference_steps=4,
+        rollout=False,
+    )
+    serving_stage.forward(serving_req, server_args)
+    assert serving_encoder.calls == [["", "a red fox"]]
