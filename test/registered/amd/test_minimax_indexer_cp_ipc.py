@@ -1,7 +1,6 @@
 """DSpark IPC candidate exchange on four ranks."""
 
 import functools
-import importlib.util
 import unittest
 
 import torch
@@ -9,6 +8,7 @@ import torch.distributed as dist
 
 from sglang.srt.utils import is_gfx95_supported, is_hip
 from sglang.srt.utils.network import get_open_port
+from sglang.test.amd.minimax_m31 import has_minimax_tp4_ops
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.minimax_indexer_cp_ipc import _run_exchange, _spawn
 from sglang.test.test_utils import CustomTestCase
@@ -89,7 +89,7 @@ class TestMiniMaxIndexerCPExchange(CustomTestCase):
         self._check_four_ranks(functools.partial(_run_exchange, cases=CASES))
 
     @unittest.skipUnless(
-        importlib.util.find_spec("sgl_amd_mono"), "requires sgl-amd-mono"
+        has_minimax_tp4_ops(), "requires the MiniMax TP4 operators in sgl-amd-mono"
     )
     def test_tp4_verify_replay_covers_padded_context(self):
         self._check_four_ranks(_run_tp4_index)

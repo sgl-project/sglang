@@ -1,6 +1,5 @@
 """gfx950 NVFP4 sparse decode equals the bf16 kernel on the dequantized cache."""
 
-import importlib.util
 import sys
 
 import pytest
@@ -12,6 +11,7 @@ from sglang.kernels.ops.attention.minimax_sparse.decode.topk_sparse import (
     flash_decode_with_gqa_share_sparse,
 )
 from sglang.srt.utils import is_gfx95_supported
+from sglang.test.amd.minimax_m31 import has_minimax_tp4_ops
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.quant_ref_utils import nvfp4_kv_quantize
 
@@ -135,8 +135,8 @@ def test_gluon_decode_hands_o_proj_the_separate_quant_bytes(bs, out_quant):
 
 
 @pytest.mark.skipif(
-    not is_gfx95_supported() or importlib.util.find_spec("sgl_amd_mono") is None,
-    reason="requires gfx950 and sgl-amd-mono",
+    not is_gfx95_supported() or not has_minimax_tp4_ops(),
+    reason="requires gfx950 and the MiniMax TP4 operators in sgl-amd-mono",
 )
 @pytest.mark.parametrize("rows", [8, 160, 264])
 def test_tp4_decode_uses_updated_page_on_replay(rows):

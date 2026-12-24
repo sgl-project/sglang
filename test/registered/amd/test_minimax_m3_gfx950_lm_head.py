@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Shared target / DSpark BF16 projection for MiniMax M3.1 on gfx950."""
 
-import importlib.util
 import unittest
 
 import torch
 
 from sglang.srt.utils import is_gfx95_supported
+from sglang.test.amd.minimax_m31 import has_minimax_tp4_ops
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -14,8 +14,8 @@ register_amd_ci(est_time=25, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 
 @unittest.skipUnless(
-    is_gfx95_supported() and importlib.util.find_spec("sgl_amd_mono"),
-    "requires gfx950 and sgl-amd-mono",
+    is_gfx95_supported() and has_minimax_tp4_ops(),
+    "requires gfx950 and the MiniMax TP4 operators in sgl-amd-mono",
 )
 class TestMiniMaxM3Gfx950Head(CustomTestCase):
     def test_decode_and_reload(self):

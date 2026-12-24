@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Check AMD prompt and verify selection against the FP8 index contract, including replay."""
 
-import importlib.util
 import unittest
 
 import torch
 
 from sglang.srt.utils import is_gfx95_supported
+from sglang.test.amd.minimax_m31 import has_minimax_tp4_ops
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -97,8 +97,8 @@ class TestPrefillLanes(CustomTestCase):
 
 
 @unittest.skipUnless(
-    is_gfx95_supported() and importlib.util.find_spec("sgl_amd_mono"),
-    "requires gfx950 and sgl-amd-mono",
+    is_gfx95_supported() and has_minimax_tp4_ops(),
+    "requires gfx950 and the MiniMax TP4 operators in sgl-amd-mono",
 )
 class TestMiniMaxAmdVerify(CustomTestCase):
     def test_ragged_prefill(self):
