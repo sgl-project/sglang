@@ -110,6 +110,9 @@ from sglang.multimodal_gen.runtime.pipelines_core import (
     build_pipeline,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch
+from sglang.multimodal_gen.runtime.pipelines_core.stages.media_encode import (
+    MediaEncodeStage,
+)
 from sglang.multimodal_gen.runtime.platforms import (
     current_platform,
     initialize_current_platform,
@@ -353,6 +356,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         )
         self._deferred_finalize: Callable[[], None] | None = None
         self._deferred_save_stream = None
+        self._media_encode_stage = MediaEncodeStage(device_index=self.local_rank)
         # Set by a scheduler loop that calls release_cache_if_idle(); others
         # keep releasing the allocator cache after every request.
         self.defer_cache_release = False
@@ -1129,23 +1133,31 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         # A dedicated stream, ordered after the producing forward via done_event,
         # keeps the D2H copies and uint8 conversions off the next request's
         # compute stream.
-        device_module = torch.get_device_module()
-        # CUDA's current device is thread-local; executor threads do not inherit
-        # the worker's device selection.
-        with device_module.device(self.local_rank):
+        media_stage = getattr(self, "_media_encode_stage", None)
+        if media_stage is None:
+            media_stage = MediaEncodeStage(device_index=self.local_rank)
+            self._media_encode_stage = media_stage
+
+        def _get_stream(device_module: Any) -> Any:
             if self._deferred_save_stream is None:
                 self._deferred_save_stream = device_module.Stream()
-            stream = self._deferred_save_stream
-            stream.wait_event(done_event)
-            with device_module.stream(stream):
-                self._finalize_output_batch(
-                    output_batch=output_batch,
-                    req=req,
-                    save_output_paths=save_output_paths,
-                    output_metrics=output_metrics,
-                    deferred=True,
-                )
-            stream.synchronize()
+            return self._deferred_save_stream
+
+        media_stage.execute_tail(
+            output_batch,
+            req,
+            finalize_fn=lambda batch, request: self._finalize_output_batch(
+                output_batch=batch,
+                req=request,
+                save_output_paths=save_output_paths,
+                output_metrics=output_metrics,
+                deferred=True,
+            ),
+            done_event=done_event,
+            device_index=self.local_rank,
+            output_metrics=output_metrics,
+            stream_getter=_get_stream,
+        )
 
     def release_cache_if_idle(self) -> float | None:
         """Release the allocator cache once no request has finished for a while.
