@@ -289,7 +289,8 @@ class RotaryEmbedding(BaseFusedOp):
         dtype = self.cos_sin_cache.dtype
 
         # Compute inv_freq on same device
-        inv_freq = self._compute_inv_freq(self.base).to(device=device)
+        with torch.device(device):
+            inv_freq = self._compute_inv_freq(self.base).to(device=device)
 
         # Incremental computation for new positions only
         start = self.position_start + cur_len
