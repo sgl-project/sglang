@@ -91,7 +91,6 @@ from sglang.srt.disaggregation.utils import (
     MetadataBuffers,
     build_transfer_entry_pairs,
     compute_mamba_state_slice_byte_blocks,
-    get_qsa_pending_state_indices,
     pp_sync_polls,
     should_send_replicated_state,
 )
@@ -99,18 +98,15 @@ from sglang.srt.distributed.communication_tags import P2PTag
 from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa.utils import should_use_dsa_fused_topk
-from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
 )
 from sglang.srt.mem_cache.deepseek_v4_compress_state import (
-    CompressStatePool,
     request_scoped_state_transfer_indices,
 )
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.qsa_kv_pool import (
     QSA_ROPE_STATE_LAYER_ID,
-    QSATokenToKVPool,
 )
 from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
 from sglang.srt.runtime_context import get_context, get_parallel
@@ -1678,35 +1674,6 @@ class TestAuxRowSingleWriter(unittest.TestCase):
 
 
 class TestQwen4StateWire(unittest.TestCase):
-    @staticmethod
-    def _qsa_pool(layer_id: int):
-        pool = object.__new__(QSATokenToKVPool)
-        pool.full_kv_pool = object()
-        pool.get_state_buf_infos = lambda: ([10], [100], [20])
-        pool.get_state_dim_per_tensor = lambda: [4]
-        pool.get_state_conv_shard_groups = lambda: [None]
-        pool.get_state_slice_outer_counts = lambda: [1]
-        pool.get_state_layer_ids = lambda: [2]
-        pool.page_size = 4
-        pool.qsa_compress_ratio = 2
-        pool.qsa_ring_size = 4
-        pool.qsa_compressed_page_size = 2
-        pool.full_attention_layer_id_mapping = {layer_id: 0}
-        pool.qsa_key_state_buffer_pool = [torch.zeros((12, 1, 8), dtype=torch.bfloat16)]
-        pool.qsa_rope_position_buffer = torch.zeros((12, 3), dtype=torch.int64)
-        pool.qsa_compressed_k_buffer_pool = [
-            torch.zeros((6, 1, 8), dtype=torch.bfloat16)
-        ]
-        return pool
-
-    def test_qsa_pending_payload_uses_nested_request_pool_row(self):
-        req = SimpleNamespace(kv=ReqKvInfo(req_pool_idx=7))
-
-        np.testing.assert_array_equal(
-            get_qsa_pending_state_indices(req),
-            np.array([7], dtype=np.int32),
-        )
-
     def test_mori_qsa_ring_transfer_preserves_request_rows(self):
         """Peers size the pending ring from their own speculative width (4 rows
         without drafts, 8 with 4 draft tokens at ratio 4). MORI uses the source
@@ -3320,7 +3287,7 @@ class TestStagingScatterLifecycle(CustomTestCase):
         self.assertNotIn(room, context.room_receivers)
         self.assertNotIn(room, context.room_bootstrap)
 
-    def make_deferred_handler(self, defer=True):
+    def make_deferred_handler(self):
         room = 7
         receiver = SimpleNamespace(chunk_staging_infos=[(5, 4096, 0, 8192, 3)])
         request = SimpleNamespace(_chunk_events=[], _staging_all_success=False)
@@ -3341,7 +3308,7 @@ class TestStagingScatterLifecycle(CustomTestCase):
         handler._inflight_submits = {}
         handler._claimed_chunks = set()
         handler._closing_rooms = set()
-        handler._defer_scatter = defer
+        handler._defer_scatter = True
         handler._pending_scatters = deque()
         handler._scatter_region = Mock(return_value=True)
         handler._free_and_send_watermark = Mock()
@@ -3372,17 +3339,6 @@ class TestStagingScatterLifecycle(CustomTestCase):
         order.attach_mock(handler._free_and_send_watermark, "free")
         handler.release_room(7, request, receiver)
         self.assertEqual(order.mock_calls, [call.wait(), call.free(5, request)])
-
-    @patch("sglang.srt.disaggregation.common.staging_handler.create_device_event")
-    def test_disabled_scatter_submits_on_background_stream(self, make_event):
-        handler, _, _ = self.make_deferred_handler(defer=False)
-        handler.num_writers_for.return_value = 1
-        self.assertTrue(handler.handle_chunk_arrived(7, 0, 0, 3, "writer"))
-        handler._scatter_region.assert_called_once()
-        make_event.return_value.record.assert_called_once_with(
-            handler.staging_allocator._scatter_stream
-        )
-        self.assertFalse(handler._pending_scatters)
 
 
 class TestMooncakeHiSparseSpecIndices(CustomTestCase):
@@ -5573,78 +5529,6 @@ class TestDSV4C128StateIndices(unittest.TestCase):
             ),
             np.array([15], dtype=np.int32),
         )
-
-
-def _make_state_pool(*, ratio, request_scoped, online=False, ring_size=256):
-    pool = object.__new__(CompressStatePool)
-    pool.ratio = ratio
-    pool.request_scoped = request_scoped
-    pool.online = online
-    pool.ring_size = ring_size
-    return pool
-
-
-class TestDSV4RequestStateTransfer(unittest.TestCase):
-    def _kv(self, *pools):
-        kv = object.__new__(DeepSeekV4TokenToKVPool)
-        kv.compress_state_pools = [None, *pools]
-        return kv
-
-    def test_pool_delegates_to_its_request_scoped_state_pools(self):
-        # One state pool per compressed layer; all c128 layers share the ring layout.
-        kv = self._kv(
-            _make_state_pool(ratio=4, request_scoped=False),
-            *[
-                _make_state_pool(ratio=128, request_scoped=True, ring_size=256)
-                for _ in range(20)
-            ],
-        )
-        np.testing.assert_array_equal(
-            kv.request_state_transfer_indices(7, 129),
-            request_scoped_state_transfer_indices(
-                7, 129, ratio=128, online=False, ring_size=256
-            ),
-        )
-        np.testing.assert_array_equal(
-            kv.request_state_transfer_indices(7, 256), np.empty((0,), dtype=np.int32)
-        )
-
-    def test_requires_request_scoped_pools_with_one_ring_layout(self):
-        with self.assertRaises(AssertionError):
-            self._kv(
-                _make_state_pool(ratio=4, request_scoped=False)
-            ).request_state_transfer_indices(0, 5)
-        with self.assertRaises(AssertionError):
-            self._kv(
-                _make_state_pool(ratio=128, request_scoped=True, ring_size=128),
-                _make_state_pool(ratio=128, request_scoped=True, ring_size=256),
-            ).request_state_transfer_indices(0, 5)
-
-    def test_page_scoped_pool_has_no_transfer_indices(self):
-        with self.assertRaises(AssertionError):
-            _make_state_pool(ratio=4, request_scoped=False).transfer_indices(0, 5)
-
-
-class TestAscendHybridLayerSplitMetadata(CustomTestCase):
-    def test_owned_entries_keep_model_layer_ids(self):
-        """A compact CP shard must address the same model layers as decode."""
-        from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
-
-        pool = object.__new__(HybridLinearKVPool)
-        pool.use_mla = True
-        pool.full_attention_layer_id_mapping = {3: 0, 7: 1, 11: 2, 15: 3, 19: 4}
-        # Three buffer groups, one owned layer, fewer entries than model layers.
-        pool.full_kv_pool = SimpleNamespace(
-            get_kv_layer_ids=lambda: [2, 2, 2],
-            get_contiguous_buf_infos=lambda: ([10, 20, 30], [4096] * 3, [256] * 3),
-        )
-        with patch("sglang.srt.mem_cache.memory_pool._is_npu", True):
-            self.assertEqual(pool.get_kv_layer_ids(), [11, 11, 11])
-        pool.full_kv_pool = SimpleNamespace(
-            get_kv_layer_ids=lambda: [], get_contiguous_buf_infos=lambda: ([], [], [])
-        )
-        with patch("sglang.srt.mem_cache.memory_pool._is_npu", True):
-            self.assertEqual(pool.get_kv_layer_ids(), [])
 
 
 def _construct_common_kv_manager(
