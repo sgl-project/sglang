@@ -764,3 +764,118 @@ def test_text_encoder_graphs_replay_bit_exact_and_follow_weights():
     inputs = request(7, 10)
     assert torch.equal(graphs(encoder, inputs, run), run(inputs))
     assert not graphs.graphs
+
+
+@pytest.fixture
+def bf16_model_h4096(model):
+    # Production hidden_size=4096 exercises the fused gated residual + LayerNorm path.
+    config = QwenImage21DitConfig(
+        arch_config=QwenImage21ArchConfig(
+            in_channels=4,
+            out_channels=4,
+            num_layers=2,
+            num_attention_heads=32,
+            attention_head_dim=128,
+            context_in_dim=16,
+            mlp_ratio=1,
+            axes_dims_rope=(16, 56, 56),
+        )
+    )
+    torch.manual_seed(17)
+    result = QwenImage21Transformer2DModel(config, {}).cuda().bfloat16().eval()
+    for name, param in result.named_parameters():
+        torch.nn.init.normal_(param, std=0.02)
+        if name.endswith(("norm_q.weight", "norm_k.weight")):
+            torch.nn.init.normal_(param, mean=1.0, std=0.1)
+    result.post_load_weights()
+    return result
+
+
+@torch.no_grad()
+def test_hidden4096_gated_resnorm_matches_eager_hooks_and_bcg(
+    bf16_model_h4096, monkeypatch
+):
+    actual_model = bf16_model_h4096
+    single = inputs_hd128(21, False)
+    batched = batched_inputs([inputs_hd128(22, False), inputs_hd128(23, False)])
+    ref_single = deepcopy(single)
+    ref_batched = deepcopy(batched)
+
+    disabled = BitExactFusionGate("reference")
+    disabled.disable()
+    expected_single = []
+    with monkeypatch.context() as ref, set_forward_context(None, None):
+        ref.setattr(model_module, "_GATED_RESNORM_FUSION", disabled)
+        ref.setattr(model_module, "_GATED_RESNORM_OUTPUT_FUSION", disabled)
+        for timestep in (700, 300):
+            ref_single["timestep"].fill_(timestep)
+            expected_single.append(actual_model(**ref_single))
+        expected_batched = actual_model(**ref_batched)
+
+    resnorm_gate = BitExactFusionGate("test Qwen21 gated resnorm")
+    out_gate = BitExactFusionGate("test Qwen21 output gated resnorm")
+    monkeypatch.setattr(model_module, "_GATED_RESNORM_FUSION", resnorm_gate)
+    monkeypatch.setattr(model_module, "_GATED_RESNORM_OUTPUT_FUSION", out_gate)
+
+    with set_forward_context(None, None):
+        for timestep, expected in zip((700, 300), expected_single, strict=True):
+            single["timestep"].fill_(timestep)
+            torch.testing.assert_close(actual_model(**single), expected, atol=0, rtol=0)
+        torch.testing.assert_close(
+            actual_model(**batched), expected_batched, atol=0, rtol=0
+        )
+
+    assert resnorm_gate.verified and not resnorm_gate.disabled
+    assert out_gate.verified and not out_gate.disabled
+
+    # Attaching a forward_pre_hook must disable block-boundary deferral so hooks
+    # always receive a Tensor with .shape while preserving bit-exact output.
+    seen_shapes = []
+    handle = actual_model.transformer_blocks[1].register_forward_pre_hook(
+        lambda module, args: seen_shapes.append(args[0].shape)
+    )
+    try:
+        with set_forward_context(None, None):
+            hooked_out = actual_model(**single)
+    finally:
+        handle.remove()
+    assert seen_shapes == [torch.Size([1, 16, 4096])]
+    torch.testing.assert_close(hooked_out, expected_single[-1], atol=0, rtol=0)
+
+    # BCG capture and replay must remain bit-exact with fused gated resnorm active.
+    runner = DiffusionBreakableCudaGraphRunner(actual_model, torch.device("cuda"))
+    try:
+        with set_forward_context(None, None):
+            assert runner.capture(**single)
+            single["hidden_states"].add_(0.1)
+            expected_replay = actual_model(**single)
+            torch.testing.assert_close(
+                runner(**single), expected_replay, atol=0, rtol=0
+            )
+    finally:
+        runner.reset()
+
+
+@torch.no_grad()
+def test_hidden4096_gated_resnorm_mismatch_restores_eager(
+    bf16_model_h4096, monkeypatch
+):
+    kwargs = inputs_hd128(25, False)
+    ref_kwargs = deepcopy(kwargs)
+    disabled = BitExactFusionGate("reference")
+    disabled.disable()
+    with monkeypatch.context() as ref, set_forward_context(None, None):
+        ref.setattr(model_module, "_GATED_RESNORM_FUSION", disabled)
+        ref.setattr(model_module, "_GATED_RESNORM_OUTPUT_FUSION", disabled)
+        expected = bf16_model_h4096(**ref_kwargs)
+
+    bad_gate = BitExactFusionGate("test mismatched gated resnorm")
+    monkeypatch.setattr(model_module, "_GATED_RESNORM_FUSION", bad_gate)
+    monkeypatch.setattr(
+        model_module,
+        "qwen21_gated_resnorm_raw",
+        lambda r, u, g, s, eps: (torch.zeros_like(r), torch.zeros_like(r)),
+    )
+    with set_forward_context(None, None):
+        torch.testing.assert_close(bf16_model_h4096(**kwargs), expected, atol=0, rtol=0)
+    assert bad_gate.disabled and not bad_gate.verified

@@ -28,14 +28,14 @@ import torch
 import torch.nn.functional as F
 from einops import rearrange
 
+from sglang.multimodal_gen.configs.cfg_policy import CFGBranch, CFGPolicy
 from sglang.multimodal_gen.configs.pipeline_configs.flux3_action import (
     Flux3ActionPipelineConfig,
 )
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
-from sglang.multimodal_gen.runtime.distributed.cfg_parallel_utils import (
+from sglang.multimodal_gen.runtime.distributed.parallelism.cfg import (
     run_cfg_parallel,
 )
-from sglang.multimodal_gen.runtime.distributed.cfg_policy import CFGBranch, CFGPolicy
 from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     ComponentUse,

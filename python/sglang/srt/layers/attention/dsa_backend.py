@@ -16,6 +16,7 @@ from typing import (
 
 import torch
 
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.configs.model_config import (
     dsa_draft_shards_under_dcp,
     dsa_shared_kv_providers,
@@ -625,6 +626,28 @@ def _validate_triton_sparse_mla_backend(
             )
 
 
+def _supports_mha_one_shot(
+    *,
+    hf_config,
+    attn_dcp_size: int,
+    shards_index_k: bool,
+    kv_shard_pool,
+    deterministic: bool,
+) -> bool:
+    # The dense one-shot prefill is chosen per batch (by its longest KV and its
+    # size), so under deterministic inference a request's attention kernel would
+    # follow its batchmates; every prefill stays on the sparse path instead.
+    if deterministic:
+        return False
+    # Dense MHA expands prefix KV outside the DSA metadata path. Keep
+    # sharded prefill on the sparse kernels with explicit scratch addresses.
+    return (
+        dsa_supports_dense_attention(hf_config)
+        and (attn_dcp_size == 1 or shards_index_k)
+        and kv_shard_pool is None
+    )
+
+
 def _padded_sparse_top_k(top_k: int) -> int:
     """The top-k width the raw-FP8 sparse MLA kernels read: a multiple of 4."""
     return (top_k + 3) // 4 * 4
@@ -915,9 +938,6 @@ class DeepseekSparseAttnBackend(
         self.dsa_index_topk = get_dsa_index_topk(hf_config)
         kimi_k31 = is_kimi_k31(hf_config)
         self.plans_padded_extend_rows = kimi_k31
-        # Every model's PAGED extend takes the packed v2 top-k for an unsharded
-        # batch; this flag also sends prefill-CP shards to it (DSATopKBackend).
-        self.dsa_packed_extend_topk = _is_hip or kimi_k31
         self.dsa_fp4_index_k = get_exec().kernel.enable_dsa_fp4_indexer
         self.dsa_index_kpool = get_dsa_index_kpool(hf_config)
         self.physical_page_size = model_runner.page_size // self.dsa_index_kpool
@@ -968,12 +988,12 @@ class DeepseekSparseAttnBackend(
         self.runner_ids = model_runner.runner_ids
 
         self.use_mha: bool = False
-        # Dense MHA expands prefix KV outside the DSA metadata path. Keep
-        # sharded prefill on the sparse kernels with explicit scratch addresses.
-        self.supports_mha_one_shot: bool = (
-            dsa_supports_dense_attention(hf_config)
-            and (self.attn_dcp_size == 1 or self.dsa_shards_index_k)
-            and self._kv_shard_pool is None
+        self.supports_mha_one_shot: bool = _supports_mha_one_shot(
+            hf_config=hf_config,
+            attn_dcp_size=self.attn_dcp_size,
+            shards_index_k=self.dsa_shards_index_k,
+            kv_shard_pool=self._kv_shard_pool,
+            deterministic=get_exec().deterministic.enable_deterministic_inference,
         )
         self.dsa_prefill_impl: _DSA_IMPL_T = get_exec().kernel.dsa_prefill_backend
         self.dsa_decode_impl: _DSA_IMPL_T = get_exec().kernel.dsa_decode_backend
@@ -2306,16 +2326,15 @@ class DeepseekSparseAttnBackend(
         # `_topk_transform_v2_paged` -- otherwise the legacy transform would read a
         # dropped (None) table. Hence: SGL top-k backend AND fused top-k AND v2
         # enabled AND index_topk in the kernel's supported range, on CUDA with
-        # page_size>1. Excludes HIP (its indexer reads page_table_1), hisparse
-        # (needs page_size=1 loc translation), and spec decoding (MTP precompute
-        # fast-path + target-verify/draft-extend still consume the wide table).
+        # page_size>1. Excludes HIP (its indexer reads page_table_1) and hisparse
+        # (needs page_size=1 loc translation). Under spec decoding the target-verify
+        # and draft-extend graphs, which dispatch the same way, drop it too.
         # Computed once from stable config; the graph is captured once per process.
         self.dsa_drop_wide_page_table = (
             is_cuda()
             and not _is_hip
             and self.physical_page_size > 1
             and self.hisparse_coordinator is None
-            and not self.speculative_num_draft_tokens
             # kpool's PAGED fused-topk mapping still reads page_table_1.
             and self.dsa_index_kpool <= 1
             and self.use_fused_topk
@@ -5796,9 +5815,14 @@ class DeepseekSparseAttnBackend(
         is_blackwell = self._is_blackwell
 
         # Decide MHA vs MLA
-        if is_in_tc_piecewise_cuda_graph() or is_in_breakable_cuda_graph():
-            # Can't branch on seq_lens_cpu in graph replay, force MHA off to
-            # guarantee correctness.
+        if (
+            is_in_tc_piecewise_cuda_graph()
+            or is_in_breakable_cuda_graph()
+            or is_batch_invariant_mode_enabled()
+        ):
+            # Can't branch on batch-wide seq_lens_cpu in graph replay or
+            # batch-invariant mode: disable dense MHA so short prompts never
+            # switch between dense MHA and sparse MLA across batches.
             self.use_mha = False
         elif (
             forward_batch and forward_batch.forward_mode.is_extend_without_speculative()
@@ -5834,7 +5858,9 @@ class DeepseekSparseAttnBackend(
 
         # Set MLA implementation only if not using MHA
         if not self.use_mha and self.enable_auto_select_prefill_impl:
-            if self.dsa_kv_cache_store_fp8:
+            if is_batch_invariant_mode_enabled():
+                self.dsa_prefill_impl = "flashmla_sparse"
+            elif self.dsa_kv_cache_store_fp8:
                 if (
                     is_blackwell()
                     and forward_batch is not None
@@ -5906,7 +5932,6 @@ class DeepseekSparseAttnBackend(
             paged_mqa_schedule_metadata=self.forward_metadata.paged_mqa_schedule_metadata,
             paged_mqa_ctx_lens_2d=self.forward_metadata.paged_mqa_ctx_lens_2d,
             force_unfused_topk=force_unfused,
-            packed_extend_topk=self.dsa_packed_extend_topk,
             dcp_size=1 if self.dsa_shards_index_k else self.attn_dcp_size,
         )
 
@@ -5929,6 +5954,30 @@ class DeepseekSparseAttnBackend(
             is_fp8_kvcache=True,
             topk=self.dsa_index_topk,
         )
+
+        if is_batch_invariant_mode_enabled() and num_splits is not None:
+            # Pin 1 split per request so FlashMLA decode does not vary its
+            # split-KV reduction tree with batch size.
+            bs = cache_seqlens.shape[0]
+            num_sm_parts = flashmla_metadata.shape[0]
+            num_blocks = (
+                self.dsa_index_topk + self.physical_page_size - 1
+            ) // self.physical_page_size
+            cols = flashmla_metadata.shape[1]
+            rows = [
+                [bs, bs - 1, 0, num_blocks] + [0] * (cols - 4)
+                for _ in range(num_sm_parts)
+            ]
+            active = min(bs, num_sm_parts)
+            for p in range(active):
+                rows[p][0] = p * bs // active
+                rows[p][1] = (p + 1) * bs // active - 1
+            flashmla_metadata = torch.tensor(
+                rows, dtype=flashmla_metadata.dtype, device=flashmla_metadata.device
+            ).reshape(num_sm_parts, cols)
+            num_splits = torch.arange(
+                bs + 1, dtype=num_splits.dtype, device=num_splits.device
+            )
 
         return DSAFlashMLAMetadata(
             flashmla_metadata=flashmla_metadata,

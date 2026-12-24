@@ -78,6 +78,7 @@ if _is_cuda:
     from sgl_kernel.utils import is_arch_support_pdl
 if _is_hip:
     from sglang.srt.layers.attention import triton_backend_hip as _hip
+    from sglang.srt.layers.attention import triton_draft_hip as _draft_hip
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.triton_draft_hip import MlaDcpWindowVerify
@@ -210,6 +211,8 @@ class TritonAttnBackend(AttentionBackend):
     verify_mla_draft_fwd: Optional[Callable[..., bool]] = None
     runs_decode: bool = True
     mla_dcp_window_verify: Optional[MlaDcpWindowVerify] = None
+    # A ROCm GQA DSpark draft's KV ring; None reads the window from pool slots.
+    gqa_draft_kv_ring_hip: Optional[DFlashDraftKVRing] = None
     # Every window rail this backend builds: the sub-pool the window layers
     # read, with the window they attend over; set per instance in __init__.
     window_lengths: Mapping[str, int] = MappingProxyType({})
@@ -722,6 +725,21 @@ class TritonAttnBackend(AttentionBackend):
     ) -> Dict[str, WindowRail]:
         """Every window rail over the last ``lens`` tokens of each request, in the
         CUDA-graph buffers when ``graph``; ``aligned`` adds the tile-aligned rail."""
+        ring_rails = (
+            _draft_hip.ring_window_rails(
+                self,
+                req_pool_indices,
+                lens,
+                bs,
+                with_offsets=with_offsets,
+                graph=graph,
+                aligned=aligned,
+            )
+            if _is_hip
+            else None
+        )
+        if ring_rails is not None:
+            return ring_rails
         rails = {}
         for name, window in self.window_lengths.items():
             kv_indptr, kv_indices, kv_lens, kv_offsets = update_sliding_window_buffer(
@@ -1143,8 +1161,12 @@ class TritonAttnBackend(AttentionBackend):
         return rails
 
     def set_draft_kv_ring(self, ring: DFlashDraftKVRing) -> None:
-        """Read a DFLASH MLA draft's window keys from its per-request KV ring; only
-        ROCm's DCP window verify admits the ring on this backend."""
+        """Read the draft's window keys from its per-request KV ring, on ROCm only;
+        a GQA DSpark draft reads it in window rails, a DFLASH MLA draft in DCP verify."""
+        if _is_hip and not self.use_mla:
+            self.gqa_draft_kv_ring_hip = ring
+            self.verify_reads_window_kv_only = True
+            return
         assert self.mla_dcp_window_verify is not None, "no reader for the draft KV ring"
         self.mla_dcp_window_verify.draft_kv_ring = ring
 
@@ -2472,7 +2494,9 @@ class TritonAttnBackend(AttentionBackend):
             dtype=torch.float32,
         )
 
-        # Select the replicated K/V heads matching this rank's Q shard.
+        # Select the replicated K/V heads matching this rank's Q shard into
+        # separate locals so `k`/`v` keep the full `layer.tp_k_head_num` head
+        # count for `empty_k`/`empty_v` in the prefix attention pass below.
         if k.numel() > 0:
             if layer.tp_k_head_num > 1:
                 kv_head_start = (
@@ -2482,14 +2506,17 @@ class TritonAttnBackend(AttentionBackend):
                     (group.rank_in_group + 1) * layer.tp_k_head_num // group.world_size,
                     kv_head_start + 1,
                 )
-                k = k[:, kv_head_start:kv_head_end]
-                v = v[:, kv_head_start:kv_head_end]
+                k_local = k[:, kv_head_start:kv_head_end]
+                v_local = v[:, kv_head_start:kv_head_end]
+            else:
+                k_local = k
+                v_local = v
 
             empty_kv_indptr = torch.zeros_like(kv_indptr)
             self.extend_attention_fwd(
                 q_local,
-                k.contiguous(),
-                v.contiguous(),
+                k_local.contiguous(),
+                v_local.contiguous(),
                 current_out,
                 k_buffer,
                 v_buffer,

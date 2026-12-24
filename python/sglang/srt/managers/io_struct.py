@@ -178,6 +178,14 @@ class SessionParams(msgspec.Struct, kw_only=True, array_like=True):
     # first (new media, another cache_salt) shares nothing. A hybrid model that
     # cannot save its recurrent state at an exact depth aborts the request.
     share_history: Optional[bool] = None
+    # Attention-eviction sessions only: truncate full-attention KV back to this
+    # token length on commit while keeping all recurrent states intact.
+    evict_attention_to: Optional[int] = None
+    # Attention-eviction generation turns only: if the first generated token is
+    # in this list, keep the full turn instead of truncating to evict_attention_to.
+    evict_attention_keep_first_token_ids: Optional[List[int]] = None
+    # Exact three-axis MRoPE positions for this request's appended input tokens.
+    mrope_positions: Optional[List[List[int]]] = None
 
 
 # Type definitions for multimodal input data
@@ -2056,6 +2064,7 @@ class BatchTokenIDOutput(BaseBatchReq, kw_only=True):
     # requests with an input candidate selector: one row per non-null entry.
     # None when no request in the batch has a selector.
     input_top_logprobs_weights: Optional[List[Optional[np.ndarray]]] = None
+    input_logprob_columns: Optional[List[Optional[dict[str, np.ndarray]]]] = None
 
 
 class DetokenizeReleaseReq(BaseReq, kw_only=True):
@@ -2142,6 +2151,7 @@ class BatchStrOutput(BaseBatchReq, kw_only=True):
     input_top_logprobs_idx_flat: Optional[List[Optional[np.ndarray]]] = None
     input_top_logprobs_flat_null_prefix: Optional[List[Optional[int]]] = None
     input_top_logprobs_weights: Optional[List[Optional[np.ndarray]]] = None
+    input_logprob_columns: Optional[List[Optional[dict[str, np.ndarray]]]] = None
 
 
 def row_output_ids(output: Union[BatchTokenIDOutput, BatchStrOutput], i: int) -> array:
@@ -2368,6 +2378,24 @@ class PauseContinueBroadcastReq(BaseReq, kw_only=True):
 
     is_pause: bool
     control_id: Optional[str] = None
+
+
+class AbortBroadcastReq(BaseReq, kw_only=True):
+    """Sent from router to tokenizer workers to cancel queued local waiters."""
+
+    abort_all: bool = False
+
+
+class AbortConsumedReq(BaseReq, kw_only=True):
+    """Sent by a tokenizer worker to router after cancelling undispatched rids locally."""
+
+    rids: List[str]
+
+
+class ShmWaiterTrackReq(BaseReq, kw_only=True):
+    """Track a tokenizer worker's live SHM budget waiter on MultiTokenizerRouter."""
+
+    active: bool = True
 
 
 class UpdateWeightFromDiskReqInput(BaseReq, kw_only=True):
@@ -2911,6 +2939,7 @@ class OpenSessionReqInput(BaseReq, kw_only=True):
     session_id: Optional[str] = None
     streaming: Optional[bool] = None
     timeout: Optional[float] = None
+    attention_eviction: bool = False
 
 
 class CloseSessionReqInput(BaseReq, kw_only=True):
