@@ -5,6 +5,7 @@ import torch
 
 from sglang.kernels.jit.utils import get_ci_test_range
 from sglang.kernels.ops.kvcache.mla_buffer import (
+    set_mla_kv_buffer_naive,
     set_mla_kv_buffer_triton,
     set_mla_kv_buffer_triton_fp8_quant,
     set_mla_kv_scale_buffer_triton,
@@ -13,10 +14,11 @@ from sglang.kernels.ops.kvcache.set_mla_kv_buffer import (
     can_use_set_mla_kv_buffer,
     set_mla_kv_buffer,
 )
+from sglang.kernels.ops.quantization.fp8_kernel import saturate_to_fp8_range
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
-register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-large")
-register_amd_ci(est_time=15, stage="jit-kernel-unit", runner_config="amd")
+register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_amd_ci(est_time=15, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 DEVICE = "cuda"
 CACHE_SIZE = 4096
@@ -45,74 +47,47 @@ def _ref(kv_buffer, loc, cache_k_nope, cache_k_rope):
     kv_view[loc.long(), nope_dim : nope_dim + src_rope.shape[-1]] = src_rope
 
 
+def _check_random_write(batch_size, shape, dtype, loc_dtype=None):
+    nope_dim, rope_dim = shape
+
+    def random_tensor(rows, width):
+        size = (rows, 1, width)
+        if dtype == torch.uint8:
+            return torch.randint(0, 256, size, dtype=dtype, device=DEVICE)
+        return torch.randn(size, dtype=dtype, device=DEVICE)
+
+    cache_k_nope = random_tensor(batch_size, nope_dim)
+    cache_k_rope = random_tensor(batch_size, rope_dim)
+    kv_buffer = random_tensor(CACHE_SIZE, nope_dim + rope_dim)
+    kv_ref = kv_buffer.clone()
+    loc = torch.randperm(CACHE_SIZE - 1, device=DEVICE)[:batch_size] + 1
+    if loc_dtype is not None:
+        loc = loc.to(loc_dtype)
+
+    set_mla_kv_buffer(kv_buffer, loc, cache_k_nope, cache_k_rope)
+    _ref(kv_ref, loc, cache_k_nope, cache_k_rope)
+    assert torch.equal(kv_buffer, kv_ref)
+
+
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("shape", SHAPES)
 @pytest.mark.parametrize("batch_size", BATCH_SIZES)
 @CUDA_TMA_ONLY
 def test_set_mla_kv_buffer_correctness(dtype, shape, batch_size):
-    nope_dim, rope_dim = shape
-    total_dim = nope_dim + rope_dim
-
-    cache_k_nope = torch.randn((batch_size, 1, nope_dim), dtype=dtype, device=DEVICE)
-    cache_k_rope = torch.randn((batch_size, 1, rope_dim), dtype=dtype, device=DEVICE)
-    kv_buffer = torch.randn((CACHE_SIZE, 1, total_dim), dtype=dtype, device=DEVICE)
-    kv_ref = kv_buffer.clone()
-
-    loc = torch.randperm(CACHE_SIZE - 1, device=DEVICE)[:batch_size] + 1
-
-    set_mla_kv_buffer(kv_buffer, loc, cache_k_nope, cache_k_rope)
-    _ref(kv_ref, loc, cache_k_nope, cache_k_rope)
-
-    assert torch.equal(kv_buffer, kv_ref)
+    _check_random_write(batch_size, shape, dtype)
 
 
 @pytest.mark.parametrize("loc_dtype", [torch.int32, torch.int64])
 @CUDA_TMA_ONLY
 def test_set_mla_kv_buffer_loc_dtypes(loc_dtype):
-    nope_dim, rope_dim = 512, 64
-    batch_size = 128
-    dtype = torch.bfloat16
-
-    cache_k_nope = torch.randn((batch_size, 1, nope_dim), dtype=dtype, device=DEVICE)
-    cache_k_rope = torch.randn((batch_size, 1, rope_dim), dtype=dtype, device=DEVICE)
-    kv_buffer = torch.randn(
-        (CACHE_SIZE, 1, nope_dim + rope_dim), dtype=dtype, device=DEVICE
-    )
-    kv_ref = kv_buffer.clone()
-
-    loc = (torch.randperm(CACHE_SIZE - 1, device=DEVICE)[:batch_size] + 1).to(loc_dtype)
-
-    set_mla_kv_buffer(kv_buffer, loc, cache_k_nope, cache_k_rope)
-    _ref(kv_ref, loc, cache_k_nope, cache_k_rope)
-
-    assert torch.equal(kv_buffer, kv_ref)
+    _check_random_write(128, (512, 64), torch.bfloat16, loc_dtype)
 
 
 @CUDA_TMA_ONLY
 def test_set_mla_kv_buffer_uint8_byte_layout():
     """FP8 DSA byte-layout: cache_k_nope is uint8 with [fp8(512) | scales(16)] = 528,
     cache_k_rope is uint8 [128]; total payload = 656 bytes."""
-    nope_bytes, rope_bytes = 528, 128
-    batch_size = 64
-    dtype = torch.uint8
-
-    cache_k_nope = torch.randint(
-        0, 256, (batch_size, 1, nope_bytes), dtype=dtype, device=DEVICE
-    )
-    cache_k_rope = torch.randint(
-        0, 256, (batch_size, 1, rope_bytes), dtype=dtype, device=DEVICE
-    )
-    kv_buffer = torch.randint(
-        0, 256, (CACHE_SIZE, 1, nope_bytes + rope_bytes), dtype=dtype, device=DEVICE
-    )
-    kv_ref = kv_buffer.clone()
-
-    loc = torch.randperm(CACHE_SIZE - 1, device=DEVICE)[:batch_size] + 1
-
-    set_mla_kv_buffer(kv_buffer, loc, cache_k_nope, cache_k_rope)
-    _ref(kv_ref, loc, cache_k_nope, cache_k_rope)
-
-    assert torch.equal(kv_buffer, kv_ref)
+    _check_random_write(64, (528, 128), torch.uint8)
 
 
 @CUDA_TMA_ONLY
@@ -132,11 +107,9 @@ def test_set_mla_kv_buffer_empty_loc():
     assert torch.equal(kv_buffer, kv_before)
 
 
-@pytest.mark.parametrize("loc_dtype", [torch.int32, torch.int64])
-@CUDA_TMA_ONLY
-def test_set_mla_kv_buffer_reserved_skip_index(loc_dtype):
-    nope_dim, rope_dim = 512, 64
-    dtype = torch.bfloat16
+def _write_around_reserved_slot(
+    kernel, nope_dim, rope_dim, loc_dtype, dtype=torch.bfloat16
+):
     cache_k_nope = torch.randn((4, 1, nope_dim), dtype=dtype, device=DEVICE)
     cache_k_rope = torch.randn((4, 1, rope_dim), dtype=dtype, device=DEVICE)
     cache_k_nope[[0, 2]] = torch.nan
@@ -147,26 +120,12 @@ def test_set_mla_kv_buffer_reserved_skip_index(loc_dtype):
     reserved_before = kv_buffer[0].clone()
     loc = torch.tensor([0, 7, 0, 9], dtype=loc_dtype, device=DEVICE)
 
-    set_mla_kv_buffer(kv_buffer, loc, cache_k_nope, cache_k_rope)
-
+    kernel(kv_buffer, loc, cache_k_nope, cache_k_rope)
     torch.testing.assert_close(kv_buffer[0], reserved_before, rtol=0.0, atol=0.0)
-    torch.testing.assert_close(
-        kv_buffer[7, 0, :nope_dim], cache_k_nope[1, 0], rtol=0.0, atol=0.0
-    )
-    torch.testing.assert_close(
-        kv_buffer[7, 0, nope_dim:], cache_k_rope[1, 0], rtol=0.0, atol=0.0
-    )
-    torch.testing.assert_close(
-        kv_buffer[9, 0, :nope_dim], cache_k_nope[3, 0], rtol=0.0, atol=0.0
-    )
-    torch.testing.assert_close(
-        kv_buffer[9, 0, nope_dim:], cache_k_rope[3, 0], rtol=0.0, atol=0.0
-    )
+    return kv_buffer, cache_k_nope, cache_k_rope
 
 
-@CUDA_TMA_ONLY
-def test_set_mla_kv_buffer_zero_index_can_be_written_when_skip_disabled():
-    nope_dim, rope_dim = 512, 64
+def _write_zero_slot(kernel, nope_dim, rope_dim):
     dtype = torch.bfloat16
     cache_k_nope = torch.randn((1, 1, nope_dim), dtype=dtype, device=DEVICE)
     cache_k_rope = torch.randn((1, 1, rope_dim), dtype=dtype, device=DEVICE)
@@ -174,15 +133,32 @@ def test_set_mla_kv_buffer_zero_index_can_be_written_when_skip_disabled():
         (CACHE_SIZE, 1, nope_dim + rope_dim), dtype=dtype, device=DEVICE
     )
     loc = torch.zeros(1, dtype=torch.int64, device=DEVICE)
+    kernel(kv_buffer, loc, cache_k_nope, cache_k_rope, reserved_skip_index=-1)
+    return kv_buffer, cache_k_nope, cache_k_rope
 
-    set_mla_kv_buffer(
-        kv_buffer,
-        loc,
-        cache_k_nope,
-        cache_k_rope,
-        reserved_skip_index=-1,
+
+@pytest.mark.parametrize("loc_dtype", [torch.int32, torch.int64])
+@CUDA_TMA_ONLY
+def test_set_mla_kv_buffer_reserved_skip_index(loc_dtype):
+    nope_dim = 512
+    kv_buffer, cache_k_nope, cache_k_rope = _write_around_reserved_slot(
+        set_mla_kv_buffer, nope_dim, 64, loc_dtype
     )
+    for slot, row in ((7, 1), (9, 3)):
+        torch.testing.assert_close(
+            kv_buffer[slot, 0, :nope_dim], cache_k_nope[row, 0], rtol=0.0, atol=0.0
+        )
+        torch.testing.assert_close(
+            kv_buffer[slot, 0, nope_dim:], cache_k_rope[row, 0], rtol=0.0, atol=0.0
+        )
 
+
+@CUDA_TMA_ONLY
+def test_set_mla_kv_buffer_zero_index_can_be_written_when_skip_disabled():
+    nope_dim = 512
+    kv_buffer, cache_k_nope, cache_k_rope = _write_zero_slot(
+        set_mla_kv_buffer, nope_dim, 64
+    )
     torch.testing.assert_close(
         kv_buffer[0, 0, :nope_dim], cache_k_nope[0, 0], rtol=0.0, atol=0.0
     )
@@ -191,57 +167,28 @@ def test_set_mla_kv_buffer_zero_index_can_be_written_when_skip_disabled():
     )
 
 
+@pytest.mark.parametrize("rope_dim", [TRITON_ROPE_DIM, 0])
 @pytest.mark.parametrize("loc_dtype", [torch.int32, torch.int64])
-def test_set_mla_kv_buffer_triton_reserved_skip_index(loc_dtype):
-    dtype = torch.bfloat16
-    cache_k_nope = torch.randn((4, 1, TRITON_NOPE_DIM), dtype=dtype, device=DEVICE)
-    cache_k_rope = torch.randn((4, 1, TRITON_ROPE_DIM), dtype=dtype, device=DEVICE)
-    cache_k_nope[[0, 2]] = torch.nan
-    cache_k_rope[[0, 2]] = torch.nan
-    kv_buffer = torch.randn(
-        (CACHE_SIZE, 1, TRITON_NOPE_DIM + TRITON_ROPE_DIM),
-        dtype=dtype,
-        device=DEVICE,
+def test_set_mla_kv_buffer_triton_reserved_skip_index(loc_dtype, rope_dim):
+    kv_buffer, cache_k_nope, cache_k_rope = _write_around_reserved_slot(
+        set_mla_kv_buffer_triton, TRITON_NOPE_DIM, rope_dim, loc_dtype
     )
-    reserved_before = kv_buffer[0].clone()
-    loc = torch.tensor([0, 7, 0, 9], dtype=loc_dtype, device=DEVICE)
+    for slot, row in ((7, 1), (9, 3)):
+        torch.testing.assert_close(
+            kv_buffer[slot, 0],
+            torch.cat((cache_k_nope[row, 0], cache_k_rope[row, 0])),
+            rtol=0.0,
+            atol=0.0,
+        )
 
-    set_mla_kv_buffer_triton(kv_buffer, loc, cache_k_nope, cache_k_rope)
 
-    torch.testing.assert_close(kv_buffer[0], reserved_before, rtol=0.0, atol=0.0)
-    torch.testing.assert_close(
-        kv_buffer[7, 0],
-        torch.cat((cache_k_nope[1, 0], cache_k_rope[1, 0])),
-        rtol=0.0,
-        atol=0.0,
+@pytest.mark.parametrize("rope_dim", [TRITON_ROPE_DIM, 0])
+def test_set_mla_kv_buffer_triton_zero_index_can_be_written_when_skip_disabled(
+    rope_dim,
+):
+    kv_buffer, cache_k_nope, cache_k_rope = _write_zero_slot(
+        set_mla_kv_buffer_triton, TRITON_NOPE_DIM, rope_dim
     )
-    torch.testing.assert_close(
-        kv_buffer[9, 0],
-        torch.cat((cache_k_nope[3, 0], cache_k_rope[3, 0])),
-        rtol=0.0,
-        atol=0.0,
-    )
-
-
-def test_set_mla_kv_buffer_triton_zero_index_can_be_written_when_skip_disabled():
-    dtype = torch.bfloat16
-    cache_k_nope = torch.randn((1, 1, TRITON_NOPE_DIM), dtype=dtype, device=DEVICE)
-    cache_k_rope = torch.randn((1, 1, TRITON_ROPE_DIM), dtype=dtype, device=DEVICE)
-    kv_buffer = torch.randn(
-        (CACHE_SIZE, 1, TRITON_NOPE_DIM + TRITON_ROPE_DIM),
-        dtype=dtype,
-        device=DEVICE,
-    )
-    loc = torch.zeros(1, dtype=torch.int64, device=DEVICE)
-
-    set_mla_kv_buffer_triton(
-        kv_buffer,
-        loc,
-        cache_k_nope,
-        cache_k_rope,
-        reserved_skip_index=-1,
-    )
-
     torch.testing.assert_close(
         kv_buffer[0, 0],
         torch.cat((cache_k_nope[0, 0], cache_k_rope[0, 0])),
@@ -285,29 +232,128 @@ def test_set_mla_kv_buffer_triton_fp8_quant_reserved_skip_index():
     )
 
 
-def test_set_mla_kv_scale_buffer_triton_reserved_skip_index():
-    cache_k_nope = torch.randn((4, 1, 16), dtype=torch.float32, device=DEVICE)
-    cache_k_rope = torch.randn((4, 1, 4), dtype=torch.float32, device=DEVICE)
-    cache_k_nope[[0, 2]] = torch.nan
-    cache_k_rope[[0, 2]] = torch.nan
-    kv_buffer = torch.randn((CACHE_SIZE, 1, 20), dtype=torch.float32, device=DEVICE)
-    reserved_before = kv_buffer[0].clone()
-    loc = torch.tensor([0, 7, 0, 9], dtype=torch.int64, device=DEVICE)
+@pytest.mark.parametrize("dcp_rank", range(4))
+def test_set_mla_kv_buffer_triton_fp8_quant_dcp_owner_rows(dcp_rank):
+    dcp_world_size = 4
+    fp8_dtype = torch.float8_e4m3fnuz if torch.version.hip else torch.float8_e4m3fn
+    # DCP-widened locs: every residue, the reserved slot 0 (owned by rank 0),
+    # and the last widened slot.
+    loc = torch.tensor(
+        [0, 1, 2, 3, 4, 7, 9, 14, 4 * CACHE_SIZE - 1],
+        dtype=torch.int64,
+        device=DEVICE,
+    )
+    cache_k_nope = torch.randn(
+        (loc.numel(), 1, TRITON_NOPE_DIM), dtype=torch.bfloat16, device=DEVICE
+    )
+    cache_k_rope = torch.randn(
+        (loc.numel(), 1, TRITON_ROPE_DIM), dtype=torch.bfloat16, device=DEVICE
+    )
+    kv_buffer = torch.randint(
+        0,
+        256,
+        (CACHE_SIZE, 1, TRITON_NOPE_DIM + TRITON_ROPE_DIM),
+        dtype=torch.uint8,
+        device=DEVICE,
+    )
+    expected = kv_buffer.clone()
+    owned = (loc % dcp_world_size == dcp_rank) & (loc != 0)
+    rows = torch.cat((cache_k_nope[:, 0], cache_k_rope[:, 0]), dim=-1)
+    expected[loc[owned] // dcp_world_size, 0] = (
+        rows[owned].to(fp8_dtype).view(torch.uint8)
+    )
 
-    set_mla_kv_scale_buffer_triton(
+    set_mla_kv_buffer_triton_fp8_quant(
         kv_buffer,
         loc,
         cache_k_nope,
         cache_k_rope,
+        fp8_dtype,
+        dcp_world_size=dcp_world_size,
+        dcp_rank=dcp_rank,
     )
 
-    torch.testing.assert_close(kv_buffer[0], reserved_before, rtol=0.0, atol=0.0)
+    torch.testing.assert_close(kv_buffer, expected, rtol=0.0, atol=0.0)
+
+
+@pytest.mark.skipif(
+    torch.version.hip is None, reason="pins the ROCm fp8 cast-on-write bytes"
+)
+@pytest.mark.parametrize(
+    "fp8_dtype", [torch.float8_e4m3fn, torch.float8_e4m3fnuz], ids=["fn", "fnuz"]
+)
+def test_fp8_combined_rows_saturate_and_write_slot_zero(fp8_dtype):
+    """Combined draft rows include slot zero and saturate out-of-range BF16 values."""
+    width = TRITON_NOPE_DIM + TRITON_ROPE_DIM
+    rows = torch.linspace(-5, 5, 2 * width, device=DEVICE, dtype=torch.bfloat16).view(
+        2, width
+    )
+    rows[0, :6] = torch.tensor(
+        [float("inf"), -float("inf"), 240, -256, 448, -480], device=DEVICE
+    )
+    loc = torch.tensor([0, 2], device=DEVICE)
+    actual = torch.zeros(3, 1, width, dtype=torch.uint8, device=DEVICE)
+    set_mla_kv_buffer_triton_fp8_quant(
+        actual.view(fp8_dtype),
+        loc,
+        rows[:, :TRITON_NOPE_DIM],
+        rows[:, TRITON_NOPE_DIM:],
+        fp8_dtype,
+        reserved_skip_index=-1,
+    )
+    expected = torch.zeros_like(actual)
+    values = saturate_to_fp8_range(rows, fp8_dtype)
+    expected[loc, 0] = values.to(fp8_dtype).view(torch.uint8)
+    if fp8_dtype == torch.float8_e4m3fnuz:
+        # FNUZ maps both infinities to NaN.
+        expected[0, 0, :2] = 0x80
+    assert torch.equal(actual, expected)
+
+
+def test_set_mla_kv_scale_buffer_triton_reserved_skip_index():
+    kv_buffer, cache_k_nope, cache_k_rope = _write_around_reserved_slot(
+        set_mla_kv_scale_buffer_triton, 16, 4, torch.int64, dtype=torch.float32
+    )
     torch.testing.assert_close(
         kv_buffer[7, 0],
         torch.cat((cache_k_nope[1, 0], cache_k_rope[1, 0])),
         rtol=0.0,
         atol=0.0,
     )
+
+
+@pytest.mark.parametrize("rope_dim", [TRITON_ROPE_DIM, 0])
+def test_set_mla_kv_buffer_naive_matches_triton(rope_dim):
+    """The torch-native scatter backs supports_triton=False platforms.
+
+    It is never exercised on a Triton-capable device, so only an equivalence
+    check keeps it from drifting: a loc layout change that updates the kernel
+    and not the fallback would otherwise corrupt KV on those platforms alone.
+    """
+    dtype = torch.bfloat16
+    n_loc = 6
+    cache_k_nope = torch.randn((n_loc, 1, TRITON_NOPE_DIM), dtype=dtype, device=DEVICE)
+    cache_k_rope = torch.randn((n_loc, 1, rope_dim), dtype=dtype, device=DEVICE)
+    # Index 0 is the default reserved skip slot. Locs stay distinct: a repeated
+    # loc races in both paths, so the winner is not defined to compare.
+    loc = torch.tensor([0, 7, 3, 9, 5, 11], dtype=torch.int64, device=DEVICE)
+
+    shape = (CACHE_SIZE, 1, TRITON_NOPE_DIM + rope_dim)
+    reference = torch.randn(shape, dtype=dtype, device=DEVICE)
+    from_naive = reference.clone()
+
+    set_mla_kv_buffer_triton(reference, loc, cache_k_nope, cache_k_rope)
+    set_mla_kv_buffer_naive(
+        from_naive,
+        loc,
+        cache_k_nope,
+        cache_k_rope,
+        reserved_skip_index=0,
+        dcp_world_size=1,
+        dcp_rank=0,
+    )
+
+    torch.testing.assert_close(from_naive, reference, rtol=0.0, atol=0.0)
 
 
 @CUDA_TMA_ONLY

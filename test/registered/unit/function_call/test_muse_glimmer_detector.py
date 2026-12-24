@@ -16,7 +16,7 @@ from sglang.srt.parser.reasoning_parser import ReasoningParser
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(1.0, "base-a-test-cpu")
+register_cpu_ci(2, "base-a-test-cpu")
 
 DOUBLED = "get_weather.get_weather"
 
@@ -119,10 +119,7 @@ class TestMuseGlimmerDetector(CustomTestCase):
         self.assert_streaming_matches(text)
 
     def test_string_typed_arguments_keep_their_literal_text(self):
-        # A string-typed value that happens to be valid JSON must not be
-        # rewritten: 123 stays "123", true stays "true", a quoted literal
-        # keeps its quotes, and "null" becomes None only when the schema
-        # accepts null.
+        """Only a nullable schema decodes null; string text stays literal."""
         self.tools = [
             Tool(
                 type="function",

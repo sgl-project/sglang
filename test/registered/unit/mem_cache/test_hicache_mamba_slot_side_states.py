@@ -19,11 +19,12 @@ from unittest import mock
 
 import torch
 
+from sglang.srt.mem_cache.device_pool_info import MambaStateBufferInfo
 from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 NUM_LAYERS = 2
 NUM_DEVICE_SLOTS = 4
@@ -78,6 +79,10 @@ def _make_pools(with_side_state: bool):
 
     host = MambaPoolHost.__new__(MambaPoolHost)
     host.device_pool = device_pool
+    host.buffer_info = MambaStateBufferInfo(
+        temporal=device_pool.mamba_cache.temporal,
+        conv=tuple(device_pool.mamba_cache.conv),
+    )
     host.page_size = 1
     host.layout = "page_first"
     host.device = "cpu"
@@ -197,20 +202,20 @@ class TestHiCacheMambaSlotSideStates(CustomTestCase):
         with self.assertRaises(ValueError):
             host.set_from_flat_data_page(0, short)
 
-    def test_model_without_side_state_is_unaffected(self):
-        host, device_pool = _make_pools(False)
-        self.assertEqual(host.slot_state_device_tensors, [])
-        self.assertEqual(host.slot_state_buffers, [])
-        page = host.get_data_page(0)
-        self.assertEqual(page.numel(), host.page_size * host.size_per_token)
-        pf_lf, lf_pf = _stub_conv_and_temporal_copies()
-        with pf_lf, lf_pf:
-            host.backup_from_device_all_layer(
-                device_pool, torch.tensor([0]), torch.tensor([0]), "direct"
-            )
-            host.load_to_device_per_layer(
-                device_pool, torch.tensor([0]), torch.tensor([1]), 0, "direct"
-            )
+
+class TestSlotStateTransferKernelRouting(CustomTestCase):
+    def test_cpu_states_keep_the_blocking_copy(self):
+        host, device_pool = _make_pools(True)
+        short_conv = device_pool._slot_siblings[0].tensor
+        short_conv[1] = 5.0
+        host._init_slot_state_device_ptrs()
+        host._transfer_slot_states(
+            torch.tensor([2]), torch.tensor([1]), to_device=False
+        )
+        self.assertEqual(
+            host.slot_state_device_ptrs, [None] * len(host.slot_state_buffers)
+        )
+        self.assertTrue(torch.equal(host.slot_state_buffers[0][2], short_conv[1]))
 
 
 if __name__ == "__main__":

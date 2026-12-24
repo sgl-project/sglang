@@ -13,13 +13,14 @@
 # ==============================================================================
 
 import logging
-from typing import Iterable, Optional, Tuple
+from typing import Dict, Iterable, Optional, Tuple
 
 import torch
 from torch import nn
 from transformers import PretrainedConfig
 
 from sglang.srt.configs.model_config import get_mimo_v2_fused_qkv_expected_tp_size
+from sglang.srt.distributed.utils import get_group_rank_size
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
@@ -35,20 +36,23 @@ from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
+from sglang.srt.lora.layers import unwrap_lora_layer
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_loader.auto_loader import STANDARD_STACKED_MAPPING
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.mimo_v2 import (
     MiMoV2Attention,
     MiMoV2ForCausalLM,
     MiMoV2MLP,
+    _resolve_deferred_qkv_scale_inv,
     load_mimo_v2_qkv_proj_weight,
 )
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import add_prefix
 
 MiMoV2Config = None
 
@@ -101,18 +105,14 @@ class MiMoV2MTPLayer(nn.Module):
         self.is_layer_sparse = False
         is_next_layer_sparse = False
 
-        if is_dense_ffn_fully_dp():
-            mlp_tp_rank, mlp_tp_size = 0, 1
-        else:
-            mlp_tp_rank, mlp_tp_size = None, None
+        mlp_parallel_group = "replicated" if is_dense_ffn_fully_dp() else "tp"
         self.mlp = MiMoV2MLP(
             hidden_size=self.hidden_size,
             intermediate_size=config.intermediate_size,
             hidden_act=config.hidden_act,
             quant_config=quant_config,
             prefix=add_prefix("mlp", prefix),
-            tp_rank=mlp_tp_rank,
-            tp_size=mlp_tp_size,
+            parallel_group=mlp_parallel_group,
             reduce_results=False,
         )
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.layernorm_epsilon)
@@ -236,6 +236,8 @@ class MiMoV2ModelNextN(nn.Module):
 
 
 class MiMoV2MTP(MiMoV2ForCausalLM):
+    vision_weight_prefixes = ()
+
     def __init__(
         self,
         config: PretrainedConfig,
@@ -278,16 +280,12 @@ class MiMoV2MTP(MiMoV2ForCausalLM):
         )
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]], is_nextn=False):
-        stacked_params_mapping = [
-            # (param_name, shard_name, shard_id)
-            ("qkv_proj", "q_proj", "q"),
-            ("qkv_proj", "k_proj", "k"),
-            ("qkv_proj", "v_proj", "v"),
-            ("gate_up_proj", "gate_proj", 0),
-            ("gate_up_proj", "up_proj", 1),
-        ]
+        stacked_params_mapping = STANDARD_STACKED_MAPPING.mappings
 
         params_dict = dict(self.named_parameters())
+        # Block-quantized qkv scales cannot be resharded when attention TP is below
+        # the checkpoint's fused TP (attention DP); they are requantized after loading.
+        deferred_qkv_scale_inv: Dict[str, torch.Tensor] = {}
         for name, loaded_weight in weights:
             if "rotary_emb.inv_freq" in name or "projector" in name:
                 continue
@@ -312,6 +310,8 @@ class MiMoV2MTP(MiMoV2ForCausalLM):
                         expected_fused_tp_size=get_mimo_v2_fused_qkv_expected_tp_size(
                             self.config
                         ),
+                        deferred_scale_inv=deferred_qkv_scale_inv,
+                        qkv_proj=self.get_submodule(name.rsplit(".", 1)[0]),
                     )
                 continue
 
@@ -345,7 +345,12 @@ class MiMoV2MTP(MiMoV2ForCausalLM):
                 if name in params_dict.keys():
                     param = params_dict[name]
                     if "attention_sink_bias" in name:
-                        start = get_parallel().attn_tp_rank * param.numel()
+                        projection = unwrap_lora_layer(
+                            self.get_submodule(name.rsplit(".", 1)[0]).qkv_proj
+                        )
+                        start = (
+                            get_group_rank_size(projection.tp_group)[0] * param.numel()
+                        )
                         param.data.copy_(loaded_weight[start : start + param.numel()])
                     else:
                         weight_loader = getattr(
@@ -354,6 +359,17 @@ class MiMoV2MTP(MiMoV2ForCausalLM):
                         weight_loader(param, loaded_weight)
                 else:
                     logger.warning(f"Parameter {name} not found in params_dict")
+
+        if deferred_qkv_scale_inv:
+            _resolve_deferred_qkv_scale_inv(
+                params_dict=params_dict,
+                deferred_scale_inv=deferred_qkv_scale_inv,
+                expected_fused_tp_size=get_mimo_v2_fused_qkv_expected_tp_size(
+                    self.config
+                ),
+                config=self.config,
+                model=self,
+            )
 
     def map_model_name_to_mtp_param_name(self, name: str) -> str:
         import re

@@ -11,15 +11,15 @@ from sglang.multimodal_gen.runtime.layers.linear import (
     LinearBase,
     UnquantizedLinearMethod,
 )
+from sglang.multimodal_gen.runtime.layers.quantization.comfy.kitchen_w4a4 import (
+    KitchenW4A4LinearMethod,
+)
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
     QuantizationConfig,
     QuantizeMethodBase,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.configs.convrot_int8_config import (
     ConvRotInt8Config,
-)
-from sglang.multimodal_gen.runtime.layers.quantization.kitchen_w4a4 import (
-    KitchenW4A4LinearMethod,
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
 
@@ -155,6 +155,3 @@ class KitchenW4A4Config(QuantizationConfig):
             )
         convrot_group_size, _ = self._parse_marker(prefix, marker)
         return self._supports_input_size(input_size_per_partition, convrot_group_size)
-
-    def get_scaled_act_names(self) -> list[str]:
-        return []

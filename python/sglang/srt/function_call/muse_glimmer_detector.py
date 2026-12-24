@@ -28,9 +28,8 @@ from sglang.srt.function_call.muse_glimmer_format import (
     partial_marker_len,
 )
 from sglang.srt.function_call.utils import (
+    extract_types_from_schema,
     get_schema_properties,
-    infer_type_from_json_schema,
-    schema_allows_null,
 )
 
 logger = logging.getLogger(__name__)
@@ -43,7 +42,7 @@ _PARAM_RE = re.compile(
 )
 
 # Recipients whose bodies are prose, never tool calls.
-_NON_TOOL_RECIPIENTS = frozenset({"self", "user"})
+_NON_TOOL_RECIPIENTS = frozenset({"commentary", "self", "user"})
 
 
 def _is_tool_channel(recipient: Optional[str]) -> bool:
@@ -52,11 +51,10 @@ def _is_tool_channel(recipient: Optional[str]) -> bool:
 
 
 def _decode_value(raw: str, schema: Optional[dict] = None):
-    """Decode one parameter value. A parameter declared as a string keeps its
-    exact text; "null" decodes to None only when the schema accepts null."""
-    ptype = infer_type_from_json_schema(schema) if schema is not None else None
-    if ptype in {"string", "str", "text"} or (schema is not None and ptype is None):
-        if raw.strip().lower() == "null" and schema_allows_null(schema):
+    """Decode one parameter value, preserving text for string-typed parameters."""
+    param_types = extract_types_from_schema(schema) if schema is not None else []
+    if "string" in param_types:
+        if raw.strip().lower() == "null" and "null" in param_types:
             return None
         return raw
     try:

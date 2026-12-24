@@ -18,8 +18,8 @@ from sglang.srt.function_call.core_types import (
 )
 from sglang.srt.function_call.utils import (
     _is_complete_json,
+    extract_types_from_schema,
     get_schema_properties,
-    schema_allows_null,
 )
 
 logger = logging.getLogger(__name__)
@@ -79,7 +79,9 @@ class DotsToolDetector(BaseFormatDetector):
         cls, value: str, param_type: Any, param_schema: Any = None
     ) -> Any:
         # The text "null" is a real string unless the schema accepts null.
-        if value.lower() == "null" and schema_allows_null(param_schema):
+        if value.lower() == "null" and "null" in extract_types_from_schema(
+            param_schema
+        ):
             return None
 
         if isinstance(param_type, list):

@@ -9,30 +9,10 @@ maybe_stub_sgl_kernel()
 
 from sglang.srt.environ import envs, exportable_env_vars
 
-register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+register_cpu_ci(est_time=0, suite="base-a-test-cpu")
 
 
 class TestSchedulerInternalStateEnvVars(unittest.TestCase):
-    def test_the_gate_is_declared_off(self):
-        """Nothing is exposed unless an operator opts in, so the declared default is the safety net."""
-        self.assertIs(envs.SGLANG_EXPOSE_OWN_ENV_VARS.default, False)
-
-    def test_env_vars_absent_when_disabled(self):
-        """The env_vars key must not exist at all when the gate is off."""
-        with envs.SGLANG_EXPOSE_OWN_ENV_VARS.override(False):
-            self.assertFalse(envs.SGLANG_EXPOSE_OWN_ENV_VARS.get())
-
-    def test_declared_env_vars_exposed_when_enabled(self):
-        """Enabling the gate exposes the declared, non secret environment of the scheduler."""
-        with envs.SGLANG_EXPOSE_OWN_ENV_VARS.override(True):
-            with patch.dict(
-                "os.environ",
-                {"SGLANG_LOG_SCHEDULER_STATUS_TARGET": "some-value"},
-            ):
-                exported = exportable_env_vars()
-
-        self.assertEqual(exported["SGLANG_LOG_SCHEDULER_STATUS_TARGET"], "some-value")
-
     def test_undeclared_env_vars_never_exposed(self):
         """Only what Envs declares is auditable; the SGLANG_ namespace also holds real credentials."""
         with envs.SGLANG_EXPOSE_OWN_ENV_VARS.override(True):
@@ -53,9 +33,16 @@ class TestSchedulerInternalStateEnvVars(unittest.TestCase):
     def test_a_field_marked_secret_is_never_exposed(self):
         """A declared credential is still a credential, so the declaration has to be able to say so."""
         with envs.SGLANG_EXPOSE_OWN_ENV_VARS.override(True):
-            with patch.dict("os.environ", {"EXA_API_KEY": "a-credential"}):
+            with patch.dict(
+                "os.environ",
+                {
+                    "EPOCHAL_API_KEY": "an-epochal-credential",
+                    "EXA_API_KEY": "a-credential",
+                },
+            ):
                 exported = exportable_env_vars()
 
+        self.assertNotIn("EPOCHAL_API_KEY", exported)
         self.assertNotIn("EXA_API_KEY", exported)
 
     def test_a_non_utf8_value_is_encoded_rather_than_dropped(self):

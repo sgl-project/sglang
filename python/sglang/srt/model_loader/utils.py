@@ -12,7 +12,10 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, Type
 import torch
 import transformers
 from torch import nn
-from transformers.dynamic_module_utils import get_class_from_dynamic_module
+from transformers.dynamic_module_utils import (
+    get_class_from_dynamic_module,
+    resolve_trust_remote_code,
+)
 
 from sglang.srt.configs.model_config import ModelConfig, ModelImpl
 from sglang.srt.layers import deep_gemm_wrapper
@@ -126,28 +129,31 @@ def resolve_transformers_arch(model_config: ModelConfig, architectures: list[str
         #     "AutoModelFor<Task>": "<your-repo-name>--<config-name>",
         # },
         auto_modules = {}
-        try:
-            auto_modules = {
-                name: get_class_from_dynamic_module(
-                    module, model_config.model_path, revision=model_config.revision
+        # Importing an auto_map module runs its code, and
+        # get_class_from_dynamic_module never checks trust_remote_code.
+        if auto_map and model_config.trust_remote_code:
+            try:
+                auto_modules = {
+                    name: get_class_from_dynamic_module(
+                        module, model_config.model_path, revision=model_config.revision
+                    )
+                    for name, module in sorted(auto_map.items(), key=lambda x: x[0])
+                }
+            except Exception as e:
+                logger.warning(
+                    "Failed to load dynamic modules from auto_map for '%s': %s. "
+                    "Skipping remote model compatibility checks.",
+                    arch,
+                    e,
                 )
-                for name, module in sorted(auto_map.items(), key=lambda x: x[0])
-            }
-        except Exception as e:
-            logger.warning(
-                "Failed to load dynamic modules from auto_map for '%s': %s. "
-                "Skipping remote model compatibility checks.",
-                arch,
-                e,
-            )
         model_module = getattr(transformers, arch, None)
         if model_module is None:
             has_auto_model = "AutoModel" in auto_modules
             if not has_auto_model and model_config.model_impl == ModelImpl.TRANSFORMERS:
                 logger.warning(
-                    "Cannot resolve model class for '%s' and no auto_map.AutoModel "
-                    "is present. Skipping compatibility gate because "
-                    "--model-impl=transformers is explicitly requested.",
+                    "Cannot resolve model class for '%s' and auto_map.AutoModel "
+                    "is absent or not trusted. Skipping compatibility gate "
+                    "because --model-impl=transformers is explicitly requested.",
                     arch,
                 )
                 continue
@@ -160,6 +166,14 @@ def resolve_transformers_arch(model_config: ModelConfig, architectures: list[str
                     "if the model is custom)."
                 )
             if not has_auto_model:
+                # Only auto_map.AutoModel can supply this class, so an
+                # untrusted checkpoint gets Transformers' remote-code error.
+                resolve_trust_remote_code(
+                    model_config.trust_remote_code,
+                    model_config.model_path,
+                    has_local_code=False,
+                    has_remote_code=True,
+                )
                 raise ValueError(
                     f"Cannot find model module. '{arch}' is not a registered "
                     "model in the Transformers library and loading the custom "
@@ -244,6 +258,12 @@ def supports_cuda_vmm_feature_transport(model_config: ModelConfig) -> bool:
     return bool(getattr(model_cls, "supports_cuda_vmm_feature_transport", False))
 
 
+def supports_pd_decode_metadata_only_mm_inputs(model_config: ModelConfig) -> bool:
+    """Opt in when PD decode can pad and run with only multimodal metadata."""
+    model_cls, _ = get_model_architecture(model_config)
+    return vars(model_cls).get("supports_pd_decode_metadata_only_mm_inputs") is True
+
+
 def get_resolved_model_impl(model_config: ModelConfig) -> ModelImpl:
     resolved_model_impl = getattr(model_config, "_resolved_model_impl", None)
     if resolved_model_impl is not None:
@@ -264,14 +284,15 @@ def get_architecture_class_name(model_config: ModelConfig) -> str:
 
 
 def should_deepgemm_weight_requant_ue8m0(
-    weight_block_size, output_dtype=None, weight_shape=None
+    weight_block_size, output_dtype=None, weight_shape=None, *, grouped_moe=False
 ):
     """Should we requant fp8 weights into UE8M0 format when loading the model.
 
     When output_dtype or weight_shape are provided, also checks that DeepGEMM
-    can actually run this layer at runtime (bf16 output, N%64==0, K%128==0).
-    Without these checks, scales would be converted to UE8M0 but the GEMM would
-    fall back to triton which expects float32 scales, causing wrong results.
+    can actually run this layer at runtime (bf16 output, N%64==0, K%128==0, or
+    K a multiple of the block for grouped MoE). Without these checks, scales
+    would be converted to UE8M0 but the GEMM would fall back to triton which
+    expects float32 scales, causing wrong results.
     """
     if not (
         deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
@@ -281,12 +302,13 @@ def should_deepgemm_weight_requant_ue8m0(
         return False
     # SM120 routes dense block-FP8 GEMMs to CUTLASS/Triton (fp32 scales);
     # only the grouped MoE GEMM consumes DeepGEMM layouts there.
-    if get_device_sm() == 120:
+    if get_device_sm() == 120 and not grouped_moe:
         return False
     if output_dtype is not None and output_dtype != torch.bfloat16:
         return False
+    k_alignment = weight_block_size[1] if grouped_moe else 128
     if weight_shape is not None and (
-        weight_shape[0] % 64 != 0 or weight_shape[1] % 128 != 0
+        weight_shape[0] % 64 != 0 or weight_shape[1] % k_alignment != 0
     ):
         return False
     return True
