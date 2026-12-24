@@ -229,6 +229,12 @@ for _mod, _fn, _backend, _caps in [
 ]:
     register_op(f"attention.{_fn}", _backend, _caps, module=_mod)
 del _mod, _fn, _backend, _caps
+register_op(
+    "attention.fill_dspark_ring_window_buffer_hip",
+    KernelBackend.TRITON,
+    spec.HIP_ONLY,
+    module="dspark_ring_window_hip",
+)
 # Called through ops.attention.kda_fused_decode_gfx950, which checks for gfx950.
 register_op(
     "attention.kda_decode_gfx950",
@@ -490,6 +496,12 @@ register_op(
     spec.CUDA_ONLY,
     module="topk_page_table",
 )
+register_op(
+    "attention.topk_page_table_transform_",
+    KernelBackend.TRITON,
+    frozenset({CapabilityRequirement.MLU}),
+    module="topk_page_table_mlu",
+)
 # DSA prefill indexer top-k (sampled-threshold candidates + top-k), SM100 builds only. The optional
 # HALOps wheel serves the same ops for shapes the in-repo kernels do not take.
 for _fn in ("fp8_indexer_topk", "fp4_indexer_topk"):
@@ -539,6 +551,24 @@ for _mod, _fn in (
 ):
     register_op(f"attention.{_fn}", KernelBackend.TRITON, spec.HIP_ONLY, module=_mod)
 del _mod, _fn
+
+# Muse Spark on gfx950 (MI355X): TLX kernels of the same backends, each under the op of the
+# Triton kernel whose arguments and results it shares.
+for _op, _target in (
+    (
+        "qkv_proj_qk_norm_rope_cache",
+        "qkv_proj_qk_norm_rope_cache_fused:qkv_proj_qk_norm_rope_cache_fused_tlx",
+    ),
+    ("gqa_verify_splitkv_2kv", "muse_verify_tlx:muse_verify_tlx"),
+    ("muse_extend_attention", "muse_extend_tlx:muse_extend_attention_tlx"),
+):
+    register_op(
+        f"attention.{_op}",
+        KernelBackend.TLX,
+        spec.HIP_ONLY,
+        target=f"sglang.kernels.ops.attention.{_target}",
+    )
+del _op, _target
 
 # Muse Spark on gfx950 (MI355X): FlyDSL kernels of the same backends.
 for _mod, _fn in (
