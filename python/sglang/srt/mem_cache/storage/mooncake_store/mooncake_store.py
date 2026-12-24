@@ -630,6 +630,7 @@ class MooncakeBaseStore:
 
 
 class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
+    direct_tp_suffixes: tuple[str, ...] = ()
     replica_num: int = 1
     dfs_replica_num: int = 0
     _use_custom_replica_config: bool = False
@@ -1284,9 +1285,8 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 "pp_size": self.pp_size,
             },
         }
-        # MHA keys embed the tp rank, which one scheduler cannot enumerate. MLA keys
-        # only embed the pp stage; merge_l3_layouts joins the stages.
-        if not self.is_mla_backend:
+        # A rank-sharded layout needs every physical key, not just the local rank.
+        if not self.is_mla_backend and not self.direct_tp_suffixes:
             layout.update(
                 enabled=False,
                 reason="External L3 lookup requires rank-replicated/MLA pools",
@@ -1326,9 +1326,17 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                     else PoolHitPolicy.ALL_PAGES
                 )
             )
-            suffixes, _ = self._get_hybrid_page_component_keys(
-                [""], PoolTransfer(name=pool_name)
-            )
+            pool_suffixes = self.direct_tp_suffixes
+            if not pool_suffixes or pool_name in self.pool_suffixes:
+                # The normal key builder already resolves TP-shared objects.
+                pool_suffixes = (None,)
+            suffixes = [
+                key
+                for suffix in pool_suffixes
+                for key in self._get_hybrid_page_component_keys(
+                    [""], PoolTransfer(name=pool_name), pool_suffix=suffix
+                )[0]
+            ]
             entry = {
                 "pool": str(pool_name),
                 "suffixes": suffixes,
@@ -1348,7 +1356,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         draft_pool = self.registered_pools.get(PoolName.DRAFT)
         draft_swa_pool = self.registered_pools.get(PoolName.DRAFT_SWA)
         # These auxiliary pools use TP-rank suffixes even with an MLA primary.
-        if (
+        if not self.direct_tp_suffixes and (
             PoolName.MAMBA in self.registered_pools
             or (
                 draft_pool is not None

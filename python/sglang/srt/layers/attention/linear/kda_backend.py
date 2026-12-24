@@ -134,9 +134,12 @@ def _trim_kda_token_padding(
         torch._check(logical_num_tokens <= physical_num_tokens)
     elif logical_num_tokens >= physical_num_tokens:
         return mixed_qkv, a, b
+    # Target verify can pass a flat [tokens, heads * dim] gate.
+    # Batched gates have their token axis at dimension 1.
+    token_dim = 0 if a.ndim == 2 else 1
     return (
         mixed_qkv[:logical_num_tokens],
-        a[:, :logical_num_tokens],
+        a.narrow(token_dim, 0, logical_num_tokens),
         b[:, :logical_num_tokens],
     )
 

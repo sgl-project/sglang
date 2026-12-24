@@ -2244,6 +2244,15 @@ def _moe_runner_backend_quant_constraints(view: Any) -> dict:
 
         is_gfx95_mxfp8 = get_platform().is_hip and is_gfx95_supported()
         allowed = list(MXFP8_MOE_RUNNER_BACKEND_CHOICES)
+        if moe_runner_backend == "humming":
+            # MXFP4 experts alone do not guarantee a compatible packed layout.
+            model_config = model_config_of(view)
+            if model_config.is_fp4_experts:
+                supports_humming = getattr(
+                    model_config.hf_text_config, "supports_mxfp4_humming", None
+                )
+                if callable(supports_humming) and supports_humming():
+                    allowed.append("humming")
         # A lora_* runner serves the MXFP8 experts through its own providers.
         if moe_runner_backend.startswith("lora_"):
             allowed.append(moe_runner_backend)

@@ -279,8 +279,31 @@ def create_ascend_backend(runner):
     return AscendAttnBackend(runner)
 
 
+def _maybe_create_ling_csa_backend(runner):
+    from sglang.srt.configs.ling import ling_sparse_config_of
+
+    sparse = ling_sparse_config_of(runner.model_config)
+    # A pipeline stage containing only linear layers has no index pages.
+    if (
+        sparse is not None
+        and sparse.is_csa
+        and getattr(runner.token_to_kv_pool, "full_layer_nums", None) != 0
+    ):
+        from sglang.srt.layers.attention.ling.csa_attention import LingCSABackend
+
+        cache = getattr(runner.token_to_kv_pool, "ling_csa_cache", None)
+        if cache is None or cache.config != sparse:
+            raise RuntimeError("CSA requires a matching compressed index cache")
+        return LingCSABackend(runner)
+    return None
+
+
 @register_attention_backend("dsa")
 def create_dsa_backend(runner):
+    ling_backend = _maybe_create_ling_csa_backend(runner)
+    if ling_backend is not None:
+        return ling_backend
+
     if _is_sail:
         from sglang.srt.hardware_backend.sail.attention.dsa_backend import (
             SailDeepseekSparseAttnBackend,
@@ -394,6 +417,9 @@ def create_flashmla_backend(runner):
 
 @register_attention_backend("fa3")
 def create_flashattention_v3_backend(runner):
+    ling_backend = _maybe_create_ling_csa_backend(runner)
+    if ling_backend is not None:
+        return ling_backend
 
     major, minor = get_device_capability()
     if not _is_musa:

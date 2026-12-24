@@ -1,4 +1,4 @@
-"""CPU coverage for Humming routing metadata, scale plumbing, and workspace reuse."""
+"""CPU coverage for Humming activations, scale plumbing, and workspace reuse."""
 
 import sys
 from types import SimpleNamespace
@@ -24,12 +24,12 @@ def runner_module(monkeypatch):
     return humming
 
 
-def make_runner(module):
-    runner = object.__new__(module.HummingRunnerCore)
-    runner.num_experts = 3
-    runner.activation = "silu"
-    runner.swiglu_limit = None
-    runner.config = SimpleNamespace(params_dtype=torch.bfloat16)
+def make_runner(module, **kwargs):
+    runner = module.HummingRunnerCore(
+        module.MoeRunnerConfig(
+            num_experts=3, num_local_experts=3, params_dtype=torch.bfloat16, **kwargs
+        )
+    )
     runner.layer = SimpleNamespace(
         hidden_size=256,
         intermediate_size_per_partition=128,
@@ -46,6 +46,35 @@ def make_runner(module):
             check_device=Mock(),
         )
     return runner
+
+
+@pytest.mark.parametrize("masked", [False, True])
+def test_post_silu_clamp_before_w2_quantization(runner_module, masked):
+    runner = make_runner(runner_module, gemm1_clamp_limit=2.0)
+    # For gate=0.5 and up=1.5, rounding SiLU to BF16 changes the product.
+    gate = torch.tensor([3.0, 0.5, 1.0, -1.0], dtype=torch.bfloat16).repeat(3, 64)
+    up = torch.tensor([1.0, 1.5, 4.0, -4.0], dtype=torch.bfloat16).repeat(3, 64)
+    inputs = torch.cat((gate, up), dim=-1)
+    outputs = torch.empty_like(gate)
+    if masked:
+        # This shape would otherwise fuse activation and group-128 quantization.
+        meta = runner.layer.humming_metas["w2"]
+        meta.as_dtype = runner_module.dtypes.float32
+        meta.input_scale_group_size = 128
+        runner._prepare_input = Mock()
+        runner._grouped_masked_act_quant(
+            inputs.view(3, 1, 512),
+            torch.ones(3, dtype=torch.int32),
+            {"gate_up_output": inputs, "activation_output": outputs},
+        )
+        runner._prepare_input.assert_called_once_with(
+            inputs=outputs, quanted_input=None, sublayer_name="w2"
+        )
+    else:
+        runner.apply_activation(inputs, outputs)
+
+    expected = torch.nn.functional.silu(gate).clamp(max=2.0) * up.clamp(-2.0, 2.0)
+    torch.testing.assert_close(outputs, expected, rtol=0, atol=0)
 
 
 def _byte_range(tensor):

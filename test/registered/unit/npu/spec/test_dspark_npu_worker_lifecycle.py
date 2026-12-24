@@ -19,6 +19,7 @@ from sglang.kernels.ops.speculative.dspark.dspark_verify_window import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu import dspark_quarot
+from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     CudaGraphConfig,
@@ -208,7 +209,8 @@ def test_dense_worker_constructor_to_draft_sampler_warmup(
         worker.alloc_memory_pool()
         draft_worker.alloc_memory_pool.assert_called_once()
         draft_runner.token_to_kv_pool = SimpleNamespace()
-        target_runner.attn_backend = SimpleNamespace(supports_ragged_verify_graph=True)
+        target_runner.attn_backend = AttentionBackend()
+        target_runner.attn_backend.supports_ragged_verify_graph = True
         compact_dp = mode == "compact" and attn_dp_size > 1
         if compact_dp and graph and not profile:
             with pytest.raises(ValueError, match="dense-draft compact verify"):

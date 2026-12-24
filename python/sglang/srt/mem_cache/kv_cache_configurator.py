@@ -3,6 +3,7 @@ from __future__ import annotations
 import gc
 import logging
 import math
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Any, Optional
@@ -44,6 +45,7 @@ from sglang.srt.configs.model_config import (
     uses_dsa_fp8_cast_on_write,
 )
 from sglang.srt.configs.model_execution import ModelRole, model_execution_config
+from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.distributed.utils import get_pp_indices
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.linear.utils import (
@@ -3409,6 +3411,27 @@ class KVCacheConfigurator:
             post_capture_active=self.post_capture_kv_active and quant_method is None,
             **extra_args,
         )
+        from sglang.srt.configs.ling import ling_sparse_config_of
+
+        sparse = ling_sparse_config_of(self.model_config)
+        if sparse and full_attention_layer_ids:
+            from sglang.srt.mem_cache.ling_csa_cache import LingCSAIndexKeyCache
+
+            if not self.use_mla_backend or self.kv_cache_dtype != torch.bfloat16:
+                raise ValueError("This CSA cache requires MLA with a BF16 KV cache")
+            # Mooncake MNNVL must be able to address both pages and request rows.
+            pool = token_to_kv_pool.full_kv_pool
+            with (
+                pool.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE),
+                (
+                    torch.cuda.use_mem_pool(pool.custom_mem_pool)
+                    if pool.enable_custom_mem_pool
+                    else nullcontext()
+                ),
+            ):
+                token_to_kv_pool.ling_csa_cache = LingCSAIndexKeyCache(
+                    sparse, token_to_kv_pool, req_to_token_pool
+                )
         return token_to_kv_pool
 
     def _dflash_draft_kv_ring_bytes(self) -> int:

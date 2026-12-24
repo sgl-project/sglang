@@ -298,6 +298,7 @@ class Fp8Config(QuantizationConfig):
         self.is_fp4_experts = is_fp4_experts
         self.dequant_fp4_to_fp8 = False
         self.is_dsv4_fp4_experts = False
+        self.is_ling_mxfp4 = False
         self.is_checkpoint_fp8_serialized = is_checkpoint_fp8_serialized
         if is_checkpoint_fp8_serialized:
             log_info_on_rank0(logger, "Detected fp8 checkpoint.")
@@ -353,6 +354,13 @@ class Fp8Config(QuantizationConfig):
         if self.use_mxfp8 and _is_hip and _is_gfx95_supported:
             return 95
         if self.use_mxfp8 and _mxfp8_to_block_fp8_required:
+            # SM90 requires conversion from MXFP8 to block FP8 on this path.
+            if (
+                self.is_ling_mxfp4
+                and self.convert_mxfp8_to_block_fp8 is not False
+                and get_platform().is_sm90
+            ):
+                return 90
             return 94
         # TODO: torch.xpu.get_device_capability
         if self.use_mxfp8 and is_xpu():
@@ -865,6 +873,19 @@ class Fp8LinearMethod(LinearMethodBase):
             qweight, scale = convert_mxfp8_weight_to_block_fp8(
                 mx_weight, mx_scale, block=128
             )
+            # TP can leave a partial 128-wide block (e.g. 1280 / 4).
+            # The converted scale already covers this zero-padded block.
+            if (
+                _is_cuda
+                and getattr(self.quant_config, "is_ling_mxfp4", False)
+                and get_platform().is_sm90
+            ):
+                padding = (-qweight.shape[-1]) % 128
+                layer._mxfp8_input_padding = padding
+                if padding:
+                    qweight = F.pad(qweight.view(torch.uint8), (0, padding)).view(
+                        qweight.dtype
+                    )
             layer.weight = Parameter(qweight, requires_grad=False)
             if (
                 _use_aiter
@@ -1734,6 +1755,18 @@ class Fp8LinearMethod(LinearMethodBase):
                     bias=bias,
                 )
 
+            padding = getattr(layer, "_mxfp8_input_padding", 0)
+            if padding:
+                if isinstance(x, tuple):
+                    values, scales = x
+                    x = (
+                        F.pad(values.view(torch.uint8), (0, padding)).view(
+                            values.dtype
+                        ),
+                        scales,
+                    )
+                else:
+                    x = F.pad(x, (0, padding))
             if layer.small_m_w8a16 and bias is None and not isinstance(x, tuple):
                 small_m_out = fp8_small_m_linear(layer, x)
                 if small_m_out is not None:
@@ -1937,7 +1970,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
 
     def __init__(self, quant_config: Fp8Config):
         self.quant_config = quant_config
-        self.use_mxfp8 = getattr(self.quant_config, "use_mxfp8", False)
+        self.use_mxfp8 = self._uses_mxfp8_experts(quant_config)
         self.block_quant = (
             self.use_mxfp8 or self.quant_config.weight_block_size is not None
         )
@@ -1976,8 +2009,16 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             ), "cutlass_fp8 MoE requires SM90, SM100, or SM120 GPUs"
 
     @staticmethod
+    def _uses_mxfp8_experts(quant_config: Fp8Config) -> bool:
+        # In this mixed format, MXFP8 applies only to dense layers.
+        return getattr(quant_config, "use_mxfp8", False) and not (
+            getattr(quant_config, "is_ling_mxfp4", False)
+            and quant_config.is_fp4_experts
+        )
+
+    @staticmethod
     def will_convert_mxfp8_to_block(quant_config: Fp8Config) -> bool:
-        if not getattr(quant_config, "use_mxfp8", False):
+        if not Fp8MoEMethod._uses_mxfp8_experts(quant_config):
             return False
         per_config = quant_config.convert_mxfp8_to_block_fp8
         return bool(_mxfp8_to_block_fp8_required if per_config is None else per_config)

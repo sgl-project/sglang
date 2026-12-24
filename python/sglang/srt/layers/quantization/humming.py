@@ -761,6 +761,7 @@ class HummingConfig(QuantizationConfig):
 
             fp8_config = Fp8Config.from_config(self.full_config)
             fp8_config.is_fp4_experts = True
+            fp8_config.is_ling_mxfp4 = getattr(self, "is_ling_mxfp4", False)
             return fp8_config.get_quant_method(layer, prefix)
 
         quant_config = self.get_quant_config_for_layer(prefix, layer_type)

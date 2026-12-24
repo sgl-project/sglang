@@ -397,8 +397,19 @@ class DSparkWorkerV2(BaseSpecWorker):
         )
         self.num_folded_verify_ids_steps = 0
         self.num_relayed_in_graph_steps = 0
+        draft_window = getattr(self.draft_model, "draft_context_window_size", None)
+        if (
+            draft_window is not None
+            and bundle.resolved_attention_backend != "flashinfer"
+        ):
+            raise ValueError(
+                "DSpark draft SWA requires FlashInfer MLA. "
+                "Set --speculative-draft-attention-backend flashinfer."
+            )
         self._draft_block_spec_info = make_draft_block_spec_info(
-            draft_token_num=int(self.query_token_num), device=self.device
+            draft_token_num=int(self.query_token_num),
+            device=self.device,
+            draft_context_window_size=draft_window,
         )
 
         if getattr(self.draft_model, "uses_own_vocab_modules", False):
@@ -628,6 +639,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         )
 
         self._need_mamba_verify_commit = False
+        self._commit_attention_state = None
 
         self._observers = DsparkStepObservers(
             planner=self._verify_planner,
@@ -825,6 +837,10 @@ class DSparkWorkerV2(BaseSpecWorker):
                 "DSpark prefill target-hidden projection runs before "
                 "sequence-parallel gather."
             )
+        verify_backend = self.model_runner.attn_backend.resolve(
+            ForwardMode.TARGET_VERIFY
+        )
+        self._commit_attention_state = verify_backend.commit_verify_state
         self._need_mamba_verify_commit = mambaish_config(
             self.model_runner.model_config
         ) is not None and hasattr(
@@ -1451,11 +1467,11 @@ class DSparkWorkerV2(BaseSpecWorker):
             else:
                 on_publish(accept.new_seq_lens)
 
-        self._commit_target_mamba_states_after_verify(
+        self._commit_target_states_after_verify(
             batch=batch,
             seq_lens_pre_verify=prefix_lens,
             seq_lens_post_verify=accept.new_seq_lens,
-            accept_lens=accept.accept_lens,
+            commit_lens=accept.accept_lens,
         )
 
         folded_commit = folded_accept and (
@@ -1549,6 +1565,28 @@ class DSparkWorkerV2(BaseSpecWorker):
         # Both truncations added back: the cutoff's cap_trim_lens, and the
         # first-row-only cut, which shortens accept_lens but not num_correct_drafts.
         return accept.num_correct_drafts + 1 + accept.cap_trim_lens
+
+    def _commit_target_states_after_verify(
+        self,
+        *,
+        batch: ScheduleBatch,
+        seq_lens_pre_verify: torch.Tensor,
+        seq_lens_post_verify: torch.Tensor,
+        commit_lens: torch.Tensor,
+    ) -> None:
+        self._commit_target_mamba_states_after_verify(
+            batch=batch,
+            seq_lens_pre_verify=seq_lens_pre_verify,
+            seq_lens_post_verify=seq_lens_post_verify,
+            accept_lens=commit_lens,
+        )
+        # Keep both commits on the scheduler stream, including attention-only models.
+        if self._commit_attention_state is not None:
+            self._commit_attention_state(
+                req_pool_indices=batch.req_pool_indices,
+                prefix_lens=seq_lens_pre_verify,
+                commit_lens=commit_lens,
+            )
 
     def _commit_target_mamba_states_after_verify(
         self,

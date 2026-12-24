@@ -9,6 +9,7 @@ from available GPU memory using a unified coeff+bias model:
 from __future__ import annotations
 
 import logging
+import math
 from bisect import bisect_right
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
@@ -20,6 +21,7 @@ from sglang.srt.arg_groups.model_overrides.deepseek_v4 import (
     DSV4_DEFAULT_SWA_FULL_TOKENS_RATIO,
 )
 from sglang.srt.configs.hybrid_arch import mambaish_config
+from sglang.srt.configs.ling import ling_sparse_config_of
 from sglang.srt.configs.model_config import (
     AttentionArch,
     ModelConfig,
@@ -417,6 +419,27 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
         from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.config import (
             is_fused_sparse_kv_offload_enabled,
         )
+
+        sparse = ling_sparse_config_of(kvc.model_config)
+        if sparse and num_layers:
+            from sglang.srt.configs.ling_csa_workspace import ling_csa_workspace_bytes
+            from sglang.srt.mem_cache.ling_csa_cache import ling_csa_pending_bytes
+
+            # One FP8 vector and four scale bytes per completed block.
+            self._cell_size += math.ceil(
+                (sparse.index_head_dim + 4) * num_layers / sparse.compress_ratio
+            )
+            slots = (get_schedule().max_running_requests or 4096) + 1
+            slots += kvc._req_pool_pre_alloc_size()
+            self._fixed_overhead_bytes += (
+                ling_csa_workspace_bytes()
+                + ling_csa_pending_bytes(
+                    sparse,
+                    slots,
+                    num_layers,
+                    get_spec().speculative_num_draft_tokens or 0,
+                )
+            )
 
         self._fused_sparse_kv = is_fused_sparse_kv_offload_enabled(
             model_config=kvc.model_config,
