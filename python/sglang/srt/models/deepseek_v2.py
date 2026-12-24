@@ -1024,6 +1024,7 @@ class DeepseekV2MoE(nn.Module):
                 or get_moe_a2a_backend().is_flashinfer_megamoe()
                 or get_moe_a2a_backend().is_deepep_v2()
                 or get_moe_a2a_backend().is_ascend_ops()
+                or get_moe_a2a_backend().is_mscclpp()
                 or should_use_flashinfer_cutlass_moe_fp4_allgather()
                 or envs.SGLANG_SHARED_EXPERT_TP1.get()
             )
@@ -1068,6 +1069,10 @@ class DeepseekV2MoE(nn.Module):
                         ("down_proj", "row", self.shared_experts.down_proj),
                     ),
                 )
+            if _is_cpu:
+                # shared_expert_cpu needs 2D W8A16 weights
+                self.shared_experts.gate_up_proj.cpu_w8a16_only = True
+                self.shared_experts.down_proj.cpu_w8a16_only = True
             # Flags must be set before weight load so
             # process_weights_after_loading sees them and builds the
             # [Up, Gate]-interleaved weight + scale.
@@ -1294,7 +1299,7 @@ class DeepseekV2MoE(nn.Module):
         if use_vision_topk and _is_hip:
             use_vision_topk = _hip_moe.batch_has_images(forward_batch)
         if not self._enable_a2a_moe:
-            if self._can_dual_stream_graph(hidden_states):
+            if not skip_shared_experts and self._can_dual_stream_graph(hidden_states):
                 fwd = get_forward()
                 if leave_output_sum:
                     routed, shared = dsv4_flashinfer_moe_dual_stream_outputs(
@@ -1316,7 +1321,8 @@ class DeepseekV2MoE(nn.Module):
                     fwd.mlp_reduce_scatter,
                 )
             elif (
-                self.alt_stream is not None
+                not skip_shared_experts
+                and self.alt_stream is not None
                 and self.num_fused_shared_experts == 0
                 and hidden_states.shape[0] > 0
                 and get_is_capture_mode()
@@ -1888,6 +1894,7 @@ class DeepseekV2MoE(nn.Module):
                 else None
             ),  # block_size
             True,  # is_vnni
+            self.shared_experts.swiglu_limit,  # limit
         )
         if self.reduce_results:
             final_hidden_states = post_experts_all_reduce(final_hidden_states)
@@ -2569,6 +2576,10 @@ class DeepseekV2AttentionMLA(
                 )
             if defer_q_b:
                 dense_dwdp.materialize_non_weights(self.q_b_proj)
+            if _is_cpu:
+                # qkv_proj_with_rope needs 2D W8A16 weights
+                self.fused_qkv_a_proj_with_mqa.cpu_w8a16_only = True
+                self.q_b_proj.cpu_w8a16_only = True
         else:
             self.q_proj = ColumnParallelLinear(
                 self.hidden_size,
@@ -4136,8 +4147,10 @@ class DeepseekV2ForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
         del self.lm_head.weight
         self.model.embed_tokens.weight = embed
         self.lm_head.weight = head
-        torch.cuda.empty_cache()
-        torch.cuda.synchronize()
+        from sglang.srt.platforms import current_platform
+
+        current_platform.empty_cache()
+        current_platform.synchronize()
 
     @classmethod
     def get_model_config_for_expert_location(cls, config):
