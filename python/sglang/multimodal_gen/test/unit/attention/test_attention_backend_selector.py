@@ -663,7 +663,7 @@ class TestRocmExplicitFaWarning(unittest.TestCase):
     """On ROCm without a usable FA path, `fa` resolves to torch_sdpa. Only the global
     `--attention-backend fa` request warns, even when an automatic candidate or an
     autotune probe already cached the same platform result, and the hint never
-    points gfx1151 at aiter."""
+    points gfx115x at aiter."""
 
     def setUp(self) -> None:
         _cached_get_attn_backend.cache_clear()
@@ -672,7 +672,7 @@ class TestRocmExplicitFaWarning(unittest.TestCase):
         self.addCleanup(_print_warning_once.cache_clear)
 
     @contextmanager
-    def _selection(self, platform, server_args, *, gfx1151=False, aiter_installed=True):
+    def _selection(self, platform, server_args, *, gfx115=False, aiter_installed=True):
         real_find_spec = importlib.util.find_spec
 
         def find_spec(name, *args, **kwargs):
@@ -687,7 +687,7 @@ class TestRocmExplicitFaWarning(unittest.TestCase):
             patch(f"{_SELECTOR}.get_component_forced_attn_backend", return_value=None),
             patch(f"{_SELECTOR}.get_global_server_args", return_value=server_args),
             patch("sglang.multimodal_gen.runtime.platforms.current_platform", platform),
-            patch.object(RocmPlatform, "is_gfx1151", return_value=gfx1151),
+            patch.object(RocmPlatform, "is_gfx115", return_value=gfx115),
             patch("importlib.util.find_spec", side_effect=find_spec),
             patch(f"{_SELECTOR}.logger.warning", warning),
             patch(f"{_ROCM_PLATFORM}.logger.warning", warning),
@@ -749,14 +749,14 @@ class TestRocmExplicitFaWarning(unittest.TestCase):
         self.assertEqual(len(global_warnings), 1)
 
     def test_no_aiter_hint_where_aiter_is_unsupported(self):
-        for gfx1151, aiter_installed in ((True, True), (False, False)):
-            with self.subTest(gfx1151=gfx1151, aiter_installed=aiter_installed):
+        for gfx115, aiter_installed in ((True, True), (False, False)):
+            with self.subTest(gfx115=gfx115, aiter_installed=aiter_installed):
                 _cached_get_attn_backend.cache_clear()
                 _print_warning_once.cache_clear()
                 _, warnings = self._resolve(
                     RocmPlatform(),
                     _ServerArgs("fa", explicit=True),
-                    gfx1151=gfx1151,
+                    gfx115=gfx115,
                     aiter_installed=aiter_installed,
                 )
                 self.assertEqual(len(warnings), 1)

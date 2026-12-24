@@ -428,8 +428,12 @@ def fused_experts(
 
 @torch.compile
 def moe_sum_reduce_torch_compile(x, out, routed_scaling_factor):
-    torch.sum(x, dim=1, out=out)
-    out.mul_(routed_scaling_factor)
+    # CUDA-graph capture traces this helper with autograd enabled. `out=` and
+    # in-place mul are illegal on grad-tracked buffers, which blocked decode
+    # graph capture on the non-AITER Triton MoE path used by gfx115x.
+    with torch.no_grad():
+        torch.sum(x, dim=1, out=out)
+        out.mul_(routed_scaling_factor)
 
 
 @torch.compile
