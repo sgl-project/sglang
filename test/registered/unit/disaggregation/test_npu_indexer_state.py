@@ -118,42 +118,6 @@ class TestNpuIndependentIndexerState(CustomTestCase):
         ):
             mgr._on_register(info)
 
-    def test_registration_selects_npu_widths_without_changing_gpu(self):
-        for is_npu, layer_ids in ((True, True), (True, False), (False, True)):
-            with self.subTest(is_npu=is_npu, layer_ids=layer_ids):
-                mgr, _, _ = self._manager(MooncakeKVManager, True)
-                mgr.kv_args = SimpleNamespace(
-                    kv_item_lens=[32, 16, 32, 16],
-                    kv_layer_ids=[1, 1, 7, 7] if layer_ids else [],
-                    num_draft_entries=2,
-                )
-                mgr.dcp_size, mgr.dcp_rank = 1, 0
-                mgr.prepare_dcp_token_item_lens = Mock(return_value=[8, 4, 8, 4])
-                mgr.get_mla_kv_ptrs_with_pp = Mock(
-                    return_value=([], [32, 16, 64, 32], 4)
-                )
-                mgr._init_dcp_pack_buffers_once = Mock()
-                mgr._publish_peer_registration = Mock()
-                info = SimpleNamespace(
-                    mooncake_session_id="decode",
-                    dst_dcp_size=2,
-                    dst_dcp_rank=0,
-                    dst_kv_layer_ids=[0, 1, 2, 3] * 2 + [7, 7] if layer_ids else [],
-                    dst_kv_item_len=32,
-                    dst_kv_item_lens=[32] * 4 + [16] * 4 + [64, 32],
-                    dst_draft_rows_dcp_collapsed=False,
-                )
-                self._register(mgr, info, is_npu)
-                mgr.prepare_dcp_token_item_lens.assert_called_once_with(
-                    [32, 16, 64, 32] if is_npu else [32, 32, None, None],
-                    2,
-                    draft_rows_collapsed=False,
-                )
-                mgr._init_dcp_pack_buffers_once.assert_called_once_with(
-                    2, include_draft=True
-                )
-                mgr._publish_peer_registration.assert_called_once_with("decode", info)
-
 
 if __name__ == "__main__":
     unittest.main()

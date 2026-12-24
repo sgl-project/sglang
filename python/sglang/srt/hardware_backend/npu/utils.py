@@ -350,6 +350,9 @@ def init_npu_backend():
         torch_npu.npu._lazy_call(configure_internal_format)
     torch_npu.npu.set_compile_mode(jit_compile=False)
 
+    # Register the expert format and runner contract before MoE layer construction.
+    from sglang.srt.hardware_backend.npu.moe import paged_experts  # noqa: F401
+
 
 def _is_nz_aligned(tensor: torch.Tensor) -> bool:
     """Check whether the last two dims satisfy FRACTAL_NZ alignment rules.

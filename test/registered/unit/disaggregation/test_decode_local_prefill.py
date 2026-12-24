@@ -233,6 +233,7 @@ class TestDecodeLocalPrefillScheduler(CustomTestCase):
         scheduler.enable_overlap = False
         scheduler.model_config = None
         scheduler.spec_algorithm = None
+        scheduler.device = "cpu"
         chunked = _req("chunked", True)
         move([chunked], scheduler.chunked_reqs)
         last_batch = SimpleNamespace(
@@ -624,8 +625,9 @@ class TestDecodeLocalPrefillMemory(CustomTestCase):
         # The budget charges those tokens against the full pool.
         from sglang.srt.mem_cache.decode_prealloc import DecodePreallocator
 
-        preallocator = DecodePreallocator.__new__(DecodePreallocator)
-        preallocator.reserve = 0
+        preallocator = DecodePreallocator(
+            MagicMock(), MagicMock(), 0, bind_window_tails=False
+        )
         load.single = 0
         load.backlog = (0, {})
         pending, _ = preallocator._pending_reservations({}, load, clip=1)

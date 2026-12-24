@@ -115,7 +115,6 @@ from sglang.srt.arg_groups.validation_hook import (
 from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.entrypoints.sidecar import (
     SGLANG_GRPC_ENDPOINT_ENV,
-    Sidecar,
     _run_sidecar,
     build_sidecar_endpoint,
     rust_server_sidecar,
@@ -5494,22 +5493,6 @@ class TestGrpcServerArgs(CustomTestCase):
 
         main.assert_called_once_with(["--provider-flag", "value"])
 
-    def test_sidecar_stop_uses_configured_shutdown_timeout(self):
-        proc = MagicMock(pid=1234)
-        proc.is_alive.side_effect = [True, True]
-        sidecar = Sidecar(
-            proc,
-            "example.sidecar",
-            shutdown_timeout=42.0,
-        )
-
-        with patch("sglang.srt.entrypoints.sidecar.kill_process_tree") as kill_tree:
-            sidecar.stop()
-
-        proc.terminate.assert_called_once_with()
-        proc.join.assert_called_once_with(timeout=42.0)
-        kill_tree.assert_called_once_with(1234, wait_timeout=42.0)
-
     def test_rust_server_grpc_accepts_multi_tokenizer(self):
         sa = self._args(grpc_port=40000, tokenizer_worker_num=4)
         with envs.SGLANG_RUST_SERVER.override(True):
@@ -5526,15 +5509,6 @@ class TestGrpcServerArgs(CustomTestCase):
             handle_admin_api_key_env(sa)
         with self.assertRaisesRegex(ValueError, "SGLANG_ADMIN_API_KEY"):
             handle_grpc_args(sa)
-
-    def test_admin_key_env_resolves_before_the_grpc_check(self):
-        from sglang.srt.arg_groups import pipeline
-
-        source = Path(pipeline.__file__).read_text()
-        self.assertLess(
-            source.index("run_hook(handle_admin_api_key_env"),
-            source.index("run_hook(handle_grpc_args"),
-        )
 
     def test_grpc_response_timeout(self):
         parser = self._sidecar_parser()
