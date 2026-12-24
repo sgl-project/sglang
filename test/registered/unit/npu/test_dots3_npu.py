@@ -2,7 +2,7 @@
 
 Covers:
 1. Device guard (`_require_cuda` allows Ascend NPU) and backend dispatch (`ascend`).
-2. `forward_dense_kvlora_swa_torch_fallback` NPU path (page_size=128 & 64, s_q=1 & 4,
+2. `forward_dense_kvlora_swa_npu` (page_size=128 & 64, s_q=1 & 4,
    including short/boundary/long/empty sequences) against exact FP32 reference.
 3. `AscendDotsSWAMLAAttnBackend` NPU expanded SWA prefill via
    `torch_npu.npu_fused_infer_attention_score` (no-prefix and prefix-cached `q_len < k_len`)
@@ -111,42 +111,73 @@ class TestDots3NPU(unittest.TestCase):
         from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
             AscendAttnBackend,
         )
-        from sglang.srt.layers.attention.dots_hybrid_backend import (
+        from sglang.srt.hardware_backend.npu.dots3.model_ops import (
             AscendDotsSWAMLAAttnBackend,
-            DotsSWAMLAAttnBackend,
-            _wrap_dots_swa_backend,
+            wrap_swa_backend,
         )
-        from sglang.srt.models.dots3_common.modeling import _require_cuda
+        from sglang.srt.layers.attention.dots_hybrid_backend import (
+            DotsSWAMLAAttnBackend,
+            wrap_dots_attention_backend,
+        )
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+        from sglang.srt.models.dots3_common.modeling import (
+            Dots3AttentionMLA,
+            Dots3AttnForwardMethod,
+            _require_cuda,
+        )
+        from sglang.srt.platforms import current_platform
 
         _require_cuda()
+        self.assertIsNotNone(current_platform.get_dots3_model_ops())
 
-        class DummyAscendAttnBackend(AscendAttnBackend):
+        class CustomNpuBackend(AscendAttnBackend):
             def __init__(self):
                 self.token_to_kv_pool = None
                 self.req_to_token_pool = None
                 self.runner_ids = None
                 self.forward_metadata = None
 
-        inner = DummyAscendAttnBackend()
-        wrapped = _wrap_dots_swa_backend(inner)
+        inner = CustomNpuBackend()
+        runner = SimpleNamespace(model_config=SimpleNamespace(is_draft_model=False))
+        wrapped = wrap_dots_attention_backend(runner, inner)
         self.assertIsInstance(wrapped, AscendDotsSWAMLAAttnBackend)
         self.assertIsInstance(wrapped, DotsSWAMLAAttnBackend)
         self.assertIs(wrapped.full_attn_backend, inner)
         dummy_fb = SimpleNamespace(
-            forward_mode=None, out_cache_loc=None, spec_info=None
+            forward_mode=ForwardMode.EXTEND,
+            out_cache_loc=None,
+            spec_info=None,
+            attn_cp_metadata=None,
         )
         self.assertFalse(wrapped.uses_flash_attention(dummy_fb))
         self.assertTrue(wrapped.uses_ascend_attention(dummy_fb))
+
+        class _ProbeMLA(Dots3AttentionMLA):
+            def __init__(self, use_swa: bool):
+                self.use_swa = use_swa
+                self.use_nsa = not use_swa
+                self.current_attention_backend = None
+
+        with patch(
+            "sglang.srt.models.dots3_common.modeling.get_attn_backend",
+            return_value=wrapped,
+        ):
+            mla_swa = _ProbeMLA(use_swa=True)
+            self.assertEqual(
+                mla_swa.dispatch_attn_forward_method(dummy_fb),
+                Dots3AttnForwardMethod.SWA_MHA,
+            )
+            self.assertEqual(mla_swa.current_attention_backend, "ascend")
 
         class UnrelatedAscendNamedBackend:
             pass
 
         unrelated = UnrelatedAscendNamedBackend()
-        self.assertIs(_wrap_dots_swa_backend(unrelated), unrelated)
+        self.assertIs(wrap_swa_backend(unrelated), unrelated)
 
     def test_swa_mla_absorbed_decode_npu(self):
-        from sglang.srt.layers.attention.swa_mla_fallback.forward import (
-            forward_dense_kvlora_swa_torch_fallback,
+        from sglang.srt.hardware_backend.npu.dots3.model_ops import (
+            forward_dense_kvlora_swa_npu,
         )
 
         torch.manual_seed(42)
@@ -192,7 +223,7 @@ class TestDots3NPU(unittest.TestCase):
                         * 0.2
                     )
                     layer = SimpleNamespace(tp_k_head_num=1, scaling=scaling)
-                    out = forward_dense_kvlora_swa_torch_fallback(
+                    out = forward_dense_kvlora_swa_npu(
                         reshape_q=q,
                         k_cache=k_cache,
                         block_table=block_table,
@@ -223,9 +254,9 @@ class TestDots3NPU(unittest.TestCase):
                     self.assertLess(max_abs, 2e-2)
 
     def test_swa_mla_expanded_prefill_npu(self):
-        from sglang.srt.layers.attention.dots_hybrid_backend import (
+        from sglang.srt.hardware_backend.npu.dots3.model_ops import (
             AscendDotsSWAMLAAttnBackend,
-            DotsSWAMLAPrefillMetadata,
+            AscendDotsSWAMLAPrefillMetadata,
         )
 
         torch.manual_seed(7)
@@ -280,7 +311,7 @@ class TestDots3NPU(unittest.TestCase):
                 )
                 acc_q = [sum(q_lens[: i + 1]) for i in range(len(q_lens))]
                 acc_k = [sum(kv_lens[: i + 1]) for i in range(len(kv_lens))]
-                backend._prefill_metadata = DotsSWAMLAPrefillMetadata(
+                backend._prefill_metadata = AscendDotsSWAMLAPrefillMetadata(
                     kv_indices=torch.empty(0, dtype=torch.int32, device=self.device),
                     cu_seqlens_q=torch.tensor(
                         [0, *acc_q], dtype=torch.int32, device=self.device
@@ -458,8 +489,10 @@ class TestDots3NPU(unittest.TestCase):
         from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
             AscendAttnBackend,
         )
-        from sglang.srt.layers.attention.dots_hybrid_backend import (
+        from sglang.srt.hardware_backend.npu.dots3.model_ops import (
             AscendDotsSWAMLAAttnBackend,
+        )
+        from sglang.srt.layers.attention.dots_hybrid_backend import (
             wrap_dots_draft_decode_backend,
         )
         from sglang.srt.models.dots3_common.modeling import (

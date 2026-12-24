@@ -20,7 +20,7 @@ from transformers.utils import logging
 
 from sglang.kernels.ops.attention.flash_attention import flash_attn_varlen_func
 from sglang.srt.layers.rotary_embedding.utils import rotate_neox
-from sglang.srt.utils.device import is_npu
+from sglang.srt.platforms import current_platform
 
 logger = logging.get_logger(__name__)
 
@@ -229,6 +229,12 @@ class WhisperAttention(nn.Module):
         self.v_proj = nn.Linear(embed_dim, embed_dim, bias=bias)
         self.q_proj = nn.Linear(embed_dim, embed_dim, bias=bias)
         self.out_proj = nn.Linear(embed_dim, embed_dim, bias=bias)
+        model_ops = current_platform.get_dots3_model_ops()
+        self._varlen_attn_fn = (
+            model_ops.varlen_attention
+            if model_ops is not None
+            else flash_attn_varlen_func
+        )
 
     def forward_flash_attn(
         self,
@@ -272,73 +278,24 @@ class WhisperAttention(nn.Module):
                 query_states, key_states = apply_rotary_pos_emb(
                     query_states, key_states, rotary_cos, rotary_sin
                 )
-            if is_npu():
-                if output_attentions:
-                    q_seqlens = cu_seqlens_q.tolist()
-                    k_seqlens = cu_seqlens_kv.tolist()
-                    outs = []
-                    probs_list = []
-                    for i in range(len(q_seqlens) - 1):
-                        qs, qe = q_seqlens[i], q_seqlens[i + 1]
-                        ks, ke = k_seqlens[i], k_seqlens[i + 1]
-                        o, p = self._eager_attention(
-                            query_states[qs:qe].unsqueeze(0),
-                            key_states[ks:ke].unsqueeze(0),
-                            value_states[ks:ke].unsqueeze(0),
-                            True,
-                        )
-                        outs.append(o.squeeze(0))
-                        probs_list.append(p)
-                    attn_output = torch.cat(outs, dim=0)
-                    attn_probs = probs_list
-                else:
-                    import torch_npu
-
-                    actual_q = cu_seqlens_q[1:].to(torch.int64).tolist()
-                    actual_kv = cu_seqlens_kv[1:].to(torch.int64).tolist()
-                    atten_mask = None
-                    if self.is_decoder:
-                        atten_mask = torch.triu(
-                            torch.ones(
-                                (2048, 2048),
-                                dtype=torch.bool,
-                                device=query_states.device,
-                            ),
-                            diagonal=1,
-                        )
-                    attn_output, _ = torch_npu.npu_fused_infer_attention_score(
-                        query_states.contiguous(),
-                        key_states.contiguous(),
-                        value_states.contiguous(),
-                        num_heads=self.num_heads,
-                        num_key_value_heads=self.num_heads,
-                        input_layout="TND",
-                        scale=self.scaling,
-                        sparse_mode=3 if self.is_decoder else 0,
-                        atten_mask=atten_mask,
-                        actual_seq_lengths=actual_q,
-                        actual_seq_lengths_kv=actual_kv,
-                    )
-                    attn_probs = None
+            result = self._varlen_attn_fn(
+                query_states,
+                key_states,
+                value_states,
+                cu_seqlens_q=cu_seqlens_q,
+                cu_seqlens_k=cu_seqlens_kv,
+                max_seqlen_q=max_seqlen_q,
+                max_seqlen_k=max_seqlen_kv,
+                softmax_scale=self.scaling,
+                causal=self.is_decoder,
+                return_softmax_lse=output_attentions,
+            )
+            if isinstance(result, tuple):
+                attn_output = result[0]
+                attn_probs = result[1] if output_attentions else None
             else:
-                result = flash_attn_varlen_func(
-                    query_states,
-                    key_states,
-                    value_states,
-                    cu_seqlens_q=cu_seqlens_q,
-                    cu_seqlens_k=cu_seqlens_kv,
-                    max_seqlen_q=max_seqlen_q,
-                    max_seqlen_k=max_seqlen_kv,
-                    softmax_scale=self.scaling,
-                    causal=self.is_decoder,
-                    return_softmax_lse=output_attentions,
-                )
-                if isinstance(result, tuple):
-                    attn_output = result[0]
-                    attn_probs = result[1] if output_attentions else None
-                else:
-                    attn_output = result
-                    attn_probs = None
+                attn_output = result
+                attn_probs = None
             attn_output = attn_output.reshape(-1, self.embed_dim)
 
         return self.out_proj(attn_output), attn_probs

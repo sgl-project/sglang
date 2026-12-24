@@ -119,6 +119,7 @@ from sglang.srt.models.deepseek_common.deepseek_weight_loader import (
 )
 from sglang.srt.models.dots3_common.fp8 import per_token_group_quant_einsum_fp8
 from sglang.srt.multimodal.modality import Modality
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_device,
     get_exec,
@@ -131,12 +132,10 @@ from sglang.srt.utils import (
     ceil_div,
     get_device_module,
     is_cuda,
-    is_npu,
     log_info_on_rank0,
 )
 
 _is_cuda = is_cuda()
-_is_npu = is_npu()
 
 # Import-time CUDA kernels would block processor imports on CPU CI.
 if _is_cuda:
@@ -149,7 +148,7 @@ else:
 
 
 def _require_cuda() -> None:
-    if not (_is_cuda or _is_npu):
+    if not (_is_cuda or current_platform.get_dots3_model_ops() is not None):
         raise RuntimeError("Dots3 model only supports CUDA or Ascend NPU backend.")
 
 
@@ -773,23 +772,26 @@ class Dots3AttentionMLA(nn.Module):
             backend = backend.selected_swa_backend(forward_batch)
         elif isinstance(backend, HybridAttnBackend):
             backend = backend._select_backend(forward_batch.forward_mode)
+        attention_backend = None
         if isinstance(backend, DotsSWAMLAAttnBackend):
-            backend = backend.selected_backend(forward_batch)
-        backend_name = type(backend).__name__.lower()
-        if "flashattention" in backend_name:
-            attention_backend = "fa3"
-        elif "ascend" in backend_name:
-            attention_backend = "ascend"
-        elif "flashmla" in backend_name:
-            attention_backend = "flashmla"
-        elif "triton" in backend_name:
-            attention_backend = "triton"
-        elif "sparse" in backend_name or self.use_nsa:
-            attention_backend = "nsa"
-        else:
-            raise NotImplementedError(
-                f"Unsupported Dots3 attention backend: {type(backend).__name__}"
-            )
+            if backend.uses_ascend_attention(forward_batch):
+                attention_backend = "ascend"
+            else:
+                backend = backend.selected_backend(forward_batch)
+        if attention_backend is None:
+            backend_name = type(backend).__name__.lower()
+            if "flashattention" in backend_name:
+                attention_backend = "fa3"
+            elif "flashmla" in backend_name:
+                attention_backend = "flashmla"
+            elif "triton" in backend_name:
+                attention_backend = "triton"
+            elif "sparse" in backend_name or self.use_nsa:
+                attention_backend = "nsa"
+            else:
+                raise NotImplementedError(
+                    f"Unsupported Dots3 attention backend: {type(backend).__name__}"
+                )
         self.current_attention_backend = attention_backend
 
         if attention_backend == "ascend":
@@ -1134,9 +1136,7 @@ class Dots3AttentionMLA(nn.Module):
             )
             dsa_token_shard_plan = (
                 get_dsa_token_shard_plan(forward_batch)
-                if _is_npu
-                and self.use_nsa
-                and self.attn_mqa_for_dsa_token_shard is not None
+                if self.attn_mqa_for_dsa_token_shard is not None
                 else None
             )
             if dsa_token_shard_plan is not None:
