@@ -363,7 +363,7 @@ class TestSnapshotLoader(CustomTestCase):
         self.addCleanup(patcher.stop)
         # The stand-in config has no model class: let it stand for a supported one.
         supported = mock.patch.object(
-            config, "_SNAPSHOT_MODEL_CLASSES", frozenset({""})
+            config, "_SNAPSHOT_MODEL_CLASSES", config._SNAPSHOT_MODEL_CLASSES | {""}
         )
         supported.start()
         self.addCleanup(supported.stop)
@@ -1979,11 +1979,18 @@ class TestSnapshotLoader(CustomTestCase):
     def test_snapshot_support_reads_spec_and_runtime_context(self):
         spec = _spec()
         self.assertIsNone(config.snapshot_support(spec))
+        qwen3 = msgspec.structs.replace(
+            spec, model_class="sglang.srt.models.qwen3.Qwen3ForCausalLM"
+        )
+        self.assertIsNone(config.snapshot_support(qwen3))
         for unverified in (
-            msgspec.structs.replace(spec, quant_method="fp8"),
+            msgspec.structs.replace(
+                qwen3, model_class="sglang.srt.models.qwen3_moe.Qwen3MoeForCausalLM"
+            ),
+            msgspec.structs.replace(qwen3, quant_method="fp8"),
             msgspec.structs.replace(spec, enable_eplb=True),
             msgspec.structs.replace(spec, model_class="models.gemma3n.Gemma3n"),
-            msgspec.structs.replace(spec, role="draft"),
+            msgspec.structs.replace(qwen3, role="draft"),
         ):
             self.assertIsNotNone(config.snapshot_support(unverified))
 
