@@ -245,6 +245,7 @@ def _draft_worker(*, backend=None):
         model=object(),
         spec_aux_config=SpecAuxHiddenStateConfig(),
         spec_algorithm=SpeculativeAlgorithm.DSPARK,
+        sliding_window_size=None,
     )
     draft_config = Qwen3Config(
         hidden_size=8,
@@ -269,6 +270,7 @@ def _draft_worker(*, backend=None):
             device="cpu",
             attn_backend=backend,
             model=draft,
+            sliding_window_size=None,
         ),
         draft_model=draft,
         resolved_attention_backend="triton",
