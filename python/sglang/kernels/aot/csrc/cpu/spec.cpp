@@ -1,3 +1,5 @@
+#include <algorithm>
+
 #include "common.h"
 
 namespace {
@@ -29,6 +31,12 @@ void assign_req_to_token_pool_kernel_impl(
       num_cache_locs,
       " entries but offsets require ",
       prefix[batch_size]);
+
+  // Duplicate pool rows would silently overwrite each other's KV mappings.
+  std::vector<int64_t> rows(req_pool_indices, req_pool_indices + batch_size);
+  std::sort(rows.begin(), rows.end());
+  auto dup = std::adjacent_find(rows.begin(), rows.end());
+  TORCH_CHECK(dup == rows.end(), "assign_req_to_token_pool: duplicate req_pool_index ", *dup);
 
   at::parallel_for(0, batch_size, 0, [&](int64_t begin, int64_t end) {
     for (int64_t pid = begin; pid < end; ++pid) {
