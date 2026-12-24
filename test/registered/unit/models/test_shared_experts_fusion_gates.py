@@ -322,6 +322,45 @@ class TestGlm5NextGate(_FusionGateCase):
         self.assertEqual([entry[0].item() for entry in loaded], [1, 2, 3])
 
 
+    def test_resolve_shared_experts_config_checks_quant_can_fuse(self):
+        from unittest.mock import patch
+
+        from sglang.srt.layers.moe import utils as moe_utils
+        from sglang.srt.models import glm5_next
+
+        config = SimpleNamespace(text_config=self._config(num_hidden_layers=45))
+        fake_exec = SimpleNamespace(
+            moe=SimpleNamespace(
+                disable_shared_experts_fusion=False,
+                enable_waterfill=False,
+            )
+        )
+        blocking_quant = SimpleNamespace(
+            get_name=lambda: "compressed_tensors",
+            can_fuse_shared_expert=lambda: False,
+        )
+        allowing_quant = SimpleNamespace(
+            get_name=lambda: "compressed_tensors",
+            can_fuse_shared_expert=lambda: True,
+        )
+        with (
+            patch.object(moe_utils, "get_exec", return_value=fake_exec),
+            patch.object(glm5_next, "_is_cuda", True),
+            patch.object(glm5_next, "_device_sm", 90),
+            get_parallel().override(tp_size=8, moe_ep_size=1),
+        ):
+            blocked = moe_utils.resolve_shared_experts_config(
+                glm5_next.Glm5NextForConditionalGeneration, config, blocking_quant
+            )
+            allowed = moe_utils.resolve_shared_experts_config(
+                glm5_next.Glm5NextForConditionalGeneration, config, allowing_quant
+            )
+        self.assertTrue(blocked.fusion_disabled)
+        self.assertEqual(blocked.num_fused_shared_experts, 0)
+        self.assertFalse(allowed.fusion_disabled)
+        self.assertEqual(allowed.num_fused_shared_experts, 1)
+
+
 class TestMiniMaxGates(_FusionGateCase):
     def test_a_quant_config_that_cannot_fuse_blocks_fusion(self):
         from sglang.srt.models.minimax_m3 import MiniMaxM3SparseForCausalLM

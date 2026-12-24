@@ -923,6 +923,15 @@ def resolve_shared_experts_config(
     gate = getattr(model_class, "shared_experts_fusion_disable_reason", None)
     if not disabled:
         reason = gate(hf_config, quant_config) if gate is not None else None
+        if (
+            not reason
+            and quant_config is not None
+            and not quant_config.can_fuse_shared_expert()
+        ):
+            reason = (
+                "Shared and routed experts use different quantization precisions "
+                "or schemes."
+            )
         if reason:
             log_info_on_rank0(
                 logger, f"{reason} Shared experts fusion optimization is disabled."

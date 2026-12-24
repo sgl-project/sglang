@@ -152,8 +152,8 @@ def find_matched_target(
         layer_name = ""
 
     matched_target = (
-        _find_first_match(layer_name, targets)
-        or _find_first_match(module.__class__.__name__, targets, True)
+        find_first_match(layer_name, targets)
+        or find_first_match(module.__class__.__name__, targets, True)
         or _match_fused_layer(
             layer_name=layer_name,
             target_layers=targets,
@@ -171,7 +171,7 @@ def find_matched_target(
     return matched_target
 
 
-def _find_first_match(
+def find_first_match(
     value: str, targets: Iterable[str], check_contains: bool = False
 ) -> Optional[str]:
     """
@@ -254,8 +254,14 @@ def _match_fused_layer(
         else:
             unfused_matches.append(None)
 
-    if not all(unfused_matches):
+    # No shard matched any target: the fused layer is completely unmatched
+    # (falls back to unquantized when ignore_unmatched_layers is enabled).
+    if not any(unfused_matches):
         return None
+    # Only a subset of shards matched: mixed quantized/unquantized shards
+    # cannot share a single fused weight buffer.
+    if not all(unfused_matches):
+        raise _mixed_shard_schemes_error(fused_mapping[fused], layer_name)
 
     # Exact per-shard targets can give the shards different schemes (FP8 q/k,
     # INT4 v); taking the first one would build v with q's scheme.
