@@ -13,9 +13,9 @@ from sglang.srt.layers.sampler import Sampler
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
 )
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_npu_ci
 
-register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_npu_ci(est_time=2, suite="extra-a-test-npu")
 
 
 class AscendPublicOperatorTest(unittest.TestCase):

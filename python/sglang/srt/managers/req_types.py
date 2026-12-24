@@ -149,6 +149,8 @@ class MultimodalDataItem(msgspec.Struct, kw_only=True, dict=True, array_like=Tru
     processor_fingerprint: Optional[str] = None
     # Caller routing label (routing metadata only; never part of identity).
     routing_label: Optional[str] = None
+    # True once a streaming session has evicted this item's feature payload.
+    session_mm_released: bool = False
 
     def __post_init__(self) -> None:
         if self.hash is not None and not 0 <= self.hash <= _MM_HASH_MASK:
@@ -396,6 +398,45 @@ class MultimodalDataItem(msgspec.Struct, kw_only=True, dict=True, array_like=Tru
             getattr(proxy, "consumer_count", requested_count),
         )
         return min(requested_count, proxy_count)
+
+
+def set_mm_item_pad_values(
+    items: Sequence[MultimodalDataItem],
+    *,
+    preprocess_cache_enabled: Optional[bool] = None,
+) -> None:
+    """Populate identity and pad sentinels across items with one batched GPU hash sync."""
+    pending: list[tuple[MultimodalDataItem, Optional[int]]] = []
+    for item in items:
+        if item.identity is not None:
+            if item.pad_value is None:
+                item.set_identity(item.identity)
+            continue
+        pending.append((item, item.hash))
+    if not pending:
+        return
+
+    from sglang.srt.multimodal.cache.identity import resolve_multimodal_item_identities
+
+    identities = resolve_multimodal_item_identities(
+        [
+            {
+                "existing_hash": hash_hint,
+                "feature": item.feature,
+                "precomputed_embeddings": item.precomputed_embeddings,
+                "modality": item.modality.name,
+                "input_format": item.format.name,
+                "metadata": item.model_specific_data,
+                "namespace": item.processor_fingerprint,
+            }
+            for item, hash_hint in pending
+        ],
+        preprocess_cache_enabled=preprocess_cache_enabled,
+    )
+    for (item, hash_hint), identity in zip(pending, identities):
+        item.set_identity(identity)
+        if hash_hint is not None:
+            item.hash = hash_hint
 
 
 def _padding_binds_item(*, ids: np.ndarray, item: MultimodalDataItem) -> bool:
@@ -762,6 +803,10 @@ class MultimodalInputs:
     # LLaVA models: the start position of each padded image
     image_offsets: Optional[List[int]] = None
 
+    # exclusive token position before which streaming-session media payloads
+    # were evicted; stays 0 for non-session and non-evicted requests
+    released_mm_before_pos: int = 0
+
     def get_mrope_position_delta_on_device(self, device) -> torch.Tensor:
         # Rebuilding this from Python ints every decode step costs a blocking H2D copy.
         if self.mrope_position_delta_device_cache is None:
@@ -857,8 +902,7 @@ class MultimodalInputs:
         if requires_mm_token_modalities:
             MultimodalProcessorOutput.check_token_offsets(obj.input_ids, mm_items)
 
-        for item in mm_items:
-            item.set_pad_value()
+        set_mm_item_pad_values(mm_items)
 
         from sglang.srt.mem_cache.events import register_mm_routing_labels
 
@@ -866,7 +910,7 @@ class MultimodalInputs:
 
         if envs.SGLANG_MM_BUFFER_SIZE_MB.get() > 0:
             for item in mm_items:
-                if item.feature is not None:
+                if isinstance(item.feature, torch.Tensor):
                     item.feature = item.feature.to("cpu", non_blocking=True)
 
         mm_inputs = MultimodalInputs(
@@ -932,6 +976,8 @@ class MultimodalInputs:
     def merge(self, other: MultimodalInputs):
         self.has_causal_image_positions &= other.has_causal_image_positions
         self.causal_media_prefix &= other.causal_media_prefix
+        if other.released_mm_before_pos > self.released_mm_before_pos:
+            self.released_mm_before_pos = other.released_mm_before_pos
 
         if other.image_offsets is not None:
             self.image_offsets = (self.image_offsets or []) + other.image_offsets

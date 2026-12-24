@@ -23,10 +23,10 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import 
 from sglang.srt.models import deepseek_v2
 from sglang.srt.runtime_context import get_parallel, override_platform
 from sglang.srt.utils.aiter import use_aiter_gfx942
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase, published_topology
 
-register_cpu_ci(est_time=15, suite="base-a-test-cpu")
+register_amd_ci(est_time=15, stage="base-b", runner_config="1-gpu-small-amd")
 
 
 class _FakeTpGroup:
