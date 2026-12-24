@@ -1572,25 +1572,18 @@ class TestDeepSeekV31EndMarkerInArguments(CustomTestCase):
 
     def setUp(self):
         self.tools = _city_tools()
-        self.city = "see <｜tool▁call▁end｜> here"
-        first = json.dumps({"city": self.city}, ensure_ascii=False)
-        second = '{"city": "Tokyo"}'
-        # Structural markers arrive whole (single special tokens); argument
-        # text arrives per character, as ordinary tokens would.
-        self.chunks = (
-            ["<｜tool▁calls▁begin｜>", "<｜tool▁call▁begin｜>get_weather<｜tool▁sep｜>"]
-            + list(first)
-            + [
-                "<｜tool▁call▁end｜>",
-                "<｜tool▁call▁begin｜>get_tourist_attractions<｜tool▁sep｜>",
-            ]
-            + list(second)
-            + ["<｜tool▁call▁end｜>", "<｜tool▁calls▁end｜>"]
-        )
         self.expected = [
-            ("get_weather", {"city": self.city}),
+            ("get_weather", {"city": "see <｜tool▁call▁end｜> here"}),
             ("get_tourist_attractions", {"city": "Tokyo"}),
         ]
+        # Structural markers arrive whole (single special tokens); argument
+        # text arrives per character, as ordinary tokens would.
+        self.chunks = ["<｜tool▁calls▁begin｜>"]
+        for name, args in self.expected:
+            self.chunks += [f"<｜tool▁call▁begin｜>{name}<｜tool▁sep｜>"]
+            self.chunks += list(json.dumps(args, ensure_ascii=False))
+            self.chunks += ["<｜tool▁call▁end｜>"]
+        self.chunks += ["<｜tool▁calls▁end｜>"]
 
     def test_one_shot_keeps_calls_quoting_the_end_marker(self):
         result = DeepSeekV31Detector().detect_and_parse(
@@ -1598,8 +1591,7 @@ class TestDeepSeekV31EndMarkerInArguments(CustomTestCase):
         )
         self.assertEqual(result.normal_text, "")
         self.assertEqual(
-            [(c.name, json.loads(c.parameters)) for c in result.calls],
-            self.expected,
+            [(c.name, json.loads(c.parameters)) for c in result.calls], self.expected
         )
 
     def test_streaming_sends_arguments_once_and_intact(self):
