@@ -85,6 +85,7 @@ from sglang.srt.disaggregation.nixl.wire.v1 import (
     encode_register,
 )
 from sglang.srt.disaggregation.utils import (
+    FirstTokenEvent,
     MetadataBuffers,
     build_transfer_entry_pairs,
     compute_mamba_state_slice_byte_blocks,
@@ -4949,11 +4950,16 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
                 self.assertEqual(buffers.get_customized_info(0), value)
 
     def test_metadata_buffer_takes_an_early_sent_first_token(self):
-        # A PP early send writes the sampled token before the result appends it.
+        # A PP early send fills the row before its forward has sampled the token,
+        # which the transfer worker adds when that forward's event is done.
         buffers = self._make_buffers()
         req = self._make_req(None)
         req.output_ids = []
-        buffers.set_buf(req, first_output_id=7)
+        sampled = torch.zeros(2, dtype=torch.int64)
+        ready = Mock(synchronize=lambda: sampled.copy_(torch.tensor([5, 7])))
+        event = FirstTokenEvent(ready, sampled[1], buffers.output_ids[0])
+        buffers.set_buf(req, first_token_pending=True)
+        event.synchronize()
         self.assertEqual(int(buffers.output_ids[0][0]), 7)
         req.output_ids = [101]
         buffers.set_buf(req)

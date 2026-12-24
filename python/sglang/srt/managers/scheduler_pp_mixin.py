@@ -15,6 +15,7 @@ from sglang.srt.disaggregation.base.conn import KVPoll, StateType
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
 from sglang.srt.disaggregation.prefill import _may_send_last_chunk_early
 from sglang.srt.disaggregation.utils import (
+    FirstTokenEvent,
     MetadataBuffers,
     all_reduce_flags,
     defers_decode_allocation,
@@ -431,9 +432,10 @@ class SchedulerPPMixin:
     ) -> None:
         """Send the last KV chunk of each request batch finishes when this stage's
         forward of it ends, not when its result returns pp_size - 1 micro-batches
-        later. A non-last stage sends now, fenced on the forward, without aux; the
-        last stage sends with the first token once its D2H lands. A request decode
-        has not answered yet sends once it does (_resolve_launched_bootstrap)."""
+        later. The transfer worker waits for the forward. Only the last stage sends
+        aux, and its worker adds the first token once that is on the host. A
+        request decode has not answered yet sends once it does
+        (_resolve_launched_bootstrap)."""
         for req in batch.reqs:
             if req.pending_bootstrap:
                 # A HiCache load of this batch may still be writing the prefix.
@@ -451,7 +453,7 @@ class SchedulerPPMixin:
             return
         if not self.pp_group.is_last_rank:
             for _, req in reqs:
-                self._pp_pd_offer_last_chunk(req, launch_event, None)
+                self._pp_pd_offer_last_chunk(req, launch_event)
             return
         logits_output = result.logits_output
         # Auxiliary output can add customized_info only when the result is
@@ -473,39 +475,21 @@ class SchedulerPPMixin:
             first_tokens = async_d2h(result.next_token_ids)
             ready = self.device_module.Event()
             ready.record(self.device_module.current_stream())
-        self.disagg_prefill_early_send_pending.append(
-            (batch.forward_iter, ready, first_tokens, reqs)
-        )
+        output_ids = self.disagg_metadata_buffers.output_ids
+        for i, req in reqs:
+            self._pp_pd_offer_last_chunk(
+                req,
+                FirstTokenEvent(
+                    ready, first_tokens[i], output_ids[req.metadata_buffer_index]
+                ),
+            )
 
-    def _pp_pd_flush_early_sends(
-        self: Scheduler, block_upto_forward_iter: Optional[int] = None
-    ) -> None:
-        """Last stage: send the queued last chunks whose first-token D2H landed;
-        wait for those launched at or before block_upto_forward_iter."""
-        pending = self.disagg_prefill_early_send_pending
-        while pending:
-            forward_iter, ready, first_tokens, reqs = pending[0]
-            if (
-                block_upto_forward_iter is not None
-                and forward_iter <= block_upto_forward_iter
-            ):
-                ready.synchronize()
-            elif not ready.query():
-                return
-            pending.popleft()
-            for i, req in reqs:
-                # Aborted since launch: its result retires it instead.
-                if not is_aborted(req):
-                    self._pp_pd_offer_last_chunk(req, None, int(first_tokens[i]))
-
-    def _pp_pd_offer_last_chunk(
-        self: Scheduler, req: Req, wait_event, first_output_id: Optional[int]
-    ) -> None:
+    def _pp_pd_offer_last_chunk(self: Scheduler, req: Req, wait_event) -> None:
         """Send the last chunk, or leave it for when decode answers."""
         if req.pending_bootstrap:
-            req.launched_prefill_kv.last_chunk = (wait_event, first_output_id)
+            req.launched_prefill_kv.last_chunk = wait_event
         elif self.pp_group.is_last_rank or self._pp_pd_last_stage_sends_aux(req):
-            self._pp_pd_send_last_chunk_early(req, wait_event, first_output_id)
+            self._pp_pd_send_last_chunk_early(req, wait_event)
 
     def _pp_hold_for_load_verdict(self: Scheduler, mb_id: int, result) -> None:
         """Free the slot and keep its micro-batch, unprocessed, behind the slots of
@@ -537,17 +521,14 @@ class SchedulerPPMixin:
             sender.bootstrap_room, last_stage_layers, when_concluded=when_concluded
         )
 
-    def _pp_pd_send_last_chunk_early(
-        self: Scheduler, req: Req, wait_event, first_output_id: Optional[int]
-    ) -> None:
-        if wait_event is not None:
-            # Consumed by the first transfer chunk; the worker waits before reading.
-            req.disagg_kv_sender._next_send_wait_event = wait_event
+    def _pp_pd_send_last_chunk_early(self: Scheduler, req: Req, wait_event) -> None:
+        # Consumed by the first transfer chunk; the worker waits before reading.
+        req.disagg_kv_sender._next_send_wait_event = wait_event
         self._send_kv(
             req,
             end_idx=len(req.origin_input_ids),
-            first_output_id=first_output_id,
-            send_aux=first_output_id is not None,
+            first_token_pending=self.pp_group.is_last_rank,
+            send_aux=self.pp_group.is_last_rank,
         )
         self.disagg_prefill_early_sent_rids.add(req.rid)
         stats = self.disagg_prefill_early_send_stats
@@ -704,7 +685,6 @@ class SchedulerPPMixin:
         if early_send:
             self.disagg_prefill_early_send_on = True
             self.disagg_prefill_early_sent_rids = set()
-            self.disagg_prefill_early_send_pending = deque()
             self.disagg_prefill_early_send_stats = {"early": 0, "deferred": 0}
             self.disagg_prefill_deferred_frees = {}
             logger.info(
@@ -827,8 +807,6 @@ class SchedulerPPMixin:
                             self.launch_event,
                             self.disagg_prefill_result_wait_event,
                         )
-                if early_send:
-                    self._pp_pd_flush_early_sends()
                 if get_parallel().pp_async_batch_depth == 0:
                     next_pp_outputs, next_batch_result, d2h_event = (
                         self._pp_commit_send_output_work_and_preprocess_output_tensors(
@@ -840,10 +818,6 @@ class SchedulerPPMixin:
                 # post-process the coming microbatch
                 if self.mbs[next_mb_id] is not None:
                     d2h_event.synchronize()
-                    if early_send:
-                        # Its early sends must be made first; the queue is in
-                        # launch order, so later forwards stay queued on the GPU.
-                        self._pp_pd_flush_early_sends(self.mbs[next_mb_id].forward_iter)
                     if (
                         self._pp_load_verdicts is not None
                         and self._pp_load_verdicts.must_hold(

@@ -2483,7 +2483,7 @@ class SchedulerDisaggregationPrefillMixin:
                 req.disagg_kv_sender._next_send_wait_event = ready.cached_ready
                 self._send_kv(req, end_idx=ready.cached_end)
             if ready.last_chunk is not None:
-                self._pp_pd_offer_last_chunk(req, *ready.last_chunk)
+                self._pp_pd_offer_last_chunk(req, ready.last_chunk)
 
     def _resolve_parked_bootstrap(
         self: Scheduler, *, parked: List[Req], polls: List[int]
@@ -2671,14 +2671,15 @@ class SchedulerDisaggregationPrefillMixin:
         self: Scheduler,
         req: Req,
         end_idx: int,
-        first_output_id: Optional[int] = None,
+        first_token_pending: bool = False,
         send_aux: bool = True,
     ) -> None:
         """Send the request's KV from start_send_idx up to end_idx to decode. A
         send ending before the input does stops at the protected prefix and a
         page boundary; the last send, ending at the input's end, carries all KV
-        not yet sent, with its metadata and state. An early send supplies the
-        first token or leaves aux to the last PP stage with send_aux=False."""
+        not yet sent, with its metadata and state. An early send leaves the
+        first token to its wait event, or aux to the last PP stage with
+        send_aux=False."""
         page_size = self.token_to_kv_pool_allocator.page_size
         start_idx = req.start_send_idx
         transfer_input_len = len(req.origin_input_ids)
@@ -2739,10 +2740,9 @@ class SchedulerDisaggregationPrefillMixin:
                     disaggregation_mode=self.disaggregation_mode,
                     transfer_backend=self.transfer_backend,
                 ):
-                    if first_output_id is not None:
-                        self.disagg_metadata_buffers.set_buf(req, first_output_id)
-                    else:
-                        self.disagg_metadata_buffers.set_buf(req)
+                    self.disagg_metadata_buffers.set_buf(
+                        req, first_token_pending=first_token_pending
+                    )
             except CustomizedInfoError as exc:
                 # customized_info may be unserializable or exceed the transfer buffer.
                 req.customized_info = None
