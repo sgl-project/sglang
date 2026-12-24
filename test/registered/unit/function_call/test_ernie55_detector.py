@@ -157,6 +157,21 @@ class TestErnie5_5ToolCallStreaming(CustomTestCase):
                 sent += call.parameters
         self.assertEqual(sent, '{"path": "/tmp/abc')
 
+    def test_string_argument_keeps_outer_newlines(self):
+        # ERNIE emits string parameters raw, so newlines at either end belong
+        # to the value in both the streaming and the non-streaming parse.
+        for value in ("\n", "\nline 1\nline 2", "def f():\n    return 1\n"):
+            with self.subTest(value=value):
+                text = _block(_invoke("f", _param("path", value)))
+                result = Ernie5_5Detector().detect_and_parse(text, _STREAM_TOOLS)
+                parsed = [json.loads(c.parameters) for c in result.calls]
+                self.assertEqual(parsed, [{"path": value}])
+                for size in (1, 3, len(text)):
+                    with self.subTest(value=value, chunk=size):
+                        self.assertEqual(
+                            _stream(text, size), (result.normal_text, parsed)
+                        )
+
 
 if __name__ == "__main__":
     unittest.main()

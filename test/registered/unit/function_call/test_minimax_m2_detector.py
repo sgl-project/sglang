@@ -94,6 +94,22 @@ class TestMinimaxM2DetectorStreaming(CustomTestCase):
             f'<invoke name="noop"></invoke>{TOOL_CALL_END}'
         )
 
+    def test_string_argument_keeps_outer_newlines(self):
+        # The MiniMax-M2 chat template writes a string argument between the
+        # tags with nothing added, so newlines at either end are part of it.
+        for value in ("\n", "\nline 1\nline 2", "def f():\n    return 1\n"):
+            with self.subTest(value=value):
+                text = (
+                    f'{TOOL_CALL_START}<invoke name="get_weather">'
+                    f'<parameter name="city">{value}</parameter></invoke>'
+                    f"{TOOL_CALL_END}"
+                )
+                result = MinimaxM2Detector().detect_and_parse(text, self.tools)
+                self.assertEqual(
+                    json.loads(result.calls[0].parameters), {"city": value}
+                )
+                self.assert_stream_matches_final(text)
+
 
 if __name__ == "__main__":
     unittest.main()
