@@ -122,15 +122,18 @@ class GDNMISBatchTensors(msgspec.Struct, frozen=True):
     item_conv_indices: torch.Tensor
     query_has_initial_states: torch.Tensor
     item_has_initial_states: torch.Tensor
+    empty_query_reset_indices: Optional[torch.Tensor] = None
 
 
 class GDNMISMetadata(msgspec.Struct, frozen=True):
     query_token_indices: torch.Tensor
     query_cu_seqlens: torch.Tensor
+    query_src_start_loc: torch.Tensor
     query_seq_lens_cpu: list[int]
     query_request_indices: torch.Tensor
     item_token_indices: torch.Tensor
     item_cu_seqlens: torch.Tensor
+    item_src_start_loc: torch.Tensor
     item_seq_lens_cpu: list[int]
     item_request_indices: torch.Tensor
     batch_tensors: Optional[GDNMISBatchTensors] = None
@@ -141,6 +144,7 @@ def _build_gdn_mis_batch_tensors(
     cache_indices: torch.Tensor,
     query_requests: torch.Tensor,
     item_requests: torch.Tensor,
+    empty_query_requests: Optional[torch.Tensor] = None,
     num_requests: int,
     device: torch.device,
 ) -> GDNMISBatchTensors:
@@ -162,6 +166,11 @@ def _build_gdn_mis_batch_tensors(
         ),
         item_has_initial_states=torch.ones(
             item_requests.numel(), dtype=torch.bool, device=device
+        ),
+        empty_query_reset_indices=(
+            cache_indices[empty_query_requests].to(torch.int64)
+            if empty_query_requests is not None and empty_query_requests.numel() > 0
+            else None
         ),
     )
 
@@ -192,9 +201,12 @@ def build_gdn_mis_metadata(
         raise ValueError("GDN MIS sequence lengths exceed the input tokens")
 
     query_token_indices: list[int] = []
+    query_src_starts: list[int] = []
     query_seq_lens_cpu: list[int] = []
     query_request_indices: list[int] = []
+    empty_query_request_indices: list[int] = []
     item_token_indices: list[int] = []
+    item_src_starts: list[int] = []
     item_seq_lens_cpu: list[int] = []
     item_request_indices: list[int] = []
 
@@ -218,8 +230,11 @@ def build_gdn_mis_metadata(
         query_len = delimiters[0]
         if query_len > 0:
             query_token_indices.extend(range(request_start, request_start + query_len))
+            query_src_starts.append(request_start)
             query_seq_lens_cpu.append(query_len)
             query_request_indices.append(request_idx)
+        else:
+            empty_query_request_indices.append(request_idx)
 
         for branch_start, branch_end in zip(delimiters, delimiters[1:]):
             item_start = branch_start + 1
@@ -230,6 +245,7 @@ def build_gdn_mis_metadata(
             item_token_indices.extend(
                 range(request_start + item_start, request_start + branch_end)
             )
+            item_src_starts.append(request_start + item_start)
             item_seq_lens_cpu.append(branch_len)
             item_request_indices.append(request_idx)
 
@@ -252,20 +268,28 @@ def build_gdn_mis_metadata(
     item_requests = _indices(item_request_indices, torch.int64)
     batch_tensors = None
     if cache_indices is not None:
+        empty_query_requests = (
+            _indices(empty_query_request_indices, torch.int64)
+            if empty_query_request_indices
+            else None
+        )
         batch_tensors = _build_gdn_mis_batch_tensors(
             cache_indices=cache_indices,
             query_requests=query_requests,
             item_requests=item_requests,
+            empty_query_requests=empty_query_requests,
             num_requests=len(seq_lens),
             device=device,
         )
     return GDNMISMetadata(
         query_token_indices=_indices(query_token_indices, torch.int64),
         query_cu_seqlens=_cu_seqlens(query_seq_lens_cpu),
+        query_src_start_loc=_indices(query_src_starts, torch.int32),
         query_seq_lens_cpu=query_seq_lens_cpu,
         query_request_indices=query_requests,
         item_token_indices=_indices(item_token_indices, torch.int64),
         item_cu_seqlens=_cu_seqlens(item_seq_lens_cpu),
+        item_src_start_loc=_indices(item_src_starts, torch.int32),
         item_seq_lens_cpu=item_seq_lens_cpu,
         item_request_indices=item_requests,
         batch_tensors=batch_tensors,
@@ -1770,6 +1794,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 conv_states=conv_states,
                 ssm_states=ssm_states,
                 cache_indices=cache_indices,
+                linear_attn_output=kwargs.get("linear_attn_output"),
             )
         if is_target_verify:
             assert isinstance(mamba_cache_params, MambaPool.SpeculativeState)
@@ -1997,6 +2022,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
         conv_states: torch.Tensor,
         ssm_states: torch.Tensor,
         cache_indices: torch.Tensor,
+        linear_attn_output: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         metadata = self.mis_metadata
         assert metadata is not None
@@ -2004,17 +2030,29 @@ class GDNAttnBackend(MambaAttnBackendBase):
         if batch_tensors is None:
             raise ValueError("GDN MIS batch tensors must be prepared before execution")
 
-        reset_indices = cache_indices.to(torch.int64)
-        conv_states.index_fill_(0, reset_indices, 0)
-        ssm_states.index_fill_(0, reset_indices, 0)
-        output = mixed_qkv.new_zeros(
-            1, mixed_qkv.shape[0], layer.num_v_heads, layer.head_v_dim
-        )
+        expected_shape = (1, mixed_qkv.shape[0], layer.num_v_heads, layer.head_v_dim)
+        if (
+            linear_attn_output is not None
+            and linear_attn_output.shape == expected_shape
+            and linear_attn_output.dtype == mixed_qkv.dtype
+            and linear_attn_output.device == mixed_qkv.device
+            and linear_attn_output.is_contiguous()
+        ):
+            output = linear_attn_output
+        else:
+            output = mixed_qkv.new_empty(expected_shape)
+
+        if batch_tensors.empty_query_reset_indices is not None:
+            conv_states.index_fill_(0, batch_tensors.empty_query_reset_indices, 0)
+            ssm_states.index_fill_(0, batch_tensors.empty_query_reset_indices, 0)
+        output.zero_()
 
         if metadata.query_token_indices.numel() > 0:
             self._forward_mis_segments(
                 layer=layer,
-                mixed_qkv=mixed_qkv[metadata.query_token_indices],
+                mixed_qkv=mixed_qkv,
+                src_start_loc=metadata.query_src_start_loc,
+                out_num_tokens=metadata.query_token_indices.numel(),
                 a=a,
                 b=b,
                 conv_states=conv_states,
@@ -2025,18 +2063,20 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 ssm_states=ssm_states,
                 ssm_cache_indices=batch_tensors.query_cache_indices,
                 inplace_update=True,
+                use_initial_state=False,
                 out=output,
                 output_indices=metadata.query_token_indices,
             )
 
-        item_conv_states = conv_states[batch_tensors.item_ssm_indices]
         self._forward_mis_segments(
             layer=layer,
-            mixed_qkv=mixed_qkv[metadata.item_token_indices],
+            mixed_qkv=mixed_qkv,
+            src_start_loc=metadata.item_src_start_loc,
+            out_num_tokens=metadata.item_token_indices.numel(),
             a=a,
             b=b,
-            conv_states=item_conv_states,
-            conv_cache_indices=batch_tensors.item_conv_indices,
+            conv_states=conv_states,
+            conv_cache_indices=batch_tensors.item_ssm_indices,
             has_initial_states=batch_tensors.item_has_initial_states,
             query_start_loc=metadata.item_cu_seqlens,
             seq_lens_cpu=metadata.item_seq_lens_cpu,
@@ -2053,6 +2093,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
         *,
         layer: RadixLinearAttention,
         mixed_qkv: torch.Tensor,
+        src_start_loc: Optional[torch.Tensor] = None,
+        out_num_tokens: Optional[int] = None,
         a: torch.Tensor,
         b: torch.Tensor,
         conv_states: torch.Tensor,
@@ -2063,6 +2105,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
         ssm_states: torch.Tensor,
         ssm_cache_indices: torch.Tensor,
         inplace_update: bool,
+        use_initial_state: bool = True,
         out: Optional[torch.Tensor] = None,
         output_indices: torch.Tensor,
     ) -> torch.Tensor:
@@ -2076,6 +2119,9 @@ class GDNAttnBackend(MambaAttnBackendBase):
             cache_indices=conv_cache_indices,
             query_start_loc=query_start_loc,
             seq_lens_cpu=seq_lens_cpu,
+            inplace_update=inplace_update,
+            src_start_loc=src_start_loc,
+            out_num_tokens=out_num_tokens,
         ).transpose(0, 1)
 
         qkv_dim = layer.q_dim + layer.k_dim + layer.v_dim
@@ -2118,6 +2164,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             cache_indices=ssm_cache_indices,
             query_start_loc=query_start_loc,
             inplace_update=inplace_update,
+            use_initial_state=use_initial_state,
             out=out,
             output_indices=output_indices,
             use_qk_l2norm_in_kernel=not qk_normalized,
