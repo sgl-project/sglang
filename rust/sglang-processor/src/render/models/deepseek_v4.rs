@@ -19,7 +19,7 @@ use tokenizers::{AddedVocabulary, Tokenizer};
 use super::pydantic_dump::{continues_final_message, function_dump};
 use crate::chat_protocol::pydantic_bool;
 use crate::py::python_json_compact;
-use crate::render::reasoning::{EFFORT_TIERS, requested_effort, requested_thinking};
+use crate::reasoning::{normalized_request_effort, requested_thinking};
 
 /// The checkpoint tokenizer's image token; recipe's bundled tokenizer spells it `<｜image｜>`.
 const IMAGE_TOKEN: &str = "<｜deepseek_image｜>";
@@ -333,11 +333,11 @@ fn effort(
     request: &Value,
     defaults: &HashMap<String, Value>,
 ) -> Result<(Option<String>, Option<u32>), String> {
+    let request_effort = normalized_request_effort(request)?;
     let requested = Some(&request["chat_template_kwargs"]["reasoning_effort"])
         .filter(|effort| !effort.is_null())
         .map(numeric_effort)
-        // pydantic's `Literal[...] | float` coerces numeric request efforts to floats.
-        .or_else(|| requested_effort(request).map(request_effort_value))
+        .or(request_effort)
         .or_else(|| {
             defaults
                 .get("reasoning_effort")
@@ -353,19 +353,6 @@ fn effort(
             "DeepSeek-V4 reasoning_effort must be a named tier, got {effort}"
         )),
         Some(effort) => parse_effort_budget(&effort).map(|budget| (None, Some(budget))),
-    }
-}
-
-/// `protocol.py`: request efforts are a tier name or a float.
-fn request_effort_value(effort: &Value) -> Value {
-    match effort {
-        Value::String(text) => text
-            .parse::<f64>()
-            .ok()
-            .filter(|_| !EFFORT_TIERS.contains(&text.as_str()))
-            .map_or_else(|| effort.clone(), |value| json!(value)),
-        Value::Number(number) => number.as_f64().map_or_else(|| effort.clone(), |v| json!(v)),
-        _ => effort.clone(),
     }
 }
 

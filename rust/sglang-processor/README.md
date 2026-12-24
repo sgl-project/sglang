@@ -20,6 +20,7 @@ skips `dynamo-parsers`.
 ```text
 src/
   model_files.rs   find files in a model dir or the HF cache
+  chat_protocol.rs shared chat/tokenize protocol validation, media parts, and Pydantic scalars
   tokenizer/       encode prompts
   render/          chat request -> prompt
     models/        model-specific SGLang code
@@ -65,6 +66,24 @@ checkpoint resolved to a tiktoken file uses its native tiktoken backend.
 Gemma, Cohere; a missing flag means true), an encode with specials is the BOS
 plus the encode without them, whatever `tokenizer.json`'s post-processor adds.
 
+## chat_protocol
+
+```rust
+MEDIA_PART_TYPES: &[&str]
+is_media_part_type(kind) -> bool
+has_media_parts(&messages) -> bool
+parse_chat_input_ids(&value) -> Result<Option<Vec<i64>>, String>         // render
+normalize_tokenize_chat_options(&mut body) -> Result<(), String>         // render
+pydantic_bool(&value) -> Result<bool, String>                            // render
+```
+
+Shared request-schema helpers mirroring `entrypoints/openai/protocol.py` for
+both `render` and `openai`: media part detection (`image_url`, `input_image`,
+`video_url`, `audio_url`, `input_audio`, `file`), message and assistant
+`thinking`/`reasoning` content-part validation, `input_ids` coercion, tokenize
+chat option normalization (including `response_format` JSON schema and
+`structural_tag` checks), and Pydantic lax scalar coercion (`pydantic_bool`).
+
 ## render
 
 ```rust
@@ -77,12 +96,20 @@ ChatFormatter::render_request_with_media(serde_json::Value, &default_kwargs) -> 
 ChatFormatter::media_placeholders() -> MediaPlaceholders  // MiniMax-M3
 ChatFormatter::deepseek_v4(v41, tokenizer_json) -> Result<ChatFormatter, String>
 ChatFormatter::encode_request(serde_json::Value, &default_kwargs) -> Option<Result<Vec<u32>, TemplateError>>  // DeepSeek-V4, V4.1
+ChatFormatter::encode_multimodal_request(serde_json::Value, &default_kwargs) -> Option<Result<EncodedPrompt, TemplateError>>  // DeepSeek-V4, V4.1
 ChatFormatter::adds_special_tokens_on_encode() -> bool
 ChatFormatter::resolve_thinking(&mut kwargs, tools_enabled, named_tool_choice) -> Option<bool>
 ChatFormatter::stop_strs() -> Option<OneOrMany<String>>
+ChatFormatter::normalize_tokenize_effort(&mut request) -> Result<(), TemplateError>
+ChatFormatter::validate_chat_effort(&request) -> Result<(), TemplateError>
+ChatFormatter::validate_chat_input(&request, ChatPrepareOptions) -> Result<Vec<Value>, TemplateError>
+ChatFormatter::validate_metadata_flags(&request) -> Result<(), TemplateError>
+ChatPrepareOptions { allow_unverified_schema_regex: bool }
 requested_effort(&body) -> Option<&Value>
 requested_thinking(&body) -> Option<bool>
-extract_images(&messages) -> Vec<String>
+extract_images(&messages) -> Result<Vec<String>, String>
+extract_videos(&messages) -> Result<Vec<String>, String>
+has_image_parts(&messages) -> bool
 ```
 
 `select_chat_formatter` (`selection.rs`) is the full checkpoint resolver: it picks
@@ -152,10 +179,23 @@ native formatters. It keeps Dynamo's segments so Kimi K3 can encode with
 `encode_segments`. Jinja templates render to one string, since SGLang tokenizes
 the rendered prompt whole: a control-token spelling in request text encodes as
 that control token, Harmony templates included.
-`render_request` takes the SGLang request body, because DeepSeek-V4 and V4.1 read
-`task`, `continue_final_message` and the `reasoning` object, which
-`OAIChatLikeRequest` lacks, and GLM-5.3, MiniMax-M3, Qwen3.8 and StepFun build their
-template context from it as SGLang does. It returns the continuation prefix separately, since
+`render_request` (along with the multimodal entry points
+`render_request_with_media` and `encode_multimodal_request`) takes the SGLang
+request body, because DeepSeek-V4 and V4.1 read `task`, `continue_final_message`
+and the `reasoning` object, which `OAIChatLikeRequest` lacks, and GLM-5.3,
+MiniMax-M3, Qwen3.8 and StepFun build their template context from it as SGLang
+does. Before dispatching to an explicit model renderer, all three validate
+effective tool declarations (across request and `root`/`system`/`developer`
+message tools), `tool_choice`, and Draft 2020-12 tool `parameters` schemas —
+normalizing DB/ORM type aliases and stripping `$id`/`$anchor`/`$dynamicAnchor`
+during validation without altering the dumped schema, and declining schemas with
+keyword `pattern` or `patternProperties` via `TemplateError::NeedsRenderFallback`
+so Python's `re.compile` checks them. `ChatFormatter::validate_chat_input`
+exposes full SGLang chat-field validation (including SGLang roles, media content
+parts, `chat_template_kwargs`, metadata flags, effort, `continue_final_message`,
+and effective tool dumps), with `ChatPrepareOptions::allow_unverified_schema_regex`
+letting standalone hosts without a Python fallback accept structurally valid
+schemas containing regex keywords. It returns the continuation prefix separately, since
 SGLang tokenizes it on its own. `default_kwargs` are the server's
 `--default-chat-template-kwargs`, which apply after the request's own values.
 On a DeepSeek formatter, `render_prompt` rebuilds the body from the trait; on
@@ -166,7 +206,14 @@ added vocabulary, as SGLang's recipe path does; `deepseek_v4` lets a host that
 fetches model files itself, such as sgl-router, build the formatter with that
 file. `requested_effort` and
 `requested_thinking` (`reasoning.rs`) port `protocol.py`'s `reasoning` handling
-once, for the renderer and DeepSeek-V4 and V4.1 alike. The SGLang additions hook in as follows:
+once, for the renderer, `TemplateArgs`, DeepSeek-V4/V4.1, and OpenAI lowering
+alike, normalizing `"off"` to `"none"` and validating tiers and `[0, 0.99]`
+numeric efforts (`ChatFormatter::normalize_tokenize_effort`,
+`ChatFormatter::validate_chat_effort`, and `ChatFormatter::validate_metadata_flags`
+expose the same front-door validators to hosts). Explicit model renderers
+decline assistant `thinking`/`reasoning` content parts with
+`TemplateError::NeedsRenderFallback` so thinking history is never silently
+dropped. The SGLang additions hook in as follows:
 
 | Code | Mirrors | Hook |
 |---|---|---|
@@ -174,7 +221,8 @@ once, for the renderer and DeepSeek-V4 and V4.1 alike. The SGLang additions hook
 | `legacy/` | `parser/conversation.py` | Replaces Dynamo: a native port of `Conversation.get_prompt()`, the built-in templates, and model-path inference. |
 | `models/beam.rs` | `entrypoints/openai/serving_chat.py`, `parser/beam.py`, `parser/response_template.py`, `parser/template_detection.py` (`_is_beam`), `function_call/beam_detector.py` | Picked by the template (`<|channel|>` + `<rfl:parameter`). Validates `tool_choice`, `reasoning_effort`, and `chat_template_kwargs`, preserves Beam-1.0 messages (including `root` and `latest_reminder` roles, name-only tool results, and parsed tool arguments), and renders with Dynamo's Jinja formatter. Media, `-0` in tool arguments or schemas, tool arguments nested beyond serde_json's recursion limit, and `bos_token`/`eos_token`/`unk_token` kwargs are left to the engine. |
 | `models/deepseek_v4.rs` | `entrypoints/openai/serving_deepseek_recipe.py`, `parser/deepseek_recipe_renderer.py` | Replaces the OAI formatter. It applies SGLang's request semantics (thinking, request and default effort, the env effort, V4.1 numeric budgets, the final assistant turn, `task`, the handler's tool dumps) around deepseek-recipe's Chat Completions conversion and V4 / V4.1 encodings. Media is left to the engine. |
-| `models/pydantic_dump.rs` | `protocol.py` | The message, tool-call and tool dumps that GLM-5.3, Kimi K3, MiniMax-M3, Qwen3.8 and StepFun render from. |
+| `models/pydantic_dump.rs` | `protocol.py`, `serving_chat.py` (`_validate_request`) | Shared Draft 2020-12 tool `parameters` schema validation (with zero-clone fast path and configurable regex policy), `tool_choice` and declaration checks, and the message (`engine_message`), tool-call, and `Tool.model_dump()` dumps shared across `TemplateArgs` and explicit model renderers. |
+| `models/schema_types.rs` | `function_call/utils.py` (`normalize_json_schema_types`) | Normalizes DB/ORM tool JSON Schema `type` aliases (e.g. `varchar`, `Int32`, `bool`, `list[str]`) and checks whether normalization is needed (`needs_type_normalization`) for the zero-clone validation fast path. |
 | `models/template_context.rs` | `serving_chat.py` (`_apply_jinja_template`) | Shared Jinja kwargs preparation (`prepare_model_jinja_args`), tool dumps (`template_tools`), text/number checks, `render_model_jinja`, and `preserve_messages` so Dynamo's content rewrites never reach preserved templates. |
 | `models/glm53.rs` | `serving_chat.py` (`_process_messages`, `_apply_jinja_template`), `template_detection.py` | Picked by the template (`_is_glm53`). Builds the template context SGLang builds (message and tool dumps, parsed tool arguments, kwargs over the effort, server defaults), then renders it with Dynamo's Jinja formatter, text parts concatenated as the template does. Media, a `chat_template` kwarg, `-0` and U+001C..U+001F in assistant content are left to the engine. |
 | `models/kimi_k25.rs` | the Kimi K2.5 checkpoint's tool encoder | Adds `tools_ts_str` (TypeScript tool declarations) to the kwargs before the Jinja render. |
@@ -186,7 +234,8 @@ once, for the renderer and DeepSeek-V4 and V4.1 alike. The SGLang additions hook
 `extract_images` (`media.rs`) lists a chat's image sources (`image_url` and
 `input_image` parts) in message then part order, any role, as Python's
 `process_content_for_template_format` collects `image_data`, so a host can hand
-them to `mm` in the order the rendered placeholders appear. MiniMax-M3 sorts tool
+them to `mm` in the order the rendered placeholders appear (`has_image_parts`
+checks whether any such image part is present). MiniMax-M3 sorts tool
 results before it collects them, so take its media from
 `render_request_with_media` instead: it returns a `MediaPrompt` carrying the
 rendered prompt, continuation prefix, `MediaRef` items (`kind`, `source`, and
@@ -419,13 +468,15 @@ SGLang additions:
 ```rust
 lower_completion(body, &headers, &settings, tokenizer) -> Result<(GenerateRequest, CompletionResponder), Unsupported>
 lower_chat(body, &headers, &settings, &chat_model, render, tokenizer) -> Result<(GenerateRequest, ChatResponder), Unsupported>
+lower_chat_value(&body, &headers, &settings, &chat_model, render, tokenizer) -> Result<(GenerateRequest, ChatResponder), Unsupported>
 responder.unary(items) / responder.stream_data(item) -> OpenAI JSON or SSE events
 // item is Result<GenerateResponse, GenerateStreamError>; unary accepts a Vec of items
 responder.stream_end() // after the transport receives [DONE]
 ```
 
 SGLang-only: Python's OpenAI layer (`entrypoints/openai/`) over the engine's
-`/generate`, for hosts that send generation there. Lowering returns the shared `sglang_api_types::api::v1::GenerateRequest`,
+`/generate`, for hosts that send generation there. `lower_chat_value` borrows an
+already-parsed `serde_json::Value` so hosts can reuse the body on decline. Lowering returns the shared `sglang_api_types::api::v1::GenerateRequest`,
 which hosts serialize to JSON at the transport boundary. It represents the
 `GenerateReqInput` SGLang's handler would build. The responder turns `/generate`
 output into the response SGLang's handler would return. Anything not reproduced
