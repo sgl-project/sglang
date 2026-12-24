@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import functools
+import inspect
 import logging
 import os
 from dataclasses import dataclass
@@ -1408,6 +1409,7 @@ class _MoriEPv2DispatcherImplNormal(_MoriEPDispatcherImplBase):
             self._comm_stream = CommStreamPool.get_stream_from_pool(self.group)
         self._launch_config = _get_epv2_launch_config(self._tbo_enabled)
         self._mori_op = None
+        self._passes_peak_rows = False
         self.fp8_quant_func = None
         self.fp4_quant_func = None
         self.mxfp8_quant_func = None
@@ -1488,6 +1490,10 @@ class _MoriEPv2DispatcherImplNormal(_MoriEPDispatcherImplBase):
         )
         # Keep logical caps on the power-of-two ladder init_mori_epv2_op pre-compiled.
         self._recv_cap_pow2_buckets = _supports_dynamic_recv_cap(self._mori_op)
+        self._passes_peak_rows = (
+            "max_num_inp_token_across_ranks"
+            in inspect.signature(self._mori_op.dispatch).parameters
+        )
 
     @property
     def mori_op(self):
@@ -1499,6 +1505,21 @@ class _MoriEPv2DispatcherImplNormal(_MoriEPDispatcherImplBase):
             )
             self._initialize_op()
         return self._mori_op
+
+    def _peak_dispatch_rows(self) -> Optional[int]:
+        """An upper bound on the rows any rank dispatches in this call, or None.
+
+        MORI picks its low-latency kernels from it, and ranks that pick
+        differently hang, so it depends only on the DP row counts every rank
+        shares, never on this rank's own rows.
+        """
+        rows = self._dispatch_sender_rows
+        dp_size = get_parallel().attn_dp_size
+        if not self._passes_peak_rows or dp_size == 1:
+            return None
+        if rows is None or len(rows) != dp_size:
+            return None
+        return min(max(rows), self.mori_op.cfg.max_num_inp_token_per_rank)
 
     def _get_physical_recv_rows(self) -> int:
         return self.mori_op.cfg.effective_max_recv
@@ -1537,6 +1558,9 @@ class _MoriEPv2DispatcherImplNormal(_MoriEPDispatcherImplBase):
                 else self._recv_cap
             )
             kwargs.update(recv_cap=dispatch_cap, clone_routing=False)
+        peak_rows = self._peak_dispatch_rows()
+        if peak_rows is not None:
+            kwargs["max_num_inp_token_across_ranks"] = peak_rows
         if self._comm_stream is None:
             result = self.mori_op.dispatch(
                 hidden_states, topk_weights, scale, topk_ids, **kwargs
