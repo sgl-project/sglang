@@ -274,8 +274,9 @@ class Relay:
                 break
             self._drop_remote()  # it may have queued the request before it failed
             self.target = self.others.pop(0)
-            # a room of its own again: the target that failed may still hold the old one at the prefill engine
+            # a room and a rid of its own again: the prefill engine may still run what the target that failed asked
             self.payload["bootstrap_room"] = _room()
+            self.payload["rid"] = self.remote_rid = relay_rid(self.remote_rid)
             if self.payload.pop("pd_migrate_adopt", None):
                 # and with it the request as that engine has it, which ends there: this target asks for the KV anew
                 self.payload["pd_migrate_resume_ids"] = []
