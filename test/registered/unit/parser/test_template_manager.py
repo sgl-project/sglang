@@ -159,6 +159,20 @@ _QWEN35_TEMPLATE = (
     "{%- set preserve_thinking = preserve_thinking | default(false) %}\n"
     + _QWEN3_CODER_TEMPLATE
 )
+_QWEN38_TEMPLATE = (
+    "{%- if enable_thinking is undefined or enable_thinking is true %}"
+    "{%- set resolved_reasoning_effort = reasoning_effort|default('xhigh') %}"
+    "{%- if resolved_reasoning_effort not in ('xhigh', 'medium', 'low') %}"
+    "{{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort) }}"
+    "{%- endif %}"
+    "{%- if resolved_reasoning_effort == 'xhigh' %}"
+    "{%- set reasoning_instructions = 'Reasoning effort is set to xhigh.' %}"
+    "{%- endif %}"
+    "{%- endif %}\n"
+    "{%- if preserve_thinking is undefined or preserve_thinking is true %}{%- endif %}\n"
+    "{%- if enable_thinking is defined and enable_thinking is false %}"
+    "{{- '<think>\\n\\n</think>\\n\\n' }}{%- endif %}\n" + _QWEN3_CODER_TEMPLATE
+)
 _DEEPSEEK_R1_TEMPLATE = (
     "{{'<｜Assistant｜><think>\\n'}}{{ content.split('</think>')[-1] }}"
 )
@@ -1051,6 +1065,7 @@ class TestResolveAutoParsers(CustomTestCase):
 
         cases = (
             (_QWEN4_COMPAT_TEMPLATE, "qwen4", "qwen4"),
+            (_QWEN38_TEMPLATE, "qwen3", "qwen3_coder"),
             (_QWEN3_CODER_TEMPLATE, None, "qwen3_coder"),
             (_QWEN35_TEMPLATE, "qwen3", "qwen3_coder"),
             (self.qwen3_template, "qwen3", "qwen"),
