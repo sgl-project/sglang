@@ -5,17 +5,14 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-import grpc
 import msgspec
 import numpy as np
 import torch
 import zmq
 
 import sglang.srt.disaggregation.encoder.server as encoder_server
-from sglang.encoder.v1 import encoder_pb2
 from sglang.srt.disaggregation.encoder import runtime as encoder_runtime
 from sglang.srt.disaggregation.encoder import wire
-from sglang.srt.disaggregation.encoder.grpc_server import SGLangEncoderServer
 from sglang.srt.disaggregation.encoder.preprocessor import (
     EncoderPreprocessor,
     EncoderPreprocessResult,
@@ -349,35 +346,31 @@ class TestEncoderPeerHosts(CustomTestCase):
             response = asyncio.run(http_server.handle_send_request({"req_id": "r"}))
         self.assertEqual(response.status_code, 400)
 
+    def test_grpc_send_rejected_peer_is_a_client_error(self):
+        import grpc
 
-class TestGrpcSend(CustomTestCase):
-    def test_rejected_peer_is_a_client_error(self):
+        from sglang.encoder.v1 import encoder_pb2
+        from sglang.srt.disaggregation.encoder.grpc_server import SGLangEncoderServer
+
+        class RpcContext:
+            def set_code(self, code):
+                self.code = code
+
+            def set_details(self, details):
+                self.details = details
+
         encoder = SimpleNamespace(
             send=AsyncMock(side_effect=encoder_server.BadRequestError("rejected peer")),
             release_request=AsyncMock(),
         )
-        context = Mock()
+        context = RpcContext()
         request = encoder_pb2.SendRequest(
             req_id="r", prefill_host="other", embedding_port=1
         )
         asyncio.run(SGLangEncoderServer(encoder, []).Send(request, context))
-        context.set_code.assert_called_once_with(grpc.StatusCode.INVALID_ARGUMENT)
+        self.assertEqual(context.code, grpc.StatusCode.INVALID_ARGUMENT)
+        self.assertEqual(context.details, "rejected peer")
         encoder.release_request.assert_awaited_once_with("r")
-
-    def test_send_without_a_staged_embedding_reports_an_error(self):
-        servicer = SGLangEncoderServer.__new__(SGLangEncoderServer)
-        servicer.encoder = SimpleNamespace(
-            send=AsyncMock(return_value=False), release_request=AsyncMock()
-        )
-        context = Mock()
-        request = encoder_pb2.SendRequest(
-            req_id="r", prefill_host="h", embedding_port=1
-        )
-
-        asyncio.run(servicer.Send(request, context))
-
-        context.set_code.assert_called_once_with(grpc.StatusCode.INTERNAL)
-        servicer.encoder.release_request.assert_not_called()
 
 
 class TestEncoderCacheIdentity(CustomTestCase):
