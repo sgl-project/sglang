@@ -371,23 +371,47 @@ def _get_rope_kernel_quad():
             h = pid % total
             if h < nx1:
                 _row(
-                    x1_ptr, o1_ptr, row * sx1 + h * HD1,
-                    cos1_ptr, sin1_ptr, row * sc1, HD1, HALF1,
+                    x1_ptr,
+                    o1_ptr,
+                    row * sx1 + h * HD1,
+                    cos1_ptr,
+                    sin1_ptr,
+                    row * sc1,
+                    HD1,
+                    HALF1,
                 )
             elif h < nx1 + ny1:
                 _row(
-                    y1_ptr, p1_ptr, row * sy1 + (h - nx1) * HD1,
-                    cos1_ptr, sin1_ptr, row * sc1, HD1, HALF1,
+                    y1_ptr,
+                    p1_ptr,
+                    row * sy1 + (h - nx1) * HD1,
+                    cos1_ptr,
+                    sin1_ptr,
+                    row * sc1,
+                    HD1,
+                    HALF1,
                 )
             elif h < nx1 + ny1 + nx2:
                 _row(
-                    x2_ptr, o2_ptr, row * sx2 + (h - nx1 - ny1) * HD2,
-                    cos2_ptr, sin2_ptr, row * sc2, HD2, HALF2,
+                    x2_ptr,
+                    o2_ptr,
+                    row * sx2 + (h - nx1 - ny1) * HD2,
+                    cos2_ptr,
+                    sin2_ptr,
+                    row * sc2,
+                    HD2,
+                    HALF2,
                 )
             else:
                 _row(
-                    y2_ptr, p2_ptr, row * sy2 + (h - nx1 - ny1 - nx2) * HD2,
-                    cos2_ptr, sin2_ptr, row * sc2, HD2, HALF2,
+                    y2_ptr,
+                    p2_ptr,
+                    row * sy2 + (h - nx1 - ny1 - nx2) * HD2,
+                    cos2_ptr,
+                    sin2_ptr,
+                    row * sc2,
+                    HD2,
+                    HALF2,
                 )
 
         _rope_kernel_quad = _k4
