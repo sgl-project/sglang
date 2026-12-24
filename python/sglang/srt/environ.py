@@ -380,6 +380,8 @@ class Envs:
     # Qwen on SM120: the EAGLE/MTP draft reads a private NVFP4 copy of the lm_head.
     SGLANG_DISABLE_SM120_DRAFT_LM_HEAD_NVFP4 = EnvBool(False)
     SGLANG_QSA_FP4_KV_NATIVE_DECODE = EnvBool(True)
+    SGLANG_QSA_FP4_KV_SM120_PREFILL = EnvBool(True)
+    SGLANG_QSA_FP4_KV_SM120_PREFILL_FP8_PV = EnvBool(False)
     # QSA decode / target verify on HIP: split-K sparse attention that reads the
     # selected K/V in place from the pool, instead of packing every row's
     # selection into scratch for a one-program-per-row kernel.
