@@ -225,8 +225,10 @@ class TestOutOfTreeMegakernelSelection(unittest.TestCase):
 
     def test_invalid_provider_api_refuses_before_worker_startup(self):
         self.register_provider()
-        self.provider.SPEC = replace(self.provider.SPEC, api_version=1)
-        with self.assertRaisesRegex(ValueError, "uses megakernel API version 1"):
+        self.provider.SPEC = replace(self.provider.SPEC, api_version=5)
+        with self.assertRaisesRegex(
+            ValueError, "uses megakernel API version 5.*requires version 6"
+        ):
             megakernel.validate_megakernel(self.select())
 
     def test_child_refuses_missing_registration_changed_path_and_changed_target(self):
