@@ -175,3 +175,77 @@ def lmhead_gemm(
     if n <= 128 and w_rows <= 256 * current_arch().num_sms:
         return lmhead_umma(x, w, out=out)
     return torch.matmul(x, w.T, out=out)
+
+
+_UMMA_TOPK_SUPPORTED_KS = frozenset((1, 2, 4, 8, 16, 32, 64))
+_UMMA_TOPK_BLOCK_N = 128
+_UMMA_TOPK_MERGE_CAPACITY = 256 * 16
+
+
+def can_use_lmhead_umma_topk(x: torch.Tensor, w: torch.Tensor, k: int) -> bool:
+    """Whether fused SM100/SM103 UMMA + block-level Top-K applies for (x, w, k)."""
+    if k not in _UMMA_TOPK_SUPPORTED_KS:
+        return False
+    if not (
+        x.is_cuda
+        and w.is_cuda
+        and x.dtype == torch.bfloat16
+        and w.dtype == torch.bfloat16
+        and x.dim() == 2
+        and w.dim() == 2
+    ):
+        return False
+    n, hidden = x.shape
+    w_rows, w_hidden = w.shape
+    if n == 0 or n > 128 or hidden != w_hidden:
+        return False
+    if hidden % _UMMA_BLOCK_K != 0 or w_rows < _UMMA_TOPK_BLOCK_N or w_rows % 16 != 0:
+        return False
+    if not current_arch().is_sm(10):
+        return False
+    if x.data_ptr() % 16 != 0 or w.data_ptr() % 16 != 0 or not w.is_contiguous():
+        return False
+    return True
+
+
+@cache_once
+def _jit_umma_topk_module(
+    block_m: int, block_n: int, num_stages: int, top_k: int
+) -> Module:
+    args = make_cpp_args(block_m, block_n, num_stages, top_k, is_arch_support_pdl())
+    return load_jit(
+        "lmhead_umma_topk",
+        *args,
+        cuda_files=["gemm/lmhead_umma_topk.cuh"],
+        cuda_wrappers=[("run", f"sglang::LMHeadUMMATopKKernel<{args}>::run")],
+        extra_cuda_cflags=["-O3"],
+    )
+
+
+def lmhead_umma_topk(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    k: int,
+    *,
+    num_org: Optional[int] = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused lm_head UMMA + block-level Top-K without materializing [N, V] logits."""
+    x_contig = x.contiguous()
+    n = x_contig.shape[0]
+    w_rows = w.shape[0]
+    effective_org = w_rows if num_org is None else min(int(num_org), w_rows)
+    block_m = _get_umma_block_m(n)
+    block_n = _UMMA_TOPK_BLOCK_N
+    num_stages = _get_umma_num_stages(block_m, block_n)
+    num_tiles = (w_rows + block_n - 1) // block_n
+    grid_ctas = min(
+        num_tiles, current_arch().num_sms, _UMMA_TOPK_MERGE_CAPACITY // k
+    )
+    tmp_vals = torch.empty((n, grid_ctas * k), dtype=torch.float32, device=x.device)
+    tmp_ids = torch.empty((n, grid_ctas * k), dtype=torch.int32, device=x.device)
+    out_vals = torch.empty((n, k), dtype=torch.bfloat16, device=x.device)
+    out_ids = torch.empty((n, k), dtype=torch.int64, device=x.device)
+    _jit_umma_topk_module(block_m, block_n, num_stages, k).run(
+        x_contig, w, tmp_vals, tmp_ids, out_vals, out_ids, effective_org, grid_ctas
+    )
+    return out_vals, out_ids
