@@ -678,5 +678,116 @@ def test_anchored_graph_replay_refreshes_lengths_and_physical_pages(
         _assert_bitwise(output, _reference_attention(case))
 
 
+@requires_cuda
+def test_gate_sink_strided_views():
+    """gate_sink and combine_gate_sink honor non-unit inner strides on gate, sinks,
+    and output views instead of reading adjacent columns."""
+    from sglang.kernels.ops.attention.inkling2_attn import combine_gate_sink, gate_sink
+
+    torch.manual_seed(0)
+    rows, heads, d = 64, 8, 64
+    output_full = torch.randn(rows, heads * d * 2, device="cuda", dtype=torch.float32)
+    gate_full = torch.randn(rows, heads * d * 2, device="cuda", dtype=torch.bfloat16)
+    sinks_full = torch.randn(rows, heads * 2, device="cuda", dtype=torch.bfloat16)
+    lse = torch.randn(rows, heads, device="cuda", dtype=torch.float32)
+
+    output_v = output_full[:, ::2]
+    gate_v = gate_full[:, ::2]
+    sinks_v = sinks_full[:, ::2]
+
+    expected_gs = gate_sink(
+        output_v.contiguous(),
+        gate_v.contiguous(),
+        lse,
+        sinks_v.contiguous(),
+        output_dtype=torch.bfloat16,
+    )
+    # Non-unit sinks stride alone exercises _cuda_gate_sink's layout guard (>= 64 rows).
+    actual_sink_strided = gate_sink(
+        output_v.contiguous(),
+        gate_v.contiguous(),
+        lse,
+        sinks_v,
+        output_dtype=torch.bfloat16,
+    )
+    actual_all_strided = gate_sink(
+        output_v, gate_v, lse, sinks_v, output_dtype=torch.bfloat16
+    )
+    assert _bits_equal(actual_sink_strided, expected_gs)
+    assert _bits_equal(actual_all_strided, expected_gs)
+
+    splits = 4
+    o_part = torch.randn(splits, rows, 1, heads, d, device="cuda", dtype=torch.bfloat16)
+    m_part = torch.randn(splits, rows, 1, heads, device="cuda", dtype=torch.float32)
+    l_part = (
+        torch.rand(splits, rows, 1, heads, device="cuda", dtype=torch.float32) + 0.1
+    )
+    expected_comb = combine_gate_sink(
+        o_part, m_part, l_part, gate=gate_v.contiguous(), sinks=sinks_v.contiguous()
+    )
+    actual_comb = combine_gate_sink(o_part, m_part, l_part, gate=gate_v, sinks=sinks_v)
+    assert _bits_equal(actual_comb, expected_comb)
+
+
+@requires_cuda
+def test_gate_sink_and_combine_int32_offset_boundary(monkeypatch):
+    """gate_sink (CUDA and Triton) and combine_gate_sink index past 2^31 elements
+    without signed 32-bit pointer wraparound."""
+    from sglang.kernels.ops.attention import inkling2_attn as mod
+
+    if torch.cuda.mem_get_info()[0] < (8 << 30):
+        pytest.skip("Requires >= 8 GiB free GPU memory for >2^31-element buffers")
+
+    heads, d = 32, 128
+    rows = (1 << 31) // (heads * d) + 1  # 524289: row * H * D = 2^31 at the last row
+    x_row = torch.linspace(-1.5, 1.5, heads * d, device="cuda", dtype=torch.float32)
+    g_row = torch.linspace(-2.0, 2.0, heads * d, device="cuda", dtype=torch.bfloat16)
+    l_row = torch.linspace(-1.0, 1.0, heads, device="cuda", dtype=torch.float32)
+    s_row = torch.linspace(-0.5, 0.5, heads, device="cuda", dtype=torch.bfloat16)
+    ref_1 = mod.gate_sink(
+        x_row.unsqueeze(0),
+        g_row.unsqueeze(0),
+        l_row.unsqueeze(0),
+        s_row.unsqueeze(0),
+        output_dtype=torch.bfloat16,
+    )[0]
+
+    x_exp = x_row.unsqueeze(0).expand(rows, -1)
+    g_exp = g_row.unsqueeze(0).expand(rows, -1)
+    l_exp = l_row.unsqueeze(0).expand(rows, -1)
+    s_exp = s_row.unsqueeze(0).expand(rows, -1)
+
+    y_cuda = mod.gate_sink(x_exp, g_exp, l_exp, s_exp, output_dtype=torch.bfloat16)
+    assert _bits_equal(y_cuda[-1], ref_1)
+    del y_cuda
+
+    with monkeypatch.context() as m:
+        m.setattr(mod, "_cuda_gate_sink", lambda *args, **kwargs: False)
+        y_triton = mod.gate_sink(
+            x_exp, g_exp, l_exp, s_exp, output_dtype=torch.bfloat16
+        )
+    assert _bits_equal(y_triton[-1], ref_1)
+    del y_triton
+
+    splits, comb_heads, tokens = 64, 16, 16385  # 64 * 16385 * 16 * 128 > 2^31
+    o_part = torch.full(
+        (splits, tokens, 1, comb_heads, d), 2.0, device="cuda", dtype=torch.bfloat16
+    )
+    m_part = torch.zeros(
+        (splits, tokens, 1, comb_heads), device="cuda", dtype=torch.float32
+    )
+    gate_c = torch.zeros((tokens, comb_heads * d), device="cuda", dtype=torch.bfloat16)
+    sinks_c = torch.zeros((tokens, comb_heads), device="cuda", dtype=torch.bfloat16)
+    out_comb = mod.combine_gate_sink(o_part, m_part, None, gate=gate_c, sinks=sinks_c)
+    ref_comb = mod.combine_gate_sink(
+        o_part[:, :1].contiguous(),
+        m_part[:, :1].contiguous(),
+        None,
+        gate=gate_c[:1],
+        sinks=sinks_c[:1],
+    )[0]
+    assert _bits_equal(out_comb[-1], ref_comb)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

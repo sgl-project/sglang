@@ -45,11 +45,14 @@ def _gate_sink_kernel(
     LSE,
     Sink,
     Y,
-    SX: tl.constexpr,
-    SG: tl.constexpr,
+    SX0: tl.constexpr,
+    SX1: tl.constexpr,
+    SG0: tl.constexpr,
+    SG1: tl.constexpr,
     SL0: tl.constexpr,
     SL1: tl.constexpr,
-    SS: tl.constexpr,
+    SS0: tl.constexpr,
+    SS1: tl.constexpr,
     H: tl.constexpr,
     D: tl.constexpr,
     GROUP: tl.constexpr,
@@ -60,15 +63,17 @@ def _gate_sink_kernel(
     if USE_PDL:
         tl.extra.cuda.gdc_wait()
         tl.extra.cuda.gdc_launch_dependents()
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     mask = col < H * D
     head = col // D
     source_head = head + (head // GROUP) * (PADDED_GROUP - GROUP)
-    x = tl.load(X + row * SX + source_head * D + col % D, mask, other=0).to(tl.float32)
-    gate = tl.load(Gate + row * SG + col, mask, other=0).to(tl.float32)
+    x = tl.load(X + row * SX0 + (source_head * D + col % D) * SX1, mask, other=0).to(
+        tl.float32
+    )
+    gate = tl.load(Gate + row * SG0 + col * SG1, mask, other=0).to(tl.float32)
     lse = tl.load(LSE + row * SL0 + source_head * SL1, mask, other=0).to(tl.float32)
-    sink = tl.load(Sink + row * SS + head, mask, other=0).to(tl.float32)
+    sink = tl.load(Sink + row * SS0 + head * SS1, mask, other=0).to(tl.float32)
     result = x * _sigmoid(gate)
     result = result * _sigmoid(lse - sink)
     tl.store(Y + row * H * D + col, result, mask)
@@ -101,8 +106,10 @@ def _combine_gate_sink_kernel(
     SMI,
     SMH,
     SQ: tl.constexpr,
-    SG: tl.constexpr,
-    SS: tl.constexpr,
+    SG0: tl.constexpr,
+    SG1: tl.constexpr,
+    SS0: tl.constexpr,
+    SS1: tl.constexpr,
     SY: tl.constexpr,
     H: tl.constexpr,
     D: tl.constexpr,
@@ -113,12 +120,13 @@ def _combine_gate_sink_kernel(
     if USE_PDL:
         tl.extra.cuda.gdc_wait()
         tl.extra.cuda.gdc_launch_dependents()
-    row = tl.program_id(0)
-    head = tl.program_id(1)
+    row = tl.program_id(0).to(tl.int64)
+    head = tl.program_id(1).to(tl.int64)
+    b = tl.cast(B, dtype=tl.int64)
     cols = tl.arange(0, D)
     stat = row * H + head
     m_stat = (row // SQ) * SMB + (row % SQ) * SMI + head * SMH
-    split_ids = tl.arange(0, SPLITS_P)
+    split_ids = tl.arange(0, SPLITS_P).to(tl.int64)
     maxes = tl.load(
         MPartial + split_ids * SM0 + m_stat, split_ids < splits, other=float("-inf")
     )
@@ -126,19 +134,20 @@ def _combine_gate_sink_kernel(
     total = tl.zeros((), tl.float32)
     out = tl.zeros((D,), tl.float32)
     for split in tl.static_range(SPLITS_P):
+        split_i64 = tl.full((), split, tl.int64)
         max_partial = tl.load(
-            MPartial + split * SM0 + m_stat, split < splits, other=float("-inf")
+            MPartial + split_i64 * SM0 + m_stat, split < splits, other=float("-inf")
         )
         active = max_partial > float("-inf")
         correction = _approx(
             (max_partial - max_final) * 1.4426950408889634, "ex2.approx.ftz.f32"
         )
         if HAS_L:
-            partial_sum = tl.load(LPartial + split * B * H + stat, active, other=0)
+            partial_sum = tl.load(LPartial + split_i64 * b * H + stat, active, other=0)
         else:
             partial_sum = tl.where(active, 1.0, 0.0)
         partial_out = tl.load(
-            OPartial + (split * B * H + stat) * D + cols, active, other=0
+            OPartial + (split_i64 * b * H + stat) * D + cols, active, other=0
         )
         total = tl.where(active, tl.fma(correction, partial_sum, total), total)
         out = tl.where(active, tl.fma(correction, partial_out, out), out)
@@ -146,8 +155,8 @@ def _combine_gate_sink_kernel(
         max_final > float("-inf"), out * _approx(total, "rcp.approx.ftz.f32"), out
     )
     lse = max_final + libdevice.log(total)
-    gate = tl.load(Gate + row * SG + head * D + cols).to(tl.float32)
-    sink = tl.load(Sink + row * SS + head).to(tl.float32)
+    gate = tl.load(Gate + row * SG0 + (head * D + cols) * SG1).to(tl.float32)
+    sink = tl.load(Sink + row * SS0 + head * SS1).to(tl.float32)
     result = out * _sigmoid(gate)
     result = result * _sigmoid(lse - sink)
     tl.store(Y + row * SY + head * D + cols, result)
@@ -180,8 +189,8 @@ def combine_gate_sink(o_partial, m_partial, l_partial, *, gate, sinks):
             m_strides[2],
             m_strides[3],
             qlen,
-            gate.stride(0),
-            sinks.stride(0),
+            *gate.stride(),
+            *sinks.stride(),
             out.stride(0),
             heads,
             d,
@@ -306,7 +315,11 @@ def _cuda_gate_sink(output, gate, lse, sinks, result, group, padded_group):
         result.shape[0] >= GATE_SINK_CUDA_MIN_ROWS
         and output.dtype == lse.dtype == torch.float32
         and gate.dtype == sinks.dtype == result.dtype == torch.bfloat16
-        and output.stride(-1) == gate.stride(-1) == result.stride(-1) == 1
+        and output.stride(-1)
+        == gate.stride(-1)
+        == sinks.stride(-1)
+        == result.stride(-1)
+        == 1
         and result.is_contiguous()
         and head_dim % 4 == 0
         and heads * head_dim // 4 <= 1024
@@ -339,10 +352,10 @@ def gate_sink(output, gate, lse, sinks, *, output_dtype, head_groups=None):
             lse,
             sinks,
             result,
-            output.stride(0),
-            gate.stride(0),
+            *output.stride(),
+            *gate.stride(),
             *lse.stride(),
-            sinks.stride(0),
+            *sinks.stride(),
             heads,
             result.shape[1] // heads,
             group,
@@ -367,7 +380,7 @@ def _tau_kernel(
     if USE_PDL:
         tl.extra.cuda.gdc_wait()
         tl.extra.cuda.gdc_launch_dependents()
-    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    i = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     pos = tl.load(Pos + i, i < N, other=0)
     ratio = tl.maximum((pos + 1).to(tl.float32) * (1.0 / FLOOR), 1.0)
     tau = 1.0 + ALPHA * libdevice.log(ratio)
@@ -405,7 +418,7 @@ def _pad_head_groups(
     if USE_PDL:
         tl.extra.cuda.gdc_wait()
         tl.extra.cuda.gdc_launch_dependents()
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     padded_heads: tl.constexpr = HEADS // GROUP * PADDED
     mask = cols < padded_heads * D
