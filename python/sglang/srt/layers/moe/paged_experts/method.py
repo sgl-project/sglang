@@ -10,7 +10,7 @@ from typing import Optional
 import torch
 
 from sglang.srt.configs.load_config import LoadFormat
-from sglang.srt.layers.moe.paged_experts import expert_cache, precopy
+from sglang.srt.layers.moe.paged_experts import expert_cache, formats, precopy
 from sglang.srt.layers.moe.paged_experts.disk_tier import (
     TieredExpertStore,
     fill_file,
@@ -23,7 +23,6 @@ from sglang.srt.layers.moe.paged_experts.formats import (
     FORMATS,
     ExpertFormat,
     PostLoad,
-    UnquantizedFormat,
     expert_params,
     format_for,
 )
@@ -704,24 +703,21 @@ def check_paged_experts_compat(layer, expert_format) -> None:
     # rank. Page the local shards independently and let the layer reduce once,
     # outside the wave loop. No cross-rank agreement on slot ids is needed.
     device = accelerator_type() if parallel.tp_size == 2 else None
-    tp2 = (
-        device == "npu"
-        and supports_ascend_tp2(
-            device=device,
-            tp=parallel.tp_size,
-            moe_tp=layer.moe_tp_size,
-            ep=parallel.ep_size,
-            pp=parallel.pp_size,
-            dp=parallel.dp_size,
-            eager=cuda_graph_fully_disabled(),
-            unquantized=isinstance(expert_format, UnquantizedFormat),
-            dtype=layer.params_dtype,
-            slots=num_resident,
-            spec=bool(get_spec().speculative_algorithm),
-            disk=get_exec().moe.paged_experts_enable_disk
-            or get_exec().moe.paged_experts_host_memory_gb is not None,
-            ascend=get_moe_runner_backend().is_ascend(),
-        )
+    tp2 = device == "npu" and supports_ascend_tp2(
+        device=device,
+        tp=parallel.tp_size,
+        moe_tp=layer.moe_tp_size,
+        ep=parallel.ep_size,
+        pp=parallel.pp_size,
+        dp=parallel.dp_size,
+        eager=cuda_graph_fully_disabled(),
+        unquantized=isinstance(expert_format, formats.UnquantizedFormat),
+        dtype=layer.params_dtype,
+        slots=num_resident,
+        spec=bool(get_spec().speculative_algorithm),
+        disk=get_exec().moe.paged_experts_enable_disk
+        or get_exec().moe.paged_experts_host_memory_gb is not None,
+        ascend=get_moe_runner_backend().is_ascend(),
     )
     for name in ("tp_size", "ep_size", "pp_size", "dp_size"):
         if getattr(parallel, name) > 1 and not (name == "tp_size" and tp2):
