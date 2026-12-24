@@ -213,9 +213,11 @@ def handle_moe_kernel_config(server_args: Any):
 
     if view.moe_runner_backend == "flashinfer_batch_invariant":
         from sglang.srt.arg_groups.overrides import (
+            _SUPPORTED_BI_MOE_QUANTIZATIONS,
             _effective_moe_quantization,
             _flashinfer_bi_moe_platform_reason,
             _flashinfer_bi_moe_unsupported_arch,
+            _has_mixed_fp4_experts,
             _lora_targets_moe_experts,
         )
 
@@ -224,7 +226,21 @@ def handle_moe_kernel_config(server_args: Any):
                 "--moe-runner-backend flashinfer_batch_invariant requires "
                 "--enable-deterministic-inference."
             )
-        platform_reason = _flashinfer_bi_moe_platform_reason()
+        if _has_mixed_fp4_experts(view):
+            raise ValueError(
+                "--moe-runner-backend flashinfer_batch_invariant does not support "
+                "mixed FP8 checkpoints with MXFP4-packed routed experts "
+                "(is_fp4_experts=True)."
+            )
+        effective_quant = _effective_moe_quantization(view)
+        if effective_quant not in _SUPPORTED_BI_MOE_QUANTIZATIONS:
+            raise ValueError(
+                "--moe-runner-backend flashinfer_batch_invariant supports "
+                "quantization in "
+                f"{list(_SUPPORTED_BI_MOE_QUANTIZATIONS)}, "
+                f"got quantization={effective_quant!r}."
+            )
+        platform_reason = _flashinfer_bi_moe_platform_reason(effective_quant)
         if platform_reason is not None:
             raise ValueError(
                 f"--moe-runner-backend flashinfer_batch_invariant {platform_reason}."
@@ -234,12 +250,6 @@ def handle_moe_kernel_config(server_args: Any):
             raise ValueError(
                 "--moe-runner-backend flashinfer_batch_invariant does not support "
                 f"architecture {unsupported_arch!r}."
-            )
-        effective_quant = _effective_moe_quantization(view)
-        if effective_quant is not None:
-            raise ValueError(
-                "--moe-runner-backend flashinfer_batch_invariant currently supports "
-                f"unquantized bfloat16 MoE only, got quantization={effective_quant!r}."
             )
         if view.moe_a2a_backend != "none":
             raise ValueError(

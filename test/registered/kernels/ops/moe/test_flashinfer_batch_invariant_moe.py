@@ -32,6 +32,7 @@ from sglang.srt.layers.moe.moe_runner.flashinfer_batch_invariant import (
     DIRECT_WEIGHT_UPDATE_ERROR,
     FlashInferBatchInvariantMoeQuantInfo,
     FlashInferBatchInvariantRunnerCore,
+    FlashInferBiLayerState,
     _initial_tune_max_tokens,
     interleave_w13_gate_up_inplace,
     restore_w13_gate_up_inplace,
@@ -545,8 +546,8 @@ class TestFlashInferBatchInvariantMoE(CustomTestCase):
                 with_bias=True,
             ).cuda()
 
-        # _initial_tune_max_tokens scales by num_dp_ranks (covering --attn-dp-size),
-        # and exceeding _tune_max_tokens (e.g. --chunked-prefill-size -1) rebuilds.
+        # _initial_tune_max_tokens scales by num_dp_ranks, and exceeding
+        # _tune_max_tokens rebuilds cleanly.
         base_ceiling = _initial_tune_max_tokens()
         with unittest.mock.patch(
             "sglang.srt.layers.moe.moe_runner.flashinfer_batch_invariant.get_parallel"
@@ -576,6 +577,576 @@ class TestFlashInferBatchInvariantMoE(CustomTestCase):
         ).hidden_states
         self.assertEqual(tuple(out.shape), (17, 256))
         self.assertGreaterEqual(core._tune_max_tokens, 32)
+
+    def test_quantized_modes_situ_cuda_graph_and_refit(self):
+        from flashinfer.batch_invariant.quantization.layout import unswizzle_sf
+        from flashinfer.fused_moe import (
+            BatchInvariantFp4Config,
+            BatchInvariantFp8BlockConfig,
+            BatchInvariantFp8PerTensorConfig,
+            QuantConfig,
+            QuantFormat,
+        )
+
+        from sglang.srt.layers.moe.moe_runner.flashinfer_batch_invariant import (
+            flashinfer_bi_activation,
+        )
+        from sglang.srt.layers.quantization.fp8 import Fp8Config
+        from sglang.srt.layers.quantization.mxfp4 import Mxfp4Config
+
+        torch.manual_seed(77)
+        e, inter, hidden, topk, m = 8, 256, 512, 2, 65
+        x = torch.randn(m, hidden, device="cuda", dtype=torch.bfloat16) / 10
+        w13_bf16 = (
+            torch.randn(e, 2 * inter, hidden, device="cuda", dtype=torch.bfloat16) / 15
+        )
+        w2_bf16 = (
+            torch.randn(e, hidden, inter, device="cuda", dtype=torch.bfloat16) / 15
+        )
+        topk_ids = torch.randint(0, e, (m, topk), device="cuda", dtype=torch.int32)
+        topk_weights = torch.softmax(torch.randn(m, topk, device="cuda"), dim=-1)
+
+        def deinterleave(t: torch.Tensor) -> torch.Tensor:
+            v = t.view(e, inter // 8, 2, 8, -1)
+            return torch.cat(
+                [v[:, :, 1].reshape(e, inter, -1), v[:, :, 0].reshape(e, inter, -1)],
+                dim=1,
+            ).contiguous()
+
+        def unswiz(flat: torch.Tensor, rows: int, k_dim: int, blk: int) -> torch.Tensor:
+            return torch.stack(
+                [
+                    unswizzle_sf(flat[i].reshape(-1).cpu(), rows, k_dim, blk, "128x4")
+                    for i in range(e)
+                ]
+            ).to("cuda")
+
+        w13_up_gate = torch.cat(
+            [w13_bf16[:, inter:], w13_bf16[:, :inter]], dim=1
+        ).contiguous()
+
+        # 1. Verify all 0.7.8 quantized modes + SiTU through FlashInferBiLayerState & RunnerCore.
+        for mode, act_name, rtol, atol in (
+            ("fp8_per_tensor", "silu", 8e-2, 8e-2),
+            ("deepseek_fp8", "silu", 8e-2, 8e-2),
+            ("mxfp8", "silu", 8e-2, 8e-2),
+            ("nvfp4_static", "silu", 2e-1, 2e-1),
+            ("nvfp4_per_token", "silu", 2e-1, 2e-1),
+            ("mxfp4_mxfp8", "silu", 2e-1, 2e-1),
+            ("mxfp4_mxfp8", "situ", 2e-1, 2e-1),
+            ("mxfp4", "silu", 2.5e-1, 2.5e-1),
+        ):
+            with self.subTest(mode=mode, act=act_name):
+                cfg = MoeRunnerConfig(
+                    num_experts=e,
+                    num_local_experts=e,
+                    hidden_size=hidden,
+                    intermediate_size_per_partition=inter,
+                    top_k=topk,
+                    params_dtype=torch.bfloat16,
+                    activation=act_name,
+                    is_gated=True,
+                    gemm1_alpha=1.8 if act_name == "situ" else None,
+                    gemm1_clamp_limit=2.5 if act_name == "situ" else None,
+                )
+                fi_act = flashinfer_bi_activation(cfg)
+                holder = torch.nn.Module()
+                holder.moe_ep_rank = 0
+
+                if mode == "fp8_per_tensor":
+                    rv = BatchInvariantFp8PerTensorConfig.prepare_weights(
+                        w13_up_gate,
+                        w2_bf16,
+                        hidden_states_scale_global=8.0,
+                        intermediate_scale_global=8.0,
+                        activation=fi_act,
+                    )
+                    holder.register_parameter(
+                        "w13_weight",
+                        torch.nn.Parameter(
+                            deinterleave(rv["w1q"].view(torch.uint8)).view(
+                                torch.float8_e4m3fn
+                            ),
+                            False,
+                        ),
+                    )
+                    holder.register_parameter(
+                        "w2_weight", torch.nn.Parameter(rv["w2q"].clone(), False)
+                    )
+                    holder.register_parameter(
+                        "w13_weight_scale",
+                        torch.nn.Parameter(rv["s_w1"].clone(), False),
+                    )
+                    holder.register_parameter(
+                        "w2_weight_scale",
+                        torch.nn.Parameter(rv["s_w2"].clone(), False),
+                    )
+                    holder.register_parameter(
+                        "w13_input_scale", torch.nn.Parameter(rv["s_x"].clone(), False)
+                    )
+                    holder.register_parameter(
+                        "w2_input_scale",
+                        torch.nn.Parameter(rv["s_inter"].clone(), False),
+                    )
+                elif mode in ("deepseek_fp8", "mxfp8"):
+                    q = (
+                        QuantConfig(
+                            weight=QuantFormat.MXFP8, activation=QuantFormat.MXFP8
+                        )
+                        if mode == "mxfp8"
+                        else QuantConfig(
+                            weight=QuantFormat.DeepSeekFp8,
+                            activation=QuantFormat.DeepSeekFp8,
+                        )
+                    )
+                    rv = BatchInvariantFp8BlockConfig.prepare_weights(
+                        w13_up_gate, w2_bf16, quant=q, activation=fi_act
+                    )
+                    s1 = (
+                        deinterleave(unswiz(rv["w1_sf"], 2 * inter, hidden, 32))
+                        if mode == "mxfp8"
+                        else torch.cat(
+                            [
+                                rv["w1_sf"][:, rv["w1_sf"].shape[1] // 2 :],
+                                rv["w1_sf"][:, : rv["w1_sf"].shape[1] // 2],
+                            ],
+                            dim=1,
+                        ).contiguous()
+                    )
+                    s2 = (
+                        unswiz(rv["w2_sf"], hidden, inter, 32)
+                        if mode == "mxfp8"
+                        else rv["w2_sf"].clone()
+                    )
+                    holder.register_parameter(
+                        "w13_weight",
+                        torch.nn.Parameter(
+                            deinterleave(rv["w1"].view(torch.uint8)).view(
+                                torch.float8_e4m3fn
+                            ),
+                            False,
+                        ),
+                    )
+                    holder.register_parameter(
+                        "w2_weight", torch.nn.Parameter(rv["w2"].clone(), False)
+                    )
+                    holder.register_parameter(
+                        "w13_weight_scale_inv", torch.nn.Parameter(s1, False)
+                    )
+                    holder.register_parameter(
+                        "w2_weight_scale_inv", torch.nn.Parameter(s2, False)
+                    )
+                elif mode in ("nvfp4_static", "nvfp4_per_token"):
+                    rv = BatchInvariantFp4Config.prepare_weights(
+                        w13_up_gate,
+                        w2_bf16,
+                        quant=QuantConfig(
+                            weight=QuantFormat.NVFP4, activation=QuantFormat.NVFP4
+                        ),
+                        activation=fi_act,
+                    )
+                    s1 = deinterleave(
+                        unswiz(rv["gemm1_weights_scale"], 2 * inter, hidden, 16)
+                    ).view(torch.float8_e4m3fn)
+                    s2 = unswiz(rv["gemm2_weights_scale"], hidden, inter, 16).view(
+                        torch.float8_e4m3fn
+                    )
+                    holder.register_parameter(
+                        "w13_weight",
+                        torch.nn.Parameter(deinterleave(rv["gemm1_weights"]), False),
+                    )
+                    holder.register_parameter(
+                        "w2_weight",
+                        torch.nn.Parameter(rv["gemm2_weights"].clone(), False),
+                    )
+                    holder.register_parameter(
+                        "w13_weight_scale", torch.nn.Parameter(s1, False)
+                    )
+                    holder.register_parameter(
+                        "w2_weight_scale", torch.nn.Parameter(s2, False)
+                    )
+                    holder.register_parameter(
+                        "w13_weight_scale_2",
+                        torch.nn.Parameter(rv["gemm1_alpha"].clone(), False),
+                    )
+                    holder.register_parameter(
+                        "w2_weight_scale_2",
+                        torch.nn.Parameter(rv["gemm2_alpha"].clone(), False),
+                    )
+                    holder.register_parameter(
+                        "w2_input_scale",
+                        torch.nn.Parameter(
+                            torch.full((e,), 1e-3, device="cuda", dtype=torch.float32),
+                            False,
+                        ),
+                    )
+                else:
+                    rv = BatchInvariantFp4Config.prepare_weights(
+                        w13_up_gate,
+                        w2_bf16,
+                        quant=QuantConfig(
+                            weight=QuantFormat.MXFP4, activation=QuantFormat.MXFP4
+                        ),
+                        activation=fi_act,
+                    )
+                    s1 = deinterleave(
+                        unswiz(rv["gemm1_weights_scale"], 2 * inter, hidden, 32)
+                    )
+                    s2 = unswiz(rv["gemm2_weights_scale"], hidden, inter, 32)
+                    holder.register_parameter(
+                        "w13_weight",
+                        torch.nn.Parameter(deinterleave(rv["gemm1_weights"]), False),
+                    )
+                    holder.register_parameter(
+                        "w2_weight",
+                        torch.nn.Parameter(rv["gemm2_weights"].clone(), False),
+                    )
+                    holder.register_parameter(
+                        "w13_weight_scale", torch.nn.Parameter(s1, False)
+                    )
+                    holder.register_parameter(
+                        "w2_weight_scale", torch.nn.Parameter(s2, False)
+                    )
+
+                state = FlashInferBiLayerState(mode)
+                state.prepare_after_loading(holder, cfg)
+                buf_ptrs = {k: b.data_ptr() for k, b in holder.named_buffers()}
+                self.assertTrue(buf_ptrs)
+
+                core = FlashInferBatchInvariantRunnerCore(cfg)
+                qinfo = state.build_quant_info(holder)
+                full = core.run_from_dispatch(
+                    StandardDispatchOutput(
+                        x, None, StandardTopKOutput(topk_weights, topk_ids, None)
+                    ),
+                    qinfo,
+                    cfg,
+                ).hidden_states
+                sub = core.run_from_dispatch(
+                    StandardDispatchOutput(
+                        x[:7],
+                        None,
+                        StandardTopKOutput(topk_weights[:7], topk_ids[:7], None),
+                    ),
+                    qinfo,
+                    cfg,
+                ).hidden_states
+                self.assertTrue(torch.equal(sub, full[:7]))
+
+                # Verify restore -> re-prepare preserves every buffer address
+                # (required by CUDA graph replay and sglang_memory_saver).
+                state.restore_before_loading(holder, cfg)
+                state.prepare_after_loading(holder, cfg)
+                self.assertEqual(
+                    {k: b.data_ptr() for k, b in holder.named_buffers()}, buf_ptrs
+                )
+                after = core.run_from_dispatch(
+                    StandardDispatchOutput(
+                        x, None, StandardTopKOutput(topk_weights, topk_ids, None)
+                    ),
+                    state.build_quant_info(holder),
+                    cfg,
+                ).hidden_states
+                self.assertTrue(torch.equal(after, full))
+
+                # Compare against BF16 BI MoE on same weights & activation.
+                bf16_core = FlashInferBatchInvariantRunnerCore(cfg)
+                w13_i = w13_bf16.clone()
+                interleave_w13_gate_up_inplace(w13_i)
+                bf16_ref = bf16_core.run_from_dispatch(
+                    StandardDispatchOutput(
+                        x, None, StandardTopKOutput(topk_weights, topk_ids, None)
+                    ),
+                    FlashInferBatchInvariantMoeQuantInfo(
+                        w13_weight=w13_i, w2_weight=w2_bf16
+                    ),
+                    cfg,
+                ).hidden_states
+                torch.testing.assert_close(full, bf16_ref, rtol=rtol, atol=atol)
+
+        # 2. Real FusedMoE integration check on Fp8MoEMethod (128x128 block) and Mxfp4MoEMethod.
+        with get_flags().moe.override(
+            runner_backend=MoeRunnerBackend.FLASHINFER_BATCH_INVARIANT,
+            runner_backend_explicit=True,
+        ):
+            fp8_layer = FusedMoE(
+                num_experts=e,
+                top_k=topk,
+                hidden_size=hidden,
+                intermediate_size=inter,
+                layer_id=0,
+                params_dtype=torch.bfloat16,
+                quant_config=Fp8Config(
+                    is_checkpoint_fp8_serialized=True,
+                    activation_scheme="dynamic",
+                    weight_block_size=[128, 128],
+                ),
+            ).cuda()
+            self.assertEqual(
+                fp8_layer.runner_backend, MoeRunnerBackend.FLASHINFER_BATCH_INVARIANT
+            )
+            mxfp4_layer = FusedMoE(
+                num_experts=e,
+                top_k=topk,
+                hidden_size=hidden,
+                intermediate_size=inter,
+                layer_id=0,
+                params_dtype=torch.bfloat16,
+                quant_config=Mxfp4Config(),
+                with_bias=False,
+            ).cuda()
+            self.assertEqual(
+                mxfp4_layer.runner_backend, MoeRunnerBackend.FLASHINFER_BATCH_INVARIANT
+            )
+            self.assertFalse(mxfp4_layer.quant_method._mxfp4_gate_up_interleaved())
+            mxfp4_gptoss = FusedMoE(
+                num_experts=e,
+                top_k=topk,
+                hidden_size=hidden,
+                intermediate_size=inter,
+                layer_id=0,
+                params_dtype=torch.bfloat16,
+                quant_config=Mxfp4Config(),
+                with_bias=False,
+                gemm1_alpha=1.702,
+                gemm1_clamp_limit=7.0,
+                gate_up_interleaved=True,
+            ).cuda()
+            self.assertTrue(mxfp4_gptoss.quant_method._mxfp4_gate_up_interleaved())
+            # Online dynamic FP8 (is_checkpoint_fp8_serialized=False) has no static
+            # input scales and must be rejected explicitly rather than crashing later.
+            with self.assertRaisesRegex(ValueError, "serialized FP8 checkpoint"):
+                FusedMoE(
+                    num_experts=e,
+                    top_k=topk,
+                    hidden_size=hidden,
+                    intermediate_size=inter,
+                    layer_id=0,
+                    params_dtype=torch.bfloat16,
+                    quant_config=Fp8Config(
+                        is_checkpoint_fp8_serialized=False,
+                        activation_scheme="dynamic",
+                    ),
+                ).cuda()
+            # Quantized BI MoE also requires bfloat16 activations/output.
+            with self.assertRaisesRegex(ValueError, "requires bfloat16"):
+                FusedMoE(
+                    num_experts=e,
+                    top_k=topk,
+                    hidden_size=hidden,
+                    intermediate_size=inter,
+                    layer_id=0,
+                    params_dtype=torch.float16,
+                    quant_config=Mxfp4Config(),
+                    with_bias=False,
+                ).cuda()
+
+        # 3. Auto-selected fallbacks & contract checks:
+        #    - online dynamic FP8 raises ValueError (Triton dynamic per-tensor FP8 is
+        #      not batch-invariant);
+        #    - biased MXFP4 with intermediate_size % 64 != 0 resolves fallback in
+        #      create_weights so Triton's 64-element intermediate padding is applied;
+        #    - MXFP8 accepts 32-aligned intermediate_size=192 (% 128 != 0) and raises
+        #      on unsupported bias/unaligned shapes;
+        #    - _check_static_shape_078 accepts all modes across SM100/103/107
+        #      (including SM107 mxfp4w8a_k64);
+        #    - W4A16_NVFP4 (`is_w4a16=True`) selects `nvfp4_per_token`.
+        from sglang.srt.layers.moe.moe_runner.flashinfer_batch_invariant import (
+            SUPPORTED_BI_MOE_MODES,
+            _check_static_shape_078,
+        )
+        from sglang.srt.layers.quantization.modelopt_quant import ModelOptFp4Config
+
+        for arch in (100, 103, 107):
+            for bi_m in SUPPORTED_BI_MOE_MODES:
+                _check_static_shape_078(bi_m, arch, e, topk, hidden, inter, True)
+
+        with get_flags().moe.override(
+            runner_backend=MoeRunnerBackend.FLASHINFER_BATCH_INVARIANT,
+            runner_backend_explicit=False,
+        ):
+            with self.assertRaisesRegex(
+                ValueError, "no other batch-invariant MoE runner"
+            ):
+                FusedMoE(
+                    num_experts=e,
+                    top_k=topk,
+                    hidden_size=hidden,
+                    intermediate_size=inter,
+                    layer_id=0,
+                    params_dtype=torch.bfloat16,
+                    quant_config=Fp8Config(
+                        is_checkpoint_fp8_serialized=False,
+                        activation_scheme="dynamic",
+                    ),
+                ).cuda()
+
+            biased_mxfp4 = FusedMoE(
+                num_experts=e,
+                top_k=topk,
+                hidden_size=hidden,
+                intermediate_size=96,
+                layer_id=0,
+                params_dtype=torch.bfloat16,
+                quant_config=Mxfp4Config(),
+                with_bias=True,
+            ).cuda()
+            self.assertEqual(biased_mxfp4.runner_backend, MoeRunnerBackend.TRITON)
+            # 96 rounded up to Triton's 64-alignment -> 128, so 2 * 128 = 256 rows.
+            self.assertEqual(biased_mxfp4.w13_weight.shape[1], 256)
+
+            mxfp8_192 = FusedMoE(
+                num_experts=e,
+                top_k=topk,
+                hidden_size=hidden,
+                intermediate_size=192,
+                layer_id=0,
+                params_dtype=torch.bfloat16,
+                quant_config=Fp8Config(
+                    is_checkpoint_fp8_serialized=True,
+                    activation_scheme="dynamic",
+                    use_mxfp8=True,
+                ),
+            ).cuda()
+            self.assertEqual(
+                mxfp8_192.runner_backend, MoeRunnerBackend.FLASHINFER_BATCH_INVARIANT
+            )
+
+            with self.assertRaisesRegex(
+                ValueError, "no other batch-invariant MoE runner"
+            ):
+                FusedMoE(
+                    num_experts=e,
+                    top_k=topk,
+                    hidden_size=hidden,
+                    intermediate_size=80,
+                    layer_id=0,
+                    params_dtype=torch.bfloat16,
+                    quant_config=Fp8Config(
+                        is_checkpoint_fp8_serialized=True,
+                        activation_scheme="dynamic",
+                        use_mxfp8=True,
+                    ),
+                ).cuda()
+
+            nvfp4a16_cfg = ModelOptFp4Config(
+                is_checkpoint_nvfp4_serialized=True,
+                kv_cache_quant_algo=None,
+                group_size=16,
+                use_per_token_activation=False,
+            )
+            nvfp4a16_cfg.is_w4a16 = True
+            nvfp4a16_layer = FusedMoE(
+                num_experts=e,
+                top_k=topk,
+                hidden_size=hidden,
+                intermediate_size=inter,
+                layer_id=0,
+                params_dtype=torch.bfloat16,
+                quant_config=nvfp4a16_cfg,
+            ).cuda()
+            self.assertEqual(
+                nvfp4a16_layer.quant_method._bi_state.mode, "nvfp4_per_token"
+            )
+
+        # 4. NVFP4 with untied [gate, up] global scales (g1_gate != g1_up) must not
+        #    mutate w13_weight_scale in-place across partial w13_weight-only reloads.
+        cfg_nv = MoeRunnerConfig(
+            num_experts=e,
+            num_local_experts=e,
+            hidden_size=hidden,
+            intermediate_size_per_partition=inter,
+            top_k=topk,
+            params_dtype=torch.bfloat16,
+            activation="silu",
+            is_gated=True,
+        )
+        rv_nv = BatchInvariantFp4Config.prepare_weights(
+            w13_up_gate,
+            w2_bf16,
+            quant=QuantConfig(weight=QuantFormat.NVFP4, activation=QuantFormat.NVFP4),
+            activation=flashinfer_bi_activation(cfg_nv),
+        )
+        s1_nv = deinterleave(
+            unswiz(rv_nv["gemm1_weights_scale"], 2 * inter, hidden, 16)
+        ).view(torch.float8_e4m3fn)
+        s2_nv = unswiz(rv_nv["gemm2_weights_scale"], hidden, inter, 16).view(
+            torch.float8_e4m3fn
+        )
+        untied_s2 = torch.stack(
+            [rv_nv["gemm1_alpha"] * 0.5, rv_nv["gemm1_alpha"]], dim=1
+        ).contiguous()
+        nv_holder = torch.nn.Module()
+        nv_holder.moe_ep_rank = 0
+        w13_canon = deinterleave(rv_nv["gemm1_weights"])
+        nv_holder.register_parameter(
+            "w13_weight", torch.nn.Parameter(w13_canon.clone(), False)
+        )
+        nv_holder.register_parameter(
+            "w2_weight", torch.nn.Parameter(rv_nv["gemm2_weights"].clone(), False)
+        )
+        nv_holder.register_parameter(
+            "w13_weight_scale", torch.nn.Parameter(s1_nv.clone(), False)
+        )
+        nv_holder.register_parameter(
+            "w2_weight_scale", torch.nn.Parameter(s2_nv.clone(), False)
+        )
+        nv_holder.register_parameter(
+            "w13_weight_scale_2", torch.nn.Parameter(untied_s2, False)
+        )
+        nv_holder.register_parameter(
+            "w2_weight_scale_2", torch.nn.Parameter(rv_nv["gemm2_alpha"].clone(), False)
+        )
+        nv_state = FlashInferBiLayerState("nvfp4_per_token")
+        nv_state.prepare_after_loading(nv_holder, cfg_nv)
+        self.assertTrue(
+            torch.equal(
+                nv_holder.w13_weight_scale.view(torch.uint8), s1_nv.view(torch.uint8)
+            )
+        )
+        nv_core = FlashInferBatchInvariantRunnerCore(cfg_nv)
+        out_first = nv_core.run_from_dispatch(
+            StandardDispatchOutput(
+                x, None, StandardTopKOutput(topk_weights, topk_ids, None)
+            ),
+            nv_state.build_quant_info(nv_holder),
+            cfg_nv,
+        ).hidden_states
+        # Partial reload updating only w13_weight (leaving w13_weight_scale untouched):
+        nv_state.maybe_restore_for_param_load(nv_holder, nv_holder.w13_weight, cfg_nv)
+        nv_holder.w13_weight.data.copy_(w13_canon)
+        nv_state.prepare_after_loading(nv_holder, cfg_nv)
+        out_second = nv_core.run_from_dispatch(
+            StandardDispatchOutput(
+                x, None, StandardTopKOutput(topk_weights, topk_ids, None)
+            ),
+            nv_state.build_quant_info(nv_holder),
+            cfg_nv,
+        ).hidden_states
+        self.assertTrue(torch.equal(out_first, out_second))
+
+        # Non-w13_weight parameters (w2_weight, w13_weight_scale) must use identity
+        # comparison (`is`, never `Tensor == Tensor`), mark `_pending_post_load`
+        # without de-interleaving `w13_weight`, and refresh swizzled scales on prepare.
+        w13_interleaved_snap = nv_holder.w13_weight.clone()
+        for non_w13 in (nv_holder.w2_weight, nv_holder.w13_weight_scale):
+            nv_state.maybe_restore_for_param_load(nv_holder, non_w13, cfg_nv)
+            self.assertTrue(torch.equal(nv_holder.w13_weight, w13_interleaved_snap))
+            with self.assertRaisesRegex(RuntimeError, "process_weights_after_loading"):
+                nv_state.build_quant_info(nv_holder)
+            nv_state.prepare_after_loading(nv_holder, cfg_nv)
+            self.assertTrue(
+                torch.equal(
+                    nv_core.run_from_dispatch(
+                        StandardDispatchOutput(
+                            x, None, StandardTopKOutput(topk_weights, topk_ids, None)
+                        ),
+                        nv_state.build_quant_info(nv_holder),
+                        cfg_nv,
+                    ).hidden_states,
+                    out_first,
+                )
+            )
 
 
 if __name__ == "__main__":

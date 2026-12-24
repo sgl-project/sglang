@@ -1486,10 +1486,13 @@ def _flashinfer_bi_moe_unsupported_arch(view: Any) -> Optional[str]:
     return None
 
 
-def _flashinfer_bi_moe_platform_reason() -> Optional[str]:
+def _flashinfer_bi_moe_platform_reason(
+    effective_quant: Optional[str] = None,
+) -> Optional[str]:
     from sglang.srt.batch_invariant_ops.flashinfer_support import (
         flashinfer_bi_moe_bf16_sm_supported,
         has_flashinfer_bi_moe_bf16,
+        has_flashinfer_bi_moe_quant,
     )
 
     platform = get_platform()
@@ -1497,6 +1500,8 @@ def _flashinfer_bi_moe_platform_reason() -> Optional[str]:
         return "requires an SM100 / SM103 / SM107 CUDA device"
     if not platform.has_flashinfer or not has_flashinfer_bi_moe_bf16():
         return "FlashInfer batch-invariant BF16 MoE is unavailable"
+    if effective_quant is not None and not has_flashinfer_bi_moe_quant():
+        return "FlashInfer quantized batch-invariant MoE (>= 0.7.8) is unavailable"
     device_sm = platform.device_sm
     if 100 <= device_sm < 110 and not flashinfer_bi_moe_bf16_sm_supported(device_sm):
         return f"compute capability sm{device_sm} is not supported by BatchInvariantBf16Config"
@@ -1505,27 +1510,77 @@ def _flashinfer_bi_moe_platform_reason() -> Optional[str]:
 
 def _effective_moe_quantization(view: Any) -> Optional[str]:
     """Effective checkpoint/CLI quantization method for MoE backend gating."""
-    if view.quantization is not None:
-        return view.quantization
+    from sglang.srt.connector import ConnectorType
+    from sglang.srt.utils.common import parse_connector_type
+
+    is_instance = parse_connector_type(view.model_path) == ConnectorType.INSTANCE
+    quant = view.quantization
+    if quant is None and not is_instance:
+        try:
+            quant = model_config_of(view).quantization
+        except Exception:
+            quant = None
+    if quant == "compressed-tensors" and not is_instance:
+        try:
+            mc = model_config_of(view)
+        except Exception:
+            return quant
+        from sglang.srt.arg_groups.model_override_base import _is_mxfp4_pack_quantized
+
+        archs = mc.hf_config.architectures or ()
+        expert_layout = str(mc.hf_quant_config.get("expert_layout") or "").lower()
+        if (
+            _is_mxfp4_pack_quantized(mc.hf_config)
+            and expert_layout != "split"
+            and not any(a.startswith(("HYV4", "GraniteMoe")) for a in archs)
+        ):
+            return "mxfp4"
+    return quant
+
+
+def _has_mixed_fp4_experts(view: Any) -> bool:
     from sglang.srt.connector import ConnectorType
     from sglang.srt.utils.common import parse_connector_type
 
     if parse_connector_type(view.model_path) == ConnectorType.INSTANCE:
-        return None
+        return False
     try:
-        return model_config_of(view).quantization
+        return bool(model_config_of(view).is_fp4_experts)
     except Exception:
-        return None
+        return False
 
 
-def _is_unquantized_bf16_moe_model(view: Any) -> bool:
+_SUPPORTED_BI_MOE_QUANTIZATIONS: tuple[Optional[str], ...] = (
+    None,
+    "fp8",
+    "mxfp8",
+    "modelopt_fp8",
+    "modelopt_fp4",
+    "mxfp4",
+)
+
+# Under --moe-runner-backend auto, enable FlashInfer BI only where it wins or is
+# the sole batch-invariant CUDA runner (BF16, 128x128 block FP8, MXFP8, NVFP4).
+# Per-tensor FP8 (fp8 / modelopt_fp8) and MXFP4 stay on Triton det / their
+# configured runner unless --moe-runner-backend flashinfer_batch_invariant is
+# passed explicitly.
+_AUTO_BI_MOE_QUANTIZATIONS: tuple[Optional[str], ...] = (
+    None,
+    "fp8",
+    "mxfp8",
+    "modelopt_fp4",
+)
+
+
+def _is_auto_bi_moe_candidate_model(view: Any) -> bool:
     import torch
 
     from sglang.srt.arg_groups.lora_hook import _has_routed_experts
     from sglang.srt.connector import ConnectorType
     from sglang.srt.utils.common import parse_connector_type
 
-    if _effective_moe_quantization(view) is not None:
+    effective_quant = _effective_moe_quantization(view)
+    if effective_quant not in _AUTO_BI_MOE_QUANTIZATIONS:
         return False
     if parse_connector_type(view.model_path) == ConnectorType.INSTANCE:
         return False
@@ -1533,9 +1588,47 @@ def _is_unquantized_bf16_moe_model(view: Any) -> bool:
         model_config = model_config_of(view)
     except Exception:
         return False
+    if model_config.is_fp4_experts:
+        return False
     if not _has_routed_experts(model_config):
         return False
-    return model_config.dtype == torch.bfloat16
+    if model_config.dtype != torch.bfloat16:
+        return False
+    if effective_quant == "fp8":
+        qcfg = model_config.hf_quant_config
+        wbs = qcfg.get("weight_block_size")
+        is_mxfp8_ckpt = bool(qcfg.get("use_mxfp8")) or qcfg.get("scale_fmt") == "ue8m0"
+        if wbs not in ([128, 128], (128, 128)) and not is_mxfp8_ckpt:
+            return False
+    return True
+
+
+def _is_static_per_tensor_fp8_moe_model(view: Any) -> bool:
+    from sglang.srt.arg_groups.lora_hook import _has_routed_experts
+    from sglang.srt.connector import ConnectorType
+    from sglang.srt.utils.common import parse_connector_type
+
+    effective_quant = _effective_moe_quantization(view)
+    if effective_quant not in ("fp8", "modelopt_fp8"):
+        return False
+    if parse_connector_type(view.model_path) == ConnectorType.INSTANCE:
+        return False
+    try:
+        mc = model_config_of(view)
+    except Exception:
+        return False
+    if mc.is_fp4_experts or not _has_routed_experts(mc):
+        return False
+    if effective_quant == "modelopt_fp8":
+        return True
+    qcfg = mc.hf_quant_config
+    return (
+        qcfg.get("quant_method") == "fp8"
+        and qcfg.get("weight_block_size") is None
+        and not qcfg.get("use_mxfp8")
+        and qcfg.get("scale_fmt") != "ue8m0"
+        and qcfg.get("activation_scheme") == "static"
+    )
 
 
 @register_post_process
@@ -1545,7 +1638,7 @@ def _deterministic_moe_runner_backend(view: Any) -> dict:
 
     effective_quant = _effective_moe_quantization(view)
 
-    # FlashInfer's TRT-LLM BF16 MoE has no batch-invariance contract.
+    # FlashInfer's TRT-LLM MoE has no batch-invariance contract.
     if effective_quant is None and view.moe_runner_backend == "flashinfer_trtllm":
         if record_of(view).moe_runner_backend != "auto":
             raise ValueError(
@@ -1562,25 +1655,29 @@ def _deterministic_moe_runner_backend(view: Any) -> dict:
     if (
         envs.SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_KERNELS.get()
         and view.rl_on_policy_target is None
-        and effective_quant is None
+        and effective_quant in _AUTO_BI_MOE_QUANTIZATIONS
         and view.moe_a2a_backend == "none"
         and view.ep_size == 1
         and not view.enable_eplb
-        and _flashinfer_bi_moe_platform_reason() is None
+        and _flashinfer_bi_moe_platform_reason(effective_quant) is None
         and _flashinfer_bi_moe_unsupported_arch(view) is None
         and not _lora_targets_moe_experts(view)
-        and _is_unquantized_bf16_moe_model(view)
+        and _is_auto_bi_moe_candidate_model(view)
     ):
         logger.info(
-            "Use flashinfer_batch_invariant as MoE runner backend for BF16 MoE "
-            "under deterministic inference."
+            "Use flashinfer_batch_invariant as MoE runner backend for %s MoE "
+            "under deterministic inference.",
+            "BF16" if effective_quant is None else effective_quant,
         )
         return {"moe_runner_backend": "flashinfer_batch_invariant"}
 
-    if effective_quant is None and view.moe_runner_backend == "flashinfer_trtllm":
+    if view.moe_runner_backend == "flashinfer_trtllm" and (
+        effective_quant is None or _is_static_per_tensor_fp8_moe_model(view)
+    ):
         logger.warning(
-            "MoE runner backend is set to triton for BF16 MoE because "
-            "deterministic inference is enabled."
+            "MoE runner backend is set to triton for %s MoE because "
+            "deterministic inference is enabled.",
+            "BF16" if effective_quant is None else effective_quant,
         )
         return {"moe_runner_backend": "triton"}
     return {}

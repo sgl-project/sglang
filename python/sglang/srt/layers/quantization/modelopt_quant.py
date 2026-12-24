@@ -1319,6 +1319,7 @@ class ModelOptFp8MoEMethod(FusedMoEMethodBase):
     def __init__(self, quant_config: ModelOptFp8Config):
         self.quant_config = quant_config
         self.cutlass_fp8_supported = cutlass_fp8_supported()
+        self._bi_state = None
 
     def create_weights(
         self,
@@ -1519,6 +1520,9 @@ class ModelOptFp8MoEMethod(FusedMoEMethodBase):
                 int(layer.num_local_experts),
                 layer.w13_weight.device,
             )
+        elif self._moe_runner_backend.is_flashinfer_batch_invariant():
+            assert self._bi_state is not None
+            self._bi_state.prepare_after_loading(layer, layer.moe_runner_config)
         elif self._moe_runner_backend.is_triton():
             # Align FP8 intermediate row strides after TP loading for Triton GEMMs.
             w13, w2 = _pad_modelopt_fp8_moe_weights(
@@ -1530,11 +1534,53 @@ class ModelOptFp8MoEMethod(FusedMoEMethodBase):
                 layer.w13_weight = Parameter(w13, requires_grad=False)
                 layer.w2_weight = Parameter(w2, requires_grad=False)
 
+    def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
+        if self._bi_state is not None:
+            self._bi_state.restore_before_loading(layer, self.moe_runner_config)
+
     def create_moe_runner(
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
     ):
         self.moe_runner_config = moe_runner_config
         moe_runner_backend = get_moe_runner_backend()
+        if moe_runner_backend.is_flashinfer_batch_invariant():
+            from sglang.srt.layers.moe.moe_runner.flashinfer_batch_invariant import (
+                DIRECT_WEIGHT_UPDATE_ERROR,
+                FlashInferBiLayerState,
+                flashinfer_bi_layer_unsupported_reason,
+            )
+
+            reason = (
+                "requires serialized FP8 checkpoint scales"
+                if not self.quant_config.is_checkpoint_fp8_serialized
+                else flashinfer_bi_layer_unsupported_reason(
+                    moe_runner_config=moe_runner_config,
+                    mode="fp8_per_tensor",
+                    with_bias=False,
+                    device=layer.w13_weight.device,
+                )
+            )
+            if reason is None:
+                self._bi_state = FlashInferBiLayerState("fp8_per_tensor")
+                if moe_runner_config.is_gated:
+                    layer._direct_weight_update_error = DIRECT_WEIGHT_UPDATE_ERROR
+                self.runner = MoeRunner(
+                    MoeRunnerBackend.FLASHINFER_BATCH_INVARIANT, moe_runner_config
+                )
+                self._moe_runner_backend = MoeRunnerBackend.FLASHINFER_BATCH_INVARIANT
+                return
+            if is_moe_runner_backend_explicit(
+                MoeRunnerBackend.FLASHINFER_BATCH_INVARIANT
+            ):
+                raise ValueError(
+                    "--moe-runner-backend flashinfer_batch_invariant cannot serve "
+                    f"this ModelOpt FP8 MoE layer: {reason}"
+                )
+            logger.warning_once(
+                "FlashInfer batch-invariant MoE does not support this ModelOpt FP8 "
+                f"layer ({reason}); falling back to the triton MoE runner."
+            )
+            moe_runner_backend = MoeRunnerBackend.TRITON
         if moe_runner_backend.is_flashinfer_cutlass():
             import sglang.srt.layers.moe.moe_runner.flashinfer_cutlass  # noqa: F401
 
@@ -1564,6 +1610,12 @@ class ModelOptFp8MoEMethod(FusedMoEMethodBase):
         x = dispatch_output.hidden_states
         topk_output = dispatch_output.topk_output
         from sglang.srt.layers.moe.topk import TopKOutputChecker
+
+        if self._moe_runner_backend.is_flashinfer_batch_invariant():
+            assert self._bi_state is not None
+            return self.runner.run(
+                dispatch_output, self._bi_state.build_quant_info(layer)
+            )
 
         if self._moe_runner_backend.is_flashinfer_trtllm() and not (
             TopKOutputChecker.format_is_bypassed(topk_output)
@@ -2715,6 +2767,7 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             self.enable_flashinfer_trtllm_moe and not get_moe_a2a_backend().is_megamoe()
         )
         self._cache_permute_indices = {}
+        self._bi_state = None
 
     def _resolve_moe_runner_backend(
         self, moe_runner_backend: MoeRunnerBackend
@@ -3101,6 +3154,10 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                 from sglang.srt.lora.moe.quant_info import bind_swizzled_blockscales
 
                 bind_swizzled_blockscales(layer)
+            return
+        if self._bi_state is not None:
+            layer.dispatcher.set_quant_config({"input_global_scale": None})
+            self._bi_state.prepare_after_loading(layer, layer.moe_runner_config)
             return
         use_nvfp4_dispatch = _use_nvfp4_dispatch()
         if moe_runner_backend.is_marlin():
@@ -3489,6 +3546,10 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             or self._is_cutedsl_v2_standard
         )
 
+    def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
+        if self._bi_state is not None:
+            self._bi_state.restore_before_loading(layer, self.moe_runner_config)
+
     def create_moe_runner(
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
     ):
@@ -3504,6 +3565,49 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         if moe_runner_backend.is_lora():
             self.runner = None
             return
+
+        if moe_runner_backend.is_flashinfer_batch_invariant():
+            from sglang.srt.layers.moe.moe_runner.flashinfer_batch_invariant import (
+                DIRECT_WEIGHT_UPDATE_ERROR,
+                FlashInferBiLayerState,
+                flashinfer_bi_layer_unsupported_reason,
+            )
+
+            bi_mode = (
+                "nvfp4_per_token"
+                if (
+                    self.quant_config.use_per_token_activation
+                    or self.quant_config.is_w4a16
+                    or self.quant_config.get_name() == "nvfp4_online"
+                )
+                else "nvfp4_static"
+            )
+            reason = flashinfer_bi_layer_unsupported_reason(
+                moe_runner_config=moe_runner_config,
+                mode=bi_mode,
+                with_bias=False,
+                device=layer.w13_weight.device,
+            )
+            if reason is None:
+                self._bi_state = FlashInferBiLayerState(bi_mode)
+                if moe_runner_config.is_gated:
+                    layer._direct_weight_update_error = DIRECT_WEIGHT_UPDATE_ERROR
+                self.runner = MoeRunner(moe_runner_backend, moe_runner_config)
+                return
+            if is_moe_runner_backend_explicit(
+                MoeRunnerBackend.FLASHINFER_BATCH_INVARIANT
+            ):
+                raise ValueError(
+                    "--moe-runner-backend flashinfer_batch_invariant cannot serve "
+                    f"this NVFP4 MoE layer: {reason}"
+                )
+            raise ValueError(
+                "Deterministic inference selected flashinfer_batch_invariant, "
+                f"which cannot serve this NVFP4 MoE layer ({reason}); no other "
+                "batch-invariant NVFP4 MoE runner is available on CUDA. Set "
+                "SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_KERNELS=0 or choose "
+                "a non-deterministic --moe-runner-backend."
+            )
 
         if moe_runner_backend.is_flashinfer_cutedsl():
             import sglang.srt.layers.moe.moe_runner.flashinfer_cutedsl  # noqa: F401 – triggers @register_fused_func
@@ -3577,9 +3681,16 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             and (
                 moe_runner_backend.is_flashinfer_trtllm()
                 or moe_runner_backend.is_flashinfer_megamoe()
+                or moe_runner_backend.is_flashinfer_batch_invariant()
                 or self._is_cutedsl_v2_standard
             )
         ), f"{activation=} is unsupported by {moe_runner_backend}"
+
+        if moe_runner_backend.is_flashinfer_batch_invariant():
+            assert self._bi_state is not None
+            return self.runner.run(
+                dispatch_output, self._bi_state.build_quant_info(layer)
+            )
 
         if moe_runner_backend.is_flashinfer_megamoe():
             from sglang.srt.layers.moe.flashinfer_megamoe import (
