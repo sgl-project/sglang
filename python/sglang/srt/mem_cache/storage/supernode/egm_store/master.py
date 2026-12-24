@@ -27,7 +27,7 @@ Control is length-prefixed ``msgspec`` msgpack (default) or line-delimited JSON
 over TCP with the job secret (auto-detected per connection on the same port).
 Usage::
 
-    python -m sglang.srt.mem_cache.storage.egm_store.master --tcp 0.0.0.0:29700 \\
+    python -m sglang.srt.mem_cache.storage.supernode.egm_store.master --tcp 0.0.0.0:29700 \\
         --secret-file /shared/job/egm.secret
 """
 
@@ -475,7 +475,8 @@ class _Handler(socketserver.StreamRequestHandler):
                 op = req.pop("op", None)
                 if op == "hello":
                     if not authenticated and req.get("secret") != secret:
-                        directory.stats["auth_rejected"] += 1
+                        with directory.lock:
+                            directory.stats["auth_rejected"] += 1
                         raise PermissionError("bad or missing secret")
                     authenticated = True
                     self.connection.settimeout(self.server.idle_timeout_s)
@@ -539,7 +540,8 @@ class _TcpServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
     max_frame_bytes = MAX_FRAME_BYTES
 
     def __init__(self, *args, max_connections=MAX_CONNECTIONS, **kwargs):
-        self.connections, self.connections_lock = set(), threading.Lock()
+        self.connections = set()
+        self.connections_lock = threading.Lock()
         self._conn_slots = threading.BoundedSemaphore(max_connections)
         self._stop_event = threading.Event()
         super().__init__(*args, **kwargs)
@@ -573,6 +575,11 @@ class _TcpServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
         self.server_close()
 
 
+class _ConnLocal(threading.local):
+    sock = None
+    stream = None
+
+
 class MasterClient:
     """One persistent connection per thread; raises ConnectionError when the master is unreachable."""
 
@@ -582,9 +589,12 @@ class MasterClient:
         if protocol not in ("json", "msgpack"):
             raise ValueError(f"unsupported master protocol {protocol!r}")
         host, port = address[len("tcp://") :].rsplit(":", 1)
-        self.address, self._target, self.secret = address, (host, int(port)), secret
-        self.timeout, self.protocol = timeout, protocol
-        self._local = threading.local()
+        self.address = address
+        self._target = (host, int(port))
+        self.secret = secret
+        self.timeout = timeout
+        self.protocol = protocol
+        self._local = _ConnLocal()
         self._conn_lock = threading.Lock()
         self._conns: list[tuple[socket.socket, object]] = []
         self._closed = False
@@ -592,7 +602,7 @@ class MasterClient:
     def _stream(self):
         if self._closed:
             raise ConnectionError(f"EGM master client {self.address} is closed")
-        stream = getattr(self._local, "stream", None)
+        stream = self._local.stream
         if stream is None:
             sock = socket.create_connection(self._target, timeout=self.timeout)
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -629,8 +639,8 @@ class MasterClient:
         return stream
 
     def _drop_local_conn(self):
-        sock = getattr(self._local, "sock", None)
-        stream = getattr(self._local, "stream", None)
+        sock = self._local.sock
+        stream = self._local.stream
         self._local.sock = None
         self._local.stream = None
         if sock is not None or stream is not None:
@@ -666,7 +676,7 @@ class MasterClient:
         # Every op is safe to replay (key sets, re-register plus snapshot, a placement estimate),
         # so a cached connection that died with a restarted master is retried once on a fresh one.
         for retry in (False, True):
-            reused = getattr(self._local, "stream", None) is not None
+            reused = self._local.stream is not None
             try:
                 reply = self._call(self._stream(), dict(op=op, **args))
                 break

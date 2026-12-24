@@ -3,10 +3,6 @@
 
 """Unit tests for the standalone EGM master and host-memory store service."""
 
-from sglang.test.ci.ci_register import register_cpu_ci
-
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
-
 import json
 import socket
 import threading
@@ -14,8 +10,12 @@ import time
 import unittest
 from types import SimpleNamespace
 
-from sglang.srt.mem_cache.storage.egm_store.master import Directory, MasterClient, serve
-from sglang.srt.mem_cache.storage.egm_store.service import (
+from sglang.srt.mem_cache.storage.supernode.egm_store.master import (
+    Directory,
+    MasterClient,
+    serve,
+)
+from sglang.srt.mem_cache.storage.supernode.egm_store.service import (
     ALIGN,
     EXISTS,
     FULL,
@@ -26,7 +26,10 @@ from sglang.srt.mem_cache.storage.egm_store.service import (
     _TcpServer,
 )
 from sglang.srt.utils import cuda_vmm_utils
+from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
+
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
 class _Clock:

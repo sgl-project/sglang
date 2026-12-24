@@ -21,11 +21,11 @@ it adds a prefix directory, membership and placement.
 
 ```bash
 # Optional domain master (one per NVLink domain).
-python -m sglang.srt.mem_cache.storage.egm_store.master \
+python -m sglang.srt.mem_cache.storage.supernode.egm_store.master \
   --tcp 0.0.0.0:29700 --secret-file /shared/job/egm.secret
 
 # Each node: one service per NUMA node, seeing all GPUs (the slab is reached through the NUMA's entry GPU).
-CUDA_VISIBLE_DEVICES=0,1,2,3 python -m sglang.srt.mem_cache.storage.egm_store.service \
+CUDA_VISIBLE_DEVICES=0,1,2,3 python -m sglang.srt.mem_cache.storage.supernode.egm_store.service \
   --numa 0 --capacity-gib 64 --listen /tmp/egm-numa0.sock \
   --tcp 0.0.0.0:29600 --secret-file /shared/job/egm.secret \
   --master tcp://<master-host>:29700 --advertise <this-node-ip>
@@ -35,7 +35,7 @@ Minimal client usage (`StoreClient` + `KvPeerReader`):
 
 ```python
 from sglang.srt.mem_cache.storage.supernode.kv_peer_read import KvPeerReader
-from sglang.srt.mem_cache.storage.egm_store.service import StoreClient
+from sglang.srt.mem_cache.storage.supernode.egm_store.service import StoreClient
 
 reader = KvPeerReader(device=0)
 client = StoreClient(

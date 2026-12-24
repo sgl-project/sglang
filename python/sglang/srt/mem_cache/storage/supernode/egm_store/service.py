@@ -35,7 +35,7 @@ Control is line-delimited JSON over a Unix socket and/or TCP (one persistent
 connection per client thread). TCP clients must present the job secret in
 ``hello``. Usage::
 
-    python -m sglang.srt.mem_cache.storage.egm_store.service \\
+    python -m sglang.srt.mem_cache.storage.supernode.egm_store.service \\
         --numa 0 --capacity-gib 64 --listen /tmp/egm-numa0.sock \\
         --tcp 0.0.0.0:29600 --secret-file /shared/job/egm.secret \\
         [--master tcp://10.0.0.1:29700 --advertise 10.0.0.2]
@@ -535,7 +535,8 @@ class _Handler(socketserver.StreamRequestHandler):
                             not authenticated
                             and req.get("secret") != self.server.secret
                         ):
-                            store.stats["auth_rejected"] += 1
+                            with store.lock:
+                                store.stats["auth_rejected"] += 1
                             raise PermissionError("bad or missing secret")
                         authenticated = True
                         self.connection.settimeout(self.server.idle_timeout_s)
@@ -551,66 +552,8 @@ class _Handler(socketserver.StreamRequestHandler):
                         )
                     elif not authenticated:
                         raise PermissionError("hello with the job secret first")
-                    elif op == "lease":
-                        value = self.server.exports.lease(
-                            writable=bool(req.get("writable"))
-                        )
-                        leases.add(value["lease_id"])
-                    elif op == "unlease":
-                        leases.discard(req["lease_id"])
-                        self.server.exports.unlease(req["lease_id"])
-                        value = True
-                    elif op == "exists":
-                        value = store.exists(req["keys"])
-                    elif op == "touch":
-                        value = store.touch(req["keys"])
-                    elif op == "acquire":
-                        got = store.acquire(req["keys"], req.get("ttl_ms"))
-                        value = (
-                            None
-                            if got is None
-                            else dict(token=got[0], offsets=got[1], ttl_ms=got[2])
-                        )
-                    elif op == "renew":
-                        value = store.renew(req["token"], req.get("ttl_ms"))
-                    elif op == "release":
-                        store.release(req["token"])
-                        value = True
-                    elif op == "alloc":
-                        token, offsets, ttl_ms = store.alloc(
-                            req["keys"],
-                            req["size"],
-                            req.get("ttl_ms"),
-                            evict=req.get("evict", True),
-                        )
-                        if any(offset >= 0 for offset in offsets):
-                            if len(writes) >= 64:
-                                writes = store.live_writes(writes)
-                            writes.add(token)
-                        value = dict(
-                            token=token,
-                            offsets=offsets,
-                            ttl_ms=ttl_ms,
-                            evicted=store.stats["evicted"],
-                        )
-                    elif op == "commit":
-                        writes.discard(req["token"])
-                        store.commit(req["token"])
-                        value = True
-                    elif op == "abort":
-                        writes.discard(req["token"])
-                        store.abort(
-                            req["token"], quarantine=bool(req.get("quarantine"))
-                        )
-                        value = True
-                    elif op == "drop":
-                        value = store.drop(req["keys"])
-                    elif op == "stats":
-                        value = dict(
-                            store.snapshot(), leases=self.server.exports.outstanding()
-                        )
                     else:
-                        raise ValueError(f"unknown op {op!r}")
+                        value = self._dispatch(store, writes, leases, op, req)
                     response = dict(ok=True, value=value)
                 except Exception as error:  # noqa: BLE001 - reported to the client
                     response = dict(ok=False, error=f"{type(error).__name__}: {error}")
@@ -624,11 +567,65 @@ class _Handler(socketserver.StreamRequestHandler):
             if writes:
                 orphans = store.abort_many(writes, quarantine=True)
                 if orphans:
-                    store.stats["orphan_writes"] += orphans
+                    with store.lock:
+                        store.stats["orphan_writes"] += orphans
             # The slab outlives every lease (it is freed only with the process), so a lease
             # whose client vanished is released here without waiting for an unmap ACK.
             for lease_id in leases:
                 self.server.exports.unlease(lease_id)
+
+    def _dispatch(self, store, writes, leases, op, req):
+        if op == "lease":
+            value = self.server.exports.lease(writable=bool(req.get("writable")))
+            leases.add(value["lease_id"])
+            return value
+        if op == "unlease":
+            leases.discard(req["lease_id"])
+            self.server.exports.unlease(req["lease_id"])
+            return True
+        if op == "exists":
+            return store.exists(req["keys"])
+        if op == "touch":
+            return store.touch(req["keys"])
+        if op == "acquire":
+            got = store.acquire(req["keys"], req.get("ttl_ms"))
+            return (
+                None
+                if got is None
+                else dict(token=got[0], offsets=got[1], ttl_ms=got[2])
+            )
+        if op == "renew":
+            return store.renew(req["token"], req.get("ttl_ms"))
+        if op == "release":
+            store.release(req["token"])
+            return True
+        if op == "alloc":
+            token, offsets, ttl_ms = store.alloc(
+                req["keys"],
+                req["size"],
+                req.get("ttl_ms"),
+                evict=req.get("evict", True),
+            )
+            if any(offset >= 0 for offset in offsets):
+                if len(writes) >= 64:
+                    writes.intersection_update(store.live_writes(writes))
+                writes.add(token)
+            with store.lock:
+                evicted = store.stats["evicted"]
+            return dict(token=token, offsets=offsets, ttl_ms=ttl_ms, evicted=evicted)
+        if op == "commit":
+            writes.discard(req["token"])
+            store.commit(req["token"])
+            return True
+        if op == "abort":
+            writes.discard(req["token"])
+            store.abort(req["token"], quarantine=bool(req.get("quarantine")))
+            return True
+        if op == "drop":
+            return store.drop(req["keys"])
+        if op == "stats":
+            return dict(store.snapshot(), leases=self.server.exports.outstanding())
+        raise ValueError(f"unknown op {op!r}")
 
 
 class _SlabExports:
@@ -715,6 +712,12 @@ def parse_address(address):
     return "unix", address[len("unix:") :] if address.startswith("unix:") else address
 
 
+class _ConnLocal(threading.local):
+    sock = None
+    stream = None
+    hello = None
+
+
 class StoreClient:
     """Engine-side client: one persistent control connection per thread, one imported slab per process.
 
@@ -733,23 +736,27 @@ class StoreClient:
         rpc_timeout: float | None = 5.0,
     ):
         self.rpc_timeout = rpc_timeout
-        self.address, self.device, self.secret = address, device, secret
-        self.reader, self.region, self.lease_id = reader, None, None
+        self.address = address
+        self.device = device
+        self.secret = secret
+        self.reader = reader
+        self.region = None
+        self.lease_id = None
         self.evicting = False
         self._kind, self._target = parse_address(address)
-        self._local = threading.local()
+        self._local = _ConnLocal()
         self._conn_lock = threading.Lock()
         self._conns: list[tuple[socket.socket, object]] = []
         self._closed = False
         self.descriptor = None
         hello = self.rpc("hello")
-        self.descriptor, self.capacity, self.numa = (
-            hello["descriptor"],
-            hello["capacity"],
-            hello["numa"],
-        )
-        self.host, self.cluster_uuid = hello["host"], hello["cluster_uuid"]
-        self.store_id, self.epoch = hello["store_id"], self.descriptor["epoch"]
+        self.descriptor = hello["descriptor"]
+        self.capacity = hello["capacity"]
+        self.numa = hello["numa"]
+        self.host = hello["host"]
+        self.cluster_uuid = hello["cluster_uuid"]
+        self.store_id = hello["store_id"]
+        self.epoch = self.descriptor["epoch"]
         if (
             local_cluster_uuid
             and self.cluster_uuid
@@ -822,7 +829,7 @@ class StoreClient:
     def _stream(self):
         if self._closed:
             raise ConnectionError(f"EGM store client {self.address} is closed")
-        stream = getattr(self._local, "stream", None)
+        stream = self._local.stream
         if stream is None:
             sock = self._connect()
             stream = sock.makefile("rwb")
@@ -881,8 +888,8 @@ class StoreClient:
         except (OSError, ValueError) as error:
             # Reconnect (and re-check the slab epoch) next time. TimeoutError
             # is an OSError, so a store stuck mid-reply also lands here.
-            sock = getattr(self._local, "sock", None)
-            stream = getattr(self._local, "stream", None)
+            sock = self._local.sock
+            stream = self._local.stream
             self._local.stream = None
             self._local.sock = None
             if sock is not None or stream is not None:
@@ -971,8 +978,11 @@ class _Reporter:
     """
 
     def __init__(self, store, master, identity, heartbeat_s, flush_s=0.02):
-        self.store, self.master, self.identity = store, master, identity
-        self.heartbeat_s, self.flush_s = heartbeat_s, flush_s
+        self.store = store
+        self.master = master
+        self.identity = identity
+        self.heartbeat_s = heartbeat_s
+        self.flush_s = flush_s
         self._stopping = threading.Event()
 
     def stop(self):
@@ -1001,7 +1011,8 @@ class _Reporter:
                     )
                 registered = False
                 self.store.stop_tracking_changes()
-                self.store.stats["master_errors"] += 1
+                with self.store.lock:
+                    self.store.stats["master_errors"] += 1
                 time.sleep(self.heartbeat_s)
             time.sleep(self.flush_s)
 
@@ -1015,7 +1026,8 @@ class _Reporter:
             snapshot=keys,
             status=self.store.status(),
         )
-        self.store.stats["master_registered"] += 1
+        with self.store.lock:
+            self.store.stats["master_registered"] += 1
 
     def _flush(self, force):
         added, removed = self.store.take_changes()

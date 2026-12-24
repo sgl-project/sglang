@@ -47,7 +47,6 @@ from typing import Any, Optional, Sequence
 import msgspec
 import numpy as np
 import torch
-from cuda.bindings import driver as drv
 
 from sglang.kernels.ops.kvcache.peer_page_gather import gather_pages, scatter_pages
 from sglang.srt.utils.cuda_vmm_utils import (
@@ -451,7 +450,15 @@ def _copy_segments(plan: _GroupPlan) -> tuple[np.ndarray, np.ndarray, np.ndarray
     return np.concatenate(srcs), np.concatenate(dsts), np.concatenate(sizes)
 
 
+@functools.cache
+def _cuda_driver():
+    from cuda.bindings import driver as drv
+
+    return drv
+
+
 def _pointer_device(pointer: int, device: int = 0) -> Optional[int]:
+    drv = _cuda_driver()
     err, ctx = drv.cuCtxGetCurrent()
     if err == drv.CUresult.CUDA_SUCCESS and not ctx:
         torch.cuda.set_device(device)
@@ -470,6 +477,7 @@ def _pointer_device(pointer: int, device: int = 0) -> Optional[int]:
 
 
 def _make_copy_attrs():
+    drv = _cuda_driver()
     copy_attrs = drv.CUmemcpyAttributes()
     copy_attrs.srcAccessOrder = (
         drv.CUmemcpySrcAccessOrder.CU_MEMCPY_SRC_ACCESS_ORDER_STREAM
@@ -515,6 +523,7 @@ def _copy_batch(
     copy_attrs,
     stream: torch.cuda.Stream,
 ) -> None:
+    drv = _cuda_driver()
     check_drv(
         drv.cuMemcpyBatchAsync(
             [drv.CUdeviceptr(address) for address in dsts.tolist()],

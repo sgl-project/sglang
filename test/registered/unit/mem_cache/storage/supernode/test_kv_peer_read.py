@@ -11,7 +11,6 @@ from unittest import mock
 
 import numpy as np
 import torch
-from cuda.bindings import driver as drv
 
 from sglang.srt.mem_cache.storage.supernode import kv_peer_read
 from sglang.srt.mem_cache.storage.supernode.kv_peer_read import (
@@ -1629,6 +1628,8 @@ def _egm_local_page(item: int, page: int, device) -> torch.Tensor:
 
 
 def _owner(conn) -> None:
+    from cuda.bindings import driver as drv
+
     torch.cuda.set_device(0)
     fabric = drv.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC
     prop = make_device_allocation_prop(0, handle_types=int(fabric))
