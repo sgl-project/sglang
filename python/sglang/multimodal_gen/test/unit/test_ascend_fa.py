@@ -673,6 +673,30 @@ def test_sd_execution_failure_never_retries_native(legacy_native, precision, err
         native.assert_not_called()
 
 
+def test_native_causal_attention_matches_sdpa(legacy_native):
+    _, _, build, _, _, native_float = legacy_native
+
+    def attention(q, k, v, *, atten_mask, scale, **kwargs):
+        # Ascend masks out True positions, SDPA keeps them.
+        out = F.scaled_dot_product_attention(
+            q, k, v, attn_mask=~atten_mask, scale=scale
+        )
+        return out, None
+
+    native_float.side_effect = attention
+    impl = build(causal=True)
+    q, k, v = (torch.randn(2, 17, 4, 64) for _ in range(3))
+    expected = F.scaled_dot_product_attention(
+        q.transpose(1, 2),
+        k.transpose(1, 2),
+        v.transpose(1, 2),
+        is_causal=True,
+        scale=0.37,
+    )
+    actual = impl.forward(q, k, v, None)
+    torch.testing.assert_close(actual, expected.transpose(1, 2))
+
+
 @pytest.mark.parametrize(
     "case", ["disabled", "unquantized", "causal", "cross", "unaligned"]
 )
