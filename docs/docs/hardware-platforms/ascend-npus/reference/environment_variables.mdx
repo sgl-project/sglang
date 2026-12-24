@@ -48,6 +48,11 @@ This document provides a list of commonly used environment variables and aims to
       <td><code>false</code></td>
     </tr>
     <tr>
+      <td><code>SGLANG_NPU_ENABLE_FUSED_O_PROJ_ALLREDUCE</code></td>
+      <td>Set to <code>1</code> to fuse ModelSlim W8A8 output projection and AllReduce for GLM DSA decode on a single Ascend A3 node. The kernel accepts 1–8 rows after graph padding. For GLM-5.2 and GLM-5.3, the local input width is 1024 at TP16 and 2048 at TP8. TP8 requires a kernel build that supports K = 2048.</td>
+      <td><code>false</code></td>
+    </tr>
+    <tr>
       <td><code>SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT</code></td>
       <td>Disable casting model weight tensor to a specific NPU <br/> ACL format.</td>
       <td><code>false</code></td>

@@ -281,6 +281,7 @@ elif _is_npu:
         init_modelslim_mla_kv,
         prepare_dcp_extend_metadata_npu,
     )
+    from sglang.srt.hardware_backend.npu.o_proj_allreduce import ReducedAttentionOutput
 else:
     pass
 
@@ -3349,7 +3350,10 @@ class DeepseekV2DecoderLayer(nn.Module):
                 forward_batch, next_full_attention_layer_id
             )
 
-        hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
+        if _is_npu and isinstance(hidden_states, ReducedAttentionOutput):
+            hidden_states = hidden_states.record(self.attn_boundary, forward_batch)
+        else:
+            hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
         hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
 
         if isinstance(self.mlp, DeepseekV2MLP):

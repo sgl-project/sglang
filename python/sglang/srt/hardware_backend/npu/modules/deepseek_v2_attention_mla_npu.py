@@ -998,7 +998,11 @@ def forward_dsa_core_npu(
 
     if gate is not None:
         attn_bmm_output = m._apply_gated(attn_bmm_output, gate)
-    output, _ = m.o_proj(attn_bmm_output)
+    fused = getattr(m, "o_proj_allreduce", None)
+    if fused is not None and fused.can_run(attn_bmm_output, forward_batch):
+        output = fused(attn_bmm_output)
+    else:
+        output, _ = m.o_proj(attn_bmm_output)
     if not m.next_skip_topk:
         return output, None
     else:
