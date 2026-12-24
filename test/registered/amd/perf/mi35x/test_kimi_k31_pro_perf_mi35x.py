@@ -26,7 +26,7 @@ register_amd_ci(
     est_time=600,
     suite="nightly-perf-test-8-gpu-amd-mi35x-kimi-k31-pro",
     nightly=True,
-    disabled="MI35x perf runs only in nightly-benchmark-amd.yml (AgentX and fixed-length)",
+    disabled="Dropped from the MI35x nightly to free 8-GPU runner time",
 )
 
 KIMI_K31_MODEL_PATH = os.environ.get("KIMI_K31_MODEL_PATH", "moonshotai/Kimi-K3.1-Pro")

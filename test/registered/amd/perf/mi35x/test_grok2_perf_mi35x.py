@@ -14,10 +14,7 @@ from sglang.test.test_utils import DEFAULT_URL_FOR_TEST, _parse_int_list_env
 
 # Register for AMD CI - Grok-2 benchmark on MI35x (~25 min)
 register_amd_ci(
-    est_time=1500,
-    suite="nightly-perf-test-8-gpu-amd-mi35x-grok2",
-    nightly=True,
-    disabled="MI35x perf runs only in nightly-benchmark-amd.yml (AgentX and fixed-length)",
+    est_time=1500, suite="nightly-perf-test-8-gpu-amd-mi35x-grok2", nightly=True
 )
 
 
