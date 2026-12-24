@@ -170,7 +170,7 @@ def adjust_swa_num_heads_if_necessary(model_config, tp_size, weight_block_size):
     update_config(text_config, "swa_num_attention_heads", padded_num_attention_heads)
 
 
-def pad_vision_mha_for_cpu_tp(
+def adjust_vision_config_for_cpu_tp(
     vision, *, attn_tp_size, mlp_tp_size, use_dummy_heads=False
 ):
     heads = vision.num_attention_heads
@@ -444,7 +444,9 @@ def adjust_config_with_unaligned_cpu_tp(
         and getattr(vision, "num_key_value_heads", None) == heads
         and getattr(vision, "head_dim", None)
     ):
-        pad_vision_mha_for_cpu_tp(vision, attn_tp_size=tp_size, mlp_tp_size=tp_size)
+        adjust_vision_config_for_cpu_tp(
+            vision, attn_tp_size=tp_size, mlp_tp_size=tp_size
+        )
 
     if model_config.hf_config.model_type == "glm_ocr":
         vision_config = model_config.hf_config.vision_config

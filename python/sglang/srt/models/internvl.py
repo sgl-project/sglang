@@ -14,7 +14,7 @@ from torch import nn
 from transformers import PretrainedConfig, PreTrainedModel
 from transformers.modeling_outputs import BaseModelOutput, BaseModelOutputWithPooling
 
-from sglang.srt.configs.update_config import pad_vision_mha_for_cpu_tp
+from sglang.srt.configs.update_config import adjust_vision_config_for_cpu_tp
 from sglang.srt.environ import envs
 from sglang.srt.layers.activation import get_act_fn
 from sglang.srt.layers.attention import vision_utils
@@ -316,7 +316,7 @@ class InternVisionEncoder(nn.Module):
         if is_cpu() and not use_data_parallel:
             config = copy(config)
             parallel = get_parallel()
-            pad_vision_mha_for_cpu_tp(
+            adjust_vision_config_for_cpu_tp(
                 config,
                 attn_tp_size=parallel.attn_tp_size,
                 mlp_tp_size=parallel.tp_size,
