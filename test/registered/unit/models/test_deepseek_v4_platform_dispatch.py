@@ -8,11 +8,13 @@ from unittest.mock import Mock, patch
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.dsv4 import dsv4_mhc as npu_mhc
 from sglang.srt.models import deepseek_v4
 from sglang.srt.models import deepseek_v4_mhc as mhc
 from sglang.srt.models import deepseek_v4_nextn as nextn
 from sglang.srt.models.deepseek_v4_platform_stage import NonCudaDecoderMixin
+from sglang.srt.runtime_context import override_platform
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -114,6 +116,50 @@ class TestPlatformDispatch(unittest.TestCase):
             result, _ = model(ids, ids, batch, input_embeds=torch.ones(1, 2))
             torch.testing.assert_close(result, torch.full((1, 2), 2.0))
         self.assertIsNone(batch.residual_stream)
+
+    def test_hc_stats_stream_on_sm80_sm90_and_blackwell(self):
+        pre_from_prev = SimpleNamespace(hc_pre_from_prev_sublayer=True)
+        archs = {
+            "sm80": dict(is_sm80=True, is_sm90=False, is_blackwell=False),
+            "sm90": dict(is_sm80=False, is_sm90=True, is_blackwell=False),
+            "blackwell": dict(is_sm80=False, is_sm90=False, is_blackwell=True),
+            "other": dict(is_sm80=False, is_sm90=False, is_blackwell=False),
+        }
+        for name, facts in archs.items():
+            with (
+                self.subTest(arch=name),
+                override_platform(**facts),
+                patch.object(deepseek_v4, "_is_cuda", True),
+                envs.SGLANG_OPT_USE_MULTI_STREAM_OVERLAP.override(True),
+            ):
+                self.assertEqual(
+                    deepseek_v4._use_hc_stats_stream(pre_from_prev), name != "other"
+                )
+
+    def test_hc_stats_stream_needs_cuda_overlap_and_pre_from_prev(self):
+        sm80 = dict(is_sm80=True, is_sm90=False, is_blackwell=False)
+        with override_platform(**sm80):
+            with (
+                patch.object(deepseek_v4, "_is_cuda", True),
+                envs.SGLANG_OPT_USE_MULTI_STREAM_OVERLAP.override(True),
+            ):
+                self.assertFalse(
+                    deepseek_v4._use_hc_stats_stream(
+                        SimpleNamespace(hc_pre_from_prev_sublayer=False)
+                    )
+                )
+                self.assertFalse(deepseek_v4._use_hc_stats_stream(SimpleNamespace()))
+            pre_from_prev = SimpleNamespace(hc_pre_from_prev_sublayer=True)
+            with (
+                patch.object(deepseek_v4, "_is_cuda", True),
+                envs.SGLANG_OPT_USE_MULTI_STREAM_OVERLAP.override(False),
+            ):
+                self.assertFalse(deepseek_v4._use_hc_stats_stream(pre_from_prev))
+            with (
+                patch.object(deepseek_v4, "_is_cuda", False),
+                envs.SGLANG_OPT_USE_MULTI_STREAM_OVERLAP.override(True),
+            ):
+                self.assertFalse(deepseek_v4._use_hc_stats_stream(pre_from_prev))
 
     def test_npu_v41_non_arch35_post_dispatch(self):
         cfg = SimpleNamespace(mult=4, pre_from_prev=True)
