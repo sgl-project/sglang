@@ -3,14 +3,13 @@
 
 """Canonical PD export and source-read retirement contracts (CPU only)."""
 
-import ast
+import sys
 import threading
 import unittest
 from array import array
 from collections import defaultdict
 from concurrent.futures import Future
 from copy import copy
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, PropertyMock, patch
 
@@ -19,7 +18,7 @@ import torch
 
 from sglang.srt.arg_groups.scala_hook import _validate_final_runtime
 from sglang.srt.configs.mamba_utils import KimiLinearStateShape
-from sglang.srt.disaggregation.base.conn import KVPoll
+from sglang.srt.disaggregation.base.conn import KVArgs, KVPoll
 from sglang.srt.disaggregation.common.dcp.plan import (
     DCPTokenTransferPlan,
     build_dcp_token_transfer_plan,
@@ -28,7 +27,9 @@ from sglang.srt.disaggregation.common.utils import TransferKVChunk
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.nixl.buffers import BufferKeys
 from sglang.srt.disaggregation.nixl.conn import (
+    NixlKVBootstrapServer,
     NixlKVManager,
+    NixlKVReceiver,
     NixlKVSender,
     PeerBuffers,
     _NixlPostError,
@@ -142,30 +143,21 @@ class _PrefillScheduler(SchedulerDisaggregationPrefillMixin, SimpleNamespace):
 
 class TestScalaPD(CustomTestCase):
     def test_native_pd_modules_do_not_depend_on_scala(self):
-        root = Path(__file__).resolve().parents[4]
-        for path in (
-            "base/conn.py",
-            "common/utils.py",
-            "decode.py",
-            "prefill.py",
-            "nixl/conn.py",
+        # The native NIXL stack must be usable even if the adapter cannot load.
+        with (
+            patch.dict(sys.modules, {"sglang.srt.scala.nixl": None}),
+            get_context().override_server_args(enable_scala=False),
         ):
-            with self.subTest(path=path):
-                source = (root / "python/sglang/srt/disaggregation" / path).read_text()
-                names = set()
-                for node in ast.walk(ast.parse(source)):
-                    if isinstance(node, ast.ImportFrom) and node.module:
-                        names.update(node.module.split("."))
-                    elif isinstance(node, ast.alias):
-                        names.update(node.name.split("."))
-                    elif isinstance(node, ast.Name):
-                        names.add(node.id)
-                    elif isinstance(node, ast.Attribute):
-                        names.add(node.attr)
-                for name in names:
-                    self.assertNotRegex(
-                        name, r"^(enable_scala$|scala(?:_|$)|Scala[A-Z]|SCALA(?:_|$))"
-                    )
+            native = {
+                KVClassType.KVARGS: KVArgs,
+                KVClassType.MANAGER: NixlKVManager,
+                KVClassType.SENDER: NixlKVSender,
+                KVClassType.RECEIVER: NixlKVReceiver,
+                KVClassType.BOOTSTRAP_SERVER: NixlKVBootstrapServer,
+            }
+            for kind, expected in native.items():
+                with self.subTest(kind=kind):
+                    self.assertIs(get_kv_class(TransferBackend.NIXL, kind), expected)
 
     def test_scala_manager_reuses_native_args_without_extra_fields(self):
         args = SimpleNamespace(kv_data_ptrs=[1000, 2000])

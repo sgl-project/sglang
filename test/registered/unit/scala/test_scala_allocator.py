@@ -427,9 +427,17 @@ class TestRowRangeFrees(unittest.TestCase):
         self.assertEqual(kwargs, {"host_page_ids": (7, 5)})
 
     def test_nothing_to_free_makes_no_allocator_call(self):
-        free_row_ranges(self.allocator, self.kv, self.row, [])
-        free_row_ranges(self.allocator, self.kv, self.row, [(8, 8)])
-        self.allocator.free.assert_not_called()
+        allocator = _allocator(num_pages=4)
+        row = allocator.alloc(4 * PAGE)
+        pages = allocator.take_scala_allocated_pages()
+        kv = SimpleNamespace(scala_kv_pages=list(pages))
+        with patch.object(allocator, "free", wraps=allocator.free) as free:
+            for ranges in ([], [(8, 8)]):
+                free_row_ranges(allocator, kv, row, ranges)
+                free.assert_not_called()
+                self.assertEqual(kv.scala_kv_pages, list(pages))
+                self.assertEqual(allocator.scala_quarantined_size, 0)
+                self.assertEqual(allocator.available_size(), 0)
 
     def test_every_range_is_checked_before_the_allocator_is_touched(self):
         with self.assertRaisesRegex(RuntimeError, "SCALA release is misaligned"):

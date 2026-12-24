@@ -71,57 +71,62 @@ class TestUnitWritebackJoin(unittest.TestCase):
         self.assertEqual(events, ["end_prefill_unit"])
 
 
+def _recurrent_engine(stream):
+    # Only descriptors are built on CPU. The mock machine never copies data.
+    geometry = TensorGeometry(
+        host_base=np.array([0x1000], dtype=np.int64),
+        arena_base=np.array([0x2000], dtype=np.int64),
+        row_bytes=4,
+        rows=8,
+    )
+    family = StateFamily(
+        name="kda",
+        layer_ids=(0,),
+        ownership=Ownership.REQUEST_SLOTS,
+        writeback=Writeback.FULL_STATE,
+        slot_base=0,
+        tensors=(geometry,),
+        arena_count=1,
+    )
+    machine = SimpleNamespace(
+        device=torch.device("cpu"),
+        consumer_order=family.layer_ids,
+        slot_of_layer={0: family.slot_of_ordinal(0)},
+        arena_state=torch.zeros(1, dtype=torch.int32),
+        transfer_streams=[stream],
+        enqueue=Mock(),
+    )
+    engine = ScalaEngine(families=(family,), machine=machine)
+
+    def launch(version, slots, checkpoints=()):
+        snapshot = MembershipSnapshot(
+            mode="decode",
+            pages_version=0,
+            pages=np.empty(0, dtype=np.int64),
+            rows=np.empty(0, dtype=np.int64),
+            slots_version=version,
+            request_slots=np.array(slots, dtype=np.int64),
+            tracked_request_slots=checkpoints,
+        )
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE,
+            scala_membership=snapshot,
+            batch_size=len(slots),
+        )
+        with patch("torch.cuda.is_current_stream_capturing", return_value=False):
+            engine.begin_unit(batch)
+        engine.launch_unit()
+
+    return engine, launch
+
+
 class TestCanonicalWritebackDrain(unittest.TestCase):
     def test_pd_slot_reuse_waits_only_for_its_last_writer(self):
         stream, compute = Mock(), Mock()
         first, second = Mock(), Mock()
         compute.record_event.side_effect = [first, second]
-        # Only descriptors are built on CPU. The mock machine never copies data.
-        geometry = TensorGeometry(
-            host_base=np.array([0x1000], dtype=np.int64),
-            arena_base=np.array([0x2000], dtype=np.int64),
-            row_bytes=4,
-            rows=8,
-        )
-        family = StateFamily(
-            name="kda",
-            layer_ids=(0,),
-            ownership=Ownership.REQUEST_SLOTS,
-            writeback=Writeback.FULL_STATE,
-            slot_base=0,
-            tensors=(geometry,),
-            arena_count=1,
-        )
-        machine = SimpleNamespace(
-            device=torch.device("cpu"),
-            consumer_order=family.layer_ids,
-            slot_of_layer={0: family.slot_of_ordinal(0)},
-            arena_state=torch.zeros(1, dtype=torch.int32),
-            transfer_streams=[stream],
-            enqueue=Mock(),
-        )
-        engine = ScalaEngine(families=(family,), machine=machine)
+        engine, launch = _recurrent_engine(stream)
         engine.pd_enabled = True
-
-        def launch(version, slots, checkpoints=()):
-            snapshot = MembershipSnapshot(
-                mode="decode",
-                pages_version=0,
-                pages=np.empty(0, dtype=np.int64),
-                rows=np.empty(0, dtype=np.int64),
-                slots_version=version,
-                request_slots=np.array(slots, dtype=np.int64),
-                tracked_request_slots=checkpoints,
-            )
-            batch = SimpleNamespace(
-                forward_mode=ForwardMode.DECODE,
-                scala_membership=snapshot,
-                batch_size=len(slots),
-            )
-            with patch("torch.cuda.is_current_stream_capturing", return_value=False):
-                engine.begin_unit(batch)
-            engine.launch_unit()
-
         with patch("torch.cuda.current_stream", return_value=compute):
             launch(1, [1, 3], checkpoints=(4,))
             engine.finish_unit()
@@ -175,10 +180,23 @@ class TestCanonicalWritebackDrain(unittest.TestCase):
             self.assertIsNone(scala_state.drain_canonical_writeback())
 
     def test_state_drain_forwards_to_the_installed_runtime(self):
-        runtime = SimpleNamespace(drain_canonical_writeback=Mock())
-        with patch.object(scala_state, "_runtime", runtime):
+        stream = Mock()
+        runtime, launch = _recurrent_engine(stream)
+        with (
+            patch.object(scala_state, "_runtime", runtime),
+            patch.object(
+                runtime,
+                "drain_canonical_writeback",
+                wraps=runtime.drain_canonical_writeback,
+            ) as drain,
+        ):
             scala_state.drain_canonical_writeback()
-        runtime.drain_canonical_writeback.assert_called_once_with()
+            drain.assert_called_once_with()
+            launch(1, [1])
+            runtime.abort_unit()
+            with self.assertRaisesRegex(RuntimeError, "poisoned SCALA engine"):
+                scala_state.drain_canonical_writeback()
+        stream.synchronize.assert_called_once_with()
 
 
 class TestSingleReplayDecodeGuard(unittest.TestCase):
@@ -227,11 +245,21 @@ class TestSingleReplayDecodeGuard(unittest.TestCase):
 
 class TestUnitScope(unittest.TestCase):
     def test_scope_finishes_the_unit_once_the_forward_returned(self):
-        engine = SimpleNamespace(finish_unit=Mock(), abort_unit=Mock())
-        with ScalaEngine.unit_scope(engine):
-            engine.finish_unit.assert_not_called()
-        engine.finish_unit.assert_called_once_with()
-        engine.abort_unit.assert_not_called()
+        engine, launch = _recurrent_engine(Mock())
+        launch(1, [1])
+        with (
+            patch.object(engine, "finish_unit", wraps=engine.finish_unit) as finish,
+            patch.object(engine, "abort_unit", wraps=engine.abort_unit) as abort,
+        ):
+            with engine.unit_scope():
+                self.assertTrue(engine.unit_active)
+                finish.assert_not_called()
+            finish.assert_called_once_with()
+            abort.assert_not_called()
+        self.assertFalse(engine.unit_active)
+        # A successful forward must leave the engine usable for the next step.
+        launch(2, [1])
+        engine.finish_unit()
 
     def test_scope_aborts_the_unit_when_the_forward_raises(self):
         for error in (RuntimeError, KeyboardInterrupt):

@@ -47,6 +47,8 @@ from sglang.srt.mem_cache.prefill_checkpoint import (
     PrefillCheckpoints,
 )
 from sglang.srt.runtime_context import reset_context
+from sglang.srt.scala.allocator import ScalaPagedTokenToKVPoolAllocator
+from sglang.srt.scala.membership import MembershipLedger
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
 from sglang.test.scala.scheduler import DecodeScheduler
 
@@ -81,8 +83,8 @@ class _ScalaMockAllocator(MagicMock):
 BaseTokenToKVPoolAllocator.register(_ScalaMockAllocator)
 
 
-def _native_allocator():
-    return PagedTokenToKVPoolAllocator(
+def _paged_allocator(cls=PagedTokenToKVPoolAllocator):
+    return cls(
         size=8,
         page_size=4,
         dtype=torch.bfloat16,
@@ -110,7 +112,7 @@ def _non_scala_allocators():
         SimpleNamespace(scala_ledger=object()),
         MagicMock(),
         Mock(spec=PagedTokenToKVPoolAllocator, scala_ledger=None),
-        _native_allocator(),
+        _paged_allocator(),
     )
 
 
@@ -325,12 +327,16 @@ class TestScheduleBatchScalaMembership(CustomTestCase):
         )
 
     def test_extend_snapshot_gets_empty_track_lists_without_the_extra_buffer(self):
-        ledger = SimpleNamespace(extend_snapshot=Mock(return_value=object()))
+        snapshot = object()
+        ledger = SimpleNamespace(extend_snapshot=Mock(return_value=snapshot))
         batch = self._extend_batch(_ScalaAllocator(ledger=ledger))
         self._prepare_for_extend(batch, extra_buffer=False)
         ledger.extend_snapshot.assert_called_once_with(
             batch, track_mask=[], track_positions=[]
         )
+        self.assertIs(batch.scala_membership, snapshot)
+        self.assertIsNone(batch.mamba_track_indices)
+        self.assertIsNone(batch.mamba_track_mask)
 
     def test_extend_snapshot_sees_cow_before_handoff_for_reused_row(self):
         sources = []
@@ -524,7 +530,7 @@ class TestUpdateRunningBatch(CustomTestCase):
 
     def test_stand_in_over_a_native_allocator_takes_the_retraction_path(self):
         """A native scheduler and batch need no SCALA methods to retract safely."""
-        for allocator in (_native_allocator(), MagicMock()):
+        for allocator in (_paged_allocator(), MagicMock()):
             with self.subTest(allocator=type(allocator).__name__):
                 batch = _DecodeBatch(self._reqs(2))
                 scheduler = _decode_scheduler(allocator)
@@ -544,7 +550,12 @@ class TestUpdateRunningBatch(CustomTestCase):
 
 class TestStepRetirement(CustomTestCase):
     def _batch(self, forward_iter):
-        return SimpleNamespace(forward_iter=forward_iter, drop_inflight_step=Mock())
+        batch = ScheduleBatch(
+            reqs=[SimpleNamespace(inflight_steps=0)], forward_iter=forward_iter
+        )
+        batch.add_inflight_step()
+        batch.drop_inflight_step = Mock(wraps=batch.drop_inflight_step)
+        return batch
 
     def test_retires_with_whether_a_newer_step_was_launched(self):
         cases = [
@@ -559,7 +570,15 @@ class TestStepRetirement(CustomTestCase):
         ]
         for forward_ct, forward_iter, expected in cases:
             with self.subTest(forward_ct=forward_ct, forward_iter=forward_iter):
-                allocator = _ScalaAllocator()
+                allocator = _paged_allocator(ScalaPagedTokenToKVPoolAllocator)
+                allocator.scala_ledger = MembershipLedger(
+                    page_size=allocator.page_size, track_request_slots=False
+                )
+                row = allocator.alloc(allocator.page_size)
+                allocator.free(
+                    row, host_page_ids=allocator.take_scala_allocated_pages()
+                )
+                allocator.retire_scala_pages = Mock(wraps=allocator.retire_scala_pages)
                 scheduler = SimpleNamespace(
                     invariant_checker=Mock(),
                     token_to_kv_pool_allocator=allocator,
@@ -573,6 +592,9 @@ class TestStepRetirement(CustomTestCase):
                 allocator.retire_scala_pages.assert_called_once_with(
                     has_inflight_consumer=expected
                 )
+                self.assertEqual(batch.reqs[0].inflight_steps, 0)
+                self.assertEqual(allocator.scala_quarantined_size, 4 if expected else 0)
+                self.assertEqual(allocator.available_size(), 4 if expected else 8)
 
     def test_non_scala_step_drops_inflight_reference_without_retiring_pages(self):
         for allocator in _non_scala_allocators():
@@ -587,6 +609,7 @@ class TestStepRetirement(CustomTestCase):
                 Scheduler._on_step_processed(scheduler, batch, None)
 
                 batch.drop_inflight_step.assert_called_once_with()
+                self.assertEqual(batch.reqs[0].inflight_steps, 0)
                 if isinstance(allocator, MagicMock):
                     allocator.retire_scala_pages.assert_not_called()
 
@@ -636,6 +659,8 @@ class TestNoForwardRetirement(CustomTestCase):
                 scheduler = self._idle_scheduler(allocator)
                 Scheduler.on_idle(scheduler)
                 scheduler.is_fully_idle.assert_called_once_with()
+                self.assertGreater(scheduler._last_stall_publish_ts, float("-inf"))
+                scheduler.request_receiver.wait_for_progress.assert_called_once_with()
                 if isinstance(allocator, MagicMock):
                     allocator.retire_scala_pages.assert_not_called()
 
