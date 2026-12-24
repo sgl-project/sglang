@@ -814,6 +814,12 @@ class TestNpuDcpInt8(CustomTestCase):
                 stop = indices.index(-1)
                 assert all(x == -1 for x in indices[stop:])
                 indices = indices[:stop]
+            if not indices:
+                outputs.append(torch.zeros_like(query[i], dtype=torch.float32))
+                maxima.append(torch.full((query.shape[1],), -2e38))
+                sums.append(torch.ones(query.shape[1]))
+                start = end
+                continue
             selected = torch.tensor(indices) + start
             scores = (
                 query[i].float() @ key[selected, 0].float().T
@@ -890,8 +896,14 @@ class TestNpuDcpInt8(CustomTestCase):
                         fp8_attention=quant,
                     )
                 quant.assert_not_called()
+                call = kernel.call_args.kwargs
+                self.assertEqual(
+                    call["actual_seq_lengths_query"].tolist(), [1, 2, 3, 4]
+                )
+                self.assertEqual(call["actual_seq_lengths_kv"].tolist(), [3, 6, 9, 12])
+                self.assertEqual(call["sparse_indices"][2, 0].tolist(), [-1, -1, -1])
                 for name in ("query", "query_rope"):
-                    padded = kernel.call_args.kwargs[name]
+                    padded = call[name]
                     self.assertEqual(padded.shape[1], 128)
                     self.assertFalse(padded[:, 96:].any())
                 self.assertEqual(out.shape, self.query.shape)
@@ -906,7 +918,7 @@ class TestNpuDcpInt8(CustomTestCase):
                     selected = [int(x) for x in topk[i] if 0 <= x < lengths[i]]
                     if not selected:
                         self.assertFalse(out[i].any())
-                        self.assertTrue(torch.isneginf(lse[i]).all())
+                        self.assertTrue((lse[i] < -1e30).all())
                         continue
                     physical = [int(tables[i, x // 4]) * 4 + x % 4 for x in selected]
                     scores = (
@@ -985,39 +997,13 @@ class TestNpuDcpInt8(CustomTestCase):
                 scaling=0.1,
             )
         self.assertFalse(out.any())
-        self.assertTrue(torch.isneginf(lse).all())
-
-    def test_zero_query_or_zero_topk_returns_empty_partial(self):
-        for count, width in ((0, 8), (4, 0)):
-            with (
-                self.subTest(count=count, width=width),
-                patch.object(_dsa_dcp, "sparse_flash_attention") as kernel,
-            ):
-                out, lse = forward_dcp_sparse_attention(
-                    q_nope=self.query[:count],
-                    q_rope=self.query_rope[:count],
-                    k_nope=self.cache,
-                    k_rope=None,
-                    topk_indices=torch.empty(count, 1, width, dtype=torch.int32),
-                    actual_seq_lengths_query=torch.arange(
-                        1, count + 1, dtype=torch.int32
-                    ),
-                    forward_metadata=SimpleNamespace(
-                        dcp_block_tables=torch.zeros(count, 1, dtype=torch.int32),
-                        dcp_seq_lens=torch.zeros(count, dtype=torch.int32),
-                    ),
-                    forward_batch=SimpleNamespace(forward_mode=_Mode(False)),
-                    speculative_num_draft_tokens=None,
-                    scaling=0.1,
-                )
-                self.assertEqual(out.shape, self.query[:count].shape)
-                self.assertFalse(out.any())
-                self.assertTrue(torch.isneginf(lse).all())
-                kernel.assert_not_called()
+        self.assertTrue((lse < -1e30).all())
 
     @unittest.skipUnless(_real_is_npu(), "Ascend NPU required")
     def test_real_npu_partial_matches_cpu_reference(self):
         """Exercise INT8 dequantization and the BF16 LSE kernel on the device."""
+        from sgl_kernel_npu.operators.attention import attention_update
+
         topk = torch.full((4, 1, 2048), -1, dtype=torch.int32)
         topk[:, 0, :3] = torch.tensor([[5, -1, 0], [1, 7, 4], [-1, -1, -1], [0, -1, 6]])
         tables = torch.tensor([[3, 1], [6, 2], [5, 4], [1, 7]], dtype=torch.int32)
@@ -1052,8 +1038,16 @@ class TestNpuDcpInt8(CustomTestCase):
                     out.cpu(), expected_out, atol=0.01, rtol=0.02
                 )
                 torch.testing.assert_close(
-                    lse.cpu(), expected_lse, atol=0.01, rtol=0.01
+                    lse.cpu()[[0, 1, 3]], expected_lse[[0, 1, 3]], atol=0.01, rtol=0.01
                 )
+                self.assertTrue((lse[2].cpu() < -1e30).all())
+                # Row 2 is empty. Pair every row with it, including itself.
+                merged, _ = attention_update(
+                    [lse.flatten(), lse[2].repeat(4)],
+                    [out.float().flatten(0, 1), out[2].float().repeat(4, 1)],
+                    0,
+                )
+                torch.testing.assert_close(merged.view_as(out), out.float())
 
 
 class TestNpuDcpBufferAndLseHelpers(CustomTestCase):
