@@ -52,6 +52,7 @@ SGLang supports various environment variables that can be used to configure its 
 | `SGLANG_MAX_KV_CHUNK_CAPACITY` | Maximum number of tokens in each KV chunk for DeepSeek MHA chunked prefix cache | `131072` |
 | `SGLANG_FUSED_MLA_ENABLE_ROPE_FUSION` | Apply RoPE inside the ROCm fused MLA decode kernel (`SGLANG_ROCM_FUSED_DECODE_MLA`) instead of before it | `true` |
 | `SGLANG_FUSED_ROPE_KV_TILED` | On gfx1250, use the tiled fused RoPE and KV-cache write once T is at least 256. Set to `false` to keep the per-token kernel. The tile shape is fixed. | `true` |
+| `SGLANG_ENABLE_DUPLICATE_PROMPT_DEFERRAL` | Hold identical text prompts during prefill when waiting for the leader’s KV checkpoint can add at least 32 reusable tokens. | `false` |
 | `SGLANG_DISABLE_OVERLAP_AFTER_PREFILL` | Process a prefill step's result before scheduling the next step, for TTFT | `false` |
 | `SGLANG_SCHEDULER_MAX_RECV_PER_POLL` | Set the maximum number of requests per poll, with a negative value indicating no limit | `-1` |
 | `SGLANG_MAX_NEW_TOKENS_LIMIT` | Hard server-side limit for each generation request's `max_new_tokens`; requests asking for more are clipped. Disabled when unset or non-positive. | Not set |

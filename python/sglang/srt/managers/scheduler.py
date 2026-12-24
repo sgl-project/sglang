@@ -167,6 +167,7 @@ from sglang.srt.managers.decode_rows import DecodeRows
 from sglang.srt.managers.deferred_output import ResponseCompletion
 from sglang.srt.managers.disagg_service import maybe_create_ascend_config_store
 from sglang.srt.managers.hisparse_coordinator import HiSparseCoordinator
+from sglang.srt.managers.inflight_prompt_cache import InflightPromptCache
 from sglang.srt.managers.io_struct import (
     AbortReq,
     ActiveRanksOutput,
@@ -1667,6 +1668,11 @@ class Scheduler(
             ListKind.WAITING,
             abort=self._abort_waiting,
             track_predicate=self._may_hold_or_borrow_req_row,
+        )
+        self.inflight_prompt_cache = (
+            InflightPromptCache(self.tree_cache, self.page_size)
+            if envs.SGLANG_ENABLE_DUPLICATE_PROMPT_DEFERRAL.get()
+            else None
         )
         # Read on every prefill pass, so cache it.
         self.log_schedule_decisions = get_observability().log_schedule_decisions
@@ -5720,6 +5726,16 @@ class Scheduler(
         ) and self.chunked_req is None:
             return False
 
+        inflight_prompt_cache = self.inflight_prompt_cache
+        if inflight_prompt_cache is not None:
+            inflight_prompt_cache.prune()
+            if (
+                not self.tree_cache.supports_prefix_sharing()
+                or self.tree_cache.supports_mamba()
+                or self.dllm_config is not None
+            ):
+                inflight_prompt_cache = None
+
         running_bs = len(running_batch.reqs)
         # Skipped during a chunked prefill: that pass must proceed regardless.
         if (
@@ -5898,6 +5914,13 @@ class Scheduler(
                 continue
 
             with scan.match(req) as scope:
+                if (
+                    inflight_prompt_cache is not None
+                    and inflight_prompt_cache.should_wait(req)
+                ):
+                    if bounded_active:
+                        self.schedule_planner.mark_admission_skipped(req)
+                    continue
                 if adder.should_defer(req):
                     break
                 if self.enable_hicache_storage and not self._prepare_matched_prefetch(
@@ -5917,8 +5940,13 @@ class Scheduler(
                     # No holder can free enough memory for a later retry.
                     unschedulable.append(req)
                     continue
-                if outcome.admitted and running_loras is not None:
-                    running_loras.add(req.lora_id)
+                if outcome.admitted:
+                    if running_loras is not None:
+                        running_loras.add(req.lora_id)
+                    if inflight_prompt_cache is not None:
+                        inflight_prompt_cache.admit(
+                            req, is_chunked=req is adder.new_chunked_req
+                        )
 
                 if outcome.scan_verdict == AddReqResult.NO_TOKEN:
                     # A cache may free capacity even when this request

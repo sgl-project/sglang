@@ -135,6 +135,7 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
                 return None
 
         sched = Scheduler.__new__(Scheduler)
+        sched.inflight_prompt_cache = None
         sched.running_batch = SimpleNamespace(
             is_empty=lambda: True,
             reqs=[],
