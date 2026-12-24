@@ -95,7 +95,7 @@ from sglang.srt.speculative.dspark_components.dspark_config import (
     get_dspark_sample_from_anchor,
     parse_dspark_draft_config,
 )
-from sglang.srt.utils import is_gfx1250_supported, is_npu
+from sglang.srt.utils import is_gfx1250_supported, is_npu, print_warning_once
 
 logger = logging.getLogger(__name__)
 
@@ -831,21 +831,24 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             self.markov_head.configure_tp_shard(lm_head=self.lm_head)
 
         self._npu_fused_commit_kv = None
-        if (
-            _is_npu
-            and envs.SGLANG_NPU_DSV41_FUSED_COMMIT_KV.get()
-            and uses_draft_swa_ring()
-            and not is_unified_kv_triton()
-        ):
-            from sglang.srt.hardware_backend.npu.dsv4.dsv4_memory_pool import (
-                NPUDSparkCommitKV,
-            )
+        if _is_npu and envs.SGLANG_NPU_DSV4_FUSED_COMMIT_KV.get():
+            if not uses_draft_swa_ring() or is_unified_kv_triton():
+                print_warning_once(
+                    "NPU DSpark fused KV commit requires a per-request SWA ring "
+                    "(--enable-encoder-swa-bounded-replay) with the V4 FP8 layout."
+                )
+            else:
+                from sglang.srt.hardware_backend.npu.dsv4.dsv4_memory_pool import (
+                    NPUDSparkCommitKV,
+                )
 
-            self._npu_fused_commit_kv = NPUDSparkCommitKV.maybe_create(
-                [stage.self_attn for stage in self.stages]
-            )
-            if self._npu_fused_commit_kv is not None:
-                self._derived_weight_cache_error = NPUDSparkCommitKV.weight_update_error
+                self._npu_fused_commit_kv = NPUDSparkCommitKV.maybe_create(
+                    [stage.self_attn for stage in self.stages]
+                )
+                if self._npu_fused_commit_kv is not None:
+                    self._derived_weight_cache_error = (
+                        NPUDSparkCommitKV.weight_update_error
+                    )
 
     @property
     def enable_confidence_head(self) -> bool:
@@ -887,6 +890,11 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
                 main_x, wkv_linears, pool, use_low_latency
             )
         else:
+            if fused_commit is not None:
+                print_warning_once(
+                    "NPU DSpark fused KV commit falling back: "
+                    "the active pool is not a supported SWA ring."
+                )
             kvs = self.project_commit_kv(main_hidden=main_hidden, pool=pool)
         self.store_commit_kv(kvs=kvs, swa_loc=swa_loc, positions=positions, pool=pool)
 
