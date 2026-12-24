@@ -430,7 +430,7 @@ class TestModelOptMixedPrecisionConfig(CustomTestCase):
                     out[f"{base}.layers.{i}.mlp.{proj}"] = {"quant_algo": mlp_algo}
             return out
 
-        linear = ReplicatedLinear.__new__(ReplicatedLinear)
+        linear = ReplicatedLinear(16, 16)
         for model_cls, base, runtime in (
             (
                 Mistral3ForConditionalGeneration,
