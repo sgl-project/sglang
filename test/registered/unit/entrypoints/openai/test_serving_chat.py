@@ -551,6 +551,41 @@ class ServingChatTestCase(CustomTestCase):
         self.fastapi_request = Mock(spec=Request)
         self.fastapi_request.headers = {}
 
+    def test_minimax_text_mode_respects_tool_policy(self):
+        self.chat.tool_call_parser = "minimax-m3"
+        active = self.chat._tool_call_parsing_active
+        setting = envs.SGLANG_MINIMAX_M3_TEXT_WITHOUT_TOOLS
+        with setting.override(False):
+            self.assertTrue(active(_user_request()))
+        with setting.override(True):
+            self.assertFalse(active(_user_request()))
+            req = _user_request()
+            req._drops_unlisted_tool_calls = True
+            self.assertTrue(active(req))
+
+            tool = {"type": "function", "function": {"name": "lookup"}}
+            root = {"role": "root", "content": "System", "tools": [tool]}
+            for req in (
+                _user_request(tools=[tool]),
+                ChatCompletionRequest(
+                    model="x", messages=[root, {"role": "user", "content": "Hi"}]
+                ),
+            ):
+                self.assertTrue(active(req))
+                req.tool_choice = "none"
+                self.assertFalse(active(req))
+
+    def test_minimax_text_mode_keeps_unfinished_markup(self):
+        self.chat.tool_call_parser = "minimax-m3"
+        text = ']<]minimax[>[<tool_call>]<]minimax[>[<invoke name="lookup">'
+        output = self._stopped_on_token(text, 0)
+        output["meta_info"]["finish_reason"] = {"type": "length"}
+        with envs.SGLANG_MINIMAX_M3_TEXT_WITHOUT_TOOLS.override(True):
+            for stream, incremental in ((False, False), (True, False), (True, True)):
+                with self.subTest(stream=stream, incremental=incremental):
+                    served = self._served(output, stream, incremental=incremental)
+                    self.assertEqual(served, ("", text, []))
+
     def test_root_message_tools_are_effective_tools(self):
         request = ChatCompletionRequest(
             model="x",
