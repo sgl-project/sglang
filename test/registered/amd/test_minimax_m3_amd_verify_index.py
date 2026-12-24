@@ -102,6 +102,60 @@ class TestPrefillLanes(CustomTestCase):
 )
 class TestMiniMaxAmdVerify(CustomTestCase):
     def test_ragged_prefill(self):
+        # One index head per TP4 rank, four on a TP1 pipeline stage.
+        for heads in (1, 4):
+            with self.subTest(heads=heads):
+                self._check_ragged_prefill(heads)
+
+    def test_prefill_plans_share_scores(self):
+        """Plans stay cached across forwards, so layers of two chunks may interleave."""
+        from sglang.kernels.ops.attention.minimax_sparse.common.nvfp4 import Nvfp4Cache
+        from sglang.srt.layers.attention.minimax_sparse_ops.amd_verify import (
+            AmdFp8PrefillIndexer,
+        )
+        from sglang.srt.plugins import load_plugins
+        from sglang.test.quant_ref_utils import nvfp4_kv_quantize
+
+        load_plugins()
+        gen = torch.Generator(device="cuda").manual_seed(91)
+        payload, scales = nvfp4_kv_quantize(
+            torch.randn((128 * 128, 128), generator=gen, device="cuda"),
+            torch.ones(1, device="cuda"),
+        )
+        flat = torch.cat((payload.view(128, -1), scales.view(128, -1)), dim=1)
+        cache = Nvfp4Cache(
+            flat[:, :8192].view(-1, 128, 64),
+            flat[:, 8192:].view(-1, 128, 8),
+        )
+        table = torch.arange(128 * 128, device="cuda", dtype=torch.int32)[None]
+
+        def ints(*xs):
+            return torch.tensor(xs, device="cuda", dtype=torch.int32)
+
+        def plan(prefix, rows):
+            q = torch.randn(
+                (rows, 4, 128), device="cuda", dtype=torch.bfloat16, generator=gen
+            )
+            step = AmdFp8PrefillIndexer(
+                table,
+                ints(0),
+                ints(0, rows),
+                ints(prefix + rows),
+                ints(prefix),
+                rows,
+                rows,
+                prefix + rows,
+                num_heads=4,
+            )
+            return lambda: step(q, cache, 0, 1)
+
+        small, large = plan(4096, 300), plan(12000, 2000)
+        want = small(), large()
+        for _ in range(3):
+            for got, ref in zip((small(), large()), want):
+                torch.testing.assert_close(got, ref, rtol=0, atol=0)
+
+    def _check_ragged_prefill(self, heads):
         from sglang.kernels.ops.attention.minimax_sparse.common.nvfp4 import Nvfp4Cache
         from sglang.srt.layers.attention.minimax_sparse_ops.amd_verify import (
             AmdFp8PrefillIndexer,
@@ -140,7 +194,7 @@ class TestMiniMaxAmdVerify(CustomTestCase):
         ids = ints([2, 0, 3, 1])
         prefix = ints(starts)
         q = torch.randn(
-            (sum(sizes), 1, 128), device="cuda", dtype=torch.bfloat16, generator=gen
+            (sum(sizes), heads, 128), device="cuda", dtype=torch.bfloat16, generator=gen
         )
 
         ints_sizes = ints(sizes)
@@ -155,6 +209,7 @@ class TestMiniMaxAmdVerify(CustomTestCase):
                 sum(sizes),
                 max(sizes),
                 4096,
+                num_heads=heads,
             )
             return plan(q, cache, 0, 1), plan.num_valid_pages
 
@@ -168,7 +223,7 @@ class TestMiniMaxAmdVerify(CustomTestCase):
                 starts = [3001, 2301, 100, 119]
                 prefix.copy_(ints(starts))
             g.replay()
-            want = torch.full((1, sum(sizes), 64), -torch.inf, device="cuda")
+            want = torch.full((heads, sum(sizes), 64), -torch.inf, device="cuda")
             positions = []
             begin = 0
             blocks = table[ids.long(), ::128] // 128
@@ -176,15 +231,16 @@ class TestMiniMaxAmdVerify(CustomTestCase):
                 pos = torch.arange(start, start + n, device="cuda", dtype=torch.int32)
                 positions.append(pos)
                 keys = decoded[blocks[i].long()].reshape(-1, 128)
-                queries = q[begin : begin + n, 0].to(torch.float8_e4m3fn).float()
+                queries = q[begin : begin + n].to(torch.float8_e4m3fn).float()
                 # The newest page is always selected. Earlier pages are fully
                 # visible, so compute their max dot product over all 128 keys.
-                score = (queries @ keys.T).reshape(n, 32, 128).amax(-1)
+                score = (queries.transpose(0, 1) @ keys.T).view(heads, n, 32, 128)
+                score = score.amax(-1)
                 current = (pos // 128)[:, None]
                 pages = torch.arange(32, device="cuda")
                 score.masked_fill_(pages > current, -torch.inf)
                 score.masked_fill_(pages == current, torch.inf)
-                want[0, begin : begin + n, :32] = score
+                want[:, begin : begin + n, :32] = score
                 begin += n
             valid = (torch.cat(positions) + 128) // 128
             torch.testing.assert_close(counts, valid, rtol=0, atol=0)

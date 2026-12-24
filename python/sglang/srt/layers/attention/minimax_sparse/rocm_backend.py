@@ -77,10 +77,33 @@ class MiniMaxROCmSparseAttnBackend(MiniMaxBF16SparseAttnBackend):
     """ROCm sparse attention backend extending the Triton pipeline with gfx950 optimizations."""
 
     _amd_index_pool = None
+    # A TP1 rank scores and attends for its four KV heads in one operator call each.
+    _multihead_prefill = False
 
     def __init__(self, runner: ModelRunner):
         super().__init__(runner)
-        from sglang.srt.kernel_plugins.amd.minimax_m31 import tp4_enabled
+        from sglang.srt.kernel_plugins.amd.minimax_m31 import tp1_enabled, tp4_enabled
+
+        self._tp4_batches = {}
+        if (
+            self.kv_is_nvfp4
+            and self.kv_pool.main_pool.head_num == 4
+            and self.score_type == "max"
+            and self.topk_blocks == 16
+            and self.page_size == self.block_size_k == 128
+            and not self.index_cache_enabled
+            and not self.fp8_attn_gemm
+            and self.hisparse_coordinator is None
+            and not is_tbo_enabled()
+            and tp1_enabled(runner.server_args)
+        ):
+            from sglang.srt.layers.attention.minimax_sparse_ops.amd_verify import (
+                warm_up_prefill_indexer,
+            )
+
+            self._multihead_prefill = True
+            warm_up_prefill_indexer(self.req_to_token.device, num_heads=4)
+            return
 
         if not (
             self.kv_is_nvfp4
@@ -106,7 +129,6 @@ class MiniMaxROCmSparseAttnBackend(MiniMaxBF16SparseAttnBackend):
         )
 
         group = self.indexer_cp.group
-        self._tp4_batches = {}
         self._amd_index_pool = IndexPool(
             group.cpu_group,
             group.device,
@@ -164,7 +186,7 @@ class MiniMaxROCmSparseAttnBackend(MiniMaxBF16SparseAttnBackend):
     def init_forward_metadata_out_graph(
         self, forward_batch: ForwardBatch, in_capture: bool = False
     ):
-        if self._amd_index_pool is not None:
+        if self._amd_index_pool is not None or self._multihead_prefill:
             self._tp4_batches.clear()
             self._tp4_workspace = None
             self._prefill_indexer = None
@@ -225,9 +247,14 @@ class MiniMaxROCmSparseAttnBackend(MiniMaxBF16SparseAttnBackend):
         if cached is not None:
             return cached[1] is not None
         ext = forward_batch.extend_seq_lens_cpu
-        if ext is None or not 0 < sum(ext) <= 32768:
-            return False
-        return 4096 < self._prefill_bound(forward_batch) <= 1048576
+        return ext is not None and self._fp8_index_covers(
+            sum(ext), self._prefill_bound(forward_batch)
+        )
+
+    @staticmethod
+    def _fp8_index_covers(num_rows: int, max_seq_len: int) -> bool:
+        # The selector encodes 13-bit page ids. Up to 32 pages the generic one is as fast.
+        return 0 < num_rows <= 32768 and 4096 < max_seq_len <= 8192 * 128
 
     def _prefill_bound(self, forward_batch: ForwardBatch) -> int:
         seq = forward_batch.seq_lens_cpu
@@ -238,7 +265,7 @@ class MiniMaxROCmSparseAttnBackend(MiniMaxBF16SparseAttnBackend):
         )
 
     def _get_prefill_meta(self, forward_batch: ForwardBatch) -> tuple:
-        if self._amd_index_pool is None:
+        if self._amd_index_pool is None and not self._multihead_prefill:
             return super()._get_prefill_meta(forward_batch)
 
         # Sequence parallelism can interleave two microbatches of different
@@ -250,6 +277,7 @@ class MiniMaxROCmSparseAttnBackend(MiniMaxBF16SparseAttnBackend):
             )
             from sglang.srt.layers.attention.minimax_sparse_ops.amd_verify import (
                 AmdFp8PrefillIndexer,
+                shared_prefill_scores,
             )
 
             ext = forward_batch.extend_seq_lens_cpu
@@ -258,8 +286,17 @@ class MiniMaxROCmSparseAttnBackend(MiniMaxBF16SparseAttnBackend):
             self._max_seqlen_k = self._prefill_bound(forward_batch)
             meta = self._build_prefill_meta(forward_batch)
             _, cu_seqlens, lengths, prefix_lens, rows, _, _ = meta
-            indexer = None
-            if self.uses_fp8_index_query(forward_batch):
+            indexer = scores = None
+            use_fp8_index = self.uses_fp8_index_query(forward_batch)
+            if self._multihead_prefill and self._fp8_index_covers(
+                rows, self._max_seqlen_k
+            ):
+                # The projection stays bf16 here; the indexer rounds the query itself.
+                scores = shared_prefill_scores(
+                    4, rows, self._max_seqlen_k, self.req_to_token.device
+                )
+                use_fp8_index = scores is not None
+            if use_fp8_index:
                 indexer = AmdFp8PrefillIndexer(
                     self.req_to_token,
                     forward_batch.req_pool_indices,
@@ -269,6 +306,8 @@ class MiniMaxROCmSparseAttnBackend(MiniMaxBF16SparseAttnBackend):
                     rows,
                     self._max_seqlen_q,
                     self._max_seqlen_k,
+                    num_heads=4 if self._multihead_prefill else 1,
+                    score=scores,
                 )
             self._tp4_batches[key] = (
                 meta,

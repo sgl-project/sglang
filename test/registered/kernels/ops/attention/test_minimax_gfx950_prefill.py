@@ -680,6 +680,58 @@ def test_gluon_prefill_several_kv_heads_equal_one_head_runs(
             assert torch.equal(scale[:, q_heads], ref_scale), f"KV head {head}"
 
 
+def test_packed_four_head_nvfp4_prefill(monkeypatch):
+    """One packed gather for a TP1 rank's four KV heads matches the per-head path."""
+    from sglang.kernels.ops.attention.minimax_sparse.prefill import m31_batch_packed
+    from sglang.kernels.plugin_kernels.amd.ops import find_op
+    from sglang.srt.kernel_plugins.amd.minimax_m31 import _TP1_REQUIRED_OPS
+    from sglang.srt.plugins import load_plugins
+
+    load_plugins()  # sgl_amd_mono registers its operators from its entry point.
+    for name in _TP1_REQUIRED_OPS:
+        op, reason = find_op(name)
+        if op is None:
+            pytest.skip(reason)
+    b = _paged_batch([(256, 283), (7, 17), (5034, 13)])
+    kw = b["kwargs"]
+    gen = torch.Generator(device=DEVICE).manual_seed(29)
+    rows = b["pos"].numel()
+    k, v = (
+        torch.randn(
+            b["slots"].numel(), KV_HEADS, 128, generator=gen, device=DEVICE
+        ).bfloat16()
+        for _ in range(2)
+    )
+    q = torch.randn(rows, 64, 128, generator=gen, device=DEVICE).bfloat16()
+    top = _per_head_topk(b["pos"], gen)
+    cache = _kv_caches("nvfp4", b["num_slots"], b["slots"], k, v)
+    ref = gluon_prefill.gluon_sparse_prefill(q, *cache, top, **kw)
+
+    def run(pair):
+        return gluon_prefill.gluon_sparse_prefill(
+            q, *pair, top, tp4_workspace=m31_batch_packed.PrefillWorkspace(), **kw
+        )
+
+    with monkeypatch.context() as ctx:
+
+        def per_head(**kwargs):
+            pytest.fail("expected the packed four-head kernel")
+
+        ctx.setattr(gluon_prefill, "_gluon_sparse_prefill_per_kv_head", per_head)
+        out = run(cache)
+    torch.testing.assert_close(out.float(), ref.float(), atol=4e-2, rtol=2e-2)
+    # A cloned plane is dense while its counterpart keeps the page-row stride, so
+    # the pool is no longer one slab and every head runs on its own.
+    for side, plane in ((0, "scales"), (1, "scales"), (0, "payload"), (1, "payload")):
+        pair = list(cache)
+        old = pair[side]
+        pair[side] = Nvfp4Cache(
+            old.payload.clone() if plane == "payload" else old.payload,
+            old.scales.clone() if plane == "scales" else old.scales,
+        )
+        assert torch.equal(run(pair), ref), (side, plane)
+
+
 def test_gluon_prefill_meta_does_not_wait_for_queued_work():
     """The per-forward Gluon page layout is staged from host lists; on ROCm a
     pageable host-to-device copy would block until the stream drains."""

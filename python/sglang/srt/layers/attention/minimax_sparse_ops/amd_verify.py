@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Optional gfx950 index scoring for the MiniMax M3.1 prefill and linear verify steps."""
+"""gfx950 index scoring for the MiniMax M3.1 prefill step."""
+
+from typing import Optional
 
 import torch
 
@@ -38,8 +40,43 @@ def _page_table(req_to_token, request_ids, max_seqlen):
     return torch.div(slots, 128, rounding_mode="floor").to(torch.int32).contiguous()
 
 
+# Scores of 4 heads x 8192 rows at 1M tokens take 1 GiB.
+_MAX_PREFILL_SCORE_BYTES = 2 << 30
+_PREFILL_SCORES: dict[torch.device, torch.Tensor] = {}
+
+
+def warm_up_prefill_indexer(device: torch.device, num_heads: int) -> None:
+    """Compile every variant before serving, not at the first long prompt."""
+    _index_op("prefill_top16").warm_up(device, num_heads)
+
+
+def shared_prefill_scores(
+    num_heads: int, num_rows: int, max_seq_len: int, device: torch.device
+) -> Optional[torch.Tensor]:
+    """Score workspace for one prompt chunk, or None when it exceeds the memory bound.
+
+    A cached plan outlives its step, so the plans of a device share one workspace: the
+    layers write and read it in stream order. A captured graph owns its memory instead.
+    """
+    width = _index_op("prefill_top16").score_width(max_seq_len)
+    numel = num_heads * num_rows * width
+    if numel * 4 > _MAX_PREFILL_SCORE_BYTES:
+        return None
+    shape = (num_heads, num_rows, width)
+    if torch.cuda.is_current_stream_capturing():
+        return torch.empty(shape, dtype=torch.float32, device=device)
+    buf = _PREFILL_SCORES.get(device)
+    if buf is None or buf.numel() < numel:
+        buf = torch.empty(numel, dtype=torch.float32, device=device)
+        _PREFILL_SCORES[device] = buf
+    return buf[:numel].view(shape)
+
+
 class AmdFp8PrefillIndexer:
-    """Compute the causal page counts once per ragged prompt chunk."""
+    """Compute the causal page counts once per ragged prompt chunk.
+
+    ``num_heads`` index heads share the one index-K head; each selects for its own KV head.
+    """
 
     def __init__(
         self,
@@ -51,7 +88,10 @@ class AmdFp8PrefillIndexer:
         num_rows,
         max_query_len,
         max_seq_len,
+        num_heads: int = 1,
+        score: Optional[torch.Tensor] = None,
     ):
+        self.num_heads = num_heads
         self.table = _page_table(req_to_token, request_ids, max_seq_len)
         self.cu_seqlens = cu_seqlens.contiguous()
         self.seq_lens = seq_lens.contiguous()
@@ -66,15 +106,20 @@ class AmdFp8PrefillIndexer:
         self.num_valid_pages = (positions + 128) // 128
         indexer = _index_op("prefill_top16")
         self.select = indexer.index_prefill_top16
-        width = indexer.score_width(max_seq_len)
-        self.score = torch.empty(
-            (1, num_rows, width), dtype=torch.float32, device=req_to_token.device
-        )
+        self.score = score
+        if score is None:
+            self.score = torch.empty(
+                (num_heads, num_rows, indexer.score_width(max_seq_len)),
+                dtype=torch.float32,
+                device=req_to_token.device,
+            )
 
     def __call__(
         self, q: torch.Tensor, cache: Nvfp4Cache, init_blocks: int, local_blocks: int
     ) -> torch.Tensor:
-        out = torch.empty((1, q.size(0), 16), dtype=torch.int32, device=q.device)
+        out = torch.empty(
+            (self.num_heads, q.size(0), 16), dtype=torch.int32, device=q.device
+        )
         return self.select(
             q.to(torch.float8_e4m3fn).contiguous(),
             _index_pages(cache),

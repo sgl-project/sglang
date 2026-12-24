@@ -809,6 +809,40 @@ def gluon_sparse_prefill(
     instead, raising only for one oversized request. ``out_quant`` may return O
     quantized for the o_proj, from a single group only.
     """
+    if (
+        tp4_workspace is not None
+        and isinstance(k_cache, Nvfp4Cache)
+        and k_cache.num_heads > 1
+        and not batch_invariant_prefill()
+        and not torch.cuda.is_current_stream_capturing()
+        and q.dtype == torch.bfloat16
+        and 0 < q.shape[0] <= 32768
+        and block_size_k == k_cache.page_size == SPARSE_BLOCK_SIZE
+        and _unit_or_none(k_scale)
+        and _unit_or_none(v_scale)
+        and sum(_scratch_pages_per_req(seq_lens_cpu)) <= _MAX_SCRATCH_PAGES
+    ):
+        # Gather every KV head of the rank once. The per-head path below gathers
+        # and launches once per head.
+        from .m31_batch_packed import try_prefill
+
+        if tp4_workspace.meta is None:
+            tp4_workspace.meta = _build_gluon_prefill_meta(
+                cu_seqlens, prefix_lens, seq_lens, seq_lens_cpu, q.shape[0]
+            )
+        packed = try_prefill(
+            q.contiguous(),
+            k_cache,
+            v_cache,
+            topk_idx.contiguous(),
+            req_to_token,
+            req_pool_indices,
+            seq_lens,
+            tp4_workspace,
+            HEAD_DIM**-0.5 if sm_scale is None else sm_scale,
+        )
+        if packed is not None:
+            return packed
     if _num_kv_heads(k_cache) > 1:
         return _gluon_sparse_prefill_per_kv_head(
             q=q,

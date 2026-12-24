@@ -26,9 +26,9 @@ def uses_nvfp4_kv(
     if quantization != "minimax_m3_nvfp4":
         if quantization != "quark" or not is_m31_quark_export(hf_config):
             return False
-        from sglang.srt.kernel_plugins.amd.minimax_m31 import tp4_enabled
+        from sglang.srt.kernel_plugins.amd.minimax_m31 import tp1_enabled, tp4_enabled
 
-        if not tp4_enabled():
+        if not (tp4_enabled() or tp1_enabled()):
             return False
     kv_format = envs.SGLANG_MINIMAX_M3_AMD_KV_FORMAT.get().strip().lower()
     if kv_format not in ("auto", "fp8", "nvfp4"):
@@ -145,12 +145,15 @@ def _m31_quark_gfx950_overrides(cfg: Any, hf_config: Any, overrides: dict) -> No
     if cfg.kv_cache_dtype == "auto":
         overrides["kv_cache_dtype"] = "fp8_e4m3"
     draft_kv = cfg.speculative_draft_kv_cache_dtype
-    from sglang.srt.kernel_plugins.amd.minimax_m31 import tp4_enabled
+    from sglang.srt.kernel_plugins.amd.minimax_m31 import tp1_enabled, tp4_enabled
 
     tp4 = tp4_enabled(cfg, hf_config=hf_config, quantization="quark")
+    tp1 = tp1_enabled(cfg, hf_config=hf_config, quantization="quark")
     if cfg.speculative_algorithm == "DSPARK" and draft_kv in (None, "auto"):
-        overrides["speculative_draft_kv_cache_dtype"] = "fp8_e4m3" if tp4 else "bf16"
-    if not tp4:
+        overrides["speculative_draft_kv_cache_dtype"] = (
+            "fp8_e4m3" if tp4 or tp1 else "bf16"
+        )
+    if not (tp4 or tp1):
         _m31_gfx950_all_reduce(cfg)
         return
 
@@ -160,6 +163,14 @@ def _m31_quark_gfx950_overrides(cfg: Any, hf_config: Any, overrides: dict) -> No
         overrides["speculative_draft_attention_backend"] = "triton"
     if cfg.moe_runner_backend == "auto":
         overrides["moe_runner_backend"] = "aiter"
+
+    if tp1:
+        if not envs.SGLANG_OPT_USE_BF16_ROUTER_GEMM.is_set():
+            envs.SGLANG_OPT_USE_BF16_ROUTER_GEMM.set(False)
+        # AITER reads these when it builds the MXFP4 expert kernels.
+        for name, value in (("MXFP4_G2_SPART", "201"), ("MXFP4_G2_BF16_LDS", "0")):
+            os.environ.setdefault(name, value)
+        return
 
     # Preserve explicit settings. The TP4 adapter exchanges full-precision
     # residuals and only needs cross-rank sampling sync at RNG-dependent sites.

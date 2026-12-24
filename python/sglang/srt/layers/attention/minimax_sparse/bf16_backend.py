@@ -490,7 +490,12 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
         if (
             self._prefill_indexer is not None
             and disable_value
-            and idx_q.shape == (self._prefill_indexer.num_valid_pages.numel(), 1, 128)
+            and idx_q.shape
+            == (
+                self._prefill_indexer.num_valid_pages.numel(),
+                self._prefill_indexer.num_heads,
+                128,
+            )
         ):
             cached_topk_idx = self._prefill_indexer(
                 idx_q, idx_k_cache, self.init_blocks, self.local_blocks

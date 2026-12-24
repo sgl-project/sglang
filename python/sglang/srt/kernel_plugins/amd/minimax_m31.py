@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Gate the MiniMax-M3.1 Quark TP4 operator set on gfx950."""
+"""Gate the MiniMax-M3.1 Quark TP4 and TP1 operator sets on gfx950."""
 
 from __future__ import annotations
 
@@ -56,6 +56,14 @@ _REQUIRED_OPS = (
     "sampling.minimax_m31.bf16.gumbel_partials_bias_v200064_host",
     "sampling.minimax_m31.bf16.gumbel_combine_markov_embed_v200064_r256_host",
     "sampling.minimax_m31.bf16.markov_w2_gumbel_argmax",
+)
+
+# A TP1 rank, such as one stage of a PP4 prefill server, keeps the generic page and
+# weight layouts. These operators serve its four KV and index heads in one call.
+_TP1_REQUIRED_OPS = (
+    "attention.minimax_m31.nvfp4.pack_nvfp4_prefill",
+    "attention.minimax_m31.nvfp4.sparse_prefill_gqa16_d128_p128_top16",
+    "indexer.minimax_m31.nvfp4.d128_p128_top16.prefill_top16",
 )
 
 
@@ -180,6 +188,31 @@ def _compatible(cfg, hf_config, quantization) -> bool:
     return _is_m31_quark(hf_config)
 
 
+def _tp1_compatible(cfg, hf_config, quantization) -> bool:
+    from sglang.srt.arg_groups.model_override_base import attention_backends_of
+
+    return (
+        quantization == "quark"
+        and not getattr(cfg, "_quantization_explicitly_unset", False)
+        and cfg.dtype in ("auto", "bfloat16")
+        and cfg.tp_size == 1
+        and cfg.dp_size == 1
+        and cfg.ep_size == 1
+        and cfg.attn_cp_size == 1
+        and not cfg.enable_lora
+        and not cfg.lora_paths
+        and not cfg.enable_torch_compile
+        and not cfg.enable_two_batch_overlap
+        and not cfg.enable_hisparse
+        and cfg.moe_runner_backend in ("auto", "aiter")
+        and cfg.fp8_gemm_runner_backend in ("auto", "aiter")
+        and all(backend in (None, "triton") for backend in attention_backends_of(cfg))
+        and cfg.page_size in (None, 128)
+        and cfg.kv_cache_dtype in ("auto", "fp8_e4m3")
+        and _is_m31_quark(hf_config)
+    )
+
+
 def _environment_compatible() -> bool:
     allowed = envs.SGLANG_PLUGINS.get()
     quick_reduce = envs.SGLANG_ENABLE_MINIMAX_M3_AMD_QUICK_REDUCE_INT4
@@ -197,7 +230,7 @@ def _environment_compatible() -> bool:
     )
 
 
-def _kernels_ready() -> bool:
+def _kernels_ready(required_ops: tuple[str, ...]) -> bool:
     from sglang.kernels.arch import current_arch
     from sglang.srt.plugins import load_plugins
 
@@ -215,29 +248,39 @@ def _kernels_ready() -> bool:
     # Idempotent for regular launches. Embedded engines may resolve arguments
     # before the usual worker entry point has loaded the general plugins.
     load_plugins()
-    for name in _REQUIRED_OPS:
+    for name in required_ops:
         op, reason = find_op(name)
         if op is None:
-            logger.warning("MiniMax-M3.1 TP4 disabled: %s", reason)
+            logger.warning("MiniMax-M3.1 operator set disabled: %s", reason)
             return False
         if name == "gemm.minimax_m31.mxfp8" and not _has_complete_table(op):
-            logger.warning("MiniMax-M3.1 TP4 disabled: incomplete MXFP8 shape coverage")
+            logger.warning(
+                "MiniMax-M3.1 operator set disabled: incomplete MXFP8 shape coverage"
+            )
             return False
     return True
 
 
-def _enabled(cfg, hf_config, quantization) -> bool:
+# TP size -> (configuration check, operators it needs).
+_OPERATOR_SETS = {
+    4: (_compatible, _REQUIRED_OPS),
+    1: (_tp1_compatible, _TP1_REQUIRED_OPS),
+}
+
+
+def _enabled(tp_size: int, cfg, hf_config, quantization) -> bool:
     from sglang.srt.runtime_context import get_platform
 
+    compatible, required_ops = _OPERATOR_SETS[tp_size]
     return (
         get_platform().is_hip
         and _environment_compatible()
-        and _compatible(cfg, hf_config, quantization)
-        and _kernels_ready()
+        and compatible(cfg, hf_config, quantization)
+        and _kernels_ready(required_ops)
     )
 
 
-def _runtime_enabled(server_args) -> bool:
+def _runtime_enabled(tp_size: int, server_args) -> bool:
     from sglang.srt.arg_groups.model_override_base import resolved_view
 
     cfg = resolved_view(server_args)
@@ -245,21 +288,33 @@ def _runtime_enabled(server_args) -> bool:
     if model is None:
         return False
     return _enabled(
-        cfg, model.hf_config, cfg.quantization or getattr(model, "quantization", None)
+        tp_size,
+        cfg,
+        model.hf_config,
+        cfg.quantization or getattr(model, "quantization", None),
     )
 
 
-@lru_cache(maxsize=1)
-def _published_enabled(model_namespace) -> bool:
+@lru_cache(maxsize=2)
+def _published_enabled(tp_size: int, model_namespace) -> bool:
     # Each publish (including overrides) creates a fresh model namespace.
     # This call sits on every layer of the verification path.
     from sglang.srt.runtime_context import get_server_args
 
-    return _runtime_enabled(get_server_args())
+    return _runtime_enabled(tp_size, get_server_args())
 
 
 def tp4_enabled(server_args=None, *, hf_config=None, quantization=None) -> bool:
     """Use the same check for argument resolution and the published target model."""
+    return _operator_set_enabled(4, server_args, hf_config, quantization)
+
+
+def tp1_enabled(server_args=None, *, hf_config=None, quantization=None) -> bool:
+    """Whether a TP1 rank prefills with the four-head operators and TP1 layouts."""
+    return _operator_set_enabled(1, server_args, hf_config, quantization)
+
+
+def _operator_set_enabled(tp_size: int, server_args, hf_config, quantization) -> bool:
     if not envs.SGLANG_ENABLE_AMD_MONO_RUNTIME_M31_OPTIMIZATION.get():
         return False
     if hf_config is not None:
@@ -274,10 +329,10 @@ def tp4_enabled(server_args=None, *, hf_config=None, quantization=None) -> bool:
             except ValueError:  # No published configuration to check against.
                 return False
         return _enabled(
-            server_args, hf_config, quantization or server_args.quantization
+            tp_size, server_args, hf_config, quantization or server_args.quantization
         )
     if server_args is not None:
-        return _runtime_enabled(server_args)
+        return _runtime_enabled(tp_size, server_args)
 
     from sglang.srt.runtime_context import get_model
 
@@ -285,4 +340,4 @@ def tp4_enabled(server_args=None, *, hf_config=None, quantization=None) -> bool:
         namespace = get_model()
     except ValueError:  # Called before runtime publication.
         return False
-    return _published_enabled(namespace)
+    return _published_enabled(tp_size, namespace)

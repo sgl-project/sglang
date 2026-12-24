@@ -12,7 +12,7 @@ import torch
 from sglang.kernels.ops.attention.minimax_sparse.common.nvfp4 import Nvfp4Cache
 from sglang.kernels.ops.quantization.aiter_fp8_quant_triton import swiglu_oai_fp8
 from sglang.kernels.plugin_kernels.amd.ops import require_op
-from sglang.srt.kernel_plugins.amd.minimax_m31 import tp4_enabled
+from sglang.srt.kernel_plugins.amd.minimax_m31 import tp1_enabled, tp4_enabled
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.layer_boundary.residual.add_norm import (
     NormReadout,
@@ -84,6 +84,34 @@ def init_attention(attn) -> None:
     attn._o_proj_quant_format = (
         o_proj_input_quant_format if is_gfx95_supported() else None
     )
+
+
+def pad_fused_qkv_index_n(proj) -> None:
+    """Align TP1 QKV + index to the gfx950 CK-Tile N=256 tile at load time.
+
+    Adapted from the AMD MiniMax-M3.1 SGLang build. The AITER preshuffle is
+    local to 16-row groups. Appending one all-zero 128-row block preserves
+    all 77 original blocks, including the separate unpadded PTPC weights.
+    """
+    if not tp1_enabled():
+        return
+    w, scale = proj.weight, proj.weight_scale_inv
+    if (
+        get_parallel().attn_tp_size != 1
+        or w.shape != (9856, 6144)
+        or scale.shape != (77, 48)
+        or not getattr(proj, "aiter_bpreshuffled", False)
+        or getattr(w, "_mxscale_w_scale", None) is not None
+    ):
+        return
+    # Keep the parameter objects, including the attached rowwise tensors.
+    w.data = torch.cat((w.data, w.new_zeros((128, w.shape[1]))))
+    # A unit scale keeps the extra zero rows exact, including under E8M0.
+    scale.data = torch.cat((scale.data, scale.new_ones((1, scale.shape[1]))))
+    if getattr(w, "_pow2_scale_words", None) is not None:
+        from sglang.srt.layers.quantization.fp8_utils import attach_pow2_scale_words
+
+        attach_pow2_scale_words(w, scale.data)
 
 
 def sparse_qk_index_norm_rope_cache(

@@ -38,10 +38,15 @@ def fp8_per_token_quant(x, AXIS: tl.constexpr, FP8_MAX: tl.constexpr = _FP8_MAX)
     return q.to(tl.float8e4nv), scale
 
 
+# Power-of-two scales adapted from the MiniMax gfx950 image cited by
+# pow2_blockscale_fp8_flydsl_gfx95.py. Regular FP8 keeps its original scaling.
 @triton.jit
-def fp8_group_quant(x, GROUP: tl.constexpr, FP8_MAX: tl.constexpr = _FP8_MAX):
+def fp8_group_quant(
+    x, GROUP: tl.constexpr, FP8_MAX: tl.constexpr = _FP8_MAX, POW2: tl.constexpr = False
+):
     """Quantize fp32 ``x`` (``[n]`` or ``[rows, n]``) per ``GROUP`` consecutive values of
-    its last axis; returns fp8 values shaped like ``x`` and ``[..., n / GROUP]`` scales."""
+    its last axis; returns fp8 values shaped like ``x`` and ``[..., n / GROUP]`` scales,
+    with ``POW2`` the smallest powers of two not below aiter's."""
     if len(x.shape) == 1:
         groups = tl.reshape(x, [x.shape[0] // GROUP, GROUP])
     else:
@@ -49,9 +54,22 @@ def fp8_group_quant(x, GROUP: tl.constexpr, FP8_MAX: tl.constexpr = _FP8_MAX):
     AXIS: tl.constexpr = len(x.shape)
     # The group kernel starts its amax at 1e-10 and divides exactly (v_div_fixup).
     scale = tl.maximum(tl.max(tl.abs(groups), axis=AXIS), 1e-10) * (1.0 / FP8_MAX)
+    if POW2:
+        # a nonzero mantissa carries into the exponent: round up to a power of two
+        bits = scale.to(tl.int32, bitcast=True)
+        scale = (((bits + 0x7FFFFF) >> 23) << 23).to(tl.float32, bitcast=True)
     inv = tl.math.div_rn(tl.full(scale.shape, 1.0, tl.float32), scale)
     q = tl.clamp(groups * tl.expand_dims(inv, AXIS), -FP8_MAX, FP8_MAX)
     return tl.reshape(q.to(tl.float8e4nv), x.shape), scale
+
+
+@triton.jit
+def store_e8m0_words(words_ptr, scale, row, group, n_rows, mask):
+    """Store power-of-two ``scale`` of (``row``, 128-K ``group``) as byte group % 4 of
+    int32 word (group // 4, row) of e8m0_scale_words, whose bytes ``words_ptr`` points to."""
+    e8m0 = (scale.to(tl.int32, bitcast=True) >> 23).to(tl.uint8)
+    offs = (group // 4) * (n_rows * 4) + row * 4 + group % 4
+    tl.store(words_ptr + offs, e8m0, mask=mask)
 
 
 @triton.jit
@@ -284,3 +302,60 @@ def silu_and_mul_fp8_per_tensor(
             TILES_POW2=triton.next_power_of_2(n_tiles),
         )
     return q, scale
+
+
+def e8m0_words_like(rows: int, n: int, device) -> torch.Tensor:
+    """The int32 e8m0_scale_words of [rows, n / 128] power-of-two scales, uninitialized."""
+    return torch.empty(
+        (triton.cdiv(n // 128, 4), rows), dtype=torch.int32, device=device
+    )
+
+
+@triton.jit
+def _pow2_group_quant_fp8_kernel(
+    x_ptr,
+    q_ptr,
+    words_ptr,
+    rows,
+    n,
+    stride_row,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    r = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+    c = tl.arange(0, BLOCK_N)
+    mask = (r < rows)[:, None] & (c < n)[None, :]
+    x = tl.load(
+        x_ptr + r[:, None].to(tl.int64) * stride_row + c[None, :], mask=mask, other=0.0
+    ).to(tl.float32)
+    q, scale = fp8_group_quant(x, 128, POW2=True)
+    g = tl.arange(0, BLOCK_N // 128)[None, :]
+    store_e8m0_words(
+        words_ptr, scale, r[:, None], g, rows, (r < rows)[:, None] & (g < n // 128)
+    )
+    tl.store(q_ptr + r[:, None].to(tl.int64) * n + c[None, :], q, mask=mask)
+
+
+def pow2_group_quant_fp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """``x [rows, n]`` -> (fp8 [rows, n], e8m0_scale_words int32 [ceil(n / 512), rows]):
+    per 1 x 128 like aiter's group quant, but each scale rounded up to a power of two."""
+    assert x.dim() == 2 and x.stride(1) == 1 and x.shape[1] % 128 == 0
+    rows, n = x.shape
+    q = torch.empty(rows, n, dtype=torch.float8_e4m3fn, device=x.device)
+    words = e8m0_words_like(rows, n, x.device)
+    block_n = triton.next_power_of_2(n)
+    # Arbitrary: about 4k elements per four-wave program.
+    block_m = max(1, min(8, 4096 // block_n))
+    if rows > 0:
+        _pow2_group_quant_fp8_kernel[(triton.cdiv(rows, block_m),)](
+            x,
+            q,
+            words.view(torch.uint8),
+            rows,
+            n,
+            x.stride(0),
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            num_warps=4,
+        )
+    return q, words

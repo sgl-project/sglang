@@ -855,16 +855,44 @@ class Fp8LinearMethod(LinearMethodBase):
             getattr(self.w8a8_block_fp8_linear, "func", self.w8a8_block_fp8_linear)
             is deepgemm_w8a8_block_fp8_linear_with_fallback
         )
+        pow2_prefill = False
         if self.convert_mxfp8_to_block:
+            from sglang.srt.kernel_plugins.amd.minimax_m31 import tp1_enabled
             from sglang.srt.layers.quantization.mxfp8_block_convert import (
                 convert_mxfp8_weight_to_block_fp8,
+                convert_mxfp8_weight_to_pow2_block_fp8,
                 dequant_mxfp8_2d_to_bf16,
             )
 
             mx_weight, mx_scale = layer.weight.data, layer.weight_scale_inv.data
-            qweight, scale = convert_mxfp8_weight_to_block_fp8(
-                mx_weight, mx_scale, block=128
+            # MiniMax PP4 uses the unsharded MXFP8 projections. The small-M
+            # copy below still comes directly from the checkpoint.
+            pow2_prefill = (
+                _use_aiter_bpreshuffle_gfx95
+                and tp1_enabled()
+                and self.w8a8_block_fp8_linear is aiter_w8a8_block_fp8_linear
+                and get_parallel().tp_size == 1
+                and not getattr(layer, "keep_plain_weight_layout", False)
+                and tuple(mx_weight.shape)
+                in (
+                    (9856, 6144),
+                    (9984, 6144),
+                    (6144, 8192),
+                    (24576, 6144),
+                    (6144, 12288),
+                    (6144, 6144),
+                    (6144, 3072),
+                )
+                and not use_aiter_triton_gemm_w8a8_tuned_gfx950(*mx_weight.shape)
             )
+            if pow2_prefill:
+                qweight, scale = convert_mxfp8_weight_to_pow2_block_fp8(
+                    mx_weight, mx_scale
+                )
+            else:
+                qweight, scale = convert_mxfp8_weight_to_block_fp8(
+                    mx_weight, mx_scale, block=128
+                )
             layer.weight = Parameter(qweight, requires_grad=False)
             if (
                 _use_aiter
@@ -1088,6 +1116,12 @@ class Fp8LinearMethod(LinearMethodBase):
                 layer.aiter_bpreshuffled = True
                 layer.weight.is_shuffled = True
                 self._maybe_prepare_dense_mxscale(layer)
+                if pow2_prefill:
+                    from sglang.srt.layers.quantization.fp8_utils import (
+                        attach_pow2_scale_words,
+                    )
+
+                    attach_pow2_scale_words(layer.weight, layer.weight_scale_inv.data)
 
         if (
             self.w8a8_block_fp8_linear is aiter_mxfp8_gfx1250_block_fp8_linear

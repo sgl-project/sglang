@@ -304,6 +304,8 @@ class _FusedQKVIndexProj(nn.Module):
                 # block-fp8 state). q/kv and index output sizes are 128-aligned, so
                 # converting the concatenation equals converting each proj alone.
                 quant_method.process_weights_after_loading_block_quant(self)
+                if _is_gfx95_supported:
+                    _hip.pad_fused_qkv_index_n(self)
             else:
                 # Derive the backend scale layout for the native MXFP8 GEMM.
                 quant_method._process_mxfp8_linear_weight_scale(self)
@@ -313,7 +315,12 @@ class _FusedQKVIndexProj(nn.Module):
             from sglang.srt.models.minimax_common.amd import m31_akr_qkv
 
             return m31_akr_qkv.project(self, x)
-        return self._qm.apply(self, x, None)
+        out = self._qm.apply(self, x, None)
+        # The block-FP8 TP1 GEMM can include one trailing padding block.
+        # The rowwise small-M GEMM already returns the logical width.
+        if out.shape[-1] > self.output_size_per_partition:
+            out = out[..., : self.output_size_per_partition]
+        return out
 
 
 def prepare_minimax_m3_weights(model: nn.Module) -> None:
@@ -437,6 +444,41 @@ class MiniMaxM3MLP(nn.Module):
         x,
         forward_batch: Optional[ForwardBatch] = None,
     ):
+        if (
+            _is_gfx95_supported
+            and isinstance(x, torch.Tensor)
+            and x.ndim == 2
+            and x.shape[0] >= 1024
+            and x.dtype == torch.bfloat16
+            and isinstance(self.act_fn, _hip.Gfx950SwigluFp8)
+            and type(self.gate_up_proj) is MergedColumnParallelLinear
+            and type(self.down_proj) is RowParallelLinear
+            and self.gate_up_proj.bias is None
+            and getattr(self.gate_up_proj.weight, "_pow2_scale_words", None) is not None
+            and getattr(self.down_proj.weight, "_pow2_scale_words", None) is not None
+            and self.gate_up_proj.weight.shape[0] % 256 == 0
+            and not get_forward().sp_active
+        ):
+            # The TP1 power-of-two path holds gate rows followed by up rows.
+            # Fuse the OAI clamp, sigmoid and FP8 pack into the GEMM epilogue.
+            from sglang.kernels.ops.gemm.pow2_blockscale_fp8_flydsl_gfx95 import (
+                pow2_blockscale_swiglu_fp8_gemm,
+            )
+            from sglang.kernels.ops.quantization.aiter_fp8_quant_triton import (
+                pow2_group_quant_fp8,
+            )
+
+            q_input, words = pow2_group_quant_fp8(x.contiguous())
+            act = pow2_blockscale_swiglu_fp8_gemm(
+                q_input,
+                words,
+                self.gate_up_proj.weight,
+                self.gate_up_proj.weight._pow2_scale_words,
+                self.swiglu_alpha,
+                self.swiglu_limit,
+            )
+            out, _ = self.down_proj(act)
+            return out
         gate_up, _ = self.gate_up_proj(x)
         x = self._swiglu_oai_mxfp8(gate_up)
         if x is None:

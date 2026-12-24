@@ -16,6 +16,7 @@ from sglang.srt.kernel_plugins.amd.minimax_m31 import (
     _compatible,
     _environment_compatible,
     _has_complete_table,
+    _tp1_compatible,
     tp4_enabled,
 )
 from sglang.srt.server_args import ServerArgs
@@ -108,6 +109,28 @@ class TestMiniMaxM31TP4(CustomTestCase):
                 self.assertTrue(_compatible(_args(**args), hf, "quark"))
         no_graph = _args(disaggregation_mode="decode", disable_cuda_graph=True)
         self.assertFalse(_compatible(no_graph, hf, "quark"))
+
+    def test_tp1_prefill_stages(self):
+        hf = _checkpoint()
+        stage = dict(
+            tp_size=1,
+            pp_size=4,
+            disaggregation_mode="prefill",
+            disable_prefill_cuda_graph=True,
+        )
+        self.assertTrue(_tp1_compatible(_args(**stage), hf, "quark"))
+        self.assertFalse(_compatible(_args(**stage), hf, "quark"))
+        for field, value in (
+            ("tp_size", 4),
+            ("ep_size", 4),
+            ("page_size", 64),
+            ("kv_cache_dtype", "bf16"),
+            ("enable_lora", True),
+            ("prefill_attention_backend", "aiter"),
+        ):
+            with self.subTest(field=field):
+                args = _args(**(stage | {field: value}))
+                self.assertFalse(_tp1_compatible(args, hf, "quark"))
 
     def test_unsupported_layouts(self):
         hf = _checkpoint()
