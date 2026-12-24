@@ -76,6 +76,23 @@ class _Stage(SchedulerPPMixin):
         self.enable_unified_cache_external_linker = False
 
 
+class TestDeferredBootstrap(CustomTestCase):
+    def test_deferred_requests_resolve_on_pp_consensus(self):
+        for policy in ("early", "prefill_start", "prefill_complete"):
+            with self.subTest(policy=policy):
+                stage = _Stage()
+                stage.waiting_queue = []
+                stage.disagg_prefill_bootstrap_queue = mock.Mock()
+                stage.move_bootstrapped_and_resolve_parked_pp = mock.Mock()
+                cfg = SimpleNamespace(disaggregation_decode_allocation_policy=policy)
+                with mock.patch.object(scheduler_pp_mixin, "get_disagg", return_value=cfg):
+                    stage.process_bootstrapped_queue()
+                consensus = stage.move_bootstrapped_and_resolve_parked_pp
+                early = stage.disagg_prefill_bootstrap_queue.move_bootstrapped
+                self.assertEqual(consensus.call_count, int(policy != "early"))
+                self.assertEqual(early.call_count, int(policy == "early"))
+
+
 def _batch():
     return SimpleNamespace(reqs=[object(), object()])
 

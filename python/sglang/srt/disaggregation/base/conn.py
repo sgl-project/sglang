@@ -256,12 +256,25 @@ class BaseKVSender(ABC):
         """
         ...
 
-    def mark_prefill_complete(self) -> None:
-        """Publish retained final-prefill KV for an enabled allocation policy."""
+    def signal_decode_readiness(self) -> None:
+        """Signal decode to reserve destination KV for a deferred allocation policy."""
         raise NotImplementedError
+
+    def mark_prefill_complete(self) -> None:
+        """Compatibility alias for signal_decode_readiness."""
+        self.signal_decode_readiness()
 
     def pop_decode_prefix_len(self) -> int:
         return 0
+
+    def set_speculative_zero_prefix(self, enabled: bool) -> None:
+        pass
+
+    def consume_dropped_for_decode_prefix(self) -> bool:
+        return False
+
+    def reset_for_resend(self) -> None:
+        pass
 
     @abstractmethod
     def get_transfer_metric(self) -> KVTransferMetric:
