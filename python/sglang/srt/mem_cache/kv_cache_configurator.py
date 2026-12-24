@@ -3181,6 +3181,7 @@ class KVCacheConfigurator:
         if uses_minimax_m3_packed_nvfp4_kv(
             self.model_config.quantization,
             speculative_algorithm=get_spec().speculative_algorithm,
+            hf_config=self.model_config.hf_config,
         ):
             from sglang.srt.mem_cache.minimax_m3_nvfp4_pool import MiniMaxM3Nvfp4KVPool
 

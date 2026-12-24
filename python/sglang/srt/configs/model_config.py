@@ -639,7 +639,10 @@ def uses_minimax_m3_nvfp4_native_stack(quantization: Optional[str]) -> bool:
 
 
 def uses_minimax_m3_packed_nvfp4_kv(
-    quantization: Optional[str], *, speculative_algorithm: Optional[str]
+    quantization: Optional[str],
+    *,
+    speculative_algorithm: Optional[str],
+    hf_config: Any = None,
 ) -> bool:
     """Whether the KV pool is `MiniMaxM3Nvfp4KVPool`; the pool class and the
     cell-size budget must agree on it."""
@@ -648,7 +651,9 @@ def uses_minimax_m3_packed_nvfp4_kv(
     from sglang.srt.arg_groups.model_overrides import minimax_m3_hip
 
     return minimax_m3_hip.uses_nvfp4_kv(
-        quantization, speculative_algorithm=speculative_algorithm
+        quantization,
+        speculative_algorithm=speculative_algorithm,
+        hf_config=hf_config,
     )
 
 

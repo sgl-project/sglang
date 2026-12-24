@@ -14,21 +14,30 @@ logger = logging.getLogger(__name__)
 
 
 def uses_nvfp4_kv(
-    quantization: Optional[str], *, speculative_algorithm: Optional[str]
+    quantization: Optional[str],
+    *,
+    speculative_algorithm: Optional[str],
+    hf_config: Any = None,
 ) -> bool:
-    """Whether gfx950 keeps the M3.1 KV cache in the packed NVFP4 (MSA-v1) pool."""
+    """Keep the memory budget and pool selection on the same physical layout."""
     platform = get_platform()
-    if not (
-        quantization == "minimax_m3_nvfp4" and platform.is_hip and platform.is_gfx95
-    ):
+    if not (platform.is_hip and platform.is_gfx95):
         return False
+    if quantization != "minimax_m3_nvfp4":
+        if quantization != "quark" or not is_m31_quark_export(hf_config):
+            return False
+        from sglang.srt.kernel_plugins.amd.minimax_m31 import tp4_enabled
+
+        if not tp4_enabled():
+            return False
     kv_format = envs.SGLANG_MINIMAX_M3_AMD_KV_FORMAT.get().strip().lower()
-    if kv_format not in ("auto", "fp8"):
+    if kv_format not in ("auto", "fp8", "nvfp4"):
         raise ValueError(
-            f"SGLANG_MINIMAX_M3_AMD_KV_FORMAT must be auto or fp8, got {kv_format!r}"
+            f"SGLANG_MINIMAX_M3_AMD_KV_FORMAT must be auto, fp8 or nvfp4, got {kv_format!r}"
         )
-    # only the DSPARK verify indexer reads an NVFP4 index K
-    return kv_format == "auto" and speculative_algorithm == "DSPARK"
+    if kv_format == "nvfp4" and speculative_algorithm != "DSPARK":
+        raise ValueError("MiniMax-M3.1 packed NVFP4 KV on ROCm requires DSPARK")
+    return kv_format != "fp8" and speculative_algorithm == "DSPARK"
 
 
 def validate_nvfp4(cfg: Any) -> None:
@@ -78,7 +87,7 @@ def rocm_overrides(
     gfx950 = get_platform().is_gfx95
     m31_quark = gfx950 and quantization == "quark" and is_m31_quark_export(hf_config)
     if m31_quark:
-        _m31_quark_gfx950_overrides(cfg, overrides)
+        _m31_quark_gfx950_overrides(cfg, hf_config, overrides)
     keeps_custom_all_reduce = m31_quark or (gfx950 and quantization == "quark_mxfp4")
     if keeps_custom_all_reduce:
         _require_attention_tp_within_kv_heads(cfg, hf_config)
@@ -87,7 +96,7 @@ def rocm_overrides(
         and quantization == "quark"
         and is_m31_quark_export(hf_config)
     ):
-        kv_heads = getattr(hf_config, "text_config", hf_config).num_key_value_heads
+        kv_heads = _kv_heads(hf_config)
         keeps_custom_all_reduce = (
             derive_attn_tp_size(
                 tp_size=cfg.tp_size,
@@ -107,7 +116,11 @@ def is_m31_quark_export(hf_config: Any) -> bool:
     quant_config = getattr(hf_config, "quantization_config", None)
     if quant_config is None:
         text_config = getattr(hf_config, "text_config", None)
-        quant_config = getattr(text_config, "quantization_config", None)
+        quant_config = (
+            text_config.get("quantization_config")
+            if isinstance(text_config, dict)
+            else getattr(text_config, "quantization_config", None)
+        )
     if not isinstance(quant_config, dict):
         return False
     if str(quant_config.get("quant_method", "")).lower() != "quark":
@@ -123,7 +136,7 @@ def is_m31_quark_export(hf_config: Any) -> bool:
     return False
 
 
-def _m31_quark_gfx950_overrides(cfg: Any, overrides: dict) -> None:
+def _m31_quark_gfx950_overrides(cfg: Any, hf_config: Any, overrides: dict) -> None:
     """The gfx950 defaults minimax_m3_nvfp4 resolves, for an M3.1 Quark export: same
     MXFP8 linears, same MXFP4 aiter experts."""
     # the aiter block-scale GEMMs: the Triton MXFP8 linear kernel measured slower on MI355X
@@ -132,9 +145,38 @@ def _m31_quark_gfx950_overrides(cfg: Any, overrides: dict) -> None:
     if cfg.kv_cache_dtype == "auto":
         overrides["kv_cache_dtype"] = "fp8_e4m3"
     draft_kv = cfg.speculative_draft_kv_cache_dtype
+    from sglang.srt.kernel_plugins.amd.minimax_m31 import tp4_enabled
+
+    tp4 = tp4_enabled(cfg, hf_config=hf_config, quantization="quark")
     if cfg.speculative_algorithm == "DSPARK" and draft_kv in (None, "auto"):
-        overrides["speculative_draft_kv_cache_dtype"] = "bf16"
-    _m31_gfx950_all_reduce(cfg)
+        overrides["speculative_draft_kv_cache_dtype"] = "fp8_e4m3" if tp4 else "bf16"
+    if not tp4:
+        _m31_gfx950_all_reduce(cfg)
+        return
+
+    # The target uses packed 128-token pages. The draft pool is independent.
+    overrides["page_size"] = 128
+    if cfg.speculative_draft_attention_backend is None:
+        overrides["speculative_draft_attention_backend"] = "triton"
+    if cfg.moe_runner_backend == "auto":
+        overrides["moe_runner_backend"] = "aiter"
+
+    # Preserve explicit settings. The TP4 adapter exchanges full-precision
+    # residuals and only needs cross-rank sampling sync at RNG-dependent sites.
+    for field, value in (
+        (envs.SGLANG_SYNC_TOKEN_IDS_ACROSS_TP, True),
+        (envs.SGLANG_SPEC_TP_SYNC, "rng"),
+        (envs.SGLANG_OPT_USE_BF16_ROUTER_GEMM, False),
+        (envs.SGLANG_AITER_CAPTURE_COPY_IN, True),
+        (envs.SGLANG_MINIMAX_M3_INDEXER_CP, True),
+        (envs.SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE, True),
+        (envs.SGLANG_OPT_DSV41_DSPARK_MID_FOLD, True),
+        (envs.SGLANG_OPT_DSV41_DSPARK_POST_FOLD, True),
+        (envs.SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS, True),
+        (envs.SGLANG_OPT_SKIP_GLUED_REPLAY_VIEW, True),
+    ):
+        if not field.is_set():
+            field.set(value)
 
 
 def _m31_gfx950_all_reduce(cfg: Any) -> None:
@@ -172,9 +214,18 @@ def _m31_gfx950_all_reduce(cfg: Any) -> None:
         os.environ.setdefault("AITER_CUSTOM_AR_MAX_SIZE", "2516582")
 
 
+def _kv_heads(hf_config: Any) -> int:
+    text = getattr(hf_config, "text_config", hf_config)
+    return (
+        text["num_key_value_heads"]
+        if isinstance(text, dict)
+        else text.num_key_value_heads
+    )
+
+
 def _require_attention_tp_within_kv_heads(cfg: Any, hf_config: Any) -> None:
     # on ROCm, past one KV / index head per rank the server returns NUL bytes
-    kv_heads = getattr(hf_config, "text_config", hf_config).num_key_value_heads
+    kv_heads = _kv_heads(hf_config)
     attn_tp = derive_attn_tp_size(
         tp_size=cfg.tp_size,
         attn_cp_size=cfg.attn_cp_size,
