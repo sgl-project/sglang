@@ -20,11 +20,10 @@ from sglang.srt.layers.moe.paged_experts.disk_tier import (
 from sglang.srt.layers.moe.paged_experts.executor import DeviceExecutor, EagerExecutor
 from sglang.srt.layers.moe.paged_experts.expert_cache import ExpertCache, fill_store
 from sglang.srt.layers.moe.paged_experts.formats import (
-    FORMATS,
     ExpertFormat,
-    PostLoad,
     expert_params,
     format_for,
+    supported_formats,
 )
 from sglang.srt.layers.moe.paged_experts.residency import (
     DEFAULT_DECAY_HALF_LIFE,
@@ -273,12 +272,8 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
         )
 
     def process_weights_after_loading(self, layer):
-        step = PostLoad(
-            layer,
-            self.base_method,
-            self.loads,
-            self.contract.repacks,
-            self.format.unpaged,
+        step = self.contract.make_post_load(
+            layer, self.base_method, self.loads, self.format.unpaged
         )
         cache = self._expert_cache(layer)
         if self.tiered:
@@ -634,13 +629,16 @@ def _slot_table_bytes(method, num_resident: int) -> int:
 
 
 def pooled_empty(nbytes: int, device: torch.device):
-    """``(uint8 tensor, pool)``: on CUDA the tensor lives in a memory pool of its own, whose
-    segments go back to the driver once both are dropped (``None`` pool elsewhere)."""
-    if device.type != "cuda":
-        return torch.empty(nbytes, dtype=torch.uint8, device=device), None
-    pool = torch.cuda.MemPool()
-    with torch.cuda.use_mem_pool(pool):
-        return torch.empty(nbytes, dtype=torch.uint8, device=device), pool
+    """``(uint8 tensor, pool)``: on a device whose module provides ``MemPool`` (CUDA, NPU),
+    the tensor lives in a memory pool of its own, whose segments go back to the driver once
+    both are dropped (``None`` pool elsewhere)."""
+    if device.type != "cpu":
+        dev_mod = torch.get_device_module(device)
+        if hasattr(dev_mod, "MemPool") and hasattr(dev_mod, "use_mem_pool"):
+            pool = dev_mod.MemPool()
+            with dev_mod.use_mem_pool(pool):
+                return torch.empty(nbytes, dtype=torch.uint8, device=device), pool
+    return torch.empty(nbytes, dtype=torch.uint8, device=device), None
 
 
 def make_for_layer(layer, base_method) -> PagedExpertsMoEMethod:
@@ -778,7 +776,7 @@ def check_paged_experts_compat(layer, expert_format) -> None:
         for flag, enabled in (
             ("--enable-memory-saver", get_exec().features.enable_memory_saver),
             ("--enable-lora", get_lora().enable_lora),
-            ("--enable-nvidia-megakernel", get_exec().kernel.enable_nvidia_megakernel),
+            ("--enable-megakernel", get_exec().kernel.enable_megakernel),
         ):
             if enabled:
                 problems.append(
@@ -787,7 +785,7 @@ def check_paged_experts_compat(layer, expert_format) -> None:
     if expert_format is None:
         problems.append(
             f"{type(layer.quant_method).__name__} experts are not supported; supported are "
-            + ", ".join(fmt.label for fmt in FORMATS)
+            + ", ".join(fmt.label for fmt in supported_formats())
         )
     if get_exec().moe.enable_fused_moe_sum_all_reduce:
         problems.append(
@@ -798,6 +796,13 @@ def check_paged_experts_compat(layer, expert_format) -> None:
         problems.append(
             "fused shared experts are not supported (--disable-shared-experts-fusion)"
         )
+    if getattr(get_exec().moe, "paged_experts_replacement_policy", "lru") != "lru":
+        from sglang.srt.utils.device import is_npu
+
+        if is_npu():
+            problems.append(
+                "--paged-experts-replacement-policy decayed_lfu is not yet supported on NPU"
+            )
     if problems:
         raise RuntimeError("Paged experts: " + "; ".join(problems))
 

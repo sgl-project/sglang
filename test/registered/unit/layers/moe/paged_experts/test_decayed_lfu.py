@@ -851,6 +851,7 @@ class TestDecayedLFUExecutorFusedHostCopy(CustomTestCase):
         self,
     ):
         from sglang.srt.layers.moe.paged_experts.executor import DeviceExecutor
+        from sglang.srt.layers.moe.paged_experts.store import HostExpertStore
         from sglang.srt.layers.moe.token_dispatcher.standard import (
             StandardDispatchOutput,
         )
@@ -868,7 +869,10 @@ class TestDecayedLFUExecutorFusedHostCopy(CustomTestCase):
                 gather_calls = []
                 resolve_calls = []
 
-                class _Store:
+                class _Store(HostExpertStore):
+                    def __init__(self):
+                        pass
+
                     def gather(self, *, src, dst, count):
                         gather_calls.append((src, dst, count))
 

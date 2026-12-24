@@ -24,6 +24,11 @@ on:
         required: false
         type: string
         default: 'swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:main-cann9.2.0-950'
+      use_image_sglang:
+        description: 'Test the sglang preinstalled in the image (image under test) instead of the sglang source checked out at ref.'
+        required: false
+        type: boolean
+        default: false
       accuracy_dataset:
         description: 'Force the dataset of multi-node accuracy cases. "auto" keeps the weekday rule (gsm8k Mon-Sat, gpqa_diamond on Sunday).'
         required: false
@@ -55,13 +60,18 @@ on:
         required: false
         type: string
         default: ''
+      use_image_sglang:
+        description: 'Test the sglang preinstalled in the image (image under test) instead of the sglang source checked out at ref.'
+        required: false
+        type: boolean
+        default: false
       accuracy_dataset:
         description: 'Force the dataset of multi-node accuracy cases (gsm8k/gpqa_diamond). Empty or "auto" keeps the weekday rule.'
         required: false
         type: string
         default: ''
 concurrency:
-  group: nightly-test-npu-${{ inputs.ref || github.ref }}
+  group: nightly-test-npu-${{ github.workflow_ref }}-${{ inputs.ref || github.ref_name }}
   cancel-in-progress: ${{ github.event_name != 'workflow_call' }}
 jobs:
   set-image-config:
@@ -91,6 +101,18 @@ jobs:
           fi
           JOB_FILTER="$(echo "${JOB_FILTER}" | tr -d '[:space:]')"
           echo "job_filter=${JOB_FILTER:-all}" | tee -a $GITHUB_OUTPUT
+          # Reject unknown job ids so a typo cannot skip every job while the gate
+          # still reports success.
+          NIGHTLY_JOBS="nightly-test-1-npu-a3 nightly-test-2-npu-a3 nightly-test-4-npu-a3 nightly-test-8-npu-a3 nightly-test-16-npu-a3 nightly-perf-test-2-npu-a3 nightly-perf-test-4-npu-a3 nightly-perf-test-16-npu-a3 nightly-acc-test-2-npu-a3 nightly-acc-test-16-npu-a3 nightly-acc-test-4-npu-a5 nightly-poc-multi-node-tests nightly-poc-multi-node-accuracy-odd-day nightly-poc-multi-node-accuracy-even-day nightly-poc-multi-node-mix-tests nightly-poc-multi-node-hicache-tests"
+          if [ -n "${JOB_FILTER}" ] && [ "${JOB_FILTER}" != "all" ]; then
+            IFS=',' read -ra FILTER_IDS <<< "${JOB_FILTER}"
+            for job_id in "${FILTER_IDS[@]}"; do
+              if [[ " ${NIGHTLY_JOBS} " != *" ${job_id} "* ]]; then
+                echo "::error::Unknown job_filter job id: ${job_id}"
+                exit 1
+              fi
+            done
+          fi
           if [ -z "${{ inputs.image_a3 }}" ]; then
             echo "image_a3=swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:main-cann9.2.0-a3" >> $GITHUB_OUTPUT
           else
@@ -102,8 +124,11 @@ jobs:
             echo "image_a5=${{ inputs.image_a5 }}" >> $GITHUB_OUTPUT
           fi
           # If the nightly pipeline is triggered by a PR, this variable takes the source branch label of the PR;
-          # otherwise, it uses the branch or tag name of the current ref.
+          # otherwise, it uses the explicit ref under test, falling back to the current ref's name.
           BRANCH_LABEL="$HEAD_LABEL"
+          if [ -z "${BRANCH_LABEL}" ]; then
+            BRANCH_LABEL="${{ inputs.ref }}"
+          fi
           if [ -z "${BRANCH_LABEL}" ]; then
             BRANCH_LABEL="${{ github.ref_name }}"
           fi
@@ -158,6 +183,7 @@ jobs:
     uses: ./.github/workflows/_npu-pr-test-stage.yml
     with:
       ref: ${{ inputs.ref || '' }}
+      use_image_sglang: ${{ inputs.use_image_sglang || false }}
       self_name: nightly-test-1-npu-a3
       runner_config: linux-aarch64-a3-2-
       image: ${{ needs.set-image-config.outputs.image_a3 }}
@@ -174,6 +200,7 @@ jobs:
     uses: ./.github/workflows/_npu-pr-test-stage.yml
     with:
       ref: ${{ inputs.ref || '' }}
+      use_image_sglang: ${{ inputs.use_image_sglang || false }}
       self_name: nightly-test-2-npu-a3
       runner_config: linux-aarch64-a3-2-
       image: ${{ needs.set-image-config.outputs.image_a3 }}
@@ -191,6 +218,7 @@ jobs:
     uses: ./.github/workflows/_npu-pr-test-stage.yml
     with:
       ref: ${{ inputs.ref || '' }}
+      use_image_sglang: ${{ inputs.use_image_sglang || false }}
       self_name: nightly-test-4-npu-a3
       runner_config: linux-aarch64-a3-4-
       image: ${{ needs.set-image-config.outputs.image_a3 }}
@@ -210,6 +238,7 @@ jobs:
     uses: ./.github/workflows/_npu-pr-test-stage.yml
     with:
       ref: ${{ inputs.ref || '' }}
+      use_image_sglang: ${{ inputs.use_image_sglang || false }}
       self_name: nightly-test-8-npu-a3
       runner_config: linux-aarch64-a3-8-
       image: ${{ needs.set-image-config.outputs.image_a3 }}
@@ -226,6 +255,7 @@ jobs:
     uses: ./.github/workflows/_npu-pr-test-stage.yml
     with:
       ref: ${{ inputs.ref || '' }}
+      use_image_sglang: ${{ inputs.use_image_sglang || false }}
       self_name: nightly-test-16-npu-a3
       runner_config: linux-aarch64-a3-16-
       image: ${{ needs.set-image-config.outputs.image_a3 }}
@@ -242,6 +272,7 @@ jobs:
     uses: ./.github/workflows/_npu-single-node-test-stage.yml
     with:
       ref: ${{ inputs.ref || '' }}
+      use_image_sglang: ${{ inputs.use_image_sglang || false }}
       runner: linux-aarch64-a3-800t-2
       test_type: 'perf'
       test_suite: nightly-perf-test-2-npu-a3
@@ -259,6 +290,7 @@ jobs:
     uses: ./.github/workflows/_npu-single-node-test-stage.yml
     with:
       ref: ${{ inputs.ref || '' }}
+      use_image_sglang: ${{ inputs.use_image_sglang || false }}
       runner: linux-aarch64-a3-800t-4
       test_type: 'perf'
       test_suite: nightly-perf-test-4-npu-a3
@@ -276,6 +308,7 @@ jobs:
     uses: ./.github/workflows/_npu-single-node-test-stage.yml
     with:
       ref: ${{ inputs.ref || '' }}
+      use_image_sglang: ${{ inputs.use_image_sglang || false }}
       runner: linux-aarch64-a3-800t-16
       test_type: 'perf'
       test_suite: nightly-perf-test-16-npu-a3
@@ -295,6 +328,7 @@ jobs:
     uses: ./.github/workflows/_npu-single-node-test-stage.yml
     with:
       ref: ${{ inputs.ref || '' }}
+      use_image_sglang: ${{ inputs.use_image_sglang || false }}
       runner: linux-aarch64-a3-2-
       test_type: 'accuracy'
       test_suite: nightly-acc-test-2-npu-a3
@@ -313,6 +347,7 @@ jobs:
     uses: ./.github/workflows/_npu-single-node-test-stage.yml
     with:
       ref: ${{ inputs.ref || '' }}
+      use_image_sglang: ${{ inputs.use_image_sglang || false }}
       runner: linux-aarch64-a3-16-
       test_type: 'accuracy'
       test_suite: nightly-acc-test-16-npu-a3
@@ -330,6 +365,7 @@ jobs:
      uses: ./.github/workflows/_npu-single-node-test-stage.yml
      with:
        ref: ${{ inputs.ref || '' }}
+       use_image_sglang: ${{ inputs.use_image_sglang || false }}
        runner: linux-amd64-a5-4
        test_type: 'accuracy'
        test_suite: nightly-acc-test-4-npu-a5
@@ -415,6 +451,7 @@ jobs:
     uses: ./.github/workflows/nightly-test-npu-e2e-multi-node.yml
     with:
       ref: ${{ inputs.ref || '' }}
+      use_image_sglang: ${{ inputs.use_image_sglang || false }}
       runner: linux-amd64-cpu-4
       test_type: ${{ matrix.test_config.test_type || 'perf' }}
       test_config_name: ${{ matrix.test_config.name }}
@@ -454,6 +491,7 @@ jobs:
     uses: ./.github/workflows/nightly-test-npu-e2e-multi-node.yml
     with:
       ref: ${{ inputs.ref || '' }}
+      use_image_sglang: ${{ inputs.use_image_sglang || false }}
       runner: linux-amd64-cpu-4
       test_type: ${{ matrix.test_config.test_type || 'accuracy' }}
       test_config_name: ${{ matrix.test_config.name }}
@@ -487,6 +525,7 @@ jobs:
     uses: ./.github/workflows/nightly-test-npu-e2e-multi-node.yml
     with:
       ref: ${{ inputs.ref || '' }}
+      use_image_sglang: ${{ inputs.use_image_sglang || false }}
       runner: linux-amd64-cpu-4
       test_type: ${{ matrix.test_config.test_type || 'accuracy' }}
       test_config_name: ${{ matrix.test_config.name }}
@@ -531,6 +570,7 @@ jobs:
     uses: ./.github/workflows/nightly-test-npu-e2e-multi-node.yml
     with:
       ref: ${{ inputs.ref || '' }}
+      use_image_sglang: ${{ inputs.use_image_sglang || false }}
       runner: linux-amd64-cpu-4
       test_type: ${{ matrix.test_config.test_type || 'perf' }}
       test_config_name: ${{ matrix.test_config.name }}
@@ -571,6 +611,7 @@ jobs:
     uses: ./.github/workflows/nightly-test-npu-e2e-multi-node.yml
     with:
       ref: ${{ inputs.ref || '' }}
+      use_image_sglang: ${{ inputs.use_image_sglang || false }}
       runner: linux-amd64-cpu-4
       test_type: ${{ matrix.test_config.test_type || 'perf' }}
       test_config_name: ${{ matrix.test_config.name }}
@@ -583,6 +624,8 @@ jobs:
   check-all-jobs:
     if: ${{ !cancelled() }}
     needs:
+      - set-image-config
+      - sgl-router-build-aarch64
       - nightly-test-1-npu-a3
       - nightly-test-2-npu-a3
       - nightly-test-4-npu-a3
@@ -603,6 +646,19 @@ jobs:
     steps:
       - name: Generate results table
         run: |
+          if [ "${{ needs.set-image-config.result }}" != "success" ]; then
+            echo "::error::set-image-config did not succeed: ${{ needs.set-image-config.result }}"
+            exit 1
+          fi
+
+          # Skipped is legitimate when job_filter excludes it, but a failed build
+          # cascades into skipped test jobs and must not pass the gate.
+          router_result="${{ needs.sgl-router-build-aarch64.result }}"
+          if [ "${router_result}" != "success" ] && [ "${router_result}" != "skipped" ]; then
+            echo "::error::sgl-router-build-aarch64 did not succeed: ${router_result}"
+            exit 1
+          fi
+
           multi_result="${{ needs.nightly-poc-multi-node-tests.result }}"
           mix_result="${{ needs.nightly-poc-multi-node-mix-tests.result }}"
           hicache_result="${{ needs.nightly-poc-multi-node-hicache-tests.result }}"
@@ -628,9 +684,8 @@ jobs:
             "${{ needs.nightly-perf-test-4-npu-a3.result }}" \
             "${{ needs.nightly-perf-test-16-npu-a3.result }}" \
             "${{ needs.nightly-acc-test-2-npu-a3.result }}" \
-            "${{ needs.nightly-acc-test-16-npu-a3.result }}"; do
-            # TEMP: A5 power maintenance - line below disabled; when restoring, move '; do' back onto the a5 line
-            # "${{ needs.nightly-acc-test-4-npu-a5.result }}"; do
+            "${{ needs.nightly-acc-test-16-npu-a3.result }}" \
+            "${{ needs.nightly-acc-test-4-npu-a5.result }}"; do
             if [ "${r}" != "success" ] && [ "${r}" != "skipped" ]; then
               single_result="failure"
             fi
@@ -660,9 +715,8 @@ jobs:
             "nightly-perf-test-4-npu-a3:${{ needs.nightly-perf-test-4-npu-a3.result }}" \
             "nightly-perf-test-16-npu-a3:${{ needs.nightly-perf-test-16-npu-a3.result }}" \
             "nightly-acc-test-2-npu-a3:${{ needs.nightly-acc-test-2-npu-a3.result }}" \
-            "nightly-acc-test-16-npu-a3:${{ needs.nightly-acc-test-16-npu-a3.result }}"; do
-            # TEMP: A5 power maintenance - line below disabled; when restoring, move '; do' back onto the a5 line
-            # "nightly-acc-test-4-npu-a5:${{ needs.nightly-acc-test-4-npu-a5.result }}"; do
+            "nightly-acc-test-16-npu-a3:${{ needs.nightly-acc-test-16-npu-a3.result }}" \
+            "nightly-acc-test-4-npu-a5:${{ needs.nightly-acc-test-4-npu-a5.result }}"; do
             suite="${entry%%:*}"
             r="${entry##*:}"
             echo "| ${suite} | $(group_icon ${r}) ${r} |" >> $GITHUB_STEP_SUMMARY
