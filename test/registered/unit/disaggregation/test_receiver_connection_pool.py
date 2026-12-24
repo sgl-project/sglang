@@ -23,6 +23,7 @@ from sglang.srt.disaggregation.common import legacy
 from sglang.srt.disaggregation.common.conn import (
     CommonKVManager,
     CommonKVReceiver,
+    PrefillServerInfo,
 )
 from sglang.srt.disaggregation.common.staging_handler import DecodeStagingHandler
 from sglang.srt.disaggregation.mode import DisaggregationMode
@@ -107,7 +108,18 @@ def _fetching_receiver(connection_pool):
     receiver.target_pp_ranks = [0]
     receiver._connection_pool_entries = {}
     receiver.fetch_count = 0
-    receiver.prefill_info = SimpleNamespace(generation=0)  # init() sets it first
+    # init() sets it first; a real PrefillServerInfo so fields main's code
+    # reads but this test does not set keep their dataclass defaults.
+    receiver.prefill_info = PrefillServerInfo(
+        attn_tp_size=1,
+        attn_cp_size=1,
+        dp_size=1,
+        pp_size=1,
+        page_size=None,
+        kv_cache_dtype=None,
+        follow_bootstrap_room=False,
+        generation=0,
+    )
     return receiver
 
 
