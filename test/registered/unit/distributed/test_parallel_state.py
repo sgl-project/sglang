@@ -537,10 +537,6 @@ def _init_tp8_dcp(
         patch("torch.distributed.get_rank", return_value=0),
         patch("torch.distributed.get_backend", return_value="nccl"),
         patch("torch.distributed.all_reduce", side_effect=fake_world_all_reduce),
-        patch.dict(
-            sys.modules,
-            {"sglang.srt.layers.sampler": Mock(SYNC_TOKEN_IDS_ACROSS_TP=False)},
-        ),
         patch.object(
             parallel_state,
             "init_model_parallel_group",

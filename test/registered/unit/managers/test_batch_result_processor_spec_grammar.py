@@ -319,14 +319,18 @@ class TestDisaggHandoffGrammar(CustomTestCase):
             spec_algorithm=SpeculativeAlgorithm.NONE,
         )
         future_map = Mock()
+        branches = []
         with patch(
-            "sglang.srt.disaggregation.decode_schedule_batch_mixin.checkpoint_kv_cache"
+            "sglang.srt.mem_cache.common.checkpoint_kv_cache",
+            side_effect=lambda row, cache: branches.append(row.swa_branching_seqlen),
         ):
             for _ in range(2):
+                req.swa_branching_seqlen = 2
                 ScheduleBatchDisaggregationDecodeMixin.process_prebuilt(
                     batch, future_map
                 )
                 req.reset_for_retract()
+        self.assertEqual(branches, [None, None])
         self.assertEqual(
             [
                 call.args[1].bonus_tokens.item()
@@ -535,10 +539,10 @@ class TestVerifyProgress(CustomTestCase):
     def test_verify_range_excludes_the_root_and_grammar_suffix(self):
         # Two correct drafts, the bonus token and a clean root before verify.
         for retained, expected in (
-            (0, (2, 2, False)),
-            (1, (3, 3, False)),
-            (2, (3, 4, False)),
-            (4, (3, 6, True)),
+            (0, (2, 2, 6)),
+            (1, (3, 3, 6)),
+            (2, (3, 4, 6)),
+            (4, (3, 6, 6)),
         ):
             with self.subTest(retained=retained):
                 req = _make_req(1)
