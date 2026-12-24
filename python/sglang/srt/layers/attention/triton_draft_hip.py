@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import math
 from typing import TYPE_CHECKING, Dict, Optional
 
 import torch
 
-from sglang.kernels.ops.attention.mla_window_indices import mla_window_sparse_indices
 from sglang.srt.runtime_context import get_exec
 from sglang.srt.utils import is_gfx95_supported
 from sglang.srt.utils.aiter import use_aiter
@@ -17,10 +15,7 @@ if TYPE_CHECKING:
         TritonAttnBackend,
         WindowRail,
     )
-    from sglang.srt.layers.radix_attention import RadixAttention
-    from sglang.srt.model_executor.forward_batch_info import ForwardBatch
     from sglang.srt.model_executor.model_runner import ModelRunner
-    from sglang.srt.speculative.dflash_draft_ring import DFlashDraftKVRing
 
 
 def init_draft_backend(backend: TritonAttnBackend, model_runner: ModelRunner) -> None:
@@ -50,11 +45,6 @@ def init_draft_backend(backend: TritonAttnBackend, model_runner: ModelRunner) ->
         from sglang.kernels.ops.attention.verify_mla_draft import verify_mla_draft_fwd
 
         backend.verify_mla_draft_fwd = torch.compiler.disable(verify_mla_draft_fwd)
-    if algorithm.is_dflash() and backend.use_mla and backend.dcp_size > 1:
-        backend.mla_dcp_window_verify = MlaDcpWindowVerify(backend)
-        # Each layer applies its own window there, so the backend builds no
-        # window rail.
-        backend.sliding_window_size = None
 
 
 def check_dcp_mla_draft(draft_hf_config) -> None:
@@ -67,8 +57,7 @@ def check_dcp_mla_draft(draft_hf_config) -> None:
 
     if not parse_dflash_draft_config(draft_hf_config=draft_hf_config).is_mla:
         return
-    # Only the ROCm MLA forward (SGLANG_USE_AITER) hands this backend a DCP verify
-    # window with gathered heads and merges its rank-local partials.
+    # On ROCm the AITER MLA forward gathers heads and merges window partials.
     if not use_aiter():
         raise ValueError(
             "On ROCm, DFLASH mla drafts run on the triton draft attention backend "
@@ -82,92 +71,6 @@ def check_dcp_mla_draft(draft_hf_config) -> None:
             f"DFLASH mla drafts under --dcp-size > 1 (layer_types={layer_types}); "
             "serve full-attention drafts without DCP."
         )
-
-
-class MlaDcpWindowVerify:
-    """Attend to this rank's keys in [p - window, p] and return partials for DCP.
-
-    Read window rows from req_to_token or the draft ring, without a global prefix rail.
-    """
-
-    def __init__(self, backend: TritonAttnBackend):
-        self.backend = backend
-        # The DFLASH worker hands the ring over (set_draft_kv_ring) after the backends exist.
-        self.draft_kv_ring: Optional[DFlashDraftKVRing] = None
-        # Built at the first sliding layer of a forward and reused by the next ones:
-        # (forward_batch, layer_id, window, indices, counts).
-        self._index_cache = None
-
-    def window_sparse_indices(
-        self, layer: RadixAttention, forward_batch: ForwardBatch
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Reuse rank-local window indices across consecutive matching draft layers."""
-        cache = self._index_cache
-        if (
-            cache is not None
-            and cache[0] is forward_batch
-            and cache[1] == layer.layer_id - 1
-            and cache[2] == layer.sliding_window_size
-        ):
-            indices, counts = cache[3], cache[4]
-        else:
-            backend = self.backend
-            ring = self.draft_kv_ring
-            indices, counts = mla_window_sparse_indices(
-                req_to_token=backend.req_to_token,
-                req_pool_indices=forward_batch.req_pool_indices,
-                positions=forward_batch.positions,
-                window_left=layer.sliding_window_size,
-                dcp_size=backend.dcp_size,
-                dcp_rank=backend.dcp_rank,
-                page_size=backend.page_size,
-                v2p=None if ring else backend.runner_ids.full_v2p_table,
-                ring_rows_per_req=ring.rows_per_req if ring else 0,
-                min_pos=ring.min_pos if ring else None,
-            )
-        self._index_cache = (
-            forward_batch,
-            layer.layer_id,
-            layer.sliding_window_size,
-            indices,
-            counts,
-        )
-        return indices, counts
-
-    def forward(
-        self,
-        q: torch.Tensor,
-        layer: RadixAttention,
-        forward_batch: ForwardBatch,
-        causal: bool,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Rank-local (out, base-2 lse) of one layer; the window's own keys are
-        read back from the cache, where the caller wrote them."""
-        from sglang.kernels.ops.attention.dsa.triton_sparse_mla import (
-            triton_sparse_mla_fwd,
-        )
-
-        if not (causal and forward_batch.forward_mode.is_target_verify()):
-            raise NotImplementedError(
-                "DCP Triton extend applies a sliding window only to causal MLA "
-                "target-verify forwards"
-            )
-        indices, _ = self.window_sparse_indices(layer, forward_batch)
-        q = q.view(-1, layer.tp_q_head_num, layer.qk_head_dim)
-        out, lse = triton_sparse_mla_fwd(
-            q_nope=q[..., : layer.v_head_dim],
-            q_rope=q[..., layer.v_head_dim :],
-            kv=self.backend.token_to_kv_pool.get_key_buffer(layer.layer_id),
-            indices=indices.unsqueeze(1),
-            sm_scale=layer.scaling,
-            d_v=layer.v_head_dim,
-            return_lse=True,
-            # A raw FP8 cache is upcast; q stays BF16.
-            bf16_dot=True,
-        )
-        # The kernel's LSE is natural log and the merge of Triton partials is base 2
-        # (is_mla_dcp_lse_base_on_e); -inf rows (no owned key) stay -inf.
-        return out.squeeze(0).flatten(1), lse * math.log2(math.e)
 
 
 def ring_window_rails(

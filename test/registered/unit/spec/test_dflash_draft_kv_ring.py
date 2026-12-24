@@ -6,8 +6,10 @@ from unittest.mock import patch
 import torch
 from transformers import PretrainedConfig
 
-from sglang.srt.arg_groups.overrides import resolution_result
+from sglang.srt.arg_groups.model_overrides.kimi_k3 import _kimi_k31_overrides
+from sglang.srt.arg_groups.overrides import declare_resolution, resolution_result
 from sglang.srt.arg_groups.speculative_hook import (
+    _resolve_dflash_draft_attention_backend,
     _resolve_dflash_draft_kv_ring,
     _resolve_dspark_draft_kv_ring,
 )
@@ -38,6 +40,13 @@ SWA_MLA_DRAFT = {
     "layer_types": ["sliding_attention"] * 5,
     "sliding_window": 1024,
 }
+SM90_MLA_DRAFT = dict(
+    SWA_MLA_DRAFT,
+    kv_lora_rank=512,
+    qk_nope_head_dim=128,
+    qk_rope_head_dim=64,
+    v_head_dim=128,
+)
 SWA_MHA_DRAFT = {
     "num_hidden_layers": 5,
     "layer_types": ["sliding_attention"] * 5,
@@ -88,6 +97,57 @@ class TestResolveDraftKVRing(CustomTestCase):
             with self.subTest(backend=backend), _switch():
                 args = _args(speculative_draft_attention_backend=backend)
                 self.assertTrue(self._resolve(args))
+
+    def test_kimi_sm90_dcp_selects_triton_and_reads_ring(self):
+        # Kimi's backend override and the ring's positional reader must agree.
+        with (
+            override_platform(is_sm90=True, is_gfx95=False),
+            patch(f"{HOOK_MODULE}._load_draft_hf_config", return_value=SM90_MLA_DRAFT),
+            _switch(),
+        ):
+            for width in (2, 4):
+                for backend in (None, "triton"):
+                    with self.subTest(dcp=width, backend=backend):
+                        args = _args(
+                            dcp_size=width, speculative_draft_attention_backend=backend
+                        )
+                        declare_resolution(
+                            args, "kimi_k31", **_kimi_k31_overrides(args, None)
+                        )
+                        _resolve_dflash_draft_attention_backend(args)
+                        self.assertEqual(
+                            resolution_result(
+                                args, "speculative_draft_attention_backend"
+                            ),
+                            "triton",
+                        )
+                        self.assertTrue(self._resolve(args, SM90_MLA_DRAFT))
+
+    def test_sm90_dcp_rejects_incompatible_mla_windows(self):
+        cases = [
+            (8, {}, "dcp-size"),
+            (2, {"is_causal": False}, "causal"),
+            (
+                4,
+                {"layer_types": ["sliding_attention"] * 4 + ["full_attention"]},
+                "sliding_attention",
+            ),
+            (2, {"kv_lora_rank": 256}, "kv_lora_rank"),
+            (4, {"qk_rope_head_dim": 32}, "qk_rope_head_dim"),
+        ]
+        for width, changes, reason in cases:
+            with (
+                self.subTest(dcp=width, changes=changes),
+                override_platform(is_sm90=True, is_gfx95=False),
+                patch(
+                    f"{HOOK_MODULE}._load_draft_hf_config",
+                    return_value=dict(SM90_MLA_DRAFT, **changes),
+                ),
+                self.assertRaisesRegex(ValueError, reason),
+            ):
+                _resolve_dflash_draft_attention_backend(
+                    _args(dcp_size=width, speculative_draft_attention_backend="triton")
+                )
 
     def test_on_under_pd(self):
         for backend in ("mooncake", "nixl"):
