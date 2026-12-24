@@ -1,4 +1,5 @@
 import unittest
+from concurrent.futures import Future
 from unittest.mock import MagicMock, patch
 
 import torch
@@ -13,6 +14,7 @@ from sglang.test.test_utils import (
 
 maybe_stub_sgl_kernel()
 
+from sglang.srt.constrained.grammar_manager import GrammarManager
 from sglang.srt.managers import mm_schedule
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.deferred_responses import (
@@ -24,6 +26,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     KeyedReqList,
     ListKind,
+    move,
 )
 from sglang.srt.managers.scheduler_components.request_receiver import (
     SchedulerRequestReceiver,
@@ -110,6 +113,42 @@ class TestSchedulerFlushCacheAfterRetract(unittest.TestCase):
         ]
 
         self.assertFalse(scheduler.flush_cache())
+        scheduler.tree_cache.reset.assert_not_called()
+
+    def test_paused_flush_preserves_pending_grammar(self):
+        """A pending grammar must survive a paused flush and be admitted on resume."""
+        scheduler = self._new_scheduler()
+        with get_context().override_server_args(skip_tokenizer_init=True):
+            manager = GrammarManager(MagicMock())
+        manager.grammar_backend = MagicMock()
+        manager.grammar_sync_size = 1
+        scheduler.grammar_manager = manager
+        req = _make_req(is_retracted=False)
+        req.owner_list = None
+        req.finished.return_value = False
+        req.grammar_key = ("regex", "[a-z]+")
+        pending = Future()
+        req.grammar = pending
+        move([req], manager.grammar_queue)
+
+        self.assertTrue(scheduler.flush_cache(empty_cache=False))
+        scheduler.tree_cache.reset.assert_called_once()
+        scheduler.pause_state.resume()
+        self.assertFalse(scheduler.flush_cache(empty_cache=False))
+
+        grammar = MagicMock()
+        pending.set_result(grammar)
+        self.assertEqual(manager.get_ready_grammar_requests(), [req])
+        self.assertIs(req.grammar, grammar)
+
+    def test_paused_flush_refuses_grammar_req_holding_kv(self):
+        """A grammar request that owns KV must still protect the cache."""
+        scheduler = self._new_scheduler()
+        scheduler.grammar_manager.grammar_queue = [
+            _make_req(is_retracted=False),
+            _make_req(is_retracted=False, holds_kv=True),
+        ]
+        self.assertFalse(scheduler.flush_cache(empty_cache=False))
         scheduler.tree_cache.reset.assert_not_called()
 
     def test_flush_refuses_dllm_block_between_overlap_steps(self):
