@@ -498,7 +498,7 @@ static inline void amx_ensure_thread_init() {
   }
 }
 
-template <bool has_bias>
+template <bool has_bias, bool use_nt>
 static inline void store_c_bf16_16rows(
     at::BFloat16* __restrict__ C,
     const float* __restrict__ Ctmp,
@@ -519,7 +519,15 @@ static inline void store_c_bf16_16rows(
       f1 = _mm512_add_ps(f1, vb1);
     }
     __m512bh bh = _mm512_cvtne2ps_pbh(f1, f0);
-    _mm512_storeu_si512(reinterpret_cast<__m512i*>(dst), (__m512i)bh);
+    if constexpr (use_nt) {
+      if ((reinterpret_cast<uintptr_t>(dst) & 63) == 0) {
+        _mm512_stream_si512(reinterpret_cast<__m512i*>(dst), (__m512i)bh);
+      } else {
+        _mm512_storeu_si512(reinterpret_cast<__m512i*>(dst), (__m512i)bh);
+      }
+    } else {
+      _mm512_storeu_si512(reinterpret_cast<__m512i*>(dst), (__m512i)bh);
+    }
   }
 }
 
@@ -535,20 +543,20 @@ static inline void amx_bf16_32x32_kloop(
   const int64_t b_stride_bytes = BN * 4;
   int64_t k = 0;
   _tile_loadd(4, a_base, a_stride_bytes);
-  _tile_loadd(6, b_base, b_stride_bytes);
+  _tile_stream_loadd(6, b_base, b_stride_bytes);
   for (; k + 32 < k_len; k += 32) {
     _tile_loadd(5, a_base + 16 * lda + k, a_stride_bytes);
     _tile_dpbf16ps(0, 4, 6);
-    _tile_loadd(7, b_base + k * BN + 32, b_stride_bytes);
+    _tile_stream_loadd(7, b_base + k * BN + 32, b_stride_bytes);
     _tile_dpbf16ps(2, 5, 6);
-    _tile_loadd(6, b_base + (k + 32) * BN, b_stride_bytes);
+    _tile_stream_loadd(6, b_base + (k + 32) * BN, b_stride_bytes);
     _tile_dpbf16ps(1, 4, 7);
     _tile_loadd(4, a_base + (k + 32), a_stride_bytes);
     _tile_dpbf16ps(3, 5, 7);
   }
   _tile_loadd(5, a_base + 16 * lda + k, a_stride_bytes);
   _tile_dpbf16ps(0, 4, 6);
-  _tile_loadd(7, b_base + k * BN + 32, b_stride_bytes);
+  _tile_stream_loadd(7, b_base + k * BN + 32, b_stride_bytes);
   _tile_dpbf16ps(2, 5, 6);
   _tile_dpbf16ps(1, 4, 7);
   _tile_dpbf16ps(3, 5, 7);
@@ -581,6 +589,8 @@ void weight_packed_linear_kernel_impl(
 #if defined(SGL_HAS_DIRECT_AMX_BF16)
     if constexpr (std::is_same_v<scalar_t, at::BFloat16>) {
       if (use_brgemm && M >= BLOCK_M && N >= BLOCK_N && K >= 32 && (K % 32 == 0)) {
+        const bool use_nt_store = (M * N * static_cast<int64_t>(sizeof(at::BFloat16))) >= (4 * 1024 * 1024);
+        AT_DISPATCH_BOOL(use_nt_store, use_nt, [&] {
         parallel_2d_balanced(
             MB,
             NB,
@@ -620,11 +630,11 @@ void weight_packed_linear_kernel_impl(
                       K);
                   _tile_stored(0, Ctmp, 32 * 4);
                   _tile_stored(1, Ctmp + 16, 32 * 4);
-                  store_c_bf16_16rows<has_bias>(
+                  store_c_bf16_16rows<has_bias, use_nt>(
                       out + mb_start * out_strideM + nb_start, Ctmp, bias + nb_start, out_strideM);
                   _tile_stored(2, Ctmp, 32 * 4);
                   _tile_stored(3, Ctmp + 16, 32 * 4);
-                  store_c_bf16_16rows<has_bias>(
+                  store_c_bf16_16rows<has_bias, use_nt>(
                       out + (mb_start + 16) * out_strideM + nb_start, Ctmp, bias + nb_start, out_strideM);
                 } else {
                   tinygemm_kernel<scalar_t, has_bias>(
@@ -645,12 +655,16 @@ void weight_packed_linear_kernel_impl(
                 }
               });
 
+              if constexpr (use_nt) {
+                _mm_sfence();
+              }
               if (used_brgemm) {
                 at::native::cpublas::brgemm_release();
               }
               _tile_release();
             },
             fallback_max_cache_nb);
+        });
         return;
       }
     }
