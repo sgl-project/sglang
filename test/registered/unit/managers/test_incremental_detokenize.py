@@ -319,6 +319,30 @@ class TestDetokenizeState(CustomTestCase):
                 out = detok.handle_batch_token_id_out(beam)
             self.assertEqual(out.output_strs, ["8."])
 
+    def test_evicted_row_still_scrubs_internal_trim_fields(self):
+        detok = _detokenizer(capacity=1)
+        sent = {}
+        detok.handle_batch_token_id_out(
+            _output(sent, [("a", [3], _header([1]), False)])
+        )
+        detok.handle_batch_token_id_out(
+            _output(sent, [("b", [4], _header([2]), False)])
+        )
+        evicted_finish = _output(sent, [("a", [5], None, True)])
+        evicted_finish.finished_reasons = [
+            {
+                "type": "stop",
+                "matched": "E[0-9]",
+                "_trim_str": "E7",
+                "_trim_suffix_len": 0,
+            }
+        ]
+        with self.assertLogs(
+            "sglang.srt.managers.detokenizer_manager", level="WARNING"
+        ):
+            out = detok.handle_batch_token_id_out(evicted_finish)
+        self.assertEqual(out.finished_reasons[0], {"type": "stop", "matched": "E[0-9]"})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -112,6 +112,11 @@ class NPUDSV4KVLayout(str, enum.Enum):
         )
         return -(-raw // align) * align, dtype
 
+    def page_bytes(self, page_size: int, nope_dim: int, rope_dim: int) -> int:
+        """Bytes in one PA_ND page, including any per-row alignment."""
+        dim, dtype = self.kv_info(nope_dim, rope_dim)
+        return page_size * dim * dtype.itemsize
+
     def indexer_kv_info(self, head_dim: int) -> tuple:
         """(k_dim, scale_dim, k_dtype, scale_dtype) of the indexer K / K-scale
         PA_ND buffers: last-dim sizes in store-dtype elements plus dtypes.
