@@ -12,6 +12,18 @@ from sglang.kernels.spec import KernelBackend
 
 __all__ = []
 
+register_op(
+    "communication.dcp_a2a_lse_reduce_hip",
+    KernelBackend.JIT,
+    spec.HIP_ONLY,
+    module="dcp_a2a_hip",
+)
+register_op(
+    "communication.dcp_topk_gather_hip",
+    KernelBackend.JIT,
+    spec.HIP_ONLY,
+)
+
 # Fused all-reduce: cluster push (1-shot / 2-shot) and NVLS pull, named in compute order.
 for _mod, _fns in (
     (
