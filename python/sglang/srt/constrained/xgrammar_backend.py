@@ -164,14 +164,26 @@ class XGrammarGrammar(BaseGrammarObject):
         self.grammar_stats = grammar_stats
         self.batch_matcher = batch_matcher
 
+    # Matcher calls since the last slow one; a step makes two.
+    _fast_calls = 2
+
     def _timed(self, call: Callable, *args):
-        """Run one matcher call of a decode step and flag the grammar when it took
-        too long. The trial at compile time matches only the start of an output, so
+        """Run one matcher call of a decode step and flag the grammar when it got
+        too slow. The trial at compile time matches only the start of an output, so
         a costly part behind a long prefix or in another branch shows up here."""
         start = time.thread_time()
         result = call(*args)
-        if time.thread_time() - start > _MAX_TOKEN_COST_S:
+        cost_s = time.thread_time() - start
+        if cost_s <= _MAX_TOKEN_COST_S:
+            self._fast_calls += 1
+            return result
+        # One slow call alone is not the grammar's cost: a plain string of 50,000
+        # characters, 0.5 ms per step, has a single accept of about 85 ms on the
+        # way. A second one within the next step is, and so is one past the grace
+        # of the trial.
+        if self._fast_calls < 2 or cost_s > _TRIAL_GRACE_S:
             self.error = f"The grammar is {_TOO_EXPENSIVE}"
+        self._fast_calls = 0
         return result
 
     def accept_token(self, token: int):

@@ -104,8 +104,10 @@ class TestXGrammarCostLimit(CustomTestCase):
         self.assertIn("too expensive", grammar.error)
         self.assertNotIn("/", grammar.error)
 
-        affordable = self._compile("json", json.dumps(_schema(r"^[^\n\r]{1,100000}$")))
-        self._generate(affordable, '{"note": "", "a": "', "a" * 8, 300)
+        # A long plain string has one slow call on the way, and is not flagged.
+        affordable = self._compile("json", '{"type": "string", "maxLength": 50000}')
+        self._generate(affordable, '"', "a" * 8, 6100)
+        self.assertEqual(len(affordable.accepted_tokens), 6101)
         self.assertIsNone(affordable.error)
 
 
