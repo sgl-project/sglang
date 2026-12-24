@@ -33,7 +33,6 @@ from sglang.srt.disaggregation.nixl.conn import (
     _KV_LAYOUT,
     _STATE_LAYOUT,
     NixlKVManager,
-    _PreparedStatePlan,
     num_kv_slots,
 )
 from sglang.srt.disaggregation.nixl.peer import KVXferPreparedSegment
@@ -42,7 +41,6 @@ from sglang.srt.disaggregation.nixl.transport import (
     NixlHandle,
     NixlTransport,
     Registration,
-    StridedRun,
 )
 from sglang.srt.disaggregation.nixl.wire import legacy as nixl_legacy
 from sglang.srt.disaggregation.nixl.wire.legacy import GUARD
@@ -153,50 +151,21 @@ class TestNixlEmptyStateTransfer(CustomTestCase):
                 agent.transfer.assert_not_called()
 
     def test_mamba_skips_unregistered_destination_state_tensor(self):
-        """A zero-pointer decode state tensor (state_registered=False) must be
-        skipped rather than addressed at offset 0 on both whole and slice paths."""
-        for (
-            state_tp,
-            src_lens,
-            dst_lens,
-            src_dims,
-            dst_dims,
-            expected_src,
-            expected_dst,
-        ) in (
-            (
-                1,
-                [64, 64],
-                [64, 64],
-                [],
-                [],
-                [[0x10000 + 3 * 64, 64, 0]],
-                [[0x40000 + 5 * 64, 64, 1]],
-            ),
-            (
-                2,
-                [32, 32],
-                [64, 64],
-                [4, 4],
-                [8, 8],
-                [[0x10000 + 3 * 32, 32, 0]],
-                [[0x40000 + 5 * 64, 32, 1]],
-            ),
-        ):
-            with self.subTest(state_tp=state_tp):
+        # TP1 copies a whole tensor, TP2 a slice. Neither may write to base zero.
+        for tp, width, src_dims, dst_dims in ((1, 64, [], []), (2, 32, [4, 4], [8, 8])):
+            with self.subTest(tp=tp):
                 mgr = object.__new__(NixlKVManager)
                 agent = StagingFakeAgent()
                 mgr.pp_size = 1
-                mgr.state_tp_size = state_tp
+                mgr.state_tp_size = tp
                 mgr.is_mla_backend = False
                 mgr._prepared_state_plans = weakref.WeakKeyDictionary()
-                mgr._state_layout_indices = itertools.count()
                 mgr.kv_args = SimpleNamespace(
                     engine_rank=0,
                     state_types=[StateType.MAMBA],
                     state_sub_pools=[None],
                     state_data_ptrs=[[0x10000, 0x20000]],
-                    state_item_lens=[src_lens],
+                    state_item_lens=[[width, width]],
                     state_dim_per_tensor=[src_dims],
                     state_layer_ids=[[]],
                 )
@@ -208,21 +177,17 @@ class TestNixlEmptyStateTransfer(CustomTestCase):
                     peer_state=[[0x40000, 0]],
                     peer_gpu_id=1,
                     peer_layout=nixl_peer_layout(
-                        attn_tp_size=1,
-                        tp_rank=0,
-                        state_item_lens=[dst_lens],
+                        state_item_lens=[[64, 64]],
                         state_dim_per_tensor=[dst_dims],
                     ),
                 )
                 peer = mgr._peers["decode"]
                 self.assertEqual(peer.state_registered, ((True, False),))
-
                 list(mgr.maybe_send_extra(peer, [[3]], [[5]]))
 
-                self.assertEqual(len(agent.get_xfer_descs_calls), 2)
-                src_reqs, dst_reqs = agent.get_xfer_descs_calls
-                np.testing.assert_array_equal(src_reqs[0], expected_src)
-                np.testing.assert_array_equal(dst_reqs[0], expected_dst)
+                src, dst = agent.get_xfer_descs_calls
+                np.testing.assert_array_equal(src[0], [[0x10000 + 3 * width, width, 0]])
+                np.testing.assert_array_equal(dst[0], [[0x40000 + 5 * 64, width, 1]])
 
     def test_paired_state_entries_reject_item_length_mismatch(self):
         mgr = object.__new__(NixlKVManager)
@@ -358,21 +323,34 @@ def _transfer_info(room, agent, *, port=5555, kv_index=2, required=1):
 
 
 class TestNixlTransferWorker(CustomTestCase):
-    def _make_manager(self, room):
+    def _worker_peer(
+        self, name="agent", *, aux=(0,), with_state=False, staging=0, **layout
+    ):
+        if with_state:
+            layout.update(
+                state_item_lens=[[4]], state_dim_per_tensor=[[1]], state_layer_ids=[[0]]
+            )
+        return nixl_peer(
+            None,
+            name,
+            addr=("127.0.0.1", 5555),
+            kv=[0],
+            aux=aux,
+            state=[[0]] if with_state else [],
+            staging=staging,
+            layout=nixl_peer_layout(**layout),
+            dst_homogeneous_mem_kind="VRAM",
+        )
+
+    def _make_manager(self, room, peer=None):
         mgr = object.__new__(NixlKVManager)
         mgr.customized_info_enabled = False
         mgr.exchange_aux_item_lens = False
         mgr.request_status = {room: KVPoll.WaitingForInput}
-        peer = nixl_peer(
-            None,
-            "agent",
-            addr=("127.0.0.1", 5555),
-            kv=[0],
-            aux=[0],
-            dst_homogeneous_mem_kind="VRAM",
-        )
-        mgr._peers = {"agent": peer}
-        mgr.transfer_infos = {room: {peer: _transfer_info(room, "agent")}}
+        if peer is None:
+            peer = self._worker_peer()
+        mgr._peers = {peer.agent_name: peer}
+        mgr.transfer_infos = {room: {peer: _transfer_info(room, peer.agent_name)}}
         mgr.req_to_decode_prefix_len = {room: 4}
         mgr.enable_staging = False
         mgr.enable_kv_packing = False
@@ -437,36 +415,24 @@ class TestNixlTransferWorker(CustomTestCase):
             ),
         )
 
-    @staticmethod
-    def _replace_peer(mgr, room, new_peer, *, old_name="agent"):
-        old_peer = mgr._peers[old_name]
-        req = mgr.transfer_infos[room].pop(old_peer)
-        mgr._peers[new_peer.agent_name] = new_peer
-        mgr.transfer_infos[room][new_peer] = req
-        return new_peer, req
-
     def test_mixed_write_drains_before_failure(self):
         """The first write must finish before the worker reports that the second could not start."""
-        mgr = self._make_manager(37)
-        self._replace_peer(
-            mgr,
-            37,
-            msgspec.structs.replace(
-                mgr._peers["agent"],
-                remote=object(),
-                kv_xfer_segments=[
-                    KVXferPreparedSegment(
-                        start=0,
-                        end=1,
-                        src_layout=k,
-                        dst_layout=k,
-                        dst_num_slots=4,
-                        num_entries=1,
-                    )
-                    for k in ("VRAM", "DRAM")
-                ],
-            ),
+        peer = msgspec.structs.replace(
+            self._worker_peer(),
+            remote=object(),
+            kv_xfer_segments=[
+                KVXferPreparedSegment(
+                    start=0,
+                    end=1,
+                    src_layout=k,
+                    dst_layout=k,
+                    dst_num_slots=4,
+                    num_entries=1,
+                )
+                for k in ("VRAM", "DRAM")
+            ],
         )
+        mgr = self._make_manager(37, peer)
         mgr.transport.is_loaded = MagicMock(return_value=True)
         mgr._num_slots_src = 4
         posted = NixlHandle(xfer=object())
@@ -488,14 +454,10 @@ class TestNixlTransferWorker(CustomTestCase):
         )
 
     def test_cached_layout_rejection_blocks_aux_only_transfer(self):
-        mgr = self._make_manager(34)
-        self._replace_peer(
-            mgr,
-            34,
-            msgspec.structs.replace(
-                mgr._peers["agent"], layout_rejection="layout mismatch"
-            ),
+        peer = msgspec.structs.replace(
+            self._worker_peer(), layout_rejection="layout mismatch"
         )
+        mgr = self._make_manager(34, peer)
         mgr.transport.is_loaded = MagicMock(return_value=False)
         mgr.transport.reload = MagicMock()
         mgr.send_kvcache = MagicMock()
@@ -562,31 +524,15 @@ class TestNixlTransferWorker(CustomTestCase):
         )
         context.install()
         self.addCleanup(context.restore)
-        mgr = self._make_manager(21)
+        lengths = [64] * 6 + [4096, 64]
+        bad_peer = self._worker_peer(aux=[0] * 8, aux_item_lens=[64] * 6 + [2048, 64])
+        healthy_peer = self._worker_peer("healthy", aux=[0] * 8, aux_item_lens=lengths)
+        mgr = self._make_manager(21, bad_peer)
         mgr.customized_info_enabled = True
         mgr.exchange_aux_item_lens = True
         mgr.kv_args.aux_data_ptrs = [0] * 8
-        mgr.kv_args.aux_item_lens = [64] * 6 + [4096, 64]
-        bad_peer = nixl_peer(
-            None,
-            "agent",
-            addr=("127.0.0.1", 5555),
-            kv=[0],
-            aux=[0] * 8,
-            layout=nixl_peer_layout(aux_item_lens=[64] * 6 + [2048, 64]),
-            dst_homogeneous_mem_kind="VRAM",
-        )
-        healthy_peer = nixl_peer(
-            None,
-            "healthy",
-            addr=("127.0.0.1", 5555),
-            kv=[0],
-            aux=[0] * 8,
-            layout=nixl_peer_layout(aux_item_lens=[64] * 6 + [4096, 64]),
-            dst_homogeneous_mem_kind="VRAM",
-        )
-        mgr._peers = {"agent": bad_peer, "healthy": healthy_peer}
-        mgr.transfer_infos[21] = {bad_peer: _transfer_info(21, "agent")}
+        mgr.kv_args.aux_item_lens = lengths
+        mgr._peers["healthy"] = healthy_peer
         mgr.transfer_infos[22] = {healthy_peer: _transfer_info(22, "healthy")}
         mgr.request_status[22] = KVPoll.WaitingForInput
         mgr.req_to_decode_prefix_len[22] = 4
@@ -654,26 +600,18 @@ class TestNixlTransferWorker(CustomTestCase):
         self.assertIn(room, mgr.req_to_decode_prefix_len)
         mgr.send_kvcache.assert_called_once()
 
-    @classmethod
-    def _make_cp_tp_prefill(cls, mgr, room, *, peer_only, n=4):
-        """Prefill TP rank 1 under CP-TP group sharing: attention TP 1, and
-        the CP, KV-shard and GDN widths all ``n``."""
+    def _make_cp_tp_prefill(self, room, peer, *, peer_only, n=4):
+        """Prefill TP rank 1 under CP-TP group sharing, with attention TP 1."""
+        mgr = self._make_manager(room, peer)
         mgr.kv_shard_state_peer_only = peer_only
         mgr.attn_tp_size = 1
         mgr.attn_cp_size = mgr.kv_shard_size = mgr.state_tp_size = n
         mgr.kv_args.engine_rank = 1
         # register_to_bootstrap advertises CP rank 1 as TP rank 1 of n.
         mgr.aux_writer_tp = (n, 1)
-        peer = mgr._peers["agent"]
-        updated, req = cls._replace_peer(
-            mgr,
-            room,
-            msgspec.structs.replace(
-                peer, layout=msgspec.structs.replace(peer.layout, attn_tp_size=n)
-            ),
-        )
+        req = mgr.transfer_infos[room][peer]
         req.required_dst_info_num = n
-        return updated, req
+        return mgr, req
 
     def test_kv_sharded_completion_waits_for_handles(self):
         # Without peer_only every rank sends its state, and the rank-matched
@@ -688,29 +626,11 @@ class TestNixlTransferWorker(CustomTestCase):
         ):
             with self.subTest(peer_only=peer_only, decode_tp_rank=decode_tp_rank):
                 room = 24
-                mgr = self._make_manager(room)
-                _, req = self._make_cp_tp_prefill(mgr, room, peer_only=peer_only)
-                req.dst_state_indices = [[2]]
-                self._replace_peer(
-                    mgr,
-                    room,
-                    nixl_peer(
-                        None,
-                        "agent",
-                        addr=("127.0.0.1", 5555),
-                        kv=[0],
-                        aux=[0],
-                        state=[[0]],
-                        layout=nixl_peer_layout(
-                            attn_tp_size=4,
-                            tp_rank=decode_tp_rank,
-                            state_item_lens=[[4]],
-                            state_dim_per_tensor=[[1]],
-                            state_layer_ids=[[0]],
-                        ),
-                        dst_homogeneous_mem_kind="VRAM",
-                    ),
+                peer = self._worker_peer(
+                    with_state=True, attn_tp_size=4, tp_rank=decode_tp_rank
                 )
+                mgr, req = self._make_cp_tp_prefill(room, peer, peer_only=peer_only)
+                req.dst_state_indices = [[2]]
                 mgr.maybe_send_extra = MagicMock(return_value=["state_handle"])
                 mgr.send_aux = MagicMock(return_value=["aux_handle"])
                 mgr.conclude_transfer = MagicMock(wraps=mgr.conclude_transfer)
@@ -769,21 +689,9 @@ class TestNixlTransferWorker(CustomTestCase):
                 required_dst_info_num=required_dst_info_num,
             ):
                 room = 25
-                mgr = self._make_manager(room)
-                peer, info = self._make_cp_tp_prefill(mgr, room, peer_only=True)
+                peer = self._worker_peer(attn_tp_size=decode_tp_size)
+                mgr, info = self._make_cp_tp_prefill(room, peer, peer_only=True)
                 info.required_dst_info_num = required_dst_info_num
-                self._replace_peer(
-                    mgr,
-                    room,
-                    msgspec.structs.replace(
-                        peer,
-                        layout=msgspec.structs.replace(
-                            peer.layout,
-                            attn_tp_size=decode_tp_size,
-                            tp_rank=0,
-                        ),
-                    ),
-                )
                 mgr.send_kvcache = MagicMock(return_value="kv_handle")
                 mgr.send_aux = MagicMock(return_value="aux_handle")
                 mgr.maybe_send_extra = MagicMock(return_value=["state_handle"])
@@ -897,26 +805,7 @@ class TestNixlTransferWorker(CustomTestCase):
 
     def test_success_is_sent_after_kv_aux_and_state_handles_complete(self):
         room = 24
-        mgr = self._make_manager(room)
-        self._replace_peer(
-            mgr,
-            room,
-            nixl_peer(
-                None,
-                "agent",
-                addr=("127.0.0.1", 5555),
-                kv=[0],
-                aux=[0],
-                state=[[0]],
-                layout=nixl_peer_layout(
-                    tp_rank=0,
-                    state_item_lens=[[4]],
-                    state_dim_per_tensor=[[1]],
-                    state_layer_ids=[[0]],
-                ),
-                dst_homogeneous_mem_kind="VRAM",
-            ),
-        )
+        mgr = self._make_manager(room, self._worker_peer(with_state=True))
         events = []
         mgr.send_kvcache = MagicMock(return_value=["kv"])
         mgr.maybe_send_extra = MagicMock(return_value=["state0", "state1"])
@@ -940,15 +829,7 @@ class TestNixlTransferWorker(CustomTestCase):
     def test_packed_kv_from_this_worker_settles_before_success(self):
         """Prefill TP < decode TP with packing on: the worker posts through its own packer, then settles."""
         room = 26
-        mgr = self._make_manager(room)
-        peer = mgr._peers["agent"]
-        self._replace_peer(
-            mgr,
-            room,
-            msgspec.structs.replace(
-                peer, layout=msgspec.structs.replace(peer.layout, attn_tp_size=2)
-            ),
-        )
+        mgr = self._make_manager(room, self._worker_peer(attn_tp_size=2))
         mgr.enable_kv_packing = True
         mgr._kv_packers = ["packer0", "packer1"]
         mgr._cp_slice_pack_buffers = [SimpleNamespace(), SimpleNamespace()]
@@ -990,16 +871,7 @@ class TestNixlTransferWorker(CustomTestCase):
                 has_buffer=has_buffer, poisoned=poisoned, state_tp=state_tp
             ):
                 room = 27
-                mgr = self._make_manager(room)
-                peer = mgr._peers["agent"]
-                self._replace_peer(
-                    mgr,
-                    room,
-                    msgspec.structs.replace(
-                        peer,
-                        layout=msgspec.structs.replace(peer.layout, attn_tp_size=2),
-                    ),
-                )
+                mgr = self._make_manager(room, self._worker_peer(attn_tp_size=2))
                 mgr.state_tp_size = state_tp
                 buffer = SimpleNamespace(nixl_poisoned=poisoned)
                 mgr._cp_slice_pack_buffers = [buffer] if has_buffer else []
@@ -1045,23 +917,11 @@ class TestNixlTransferWorker(CustomTestCase):
         self.assertIn(room, mgr._deferred_ack_poisoned_rooms)
 
     def _make_staging_manager(self, room):
-        mgr = self._make_manager(room)
-        peer = nixl_peer(
-            None,
-            "agent",
-            addr=("127.0.0.1", 5555),
-            kv=[0],
-            aux=[0],
-            staging=0x8000,
-            layout=nixl_peer_layout(attn_tp_size=2, staging_total_size=1),
-            dst_homogeneous_mem_kind="VRAM",
+        peer = self._worker_peer(staging=0x8000, attn_tp_size=2, staging_total_size=1)
+        mgr = self._make_manager(room, peer)
+        mgr.transfer_infos[room][peer].dst_kv_indices = np.array(
+            [100, 101], dtype=np.int32
         )
-        req = msgspec.structs.replace(
-            _transfer_info(room, "agent"),
-            dst_kv_indices=np.array([100, 101], dtype=np.int32),
-        )
-        mgr._peers = {"agent": peer}
-        mgr.transfer_infos[room] = {peer: req}
         mgr.enable_staging = True
         mgr._staging_ctx = PrefillStagingContext()
         mgr._try_create_staging_strategy = MagicMock(return_value=object())
@@ -1349,200 +1209,51 @@ class TestNixlTransportWrites(CustomTestCase):
         self.assertEqual(len(agent.register_memory_calls), 2)
 
     def test_export_buffers_preserves_zero_length_positions_without_registering(self):
-        """Elided KV and zero-pointer state keys stay in export order without
-        being passed to NIXL's register_memory or deregister_memory."""
         agent = MagicMock()
-        agent.name = "decode-0"
+        agent.name = "decode"
         agent.get_agent_metadata.return_value = b"meta"
-        agent.register_memory.side_effect = lambda descs, kind: descs
-        agent.get_reg_descs.side_effect = lambda descs, kind: (kind, list(descs))
+        agent.get_reg_descs.side_effect = lambda descs, kind: (kind, descs)
         transport = NixlTransport(agent=agent)
-        kv0 = NixlBufferKey(BufferKind.KV, 0)
-        kv_elided = NixlBufferKey(BufferKind.KV, 1)
-        aux0 = NixlBufferKey(BufferKind.AUX, 0)
-        state_unreg = NixlBufferKey(BufferKind.STATE, 0, 0)
-
+        keys = BufferKeys.for_buffers([0x1000, 0], [0x2000], [[0]]).flat()
+        kv, elided, aux, missing = keys
         transport.register_all(
             [
-                Registration(key=kv0, ptr=0x1000, length=64, device=0),
-                Registration(key=kv_elided, ptr=0, length=0, device=0),
-                Registration(key=aux0, ptr=0x2000, length=32, device=-1),
-                Registration(key=state_unreg, ptr=0, length=0, device=0),
+                Registration(kv, 0x1000, 64, 0),
+                Registration(elided, 0, 0, 0),
+                Registration(aux, 0x2000, 32, -1),
+                Registration(missing, 0, 0, 0),
             ]
         )
-        self.assertEqual(
-            agent.register_memory.call_args_list,
-            [
-                call([(0x1000, 64, 0, "")], "VRAM"),
-                call([(0x2000, 32, 0, "")], "DRAM"),
-            ],
-        )
-
-        desc = transport.export_buffers([kv0, kv_elided, aux0, state_unreg])
+        desc = transport.export_buffers(keys)
         self.assertEqual(desc.bases, [0x1000, 0, 0x2000, 0])
         self.assertEqual(desc.devices, [0, 0, -1, 0])
-
-        transport.deregister([kv_elided, state_unreg])
+        gpu, host = [(0x1000, 64, 0, "")], [(0x2000, 32, 0, "")]
+        self.assertCountEqual(
+            agent.register_memory.call_args_list,
+            [call(gpu, "VRAM"), call(host, "DRAM")],
+        )
+        transport.deregister([elided, missing])
         agent.deregister_memory.assert_not_called()
-
-        transport.deregister([kv0, aux0])
-        self.assertEqual(
+        transport.deregister([kv, aux])
+        self.assertCountEqual(
             agent.deregister_memory.call_args_list,
-            [
-                call(("VRAM", [(0x1000, 64, 0, "")])),
-                call(("DRAM", [(0x2000, 32, 0, "")])),
-            ],
+            [call(("VRAM", gpu)), call(("DRAM", host))],
         )
 
     def test_import_buffers_rejects_length_mismatch_before_adding_remote_agent(self):
-        """Mismatched keys/bases/devices must raise before mutating NIXL agent state."""
-        keys = [NixlBufferKey(BufferKind.KV, 0), NixlBufferKey(BufferKind.KV, 1)]
-        for bases, devices in (
-            ([0x1000], [0, 0]),
-            ([0x1000, 0x2000], [0]),
-            ([0x1000], [0]),
-        ):
-            with self.subTest(bases=bases, devices=devices):
-                agent = MagicMock()
-                transport = NixlTransport(agent=agent)
-                desc = NixlBufferDesc(
-                    agent_name="decode-0",
-                    metadata=b"meta",
-                    bases=bases,
-                    devices=devices,
+        agent = MagicMock()
+        transport = NixlTransport(agent=agent)
+        keys = BufferKeys.for_buffers([1, 2], [], []).flat()
+        for bases, devices in (([1], [0, 0]), ([1, 2], [0]), ([1], [0])):
+            with (
+                self.subTest(bases=bases, devices=devices),
+                self.assertRaises(ValueError),
+            ):
+                transport.import_buffers(
+                    NixlBufferDesc("decode", b"meta", bases, devices), keys
                 )
-                with self.assertRaises(ValueError):
-                    transport.import_buffers(desc, keys)
-                agent.add_remote_agent.assert_not_called()
-                self.assertEqual(transport._remotes, {})
-
-    def test_reregister_reuses_loaded_agent_rejects_conflicting_metadata_and_reloads_all(
-        self,
-    ):
-        """Re-importing an already-loaded agent with matching metadata reuses
-        its NIXL generation so existing dlists stay valid; differing metadata is
-        rejected before touching NIXL; reload() rebuilds every import's dlists;
-        discard_registration() unloads only when the last import is removed."""
-        agent = ReloadFakeAgent()
-        transport = NixlTransport(agent=agent)
-        key = NixlBufferKey(BufferKind.KV, 0)
-        transport.register(key, 0x5000, 32, 0)
-        transport.prepare(
-            remote=None,
-            layout=_KV_LAYOUT,
-            runs=[StridedRun(key=key, offset=0, length=16, stride=16, count=2)],
-        )
-        desc1 = NixlBufferDesc(
-            agent_name="decode-0", metadata=b"decode-0", bases=[0x1000], devices=[0]
-        )
-        desc2 = NixlBufferDesc(
-            agent_name="decode-0", metadata=b"decode-0", bases=[0x2000], devices=[0]
-        )
-        conflicting = NixlBufferDesc(
-            agent_name="decode-0", metadata=b"decode-other", bases=[0x3000], devices=[0]
-        )
-        remote1 = transport.import_buffers(desc1, [key])
-        transport.prepare(
-            remote=remote1,
-            layout=_KV_LAYOUT,
-            runs=[StridedRun(key=key, offset=0, length=16, stride=16, count=2)],
-        )
-        gen_before = agent.sections["decode-0"]
-
-        with self.assertRaisesRegex(ValueError, "different metadata"):
-            transport.import_buffers(conflicting, [key])
-        self.assertEqual(agent.sections["decode-0"], gen_before)
-
-        remote2 = transport.import_buffers(desc2, [key])
-        self.assertEqual(agent.sections["decode-0"], gen_before)
-        transport.prepare(
-            remote=remote2,
-            layout=_KV_LAYOUT,
-            runs=[StridedRun(key=key, offset=0, length=16, stride=16, count=2)],
-        )
-
-        # Existing dlist on remote1 still posts on the same generation.
-        idx = np.array([0], dtype=np.int64)
-        (h1,) = transport.write_prepared(
-            src_layout=_KV_LAYOUT,
-            src_indices=idx,
-            remote=remote1,
-            dst_layout=_KV_LAYOUT,
-            dst_indices=idx,
-        )
-        self.assertEqual(transport.status(h1).status, Status.DONE)
-
-        # After a disconnect, reloading remote1 rebuilds both remote1 and remote2.
-        del agent.sections["decode-0"]
-        transport.reload(remote1)
-        for remote in (remote1, remote2):
-            (handle,) = transport.write_prepared(
-                src_layout=_KV_LAYOUT,
-                src_indices=idx,
-                remote=remote,
-                dst_layout=_KV_LAYOUT,
-                dst_indices=idx,
-            )
-            self.assertEqual(transport.status(handle).status, Status.DONE)
-
-        transport.discard_registration(remote2)
-        self.assertTrue(transport.is_loaded(remote1))
-        self.assertFalse(transport.is_prepared(remote=remote2, layout=_KV_LAYOUT))
-        self.assertNotIn(remote2, transport._layouts)
-        self.assertTrue(transport.is_prepared(remote=remote1, layout=_KV_LAYOUT))
-
-        transport.discard_registration(remote1)
-        self.assertFalse(transport.is_loaded(remote1))
-        self.assertFalse(transport.is_prepared(remote=remote1, layout=_KV_LAYOUT))
-
-    def test_import_buffers_does_not_reload_dropped_agent(self):
-        """Re-importing an already-tracked agent whose NIXL metadata was dropped
-        must leave reload() to the transfer worker."""
-        agent = ReloadFakeAgent()
-        transport = NixlTransport(agent=agent)
-        key = NixlBufferKey(BufferKind.KV, 0)
-        transport.register(key, 0x5000, 32, 0)
-        transport.prepare(
-            remote=None,
-            layout=_KV_LAYOUT,
-            runs=[StridedRun(key=key, offset=0, length=16, stride=16, count=2)],
-        )
-        desc1 = NixlBufferDesc(
-            agent_name="decode-0", metadata=b"decode-0", bases=[0x1000], devices=[0]
-        )
-        desc2 = NixlBufferDesc(
-            agent_name="decode-0", metadata=b"decode-0", bases=[0x2000], devices=[0]
-        )
-        remote1 = transport.import_buffers(desc1, [key])
-        transport.prepare(
-            remote=remote1,
-            layout=_KV_LAYOUT,
-            runs=[StridedRun(key=key, offset=0, length=16, stride=16, count=2)],
-        )
-        gen_before = agent.generations
-        del agent.sections["decode-0"]
-        self.assertFalse(transport.is_loaded(remote1))
-
-        with patch.object(transport, "reload", wraps=transport.reload) as reload_spy:
-            remote2 = transport.import_buffers(desc2, [key])
-
-        reload_spy.assert_not_called()
-        self.assertEqual(agent.generations, gen_before)
-        self.assertFalse(transport.is_loaded(remote1))
-        self.assertFalse(transport.is_loaded(remote2))
-
-        transport.reload(remote1)
-        self.assertTrue(transport.is_loaded(remote1))
-        self.assertTrue(transport.is_loaded(remote2))
-        idx = np.array([0], dtype=np.int64)
-        (handle,) = transport.write_prepared(
-            src_layout=_KV_LAYOUT,
-            src_indices=idx,
-            remote=remote1,
-            dst_layout=_KV_LAYOUT,
-            dst_indices=idx,
-        )
-        self.assertEqual(transport.status(handle).status, Status.DONE)
+        agent.add_remote_agent.assert_not_called()
+        self.assertFalse(transport._remotes)
 
 
 class DlistCaptureAgent:
@@ -1653,6 +1364,7 @@ class ReloadFakeAgent:
         self.sections = {}
         self.generations = 0
         self.fail_prep_for = None
+        self.fail_prep_at = None
 
     def register_memory(self, addrs, mem_type):
         return addrs
@@ -1670,6 +1382,11 @@ class ReloadFakeAgent:
         return name in self.sections
 
     def prep_xfer_dlist(self, name, descs, mem_kind):
+        if (
+            self.fail_prep_at is not None
+            and self.fail_prep_at in np.asarray(descs)[:, 0]
+        ):
+            raise RuntimeError("NIXL_ERR_NOT_FOUND")
         if name and (name not in self.sections or name == self.fail_prep_for):
             raise RuntimeError("NIXL_ERR_NOT_FOUND")
         return name, self.sections.get(name)
@@ -1702,20 +1419,26 @@ class ReloadFakeAgent:
 
 
 class TestNixlInvalidatedPeerReload(CustomTestCase):
-    def _assert_reloaded_kv_transfer(self, mgr):
+    def _assert_reloaded_kv_transfer(self, mgr, peer=None):
+        if peer is None:
+            peer = mgr._peers["dropped"]
+        self.assertTrue(mgr.transport.is_prepared(remote=None, layout=_KV_LAYOUT))
+        self.assertTrue(
+            mgr.transport.is_prepared(remote=peer.remote, layout=_KV_LAYOUT)
+        )
         (handle,) = mgr.send_kvcache(
-            mgr._peers["dropped"],
+            peer,
             np.array([1], dtype=np.int32),
             np.array([2], dtype=np.int32),
         )
         self.assertEqual(handle.xfer, ("dropped", self.agent.sections["dropped"]))
+        self.assertEqual(mgr.transport.status(handle).status, Status.DONE)
 
     def _make_manager(self, peers):
         mgr = object.__new__(NixlKVManager)
         mgr.customized_info_enabled = False
         mgr.exchange_aux_item_lens = False
         self.agent = ReloadFakeAgent()
-        attach_nixl_transport(mgr, self.agent, kv=[0x1000, 0x2000])
         mgr.disaggregation_mode = DisaggregationMode.PREFILL
         mgr.is_mla_backend = False
         mgr.is_hybrid_mla_backend = False
@@ -1739,27 +1462,81 @@ class TestNixlInvalidatedPeerReload(CustomTestCase):
             kv_item_lens=[16, 16],
             aux_data_ptrs=[0],
             aux_item_lens=[16],
+            state_types=[StateType.MAMBA],
+            state_data_ptrs=[[0x10000]],
+            state_data_lens=[[64]],
+            state_item_lens=[[16]],
+            state_layer_ids=[[0]],
+            mla_compression_ratios=None,
+        )
+        mgr.state_tp_size = 1
+        attach_nixl_transport(
+            mgr,
+            self.agent,
+            kv=mgr.kv_args.kv_data_ptrs,
+            state=mgr.kv_args.state_data_ptrs,
         )
         for name in peers:
-            reg = nixl_registration(
-                name,
-                endpoint="127.0.0.1",
-                dst_port=5555,
-                gpu_id=0,
-                kv=[0x3000, 0x4000],
-                aux=[0],
-                layout=nixl_peer_layout(
-                    attn_tp_size=1,
-                    tp_rank=0,
-                    kv_item_len=16,
-                    kv_item_lens=[16, 16],
-                    kv_mem_kinds=["VRAM", "VRAM"],
-                    num_slots=4,
-                ),
-            )
-            peer = mgr._import_peer(reg)
-            mgr._peers[name] = mgr._prepare_payload_xfer(peer)
+            self._register(mgr, name)
         return mgr
+
+    def _register(self, mgr, name, base=0x3000):
+        reg = nixl_registration(
+            name,
+            addr=("127.0.0.1", 5555),
+            kv=[base, base + 0x1000],
+            aux=[0],
+            state=[[base + 0x100]],
+            layout=nixl_peer_layout(
+                kv_item_len=16,
+                kv_item_lens=[16, 16],
+                num_slots=4,
+                state_data_lens=[[64]],
+                state_item_lens=[[16]],
+                state_layer_ids=[[0]],
+            ),
+        )
+        peer = mgr._prepare_payload_xfer(mgr._import_peer(reg))
+        mgr._peers[name] = mgr._prepare_state_xfer(peer)
+        return mgr._peers[name]
+
+    def test_reregister_reuses_agent_and_reloads_all_imports(self):
+        mgr = self._make_manager(["dropped"])
+        first = mgr._peers["dropped"]
+        transport = mgr.transport
+        with self.assertRaisesRegex(ValueError, "different metadata"):
+            nixl_peer(transport, "dropped", metadata=b"conflict", kv=[0x5000])
+        second = self._register(mgr, "dropped", base=0x5000)
+        self.assertEqual(self.agent.generations, 1)
+        self._assert_reloaded_kv_transfer(mgr, first)
+
+        self.agent.remove_remote_agent("dropped")
+        transport.reload(first.remote)
+        for peer in (first, second):
+            self._assert_reloaded_kv_transfer(mgr, peer)
+
+        transport.discard_registration(second.remote)
+        self.assertNotIn(second.remote, transport._layouts)
+        self.assertTrue(transport.is_loaded(first.remote))
+        self._assert_reloaded_kv_transfer(mgr, first)
+        transport.discard_registration(first.remote)
+        self.assertFalse(transport.is_loaded(first.remote))
+        self.assertNotIn(first.remote, transport._layouts)
+
+    def test_import_buffers_does_not_reload_dropped_agent(self):
+        mgr = self._make_manager(["dropped"])
+        transport = mgr.transport
+        first = mgr._peers["dropped"]
+        self.agent.remove_remote_agent("dropped")
+        second = nixl_peer(transport, "dropped", kv=[0x5000])
+        self.assertEqual(self.agent.generations, 1)
+        self.assertFalse(transport.is_loaded(first.remote))
+        self.assertFalse(transport.is_loaded(second.remote))
+
+        # Only the transfer worker should reload the agent and rebuild its dlists.
+        mgr._reload_invalidated_peers({first: None})
+        self.assertTrue(transport.is_loaded(second.remote))
+        self._assert_reloaded_kv_transfer(mgr, first)
 
     def test_failed_room_reloads_the_invalidated_peer_for_later_rooms(self):
         """A peer invalidated mid-room must serve later rooms again, even after
@@ -1875,163 +1652,53 @@ class TestNixlInvalidatedPeerReload(CustomTestCase):
         self._assert_reloaded_kv_transfer(mgr)
 
     def test_state_dlist_failing_to_rebuild_leaves_kv_on_the_peer(self):
-        """A reload whose state dlist cannot be rebuilt must keep the peer loaded
-        with its prepared KV path and send state generically, not drop the peer."""
-        mgr = self._make_manager(["dropped"])
-        peer = mgr._peers["dropped"]
-        mgr.transport.prepare(
-            remote=peer.remote,
-            layout=_STATE_LAYOUT,
-            runs=[
-                StridedRun(
-                    key=peer.keys.kv[0], offset=0x100, length=16, stride=16, count=1
+        # The worker cleans up its own failed state plan immediately. An older
+        # import of the same agent has to detect the failure on its next send.
+        for other_import in (False, True):
+            with self.subTest(other_import=other_import):
+                mgr = self._make_manager([])
+                mgr._prepared_state_components = frozenset({0})
+                old = self._register(mgr, "dropped")
+                current = (
+                    self._register(mgr, "dropped", base=0x5000) if other_import else old
                 )
-            ],
-            optional=True,
-        )
-        mgr.transport.prepare(
-            remote=None,
-            layout="state:0",
-            runs=[
-                StridedRun(
-                    key=mgr._local_keys.kv[0], offset=0, length=16, stride=16, count=1
+                old_src = mgr._prepared_state_plans[old].src_layout
+                self.agent.remove_remote_agent("dropped")
+                self.agent.fail_prep_at = 0x3100  # Only the old state dlist.
+                mgr._reload_invalidated_peers({current: None})
+
+                transport = mgr.transport
+                self.assertTrue(transport.is_loaded(old.remote))
+                self.assertFalse(
+                    transport.is_prepared(remote=old.remote, layout=_STATE_LAYOUT)
                 )
-            ],
-        )
-        mgr._prepared_state_plans[peer] = _PreparedStatePlan(
-            src_layout="state:0", components={}
-        )
-        self.agent.remove_remote_agent("dropped")
-        prep = self.agent.prep_xfer_dlist
+                if not other_import:
+                    self.assertNotIn(old, mgr._prepared_state_plans)
+                    self.assertFalse(transport.is_prepared(remote=None, layout=old_src))
 
-        def prep_failing_state(name, descs, mem_kind):
-            if 0x3100 in np.asarray(descs)[:, 0]:
-                raise RuntimeError("NIXL_ERR_NOT_FOUND")
-            return prep(name, descs, mem_kind)
+                self._assert_reloaded_kv_transfer(mgr, old)
+                self._check_state_send(mgr, old, prepared=False)
+                self.assertNotIn(old, mgr._prepared_state_plans)
+                self.assertFalse(transport.is_prepared(remote=None, layout=old_src))
 
-        with patch.object(self.agent, "prep_xfer_dlist", prep_failing_state):
-            mgr._reload_invalidated_peers({peer: None})
+                if other_import:
+                    self._assert_reloaded_kv_transfer(mgr, current)
+                    self.assertTrue(
+                        transport.is_prepared(
+                            remote=current.remote, layout=_STATE_LAYOUT
+                        )
+                    )
+                    src = mgr._prepared_state_plans[current].src_layout
+                    self.assertTrue(transport.is_prepared(remote=None, layout=src))
+                    self._check_state_send(mgr, current, prepared=True)
 
-        self.assertTrue(self.agent.check_remote_metadata("dropped"))
-        self.assertFalse(
-            mgr.transport.is_prepared(remote=peer.remote, layout=_STATE_LAYOUT)
-        )
-        self.assertFalse(mgr.transport.is_prepared(remote=None, layout="state:0"))
-        self.assertNotIn(peer, mgr._prepared_state_plans)
-        self._assert_reloaded_kv_transfer(mgr)
-
-    def test_optional_state_dlist_failure_on_another_import_keeps_agent_loaded(self):
-        """A state dlist rebuild failure on an earlier import of the same agent
-        must not unload the agent; the other import keeps its KV and state paths
-        while the degraded import falls back to generic state transfer."""
-        mgr = self._make_manager([])
-        attach_nixl_transport(mgr, self.agent, kv=[0x1000, 0x2000], state=[[0x10000]])
-        mgr.state_tp_size = 1
-        mgr._prepared_state_components = frozenset({0})
-        mgr.kv_args = SimpleNamespace(
-            gpu_id=0,
-            engine_rank=0,
-            num_draft_entries=0,
-            kv_layer_ids=[],
-            kv_data_ptrs=[0x1000, 0x2000],
-            kv_data_lens=[64, 64],
-            kv_item_lens=[16, 16],
-            aux_data_ptrs=[0],
-            aux_item_lens=[16],
-            state_types=[StateType.MAMBA],
-            state_data_ptrs=[[0x10000]],
-            state_data_lens=[[64]],
-            state_item_lens=[[16]],
-            state_layer_ids=[[0]],
-            mla_compression_ratios=None,
-        )
-
-        def register_import(kv, state_ptr):
-            reg = nixl_registration(
-                "dropped",
-                endpoint="127.0.0.1",
-                dst_port=5555,
-                gpu_id=0,
-                kv=kv,
-                aux=[0],
-                state=[[state_ptr]],
-                layout=nixl_peer_layout(
-                    attn_tp_size=1,
-                    tp_rank=0,
-                    kv_item_len=16,
-                    kv_item_lens=[16, 16],
-                    kv_mem_kinds=["VRAM", "VRAM"],
-                    num_slots=4,
-                    state_data_lens=[[64]],
-                    state_item_lens=[[16]],
-                    state_layer_ids=[[0]],
-                ),
-            )
-            peer = mgr._prepare_payload_xfer(mgr._import_peer(reg))
-            peer = mgr._prepare_state_xfer(peer)
-            mgr._peers["dropped"] = peer
-            return peer
-
-        old_peer = register_import([0x3000, 0x4000], 0x3100)
-        new_peer = register_import([0x5000, 0x6000], 0x5200)
-        self.assertIn(old_peer, mgr._prepared_state_plans)
-        self.assertIn(new_peer, mgr._prepared_state_plans)
-        old_src_layout = mgr._prepared_state_plans[old_peer].src_layout
-        new_src_layout = mgr._prepared_state_plans[new_peer].src_layout
-        self.assertEqual(old_src_layout, f"{_STATE_LAYOUT}:0")
-        self.assertEqual(new_src_layout, f"{_STATE_LAYOUT}:1")
-
-        self.agent.remove_remote_agent("dropped")
-        prep = self.agent.prep_xfer_dlist
-
-        def prep_failing_old_state(name, descs, mem_kind):
-            if 0x3100 in np.asarray(descs)[:, 0]:
-                raise RuntimeError("NIXL_ERR_NOT_FOUND")
-            return prep(name, descs, mem_kind)
-
-        with patch.object(self.agent, "prep_xfer_dlist", prep_failing_old_state):
-            mgr._reload_invalidated_peers({new_peer: None})
-
-        self.assertTrue(self.agent.check_remote_metadata("dropped"))
-        self.assertTrue(
-            mgr.transport.is_prepared(remote=new_peer.remote, layout=_STATE_LAYOUT)
-        )
-        self.assertIn(new_peer, mgr._prepared_state_plans)
-        self.assertFalse(
-            mgr.transport.is_prepared(remote=old_peer.remote, layout=_STATE_LAYOUT)
-        )
-        self._assert_reloaded_kv_transfer(mgr)
-        (old_kv_handle,) = mgr.send_kvcache(
-            old_peer,
-            np.array([1], dtype=np.int32),
-            np.array([2], dtype=np.int32),
-        )
-        self.assertEqual(
-            old_kv_handle.xfer, ("dropped", self.agent.sections["dropped"])
-        )
-
+    def _check_state_send(self, mgr, peer, *, prepared):
         with patch.object(
             mgr, "_send_prepared_states", wraps=mgr._send_prepared_states
-        ) as send_prepared:
-            state_handles = list(mgr.maybe_send_extra(old_peer, [[1]], [[2]]))
-        send_prepared.assert_not_called()
-        self.assertEqual(
-            [h.xfer for h in state_handles],
-            [("dropped", self.agent.sections["dropped"])],
-        )
-        self.assertNotIn(old_peer, mgr._prepared_state_plans)
-        self.assertFalse(mgr.transport.is_prepared(remote=None, layout=old_src_layout))
-        self.assertTrue(mgr.transport.is_prepared(remote=None, layout=new_src_layout))
-
-        with patch.object(
-            mgr, "_send_prepared_states", wraps=mgr._send_prepared_states
-        ) as send_prepared:
-            new_state_handles = list(mgr.maybe_send_extra(new_peer, [[1]], [[2]]))
-        send_prepared.assert_called_once()
-        self.assertEqual(
-            [h.xfer for h in new_state_handles],
-            [("dropped", self.agent.sections["dropped"])],
-        )
+        ) as send:
+            (handle,) = mgr.maybe_send_extra(peer, [[1]], [[2]])
+        self.assertEqual(send.call_count, int(prepared))
+        self.assertEqual(handle.xfer, ("dropped", self.agent.sections["dropped"]))
 
 
 class TestNixlUnifiedMemory(CustomTestCase):
@@ -2102,7 +1769,6 @@ class TestNixlUnifiedMemory(CustomTestCase):
             kv=kv,
             aux=aux,
             state=state,
-            kv_mem_kinds=kinds,
             layout=layout,
         )
 
