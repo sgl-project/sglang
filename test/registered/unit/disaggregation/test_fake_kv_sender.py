@@ -1,12 +1,14 @@
 import time
 import unittest
-from unittest.mock import MagicMock
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 
 from sglang.srt.disaggregation.base.conn import KVArgs, KVPoll
 from sglang.srt.disaggregation.fake.conn import FakeKVManager, FakeKVSender
 from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.disaggregation.prefill import PrefillBootstrapQueue
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
@@ -71,6 +73,19 @@ class TestFakeKVSender(unittest.TestCase):
         after_init = time.monotonic()
         self.assertEqual(self.sender.poll(), KVPoll.WaitingForInput)
         self.assertGreaterEqual(self.sender.waiting_since, after_init)
+
+    def test_a_fake_prefill_server_enqueues_a_request(self):
+        """Regression: the bootstrap queue asks its manager for the deferred
+        bootstrap of the real backends, which the fake one has none of."""
+        queue = MagicMock(kv_manager=self.mgr)
+        queue._check_if_req_exceed_kv_capacity.return_value = False
+        req = SimpleNamespace(
+            to_finish=None, finished_reason=None, bootstrap_host="10.0.0.1"
+        )
+        with patch("sglang.srt.disaggregation.prefill.move") as move:
+            PrefillBootstrapQueue.add(queue, req, num_kv_heads=1)
+        queue.create_sender.assert_called_once_with(req, 1)
+        move.assert_called_once_with([req], queue.queue)
 
 
 if __name__ == "__main__":
