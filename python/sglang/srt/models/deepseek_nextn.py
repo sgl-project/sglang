@@ -29,7 +29,6 @@ from sglang.srt.configs.model_config import is_deepseek_dsa
 from sglang.srt.configs.model_execution import target_model_quantization
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
-from sglang.srt.hardware_backend.npu.utils import npu_use_multi_stream
 from sglang.srt.layers.attention.index_topk_share import IndexTopKShareState
 from sglang.srt.layers.layer_boundary import layer_stack
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
@@ -120,7 +119,7 @@ class DeepseekModelNextN(nn.Module):
 
         self.alt_stream = (
             torch.cuda.Stream()
-            if _is_cuda or npu_use_multi_stream()
+            if _is_cuda or envs.SGLANG_NPU_USE_MULTI_STREAM.get()
             else None
         )
 

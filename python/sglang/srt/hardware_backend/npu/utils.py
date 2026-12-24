@@ -72,20 +72,6 @@ def is_npu_arch35() -> bool:
     return _is_npu_arch(3510)
 
 
-@functools.lru_cache(maxsize=1)
-def npu_use_multi_stream() -> bool:
-    """Whether NPU multi-stream overlap should be enabled.
-
-    ``SGLANG_NPU_USE_MULTI_STREAM`` keeps its opt-out semantics: an explicit
-    value (including ``0``) is always respected. When unset, arch35 (Ascend
-    950) defaults to enabled — the SoC benefits from alt-stream overlap —
-    while earlier SoCs stay off.
-    """
-    if envs.SGLANG_NPU_USE_MULTI_STREAM.is_set():
-        return envs.SGLANG_NPU_USE_MULTI_STREAM.get()
-    return is_npu_arch35()
-
-
 @functools.lru_cache(maxsize=2)
 def get_grouped_matmul_swiglu_quant(*, require_w4a8: bool) -> Optional[Callable]:
     """Find the opted-in fused GMM operator for the requested weight format."""
