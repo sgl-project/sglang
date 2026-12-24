@@ -2282,6 +2282,7 @@ class KVCache(abc.ABC):
     # Only the MLA pool's own door can be written by an external kernel.
     supports_external_mla_kv_write: bool = False
     post_capture_active: bool = False
+    use_fabric_backend: bool = False
     rows_are_dcp_collapsed: bool = False
 
     @property
