@@ -994,10 +994,14 @@ class AscendAttnBackend(AttentionBackend):
         """Init the metadata for a forward pass."""
         prefill_aware_swa = getattr(self, "prefill_aware_swa", False)
         ring_swa = getattr(self, "ring_swa", False)
-        if prefill_aware_swa and forward_batch.forward_mode.is_extend():
+        prompt_lens = (
+            getattr(forward_batch, "reference_lens_cpu", None)
+            if prefill_aware_swa and forward_batch.forward_mode.is_extend()
+            else None
+        )
+        if prompt_lens is not None:
             # Prompt lengths remain stable across chunks and retraction; a
             # re-prefill may include generated tokens that are not references.
-            prompt_lens = forward_batch.reference_lens_cpu
             rows = forward_batch.req_pool_indices[: len(prompt_lens)].cpu().long()
             self.reference_lens[rows] = torch.tensor(prompt_lens, dtype=torch.int32)
         layout = self._get_ragged_verify_layout(forward_batch)
