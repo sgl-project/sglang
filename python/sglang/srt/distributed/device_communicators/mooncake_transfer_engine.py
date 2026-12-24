@@ -466,10 +466,9 @@ def init_mooncake_transfer_engine(
     if _mooncake_transfer_engine is not None:
         return _mooncake_transfer_engine
     backend = envs.SGLANG_MOONCAKE_TRANSFER_ENGINE.get()
-    if (
-        envs.SGLANG_M31_PP_MATCHED_RAILS.get()
-        and get_disagg().disaggregation_mode == "prefill"
-    ):
+    matched = envs.SGLANG_M31_PP_MATCHED_RAILS.get()
+    separate = envs.SGLANG_M31_PD_SEND_PROCESS.get()
+    if (matched or separate) and get_disagg().disaggregation_mode == "prefill":
         if (
             backend != "te"
             or get_disagg().disaggregation_transfer_backend != "mooncake"
@@ -479,7 +478,24 @@ def init_mooncake_transfer_engine(
             or get_exec().moe.enable_elastic_expert_backup
         ):
             raise ValueError("Matched rails require PP4/TP1 Mooncake TE prefill")
-        _mooncake_transfer_engine = MatchedRailTransferEngine(
+        engine_cls = MatchedRailTransferEngine
+        if separate:
+            if (
+                not matched
+                or gpu_id is None
+                or not envs.SGLANG_MOONCAKE_SEND_AUX_TCP.get()
+                or envs.SGLANG_DISAGG_STAGING_BUFFER.get()
+                or envs.SGLANG_HICACHE_MOONCAKE_REUSE_TE.get()
+                or envs.SGLANG_MOONCAKE_CUSTOM_MEM_POOL.get()
+            ):
+                raise ValueError(
+                    "M3.1 PD send process needs matched rails, TCP aux, GPU KV, "
+                    "no PD landing buffers, no custom pool and no Store TE reuse"
+                )
+            from .pd_send_process import ProcessRailTransferEngine
+
+            engine_cls = ProcessRailTransferEngine
+        _mooncake_transfer_engine = engine_cls(
             hostname=hostname, gpu_id=gpu_id, ib_device=ib_device
         )
     elif backend == "te":

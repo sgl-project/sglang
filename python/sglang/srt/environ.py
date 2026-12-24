@@ -1061,6 +1061,8 @@ class Envs:
     SGLANG_MOONCAKE_SEND_AUX_TCP = EnvBool(False)
     # PP4/TP1 prefill writes to TP4 decode on four isolated RDMA rails.
     SGLANG_M31_PP_MATCHED_RAILS = EnvBool(False)
+    # PP4/TP1 ROCm only. Give the P->D transport its own process per stage.
+    SGLANG_M31_PD_SEND_PROCESS = EnvBool(False)
     # Small PP producer step. Zero keeps the static prefill budget.
     SGLANG_M31_PP_PREFILL_STEP_TOKENS = EnvInt(0)
     # "te" (classic mooncake.engine) or "tent" (native `tent` module).

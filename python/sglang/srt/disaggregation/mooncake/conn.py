@@ -448,6 +448,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 self.kv_args.state_data_lens or [],
             )
         )
+        # CPU aux rows, including the checksum, stay in this process.
+        # The send-process backend requires the existing TCP aux path.
+        process = getattr(getattr(self, "engine", None), "supports_process_pages", False)
         return [
             Registration(
                 key=key,
@@ -456,6 +459,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 device=-1 if key.kind == BufferKind.AUX else self.kv_args.gpu_id,
             )
             for key, ptr in keyed_ptrs
+            if key.kind != BufferKind.AUX or process is not True
         ]
 
     def register_buffer_to_engine(self):
@@ -2695,6 +2699,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             return -1
 
         def transfer_segments(job, src_pages, dst_pages) -> int:
+            if getattr(self.engine, "supports_process_pages", False) is True:
+                return self.engine.write_page_batch(
+                    mooncake_session_id, job, src_pages, dst_pages
+                )
             if (
                 native_pages
                 and src_pages.size * len(job["segments"]) >= MIN_ARRAY_DESCRIPTORS
