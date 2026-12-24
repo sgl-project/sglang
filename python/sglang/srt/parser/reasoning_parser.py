@@ -2861,7 +2861,14 @@ class SolarOpenReasoningDetector(BaseReasoningFormatDetector):
                 if self._buffer.startswith(self._FLUSH):
                     self._buffer = self._buffer[len(self._FLUSH) :]
                     continue
-                if not finished and self._FLUSH.startswith(self._buffer):
+                next_message = (self._ASSISTANT, self._CONTENT, *self._TOOLS)
+                if self._buffer.startswith(next_message):
+                    self._phase = "answer_header"
+                    continue
+                if not finished and any(
+                    marker.startswith(self._buffer)
+                    for marker in (self._FLUSH, *next_message)
+                ):
                     break
                 self._phase = "content"
                 continue
