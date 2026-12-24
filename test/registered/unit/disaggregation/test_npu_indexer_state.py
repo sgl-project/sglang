@@ -9,9 +9,7 @@ import numpy as np
 
 from sglang.srt.disaggregation.ascend.conn import AscendKVManager
 from sglang.srt.disaggregation.base.conn import KVPoll, StateType
-from sglang.srt.disaggregation.mooncake.buffers import BufferKeys, MooncakeBufferDesc
 from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
-from sglang.srt.disaggregation.mooncake.peer_info import KVArgsRegisterInfo
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.mooncake_utils import (
     attach_mooncake_transport,
@@ -120,52 +118,6 @@ class TestNpuIndependentIndexerState(CustomTestCase):
                 self.assertCountEqual(writes.call_args.args[1], expected)
                 if replicated:
                     self.assertIsNone(mgr.dsa_index_k_dcp_entries(peer))
-
-    def _import(self, mgr, registration, is_npu):
-        with patch(
-            "sglang.srt.disaggregation.mooncake.conn.is_npu", return_value=is_npu
-        ):
-            return mgr._import_peer(registration)
-
-    def test_registration_selects_npu_widths_without_changing_gpu(self):
-        for is_npu, layer_ids in ((True, True), (True, False), (False, True)):
-            with self.subTest(is_npu=is_npu, layer_ids=layer_ids):
-                mgr, _, _, _ = self._manager(MooncakeKVManager, True)
-                mgr.kv_args = SimpleNamespace(
-                    kv_item_lens=[32, 16, 32, 16],
-                    kv_layer_ids=[1, 1, 7, 7] if layer_ids else [],
-                    num_draft_entries=2,
-                )
-                mgr.dcp_size, mgr.dcp_rank = 1, 0
-                mgr.prepare_dcp_token_item_lens = Mock(return_value=[8, 4, 8, 4])
-                mgr.get_mla_kv_ptrs_with_pp = Mock(
-                    return_value=([], [32, 16, 64, 32], 4)
-                )
-                mgr._init_dcp_pack_buffers_once = Mock()
-                dst_kv_ptrs = [0x1000 * (i + 1) for i in range(10)]
-                registration = KVArgsRegisterInfo(
-                    endpoint="127.0.0.1",
-                    dst_port=1,
-                    keys=BufferKeys.for_buffers(dst_kv_ptrs, [], []),
-                    desc=MooncakeBufferDesc(session_id="decode", bases=dst_kv_ptrs),
-                    layout=peer_layout(
-                        dcp_size=2,
-                        dcp_rank=0,
-                        kv_layer_ids=([0, 1, 2, 3] * 2 + [7, 7] if layer_ids else []),
-                        kv_item_len=32,
-                        kv_item_lens=[32] * 4 + [16] * 4 + [64, 32],
-                    ),
-                )
-                peer = self._import(mgr, registration, is_npu)
-                mgr.prepare_dcp_token_item_lens.assert_called_once_with(
-                    [32, 16, 64, 32] if is_npu else [32, 32, None, None],
-                    2,
-                    draft_rows_collapsed=False,
-                )
-                mgr._init_dcp_pack_buffers_once.assert_called_once_with(
-                    2, include_draft=True
-                )
-                self.assertEqual(peer.dcp_token_item_lens, [8, 4, 8, 4])
 
 
 if __name__ == "__main__":

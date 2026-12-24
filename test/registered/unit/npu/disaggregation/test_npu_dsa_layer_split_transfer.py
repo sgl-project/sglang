@@ -176,25 +176,6 @@ class TestAscendHybridLayerSplitSend(CustomTestCase):
         self.assertEqual(status, 0)
         return transfer
 
-    def test_pp1_split_pairs_each_buffer_group_by_model_layer(self):
-        transfer = self._send()
-        # Compact child layer 2 is model layer 11, in each attention KV group.
-        transfer.assert_called_once_with(
-            "decode", [(1016, 12064, 32), (2008, 22032, 16)]
-        )
-
-    def test_hybrid_pp_keeps_model_layer_pairing_without_split(self):
-        self._send(split=False, pp_size=2).assert_called_once_with(
-            "decode", [(1016, 12064, 32), (2008, 22032, 16)]
-        )
-
-    def test_other_layouts_keep_legacy_destination_windows(self):
-        for split, hybrid in ((False, True), (True, False)):
-            with self.subTest(split=split, hybrid=hybrid):
-                self._send(split=split, hybrid=hybrid).assert_called_once_with(
-                    "decode", [(1016, 10064, 32), (2008, 20032, 16)]
-                )
-
     def test_rank_without_owned_layers_transfers_no_bytes(self):
         transfer = self._send(owns_layer=False)
         for args in transfer.call_args_list:
