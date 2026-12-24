@@ -1,4 +1,4 @@
-"""End-to-end coverage for Mooncake elastic EP capacity and scale-up."""
+"""End-to-end coverage for Mooncake elastic EP scale-up and scale-down."""
 
 import json
 import math
@@ -26,7 +26,7 @@ from sglang.test.test_utils import (
     terminate_and_kill_process_tree,
 )
 
-register_cuda_ci(est_time=300, stage="base-c", runner_config="4-gpu-h100")
+register_cuda_ci(est_time=360, stage="base-c", runner_config="4-gpu-h100")
 
 INITIAL_EP_SIZE = 2
 MAX_EP_SIZE = 4
@@ -152,6 +152,8 @@ class TestMooncakeElasticEpScale(CustomTestCase):
         cls.dist_port = find_available_port(23000)
         cls.dist_init_addr = f"127.0.0.1:{cls.dist_port}"
         cls._owned_processes = []
+        cls._joiner_processes = {}
+        cls._expected_exit_processes = set()
         cls._prometheus_tempdir = tempfile.TemporaryDirectory(
             prefix="sglang-mooncake-metrics-"
         )
@@ -190,6 +192,8 @@ class TestMooncakeElasticEpScale(CustomTestCase):
         all_processes_stopped = True
         # The primary broadcasts ShutdownReq before the joiners shut down.
         for _, process in cls._owned_processes:
+            if process.poll() is not None:
+                continue
             try:
                 terminate_and_kill_process_tree(process)
             except Exception as exc:
@@ -212,6 +216,13 @@ class TestMooncakeElasticEpScale(CustomTestCase):
 
     def _assert_owned_processes_alive(self) -> None:
         for name, process in self.__class__._owned_processes:
+            if process in self._expected_exit_processes:
+                self.assertIn(
+                    process.poll(),
+                    (None, 0),
+                    f"Retiring SGLang process {name} exited with an error",
+                )
+                continue
             self.assertIsNone(
                 process.poll(),
                 f"Owned SGLang process {name} exited unexpectedly",
@@ -247,6 +258,7 @@ class TestMooncakeElasticEpScale(CustomTestCase):
         ]
         process = subprocess.Popen(command, env=self.server_env)
         self.__class__._owned_processes.append((f"joiner-rank-{rank_offset}", process))
+        self._joiner_processes[rank_offset] = process
         self.assertIsNone(
             process.poll(),
             f"Scale joiner at EP rank {rank_offset} exited during startup",
@@ -335,7 +347,17 @@ class TestMooncakeElasticEpScale(CustomTestCase):
         return result
 
     def _scale_to(self, old_ep_size: int, new_ep_size: int) -> None:
-        self._launch_joiner(rank_offset=old_ep_size)
+        self._assert_owned_processes_alive()
+        is_shrink = new_ep_size < old_ep_size
+        retirees = []
+        if is_shrink:
+            retirees = [
+                (rank, self._joiner_processes[rank])
+                for rank in range(new_ep_size, old_ep_size)
+            ]
+            self._expected_exit_processes.update(process for _, process in retirees)
+        else:
+            self._launch_joiner(rank_offset=old_ep_size)
         response = requests.post(
             f"{self.base_url}/scale_elastic_ep",
             json={"new_ep_size": new_ep_size},
@@ -359,7 +381,7 @@ class TestMooncakeElasticEpScale(CustomTestCase):
             self.assertEqual(state_response.status_code, 200, state_response.text)
             last_state = state_response.json()
             self.assertIsNone(
-                last_state.get("last_error"),
+                last_state["last_error"],
                 f"Elastic EP scale failed: {last_state}",
             )
             self.assertNotEqual(
@@ -368,33 +390,43 @@ class TestMooncakeElasticEpScale(CustomTestCase):
                 f"Elastic EP scale failed: {last_state}",
             )
             if (
-                not last_state.get("is_scaling_elastic_ep", True)
-                and last_state.get("effective_ep_size") == new_ep_size
-                and last_state.get("scale_phase") == "serving_expanded"
+                last_state["is_scaling_elastic_ep"] is False
+                and last_state["effective_ep_size"] == new_ep_size
+                and last_state["scale_phase"]
+                == ("serving_shrunk" if is_shrink else "serving_expanded")
             ):
+                for rank, process in retirees:
+                    try:
+                        returncode = process.wait(timeout=30)
+                    except subprocess.TimeoutExpired:
+                        self.fail(f"Retiring EP rank {rank} did not exit")
+                    self.assertEqual(
+                        returncode,
+                        0,
+                        f"Retiring EP rank {rank} exited with an error",
+                    )
                 return
             self.assertTrue(
                 last_state.get("is_scaling_elastic_ep"),
                 f"Scale stopped before reaching EP{new_ep_size}: {last_state}",
             )
 
-            try:
-                # Workers call maybe_join_ep_ranks() from a forward pass. This
-                # request keeps an otherwise idle server moving through scale.
-                self._generate_on_rank(
-                    routed_dp_rank=0,
-                    return_logprob=False,
-                    timeout=30,
-                )
-            except requests.Timeout:
-                # A forward can wait for the joiner inside the rendezvous.
-                # Recheck process health and scale state on the next iteration.
-                pass
+            if not is_shrink:
+                try:
+                    # A forward pass moves an idle server through scale-up.
+                    self._generate_on_rank(
+                        routed_dp_rank=0,
+                        return_logprob=False,
+                        timeout=30,
+                    )
+                except requests.Timeout:
+                    # A forward can wait for the joiner inside the rendezvous.
+                    pass
             time.sleep(1)
 
         self.fail(f"Scale to EP{new_ep_size} timed out; last state was {last_state}")
 
-    def test_reserved_capacity_grows_twice_with_decode_graph(self):
+    def test_reserved_capacity_scales_up_and_down_with_decode_graph(self):
         # Use the pre-scale output as the baseline for both expanded cohorts.
         baseline = self._assert_graph_replay(routed_dp_rank=0, cohort_offset=0)
 
@@ -420,6 +452,20 @@ class TestMooncakeElasticEpScale(CustomTestCase):
                 new_cohort_result,
                 context=f"EP{new_ep_size} new cohort {old_ep_size}",
             )
+
+        for old_ep_size, new_ep_size in ((4, 3), (3, 2)):
+            self._scale_to(old_ep_size, new_ep_size)
+            surviving_ranks = (0, 2) if new_ep_size == 3 else (0,)
+            for rank in surviving_ranks:
+                result = self._assert_graph_replay(
+                    routed_dp_rank=rank,
+                    cohort_offset=rank,
+                )
+                _assert_generation_matches(
+                    baseline,
+                    result,
+                    context=f"EP{new_ep_size} surviving cohort {rank}",
+                )
 
 
 if __name__ == "__main__":

@@ -74,6 +74,7 @@ else:
         causal_conv1d_update,
         causal_conv1d_update_cpu,
         chunk_gated_delta_rule_cpu,
+        chunk_kda_cpu,
     )
     from sgl_kernel.memory import weak_ref_tensor
     from sgl_kernel.moe import (
