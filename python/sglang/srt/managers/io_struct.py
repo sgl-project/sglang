@@ -2076,6 +2076,7 @@ class BatchTokenIDOutput(BaseBatchReq, kw_only=True):
     # requests with an input candidate selector: one row per non-null entry.
     # None when no request in the batch has a selector.
     input_top_logprobs_weights: Optional[List[Optional[np.ndarray]]] = None
+    input_logprob_columns: Optional[List[Optional[dict[str, np.ndarray]]]] = None
 
 
 class DetokenizeReleaseReq(BaseReq, kw_only=True):
@@ -2162,6 +2163,7 @@ class BatchStrOutput(BaseBatchReq, kw_only=True):
     input_top_logprobs_idx_flat: Optional[List[Optional[np.ndarray]]] = None
     input_top_logprobs_flat_null_prefix: Optional[List[Optional[int]]] = None
     input_top_logprobs_weights: Optional[List[Optional[np.ndarray]]] = None
+    input_logprob_columns: Optional[List[Optional[dict[str, np.ndarray]]]] = None
 
 
 def row_output_ids(output: Union[BatchTokenIDOutput, BatchStrOutput], i: int) -> array:
@@ -2388,6 +2390,24 @@ class PauseContinueBroadcastReq(BaseReq, kw_only=True):
 
     is_pause: bool
     control_id: Optional[str] = None
+
+
+class AbortBroadcastReq(BaseReq, kw_only=True):
+    """Sent from router to tokenizer workers to cancel queued local waiters."""
+
+    abort_all: bool = False
+
+
+class AbortConsumedReq(BaseReq, kw_only=True):
+    """Sent by a tokenizer worker to router after cancelling undispatched rids locally."""
+
+    rids: List[str]
+
+
+class ShmWaiterTrackReq(BaseReq, kw_only=True):
+    """Track a tokenizer worker's live SHM budget waiter on MultiTokenizerRouter."""
+
+    active: bool = True
 
 
 class UpdateWeightFromDiskReqInput(BaseReq, kw_only=True):
