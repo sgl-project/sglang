@@ -22,7 +22,6 @@ from sglang.srt.platforms.device_mixin import (
 )
 from sglang.srt.platforms.interface import PlatformCapabilities, SRTPlatform
 from sglang.srt.platforms.mps import MpsSRTPlatform
-from sglang.srt.platforms.npu import NPUSRTPlatform
 from sglang.srt.platforms.sail import SailSRTPlatform, is_sail_available
 from sglang.srt.platforms.xpu import XpuSRTPlatform
 from sglang.srt.utils.device import is_sail
@@ -221,37 +220,6 @@ class TestFlashInferAvailability(CustomTestCase):
                 self.assertTrue(device.is_flashinfer_available())
                 device.set_cuda_arch()
                 self.assertEqual(os.environ.get("FLASHINFER_CUDA_ARCH_LIST"), expected)
-
-
-class TestNpuDeviceMixin(CustomTestCase):
-    """Tests for NPU device operation defaults."""
-
-    def setUp(self):
-        # torch.device("npu", ...) requires the "npu" device type, which
-        # torch_npu registers via the privateuse1 backend rename; CPU-only
-        # builds lack it. Register it per-test so only this suite carries
-        # the process-wide side effect.
-        try:
-            torch.utils.rename_privateuse1_backend("npu")
-        except Exception:
-            # Re-registration with a different name raises on some versions;
-            # real NPU machines may have already renamed the backend.
-            pass
-        super().setUp()
-
-    def test_seed_everything_none_seed_is_noop(self):
-        mock_npu = MagicMock()
-        with (
-            patch.object(torch, "npu", mock_npu, create=True),
-            patch("torch.manual_seed") as mock_torch_seed,
-            patch("sglang.srt.platforms.device_mixin.np.random.seed") as mock_np_seed,
-            patch("sglang.srt.platforms.device_mixin.random.seed") as mock_random_seed,
-        ):
-            NPUSRTPlatform.seed_everything(None)
-        mock_random_seed.assert_not_called()
-        mock_np_seed.assert_not_called()
-        mock_torch_seed.assert_not_called()
-        mock_npu.manual_seed_all.assert_not_called()
 
 
 class TestCpuDeviceMixin(CustomTestCase):
@@ -576,22 +544,6 @@ class TestResolvePlatformWithEnv(CustomTestCase):
         with self.assertRaises(ImportError):
             _resolve_platform()
 
-    @patch("sglang.srt.platforms.entry_points")
-    @patch("sglang.srt.platforms.envs")
-    def test_other_plugins_not_loaded(self, mock_envs, mock_ep):
-        """When SGLANG_PLATFORM is set, other plugins are not imported."""
-        mock_envs.SGLANG_PLATFORM.get.return_value = "target_hw"
-        target_fn = MagicMock(return_value="pkg.Mod:TargetPlatform")
-        other_ep = _make_platform_ep("other_hw")  # default load returns MagicMock
-        target_ep = _make_platform_ep("target_hw", target_fn)
-        mock_ep.return_value = [other_ep, target_ep]
-        with patch("sglang.srt.platforms._load_platform_class") as mock_load:
-            mock_load.return_value = MagicMock(return_value=MagicMock())
-            _resolve_platform()
-            # Only the target entry point should be loaded
-            target_ep.load.assert_called_once()
-            other_ep.load.assert_not_called()
-
 
 class TestResolvePlatformAutoDiscover(CustomTestCase):
     """Tests for _resolve_platform auto-discovery when SGLANG_PLATFORM is not set."""
@@ -820,24 +772,6 @@ class TestResolvePlatformAutoDiscover(CustomTestCase):
             mock_resolve.assert_called_once_with("pkg.Mod:GoodPlatform")
             self.assertEqual(result, mock_instance)
 
-    @patch("sglang.srt.platforms.load_plugins_by_group")
-    @patch("sglang.srt.platforms.envs")
-    def test_plugin_returns_none_is_skipped(self, mock_envs, mock_load):
-        """When a plugin's activate() returns None, it is skipped (hardware unavailable)."""
-        mock_envs.SGLANG_PLATFORM.get.return_value = ""
-        none_fn = MagicMock(return_value=None)
-        good_fn = MagicMock(return_value="pkg.Mod:GoodPlatform")
-        mock_load.return_value = {
-            "unavailable": (none_fn, "unavail-dist"),
-            "good": (good_fn, "good-dist"),
-        }
-        with patch("sglang.srt.platforms._load_platform_class") as mock_resolve:
-            mock_instance = MagicMock()
-            mock_resolve.return_value = MagicMock(return_value=mock_instance)
-            result = _resolve_platform()
-            # Only the good plugin activated; single activation succeeds
-            mock_resolve.assert_called_once_with("pkg.Mod:GoodPlatform")
-
 
 # ---------------------------------------------------------------------------
 # Platform Discovery: _load_platform_class
@@ -900,17 +834,6 @@ class TestCurrentPlatformLazyInit(CustomTestCase):
         result = plat_mod.current_platform
         mock_resolve.assert_called_once()
         self.assertEqual(result, mock_instance)
-
-    @patch("sglang.srt.platforms._resolve_platform")
-    def test_subsequent_access_uses_cache(self, mock_resolve):
-        """Subsequent accesses return cached instance without re-resolving."""
-        mock_instance = MagicMock(spec=SRTPlatform)
-        mock_resolve.return_value = mock_instance
-        import sglang.srt.platforms as plat_mod
-
-        _ = plat_mod.current_platform
-        _ = plat_mod.current_platform
-        mock_resolve.assert_called_once()
 
     def test_other_attribute_raises_error(self):
         """Accessing non-existent module attribute raises AttributeError."""

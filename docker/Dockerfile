@@ -700,7 +700,7 @@ ENV SGLANG_RUST_BUILD_MODE=never
 COPY --from=router_builder /build/sgl-router-bin /opt/sglang/bin/sgl-router
 
 # sgl-nvidia-mega: the NVIDIA megakernel plugin, inert unless a server passes
-# --enable-nvidia-megakernel. Installed with CUDA >= 12.9 only (its kernels are
+# --enable-megakernel. Installed with CUDA >= 12.9 only (its kernels are
 # SM103, compiled at runtime); disable with --build-arg ENABLE_SGL_NVIDIA_MEGA=0.
 ARG ENABLE_SGL_NVIDIA_MEGA
 RUN --mount=type=bind,from=mega_source,source=/src,target=/tmp/mega-src \
@@ -722,7 +722,7 @@ RUN --mount=type=bind,from=mega_source,source=/src,target=/tmp/mega-src \
 
 # MiniMax MSA (https://github.com/MiniMax-AI/MSA, MIT), editable because prefill compiles
 # against its CUTLASS submodule; installed last so nothing overwrites its top-level packages.
-# Its MSA-v1 monokernel plugin (integrations/sglang) serves --enable-nvidia-megakernel, inert
+# Its MSA-v1 monokernel plugin (integrations/sglang) serves --enable-megakernel, inert
 # unless a server passes the flag; commits that predate the plugin skip it.
 ARG MSA_COMMIT
 RUN --mount=type=cache,target=/root/.cache/pip \
@@ -746,7 +746,7 @@ assert not bad, f'MSA top-level packages are shadowed or missing: {bad}'"; \
             python3 -c "from importlib.metadata import entry_points; \
 assert any(e.name == 'msa' for e in entry_points(group='sglang.srt.plugins')), 'MSA monokernel plugin not registered'"; \
         else \
-            echo "MSA ${MSA_COMMIT} has no SGLang monokernel plugin; --enable-nvidia-megakernel has no MSA plugin" >&2; \
+            echo "MSA ${MSA_COMMIT} has no SGLang monokernel plugin; --enable-megakernel has no MSA plugin" >&2; \
         fi; \
     fi
 
