@@ -1259,10 +1259,10 @@ class VisionAscendAttention(nn.Module):
                 **kwargs,
             )
 
+        output = None
         if forward_metadata is not None:
             # TND fused attention expects cumulative seqlens (cu_seqlens[1:]),
             # not per-sequence lengths in forward_metadata.seq_lens.
-            output = torch.empty_like(q)
             if forward_metadata.actual_seq_lengths_cpu is not None:
                 # Prepared once per vision forward on the CPU; reuse it in
                 # every block instead of copying cu_seqlens back per block.
@@ -1278,7 +1278,6 @@ class VisionAscendAttention(nn.Module):
         else:
             cu_seqlens = resolve_seqlens(cu_seqlens, bsz, seq_len, device="cpu")
             seq_len_arg = cu_seqlens[1:].to(torch.int32)
-            output = torch.empty_like(q)
 
         _, num_heads, head_size = q.shape
         num_kv_heads = k.shape[1]
@@ -1297,6 +1296,8 @@ class VisionAscendAttention(nn.Module):
         # layout afterwards.
         valid_indices = None
         if q.shape[0] != total_tokens:
+            if output is None:
+                output = torch.empty_like(q)
             # Recover each image's real token count from the cumulative seqlens.
             per_seq_lens = [seq_len_arg[0] - 0] + [
                 seq_len_arg[i] - seq_len_arg[i - 1] for i in range(1, len(seq_len_arg))
@@ -1337,7 +1338,7 @@ class VisionAscendAttention(nn.Module):
 
         if valid_indices is not None:
             output.index_copy_(0, valid_indices, attn_output)
-        elif output.shape[0] != total_tokens:
+        elif output is not None and output.shape[0] != total_tokens:
             # Single image: write the compact result into the front of the
             # pre-allocated padded output, leaving the padding rows as-is.
             output[:total_tokens].copy_(attn_output)

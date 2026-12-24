@@ -1398,6 +1398,12 @@ class DefaultModelLoader(BaseModelLoader):
             with device_loading_context(module, target_device):
                 quant_method.process_weights_after_loading(module)
         finalize_gfx115_weight_padding(model)
+        if is_npu():
+            from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
+                refresh_npu_mxfp8_weight_cache,
+            )
+
+            refresh_npu_mxfp8_weight_cache()
 
     @staticmethod
     def restore_weights_before_loading(model, target_device):

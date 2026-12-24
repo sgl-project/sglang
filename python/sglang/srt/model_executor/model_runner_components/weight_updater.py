@@ -41,6 +41,7 @@ from sglang.srt.utils import (
     dynamic_import,
     get_available_gpu_memory,
     init_custom_process_group,
+    is_npu,
 )
 from sglang.srt.utils.network import NetworkAddress
 from sglang.srt.utils.patch_torch import monkey_patch_torch_reductions
@@ -705,6 +706,13 @@ def _model_load_weights_direct(model, named_tensors: List[Tuple[str, torch.Tenso
             for module in model.modules():
                 if isinstance(module, _DirectWeightUpdateRefreshable):
                     module._refresh_after_direct_weight_update()
+            if is_npu():
+                from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
+                    refresh_npu_mxfp8_weight_cache,
+                )
+
+                for param, _ in resolved:
+                    refresh_npu_mxfp8_weight_cache(param)
 
 
 def _engine_rank():

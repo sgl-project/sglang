@@ -2852,6 +2852,20 @@ class DFlashWorkerV2(BaseSpecWorker):
                     )
                 if bs == 0:
                     return
+                if (
+                    _is_npu
+                    and (swa_cache_loc is None or not self._draft_writes_window_kv())
+                    and hasattr(self.draft_model, "write_target_hidden_kv_npu_fused")
+                    and self.draft_model.write_target_hidden_kv_npu_fused(
+                        ctx_hidden=ctx_hidden,
+                        positions=positions,
+                        cache_loc=cache_loc,
+                        pool=self.draft_model_runner.token_to_kv_pool,
+                        commit_lens=commit_lens,
+                        block_size=int(cache_loc_2d.shape[1]),
+                    )
+                ):
+                    return
                 if self._use_fused_kv_materialize and self._fused_kv_helper is not None:
                     try:
                         self._append_target_hidden_fused(
@@ -2920,6 +2934,19 @@ class DFlashWorkerV2(BaseSpecWorker):
                         _unit_scale_on_hip(attn.attn.k_scale),
                         _unit_scale_on_hip(attn.attn.v_scale),
                     )
+                return
+
+            if (
+                _is_npu
+                and (swa_cache_loc is None or not self._draft_writes_window_kv())
+                and hasattr(self.draft_model, "write_target_hidden_kv_npu_fused")
+                and self.draft_model.write_target_hidden_kv_npu_fused(
+                    ctx_hidden=ctx_hidden,
+                    positions=positions,
+                    cache_loc=cache_loc,
+                    pool=self.draft_model_runner.token_to_kv_pool,
+                )
+            ):
                 return
 
             if self._use_fused_kv_materialize and self._fused_kv_helper is not None:
