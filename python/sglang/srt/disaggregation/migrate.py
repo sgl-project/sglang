@@ -1231,7 +1231,8 @@ def first_token_params(req: Req, payload: Dict[str, Any]) -> None:
     if takes_first_token(req):
         sp = req.sampling_params
         more = {
-            "min_new_tokens": sp.min_new_tokens,
+            # within the payload's max_new_tokens of 1, as the prefill engine caps a request's own (its handoff)
+            "min_new_tokens": min(sp.min_new_tokens, 1),
             "logit_bias": sp.logit_bias,
             "sampling_seed": sp.sampling_seed,
         }

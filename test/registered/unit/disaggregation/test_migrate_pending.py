@@ -1107,7 +1107,7 @@ class EngineB(Case):
         for req, more in (
             (
                 tm.request("m1-r", sp, pd_migrate_resumed_len=0),
-                dict(min_new_tokens=4, sampling_seed=42, logit_bias={"7": 2.0}),
+                dict(min_new_tokens=1, sampling_seed=42, logit_bias={"7": 2.0}),
             ),
             (tm.request("m1-r", pd_migrate_resumed_len=0), dict(min_new_tokens=0)),
             (
@@ -1122,6 +1122,8 @@ class EngineB(Case):
         ):  # a retraction of B's own
             payload = {"sampling_params": dict(retraction)}
             migrate.first_token_params(req, payload)
+            # the prefill engine's front end takes it: min_new_tokens is within the payload's max_new_tokens
+            tm.SamplingParams(**payload["sampling_params"]).verify(tm.VOCAB)
             self.assertEqual(payload["sampling_params"], {**retraction, **more})
 
 
