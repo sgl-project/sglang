@@ -121,6 +121,7 @@ class EncodeWhileDecoding:
         stage: MediaEncodeStage | None = None,
     ):
         self.save_file_path = save_file_path
+        self._use_nvenc = use_nvenc
         self._stage = stage if stage is not None else MediaEncodeStage()
         self._session: MediaEncodeStreamSession = self._stage.open_stream_session(
             save_file_path,
