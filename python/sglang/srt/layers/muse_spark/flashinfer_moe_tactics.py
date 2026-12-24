@@ -12,9 +12,6 @@ JSON caches) so existing environments pick up the shipped winners without wiping
 Set ``SGLANG_FLASHINFER_AUTOTUNE_CACHE=0`` to bypass shipped tactics and re-tune from scratch.
 Shapes not covered by the file, or dropped on metadata/tactic validation mismatch, fall back to
 autotune.
-
-To regenerate tables after a FlashInfer version bump, run
-``benchmark/kernels/muse_spark/collect_flashinfer_moe_tactics.py`` on the target GPU.
 """
 
 from __future__ import annotations

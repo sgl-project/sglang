@@ -208,8 +208,7 @@ class TestShippedMoeTacticFiles(CustomTestCase):
                 metadata.get("flashinfer_version"),
                 installed_version,
                 f"{path.name} targets FlashInfer {metadata.get('flashinfer_version')!r}, "
-                f"but installed version is {installed_version!r}; regenerate with "
-                "benchmark/kernels/muse_spark/collect_flashinfer_moe_tactics.py",
+                f"but installed version is {installed_version!r}.",
             )
 
 
