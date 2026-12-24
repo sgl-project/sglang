@@ -19,8 +19,10 @@ the original module path bit-for-bit.
 - attention V/proj fold: softmax rows sum to 1, so
   ``A @ (V W_v^T + b_v) W_o^T + b_o == A @ (V W_v'^T + b')``.
 
-The FLUX.2 SM103 decoder also tiles full-context attention at 65536 tokens in
-high mode. BF16 probabilities round differently from SDPA.
+On SM100+ GPUs, both decoders also replace PyTorch's SM80 fallback for the
+512-wide single-head bottleneck attention (>= 4096 tokens) with a 2D L2-resident
+tiled Tensor Core GEMM + FP32 online-softmax path under ``quality="lossless"``
+(matching or improving upon SDPA's fp64-oracle error).
 
 Install is all-or-nothing and fail-closed.
 """
@@ -113,10 +115,11 @@ def _plain_biased_conv(conv: nn.Conv2d) -> bool:
 
 
 def _conv_with_bias(conv, x, residual=None):
-    # SM103 cuDNN emits a separate broadcast add for these BF16 convolutions.
+    # SM100+ cuDNN emits a separate non-vectorized broadcast add for BF16 convs.
+    # `out` is freshly allocated by `_conv_forward`, so in-place epilogue is safe.
     out = conv._conv_forward(x, conv.weight, None)
     if can_use_conv_bias_epilogue(out, conv.bias, residual):
-        return conv_bias_epilogue(out, conv.bias, residual)
+        return conv_bias_epilogue(out, conv.bias, residual, inplace=True)
     out.add_(conv.bias.to(out.dtype).view(1, -1, 1, 1))
     return out if residual is None else residual + out
 
@@ -211,7 +214,13 @@ class FusedUpsample2xConv2d(nn.Module):
     in fp32 on first use. Gate off runs the original Upsample2D bit-for-bit.
     """
 
-    def __init__(self, upsample: nn.Module, gate: VaeFastPathGate) -> None:
+    def __init__(
+        self,
+        upsample: nn.Module,
+        gate: VaeFastPathGate,
+        *,
+        vectorize_conv_bias: bool = False,
+    ) -> None:
         super().__init__()
         # Keep ``conv`` registered directly on the wrapper so parameter names
         # remain ``...upsamplers.N.conv.*``. The unregistered original module
@@ -220,6 +229,7 @@ class FusedUpsample2xConv2d(nn.Module):
         self.conv = upsample.conv
         self.channels = upsample.channels
         self._sgl_gate = gate
+        self._vectorize_conv_bias = vectorize_conv_bias
         register_weight_fold(self)
 
     def forward(self, hidden_states, output_size=None, *args, **kwargs):
@@ -231,10 +241,33 @@ class FusedUpsample2xConv2d(nn.Module):
             return self._orig(hidden_states, output_size=output_size)
         conv = self.conv
         w = folded_upsample_weight(self, conv)
+        if (
+            self._vectorize_conv_bias
+            and conv.bias is not None
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and hidden_states.is_cuda
+            and hidden_states.dtype == torch.bfloat16
+            and not (
+                torch.is_autocast_enabled("cuda")
+                and torch.get_autocast_dtype("cuda") != hidden_states.dtype
+            )
+        ):
+            out = F.conv_transpose2d(hidden_states, w, None, stride=2, padding=1)
+            if can_use_conv_bias_epilogue(out, conv.bias, None):
+                return conv_bias_epilogue(out, conv.bias, None, inplace=True)
+            out.add_(conv.bias.to(out.dtype).view(1, -1, 1, 1))
+            return out
         return F.conv_transpose2d(hidden_states, w, conv.bias, stride=2, padding=1)
 
 
-def _install_fused_upsample(decoder, upsample_cls, gate: VaeFastPathGate) -> int:
+def _install_fused_upsample(
+    decoder,
+    upsample_cls,
+    gate: VaeFastPathGate,
+    *,
+    vectorize_conv_bias: bool = False,
+) -> int:
     count = 0
     for blk in decoder.up_blocks:
         upsamplers = getattr(blk, "upsamplers", None)
@@ -251,7 +284,9 @@ def _install_fused_upsample(decoder, upsample_cls, gate: VaeFastPathGate) -> int
                 and up.name == "conv"
                 and can_fold_upsample_conv(up.conv)
             ):
-                upsamplers[i] = FusedUpsample2xConv2d(up, gate)
+                upsamplers[i] = FusedUpsample2xConv2d(
+                    up, gate, vectorize_conv_bias=vectorize_conv_bias
+                )
                 count += 1
     return count
 
@@ -308,10 +343,12 @@ def _attn_fast_forward(
     out = None
     if (
         self._sgl_wide_attention
-        and self._sgl_gate.high
         and not torch.is_grad_enabled()
         and not torch.compiler.is_compiling()
-        and query.shape == (1, 65536, 512)
+        and query.ndim == 3
+        and query.shape[0] >= 1
+        and query.shape[1] >= 4096
+        and query.shape[2] == 512
         and query.is_cuda
         and all(
             t.shape == query.shape
@@ -392,7 +429,11 @@ def _decoder_layout_forward(self, *args, **kwargs):
 
 
 def _install_decoder_fast_paths(
-    vae: nn.Module, label: str, *, sm103_decoder: bool = False
+    vae: nn.Module,
+    label: str,
+    *,
+    vectorize_conv_bias: bool = False,
+    wide_attention: bool = False,
 ) -> nn.Module:
     """Install the quality-gated fast paths on a diffusers ``Decoder`` VAE."""
     from diffusers.models.attention_processor import Attention, AttnProcessor2_0
@@ -440,14 +481,16 @@ def _install_decoder_fast_paths(
     decoder._sgl_label = label
     decoder._sgl_channels_last = False
     decoder.forward = MethodType(_decoder_layout_forward, decoder)
-    n_up = _install_fused_upsample(decoder, Upsample2D, gate)
+    n_up = _install_fused_upsample(
+        decoder, Upsample2D, gate, vectorize_conv_bias=vectorize_conv_bias
+    )
     for m in attn_modules:
         m._sgl_gate = gate
-        m._sgl_wide_attention = sm103_decoder
+        m._sgl_wide_attention = wide_attention
         register_weight_fold(m)
         m.forward = MethodType(_attn_fast_forward, m)
     n_norm = _install_norm_silu(
-        decoder, ResnetBlock2D, gate, vectorize_conv_bias=sm103_decoder
+        decoder, ResnetBlock2D, gate, vectorize_conv_bias=vectorize_conv_bias
     )
     register_vae_fast_path_gate(vae, gate)
     logger.info(
@@ -479,8 +522,12 @@ def maybe_optimize_flux2_vae(vae: nn.Module) -> nn.Module:
         if _install_norm_silu(vae.encoder, ResnetBlock2D, gate):
             register_vae_fast_path_gate(vae.encoder, gate)
             vae.supports_fast_encode = True
+    arch = current_arch()
     return _install_decoder_fast_paths(
-        vae, "FLUX.2 VAE", sm103_decoder=current_arch().is_sm(10, 3)
+        vae,
+        "FLUX.2 VAE",
+        vectorize_conv_bias=arch.is_sm_at_least(10),
+        wide_attention=arch.is_sm_at_least(10),
     )
 
 
@@ -489,8 +536,14 @@ def maybe_optimize_autoencoder_kl(vae: nn.Module) -> nn.Module:
     ``AutoencoderKL`` decoder (FLUX.1 / Z-Image / SD3)."""
     from diffusers.models.autoencoders.vae import Decoder
 
+    from sglang.kernels.arch import current_arch
     from sglang.multimodal_gen.runtime.models.vaes.autoencoder import AutoencoderKL
 
     if not isinstance(vae, AutoencoderKL) or type(vae.decoder) is not Decoder:
         return vae
-    return _install_decoder_fast_paths(vae, "AutoencoderKL VAE")
+    return _install_decoder_fast_paths(
+        vae,
+        "AutoencoderKL VAE",
+        vectorize_conv_bias=current_arch().is_sm_at_least(10),
+        wide_attention=current_arch().is_sm_at_least(10),
+    )

@@ -1,8 +1,11 @@
 export const config = {
   modelName: "Pi0.5",
   github: { cookbookModel: "OpenPI/Pi0.5" },
-  supportedHardware: ["h100", "h200", "b200", "rtx5090"],
-  hardware: [{ id: "rtx5090", label: "RTX 5090", vram: "32GB", vendor: "consumer" }],
+  supportedHardware: ["h100", "h200", "b200", "rtx5090", "arc_b"],
+  hardware: [
+    { id: "rtx5090", label: "RTX 5090", vram: "32GB", vendor: "consumer" },
+    { id: "arc_b", label: "BMG", vram: "GPU", vendor: "intel" },
+  ],
   groupHardware: false,
   runModes: () => ["python"],
   showPlaygroundLink: false,
@@ -55,7 +58,10 @@ export const config = {
         nodes: { min: 1, max: 1, disabledWhen: () => true, disabledValue: 1 },
         gpus_per_node: { min: 1, max: 1, disabledWhen: () => true, disabledValue: 1 },
       },
-      verifiedRecipes: [],
+      verifiedRecipes: [
+        { id: "arc_b-base", hw: "arc_b", weights: "base", nodes: 1, gpus_per_node: 1, tp_size: 1, ulysses_degree: 1, ring_degree: 1, default: true },
+        { id: "arc_b-libero", hw: "arc_b", weights: "libero", nodes: 1, gpus_per_node: 1, tp_size: 1, ulysses_degree: 1, ring_degree: 1 },
+      ],
       autoTopology: () => ({ tp_size: 1, ulysses_degree: 1, ring_degree: 1 }),
       validateTopology: (s, t) => {
         const errors = [];
@@ -72,12 +78,16 @@ export const config = {
         ? { tp_size: Number(s.tp_size), ulysses_degree: Number(s.ulysses_degree), ring_degree: Number(s.ring_degree) }
         : resource.autoTopology(s);
       const errors = resource.validateTopology(s, topology);
-      const status = errors.length ? "error" : "unverified";
+      const verified = errors.length === 0
+        && s.hw === "arc_b"
+        && ["base", "libero"].includes(s.weights || "base")
+        && (!s.batching || s.batching === "default");
+      const status = errors.length ? "error" : verified ? "verified" : "unverified";
       const model = s.weights === "libero" ? "lerobot/pi05_libero_base" : config.modelNames.default;
       return {
         match: { hw: s.hw },
         nnodes: 1,
-        verified: false,
+        verified,
         flags: [
           `--model-path ${model}`, "--model-type diffusion",
           "--host {{HOST_IP}}", "--port {{PORT}}",

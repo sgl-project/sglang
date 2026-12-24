@@ -328,6 +328,7 @@ class _OneShotAdder(PrefillAdder):
 
 
 def _prefill_retry_scheduler(s):
+    s.device = "cpu"
     s.grammar_manager = SimpleNamespace(has_waiting_grammars=lambda: False)
     s.enable_priority_preemption = False
     s.is_hybrid_swa = False
@@ -436,6 +437,21 @@ class TestExternalPrefetchRetryOrdering(CustomTestCase):
         new_batch, _ = s._get_new_batch_prefill_raw(None, running_batch)
 
         self.assertIsNone(new_batch)
+        s._prefetch_kvcache.assert_called_once_with(retry)
+
+    def test_uncovered_streaming_media_aborts_before_prefetch_retry(self):
+        s = _prefill_retry_scheduler(_scheduler())
+        s.server_args = SimpleNamespace(enable_streaming_session=True)
+        s._abort_unavailable = Mock()
+        invalid = _prefetch_retry_req("invalid", last_match_len=15, prefix_len=4)
+        invalid.multimodal_inputs = SimpleNamespace(released_mm_before_pos=8)
+        retry = _prefetch_retry_req("retry", last_match_len=15, prefix_len=4)
+        move([invalid, retry], s.waiting_queue)
+
+        s._get_new_batch_prefill_raw(None, ScheduleBatch(reqs=[]))
+
+        s._abort_unavailable.assert_called_once()
+        self.assertIs(s._abort_unavailable.call_args.args[0], invalid)
         s._prefetch_kvcache.assert_called_once_with(retry)
 
     def test_retry_dispatch_waits_until_after_prepare_for_extend(self):

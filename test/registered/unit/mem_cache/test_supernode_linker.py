@@ -23,14 +23,18 @@ from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
 from sglang.srt.mem_cache.storage.supernode.linker import (
     SupernodeLinker,
     _join_transfers,
-    _parse_fallback_specs,
 )
 from sglang.srt.mem_cache.storage.supernode.peer import PeerTier, SlotGuard
 from sglang.srt.mem_cache.storage.supernode.transport import (
     ControlService,
     NVLinkTransport,
     _row_runs,
+    create_peer_transport,
     rpc,
+)
+from sglang.srt.mem_cache.unified_cache.linker_config import (
+    parse_supernode_fallbacks,
+    requires_fabric_backend,
 )
 from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
     LookupCoverage,
@@ -173,6 +177,31 @@ class TestSlotGuard(CustomTestCase):
 
 
 class TestSupernodeTransport(CustomTestCase):
+    def test_transport_and_pool_agree_on_aliases(self):
+        for spec, fabric in (
+            ("nvlink_ipc", False),
+            ("ipc", False),
+            ({"backend": " IPC "}, False),
+            ("nvlink_fabric", True),
+            ("fabric", True),
+            ({"backend": " FABRIC "}, True),
+        ):
+            peer = {"transport": spec}
+            memory = SimpleNamespace(
+                enable_unified_cache_external_linker=True,
+                unified_cache_external_linker_backend="supernode",
+                unified_cache_external_linker_config={"peer": peer},
+            )
+            with (
+                self.subTest(spec=spec),
+                patch(
+                    "sglang.srt.mem_cache.storage.supernode.transport.NVLinkTransport"
+                ) as transport,
+            ):
+                self.assertIs(requires_fabric_backend(memory), fabric)
+                create_peer_transport(0, peer)
+                transport.assert_called_once_with(0, fabric=fabric)
+
     def test_control_service_unix_socket_roundtrip_and_refusal(self):
         with tempfile.TemporaryDirectory() as tmp:
             os.chmod(tmp, 0o700)
@@ -256,7 +285,7 @@ class TestSupernodeLinker(CustomTestCase):
         self.assertTrue(linker.supports_peer_hint)
 
         with self.assertRaisesRegex(ValueError, "at most one"):
-            _parse_fallback_specs(
+            parse_supernode_fallbacks(
                 {"mooncake": {}, "fallback_linker": {"backend": "mori"}}
             )
 

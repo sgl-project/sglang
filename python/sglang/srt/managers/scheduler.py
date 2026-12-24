@@ -651,6 +651,9 @@ class Scheduler(
         # Keep __init__ as an orchestrator: sequence init_* and maybe_init_* calls
         # with minimal glue. Move substantial component-specific logic into
         # dedicated methods instead of adding inline blocks here.
+        from sglang.srt.kernel_plugins.megakernel import check_oot_megakernel_worker
+
+        check_oot_megakernel_worker(server_args)
         self.init_startup_timing_begin()
         self.is_initializing = True
         # init_soft_watchdog starts a daemon thread that reads these on its first tick.
@@ -1572,8 +1575,10 @@ class Scheduler(
         set_random_seed(self.random_seed)
 
         # Print debug info
+        # The server's device, not the runner's: MLX runs its Torch side on the host.
+        memory_device = get_device().device
         self.startup_available_gpu_memory_gb = get_available_gpu_memory(
-            self.device, get_device().gpu_id, empty_cache=False
+            memory_device, get_device().gpu_id, empty_cache=False
         )
         if get_parallel().tp_rank == 0:
             logger.info(
@@ -1582,7 +1587,7 @@ class Scheduler(
                 f"max_prefill_tokens={self.max_prefill_tokens}, "
                 f"max_running_requests={self.max_running_requests}, "
                 f"context_len={self.model_config.context_len}, "
-                f"{'available_cpu_mem' if self.device == 'cpu' else 'available_gpu_mem'}="
+                f"{'available_cpu_mem' if memory_device == 'cpu' else 'available_gpu_mem'}="
                 f"{self.startup_available_gpu_memory_gb:.2f} GB"
             )
 
@@ -1706,6 +1711,8 @@ class Scheduler(
             # exact depth off the page grid.
             share_history_supported=not self.is_hybrid_ssm
             or tracks_exact_state_depth(self.model_config),
+            mm_eviction_supported=get_resolved_model_impl(self.model_config)
+            != ModelImpl.TRANSFORMERS,
             attention_eviction_supported=(
                 self.model_config.model_is_mrope
                 and getattr(attn_backend, "supports_retained_recurrent_state", False)
@@ -4387,7 +4394,7 @@ class Scheduler(
                     self.tree_cache.release_session(req.session.session_id)
             if prefix_len:
                 SessionController.adjust_mm_offsets(
-                    prefix_len, image_inputs, req.origin_input_ids
+                    prefix_len, image_inputs, req.origin_input_ids, copy_items=True
                 )
             req.extend_image_inputs(
                 image_inputs,
@@ -5391,6 +5398,7 @@ class Scheduler(
             tree_cache=self.tree_cache,
             model_config=self.model_config,
             spec_algorithm=self.spec_algorithm,
+            device=device,
         )
 
         req_pool_indices = [r.kv.req_pool_idx for r in reqs]
@@ -6056,6 +6064,12 @@ class Scheduler(
         # allocate (and evict) HBM out from under rows already admitted here,
         # so the dispatch waits until admission memory is secured.
         retry_external_prefetches: List[Req] = []
+        streaming_sessions_enabled = bool(
+            getattr(
+                getattr(self, "server_args", None), "enable_streaming_session", False
+            )
+        )
+        uncovered_released_mm: Optional[List[Req]] = None
         # Get requests from the waiting queue to a new prefill batch
         bounded_active = self.schedule_planner.bounded_lpm_active
         candidates = (
@@ -6143,6 +6157,17 @@ class Scheduler(
                         break
 
             with scan.match(req) as scope:
+                if streaming_sessions_enabled:
+                    mm_inputs = getattr(req, "multimodal_inputs", None)
+                    if (
+                        mm_inputs is not None
+                        and mm_inputs.released_mm_before_pos > 0
+                        and req.prefix_len < mm_inputs.released_mm_before_pos
+                    ):
+                        if uncovered_released_mm is None:
+                            uncovered_released_mm = []
+                        uncovered_released_mm.append(req)
+                        continue
                 if adder.should_defer(req):
                     break
                 if (
@@ -6204,6 +6229,20 @@ class Scheduler(
                     "nothing that holds memory will free it."
                 ),
             )
+
+        if uncovered_released_mm is not None:
+            for req in uncovered_released_mm:
+                if self.disaggregation_mode == DisaggregationMode.PREFILL:
+                    self.release_prefill_sender(req, abort_sender=True)
+                self._abort_unavailable(
+                    req,
+                    message=(
+                        "Streaming session cannot continue because its reusable KV "
+                        "prefix no longer covers historical media whose features "
+                        "were released."
+                    ),
+                )
+
         return retry_external_prefetches
 
     def _compatible_prefill_candidate(
@@ -6388,6 +6427,7 @@ class Scheduler(
             self.model_config,
             self.spec_algorithm,
             chunked_req=batch_chunked_req,
+            device=self.device,
         )
 
         new_batch.contains_last_prefill_chunk = len(can_run_list) != int(
@@ -7922,6 +7962,10 @@ class Scheduler(
                     },
                 )
             self.tree_cache.reset()
+            if (
+                session_controller := getattr(self, "session_controller", None)
+            ) is not None:
+                session_controller.on_cache_reset()
             self.req_to_token_pool.clear()
             self.token_to_kv_pool_allocator.clear()
             self.req_to_token_pool.reset_aux_cache_allocator()
