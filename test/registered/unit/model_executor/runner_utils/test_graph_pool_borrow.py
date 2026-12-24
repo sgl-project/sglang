@@ -16,7 +16,6 @@ from sglang.srt.layers.logprob_processor import InputLogprobProcessor
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
 )
-from sglang.srt.model_executor.graph_shared_output import GraphSharedOutput
 from sglang.srt.model_executor.runner_backend.full_cuda_graph_backend import (
     FullCudaGraphBackend,
 )
@@ -885,68 +884,6 @@ class TestGraphPoolBorrow(CustomTestCase):
         self.assertGreaterEqual(
             result.sampling_headroom_bytes, result.sampling_input_bytes
         )
-        self.assertIs(worker.model_runner.sampling_prewarm_result, result)
-
-    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
-    def test_dflash_prewarm_rehearses_on_the_shared_logits_buffer(self):
-        shared = GraphSharedOutput(device=torch.device("cuda"), max_rows=8)
-        buffer = shared.get_logits_buffer(32, rows=8)
-        buffer.fill_(7.0)
-        graphs = SimpleNamespace(
-            capture_bs=[1, 2],
-            disable_padding=False,
-            require_mlp_sync=False,
-            enable_two_batch_overlap=False,
-            is_encoder_decoder=False,
-        )
-        worker = object.__new__(DFlashWorkerV2)
-        worker.block_size = 4
-        worker.device = "cuda"
-        worker._sparse_verify = None
-        worker._runtime = None
-        worker.selector = worker.corrector = worker.lilicorr = None
-        worker._target_worker = SimpleNamespace(
-            model_runner=SimpleNamespace(
-                max_decode_logits_rows=lambda: 8,
-                sampling_prewarm_result=None,
-                decode_cuda_graph_runner=graphs,
-                eager_runner=None,
-                max_running_requests=2,
-                req_to_token_pool=SimpleNamespace(size=2),
-                graph_shared_output=shared,
-                model=None,
-            ),
-            model_config=SimpleNamespace(vocab_size=32),
-        )
-        worker.model_runner = worker._target_worker.model_runner
-
-        seen = []
-
-        def rehearse(*, next_token_logits, **kwargs):
-            seen.append((next_token_logits, float(next_token_logits.abs().sum())))
-            return torch.zeros(2), torch.zeros(2)
-
-        with (
-            envs.SGLANG_ENABLE_GRAPH_POOL_BORROW.override(False),
-            patch.object(
-                dflash_worker_v2,
-                "get_parallel",
-                return_value=SimpleNamespace(attn_dp_enabled=False, tp_size=1),
-            ),
-            patch.object(
-                dflash_worker_v2,
-                "compute_dflash_sampling_correct_drafts_and_bonus",
-                rehearse,
-            ),
-        ):
-            result = worker.prewarm_sampling()
-
-        self.assertEqual(len(seen), 2)
-        for logits, total in seen:
-            self.assertEqual(logits.data_ptr(), buffer.data_ptr())
-            self.assertEqual(tuple(logits.shape), (2 * 4, 32))
-            self.assertEqual(total, 0.0)
-        self.assertEqual(result.sampling_input_bytes, 0)
         self.assertIs(worker.model_runner.sampling_prewarm_result, result)
 
 

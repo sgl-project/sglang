@@ -1526,7 +1526,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         shared_output = self.model_runner.graph_shared_output
         if shared_output is None or shared_output.max_rows < rows:
             return None
-        if self._runtime is not None:
+        if self.has_bound_runtime:
             return None
         parallel = get_parallel()
         # DP attention can verify eagerly; TP can gather vocab shards into a new matrix.
