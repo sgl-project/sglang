@@ -542,11 +542,6 @@ def _gluon_sparse_prefill_group(
         if tp4_workspace is not None:
             tp4_workspace.meta = meta
     req_id, abs_pos, page_start, page_req, page_pos, total_pages = meta
-    if total_pages > _MAX_SCRATCH_PAGES:
-        raise GluonPrefillUnavailableError(
-            f"gluon prefill context span too large for scratch: {total_pages} pages "
-            f"> cap {_MAX_SCRATCH_PAGES}"
-        )
 
     nvfp4 = isinstance(k_cache, Nvfp4Cache)
     # fp8 KV needs scale tensors: without them the kernel has no dequant mode.
@@ -587,6 +582,11 @@ def _gluon_sparse_prefill_group(
             )
             if packed is not None:
                 return packed
+    if total_pages > _MAX_SCRATCH_PAGES:
+        raise GluonPrefillUnavailableError(
+            f"gluon prefill context span too large for scratch: {total_pages} pages "
+            f"> cap {_MAX_SCRATCH_PAGES}"
+        )
     # Gather the current layer's prefix and current chunk into SHUFFLE 5D views.
     k_cache, v_cache = _gather_context_to_shuffle(
         k_cache,
@@ -700,22 +700,28 @@ def gluon_sparse_prefill(
     )
     pages = _scratch_pages_per_req(seq_lens_cpu)
     # Only NVFP4 splits an oversized batch: it has no Triton fallback.
-    if (
-        sum(pages) <= _MAX_SCRATCH_PAGES
-        or q_lens_cpu is None
-        or not isinstance(k_cache, Nvfp4Cache)
-    ):
-        return run_group(
-            q=q,
-            topk_idx=topk_idx,
-            req_pool_indices=req_pool_indices,
-            cu_seqlens=cu_seqlens,
-            seq_lens=seq_lens,
-            prefix_lens=prefix_lens,
-            seq_lens_cpu=seq_lens_cpu,
-            out_quant=out_quant,
-            tp4_workspace=tp4_workspace,
-        )
+    splits = (
+        sum(pages) > _MAX_SCRATCH_PAGES
+        and q_lens_cpu is not None
+        and isinstance(k_cache, Nvfp4Cache)
+    )
+    # The packed TP4 path does not use the scratch, so it takes the batch whole.
+    if not splits or tp4_workspace is not None:
+        try:
+            return run_group(
+                q=q,
+                topk_idx=topk_idx,
+                req_pool_indices=req_pool_indices,
+                cu_seqlens=cu_seqlens,
+                seq_lens=seq_lens,
+                prefix_lens=prefix_lens,
+                seq_lens_cpu=seq_lens_cpu,
+                out_quant=out_quant,
+                tp4_workspace=tp4_workspace,
+            )
+        except GluonPrefillUnavailableError:
+            if not splits:
+                raise
     out = torch.empty_like(q)
     start = row = 0
     while start < len(pages):

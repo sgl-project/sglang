@@ -490,6 +490,88 @@ def test_pair_prefill_across_requests_matches_triton(monkeypatch):
     assert (out - ref).abs().mean() < 1e-3
 
 
+def test_packed_prefill_takes_a_batch_past_the_scratch_cap_whole(monkeypatch):
+    """The packed MiniMax M3.1 path does not use the scratch, so a batch whose context
+    exceeds the scratch cap must not be split onto the slower generic path."""
+    from sglang.kernels.ops.attention.minimax_sparse.prefill.m31_batch_packed import (
+        PrefillWorkspace,
+    )
+    from sglang.kernels.plugin_kernels.amd.ops import find_op
+    from sglang.srt.plugins import load_plugins
+
+    load_plugins()
+    for name in ("pack_nvfp4_prefill", "sparse_prefill_gqa16_d128_p128_top16"):
+        op, reason = find_op(f"attention.minimax_m31.nvfp4.{name}")
+        if op is None:
+            pytest.skip(reason)
+
+    torch.manual_seed(0)
+    reqs = [(0, 1201), (5000, 155), (777, 712)]
+    lens, seqs = [n for _, n in reqs], [p + n for p, n in reqs]
+    pages_per_req = -(-max(seqs) // BLOCK)
+    num_pages = len(reqs) * pages_per_req + 1
+    pages = torch.randperm(num_pages - 1, device=DEVICE) + 1
+    r2t = pages[:, None] * BLOCK + torch.arange(BLOCK, device=DEVICE)
+    r2t = r2t.view(len(reqs), -1).to(torch.int32)
+    cu = torch.tensor(
+        [0, *torch.tensor(lens).cumsum(0).tolist()], device=DEVICE, dtype=torch.int32
+    )
+    prefix = torch.tensor([p for p, _ in reqs], device=DEVICE, dtype=torch.int32)
+    seq_lens = torch.tensor(seqs, device=DEVICE, dtype=torch.int32)
+    slot_ids = torch.arange(len(reqs), device=DEVICE)
+    total = sum(lens)
+    cu_b, max_b, all_b, *_ = get_cu_seqblocks(cu, max(lens), 1, BLOCK, lens)
+
+    # K data, K scales, V data and V scales of a page share one row of the pool.
+    pool = torch.empty((num_pages, 18432), dtype=torch.uint8, device=DEVICE)
+    one = torch.ones(1, device=DEVICE)
+    caches, dense = [], []
+    for side in (0, 9216):
+        x = torch.randn(num_pages * BLOCK, 128, device=DEVICE, dtype=torch.bfloat16)
+        payload, scales = nvfp4_kv_quantize(x * 2, one)
+        pool[:, side : side + 8192] = payload.view(num_pages, -1)
+        pool[:, side + 8192 : side + 9216] = scales.view(torch.uint8).view(
+            num_pages, -1
+        )
+        caches.append(
+            Nvfp4Cache(
+                payload=pool[:, side : side + 8192].view(num_pages, 1, BLOCK, 64),
+                scales=pool[:, side + 8192 : side + 9216].view(num_pages, 1, BLOCK, 8),
+            )
+        )
+        dense.append(_nvfp4_dequant(payload, scales).bfloat16()[:, None, :])
+    idx_q = torch.randn(total, 1, 128, device=DEVICE, dtype=torch.bfloat16)
+    _, topk = indexer.flash_prefill_with_topk_index(
+        idx_q, dense[0], None, None, r2t, slot_ids, cu, seq_lens, prefix, max(lens),
+        max(seqs), 1, BLOCK, TOPK, 0, 1, score_type="max", disable_index_value=True,
+        cu_seqblocks_q=cu_b, max_seqblock_q=max_b, all_seqblock_q=all_b,
+        page_size=BLOCK,
+    )  # fmt: skip
+    q = torch.randn(total, NUM_Q_HEADS, 128, device=DEVICE, dtype=torch.bfloat16)
+
+    spans = gluon_prefill._scratch_pages_per_req(seq_lens.cpu())
+    monkeypatch.setattr(gluon_prefill, "_MAX_SCRATCH_PAGES", max(spans))
+    assert sum(spans) > max(spans)
+    monkeypatch.setattr(gluon_prefill_pair_gfx950, "PAIR_MIN_TOKENS_BF16", 1)
+
+    def run(workspace):
+        return gluon_prefill.gluon_sparse_prefill(
+            q, *caches, topk, r2t, slot_ids, cu, seq_lens, prefix, seq_lens.cpu(),
+            BLOCK, q_lens_cpu=lens, tp4_workspace=workspace,
+        ).float()  # fmt: skip
+
+    workspace = PrefillWorkspace()
+    out, groups = run(workspace), run(None)
+    assert workspace.table is not None and workspace.table.shape[0] == len(reqs)
+    ref = flash_prefill_with_gqa_share_sparse(
+        q, *dense, None, r2t, slot_ids, topk, 1, BLOCK, cu, seq_lens, prefix,
+        max(lens), cu_seqblocks_q=cu_b, max_seqblock_q=max_b,
+    ).float()  # fmt: skip
+    for got in (out, groups):
+        torch.testing.assert_close(got, ref, atol=4e-2, rtol=2e-2)
+        assert (got - ref).abs().mean() < 1e-3
+
+
 @pytest.mark.parametrize("kv_scale", [1.0, 0.5])
 def test_pair_prefill_fp8_out_equals_o_proj_quant(monkeypatch, kv_scale):
     """The pair kernel's FP8 O must be the bytes and column-major scales the o_proj's
