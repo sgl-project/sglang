@@ -7,6 +7,10 @@ import torch
 import torch.distributed as dist
 
 from sglang.multimodal_gen import envs
+from sglang.multimodal_gen.configs.cfg_policy import (
+    CFGPolicy,
+    _apply_cfg_postprocess,
+)
 from sglang.multimodal_gen.configs.models import DiTConfig, EncoderConfig, VAEConfig
 from sglang.multimodal_gen.configs.models.dits.zimage import ZImageDitConfig
 from sglang.multimodal_gen.configs.models.encoders import BaseEncoderOutput
@@ -21,10 +25,6 @@ from sglang.multimodal_gen.configs.pipeline_configs.model_deployment_config impo
     ModelDeploymentConfig,
 )
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
-from sglang.multimodal_gen.runtime.distributed.cfg_policy import (
-    CFGPolicy,
-    _apply_cfg_postprocess,
-)
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_sp_group,
     get_sp_parallel_rank,
