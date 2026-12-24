@@ -3027,6 +3027,25 @@ class TestMxfp8TrtllmDeviceConstraint(CustomTestCase):
                 {"architectures": ["BailingMoeV2ForCausalLM"], "num_experts": 1},
                 True,
             ),
+            # The arches that only *import* the v3 layer inherit the dense branch:
+            # bailing_mm_v3.py takes BailingMoeV3ForCausalLM and
+            # bailing_moe_nextn.py takes BailingMoELinearDecoderLayer itself.
+            (
+                "bailing v3 vl inherits dense branch",
+                {
+                    "architectures": ["BailingMoeV3VLForConditionalGeneration"],
+                    "num_experts": 1,
+                },
+                False,
+            ),
+            (
+                "bailing nextn inherits dense branch",
+                {
+                    "architectures": ["BailingMoeForCausalLMNextN"],
+                    "num_experts": 1,
+                },
+                False,
+            ),
             ("all-zero expert list", {"moe_num_experts": [0, 0]}, False),
             (
                 "ernie45 vl with use_moe false",

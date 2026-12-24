@@ -211,15 +211,25 @@ _DENSE_TEXT_MODEL_TYPES = frozenset({"qwen3_5_text"})
 
 # Families where a single expert is built as a dense MLP rather than an FusedMoE.
 # HunYuan qualifies for both of its arches (models/hunyuan.py, _is_moe). For Bailing
-# the behaviour is file-local, not family-wide: only models/bailing_moe_linear.py
-# (BailingMoeV2_5ForCausalLM) and models/bailing_moe_v3.py (BailingMoeV3ForCausalLM)
-# branch on `expert_num == 1`. models/bailing_moe.py does not -- its _is_layer_sparse
-# only compares layer_id to first_k_dense_replace -- so BailingMoeForCausalLM and
-# BailingMoeV2ForCausalLM build FusedMoE at one expert and must stay refused: that is
-# why these are exact names and not a BailingMoe prefix.
+# the behaviour is file-local, not family-wide: only models/bailing_moe_linear.py and
+# models/bailing_moe_v3.py branch on `expert_num == 1`, inside their decoder layers;
+# models/bailing_moe.py does not -- its _is_layer_sparse only compares layer_id to
+# first_k_dense_replace -- so BailingMoeForCausalLM and BailingMoeV2ForCausalLM build
+# FusedMoE at one expert and must stay refused: that is why these are exact names and
+# not a BailingMoe prefix. The list also has to name the wrappers that *import* the
+# layer rather than the model file itself -- models/bailing_mm_v3.py takes
+# BailingMoeV3ForCausalLM and models/bailing_moe_nextn.py takes
+# BailingMoELinearDecoderLayer directly, and neither is_nextn nor a vision tower
+# changes that branch -- which is also why an exact set here is a maintenance trap:
+# every future arch that reuses one of those layer classes silently needs a new entry.
 _SINGLE_EXPERT_DENSE_ARCH_PREFIXES = ("HunYuan",)
 _SINGLE_EXPERT_DENSE_ARCHS = frozenset(
-    {"BailingMoeV2_5ForCausalLM", "BailingMoeV3ForCausalLM"}
+    {
+        "BailingMoeV2_5ForCausalLM",
+        "BailingMoeV3ForCausalLM",
+        "BailingMoeV3VLForConditionalGeneration",
+        "BailingMoeForCausalLMNextN",
+    }
 )
 
 
