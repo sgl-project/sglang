@@ -1,7 +1,5 @@
 """CPU-only tests for out-of-tree MoE expert executor selection."""
 
-import ast
-import pathlib
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -351,10 +349,11 @@ class TestMoeExpertExecutorResolution(CustomTestCase):
         self.assertTrue(ctx.gate_up_interleaved)
 
     def test_frontier_moe_models_instantiate_and_forward_minimal_oot_executor(self):
-        """All 15 newly wired frontier MoE blocks pass accurate contexts and run with a minimal #41635 executor."""
+        """All 16 wired frontier MoE blocks pass accurate contexts and run with a minimal #41635 executor."""
         from sglang.srt.models import (
             deepseek_v2,
             exaone_moe,
+            gemma4_causal,
             glm4_moe,
             glm4_moe_lite,
             gpt_oss,
@@ -943,53 +942,27 @@ class TestMoeExpertExecutorResolution(CustomTestCase):
             self.assertEqual(out_kl.shape, x.shape)
             self.assertEqual(oot.contexts[-1].model_family, "kimi_linear")
 
-    def test_wired_frontier_models_always_pass_context_to_get_moe_impl_class(self):
-        """Guard that all wired frontier MoE files pass context= to get_moe_impl_class."""
-        models_dir = (
-            pathlib.Path(__file__).resolve().parents[5]
-            / "python"
-            / "sglang"
-            / "srt"
-            / "models"
-        )
-        wired_files = [
-            "deepseek_v2.py",
-            "exaone_moe.py",
-            "gemma4_causal.py",
-            "glm4_moe.py",
-            "glm4_moe_lite.py",
-            "gpt_oss.py",
-            "kimi_k3.py",
-            "kimi_linear.py",
-            "llama4.py",
-            "mimo_v2.py",
-            "minimax_m2.py",
-            "minimax_m3.py",
-            "mixtral.py",
-            "nemotron_h.py",
-            "qwen2_moe.py",
-            "qwen3_moe.py",
-        ]
-        for filename in wired_files:
-            with self.subTest(file=filename):
-                tree = ast.parse((models_dir / filename).read_text())
-                calls = [
-                    node
-                    for node in ast.walk(tree)
-                    if isinstance(node, ast.Call)
-                    and isinstance(node.func, ast.Name)
-                    and node.func.id == "get_moe_impl_class"
-                ]
-                self.assertGreater(
-                    len(calls), 0, f"{filename} must call get_moe_impl_class"
+            # 16. Gemma4: instantiation + forward.
+            oot = _RecordingOOTPlatform()
+            cfg_g4 = SimpleNamespace(
+                hidden_size=16,
+                moe_intermediate_size=32,
+                num_experts=8,
+                top_k_experts=2,
+            )
+            with (
+                mock.patch.object(platforms_module, "current_platform", oot),
+                mock.patch.object(gemma4_causal, "TopK", _FakeTopK),
+            ):
+                block_g4 = gemma4_causal.Gemma4MoE(
+                    hidden_size=16,
+                    layer_id=0,
+                    config=cfg_g4,
+                    prefix="model.layers.0.moe",
                 )
-                for call in calls:
-                    kw_names = {kw.arg for kw in call.keywords}
-                    self.assertIn(
-                        "context",
-                        kw_names,
-                        f"{filename}:{call.lineno} missing context= in get_moe_impl_class()",
-                    )
+                out_g4 = block_g4(x, torch.zeros(x.shape[0], 8))
+            self.assertEqual(out_g4.shape, x.shape)
+            self.assertEqual(oot.contexts[-1].model_family, "gemma4")
 
 
 if __name__ == "__main__":
