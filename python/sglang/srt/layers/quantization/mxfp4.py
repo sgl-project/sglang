@@ -347,8 +347,21 @@ class Mxfp4Config(QuantizationConfig):
 
         if _is_hip:
             if is_gfx95_supported():
+                # A mixed checkpoint lists its BF16 and channelwise FP8 layers;
+                # without them, the FP8 layers load as BF16 weights.
                 return cls(
-                    is_checkpoint_mxfp4_serialized=is_checkpoint_mxfp4_serialized
+                    ignored_layers=cls.get_from_keys_or(
+                        config,
+                        ["ignore", "ignored_layers", "modules_to_not_convert"],
+                        None,
+                    ),
+                    is_checkpoint_mxfp4_serialized=is_checkpoint_mxfp4_serialized,
+                    fp8_channelwise_layers=cls.get_from_keys_or(
+                        config, ["fp8_channelwise_layers"], None
+                    ),
+                    packed_modules_mapping=cls.get_from_keys_or(
+                        config, ["packed_modules_mapping"], None
+                    ),
                 )
             else:
                 platform = torch.cuda.get_device_properties(0).gcnArchName
