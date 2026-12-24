@@ -1320,6 +1320,39 @@ class TestPrepareServerArgs(CustomTestCase):
             )
         )
 
+    @override_platform(is_cuda=True, is_hip=False, is_npu=False, is_xpu=False)
+    def test_quantized_moe_defaults_respect_flashinfer_availability(self):
+        from sglang.srt.arg_groups.validation_hook import validate_flashinfer_backends
+
+        for quantization, sm, enabled, disabled in (
+            ("modelopt_fp4", 110, "flashinfer_cutlass", "marlin"),
+            ("modelopt_fp4", 120, "flashinfer_cutlass", "marlin"),
+            ("mxfp8", 100, "flashinfer_trtllm", "auto"),
+        ):
+            for available in (False, True):
+                with (
+                    self.subTest(quantization=quantization, sm=sm, available=available),
+                    override_platform(
+                        is_sm100=sm == 100,
+                        is_sm110=sm == 110,
+                        is_sm120=sm == 120,
+                        has_flashinfer=available,
+                    ),
+                ):
+                    args = ServerArgs(model_path="dummy", quantization=quantization)
+                    handle_missing_default_values(args)
+                    handle_moe_kernel_config(args)
+                    handle_speculative_decoding(args)
+                    validate_flashinfer_backends(args)
+                    for field in (
+                        "moe_runner_backend",
+                        "speculative_moe_runner_backend",
+                    ):
+                        self.assertEqual(
+                            resolution_result(args, field),
+                            enabled if available else disabled,
+                        )
+
     def test_moe_runner_backend_explicitness_ignores_resolved_defaults(self):
         # NVFP4 MoE layers refuse what FlashInfer CUTLASS cannot run yet only
         # when the user did not pick it, so the modelopt_fp4 default on SM120,
@@ -2415,6 +2448,47 @@ class TestHiSparseDsaBackendPolicy(CustomTestCase):
                 "dsa_decode_backend", defaults["dsa_decode_backend"]
             ),
         }
+
+    @override_platform(is_hip=False, is_xpu=False)
+    def test_glm_fp8_requires_flashinfer_on_sm12(self):
+        config = SimpleNamespace(architectures=["GlmMoeDsaForCausalLM"])
+        for capability in ((12, 0), (12, 1)):
+            options = dict(
+                hf_config=config, capability=capability, enable_hisparse=False
+            )
+            with (
+                self.subTest(capability=capability),
+                override_platform(has_flashinfer=False),
+            ):
+                with self.assertRaisesRegex(ValueError, "GLM DSA.*requires FlashInfer"):
+                    self._resolve("fp8_e4m3", **options)
+            with (
+                self.subTest(capability=capability),
+                override_platform(has_flashinfer=True),
+            ):
+                resolved = self._resolve("fp8_e4m3", **options)
+                self.assertEqual(
+                    resolved["dsa_prefill_backend"], "flashinfer_sparse_mla"
+                )
+                self.assertEqual(
+                    resolved["dsa_decode_backend"], "flashinfer_sparse_mla"
+                )
+
+        with override_platform(has_flashinfer=False):
+            config.index_kpool = 4
+            explicit = dict(
+                dsa_prefill_backend="tilelang", dsa_decode_backend="tilelang"
+            )
+            self.assertEqual(
+                self._resolve(
+                    "fp8_e4m3",
+                    hf_config=config,
+                    capability=(12, 0),
+                    enable_hisparse=False,
+                    **explicit,
+                ),
+                explicit,
+            )
 
     @override_platform(is_hip=False, is_xpu=False)
     def test_hisparse_defaults_to_flashmla_sparse_on_cuda_bfloat16(self):

@@ -878,7 +878,18 @@ def _dsa_split_backend_resolution(view: Any) -> dict:
             capability=(major, minor),
         )
 
-    if is_glm_sm12_fp8 and not hisparse_fp8_kpool and get_platform().has_flashinfer:
+    if is_glm_sm12_fp8 and not hisparse_fp8_kpool:
+        if not get_platform().has_flashinfer:
+            # A separate prefill worker can explicitly match HiSparse's raw KPool layout.
+            if (
+                view.dsa_prefill_backend == view.dsa_decode_backend == "tilelang"
+                and get_dsa_index_kpool(hf_config) > 1
+            ):
+                return {}
+            raise ValueError(
+                "GLM DSA with FP8 KV cache on SM120/SM121 requires FlashInfer "
+                "for sparse MLA decode. Enable FlashInfer or use a BF16 KV cache."
+            )
         backend = "flashinfer_sparse_mla"
         if not user_set_prefill:
             declared["dsa_prefill_backend"] = backend
@@ -2267,8 +2278,14 @@ def _moe_runner_backend_quant_constraints(view: Any) -> dict:
 
         if view.moe_a2a_backend == "flashinfer_megamoe":
             mxfp8_default = "flashinfer_megamoe"
+        elif is_gfx95_mxfp8:
+            mxfp8_default = "triton"
+        elif get_platform().has_flashinfer:
+            mxfp8_default = "flashinfer_trtllm"
         else:
-            mxfp8_default = "triton" if is_gfx95_mxfp8 else "flashinfer_trtllm"
+            # Dense MXFP8 models need no MoE runner. Let expert layers resolve
+            # auto on the worker instead of requiring FlashInfer for all models.
+            mxfp8_default = "auto"
 
         if moe_runner_backend == "auto":
             moe_runner_backend = mxfp8_default
@@ -2282,13 +2299,14 @@ def _moe_runner_backend_quant_constraints(view: Any) -> dict:
     if (
         moe_runner_backend == "auto"
         and view.quantization == "modelopt_fp4"
-        and get_platform().has_flashinfer
         and (get_platform().is_sm120 or get_platform().is_sm110)
     ):
-        moe_runner_backend = "flashinfer_cutlass"
+        moe_runner_backend = (
+            "flashinfer_cutlass" if get_platform().has_flashinfer else "marlin"
+        )
         logger.info(
-            "Use flashinfer_cutlass as MoE runner backend on SM110/SM120 for "
-            "modelopt_fp4 (trtllm-gen MoE kernels are SM100-only)"
+            "Use %s as MoE runner backend on SM110/SM120 for modelopt_fp4.",
+            moe_runner_backend,
         )
     if moe_runner_backend != view.moe_runner_backend:
         return {"moe_runner_backend": moe_runner_backend}
