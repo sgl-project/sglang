@@ -1870,7 +1870,7 @@ class WanTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         self, source: object, device: torch.device, orig_dtype: torch.dtype
     ) -> tuple[torch.Tensor, list[tuple[torch.Tensor, torch.Tensor]]] | None:
         req = get_forward_context().forward_batch
-        if not self._can_cache_text_kvs(req, source):
+        if not WanTransformer3DModel._can_cache_text_kvs(self, req, source):
             return None
         loop_state = req.extra.get(DENOISING_LOOP_STATE)
         if not loop_state:
@@ -1906,7 +1906,7 @@ class WanTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         capture without mutating the cache.
         """
         req = get_forward_context().forward_batch
-        if not self._can_cache_text_kvs(req, source):
+        if not WanTransformer3DModel._can_cache_text_kvs(self, req, source):
             return None
         capturing = is_device_stream_capturing(context.device)
         loop_state = req.extra.get(DENOISING_LOOP_STATE)
