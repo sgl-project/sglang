@@ -147,6 +147,9 @@ class TestGDPAscend(CustomTestCase):
                         self.assertLess(_rel(state, expected), 2e-2)
             if steps > 1:
                 self.assertTrue(torch.equal(live.cpu(), pool))
+            else:
+                untouched = [s for s in range(pool.shape[0]) if s not in mapping]
+                self.assertTrue(torch.equal(live.cpu()[untouched], pool[untouched]))
 
 
 if __name__ == "__main__":

@@ -378,14 +378,24 @@ class GDPAttnBackend(MambaAttnBackendBase):
         super().__init__(model_runner)
         text_config = model_runner.model_config.hf_text_config
         self.num_householder = text_config.gdp_num_householder
-        self.conv_states_shape = self.state_pool.mamba_cache.conv[0].shape
         self.prefill_backend = _gdp_prefill_backend(torch.device(self.device))
+        conv_shape = self.state_pool.mamba_cache.conv[0].shape
+        if self.prefill_backend == "npu":
+            # Ascend stores conv states as [pool, window, channels]; swap the
+            # last two dims so MambaAttnBackendBase sees window at [-1].
+            self.conv_states_shape = torch.Size(
+                (*conv_shape[:-2], conv_shape[-1], conv_shape[-2])
+            )
+        else:
+            self.conv_states_shape = conv_shape
         self.fused_gdp = (
             self.prefill_backend != "npu"
             and is_mistral_large_5_text_config(text_config)
             and text_config.gdp_conv_kernel == 4
         )
-        if self.prefill_backend != "npu" and is_mistral_large_5_text_config(text_config):
+        if self.prefill_backend != "npu" and is_mistral_large_5_text_config(
+            text_config
+        ):
             backend = get_exec().mamba.linear_attn_prefill_backend
             if backend == "triton":
                 self.prefill_backend = "triton"
@@ -445,6 +455,28 @@ class GDPAttnBackend(MambaAttnBackendBase):
             head_v_dim=layer.head_v_dim,
         )
 
+    @staticmethod
+    def _get_conv_weights_t(layer: RadixLinearAttention) -> torch.Tensor:
+        w = getattr(layer, "_conv_weights_t", None)
+        if w is None:
+            w = layer.conv_weights.transpose(0, 1).contiguous()
+            layer._conv_weights_t = w
+        return w
+
+    @staticmethod
+    def _npu_activation_mode(layer: RadixLinearAttention) -> int:
+        return 1 if layer.activation in ("silu", "swish") else 0
+
+    def _npu_query_start_loc(
+        self, batch: int, steps: int, device: torch.device
+    ) -> torch.Tensor:
+        qsl = getattr(self.forward_metadata, "query_start_loc", None)
+        if qsl is not None:
+            return qsl
+        return torch.arange(
+            0, batch * steps + 1, step=steps, dtype=torch.int32, device=device
+        )
+
     def forward_decode(
         self,
         layer: RadixLinearAttention,
@@ -459,7 +491,28 @@ class GDPAttnBackend(MambaAttnBackendBase):
         ssm_states = layer_cache.temporal
         cache_indices = self.forward_metadata.mamba_cache_indices
 
-        if self.fused_gdp:
+        decode = gdp_decode_flashinfer
+        if self.prefill_backend == "npu":
+            from sgl_kernel_npu.operators.mamba import causal_conv1d
+
+            from sglang.srt.hardware_backend.npu.attention import gdp_triton
+
+            mixed = causal_conv1d(
+                mixed_qkv,
+                self._get_conv_weights_t(layer),
+                conv_states=conv_states,
+                bias=layer.bias,
+                query_start_loc=self._npu_query_start_loc(
+                    mixed_qkv.shape[0], 1, mixed_qkv.device
+                ),
+                cache_indices=cache_indices,
+                activation_mode=self._npu_activation_mode(layer),
+                pad_slot_id=-1,
+                run_mode=1,
+            )
+            decode = gdp_triton.gdp_decode_npu
+            query, key, value = gdp_split_conv_output(mixed, **self._layer_dims(layer))
+        elif self.fused_gdp:
             query, key, value, a, b = prepare_gdp(
                 layer,
                 mixed_qkv,
@@ -479,12 +532,6 @@ class GDPAttnBackend(MambaAttnBackendBase):
                 conv_state_indices=cache_indices,
             )
             query, key, value = gdp_split_conv_output(mixed, **self._layer_dims(layer))
-        if self.prefill_backend == "npu":
-            from sglang.srt.hardware_backend.npu.attention import gdp_triton
-
-            decode = gdp_triton.gdp_decode_npu
-        else:
-            decode = gdp_decode_flashinfer
         out = decode(
             layer=layer,
             query=query,
@@ -521,27 +568,54 @@ class GDPAttnBackend(MambaAttnBackendBase):
         cache_indices = metadata.mamba_cache_indices
         query_start_loc = metadata.query_start_loc
 
-        if plan is not None:
-            # The conv window ending at each snapshot point, from raw inputs.
-            conv_states[plan.conv_dst] = mixed_qkv[
-                metadata.track_conv_indices
-            ].transpose(1, 2)
-            if plan.pre_src is not None:
-                # T == 0: no extend token precedes the snapshot, so the window is
-                # the incoming one, read before causal_conv1d_fn updates it.
-                conv_states[plan.pre_dst] = conv_states[plan.pre_src]
-        mixed = causal_conv1d_fn(
-            mixed_qkv.transpose(0, 1),
-            layer.conv_weights,
-            layer.bias,
-            activation=layer.activation,
-            conv_states=conv_states,
-            has_initial_state=forward_batch.extend_prefix_lens > 0,
-            cache_indices=cache_indices,
-            query_start_loc=query_start_loc,
-            seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
-        ).transpose(0, 1)[: mixed_qkv.shape[0]]
-        if self.fused_gdp:
+        if self.prefill_backend == "npu":
+            from sgl_kernel_npu.operators.mamba import causal_conv1d
+
+            kernel_size = layer.conv_weights.shape[-1]
+            if plan is not None:
+                # Ascend conv_states is [pool, window, channels].
+                tracked = mixed_qkv[metadata.track_conv_indices]
+                conv_states[plan.conv_dst, -tracked.shape[1] :, :] = tracked
+                if plan.pre_src is not None:
+                    conv_states[plan.pre_dst] = conv_states[plan.pre_src]
+            conv_states_for_prefill = conv_states[
+                :, -(kernel_size - 1) :, :
+            ].contiguous()
+            mixed = causal_conv1d(
+                mixed_qkv,
+                self._get_conv_weights_t(layer),
+                conv_states=conv_states_for_prefill,
+                bias=layer.bias,
+                query_start_loc=query_start_loc,
+                cache_indices=cache_indices,
+                has_initial_state=forward_batch.extend_prefix_lens > 0,
+                activation_mode=self._npu_activation_mode(layer),
+                pad_slot_id=-1,
+                run_mode=0,
+            )
+            conv_states[:, -(kernel_size - 1) :, :] = conv_states_for_prefill
+        else:
+            if plan is not None:
+                # The conv window ending at each snapshot point, from raw inputs.
+                conv_states[plan.conv_dst] = mixed_qkv[
+                    metadata.track_conv_indices
+                ].transpose(1, 2)
+                if plan.pre_src is not None:
+                    # T == 0: no extend token precedes the snapshot, so the window is
+                    # the incoming one, read before causal_conv1d_fn updates it.
+                    conv_states[plan.pre_dst] = conv_states[plan.pre_src]
+            mixed = causal_conv1d_fn(
+                mixed_qkv.transpose(0, 1),
+                layer.conv_weights,
+                layer.bias,
+                activation=layer.activation,
+                conv_states=conv_states,
+                has_initial_state=forward_batch.extend_prefix_lens > 0,
+                cache_indices=cache_indices,
+                query_start_loc=query_start_loc,
+                seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
+            ).transpose(0, 1)[: mixed_qkv.shape[0]]
+        if self.prefill_backend != "npu" and self.fused_gdp:
             query, key, value, alpha, beta = prepare_gdp(
                 layer, mixed, a, b, self.num_householder
             )
@@ -583,6 +657,48 @@ class GDPAttnBackend(MambaAttnBackendBase):
         cache_indices = metadata.mamba_cache_indices
         num_draft_tokens = forward_batch.spec_info.draft_token_num
         batch = mixed_qkv.shape[0] // num_draft_tokens
+        if self.prefill_backend == "npu":
+            from sgl_kernel_npu.operators.mamba import causal_conv1d
+
+            from sglang.srt.hardware_backend.npu.attention import gdp_triton
+
+            # AscendHybridLinearAttnBackend commits positional scratch rows
+            # (0..batch-1) and rolls back the expanded live conv buffer.
+            scratch_rows = self.verify_intermediate_state_indices[:batch]
+            num_accepted_tokens = torch.full(
+                (batch,),
+                num_draft_tokens,
+                dtype=torch.int32,
+                device=mixed_qkv.device,
+            )
+            mixed = causal_conv1d(
+                mixed_qkv,
+                self._get_conv_weights_t(layer),
+                conv_states=layer_cache.conv[0],
+                bias=layer.bias,
+                query_start_loc=self._npu_query_start_loc(
+                    batch, num_draft_tokens, mixed_qkv.device
+                ),
+                cache_indices=cache_indices[:batch],
+                num_accepted_tokens=num_accepted_tokens,
+                activation_mode=self._npu_activation_mode(layer),
+                pad_slot_id=-1,
+                run_mode=1,
+            )
+            query, key, value = gdp_split_conv_output(mixed, **self._layer_dims(layer))
+            return gdp_triton.gdp_verify_npu(
+                layer=layer,
+                query=query,
+                key=key,
+                value=value,
+                a=a,
+                b=b,
+                ssm_states=layer_cache.temporal,
+                cache_indices=cache_indices,
+                scratch=layer_cache.intermediate_ssm,
+                scratch_rows=scratch_rows,
+                num_draft_tokens=num_draft_tokens,
+            )
         scratch_rows = select_verify_intermediate_state_indices(
             self.verify_intermediate_state_indices,
             forward_batch.req_pool_indices,
@@ -615,22 +731,6 @@ class GDPAttnBackend(MambaAttnBackendBase):
             )
             mixed = mixed.transpose(1, 2).reshape(mixed_qkv.shape[0], -1)
             query, key, value = gdp_split_conv_output(mixed, **self._layer_dims(layer))
-        if self.prefill_backend == "npu":
-            from sglang.srt.hardware_backend.npu.attention import gdp_triton
-
-            return gdp_triton.gdp_verify_npu(
-                layer=layer,
-                query=query,
-                key=key,
-                value=value,
-                a=a,
-                b=b,
-                ssm_states=layer_cache.temporal,
-                cache_indices=cache_indices,
-                scratch=layer_cache.intermediate_ssm,
-                scratch_rows=scratch_rows,
-                num_draft_tokens=num_draft_tokens,
-            )
         return gdp_verify_flashinfer(
             layer=layer,
             query=query,
