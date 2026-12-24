@@ -119,6 +119,42 @@ def test_fused_indexer_matches_two_pass_selection(
     assert torch.equal(fused, two_pass)
 
 
+def test_ragged_merge():
+    gen = torch.Generator(device="cuda").manual_seed(862)
+    # Alternate aligned and ragged row counts and batch sizes with the
+    # same candidate width. Each row forces page zero and its own last page.
+    for lengths in ([1], [128], [127], [17] * 16, [19, 5, 67], [47, 81]):
+        n = sum(lengths)
+        cu = torch.tensor([0, *lengths], device="cuda", dtype=torch.int32).cumsum(
+            0, dtype=torch.int32
+        )
+        prefix = 8191 + 128 * torch.arange(
+            len(lengths), device="cuda", dtype=torch.int32
+        )
+        scores = torch.randint(0, 13, (n, 32), device="cuda", generator=gen).float()
+        ids = torch.arange(1, 33, device="cuda", dtype=torch.int32).repeat(n, 1)
+        ids[::3, 7:] = -1
+        actual = fused_indexer._merge_partial_topk(
+            scores, ids, cu, prefix, n, 16, 1, 1, 128
+        )
+
+        # Scores tie often. Stable selection prefers the lower page ID.
+        order = scores.masked_fill(ids < 0, -torch.inf).argsort(
+            dim=1, descending=True, stable=True
+        )
+        kept = ids.gather(1, order[:, :14])
+        last = torch.cat(
+            [
+                (prefix[i] + torch.arange(m, device="cuda", dtype=torch.int32)) // 128
+                for i, m in enumerate(lengths)
+            ]
+        )[:, None]
+        expected = torch.cat([torch.zeros_like(last), kept, last], dim=1)
+        expected = expected.masked_fill(expected < 0, 2**31 - 1).sort(dim=1).values
+        expected.masked_fill_(expected == 2**31 - 1, -1)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 @gluon.jit
 def _token_rows(layout: gl.constexpr, R: gl.constexpr, ROW: gl.constexpr):
     """Offsets of a [R, 128] tile (row elements x tokens) in token rows of ROW."""
