@@ -142,6 +142,29 @@ def control_request_all_gather_object(obj: Any) -> List[Any]:
     return gathered
 
 
+def world_all_gather_object(obj: Any) -> List[Any]:
+    """obj from every rank in the world, in rank order.
+
+    Unlike control_request_all_gather_object, which only spans the ranks that
+    run a control request in the same step (the TP/CP group -- a no-op when
+    tp_size == 1), this spans the whole world. Use it only to agree before a
+    world-collective step, where every rank must enter the collective or no
+    rank may: a rank that decides alone would strand its peers inside the
+    collective (e.g. HiCache attach entering _create_sync_groups, whose
+    create_custom_parallel_group is a world all_gather_object). Returns [obj]
+    when distributed is not initialized or the world has a single rank, so
+    single-process callers keep their local behavior.
+    """
+    if not (torch.distributed.is_available() and torch.distributed.is_initialized()):
+        return [obj]
+    world_size = torch.distributed.get_world_size()
+    if world_size == 1:
+        return [obj]
+    gathered: List[Any] = [None] * world_size
+    torch.distributed.all_gather_object(gathered, obj)
+    return gathered
+
+
 def attention_tensor_model_parallel_all_reduce(input_: torch.Tensor) -> torch.Tensor:
     """All-reduce the input tensor across attention parallel group."""
     return get_attn_tp_group().all_reduce(input_)
