@@ -40,7 +40,7 @@ from sglang.kernels.ops.memory.small_copy import try_small_copy
 from sglang.srt.compilation.torch_compile_decoration import set_torch_compile_config
 from sglang.srt.distributed.parallel_state import graph_capture
 from sglang.srt.dllm.config import DllmConfig
-from sglang.srt.environ import envs
+from sglang.srt.environ import envs, k31_dflash_runtime_enabled
 from sglang.srt.kernel_plugins.nvidia.binding import (
     megakernel_can_run_graph,
     megakernel_tensor_graph_variants,
@@ -81,6 +81,7 @@ from sglang.srt.model_executor.cuda_graph_buffer_registry import (
     build_decode_registry,
     same_tensor_view,
 )
+from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_batch_info import (
     ForwardBatch,
     PPProxyTensors,
@@ -401,10 +402,20 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             self.capture_forward_mode = ForwardMode.DLLM_EXTEND
 
         self.dllm_attention = self.attn_backend.dllm_attention
+        cuda_graph_config = get_exec().graph.cuda_graph_config
+        decode_graph_backend = (
+            cuda_graph_config.decode.backend
+            if cuda_graph_config is not None
+            else Backend.FULL
+        )
         self.attention_graph_variants: Optional[AttentionGraphVariants] = (
             self.dllm_attention.graph_variants(self.captured_req_width)
             if self.dllm_attention is not None and self.is_dllm
-            else create_attention_graph_variants(model_runner.model_config.hf_config)
+            else create_attention_graph_variants(
+                model_runner.model_config.hf_config,
+                capture_forward_mode=self.capture_forward_mode,
+                decode_graph_backend=decode_graph_backend,
+            )
             or create_dsv41_candidate_graph_variants(
                 model_runner, self.capture_forward_mode, self.captured_req_width
             )
@@ -639,17 +650,20 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
 
         # Captures the per-replay attention-metadata prep into a small CUDA
         # graph; see metadata_glue_graph.py for the correctness contract.
-        # Force-off for DFlash-family spec: verify installs host-fed fast
-        # plans (sync-free begin_forward that recomputes plan inputs on the
+        # Force-off for DFlash-family and Clover spec: verify installs host-fed
+        # fast plans (sync-free begin_forward that recomputes plan inputs on the
         # host every replay), and capturing one freezes the capture-time
         # plan — drafts go stale and accept length collapses to ~1.
         enable_metadata_glue = envs.SGLANG_ENABLE_METADATA_GLUE_GRAPH.get()
-        if enable_metadata_glue and model_runner.spec_algorithm.is_dflash_family():
+        if enable_metadata_glue and (
+            model_runner.spec_algorithm.is_dflash_family()
+            or model_runner.spec_algorithm.is_clover()
+        ):
             logger.warning(
                 "SGLANG_ENABLE_METADATA_GLUE_GRAPH is incompatible with "
-                "DFlash-family speculative decoding (host-fed fast verify "
-                "plans must re-run on the host every replay); disabling the "
-                "metadata glue graph."
+                "DFlash-family and Clover speculative decoding (host-fed fast "
+                "verify plans must re-run on the host every replay); disabling "
+                "the metadata glue graph."
             )
             enable_metadata_glue = False
         self._metadata_glue = (
@@ -658,7 +672,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         # SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS: a pre-planned replay skips copying input_ids and
         # positions again when the full load_batch copied them (_restage_is_redundant)
         self._restage_skip = envs.SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS.get()
-        self._batched_small_copy = envs.SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY.get()
+        self._batched_small_copy = k31_dflash_runtime_enabled()
         self._staged_inputs: Optional[tuple] = None
         # The DSpark draft runner's prep has no host-fed plan, so the guard above does
         # not apply where its backend says so.
@@ -2295,6 +2309,15 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                     else CaptureHiddenMode.FULL
                 ),
                 ragged_verify_layout=ragged_verify_layout,
+            )
+
+        elif self.model_runner.spec_algorithm.is_clover():
+            from sglang.srt.speculative.clover_info import CloverVerifyInput
+
+            spec_info = CloverVerifyInput(
+                draft_token=None,
+                positions=None,
+                draft_token_num=self.captured_req_width,
             )
 
         elif self.model_runner.spec_algorithm.is_ngram():

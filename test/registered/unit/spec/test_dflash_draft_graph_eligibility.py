@@ -39,7 +39,9 @@ class TestDSpineDraftGraphEligibility(unittest.TestCase):
             patch.object(dflash_worker_v2, "get_exec") as get_exec,
             patch.object(dflash_worker_v2, "current_platform") as platform,
             patch.object(dflash_worker_v2, "is_cuda", return_value=True),
-            dflash_worker_v2.envs.SGLANG_OPT_DFLASH_DRAFT_L2_PREFETCH.override(True),
+            dflash_worker_v2.envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.override(
+                True
+            ),
         ):
             get_parallel.return_value.attn_dp_enabled = False
             get_exec.return_value.graph.cuda_graph_config.decode.backend = object()

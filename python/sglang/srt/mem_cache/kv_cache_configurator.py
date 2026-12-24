@@ -317,12 +317,6 @@ def unified_fp8_for_dsv4_pool(*, is_draft_worker: bool, spec_algorithm) -> bool:
     return is_unified_kv_fp8() and not (is_draft_worker and spec_algorithm.is_dspark())
 
 
-def _should_enable_lazy_compaction() -> bool:
-    """Whether the unified memory pool compacts lazily: always, since startup
-    refuses `SGLANG_DISABLE_LAZY_COMPACTION=1` with unified memory."""
-    return not envs.SGLANG_DISABLE_LAZY_COMPACTION.get()
-
-
 def mm_runtime_reservation_gb(
     *, is_multimodal: bool, mm_feature_transport: Optional[str]
 ) -> float:
@@ -808,6 +802,8 @@ class KVCacheConfigurator:
     @property
     def loc_space_scale(self) -> int:
         if not self.is_draft_worker:
+            return 1
+        if get_spec().speculative_dflash_draft_kv_ring and not self.use_mla_backend:
             return 1
         return draft_loc_space_scale(
             hf_config=self.model_config.hf_config,
@@ -1437,7 +1433,6 @@ class KVCacheConfigurator:
                 end_layer=self.layer_info.end_layer,
                 enable_memory_saver=get_exec().features.enable_memory_saver,
                 need_sort=get_disagg().disaggregation_mode in ("decode", "prefill"),
-                lazy_compaction=_should_enable_lazy_compaction(),
                 # A settle of pending pages whose forward recorded no event
                 # waits this stream.
                 forward_stream=self.forward_stream,
@@ -3454,7 +3449,14 @@ class KVCacheConfigurator:
         )
 
         max_num_reqs = max(1, get_schedule().max_running_requests // self.attn_dp_size)
-        page_size = get_schedule().page_size * self.dflash_draft_loc_space_scale
+        draft_is_mla = (
+            self.spec_aux_config.draft_model_config.attention_arch == AttentionArch.MLA
+        )
+        page_size = (
+            get_schedule().page_size * self.dflash_draft_loc_space_scale
+            if draft_is_mla
+            else get_schedule().page_size
+        )
         rows = draft_kv_ring_pool_rows_from_config(
             self.spec_aux_config.draft_model_config.hf_config,
             # Request rows, PD pre-alloc rows and the padding row.
@@ -3466,7 +3468,7 @@ class KVCacheConfigurator:
         # The pool adds one padding page.
         ring_bytes = (rows + page_size) * int(self.dflash_draft_cell_size_per_token)
         logger.info(
-            "DFLASH draft KV ring: %d rows, %.2f GB charged to the KV budget.",
+            "Draft KV ring: %d rows, %.2f GB charged to the KV budget.",
             rows,
             ring_bytes / (1 << 30),
         )

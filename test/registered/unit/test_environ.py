@@ -96,6 +96,33 @@ class TestEnvField(unittest.TestCase):
         self.assertFalse(envs.SGLANG_TEST_RETRACT.is_set())
         self.assertIs(envs.SGLANG_TEST_RETRACT.get(), False)
 
+    def test_launch_defaults_respect_explicit_values(self):
+        field = envs.SGLANG_TEST_RETRACT
+        with field.override(""):
+            self.assertTrue(field.set_if_unset(True))
+            self.assertIs(field.get(), True)
+        for value in (False, None):
+            with self.subTest(value=value), field.override(value):
+                self.assertFalse(field.set_if_unset(True))
+                self.assertIs(field.get(), value)
+        sync = envs.SGLANG_SPEC_TP_SYNC
+        with sync.override(""):
+            self.assertFalse(sync.set_if_unset("rng"))
+            self.assertEqual(sync.get(), "")
+
+    def test_lora_overrides_only_apply_behind_the_experimental_gate(self):
+        from sglang.srt.lora.trtllm_lora_temp.environ import lora_envs
+
+        with patch.dict(
+            os.environ, SGLANG_OPT_LORA_CUBLAS="yes", SGLANG_TWO_STREAM_MAX_TOKENS="17"
+        ):
+            with envs.SGLANG_EXPERIMENTAL_LORA_OPTI.override(False):
+                self.assertFalse(lora_envs.SGLANG_OPT_LORA_CUBLAS.get())
+                self.assertEqual(lora_envs.SGLANG_TWO_STREAM_MAX_TOKENS.get(), 256)
+            with envs.SGLANG_EXPERIMENTAL_LORA_OPTI.override(True):
+                self.assertTrue(lora_envs.SGLANG_OPT_LORA_CUBLAS.get())
+                self.assertEqual(lora_envs.SGLANG_TWO_STREAM_MAX_TOKENS.get(), 17)
+
     def test_override_restores_previous_state(self):
         envs.SGLANG_TEST_RETRACT.set(True)
         with envs.SGLANG_TEST_RETRACT.override(None):
@@ -108,6 +135,19 @@ class TestEnvField(unittest.TestCase):
             self.assertIs(envs.SGLANG_TEST_RETRACT.get(), True)
         self.assertTrue(envs.SGLANG_TEST_RETRACT.is_set())
         self.assertIsNone(envs.SGLANG_TEST_RETRACT.get())
+
+    def test_k31_dflash_runtime_presets(self):
+        for hip in (False, True):
+            for gb, mi in ((False, False), (False, True), (True, False), (True, True)):
+                with (
+                    self.subTest(hip=hip, gb=gb, mi=mi),
+                    patch.object(environ_module, "_default_hip", return_value=hip),
+                    envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.override(gb),
+                    envs.SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.override(mi),
+                ):
+                    self.assertEqual(
+                        environ_module.k31_dflash_runtime_enabled(), gb or (mi and hip)
+                    )
 
     def test_remaining_nv_mega_children_follow_master(self):
         with patch.dict(os.environ, {name: "" for name in NV_MEGA_RUNTIME_CHILDREN}):
@@ -155,6 +195,27 @@ class TestEnvField(unittest.TestCase):
                     ValueError, f"Invalid value for {field.name}: .*{kind}"
                 ):
                     field.get()
+
+    def test_validation_order_and_export_with_unrelated_names(self):
+        # Populate in reverse declaration order, with both small and large
+        # process environments. Validation still reports the first field.
+        for count in (0, len(vars(type(envs)))):
+            values = {f"UNRELATED_{i}": "1" for i in range(count)}
+            values.update(
+                SGLANG_PORT="bad",
+                SGLANG_ADMIN_API_KEY="secret",
+                SGLANG_WARMUP_TIMEOUT="bad",
+            )
+            with self.subTest(count=count), patch.dict(os.environ, values, clear=True):
+                with self.assertRaisesRegex(ValueError, "SGLANG_WARMUP_TIMEOUT"):
+                    validate_env_values()
+                os.environ["SGLANG_WARMUP_TIMEOUT"] = ""
+                with self.assertRaisesRegex(ValueError, "SGLANG_PORT"):
+                    validate_env_values()
+                self.assertEqual(
+                    environ_module.exportable_env_vars(),
+                    {"SGLANG_PORT": "bad", "SGLANG_WARMUP_TIMEOUT": ""},
+                )
 
     def test_empty_value_reads_as_unset_except_for_strings(self):
         for field in (
@@ -204,6 +265,19 @@ class TestDeprecatedEnvRegistry(unittest.TestCase):
                         "variable has no effect.",
                         str(caught[0].message),
                     )
+
+    def test_warning_only_envs_are_not_settings(self):
+        for name, deprecation in _DEPRECATED_ENVS.items():
+            if deprecation.replacement is not None:
+                continue
+            with self.subTest(name=name), patch.dict(os.environ, {name: "invalid"}):
+                self.assertNotIn(name, vars(type(envs)))
+                self.assertNotIn(name, environ_module.exportable_env_vars())
+                before = dict(os.environ)
+                caught = self._apply(name, deprecation)
+                self.assertEqual(os.environ, before)
+                self.assertEqual(len(caught), 1)
+                self.assertIn(name, str(caught[0].message))
 
     def test_renamed_env_forwards_value(self):
         old_name, new_name = "SGLANG_TEST_OLD_ENV", "SGLANG_TEST_NEW_ENV"

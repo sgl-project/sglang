@@ -2102,5 +2102,54 @@ class TestFlashAttention4SM90(CustomTestCase):
                     )
 
 
+def test_sm100_masked_block_uses_hardware_exp2():
+    """Masked SM100 K-blocks (mask_fn is not None) must use hardware exp2, not ex2_emulation_2.
+
+    For a single-block non-causal call (seqlen_k <= 128), n_block == n_block_max - 1 is always
+    masked with mask_seqlen=True, so the default SM100 config (ex2_emu_freq > 0) must agree
+    bit-for-bit with ex2_emu_freq=0.
+    """
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 0):
+        pytest.skip("Requires an SM100 (B200) GPU with ex2 emulation enabled")
+
+    from dataclasses import replace
+
+    from sglang.kernels.ops.attention.flash_attn.cute.config import (
+        FwdHeuristicInputs,
+        select_fwd_config,
+    )
+    from sglang.kernels.ops.attention.flash_attn.cute.interface import _flash_attn_fwd
+
+    torch.manual_seed(0)
+    num_sms = torch.cuda.get_device_properties(0).multi_processor_count
+    for seqlen_k in (77, 128):
+        q = torch.randn(1, 512, 24, 128, device="cuda", dtype=torch.bfloat16)
+        k = torch.randn(1, seqlen_k, 24, 128, device="cuda", dtype=torch.bfloat16)
+        v = torch.randn(1, seqlen_k, 24, 128, device="cuda", dtype=torch.bfloat16)
+        inputs = FwdHeuristicInputs(
+            device_arch=100,
+            num_sms=num_sms,
+            dtype="bfloat16",
+            head_dim=128,
+            head_dim_v=128,
+            num_heads=24,
+            num_heads_kv=24,
+            batch_size=1,
+            total_q=512,
+            total_k=seqlen_k,
+            max_seqlen_q=512,
+            max_seqlen_k=seqlen_k,
+        )
+        cfg_default = select_fwd_config(inputs)
+        assert cfg_default.ex2_emu_freq > 0
+        cfg_hw = replace(cfg_default, ex2_emu_freq=0, ex2_emu_start_frg=0)
+        out_default = _flash_attn_fwd(q, k, v, causal=False, config=cfg_default)[0]
+        out_hw = _flash_attn_fwd(q, k, v, causal=False, config=cfg_hw)[0]
+        assert torch.equal(out_default, out_hw), (
+            f"seqlen_k={seqlen_k}: masked block diverged from hardware exp2 "
+            f"(max_diff={(out_default.float() - out_hw.float()).abs().max().item():.6f})"
+        )
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v", "-s"]))
