@@ -65,6 +65,7 @@ import math
 from contextlib import contextmanager, nullcontext
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
+import numpy as np
 import torch
 
 from sglang.kernels.ops.attention.dsa.dequant_k_cache import (
@@ -178,6 +179,104 @@ def _store_local_rows(dst: torch.Tensor, rows: torch.Tensor, src: torch.Tensor) 
         dst[rows[owned]] = src[owned]
 
 
+def _current_stream(pool):
+    device_index = getattr(pool, "_device_index", None)
+    if device_index is not None:
+        return pool.device_module.current_stream(device_index)
+    return pool.device_module.current_stream()
+
+
+def _get_coord_plan_buffer(
+    pool, n_total: int, device: torch.device
+) -> Tuple[torch.Tensor, Optional[torch.cuda.Event]]:
+    """Return a contiguous host buffer for ragged page coordinates.
+
+    On CUDA, reuse a small pool of pinned buffers guarded by copy-completion
+    events so overlapping batches avoid per-batch host pinning and syncs.
+    """
+    if device.type != "cuda":
+        return torch.empty((2, n_total), dtype=torch.int64), None
+    slots = getattr(pool, "_coord_plan_slots", None)
+    if slots is None:
+        slots = []
+        pool._coord_plan_slots = slots
+    needed = 2 * n_total
+    for i, (host, copied) in enumerate(slots):
+        if copied.query():
+            if host.numel() < needed:
+                host = torch.empty((needed,), dtype=torch.int64, pin_memory=True)
+                slots[i] = (host, copied)
+            return host[:needed].view(2, n_total), copied
+    capacity = max(needed, max((h.numel() for h, _ in slots), default=0))
+    host = torch.empty((capacity,), dtype=torch.int64, pin_memory=True)
+    copied = torch.cuda.Event()
+    if len(slots) < 4:
+        slots.append((host, copied))
+    return host[:needed].view(2, n_total), copied
+
+
+def _build_ragged_page_coords(
+    prefix_counts: List[int],
+    chunk_counts: List[int],
+    n_prefix: int,
+    n_chunk: int,
+    page_size: int,
+    row_out: np.ndarray,
+    col_out: np.ndarray,
+) -> None:
+    """Populate batch row and token column coordinates for prefix then chunk pages."""
+    batch_idx = np.arange(len(prefix_counts), dtype=np.int64)
+    p_arr = np.asarray(prefix_counts, dtype=np.int64)
+    if n_prefix:
+        p_rows = np.repeat(batch_idx, p_arr)
+        p_starts = np.cumsum(p_arr) - p_arr
+        row_out[:n_prefix] = p_rows
+        col_out[:n_prefix] = (
+            np.arange(n_prefix, dtype=np.int64) - p_starts[p_rows]
+        ) * page_size
+    if n_chunk:
+        c_arr = np.asarray(chunk_counts, dtype=np.int64)
+        c_rows = np.repeat(batch_idx, c_arr)
+        c_starts = np.cumsum(c_arr) - c_arr
+        row_out[n_prefix:] = c_rows
+        col_out[n_prefix:] = (
+            p_arr[c_rows] + (np.arange(n_chunk, dtype=np.int64) - c_starts[c_rows])
+        ) * page_size
+
+
+def _run_prefetch_body(pool, local_layer: int, slot: _ScratchSlot) -> None:
+    if pool.layer_transfer_counter is not None:
+        # HiCache loads this layer's rows on its own stream, and the gather
+        # bypasses the waiting base getters.
+        pool.layer_transfer_counter.wait_until(local_layer)
+    pairs = pool._gather_pairs(local_layer)
+    if pairs:
+        # Enter communicator state once per layer across all tensor pairs.
+        comm_ctx = (
+            nullcontext()
+            if pool._multicast_gather is not None
+            else pool.kv_gather_comm.change_state(enable=True)
+        )
+        with comm_ctx:
+            for pool_buf, name in pairs:
+                send_rows = pool._gather_send_rows(name)
+                block = send_rows.numel()
+                output = slot.tensors[name][: pool.shard_size * block]
+                send = output[pool.shard_rank * block : (pool.shard_rank + 1) * block]
+                torch.index_select(pool_buf, 0, send_rows, out=send)
+                if pool._multicast_gather is not None:
+                    # Copy-engine chunks on the gather's chain, after the pack.
+                    slot.ticket = pool._multicast_gather.run(
+                        send, output=output, after=pool.kv_gather_stream
+                    )
+                else:
+                    # In-place regular allgather: send is exactly the rank's
+                    # block of the output, every rank contributes `block` rows.
+                    pool.kv_gather_comm.all_gather(output, send)
+    if pool._multicast_gather is None:
+        slot.ready.record(pool.kv_gather_stream)
+
+
 class _ScratchSlot:
     """One half of the double buffer: scratch tensors + ready event (the
     NCCL gather) or the ticket of its last multicast gather.
@@ -193,6 +292,10 @@ class _ScratchSlot:
         self.ready = device_module.Event()
         self.ticket: Optional[int] = None
         self.resident_key: Optional[Tuple[int, int]] = None
+        # Remember the last acquired layer-epoch and stream so paired K/V or
+        # DSA getters on the same stream skip duplicate waits and prefetches.
+        self.acquired_key: Optional[Tuple[int, int]] = None
+        self.acquired_stream = None
 
 
 class PageInterleaveKVPoolMixin:
@@ -226,6 +329,24 @@ class PageInterleaveKVPoolMixin:
         self.shard_rank = spec.shard_rank
         self.shard_size = spec.shard_size
         self.device_module = torch.get_device_module(self.device)
+        storage_device = torch.device(self.device)
+        if self.device_module is torch.cuda:
+            self._device_index: Optional[int] = (
+                storage_device.index
+                if storage_device.index is not None
+                else torch.cuda.current_device()
+            )
+            self._use_cuda_fast_stream = True
+        elif hasattr(self.device_module, "current_device"):
+            self._device_index = (
+                storage_device.index
+                if storage_device.index is not None
+                else self.device_module.current_device()
+            )
+            self._use_cuda_fast_stream = False
+        else:
+            self._device_index = None
+            self._use_cuda_fast_stream = False
 
         # Check the pool's storage device before probing its shard group.
         multicast_device = None
@@ -290,6 +411,30 @@ class PageInterleaveKVPoolMixin:
         self._write_plan_key = None
         self._write_plan: Optional[torch.Tensor] = None
         self._translate_cache: Dict[Tuple[int, int], torch.Tensor] = {}
+        self._page_offsets = torch.arange(
+            spec.page_size, dtype=torch.int64, device=self.device
+        )
+        self._chunk_pos_slots = torch.arange(
+            self._chunk_base // spec.page_size,
+            self._trash_base // spec.page_size,
+            dtype=torch.int32,
+            device=self.device,
+        )
+        init_coord_pages = (
+            spec.max_prefix_tokens + spec.chunk_tokens
+        ) // spec.page_size
+        if self._use_cuda_fast_stream and init_coord_pages > 0:
+            self._coord_plan_slots: List[Tuple[torch.Tensor, torch.cuda.Event]] = [
+                (
+                    torch.empty(
+                        (2 * init_coord_pages,), dtype=torch.int64, pin_memory=True
+                    ),
+                    torch.cuda.Event(),
+                )
+                for _ in range(2)
+            ]
+        else:
+            self._coord_plan_slots = []
 
         scratch_bytes = sum(
             tensor.numel() * tensor.element_size()
@@ -420,55 +565,38 @@ class PageInterleaveKVPoolMixin:
         # cross-request dedup below only shrinks per-rank counts.
         # Gather only page starts in one batch. Indexing a row with a single
         # device scalar would synchronize the forward stream per request.
+        if isinstance(prefix_lens_cpu, torch.Tensor):
+            prefix_list = prefix_lens_cpu.tolist()
+        else:
+            prefix_list = [int(x) for x in prefix_lens_cpu]
         if isinstance(seq_lens_cpu, torch.Tensor):
-            seq_lens_cpu = seq_lens_cpu.tolist()
-        max_len = max(seq_lens_cpu, default=0)
-        pages = req_to_token[req_pool_indices, :max_len:ps].long() // ps
-        # Reuse one row view per request for both slices of the dense gather.
-        page_rows = pages.unbind(0)
-        empty = pages.new_empty(0)
-        prefix_parts = []
-        chunk_parts = []
+            seq_list = seq_lens_cpu.tolist()
+        else:
+            seq_list = [int(x) for x in seq_lens_cpu]
+
+        prefix_counts: List[int] = []
+        chunk_counts: List[int] = []
         block_pages = 0
-        for i in range(len(prefix_lens_cpu)):
-            prefix_len, seq_len = int(prefix_lens_cpu[i]), int(seq_lens_cpu[i])
+        n_prefix = 0
+        n_chunk = 0
+        for prefix_len, seq_len in zip(prefix_list, seq_list):
             assert prefix_len % ps == 0, (
                 f"sharded prefill requires physical-page-aligned prefixes "
                 f"(the radix-tree match quantum), got prefix_len="
                 f"{prefix_len}, page_size={ps}"
             )
             prefix_end = prefix_len // ps
-            if prefix_len:
-                pages_i = page_rows[i][:prefix_end]
-                prefix_parts.append(pages_i)
+            chunk_cnt = (
+                ceil_div(seq_len, ps) - prefix_end if seq_len > prefix_len else 0
+            )
+            prefix_counts.append(prefix_end)
+            chunk_counts.append(chunk_cnt)
+            if prefix_end:
                 block_pages += ceil_div(prefix_end, shard_size)
-                if self._debug_plan_checks:
-                    # Owner-congruence: each request's prefix owners must be
-                    # exactly cyclic — the block bound above relies on it. A
-                    # broken rotation would overflow a rank's block and the
-                    # translation would silently address the wrong scratch
-                    # rows. Fail loud instead (debug mode syncs).
-                    owners = pages_i % shard_size
-                    expected = (
-                        int(owners[0])
-                        + torch.arange(
-                            owners.numel(), dtype=torch.int64, device=self.device
-                        )
-                    ) % shard_size
-                    assert torch.equal(owners, expected), (
-                        f"sharded prefix owners of request {i} are not "
-                        f"cyclic — rotation base out of sync "
-                        f"(owners[:16]={owners[:16].tolist()})"
-                    )
-            if seq_len > prefix_len:
-                chunk_parts.append(page_rows[i][prefix_end : ceil_div(seq_len, ps)])
+                n_prefix += prefix_end
+            if chunk_cnt:
+                n_chunk += chunk_cnt
 
-        # Keep shared prefix pages until the owner-major sort below. Chunk
-        # pages are fresh allocations, disjoint by construction.
-        prefix_pages = torch.cat(prefix_parts) if prefix_parts else empty
-        chunk_pages = torch.cat(chunk_parts) if chunk_parts else empty
-        n_prefix = prefix_pages.numel()
-        n_chunk = chunk_pages.numel()
         n_prefix_slots = shard_size * block_pages
         assert n_prefix_slots * ps <= spec.max_prefix_tokens, (
             f"prefix ({n_prefix} samples, padded gather span "
@@ -480,6 +608,60 @@ class PageInterleaveKVPoolMixin:
             f"chunk ({n_chunk * ps} tokens) exceeds the scratch chunk "
             f"capacity ({spec.chunk_tokens})"
         )
+
+        # Sample only active prefix and chunk page starts rather than a
+        # rectangular slice up to max_len, avoiding work and temporary memory
+        # amplification on mixed long and short batches.
+        n_total = n_prefix + n_chunk
+        if n_total:
+            coords_host, copied = _get_coord_plan_buffer(
+                self, n_total, req_to_token.device
+            )
+            row_np, col_np = coords_host.numpy()
+            _build_ragged_page_coords(
+                prefix_counts, chunk_counts, n_prefix, n_chunk, ps, row_np, col_np
+            )
+            if coords_host.is_pinned():
+                coords = coords_host.to(req_to_token.device, non_blocking=True)
+                if copied is not None:
+                    copied.record(_current_stream(self))
+            else:
+                coords = coords_host.to(req_to_token.device)
+            if req_pool_indices.device != req_to_token.device:
+                req_pool_indices = req_pool_indices.to(req_to_token.device)
+            all_pages = (
+                req_to_token[req_pool_indices[coords[0]], coords[1]].long() // ps
+            )
+            prefix_pages = all_pages[:n_prefix]
+            chunk_pages = all_pages[n_prefix:]
+            if self._debug_plan_checks and n_prefix:
+                # Owner-congruence: each request's prefix owners must be
+                # exactly cyclic — the block bound above relies on it. A
+                # broken rotation would overflow a rank's block and the
+                # translation would silently address the wrong scratch
+                # rows. Fail loud instead (debug mode syncs).
+                offset = 0
+                for i, prefix_end in enumerate(prefix_counts):
+                    if not prefix_end:
+                        continue
+                    pages_i = prefix_pages[offset : offset + prefix_end]
+                    offset += prefix_end
+                    owners = pages_i % shard_size
+                    expected = (
+                        int(owners[0])
+                        + torch.arange(
+                            prefix_end, dtype=torch.int64, device=self.device
+                        )
+                    ) % shard_size
+                    assert torch.equal(owners, expected), (
+                        f"sharded prefix owners of request {i} are not "
+                        f"cyclic — rotation base out of sync "
+                        f"(owners[:16]={owners[:16].tolist()})"
+                    )
+        else:
+            empty = torch.empty((0,), dtype=torch.int64, device=self.device)
+            prefix_pages = empty
+            chunk_pages = empty
 
         self._page_pos.fill_(self._trash_base // ps)
         if n_prefix:
@@ -496,21 +678,26 @@ class PageInterleaveKVPoolMixin:
             # same slot, without reading a unique-page count back to the host.
             first = torch.ones_like(keys, dtype=torch.bool)
             first[1:] = keys[1:] != keys[:-1]
+            first_i64 = first.long()
             counts = keys.new_zeros(shard_size)
-            counts.scatter_add_(0, sorted_owners, first.long())
+            counts.scatter_add_(0, sorted_owners, first_i64)
             torch._assert_async(counts.max() <= block_pages)
             starts = torch.cumsum(counts, 0) - counts
-            within = torch.cumsum(first, 0) - 1 - starts[sorted_owners]
+            within = torch.cumsum(first_i64, 0) - 1 - starts[sorted_owners]
             self._page_pos[sorted_pages] = (sorted_owners * block_pages + within).to(
                 torch.int32
             )
         if n_chunk:
-            self._page_pos[chunk_pages] = torch.arange(
-                self._chunk_base // ps,
-                self._chunk_base // ps + n_chunk,
-                dtype=torch.int32,
-                device=self.device,
-            )
+            chunk_slots = getattr(self, "_chunk_pos_slots", None)
+            if chunk_slots is not None and n_chunk <= chunk_slots.numel():
+                self._page_pos[chunk_pages] = chunk_slots[:n_chunk]
+            else:
+                self._page_pos[chunk_pages] = torch.arange(
+                    self._chunk_base // ps,
+                    self._chunk_base // ps + n_chunk,
+                    dtype=torch.int32,
+                    device=self.device,
+                )
 
         self._epoch += 1
         self._block_pages = block_pages
@@ -526,10 +713,12 @@ class PageInterleaveKVPoolMixin:
             self._send_pages = torch.where(
                 indices >= 0, sorted_pages[indices] // shard_size, 0
             )
-            self._send_rows = (
-                self._send_pages[:, None] * ps
-                + torch.arange(ps, dtype=torch.int64, device=self.device)
-            ).reshape(-1)
+            page_offsets = getattr(self, "_page_offsets", None)
+            if page_offsets is None:
+                page_offsets = torch.arange(ps, dtype=torch.int64, device=self.device)
+            self._send_rows = (self._send_pages[:, None] * ps + page_offsets).reshape(
+                -1
+            )
             self._prefetch_layer(self.start_layer)
         else:
             self._send_pages = None
@@ -557,7 +746,7 @@ class PageInterleaveKVPoolMixin:
 
     # ---- the layer-ahead gather -------------------------------------------------
 
-    def _prefetch_layer(self, layer_id: int) -> None:
+    def _prefetch_layer(self, layer_id: int, current_stream=None) -> None:
         """Kick the allgather assembling ``layer_id``'s prefix into its slot,
         behind the gather stream. Idempotent per ``(layer_id, epoch)``."""
         local_layer = layer_id - self.start_layer
@@ -567,33 +756,25 @@ class PageInterleaveKVPoolMixin:
         key = (layer_id, self._epoch)
         if slot.resident_key == key:
             return
+        if current_stream is None:
+            current_stream = _current_stream(self)
         # Order the gather after all prior compute-stream work: the
         # previous tenant's reads (attention of layer_id - 2) and the pool
         # writes that produced the prefix rows.
-        self.kv_gather_stream.wait_stream(self.device_module.current_stream())
-        with self.device_module.stream(self.kv_gather_stream):
-            if self.layer_transfer_counter is not None:
-                # HiCache loads this layer's rows on its own stream, and the gather
-                # bypasses the waiting base getters.
-                self.layer_transfer_counter.wait_until(local_layer)
-            for pool_buf, name in self._gather_pairs(local_layer):
-                send_rows = self._gather_send_rows(name)
-                block = send_rows.numel()
-                output = slot.tensors[name][: self.shard_size * block]
-                send = output[self.shard_rank * block : (self.shard_rank + 1) * block]
-                torch.index_select(pool_buf, 0, send_rows, out=send)
-                # In-place regular allgather: send is exactly the rank's
-                # block of the output, every rank contributes `block` rows.
-                if self._multicast_gather is not None:
-                    # Copy-engine chunks on the gather's chain, after the pack.
-                    slot.ticket = self._multicast_gather.run(
-                        send, output=output, after=self.kv_gather_stream
-                    )
-                else:
-                    with self.kv_gather_comm.change_state(enable=True):
-                        self.kv_gather_comm.all_gather(output, send)
-            if self._multicast_gather is None:
-                slot.ready.record(self.kv_gather_stream)
+        self.kv_gather_stream.wait_stream(current_stream)
+        if getattr(self, "_use_cuda_fast_stream", False) and (
+            current_stream.device_index == self.kv_gather_stream.device_index
+        ):
+            # Avoid torch.cuda.StreamContext per-layer device lookup overhead
+            # when both streams live on this pool's single CUDA device.
+            torch.cuda.set_stream(self.kv_gather_stream)
+            try:
+                _run_prefetch_body(self, local_layer, slot)
+            finally:
+                torch.cuda.set_stream(current_stream)
+        else:
+            with self.device_module.stream(self.kv_gather_stream):
+                _run_prefetch_body(self, local_layer, slot)
         slot.resident_key = key
 
     def _acquire_slot_for_read(self, layer_id: int) -> _ScratchSlot:
@@ -607,18 +788,26 @@ class PageInterleaveKVPoolMixin:
         )
         slot = self._slots[layer_id % 2]
         if self._block_pages:
-            assert slot.resident_key == (layer_id, self._epoch), (
+            key = (layer_id, self._epoch)
+            assert slot.resident_key == key, (
                 f"prefix scratch miss for layer {layer_id} "
                 f"(resident={slot.resident_key}, epoch={self._epoch})"
             )
-            current = self.device_module.current_stream()
+            current = _current_stream(self)
+            if (
+                getattr(slot, "acquired_key", None) == key
+                and getattr(slot, "acquired_stream", None) == current
+            ):
+                return slot
             if self._multicast_gather is not None:
                 # The slot's last run lands after every earlier one, once
                 # every rank's copies have arrived (its exit barrier).
                 self._multicast_gather.chain.wait(slot.ticket, stream=current)
             else:
                 current.wait_event(slot.ready)
-            self._prefetch_layer(layer_id + 1)
+            self._prefetch_layer(layer_id + 1, current)
+            slot.acquired_key = key
+            slot.acquired_stream = current
         return slot
 
     def _translate_loc_cached(self, loc: torch.Tensor) -> torch.Tensor:
@@ -712,6 +901,8 @@ class PageInterleaveMHATokenToKVPool(PageInterleaveKVPoolMixin, MHATokenToKVPool
     ):
         assert dcp_kv_mask is None, "DCP is mutually exclusive with KV sharding"
         loc, _, _ = unwrap_write_loc(loc_info)
+        if not loc.numel():
+            return
         layer_id = (
             layer_id_override if layer_id_override is not None else layer.layer_id
         )
@@ -737,8 +928,6 @@ class PageInterleaveMHATokenToKVPool(PageInterleaveKVPoolMixin, MHATokenToKVPool
             slot.tensors["k"][rows] = cache_k
             slot.tensors["v"][rows] = cache_v
 
-        if not loc.numel():
-            return
         local_rows = self._get_write_plan(loc)
         local_layer = layer_id - self.start_layer
         if self._use_store_cache:
@@ -811,10 +1000,12 @@ class PageInterleaveMLATokenToKVPool(PageInterleaveKVPoolMixin, MLATokenToKVPool
         layer_id_override: Optional[int] = None,
     ):
         loc, _, _ = unwrap_write_loc(loc_info)
+        assert not self.dsa_kv_cache_store_fp8
+        if not loc.numel():
+            return
         layer_id = (
             layer_id_override if layer_id_override is not None else layer.layer_id
         )
-        assert not self.dsa_kv_cache_store_fp8
         if cache_k.dtype != self.dtype:
             cache_k = cache_k.to(self.dtype)
         if self._shard_extend_active:
@@ -824,12 +1015,11 @@ class PageInterleaveMLATokenToKVPool(PageInterleaveKVPoolMixin, MLATokenToKVPool
             slot = self._slots[layer_id % 2]
             rows = self._translate_loc_cached(loc)
             self._scratch_kv(slot)[rows] = cache_k
-        if loc.numel():
-            _store_local_rows(
-                self.kv_buffer[layer_id - self.start_layer],
-                self._get_write_plan(loc),
-                cache_k.view(self.store_dtype),
-            )
+        _store_local_rows(
+            self.kv_buffer[layer_id - self.start_layer],
+            self._get_write_plan(loc),
+            cache_k.view(self.store_dtype),
+        )
 
     def set_mla_kv_buffer(
         self,
@@ -840,6 +1030,8 @@ class PageInterleaveMLATokenToKVPool(PageInterleaveKVPoolMixin, MLATokenToKVPool
         layer_id_override: Optional[int] = None,
     ):
         loc, _, _ = unwrap_write_loc(loc_info)
+        if not loc.numel():
+            return
         layer_id = (
             layer_id_override if layer_id_override is not None else layer.layer_id
         )
@@ -849,8 +1041,6 @@ class PageInterleaveMLATokenToKVPool(PageInterleaveKVPoolMixin, MLATokenToKVPool
             self._write_mla_kv_buffer(
                 slot.tensors["kv"], rows, cache_k_nope, cache_k_rope
             )
-        if not loc.numel():
-            return
         super().set_mla_kv_buffer(
             layer,
             self._get_write_plan(loc),
