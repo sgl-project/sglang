@@ -6045,5 +6045,57 @@ class TestRemovedToolCallParser(unittest.TestCase):
             FunctionCallParser([], "qwen25")
 
 
+
+
+class TestLfm2HyphenatedIdentifiers(CustomTestCase):
+    def setUp(self):
+        self.tools = [
+            function_tool(
+                name="get-weather",
+                parameters={"type": "object"},
+            )
+        ]
+
+    def _parse(self, text):
+        detector = Lfm2Detector()
+        return detector.detect_and_parse(
+            f"<|tool_call_start|>[{text}]<|tool_call_end|>", self.tools
+        )
+
+    def test_hyphenated_tool_name_and_argument(self):
+        result = self._parse('get-weather(city-name="New York")')
+        self.assertEqual(len(result.calls), 1)
+        self.assertEqual(result.calls[0].name, "get-weather")
+        self.assertEqual(
+            json.loads(result.calls[0].parameters), {"city-name": "New York"}
+        )
+
+    def test_hyphens_inside_values_are_not_rewritten(self):
+        result = self._parse('get-weather(query="front-end tools", city="Winston-Salem")')
+        self.assertEqual(len(result.calls), 1)
+        self.assertEqual(
+            json.loads(result.calls[0].parameters),
+            {"query": "front-end tools", "city": "Winston-Salem"},
+        )
+
+    def test_hyphenated_identifier_with_reserved_keyword_argument(self):
+        result = self._parse('get-weather(from="New-York", city-name="New York")')
+        self.assertEqual(len(result.calls), 1)
+        self.assertEqual(
+            json.loads(result.calls[0].parameters),
+            {"from": "New-York", "city-name": "New York"},
+        )
+
+    def test_streaming_hyphenated_tool_and_argument(self):
+        detector = Lfm2Detector()
+        text = '<|tool_call_start|>[get-weather(city-name="New York")]<|tool_call_end|>'
+        calls = []
+        for i in range(0, len(text), 3):
+            calls.extend(detector.parse_streaming_increment(text[i:i + 3], self.tools).calls)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0].name, "get-weather")
+        self.assertEqual(json.loads(calls[0].parameters), {"city-name": "New York"})
+
+
 if __name__ == "__main__":
     unittest.main()
