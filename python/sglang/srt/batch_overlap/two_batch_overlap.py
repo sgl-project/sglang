@@ -1247,3 +1247,7 @@ class MaybeTboDeepEPDispatcher(BaseDispatcher):
         super().clear_overlap_args()
         for inner in self._inners:
             inner.clear_overlap_args()
+
+    def set_attention_rows(self, on_attention_rows: bool) -> None:
+        for inner in self._inners:
+            inner.set_attention_rows(on_attention_rows)
