@@ -6053,7 +6053,11 @@ class TestLfm2HyphenatedIdentifiers(CustomTestCase):
             function_tool(
                 name="get-weather",
                 parameters={"type": "object"},
-            )
+            ),
+            function_tool(
+                name="get_weather",
+                parameters={"type": "object"},
+            ),
         ]
 
     def _parse(self, text):
@@ -6068,6 +6072,26 @@ class TestLfm2HyphenatedIdentifiers(CustomTestCase):
         self.assertEqual(result.calls[0].name, "get-weather")
         self.assertEqual(
             json.loads(result.calls[0].parameters), {"city-name": "New York"}
+        )
+
+    def test_hyphenated_argument_with_ordinary_tool_name(self):
+        result = self._parse('get_weather(city-name="New York")')
+        self.assertEqual(len(result.calls), 1)
+        self.assertEqual(result.calls[0].name, "get_weather")
+        self.assertEqual(
+            json.loads(result.calls[0].parameters), {"city-name": "New York"}
+        )
+
+    def test_hyphenated_call_does_not_drop_valid_sibling(self):
+        result = self._parse(
+            'get_weather(city="Paris"), get-weather(city-name="New York")'
+        )
+        self.assertEqual(
+            [call.name for call in result.calls], ["get_weather", "get-weather"]
+        )
+        self.assertEqual(
+            [json.loads(call.parameters) for call in result.calls],
+            [{"city": "Paris"}, {"city-name": "New York"}],
         )
 
     def test_hyphens_inside_values_are_not_rewritten(self):
