@@ -234,7 +234,12 @@ class TestDraftModelConfig(CustomTestCase):
 
     def test_online_mxfp4_moe_draft_only_on_gfx95(self):
         config = self._mxfp4_draft_config()
-        quant_cfg = {"exclude": ["model.layers.78.mlp.experts.0.gate_proj"]}
+        quant_cfg = {
+            "exclude": [
+                "model.layers.78.mlp.experts.0.gate_proj",
+                "model.layers.78.self_attn.q_b_proj",
+            ]
+        }
         for gfx95, expected in ((True, True), (False, False)):
             with (
                 self.subTest(gfx95=gfx95),
@@ -247,16 +252,57 @@ class TestDraftModelConfig(CustomTestCase):
                     config._is_online_mxfp4_moe_draft("quark", quant_cfg), expected
                 )
 
+    def test_online_mxfp4_moe_draft_needs_a_bf16_q_projection(self):
+        """mxfp4 unquantizes every draft linear, so a draft that keeps a quark
+        Q projection must keep its quark schemes. The shapes below are the
+        layer-78 entries of the two shipped checkpoints."""
+        config = self._mxfp4_draft_config()
+        glm52 = [  # the whole MTP layer is BF16
+            "model.layers.78.eh_proj",
+            "model.layers.78.mlp.experts.0.gate_proj",
+            "model.layers.78.mlp.gate",
+            "model.layers.78.mlp.shared_experts.up_proj",
+            "model.layers.78.self_attn.indexer.weights_proj",
+            "model.layers.78.self_attn.o_proj",
+            "model.layers.78.self_attn.q_b_proj",
+        ]
+        glm53 = [  # MXFP4 experts, block-FP8 attention
+            "model.layers.78.eh_proj",
+            "model.layers.78.mlp.gate",
+            "model.layers.78.self_attn.indexer.weights_proj",
+        ]
+        cases = [
+            (glm52, True),
+            (glm53, False),
+            # Experts excluded, Q projection still quark: the bf16 online loader
+            # would drop its scale.
+            ([n for n in glm52 if not n.endswith(".self_attn.q_b_proj")], False),
+            # Q projection excluded, experts still quark: nothing to requantize.
+            ([n for n in glm52 if ".mlp.experts." not in n], False),
+        ]
+        with mock.patch(
+            "sglang.srt.configs.model_config.is_gfx95_supported", return_value=True
+        ):
+            for exclude, expected in cases:
+                with self.subTest(exclude=exclude[:2]):
+                    self.assertEqual(
+                        config._is_online_mxfp4_moe_draft(
+                            "quark", {"exclude": exclude}
+                        ),
+                        expected,
+                    )
+
     def test_online_mxfp4_moe_draft_reads_only_the_draft_layers(self):
         """The draft shares the target's checkpoint config, so a target-layer
         expert exclusion must not route an already-quantized draft into the
         online loader."""
         config = self._mxfp4_draft_config()
+        q_b_proj = "model.layers.78.self_attn.q_b_proj"
         cases = [
-            (["model.layers.78.mlp.experts.0.gate_proj"], True),
-            (["model.layers.5.mlp.experts.0.gate_proj"], False),
-            (["model.layers.780.mlp.experts.0.gate_proj"], False),
-            (["model.layers.78.self_attn.q_proj"], False),
+            (["model.layers.78.mlp.experts.0.gate_proj", q_b_proj], True),
+            (["model.layers.5.mlp.experts.0.gate_proj", q_b_proj], False),
+            (["model.layers.780.mlp.experts.0.gate_proj", q_b_proj], False),
+            (["model.layers.78.self_attn.q_proj", q_b_proj], False),
             ([], False),
             (None, False),
         ]

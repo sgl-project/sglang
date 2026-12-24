@@ -2654,12 +2654,23 @@ class ModelConfig:
                 getattr(self.hf_text_config, "num_nextn_predict_layers", None) or 1
             )
         )
-        bf16_experts = [
+        draft_excluded = [
             name
             for name in (quant_cfg or {}).get("exclude") or ()
-            if name.startswith(draft_prefixes) and ".mlp.experts." in name
+            if name.startswith(draft_prefixes)
         ]
-        if bf16_experts:
+        bf16_experts = [name for name in draft_excluded if ".mlp.experts." in name]
+        # mxfp4 covers the whole draft, so every linear falls back to
+        # UnquantizedLinearMethod and a quantized projection would lose its
+        # scale. A checkpoint that leaves the draft MoE in BF16 leaves the rest
+        # of that layer in BF16 too (GLM-5.2 MXFP4 excludes all of layer 78), so
+        # require the Q projection to be excluded as well, by name: GLM-5.3
+        # excludes self_attn.indexer.weights_proj while keeping its attention in
+        # block FP8.
+        bf16_q_b_proj = any(
+            name.endswith(".self_attn.q_b_proj") for name in draft_excluded
+        )
+        if bf16_experts and bf16_q_b_proj:
             logger.info_once(
                 "Draft mxfp4 over quark: the checkpoint excludes the draft's MoE "
                 f"experts from quantization ({bf16_experts[:3]}), so they are "
@@ -2667,11 +2678,12 @@ class ModelConfig:
             )
         else:
             logger.info_once(
-                f"Draft mxfp4 over quark: no quark exclude entry under {draft_prefixes} "
-                "contains "
-                "'.mlp.experts.', so the draft keeps the checkpoint's quark experts."
+                f"Draft mxfp4 over quark: the exclude entries under {draft_prefixes} "
+                f"cover the MoE experts: {bool(bf16_experts)}, the Q projection: "
+                f"{bf16_q_b_proj}. The draft keeps the checkpoint's quark schemes "
+                "unless both are BF16."
             )
-        return bool(bf16_experts)
+        return bool(bf16_experts and bf16_q_b_proj)
 
     # adapted from https://github.com/vllm-project/vllm/blob/v0.6.4.post1/vllm/config.py
     def _verify_quantization(self) -> None:
