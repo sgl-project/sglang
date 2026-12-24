@@ -38,6 +38,7 @@ from sglang.kernels.plugin_kernels.megakernel.spec import (
 )
 from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
 from sglang.srt.environ import envs
+from sglang.srt.kernel_plugins.megakernel import lifecycle
 from sglang.srt.kernel_plugins.megakernel.lifecycle import (
     InstalledMegakernel,
     MegakernelBuild,
@@ -731,9 +732,8 @@ def _installed(model: Optional[torch.nn.Module]) -> Optional[_InstalledMegakerne
 
 
 def built_megakernel(model: Optional[torch.nn.Module]) -> Optional[BuiltMegakernel]:
-    """The object the spec built for this model, or None."""
-    installed = _installed(model)
-    return None if installed is None else installed.built
+    """Compatibility for sgl-nvidia-mega until sgl-project/sgl-nvidia-mega#196 lands."""
+    return lifecycle.built_megakernel(model)
 
 
 def refresh_megakernel_pool_view(
@@ -762,8 +762,8 @@ def bind_speculative_runtime_hooks(
     if not enabled:
         return defaults
 
-    built = built_megakernel(model)
-    factory = None if built is None else built.speculative_runtime_hooks
+    installed = _installed(model)
+    factory = None if installed is None else installed.built.speculative_runtime_hooks
     megakernel_agree(
         factory is not None,
         what="speculative runtime hooks factory presence",
@@ -794,15 +794,16 @@ def megakernel_agree(value: Any, *, what: str, group: Any = None) -> None:
 
 def megakernel_draft_sampler(draft_model: torch.nn.Module) -> Optional[Callable]:
     """The built draft spec's draft_sampler factory, or None for SGLang's proposal."""
-    built = built_megakernel(draft_model)
-    return None if built is None else built.draft_sampler
+    installed = _installed(draft_model)
+    return None if installed is None else installed.built.draft_sampler
 
 
 def megakernel_entry(model: torch.nn.Module, name: str) -> Optional[Callable]:
     """The offered entry, or None for SGLang's own path."""
     assert name in ENTRIES, name
-    built = built_megakernel(model)
-    return None if built is None else _entries(built)[name]
+    # Only the forward binding agrees on draft entries and graph variants across TP.
+    installed = _installed(model)
+    return None if installed is None else _entries(installed.built)[name]
 
 
 def megakernel_graph_variants(
@@ -810,7 +811,10 @@ def megakernel_graph_variants(
 ) -> Optional[AttentionGraphVariants]:
     """Return the variants captured for a runner's megakernel batch sizes."""
     assert runner in GRAPH_VARIANT_RUNNERS, runner
-    variants = _offered_graph_variants(built_megakernel(model)).get(runner)
+    installed = _installed(model)
+    if installed is None:
+        return None
+    variants = _offered_graph_variants(installed.built).get(runner)
     if variants is None or not batch_sizes:
         return None
     logger.info(
@@ -826,11 +830,11 @@ def megakernel_verify_variants(
     model: torch.nn.Module, *, capture_bs: Collection[int], tokens_per_request: int
 ) -> tuple[Optional[AttentionGraphVariants], Optional[frozenset[int]]]:
     """Return target-verify variants and the captured batch sizes that use them."""
-    built = built_megakernel(model)
-    if built is None:
+    installed = _installed(model)
+    if installed is None:
         return None, None
     sizes = frozenset(
-        bs for bs in capture_bs if bs * tokens_per_request in built.widths
+        bs for bs in capture_bs if bs * tokens_per_request in installed.built.widths
     )
     variants = megakernel_graph_variants(model, "target_verify", batch_sizes=sizes)
     return (None, None) if variants is None else (variants, sizes)

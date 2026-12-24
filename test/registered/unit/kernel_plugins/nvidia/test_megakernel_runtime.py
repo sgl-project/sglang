@@ -113,7 +113,7 @@ class TestMegakernelRuntime(CustomTestCase):
 
     def test_covered_steps_run_the_megakernel_and_others_the_forward(self):
         lm = install(tokens=1)
-        built = binding.built_megakernel(lm)
+        built = lifecycle.built_megakernel(lm)
         with patch.object(
             torch.cuda, "is_current_stream_capturing", return_value=False
         ):
@@ -157,10 +157,10 @@ class TestMegakernelRuntime(CustomTestCase):
             replace(SPEC, prepare=lambda built, view: calls.append((built, view)))
         )
         runner = SimpleNamespace(model=model)
-        built = binding.built_megakernel(model)
+        built = lifecycle.built_megakernel(model)
         self.assertIsNotNone(built)
-        self.assertIsNone(lifecycle.oot_megakernel_dispatch(model))
-        self.assertIsNone(lifecycle.oot_built_megakernel(model))
+        self.assertIsNone(lifecycle.megakernel_dispatch(model))
+        self.assertIsNone(lifecycle.megakernel_pool_layout(model))
         with patch.object(
             MegakernelBinding, "preparation_view", side_effect=["first", "again"]
         ):
@@ -178,7 +178,7 @@ class TestMegakernelRuntime(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "tp_size 4"):
             self._install_spec(tp8)
         # an empty field accepts any value
-        self.assertIsNotNone(binding.built_megakernel(self._install_spec(ANY_TP)))
+        self.assertIsNotNone(lifecycle.built_megakernel(self._install_spec(ANY_TP)))
         with self.assertLogs(binding.logger, "INFO") as logs:
             lm = install(archs=["DraftWithoutSpec"], is_draft=True)
         self.assertNotIn("forward", lm.__dict__)
@@ -209,7 +209,7 @@ class TestMegakernelRuntime(CustomTestCase):
                 self.assertLogs(binding.logger, "INFO") as logs,
             ):
                 lm = self._install_spec(spec, archs=["Draft"], is_draft=True)
-            self.assertIsNone(binding.built_megakernel(lm))
+            self.assertIsNone(lifecycle.built_megakernel(lm))
             self.assertNotIn("forward", lm.__dict__)
             self.assertRegex(
                 "".join(logs.output),
@@ -230,7 +230,7 @@ class TestMegakernelRuntime(CustomTestCase):
             lm = self._install_spec(
                 DRAFT, archs=["Draft"], is_draft=True, gathered=unmet_on_rank_1
             )
-        self.assertIsNone(binding.built_megakernel(lm))
+        self.assertIsNone(lifecycle.built_megakernel(lm))
         # the target still refuses on too few SMs
         small_gpu = replace(SPEC, requires=replace(SPEC.requires, resident_blocks=161))
         with self.assertRaisesRegex(ValueError, "persistent grids need 161"):
