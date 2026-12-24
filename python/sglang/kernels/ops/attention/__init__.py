@@ -632,3 +632,22 @@ register_op(
     KernelBackend.JIT,
     frozenset({CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 0))}),
 )
+
+register_op(
+    "attention.ssa2_prepare",
+    KernelBackend.KDA,
+    capabilities=spec.CUDA_SM90_ONLY
+    | spec.CUDA_SM100_OR_SM103
+    | frozenset({CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 0))}),
+    target="sglang.kernels.kda_kernels.ssa2:ssa2_prepare",
+)
+
+
+def ssa2_prepare(qkv: torch.Tensor, keep: int):
+    """Build the windowed SSA2 routing plan and omitted-block contribution."""
+    return get_kernel("attention.ssa2_prepare", KernelBackend.KDA)(qkv, keep)
+
+
+__all__.append("ssa2_prepare")
+
+register_op("attention.ssa2_merge", KernelBackend.TRITON, spec.CUDA_ONLY)

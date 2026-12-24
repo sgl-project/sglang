@@ -25,6 +25,21 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 logger = init_logger(__name__)
 
 
+def preview_ssa2_sparsity(config) -> float | None:
+    """Resolve the opt-in video partition without changing the dense backend."""
+    if not config:
+        return None
+    enabled = config.get("ssa2", False)
+    if not isinstance(enabled, bool):
+        raise ValueError("MAGI-2 ssa2 must be a boolean")
+    if not enabled:
+        return None
+    value = config.get("sparsity", 0.75)
+    if type(value) not in (float, int) or not 0 < value < 1:
+        raise ValueError("MAGI-2 SSA2 sparsity must be in (0, 1)")
+    return float(value)
+
+
 @dataclass
 class Magi2PipelineConfig(PipelineConfig):
     """MAGI-2-preview: joint audio-video generation from one MoE checkpoint.
@@ -191,6 +206,7 @@ class Magi2PipelineConfig(PipelineConfig):
                 "--enable-cfg-parallel would double-apply the guidance"
             )
 
+        preview_ssa2_sparsity(getattr(server_args, "attention_backend_config", None))
         if server_args.attention_backend not in (None, "fa"):
             raise ValueError(
                 "MAGI-2's preview DiT needs FlashAttention for its per-head sink "

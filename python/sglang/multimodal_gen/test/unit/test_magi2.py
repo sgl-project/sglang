@@ -1364,6 +1364,52 @@ class TestDecodedFps(_StageArgsTestCase):
 
 
 class TestDenoisingStageContract(_StageArgsTestCase):
+    def test_ssa2_video_schedule(self):
+        """The dense prefix counts steps, never individual guidance calls."""
+        calls = []
+
+        class Preview(_M):
+            def forward(self, *, video_latents, **kwargs):
+                calls.append(kwargs.get("ssa2_sparsity"))
+                return video_latents, None
+
+        stage = Magi2DenoisingStage(transformer=Preview())
+        params = Magi2SamplingParams(prompt="x", quality="high")
+        params.use_skimmed_guidance = False
+        batch = Req(sampling_params=params)
+        batch.extra["magi2_layout"] = build_layout(
+            video_latent_thw=(1, 4, 4),
+            audio_tokens=0,
+            text_tokens=1,
+            device=torch.device("cpu"),
+        )
+        batch.extra["magi2_coords"] = None
+        batch.prompt_embeds = [torch.ones(1)]
+        batch.negative_prompt_embeds = [torch.zeros(1)]
+        batch.latents = torch.zeros(16, 1)
+        batch.timesteps = torch.arange(11)
+        batch.scheduler = SimpleNamespace(step=lambda x, t, video, **kwargs: (video,))
+        self.server_args.pipeline_config.should_use_guidance = True
+        for config, quality, expected in (
+            ({"ssa2": True}, "high", 0.75),
+            ({"ssa2": True, "sparsity": 0.85}, "high", 0.85),
+            ({"ssa2": True}, "lossless", None),
+            ({"ssa2": True}, "exact", None),
+            ({}, "high", None),
+        ):
+            with (
+                self.subTest(config=config, quality=quality),
+                mock.patch(
+                    Magi2DenoisingStage.__module__ + ".get_local_torch_device",
+                    return_value=torch.device("cpu"),
+                ),
+            ):
+                calls.clear()
+                self.server_args.attention_backend_config = config
+                batch.sampling_params.quality = quality
+                stage.forward(batch, self.server_args)
+                self.assertEqual(calls, [None] * 20 + [expected] * 2)
+
     def test_real_request_restores_dits_offloaded_for_compile(self):
         """A compile-only layerwise offload must not outlive the warmup."""
         stage = Magi2DenoisingStage(transformer=_M())
