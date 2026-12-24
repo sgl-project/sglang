@@ -44,6 +44,10 @@ def _is_removed_flag(action: argparse.Action) -> bool:
     return isinstance(action, DeprecatedAction) and action.error_message is not None
 
 
+def _is_boolean_optional_flag(action: argparse.Action) -> bool:
+    return isinstance(action, argparse.BooleanOptionalAction)
+
+
 class ConfigArgumentMerger:
     """Handles merging of configuration file arguments with command-line arguments."""
 
@@ -56,8 +60,18 @@ class ConfigArgumentMerger:
             if _is_boolean_flag(action)
             for key in _config_keys(action)
         ]
+        self.boolean_optional_actions = {
+            key: action
+            for action in parser._actions
+            if _is_boolean_optional_flag(action)
+            for key in _config_keys(action)
+        }
         supported = [
-            a for a in parser._actions if _is_boolean_flag(a) or _takes_one_value(a)
+            a
+            for a in parser._actions
+            if _is_boolean_flag(a)
+            or _is_boolean_optional_flag(a)
+            or _takes_one_value(a)
         ]
         supported_keys = {key for a in supported for key in _config_keys(a)}
         self.unsupported_actions = {
@@ -193,11 +207,23 @@ class ConfigArgumentMerger:
         Store_true and retired no-op flags:
             - value True -> add flag
             - value False -> skip
+        --flag/--no-flag pairs (BooleanOptionalAction):
+            - value True -> add --flag
+            - value False -> add --no-flag
+            - a no-flag key sets the opposite value
         Regular booleans:
             - always add --key true/false
         """
         key_norm = key.replace("-", "_")
-        if key_norm in self.store_true_actions:
+        if key_norm in self.boolean_optional_actions:
+            options = self.boolean_optional_actions[key_norm].option_strings
+            negatives = {
+                o for o in options if o.startswith("--no-") and f"--{o[5:]}" in options
+            }
+            positive = next(o for o in options if o not in negatives)
+            enable = value != (f"--{key_norm.replace('_', '-')}" in negatives)
+            args.append(positive if enable else f"--no-{positive[2:]}")
+        elif key_norm in self.store_true_actions:
             if value:
                 args.append(f"--{key}")
         else:
