@@ -18,7 +18,7 @@ from sglang.kernels.plugin_kernels.megakernel.spec import (
     MegakernelSpec,
     PlatformPreparationView,
     SupportsStateSlotReset,
-    find_spec,
+    find_spec_with_path,
     find_target_registration,
 )
 from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
@@ -44,10 +44,22 @@ class MegakernelSelection(msgspec.Struct, frozen=True):
     target: str
     path: str
     api_version: int
+    # PlatformBinding selects an exact registration before importing its spec.
+    # ForwardBinding resolves the spec, including architecture defaults, at launch.
+    name: str | None = None
+    allow_default: bool = False
+    # Unknown until a lazy registration is validated. A known False avoids
+    # importing the provider in tokenizer processes that need no callback.
+    has_request_validator: bool | None = None
+
+    @property
+    def identity(self) -> tuple[str, str | None, int]:
+        """Ranks can use different device targets if they resolve the same provider."""
+        return self.path, self.name, self.api_version
 
 
-def get_oot_megakernel_selection(server_args: ServerArgs) -> MegakernelSelection | None:
-    return getattr(server_args, "_oot_megakernel_selection", None)
+def get_megakernel_selection(server_args: ServerArgs) -> MegakernelSelection | None:
+    return getattr(server_args, "_megakernel_selection", None)
 
 
 class ProviderBinding(ABC):
@@ -106,15 +118,66 @@ def install_megakernel_hooks(server_args: ServerArgs, *, gpu_id: int) -> None:
 class PlatformBinding(ProviderBinding):
     """Whole-step delegate with exact device targeting and platform-owned pools."""
 
-    def select(self, server_args):
-        select_oot_megakernel(server_args)
+    def select(self, server_args: ServerArgs) -> None:
+        from sglang.srt.platforms import current_platform
 
-    def validate(self, server_args):
-        validate_oot_megakernel(server_args)
+        cfg = resolving_view(server_args)
+        target = current_platform.get_megakernel_target()
+        if not isinstance(target, str) or not target:
+            raise ValueError(
+                f"{current_platform.device_name} advertises megakernel support but "
+                "did not provide a device target"
+            )
+        hf_config = model_config_of(server_args).hf_config
+        registration = find_target_registration(hf_config.architectures, target=target)
+        if registration is None:
+            raise ValueError(
+                f"--enable-megakernel: no provider is registered for "
+                f"{hf_config.architectures} on {target}"
+            )
+
+        architecture, path = registration
+        for name in ("enable_amd_monokernel", "enable_xpu_monokernel"):
+            if getattr(cfg, name, False):
+                raise ValueError(
+                    f"--enable-megakernel cannot be used with --{name.replace('_', '-')}"
+                )
+        server_args._megakernel_selection = MegakernelSelection(
+            architecture, target, path, MEGAKERNEL_API_VERSION
+        )
+
+    def validate(self, server_args: ServerArgs) -> None:
+        """Validate the selected spec against the final resolved launch settings."""
+        spec = load_selected_megakernel(server_args)
+        if spec is None:
+            return
+
+        cfg = resolving_view(server_args)
+        model_config = model_config_of(server_args)
+        selection = get_megakernel_selection(server_args)
+        if selection.architecture not in (model_config.hf_config.architectures or ()):
+            raise ValueError(f"model architecture changed after selecting {selection}")
+        reasons = megakernel_config_disable_reasons(
+            spec=spec,
+            cfg=cfg,
+            hf_config=model_config.hf_config,
+            model_config=model_config,
+        )
+        if reasons:
+            raise ValueError(
+                f"megakernel {spec.name} cannot serve this setup:\n  - "
+                + "\n  - ".join(reasons)
+            )
+
+        server_args._megakernel_selection = msgspec.structs.replace(
+            selection,
+            name=spec.name,
+            has_request_validator=spec.request_disable_reasons is not None,
+        )
 
     def install_hooks(self, server_args, *, gpu_id):
-        selection = get_oot_megakernel_selection(server_args)
-        spec = load_selected_oot_megakernel(server_args)
+        selection = get_megakernel_selection(server_args)
+        spec = load_selected_megakernel(server_args)
         if spec is not None and spec.register_hooks is not None:
             apply_provider_hooks(
                 spec, HookSource(plugin_name=selection.path, dist_name=None)
@@ -123,76 +186,54 @@ class PlatformBinding(ProviderBinding):
     def plan(self, model_runner):
         if model_runner.is_draft_worker:
             return None
-        selection = get_oot_megakernel_selection(model_runner.server_args)
+        selection = get_megakernel_selection(model_runner.server_args)
         if selection is None:
             raise ValueError("megakernel worker has no launch selection")
         return _platform_build(model_runner, selection)
 
 
-def select_oot_megakernel(server_args: ServerArgs) -> None:
-    """Validate platform support and resolve an exact OOT registration."""
-    from sglang.srt.platforms import current_platform
-
-    cfg = resolving_view(server_args)
-    target = current_platform.get_megakernel_target()
-    if not isinstance(target, str) or not target:
-        raise ValueError(
-            f"{current_platform.device_name} advertises megakernel support but "
-            "did not provide a device target"
-        )
-    hf_config = model_config_of(server_args).hf_config
-    registration = find_target_registration(hf_config.architectures, target=target)
-    if registration is None:
-        raise ValueError(
-            f"--enable-megakernel: no provider is registered for "
-            f"{hf_config.architectures} on {target}"
-        )
-
-    architecture, path = registration
-    for name in ("enable_amd_monokernel", "enable_xpu_monokernel"):
-        if getattr(cfg, name, False):
-            raise ValueError(
-                f"--enable-megakernel cannot be used with --{name.replace('_', '-')}"
-            )
-    server_args._oot_megakernel_selection = MegakernelSelection(
-        architecture, target, path, MEGAKERNEL_API_VERSION
-    )
-
-
-def load_selected_oot_megakernel(
+def load_selected_megakernel(
     server_args: ServerArgs,
-) -> MegakernelSpec[PlatformPreparationView] | None:
+) -> MegakernelSpec | None:
     """Resolve the selected provider against this process's existing registry."""
-    selection = get_oot_megakernel_selection(server_args)
+    selection = get_megakernel_selection(server_args)
     if selection is None:
         return None
 
-    from sglang.srt.platforms import current_platform
+    if not selection.allow_default:
+        # Check an exact platform registration before importing its module.
+        from sglang.srt.platforms import current_platform
 
-    if not (
-        current_platform.capabilities.supports_megakernel
-        and current_platform.get_megakernel_target() == selection.target
-    ):
-        raise ValueError(
-            f"this process cannot serve the selected megakernel {selection}"
-        )
+        if not (
+            current_platform.capabilities.supports_megakernel
+            and current_platform.get_megakernel_target() == selection.target
+        ):
+            raise ValueError(
+                f"this process cannot serve the selected megakernel {selection}"
+            )
 
-    registration = find_target_registration(
-        [selection.architecture], target=selection.target
-    )
-    if registration != (selection.architecture, selection.path):
-        raise ValueError(
-            f"this process has megakernel registration {registration!r}; "
-            f"the launcher selected {selection.path!r} for "
-            f"{selection.architecture} on {selection.target}"
+        registration = find_target_registration(
+            [selection.architecture], target=selection.target
         )
-    spec, reason = find_spec(
+        if registration != (selection.architecture, selection.path):
+            raise ValueError(
+                f"this process has megakernel registration {registration!r}; "
+                f"the launcher selected {selection.path!r} for "
+                f"{selection.architecture} on {selection.target}"
+            )
+    spec, path, reason = find_spec_with_path(
         architectures=[selection.architecture],
         isa=selection.target,
-        allow_default=False,
+        allow_default=selection.allow_default,
     )
     if spec is None:
         raise ValueError(f"cannot load the selected megakernel: {reason}")
+    if path != selection.path or (
+        selection.name is not None and spec.name != selection.name
+    ):
+        raise ValueError(
+            f"this process selected {path!r} ({spec.name}); the launcher selected {selection!r}"
+        )
     if spec.api_version != selection.api_version:
         raise ValueError(
             f"megakernel {selection.path!r} uses API {spec.api_version}; "
@@ -201,35 +242,19 @@ def load_selected_oot_megakernel(
     return spec
 
 
-def validate_oot_megakernel(server_args: ServerArgs) -> None:
-    """Validate the selected spec against the final resolved launch settings."""
-    spec = load_selected_oot_megakernel(server_args)
-    if spec is None:
-        return
-
-    cfg = resolving_view(server_args)
-    model_config = model_config_of(server_args)
-    selection = get_oot_megakernel_selection(server_args)
-    if selection.architecture not in (model_config.hf_config.architectures or ()):
-        raise ValueError(f"model architecture changed after selecting {selection}")
-    reasons = megakernel_config_disable_reasons(
-        spec=spec, cfg=cfg, hf_config=model_config.hf_config, model_config=model_config
-    )
-    if reasons:
-        raise ValueError(
-            f"megakernel {spec.name} cannot serve this setup:\n  - "
-            + "\n  - ".join(reasons)
-        )
-
-
-def make_oot_megakernel_request_validator(
+def make_megakernel_request_validator(
     server_args: ServerArgs,
 ) -> Callable[[Any], None] | None:
     """Resolve the frontend checker once, using the launcher's selected spec."""
-    spec = load_selected_oot_megakernel(server_args)
-    if spec is None or spec.request_disable_reasons is None:
+    selection = get_megakernel_selection(server_args)
+    if selection is None or selection.has_request_validator is False:
         return None
+    spec = load_selected_megakernel(server_args)
     check = spec.request_disable_reasons
+    if check is None:
+        if selection.has_request_validator:
+            raise ValueError(f"{spec.name} lost its launch-time request validator")
+        return None
 
     def validate(request: Any) -> None:
         reasons = check(request)
@@ -470,7 +495,7 @@ def _platform_build(
     hf_config = model_runner.model_config.hf_config
 
     def preflight():
-        spec = load_selected_oot_megakernel(model_runner.server_args)
+        spec = load_selected_megakernel(model_runner.server_args)
         assert spec is not None
         if selection.architecture not in (hf_config.architectures or ()):
             raise ValueError(f"loaded model does not match the selected {selection}")

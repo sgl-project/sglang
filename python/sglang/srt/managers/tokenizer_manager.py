@@ -893,7 +893,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
     def init_model_config(self):
         from sglang.srt.kernel_plugins.megakernel.lifecycle import (
-            make_oot_megakernel_request_validator,
+            make_megakernel_request_validator,
         )
 
         server_args = self.server_args
@@ -903,7 +903,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.model_path = get_model().model_path
         self.served_model_name = get_serving().served_model_name
         self.model_config = model_config_class.from_server_args(server_args)
-        self._megakernel_request_validator = make_oot_megakernel_request_validator(
+        self._megakernel_request_validator = make_megakernel_request_validator(
             server_args
         )
         self.is_generation = self.model_config.is_generation
