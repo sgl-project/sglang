@@ -3,6 +3,7 @@
 import threading
 import unittest
 from array import array
+from itertools import product
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -29,12 +30,13 @@ from sglang.test.kits.unified_radix_cache.fixtures import (
     build_fixture,
 )
 from sglang.test.kits.unified_radix_cache.mixins import UnifiedRadixCacheFixtures
+from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=14, stage="extra-a", runner_config="1-gpu-small")
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
-class TestHiCacheWriteBackOrdering(UnifiedRadixCacheFixtures, unittest.TestCase):
+class TestHiCacheWriteBackOrdering(UnifiedRadixCacheFixtures, CustomTestCase):
     def _request(self, cache, allocator, req_pool, start, length=8):
         req = self._make_req(req_pool)
         req.origin_input_ids = array("q", range(start, start + 2 * length))
@@ -252,11 +254,12 @@ class TestHiCacheWriteBackOrdering(UnifiedRadixCacheFixtures, unittest.TestCase)
                 )
                 alloc_kwargs = {"page_size": page_size} if page_size > 1 else {}
 
-                for need_sort in (False, True):
+                for need_sort, clear in product((False, True), repeat=2):
                     for forward_on_fence_stream in (False, True):
                         with self.subTest(
                             page_size=page_size,
                             need_sort=need_sort,
+                            clear=clear,
                             forward_on_fence_stream=forward_on_fence_stream,
                         ):
                             host_pool.clear()
@@ -326,10 +329,33 @@ class TestHiCacheWriteBackOrdering(UnifiedRadixCacheFixtures, unittest.TestCase)
                                     -1
                                 ].finish_event
 
-                                # Return rows while the D2H backup is still in flight and reuse them.
-                                allocator.free(rows)
-                                reused = allocator.alloc(size)
-                                self.assertIsNotNone(reused)
+                                # Verify the actual CUDA dependency before allowing a
+                                # conflicting write. A missing wait must fail safely.
+                                waited = set()
+                                real_wait = torch.cuda.Stream.wait_event
+
+                                def trace_wait(stream, event):
+                                    result = real_wait(stream, event)
+                                    if event is finish_event:
+                                        waited.add(stream.cuda_stream)
+                                    return result
+
+                                with patch.object(
+                                    torch.cuda.Stream, "wait_event", trace_wait
+                                ):
+                                    if clear:
+                                        allocator.clear()
+                                    else:
+                                        allocator.free(rows)
+                                    reused = allocator.alloc(size)
+                                required = {forward.cuda_stream}
+                                if not forward_on_fence_stream:
+                                    required.add(
+                                        torch.cuda.current_stream().cuda_stream
+                                    )
+                                if not required.issubset(waited) or reused is None:
+                                    finish_event.synchronize()
+                                    self.fail("missing D2H wait before row reuse")
                                 self.assertFalse(
                                     finish_event.query(),
                                     "allocator blocked the host on the in-flight D2H backup",

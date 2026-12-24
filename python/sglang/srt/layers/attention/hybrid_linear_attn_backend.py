@@ -18,6 +18,7 @@ from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
     track_mamba_states_all_layers,
     track_mamba_states_if_needed,
 )
+from sglang.srt.configs.mamba_utils import SnapshotGrid
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import (
     AttentionBackend,
@@ -28,7 +29,7 @@ from sglang.srt.layers.attention.linear.utils import (
     select_verify_intermediate_state_indices,
     verify_scratch_source_rows,
 )
-from sglang.srt.layers.attention.mamba.mamba import MambaMixer2
+from sglang.srt.layers.attention.mamba.mamba import MambaMixer2, mamba2_conv_state_view
 from sglang.srt.layers.attention.mamba.mamba2_metadata import (
     ForwardMetadata,
     ForwardStateSlots,
@@ -61,7 +62,7 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.speculative.eagle_info import EagleDraftInput, EagleVerifyInput
 from sglang.srt.speculative.spec_info import SpecInput
-from sglang.srt.utils import is_pin_memory_available
+from sglang.srt.utils import is_hip, is_pin_memory_available
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.graph_variants import AttentionGraphVariants
@@ -82,6 +83,7 @@ _FULL_CG_PREFILL_MODES = (ForwardMode.EXTEND, ForwardMode.MIXED)
 
 class MambaAttnBackendBase(AttentionBackend):
     supports_mis: bool = False
+    supports_retained_recurrent_state: bool = False
 
     @classmethod
     def validate_mis_support(cls, server_args) -> None:
@@ -282,9 +284,9 @@ class MambaAttnBackendBase(AttentionBackend):
     @property
     def mamba_chunk_size(self) -> int:
         if self._mamba_chunk_size is None:
-            self._mamba_chunk_size = getattr(
-                self._model_runner.model_config.hf_text_config, "mamba_chunk_size", 64
-            )
+            self._mamba_chunk_size = SnapshotGrid.for_model(
+                self._model_runner.model_config
+            ).chunk_size
         return self._mamba_chunk_size
 
     def _translate_mamba_indices(self, mamba_indices: torch.Tensor) -> torch.Tensor:
@@ -474,7 +476,10 @@ class MambaAttnBackendBase(AttentionBackend):
                     logical_num_tokens = int(query_start_loc[-1])
                 if has_mamba_track_mask:
                     track_conv_indices = self._init_track_conv_indices(
-                        query_start_loc, forward_batch, track_mask_indices
+                        query_start_loc,
+                        logical_num_tokens,
+                        forward_batch,
+                        track_mask_indices,
                     )
 
                     (
@@ -570,6 +575,11 @@ class MambaAttnBackendBase(AttentionBackend):
                     (req_slots,), dtype=torch.int64, device=self.device
                 )
                 m.mamba_track_mask_indices = torch.arange(req_slots, device=self.device)
+                # Set eagerly: graphs share this metadata, so a value that
+                # track_conv_states_extend caches lazily is computed only in the
+                # first captured graph. With arange mask indices it equals
+                # mamba_track_indices, which every replay refills.
+                m.conv_states_mask_indices = m.mamba_track_indices
                 m.track_conv_indices = torch.zeros(
                     (req_slots, self.conv_states_shape[-1]),
                     dtype=torch.int64,
@@ -664,6 +674,7 @@ class MambaAttnBackendBase(AttentionBackend):
     def _init_track_conv_indices(
         self,
         query_start_loc: torch.Tensor,
+        num_tokens: int,
         forward_batch: ForwardBatch,
         track_mask_indices: Optional[torch.Tensor] = None,
     ):
@@ -696,8 +707,8 @@ class MambaAttnBackendBase(AttentionBackend):
             dtype=start_indices.dtype,
         )
 
-        # A tensor bound: a 0-dim CUDA tensor passed as a Python scalar syncs the host.
-        return torch.minimum(indices.clamp(min=0), query_start_loc[-1] - 1)
+        # num_tokens is query_start_loc[-1], already on the host.
+        return indices.clamp(min=0, max=num_tokens - 1)
 
     def _init_track_ssm_indices(
         self, mamba_cache_indices: torch.Tensor, forward_batch: ForwardBatch
@@ -1400,7 +1411,10 @@ class MambaAttnBackendBase(AttentionBackend):
         if forward_metadata.has_mamba_track_mask:
             # Triton always returns h; FlashInfer returns it only when checkpoints
             # were requested. Aligned-only tracking reads the final state below.
-            if forward_metadata.track_ssm_h_src.numel() > 0:
+            if (
+                forward_metadata.track_ssm_h_src is not None
+                and forward_metadata.track_ssm_h_src.numel() > 0
+            ):
                 if h_track_buf is not None:
                     ssm_states[forward_metadata.track_ssm_h_dst] = h_track_buf[
                         forward_metadata.track_ssm_h_batch_src
@@ -1434,7 +1448,9 @@ class Mamba2AttnBackend(MambaAttnBackendBase):
 
     def __init__(self, model_runner: ModelRunner):
         super().__init__(model_runner)
-        self.conv_states_shape = self.state_pool.mamba_cache.conv[0].shape
+        self.conv_states_shape = mamba2_conv_state_view(
+            self.state_pool.mamba_cache.conv[0]
+        ).shape
 
         if get_exec().mamba.enable_mamba_extra_buffer:
             assert self.conv_states_shape[-1] < self.mamba_chunk_size, (
@@ -1609,6 +1625,8 @@ def _recon_kernel(
     dest_ptr,
     cache_ptr,
     step_ptr,
+    track_dest_ptr,
+    track_step_ptr,
     V,
     K,
     num_slots,
@@ -1618,6 +1636,7 @@ def _recon_kernel(
     BK: tl.constexpr,
     NVB: tl.constexpr,
     USE_PTX: tl.constexpr,
+    HAS_TRACK: tl.constexpr,
     s_l,
     s_slot,
     s_hv,
@@ -1643,23 +1662,39 @@ def _recon_kernel(
     pid2 = tl.program_id(2)
     hv = pid2 // NVB
     vb = pid2 % NVB
-    step = tl.load(step_ptr + pid_r)
     pool = tl.load(pool_ptr + pid_r).to(tl.int64)
-    dest = tl.load(dest_ptr + pid_r).to(tl.int64)
     cache = tl.load(cache_ptr + pid_r).to(tl.int64)
-    # Same validity rule as the upstream fused_mamba_state_scatter_with_mask:
-    # nothing is read or written for a row whose step is negative or whose
-    # pool / dest / cache index is out of range (e.g. a -1 pad slot).
-    valid = (
-        (step >= 0)
-        & (pool >= 0)
-        & (pool < num_slots)
-        & (dest >= 0)
-        & (dest < num_slots)
-        & (cache >= 0)
-        & (cache < num_cache_slots)
+    # Same validity rule as fused_mamba_state_scatter_with_mask: out-of-range
+    # pool / cache rows are skipped, and main / track writes each require a
+    # non-negative step and an in-range destination slot.
+    base_valid = (
+        (pool >= 0) & (pool < num_slots) & (cache >= 0) & (cache < num_cache_slots)
     )
-    if not valid:
+    step = tl.load(step_ptr + pid_r).to(tl.int32)
+    dest = tl.load(dest_ptr + pid_r).to(tl.int64)
+    main_valid = base_valid & (step >= 0) & (dest >= 0) & (dest < num_slots)
+    if HAS_TRACK:
+        track_step = tl.load(track_step_ptr + pid_r).to(tl.int32)
+        track_dest = tl.load(track_dest_ptr + pid_r).to(tl.int64)
+        track_valid = (
+            base_valid
+            & (track_step >= 0)
+            & (track_dest >= 0)
+            & (track_dest < num_slots)
+            & ~(main_valid & (track_dest == dest))
+        )
+        eff_main = tl.where(main_valid, step, -1)
+        eff_track = tl.where(track_valid, track_step, -1)
+        max_step = tl.minimum(tl.maximum(eff_main, eff_track), BLOCK - 1)
+        main_target = tl.minimum(step, BLOCK - 1)
+        track_target = tl.minimum(track_step, BLOCK - 1)
+    else:
+        track_valid = False
+        track_dest = pool
+        main_target = 0
+        track_target = 0
+        max_step = tl.minimum(tl.where(main_valid, step, -1), BLOCK - 1)
+    if max_step < 0:
         return
     o_v = vb * BV + tl.arange(0, BV)
     o_k = tl.arange(0, BK)
@@ -1667,29 +1702,55 @@ def _recon_kernel(
     mk = o_k < K
     m = mv[:, None] & mk[None, :]
     hv_v_k = hv * s_hv + o_v[:, None] * s_v + o_k[None, :] * s_k
-    s_off = pid_l * s_l + pool * s_slot + hv_v_k
-    d_off = pid_l * s_l + dest * s_slot + hv_v_k
-    h = tl.load(ssm_ptr + s_off, mask=m, other=0.0).to(tl.float32)
+    layer_base = pid_l * s_l + hv_v_k
+    h = tl.load(ssm_ptr + layer_base + pool * s_slot, mask=m, other=0.0).to(tl.float32)
     for t in range(BLOCK):
-        active = t <= step
-        g = tl.load(g_ptr + pid_l * cg_l + cache * cg_slot + t * cg_t + hv * cg_hv).to(
-            tl.float32
+        if t <= max_step:
+            g = tl.load(
+                g_ptr + pid_l * cg_l + cache * cg_slot + t * cg_t + hv * cg_hv
+            ).to(tl.float32)
+            u = tl.load(
+                u_ptr
+                + pid_l * cu_l
+                + cache * cu_slot
+                + t * cu_t
+                + hv * cu_hv
+                + o_v * cu_v,
+                mask=mv,
+                other=0.0,
+            ).to(tl.float32)
+            k = tl.load(
+                k_ptr
+                + pid_l * ck_l
+                + cache * ck_slot
+                + t * ck_t
+                + hv * ck_hv
+                + o_k * ck_k,
+                mask=mk,
+                other=0.0,
+            ).to(tl.float32)
+            # A single algebraic expression contracts a different multiply into
+            # FMA on CUDA and creates 1-2 ULP drift. Mirror target verify exactly.
+            h = _decay_rank1_update(h, tl.exp(g), k[None, :], u[:, None], USE_PTX)
+            if HAS_TRACK:
+                if track_valid and t == track_target:
+                    tl.store(
+                        ssm_ptr + layer_base + track_dest * s_slot,
+                        h.to(ssm_ptr.dtype.element_ty),
+                        mask=m,
+                    )
+                if main_valid and t == main_target:
+                    tl.store(
+                        ssm_ptr + layer_base + dest * s_slot,
+                        h.to(ssm_ptr.dtype.element_ty),
+                        mask=m,
+                    )
+    if not HAS_TRACK:
+        tl.store(
+            ssm_ptr + layer_base + dest * s_slot,
+            h.to(ssm_ptr.dtype.element_ty),
+            mask=m,
         )
-        u = tl.load(
-            u_ptr + pid_l * cu_l + cache * cu_slot + t * cu_t + hv * cu_hv + o_v * cu_v,
-            mask=mv,
-            other=0.0,
-        ).to(tl.float32)
-        k = tl.load(
-            k_ptr + pid_l * ck_l + cache * ck_slot + t * ck_t + hv * ck_hv + o_k * ck_k,
-            mask=mk,
-            other=0.0,
-        ).to(tl.float32)
-        # A single algebraic expression contracts a different multiply into
-        # FMA on CUDA and creates 1-2 ULP drift. Mirror target verify exactly.
-        updated = _decay_rank1_update(h, tl.exp(g), k[None, :], u[:, None], USE_PTX)
-        h = tl.where(active, updated, h)
-    tl.store(ssm_ptr + d_off, h.to(ssm_ptr.dtype.element_ty), mask=m)
 
 
 def _reconstruct_ssm_from_tuples(
@@ -1702,35 +1763,51 @@ def _reconstruct_ssm_from_tuples(
     step_indices,
     dest_indices=None,
     use_ptx: Optional[bool] = None,
+    track_dest_indices=None,
+    track_step_indices=None,
 ):
     """Replay h = exp(g) * h + k outer u from ``ssm_states[pool]`` through the
-    accepted step and store it to ``ssm_states[dest]`` (``dest`` defaults to
-    ``pool``, i.e. in place). Rows with step < 0, or with an out-of-range
-    pool / dest / cache index, are not touched. ``use_ptx`` overrides the
-    platform default of the rounding helpers (tests check both forms)."""
-    L, _, HV, V, K = ssm_states.shape
+    accepted step into ``ssm_states[dest]`` (default ``pool``), optionally
+    storing a radix-track snapshot to ``ssm_states[track_dest]`` in the same
+    pass. Rows with an out-of-range ``pool`` / ``cache`` index are skipped, and
+    each write independently requires ``step >= 0`` and an in-range destination
+    slot. ``use_ptx`` overrides the platform default of the rounding helpers."""
+    if dest_indices is None:
+        dest_indices = pool_indices
+    assert (track_dest_indices is None) == (track_step_indices is None)
+    has_track = track_dest_indices is not None
+    assert pool_indices.ndim == 1
     R = pool_indices.shape[0]
-    if R == 0:
-        return
+    assert (
+        dest_indices.shape == (R,)
+        and cache_indices.shape == (R,)
+        and step_indices.shape == (R,)
+    )
+    if has_track:
+        assert track_dest_indices.shape == (R,) and track_step_indices.shape == (R,)
+    L, _, HV, V, K = ssm_states.shape
     block = u_cache.shape[2]
+    if R == 0 or block == 0:
+        return
     BV = 32
     BK = triton.next_power_of_2(K)
     NVB = triton.cdiv(V, BV)
     grid = (L, R, HV * NVB)
-    if dest_indices is None:
-        dest_indices = pool_indices
     # num_warps only changes how the [BV, BK] tile is spread over lanes; every
     # output element runs its own independent scalar recurrence, so the result
-    # is bit-identical for any warp count.
+    # is bit-identical for any warp count. Index tensors cast in-kernel to avoid
+    # per-step dtype copy kernels.
     _recon_kernel[grid](
         ssm_states,
         u_cache,
         k_cache,
         g_cache,
-        pool_indices.to(torch.int64),
-        dest_indices.to(torch.int64),
-        cache_indices.to(torch.int64),
-        step_indices.to(torch.int32),
+        pool_indices.contiguous(),
+        dest_indices.contiguous(),
+        cache_indices.contiguous(),
+        step_indices.contiguous(),
+        track_dest_indices.contiguous() if has_track else None,
+        track_step_indices.contiguous() if has_track else None,
         V,
         K,
         ssm_states.shape[1],
@@ -1740,6 +1817,7 @@ def _reconstruct_ssm_from_tuples(
         BK,
         NVB,
         _REPLAY_USE_PTX if use_ptx is None else use_ptx,
+        has_track,
         *ssm_states.stride(),
         *u_cache.stride(),
         *k_cache.stride(),
@@ -1750,6 +1828,9 @@ def _reconstruct_ssm_from_tuples(
 
 class HybridLinearAttnBackend(AttentionBackend):
     """Manages a full and linear attention backend"""
+
+    # Off is main's cast path; __init__ turns it on for the ROCm Kimi-K3.1 master.
+    conv_scatter_raw_indices: bool = False
 
     def window_capacity_children(self) -> list:
         # Window layers attend through the full-attention child only.
@@ -1767,6 +1848,13 @@ class HybridLinearAttnBackend(AttentionBackend):
         self.full_attn_layers = full_attn_layers
         self.full_attn_backend = full_attn_backend
         self.linear_attn_backend = linear_attn_backend
+        self.supports_retained_recurrent_state = getattr(
+            linear_attn_backend, "supports_retained_recurrent_state", False
+        )
+        # uncast conv-window scatter indices are verified on ROCm only
+        self.conv_scatter_raw_indices = (
+            is_hip() and envs.SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.get()
+        )
         self.attn_backend_list = [full_attn_backend, linear_attn_backend]
         self.token_to_kv_pool = full_attn_backend.token_to_kv_pool
         self.req_to_token_pool = full_attn_backend.req_to_token_pool
@@ -1926,6 +2014,8 @@ class HybridLinearAttnBackend(AttentionBackend):
             # linear/mamba metadata (it requires query_start_loc).
             self.full_attn_backend.init_forward_metadata(forward_batch)
             return
+        # Indexers such as DSA KPool read full-attention metadata before forward,
+        # even on an IDLE rank padded to TARGET_VERIFY.
         for attn_backend in self.attn_backend_list:
             attn_backend.init_forward_metadata(forward_batch)
 
@@ -2063,10 +2153,18 @@ class HybridLinearAttnBackend(AttentionBackend):
 
         if forward_batch.forward_mode.is_idle():
             if is_linear_attn:
-                return mixed_qkv.new_empty(
+                return mixed_qkv.new_zeros(
                     mixed_qkv.shape[0], layer.num_v_heads, layer.head_v_dim
                 )
-            return q.new_empty(q.shape[0], layer.tp_q_head_num * layer.v_head_dim)
+            return q.new_zeros(q.shape[0], layer.tp_q_head_num * layer.v_head_dim)
+        elif (
+            not is_linear_attn
+            and forward_batch._original_forward_mode == ForwardMode.IDLE
+        ):
+            # Rewritten idle batches can carry physical DP-padding rows. Their
+            # attention contribution must be zero; uninitialized rows would flow
+            # through o_proj/residual and poison the rank-synchronous MLP result.
+            return q.new_zeros(q.shape[0], layer.tp_q_head_num * layer.v_head_dim)
         elif dispatch_mode.is_decode():
             return self.forward_decode(
                 layer,
@@ -2171,17 +2269,13 @@ class HybridLinearAttnBackend(AttentionBackend):
         # only hit by the direct callers. Chain layout only (topk <= 1), so
         # accept_lens == last_correct_step_indices + 1.
         if mamba_pool.replayssm_is_kda:
-            from sglang.kernels.ops.attention.linear.kda_replayssm_spec_decode import (
-                commit_kda_replayssm_after_verify,
-            )
-
             ring_indices = None
             if mamba_pool.replayssm_request_ring:
                 assert state_slots.request_units is not None, (
                     "request-scoped ring without rows"
                 )
                 ring_indices = state_slots.request_units[:request_number]
-            commit_kda_replayssm_after_verify(
+            self.linear_attn_backend.commit_replayssm_after_verify(
                 spec_state=mamba_caches,
                 state_batch_indices=state_indices_tensor,
                 accept_lens=last_correct_step_indices + 1,
@@ -2191,6 +2285,7 @@ class HybridLinearAttnBackend(AttentionBackend):
                 src_indices_raw=src_indices_raw,
                 null_block_id=-1,
                 ring_indices=ring_indices,
+                conv_raw_indices=self.conv_scatter_raw_indices,
             )
             return
 
@@ -2205,11 +2300,7 @@ class HybridLinearAttnBackend(AttentionBackend):
             assert state_slots.request_units is not None, (
                 "the GDN ReplaySSM commit needs the ring rows its verify resolved"
             )
-            from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
-                commit_gdn_replayssm_after_verify,
-            )
-
-            commit_gdn_replayssm_after_verify(
+            self.linear_attn_backend.replayssm_dispatcher.commit_after_verify(
                 spec_state=mamba_caches,
                 write_pos=mamba_pool.replayssm_spec_write_pos,
                 cache_base=mamba_pool.replayssm_cache_base,
@@ -2223,6 +2314,7 @@ class HybridLinearAttnBackend(AttentionBackend):
                 mamba_steps_to_track=mamba_steps_to_track,
                 src_indices_raw=src_indices_raw,
                 null_block_id=-1,
+                conv_raw_indices=self.conv_scatter_raw_indices,
             )
             self._update_ple_state_after_mtp_verify(
                 state_indices_tensor,
@@ -2254,6 +2346,7 @@ class HybridLinearAttnBackend(AttentionBackend):
                     state_indices_tensor,
                     last_correct_step_indices,
                     src_indices_raw,
+                    raw_indices=self.conv_scatter_raw_indices,
                 )
             if mamba_pool.verify_scratch_by_request_unit:
                 assert state_slots.request_units is not None, (
@@ -2285,27 +2378,9 @@ class HybridLinearAttnBackend(AttentionBackend):
             ssm_states = mamba_caches.temporal
             if mamba_track_indices is not None:
                 assert mamba_steps_to_track is not None
-                # ORDER MATTERS. Both replays start from ssm_states[slot], the
-                # pre-verify state (verify runs with disable_state_update). The
-                # main replay below overwrites that slot in place, so the track
-                # replay must run first; otherwise it replays the drafts again
-                # on top of the accepted state and stores a wrong prefix-cache
-                # state. The full-state scatter has no such hazard because its
-                # source is the separate intermediate_ssm buffer.
-                #
-                # Launched unconditionally: guarding it with
-                # `bool((mamba_steps_to_track >= 0).any())` is a D2H sync, and
-                # the kernel already skips rows whose step is negative.
-                _reconstruct_ssm_from_tuples(
-                    ssm_states,
-                    u_tuple_cache,
-                    mamba_caches.intermediate_ssm_k,
-                    mamba_caches.intermediate_ssm_g,
-                    state_indices_tensor,
-                    cache_indices_tensor,
-                    mamba_steps_to_track,
-                    dest_indices=mamba_track_indices,
-                )
+            # Fuse the radix-track snapshot and in-place commit into one pass:
+            # both start from the pre-verify ssm_states[slot] loaded once in
+            # registers, avoiding a second state read or empty track launch.
             _reconstruct_ssm_from_tuples(
                 ssm_states,
                 u_tuple_cache,
@@ -2314,6 +2389,10 @@ class HybridLinearAttnBackend(AttentionBackend):
                 state_indices_tensor,
                 cache_indices_tensor,
                 last_correct_step_indices,
+                track_dest_indices=mamba_track_indices,
+                track_step_indices=(
+                    mamba_steps_to_track if mamba_track_indices is not None else None
+                ),
             )
 
         assert (
@@ -2332,6 +2411,7 @@ class HybridLinearAttnBackend(AttentionBackend):
             mamba_steps_to_track,
             src_indices_raw=src_indices_raw,
             skip_ssm=u_tuple_cache is not None,
+            conv_raw_indices=self.conv_scatter_raw_indices,
         )
 
         self._update_ple_state_after_mtp_verify(

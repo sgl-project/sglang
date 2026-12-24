@@ -61,8 +61,7 @@ def nvfp4_overrides(cfg: Any, overrides: dict) -> dict:
         overrides["attention_backend"] = "triton"
     # the DSpark draft's plain Fp8Config converts its MXFP8 projections to block-FP8 like
     # the target's MiniMaxM3Nvfp4Config, instead of running Triton dot_scaled
-    if not envs.SGLANG_FORCE_MXFP8_BLOCK_CONVERT_DENSE.is_set():
-        envs.SGLANG_FORCE_MXFP8_BLOCK_CONVERT_DENSE.set(True)
+    envs.SGLANG_FORCE_MXFP8_BLOCK_CONVERT_DENSE.set_if_unset(True)
     _m31_gfx950_all_reduce(cfg)
     return overrides
 
@@ -127,8 +126,7 @@ def _m31_quark_gfx950_overrides(cfg: Any, overrides: dict) -> None:
     """The gfx950 defaults minimax_m3_nvfp4 resolves, for an M3.1 Quark export: same
     MXFP8 linears, same MXFP4 aiter experts."""
     # the aiter block-scale GEMMs: the Triton MXFP8 linear kernel measured slower on MI355X
-    if not envs.SGLANG_FORCE_MXFP8_BLOCK_CONVERT_DENSE.is_set():
-        envs.SGLANG_FORCE_MXFP8_BLOCK_CONVERT_DENSE.set(True)
+    envs.SGLANG_FORCE_MXFP8_BLOCK_CONVERT_DENSE.set_if_unset(True)
     if cfg.kv_cache_dtype == "auto":
         overrides["kv_cache_dtype"] = "fp8_e4m3"
     draft_kv = cfg.speculative_draft_kv_cache_dtype
@@ -165,8 +163,7 @@ def _m31_gfx950_all_reduce(cfg: Any) -> None:
         return
     # the JIT build is faster at TP4; it matches sgl-kernel's bitwise at the level it runs,
     # which for INT4 is INT8 below SGLANG_ROCM_QUICK_REDUCE_INT8_BELOW_MB
-    if not envs.SGLANG_ROCM_QUICK_ALL_REDUCE_JIT.is_set():
-        envs.SGLANG_ROCM_QUICK_ALL_REDUCE_JIT.set(True)
+    envs.SGLANG_ROCM_QUICK_ALL_REDUCE_JIT.set_if_unset(True)
     if envs.SGLANG_ROCM_QUICK_ALL_REDUCE_JIT.get():
         # custom AR stops at 2.4 MiB instead of 64 MiB: past that the JIT INT8 measured faster
         os.environ.setdefault("AITER_CUSTOM_AR_MAX_SIZE", "2516582")

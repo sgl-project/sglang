@@ -300,6 +300,10 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
     def size_full(self):
         return self._size_full
 
+    @property
+    def sub_allocators(self) -> tuple:
+        return (self.full_attn_allocator, self.swa_attn_allocator)
+
     def debug_print(self) -> str:
         msg = ""
         msg += f"#swa-available-size: {self.swa_available_size()}, "
