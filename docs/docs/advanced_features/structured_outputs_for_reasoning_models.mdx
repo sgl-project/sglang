@@ -1,29 +1,28 @@
 ---
 title: "Structured Outputs For Reasoning Models"
 metatags:
-    description: "SGLang structured outputs for reasoning models: free-form thinking with constrained final output for DeepSeek R1, QwQ models."
+    description: "SGLang structured outputs for reasoning models: free-form thinking with constrained final output. Set --reasoning-parser so the grammar applies only after the thinking section ends."
 ---
-When working with reasoning models that use special tokens like `<think>...</think>` to denote reasoning sections, you might want to allow free-form text within these sections while still enforcing grammar constraints on the rest of the output.
+Reasoning models emit a thinking section (for example `<think>...</think>`) before the final answer. If a grammar constraint (JSON schema, regex, or EBNF) applied to the whole output, it would also constrain the thinking and degrade it. SGLang instead suspends the grammar inside the reasoning section and enforces it on the final answer only.
 
-SGLang provides a feature to disable grammar restrictions within reasoning sections. This is particularly useful for models that need to perform complex reasoning steps before providing a structured output.
+## How it works
 
-To enable this feature, use the `--reasoning-parser` flag which decide the think_end_token, such as `</think>`, when launching the server. You can also specify the reasoning parser using the `--reasoning-parser` flag.
+Launch the server with `--reasoning-parser` set to the parser for your model. The parser defines the token that ends the thinking section (for example `</think>`); grammar restrictions are disabled until that token is generated, then the constraint applies to everything after it.
 
-## Supported Models
+```bash Command
+python3 -m sglang.launch_server \
+  --model-path deepseek-ai/DeepSeek-R1-Distill-Qwen-7B \
+  --host 0.0.0.0 \
+  --reasoning-parser deepseek-r1
+```
 
-Currently, SGLang supports the following reasoning models:
-- [DeepSeek R1 series](https://huggingface.co/collections/deepseek-ai/deepseek-r1-678e1e131c0169c0bc89728d): The reasoning content is wrapped with `<think>` and `</think>` tags.
-- [QwQ](https://huggingface.co/Qwen/QwQ-32B): The reasoning content is wrapped with `<think>` and `</think>` tags.
+The grammar backend defaults to XGrammar; select another with `--grammar-backend` (see [Structured Outputs](/docs/advanced_features/structured_outputs) for backend support per constraint type). With the OpenAI-compatible API, the response separates the two parts: `reasoning_content` holds the thinking, `content` holds the constrained final answer (see [Reasoning Parser](/docs/advanced_features/separate_reasoning)).
 
+## Supported models
 
-## Usage
+Any model with a reasoning parser can use this feature — the parser, not this page, is the source of truth for supported models and parser names. See the table in [Reasoning Parser](/docs/advanced_features/separate_reasoning) (DeepSeek R1/V3, Qwen3, Kimi K2, GPT-OSS, and others). The examples below use DeepSeek-R1-Distill-Qwen-7B with `--reasoning-parser deepseek-r1`; substitute your model and its parser.
 
 ## OpenAI Compatible API
-
-
-Specify the `--grammar-backend`, `--reasoning-parser` option.
-
-
 
 ```python Example
 import openai
@@ -34,9 +33,8 @@ from sglang.utils import wait_for_server, print_highlight, terminate_process
 
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
-
 server_process, port = launch_server_cmd(
-    "python -m sglang.launch_server --model-path deepseek-ai/DeepSeek-R1-Distill-Qwen-7B --host 0.0.0.0 --reasoning-parser deepseek-r1 --log-level warning"
+    "python3 -m sglang.launch_server --model-path deepseek-ai/DeepSeek-R1-Distill-Qwen-7B --host 0.0.0.0 --reasoning-parser deepseek-r1 --log-level warning"
 )
 
 wait_for_server(f"http://localhost:{port}")
@@ -45,18 +43,14 @@ client = openai.Client(base_url=f"http://127.0.0.1:{port}/v1", api_key="None")
 
 ### JSON
 
-you can directly define a JSON schema or use [Pydantic](https://docs.pydantic.dev/latest/) to define and validate the response.
-
+Define a JSON schema directly, or derive one from a [Pydantic](https://docs.pydantic.dev/latest/) model.
 
 **Using Pydantic**
-
-
 
 ```python Example
 from pydantic import BaseModel, Field
 
 
-# Define the schema using Pydantic
 class CapitalInfo(BaseModel):
     name: str = Field(..., pattern=r"^\w+$", description="Name of the capital city")
     population: int = Field(..., description="Population of the capital city")
@@ -66,7 +60,7 @@ response = client.chat.completions.create(
     model="deepseek-ai/DeepSeek-R1-Distill-Qwen-7B",
     messages=[
         {
-            "role": "assistant",
+            "role": "user",
             "content": "Give me the information and population of the capital of France in the JSON format.",
         },
     ],
@@ -76,21 +70,17 @@ response = client.chat.completions.create(
         "type": "json_schema",
         "json_schema": {
             "name": "foo",
-            # convert the pydantic model to json schema
             "schema": CapitalInfo.model_json_schema(),
         },
     },
 )
 
 print_highlight(
-    f"reasoing_content: {response.choices[0].message.reasoning_content}\n\ncontent: {response.choices[0].message.content}"
+    f"reasoning_content: {response.choices[0].message.reasoning_content}\n\ncontent: {response.choices[0].message.content}"
 )
 ```
 
 **JSON Schema Directly**
-
-
-
 
 ```python Example
 import json
@@ -110,7 +100,7 @@ response = client.chat.completions.create(
     model="deepseek-ai/DeepSeek-R1-Distill-Qwen-7B",
     messages=[
         {
-            "role": "assistant",
+            "role": "user",
             "content": "Give me the information and population of the capital of France in the JSON format.",
         },
     ],
@@ -123,13 +113,11 @@ response = client.chat.completions.create(
 )
 
 print_highlight(
-    f"reasoing_content: {response.choices[0].message.reasoning_content}\n\ncontent: {response.choices[0].message.content}"
+    f"reasoning_content: {response.choices[0].message.reasoning_content}\n\ncontent: {response.choices[0].message.content}"
 )
 ```
 
 ### EBNF
-
-
 
 ```python Example
 ebnf_grammar = """
@@ -145,7 +133,7 @@ response = client.chat.completions.create(
     messages=[
         {"role": "system", "content": "You are a helpful geography bot."},
         {
-            "role": "assistant",
+            "role": "user",
             "content": "Give me the information and population of the capital of France in the JSON format.",
         },
     ],
@@ -155,19 +143,17 @@ response = client.chat.completions.create(
 )
 
 print_highlight(
-    f"reasoing_content: {response.choices[0].message.reasoning_content}\n\ncontent: {response.choices[0].message.content}"
+    f"reasoning_content: {response.choices[0].message.reasoning_content}\n\ncontent: {response.choices[0].message.content}"
 )
 ```
 
 ### Regular expression
 
-
-
 ```python Example
 response = client.chat.completions.create(
     model="deepseek-ai/DeepSeek-R1-Distill-Qwen-7B",
     messages=[
-        {"role": "assistant", "content": "What is the capital of France?"},
+        {"role": "user", "content": "What is the capital of France?"},
     ],
     temperature=0,
     max_tokens=2048,
@@ -175,13 +161,11 @@ response = client.chat.completions.create(
 )
 
 print_highlight(
-    f"reasoing_content: {response.choices[0].message.reasoning_content}\n\ncontent: {response.choices[0].message.content}"
+    f"reasoning_content: {response.choices[0].message.reasoning_content}\n\ncontent: {response.choices[0].message.content}"
 )
 ```
 
 ### Structural Tag
-
-
 
 ```python Example
 tool_get_current_weather = {
@@ -198,8 +182,7 @@ tool_get_current_weather = {
                 },
                 "state": {
                     "type": "string",
-                    "description": "the two-letter abbreviation for the state that the city is"
-                    " in, e.g. 'CA' which would mean 'California'",
+                    "description": "the two-letter abbreviation for the state that the city is in, e.g. 'CA'",
                 },
                 "unit": {
                     "type": "string",
@@ -212,69 +195,18 @@ tool_get_current_weather = {
     },
 }
 
-tool_get_current_date = {
-    "type": "function",
-    "function": {
-        "name": "get_current_date",
-        "description": "Get the current date and time for a given timezone",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "timezone": {
-                    "type": "string",
-                    "description": "The timezone to fetch the current date and time for, e.g. 'America/New_York'",
-                }
-            },
-            "required": ["timezone"],
-        },
-    },
-}
-
 schema_get_current_weather = tool_get_current_weather["function"]["parameters"]
-schema_get_current_date = tool_get_current_date["function"]["parameters"]
-
-
-def get_messages():
-    return [
-        {
-            "role": "system",
-            "content": f"""
-# Tool Instructions
-- Always execute python code in messages that you share.
-- When looking for real time information use relevant functions if available else fallback to brave_search
-You have access to the following functions:
-Use the function 'get_current_weather' to: Get the current weather in a given location
-{tool_get_current_weather["function"]}
-Use the function 'get_current_date' to: Get the current date and time for a given timezone
-{tool_get_current_date["function"]}
-If a you choose to call a function ONLY reply in the following format:
-<{{start_tag}}={{function_name}}>{{parameters}}{{end_tag}}
-where
-start_tag => `<function`
-parameters => a JSON dict with the function argument name as key and function argument value as value.
-end_tag => `</function>`
-Here is an example,
-<function=example_function_name>{{"example_name": "example_value"}}</function>
-Reminder:
-- Function calls MUST follow the specified format
-- Required parameters MUST be specified
-- Only call one function at a time
-- Put the entire function call reply on one line
-- Always add your sources when using search results to answer the user query
-You are a helpful assistant.""",
-        },
-        {
-            "role": "assistant",
-            "content": "You are in New York. Please get the current date and time, and the weather.",
-        },
-    ]
-
-
-messages = get_messages()
 
 response = client.chat.completions.create(
     model="deepseek-ai/DeepSeek-R1-Distill-Qwen-7B",
-    messages=messages,
+    messages=[
+        {
+            "role": "user",
+            "content": "What is the weather in San Francisco, CA in celsius? Reply with a function call.",
+        },
+    ],
+    temperature=0,
+    max_tokens=2048,
     response_format={
         "type": "structural_tag",
         "max_new_tokens": 2048,
@@ -284,35 +216,27 @@ response = client.chat.completions.create(
                 "schema": schema_get_current_weather,
                 "end": "</function>",
             },
-            {
-                "begin": "<function=get_current_date>",
-                "schema": schema_get_current_date,
-                "end": "</function>",
-            },
         ],
         "triggers": ["<function="],
     },
 )
 
 print_highlight(
-    f"reasoing_content: {response.choices[0].message.reasoning_content}\n\ncontent: {response.choices[0].message.content}"
+    f"reasoning_content: {response.choices[0].message.reasoning_content}\n\ncontent: {response.choices[0].message.content}"
 )
 ```
 
 ## Native API and SGLang Runtime (SRT)
 
-
-> Note: For native API, as a work-around, you need to set `require_reasoning` argument to `True` to ensure the model will think before generating the structured output. It's not required for chat-completion API.
-
+> Note: For the native API, set `require_reasoning` to `True` so the model thinks before generating the structured output. It is not required for the chat-completion API.
 
 ### JSON
 
-
 **Using Pydantic**
 
-
-
 ```python Example
+import json
+
 import requests
 from pydantic import BaseModel, Field
 from transformers import AutoTokenizer
@@ -320,7 +244,6 @@ from transformers import AutoTokenizer
 tokenizer = AutoTokenizer.from_pretrained("deepseek-ai/DeepSeek-R1-Distill-Qwen-7B")
 
 
-# Define the schema using Pydantic
 class CapitalInfo(BaseModel):
     name: str = Field(..., pattern=r"^\w+$", description="Name of the capital city")
     population: int = Field(..., description="Population of the capital city")
@@ -328,14 +251,13 @@ class CapitalInfo(BaseModel):
 
 messages = [
     {
-        "role": "assistant",
+        "role": "user",
         "content": "Give me the information and population of the capital of France in the JSON format.",
     },
 ]
 text = tokenizer.apply_chat_template(
     messages, tokenize=False, add_generation_prompt=True, return_dict=False
 )
-# Make API request
 response = requests.post(
     f"http://localhost:{port}/generate",
     json={
@@ -348,148 +270,19 @@ response = requests.post(
         },
     },
 )
-print(response.json())
 
-
-reasoing_content = response.json()["text"].split("</think>")[0]
+reasoning_content = response.json()["text"].split("</think>")[0]
 content = response.json()["text"].split("</think>")[1]
-print_highlight(f"reasoing_content: {reasoing_content}\n\ncontent: {content}")
+print_highlight(f"reasoning_content: {reasoning_content}\n\ncontent: {content}")
 ```
 
-**JSON Schema Directly**
-
-
-
-```python Example
-json_schema = json.dumps(
-    {
-        "type": "object",
-        "properties": {
-            "name": {"type": "string", "pattern": "^[\\w]+$"},
-            "population": {"type": "integer"},
-        },
-        "required": ["name", "population"],
-    }
-)
-
-# JSON
-text = tokenizer.apply_chat_template(
-    messages, tokenize=False, add_generation_prompt=True, return_dict=False
-)
-response = requests.post(
-    f"http://localhost:{port}/generate",
-    json={
-        "text": text,
-        "require_reasoning": True,
-        "sampling_params": {
-            "temperature": 0,
-            "max_new_tokens": 2048,
-            "json_schema": json_schema,
-        },
-    },
-)
-
-print_highlight(response.json())
-```
-
-### EBNF
-
-
-
-```python Example
-response = requests.post(
-    f"http://localhost:{port}/generate",
-    json={
-        "text": "Give me the information of the capital of France.",
-        "require_reasoning": True,
-        "sampling_params": {
-            "max_new_tokens": 2048,
-            "temperature": 0,
-            "n": 3,
-            "ebnf": (
-                "root ::= city | description\n"
-                'city ::= "London" | "Paris" | "Berlin" | "Rome"\n'
-                'description ::= city " is " status\n'
-                'status ::= "the capital of " country\n'
-                'country ::= "England" | "France" | "Germany" | "Italy"'
-            ),
-        },
-        "stream": False,
-        "return_logprob": False,
-    },
-)
-
-print(response.json())
-```
-
-### Regular expression
-
-
-
-```python Example
-response = requests.post(
-    f"http://localhost:{port}/generate",
-    json={
-        "text": "Paris is the capital of",
-        "require_reasoning": True,
-        "sampling_params": {
-            "temperature": 0,
-            "max_new_tokens": 2048,
-            "regex": "(France|England)",
-        },
-    },
-)
-print(response.json())
-```
-
-### Structural Tag
-
-
-
-```python Example
-text = tokenizer.apply_chat_template(
-    messages, tokenize=False, add_generation_prompt=True, return_dict=False
-)
-payload = {
-    "text": text,
-    "require_reasoning": True,
-    "sampling_params": {
-        "max_new_tokens": 2048,
-        "structural_tag": json.dumps(
-            {
-                "type": "structural_tag",
-                "structures": [
-                    {
-                        "begin": "<function=get_current_weather>",
-                        "schema": schema_get_current_weather,
-                        "end": "</function>",
-                    },
-                    {
-                        "begin": "<function=get_current_date>",
-                        "schema": schema_get_current_date,
-                        "end": "</function>",
-                    },
-                ],
-                "triggers": ["<function="],
-            }
-        ),
-    },
-}
-
-
-# Send POST request to the API endpoint
-response = requests.post(f"http://localhost:{port}/generate", json=payload)
-print_highlight(response.json())
-```
-
+The remaining constraint types follow the same pattern on the native API: pass `json_schema`, `ebnf`, `regex`, or `structural_tag` in `sampling_params` together with `"require_reasoning": True`. See [Structured Outputs](/docs/advanced_features/structured_outputs) for the full native-API examples of each constraint type.
 
 ```python Example
 terminate_process(server_process)
 ```
 
 ## Offline Engine API
-
-
 
 ```python Example
 import sglang as sgl
@@ -503,10 +296,7 @@ llm = sgl.Engine(
 
 ### JSON
 
-
 **Using Pydantic**
-
-
 
 ```python Example
 import json
@@ -520,7 +310,6 @@ prompts = [
 ]
 
 
-# Define the schema using Pydantic
 class CapitalInfo(BaseModel):
     name: str = Field(..., pattern=r"^\w+$", description="Name of the capital city")
     population: int = Field(..., description="Population of the capital city")
@@ -539,125 +328,14 @@ for prompt, output in zip(prompts, outputs):
     print(f"Prompt: {prompt}\nGenerated text: {output['text']}")
 ```
 
-**JSON Schema Directly**
-
-
-
-```python Example
-prompts = [
-    "Give me the information of the capital of China in the JSON format.",
-    "Give me the information of the capital of France in the JSON format.",
-    "Give me the information of the capital of Ireland in the JSON format.",
-]
-
-json_schema = json.dumps(
-    {
-        "type": "object",
-        "properties": {
-            "name": {"type": "string", "pattern": "^[\\w]+$"},
-            "population": {"type": "integer"},
-        },
-        "required": ["name", "population"],
-    }
-)
-
-sampling_params = {"temperature": 0, "max_new_tokens": 2048, "json_schema": json_schema}
-
-outputs = llm.generate(prompts, sampling_params)
-for prompt, output in zip(prompts, outputs):
-    print("===============================")
-    print(f"Prompt: {prompt}\nGenerated text: {output['text']}")
-```
-
-### EBNF
-
-
-
-
-```python Example
-prompts = [
-    "Give me the information of the capital of France.",
-    "Give me the information of the capital of Germany.",
-    "Give me the information of the capital of Italy.",
-]
-
-sampling_params = {
-    "temperature": 0.8,
-    "top_p": 0.95,
-    "ebnf": (
-        "root ::= city | description\n"
-        'city ::= "London" | "Paris" | "Berlin" | "Rome"\n'
-        'description ::= city " is " status\n'
-        'status ::= "the capital of " country\n'
-        'country ::= "England" | "France" | "Germany" | "Italy"'
-    ),
-}
-
-outputs = llm.generate(prompts, sampling_params)
-for prompt, output in zip(prompts, outputs):
-    print("===============================")
-    print(f"Prompt: {prompt}\nGenerated text: {output['text']}")
-```
-
-### Regular expression
-
-
-
-```python Example
-prompts = [
-    "Please provide information about London as a major global city:",
-    "Please provide information about Paris as a major global city:",
-]
-
-sampling_params = {"temperature": 0.8, "top_p": 0.95, "regex": "(France|England)"}
-
-outputs = llm.generate(prompts, sampling_params)
-for prompt, output in zip(prompts, outputs):
-    print("===============================")
-    print(f"Prompt: {prompt}\nGenerated text: {output['text']}")
-```
-
-
-```python Example
-text = tokenizer.apply_chat_template(
-    messages, tokenize=False, add_generation_prompt=True, return_dict=False
-)
-prompts = [text]
-
-
-sampling_params = {
-    "temperature": 0.8,
-    "top_p": 0.95,
-    "max_new_tokens": 2048,
-    "structural_tag": json.dumps(
-        {
-            "type": "structural_tag",
-            "structures": [
-                {
-                    "begin": "<function=get_current_weather>",
-                    "schema": schema_get_current_weather,
-                    "end": "</function>",
-                },
-                {
-                    "begin": "<function=get_current_date>",
-                    "schema": schema_get_current_date,
-                    "end": "</function>",
-                },
-            ],
-            "triggers": ["<function="],
-        }
-    ),
-}
-
-
-# Send POST request to the API endpoint
-outputs = llm.generate(prompts, sampling_params)
-for prompt, output in zip(prompts, outputs):
-    print("===============================")
-    print(f"Prompt: {prompt}\nGenerated text: {output['text']}")
-```
-
+`ebnf`, `regex`, and `structural_tag` work the same way in offline `sampling_params`; see [Structured Outputs](/docs/advanced_features/structured_outputs) for those examples.
 
 ```python Example
 llm.shutdown()
 ```
+
+## Verify it applies
+
+1. Send a constrained request and check `reasoning_content` is free-form text while `content` parses against your schema (for JSON, `json.loads(content)` succeeds and validates).
+2. If the thinking itself looks grammar-shaped or truncated, `--reasoning-parser` is missing or does not match the model — the grammar is then applied from the first token.
+3. If `content` is empty but `reasoning_content` contains the answer, raise `max_tokens`: the thinking phase consumed the whole budget before the constraint ever engaged. To cap thinking tokens, see [Thinking Budget](/docs/advanced_features/thinking_budget).
