@@ -1238,21 +1238,16 @@ class TestPPPrefillEarlySend(CustomTestCase):
         self.assertEqual(stage.sent, [])
         self.assertEqual(stage.disagg_prefill_early_sent_rids, set())
 
-        def manager(*peer_layers):
-            infos = {
-                f"s{i}": SimpleNamespace(is_dummy=False, mooncake_session_id=f"s{i}")
-                for i in range(len(peer_layers))
-            }
-            return SimpleNamespace(
-                is_mla_backend=False,
-                transfer_infos={7: infos},
-                decode_kv_args_table={
-                    f"s{i}": SimpleNamespace(
-                        dst_kv_layer_ids=layers, dst_kv_ptrs=[0] * 2 * len(layers)
-                    )
-                    for i, layers in enumerate(peer_layers)
-                },
-            )
+        def manager(*peer_layers, num_dst_ptrs=None):
+            infos = {}
+            for layers in peer_layers:
+                peer = Mock()
+                peer.layout.kv_layer_ids = layers
+                peer.keys.kv = [0] * (
+                    2 * len(layers) if num_dst_ptrs is None else num_dst_ptrs
+                )
+                infos[peer] = SimpleNamespace(is_dummy=False)
+            return SimpleNamespace(is_mla_backend=False, transfer_infos={7: infos})
 
         # Prefill PP4 over 8 layers: this is stage 0 (0, 1); the last stage has 6, 7.
         def pulls(*peer_layers, room=7):
@@ -1273,8 +1268,7 @@ class TestPPPrefillEarlySend(CustomTestCase):
         # so only a peer with exactly every layer's K and V pointers pulls the last
         # stage; any other count keeps the aux here (fails closed).
         def positional(num_dst_ptrs):
-            peer = manager([])
-            peer.decode_kv_args_table["s0"].dst_kv_ptrs = [0] * num_dst_ptrs
+            peer = manager([], num_dst_ptrs=num_dst_ptrs)
             return MooncakeKVManager.decode_pulls_last_pp_stage(peer, 7, range(6, 8))
 
         self.assertTrue(positional(2 * 8))
