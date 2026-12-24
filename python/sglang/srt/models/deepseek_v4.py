@@ -205,6 +205,8 @@ from sglang.srt.models.deepseek_common.moe_transport import (
     _tbo_run_moe,
 )
 from sglang.srt.models.deepseek_common.utils import (
+    _is_cpu,
+    _is_cpu_amx_available,
     _is_cuda,
     _is_hip,
     _is_npu,
@@ -225,8 +227,10 @@ from sglang.srt.models.deepseek_v4_replay_tail import (
 from sglang.srt.models.deepseek_v41_vit import Aligner, ViT
 from sglang.srt.multimodal.deepseek_v41_image_processing import (
     GPU_PLAN_KEY,
+    PACKED_PATCHES_KEY,
     image_token_types,
     materialize_image_gpu,
+    unpack_patches,
 )
 from sglang.srt.runtime_context import (
     get_device,
@@ -3743,7 +3747,9 @@ class DeepseekV4DecoderLayerBase(nn.Module):
             )
             return y, post, comb, False
 
-        if envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.get():
+        if (_is_cpu and _is_cpu_amx_available) or (
+            not _is_cpu and envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.get()
+        ):
             from sglang.kernels.ops.layernorm.mhc import mhc_pre
 
             norm_kwargs = {}
@@ -5137,7 +5143,15 @@ def _is_mxfp_checkpoint(config: DeepSeekV4Config) -> bool:
 
 def _v41_vision_a2a_supported() -> bool:
     backend = get_moe_a2a_backend()
-    return backend.is_none() or (_is_cuda and backend.is_megamoe())
+    if backend.is_none():
+        return True
+    if not backend.is_megamoe():
+        return False
+    # aiter MegaMoEv2 routes vision tokens on ROCm, but not under prefill CP;
+    # MegaMoEGfx1250 does not route them.
+    return _is_cuda or (
+        _is_hip and not _is_gfx1250_supported and get_parallel().attn_cp_size == 1
+    )
 
 
 class DeepseekV4ForCausalLM(
@@ -5208,7 +5222,8 @@ class DeepseekV4ForCausalLM(
             ):
                 raise ValueError(
                     "V4.1 vision supports TP/EP/DP and prefill CP without PP; "
-                    "MoE A2A requires CUDA MegaMoE"
+                    "MoE A2A requires MegaMoE (CUDA, or aiter MegaMoEv2 on ROCm "
+                    "without CP)"
                 )
 
             args = SimpleNamespace(**vars(config), dim=config.hidden_size)
@@ -5341,11 +5356,12 @@ class DeepseekV4ForCausalLM(
             h, w = int(item.n_vit_h), int(item.n_vit_w)
             pixels = torch.as_tensor(item.feature, device=device)
             plan = item.model_specific_data.get(GPU_PLAN_KEY)
-            patches = (
-                materialize_image_gpu(pixels, plan).to(dtype)
-                if plan is not None
-                else pixels.to(dtype)
-            )
+            if plan is not None:
+                patches = materialize_image_gpu(pixels, plan).to(dtype)
+            elif item.model_specific_data.get(PACKED_PATCHES_KEY):
+                patches = unpack_patches(pixels, dtype)
+            else:
+                patches = pixels.to(dtype)
             features = self.aligner(self.vision(patches, h, w), h, w)
             r = self.config.vision_downsample_ratio
             types = image_token_types((h + r - 1) // r, (w + r - 1) // r).to(device)
@@ -5721,7 +5737,12 @@ class DeepseekV4ForCausalLM(
         if self._mhc_prewarmed_at_load:
             return
         self._mhc_prewarmed_at_load = True
-        if _is_npu or _is_xpu or not envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.get():
+        if (
+            _is_npu
+            or _is_xpu
+            or _is_cpu
+            or not envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.get()
+        ):
             return
         layer = next(
             (m for m in self.model.layers if isinstance(m, DeepseekV4DecoderLayer)),

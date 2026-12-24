@@ -5,8 +5,10 @@ from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple
 
 import torch
 
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_exec, get_spec
+from sglang.srt.utils import is_cuda
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -15,6 +17,12 @@ _FLASHINFER_TIE_BREAK_VALUES = {
     "small": 1,
     "large": 2,
 }
+
+
+def _sort_valid_indices(indices: torch.Tensor) -> torch.Tensor:
+    sentinel = torch.iinfo(indices.dtype).max
+    out = indices.masked_fill(indices < 0, sentinel).sort(dim=-1).values
+    return out.masked_fill(out == sentinel, -1)
 
 
 class TopkTransformMethod(IntEnum):
@@ -59,6 +67,8 @@ class DSATopKBackend(Enum):
         topk: int,
         row_starts: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if self.should_use_topk_v2():
+            return topk_unfused_v2(score, lengths, topk, row_starts)
         if self.is_sgl_kernel():
             from sgl_kernel import fast_topk_v2
 
@@ -102,7 +112,6 @@ class DSATopKBackend(Enum):
         row_starts: Optional[torch.Tensor] = None,
         batch_idx_list: Optional[List[int]] = None,
         force_unfused_topk: bool = False,
-        packed_extend_topk: bool = False,
     ) -> torch.Tensor:
         if not envs.SGLANG_DSA_FUSE_TOPK.get() or force_unfused_topk:
             return self.topk_func(logits, lengths, topk, row_starts=row_starts)
@@ -152,12 +161,10 @@ class DSATopKBackend(Enum):
         # Packed PAGED extend (DSA prefill with a paged-KV prefill backend, e.g.
         # trtllm with an fp8 KV cache): exact in the default top-k mode, where the
         # legacy fused transform truncates the threshold bin. Unsupported shapes
-        # fall back, not raise.
+        # fall back off CUDA and raise on it.
         # The row -> request map is `token_to_batch_idx` for a whole-forward call
-        # and the chunk's own `batch_idx_list` when the indexer split the logits.
-        # A prefill-CP (interleave) shard, whose rows are the rank's token shard,
-        # takes the packed kernel only with `packed_extend_topk`; otherwise it
-        # stays on legacy.
+        # (a prefill-CP shard's own token rows included) and the chunk's own
+        # `batch_idx_list` when the indexer split the logits.
         if batch_idx_list is None:
             row_to_batch = attn_metadata.token_to_batch_idx
         elif isinstance(batch_idx_list, torch.Tensor):
@@ -168,7 +175,6 @@ class DSATopKBackend(Enum):
         if (
             self.should_use_topk_v2()
             and topk_transform_method == TopkTransformMethod.PAGED
-            and (packed_extend_topk or not attn_metadata.prefill_cp_sharded)
             and 0 < topk <= 2048
             and lengths.shape[0] == logits.shape[0]
             and logits.dtype == torch.float32
@@ -185,6 +191,16 @@ class DSATopKBackend(Enum):
                 attn_metadata,
                 row_starts=row_starts,
                 row_to_batch=row_to_batch,
+            )
+
+        if self.is_sgl_kernel() and is_cuda():
+            # CUDA has no legacy fallback: every DSA top-k shape takes a v2 entry point.
+            raise RuntimeError(
+                f"No top-k v2 entry point takes this {topk_transform_method.name} "
+                f"call: {logits.dtype=} {tuple(logits.shape)=} {logits.stride()=} "
+                f"{tuple(lengths.shape)=} {topk=} row_starts={row_starts is not None} "
+                f"batch_idx_list={type(batch_idx_list).__name__} "
+                f"offset={topk_indices_offset is not None}"
             )
 
         # The legacy transforms below read attn_metadata.page_table_1 (page_size=1),
@@ -270,6 +286,24 @@ class DSATopKBackend(Enum):
             raise RuntimeError(f"Unsupported {topk_transform_method = }.")
 
         raise RuntimeError(f"Unsupported {self = } for SGLANG_DSA_FUSE_TOPK.")
+
+
+def topk_unfused_v2(
+    logits: torch.Tensor,
+    lengths: torch.Tensor,
+    topk: int,
+    row_starts: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Select row-local indices for DSA and QSA. The scorer supplies aligned
+    rows and must not reuse logits after the ragged transform."""
+    lengths = lengths.to(torch.int32)
+    return _topk_transform_v2_ragged(
+        logits,
+        lengths,
+        topk,
+        torch.zeros_like(lengths),
+        None if row_starts is None else row_starts.to(torch.int32),
+    )
 
 
 def _topk_unfused(
@@ -379,7 +413,24 @@ def _topk_transform_v2_paged(
 
     page_size = attn_metadata.page_size
     out = logits.new_empty((num_rows, topk), dtype=torch.int32)
-    topk_transform_paged_v2(logits, lengths, page_table, out, page_size, plan)
+    raw = (
+        logits.new_empty((num_rows, topk), dtype=torch.int32)
+        if is_batch_invariant_mode_enabled()
+        else None
+    )
+    topk_transform_paged_v2(
+        logits,
+        lengths,
+        page_table,
+        out,
+        page_size,
+        plan,
+        out_raw_indices=raw,
+        deterministic=is_batch_invariant_mode_enabled(),
+    )
+    if raw is not None:
+        order = raw.masked_fill(raw < 0, torch.iinfo(raw.dtype).max).argsort(dim=-1)
+        return out.gather(-1, order)
     return out
 
 
@@ -406,7 +457,10 @@ def _topk_transform_v2_packed(
     are masked); the caller must not reuse it. ``lengths`` must be NON-NEGATIVE,
     for the same reason as in :func:`_topk_transform_v2_paged`.
     """
-    from sglang.kernels.ops.attention.dsv4.topk import topk_transform_packed_v2
+    from sglang.kernels.ops.attention.dsv4.topk import (
+        topk_transform_packed_v2,
+        topk_transform_ragged_v2,
+    )
 
     num_rows = logits.shape[0]
     assert (
@@ -419,6 +473,31 @@ def _topk_transform_v2_packed(
     assert 0 < topk <= 2048, f"v2 top-k supports 0 < topk <= 2048, got {topk=}"
 
     out = logits.new_empty((num_rows, topk), dtype=torch.int32)
+    if is_batch_invariant_mode_enabled():
+        topk_transform_ragged_v2(
+            logits,
+            lengths,
+            out_offsets=torch.zeros(num_rows, dtype=torch.int32, device=logits.device),
+            out_indices=out,
+            row_starts=row_starts.to(torch.int32),
+            deterministic=True,
+        )
+        raw = _sort_valid_indices(out)
+        pt = attn_metadata.real_page_table
+        if pt.shape[1] == 0:
+            return torch.full_like(raw, -1)
+        req_rows = (
+            torch.arange(num_rows, dtype=torch.int64, device=logits.device)
+            if row_to_batch is None
+            else row_to_batch.to(torch.int64)
+        )
+        pos = raw.clamp(min=0)
+        page_size = attn_metadata.page_size
+        slots = pt[req_rows.unsqueeze(1), pos // page_size] * page_size + (
+            pos % page_size
+        )
+        return torch.where(raw >= 0, slots, -1)
+
     topk_transform_packed_v2(
         logits,
         lengths,
@@ -458,7 +537,10 @@ def _topk_transform_v2_ragged(
         out_offsets=topk_indices_offset,
         out_indices=out,
         row_starts=row_starts,
+        deterministic=is_batch_invariant_mode_enabled(),
     )
+    if is_batch_invariant_mode_enabled():
+        return _sort_valid_indices(out)
     return out
 
 
