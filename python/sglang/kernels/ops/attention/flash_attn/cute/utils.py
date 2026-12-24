@@ -1177,6 +1177,20 @@ def cvt_tensor_e4m3_to_f16(src: cute.Tensor, dst: cute.Tensor):
 
 
 @cute.jit
+def apply_sigmoid_gate(
+    t_out: cute.Tensor,
+    t_gate: cute.Tensor,
+) -> None:
+    out_dtype = t_out.element_type
+    for i in cutlass.range_constexpr(cute.size(t_out.shape)):
+        g = Float32(t_gate[i])
+        e = cute.math.exp2(-g * Float32(LOG2_E), fastmath=True)
+        # IEEE FP32 div instead of FTZ rcp.approx so subnormal/extreme gates match torch.sigmoid.
+        sig = Float32(1.0) / (Float32(1.0) + e)
+        t_out[i] = out_dtype(Float32(t_out[i]) * sig)
+
+
+@cute.jit
 def get_batch_from_cu_tensor(idx: Int32, cu_tensor: cute.Tensor) -> Int32:
     """Binary search to determine batch from packed index in a cumulative tensor"""
     batch_size = cute.size(cu_tensor) - 1

@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from sglang.kernels.ops.attention.fa4_sm120.policy import (
+    LOW_HD_VERIFY_MAX_SEQLEN_Q,
     low_hd_paged_decode_tile_m,
     visible_decode_seqlen_k,
 )
@@ -2402,6 +2403,324 @@ def test_sm120_paged_decode_graph_pdl_is_correct_and_eager_reusable(
     assert all(plan.launch_split_combine_early for plan in captured_plans)
     assert all(plan.transpose_qk_pv is expected_transpose for plan in captured_plans)
     assert all(plan.split_qk_n is expected_split_qk for plan in captured_plans)
+
+
+def test_sm120_direct_uniform_batch_qualification_bounds():
+    """Uniform short-verify batches qualify up to LOW_HD_VERIFY_MAX_SEQLEN_Q; ragged/long batches do not."""
+    base = dict(
+        batch_size=4,
+        paged_kv=True,
+        has_cu_seqlens_q=True,
+        has_seqused_q=False,
+        num_m_blocks=4,
+    )
+    assert Sm120ForwardHost.use_direct_uniform_batch(
+        total_q=4 * LOW_HD_VERIFY_MAX_SEQLEN_Q,
+        max_seqlen_q=LOW_HD_VERIFY_MAX_SEQLEN_Q,
+        **base,
+    )
+    assert not Sm120ForwardHost.use_direct_uniform_batch(
+        total_q=4 * (LOW_HD_VERIFY_MAX_SEQLEN_Q + 1),
+        max_seqlen_q=LOW_HD_VERIFY_MAX_SEQLEN_Q + 1,
+        **base,
+    )
+    assert not Sm120ForwardHost.use_direct_uniform_batch(
+        total_q=48, max_seqlen_q=16, **base
+    )
+
+
+@pytest.mark.parametrize(
+    ("num_splits", "pack_gqa"),
+    [
+        pytest.param(1, True, id="unsplit-pack-gqa"),
+        pytest.param(4, True, id="splitkv-pack-gqa"),
+        pytest.param(1, False, id="unsplit-unpacked"),
+        pytest.param(4, False, id="splitkv-unpacked"),
+    ],
+)
+def test_sm120_uniform_verify_direct_scheduler_and_ragged_graph_replay(
+    monkeypatch, num_splits, pack_gqa
+):
+    """Uniform short-verify batches use arithmetic scheduling and replay ragged/padded slots safely."""
+    sm120_forward_host.clear_launch_plans()
+    plans = []
+    original_resolve_plan = Sm120ForwardHost.resolve_plan
+
+    def recording_resolve_plan(**kwargs):
+        plan = original_resolve_plan(**kwargs)
+        plans.append((kwargs["is_stream_capturing"], plan))
+        return plan
+
+    monkeypatch.setattr(
+        Sm120ForwardHost,
+        "resolve_plan",
+        staticmethod(recording_resolve_plan),
+    )
+
+    torch.manual_seed(20261224 + num_splits * 10 + int(pack_gqa))
+    batch_size = 4
+    verify_width = 16
+    total_q = batch_size * verify_width
+    num_q_heads = 32
+    num_kv_heads = 2
+    head_dim = 128
+    page_size = 64
+    pages_per_request = 16
+    max_seqlen_k = pages_per_request * page_size
+
+    q = torch.randn(total_q, num_q_heads, head_dim, device="cuda", dtype=torch.bfloat16)
+    k_cache = torch.randn(
+        batch_size * pages_per_request,
+        page_size,
+        num_kv_heads,
+        head_dim,
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
+    v_cache = torch.randn_like(k_cache)
+    page_table = torch.arange(
+        batch_size * pages_per_request, device="cuda", dtype=torch.int32
+    ).view(batch_size, pages_per_request)
+    cu_seqlens_q = torch.arange(
+        0, total_q + 1, verify_width, device="cuda", dtype=torch.int32
+    )
+    uniform_kv_lens = [512, 256, 128, 300]
+    cache_seqlens = torch.tensor(uniform_kv_lens, device="cuda", dtype=torch.int32)
+    out = torch.empty_like(q)
+
+    def run():
+        return flash_attn_with_kvcache(
+            q=q,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            page_table=page_table,
+            cache_seqlens=cache_seqlens,
+            cu_seqlens_q=cu_seqlens_q,
+            max_seqlen_q=verify_width,
+            max_seqlen_k=max_seqlen_k,
+            causal=True,
+            num_splits=num_splits,
+            pack_gqa=pack_gqa,
+            out=out,
+        )
+
+    def check_against_reference(q_lens, kv_lens, sentinel=None):
+        offset = 0
+        for batch_idx, (q_len, kv_len) in enumerate(zip(q_lens, kv_lens)):
+            if q_len == 0:
+                continue
+            pages = page_table[batch_idx]
+            k = k_cache.index_select(0, pages).flatten(0, 1)[:kv_len]
+            v = v_cache.index_select(0, pages).flatten(0, 1)[:kv_len]
+            reference, _ = _attention_reference(
+                q[offset : offset + q_len], k, v, causal=True
+            )
+            _assert_attention_close(out[offset : offset + q_len], reference)
+            offset += q_len
+        if sentinel is not None and offset < total_q:
+            assert torch.all(out[offset:] == sentinel)
+
+    run()
+    torch.cuda.synchronize()
+    eager_uniform = out.clone()
+    check_against_reference([verify_width] * batch_size, uniform_kv_lens)
+
+    sentinel = 128.0
+    padded_q_lens = [verify_width, verify_width, 0, 0]
+    padded_kv_lens = [512, 256, 0, 0]
+    cu_seqlens_q.copy_(cu_seqlens_q.new_tensor([0, 16, 32, 32, 32]))
+    cache_seqlens.copy_(cache_seqlens.new_tensor(padded_kv_lens))
+    out.fill_(sentinel)
+    run()
+    torch.cuda.synchronize()
+    check_against_reference(padded_q_lens, padded_kv_lens, sentinel=sentinel)
+
+    cu_seqlens_q.copy_(
+        torch.arange(0, total_q + 1, verify_width, device="cuda", dtype=torch.int32)
+    )
+    cache_seqlens.copy_(cache_seqlens.new_tensor(uniform_kv_lens))
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+
+    assert plans
+    assert all(plan.direct_uniform_batch for _, plan in plans)
+    assert all(plan.num_splits == num_splits for _, plan in plans)
+    captured_plans = [plan for capturing, plan in plans if capturing]
+    assert captured_plans
+    assert all(plan.direct_uniform_batch for plan in captured_plans)
+
+    ragged_q_lens = [16, 5, 0, 3]
+    ragged_kv_lens = [512, 64, 0, 130]
+    cu_seqlens_q.copy_(cu_seqlens_q.new_tensor([0, 16, 21, 21, 24]))
+    cache_seqlens.copy_(cache_seqlens.new_tensor(ragged_kv_lens))
+    out.fill_(sentinel)
+    graph.replay()
+    torch.cuda.synchronize()
+    check_against_reference(ragged_q_lens, ragged_kv_lens, sentinel=sentinel)
+
+    cu_seqlens_q.copy_(cu_seqlens_q.new_tensor([0, 16, 32, 32, 32]))
+    cache_seqlens.copy_(cache_seqlens.new_tensor(padded_kv_lens))
+    out.fill_(sentinel)
+    graph.replay()
+    torch.cuda.synchronize()
+    check_against_reference(padded_q_lens, padded_kv_lens, sentinel=sentinel)
+
+    cu_seqlens_q.copy_(
+        torch.arange(0, total_q + 1, verify_width, device="cuda", dtype=torch.int32)
+    )
+    cache_seqlens.copy_(cache_seqlens.new_tensor(uniform_kv_lens))
+    out.fill_(sentinel)
+    graph.replay()
+    torch.cuda.synchronize()
+    torch.testing.assert_close(
+        out,
+        eager_uniform,
+        atol=0.0 if num_splits == 1 else 2e-3,
+        rtol=0.0,
+    )
+
+
+@pytest.mark.parametrize("num_splits", [1, 4])
+def test_sm120_output_gate_parity_extremes_and_cache_isolation(num_splits):
+    """Fused SplitKV combine and unsplit fallback gates match fused_sigmoid_mul on strided QKVG gates and subnormal sigmoid inputs."""
+    from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
+
+    sm120_forward_host.clear_launch_plans()
+    torch.manual_seed(20261224 + num_splits)
+    bs, kv_len, num_heads, num_kv_heads, head_dim, page_size = 2, 1024, 32, 2, 128, 64
+    num_pages = kv_len // page_size
+    q = torch.randn(bs, num_heads, head_dim, device="cuda", dtype=torch.bfloat16)
+    k_cache = torch.randn(
+        bs * num_pages,
+        page_size,
+        num_kv_heads,
+        head_dim,
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
+    v_cache = torch.randn_like(k_cache)
+    page_table = torch.arange(bs * num_pages, device="cuda", dtype=torch.int32).view(
+        bs, num_pages
+    )
+    cache_seqlens = torch.full((bs,), kv_len, device="cuda", dtype=torch.int32)
+    cu_seqlens_q = torch.arange(bs + 1, device="cuda", dtype=torch.int32)
+
+    q_size = num_heads * head_dim
+    qkvg = torch.randn(bs, 8704, device="cuda", dtype=torch.bfloat16)
+    edge = torch.tensor(
+        [-1000.0, -95.0, -90.0, -88.0, -85.0, -1.0, 0.0, 1.0, 1000.0],
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
+    qkvg[0, 8704 - q_size : 8704 - q_size + edge.numel()].copy_(edge)
+    gate = qkvg[:, 8704 - q_size :].view(bs, num_heads, head_dim)
+
+    common = dict(
+        q=q,
+        k_cache=k_cache,
+        v_cache=v_cache,
+        page_table=page_table,
+        cache_seqlens=cache_seqlens,
+        cu_seqlens_q=cu_seqlens_q,
+        max_seqlen_q=1,
+        max_seqlen_k=kv_len,
+        causal=True,
+        num_splits=num_splits,
+        pack_gqa=True,
+    )
+    unfused = flash_attn_with_kvcache(**common)
+    ref = fused_sigmoid_mul(unfused.view(bs, -1).clone(), gate, inplace=True).view_as(
+        unfused
+    )
+    fused = flash_attn_with_kvcache(**common, output_gate=gate)
+    fused_cached = flash_attn_with_kvcache(**common, output_gate=gate)
+    ungated_after = flash_attn_with_kvcache(**common)
+    torch.cuda.synchronize()
+
+    assert not torch.isnan(fused).any() and not torch.isinf(fused).any()
+    torch.testing.assert_close(fused, ref, atol=2e-2, rtol=2e-2)
+    assert torch.equal(fused, fused_cached)
+    assert torch.equal(ungated_after, unfused)
+
+
+@pytest.mark.parametrize("num_splits", [1, 0])
+def test_sm120_output_gate_cuda_graph_replay(num_splits):
+    """CUDA-graph replay reads mutated strided QKVG gate buffers without stale captures."""
+    from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
+
+    sm120_forward_host.clear_launch_plans()
+    torch.manual_seed(20261227 + num_splits)
+    bs, kv_len, num_heads, num_kv_heads, head_dim, page_size = 2, 1024, 32, 2, 128, 64
+    num_pages = kv_len // page_size
+    q = torch.randn(bs, num_heads, head_dim, device="cuda", dtype=torch.bfloat16)
+    k_cache = torch.randn(
+        bs * num_pages,
+        page_size,
+        num_kv_heads,
+        head_dim,
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
+    v_cache = torch.randn_like(k_cache)
+    page_table = torch.arange(bs * num_pages, device="cuda", dtype=torch.int32).view(
+        bs, num_pages
+    )
+    cache_seqlens = torch.full((bs,), kv_len, device="cuda", dtype=torch.int32)
+    cu_seqlens_q = torch.arange(bs + 1, device="cuda", dtype=torch.int32)
+    qkvg = torch.randn(bs, 8704, device="cuda", dtype=torch.bfloat16)
+    gate = qkvg[:, 8704 - num_heads * head_dim :].view(bs, num_heads, head_dim)
+    out = torch.empty_like(q)
+
+    def run(target):
+        return flash_attn_with_kvcache(
+            q=q,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            page_table=page_table,
+            cache_seqlens=cache_seqlens,
+            cu_seqlens_q=cu_seqlens_q,
+            max_seqlen_q=1,
+            max_seqlen_k=kv_len,
+            causal=True,
+            num_splits=num_splits,
+            pack_gqa=True,
+            out=target,
+            output_gate=gate,
+        )
+
+    run(torch.empty_like(q))
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = run(out)
+    assert captured.data_ptr() == out.data_ptr()
+
+    qkvg.normal_()
+    graph.replay()
+    torch.cuda.synchronize()
+    unfused = flash_attn_with_kvcache(
+        q=q,
+        k_cache=k_cache,
+        v_cache=v_cache,
+        page_table=page_table,
+        cache_seqlens=cache_seqlens,
+        cu_seqlens_q=cu_seqlens_q,
+        max_seqlen_q=1,
+        max_seqlen_k=kv_len,
+        causal=True,
+        num_splits=num_splits,
+        pack_gqa=True,
+    )
+    ref = fused_sigmoid_mul(unfused.view(bs, -1).clone(), gate, inplace=True).view_as(
+        unfused
+    )
+    torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
 
 
 if __name__ == "__main__":

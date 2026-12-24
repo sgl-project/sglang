@@ -216,11 +216,43 @@ class FlashAttentionForwardCombine:
         # Always keep stream as the last parameter (EnvStream: obtained implicitly via TVM FFI).
         stream: cuda.CUstream = None,
     ):
+        return self.call_with_gate(
+            mO_partial,
+            mLSE_partial,
+            mO,
+            mLSE,
+            cu_seqlens,
+            seqused,
+            num_splits_dynamic_ptr,
+            varlen_batch_idx,
+            semaphore_to_reset,
+            None,
+            stream,
+        )
+
+    @cute.jit
+    def call_with_gate(
+        self,
+        mO_partial: cute.Tensor,
+        mLSE_partial: cute.Tensor,
+        mO: cute.Tensor,
+        mLSE: Optional[cute.Tensor] = None,
+        cu_seqlens: Optional[cute.Tensor] = None,
+        seqused: Optional[cute.Tensor] = None,
+        num_splits_dynamic_ptr: Optional[cute.Tensor] = None,
+        varlen_batch_idx: Optional[cute.Tensor] = None,
+        semaphore_to_reset: Optional[cute.Tensor] = None,
+        mGate: Optional[cute.Tensor] = None,
+        # Always keep stream as the last parameter (EnvStream: obtained implicitly via TVM FFI).
+        stream: cuda.CUstream = None,
+    ):
         # Type checking
         if const_expr(not (mO_partial.element_type == self.dtype_partial)):
             raise TypeError("O partial tensor must match dtype_partial")
         if const_expr(not (mO.element_type == self.dtype)):
             raise TypeError("O tensor must match dtype")
+        if const_expr(mGate is not None and mGate.element_type != self.dtype):
+            raise TypeError("Gate tensor must match output dtype")
         if const_expr(mLSE_partial.element_type not in [Float32]):
             raise TypeError("LSE partial tensor must be Float32")
         if const_expr(mLSE is not None and mLSE.element_type not in [Float32]):
@@ -239,12 +271,16 @@ class FlashAttentionForwardCombine:
             raise ValueError(
                 "O tensor must have 3 or 4 dimensions: (batch, seqlen, nheads, headdim) or (total_q, nheads, headdim)"
             )
+        if const_expr(mGate is not None and len(mGate.shape) != len(mO.shape)):
+            raise ValueError("Gate tensor must have the same rank as O tensor")
         if const_expr(mLSE is not None and len(mLSE.shape) not in [2, 3]):
             raise ValueError(
                 "LSE tensor must have 2 or 3 dimensions: (batch, seqlen, nheads) or (total_q, nheads)"
             )
 
         mO_partial, mO = [assume_tensor_aligned(t) for t in (mO_partial, mO)]
+        if const_expr(mGate is not None):
+            mGate = assume_tensor_aligned(mGate)
         # (num_splits, b, seqlen, h, d) -> (seqlen, d, num_splits, h, b)
         # or (num_splits, total_q, h, d) -> (total_q, d, num_splits, h)
         O_partial_layout_transpose = (
@@ -261,6 +297,10 @@ class FlashAttentionForwardCombine:
         mO = cute.make_tensor(
             mO.iterator, cute.select(mO.layout, mode=O_layout_transpose)
         )
+        if const_expr(mGate is not None):
+            mGate = cute.make_tensor(
+                mGate.iterator, cute.select(mGate.layout, mode=O_layout_transpose)
+            )
         # (num_splits, b, seqlen, h) -> (seqlen, num_splits, h, b)
         # or (num_splits, total_q, h) -> (total_q, num_splits, h)
         LSE_partial_layout_transpose = (
@@ -331,6 +371,7 @@ class FlashAttentionForwardCombine:
             num_splits_dynamic_ptr,
             varlen_batch_idx,
             semaphore_to_reset,
+            mGate,
             SharedStorage,
             self.smem_layout_lse,
             self.smem_layout_o,
@@ -361,6 +402,7 @@ class FlashAttentionForwardCombine:
         num_splits_dynamic_ptr: Optional[cute.Tensor],
         varlen_batch_idx: Optional[cute.Tensor],
         semaphore_to_reset: Optional[cute.Tensor],
+        mGate: Optional[cute.Tensor],
         SharedStorage: cutlass.Constexpr,
         smem_layout_lse: cute.Layout | cute.ComposedLayout,
         smem_layout_o: cute.Layout,
@@ -708,6 +750,15 @@ class FlashAttentionForwardCombine:
             mO_cur = utils.domain_offset_aligned(
                 (0, k_block * self.k_block_size, 0), mO_cur
             )
+            if const_expr(mGate is not None):
+                if const_expr(cu_seqlens is None):
+                    mGate_cur = mGate[None, None, None, batch_idx]
+                else:
+                    mGate_cur = cute.domain_offset((offset, 0, 0), mGate)
+                mGate_cur = utils.domain_offset_aligned(
+                    (0, k_block * self.k_block_size, 0), mGate_cur
+                )
+                rGate = cute.make_rmem_tensor_like(rO[None, 0, 0], self.dtype)
             elems_per_store = const_expr(
                 cute.size(gmem_tiled_copy_O.layout_tv_tiled[1])
             )
@@ -719,9 +770,20 @@ class FlashAttentionForwardCombine:
                     mO_cur_copy = cute.tiled_divide(
                         mO_cur[tOmidx[m], None, tOhidx[m]], (elems_per_store,)
                     )
+                    if const_expr(mGate is not None):
+                        mGate_cur_copy = cute.tiled_divide(
+                            mGate_cur[tOmidx[m], None, tOhidx[m]], (elems_per_store,)
+                        )
                     for k in cutlass.range(cute.size(tOcO, mode=[2]), unroll_full=True):
                         k_idx = tOcO[0, 0, k][1] // elems_per_store
                         if const_expr(self.is_even_k) or tOpO[k]:
+                            if const_expr(mGate is not None):
+                                cute.copy(
+                                    gmem_thr_copy_O,
+                                    mGate_cur_copy[None, k_idx],
+                                    rGate,
+                                )
+                                utils.apply_sigmoid_gate(rO[None, m, k], rGate)
                             cute.copy(
                                 gmem_thr_copy_O,
                                 rO[None, m, k],

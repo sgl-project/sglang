@@ -419,6 +419,7 @@ def _flash_attn_fwd(
     v_sf_vec_size: Optional[int] = None,
     rel_bias_prep_cache: Optional[dict] = None,
     rel_bias_presheared: bool = False,
+    output_gate: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Forward pass for FlashAttention.
 
@@ -484,12 +485,15 @@ def _flash_attn_fwd(
             requested_num_splits=requested_num_splits,
             pack_gqa=pack_gqa,
             out=out,
+            output_gate=output_gate,
         )
         if fast_result is not None:
             return fast_result
 
     aux_scalars = tuple(aux_scalars) if aux_scalars else None
-    q, k, v, qv = [maybe_contiguous(t) for t in (q, k, v, qv)]
+    q, k, v, qv, output_gate = [
+        maybe_contiguous(t) for t in (q, k, v, qv, output_gate)
+    ]
     assert q is not None or qv is not None
     assert v is not None
     q_descale, k_descale, v_descale = [
@@ -748,6 +752,19 @@ def _flash_attn_fwd(
             device,
         )
 
+    if output_gate is not None:
+        if arch_forward_host is None:
+            raise NotImplementedError(
+                "output_gate is currently only supported on SM120 FA4."
+            )
+        arch_forward_host.validate_output_gate(
+            output_gate,
+            expected_shape=(*q_batch_seqlen_shape, num_head, head_dim_v),
+            dtype=out_torch_dtype,
+            device=device,
+            out=out,
+        )
+
     if lse is None:
         lse = (
             torch.empty(lse_shape, dtype=torch.float32, device=device)
@@ -992,6 +1009,7 @@ def _flash_attn_fwd(
         and num_splits == 1
     )
     is_split_kv = num_splits > 1 or fp32_out_one_split
+    combine_output_gate = output_gate if is_split_kv else None
     if fp32_out_one_split:
         out_partial = out.unsqueeze(0)
         lse_partial = (
@@ -1935,7 +1953,10 @@ def _flash_attn_fwd(
             lse.transpose(-1, -2) if lse is not None else None,
             cu_seqlens_q,
             seqused_q,
+            output_gate=combine_output_gate,
         )
+    elif output_gate is not None and not fake_mode:
+        arch_forward_host.apply_output_gate_inplace(out, output_gate)
     if (
         not fake_mode
         and not torch.cuda.is_current_stream_capturing()
@@ -1976,6 +1997,7 @@ def _flash_attn_fwd(
                 cu_seqlens_q,
                 None,
                 None,
+                output_gate=combine_output_gate,
             )
             compiled_combine = _flash_attn_fwd_combine.compile_cache[combine_key]
         arch_forward_host.register_paged(
@@ -2002,6 +2024,7 @@ def _flash_attn_fwd(
             requested_num_splits=requested_num_splits,
             out_partial=out_partial if is_split_kv else None,
             lse_partial=lse_partial if is_split_kv else None,
+            output_gate=output_gate,
         )
     return out, lse
 
@@ -2139,6 +2162,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
         return_lse: bool = False,
         out: Optional[torch.Tensor] = None,
         rel_bias_presheared: bool = False,
+        output_gate: Optional[torch.Tensor] = None,
     ):
         aux_scalars = tuple(aux_scalars) if aux_scalars else None
         shared_kv = k is v
@@ -2188,6 +2212,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
             v_sf_vec_size=v_sf_vec_size,
             rel_bias_prep_cache=rel_bias_prep_cache,
             out=out,
+            output_gate=output_gate,
         )
         if ctx is not None:
             ctx.save_for_backward(
@@ -2307,6 +2332,7 @@ def flash_attn_varlen_func(
     return_lse: bool = False,
     out: Optional[torch.Tensor] = None,
     rel_bias_presheared: bool = False,
+    output_gate: Optional[torch.Tensor] = None,
 ):
     """
     Tensor arguments:
@@ -2350,6 +2376,8 @@ def flash_attn_varlen_func(
         raise ValueError("out must not require gradients")
     if out is not None and out.stride(-1) != 1:
         raise ValueError("out must have stride 1 in the last dimension")
+    if output_gate is not None and output_gate.requires_grad:
+        raise ValueError("output_gate is only supported for forward-only inference")
     runtime_arch = _get_device_arch()
     forward_host = None if is_fake_mode() else get_forward_host(runtime_arch)
     if (
@@ -2399,6 +2427,7 @@ def flash_attn_varlen_func(
             learnable_sink=learnable_sink,
             pack_gqa=pack_gqa,
             out=out,
+            output_gate=output_gate,
         )
         if fast_result is not None:
             return fast_result
@@ -2443,9 +2472,10 @@ def flash_attn_varlen_func(
         return_lse,
         out,
         rel_bias_presheared,
+        output_gate,
     )
     needs_autograd = False
-    if forward_host is not None or out is not None:
+    if forward_host is not None or out is not None or output_gate is not None:
         differentiable_tensors = (
             q,
             k,
@@ -2467,6 +2497,8 @@ def flash_attn_varlen_func(
         )
     if needs_autograd and out is not None:
         raise ValueError("out is only supported for forward-only inference")
+    if needs_autograd and output_gate is not None:
+        raise ValueError("output_gate is only supported for forward-only inference")
     if not needs_autograd and forward_host is not None:
         return FlashAttnVarlenFunc.forward(None, *autograd_args)
     return FlashAttnVarlenFunc.apply(*autograd_args)
@@ -2483,6 +2515,7 @@ def _compile_fwd_combine(
     has_seqused,
     has_lse,
     has_varlen_batch_idx,
+    has_output_gate=False,
     *,
     use_pdl,
 ):
@@ -2522,6 +2555,11 @@ def _compile_fwd_combine(
             Float32, (num_splits, total_q, nheads), divisibility=1, leading_dim=1
         )
         mO = fake_tensor(dtype, (total_q, nheads, head_dim), divisibility=div)
+        mGate = (
+            fake_tensor(dtype, (total_q, nheads, head_dim), divisibility=div)
+            if has_output_gate
+            else None
+        )
         mLSE = (
             fake_tensor(Float32, (total_q, nheads), divisibility=1, leading_dim=0)
             if has_lse
@@ -2539,6 +2577,11 @@ def _compile_fwd_combine(
             Float32, (num_splits, batch, seqlen, nheads), divisibility=1, leading_dim=2
         )
         mO = fake_tensor(dtype, (batch, seqlen, nheads, head_dim), divisibility=div)
+        mGate = (
+            fake_tensor(dtype, (batch, seqlen, nheads, head_dim), divisibility=div)
+            if has_output_gate
+            else None
+        )
         mLSE = (
             fake_tensor(Float32, (batch, seqlen, nheads), divisibility=1, leading_dim=1)
             if has_lse
@@ -2562,6 +2605,22 @@ def _compile_fwd_combine(
     )
     mSemaphore = None  # Not parametrized in compile_key
 
+    if has_output_gate:
+        return cute.compile(
+            fa_combine.call_with_gate,
+            mO_partial,
+            mLSE_partial,
+            mO,
+            mLSE,
+            mCuSeqlens,
+            mSeqused,
+            mNumSplitsDynamic,
+            mVarlenBatchIdx,
+            mSemaphore,
+            mGate,
+            cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+            options="--enable-tvm-ffi",
+        )
     return cute.compile(
         fa_combine,
         mO_partial,
@@ -2585,6 +2644,7 @@ def _fwd_combine_compile_key(
     cu_seqlens: Optional[torch.Tensor],
     seqused: Optional[torch.Tensor],
     varlen_batch_idx: Optional[torch.Tensor],
+    output_gate: Optional[torch.Tensor] = None,
 ) -> tuple:
     head_dim = out_partial.shape[-1]
     num_splits = out_partial.shape[0]
@@ -2604,6 +2664,7 @@ def _fwd_combine_compile_key(
         seqused is not None,
         lse is not None,
         varlen_batch_idx is not None,
+        output_gate is not None,
     )
 
 
@@ -2617,6 +2678,7 @@ def _flash_attn_fwd_combine(
     num_splits_dynamic_ptr: Optional[torch.Tensor] = None,
     varlen_batch_idx: Optional[torch.Tensor] = None,
     semaphore_to_reset: Optional[torch.Tensor] = None,
+    output_gate: Optional[torch.Tensor] = None,
 ) -> None:
     """Forward combine kernel for split attention computation.
 
@@ -2672,23 +2734,38 @@ def _flash_attn_fwd_combine(
         cu_seqlens,
         seqused,
         varlen_batch_idx,
+        output_gate=output_gate,
     )
     if compile_key not in _flash_attn_fwd_combine.compile_cache:
         _flash_attn_fwd_combine.compile_cache[compile_key] = _compile_fwd_combine(
             *compile_key, use_pdl=use_pdl
         )
     if not is_fake_mode():
-        _flash_attn_fwd_combine.compile_cache[compile_key](
-            out_partial,
-            lse_partial,
-            out,
-            lse,
-            cu_seqlens,
-            seqused,
-            num_splits_dynamic_ptr,
-            varlen_batch_idx,
-            semaphore_to_reset,
-        )
+        if output_gate is not None:
+            _flash_attn_fwd_combine.compile_cache[compile_key](
+                out_partial,
+                lse_partial,
+                out,
+                lse,
+                cu_seqlens,
+                seqused,
+                num_splits_dynamic_ptr,
+                varlen_batch_idx,
+                semaphore_to_reset,
+                output_gate.detach(),
+            )
+        else:
+            _flash_attn_fwd_combine.compile_cache[compile_key](
+                out_partial,
+                lse_partial,
+                out,
+                lse,
+                cu_seqlens,
+                seqused,
+                num_splits_dynamic_ptr,
+                varlen_batch_idx,
+                semaphore_to_reset,
+            )
 
 
 _flash_attn_fwd_combine.compile_cache = _get_jit_cache("fwd_combine")

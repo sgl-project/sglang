@@ -400,6 +400,9 @@ class FlashAttentionBackend(AttentionBackend):
                 "Use a BF16 or fp8_e4m3 KV cache."
             )
         self._init_flash_attention_functions(device_capability)
+        self.supports_output_gate = (
+            self.fa_impl_ver == 4 and device_capability[0] == 12 and not self.use_mla
+        )
 
         # Store head info for precomputing FA3 scheduler metadata
         self.head_dim = model_runner.model_config.head_dim
@@ -1976,6 +1979,69 @@ class FlashAttentionBackend(AttentionBackend):
             return output.squeeze(1), lse.squeeze(-1).T, *rest
         return result
 
+    def _prepare_fa4_output_gate(
+        self,
+        output_gate: Optional[torch.Tensor],
+        *,
+        q: torch.Tensor,
+        layer: RadixAttention,
+        ver: int,
+        eligible: bool,
+    ) -> Optional[torch.Tensor]:
+        if output_gate is None or not eligible:
+            return None
+        if (
+            ver != 4
+            or self.device_capability[0] != 12
+            or self.use_mla
+            or not q.is_cuda
+            or q.dtype != torch.bfloat16
+            or (layer.out_dtype is not None and layer.out_dtype != torch.bfloat16)
+            or q.shape[0] == 0
+        ):
+            return None
+        num_tokens = q.shape[0]
+        expected_3d = (num_tokens, layer.tp_q_head_num, layer.v_head_dim)
+        if output_gate.ndim == 2:
+            if (
+                output_gate.shape
+                != (num_tokens, layer.tp_q_head_num * layer.v_head_dim)
+                or output_gate.stride(1) != 1
+            ):
+                return None
+            gate_3d = output_gate.view(expected_3d)
+        elif output_gate.ndim == 3:
+            gate_3d = output_gate
+        else:
+            return None
+        from sglang.kernels.ops.attention.fa4_sm120.runtime import is_valid_output_gate
+
+        if not is_valid_output_gate(
+            gate_3d,
+            expected_shape=expected_3d,
+            dtype=torch.bfloat16,
+            device=q.device,
+        ):
+            return None
+        return gate_3d
+
+    @staticmethod
+    def _apply_fallback_output_gate(
+        o: torch.Tensor, output_gate: torch.Tensor
+    ) -> torch.Tensor:
+        if o.numel() == 0:
+            return o
+        if o.is_cuda:
+            from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
+
+            return fused_sigmoid_mul(o, output_gate, inplace=True)
+        gate = (
+            output_gate.reshape(o.shape)
+            if output_gate.shape != o.shape
+            else output_gate
+        )
+        return o * torch.sigmoid(gate)
+
     def forward_extend(
         self,
         q: torch.Tensor,
@@ -1999,7 +2065,9 @@ class FlashAttentionBackend(AttentionBackend):
         rel_bias_compact_decode: bool = False,
         rel_bias_decode_epilogue=None,
         rel_bias_presheared: bool = False,
+        output_gate: Optional[torch.Tensor] = None,
     ):
+        output_gate_applied = False
         use_image_mask = self.forward_metadata.image_token_ranges is not None and (
             not self.forward_metadata.image_mask_sliding_layers_only
             or (
@@ -2460,6 +2528,20 @@ class FlashAttentionBackend(AttentionBackend):
                 # wrapper does not take the argument.
                 if forward_max_seqlen_k is not None:
                     kwargs["max_seqlen_k"] = forward_max_seqlen_k
+                fused_gate = self._prepare_fa4_output_gate(
+                    output_gate,
+                    q=q,
+                    layer=layer,
+                    ver=ver,
+                    eligible=(
+                        not use_cascade_attn
+                        and key_cache.dtype == torch.bfloat16
+                        and value_cache.dtype == torch.bfloat16
+                    ),
+                )
+                if fused_gate is not None:
+                    kwargs["output_gate"] = fused_gate
+                    output_gate_applied = True
                 result = self.flash_attn_with_kvcache(
                     q=q,
                     k_cache=key_cache,
@@ -2616,7 +2698,17 @@ class FlashAttentionBackend(AttentionBackend):
                 if forward_batch.mha_return_lse:
                     output, lse, *rest = output
                     lse = torch.transpose(lse, 0, 1).contiguous()
+                    if output_gate is not None:
+                        output = self._apply_fallback_output_gate(
+                            output.view(-1, layer.tp_q_head_num * layer.v_head_dim),
+                            output_gate,
+                        ).view(output.shape)
                     return output, lse
+                if output_gate is not None:
+                    output = self._apply_fallback_output_gate(
+                        output.view(-1, layer.tp_q_head_num * layer.v_head_dim),
+                        output_gate,
+                    ).view(output.shape)
                 return output
             else:
                 # FA4 absorbed MLA is shared by extend and decode: once qv is
@@ -2746,6 +2838,8 @@ class FlashAttentionBackend(AttentionBackend):
                         o = result
 
         o = o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
+        if output_gate is not None and not output_gate_applied:
+            o = self._apply_fallback_output_gate(o, output_gate)
         if return_lse:
             if extend_lse is None:
                 raise RuntimeError("This extend path does not return an LSE.")
@@ -2774,7 +2868,9 @@ class FlashAttentionBackend(AttentionBackend):
         return_lse: bool = False,
         rel_bias_compact_decode: bool = False,
         rel_bias_decode_epilogue=None,
+        output_gate: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        output_gate_applied = False
         if layer.window_anchor_at_start:
             raise NotImplementedError("Block-anchored windows are extend-only")
         ver = self._ver_for(layer)
@@ -3032,6 +3128,20 @@ class FlashAttentionBackend(AttentionBackend):
                             "MXFP8 KV cache on SM90 / SM120 decodes only through the "
                             "relative-bias decode kernel."
                         )
+                    fused_gate = self._prepare_fa4_output_gate(
+                        output_gate,
+                        q=q_reshaped,
+                        layer=layer,
+                        ver=ver,
+                        eligible=(
+                            not use_cascade_attn
+                            and key_cache.dtype == torch.bfloat16
+                            and value_cache.dtype == torch.bfloat16
+                        ),
+                    )
+                    if fused_gate is not None:
+                        kwargs["output_gate"] = fused_gate
+                        output_gate_applied = True
                     result = self.flash_attn_with_kvcache(
                         q=q_reshaped,
                         k_cache=key_cache,
@@ -3168,6 +3278,8 @@ class FlashAttentionBackend(AttentionBackend):
                 o = result
 
         o = o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
+        if output_gate is not None and not output_gate_applied:
+            o = self._apply_fallback_output_gate(o, output_gate)
         if return_lse:
             if decode_lse is None:
                 raise RuntimeError("This decode path does not return an LSE.")
