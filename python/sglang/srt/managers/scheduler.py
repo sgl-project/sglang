@@ -152,7 +152,7 @@ from sglang.srt.hf_transformers import (
     get_tokenizer,
     get_tokenizer_from_processor,
 )
-from sglang.srt.kernel_plugins.nvidia.binding import install_megakernel_hooks
+from sglang.srt.kernel_plugins.megakernel.lifecycle import install_megakernel_hooks
 from sglang.srt.layers.cp.base import get_cp_strategy, is_cp_sharded_padded
 from sglang.srt.layers.cp.utils import from_cp_sharded
 from sglang.srt.layers.dp_attention import get_dp_tp_group, require_mlp_sync
@@ -646,9 +646,6 @@ class Scheduler(
         # Keep __init__ as an orchestrator: sequence init_* and maybe_init_* calls
         # with minimal glue. Move substantial component-specific logic into
         # dedicated methods instead of adding inline blocks here.
-        from sglang.srt.kernel_plugins.megakernel import check_oot_megakernel_worker
-
-        check_oot_megakernel_worker(server_args)
         self.init_startup_timing_begin()
         self.is_initializing = True
         # init_soft_watchdog starts a daemon thread that reads these on its first tick.
@@ -3294,6 +3291,16 @@ class Scheduler(
         )
 
     def init_dp_attn_adapter(self) -> None:
+        from sglang.srt.kernel_plugins.megakernel.lifecycle import (
+            megakernel_needs_mlp_sync_cohort,
+        )
+
+        if (
+            get_parallel().num_dp_ranks > 1
+            and megakernel_needs_mlp_sync_cohort(self.tp_worker.model_runner.model)
+            and not self.require_mlp_sync
+        ):
+            raise ValueError("the megakernel requires attention-DP MLP sync")
         self.dp_attn_adapter = SchedulerDPAttnAdapter(
             model_runner=self.tp_worker.model_runner,
             req_to_token_pool=self.req_to_token_pool,

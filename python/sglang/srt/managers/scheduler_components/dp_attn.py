@@ -10,6 +10,9 @@ from sglang.srt.batch_overlap.two_batch_overlap import TboDPAttentionPreparer
 from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.distributed.utils import all_gather_single
 from sglang.srt.environ import envs
+from sglang.srt.kernel_plugins.megakernel.lifecycle import (
+    megakernel_needs_mlp_sync_cohort,
+)
 from sglang.srt.layers.cp.utils import get_cp_strategy
 from sglang.srt.layers.dp_attention import (
     dp_gather_width,
@@ -38,6 +41,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
 )
 from sglang.srt.model_executor.encoder_swa_replay import folded_replay_rows
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.mlp_sync_metadata import MLPSyncBatchMetadata
 from sglang.srt.model_executor.runner import PrefillCudaGraphRunner
 from sglang.srt.observability.metrics_collector import (
     DPBalanceStats,
@@ -185,6 +189,8 @@ class MLPSyncBatchInfo:
     profiler_decode_hold: bool = False
     # A scheduler extension's word for this rank (see DPExtensionWord).
     extension_word: int = 0
+    # Requests, decoding requests, and longest cached prefix for this replica.
+    local_cohort: tuple[int, int, int] | None = None
 
     # some gathered elements
     tp0_info_cpu: torch.Tensor = None
@@ -226,6 +232,7 @@ class MLPSyncBatchInfo:
                 int(self.full_gc_vote),
                 int(self.profiler_decode_hold),
                 self.extension_word,
+                *(self.local_cohort or ()),
                 # Read as the last column; new fields go before it.
                 int(departure_pending()),
             ],
@@ -253,6 +260,7 @@ class MLPSyncBatchInfo:
                 0,  # full_gc_vote
                 1,  # profiler_decode_hold: an absent slot holds the start.
                 0,  # extension_word
+                *((0, 0, 0) if self.local_cohort is not None else ()),
                 0,  # departure_pending: an absent slot cannot post an mlp_sync.
             ],
             device=device,
@@ -381,6 +389,11 @@ def _update_gather_batch(
     draft_require_mlp_tp_gather: Optional[bool] = None,
     skip_global_metadata=False,
 ):
+    batch.mlp_sync_batch_metadata = (
+        MLPSyncBatchMetadata.from_exchange(mlp_sync_info.tp0_info_cpu)
+        if mlp_sync_info.local_cohort is not None
+        else None
+    )
     if not require_mlp_tp_gather:
         batch.global_num_tokens = [mlp_sync_info.num_tokens]
         batch.global_num_tokens_for_logprob = [mlp_sync_info.num_tokens_for_logprob]
@@ -723,6 +736,29 @@ class DPStepCounter:
         self.last = 0
 
 
+def _local_cohort(batch: ScheduleBatch | None) -> tuple[int, int, int]:
+    if batch is None:
+        return (0, 0, 0)
+    requests = batch.batch_size()
+    mode = batch.forward_mode
+    if mode.is_decode():
+        lens = batch.seq_lens_cpu
+        if lens is None:
+            lens = batch.seq_lens
+        return (
+            requests,
+            requests,
+            int(lens.max()) + 1 if lens is not None and len(lens) else 0,
+        )
+    decode = len(batch.decoding_reqs or ()) if mode.is_mixed() else 0
+    prefix = (
+        max(batch.prefix_lens or (), default=0)
+        if mode.is_extend() or mode.is_mixed()
+        else 0
+    )
+    return requests, decode, prefix
+
+
 def _fence_world_gather(model_runner: ModelRunner) -> None:
     """Queue the WORLD gather behind the previous forward. It runs on the device
     backend from the scheduler's stream, and must not share the GPU with that
@@ -854,6 +890,11 @@ def prepare_mlp_sync_batch_raw(
             local_forward_mode=local_forward_mode,
         )
     skip_all_gather = should_skip_scheduler_all_gather(num_dp_ranks)
+    needs_cohort = megakernel_needs_mlp_sync_cohort(
+        getattr(model_runner, "model", None)
+    )
+    if needs_cohort and num_dp_ranks > 1 and skip_all_gather:
+        raise ValueError("the megakernel requires the attention-DP MLP sync exchange")
 
     mlp_sync_info = MLPSyncBatchInfo(
         num_dp_ranks=num_dp_ranks,
@@ -880,6 +921,7 @@ def prepare_mlp_sync_batch_raw(
             profiler_decode_hold is not None and profiler_decode_hold.local
         ),
         extension_word=extension_word.local if extension_word is not None else 0,
+        local_cohort=_local_cohort(local_batch) if needs_cohort else None,
     )
 
     if num_dp_ranks == 1:

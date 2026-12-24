@@ -96,6 +96,7 @@ from sglang.srt.mem_cache.window_retirement import retire_batch_windows
 from sglang.srt.model_executor.encoder_swa_replay import prepare_prefill_replay_resets
 from sglang.srt.model_executor.forward_batch_info import direct_load_back_ints_to_device
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
+from sglang.srt.model_executor.mlp_sync_metadata import MLPSyncBatchMetadata
 
 # Keep the original import path for Modality pickled by older senders.
 from sglang.srt.multimodal.modality import Modality as Modality
@@ -473,6 +474,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
     # Metrics
     dp_cooperation_info: Optional[DPCooperationInfo] = None
+    mlp_sync_batch_metadata: MLPSyncBatchMetadata | None = None
     dp_balance_stats: Optional[DPBalanceStats] = None
     prefill_stats: Optional[PrefillStats] = None
     forward_iter: Optional[int] = None
@@ -1580,6 +1582,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             state_track_metadata=self.state_track_metadata,
             decode_tracking=self.decode_tracking,
             dp_cooperation_info=self.dp_cooperation_info,
+            mlp_sync_batch_metadata=self.mlp_sync_batch_metadata,
             dp_balance_stats=self.dp_balance_stats,
             prefill_stats=self.prefill_stats,
             forward_iter=self.forward_iter,

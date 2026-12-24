@@ -5,7 +5,8 @@ import unittest
 from types import SimpleNamespace as NS
 from unittest.mock import patch
 
-from sglang.srt.kernel_plugins.nvidia import binding as mb
+from sglang.srt.kernel_plugins.megakernel import binding
+from sglang.srt.kernel_plugins.nvidia import adapters as mb
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -59,10 +60,10 @@ class TestNativeCapturePreparation(CustomTestCase):
         with (
             use_context(create_context(args, role="test")),
             patch.object(
-                mb, "_gather_tp", side_effect=lambda value, **kw: [value] * 8
+                binding, "_gather_tp", side_effect=lambda value, **kw: [value] * 8
             ) as gather,
         ):
-            selected = mb._kimi_build_widths(64, 6, ARCH, is_draft=False)
+            selected = mb.build_widths(64, 6, ARCH, is_draft=False)
             self.assertEqual(selected, (6, 12, 18, 24))
             sizing = object.__new__(KVCacheConfigurator)
             sizing.model_config = NS(context_len=262144)
@@ -93,18 +94,16 @@ class TestNativeCapturePreparation(CustomTestCase):
                     ),
                 ):
                     self.assertEqual(
-                        mb._kimi_build_widths(64, 6, ARCH, is_draft=False), DEFAULT
+                        mb.build_widths(64, 6, ARCH, is_draft=False), DEFAULT
                     )
             with patch(
                 "sglang.srt.layers.dp_attention.get_cuda_graph_batch_size_alignment",
                 return_value=8,
             ):
-                self.assertEqual(
-                    mb._kimi_build_widths(64, 6, ARCH, is_draft=False), DEFAULT
-                )
+                self.assertEqual(mb.build_widths(64, 6, ARCH, is_draft=False), DEFAULT)
             gather.side_effect = lambda value, **kw: [value] * 7 + [DEFAULT]
             with self.assertRaisesRegex(RuntimeError, "ranks.*differ"):
-                mb._kimi_build_widths(64, 6, ARCH, is_draft=False)
+                mb.build_widths(64, 6, ARCH, is_draft=False)
 
 
 if __name__ == "__main__":
