@@ -349,6 +349,10 @@ class BaseKVReceiver(ABC):
         """
         ...
 
+    def poll_without_metadata(self) -> KVPoll:
+        """The poll of a request whose KV arrived and whose metadata row did not."""
+        return KVPoll.Transferring
+
     @abstractmethod
     def send_metadata(
         self,

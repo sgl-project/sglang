@@ -42,6 +42,7 @@ from sglang.srt.disaggregation.prefill import (
 )
 from sglang.srt.disaggregation.utils import (
     TransferBackend,
+    _apply_metadata_gate,
     poll_and_all_reduce_prefill_pp_sections,
 )
 from sglang.srt.distributed.communication_tags import P2PTag
@@ -428,6 +429,39 @@ class TestAllocationIntegration(CustomTestCase):
                 receiver.clear()
                 if not released:
                     sender.clear()
+
+    def test_metadata_row_lost_with_its_connection_fails_the_request(self):
+        """The repeated Success brings no second copy of the metadata row."""
+        sender = self.sender()
+        receiver, _ = self.repeating_receiver()
+        self.deliver()
+        self._finish(sender, receiver, lose_success=False)
+        self.deliver()
+        decode_req = SimpleNamespace(
+            req=SimpleNamespace(bootstrap_host="prefill"),
+            kv_receiver=receiver,
+            metadata_buffer_index=0,
+        )
+        metadata = SimpleNamespace(bootstrap_room=torch.zeros((1, 1)))
+
+        def gated_poll(now):
+            polls = [int(receiver.poll())]
+            with patch(
+                "sglang.srt.disaggregation.common.conn.time.monotonic",
+                return_value=now,
+            ):
+                _apply_metadata_gate(polls, [decode_req], metadata)
+            return polls[0]
+
+        deadline = 100.0 + self.decode.waiting_timeout
+        self.assertEqual(gated_poll(100.0), KVPoll.Transferring)
+        self.assertEqual(gated_poll(deadline - 1), KVPoll.Transferring)
+        metadata.bootstrap_room[0, 0] = 1
+        self.assertEqual(gated_poll(deadline), KVPoll.Success)
+        metadata.bootstrap_room[0, 0] = 0
+        self.assertEqual(gated_poll(deadline), KVPoll.Failed)
+        with self.assertRaisesRegex(KVTransferError, "metadata row did not arrive"):
+            receiver.failure_exception()
 
     def test_second_success_cannot_conclude_the_rooms_next_request(self):
         sender = self.sender()
