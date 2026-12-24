@@ -933,6 +933,48 @@ class TestPrefillAdder(CustomTestCase):
                 self.assertEqual(req in adder.can_run_list, admitted)
                 self.assertIs(adder.new_chunked_req is req, chunked)
 
+    def test_chunked_exact_request_keeps_projection_when_continuation_fits(self):
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+        running = self.create_mock_req(
+            "decode", priority=0, max_new_tokens=3000, output_len=1
+        )
+        running.sampling_params.ignore_eos = True
+        running.origin_input_ids = running.full_untruncated_fill_ids = list(range(64))
+        for available, admitted, chunked in (
+            (4032, True, True),
+            (3999, True, True),
+            (3998, False, False),
+        ):
+            with self.subTest(available=available):
+                self.mock_token_allocator.available_size.return_value = available
+                req = self.create_mock_req("candidate", priority=0, max_new_tokens=64)
+                req.sampling_params.ignore_eos = True
+                req.origin_input_ids = req.full_untruncated_fill_ids = list(range(1000))
+                adder = self.create_adder(
+                    self.create_running_batch([running]),
+                    page_size=1,
+                    rem_chunk_tokens=512,
+                )
+                _add_req(adder, req)
+                self.assertEqual(req in adder.can_run_list, admitted)
+                self.assertIs(adder.new_chunked_req is req, chunked)
+                if not admitted:
+                    continue
+                first_chunk = req.extend_end
+                req.prefix_len = first_chunk
+                next_adder = self.create_adder(
+                    self.create_running_batch([running]),
+                    page_size=1,
+                    rem_chunk_tokens=512,
+                )
+                self.mock_token_allocator.available_size.return_value = (
+                    available - first_chunk
+                )
+                self.assertIsNone(next_adder.add_chunked_req(req, 512))
+                self.assertEqual(req.extend_end, 1000)
+                self.assertFalse(next_adder.chunked_req_waits)
+
     def create_sharded_adder(
         self,
         *,

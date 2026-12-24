@@ -527,10 +527,17 @@ class PrefillAdder:
             and self.dllm_config is None
             and limit is not None
             and chunk_fit_tokens > limit
+            and (
+                self.is_hybrid_swa
+                or self.memory_budget.prices_by_demand
+                or len(req.full_untruncated_fill_ids) - req.prefix_len
+                > self.memory_budget.remaining_total
+            )
         ):
             # The projection prices the request as one piece; a chunked
             # request is priced again per continuation and can park behind the
-            # decode it was admitted beside.
+            # decode it was admitted beside. Keep it when the continuation
+            # fits the remaining total budget.
             return check(None)
         return admitted, limit
 
