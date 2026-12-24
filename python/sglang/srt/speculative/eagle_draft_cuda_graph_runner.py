@@ -763,9 +763,6 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
         if (
             buffers.draft_probs is not None
             and forward_batch.spec_info.draft_probs is not None
-            and not _same_storage(
-                forward_batch.spec_info.draft_probs, buffers.draft_probs
-            )
         ):
             buffers.draft_probs[:raw_bs].copy_(forward_batch.spec_info.draft_probs)
         if (

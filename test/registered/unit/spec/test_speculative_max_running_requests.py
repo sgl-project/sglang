@@ -430,6 +430,105 @@ class TestSpeculativeMaxRunningRequests(CustomTestCase):
                     if backend == "megamoe":
                         validate_mega_moe_token_budget(args, ERNIE5_5_MOE_ARCH)
 
+        # ERNIE TP=EP=4, DP=2 decode-only + FlashInfer A2A (128-token workspace) with
+        # draft A2A=none: validator budgets per-DP-rank decode tokens (32 * 4 = 128),
+        # so default must resolve to 64 and pass validate_flashinfer_a2a_token_budget
+        with (
+            envs.SGLANG_FLASHINFER_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(128),
+            patch(
+                "sglang.srt.arg_groups.speculative_hook.get_device_memory_capacity",
+                return_value=143771,
+            ),
+        ):
+            args = _eagle_args(
+                model_arch=ERNIE5_5_MOE_ARCH,
+                disaggregation_mode="decode",
+                moe_a2a_backend="flashinfer_nvlink_one_sided",
+                speculative_moe_a2a_backend="none",
+                tp_size=4,
+                ep_size=4,
+                attn_dp_size=2,
+                cuda_graph_config=cg_64,
+            )
+            handle_speculative_decoding(args)
+            self.assertEqual(resolution_result(args, "max_running_requests"), 64)
+            validate_flashinfer_a2a_token_budget(args)
+
+    def test_ignored_draft_a2a_backend_does_not_lower_cap(self):
+        cg_128 = CudaGraphConfig(decode=PhaseConfig(backend=Backend.FULL, max_bs=128))
+        with (
+            envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(128),
+            patch(
+                "sglang.srt.arg_groups.speculative_hook.get_device_memory_capacity",
+                return_value=192 * 1024,
+            ),
+        ):
+            # DSpark with DP=1 and target A2A=none ignores --speculative-moe-a2a-backend
+            dspark_args = ServerArgs(
+                model_path="dummy",
+                device="cuda",
+                page_size=1,
+                tp_size=8,
+                attn_dp_size=1,
+                moe_a2a_backend="none",
+                speculative_algorithm="DSPARK",
+                speculative_draft_model_path="draft",
+                speculative_dspark_block_size=3,
+                speculative_moe_a2a_backend="deepep",
+                cuda_graph_config=cg_128,
+            )
+            dspark_args._model_config = SimpleNamespace(
+                hf_config=SimpleNamespace(architectures=["LlamaForCausalLM"])
+            )
+            with patch(
+                "sglang.srt.speculative.dspark_components.dspark_config.read_draft_checkpoint_config",
+                side_effect=RuntimeError("offline"),
+            ):
+                _handle_dspark(dspark_args)
+            self.assertEqual(
+                resolution_result(dspark_args, "max_running_requests"), 128
+            )
+
+            # multi-layer EAGLE inherits target A2A and ignores --speculative-moe-a2a-backend
+            self.assertEqual(
+                self._resolve_eagle(
+                    192 * 1024,
+                    moe_a2a_backend="none",
+                    speculative_moe_a2a_backend="deepep",
+                    enable_multi_layer_eagle=True,
+                    cuda_graph_config=cg_128,
+                ),
+                128,
+            )
+
+        # multi-layer EAGLE on ERNIE inherits target MegaMoE even when draft flag says "none"
+        cg_64 = CudaGraphConfig(
+            decode=PhaseConfig(
+                backend=Backend.FULL, bs=[2, 4, 8, 16, 32, 64], max_bs=64
+            )
+        )
+        with (
+            override_platform(is_cuda=True, is_hip=False, is_sm90=True),
+            envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.override(256),
+            patch(
+                "sglang.srt.arg_groups.speculative_hook.get_device_memory_capacity",
+                return_value=143771,
+            ),
+        ):
+            args = _eagle_args(
+                model_arch=ERNIE5_5_MOE_ARCH,
+                moe_a2a_backend="megamoe",
+                speculative_moe_a2a_backend="none",
+                enable_multi_layer_eagle=True,
+                tp_size=4,
+                ep_size=4,
+                attn_dp_size=2,
+                chunked_prefill_size=256,
+                cuda_graph_config=cg_64,
+            )
+            handle_speculative_decoding(args)
+            self.assertEqual(resolution_result(args, "max_running_requests"), 64)
+
     def test_other_speculative_algorithms_follow_same_budget(self):
         with patch(
             "sglang.srt.arg_groups.speculative_hook.get_device_memory_capacity",

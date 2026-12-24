@@ -63,13 +63,38 @@ _A2A_DISPATCH_TOKEN_ENVS = {
 }
 
 
-def _active_a2a_backends(view: Any) -> tuple[str, ...]:
+def _draft_uses_own_a2a_backend(view: Any) -> bool:
+    """Whether the worker builds its draft with ``--speculative-moe-a2a-backend``.
+
+    Mirrors ``eagle_family_draft_moe_backends`` in ``spec_info.py``: single-layer
+    EAGLE/EAGLE3/NEXTN, FROZEN_KV_MTP, and STANDALONE drafts honor the draft flag;
+    multi-layer EAGLE, DSpark, DFlash, DFly, and other modes inherit the target.
+    """
+    algo = (view.speculative_algorithm or "").upper()
+    if algo in ("FROZEN_KV_MTP", "STANDALONE"):
+        return True
+    if algo in ("EAGLE", "EAGLE3", "NEXTN"):
+        return not view.enable_multi_layer_eagle
+    return False
+
+
+def _effective_draft_a2a_backend(view: Any) -> Optional[str]:
+    """Effective MoE A2A backend the speculative draft worker runs, if any."""
+    algo = (view.speculative_algorithm or "").upper()
+    if algo in ("", "NONE", "NGRAM"):
+        return None
+    if _draft_uses_own_a2a_backend(view):
+        if view.speculative_moe_a2a_backend is not None:
+            return view.speculative_moe_a2a_backend
+        if view.moe_a2a_backend == "flashinfer_megamoe":
+            return "none"
+    return view.moe_a2a_backend
+
+
+def _active_a2a_backends(view: Any, draft_backend: Optional[str]) -> tuple[str, ...]:
     """Distinct active MoE A2A backends across target and speculative draft models."""
-    candidates = [view.moe_a2a_backend]
-    if view.speculative_algorithm != "NGRAM":
-        candidates.append(view.speculative_moe_a2a_backend)
     active: list[str] = []
-    for backend in candidates:
+    for backend in (view.moe_a2a_backend, draft_backend):
         if backend not in (None, "none") and backend not in active:
             active.append(backend)
     return tuple(active)
@@ -102,7 +127,8 @@ def _a2a_max_running_requests(
     tokens_per_req: int,
 ) -> Optional[int]:
     """Tightest global request cap across active target and draft MoE A2A backends."""
-    active_backends = _active_a2a_backends(view)
+    draft_backend = _effective_draft_a2a_backend(view)
+    active_backends = _active_a2a_backends(view, draft_backend)
     if not active_backends:
         return None
     architectures = model_config_of(server_args).hf_config.architectures
@@ -118,6 +144,7 @@ def _a2a_max_running_requests(
             tokens_per_req,
             a2a_token_cap,
             model_arch=model_arch,
+            draft_a2a_backend=draft_backend,
         )
         tightest = backend_cap if tightest is None else min(tightest, backend_cap)
     return tightest

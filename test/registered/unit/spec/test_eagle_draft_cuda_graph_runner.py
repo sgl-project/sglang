@@ -356,7 +356,7 @@ class TestEagleDraftCudaGraphRunner(CustomTestCase):
         vocab = 8
         sentinel = 9.0
 
-        for mode in ("copied", "none", "in_place"):
+        for mode in ("copied", "none"):
             with self.subTest(mode=mode):
                 backend = _RecordingDraftBackend()
                 runner = self._build_runner(backend, max_bs=max_bs)
@@ -371,12 +371,6 @@ class TestEagleDraftCudaGraphRunner(CustomTestCase):
                         (raw_bs, vocab), 0.25, dtype=torch.float32
                     )
                     expected_prefix = torch.full((raw_bs, vocab), 0.25)
-                elif mode == "in_place":
-                    runner.buffers.draft_probs[:raw_bs].fill_(0.5)
-                    forward_batch.spec_info.draft_probs = runner.buffers.draft_probs[
-                        :raw_bs
-                    ]
-                    expected_prefix = torch.full((raw_bs, vocab), 0.5)
                 else:
                     forward_batch.spec_info.draft_probs = None
                     expected_prefix = torch.zeros((raw_bs, vocab))
