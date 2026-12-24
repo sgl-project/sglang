@@ -571,6 +571,20 @@ class TestLocalResultWithLoad(CustomTestCase):
             ["ingest", "relay", "digest", "announce", "launch", "learn", "proxy"],
         )
 
+    def test_no_announcement_before_an_output_on_the_ring(self):
+        """With forwards in flight the last round's output leaves between the
+        announcement and the launch, and the channel takes one message at a time."""
+        stage, batch = _Stage(), _local_batch(extend_lens=[3, 4])
+        for outputs, announced in (
+            (PPProxyTensors({"next_token_ids": torch.tensor([7])}), False),
+            (None, True),
+        ):
+            with self.subTest(announced=announced):
+                announcer = mock.Mock(announce=mock.Mock(return_value=True))
+                stage.pp_outputs = outputs
+                self.assertIs(stage._pp_announce_proxy(announcer, batch), announced)
+                self.assertEqual(announcer.announce.call_count, int(announced))
+
     def test_failed_loads_follow_an_announced_proxy(self):
         """Stage 0 announced a batch with loads and stage 1 launched it: the loads
         that failed on either end up in the result that stage 1 sends on."""

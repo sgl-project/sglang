@@ -43,16 +43,18 @@ class PPProxyAnnouncer:
     def learn(self, proxy: Dict[str, Any], rows: int) -> None:
         """Take the layout from a proxy that was sent in full."""
         tensors = {k: v for k, v in proxy.items() if isinstance(v, torch.Tensor)}
-        self._columns = None
+        columns = None
         if tensors and all(
             v.shape[:1] == (rows,) and v.is_contiguous() for v in tensors.values()
         ):
-            self._columns = {k: (v.dtype, v.shape[1:]) for k, v in tensors.items()}
+            columns = {k: (v.dtype, v.shape[1:]) for k, v in tensors.items()}
+        if columns is not None and columns != self._columns:
             logger.info(
                 "PP stage %s sends its proxy layout before each launch: %s",
                 self._group.rank_in_group,
-                {k: tuple(columns) for k, (_, columns) in self._columns.items()},
+                {k: tuple(shape) for k, (_, shape) in columns.items()},
             )
+        self._columns = columns
 
     def announce(self, rows: int, metadata: Dict[str, Any]) -> bool:
         """Send ``metadata`` and the layout of a proxy of ``rows`` rows, if known."""

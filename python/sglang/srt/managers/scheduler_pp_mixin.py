@@ -1642,7 +1642,9 @@ class SchedulerPPMixin:
     ) -> bool:
         """Send the batch's proxy layout to the next stage before its launch."""
         rows = _pp_text_prefill_rows(batch)
-        if rows is None:
+        # The channel holds one message until its tensors are sent, and an output that
+        # travels the ring leaves before the launch.
+        if rows is None or self.pp_outputs:
             return False
         metadata = {"__msg_type__": "proxy", _PP_ANNOUNCED_KEY: True}
         layout = self._pp_next_batch_layout(batch)
