@@ -243,7 +243,7 @@ jobs:
           if [[ -n "${RUST_PIN}" ]]; then
             docker exec "${CONTAINER_NAME}" rustup default "${RUST_PIN}"
           fi
-          docker exec -w /sglang-checkout/python "${CONTAINER_NAME}" uv pip install --python /opt/venv/bin/python3 --no-cache .
+          docker exec -w /sglang-checkout/python "${CONTAINER_NAME}" uv pip install --python /opt/venv/bin/python3 --no-cache ".[tracing]"
           docker exec "${CONTAINER_NAME}" uv pip install --python /opt/venv/bin/python3 --no-cache --no-deps xgrammar==0.1.33
 
       # Single definition, reused by multimodal-gen-test-1-gpu-xpu below. Here it runs on
@@ -395,7 +395,7 @@ jobs:
           if [[ -n "${RUST_PIN}" ]]; then
             docker exec "${CONTAINER_NAME}" rustup default "${RUST_PIN}"
           fi
-          docker exec -w /sglang-checkout/python "${CONTAINER_NAME}" uv pip install --python /opt/venv/bin/python3 --no-cache .
+          docker exec -w /sglang-checkout/python "${CONTAINER_NAME}" uv pip install --python /opt/venv/bin/python3 --no-cache ".[tracing]"
           docker exec "${CONTAINER_NAME}" uv pip install --python /opt/venv/bin/python3 --no-cache --no-deps xgrammar==0.1.33
 
       - *diffusion-tests
