@@ -813,9 +813,7 @@ class MiniMaxNPUSparseAttnBackend(MiniMaxSparseBaseBackend):
         main_blocks_per_step: int = 1,
     ):
         """NPU block-sparse PREFILL via the ported triton decode kernels."""
-        from sgl_kernel_npu.operators.attention import (
-            flash_decode_bnsd_with_gqa_share_sparse,
-        )
+        from sgl_kernel_npu.operators import attention
 
         page_size = self.page_size
         head_dim = q.shape[2]
@@ -908,33 +906,10 @@ class MiniMaxNPUSparseAttnBackend(MiniMaxSparseBaseBackend):
         )
         main_ns = main_num_stages if main_bps == 1 else min(main_num_stages, 1)
 
-        def _decode_main():
-            return flash_decode_bnsd_with_gqa_share_sparse(
-                q=q,
-                sink=None,
-                k_cache_bnsd=k_bnsd,
-                v_cache_bnsd=v_bnsd,
-                block_table=None,
-                req_to_token=self.req_to_token,
-                req_pool_indices=per_query_req,
-                max_num_blocks=max_blocks,
-                num_pages=num_pages,
-                sanitize_page_ids=True,
-                seq_lens=per_query_seq_lens,
-                block_size=page_size,
-                topk_idx=topk_idx,
-                sm_scale=head_dim**-0.5,
-                topk_blocks_per_step=main_bps,
-                num_warps=main_num_warps,
-                num_stages=main_ns,
-            )
-
-        def _fia_main():
-            from sgl_kernel_npu.operators.attention import (
-                flash_prefill_bnsd_blockq_sparse_fia,
-            )
-
-            return flash_prefill_bnsd_blockq_sparse_fia(
+        # FIA consumes a per-query block table for a single KV head.
+        fia = getattr(attention, "flash_prefill_bnsd_blockq_sparse_fia", None)
+        if num_kv_heads == 1 and fia is not None:
+            return idx_o, fia(
                 q=q,
                 k_cache_bnsd=k_bnsd,
                 v_cache_bnsd=v_bnsd,
@@ -950,10 +925,25 @@ class MiniMaxNPUSparseAttnBackend(MiniMaxSparseBaseBackend):
                 actual_kvlen_out=meta.fia_actual_kvlen_ws,
             )
 
-        use_fia = envs.SGLANG_MINIMAX_NPU_PREFILL_FIA.get() and num_kv_heads == 1
-        o = _fia_main() if use_fia else _decode_main()
-
-        return idx_o, o
+        return idx_o, attention.flash_decode_bnsd_with_gqa_share_sparse(
+            q=q,
+            sink=None,
+            k_cache_bnsd=k_bnsd,
+            v_cache_bnsd=v_bnsd,
+            block_table=None,
+            req_to_token=self.req_to_token,
+            req_pool_indices=per_query_req,
+            max_num_blocks=max_blocks,
+            num_pages=num_pages,
+            sanitize_page_ids=True,
+            seq_lens=per_query_seq_lens,
+            block_size=page_size,
+            topk_idx=topk_idx,
+            sm_scale=head_dim**-0.5,
+            topk_blocks_per_step=main_bps,
+            num_warps=main_num_warps,
+            num_stages=main_ns,
+        )
 
     def _resolve_extend_meta(self, forward_batch: ForwardBatch, q: torch.Tensor):
         """Return (cu_seqlens, seq_lens, prefix_lens); NPU caches per-forward casts."""

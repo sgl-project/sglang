@@ -27,7 +27,6 @@ from sglang.srt.utils.triton_utils import next_power_of_2
 _MXFP8_QUANTIZE_BACKEND = "cute-dsl" if get_platform().is_sm100 else "cuda"
 
 if is_flashinfer_available():
-    from flashinfer import shuffle_matrix_a, shuffle_matrix_sf_a
     from flashinfer.fp4_quantization import block_scale_interleave
     from flashinfer.fused_moe import (
         trtllm_fp4_block_scale_moe,
@@ -43,12 +42,6 @@ logger = logging.getLogger(__name__)
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.token_dispatcher import CombineInput, DispatchOutput
     from sglang.srt.layers.moe.topk import TopKConfig
-
-from sglang.srt.utils.common import get_bool_env_var
-
-_USE_OFFICIAL_SHUFFLE = get_bool_env_var(
-    "SGLANG_MXFP4_USE_OFFICIAL_SHUFFLE", default="true"
-)
 
 
 def _pad_intermediate_size(layer: Module) -> None:
@@ -240,6 +233,7 @@ class Mxfp4FlashinferTrtllmMoEMethod:
 
         self._fp8.process_weights_after_loading(layer)
         layer.use_cuda_mxfp4_decode_moe = False
+        layer.use_cuda_mxfp4_prefill_moe = False
 
         if getattr(layer, "_mega_moe_weights_built", False):
             return
@@ -270,59 +264,48 @@ class Mxfp4FlashinferTrtllmMoEMethod:
 
         epilogue_tile_m = 128
         g1_w, g1_s, g2_w, g2_s = [], [], [], []
-        if _USE_OFFICIAL_SHUFFLE:
-            cache: dict = {}
-            for i in range(num_experts):
-                w13_u8 = w13[i].view(torch.uint8)
-                w13_s_u8 = w13_scale[i].view(torch.uint8)
-                w2_u8 = w2[i].view(torch.uint8)
-                w2_s_u8 = w2_scale[i].view(torch.uint8)
+        # The gated GEMM needs the W3/W1 row permutation before the tile
+        # shuffle. Apply the matching permutation to the scale factors.
+        cache: dict = {}
+        for i in range(num_experts):
+            w13_u8 = w13[i].view(torch.uint8)
+            w13_s_u8 = w13_scale[i].view(torch.uint8)
+            w2_u8 = w2[i].view(torch.uint8)
+            w2_s_u8 = w2_scale[i].view(torch.uint8)
 
-                perm = _maybe_get_cached_w3_w1_permute_indices(
-                    cache,
-                    w13_u8,
-                    epilogue_tile_m,
+            perm = _maybe_get_cached_w3_w1_permute_indices(
+                cache,
+                w13_u8,
+                epilogue_tile_m,
+            )
+            g1_w.append(w13_u8[perm.to(w13_u8.device)].contiguous())
+            perm_sf = _maybe_get_cached_w3_w1_permute_indices(
+                cache,
+                w13_s_u8,
+                epilogue_tile_m,
+                num_elts_per_sf=16,
+            )
+            g1_s.append(
+                block_scale_interleave(
+                    w13_s_u8[perm_sf.to(w13_s_u8.device)].contiguous()
                 )
-                g1_w.append(w13_u8[perm.to(w13_u8.device)].contiguous())
-                perm_sf = _maybe_get_cached_w3_w1_permute_indices(
-                    cache,
-                    w13_s_u8,
-                    epilogue_tile_m,
-                    num_elts_per_sf=16,
-                )
-                g1_s.append(
-                    block_scale_interleave(
-                        w13_s_u8[perm_sf.to(w13_s_u8.device)].contiguous()
-                    )
-                )
+            )
 
-                perm = get_w2_permute_indices_with_cache(
-                    cache,
-                    w2_u8,
-                    epilogue_tile_m,
-                )
-                g2_w.append(w2_u8[perm.to(w2_u8.device)].contiguous())
-                perm_sf = get_w2_permute_indices_with_cache(
-                    cache,
-                    w2_s_u8,
-                    epilogue_tile_m,
-                    num_elts_per_sf=16,
-                )
-                g2_s.append(
-                    block_scale_interleave(
-                        w2_s_u8[perm_sf.to(w2_s_u8.device)].contiguous()
-                    )
-                )
-        else:
-            for i in range(num_experts):
-                g1_w.append(shuffle_matrix_a(w13[i].view(torch.uint8), epilogue_tile_m))
-                g1_s.append(
-                    shuffle_matrix_sf_a(w13_scale[i].view(torch.uint8), epilogue_tile_m)
-                )
-                g2_w.append(shuffle_matrix_a(w2[i].view(torch.uint8), epilogue_tile_m))
-                g2_s.append(
-                    shuffle_matrix_sf_a(w2_scale[i].view(torch.uint8), epilogue_tile_m)
-                )
+            perm = get_w2_permute_indices_with_cache(
+                cache,
+                w2_u8,
+                epilogue_tile_m,
+            )
+            g2_w.append(w2_u8[perm.to(w2_u8.device)].contiguous())
+            perm_sf = get_w2_permute_indices_with_cache(
+                cache,
+                w2_s_u8,
+                epilogue_tile_m,
+                num_elts_per_sf=16,
+            )
+            g2_s.append(
+                block_scale_interleave(w2_s_u8[perm_sf.to(w2_s_u8.device)].contiguous())
+            )
 
         layer.w13_weight = Parameter(torch.stack(g1_w), requires_grad=False)
         layer.w13_weight_scale_inv = Parameter(
@@ -342,7 +325,7 @@ class Mxfp4FlashinferTrtllmMoEMethod:
         self._register_static_scale_ones(layer)
         torch.cuda.empty_cache()
 
-        from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+        from sglang.srt.layers.moe.moe_runner.cuda_moe_sm100 import (
             cuda_mxfp4_decode_moe_supported,
         )
 
@@ -481,7 +464,6 @@ class Mxfp4FlashinferTrtllmMoEMethod:
         from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
             _make_deferred_finalize_output,
             is_deferred_finalize_enabled,
-            run_cuda_mxfp4_decode_moe,
             trtllm_moe_enable_pdl,
         )
 
@@ -495,13 +477,13 @@ class Mxfp4FlashinferTrtllmMoEMethod:
             deferred_output_shape = num_tokens > 32
         else:
             deferred_output_shape = 96 < num_tokens <= 384
-        use_cuda_decode_moe = (
+        use_cuda_moe = (
             layer.use_cuda_mxfp4_decode_moe
             and not bypassed
             and num_tokens <= mxfp4_decode_moe.MAX_TOKENS
         )
         symm_output = None
-        if not defer_finalize or (deferred_output_shape and not use_cuda_decode_moe):
+        if not defer_finalize or (deferred_output_shape and not use_cuda_moe):
             with use_symmetric_memory(
                 get_parallel().tp_group, disabled=not is_allocation_symmetric()
             ):
@@ -521,8 +503,12 @@ class Mxfp4FlashinferTrtllmMoEMethod:
             # The op launches the routing kernel, so the join must precede it.
             torch.cuda.current_stream().wait_event(input_ready)
 
-        if use_cuda_decode_moe:
-            output = run_cuda_mxfp4_decode_moe(
+        if use_cuda_moe:
+            from sglang.srt.layers.moe.moe_runner.cuda_moe_sm100 import (
+                run_cuda_mxfp4_moe,
+            )
+
+            output = run_cuda_mxfp4_moe(
                 x_quant,
                 x_scale,
                 topk_output.topk_ids,

@@ -29,9 +29,6 @@ MAX_CONTEXT = 512
 OUT_LOC_BASE = NUM_REQ_SLOTS * MAX_CONTEXT + 1
 NUM_FULL_SLOTS = OUT_LOC_BASE + 4096
 _HIP_RADIX = "sglang.srt.layers.attention.deepseek_v4_backend_hip_radix"
-# Module flag picking how the DSpark draft bucket is prepared out of graph: raw
-# inputs materialized in init_forward_metadata_in_graph, or eager DSV4Metadata.
-_RAW_DSPARK_FLAG = f"{_HIP_RADIX}._DSPARK_DRAFT_RAW_METADATA"
 
 
 def _make_backend(*, block_size, device, is_dspark_draft=True, low_ratios=()):
@@ -202,57 +199,6 @@ class TestDSV4HipBreakableCudaGraphMetadata(unittest.TestCase):
         self.assertEqual(core.unified.pf_chunk_start.tolist(), [0, 1, 1, 0])
         self.assertEqual(core.unified.pf_cu_q.tolist(), [0, 1, 1, 0])
         self.assertEqual(core.unified.pf_final_pos.tolist(), [0, 2, 2, 128])
-
-    def test_eager_prefill_marks_host_proven_token_count_exact(self):
-        backend = object.__new__(DeepseekV4HipRadixBackend)
-        backend.low_ratios = ()
-        backend.has_c4 = True
-        backend.has_c128 = True
-        backend.req_to_token = torch.zeros((2, 8), dtype=torch.int32)
-        backend.token_to_kv_pool = object()
-        core = self._make_core_metadata(0)
-        extend_start_loc = torch.tensor([0, 1], dtype=torch.int32)
-        backend.make_core_attn_metadata = mock.Mock(return_value=core)
-        backend._attach_unified_kv_prefill_meta = mock.Mock()
-        backend.init_forward_metadata_indexer = mock.Mock(return_value=None)
-
-        with (
-            mock.patch(
-                "sglang.kernels.ops.attention.dsv4.attn_metadata_kernels."
-                "ExpandPrefillCausally.execute",
-                return_value=SimpleNamespace(
-                    seq_lens_casual=core.seq_lens_casual,
-                    req_pool_indices_repeated=torch.tensor(
-                        [7, 9, 9], dtype=torch.int32
-                    ),
-                ),
-            ) as expand_prefill,
-            mock.patch(
-                "sglang.srt.layers.attention.deepseek_v4_backend_hip_radix."
-                "create_paged_compressor_data",
-                return_value=None,
-            ),
-        ):
-            backend.init_forward_metadata_prefill(
-                max_seq_len=4096,
-                req_pool_indices=torch.tensor([7, 9], dtype=torch.int32),
-                seq_lens=torch.tensor([1, 3], dtype=torch.int32),
-                seq_lens_cpu=[1, 3],
-                out_cache_loc=torch.zeros(3, dtype=torch.int64),
-                num_tokens=3,
-                extend_seq_lens=torch.tensor([1, 2], dtype=torch.int32),
-                extend_seq_lens_cpu=[1, 2],
-                extend_start_loc=extend_start_loc,
-                use_prefill_cuda_graph=False,
-                exact_num_tokens=False,
-            )
-
-        self.assertIs(
-            expand_prefill.call_args.kwargs["extend_start_loc"], extend_start_loc
-        )
-        self.assertTrue(
-            backend._attach_unified_kv_prefill_meta.call_args.kwargs["exact_num_tokens"]
-        )
 
     def test_cp_prefill_attaches_before_reindex(self):
         for need_compress in (False, True):
@@ -703,7 +649,7 @@ class TestDsparkDraftBlockWindowHip(CustomTestCase):
             for cpu_mirror in (True, False):
                 with (
                     self.subTest(raw=raw, cpu_mirror=cpu_mirror),
-                    mock.patch(_RAW_DSPARK_FLAG, raw),
+                    mock.patch(f"{_HIP_RADIX}._IS_HIP_BUILD", raw),
                 ):
                     self._check_block_window_replay(cpu_mirror=cpu_mirror, raw=raw)
 
@@ -791,7 +737,7 @@ class TestAiterSparseLengthFoldPerStep(CustomTestCase):
     def setUp(self):
         # Only an eager-built bucket keeps its core across steps; the raw path
         # materializes a fresh one inside the graph every forward.
-        patcher = mock.patch(_RAW_DSPARK_FLAG, False)
+        patcher = mock.patch(f"{_HIP_RADIX}._IS_HIP_BUILD", False)
         patcher.start()
         self.addCleanup(patcher.stop)
 

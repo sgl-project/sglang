@@ -12,13 +12,15 @@ import pytest
 import torch
 
 from sglang.kernels.ops.attention.minimax_sparse.common import utils as sparse_utils
+from sglang.kernels.ops.attention.minimax_sparse.decode import (
+    flash_with_topk_idx as decode_module,
+)
 from sglang.kernels.ops.attention.minimax_sparse.decode.flash_with_topk_idx import (
     flash_decode_with_topk_idx,
 )
 from sglang.kernels.ops.attention.minimax_sparse.decode.topk_sparse import (
     flash_decode_with_gqa_share_sparse,
 )
-from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_amd_ci
 
 register_amd_ci(est_time=60, suite="base-b-test-1-gpu-small-amd-mi35x")
@@ -120,7 +122,7 @@ def test_topk_fallback_score_ties_batch_invariant():
     period = 4 * BLOCK_SIZE  # request 0's blocks repeat four contents: scores tie
     k[:MAX_KV_LEN] = k[:period].repeat(MAX_KV_LEN // period, 1, 1)
     pool = (q, k, v, req_to_token, seq_lens)
-    with envs.SGLANG_OPT_USE_MINIMAX_DECODE_TOPK_RADIX.override(False):
+    with patch.object(decode_module, "_JIT_TOPK_MAX_NUM_BLOCKS", 0):
         alone = _decode_topk(*pool, [0])
         for pos, slots in _batches(seed=6):
             assert torch.equal(_decode_topk(*pool, slots)[:, pos], alone[:, 0]), (

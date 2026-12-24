@@ -93,6 +93,9 @@ _is_xpu = is_xpu()
 _is_musa = is_musa()
 _is_mlu = is_mlu()
 
+if _is_npu:
+    from sglang.srt.hardware_backend.npu.collectives import reduce_scatter_as_all_reduce
+
 TensorMetadata = namedtuple("TensorMetadata", ["device", "dtype", "size"])
 
 # use int value instead of ReduceOp.SUM to support torch compile
@@ -621,6 +624,8 @@ class GroupCoordinator:
 
         self.ca_comm: Optional[Any] = None
         self.qr_comm: Optional[QuickAllReduce] = None
+        self.tlx_ar_comm: Optional[Any] = None
+        self._on_destroy: List[Callable[[], None]] = []
 
         self.pcie_ipc_comm: Optional[Any] = None
         from sglang.srt.distributed.device_communicators.pcie_ipc_ar import (
@@ -658,6 +663,14 @@ class GroupCoordinator:
                 logger.warning(
                     f"Setup Custom allreduce failed with {e}. To silence this "
                     "warning, specify --disable-custom-all-reduce explicitly."
+                )
+            if is_hip():
+                from sglang.srt.distributed.device_communicators.tlx_all_reduce import (
+                    maybe_create_tlx_all_reduce,
+                )
+
+                self.tlx_ar_comm = maybe_create_tlx_all_reduce(
+                    group=self.cpu_group, device=self.device, world_size=self.world_size
                 )
 
             if self.use_quick_allreduce and is_hip():
@@ -890,6 +903,7 @@ class GroupCoordinator:
             # outplace custom op.
             if (
                 self.ca_comm is None
+                and self.tlx_ar_comm is None
                 and self.qr_comm is None
                 and self.pymscclpp_comm is None
                 and self.torch_symm_mem_comm is None
@@ -911,6 +925,8 @@ class GroupCoordinator:
             self.ca_comm is not None
             and not self.ca_comm.disabled
             and self.ca_comm.should_custom_ar(input_)
+        ) or (
+            self.tlx_ar_comm is not None and self.tlx_ar_comm.should_all_reduce(input_)
         )
         if (
             pynccl_comm is not None
@@ -1114,6 +1130,13 @@ class GroupCoordinator:
                 self.pymscclpp_comm is not None
                 and self.pymscclpp_comm.should_mscclpp_allreduce(input_)
             )
+        # Ahead of ``ca``: SGLANG_USE_TLX_ALLREDUCE replaces aiter's kernels for the messages it accepts.
+        if (
+            self.tlx_ar_comm is not None
+            and not should_use_pymscclpp_allreduce
+            and self.tlx_ar_comm.should_all_reduce(input_)
+        ):
+            return "tlx"
         if (
             self.ca_comm is not None
             and not self.ca_comm.disabled
@@ -1202,6 +1225,8 @@ class GroupCoordinator:
         qr_comm = self.qr_comm
         pymscclpp_comm = self.pymscclpp_comm
         torch_symm_mem_comm = self.torch_symm_mem_comm
+        if outplace_all_reduce_method == "tlx":
+            return self.tlx_ar_comm.all_reduce(input_)
         assert any([qr_comm, ca_comm, pymscclpp_comm, torch_symm_mem_comm, pynccl_comm])
         if outplace_all_reduce_method == "ca":
             assert not ca_comm.disabled
@@ -1282,21 +1307,36 @@ class GroupCoordinator:
         output: torch.Tensor,
         input: torch.Tensor,
     ) -> torch.Tensor:
+        if _is_npu and reduce_scatter_as_all_reduce(self, output, input):
+            return output
+
+        # PyTorch assumes contiguous tensors: ProcessGroupNCCL2 fails on non-contiguous
+        # ones, ProcessGroupNCCL returns wrong results; pynccl ignores strides too.
+        # See https://github.com/pytorch/pytorch/issues/209788
+        out_c = (
+            output
+            if output.is_contiguous()
+            else torch.empty_like(output, memory_format=torch.contiguous_format)
+        )
+        input = input.contiguous()
+
         pynccl_comm = self.get_available_pynccl_comm()
         if pynccl_comm is not None and (
             not pynccl_comm.disabled or self.is_symmetric_memory_enabled()
         ):
             self.debug_check_symmetric_mempool(
-                self, {"output": output, "input": input}, "reduce_scatter_tensor"
+                self, {"output": out_c, "input": input}, "reduce_scatter_tensor"
             )
             with pynccl_comm.change_state(enable=True):
-                pynccl_comm.reduce_scatter(output, input)
+                pynccl_comm.reduce_scatter(out_c, input)
         elif _is_cpu and is_shm_available(
             input.dtype, self.world_size, self.local_size
         ):
-            torch.ops.sgl_kernel.shm_reduce_scatter_tensor(output, input, REDUCE_OP_SUM)
+            torch.ops.sgl_kernel.shm_reduce_scatter_tensor(out_c, input, REDUCE_OP_SUM)
         else:
-            reduce_scatter_single(output, input, group=self.device_group)
+            reduce_scatter_single(out_c, input, group=self.device_group)
+        if out_c is not output:
+            output.copy_(out_c)
         return output
 
     def reduce_scatter_tensor(self, output: torch.Tensor, input: torch.Tensor):
@@ -1386,7 +1426,18 @@ class GroupCoordinator:
         input_list: List[torch.Tensor],
     ) -> None:
         # TODO(ch-wan): support other backends
-        torch.distributed.reduce_scatter(output, input_list, group=self.device_group)
+        # See _reduce_scatter_tensor (https://github.com/pytorch/pytorch/issues/209788):
+        # torch NCCL process groups need contiguous tensors.
+        out_c = (
+            output
+            if output.is_contiguous()
+            else torch.empty_like(output, memory_format=torch.contiguous_format)
+        )
+        torch.distributed.reduce_scatter(
+            out_c, [t.contiguous() for t in input_list], group=self.device_group
+        )
+        if out_c is not output:
+            output.copy_(out_c)
         return output
 
     def _deterministic_reduce_scatterv(
@@ -1425,6 +1476,8 @@ class GroupCoordinator:
         group = self.device_group
         if self.world_size == 1:
             output.copy_(input)
+        elif _is_npu and reduce_scatter_as_all_reduce(self, output, input, sizes):
+            return
         elif sizes is not None:
             input_list = []
             offset = 0
@@ -1475,7 +1528,8 @@ class GroupCoordinator:
         return output
 
     def _all_gather_into_tensor(self, output: torch.Tensor, input: torch.Tensor):
-        # Custom all-gather (ROCm): AITER's, or carv2's on gfx1250 SPX TP2/TP4.
+        # Custom all-gather (ROCm): AITER's, or carv2's on gfx1250 SPX TP2/TP4
+        # and partition-pair TP4/TP6/TP8.
         # Set SGLANG_USE_AITER_AG=0 to disable both.
         # The communicator's should_custom_ag owns shape/layout validation
         # (for AITER: 16B alignment, weak-contiguous, supported topology, and
@@ -2067,6 +2121,10 @@ class GroupCoordinator:
             if all_gather_group is not None and tensor.numel() % all_gather_size == 0:
                 tensor = tensor.reshape(all_gather_size, -1)[all_gather_rank]
 
+            # P2P sends the raw storage: make it contiguous so the receiver's
+            # contiguous buffer sees the right element order
+            # (see https://github.com/pytorch/pytorch/issues/209788).
+            tensor = tensor.contiguous()
             if tensor.is_cpu:
                 work = host_send_func(tensor, self.ranks[dst], group=metadata_group)
             else:
@@ -2282,6 +2340,7 @@ class GroupCoordinator:
                 send_t = send_t.reshape(send_all_gather_group.world_size, -1)[
                     send_all_gather_group.rank_in_group
                 ]
+            send_t = send_t.contiguous()  # see send_tensor_dict
             comm_group = metadata_group if send_t.is_cpu else group
             tensor_ops.append(
                 torch.distributed.P2POp(
@@ -2344,7 +2403,16 @@ class GroupCoordinator:
             torch.distributed.recv(tensor, self.ranks[src], self.device_group)
         return tensor
 
+    def on_destroy(self, close: Callable[[], None]) -> None:
+        """Run ``close`` at the start of ``destroy()``, while both process groups exist, latest first: for resources
+        bound to this group that its owner keeps outside it. ``close`` may be collective, so every rank registers the
+        same callbacks in the same order."""
+        self._on_destroy.append(close)
+
     def destroy(self):
+        callbacks, self._on_destroy = self._on_destroy, []
+        for close in reversed(callbacks):
+            close()
         # Must precede destroy_process_group(): FlashInfer's workspace
         # teardown collectives on the group it was built with.
         if self.pcie_ipc_comm is not None:
@@ -2353,6 +2421,10 @@ class GroupCoordinator:
         # Also before destroy_process_group(): the symmetric workspace is released
         # collectively on cpu_group, after the custom all-reduce drops its views.
         self.ca_comm = None
+        # Also before destroy_process_group(): its raw HIP buffers are freed collectively on cpu_group.
+        if self.tlx_ar_comm is not None:
+            self.tlx_ar_comm.close()
+            self.tlx_ar_comm = None
         if self.cpu_group is not None:
             from sglang.srt.distributed.device_communicators.symm_workspace import (
                 close_group_symm_workspaces,
