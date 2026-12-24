@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Dict, List, Sequence, Tuple
+from typing import Dict, List, Sequence
 
 import msgspec
 import numpy as np
@@ -51,9 +51,13 @@ class MooncakeTransport(Transport):
     def __init__(self, *, engine):
         # Shared with HiCache, the encoder and elastic EP: close() never destroys it.
         self._engine = engine
-        # (ptr, length) each key is registered with. Keys sharing a region share
-        # one engine registration: double registration fails in the engine.
-        self._registrations: Dict[BufferKey, Tuple[int, int]] = {}
+        # Mooncake unregisters by base address, even when different batches
+        # of views require different lengths for the same allocation.
+        self._bases: Dict[BufferKey, int] = {}
+        self._lengths: Dict[int, int] = {}
+        # Offsets in Copy are relative to the original view, even when multiple
+        # views share a larger physical registration.
+        self._view_ptrs: Dict[BufferKey, int] = {}
 
     @property
     def session_id(self) -> str:
@@ -64,41 +68,76 @@ class MooncakeTransport(Transport):
             [Registration(key=key, ptr=ptr, length=length, device=device)]
         )
 
-    def register_all(self, registrations: Sequence[Registration]) -> None:
+    def register_all(
+        self,
+        registrations: Sequence[Registration],
+        *,
+        register_allocation_spans: bool = False,
+    ) -> None:
         """Register in one batch_register call: Ascend's MemFabric merges
-        overlapping 2 MiB aligned ranges only within one batch."""
-        self.deregister(
-            [
-                r.key
-                for r in registrations
-                if self._registrations.get(r.key, (r.ptr, r.length))
-                != (r.ptr, r.length)
-            ]
-        )
-        registered_regions = set(self._registrations.values())
-        new_regions = []
+        overlapping 2 MiB aligned ranges only within one batch. Growing a
+        live span replaces it, so local and peer transfers using that
+        allocation must be quiescent, just as for deregister().
+        """
+        views = [(r.ptr, r.length) for r in registrations if r.length]
+        if register_allocation_spans:
+            from sglang.srt.disaggregation.mooncake.npu_registration import (
+                registration_spans,
+            )
+
+            regions = registration_spans(views)
+        else:
+            regions = {view: view for view in views}
+        bases = self._bases.copy()
+        lengths = self._lengths.copy()
         for r in registrations:
-            if r.length == 0:
-                # Elided DSA index-K layers keep a 0-row buffer for alignment;
-                # the engine rejects zero-length regions and nothing writes them.
+            if not r.length:
+                # A zero-row layer has a wire key but no engine registration.
+                bases.pop(r.key, None)
                 continue
-            region = (r.ptr, r.length)
-            if region not in registered_regions:
-                registered_regions.add(region)
-                new_regions.append(region)
-            self._registrations[r.key] = region
-        if new_regions:
-            ptrs, lens = zip(*new_regions)
-            self._engine.batch_register(list(ptrs), list(lens))
+            base, length = regions[(r.ptr, r.length)]
+            bases[r.key] = base
+            lengths[base] = max(lengths.get(base, 0), length)
+
+        self._update_registrations(bases, lengths)
+        for r in registrations:
+            if r.length:
+                self._view_ptrs[r.key] = r.ptr
+            else:
+                self._view_ptrs.pop(r.key, None)
 
     def deregister(self, keys: Sequence[BufferKey]) -> None:
         """Unregister `keys`, preserving regions still held by other keys."""
-        released_regions = {
-            self._registrations.pop(key) for key in keys if key in self._registrations
-        }
-        unused_regions = released_regions - set(self._registrations.values())
-        if unused_regions:
-            self._engine.batch_deregister([ptr for ptr, _ in unused_regions])
+        bases = self._bases.copy()
+        for key in keys:
+            bases.pop(key, None)
+        self._update_registrations(bases, self._lengths)
+        for key in keys:
+            self._view_ptrs.pop(key, None)
+
+    def _update_registrations(
+        self, bases: Dict[BufferKey, int], lengths: Dict[int, int]
+    ) -> None:
+        # Keep the larger span until its last key goes away. A shorter view
+        # can reuse it without disturbing the existing registration.
+        live = set(bases.values())
+        lengths = {base: size for base, size in lengths.items() if base in live}
+        remove = [b for b, size in self._lengths.items() if lengths.get(b) != size]
+        add = [b for b, size in lengths.items() if self._lengths.get(b) != size]
+        if remove and self._engine.batch_deregister(remove) != 0:
+            raise RuntimeError("Failed to deregister Mooncake memory")
+        if add:
+            try:
+                self._engine.batch_register(add, [lengths[b] for b in add])
+            except Exception:
+                if remove:
+                    self._engine.batch_register(
+                        remove, [self._lengths[b] for b in remove]
+                    )
+                raise
+
+        self._bases = bases
+        self._lengths = lengths
 
     def import_registration(
         self, *, session_id: str, bases: Dict[BufferKey, int]
@@ -124,9 +163,7 @@ class MooncakeTransport(Transport):
         if not copies:
             return []
         # uint64: XPU pointers can set bit 63.
-        src_addrs = [
-            np.uint64(self._registrations[c.src][0]) + c.ranges[:, 0] for c in copies
-        ]
+        src_addrs = [np.uint64(self._view_ptrs[c.src]) + c.ranges[:, 0] for c in copies]
         dst_addrs = [np.uint64(remote.bases[c.dst]) + c.ranges[:, 1] for c in copies]
         lengths = [c.ranges[:, 2] for c in copies]
         ret = self._engine.batch_transfer_sync(
@@ -154,4 +191,4 @@ class MooncakeTransport(Transport):
         return self._engine.send_probe(session_id)
 
     def close(self) -> None:
-        self.deregister(list(self._registrations))
+        self.deregister(list(self._bases))
