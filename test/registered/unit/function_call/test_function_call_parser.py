@@ -3060,6 +3060,31 @@ class TestGlm4MoeDetector(CustomTestCase):
                     self._parse_raw_null_argument(parameters), ("None", {"null"})
                 )
 
+    def test_streaming_value_ending_with_closing_tag_prefix(self):
+        cases = [
+            (
+                "<tool_call>get_weather\n"
+                "<arg_key>city</arg_key><arg_value>a <</arg_value></tool_call>",
+                {"city": "a <"},
+            ),
+            (
+                "<tool_call>get_weather\n"
+                "<arg_key>city</arg_key><arg_value>foo </a</arg_value>"
+                "<arg_key>date</arg_key><arg_value>2024-06-27</arg_value>"
+                "</tool_call>",
+                {"city": "foo </a", "date": "2024-06-27"},
+            ),
+        ]
+        for text, expected in cases:
+            with self.subTest(expected=expected):
+                detector = Glm4MoeDetector()
+                tool_calls = _collect_tool_list(
+                    detector, self.tools, list(text), skip_unindexed=True
+                )
+                self.assertEqual(len(tool_calls), 1)
+                self.assertEqual(tool_calls[0]["name"], "get_weather")
+                self.assertEqual(json.loads(tool_calls[0]["parameters"]), expected)
+
 
 class TestGlm47MoeDetector(unittest.TestCase):
     def setUp(self):
@@ -3321,6 +3346,24 @@ class TestGlm47MoeDetector(unittest.TestCase):
             self.assertIsNotNone(constraint)
             self.assertEqual("json_schema", constraint[0])
             _glm47_native_structural_tag_available.cache_clear()
+
+    def test_streaming_value_ending_with_closing_tag_prefix(self):
+        text = (
+            "<tool_call>get_weather\n"
+            "<arg_key>city</arg_key><arg_value>x <</arg_value>"
+            "<arg_key>date</arg_key><arg_value>2024-06-27</arg_value>"
+            "</tool_call>"
+        )
+        detector = Glm47MoeDetector()
+        tool_calls = _collect_tool_list(
+            detector, self.tools, list(text), skip_unindexed=True
+        )
+        self.assertEqual(len(tool_calls), 1)
+        self.assertEqual(tool_calls[0]["name"], "get_weather")
+        self.assertEqual(
+            json.loads(tool_calls[0]["parameters"]),
+            {"city": "x <", "date": "2024-06-27"},
+        )
 
 
 class TestGlm47FullAssistantGrammar(unittest.TestCase):

@@ -593,34 +593,45 @@ class Glm4MoeDetector(BaseFormatDetector):
                     ) and closing_tag.startswith(self._xml_tag_buffer)
 
                     if not is_potential_closing:
-                        content = self._xml_tag_buffer
                         # Use cached value type for consistency
                         value_type = self._cached_value_type or "string"
 
-                        if value_type == "string":
+                        if (
+                            value_type == "string"
+                            and self._cached_value_allows_null
+                            and _is_potential_json_null(self._xml_tag_buffer)
+                        ):
                             # Delay only the prefix needed to distinguish JSON null
                             # from an ordinary nullable string such as "nullish".
-                            if (
-                                self._cached_value_allows_null
-                                and _is_potential_json_null(self._xml_tag_buffer)
-                            ):
-                                continue
-                            if not self._value_started:
-                                json_output += '"'
-                                self._value_started = True
+                            continue
+
+                        partial_len = self._ends_with_partial_token(
+                            self._xml_tag_buffer, closing_tag
+                        )
+                        if partial_len:
+                            content = self._xml_tag_buffer[:-partial_len]
+                            remaining = self._xml_tag_buffer[-partial_len:]
+                        else:
+                            content = self._xml_tag_buffer
+                            remaining = ""
+
+                        if value_type == "string":
                             if content:
+                                if not self._value_started:
+                                    json_output += '"'
+                                    self._value_started = True
                                 json_output += json.dumps(content, ensure_ascii=False)[
                                     1:-1
                                 ]
                                 self._current_value += content
-                                self._xml_tag_buffer = ""
+                                self._xml_tag_buffer = remaining
                         elif value_type == "number":
                             if content:
                                 if not self._value_started:
                                     self._value_started = True
                                 json_output += content
                                 self._current_value += content
-                                self._xml_tag_buffer = ""
+                                self._xml_tag_buffer = remaining
                         else:
                             # For object/array types, output as-is
                             if content:
@@ -628,7 +639,7 @@ class Glm4MoeDetector(BaseFormatDetector):
                                     self._value_started = True
                                 json_output += content
                                 self._current_value += content
-                                self._xml_tag_buffer = ""
+                                self._xml_tag_buffer = remaining
 
         return json_output
 

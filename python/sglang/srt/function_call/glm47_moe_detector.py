@@ -511,22 +511,30 @@ class Glm47MoeDetector(BaseFormatDetector):
                     ) and closing_tag.startswith(self._xml_tag_buffer)
 
                     if not is_potential_closing:
-                        content = self._xml_tag_buffer
+                        partial_len = self._ends_with_partial_token(
+                            self._xml_tag_buffer, closing_tag
+                        )
+                        if partial_len:
+                            content = self._xml_tag_buffer[:-partial_len]
+                            remaining = self._xml_tag_buffer[-partial_len:]
+                        else:
+                            content = self._xml_tag_buffer
+                            remaining = ""
                         value_type = self._cached_value_type or "string"
 
                         if value_type in ("auto", "number", "integer"):
                             self._current_value += content
-                            self._xml_tag_buffer = ""
+                            self._xml_tag_buffer = remaining
                         elif value_type == "string":
-                            if not self._value_started:
-                                json_output += '"'
-                                self._value_started = True
                             if content:
+                                if not self._value_started:
+                                    json_output += '"'
+                                    self._value_started = True
                                 json_output += json.dumps(content, ensure_ascii=False)[
                                     1:-1
                                 ]
                                 self._current_value += content
-                                self._xml_tag_buffer = ""
+                                self._xml_tag_buffer = remaining
                         else:
                             # object/array/boolean values stream through verbatim
                             if content:
@@ -534,7 +542,7 @@ class Glm47MoeDetector(BaseFormatDetector):
                                     self._value_started = True
                                 json_output += content
                                 self._current_value += content
-                                self._xml_tag_buffer = ""
+                                self._xml_tag_buffer = remaining
 
         return json_output
 
