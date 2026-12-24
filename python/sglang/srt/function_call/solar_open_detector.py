@@ -21,6 +21,28 @@ _CALL_ARGS = "<|tool_call:args|>"
 _ID_PATTERN = re.compile(r"[a-z0-9]{10}")
 
 
+def _has_call_end(buffer: str) -> bool:
+    """Find a close marker that is not part of a quoted JSON argument."""
+    header, _, arguments = buffer.partition(_CALL_ARGS)
+    if _CALL_END in header:
+        return True
+
+    in_string = escaped = False
+    for index, char in enumerate(arguments):
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+        elif arguments.startswith(_CALL_END, index):
+            return True
+    return False
+
+
 class SolarOpenDetector(BaseFormatDetector):
     """Emit each complete JSON-object call atomically across split markers."""
 
@@ -182,7 +204,7 @@ class SolarOpenDetector(BaseFormatDetector):
         if self._buffer.strip() and not _GROUP_END.startswith(self._buffer.strip()):
             self._set_error(
                 "Unparsed Solar Open tool call",
-                incomplete=_CALL_END not in self._buffer,
+                incomplete=not _has_call_end(self._buffer),
             )
         elif not self._group_has_call:
             self._set_error("Empty Solar Open tool call group", incomplete=True)
