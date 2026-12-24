@@ -18,8 +18,36 @@ from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.runtime_context import get_model, get_parallel
+from sglang.srt.utils import use_intel_amx_backend
 
 BertConfig = None
+
+
+def _residual_layer_norm(
+    *,
+    residual: torch.Tensor,
+    projection: torch.Tensor,
+    layer_norm: nn.LayerNorm,
+    use_amx: bool,
+) -> torch.Tensor:
+    if (
+        use_amx
+        and projection.dtype in (torch.bfloat16, torch.float16)
+        and projection.dtype == residual.dtype == layer_norm.weight.dtype
+        and (layer_norm.bias is None or layer_norm.bias.dtype == projection.dtype)
+        and projection.shape == residual.shape
+        and projection.ndim in (2, 3)
+        and projection.is_contiguous()
+        and residual.is_contiguous()
+    ):
+        return torch.ops.sgl_kernel.fused_add_layernorm_cpu(
+            input=residual,
+            residual=projection,
+            weight=layer_norm.weight,
+            bias=layer_norm.bias,
+            eps=layer_norm.eps,
+        )
+    return layer_norm(projection + residual)
 
 
 class BertEmbedding(nn.Module):
@@ -279,8 +307,12 @@ class BertSelfOutput(nn.Module):
         self, hidden_states: torch.Tensor, input_tensor: torch.Tensor
     ) -> torch.Tensor:
         hidden_states, _ = self.dense(hidden_states)
-        hidden_states = self.LayerNorm(hidden_states + input_tensor)
-        return hidden_states
+        return _residual_layer_norm(
+            residual=input_tensor,
+            projection=hidden_states,
+            layer_norm=self.LayerNorm,
+            use_amx=use_intel_amx_backend(self.dense),
+        )
 
 
 class BertIntermediate(nn.Module):
@@ -333,8 +365,12 @@ class BertOutput(nn.Module):
         self, hidden_states: torch.Tensor, input_tensor: torch.Tensor
     ) -> torch.Tensor:
         hidden_states, _ = self.dense(hidden_states)
-        hidden_states = self.LayerNorm(hidden_states + input_tensor)
-        return hidden_states
+        return _residual_layer_norm(
+            residual=input_tensor,
+            projection=hidden_states,
+            layer_norm=self.LayerNorm,
+            use_amx=use_intel_amx_backend(self.dense),
+        )
 
 
 class BertModel(nn.Module):
