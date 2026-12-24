@@ -97,6 +97,9 @@ if _is_npu:
     from sglang.srt.hardware_backend.npu.collectives import reduce_scatter_as_all_reduce
 
 TensorMetadata = namedtuple("TensorMetadata", ["device", "dtype", "size"])
+# Distinct from TensorMetadata so the optional host receive can forward this
+# descriptor unchanged without consuming a CPU tensor or reserving a user key.
+_SdmaTensor = namedtuple("_SdmaTensor", ["metadata", "ticket", "offset"])
 
 # use int value instead of ReduceOp.SUM to support torch compile
 REDUCE_OP_SUM = int(torch.distributed.ReduceOp.SUM)
@@ -188,7 +191,7 @@ class GraphCaptureContext:
 
 @dataclass
 class P2PWork:
-    work: Optional[torch.distributed.Work]
+    work: Optional[Union[torch.distributed.Work, torch.cuda.Event]]
     payload: Optional[torch.Tensor]
 
     def wait(self) -> None:
@@ -408,6 +411,8 @@ class GroupCoordinator:
         a specific implementation (e.g. switch allreduce implementation
         based on the tensor size and cuda graph mode).
     """
+
+    pp_sdma: Optional[Any] = None
 
     # available attributes:
     rank: int  # global rank
@@ -2110,7 +2115,27 @@ class GroupCoordinator:
         host_send_func = (
             isend_outside_profiler if async_send else torch.distributed.send
         )
+        sdma = None
+        if self.pp_sdma is not None and async_send and all_gather_size == 1:
+            sdma = self.pp_sdma.send(dst, tensor_list)
+            if sdma is not None:
+                offsets, ticket, done = sdma
+                ordinal = 0
+                for pos, (key, value) in enumerate(metadata_list):
+                    if isinstance(value, TensorMetadata):
+                        if ordinal in offsets:
+                            metadata_list[pos] = (
+                                key,
+                                _SdmaTensor(value, ticket, offsets[ordinal]),
+                            )
+                        ordinal += 1
+                tensor_list = [t for i, t in enumerate(tensor_list) if i not in offsets]
+
         p2p_works = self.send_object(metadata_list, dst=dst, async_send=async_send)
+        if sdma is not None:
+            # Event.wait() fences the scheduler's communication stream. The
+            # sending stream already recorded each tensor's allocator lifetime.
+            p2p_works.append(P2PWork(done, None))
 
         for tensor in tensor_list:
             if tensor.numel() == 0:
@@ -2182,7 +2207,15 @@ class GroupCoordinator:
             self.recv_object(src=src) if host_part is None else host_part.metadata_list
         )
         tensor_dict: Dict[str, Any] = {}
+        sdma_entries = []
         for key, value in recv_metadata_list:
+            if isinstance(value, _SdmaTensor):
+                if self.pp_sdma is None:
+                    raise RuntimeError("PP SDMA message received without a channel")
+                tensor = _recv_buffer(value.metadata, None)
+                sdma_entries.append((tensor, value.ticket, value.offset))
+                tensor_dict[key] = tensor
+                continue
             if isinstance(value, TensorMetadata):
                 # send-allgather: send only a slice, then do allgather.
                 use_all_gather = _is_send_allgather_slice(value, all_gather_group)
@@ -2208,6 +2241,8 @@ class GroupCoordinator:
                 tensor_dict[key] = tensor
             else:
                 tensor_dict[key] = value
+        if sdma_entries:
+            self.pp_sdma.receive(src, sdma_entries)
         return tensor_dict
 
     def send_recv_tensor_dict(
@@ -2413,6 +2448,9 @@ class GroupCoordinator:
         callbacks, self._on_destroy = self._on_destroy, []
         for close in reversed(callbacks):
             close()
+        if self.pp_sdma is not None:
+            self.pp_sdma.close()
+            self.pp_sdma = None
         # Must precede destroy_process_group(): FlashInfer's workspace
         # teardown collectives on the group it was built with.
         if self.pcie_ipc_comm is not None:
@@ -3351,6 +3389,18 @@ def initialize_model_parallel(
         rank_offset=rank_offset,
         max_world_size=max_world_size,
     )
+
+    if (
+        envs.SGLANG_PP_SDMA.get()
+        and is_hip()
+        and tensor_model_parallel_size == 1
+        and pipeline_model_parallel_size > 1
+        and torch.distributed.get_backend(_PP.cpu_group) == Backend.GLOO
+        and all(in_the_same_node_as(_PP.cpu_group))
+    ):
+        from sglang.srt.distributed.device_communicators.pp_sdma import PipelineSDMA
+
+        _PP.pp_sdma = PipelineSDMA.create(_PP.cpu_group, _PP.device)
 
     # The one-layer draft uses a singleton PP group; every rank creates all groups
     # because new_group is collective.
