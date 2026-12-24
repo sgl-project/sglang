@@ -326,6 +326,10 @@ class OpenAIServingCompletion(OpenAIServingBase):
                             output_top_logprobs = output_top_logprobs[
                                 n_prev_token:total_output_logprobs
                             ]
+                        elif output_top_logprobs:
+                            output_top_logprobs = output_top_logprobs[
+                                : len(output_token_logprobs)
+                            ]
                         logprobs = to_openai_style_logprobs(
                             input_token_logprobs=input_token_logprobs,
                             input_top_logprobs=input_top_logprobs,
@@ -623,15 +627,21 @@ class OpenAIServingCompletion(OpenAIServingBase):
                     input_token_logprobs = None
                     input_top_logprobs = None
 
+                output_token_logprobs = ret_item["meta_info"].get(
+                    "output_token_logprobs", []
+                )
+                output_top_logprobs = ret_item["meta_info"].get(
+                    "output_top_logprobs", []
+                )
+                if output_top_logprobs:
+                    output_top_logprobs = output_top_logprobs[
+                        : len(output_token_logprobs)
+                    ]
                 logprobs = to_openai_style_logprobs(
                     input_token_logprobs=input_token_logprobs,
                     input_top_logprobs=input_top_logprobs,
-                    output_token_logprobs=ret_item["meta_info"].get(
-                        "output_token_logprobs", []
-                    ),
-                    output_top_logprobs=ret_item["meta_info"].get(
-                        "output_top_logprobs", []
-                    ),
+                    output_token_logprobs=output_token_logprobs,
+                    output_top_logprobs=output_top_logprobs,
                     tokenizer=self.tokenizer_manager.tokenizer,
                 )
 

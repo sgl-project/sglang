@@ -12,7 +12,11 @@ from sglang.srt.layers.logits_processor import (
     SamplingMaskStatus,
 )
 from sglang.srt.managers.req import Req
-from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_MATCHED_TOKEN
+from sglang.srt.managers.req_types import (
+    FINISH_ABORT,
+    FINISH_LENGTH,
+    FINISH_MATCHED_TOKEN,
+)
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
 )
@@ -516,6 +520,60 @@ class TestNonSpecDecodeGrammar(CustomTestCase):
             req.cache_request_handle, CacheRequestOutcome.ABORT
         )
         self.assertEqual(processor.metrics_reporter.num_generated_tokens, 0)
+
+    def test_prefill_zero_budget_in_mixed_batch_skips_grammar_advance(self):
+        for via_barrier in (False, True):
+            with self.subTest(via_barrier=via_barrier):
+                sp0 = SamplingParams(max_new_tokens=0, temperature=0)
+                sp0.normalize(None)
+                sp4 = SamplingParams(max_new_tokens=4, temperature=0)
+                sp4.normalize(None)
+                zero_req = Req(
+                    rid="zero",
+                    origin_input_text="",
+                    origin_input_ids=[1, 2],
+                    sampling_params=sp0,
+                )
+                gen_req = Req(
+                    rid="gen",
+                    origin_input_text="",
+                    origin_input_ids=[3, 4],
+                    sampling_params=sp4,
+                )
+                zero_grammar = _TerminateOnFirstToken(reject=True)
+                zero_grammar.accept_token = Mock(side_effect=zero_grammar.accept_token)
+                zero_req.grammar = zero_grammar
+                gen_req.grammar = _TerminateOnFirstToken(reject=False)
+
+                batch, result = _prefill_batch_and_result(
+                    [zero_req, gen_req],
+                    CaptureHiddenMode.NULL,
+                    None,
+                    chunked_req=None,
+                    next_tokens=[10, 20],
+                )
+                batch.forward_mode = ForwardMode.EXTEND
+                batch.is_prefill_only = False
+                batch.return_hidden_states = False
+                processor = _make_processor(self)
+                if via_barrier:
+                    processor.resolve_output_ids(result, batch)
+                    zero_grammar.accept_token.assert_not_called()
+                    self.assertIsNone(zero_req.to_finish)
+                    self.assertEqual(gen_req.grammar.accepted, [20])
+                with patch.object(
+                    SchedulerBatchResultProcessor, "_maybe_update_reasoning_tokens"
+                ):
+                    _process_prefill(processor, batch, result)
+
+                zero_grammar.accept_token.assert_not_called()
+                self.assertIsNone(zero_req.to_finish)
+                self.assertIsInstance(zero_req.finished_reason, FINISH_LENGTH)
+                self.assertEqual(zero_req.finished_reason.length, 0)
+                self.assertEqual(zero_req.finished_len, 0)
+                self.assertEqual(list(zero_req.output_ids_through_stop), [])
+                self.assertTrue(zero_grammar.finished)
+                self.assertEqual(gen_req.grammar.accepted, [20])
 
 
 class TestDecodeHiddenStateRetention(CustomTestCase):
