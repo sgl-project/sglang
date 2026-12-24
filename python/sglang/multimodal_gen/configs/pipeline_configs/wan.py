@@ -105,27 +105,15 @@ def t5_postprocess_text(
     mask: torch.Tensor = outputs.attention_mask
     hidden_state: torch.Tensor = outputs.last_hidden_state
     seq_lens = mask.gt(0).sum(dim=1).long()
-    assert not torch.isnan(hidden_state).any()
-    bsz, seq_len, dim = hidden_state.shape
-    if seq_len <= 512:
-        valid_mask = (
-            torch.arange(seq_len, device=hidden_state.device) < seq_lens[:, None]
-        )
-        masked_hidden = hidden_state.masked_fill(~valid_mask.unsqueeze(-1), 0)
-        if seq_len == 512:
-            prompt_embeds_tensor = masked_hidden
-        else:
-            prompt_embeds_tensor = hidden_state.new_zeros((bsz, 512, dim))
-            prompt_embeds_tensor[:, :seq_len] = masked_hidden
-    else:
-        prompt_embeds = [u[:v] for u, v in zip(hidden_state, seq_lens, strict=True)]
-        prompt_embeds_tensor = torch.stack(
-            [
-                torch.cat([u, u.new_zeros(512 - u.size(0), u.size(1))])
-                for u in prompt_embeds
-            ],
-            dim=0,
-        )
+    assert torch.isnan(hidden_state).sum() == 0
+    prompt_embeds = [u[:v] for u, v in zip(hidden_state, seq_lens, strict=True)]
+    prompt_embeds_tensor: torch.Tensor = torch.stack(
+        [
+            torch.cat([u, u.new_zeros(512 - u.size(0), u.size(1))])
+            for u in prompt_embeds
+        ],
+        dim=0,
+    )
     prompt_embeds_mask = torch.arange(512, device=seq_lens.device) < seq_lens[:, None]
     return TextConditioningOutput(
         prompt_embeds_tensor, prompt_embeds_mask, seq_lens.tolist()
