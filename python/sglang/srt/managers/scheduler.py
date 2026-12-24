@@ -4268,6 +4268,11 @@ class Scheduler(
                 req.time_stats.observe_storage_staging_ready(staging_ready)
                 if not staging_ready:
                     continue
+            recompute_cfg = dsv4_swa_recompute.get_config(self.tree_cache)
+            if recompute_cfg is not None and recompute_cfg.decouple:
+                # Namespace cold misses too: otherwise their FULL-only results
+                # could collide with exact/disabled cache entries.
+                dsv4_swa_recompute.apply_request_namespace(req, self.tree_cache)
             dsv4_swa_recompute.maybe_plan(req, self.tree_cache)
             res = adder.add_one_req(
                 req,

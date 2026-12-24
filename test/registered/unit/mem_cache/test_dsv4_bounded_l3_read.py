@@ -6,7 +6,11 @@ from types import SimpleNamespace
 import torch
 
 from sglang.srt.mem_cache.base_prefix_cache import CacheRequestHandle
-from sglang.srt.mem_cache.dsv4_swa_recompute import MODE_BOUNDED, SwaRecomputeConfig
+from sglang.srt.mem_cache.dsv4_swa_recompute import (
+    MODE_BOUNDED,
+    SwaRecomputeConfig,
+    effective_request_cache_salt,
+)
 from sglang.srt.mem_cache.hicache_storage import PoolHitPolicy, PoolName, PoolTransfer
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
@@ -115,6 +119,29 @@ class TestBoundedL3Read(CustomTestCase):
         peer = self.query([0] * 6, [0] + [1] * 5)
         self.select(op, peer)
         self.assertEqual(op.storage_hit_count, 0)
+
+    def test_decoupled_namespace_and_full_only_transfer_shape(self):
+        cfg = SwaRecomputeConfig(
+            128,
+            0,
+            128,
+            128,
+            mode=MODE_BOUNDED,
+            publish_bounded_full=True,
+            decouple=True,
+        )
+        cache = SimpleNamespace(swa_recompute_config=cfg)
+        salt = effective_request_cache_salt("shared", cache)
+        self.assertNotEqual(salt, "shared")
+
+        full_only = PoolTransfer(
+            PoolName.DEEPSEEK_V4_C4,
+            keys=["full-page"],
+            hit_policy=PoolHitPolicy.ALL_PAGES,
+            indices_from_pool=PoolName.KV,
+        )
+        self.assertEqual(full_only.indices_from_pool, PoolName.KV)
+        self.assertEqual(full_only.hit_policy, PoolHitPolicy.ALL_PAGES)
 
 
 if __name__ == "__main__":

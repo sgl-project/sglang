@@ -2236,8 +2236,13 @@ class UnifiedRadixCache(BasePrefixCache):
             else self.inc_host_lock_ref(last_host_node_id).to_dec_params()
         )
         comp_xfers: dict[ComponentType, list[PoolTransfer]] = {}
+        cfg = dsv4_swa_recompute.get_config(self)
         for ct in self.tree_components:
             if ct == BASE_COMPONENT_TYPE:
+                continue
+            if ct == ComponentType.SWA and cfg is not None and cfg.decouple:
+                # This namespace stores compressed pages only. In particular,
+                # do not stage SWA or the C4 work state indexed by those pages.
                 continue
             # Size the component's staging now; it is allocated at hit time,
             # next to the KV staging, so the query holds no host memory.
@@ -2277,7 +2282,6 @@ class UnifiedRadixCache(BasePrefixCache):
 
         aux_xfers = [x for xfers in comp_xfers.values() for x in xfers]
         aux_xfers.extend(sidecar_xfers)
-        cfg = dsv4_swa_recompute.get_config(self)
         query_full_prefix = (
             cfg is not None
             and cfg.is_bounded
@@ -2285,7 +2289,10 @@ class UnifiedRadixCache(BasePrefixCache):
             and not buffer_mode
             and self.cache_controller.storage_backend_type == "mooncake"
             and dsv4_swa_recompute._can_load(self)
-            and ComponentType.SWA in comp_xfers
+            and (
+                ComponentType.SWA in comp_xfers
+                or (cfg is not None and cfg.decouple)
+            )
             and any(t.indices_from_pool == PoolName.KV for t in sidecar_xfers)
             and all(
                 t.name == PoolName.SWA

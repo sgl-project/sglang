@@ -160,6 +160,7 @@ class _Fixture:
         alloc_len: int | None = None,
         min_gain: int = 1,
         publish_bounded_full: bool = False,
+        decouple: bool = False,
     ):
         self.pool = SWAKVPool(
             size=POOL,
@@ -202,7 +203,8 @@ class _Fixture:
             page_size=page_size,
             mode=mode,
             alloc_len=alloc_len,
-            publish_bounded_full=publish_bounded_full,
+            publish_bounded_full=publish_bounded_full or decouple,
+            decouple=decouple,
         )
         self.last_out = None
         self.initial = self.sizes()
@@ -697,6 +699,29 @@ class TestModeConfig(CustomTestCase):
             publish_bounded_full=True,
         )
         self.assertTrue(published.publish_bounded_full)
+        decoupled = rc.build_config(
+            mode=rc.MODE_BOUNDED,
+            sliding_window_size=128,
+            num_layers=43,
+            page_size=256,
+            retain_window=128,
+            draft_reads_swa=True,
+            min_gain=None,
+            decouple=True,
+        )
+        self.assertTrue(decoupled.decouple)
+        self.assertTrue(decoupled.publish_bounded_full)
+        with self.assertRaisesRegex(ValueError, "requires mode=bounded"):
+            rc.build_config(
+                mode=rc.MODE_EXACT,
+                sliding_window_size=128,
+                num_layers=43,
+                page_size=256,
+                retain_window=128,
+                draft_reads_swa=True,
+                min_gain=None,
+                decouple=True,
+            )
         with self.assertRaisesRegex(ValueError, "requires mode=bounded"):
             rc.build_config(
                 mode=rc.MODE_EXACT,
@@ -1096,6 +1121,7 @@ class TestBoundedFullPublish(CustomTestCase):
                 cache.evict(EvictParams(num_tokens=POOL, swa_num_tokens=POOL))
                 self.assertEqual(fx.sizes(), fx.initial)
 
+
     def _compressed_pages(self, fx):
         # Use the actual DSV4 page copier over a small CPU backing buffer.
         pages = torch.arange(POOL // 4 + 1, dtype=torch.int64).reshape(-1, 1)
@@ -1235,10 +1261,12 @@ class TestBoundedFullPublish(CustomTestCase):
 
     def test_namespace_cache_salt_is_idempotent(self):
         class TC:
-            swa_recompute_config = SimpleNamespace(publish_bounded_full=False)
+            swa_recompute_config = SimpleNamespace(
+                publish_bounded_full=False, decouple=False
+            )
 
         self.assertEqual(rc.effective_request_cache_salt("user", TC), "user")
-        TC.swa_recompute_config = SimpleNamespace(publish_bounded_full=True)
+        TC.swa_recompute_config = SimpleNamespace(publish_bounded_full=True, decouple=False)
         salt = rc.effective_request_cache_salt("user", TC)
         self.assertNotEqual(salt, "user")
         self.assertEqual(rc.effective_request_cache_salt(salt, TC), salt)
@@ -1295,6 +1323,140 @@ class TestBoundedStateReset(CustomTestCase):
         mapping[page + 128] = 0
         with self.assertRaisesRegex(RuntimeError, "FULL-to-SWA"):
             pool.reset_bounded_swa_state(torch.tensor([1]))
+
+
+class TestBoundedDecoupleColdPublish(CustomTestCase):
+    def setUp(self):
+        reset_context()
+        publish(ServerArgs(model_path="dummy"), role="scheduler")
+
+    def test_cold_request_publishes_full_only_and_next_request_replays(self):
+        for backend in ("python", "rust"):
+            with self.subTest(backend=backend):
+                fx = _Fixture(
+                    backend,
+                    page_size=4,
+                    mode=rc.MODE_BOUNDED,
+                    replay_len=2,
+                    exact_offset=0,
+                    alloc_len=4,
+                    min_gain=1,
+                    decouple=True,
+                )
+                tokens = list(range(1000, 1041))
+                req = fx.req("cold", tokens)
+                req.init_next_round_input(fx.cache)
+                self.assertFalse(rc.maybe_plan(req, fx.cache))
+                fx.extend(req)
+                self.assertTrue(req.skip_radix_cache_insert)
+                self.assertTrue(req.swa_full_only_publish)
+                fx.finish(req)
+
+                full_end = len(tokens) // 4 * 4
+                probe = fx.req("probe", tokens + [99])
+                probe.init_next_round_input(fx.cache)
+                self.assertEqual(probe.prefix_len, 0)
+                self.assertEqual(probe.swa_recompute_full_hit[0], full_end)
+                self.assertTrue(rc.maybe_plan(probe, fx.cache))
+                self.assertEqual(probe.swa_recompute.end, full_end)
+                fx.extend(probe)
+                probe_tokens = tokens + [99]
+                inserted = len(probe_tokens) // 4 * 4
+                fx.finish(probe)
+
+                later = fx.req("later", probe_tokens + [100])
+                later.init_next_round_input(fx.cache)
+                self.assertEqual(later.swa_recompute_full_hit[0], inserted)
+                self.assertTrue(rc.maybe_plan(later, fx.cache))
+                self.assertEqual(later.swa_recompute.end, inserted)
+                fx.extend(later)
+                fx.finish(later)
+                fx.cache.evict(EvictParams(num_tokens=POOL, swa_num_tokens=POOL))
+                self.assertEqual(fx.sizes(), fx.initial)
+
+    def test_cold_chunk_snapshot_preserves_private_window(self):
+        fx = _Fixture(
+            "python",
+            page_size=4,
+            mode=rc.MODE_BOUNDED,
+            replay_len=2,
+            alloc_len=4,
+            decouple=True,
+        )
+        fx.pool.copy_compressed_pages = lambda src, dst: None
+        tokens = list(range(41))
+        req = fx.req("cold", tokens)
+        req.init_next_round_input(fx.cache)
+        fx.extend(req, end=20)
+        private = fx.r2t.req_to_token[req.kv.req_pool_idx, :20].long().clone()
+        swa = fx.alloc.translate_loc_from_full_to_swa(private).clone()
+        checkpoint_kv_cache(req, fx.cache)
+
+        probe = fx.req("probe", tokens)
+        probe.init_next_round_input(fx.cache)
+        length, node = probe.swa_recompute_full_hit
+        self.assertEqual(length, 20)
+        snapshot = fx.cache.path_device_indices(node)
+        self.assertTrue(torch.all(snapshot != private))
+        self.assertTrue(torch.all(fx.alloc.translate_loc_from_full_to_swa(snapshot) == 0))
+        self.assertTrue(torch.equal(fx.alloc.translate_loc_from_full_to_swa(private), swa))
+        fx.extend(req)
+        fx.finish(req)
+        fx.cache.evict(EvictParams(num_tokens=POOL, swa_num_tokens=POOL))
+        self.assertEqual(fx.sizes(), fx.initial)
+
+    def test_small_full_hit_fallback_stays_safe_and_publishes_full_only(self):
+        fx = _Fixture(
+            "python",
+            page_size=4,
+            mode=rc.MODE_BOUNDED,
+            replay_len=2,
+            exact_offset=0,
+            alloc_len=4,
+            min_gain=4,
+            decouple=True,
+        )
+        prefix = list(range(2000, 2005))
+        cold = fx.req("cold", prefix)
+        cold.init_next_round_input(fx.cache)
+        fx.extend(cold)
+        fx.finish(cold)
+
+        fallback = fx.req("fallback", prefix[:4] + [99])
+        fallback.init_next_round_input(fx.cache)
+        self.assertEqual(fallback.swa_recompute_full_hit[0], 4)
+        self.assertEqual(fallback.prefix_len, 0)
+        self.assertFalse(rc.maybe_plan(fallback, fx.cache))
+        fx.extend(fallback)
+        self.assertTrue(fallback.swa_full_only_publish)
+        fx.finish(fallback)
+
+        probe = fx.req("probe", prefix[:4] + [100])
+        probe.init_next_round_input(fx.cache)
+        self.assertEqual(probe.prefix_len, 0)
+        self.assertEqual(probe.swa_recompute_full_hit[0], 4)
+
+    def test_aborted_request_does_not_publish_full_only(self):
+        fx = _Fixture(
+            "python",
+            page_size=4,
+            mode=rc.MODE_BOUNDED,
+            replay_len=2,
+            exact_offset=0,
+            alloc_len=4,
+            min_gain=1,
+            decouple=True,
+        )
+        tokens = list(range(3000, 3041))
+        req = fx.req("aborted", tokens)
+        req.init_next_round_input(fx.cache)
+        fx.extend(req)
+        req.finished_reason = FINISH_ABORT("test abort")
+        release_kv_cache(req, fx.cache, checkpoint=True)
+
+        probe = fx.req("probe", tokens + [99])
+        probe.init_next_round_input(fx.cache)
+        self.assertEqual(probe.swa_recompute_full_hit[0], 0)
 
 
 if __name__ == "__main__":

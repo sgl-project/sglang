@@ -282,7 +282,9 @@ def checkpoint_kv_cache(req: Req, tree_cache: BasePrefixCache) -> None:
     assert not req.finished(), f"checkpointing finished request {req.rid}"
     if not req.skip_radix_cache_insert:
         tree_cache.checkpoint(req, up_to=req.extend_end)
-    elif getattr(req, "swa_recompute", None) is not None:
+    elif getattr(req, "swa_recompute", None) is not None or getattr(
+        req, "swa_full_only_publish", False
+    ):
         dsv4_swa_recompute.checkpoint_bounded_full(req, tree_cache)
     # The next extend resumes after this one, published or not.
     req.prefix_len = req.extend_end

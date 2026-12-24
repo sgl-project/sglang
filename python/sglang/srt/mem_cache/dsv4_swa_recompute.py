@@ -54,6 +54,7 @@ BOUNDED_REPLAY_TOKENS = 128
 # never be reused by exact/disabled or old bounded-no-publish requests sharing
 # the same HiCache storage.
 _BOUNDED_PUBLISH_NAMESPACE_TAG = "\x1fdsv4_swa_recompute_bounded_full_only"
+_DECOUPLED_NAMESPACE_TAG = "\x1fdsv4_swa_recompute_bounded_decoupled"
 
 
 def resolve_mode() -> str:
@@ -113,6 +114,9 @@ class SwaRecomputeConfig:
     # Bounded only: at normal finish publish complete newly computed FULL pages
     # beyond P (compressed KV + indexer keys) without publishing private SWA.
     publish_bounded_full: bool = False
+    # Publish FULL only for every request, including cold misses. Requests own
+    # SWA privately and rebuild it with bounded replay on a later cache hit.
+    decouple: bool = False
     pd_min_suffix: int = 0
 
     def allows_transfer(self, req: Req, end: int) -> bool:
@@ -144,11 +148,15 @@ def build_config(
     draft_reads_swa: bool,
     min_gain: Optional[int],
     publish_bounded_full: bool = False,
+    decouple: bool = False,
 ) -> SwaRecomputeConfig:
     if mode not in _VALID_MODES or mode == MODE_DISABLED:
         raise ValueError(f"invalid enabled recompute mode {mode!r}")
     if publish_bounded_full and mode != MODE_BOUNDED:
         raise ValueError("bounded FULL-only publication requires mode=bounded")
+    if decouple and mode != MODE_BOUNDED:
+        raise ValueError("bounded SWA decoupling requires mode=bounded")
+    publish_bounded_full = publish_bounded_full or decouple
     if mode == MODE_BOUNDED:
         replay_len = BOUNDED_REPLAY_TOKENS
         if page_size % BOUNDED_REPLAY_TOKENS != 0:
@@ -178,6 +186,7 @@ def build_config(
         mode=mode,
         alloc_len=alloc_len,
         publish_bounded_full=publish_bounded_full,
+        decouple=decouple,
     )
 
 
@@ -239,6 +248,12 @@ def maybe_enable(
     prefill_aware_swa: bool,
 ) -> Optional[SwaRecomputeConfig]:
     mode = resolve_mode()
+    decouple = envs.SGLANG_DSV4_SWA_RECOMPUTE_BOUNDED_DECOUPLE.get()
+    if decouple and mode != MODE_BOUNDED:
+        raise ValueError(
+            "SGLANG_DSV4_SWA_RECOMPUTE_BOUNDED_DECOUPLE requires "
+            "SGLANG_DSV4_SWA_RECOMPUTE_MODE=bounded"
+        )
     if mode == MODE_DISABLED:
         logger.info(
             "DSV4 SWA recompute off: mode=%s page=%d draft=%s",
@@ -337,6 +352,7 @@ def maybe_enable(
             draft_reads_swa=draft_reads_swa,
             min_gain=min_gain,
             publish_bounded_full=publish_bounded_full,
+            decouple=decouple,
         )
     except ValueError as exc:
         refuse(str(exc))
@@ -356,7 +372,7 @@ def maybe_enable(
     logger.info(
         "DSV4 SWA recompute on: mode=%s window=%d layers=%d page=%d retain=%s "
         "draft=%s -> replay_len=%d alloc_len=%d exact_offset=%d min_gain=%d "
-        "publish_bounded_full=%s",
+        "publish_bounded_full=%s decouple=%s",
         cfg.mode,
         sliding_window_size,
         num_layers,
@@ -368,16 +384,18 @@ def maybe_enable(
         cfg.exact_offset,
         cfg.min_gain,
         cfg.publish_bounded_full,
+        cfg.decouple,
     )
     return cfg
 
 
-def namespace_cache_salt(cache_salt: Optional[str]) -> str:
+def namespace_cache_salt(cache_salt: Optional[str], *, decouple: bool = False) -> str:
     """Deterministic cache namespace for bounded FULL-only publication."""
     salt = cache_salt or ""
-    if salt.endswith(_BOUNDED_PUBLISH_NAMESPACE_TAG):
+    tag = _DECOUPLED_NAMESPACE_TAG if decouple else _BOUNDED_PUBLISH_NAMESPACE_TAG
+    if salt.endswith(tag):
         return salt
-    return salt + _BOUNDED_PUBLISH_NAMESPACE_TAG
+    return salt + tag
 
 
 def effective_request_cache_salt(
@@ -387,7 +405,7 @@ def effective_request_cache_salt(
     cfg = get_config(tree_cache)
     if cfg is None or not cfg.publish_bounded_full:
         return cache_salt
-    return namespace_cache_salt(cache_salt)
+    return namespace_cache_salt(cache_salt, decouple=cfg.decouple)
 
 
 def apply_request_namespace(req: Req, tree_cache) -> None:
@@ -594,12 +612,35 @@ def collect_work(batch: ScheduleBatch) -> Optional[SwaRecomputeWork]:
         batch.reqs, batch.prefix_lens, batch.extend_lens
     ):
         plan = req.swa_recompute
-        if plan is not None and plan.is_bounded:
+        full_only_eligible = not req.skip_radix_cache_insert
+        bounded_plan = plan is not None and plan.is_bounded
+        if cfg.decouple:
+            # Only independent FULL snapshots may be shared before finish.
+            if full_only_eligible:
+                if not bounded_plan:
+                    req.swa_full_only_publish = True
+                    if (
+                        req.last_node is not None
+                        and req.kv.cache_protected_len % cfg.page_size == 0
+                    ):
+                        req.swa_full_only_plan = SwaRecomputePlan(
+                            start=req.kv.cache_protected_len,
+                            end=req.kv.cache_protected_len,
+                            node=req.last_node,
+                            copied=True,
+                            mode=MODE_BOUNDED,
+                            alloc_start=req.kv.cache_protected_len,
+                            full_publish_ready=True,
+                        )
+                else:
+                    plan.full_publish_ready = True
+            req.skip_radix_cache_insert = True
+        if bounded_plan:
             # Only actual allocation commits the request to private KV. A
             # rejected plan must not disable caching for a baseline retry.
             # FULL-only publication requires that no other feature had
             # already barred this request from the tree.
-            if cfg.publish_bounded_full and not req.skip_radix_cache_insert:
+            if cfg.publish_bounded_full and full_only_eligible:
                 plan.full_publish_ready = True
             req.skip_radix_cache_insert = True
         if plan is not None and not plan.copied:
@@ -735,6 +776,15 @@ def _swa_alive_ranges(
     return [(a, b) for a, b in ranges if a < b]
 
 
+def _full_only_publication_ready(req: Req, cfg: SwaRecomputeConfig) -> bool:
+    if not cfg.publish_bounded_full or not req.kv.holds_kv:
+        return False
+    plan = req.swa_recompute or getattr(req, "swa_full_only_plan", None)
+    if plan is not None:
+        return plan.is_bounded and plan.full_publish_ready
+    return cfg.decouple and getattr(req, "swa_full_only_publish", False)
+
+
 def checkpoint_bounded_full(req: Req, tree_cache) -> None:
     """Snapshot missing compressed pages without transferring the live row.
 
@@ -743,16 +793,9 @@ def checkpoint_bounded_full(req: Req, tree_cache) -> None:
     Snapshots are independently evictable; finish still reconciles the entire
     private suffix, including pages evicted between checkpoints.
     """
-    plan = req.swa_recompute
+    plan = req.swa_recompute or getattr(req, "swa_full_only_plan", None)
     cfg = get_config(tree_cache)
-    if not (
-        cfg
-        and cfg.publish_bounded_full
-        and plan.is_bounded
-        and plan.full_publish_ready
-        and plan.copied
-        and req.kv.holds_kv
-    ):
+    if cfg is None or not _full_only_publication_ready(req, cfg):
         return
 
     from sglang.srt.mem_cache.base_prefix_cache import InsertParams
@@ -760,8 +803,9 @@ def checkpoint_bounded_full(req: Req, tree_cache) -> None:
     from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 
     page = cfg.page_size
+    end = plan.end if plan is not None else req.kv.cache_protected_len
     stop = min(req.extend_end, req.owned_kv_len()) // page * page
-    if stop <= plan.end or tree_cache.tree_core.is_eagle:
+    if end % page or stop <= end or tree_cache.tree_core.is_eagle:
         return
     key = RadixKey(
         req.full_untruncated_fill_ids[:stop], req.extra_key, cache_salt=req.cache_salt
@@ -769,7 +813,7 @@ def checkpoint_bounded_full(req: Req, tree_cache) -> None:
     if len(key) != stop:
         return
     start, node, _ = tree_cache.tree_core.match_full_device_prefix(key)
-    if start < plan.end or start >= stop:
+    if start < end or start >= stop:
         return
     path = tree_cache.path_device_indices(node)
     allocator = tree_cache.token_to_kv_pool_allocator
@@ -829,14 +873,16 @@ def publish_finished_bounded_full(
     not apply so release keeps its ordinary free range.
     """
     cfg = get_config(tree_cache)
-    plan = getattr(req, "swa_recompute", None)
-    if cfg is None or plan is None or not plan.is_bounded:
+    plan = getattr(req, "swa_recompute", None) or getattr(
+        req, "swa_full_only_plan", None
+    )
+    if cfg is None or not _full_only_publication_ready(req, cfg):
         return None
-    if not cfg.publish_bounded_full or not plan.full_publish_ready:
+    if (plan is not None and plan.full_published) or (
+        plan is None and getattr(req, "swa_full_only_published", False)
+    ):
         return None
-    if plan.full_published or not plan.copied or not req.finished():
-        return None
-    if not req.kv.holds_kv:
+    if not req.finished():
         return None
 
     from sglang.srt.managers.schedule_batch import FINISH_ABORT
@@ -848,8 +894,8 @@ def publish_finished_bounded_full(
         return None
 
     page = cfg.page_size
-    end = plan.end
-    alloc_start = plan.alloc_from()
+    end = plan.end if plan is not None else int(req.kv.cache_protected_len)
+    alloc_start = plan.alloc_from() if plan is not None else end
     inserted_len = int(committed_len) // page * page
     if inserted_len <= end:
         return None
@@ -871,7 +917,8 @@ def publish_finished_bounded_full(
         # Only plain token keys are supported for this first version.
         return None
 
-    path = tree_cache.path_device_indices(plan.node)
+    canonical_node = plan.node if plan is not None else req.last_node
+    path = tree_cache.path_device_indices(canonical_node)
     if len(path) < end:
         logger.warning(
             "DSV4 SWA publish skipped rid=%s: source FULL path unavailable "
@@ -921,7 +968,10 @@ def publish_finished_bounded_full(
     )
     insert_params.set_evicted_seqlen(ComponentType.SWA, inserted_len)
     result = tree_cache.insert(insert_params)
-    plan.full_published = True
+    if plan is not None:
+        plan.full_published = True
+    else:
+        req.swa_full_only_published = True
 
     if result.rotation_tail_declined:
         # Nothing was walked or adopted; the suffix FULL pages are still ours.
@@ -956,6 +1006,8 @@ def publish_finished_bounded_full(
             total_pages - adopted_pages,
         )
 
+    if plan is None:
+        return [(inserted_len, int(committed_len))]
     return [(alloc_start, end), (inserted_len, int(committed_len))]
 
 
