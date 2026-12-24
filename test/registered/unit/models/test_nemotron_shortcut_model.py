@@ -327,6 +327,30 @@ class TestIdleRank(CustomTestCase):
         self.assertEqual(out.shape, (0, 8))
 
 
+class TestWideResidualFinalize(CustomTestCase):
+    def test_rerun_updates_coefficients_already_handed_out(self):
+        # Captured CUDA graphs keep the coefficient tensors of the first finalize();
+        # after an online weight update they must read the new values.
+        config = SimpleNamespace(
+            wide_residual_num_streams=2, wide_residual_retention_max_forget=0.5
+        )
+        connection = NemotronShortcutWideResidualConnection(config)
+        for param in connection.parameters():
+            torch.nn.init.zeros_(param)
+        connection.finalize()
+        norm = SimpleNamespace(weight=torch.ones(8), variance_epsilon=1e-6)
+        read = connection.fused_read(norm)
+        write = connection.fused_write(torch.zeros(1, 8))
+        with torch.no_grad():
+            for param in connection.parameters():
+                param.fill_(1.0)
+        connection.finalize()
+        one = torch.ones(2)
+        torch.testing.assert_close(read.factors, one.sigmoid())
+        torch.testing.assert_close(write.gain, 2 * one.sigmoid())
+        torch.testing.assert_close(write.retention, 1 - 0.5 * (-one).sigmoid())
+
+
 class TestDecayClamp(CustomTestCase):
     def test_log_decay_is_bounded_and_otherwise_unchanged(self):
         clamp = 20.0
@@ -334,6 +358,7 @@ class TestDecayClamp(CustomTestCase):
             g_clamp_value=clamp,
             A_log=torch.tensor([-2.0, 0.0, 1.0, 2.7]),
             dt_bias=torch.tensor([-3.0, 0.5, 0.0, 1.0]),
+            _a_upper_cached=None,
         )
         a = torch.linspace(-30, 30, 241).repeat(4, 1).T.contiguous()
 
