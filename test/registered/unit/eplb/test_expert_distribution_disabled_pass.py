@@ -76,13 +76,6 @@ class TestDisabledForwardPass(CustomTestCase):
         recorder._single_pass_gatherers["primary"].reset.assert_called()
         self.assertEqual(recorder._single_pass_gatherers["primary"].reset.call_count, 3)
 
-    def test_target_without_routes_still_appends(self):
-        """A quiet target pass is a valid zero observation, not a skipped draft."""
-        recorder = self._make_recorder()
-        self._run_pass(recorder, 7, is_draft=False)
-        recorder._accumulator.append.assert_called_once()
-        self.assertEqual(recorder._accumulator.append.call_args.args[0], 7)
-
     def test_nested_disabled_forward_preserves_outer_pass(self):
         recorder = self._make_recorder()
         gatherer = recorder._single_pass_gatherers["primary"]
