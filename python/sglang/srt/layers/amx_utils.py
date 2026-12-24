@@ -66,22 +66,33 @@ def fast_preprocess_cpu(
     )
 
 
-def amx_process_weight_after_loading(weight, is_conv=False, is_conv1d=False):
+def amx_process_weight_after_loading(
+    weight, is_conv=False, is_conv1d=False, fp8_scale=None
+):
     if weight.device != torch.device("cpu"):
-        return weight
+        return weight, None
     if not cpu_has_amx_support():
-        return weight
+        return weight, None
     if is_conv:
         if weight.dim() == 5:
-            return torch.ops.sgl_kernel.conv3d_embed_weight_pack(weight)
+            return torch.ops.sgl_kernel.conv3d_embed_weight_pack(weight), None
         elif is_conv1d:
-            return torch.ops.sgl_kernel.conv1d_weight_pack(weight)
+            return torch.ops.sgl_kernel.conv1d_weight_pack(weight), None
         elif weight.dim() == 3 and weight.size(1) == 1:
-            return torch.ops.sgl_kernel.causal_conv1d_weight_pack(
-                weight.view(-1, weight.size(-1))
+            return (
+                torch.ops.sgl_kernel.causal_conv1d_weight_pack(
+                    weight.view(-1, weight.size(-1))
+                ),
+                None,
             )
-        return torch.ops.sgl_kernel.conv1d_weight_pack(weight)
-    return torch.ops.sgl_kernel.convert_weight_packed(weight)
+        return torch.ops.sgl_kernel.conv1d_weight_pack(weight), None
+    if fp8_scale is not None and torch.as_tensor(fp8_scale).numel() == 1:
+        return torch.ops.sgl_kernel.fp8_linear_prepack_cpu(
+            weight.contiguous(),
+            torch.as_tensor(fp8_scale, dtype=torch.float32, device=weight.device),
+            [],
+        )
+    return torch.ops.sgl_kernel.convert_weight_packed(weight), None
 
 
 # TODO: currently gemm kernel has the below requirements:
@@ -154,7 +165,9 @@ def _amx_process_weight_after_loading(
 
     is_conv_weight = False
     if qweight_packed_method is None:
-        weights = {}
+        # Pre-validate all target weights first so packing is atomic per module:
+        # if any weight is unsupported, skip packing all of them.
+        prepared_weights = []
         for i, weight_name in enumerate(weight_names):
             weight_tensor = getattr(module, weight_name)
 
@@ -166,6 +179,11 @@ def _amx_process_weight_after_loading(
             ):
                 module.use_intel_amx_backend = False
                 return
+            is_causal_conv_weight = (
+                not is_conv1d
+                and weight_tensor.dim() == 3
+                and weight_tensor.size(1) == 1
+            )
             is_conv_weight = is_dim_conv_weight(weight_tensor) or is_conv1d
             # We don't pack weight or use intel amx backend if any weight of this module has unsupported dim.
             if (
@@ -179,41 +197,34 @@ def _amx_process_weight_after_loading(
                 module.use_intel_amx_backend = False
                 return
 
-            weights[weight_name] = weight_tensor, is_conv_weight
+            prepared_weights.append((weight_name, weight_tensor, is_conv_weight))
 
-        for weight_name, (weight_tensor, is_conv_weight) in weights.items():
+        for weight_name, weight_tensor, is_conv_weight in prepared_weights:
+            fp8_scale = None
             if (
                 module.use_intel_amx_backend
                 and transpose_dims
                 and not is_conv_weight
                 and weight_tensor.ndim == 3
                 and weight_tensor.dtype == torch.float8_e4m3fn
-                and module.w_scale is not None
-                and torch.as_tensor(module.w_scale).numel() == 1
             ):
-                from sglang.kernels.ops.quantization import fp8_linear_prepack_cpu
-
-                packed, packed_scale = fp8_linear_prepack_cpu(
-                    weight_tensor.contiguous(),
-                    torch.as_tensor(
-                        module.w_scale, dtype=torch.float32, device=weight_tensor.device
-                    ),
-                    [],
-                )
-                if packed.ndim == 5:
-                    setattr(
-                        module,
-                        f"{weight_name}_scale",
-                        torch.nn.Parameter(packed_scale, requires_grad=False),
-                    )
-            else:
-                packed = amx_process_weight_after_loading(
-                    weight_tensor, is_conv=is_conv_weight, is_conv1d=is_conv1d
+                fp8_scale = module.w_scale
+            packed, packed_scale = amx_process_weight_after_loading(
+                weight_tensor,
+                is_conv=is_conv_weight,
+                is_conv1d=is_conv1d,
+                fp8_scale=fp8_scale,
+            )
+            if packed_scale is not None and packed.ndim == 5:
+                setattr(
+                    module,
+                    f"{weight_name}_scale",
+                    torch.nn.Parameter(packed_scale, requires_grad=False),
                 )
             packed_weight = torch.nn.Parameter(packed, requires_grad=False)
             packed_weight.__dict__ = getattr(module, weight_name).__dict__
             setattr(module, weight_name, packed_weight)
-            if is_conv_weight and not is_conv1d and weight_tensor.ndim == 3:
+            if is_causal_conv_weight:
                 # need to use inplace copy for conv weight amx packing,
                 # as its usage in radix_linear_attention will use the original conv weight.
                 weight_tensor = weight_tensor.view(-1, weight_tensor.size(-1))

@@ -238,9 +238,7 @@ void bmm_cpu(
     TORCH_CHECK(
         out.size(0) == batch && out.size(1) == rows && out.size(2) == cols, "FP8 W8A8 bmm: output shape mismatch.");
 
-    if (out.numel() != 0) {
-      AT_DISPATCH_BOOL(groups > 1, grouped, [&] { bmm_fp8_w8a8<grouped>(out, mat1, mat2, *scale); });
-    }
+    AT_DISPATCH_BOOL(groups > 1, grouped, [&] { bmm_fp8_w8a8<grouped>(out, mat1, mat2, *scale); });
 #endif
     return;
   }
