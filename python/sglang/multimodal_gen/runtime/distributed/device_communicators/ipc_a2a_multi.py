@@ -600,6 +600,7 @@ class _PipelinePool:
         # the caller's q/k for each peer block when a fill writes them; v moves
         # straight from its source
         self.send = None
+        self.scatter_tables = {}
 
     def nbytes(self, esz: int) -> int:
         return (self.sizes[0] + self.sizes[1]) * esz
@@ -701,13 +702,24 @@ class _PipelineSlots:
             .view(plan.batch, plan.rows(part), gh, plan.head_dim)
         )
 
-    def send_block(self, pool, peer: int, group: int) -> torch.Tensor:
-        plan = self.plan
+    def ensure_send(self, pool) -> torch.Tensor:
         need = self.send_total
         if pool.send is None or pool.send.numel() < need:
             pool.send = torch.empty(need, dtype=self.dtype, device=pool.inb[0].device)
+            if hasattr(pool, "scatter_tables"):
+                pool.scatter_tables.clear()
+        return pool.send
+
+    def send_block_ptr(self, pool, peer: int, group: int) -> int:
+        send = self.ensure_send(pool)
         offset = peer * self.send_peer_numel + self.group_send_offset[group]
-        return pool.send.narrow(0, offset, self.group_send_numel[group]).view(
+        return send.data_ptr() + offset * self.esz
+
+    def send_block(self, pool, peer: int, group: int) -> torch.Tensor:
+        plan = self.plan
+        send = self.ensure_send(pool)
+        offset = peer * self.send_peer_numel + self.group_send_offset[group]
+        return send.narrow(0, offset, self.group_send_numel[group]).view(
             2, plan.s_local, plan.group_heads(0, group), plan.head_dim
         )
 
@@ -943,6 +955,8 @@ class IpcA2AMultiState:
         replicated_first: bool = True,
         attend_into=None,
         fill_all=None,
+        fill_blocks=None,
+        zero_tail_from: int | None = None,
     ):
         """Ulysses attention with the head exchange pipelined against it.
 
@@ -997,7 +1011,7 @@ class IpcA2AMultiState:
         already covers this call and every rank has room for both.
         """
         world, r = self.world, self.rank
-        filled = fill is not None or fill_all is not None
+        filled = fill is not None or fill_all is not None or fill_blocks is not None
         squeeze = q.dim() == 3
         if squeeze:
             q, k, v = q[None], k[None], v[None]
@@ -1182,16 +1196,58 @@ class IpcA2AMultiState:
                 )
                 copy_head_groups(src_g, dst_g)
 
+        # Evaluate zero-copy output eligibility upfront so `full` (and optional
+        # trailing padding zeroing) can be prepared before Group 0 launches.
+        into = (
+            attend_into is not None
+            and not any(plan.replicated)
+            and all(
+                attend_into(*(slots.slot(pool, r, g, part) for part in range(3)), None)
+                for g in range(1 if plan.is_uniform else groups)
+            )
+        )
+        full = None
+        if into:
+            full = torch.empty(
+                batch,
+                world * s_local,
+                plan.heads[0],
+                head_dim,
+                dtype=q.dtype,
+                device=q.device,
+            )
+            merged = full[:, my_shard_row[0] : my_shard_row[0] + s_local]
+        else:
+            merged = torch.empty(
+                batch,
+                plan.out_rows,
+                plan.heads[0],
+                head_dim,
+                dtype=q.dtype,
+                device=q.device,
+            )
+
+        serialize_attn = _serialize_group_attention()
+        # 2-wave batching hides Wave 1 behind serialized attention (SM100/SM103)
+        # or cuts 4x+ launch overhead at world > 2; on 2-GPU concurrent
+        # attention (e.g. SM90 FA3) keep per-group `fill` so groups 1..G-1
+        # start transferring immediately.
+        use_fill_blocks = fill_blocks is not None and (
+            serialize_attn or world > 2 or fill is None
+        )
         ready = main.record_event()
         # my own rows of every group, here and in one pass per part: a same-device
         # copy runs on the SMs, so on the copy stream it would wait out the
         # previous group's attention and hold up the peer sends queued behind it
-        if fill_all is None:
+        if fill_all is None and not use_fill_blocks:
             for part in (2,) if filled else range(3):
                 copy_own_rows(part)
         for g in range(groups):
             for part in range(3):
                 place_replicated(main, part, g)
+        if into and zero_tail_from is not None and zero_tail_from < full.shape[1]:
+            if not use_fill_blocks:
+                full[:, zero_tail_from:].zero_()
         placed = main.record_event()
         own, sent = [], []
 
@@ -1212,6 +1268,56 @@ class IpcA2AMultiState:
             # v's own rows after the fill, on the SMs while the copy engine sends it
             copy_own_rows(2)
             own = [main.record_event()] * groups
+        elif use_fill_blocks:
+            # Wave 0 fills group 0 across all ranks in one launch so peer copy
+            # streams start transferring immediately; Wave 1 batches groups
+            # 1..G-1 into a single launch while group 0 transfers over NVLink.
+            slots.ensure_send(pool)
+            scatter_tables = getattr(pool, "scatter_tables", None)
+            if scatter_tables is None:
+                scatter_tables = pool.scatter_tables = {}
+            own_rows = lambda part, g: slots.slot(pool, r, g, part)[
+                0, my_shard_row[part] : my_shard_row[part] + s_local
+            ]
+            send_ptr = pool.send.data_ptr()
+            inb_ptr = pool.inb[r].data_ptr()
+
+            def _build_wave_blocks(g_lo: int, g_hi: int):
+                out_blocks = []
+                for g_idx in range(g_lo, g_hi):
+                    hg = plan.group_heads(0, g_idx)
+                    for p in peers:
+                        qk = slots.send_block(pool, p, g_idx)
+                        out_blocks.append((start(p, g_idx, 0), hg, qk[0], qk[1]))
+                    out_blocks.append(
+                        (start(r, g_idx, 0), hg, own_rows(0, g_idx), own_rows(1, g_idx))
+                    )
+                return out_blocks
+
+            w0_key = (plan, 0, inb_ptr, send_ptr)
+            fill_blocks(
+                None if w0_key in scatter_tables else _build_wave_blocks(0, 1),
+                scatter_tables,
+                w0_key,
+            )
+            ev_g0 = main.record_event()
+            sent.append(ev_g0)
+            # Copy this rank's own V rows and clear trailing padding once on
+            # `main` while peer CEs are already transferring group 0 Q/K/V.
+            copy_own_rows(2)
+            if into and zero_tail_from is not None and zero_tail_from < full.shape[1]:
+                full[:, zero_tail_from:].zero_()
+            own.append(main.record_event())
+            if groups > 1:
+                w1_key = (plan, 1, inb_ptr, send_ptr)
+                fill_blocks(
+                    None if w1_key in scatter_tables else _build_wave_blocks(1, groups),
+                    scatter_tables,
+                    w1_key,
+                )
+                ev_rest = main.record_event()
+                sent.extend([ev_rest] * (groups - 1))
+                own.extend([ev_rest] * (groups - 1))
         elif fill is not None:
             # group by group: the peers' blocks first, so their copies start
             # while this rank fills its own block straight into its slot
@@ -1244,7 +1350,7 @@ class IpcA2AMultiState:
                                 cin,
                                 slots.slot_ptr(pool, p, g, part, 0, my_shard_row[part]),
                                 chunk,
-                                slots.send_block(pool, p, g).data_ptr() + part * chunk,
+                                slots.send_block_ptr(pool, p, g) + part * chunk,
                                 chunk,
                                 chunk,
                                 1,
@@ -1259,7 +1365,7 @@ class IpcA2AMultiState:
                             cin,
                             q_slot,
                             k_slot - q_slot,
-                            slots.send_block(pool, p, g).data_ptr(),
+                            slots.send_block_ptr(pool, p, g),
                             chunk,
                             chunk,
                             2,
@@ -1269,41 +1375,11 @@ class IpcA2AMultiState:
         # Head block b = p * groups + g of the output is group g of rank p's
         # heads. Each group stream writes its blocks as soon as they exist, so
         # the merge overlaps the groups still attending instead of trailing them.
-        # zero-copy output: every row of every head, this rank's rows returned
-        into = (
-            attend_into is not None
-            and not squeeze
-            and not any(plan.replicated)
-            and all(
-                attend_into(*(slots.slot(pool, r, g, part) for part in range(3)), None)
-                for g in range(1 if plan.is_uniform else groups)
-            )
-        )
-        if into:
-            full = torch.empty(
-                batch,
-                world * s_local,
-                plan.heads[0],
-                head_dim,
-                dtype=q.dtype,
-                device=q.device,
-            )
-            merged = full[:, my_shard_row[0] : my_shard_row[0] + s_local]
-        else:
-            merged = torch.empty(
-                batch,
-                plan.out_rows,
-                plan.heads[0],
-                head_dim,
-                dtype=q.dtype,
-                device=q.device,
-            )
         merged_ptr = merged.data_ptr()
         merged_row = plan.heads[0] * head_bytes
         shard_out, rep_out = plan.out_shard_row, plan.out_replicated_row
         n_rep, rep_row = plan.replicated[0], plan.replicated_row(0)
         done = []
-        serialize_attn = _serialize_group_attention()
         prev_attend_done = None
         for g in range(groups):
             stream = self.pipe_group_streams[g]
@@ -1773,6 +1849,8 @@ def ulysses_pipelined_attention(
     replicated_first: bool = True,
     attend_into=None,
     fill_all=None,
+    fill_blocks=None,
+    zero_tail_from: int | None = None,
 ):
     """Pipelined Ulysses attention over the copy-engine transport, or None
     when the Ulysses group cannot use it (the caller keeps its NCCL path).
@@ -1795,4 +1873,6 @@ def ulysses_pipelined_attention(
         replicated_first=replicated_first,
         attend_into=attend_into,
         fill_all=fill_all,
+        fill_blocks=fill_blocks,
+        zero_tail_from=zero_tail_from,
     )

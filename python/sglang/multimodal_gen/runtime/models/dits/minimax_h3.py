@@ -51,6 +51,11 @@ from sglang.kernels.ops.diffusion import (
     tensors_equal,
 )
 from sglang.kernels.ops.diffusion.common.partial_sum import PartialSum
+from sglang.kernels.ops.diffusion.rope.qknorm_rope_scatter_jit import (
+    build_qknorm_rope_scatter_table,
+    can_use_fused_qknorm_rope_scatter,
+    fused_qknorm_rope_scatter,
+)
 from sglang.kernels.ops.layernorm.norm import (
     can_use_fused_inplace_qknorm,
     fused_inplace_qknorm,
@@ -1069,6 +1074,7 @@ def _minimax_h3_pipelined_attention(
     max_seqlen: int,
     sequential,
     fill=None,
+    fill_blocks=None,
     sparse_query_block_mask: torch.Tensor | None = None,
 ) -> torch.Tensor | None:
     """Attention with the Ulysses exchange pipelined over head groups.
@@ -1130,20 +1136,27 @@ def _minimax_h3_pipelined_attention(
                 device=q.device,
             )
 
+    pad_only_tail = _minimax_h3_pad_only_tail(impl, cu_seqlens_host, max_seqlen)
+    routing_heads = (h_local, h_kv_local) if route == "flashinfer_cute_dsl" else None
     attend = _minimax_h3_group_attend(
         impl,
         cu_seqlens=cu_seqlens,
         cu_seqlens_host=cu_seqlens_host,
         max_seqlen=max_seqlen,
-        routing_heads=(
-            (h_local, h_kv_local) if route == "flashinfer_cute_dsl" else None
-        ),
+        routing_heads=routing_heads,
+        **attention_kwargs,
+    )
+    attend_into = _minimax_h3_group_attend_into(
+        impl,
+        cu_seqlens_host=cu_seqlens_host,
+        max_seqlen=max_seqlen,
+        routing_heads=routing_heads,
         **attention_kwargs,
     )
     signature: tuple[Any, ...] = (
         type(impl).__name__,
-        fill is not None,
-        _minimax_h3_pad_only_tail(impl, cu_seqlens_host, max_seqlen),
+        fill is not None or fill_blocks is not None,
+        pad_only_tail,
     )
     if route is not None:
         signature = (*signature, route)
@@ -1167,6 +1180,9 @@ def _minimax_h3_pipelined_attention(
             attend,
             groups,
             fill=fill,
+            fill_blocks=fill_blocks,
+            attend_into=attend_into,
+            zero_tail_from=max_seqlen if pad_only_tail else None,
             sequential=sequential,
             signature=signature,
         )
@@ -1245,6 +1261,50 @@ def _minimax_h3_group_attend(
             return out
 
     return attend
+
+
+def _minimax_h3_group_attend_into(
+    impl,
+    *,
+    cu_seqlens_host: tuple[int, ...] | None,
+    max_seqlen: int,
+    routing_heads: tuple[int, int] | None = None,
+    **attention_kwargs,
+):
+    """Zero-copy ``attend_into`` counterpart of ``_minimax_h3_group_attend``.
+
+    Writes active rows ``[:used]`` straight into the token-major output buffer
+    when the backend's ``forward_into`` accepts arbitrary token strides (e.g.
+    FA4). Trailing alignment rows are zeroed once on the full buffer before
+    group attention launches, avoiding per-group Memsets between attention waves.
+    """
+    pad_only_tail = _minimax_h3_pad_only_tail(impl, cu_seqlens_host, max_seqlen)
+    if not pad_only_tail:
+        return None
+    missing_sparse_mask = (
+        "first_segment_sparse_query_block_mask" in attention_kwargs
+        and attention_kwargs["first_segment_sparse_query_block_mask"] is None
+    )
+    if missing_sparse_mask:
+        return None
+    used = max_seqlen
+
+    def attend_into(q_group, k_group, v_group, out):
+        if routing_heads is not None:
+            from sglang.multimodal_gen.runtime.layers.attention.backends.flashinfer_cute_dsl import (
+                pipeline_head_group_routing,
+            )
+
+            routing_ctx = pipeline_head_group_routing(*routing_heads)
+        else:
+            routing_ctx = nullcontext()
+        with routing_ctx:
+            dst = None if out is None else out[:, :used]
+            return impl.forward_into(
+                q_group[:, :used], k_group[:, :used], v_group[:, :used], dst, None
+            )
+
+    return attend_into
 
 
 # aiter's varlen kernel gives a head group the same bytes as those heads inside
@@ -1419,8 +1479,55 @@ def _minimax_h3_qknorm_rope_pipelined_attention(
             round_norm_before_rope=True,
         )
 
+    rope_dim = cos_sin_cache.shape[-1]
+    use_scatter = q.stride(1) == k.stride(1) and can_use_fused_qknorm_rope_scatter(
+        head_dim,
+        rope_dim,
+        True,
+        q.dtype,
+        cos_sin_cache.dtype,
+        True,
+        False,
+    )
+
+    fill_blocks = None
+    if use_scatter:
+
+        def fill_blocks(blocks, table_cache, cache_key) -> None:
+            table = table_cache.get(cache_key)
+            if table is None and blocks is not None:
+                table = build_qknorm_rope_scatter_table(blocks, device=q.device)
+                if table is not None:
+                    table_cache[cache_key] = table
+            if table is not None:
+                fused_qknorm_rope_scatter(
+                    q,
+                    k,
+                    table,
+                    q_weight,
+                    k_weight,
+                    cos_sin_cache,
+                    positions,
+                    is_neox=True,
+                    eps=attention.q_norm.eps,
+                    head_dim=head_dim,
+                    rope_dim=rope_dim,
+                    round_norm_before_rope=True,
+                )
+                return
+            if blocks is not None:
+                for head_start, head_count, q_dst, k_dst in blocks:
+                    fill(head_start, head_count, q_dst, k_dst)
+
     return _minimax_h3_pipelined_attention(
-        attention, q, k, v, **pipeline_kwargs, sequential=sequential, fill=fill
+        attention,
+        q,
+        k,
+        v,
+        **pipeline_kwargs,
+        sequential=sequential,
+        fill=fill,
+        fill_blocks=fill_blocks,
     )
 
 
