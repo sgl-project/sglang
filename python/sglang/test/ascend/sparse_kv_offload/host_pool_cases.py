@@ -85,11 +85,6 @@ def test_host_kv_pool_bf16_copy_graph_and_alignment():
         cleanup_host_pool(pool)
 
 
-@pytest.mark.skip(
-    reason="A5 HostKVPool MemFabric Scene.SHARED initialize hangs with a single-rank "
-    "group in CI; temporarily skipped until A5 MemFabric environment/single-rank "
-    "initialization is confirmed"
-)
 def test_host_kv_pool_fp8_packed_copy_and_alignment():
     from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 

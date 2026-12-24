@@ -184,8 +184,7 @@ def normalize_rel(path: str) -> str:
 # selection logic, so their effect cannot be judged from the coverage baseline
 # (and a selector change must not be validated by the selector's own output).
 _FULL_RUN_PATHS = {
-    # Temporarily excluded while validating the new sparse-KV tests in PR 61175.
-    # ".github/workflows/pr-test-npu.yml",
+    ".github/workflows/pr-test-npu.yml",
     "python/pyproject_npu.toml",
     "scripts/ci/npu/npu_ci_install_dependency.sh",
 }
