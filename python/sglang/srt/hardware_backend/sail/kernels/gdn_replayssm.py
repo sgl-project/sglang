@@ -158,7 +158,9 @@ def _bind_entry(shared_fn, pla_fn, supported):
         params = bound.arguments
         # Raw conv indices are a ROCm scatter option outside the PLA ABI.
         raw_indices = after_verify and params.pop("conv_raw_indices")
-        if raw_indices or not supported(params):
+        # A provider's checkpoint commit runs only in the shared commit.
+        compact_commit = params.pop("compact_commit", None)
+        if raw_indices or compact_commit is not None or not supported(params):
             print_info_once(
                 f"Unsupported PPU PLA {entry} config, using the Triton kernel."
             )
