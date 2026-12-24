@@ -326,9 +326,7 @@ def test_chunked_quantization_matches_one_shot():
             spiked[row, 5] = -40.0
         one_shot = quantize_nvfp4(spiked, chunk_rows=1 << 20)
         chunked = quantize_nvfp4(spiked, chunk_rows=7)
-        assert torch.equal(
-            one_shot[2], (spiked.abs().amax().float() / (448.0 * 6.0))
-        )
+        assert torch.equal(one_shot[2], (spiked.abs().amax().float() / (448.0 * 6.0)))
         assert torch.equal(one_shot[0], chunked[0])
         assert torch.equal(one_shot[1].float(), chunked[1].float())
         assert torch.equal(one_shot[2], chunked[2])
@@ -440,6 +438,7 @@ def test_worker_maybe_build_draft_sampler_wiring():
             selector=selector,
             lilicorr=lilicorr,
             corrector=None,
+            xpress=None,
             _is_domino=False,
             _megakernel_dflash_runtime=None,
             _selector_sampling_enabled=False,
