@@ -2,12 +2,19 @@
 it only through the Req finish methods."""
 
 import unittest
+from array import array
 from pathlib import Path
 from unittest.mock import patch
 
 from sglang.srt.managers import schedule_batch
 from sglang.srt.managers.req import Req
-from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_LENGTH
+from sglang.srt.managers.req_types import (
+    FINISH_ABORT,
+    FINISH_LENGTH,
+    FINISH_MATCHED_STR,
+    FINISH_MATCHED_TOKEN,
+    FINISHED_MATCHED_REGEX,
+)
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test import field_writes
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -114,6 +121,161 @@ class TestReqFinishMethods(CustomTestCase):
         self.assertIsNone(req.token_indices_to_pool)
         self.assertIsNone(req.multi_item_delimiter_indices)
         self.assertIsNone(req.decision_layout)
+
+
+class _DummyTokenizer:
+    def __init__(self, eos_token_id=2):
+        self.eos_token_id = eos_token_id
+        self.additional_stop_token_ids = None
+        self._mapping = {1: "STOP", 2: "EOS", 10: "a", 11: "b", 12: "99"}
+
+    def encode(self, s, add_special_tokens=False):
+        return list(range(len(s)))
+
+    def decode(self, ids):
+        return "".join(self._mapping.get(int(i), "x") for i in ids)
+
+
+def _make_finish_req(
+    output_ids,
+    *,
+    max_new_tokens=8,
+    stop=None,
+    stop_regex=None,
+    stop_token_ids=None,
+    ignore_eos=False,
+    grammar=None,
+    as_list=False,
+):
+    tok = _DummyTokenizer()
+    sp = SamplingParams(
+        max_new_tokens=max_new_tokens,
+        stop=stop,
+        stop_regex=stop_regex,
+        stop_token_ids=stop_token_ids,
+        ignore_eos=ignore_eos,
+    )
+    sp.normalize(tokenizer=tok)
+    req = Req(
+        rid="r",
+        origin_input_text="",
+        origin_input_ids=array("q", [0]),
+        sampling_params=sp,
+        eos_token_ids={2},
+        vocab_size=100,
+    )
+    req.tokenizer = tok
+    req.grammar = grammar
+    req.output_ids = list(output_ids) if as_list else array("q", output_ids)
+    return req
+
+
+class TestSingleTokenFinishFastpath(CustomTestCase):
+    def test_ordinary_eos_stop_token_ids_and_cache_invalidation(self):
+        req = _make_finish_req([10], max_new_tokens=4)
+        req.update_finish_state(1)
+        self.assertFalse(req.finished())
+        cached = req._cached_stop_token_ids
+        self.assertIsNotNone(cached)
+
+        req.output_ids.append(2)
+        req.update_finish_state(1)
+        self.assertIs(req._cached_stop_token_ids, cached)
+        self.assertIsInstance(req.finished_reason, FINISH_MATCHED_TOKEN)
+        self.assertEqual((req.finished_reason.matched, req.finished_len), (2, 2))
+
+        req_custom = _make_finish_req([10, 7], max_new_tokens=4, stop_token_ids=[7])
+        req_custom.update_finish_state(1)
+        self.assertIsInstance(req_custom.finished_reason, FINISH_MATCHED_TOKEN)
+        self.assertEqual(
+            (req_custom.finished_reason.matched, req_custom.finished_len), (7, 2)
+        )
+
+        # Cache invalidates when tokenizer changes.
+        req_inv = _make_finish_req([10], max_new_tokens=4)
+        req_inv.update_finish_state(1)
+        req_inv.tokenizer = _DummyTokenizer(eos_token_id=9)
+        req_inv.output_ids.append(9)
+        req_inv.update_finish_state(1)
+        self.assertIsInstance(req_inv.finished_reason, FINISH_MATCHED_TOKEN)
+        self.assertEqual(req_inv.finished_reason.matched, 9)
+
+    def test_ignore_eos_records_first_stop_only(self):
+        req = _make_finish_req([], max_new_tokens=4, ignore_eos=True)
+        for tok in (10, 2, 11, 2):
+            req.output_ids.append(tok)
+            req.update_finish_state(1)
+        self.assertIsInstance(req.finished_reason, FINISH_LENGTH)
+        self.assertEqual(
+            (
+                req.finished_len,
+                req.ignored_stop_token_len,
+                req.finished_reason.ignored_stop_position,
+            ),
+            (4, 2, 2),
+        )
+
+        req_past = _make_finish_req([10, 11, 2], max_new_tokens=2, ignore_eos=True)
+        req_past.update_finish_state(1)
+        self.assertIsInstance(req_past.finished_reason, FINISH_LENGTH)
+        self.assertIsNone(req_past.ignored_stop_token_len)
+
+    def test_stop_strs_stop_regex_and_precedence_over_eos(self):
+        req_str = _make_finish_req([10, 2], max_new_tokens=5, stop=["EOS"])
+        req_str.update_finish_state(1)
+        self.assertIsInstance(req_str.finished_reason, FINISH_MATCHED_STR)
+        self.assertEqual(
+            (req_str.finished_reason.matched, req_str.finished_len), ("EOS", 2)
+        )
+
+        req_re = _make_finish_req([10, 12], max_new_tokens=5, stop_regex=[r"\d+"])
+        req_re.update_finish_state(1)
+        self.assertIsInstance(req_re.finished_reason, FINISHED_MATCHED_REGEX)
+        self.assertEqual(req_re.finished_len, 2)
+
+    def test_vocab_boundary_nan_and_cap_demotion(self):
+        for bad_tok in (-1, 100):
+            with self.subTest(bad_tok=bad_tok):
+                req = _make_finish_req([10, bad_tok], max_new_tokens=5)
+                req.update_finish_state(1)
+                self.assertIsInstance(req.finished_reason, FINISH_MATCHED_STR)
+                self.assertEqual(
+                    (req.finished_reason.matched, req.finished_len, req.output_ids[1]),
+                    ("NaN happened", 2, 2),
+                )
+
+        req_nan = _make_finish_req([10, float("nan")], max_new_tokens=5, as_list=True)
+        req_nan.update_finish_state(1)
+        self.assertFalse(req_nan.finished())
+
+        req_cap = _make_finish_req([10, 11, 2], max_new_tokens=2)
+        req_cap.update_finish_state(1)
+        self.assertIsInstance(req_cap.finished_reason, FINISH_LENGTH)
+        self.assertEqual(req_cap.finished_len, 2)
+
+    def test_speculative_multitoken_and_grammar_priority(self):
+        req_spec = _make_finish_req([10, 2, 11, 12], max_new_tokens=3)
+        req_spec.update_finish_state(4)
+        self.assertIsInstance(req_spec.finished_reason, FINISH_MATCHED_TOKEN)
+        self.assertEqual(
+            (req_spec.finished_reason.matched, req_spec.finished_len), (2, 2)
+        )
+
+        class _Grammar:
+            def is_terminated(self) -> bool:
+                return True
+
+        req_g = _make_finish_req([10, 11], max_new_tokens=4, grammar=_Grammar())
+        req_g.update_finish_state(1)
+        self.assertIsInstance(req_g.finished_reason, FINISH_MATCHED_TOKEN)
+        self.assertEqual(
+            (req_g.finished_reason.matched, req_g.finished_len), (11, None)
+        )
+
+        req_g_len = _make_finish_req([10, 11], max_new_tokens=2, grammar=_Grammar())
+        req_g_len.update_finish_state(1)
+        self.assertIsInstance(req_g_len.finished_reason, FINISH_LENGTH)
+        self.assertEqual(req_g_len.finished_len, 2)
 
 
 if __name__ == "__main__":
