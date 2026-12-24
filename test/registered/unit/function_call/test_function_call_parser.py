@@ -6110,6 +6110,35 @@ class TestLfm2HyphenatedIdentifiers(CustomTestCase):
             {"from": "New-York", "city-name": "New York"},
         )
 
+    def test_hyphens_in_triple_quoted_values_are_preserved(self):
+        result = self._parse(
+            'get-weather(query="""front-end tools\\n'
+            'fake-tool(fake-arg=1)\\n'
+            'Winston-Salem""")'
+        )
+        self.assertEqual(len(result.calls), 1)
+        self.assertEqual(
+            json.loads(result.calls[0].parameters),
+            {"query": "front-end tools\\nfake-tool(fake-arg=1)\\nWinston-Salem"},
+        )
+
+    def test_hyphenated_text_in_comments_is_not_rewritten(self):
+        from sglang.srt.function_call.lfm2_detector import (
+            _rename_hyphenated_identifiers,
+        )
+
+        source = (
+            "get_weather(\\n"
+            "    # fake-tool(fake-arg=1) must remain a comment\\n"
+            "    city_name=\\"Paris\\"\\n"
+            ")"
+        )
+        rewritten, changed, marker = _rename_hyphenated_identifiers(source)
+        self.assertFalse(changed)
+        self.assertEqual(rewritten, source)
+        self.assertIn("fake-tool(fake-arg=1)", rewritten)
+        self.assertTrue(marker)
+
     def test_streaming_hyphenated_tool_and_argument(self):
         detector = Lfm2Detector()
         text = '<|tool_call_start|>[get-weather(city-name="New York")]<|tool_call_end|>'
