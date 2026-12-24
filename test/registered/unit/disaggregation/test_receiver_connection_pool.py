@@ -23,6 +23,7 @@ from sglang.srt.disaggregation.common import legacy
 from sglang.srt.disaggregation.common.conn import (
     CommonKVManager,
     CommonKVReceiver,
+    PrefillServerInfo,
 )
 from sglang.srt.disaggregation.common.staging_handler import DecodeStagingHandler
 from sglang.srt.disaggregation.mode import DisaggregationMode
@@ -80,7 +81,13 @@ class _FetchingReceiver(_ConcreteReceiver):
         self, prefill_dp_rank, prefill_cp_rank, target_tp_rank, target_pp_rank
     ):
         self.fetch_count += 1
-        return {"rank_ip": "10.0.0.1", "rank_port": 2001, "pp_rank": target_pp_rank}
+        # the real fetch stamps each row with its reply's generation
+        return {
+            "rank_ip": "10.0.0.1",
+            "rank_port": 2001,
+            "pp_rank": target_pp_rank,
+            "generation": 0,
+        }
 
     def _register_kv_args(self):
         return True
@@ -102,6 +109,18 @@ def _fetching_receiver(connection_pool):
     receiver.target_pp_ranks = [0]
     receiver._connection_pool_entries = {}
     receiver.fetch_count = 0
+    # init() sets it first; a real PrefillServerInfo so fields main's code
+    # reads but this test does not set keep their dataclass defaults.
+    receiver.prefill_info = PrefillServerInfo(
+        attn_tp_size=1,
+        attn_cp_size=1,
+        dp_size=1,
+        pp_size=1,
+        page_size=None,
+        kv_cache_dtype=None,
+        follow_bootstrap_room=False,
+        generation=0,
+    )
     return receiver
 
 
@@ -147,6 +166,7 @@ class TestReceiverConnectionPool(CustomTestCase):
         receiver.bootstrap_addr = "prefill:8998"
         receiver.prefill_info = prefill_info
         receiver.kv_mgr.prefill_info_table = prefill_info_table
+        receiver.kv_mgr._note_prefill_generation = Mock()
         receiver.invalidate_cached_bootstrap_infos()
         self.assertIs(prefill_info_table["prefill:8998"], prefill_info)
 
@@ -161,7 +181,9 @@ class TestReceiverConnectionPool(CustomTestCase):
             payload = {"rank_ip": "10.0.0.2", "rank_port": 2002}
             if remote_policy is not None:
                 payload["watermark_policy"] = remote_policy
-            resp = SimpleNamespace(status_code=200, json=lambda p=payload: dict(p))
+            resp = SimpleNamespace(
+                status_code=200, headers={}, json=lambda p=payload: dict(p)
+            )
             session = SimpleNamespace(get=lambda *args, **kwargs: resp)
             with patch(
                 "sglang.srt.disaggregation.common.conn._get_bootstrap_session",

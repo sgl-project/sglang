@@ -1017,7 +1017,7 @@ class TestDisaggregationWire(unittest.TestCase):
                 ),
                 patch(
                     "sglang.srt.disaggregation.common.conn.requests.put",
-                    return_value=SimpleNamespace(status_code=200),
+                    return_value=SimpleNamespace(status_code=200, headers={}),
                 ) as put_mock,
             ):
                 reg_mgr.register_to_bootstrap()
