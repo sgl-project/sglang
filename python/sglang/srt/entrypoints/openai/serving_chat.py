@@ -5615,7 +5615,7 @@ class OpenAIServingChat(OpenAIServingBase):
             ):
                 continue
             # Detokenization reports the pattern, not which alternative matched.
-            if any(re.search(pattern, tag) for tag in _QWEN_TOOL_CLOSERS):
+            if any(re.fullmatch(pattern, tag) for tag in _QWEN_TOOL_CLOSERS):
                 raise ValueError(
                     "Cannot restore an ambiguous stop_regex on a prefilled tool call. "
                     "Use a literal closing tag or no_stop_trim=True."
@@ -5632,6 +5632,7 @@ class OpenAIServingChat(OpenAIServingBase):
         matched = finish_reason.get("matched")
         if finish_reason.get("type") != "stop" or request.no_stop_trim:
             return text
+        raw_matched = matched
         patterns = request.stop_regex
         if patterns and (
             matched == patterns or isinstance(patterns, list) and matched in patterns
@@ -5641,7 +5642,11 @@ class OpenAIServingChat(OpenAIServingBase):
             if stream_parser is not None and isinstance(
                 stream_parser.detector, Qwen3CoderDetector
             ):
-                return stream_parser.detector.restore_streaming_stop(text, matched)
+                return stream_parser.detector.restore_streaming_stop(
+                    text,
+                    matched,
+                    stop_was_regex=raw_matched != matched,
+                )
             return text + matched
         return text
 

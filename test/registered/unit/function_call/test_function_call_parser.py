@@ -1997,6 +1997,30 @@ class TestQwen3CoderDetector(unittest.TestCase):
                 {"location": "Boston"},
             )
 
+    def test_restore_stop_preserves_literal_less_than_in_continued_argument(self):
+        opening = "<tool_call><function=get_current_weather><parameter=location>"
+        detector = Qwen3CoderDetector()
+        detector.continued_tool_call = True
+        streamed = detector.parse_streaming_increment(opening + "Paris<", self.tools)
+        self.assertEqual(
+            "".join(call.parameters for call in streamed.calls),
+            '{"location": "Paris',
+        )
+
+        restored = detector.restore_streaming_stop(
+            "", "</function>", stop_was_regex=True
+        )
+        self.assertEqual(restored, "</function>")
+        completed = detector.parse_streaming_increment(
+            restored + "</tool_call>", self.tools
+        )
+        self.assertEqual(
+            json.loads(
+                "".join(call.parameters for call in [*streamed.calls, *completed.calls])
+            ),
+            {"location": "Paris<"},
+        )
+
     def test_continued_array_waits_for_parameter_end(self):
         self.detector.continued_tool_call = True
         self.detector.parse_streaming_increment(

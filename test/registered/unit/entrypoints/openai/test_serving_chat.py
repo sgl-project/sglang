@@ -3387,6 +3387,32 @@ class ServingChatTestCase(CustomTestCase):
                     [("get_weather", {"city": "Paris"})],
                 )
 
+            first = self._stopped_on_token("Paris<", None)
+            final = self._stopped_on_token("", closer + "$")
+            calls, reasoning, content, finishes = self._chat_outcome(
+                adapted, request, first, final
+            )
+            self.assertEqual((reasoning, content, finishes), ("", "", ["tool_calls"]))
+            self.assertEqual(
+                [(name, json.loads(args)) for name, args in calls],
+                [("get_weather", {"city": "Paris<"})],
+            )
+
+    def test_continued_qwen_newline_stop_regex_is_not_ambiguous(self):
+        self.chat.tool_call_parser = "qwen"
+        self._convert_rendered_as(
+            "",
+            messages=[
+                {
+                    "role": "assistant",
+                    "content": '<tool_call>\n{"name":"get_weather","arguments":{"city":"',
+                }
+            ],
+            tools=[_WEATHER_TOOL],
+            continue_final_message=True,
+            stop_regex=r"\n",
+        )
+
     def test_continued_qwen_stream_does_not_complete_truncated_arguments(self):
         for parser, opening, stop in (
             ("qwen", '<tool_call>\n{"name":"get_weather","arguments":{"city":"', "!"),

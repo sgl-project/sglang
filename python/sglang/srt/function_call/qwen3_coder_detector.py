@@ -69,14 +69,24 @@ class Qwen3CoderDetector(BaseFormatDetector):
             return {self.current_tool_id}
         return set()
 
-    def restore_streaming_stop(self, delta: str, matched: str) -> str:
+    def restore_streaming_stop(
+        self, delta: str, matched: str, *, stop_was_regex: bool = False
+    ) -> str:
         # Only </function> can terminate an open parameter. A regex stop may
         # already have streamed part of that tag into the detector's buffer.
         if matched != self.function_end_token:
             return delta
-        missing = matched[self._ends_with_partial_token(self._buffer, matched) :]
-        if not delta or delta == missing:
+        partial_len = self._ends_with_partial_token(self._buffer, matched)
+        # A lone "<" is ambiguous. Treat it as argument text when stop
+        # trimming removed the rest of the closer, but keep it as a prefix
+        # when the remaining closer is still present in this delta.
+        if partial_len == 1 and not delta and stop_was_regex:
+            partial_len = 0
+        missing = matched[partial_len:]
+        if delta == missing:
             return missing
+        if not delta:
+            return matched if stop_was_regex else missing
         return delta + matched
 
     def _parameter_boundary(self, value: str, start: int = 0) -> tuple[int, int, bool]:
