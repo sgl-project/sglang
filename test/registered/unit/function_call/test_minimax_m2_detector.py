@@ -96,6 +96,8 @@ class TestMinimaxM2DetectorStreaming(CustomTestCase):
 
 
 class TestMinimaxM2NullableArguments(CustomTestCase):
+    """A non-null value for a nullable schema type must not become null."""
+
     def setUp(self):
         self.tools = [
             Tool(
@@ -129,7 +131,10 @@ class TestMinimaxM2NullableArguments(CustomTestCase):
 
         detector = MinimaxM2Detector()
         calls = {}
-        for chunk in [text]:
+        tokens = []
+        for part in re.split(f"({TOOL_CALL_START}|{TOOL_CALL_END})", text):
+            tokens.extend([part] if part in (TOOL_CALL_START, TOOL_CALL_END) else part)
+        for chunk in tokens:
             result = detector.parse_streaming_increment(chunk, self.tools)
             for call in result.calls:
                 name, prev = calls.get(call.tool_index, (None, ""))
