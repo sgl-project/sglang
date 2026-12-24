@@ -52,10 +52,15 @@ These patterns do not qualify, even when the code they touch is hard to reach:
 - **Mock-call or wiring tests.** Cases whose only evidence is `assert_called*`,
   `assert_called_once_with`, or that a mock was constructed. Mock an external
   boundary only when the assertion still checks an observable result, state
-  transition, or error.
+  transition, or error. `scripts/lint/check_test_mock_and_source_scans.py`
+  rejects new mock-only test functions in `test/registered/`.
 - **AST or source-string code-shape scans.** Assertions over source text or
   ASTs that pin how a function body is written, literal code fragments, exact
   call-site counts, or `eval`-extracted expressions.
+  `scripts/lint/check_test_mock_and_source_scans.py` rejects new `ast.parse`,
+  `inspect.getsource`, and `inspect.getsourcelines` calls in `test/registered/`;
+  genuine repo-wide structural checks belong in `scripts/lint/` as pre-commit
+  hooks.
 - **Single-model or niche-hardware cases in `base-a-test-cpu`.** Model-specific
   or accelerator-specific behavior belongs in the matching E2E, nightly, or
   weekly tier; `base-a-test-cpu` is only for CPU-only component contracts.

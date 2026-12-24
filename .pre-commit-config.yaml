@@ -163,6 +163,12 @@ repos:
         language: system
         files: ^(test/registered/.*\.py|python/sglang/test/.*\.py|scripts/lint/check_test_constructor_bypass\.py)$
         pass_filenames: false
+      - id: check-test-mock-and-source-scans
+        name: reject new mock-only tests and AST/source scans in tests
+        entry: python3 scripts/lint/check_test_mock_and_source_scans.py
+        language: system
+        files: ^(test/registered/.*\.py|scripts/lint/check_test_mock_and_source_scans\.py)$
+        pass_filenames: false
       - id: check-no-registered-tests-in-package
         name: reject CI-registered tests inside the sglang package
         entry: python3 scripts/lint/check_no_registered_tests_in_package.py
