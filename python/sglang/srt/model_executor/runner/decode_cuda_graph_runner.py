@@ -816,6 +816,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         # so padding differs per rank and only the sampling decides there.
         return not is_ragged and not self.require_mlp_tp_gather and bs != raw_bs
 
+    @staticmethod
+    def _bucket_can_be_padded(bs: int, buckets: list[int]) -> bool:
+        # _pad_to_bucket rounds raw_bs up, so the bucket after bs - 1 is never padded.
+        return bs > 1 and bs - 1 not in buckets
+
     def _capture_pads_rows(self, bs: int) -> bool:
         # Dropping the count saves the two padded-row fills of the ROCm MoE routing;
         # measured on MI300X only, so every other target keeps the count.
@@ -830,8 +835,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             or is_moe_input_scattered_across_dp_ranks()
         ):
             return True
-        # _pad_to_bucket rounds raw_bs up, so the bucket after bs - 1 is never padded.
-        return bs > 1 and bs - 1 not in self.capture_bs
+        return self._bucket_can_be_padded(bs, self.capture_bs)
 
     def _capture_num_token_non_padded(
         self, *, bs: int, count_buffer: Optional[torch.Tensor]

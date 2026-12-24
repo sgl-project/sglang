@@ -36,7 +36,6 @@ from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
     DecodeCudaGraphRunner,
 )
 from sglang.srt.model_executor.runner_backend import capture_profile as profile_mod
-from sglang.srt.runtime_context import override_platform
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -503,34 +502,9 @@ class TestCapturePadsRows(CustomTestCase):
     """A graph captured without the padded-row count routes every row, so the
     predicate must hold for each bucket the replay rounding can pad."""
 
-    @staticmethod
-    def _runner(capture_bs, **layout):
-        runner = SimpleNamespace(
-            capture_bs=capture_bs,
-            ragged_verify_mode=False,
-            require_mlp_sync=False,
-            enable_two_batch_overlap=False,
-        )
-        for name, value in layout.items():
-            setattr(runner, name, value)
-        runner._capture_pads_rows = DecodeCudaGraphRunner._capture_pads_rows.__get__(
-            runner
-        )
-        return runner
-
-    @classmethod
-    def _pads(cls, capture_bs, bs, *, gfx942=True, moe_shard=False, **layout):
-        # Deliberate single-accessor stub: the MoE layout accessor is pinned so
-        # that only the predicate is under test.
-        with (
-            override_platform(is_gfx942=gfx942),
-            mock.patch.object(
-                mod, "is_moe_input_scattered_across_dp_ranks", return_value=moe_shard
-            ),
-        ):
-            return cls._runner(capture_bs, **layout)._capture_pads_rows(bs)
-
     def test_agrees_with_replay_bucket_rounding(self):
+        """Red if ``_bucket_can_be_padded`` is negated or reads ``bs - 1 in buckets``,
+        or if ``_pad_to_bucket`` stops rounding a raw batch size up to its bucket."""
         for capture_bs in ([1, 2, 3, 4, 6, 8, 12], [2, 4], [1], [3]):
             for bs in capture_bs:
                 padded_replay = any(
@@ -538,7 +512,9 @@ class TestCapturePadsRows(CustomTestCase):
                     for raw_bs in range(1, bs)
                 )
                 self.assertEqual(
-                    self._pads(capture_bs, bs), padded_replay, f"{capture_bs=} {bs=}"
+                    DecodeCudaGraphRunner._bucket_can_be_padded(bs, capture_bs),
+                    padded_replay,
+                    f"{capture_bs=} {bs=}",
                 )
 
 
