@@ -869,6 +869,11 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                             greedy=forward_batch.sampling_info.facts.all_greedy,
                         )
                     )
+                if draft_probs is not None:
+                    # _stack_draft_probs may have written into the buffer it shares
+                    # across drafts, and the next draft overwrites it. Copy out at
+                    # the boundary the graph path above copies at.
+                    draft_probs = draft_probs.clone()
 
         verify_input = build_eagle_verify_input(
             batch,
@@ -1132,9 +1137,10 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         keep its own [bs, steps, vocab] output alive. Sharing it is safe because verify
         consumes the probs on the same stream before the next draft overwrites them.
 
-        Only a capture takes the buffer. Handing an eager draft a view into it would
-        outlive that rule: with a PP>1 tail draft another micro-batch drafts before this
-        one verifies, and rejection sampling would read its q.
+        The caller copies the eager path's result out at the verify boundary, the
+        same place the graph path copies its own output out: a view handed to an
+        eager draft would outlive the rule above, since with a PP>1 tail draft
+        another micro-batch drafts before this one verifies.
         """
         first = draft_probs_list[0]
         bs = first.shape[0]
@@ -1147,7 +1153,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 return torch.stack(draft_probs_list, dim=1)
             out = torch.empty((max_bs, *shape), dtype=first.dtype, device=first.device)
             self._draft_probs_out = out
-        if bs > out.shape[0] or not torch.cuda.is_current_stream_capturing():
+        if bs > out.shape[0]:
             return torch.stack(draft_probs_list, dim=1)
         return torch.stack(draft_probs_list, dim=1, out=out[:bs])
 
