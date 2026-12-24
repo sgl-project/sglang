@@ -68,6 +68,7 @@ def _bundle(
     chain="swa",
     fused_draft=None,
     head_dim=8,
+    max_num_reqs=1,
 ):
     has_state = chain in ("state", "tri")
     has_window = chain in ("swa", "tri")
@@ -102,6 +103,7 @@ def _bundle(
         need_sort=False,
         model_context_len=256,
         req_to_token_row_width=256,
+        max_num_reqs=max_num_reqs,
         sliding_window_size=64,
     )
 
@@ -1829,6 +1831,7 @@ class TestUnifiedPostCaptureSizing(CustomTestCase):
                     total_bytes=_RESERVED_BYTES,
                     post_capture_active=True,
                     chain=chain,
+                    max_num_reqs=4,
                 )
                 alloc = bundle.token_to_kv_pool_allocator
                 kvcache = bundle.token_to_kv_pool
