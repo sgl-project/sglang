@@ -90,12 +90,13 @@ renders the model:
      top-level `reasoning_effort` and backfill unset effort. Callers use
      `TemplateArgs::new` (or `render_request`).
    - `chat_encoding.resolve_chat_encoding_spec`: which branch renders the model
-     (a spec such as `dsv41`, `dsv4`, `dsv32`, `kimi_k3`, `inkling`, `inkling2`,
-     or `None` for Jinja). It reads `hf_config`, whether `tokenizer.chat_template`
-     is present, and the server's `--tool-call-parser` (whereas checkpoint
-     template discovery and `--hf-chat-template-name` live in
-     `TemplateManager.load_chat_template`, and `--reasoning-parser` configures
-     response-template continuation checks and legacy reasoning prefix policies).
+     (a spec such as `dsv41`, `dsv4`, `dsv32`, `kimi_k3` — shared by `KimiK3`
+     and `KimiK31`, `inkling`, `inkling2`, or `None` for Jinja). It reads
+     `hf_config`, whether `tokenizer.chat_template` is present, and the
+     server's `--tool-call-parser` (whereas checkpoint template discovery and
+     `--hf-chat-template-name` live in `TemplateManager.load_chat_template`,
+     and `--reasoning-parser` configures response-template continuation checks
+     and legacy reasoning prefix policies).
      If the deployment depends on a parser override, set `tool_call_parser` or
      `reasoning_parser` in the fixture and mirror Python's precedence in
      `select_chat_formatter` (`ChatFormatterOptions` carries `tool_call_parser`,
@@ -110,13 +111,14 @@ renders the model:
        `--chat-template` (built-in or legacy JSON) and inferred legacy models
        win over native/parser overrides; valid `.jinja` overrides preserve
        `tool_call_parser` (`deepseekv41`, `deepseekv4`, `deepseekv32`,
-       `kimi_k3`) and native identity (`DeepseekV41`, `DeepseekV4`, `KimiK3`,
-       `Inkling` / exact `INKLING2_ARCHS`), followed by checkpoint templates and
-       template-less native fallback (`DeepseekV3` / Dynamo native formatters).
-       DeepSeek-V4 / V4.1 validate the checkpoint's fast `tokenizer.json` and
-       required recipe tokens (failing startup when missing on a parser override
-       or incompatible), while `kimi_k3` on a non-Kimi checkpoint with an HF
-       Jinja template downgrades to `ChatFormatter::HuggingFace`.
+       `kimi_k3`) and native identity (`DeepseekV41`, `DeepseekV4`,
+       `KimiK3` / `KimiK31`, `Inkling` / exact `INKLING2_ARCHS`), followed by
+       checkpoint templates and template-less native fallback (`DeepseekV3` /
+       Dynamo native formatters). DeepSeek-V4 / V4.1 validate the checkpoint's
+       fast `tokenizer.json` and required recipe tokens (failing startup when
+       missing on a parser override or incompatible), while `kimi_k3` on a
+       non-Kimi checkpoint with an HF Jinja template downgrades to
+       `ChatFormatter::HuggingFace`.
      Note any per-checkpoint state the server resolves once.
    - That spec's branch in `serving_chat._apply_jinja_template` / `_encode_messages`:
      message dumping, content flattening, `_handle_last_assistant_message`, system

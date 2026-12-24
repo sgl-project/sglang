@@ -137,7 +137,7 @@ impl ChatModel {
                 .map(|tokenizer| DeepSeekOutput::new(v41, tokenizer))
         };
         let (chat_encoding_spec, deepseek) = match formatter {
-            ChatFormatter::KimiK3 => (Some("kimi_k3"), None),
+            ChatFormatter::KimiK3 | ChatFormatter::KimiK31 => (Some("kimi_k3"), None),
             ChatFormatter::DeepSeekV4(tokenizer) => (Some("dsv4"), deepseek(false, tokenizer)),
             ChatFormatter::DeepSeekV41(tokenizer) => (Some("dsv41"), deepseek(true, tokenizer)),
             _ => (None, None),
@@ -1992,6 +1992,19 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn kimi_k3_and_k31_share_kimi_k3_chat_encoding_spec() {
+        for formatter in [crate::ChatFormatter::KimiK3, crate::ChatFormatter::KimiK31] {
+            let model = ChatModel::for_formatter(&formatter);
+            assert_eq!(model.chat_encoding_spec.as_deref(), Some("kimi_k3"));
+            assert_eq!(
+                model.unreported_prompt_tokens(),
+                KIMI_K3_GENERATION_STUB_TOKENS
+            );
+        }
     }
 
     /// A K3 cache hit reaching the generation stub left out of `prompt_tokens`

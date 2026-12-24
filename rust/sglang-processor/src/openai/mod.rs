@@ -95,6 +95,12 @@ impl Responder {
 pub struct OpenAiSettings {
     pub allow_auto_truncate: bool,
     pub completion_template: Option<String>,
+    /// Worker-side chat template override, when reported by `/server_info`.
+    pub chat_template: Option<String>,
+    /// Named checkpoint template selected by the worker.
+    pub hf_chat_template_name: Option<String>,
+    /// HTTP frontend as advertised by `/server_info` (`python` or `rust`).
+    pub frontend: Option<String>,
     /// `--context-length`; the model's own when unset.
     pub context_length: Option<u64>,
     pub default_chat_template_kwargs: Option<serde_json::Map<String, serde_json::Value>>,
@@ -139,3 +145,41 @@ pub trait OpenAiTokenizer: Send + Sync {
 /// Why a request is left to the engine's own OpenAI route.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Unsupported(pub &'static str);
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::OpenAiSettings;
+
+    #[test]
+    fn openai_settings_deserializes_router_compatibility_fields_and_defaults() {
+        let empty: OpenAiSettings = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(empty, OpenAiSettings::default());
+        assert_eq!(empty.chat_template, None);
+        assert_eq!(empty.hf_chat_template_name, None);
+        assert_eq!(empty.frontend, None);
+
+        let populated: OpenAiSettings = serde_json::from_value(json!({
+            "chat_template": "llama-2",
+            "hf_chat_template_name": "tool_use",
+            "frontend": "rust",
+            "reasoning_parser": "qwen3",
+            "tool_call_parser": "qwen25",
+            "default_chat_template_kwargs": {"enable_thinking": false},
+        }))
+        .unwrap();
+        assert_eq!(populated.chat_template.as_deref(), Some("llama-2"));
+        assert_eq!(populated.hf_chat_template_name.as_deref(), Some("tool_use"));
+        assert_eq!(populated.frontend.as_deref(), Some("rust"));
+        assert_eq!(populated.reasoning_parser.as_deref(), Some("qwen3"));
+        assert_eq!(populated.tool_call_parser.as_deref(), Some("qwen25"));
+        assert_eq!(
+            populated
+                .default_chat_template_kwargs
+                .as_ref()
+                .and_then(|map| map.get("enable_thinking")),
+            Some(&json!(false))
+        );
+    }
+}
