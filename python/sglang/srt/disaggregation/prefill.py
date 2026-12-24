@@ -1452,10 +1452,24 @@ class SchedulerDisaggregationPrefillMixin:
         parallel = get_parallel()
         return (
             parallel.attn_cp_size == 1
-            and self.spec_algorithm.is_none()
+            # DSpark's prefill result carries the same copy event as a plain one.
+            and (self.spec_algorithm.is_none() or self.spec_algorithm.is_dspark())
             and self.is_generation
             and self.dllm_config is None
         )
+
+    def _pending_linker_prefetches(self: Scheduler) -> int:
+        """External linker lookups and loads that advance on scheduler events.
+
+        Every rank starts and retires these in the same step, so the count can
+        decide whether to enter a collective.
+        """
+        if not self.enable_unified_cache_external_linker or not isinstance(
+            self.tree_cache, UnifiedRadixCache
+        ):
+            return 0
+        linker = self.tree_cache.linker
+        return 0 if linker is None else len(linker.prefetches)
 
     def _is_continuous_input_polling_enabled(self: Scheduler) -> bool:
         """Check support once on entry to the prefill overlap loop."""
@@ -1467,7 +1481,8 @@ class SchedulerDisaggregationPrefillMixin:
         if not enabled:
             logger.warning(
                 "Continuous prefill input polling requires attention DP=CP=1 and "
-                "non-speculative autoregressive generation; using the regular overlap loop."
+                "autoregressive generation that is non-speculative or DSpark; "
+                "using the regular overlap loop."
             )
         return enabled
 
@@ -1479,7 +1494,8 @@ class SchedulerDisaggregationPrefillMixin:
         if not enabled:
             logger.warning(
                 "Polling KV transfers while a forward result is pending requires "
-                "attention CP=1 and non-speculative autoregressive generation; "
+                "attention CP=1 and autoregressive generation that is "
+                "non-speculative or DSpark; "
                 "finished transfers retire between forwards."
             )
         return enabled
@@ -1492,7 +1508,8 @@ class SchedulerDisaggregationPrefillMixin:
         if not enabled:
             logger.warning(
                 "Polling HiCache while a forward result is pending requires "
-                "attention CP=1 and non-speculative autoregressive generation; "
+                "attention CP=1 and autoregressive generation that is "
+                "non-speculative or DSpark; "
                 "HiCache events drain between forwards."
             )
         return enabled
@@ -1618,7 +1635,12 @@ class SchedulerDisaggregationPrefillMixin:
             if self.last_batch:
                 # L3 I/O (fenced on forward_stream) also makes the wait poll, so
                 # prefetch completions and write acks land during the forward.
-                pump_hicache = (
+                pending_prefetches = (
+                    self._pending_linker_prefetches()
+                    if poll_hicache_while_waiting
+                    else 0
+                )
+                pump_hicache = pending_prefetches > 0 or (
                     poll_hicache_while_waiting
                     and self.enable_hierarchical_cache
                     and self.enable_hicache_storage
@@ -1651,6 +1673,9 @@ class SchedulerDisaggregationPrefillMixin:
                             self._process_hicache_events(
                                 should_retry_storage_prefetch=False
                             )
+                            if self._pending_linker_prefetches() < pending_prefetches:
+                                # A request that waited for its load can launch now.
+                                skip_batch_creation = False
                         self._yield_gil_if_needed()
                         continue
                 # Process the oldest batch result.

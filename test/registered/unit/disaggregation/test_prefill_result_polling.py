@@ -212,6 +212,7 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         self.enable_staging = False
         self.enable_hierarchical_cache = False
         self.enable_hicache_storage = False
+        self.enable_unified_cache_external_linker = False
         self.enable_overlap_mlx = False
         self.disagg_prefill_bootstrap_queue = SimpleNamespace(
             move_bootstrapped=lambda dst: []
@@ -582,6 +583,48 @@ class TestPrefillResultPolling(CustomTestCase):
                 )
                 self.assertEqual(trace.count((1, "inflight", None)), wait_polls + 1)
                 self.assertEqual(scheduler.result_processes, {1: 1})
+
+    def test_linker_load_that_lands_during_a_forward_launches_behind_it(self):
+        class LinkerScheduler(_Scheduler):
+            def __init__(self, waits_for_load, *args):
+                super().__init__(*args)
+                self.enable_unified_cache_external_linker = True
+                self.tree_cache = Mock(spec=UnifiedRadixCache)
+                self.tree_cache.linker = SimpleNamespace(prefetches={"load": None})
+                self.waits_for_load = waits_for_load
+
+            def _process_hicache_events(self, should_retry_storage_prefetch=True):
+                super()._process_hicache_events(should_retry_storage_prefetch)
+                if self.iteration >= 2 and self.tree_cache.linker.prefetches:
+                    self.tree_cache.linker.prefetches.clear()
+                    self.batches[2] = self.waits_for_load
+                    self.ready_batches.append(self.waits_for_load)
+
+        # The first forward finishes on pass 5; its request arrived on pass 0.
+        for algorithm, poll_linker, launched_at in (
+            (SpeculativeAlgorithm.NONE, True, 3),
+            (SpeculativeAlgorithm.DSPARK, True, 3),
+            (SpeculativeAlgorithm.DSPARK, False, 6),
+            (SpeculativeAlgorithm.EAGLE, True, 2),
+        ):
+            with self.subTest(algorithm=algorithm, poll_linker=poll_linker):
+                scheduler = LinkerScheduler(
+                    _batch(2),
+                    [_batch(1)] + [None] * 8,
+                    {1: _result(), 2: _result()},
+                    {1: 5, 2: 7},
+                )
+                scheduler.spec_algorithm = algorithm
+                with envs.SGLANG_DISAGG_PREFILL_POLL_HICACHE_WHILE_WAITING.override(
+                    poll_linker
+                ):
+                    _run_loop(scheduler)
+
+                launches = [a for a in scheduler.actions if a[1] == "launch"]
+                self.assertEqual(
+                    launches, [(0, "launch", 1), (launched_at, "launch", 2)]
+                )
+                self.assertEqual(scheduler.result_processes, {1: 1, 2: 1})
 
     def test_transfer_polling_waits_keep_pause_and_shutdown_ordering(self):
         # A transfer stays in flight throughout. The continuous loop polls it on
