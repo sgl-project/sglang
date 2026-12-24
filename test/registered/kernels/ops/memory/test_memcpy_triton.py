@@ -56,6 +56,24 @@ def test_zero_rest_overwrites_stale_rows(dtype, hidden, rows, offset, offset_src
 
 
 @pytest.mark.parametrize("offset_src", [True, False], ids=["scatter", "gather"])
+@pytest.mark.parametrize("hidden", [1, 1000])
+def test_zero_rest_stops_at_the_end_of_src(hidden, offset_src):
+    """A count larger than the rows src holds must give zeros, not the memory after src."""
+    from sglang.kernels.ops.memory.memcpy_triton import memcpy_triton
+
+    held, count, offset = 9000, 18000, 100
+    backing = torch.full((2 * count, hidden), 55, device=_DEVICE, dtype=torch.int32)
+    src = backing[:held]
+    src.copy_(torch.randint(1, 50, src.shape, device=_DEVICE))
+    dst = torch.full((count + offset, hidden), 77, device=_DEVICE, dtype=torch.int32)
+    offset_gpu = torch.tensor(offset, device=_DEVICE)
+    count_gpu = torch.tensor(count, device=_DEVICE)
+    memcpy_triton(dst, src, 0, offset_gpu, count_gpu, offset_src, zero_rest=True)
+    copied = held - offset if offset_src else held
+    assert torch.equal(dst, _expected(dst, src, offset, copied, offset_src))
+
+
+@pytest.mark.parametrize("offset_src", [True, False], ids=["scatter", "gather"])
 def test_zero_rest_follows_counts_across_graph_replays(offset_src):
     from sglang.kernels.ops.memory.memcpy_triton import memcpy_triton
 

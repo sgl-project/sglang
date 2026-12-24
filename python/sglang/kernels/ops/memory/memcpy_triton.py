@@ -19,6 +19,7 @@ def memcpy_triton_kernel(
     BLOCK_SIZE: tl.constexpr,
     ZERO_REST: tl.constexpr = False,
     dst_numel: tl.int64 = 0,
+    src_numel: tl.int64 = 0,
 ):
     pid = tl.program_id(axis=0).to(tl.int64)
     offset = tl.load(offset_ptr).to(tl.int64) * chunk_size
@@ -34,6 +35,8 @@ def memcpy_triton_kernel(
         else:
             src_offs = offs - offset
             copied = (offs >= offset) & (offs < offset + sz)
+        # Under CP the count can exceed the rows this rank holds in src.
+        copied = copied & (src_offs < src_numel)
         data = tl.load(src_ptr + src_offs, mask=copied & dst_mask, other=0)
         tl.store(dst_ptr + offs, data, mask=dst_mask)
     elif offset_src:
@@ -72,4 +75,5 @@ def memcpy_triton(dst, src, dim, offset, sz, offset_src, zero_rest=False):
         BLOCK_SIZE,
         ZERO_REST=zero_rest,
         dst_numel=dst.numel(),
+        src_numel=src.numel(),
     )
