@@ -2,8 +2,6 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections.abc import Callable
-from functools import partial
 from typing import Optional
 
 import torch
@@ -645,11 +643,67 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
                 f"Unsupported V4 paged host layout/backend: {self.layout}/{io_backend}"
             )
 
-    def make_host_to_device_layer_loader(self) -> HostToDeviceLayerLoader:
-        if not self._ascend_dev_views:
-            return super().make_host_to_device_layer_loader()
+    def _load_h2d_layer_paged(
+        self,
+        host_rows: torch.Tensor,
+        device_rows: torch.Tensor,
+        layer_id: int,
+        io_backend: str,
+        ascend_page_slot_cache: Optional[
+            dict[int, tuple[torch.Tensor, torch.Tensor]]
+        ] = None,
+    ) -> None:
+        if io_backend == "kernel" and self.layout == "layer_first":
+            transfer_kv_per_layer_mla(
+                src=self.data_refs[layer_id],
+                dst=self.device_buffers[layer_id],
+                src_indices=host_rows,
+                dst_indices=device_rows,
+                item_size=self.item_bytes,
+            )
+        elif io_backend == "kernel" and self.layout in ("page_first", "page_unified"):
+            transfer_kv_per_layer_mla_pf_lf(
+                src=self.kv_buffer,
+                dst=self.device_buffers[layer_id],
+                src_indices=host_rows,
+                dst_indices=device_rows,
+                layer_id=layer_id,
+                item_size=self.item_bytes,
+                src_layout_dim=self.layer_num * self.item_bytes,
+            )
+        elif io_backend == "direct" and self.layout == "layer_first":
+            transfer_kv_direct(
+                src_layers=[self.data_refs[layer_id]],
+                dst_layers=[self.device_buffers[layer_id]],
+                src_indices=host_rows,
+                dst_indices=device_rows,
+                page_size=1,
+            )
+        elif io_backend == "direct" and self.layout == "page_first_direct":
+            transfer_kv_per_layer_direct_pf_lf(
+                src_ptrs=[self.kv_buffer],
+                dst_ptrs=[self.device_buffers[layer_id]],
+                src_indices=host_rows,
+                dst_indices=device_rows,
+                layer_id=layer_id,
+                page_size=1,
+            )
+        elif io_backend == "kernel_ascend" and self._ascend_dev_views:
+            self._load_h2d_layer_ascend(
+                host_rows,
+                device_rows,
+                {} if ascend_page_slot_cache is None else ascend_page_slot_cache,
+                layer_id,
+            )
+        else:
+            raise ValueError(
+                f"Unsupported V4 paged host layout/backend: {self.layout}/{io_backend}"
+            )
 
-        load_page: Callable[[int], None] | None = None
+    def make_host_to_device_layer_loader(self) -> HostToDeviceLayerLoader:
+        cached_key: Optional[tuple[torch.Tensor, torch.Tensor, str]] = None
+        cached_rows: Optional[tuple[torch.Tensor, torch.Tensor]] = None
+        ascend_page_slot_cache: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
 
         def load(
             device_pool,
@@ -660,29 +714,51 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
             *,
             is_draft: bool = False,
         ) -> None:
-            nonlocal load_page
-            if load_page is None:
-                if (
-                    io_backend != "kernel_ascend"
-                    or not self._has_transfer_indices(host_indices, device_indices)
-                    or host_indices.numel() % self.slot_page_size
-                ):
-                    return self.load_to_device_per_layer_physical(
-                        device_pool,
-                        host_indices,
-                        device_indices,
-                        layer_id,
-                        io_backend,
-                        is_draft=is_draft,
-                    )
-                # All mapped layers share physical rows, but their widths can differ.
-                load_page = partial(
-                    self._load_h2d_layer_ascend,
-                    self._to_page_indices(host_indices),
-                    self._to_page_indices(device_indices),
-                    {},
+            nonlocal cached_key, cached_rows
+            if (
+                cached_rows is not None
+                and cached_key is not None
+                and cached_key[0] is host_indices
+                and cached_key[1] is device_indices
+                and cached_key[2] == io_backend
+            ):
+                host_rows, device_rows = cached_rows
+                self._load_h2d_layer_paged(
+                    host_rows,
+                    device_rows,
+                    layer_id,
+                    io_backend,
+                    ascend_page_slot_cache,
                 )
-            load_page(layer_id)
+                return
+
+            if not self._has_transfer_indices(host_indices, device_indices):
+                return
+            if (
+                host_indices.numel() % self.slot_page_size != 0
+                or device_indices.numel() % self.slot_page_size != 0
+            ):
+                return self.load_to_device_per_layer_physical(
+                    device_pool,
+                    host_indices,
+                    device_indices,
+                    layer_id,
+                    io_backend,
+                    is_draft=is_draft,
+                )
+            # All mapped layers share physical rows within one physical transfer.
+            host_rows = self._to_page_indices(host_indices)
+            device_rows = self._to_page_indices(device_indices)
+            cached_key = (host_indices, device_indices, io_backend)
+            cached_rows = (host_rows, device_rows)
+            ascend_page_slot_cache.clear()
+            self._load_h2d_layer_paged(
+                host_rows,
+                device_rows,
+                layer_id,
+                io_backend,
+                ascend_page_slot_cache,
+            )
 
         return load
 
@@ -747,48 +823,7 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
             return
         host_rows = self._to_page_indices(host_indices)
         device_rows = self._to_page_indices(device_indices)
-
-        if io_backend == "kernel" and self.layout == "layer_first":
-            transfer_kv_per_layer_mla(
-                src=self.data_refs[layer_id],
-                dst=self.device_buffers[layer_id],
-                src_indices=host_rows,
-                dst_indices=device_rows,
-                item_size=self.item_bytes,
-            )
-        elif io_backend == "kernel" and self.layout in ("page_first", "page_unified"):
-            transfer_kv_per_layer_mla_pf_lf(
-                src=self.kv_buffer,
-                dst=self.device_buffers[layer_id],
-                src_indices=host_rows,
-                dst_indices=device_rows,
-                layer_id=layer_id,
-                item_size=self.item_bytes,
-                src_layout_dim=self.layer_num * self.item_bytes,
-            )
-        elif io_backend == "direct" and self.layout == "layer_first":
-            transfer_kv_direct(
-                src_layers=[self.data_refs[layer_id]],
-                dst_layers=[self.device_buffers[layer_id]],
-                src_indices=host_rows,
-                dst_indices=device_rows,
-                page_size=1,
-            )
-        elif io_backend == "direct" and self.layout == "page_first_direct":
-            transfer_kv_per_layer_direct_pf_lf(
-                src_ptrs=[self.kv_buffer],
-                dst_ptrs=[self.device_buffers[layer_id]],
-                src_indices=host_rows,
-                dst_indices=device_rows,
-                layer_id=layer_id,
-                page_size=1,
-            )
-        elif io_backend == "kernel_ascend" and self._ascend_dev_views:
-            self._load_h2d_layer_ascend(host_rows, device_rows, {}, layer_id)
-        else:
-            raise ValueError(
-                f"Unsupported V4 paged host layout/backend: {self.layout}/{io_backend}"
-            )
+        self._load_h2d_layer_paged(host_rows, device_rows, layer_id, io_backend)
 
     def get_data_page(self, index, flat=True):
         index = int(index) // self.slot_page_size
