@@ -39,7 +39,7 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.sampling.penalties import uses_penalty
 from sglang.srt.speculative.spec_utils import sample_simulated_acc_len
-from sglang.srt.utils import is_cuda, is_npu, use_intel_amx_backend
+from sglang.srt.utils import is_cpu, is_cuda, is_npu, use_intel_amx_backend
 
 _is_cuda = is_cuda()
 _is_npu = is_npu()
@@ -50,6 +50,12 @@ if _is_npu:
 if _is_cuda:
     from sglang.kernels.ops.speculative.dflash_simulated_accept import (
         dflash_simulated_accept,
+    )
+
+if is_cpu():
+    # DFLASH only verifies chains
+    from sglang.kernels.ops.speculative.reject_sampling import (
+        chain_speculative_sampling_target_only_torch as tree_speculative_sampling_target_only,
     )
 
 try:

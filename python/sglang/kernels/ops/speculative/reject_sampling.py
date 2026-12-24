@@ -1228,3 +1228,64 @@ def chain_speculative_sampling_triton(
         BLOCK_REDUCE=block_reduce,
         num_warps=num_warps,
     )
+
+
+def chain_speculative_sampling_torch(
+    predicts,
+    accept_index,
+    accept_token_num,
+    candidates,
+    retrive_index,
+    retrive_next_token,  # not used in chain verification
+    retrive_next_sibling,  # not used in chain verification
+    uniform_samples,
+    uniform_samples_for_final_sampling,
+    target_probs,
+    draft_probs,
+    threshold_single,
+    threshold_acc,
+    deterministic,  # not used
+):
+    """``chain_speculative_sampling_triton`` for hosts without a Triton device."""
+    batch_size, num_slots = candidates.shape
+    draft_tokens = candidates[:, 1:].long()
+    p = target_probs[:, :-1].gather(-1, draft_tokens.unsqueeze(-1)).squeeze(-1)
+    q = draft_probs.gather(-1, draft_tokens.unsqueeze(-1)).squeeze(-1)
+    accepted = (q > 0.0) & (q <= 1.0) & (uniform_samples * q < p)
+    num_accept = accepted.long().cumprod(dim=1).sum(dim=1)
+
+    # A rejected row resamples from the positive part of p - q, any other from p.
+    rows = torch.arange(batch_size, device=candidates.device)
+    mass = target_probs[rows, num_accept]
+    rejected = num_accept < num_slots - 1
+    q_next = draft_probs[rows[rejected], num_accept[rejected]]
+    q_next = torch.where((q_next >= 0.0) & (q_next <= 1.0), q_next, 0.0)
+    mass[rejected] = (mass[rejected] - q_next).clamp(min=0.0)
+    cdf = mass.cumsum(dim=-1)
+    target_u = uniform_samples_for_final_sampling.unsqueeze(-1) * cdf[:, -1:]
+    final_tokens = torch.searchsorted(cdf, target_u, right=True)
+    final_tokens.clamp_(max=target_probs.shape[-1] - 1)
+
+    tokens = torch.cat((draft_tokens, final_tokens), dim=1)
+    tokens[rows, num_accept] = final_tokens.squeeze(-1)
+    slots = torch.arange(num_slots, device=candidates.device)
+    valid = slots <= num_accept.unsqueeze(-1)
+    indices = retrive_index[valid]
+    predicts[indices.long()] = tokens[valid].to(predicts.dtype)
+    accept_index[valid] = indices.to(accept_index.dtype)
+    accept_token_num.copy_(num_accept)
+
+
+def chain_speculative_sampling_target_only_torch(
+    *, candidates, uniform_samples, draft_probs, **operands
+):
+    """``tree_speculative_sampling_target_only`` for a chain, on hosts without a
+    Triton device: each draft token takes all the mass of its zeroed ``draft_probs`` row.
+    """
+    draft_tokens = candidates[:, 1:].unsqueeze(-1)
+    chain_speculative_sampling_torch(
+        candidates=candidates,
+        uniform_samples=uniform_samples[:, :-1],
+        draft_probs=draft_probs[:, :-1].scatter_(-1, draft_tokens, 1.0),
+        **operands,
+    )

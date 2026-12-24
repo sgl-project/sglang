@@ -5,7 +5,12 @@ import torch
 
 from sglang.kernels.ops.speculative import reject_sampling
 from sglang.kernels.ops.speculative.reject_sampling import (
+    chain_speculative_sampling_target_only_torch,
+    chain_speculative_sampling_torch,
     chain_speculative_sampling_triton,
+)
+from sglang.kernels.ops.speculative.target_only_sampling import (
+    tree_speculative_sampling_target_only_triton,
 )
 from sglang.test.ci.ci_register import register_cuda_ci
 
@@ -62,7 +67,8 @@ def _run(inputs, *, split):
         )
     finally:
         reject_sampling._should_split_final_sampling = original
-    torch.cuda.synchronize()
+    if DEVICE == "cuda":
+        torch.cuda.synchronize()
     return predicts, accepted, lengths
 
 
@@ -80,6 +86,94 @@ def test_split_matches_stock_bitwise(batch, slots, vocab):
         ("predicts", "accept_index", "accept_token_num"), stock, split
     ):
         assert torch.equal(a, b), f"{name} differs between the stock and split paths"
+
+
+@pytest.mark.parametrize("slots", [2, 4, 8])
+def test_torch_matches_stock(slots):
+    """The torch sampler that CPU hosts run must accept and resample the same tokens."""
+    batch, vocab = 32, 64
+    _, _, candidates, coins, final_coins, indices = _inputs(
+        batch, slots, vocab, seed=slots
+    )
+    # Multiples of a power of two sum exactly in any order.
+    g = torch.Generator(device=DEVICE).manual_seed(slots)
+    target, draft = (
+        torch.randint(0, 16, (batch, rows, vocab), device=DEVICE, generator=g) / 1024
+        for rows in (slots, slots - 1)
+    )
+    draft[0] = float("nan")
+    draft[1] = float("inf")
+    stock = _run((target, draft, candidates, coins, final_coins, indices), split=False)
+    predicts = torch.full((batch * slots,), -1, dtype=torch.int32, device=DEVICE)
+    accepted = torch.full((batch, slots), -1, dtype=torch.int32, device=DEVICE)
+    lengths = torch.empty(batch, dtype=torch.int32, device=DEVICE)
+    chain_speculative_sampling_torch(
+        predicts,
+        accepted,
+        lengths,
+        candidates,
+        indices.long(),
+        None,
+        None,
+        coins[:, : slots - 1],
+        final_coins,
+        target,
+        draft,
+        1.0,
+        1.0,
+        True,
+    )
+    assert lengths.unique().numel() > 1
+    for name, a, b in zip(
+        ("predicts", "accept_index", "accept_token_num"),
+        stock,
+        (predicts, accepted, lengths),
+    ):
+        assert torch.equal(a, b), f"{name} differs between the stock and torch paths"
+
+
+@pytest.mark.parametrize("slots", [2, 4, 8])
+def test_target_only_torch_matches_triton(slots):
+    """On a chain, the torch sampler must agree with the tree sampler's Triton port."""
+    batch, vocab = 32, 64
+    _, _, candidates, coins, final_coins, indices = _inputs(
+        batch, slots, vocab, seed=slots
+    )
+    # Multiples of a power of two sum exactly in any order.
+    g = torch.Generator(device=DEVICE).manual_seed(slots)
+    target = torch.randint(0, 16, (batch, slots, vocab), device=DEVICE, generator=g)
+    # Likely drafts, so that chains stop at every depth.
+    target.scatter_(-1, candidates.roll(-1, dims=1).unsqueeze(-1), 768)
+    next_token = torch.arange(1, slots + 1, device=DEVICE).repeat(batch, 1)
+    next_token[:, -1] = -1
+    results = []
+    for sampler in (
+        tree_speculative_sampling_target_only_triton,
+        chain_speculative_sampling_target_only_torch,
+    ):
+        predicts = torch.zeros(batch * slots, dtype=torch.int32, device=DEVICE)
+        accepted = torch.full((batch, slots), -1, dtype=torch.int32, device=DEVICE)
+        lengths = torch.empty(batch, dtype=torch.int32, device=DEVICE)
+        sampler(
+            predicts=predicts,
+            accept_index=accepted,
+            accept_token_num=lengths,
+            candidates=candidates,
+            retrive_index=indices.long(),
+            retrive_next_token=next_token,
+            retrive_next_sibling=torch.full_like(next_token, -1),
+            uniform_samples=coins,
+            uniform_samples_for_final_sampling=final_coins,
+            target_probs=target / 1024,
+            draft_probs=torch.zeros((batch, slots, vocab), device=DEVICE),
+            threshold_single=1.0,
+            threshold_acc=1.0,
+            deterministic=True,
+        )
+        results.append((predicts, accepted, lengths))
+    assert results[0][2].unique().numel() > 1
+    for name, a, b in zip(("predicts", "accept_index", "accept_token_num"), *results):
+        assert torch.equal(a, b), f"{name} differs between the Triton and torch paths"
 
 
 @pytest.mark.skipif(DEVICE == "cpu", reason="needs CUDA")
