@@ -3535,9 +3535,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self, mm_inputs_list, *, keep_mm_inputs=None
     ) -> None:
         """Return published CUDA IPC feature slices for undispatched mm_inputs."""
-        pool = getattr(
-            getattr(self, "mm_processor", None), "cudaipc_mmfeature_pool", None
-        )
+        pool = getattr(self.mm_processor, "cudaipc_mmfeature_pool", None)
         if pool is None:
             return
         keep_keys = (
@@ -4162,8 +4160,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                                 )
                             rids.append(tmp_obj.rid)
                 except BaseException:
-                    if deferred_tokenized_objs:
-                        self._cancel_cuda_ipc_features(deferred_tokenized_objs)
+                    self._cancel_cuda_ipc_features(deferred_tokenized_objs)
                     raise
         else:
             # FIXME: When using batch and parallel_sample_num together, the perf is not optimal.
