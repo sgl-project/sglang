@@ -5,6 +5,10 @@
 #if defined(__linux__)
 #include <unistd.h>
 #endif
+#if defined(__AMX_TILE__) && defined(__AMX_BF16__) && defined(__AVX512BF16__) && defined(__linux__)
+#include <sys/syscall.h>
+#define SGL_HAS_DIRECT_AMX_BF16 1
+#endif
 
 namespace {
 
@@ -477,6 +481,80 @@ inline void parallel_2d_balanced(int64_t MB, int64_t NB, const func_t& f, int64_
 #endif
 }
 
+#if defined(SGL_HAS_DIRECT_AMX_BF16)
+struct alignas(64) amx_tileconfig_t {
+  uint8_t palette_id;
+  uint8_t start_row;
+  uint8_t reserved_0[14];
+  uint16_t colsb[16];
+  uint8_t rows[16];
+};
+
+static inline void amx_ensure_thread_init() {
+  static thread_local bool inited = false;
+  if (!inited) {
+    syscall(SYS_arch_prctl, 0x1023 /* ARCH_REQ_XCOMP_PERM */, 18 /* XFEATURE_XTILEDATA */);
+    inited = true;
+  }
+}
+
+template <bool has_bias>
+static inline void store_c_bf16_16rows(
+    at::BFloat16* __restrict__ C,
+    const float* __restrict__ Ctmp,
+    const float* __restrict__ bias,
+    int64_t ldc) {
+  __m512 vb0, vb1;
+  if constexpr (has_bias) {
+    vb0 = _mm512_loadu_ps(bias);
+    vb1 = _mm512_loadu_ps(bias + 16);
+  }
+  for (int64_t m = 0; m < 16; ++m) {
+    const float* src = Ctmp + m * 32;
+    at::BFloat16* dst = C + m * ldc;
+    __m512 f0 = _mm512_loadu_ps(src);
+    __m512 f1 = _mm512_loadu_ps(src + 16);
+    if constexpr (has_bias) {
+      f0 = _mm512_add_ps(f0, vb0);
+      f1 = _mm512_add_ps(f1, vb1);
+    }
+    __m512bh bh = _mm512_cvtne2ps_pbh(f1, f0);
+    _mm512_storeu_si512(reinterpret_cast<__m512i*>(dst), (__m512i)bh);
+  }
+}
+
+// Software-pipelined AMX BF16 32x32 K-loop (requires k_len >= 32 and k_len % 32 == 0).
+// Accumulates into AMX tiles tmm0..tmm3 (caller zeroes or preloads them).
+static inline void amx_bf16_32x32_kloop(
+    const at::BFloat16* __restrict__ a_base,
+    int64_t lda,
+    const at::BFloat16* __restrict__ b_base,
+    int64_t k_len) {
+  constexpr int64_t BN = 32;
+  const int64_t a_stride_bytes = lda * static_cast<int64_t>(sizeof(at::BFloat16));
+  const int64_t b_stride_bytes = BN * 4;
+  int64_t k = 0;
+  _tile_loadd(4, a_base, a_stride_bytes);
+  _tile_loadd(6, b_base, b_stride_bytes);
+  for (; k + 32 < k_len; k += 32) {
+    _tile_loadd(5, a_base + 16 * lda + k, a_stride_bytes);
+    _tile_dpbf16ps(0, 4, 6);
+    _tile_loadd(7, b_base + k * BN + 32, b_stride_bytes);
+    _tile_dpbf16ps(2, 5, 6);
+    _tile_loadd(6, b_base + (k + 32) * BN, b_stride_bytes);
+    _tile_dpbf16ps(1, 4, 7);
+    _tile_loadd(4, a_base + (k + 32), a_stride_bytes);
+    _tile_dpbf16ps(3, 5, 7);
+  }
+  _tile_loadd(5, a_base + 16 * lda + k, a_stride_bytes);
+  _tile_dpbf16ps(0, 4, 6);
+  _tile_loadd(7, b_base + k * BN + 32, b_stride_bytes);
+  _tile_dpbf16ps(2, 5, 6);
+  _tile_dpbf16ps(1, 4, 7);
+  _tile_dpbf16ps(3, 5, 7);
+}
+#endif
+
 template <typename scalar_t>
 void weight_packed_linear_kernel_impl(
     scalar_t* __restrict__ out,
@@ -500,6 +578,83 @@ void weight_packed_linear_kernel_impl(
 
   // parallel on [MB, NB]
   AT_DISPATCH_BOOL(bias != nullptr, has_bias, [&] {
+#if defined(SGL_HAS_DIRECT_AMX_BF16)
+    if constexpr (std::is_same_v<scalar_t, at::BFloat16>) {
+      if (use_brgemm && M >= BLOCK_M && N >= BLOCK_N && K >= 32 && (K % 32 == 0)) {
+        parallel_2d_balanced(
+            MB,
+            NB,
+            [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
+              amx_ensure_thread_init();
+              amx_tileconfig_t cfg = {};
+              cfg.palette_id = 1;
+              for (int i = 0; i < 8; ++i) {
+                cfg.rows[i] = 16;
+                cfg.colsb[i] = 64;
+              }
+              _tile_loadconfig(&cfg);
+              bool amx_cfg_dirty = false;
+              bool used_brgemm = false;
+
+              alignas(64) float Ctmp[BLOCK_M * BLOCK_N];
+
+              loop_2d<scalar_t>(mb0, mb1, nb0, nb1, BLOCK_N * K, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
+                int64_t mb_start = mb * BLOCK_M;
+                int64_t mb_size = std::min(M - mb_start, BLOCK_M);
+                int64_t nb_start = nb * BLOCK_N;
+                int64_t nb_size = std::min(N - nb_start, BLOCK_N);
+
+                if (mb_size == BLOCK_M && nb_size == BLOCK_N) {
+                  if (amx_cfg_dirty) {
+                    _tile_loadconfig(&cfg);
+                    amx_cfg_dirty = false;
+                  }
+                  _tile_zero(0);
+                  _tile_zero(1);
+                  _tile_zero(2);
+                  _tile_zero(3);
+                  amx_bf16_32x32_kloop(
+                      mat1 + mb_start * mat1_strideM,
+                      mat1_strideM,
+                      mat2 + nb_start * K,
+                      K);
+                  _tile_stored(0, Ctmp, 32 * 4);
+                  _tile_stored(1, Ctmp + 16, 32 * 4);
+                  store_c_bf16_16rows<has_bias>(
+                      out + mb_start * out_strideM + nb_start, Ctmp, bias + nb_start, out_strideM);
+                  _tile_stored(2, Ctmp, 32 * 4);
+                  _tile_stored(3, Ctmp + 16, 32 * 4);
+                  store_c_bf16_16rows<has_bias>(
+                      out + (mb_start + 16) * out_strideM + nb_start, Ctmp, bias + nb_start, out_strideM);
+                } else {
+                  tinygemm_kernel<scalar_t, has_bias>(
+                      mat1 + mb_start * mat1_strideM,
+                      mat2 + nb_start * K,
+                      out + mb_start * out_strideM + nb_start,
+                      Ctmp,
+                      bias + nb_start,
+                      mb_size,
+                      nb_size,
+                      K,
+                      mat1_strideM,
+                      nb_size,
+                      out_strideM,
+                      use_brgemm);
+                  amx_cfg_dirty = true;
+                  used_brgemm = true;
+                }
+              });
+
+              if (used_brgemm) {
+                at::native::cpublas::brgemm_release();
+              }
+              _tile_release();
+            },
+            fallback_max_cache_nb);
+        return;
+      }
+    }
+#endif
     parallel_2d_balanced(
         MB,
         NB,
