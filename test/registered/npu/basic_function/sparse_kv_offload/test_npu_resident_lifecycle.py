@@ -12,7 +12,7 @@ pytest.importorskip("torch_npu")
 from sglang.test.ascend.sparse_kv_offload.resident_cases import compact_pd_manager
 from sglang.test.ci.ci_register import register_npu_ci
 
-register_npu_ci(est_time=15, suite="extra-b-test-1-npu-a3")
+register_npu_ci(est_time=30, suite="extra-b-test-1-npu-a3")
 pytestmark = pytest.mark.skipif(not torch.npu.is_available(), reason="NPU required")
 
 
