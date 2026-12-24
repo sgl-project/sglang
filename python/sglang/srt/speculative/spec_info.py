@@ -59,6 +59,7 @@ class SpeculativeAlgorithm(Enum):
     FROZEN_KV_MTP = auto()
     STANDALONE = auto()
     NGRAM = auto()
+    GAAD = auto()
     NONE = auto()
 
     @classmethod
@@ -155,6 +156,10 @@ class SpeculativeAlgorithm(Enum):
     def is_ngram(self) -> bool:
         return self == SpeculativeAlgorithm.NGRAM
 
+    def uses_ngram_verify(self) -> bool:
+        """Whether the target verifies a tree prepared on the host."""
+        return self in (SpeculativeAlgorithm.NGRAM, SpeculativeAlgorithm.GAAD)
+
     def supports_target_verify_for_draft(self) -> bool:
         return self.is_dflash_family()
 
@@ -174,6 +179,7 @@ class SpeculativeAlgorithm(Enum):
         which the mixed input resolve reads.
         """
         return self in (
+            SpeculativeAlgorithm.GAAD,
             SpeculativeAlgorithm.EAGLE,
             SpeculativeAlgorithm.EAGLE3,
             SpeculativeAlgorithm.DFLASH,
@@ -213,10 +219,10 @@ class SpeculativeAlgorithm(Enum):
         )
 
     def has_draft_kv(self) -> bool:
-        """Whether the draft phase writes KV chains. NGRAM does not (its tree
-        lives only in the verify mask), so per-decode KV sizing needs no
+        """Whether the draft phase writes KV chains. Host-built trees
+        live only in the verify mask, so per-decode KV sizing needs no
         per-topk page rounding; see get_decode_ahead."""
-        return not self.is_ngram()
+        return not self.uses_ngram_verify()
 
     def carries_draft_hidden_states(self) -> bool:
         """Whether the disagg prefill->decode transfer carries draft hidden
@@ -224,10 +230,13 @@ class SpeculativeAlgorithm(Enum):
         return self.is_eagle()
 
     def has_draft_model(self) -> bool:
-        """Whether the worker builds a draft model runner. NGRAM, UNO and DFLY
-        propose without a draft model of their own."""
+        """Whether the worker builds a draft model runner. Host drafters, UNO
+        and DFLY propose without a draft model of their own."""
         return not (
-            self.is_none() or self.is_ngram() or self.is_uno() or self.is_dfly()
+            self.is_none()
+            or self.uses_ngram_verify()
+            or self.is_uno()
+            or self.is_dfly()
         )
 
     def draft_builds_with_own_moe_backends(self) -> tuple[bool, bool]:
@@ -303,6 +312,7 @@ class SpeculativeAlgorithm(Enum):
             _handle_dspark,
             _handle_eagle_family,
             _handle_frozen_kv_mtp,
+            _handle_gaad,
             _handle_ngram,
             _handle_uno,
         )
@@ -327,6 +337,8 @@ class SpeculativeAlgorithm(Enum):
             _handle_eagle_family(server_args)
         elif self.is_ngram():
             _handle_ngram(server_args)
+        elif self == SpeculativeAlgorithm.GAAD:
+            _handle_gaad(server_args)
 
     def resolve_max_speculative_num_draft_tokens(
         self, server_args: ServerArgs
@@ -463,6 +475,10 @@ class SpeculativeAlgorithm(Enum):
             from sglang.srt.speculative.ngram_worker import NGRAMWorker
 
             return NGRAMWorker
+        elif self == SpeculativeAlgorithm.GAAD:
+            from sglang.srt.speculative.gaad_worker import GaaDWorker
+
+            return GaaDWorker
 
         raise ValueError("Unreachable code path in create_worker.")
 
@@ -616,7 +632,7 @@ def create_dummy_verify_input(
             ),
         )
 
-    elif spec_algorithm.is_ngram():
+    elif spec_algorithm.uses_ngram_verify():
         from sglang.srt.speculative.ngram_info import NgramVerifyInput
 
         spec_info = NgramVerifyInput(

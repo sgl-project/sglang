@@ -709,7 +709,7 @@ class TpModelWorker(BaseTpWorker):
         if self.sampling_barrier is None or batch is None:
             return False
         facts = forward_batch.sampling_info.facts
-        if self.enable_spec:
+        if self.enable_spec and not batch.gaad_decode_only:
             # A speculative mixed step's processors sync instead of reading
             # uncommitted output ids.
             return batch.forward_mode.is_mixed() and facts.grammar

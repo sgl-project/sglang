@@ -78,6 +78,7 @@ def _derive_tree_links(
 
 
 class NGRAMWorker(BaseSpecWorker):
+    _uses_ngram_corpus = True
     _speculative_runtime_hooks = STOCK_SPECULATIVE_RUNTIME_HOOKS
 
     def alloc_memory_pool(self, **kwargs):
@@ -102,7 +103,6 @@ class NGRAMWorker(BaseSpecWorker):
         self.model_runner = target_worker.model_runner
         self.page_size = get_schedule().page_size
         self.draft_token_num: int = get_spec().speculative_num_draft_tokens
-        self.max_trie_depth: int = get_spec().speculative_ngram_max_trie_depth
         self.speculative_num_draft_tokens = get_spec().speculative_num_draft_tokens
         self.topk = get_spec().speculative_eagle_topk
         self.speculative_num_steps = get_spec().speculative_num_steps
@@ -110,17 +110,21 @@ class NGRAMWorker(BaseSpecWorker):
         # alloc_memory_pool(), after the target pools are allocated.
         self.device = get_device().device
 
+        self.staged_tree_parts: Optional[tuple] = None
+        if not self._uses_ngram_corpus:
+            return
+
+        self.max_trie_depth: int = get_spec().speculative_ngram_max_trie_depth
         # rids of the last decode batch; used to erase corpus match state for
         # requests that left the batch (see forward_batch_generation).
         self._prev_decode_rids: set = set()
-        self.staged_tree_parts: Optional[tuple] = None
 
         self.ngram_corpus = NgramCorpus(
             min_bfs_breadth=get_spec().speculative_ngram_min_bfs_breadth,
             max_bfs_breadth=get_spec().speculative_ngram_max_bfs_breadth,
             match_type=get_spec().speculative_ngram_match_type,
             capacity=get_spec().speculative_ngram_capacity,
-            max_trie_depth=get_spec().speculative_ngram_max_trie_depth,
+            max_trie_depth=self.max_trie_depth,
             draft_token_num=get_spec().speculative_num_draft_tokens,
             external_sam_budget=get_spec().speculative_ngram_external_sam_budget,
             external_corpus_max_tokens=get_spec().speculative_ngram_external_corpus_max_tokens,
@@ -152,6 +156,8 @@ class NGRAMWorker(BaseSpecWorker):
         return None
 
     def clear_cache_pool(self):
+        if not self._uses_ngram_corpus:
+            return
         # Drain queued inserts first, or they land after the reset.
         self.ngram_corpus.synchronize()
         self.ngram_corpus.reset()
@@ -235,7 +241,7 @@ class NGRAMWorker(BaseSpecWorker):
 
     def _prepare_draft_tokens(
         self, batch: ScheduleBatch
-    ) -> tuple[np.ndarray, np.ndarray]:
+    ) -> tuple[np.ndarray, np.ndarray | None]:
         bs = len(batch.reqs)
         stride = self.draft_token_num
 
@@ -305,13 +311,19 @@ class NGRAMWorker(BaseSpecWorker):
         )
         return req_drafts, mask
 
+    def _stage_draft_tokens(self, batch, flat_tokens, dst):
+        dst.copy_(torch.from_numpy(flat_tokens), non_blocking=True)
+
     def _prepare_for_speculative_decoding(self, batch: ScheduleBatch):
         # Decode-only: extend goes through the plain target forward, and an
         # IDLE batch must keep its forward_mode instead of being rewritten to
         # TARGET_VERIFY below (relevant once DP attention support lands).
         if not batch.forward_mode.is_decode():
             return
+        self._prepare_verify(batch)
 
+    def _prepare_verify(self, batch: ScheduleBatch, planned=None):
+        """Stage a host tree, using the supplied (tokens, mask) if already planned."""
         bs = len(batch.reqs)
 
         retrieve_index = self.retrieve_indexes_batch[bs]
@@ -332,9 +344,9 @@ class NGRAMWorker(BaseSpecWorker):
                 for i in range(bs)
             ]
 
-        req_drafts, mask = self._prepare_draft_tokens(batch)
+        req_drafts, mask = planned or self._prepare_draft_tokens(batch)
         tree_mask.copy_(torch.from_numpy(mask), non_blocking=True)
-        draft_tokens.copy_(torch.from_numpy(req_drafts), non_blocking=True)
+        self._stage_draft_tokens(batch, req_drafts, draft_tokens)
 
         # Staged for the grammar bitmask and the uncommitted output ids, derived
         # after the verify launch below.
@@ -446,6 +458,7 @@ class NGRAMWorker(BaseSpecWorker):
         verify_input: NgramVerifyInput = batch.spec_info
         accept_lens = torch.ones(bs, dtype=torch.int32, device=self.device)
 
+        output_stride = None
         if batch.forward_mode.is_target_verify():
             # NGRAM watermark contexts use the full-mask layout.
             verify = self.model_runner.sampling_pipeline.bind_verify(
@@ -476,7 +489,7 @@ class NGRAMWorker(BaseSpecWorker):
             logits, sampling_info = verify.adjust(
                 logits_output,
                 host_tree=host_tree,
-                # Host corpus lookup, so NGRAM stays synchronous: nothing pending.
+                # Host drafts consume committed grammar state.
                 barrier=None,
             )
             accept = accept_draft_tree(
@@ -505,35 +518,32 @@ class NGRAMWorker(BaseSpecWorker):
             accept_tokens = predict[accept_index].flatten()
             next_token_ids = accept_tokens
 
-            # The KV mover expects drafts-only counts. NGRAM's
-            # accept_lens includes the bonus token, matching scheduler output.
-            num_correct_drafts_per_req = accept_lens - 1
-            move_accept_tokens_to_target_kvcache(
-                batch,
-                accept_index,
-                num_correct_drafts_per_req,
-                self.token_to_kv_pool_allocator,
-            )
+            # A linear grammar draft already occupies consecutive KV slots.
+            if self._uses_ngram_corpus:
+                move_accept_tokens_to_target_kvcache(
+                    batch,
+                    accept_index,
+                    accept_lens - 1,
+                    self.token_to_kv_pool_allocator,
+                )
             if on_publish is not None:
                 on_publish(new_seq_lens)
 
-            self._update_ngram_corpus(batch)
-            # Erase match state of requests that left the decode batch.
-            # req.finished() is unusable here: under overlap it flips at result
-            # processing, one iteration after the request left the batch.
-            # The last batch's entries persist while idle (bounded, small).
-            cur_rids = {req.rid for req in batch.reqs}
-            departed_rids = self._prev_decode_rids - cur_rids
-            if departed_rids:
-                self.ngram_corpus.erase_match_state(list(departed_rids))
-            self._prev_decode_rids = cur_rids
+            if self._uses_ngram_corpus:
+                self._update_ngram_corpus(batch)
+                # Under overlap, req.finished() lags departures by one step.
+                cur_rids = {req.rid for req in batch.reqs}
+                departed_rids = self._prev_decode_rids - cur_rids
+                if departed_rids:
+                    self.ngram_corpus.erase_match_state(list(departed_rids))
+                self._prev_decode_rids = cur_rids
             batch.forward_mode = ForwardMode.DECODE
 
         else:
             batch_result = self.target_worker.forward_batch_generation(
                 batch, pp_proxy_tensors=pp_proxy_tensors
             )
-            if batch.forward_mode.is_extend():
+            if self._uses_ngram_corpus and batch.forward_mode.is_extend():
                 self.insert_prompt_tails(batch)
             logits_output, predict, can_run_cuda_graph = (
                 batch_result.logits_output,
@@ -541,6 +551,11 @@ class NGRAMWorker(BaseSpecWorker):
                 batch_result.can_run_cuda_graph,
             )
             new_seq_lens = batch.seq_lens.clone()
+            if batch.forward_mode.is_decode():
+                output_stride = 1
+                if batch.return_logprob:
+                    logprobs = logits_output.next_token_logprobs
+                    logits_output.next_token_logprobs = logprobs.view(bs, 1)
 
             accept_tokens = torch.zeros(
                 bs, self.draft_token_num, dtype=torch.int32, device=self.device
@@ -569,5 +584,6 @@ class NGRAMWorker(BaseSpecWorker):
             # it via on_publish instead.
             new_seq_lens=new_seq_lens,
             next_draft_input=next_draft_input,
+            speculative_output_stride=output_stride,
             speculative_num_draft_tokens=self.speculative_num_draft_tokens,
         )
