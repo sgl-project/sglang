@@ -67,6 +67,7 @@ from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import (
 )
 from sglang.multimodal_gen.configs.pipeline_configs.mova import MOVAPipelineConfig
 from sglang.multimodal_gen.configs.pipeline_configs.pi05 import Pi05PipelineConfig
+from sglang.multimodal_gen.configs.pipeline_configs.rdt2 import RDT2PipelineConfig
 from sglang.multimodal_gen.configs.pipeline_configs.sana import SanaPipelineConfig
 from sglang.multimodal_gen.configs.pipeline_configs.sana_video import (
     SanaVideoPipelineConfig,
@@ -126,6 +127,7 @@ __all__ = [
     "LingBotWorldV2CausalDMDConfig",
     "LingBotVideoMoEPipelineConfig",
     "LingBotVLA2PipelineConfig",
+    "RDT2PipelineConfig",
     "FastH3PipelineConfig",
     "MiniMaxH3PipelineConfig",
 ]
