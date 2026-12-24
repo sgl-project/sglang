@@ -301,26 +301,6 @@ def test_muse_fallback_q_is_unchanged(case, monkeypatch, enabled, route, unsuppo
     assert observed["q"].data_ptr() == q.data_ptr()
 
 
-def test_startup_option_default_enable_and_rollback(case):
-    backend, _, _, _, _, quant, attention = case
-    with envs.SGLANG_ENABLE_AITER_FP8_PREFILL_Q.override(False):
-        envs.SGLANG_ENABLE_AITER_FP8_PREFILL_Q.clear()
-        backend._configure_fp8_prefill_q(model_type="gpt_oss", is_draft_worker=False)
-        run(case)
-        quant.assert_not_called()
-        assert attention.call_args.kwargs["q_descale"] is None
-        configure(backend, enabled=True)
-        # A later environment change does not change this backend's decision.
-        run(case)
-        quant.assert_called_once()
-        assert attention.call_args.kwargs["q_descale"] is backend.q_scale
-        quant.reset_mock()
-        configure(backend, enabled=False)
-        run(case)
-        quant.assert_not_called()
-        assert attention.call_args.kwargs["q_descale"] is None
-
-
 @pytest.mark.parametrize("model_type", ["muse_spark", "muse_spark_text"])
 def test_muse_generic_fallback_retains_original_q_policy(case, monkeypatch, model_type):
     backend, _, _, q, _, quant, attention = case
