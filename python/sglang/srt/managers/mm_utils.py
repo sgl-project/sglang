@@ -12,7 +12,7 @@ from abc import abstractmethod
 from array import array
 from collections import defaultdict
 from multiprocessing import resource_tracker, shared_memory
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import msgspec
 import numpy as np
@@ -1862,77 +1862,67 @@ def _wraps_model_specific_data(mm_inputs) -> bool:
     )
 
 
-def _collect_request_shm_cache_keys(
-    mm_items: Sequence[MultimodalDataItem],
-) -> list[bytes]:
-    keys: list[bytes] = []
-    seen_items: set[int] = set()
-    for item in mm_items:
-        item_id = id(item)
-        if item_id in seen_items or item.identity is None:
+def _iter_cpu_field_tensors(val):
+    if isinstance(val, torch.Tensor) and val.is_cpu:
+        yield -1, val
+    elif isinstance(val, (list, tuple)):
+        for i, t in enumerate(val):
+            if isinstance(t, torch.Tensor) and t.is_cpu:
+                yield i, t
+
+
+def _iter_shm_feature_candidates(
+    obj, *, include_model_data: bool = True
+) -> list[tuple[Optional[bytes], int]]:
+    """Return ``(cache_key_or_None, nbytes)`` for every CPU tensor ``wrap_shm_features`` writes."""
+    if not obj.mm_inputs or not _uses_shm_transport():
+        return []
+    out: list[tuple[Optional[bytes], int]] = []
+    wrap_md = include_model_data and _wraps_model_specific_data(obj.mm_inputs)
+    seen: set[int] = set()
+    for item in obj.mm_inputs.mm_items:
+        if (iid := id(item)) in seen:
             continue
-        seen_items.add(item_id)
-        identity = item.identity
-        for field_tag, value in (
+        seen.add(iid)
+        ident = item.identity
+        for tag, val in (
             (FIELD_FEATURE, item.feature),
             (FIELD_PRECOMPUTED_EMBEDDINGS, item.precomputed_embeddings),
         ):
-            if isinstance(value, torch.Tensor) and value.is_cpu:
-                keys.append(
-                    make_feature_cache_key(
-                        identity, field_tag, value.shape, value.dtype
-                    )
+            for idx, t in _iter_cpu_field_tensors(val):
+                key = (
+                    make_feature_cache_key(ident, tag, t.shape, t.dtype, elem_index=idx)
+                    if ident is not None
+                    else None
                 )
-            elif isinstance(value, (list, tuple)):
-                for idx, elem in enumerate(value):
-                    if isinstance(elem, torch.Tensor) and elem.is_cpu:
-                        keys.append(
-                            make_feature_cache_key(
-                                identity,
-                                field_tag,
-                                elem.shape,
-                                elem.dtype,
-                                elem_index=idx,
-                            )
-                        )
-    return keys
+                out.append((key, t.numel() * t.element_size()))
+        if wrap_md:
+            for _k, val, is_ph in _model_data_to_wrap(item):
+                if not is_ph:
+                    out.append((None, val.numel() * val.element_size()))
+    return out
 
 
-def _wrap_cached_tensor_or_list(
-    value,
-    item_identity: bytes,
-    field_tag: int,
-    precomputed_hash: Optional[int],
-    sender: ShmFeatureSenderCache,
-    leases: list,
-    admit_new: bool,
-    expected_generation: Optional[int],
-):
-    def try_one(t: torch.Tensor, h: Optional[int], elem_index: int = -1):
-        key = make_feature_cache_key(
-            item_identity, field_tag, t.shape, t.dtype, elem_index=elem_index
-        )
-        ref = sender.try_wrap_tensor(
-            cache_key=key,
-            tensor=t,
-            precomputed_hash=h,
-            admit_new=admit_new,
-            leases=leases,
-            expected_generation=expected_generation,
-        )
-        return t if ref is None else ref
-
-    if isinstance(value, torch.Tensor) and value.is_cpu:
-        return try_one(value, precomputed_hash)
-    if isinstance(value, (list, tuple)):
-        wrapped = [
-            try_one(elem, None, idx)
-            if isinstance(elem, torch.Tensor) and elem.is_cpu
-            else elem
-            for idx, elem in enumerate(value)
-        ]
-        return type(value)(wrapped) if isinstance(value, tuple) else wrapped
-    return value
+def plan_shm_feature_bytes(
+    obj,
+    *,
+    shm_cache_sender: Optional[ShmFeatureSenderCache] = None,
+    shm_cache_generation: Optional[int] = None,
+    assumed_promoted: Optional[dict[bytes, int]] = None,
+    assumed_seen: Optional[set[bytes]] = None,
+) -> int:
+    """Estimate new /dev/shm bytes needed for ``obj`` without mutating it or the cache."""
+    cands = _iter_shm_feature_candidates(obj)
+    if not cands:
+        return 0
+    if shm_cache_sender is None:
+        return sum(nb for _, nb in cands)
+    return shm_cache_sender.plan_bytes(
+        cands,
+        expected_generation=shm_cache_generation,
+        assumed_promoted=assumed_promoted,
+        assumed_seen=assumed_seen,
+    )
 
 
 def wrap_cached_shm_features(
@@ -1941,12 +1931,11 @@ def wrap_cached_shm_features(
     shm_cache_sender: Optional[ShmFeatureSenderCache],
     shm_cache_leases: Optional[list],
     shm_cache_generation: Optional[int] = None,
+    allow_promote: bool = True,
+    budget_lease=None,
+    budget_handles: Optional[list] = None,
 ) -> None:
-    """Replace eligible CPU feature tensors with CachedShmFeatureRef in place.
-
-    Called before one-shot /dev/shm byte accounting so cached hits and
-    sender-bounded promotions are not charged against ShmByteBudget.
-    """
+    """Replace eligible CPU feature tensors with CachedShmFeatureRef in place."""
     if (
         not obj.mm_inputs
         or not _uses_shm_transport()
@@ -1955,33 +1944,53 @@ def wrap_cached_shm_features(
         or not shm_cache_sender.enabled
     ):
         return
-    candidate_keys = _collect_request_shm_cache_keys(obj.mm_inputs.mm_items)
-    admit_new = shm_cache_sender.begin_request(
-        candidate_keys, expected_generation=shm_cache_generation
-    )
-    seen_items: set[int] = set()
+    admit = False
+    if allow_promote:
+        cands = _iter_shm_feature_candidates(obj, include_model_data=False)
+        admit = shm_cache_sender.begin_request(
+            [k for k, _ in cands if k is not None],
+            expected_generation=shm_cache_generation,
+        )
+
+    def try_one(
+        ident: bytes, tag: int, t: torch.Tensor, h: Optional[int], idx: int = -1
+    ):
+        key = make_feature_cache_key(ident, tag, t.shape, t.dtype, elem_index=idx)
+        ref = shm_cache_sender.try_wrap_tensor(
+            cache_key=key,
+            tensor=t,
+            precomputed_hash=h,
+            admit_new=admit,
+            leases=shm_cache_leases,
+            expected_generation=shm_cache_generation,
+            budget_lease=budget_lease,
+            budget_handles=budget_handles,
+        )
+        return t if ref is None else ref
+
+    seen: set[int] = set()
     for item in obj.mm_inputs.mm_items:
-        item_id = id(item)
-        if item_id in seen_items or item.identity is None:
+        if (iid := id(item)) in seen or item.identity is None:
             continue
-        seen_items.add(item_id)
+        seen.add(iid)
         for tag in (FIELD_FEATURE, FIELD_PRECOMPUTED_EMBEDDINGS):
             val = item.feature if tag == FIELD_FEATURE else item.precomputed_embeddings
-            if val is not None:
-                wrapped = _wrap_cached_tensor_or_list(
-                    val,
-                    item.identity,
-                    tag,
-                    item.hash,
-                    shm_cache_sender,
-                    shm_cache_leases,
-                    admit_new,
-                    shm_cache_generation,
-                )
-                if tag == FIELD_FEATURE:
-                    item.feature = wrapped
-                else:
-                    item.precomputed_embeddings = wrapped
+            if isinstance(val, torch.Tensor) and val.is_cpu:
+                w = try_one(item.identity, tag, val, item.hash)
+            elif isinstance(val, (list, tuple)):
+                seq = [
+                    try_one(item.identity, tag, e, None, i)
+                    if isinstance(e, torch.Tensor) and e.is_cpu
+                    else e
+                    for i, e in enumerate(val)
+                ]
+                w = type(val)(seq) if isinstance(val, tuple) else seq
+            else:
+                continue
+            if tag == FIELD_FEATURE:
+                item.feature = w
+            else:
+                item.precomputed_embeddings = w
 
 
 def shm_feature_writes(obj) -> List[Tuple[torch.Tensor, Optional[int]]]:
@@ -2176,44 +2185,33 @@ def _strip_mm_features(req):
 
 
 def _collect_cached_ref_keys(mm_inputs) -> set[tuple[str, bytes]]:
-    protected: set[tuple[str, bytes]] = set()
+    prot: set[tuple[str, bytes]] = set()
     for item in mm_inputs.mm_items:
-        for field in (item.feature, item.precomputed_embeddings):
-            if isinstance(field, CachedShmFeatureRef):
-                protected.add((field.sender_id, field.cache_key))
-            elif isinstance(field, (list, tuple)):
-                for elem in field:
-                    if isinstance(elem, CachedShmFeatureRef):
-                        protected.add((elem.sender_id, elem.cache_key))
-    return protected
-
-
-def _materialize_shm_handle(
-    value, *, protected_keys: Optional[set[tuple[str, bytes]]] = None
-):
-    if isinstance(value, ShmPointerMMData):
-        return value.materialize()
-    if isinstance(value, CachedShmFeatureRef):
-        return get_mm_shm_receiver_cache().resolve(value, protected_keys=protected_keys)
-    return value
+        for f in (item.feature, item.precomputed_embeddings):
+            vals = f if isinstance(f, (list, tuple)) else (f,)
+            for x in vals:
+                if isinstance(x, CachedShmFeatureRef):
+                    prot.add((x.sender_id, x.cache_key))
+    return prot
 
 
 def _unwrap_tensor_or_list(
     value, *, protected_keys: Optional[set[tuple[str, bytes]]] = None
 ):
     """Restore ShmPointerMMData and CachedShmFeatureRef wrappers back into tensors."""
-    if isinstance(value, (ShmPointerMMData, CachedShmFeatureRef)):
-        return _materialize_shm_handle(value, protected_keys=protected_keys)
-    elif isinstance(value, (list, tuple)):
-        unwrapped = [
-            (
-                _materialize_shm_handle(t, protected_keys=protected_keys)
-                if isinstance(t, (ShmPointerMMData, CachedShmFeatureRef))
-                else t
-            )
-            for t in value
-        ]
-        return type(value)(unwrapped) if isinstance(value, tuple) else unwrapped
+
+    def mat(x):
+        if isinstance(x, ShmPointerMMData):
+            return x.materialize()
+        if isinstance(x, CachedShmFeatureRef):
+            return get_mm_shm_receiver_cache().resolve(x, protected_keys=protected_keys)
+        return x
+
+    if isinstance(value, _ANY_SHM_HANDLE_TYPES):
+        return mat(value)
+    if isinstance(value, (list, tuple)):
+        seq = [mat(t) if isinstance(t, _ANY_SHM_HANDLE_TYPES) else t for t in value]
+        return type(value)(seq) if isinstance(value, tuple) else seq
     return value
 
 

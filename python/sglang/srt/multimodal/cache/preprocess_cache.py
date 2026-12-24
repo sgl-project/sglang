@@ -256,36 +256,22 @@ class MultimodalPreprocessCache(Generic[K, V]):
             return entry.value
 
     def _index_feature_tensor_locked(self, key: K, value: V) -> None:
-        tensor = _extract_feature_tensor(value)
-        if tensor is None:
-            return
-        keys = self._tensor_keys.get(id(tensor))
-        if keys is None:
-            self._tensor_keys[id(tensor)] = {key}
-        else:
-            keys.add(key)
+        if (tensor := _extract_feature_tensor(value)) is not None:
+            self._tensor_keys.setdefault(id(tensor), set()).add(key)
 
     def _unindex_feature_tensor_locked(self, key: K, value: V) -> None:
-        tensor = _extract_feature_tensor(value)
-        if tensor is None:
+        if (tensor := _extract_feature_tensor(value)) is None:
             return
-        tensor_id = id(tensor)
-        keys = self._tensor_keys.get(tensor_id)
-        if keys is None:
-            return
-        keys.discard(key)
-        if not keys:
-            del self._tensor_keys[tensor_id]
+        tid = id(tensor)
+        if (keys := self._tensor_keys.get(tid)) is not None:
+            keys.discard(key)
+            if not keys:
+                del self._tensor_keys[tid]
 
     def register_clear_hook(self, hook: Callable[[], None]) -> None:
         """run hook outside the cache lock whenever clear() resets the cache"""
         with self._lock:
             self._clear_hooks.append(hook)
-
-    def has_feature_tensor(self, tensor: torch.Tensor) -> bool:
-        """whether any retained entry currently references this exact tensor"""
-        with self._lock:
-            return id(tensor) in self._tensor_keys
 
     def replace_feature_tensor(
         self, old_tensor: torch.Tensor, new_tensor: torch.Tensor
@@ -295,12 +281,11 @@ class MultimodalPreprocessCache(Generic[K, V]):
             return False
         should_trim = False
         with self._lock:
-            old_id = id(old_tensor)
-            keys = self._tensor_keys.pop(old_id, None)
+            keys = self._tensor_keys.pop(id(old_tensor), None)
             if not keys:
                 return False
-            swapped = False
-            reclaimed_bytes = 0
+            swapped, reclaimed = False, 0
+            old_bytes = old_tensor.untyped_storage().nbytes()
             for key in keys:
                 entry = self._entries.get(key)
                 if (
@@ -313,10 +298,10 @@ class MultimodalPreprocessCache(Generic[K, V]):
                     continue
                 entry.value = updated
                 self._index_feature_tensor_locked(key, updated)
-                reclaimed_bytes += old_tensor.untyped_storage().nbytes()
+                reclaimed += old_bytes
                 swapped = True
-            if swapped and reclaimed_bytes > 0:
-                self._bytes_since_trim += reclaimed_bytes
+            if swapped and reclaimed > 0:
+                self._bytes_since_trim += reclaimed
                 if self._bytes_since_trim >= _TRIM_THRESHOLD_BYTES:
                     self._bytes_since_trim = 0
                     should_trim = True
@@ -326,10 +311,10 @@ class MultimodalPreprocessCache(Generic[K, V]):
 
     def demote_feature_tensor(self, shm_tensor: torch.Tensor) -> bool:
         """move a shared-memory feature back to host heap before unlinking its file"""
-        if not self.has_feature_tensor(shm_tensor):
-            return False
-        heap_copy = shm_tensor.clone()
-        return self.replace_feature_tensor(shm_tensor, heap_copy)
+        with self._lock:
+            if id(shm_tensor) not in self._tensor_keys:
+                return False
+        return self.replace_feature_tensor(shm_tensor, shm_tensor.clone())
 
     def get_if_present(
         self,

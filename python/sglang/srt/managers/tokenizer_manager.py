@@ -4077,6 +4077,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 batch_leases: Optional[list[Optional[ShmBudgetLease]]] = None
                 force_inline = False
                 rejected = False
+                batch_cache_sender = self._mm_shm_sender_cache
+                batch_cache_gens = (
+                    [
+                        state.mm_shm_cache_gen if isinstance(state, ReqState) else None
+                        for _, _, state in batch_items
+                    ]
+                    if batch_cache_sender is not None
+                    else None
+                )
                 try:
                     (
                         batch_leases,
@@ -4085,6 +4094,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         self.shm_feature_writer.acquire_batch(
                             [tok for _, tok, _ in batch_items],
                             rids=batch_rids,
+                            shm_cache_sender=batch_cache_sender,
+                            shm_cache_generations=batch_cache_gens,
                             on_wait_start=on_wait_start,
                             on_wait_end=on_wait_end,
                             **self._shm_queue_admission_kwargs(first_state),
