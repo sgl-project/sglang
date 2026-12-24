@@ -458,6 +458,45 @@ class TestFusedRMSNormGated:
         torch.testing.assert_close(ref_out, out, atol=atol, rtol=rtol)
 
 
+class TestMambaGatedRMSNorm:
+    def _forward_native(
+        self,
+        x: torch.Tensor,
+        gate: torch.Tensor,
+        weight: torch.Tensor,
+        group_size: int,
+        variance_epsilon: float = eps,
+    ) -> torch.Tensor:
+        input_dtype = x.dtype
+        v = x.float() * torch.nn.functional.silu(gate.float())
+        ngroups = x.shape[-1] // group_size
+        v_g = v.view(x.shape[0], ngroups, group_size)
+        var = v_g.pow(2).mean(dim=-1, keepdim=True)
+        out = (v_g * torch.rsqrt(var + variance_epsilon)).view_as(x)
+        return (out * weight.float()).to(input_dtype)
+
+    @pytest.mark.parametrize("dtype", DTYPES, ids=DTYPE_IDS)
+    @pytest.mark.parametrize(
+        "hidden_size,group_size",
+        [(2048, 256), (1024, 1024), (195, 65), (4608, 4608)],
+    )
+    @pytest.mark.parametrize("batch_size", [1, 13])
+    def test_mamba_gated_rmsnorm(self, batch_size, hidden_size, group_size, dtype):
+        x = make_non_contiguous(torch.randn([batch_size, hidden_size], dtype=dtype))
+        # Strided split-like view for gate (common in Mamba2 in_proj split)
+        gate_full = torch.randn([batch_size, hidden_size * 2], dtype=dtype)
+        gate = gate_full[:, :hidden_size]
+        weight = torch.randn(hidden_size, dtype=dtype)
+
+        out = torch.ops.sgl_kernel.mamba_gated_rmsnorm_cpu(
+            x, gate, weight, group_size, eps
+        )
+        ref_out = self._forward_native(x, gate, weight, group_size, eps)
+
+        atol = rtol = precision[ref_out.dtype]
+        torch.testing.assert_close(ref_out, out, atol=atol, rtol=rtol)
+
+
 class TestFusedQKRMSNorm:
     @pytest.mark.parametrize("dtype", DTYPES, ids=DTYPE_IDS)
     @pytest.mark.parametrize(
