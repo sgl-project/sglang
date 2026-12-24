@@ -8,6 +8,10 @@ from typing import TYPE_CHECKING, Callable, List, Optional, Tuple, Union
 
 import torch
 
+from sglang.kernels.ops.gemm.blackwell_fp8_block_gemv import (
+    blackwell_fp8_block_gemv,
+    use_blackwell_fp8_block_gemv,
+)
 from sglang.kernels.ops.gemm.fp8_kernel import (
     get_w8a8_channelwise_fp8_config,
     triton_scaled_mm,
@@ -1861,6 +1865,45 @@ def _fp8_block_gemv_enabled() -> bool:
     return envs.SGLANG_ENABLE_FP8_BLOCK_GEMV.get() and get_platform().is_sm90
 
 
+def _use_blackwell_fp8_block_gemv(
+    input_2d: torch.Tensor,
+    input_scale: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    block_size: List[int],
+    output_dtype: torch.dtype,
+) -> bool:
+    if (
+        output_dtype != torch.bfloat16
+        or not deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
+        or not get_fp8_gemm_runner_backend().is_auto()
+        or _deterministic_inference_enabled()
+        or is_batch_invariant_mode_enabled()
+    ):
+        return False
+    if (
+        weight.ndim != 2
+        or input_2d.dtype != torch.float8_e4m3fn
+        or weight.dtype != torch.float8_e4m3fn
+        or input_scale.dtype != torch.int32
+        or weight_scale.dtype != torch.int32
+        or not weight.is_contiguous()
+        or weight.data_ptr() % 16 != 0
+        or weight_scale.ndim != 2
+        or weight_scale.stride(0) <= 0
+        or weight_scale.stride(1) <= 0
+    ):
+        return False
+    m, k = input_2d.shape
+    n = weight.shape[0]
+    if not use_blackwell_fp8_block_gemv(m, n, k, block_size):
+        return False
+    packed_groups = ceil_div(k // 128, 4)
+    return weight_scale.shape == (n, packed_groups) and _deepgemm_packed_input_valid(
+        input_2d, weight, input_scale, weight_scale
+    )
+
+
 def _use_fp8_block_gemv(
     input_2d: torch.Tensor,
     weight: torch.Tensor,
@@ -2032,6 +2075,21 @@ def deepgemm_w8a8_block_fp8_linear_with_fallback(
         result = hopper_fp8_block_gemv(input_2d, input_scale, weight, weight_scale)
         if bias is not None:
             result += bias
+        return _finish(result.view(*input.shape[:-1], weight.shape[0]))
+    if (
+        input_scale is not None
+        and input_scale.dtype == torch.int32
+        and _use_blackwell_fp8_block_gemv(
+            input_2d, input_scale, weight, weight_scale, block_size, output_dtype
+        )
+    ):
+        result = blackwell_fp8_block_gemv(
+            input_2d, input_scale, weight, weight_scale, out=gemm_out
+        )
+        if bias is not None:
+            result += bias
+        if direct:
+            return output
         return _finish(result.view(*input.shape[:-1], weight.shape[0]))
     if input_scale is None and _use_fp8_block_gemv(
         input_2d, weight, weight_scale, block_size
