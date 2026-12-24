@@ -23,6 +23,7 @@ struct MoEHashTopKParams {
   int32_t* __restrict__ topk_ids;
   float* __restrict__ topk_weights;
   uint32_t num_tokens;
+  uint32_t vocab_size;
   uint32_t topk;
   uint32_t num_routed_experts;
   uint32_t num_shared_experts;
@@ -34,7 +35,7 @@ __global__ void moe_hash_topk_fused(const MoEHashTopKParams __grid_constant__ pa
   using namespace device;
   const auto& [
     router_logits, input_id, tid2eid, topk_ids, topk_weights, // pointers
-    num_tokens, topk, num_routed_experts, num_shared_experts, routed_scaling_factor] =
+    num_tokens, vocab_size, topk, num_routed_experts, num_shared_experts, routed_scaling_factor] =
       params;
 
   const uint32_t topk_fused = topk + num_shared_experts;
@@ -47,10 +48,29 @@ __global__ void moe_hash_topk_fused(const MoEHashTopKParams __grid_constant__ pa
 
   PDLWaitPrimary<kUsePDL>();
 
+  // token_id indexes tid2eid rows; an out-of-range id must fail loudly
+  // instead of reading adjacent memory (silent wrong routing) or faulting
+  // with an illegal memory access far from the cause. A device-side trap
+  // keeps the hot path free of host synchronization / CUDA-graph breaks.
+  if (token_id < 0 || token_id >= static_cast<int64_t>(vocab_size)) {
+    if (lane_id == 0) {
+      printf(
+          "hash_topk: input_id %lld out of range [0, %u)\n",
+          static_cast<long long>(token_id),
+          vocab_size);
+    }
+    __trap();
+  }
+
   float routed_weight = 0.0f;
   int32_t expert_id = 0;
   if (lane_id < topk) {
     expert_id = tid2eid[token_id * topk + lane_id];
+    if (expert_id < 0 || expert_id >= static_cast<int32_t>(num_routed_experts)) {
+      printf(
+          "hash_topk: tid2eid expert_id %d out of range [0, %u)\n", expert_id, num_routed_experts);
+      __trap();
+    }
     routed_weight = activation::sqrt_softplus(router_logits[warp_id * num_routed_experts + expert_id]);
   }
 
@@ -143,6 +163,7 @@ struct HashTopKKernel {
         .topk_ids = static_cast<int32_t*>(topk_ids.data_ptr()),
         .topk_weights = static_cast<float*>(topk_weights.data_ptr()),
         .num_tokens = num_tokens,
+        .vocab_size = static_cast<uint32_t>(tid2eid.size(0)),
         .topk = topk,
         .num_routed_experts = static_cast<uint32_t>(E.unwrap()),
         .num_shared_experts = shared_experts,

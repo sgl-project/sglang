@@ -11,13 +11,16 @@ import triton
 import triton.language as tl
 
 
-@triton.jit
+# debug=True so tl.device_assert below is always active (it is otherwise
+# gated on TRITON_DEBUG); the range check must not be compiled out.
+@triton.jit(debug=True)
 def _hash_topk_triton_kernel(
     router_logits_ptr,
     input_ids_ptr,
     tid2eid_ptr,
     topk_weights_ptr,
     topk_ids_ptr,
+    vocab_size,
     num_routed_experts: tl.constexpr,
     topk_routed: tl.constexpr,
     topk_fused: tl.constexpr,
@@ -26,20 +29,32 @@ def _hash_topk_triton_kernel(
 ):
     token_pos = tl.program_id(0)
     token_id = tl.load(input_ids_ptr + token_pos).to(tl.int64)
+    # token_id indexes tid2eid rows; fail loudly instead of reading past
+    # the table (silent wrong routing / illegal memory access). The load
+    # below is also masked so no out-of-bounds read is issued.
+    token_in_range = (token_id >= 0) & (token_id < vocab_size)
+    tl.device_assert(token_in_range, "hash_topk: input_id out of range")
 
     k_off = tl.arange(0, BLOCK_K)
     routed_mask = k_off < topk_routed
     fused_mask = k_off < topk_fused
     is_shared = k_off >= topk_routed
 
+    safe_token_id = tl.where(token_in_range, token_id, 0)
     expert_id = tl.load(
-        tid2eid_ptr + token_id * topk_routed + k_off,
-        mask=routed_mask,
+        tid2eid_ptr + safe_token_id * topk_routed + k_off,
+        mask=routed_mask & token_in_range,
         other=0,
     ).to(tl.int32)
+    expert_in_range = (expert_id >= 0) & (expert_id < num_routed_experts)
+    tl.device_assert(
+        tl.sum((routed_mask & ~expert_in_range).to(tl.int32), axis=0) == 0,
+        "hash_topk: tid2eid expert_id out of range",
+    )
+    safe_expert_id = tl.where(expert_in_range, expert_id, 0)
     logit = tl.load(
-        router_logits_ptr + token_pos * num_routed_experts + expert_id,
-        mask=routed_mask,
+        router_logits_ptr + token_pos * num_routed_experts + safe_expert_id,
+        mask=routed_mask & expert_in_range,
         other=0.0,
     ).to(tl.float32)
 
@@ -89,6 +104,7 @@ def hash_topk_triton(
         tid2eid,
         topk_weights,
         topk_ids,
+        vocab_size=tid2eid.size(0),
         num_routed_experts=num_routed_experts,
         topk_routed=topk_routed,
         topk_fused=topk_fused,
