@@ -140,7 +140,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_DSPARK_DRAFT_RAW_METADATA = envs.SGLANG_HIP_DSPARK_DRAFT_RAW_METADATA.get()
+_IS_HIP_BUILD = torch.version.hip is not None
 
 SWA_WINDOW = 128
 DEFAULT_INDEX_TOPK = 512
@@ -894,14 +894,11 @@ class DeepseekV4HipRadixBackend(
     tbo_supports_cuda_graph = False
     supports_prefill_cuda_graph_max_context_size = True
     supports_ragged_verify_graph: bool = True
+    folds_encoder_swa_replay: bool = True
     # each bucket keeps one metadata object; the captured segments read the SWA store target by address
     use_captured_forward_metadata_for_breakable_cuda_graph: bool = True
 
     forward = DeepseekV4AttnBackend.forward
-
-    @property
-    def folds_encoder_swa_replay(self) -> bool:
-        return envs.SGLANG_HIP_FOLD_ENCODER_SWA_REPLAY.get()
 
     # the ratio-1/2 compressor and indexer orchestration is the CUDA backend's, taken
     # unbound; HIP differs only in the paged top-k (_low_ratio_index_topk below)
@@ -2064,7 +2061,7 @@ class DeepseekV4HipRadixBackend(
                 mode="constant",
                 value=0,
             )
-            if _DSPARK_DRAFT_RAW_METADATA:
+            if _IS_HIP_BUILD:
                 temp_metadata = DSV4RawDSparkDraftMetadata(
                     req_pool_indices=req_pool_indices,
                     seq_lens=seq_lens,
@@ -2806,8 +2803,7 @@ class DeepseekV4HipRadixBackend(
             4: win + self.index_topk,
             128: win + ctx // 128,
         }
-        if envs.SGLANG_DSV4_FP8_DECODE_SPLIT_MODEL.get():
-            runtime.fp8_decode_split_table(self.device)
+        runtime.fp8_decode_split_table(self.device)
         if runtime.prepare_fp8_hca_persist(self.device, self._fp8_decode_num_heads):
             logger.info(
                 "DSV4 fp8 decode: HCA layers on the persistent asm kernel "
@@ -3881,11 +3877,7 @@ class DeepseekV4HipRadixBackend(
                 swa_replay_start = _cuda_backend._pad_rows(
                     self.encoder_row_floor, num_rows=raw_positions.shape[0]
                 )
-            if (
-                direct_window
-                and not self.encoder_replay
-                and envs.SGLANG_HIP_REQUEST_WINDOW_DIRECT.get()
-            ):
+            if direct_window and not self.encoder_replay:
                 rows_per_request = max(1, self.target_verify_num_draft_tokens or 1)
                 assert window.capacity >= SWA_WINDOW + rows_per_request - 1, (
                     f"ring capacity {window.capacity} cannot hold a {SWA_WINDOW}-row "

@@ -2,7 +2,7 @@
 QK-norm / RoPE / FP8-cache epilogue, bitwise equal to ``_dense_partial`` + ``_qkv_epilogue``.
 
 Every program computes one split-K partial of a ``BM x 64`` tile (64 columns = one head of Q, K, V or the gate) with
-the main loop ``SGLANG_USE_TLX_SPLITK_LOOP`` selects, stores it, and takes the tile's ticket (``splitk_tile``); the last
+TLX or Triton, stores it, and takes the tile's ticket (``splitk_tile``). The last
 of the tile's ``SK`` programs sums the partials in ``_qkv_epilogue``'s order and runs that head's epilogue. No program
 waits for another.
 
@@ -20,7 +20,6 @@ from sglang.kernels.ops.gemm.splitk_tile import (
     lds_bases,
     tile_counters,
     triton_splitk_partial,
-    use_tlx_loop,
     wait_stores,
 )
 
@@ -258,7 +257,7 @@ def qkv_proj_qk_norm_rope_cache_fused(
     partials=None,
 ):
     """``qk_norm_rope_cache.qkv_proj_qk_norm_rope_cache`` (same arguments and results) in one launch. ``use_tlx``
-    (default ``use_tlx_loop()``) picks the main loop; ``partials`` (FP32 ``[8, M, N]``) is a test hook."""
+    defaults to TLX availability. ``partials`` (FP32 ``[8, M, N]``) is a test hook."""
     m, k = x.shape
     hq, hk = num_heads, num_kv_heads
     n = (2 * hq + 2 * hk) * D
@@ -268,7 +267,8 @@ def qkv_proj_qk_norm_rope_cache_fused(
         and x.is_contiguous()
         and weight.is_contiguous()
     )
-    use_tlx = use_tlx_loop() if use_tlx is None else use_tlx
+    if use_tlx is None:
+        use_tlx = tlx_splitk_partial is not None
     bm, bk, warps, stages = next(
         cfg for rows, cfg in (TLX_LAUNCH if use_tlx else TRITON_LAUNCH) if m <= rows
     )

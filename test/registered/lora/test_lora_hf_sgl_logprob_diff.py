@@ -60,7 +60,6 @@ class TestLoRAHFSGLLogprobDifference(CustomTestCase):
 
         # patch.dict restores the environment even if the server fails to start.
         chunk_env = {
-            "SGLANG_ENABLE_LOGPROB_CHUNK": "true",
             "SGLANG_LOGPROB_CHUNK_SIZE": str(LOGPROB_CHUNK_SIZE),
         }
         with (
