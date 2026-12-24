@@ -183,6 +183,7 @@ async fn rejection_and_load_switches_rebind_the_session() {
                         num_waiting_reqs: 1,
                         num_tokens: 10,
                         max_total_num_tokens: 100,
+                        telemetry: None,
                     },
                     Instant::now(),
                 );
@@ -210,6 +211,7 @@ async fn balanced_sessions_count_every_prompt_in_a_batch() {
         let store = AffinityStore::new(Duration::from_secs(60));
         let mut policy = SessionAwarePolicy::new(store, table.clone());
         policy.config.mode = AffinityMode::Balanced;
+        policy.config.load_factor = 2.0;
         let engines = [engine("a", 0), engine("b", 1)];
         let model = ModelId("m".into());
         let request = PickRequest {
@@ -239,6 +241,7 @@ async fn balanced_sessions_count_every_prompt_in_a_batch() {
                     num_waiting_reqs: 1,
                     num_tokens: 10,
                     max_total_num_tokens: 100,
+                    telemetry: None,
                 },
                 Instant::now(),
             );
@@ -405,6 +408,7 @@ async fn admission_receives_fresh_load_on_assignment_and_reuse() {
                 num_tokens: 10,
                 max_total_num_tokens: 100,
                 native_cache: None,
+                telemetry: None,
             },
             Instant::now(),
         );

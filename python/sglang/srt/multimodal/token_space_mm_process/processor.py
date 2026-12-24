@@ -1,6 +1,7 @@
 import asyncio
 import functools
 import logging
+import traceback
 
 import torch
 
@@ -35,7 +36,10 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
         return type(
             f"{cls.__name__}[{strategy_class.__name__}]",
             (cls,),
-            {"strategy_class": strategy_class},
+            {
+                "strategy_class": strategy_class,
+                "smart_rgb_conversion": strategy_class.smart_rgb_conversion,
+            },
         )
 
     def __init__(
@@ -88,6 +92,7 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
         video_metadata=None,
         image_device=None,
         video_device=None,
+        gpu_image_decode=None,
         compute_mrope_positions=False,
         package_output=None,
     ):
@@ -100,11 +105,13 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
             video_metadata: Per-video frame metadata, in video order.
             image_device, video_device: Preprocessing devices; None keeps defaults.
                 Videos also decode on CPU when `video_device` is "cpu".
+            gpu_image_decode: Image decode mode; None keeps the class default.
             compute_mrope_positions: Also return M-RoPE positions; off for trainers
                 such as Megatron Bridge that compute them themselves.
-            package_output: Runs on the BatchFeature in the same worker task,
-                concurrently with other requests; it may read only state fixed at
-                construction and the worker's own `processor` clone.
+            package_output: Packages the BatchFeature before adding trainer-only
+                fields. Runs in the same worker task, concurrently with other
+                requests, and may read only state fixed at construction and the
+                worker's own `processor` clone.
 
         Returns:
             The BatchFeature with `mm_modalities` and `mm_spans`, or what
@@ -117,6 +124,7 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
             audio_sample_rate=self.strategy.audio_sample_rate,
             discard_alpha_channel=self.strategy.discard_alpha_channel,
             video_decode_device=video_device,
+            gpu_image_decode=gpu_image_decode,
         )
         request_options = dict(image_device=image_device, video_device=video_device)
         media_items = self._list_media_items(sources, loaded, video_metadata)
@@ -189,6 +197,11 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
                 except Exception:
                     logger.warning("Failed to close a video decoder", exc_info=True)
         failures = [f for f in item_features if isinstance(f, BaseException)]
+        for failure in failures:
+            # A failed item's GPU tensors can sit in a reference cycle through its
+            # traceback (a decode thread's future holds its own), which only a
+            # full gc collection would free; drop the frames' locals now.
+            traceback.clear_frames(failure.__traceback__)
         if failures:
             for failure in failures[1:]:
                 logger.warning("Another media item also failed", exc_info=failure)
@@ -215,7 +228,13 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
         # The CUDA memory pool is thread-local, so each worker wraps its own item.
         with self._temporary_fast_processor_cuda_pool(options.get("device")):
             features = self.strategy.process_item(
-                modality, item, processor, preprocess_kwargs, **options
+                modality,
+                item,
+                processor,
+                preprocess_kwargs,
+                features_to_host=self._features_go_to_host,
+                pixel_values_dtype=self._pixel_values_dtype,
+                **options,
             )
             self._move_processor_output_to_cpu(features)
         return features
@@ -259,4 +278,11 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
             if mrope_positions is not None:
                 output["mrope_positions"] = mrope_positions
                 output["mrope_position_delta"] = mrope_position_delta
-        return output if package_output is None else package_output(output)
+        if package_output is not None:
+            return package_output(output)
+        if self.strategy.trainer_mm_token_type_ids:
+            output["mm_token_type_ids"] = torch.tensor(
+                processor.create_mm_token_type_ids([expanded_input_ids]),
+                dtype=torch.long,
+            )
+        return output
