@@ -214,7 +214,7 @@ class TestSpeculativeMaxRunningRequests(CustomTestCase):
     def test_bounded_by_a2a_dispatch_token_budgets(self):
         cg_64 = CudaGraphConfig(decode=PhaseConfig(backend=Backend.FULL, max_bs=64))
 
-        # DeepEP v2 target (draft disabled so downstream draft check passes):
+        # DeepEP v2 target (draft disabled so validate_deepep_v2_speculative_draft passes):
         # capacity=128, D=4 -> 32 reqs/rank: dp=2 gets 64, dp=4 gets 128
         for dp_size, expected in ((2, 64), (4, 128)):
             with (
