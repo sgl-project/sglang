@@ -2,6 +2,9 @@
 
 #include "common.h"
 #include "vec.h"
+#if defined(__linux__)
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -379,6 +382,101 @@ void tinygemm_kernel(
   // TODO : add intrinsic path
 }
 
+static inline int64_t get_l2_weight_budget_bytes() {
+  static const int64_t budget = []() -> int64_t {
+#if defined(__linux__) && defined(_SC_LEVEL2_CACHE_SIZE)
+    long l2 = sysconf(_SC_LEVEL2_CACHE_SIZE);
+    if (l2 > 0) {
+      int64_t b = (static_cast<int64_t>(l2) * 3) / 4;
+      return std::clamp<int64_t>(b, 512 * 1024, 2048 * 1024);
+    }
+#endif
+    return 1536 * 1024;
+  }();
+  return budget;
+}
+
+template <typename func_t>
+inline void parallel_2d_balanced(int64_t MB, int64_t NB, const func_t& f, int64_t max_cache_nb = 0) {
+  int actual_nth = at::get_num_threads();
+  if (actual_nth <= 1 || MB * NB <= 1) {
+    f(0, MB, 0, NB);
+    return;
+  }
+
+  // Choose nth_m row groups across all available threads, balancing:
+  //   1. worst-case per-thread tile count (straggler avoidance on any core count),
+  //   2. cold weight B re-reads across row groups (nm - 1),
+  //   3. L2 N-blocking passes over activation A (worst_nb_passes - 1).
+  int best_nm = 1;
+  double best_score = 1e30;
+  int max_nm = std::min<int>(actual_nth, static_cast<int>(MB));
+  for (int nm = 1; nm <= max_nm; ++nm) {
+    int base_n = actual_nth / nm;
+    if (base_n == 0) break;
+    int rem_n = actual_nth % nm;
+    int64_t worst = 0;
+    int64_t worst_nb_passes = 1;
+    for (int g = 0; g < nm; ++g) {
+      int my_n = (g < rem_n) ? (base_n + 1) : base_n;
+      int64_t s_th = (g < rem_n)
+          ? static_cast<int64_t>(g) * (base_n + 1)
+          : static_cast<int64_t>(rem_n) * (base_n + 1) + static_cast<int64_t>(g - rem_n) * base_n;
+      int64_t mb_len = (MB * (s_th + my_n)) / actual_nth - (MB * s_th) / actual_nth;
+      int64_t nb_max = div_up(NB, static_cast<int64_t>(my_n));
+      worst = std::max(worst, mb_len * nb_max);
+      if (max_cache_nb > 0) {
+        worst_nb_passes = std::max(worst_nb_passes, div_up(nb_max, max_cache_nb));
+      }
+    }
+    double pass_penalty = 1.0 + 0.08 * static_cast<double>(worst_nb_passes - 1);
+    double score = static_cast<double>(worst) * (1.0 + 0.03 * (nm - 1)) * pass_penalty;
+    if (score < best_score) {
+      best_score = score;
+      best_nm = nm;
+    }
+  }
+
+#if defined(_OPENMP)
+#pragma omp parallel num_threads(actual_nth)
+  {
+    int ith = omp_get_thread_num();
+    int base_n = actual_nth / best_nm;
+    int rem_n = actual_nth % best_nm;
+    int big_threads = rem_n * (base_n + 1);
+    int ith_m, ith_n, my_nth_n;
+    if (ith < big_threads) {
+      ith_m = ith / (base_n + 1);
+      ith_n = ith % (base_n + 1);
+      my_nth_n = base_n + 1;
+    } else {
+      int rith = ith - big_threads;
+      ith_m = rem_n + rith / base_n;
+      ith_n = rith % base_n;
+      my_nth_n = base_n;
+    }
+    int64_t m_start_threads = (ith_m < rem_n)
+        ? static_cast<int64_t>(ith_m) * (base_n + 1)
+        : static_cast<int64_t>(big_threads) + static_cast<int64_t>(ith_m - rem_n) * base_n;
+    int64_t m_end_threads = m_start_threads + my_nth_n;
+    int64_t mb0 = (MB * m_start_threads) / actual_nth;
+    int64_t mb1 = (MB * m_end_threads) / actual_nth;
+
+    int64_t n1 = div_up(NB, static_cast<int64_t>(my_nth_n));
+    int64_t n2 = n1 - 1;
+    int64_t T1 = NB - n2 * my_nth_n;
+    int64_t nb0 = (ith_n <= T1) ? ith_n * n1 : T1 * n1 + (ith_n - T1) * n2;
+    int64_t nb1 = nb0 + ((ith_n < T1) ? n1 : n2);
+
+    if (mb0 < mb1 && nb0 < nb1) {
+      f(mb0, mb1, nb0, nb1);
+    }
+  }
+#else
+  f(0, MB, 0, NB);
+#endif
+}
+
 template <typename scalar_t>
 void weight_packed_linear_kernel_impl(
     scalar_t* __restrict__ out,
@@ -397,37 +495,44 @@ void weight_packed_linear_kernel_impl(
 
   const bool use_brgemm = can_use_brgemm<scalar_t>(M);
 
+  const int64_t fallback_max_cache_nb = std::max<int64_t>(
+      1, get_l2_weight_budget_bytes() / (BLOCK_N * K * static_cast<int64_t>(sizeof(scalar_t))));
+
   // parallel on [MB, NB]
   AT_DISPATCH_BOOL(bias != nullptr, has_bias, [&] {
-    parallel_2d(MB, NB, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
-      // for brgemm, use float32 for accumulate
-      alignas(64) float Ctmp[BLOCK_M * BLOCK_N];
+    parallel_2d_balanced(
+        MB,
+        NB,
+        [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
+          // for brgemm, use float32 for accumulate
+          alignas(64) float Ctmp[BLOCK_M * BLOCK_N];
 
-      loop_2d<scalar_t>(mb0, mb1, nb0, nb1, BLOCK_N * K, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
-        int64_t mb_start = mb * BLOCK_M;
-        int64_t mb_size = std::min(M - mb_start, BLOCK_M);
-        int64_t nb_start = nb * BLOCK_N;
-        int64_t nb_size = std::min(N - nb_start, BLOCK_N);
+          loop_2d<scalar_t>(mb0, mb1, nb0, nb1, BLOCK_N * K, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
+            int64_t mb_start = mb * BLOCK_M;
+            int64_t mb_size = std::min(M - mb_start, BLOCK_M);
+            int64_t nb_start = nb * BLOCK_N;
+            int64_t nb_size = std::min(N - nb_start, BLOCK_N);
 
-        tinygemm_kernel<scalar_t, has_bias>(
-            /*   A */ mat1 + mb_start * mat1_strideM,
-            /*   B */ mat2 + nb_start * K /* nb * BLOCK_N * K */,
-            /*   C */ out + mb_start * out_strideM + nb_start,
-            /* Ctmp*/ Ctmp,
-            /* bias*/ bias + nb_start,
-            /*   M */ mb_size,
-            /*   N */ nb_size,
-            /*   K */ K,
-            /* lda */ mat1_strideM,
-            /* ldb */ nb_size,
-            /* ldc */ out_strideM,
-            /* brg */ use_brgemm);
-      });
+            tinygemm_kernel<scalar_t, has_bias>(
+                /*   A */ mat1 + mb_start * mat1_strideM,
+                /*   B */ mat2 + nb_start * K /* nb * BLOCK_N * K */,
+                /*   C */ out + mb_start * out_strideM + nb_start,
+                /* Ctmp*/ Ctmp,
+                /* bias*/ bias + nb_start,
+                /*   M */ mb_size,
+                /*   N */ nb_size,
+                /*   K */ K,
+                /* lda */ mat1_strideM,
+                /* ldb */ nb_size,
+                /* ldc */ out_strideM,
+                /* brg */ use_brgemm);
+          });
 
-      if (use_brgemm) {
-        at::native::cpublas::brgemm_release();
-      }
-    });
+          if (use_brgemm) {
+            at::native::cpublas::brgemm_release();
+          }
+        },
+        fallback_max_cache_nb);
   });
 }
 
