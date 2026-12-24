@@ -484,6 +484,68 @@ class TestTargetVerifyGlueGating(CustomTestCase):
         ):
             self.assertFalse(r._glues_target_verify_metadata())
 
+    def test_padded_metadata_prep_under_graph_opt_in_by_backend(self):
+        from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+        from sglang.srt.layers.attention.deepseek_v4_backend import (
+            DeepseekV4AttnBackend,
+        )
+        from sglang.srt.layers.attention.dsa_backend import DeepseekSparseAttnBackend
+        from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+            HybridLinearAttnBackend,
+            MambaAttnBackendBase,
+        )
+
+        self.assertFalse(
+            AttentionBackend.supports_padded_metadata_preparation_under_graph(
+                SimpleNamespace()
+            )
+        )
+        self.assertFalse(
+            MambaAttnBackendBase.supports_padded_metadata_preparation_under_graph(
+                SimpleNamespace()
+            )
+        )
+        self.assertTrue(
+            DeepseekV4AttnBackend.supports_padded_metadata_preparation_under_graph(
+                SimpleNamespace()
+            )
+        )
+        self.assertTrue(
+            DeepseekSparseAttnBackend.supports_padded_metadata_preparation_under_graph(
+                SimpleNamespace()
+            )
+        )
+        hybrid_mixed = SimpleNamespace(
+            attn_backend_list=[
+                SimpleNamespace(
+                    supports_padded_metadata_preparation_under_graph=lambda: True
+                ),
+                SimpleNamespace(
+                    supports_padded_metadata_preparation_under_graph=lambda: False
+                ),
+            ]
+        )
+        self.assertFalse(
+            HybridLinearAttnBackend.supports_padded_metadata_preparation_under_graph(
+                hybrid_mixed
+            )
+        )
+        hybrid_all_ok = SimpleNamespace(
+            attn_backend_list=[
+                SimpleNamespace(
+                    supports_padded_metadata_preparation_under_graph=lambda: True
+                ),
+                SimpleNamespace(
+                    supports_padded_metadata_preparation_under_graph=lambda: True
+                ),
+            ]
+        )
+        self.assertTrue(
+            HybridLinearAttnBackend.supports_padded_metadata_preparation_under_graph(
+                hybrid_all_ok
+            )
+        )
+
 
 class TestInstalledRunnerClass(CustomTestCase):
     def test_an_installed_runner_class_wins(self):

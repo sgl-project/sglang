@@ -82,6 +82,16 @@ class MetadataGlueGraph:
         st = self._states.get(key)
         return not self.disabled and st is not None and st["graph"] is not None
 
+    def needs_parity_check(self, key) -> bool:
+        st = self._states.get(key)
+        return (
+            self.strict
+            and not self.disabled
+            and st is not None
+            and st["graph"] is not None
+            and not st["parity_checked"]
+        )
+
     def reinstall(self, key) -> None:
         """Point each backend at the metadata ``key``'s graph writes."""
         for backend, metadata in self._states[key]["meta"]:
@@ -110,7 +120,7 @@ class MetadataGlueGraph:
 
         st = self._states.get(key)
         if st is None:
-            st = {"warmups": 0, "graph": None, "meta": None}
+            st = {"warmups": 0, "graph": None, "meta": None, "parity_checked": False}
             self._states[key] = st
 
         if st["graph"] is not None:
@@ -118,6 +128,9 @@ class MetadataGlueGraph:
                 backend.forward_metadata = metadata
             st["graph"].replay()
             self.replays += 1
+            if self.strict and not st["parity_checked"]:
+                self._verify_capture_vs_eager_parity(attn_backend, fb_view, key)
+                st["parity_checked"] = True
             return
 
         if st["warmups"] < self.NUM_WARMUP:
@@ -156,3 +169,79 @@ class MetadataGlueGraph:
         st["graph"] = graph
         # Capture records without executing; replay once to do this step's prep.
         graph.replay()
+
+    def _verify_capture_vs_eager_parity(self, attn_backend, fb_view, key) -> None:
+        """CI guard: compare the first post-capture graph replay's metadata tensors
+        bitwise against an eager ``init_forward_metadata_out_graph`` on the same
+        ``fb_view`` to catch host-frozen values."""
+        leaves = self._leaves(attn_backend)
+        graph_snapshots = [
+            _snapshot_metadata_tensors(backend.forward_metadata) for backend in leaves
+        ]
+        attn_backend.init_forward_metadata_out_graph(fb_view)
+        for idx, (backend, expected) in enumerate(zip(leaves, graph_snapshots)):
+            actual = _collect_metadata_tensors(backend.forward_metadata)
+            for path, graph_tensor in expected.items():
+                eager_tensor = actual.get(path)
+                if eager_tensor is None:
+                    continue
+                if (
+                    graph_tensor.shape != eager_tensor.shape
+                    or graph_tensor.dtype != eager_tensor.dtype
+                    or graph_tensor.device != eager_tensor.device
+                    or not _tensors_bitwise_equal(graph_tensor, eager_tensor)
+                ):
+                    raise AssertionError(
+                        f"Metadata graph replay diverged from eager prep for key={key} "
+                        f"backend[{idx}]={type(backend).__name__} field={path!r} "
+                        f"(graph={graph_tensor.shape}/{graph_tensor.dtype}, "
+                        f"eager={eager_tensor.shape}/{eager_tensor.dtype})."
+                    )
+        self.reinstall(key)
+
+
+def _collect_metadata_tensors(
+    obj: Any,
+    prefix: str = "",
+    out: Dict[str, torch.Tensor] | None = None,
+    seen: set[int] | None = None,
+) -> Dict[str, torch.Tensor]:
+    if out is None:
+        out = {}
+    if seen is None:
+        seen = set()
+    if obj is None or isinstance(obj, (bool, int, float, str, bytes)):
+        return out
+    if isinstance(obj, torch.Tensor):
+        out[prefix or "<root>"] = obj
+        return out
+    obj_id = id(obj)
+    if obj_id in seen:
+        return out
+    seen.add(obj_id)
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            _collect_metadata_tensors(v, f"{prefix}[{k!r}]", out, seen)
+    elif isinstance(obj, (list, tuple)):
+        for i, v in enumerate(obj):
+            _collect_metadata_tensors(v, f"{prefix}[{i}]", out, seen)
+    elif hasattr(obj, "__dict__"):
+        for k, v in vars(obj).items():
+            if k.startswith("_"):
+                continue
+            child = f"{prefix}.{k}" if prefix else k
+            _collect_metadata_tensors(v, child, out, seen)
+    return out
+
+
+def _snapshot_metadata_tensors(obj: Any) -> Dict[str, torch.Tensor]:
+    return {k: v.detach().clone() for k, v in _collect_metadata_tensors(obj).items()}
+
+
+def _tensors_bitwise_equal(a: torch.Tensor, b: torch.Tensor) -> bool:
+    if a.numel() == 0:
+        return True
+    return torch.equal(
+        a.detach().contiguous().view(torch.uint8),
+        b.detach().contiguous().view(torch.uint8),
+    )

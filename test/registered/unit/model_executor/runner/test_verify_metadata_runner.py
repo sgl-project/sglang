@@ -132,8 +132,58 @@ def test_can_run_only_for_captured_unpadded_early_variant_keys():
             seq_lens=bad.seq_lens,
         )
     )
-    # Both early variants install the same metadata, so they share one glue graph.
-    assert runner._key(_inputs(0, max_seq_len=14)) == runner._key(_inputs(0))
+    # Distinct variants map to distinct keys.
+    assert runner._key(_inputs(0, max_seq_len=14))[-1] == DSV41_CANDIDATE_FILTERED
+    assert runner._key(_inputs(0, max_seq_len=10))[-1] == DSV41_CANDIDATE_UNFILTERED
+
+
+def test_strict_metadata_graph_parity_guard_catches_host_frozen_values():
+    from sglang.srt.model_executor.runner.metadata_glue_graph import MetadataGlueGraph
+
+    class _FakeGraph:
+        def __init__(self, replay_fn):
+            self._replay_fn = replay_fn
+
+        def replay(self):
+            self._replay_fn()
+
+    class _FakeBackend:
+        attn_backend_list = None
+        requires_eager_metadata = False
+
+        def __init__(self, frozen_host_val: bool):
+            self._buf = torch.zeros(4, dtype=torch.int64)
+            self.forward_metadata = SimpleNamespace(indices=self._buf)
+            self._frozen = frozen_host_val
+            self._captured_val = 7
+
+        def requires_eager_metadata_for(self, _mode):
+            return False
+
+        def init_forward_metadata_out_graph(self, fb_view):
+            self._buf.fill_(fb_view.step)
+
+        def replay_graph(self, fb_view):
+            self._buf.fill_(self._captured_val if self._frozen else fb_view.step)
+
+    for frozen in (False, True):
+        glue = MetadataGlueGraph("cpu", strict=True)
+        backend = _FakeBackend(frozen_host_val=frozen)
+        fb = SimpleNamespace(forward_mode="TARGET_VERIFY", step=42)
+        key = (2, "TARGET_VERIFY", "TARGET_VERIFY")
+        glue._states[key] = {
+            "warmups": glue.NUM_WARMUP,
+            "graph": _FakeGraph(lambda b=backend, f=fb: b.replay_graph(f)),
+            "meta": [(backend, backend.forward_metadata)],
+            "parity_checked": False,
+        }
+        assert glue.needs_parity_check(key)
+        if frozen:
+            with pytest.raises(AssertionError, match="diverged from eager prep"):
+                glue.run(backend, fb, key)
+        else:
+            glue.run(backend, fb, key)
+            assert not glue.needs_parity_check(key)
 
 
 def test_the_replay_takes_only_the_prepared_inputs_and_key():

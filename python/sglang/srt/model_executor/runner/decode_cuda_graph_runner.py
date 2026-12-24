@@ -697,8 +697,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             )
         self._skip_glued_replay_view = envs.SGLANG_OPT_SKIP_GLUED_REPLAY_VIEW.get()
         self._padded_glue = (
-            self._draft_metadata_glue or self._target_metadata_glue
-        ) and not self.ragged_verify_mode
+            (self._draft_metadata_glue or self._target_metadata_glue)
+            and not self.ragged_verify_mode
+            and self.attn_backend.supports_padded_metadata_preparation_under_graph()
+        )
         self.verify_metadata_runner = (
             VerifyMetadataRunner(self, self._metadata_glue)
             if self._prepares_verify_metadata_ahead()
@@ -2019,6 +2021,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             and self._skip_glued_replay_view
             and isinstance(self._metadata_glue, MetadataGlueGraph)
             and self._metadata_glue.is_captured(glue_key)
+            and not self._metadata_glue.needs_parity_check(glue_key)
         ):
             # A captured glue graph reads slots and backend buffers by address: no
             # replay view, no out_cache_loc re-point.

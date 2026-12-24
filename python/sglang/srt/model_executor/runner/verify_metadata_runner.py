@@ -147,8 +147,11 @@ class VerifyMetadataRunner:
                     refusal,
                 )
             return False
-        # Not captured yet: the glue graph's warm-up, not a refusal.
-        return self._glue.is_captured(self._key(inputs))
+        # Not captured yet (or awaiting the one-time CI parity check on the main stream).
+        key = self._key(inputs)
+        if getattr(self._glue, "needs_parity_check", lambda _k: False)(key):
+            return False
+        return self._glue.is_captured(key)
 
     def run(self, inputs: VerifyInputs, *, after: torch.cuda.Event) -> None:
         """Copy ``inputs`` into the verify slots and replay the glue graph on the side

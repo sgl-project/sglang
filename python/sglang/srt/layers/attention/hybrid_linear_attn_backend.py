@@ -647,8 +647,8 @@ class MambaAttnBackendBase(AttentionBackend):
 
     def can_run_metadata_preparation_under_graph(self) -> tuple[bool, str]:
         # The target verify replay prep (_replay_metadata) at topk 1 is device ops into
-        # the per-bs static buffers; the host value it reads (num_padding) is constant
-        # per replay key. The cases below are not.
+        # the per-bs static buffers for unpadded replays (num_padding == 0); padded
+        # replays stay off via supports_padded_metadata_preparation_under_graph() == False.
         if self.topk > 1:
             return False, "tree verify"
         if not self._fused_state_indices_ok:
@@ -1955,6 +1955,12 @@ class HybridLinearAttnBackend(AttentionBackend):
             if not success:
                 return False, fail_reason
         return True, ""
+
+    def supports_padded_metadata_preparation_under_graph(self) -> bool:
+        return all(
+            b.supports_padded_metadata_preparation_under_graph()
+            for b in self.attn_backend_list
+        )
 
     def use_verify_metadata_prepared_ahead(self) -> None:
         for backend in self.attn_backend_list:

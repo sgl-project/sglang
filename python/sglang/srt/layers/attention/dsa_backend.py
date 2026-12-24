@@ -1784,6 +1784,9 @@ class DeepseekSparseAttnBackend(
             return False, "a translated (unified) pool"
         return True, ""
 
+    def supports_padded_metadata_preparation_under_graph(self) -> bool:
+        return True
+
     def init_kernel_metadata(self, forward_batch: ForwardBatch) -> None:
         """Refresh custom kernel state after eager or out-of-graph metadata setup."""
         pass

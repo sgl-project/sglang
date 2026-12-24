@@ -193,6 +193,11 @@ class AttentionBackend(ABC):
         Decided from the startup configuration."""
         return False, "the attention backend declares no host-free target verify prep"
 
+    def supports_padded_metadata_preparation_under_graph(self) -> bool:
+        """Whether a captured metadata-prep graph for bucket ``bs`` may also serve
+        padded replays (``0 < raw_bs < bs``) without freezing ``num_padding``."""
+        return False
+
     def use_verify_metadata_prepared_ahead(self) -> None:
         """Called once, before capture, by a target verify runner whose metadata is
         prepared beside the draft graph (verify_metadata_runner.py). A backend whose
