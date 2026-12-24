@@ -766,7 +766,8 @@ class TestSystemOneAssets(unittest.IsolatedAsyncioTestCase):
 
     async def test_images_and_assets_together(self):
         request = _systemone_request(
-            {"q": {"type": "noul", "instructions": "Is ref-door open?"}},
+            # Text in the request that looks like a mark stays text.
+            {"q": {"type": "noul", "instructions": "Is ref-door open? \ue0000\ue001"}},
             images=["https://example.com/first.png"],
             assets={"ref-door": self._asset()},
         )
@@ -782,7 +783,7 @@ class TestSystemOneAssets(unittest.IsolatedAsyncioTestCase):
             ["https://example.com/first.png", f"data:image/png;base64,{self.PNG}"],
         )
         prompt = self.tokenizer.decode(manager.requests[0].input_ids[0])
-        self.assertIn(f"Is {self.MARKER} open?", prompt)
+        self.assertIn(f"Is {self.MARKER} open? \ue0000\ue001", prompt)
         self.assertEqual(prompt.count(self.MARKER), 2)
 
     async def test_asset_refusals_are_400_and_skip_scoring(self):
@@ -812,8 +813,6 @@ class TestSystemOneAssets(unittest.IsolatedAsyncioTestCase):
                 {"ref-door": self._asset(data_base64="")},
                 "ref-door",
             ),
-            "U+E000": ({"ref-door": self._asset()}, "ref-door \ue0000\ue001"),
-            "U+E000 ": ({"ref-door": self._asset()}, {"\ue0000\ue001": "ref-door"}),
             "must be 1 to 1024 bytes": ({" ": self._asset()}, " "),
             "must be 1 to 1024 bytes ": (
                 {long_reference: self._asset()},

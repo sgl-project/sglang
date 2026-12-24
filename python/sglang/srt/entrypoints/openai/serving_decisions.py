@@ -323,9 +323,10 @@ class OpenAIServingDecisions(OpenAIServingBase):
         chat_template_kwargs: Dict[str, Any],
         images: List[ChatCompletionMessageContentImageURL],
         system: Optional[str] = None,
-        assets: List[ChatCompletionMessageContentImageURL] = (),
+        assets: Optional[Dict[str, ChatCompletionMessageContentImageURL]] = None,
     ) -> EncodedQuestion:
-        """``images`` go ahead of the text, ``assets`` where content holds their marks."""
+        """``images`` go ahead of the text, each of ``assets`` where content holds
+        its mark."""
         tokenizer = self.tokenizer_manager.tokenizer
         image_data = []
         message_content = content
@@ -533,23 +534,19 @@ class OpenAIServingDecisions(OpenAIServingBase):
         return ORJSONResponse(content=response.model_dump(exclude_none=True))
 
 
-# Stands in for an asset in text until the prompt is built. Private-use code
-# points, which json.dumps(ensure_ascii=False) keeps as they are.
-ASSET_OPEN, ASSET_CLOSE = "\ue000", "\ue001"
-_ASSET_MARK = re.compile(f"{ASSET_OPEN}(\\d+){ASSET_CLOSE}")
-
-
 def content_parts(
-    content: str, assets: List[ChatCompletionMessageContentImageURL]
+    content: str, assets: Optional[Dict[str, ChatCompletionMessageContentImageURL]]
 ) -> List[Dict[str, Any]]:
-    """Message parts of content, each asset mark replaced by that asset's image."""
+    """Message parts of content, each mark in ``assets`` replaced by its image.
+    Only those exact marks are read, so other text stays text."""
+    pieces = [content]
+    if assets:
+        pieces = re.split(f"({'|'.join(map(re.escape, assets))})", content)
     parts = []
-    # With the capture group, odd pieces are asset indices.
-    for i, piece in enumerate(_ASSET_MARK.split(content) if assets else [content]):
+    # With the capture group, odd pieces are marks.
+    for i, piece in enumerate(pieces):
         if i % 2:
-            parts.append(
-                {"type": "image_url", "image_url": assets[int(piece)].model_dump()}
-            )
+            parts.append({"type": "image_url", "image_url": assets[piece].model_dump()})
         elif piece:
             parts.append({"type": "text", "text": piece})
     return parts
