@@ -267,6 +267,49 @@ class BaseResampler(nn.Module):
     def _repeat(self, query, N: int):
         return query.unsqueeze(1).repeat(1, N, 1)
 
+    def _set_2d_pos_cache(
+        self, max_size: Tuple[int, int], device: torch.types.Device = "cpu"
+    ) -> None:
+        # The 2D embedding is separable: the first half encodes x and the
+        # second half encodes y. Cache one coordinate table instead of a
+        # dense (max_h, max_w, embed_dim) rectangle, whose height and width
+        # maxima can otherwise accumulate across unrelated requests.
+        max_coord = max(max_size)
+        pos_embed_arr = get_1d_sincos_pos_embed_from_grid(
+            self.embed_dim // 2,
+            np.arange(max_coord, dtype=np.float32),
+        )
+        pos_embed = torch.from_numpy(pos_embed_arr).float().to(device)
+        self.register_buffer("pos_embed_1d", pos_embed, persistent=False)
+
+    def _adjust_pos_cache(
+        self, tgt_sizes: torch.Tensor, device: torch.types.Device
+    ) -> None:
+        max_h = tgt_sizes[:, 0].max().item()
+        max_w = tgt_sizes[:, 1].max().item()
+        assert isinstance(max_h, int) and isinstance(max_w, int)
+
+        required = max(max_h, max_w)
+        if (
+            required > self.pos_embed_1d.shape[0]
+            or self.pos_embed_1d.device != torch.device(device)
+        ):
+            self._set_2d_pos_cache(
+                (max(required, self.pos_embed_1d.shape[0]),) * 2,
+                device,
+            )
+
+    def _get_2d_pos_embed(
+        self, tgt_h: int, tgt_w: int, dtype: torch.dtype
+    ) -> torch.Tensor:
+        x_embed = self.pos_embed_1d[:tgt_w].expand(tgt_h, tgt_w, -1)
+        y_embed = self.pos_embed_1d[:tgt_h].unsqueeze(1).expand(tgt_h, tgt_w, -1)
+        return (
+            torch.cat([x_embed, y_embed], dim=-1)
+            .reshape(tgt_h * tgt_w, -1)
+            .to(dtype)
+        )
+
 
 class Resampler2_5(BaseResampler):
     def __init__(
@@ -295,29 +338,6 @@ class Resampler2_5(BaseResampler):
 
         self.apply(self._init_weights)
 
-    def _set_2d_pos_cache(
-        self, max_size: Tuple[int, int], device: torch.types.Device = "cpu"
-    ) -> None:
-        pos_embed_arr = get_2d_sincos_pos_embed(
-            self.embed_dim, max_size, version=(2, 5)
-        )
-        pos_embed = torch.from_numpy(pos_embed_arr).float().to(device)
-        self.register_buffer("pos_embed", pos_embed, persistent=False)
-
-    def _adjust_pos_cache(
-        self, tgt_sizes: torch.Tensor, device: torch.types.Device
-    ) -> None:
-        max_h = tgt_sizes[:, 0].max().item()
-        max_w = tgt_sizes[:, 1].max().item()
-        assert isinstance(max_h, int) and isinstance(max_w, int)
-
-        if max_h > self.max_size[0] or max_w > self.max_size[1]:
-            self.max_size = (
-                max(max_h, self.max_size[0]),
-                max(max_w, self.max_size[1]),
-            )
-            self._set_2d_pos_cache(self.max_size, device)
-
     def forward(self, x: torch.Tensor, tgt_sizes: torch.Tensor) -> torch.Tensor:
         assert x.shape[0] == tgt_sizes.shape[0]
         bs = x.shape[0]
@@ -339,9 +359,7 @@ class Resampler2_5(BaseResampler):
         pos_embed = []
         for i in range(bs):
             tgt_h, tgt_w = tgt_sizes[i].tolist()
-            pos_embed.append(
-                self.pos_embed[:tgt_h, :tgt_w, :].reshape((tgt_h * tgt_w, -1)).to(dtype)
-            )  # patches * D
+            pos_embed.append(self._get_2d_pos_embed(tgt_h, tgt_w, dtype))
             key_padding_mask[i, patch_len[i] :] = True
         pos_embed = torch.nn.utils.rnn.pad_sequence(
             pos_embed, batch_first=True, padding_value=0.0
@@ -417,29 +435,6 @@ class Resampler4_5(BaseResampler):
         emb = np.concatenate([emb_sin, emb_cos], axis=1)  # (M, D)
         return emb
 
-    def _set_2d_pos_cache(
-        self, max_size: tuple[int, int], device: torch.types.Device = "cpu"
-    ) -> None:
-        pos_embed_arr = get_2d_sincos_pos_embed(
-            self.embed_dim, max_size, version=(2, 5)
-        )
-        pos_embed = torch.from_numpy(pos_embed_arr).float().to(device)
-        self.register_buffer("pos_embed", pos_embed, persistent=False)
-
-    def _adjust_pos_cache(
-        self, tgt_sizes: torch.Tensor, device: torch.types.Device
-    ) -> None:
-        max_h = tgt_sizes[:, 0].max().item()
-        max_w = tgt_sizes[:, 1].max().item()
-        assert isinstance(max_h, int) and isinstance(max_w, int)
-
-        if max_h > self.max_size[0] or max_w > self.max_size[1]:
-            self.max_size = (
-                max(max_h, self.max_size[0]),
-                max(max_w, self.max_size[1]),
-            )
-            self._set_2d_pos_cache(self.max_size, device)
-
     def _set_temporal_pos_cache(
         self, max_temporal_size: int, device: torch.types.Device = "cpu"
     ) -> None:
@@ -512,8 +507,8 @@ class Resampler4_5(BaseResampler):
                     )  # D
 
             pos_embed_2d.append(
-                self.pos_embed[:tgt_h, :tgt_w, :].reshape((tgt_h * tgt_w, -1)).to(dtype)
-            )  # patches * D
+                self._get_2d_pos_embed(int(tgt_h), int(tgt_w), dtype)
+            )
             key_padding_mask[i, patch_len[i] :] = True
 
         pos_embed_2d = torch.nn.utils.rnn.pad_sequence(
