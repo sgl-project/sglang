@@ -1,8 +1,9 @@
+import asyncio
 import concurrent.futures
 import threading
 import time
-from contextlib import contextmanager
-from typing import Any, List, Optional, Tuple
+from contextlib import asynccontextmanager, contextmanager
+from typing import Any, AsyncIterator, List, Optional, Tuple
 
 import torch
 
@@ -24,8 +25,9 @@ from sglang.srt.multimodal.media_io import (
 )
 from sglang.srt.multimodal.modality import Modality, MultimodalInputFormat
 from sglang.srt.multimodal.processors.executor import MultimodalProcessorExecutor
-from sglang.srt.multimodal.transport.host_copy import copy_to_host
+from sglang.srt.multimodal.transport.host_copy import move_feature_to_cpu
 from sglang.srt.utils import logger
+from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 
 
 def _tokenizer_of(processor):
@@ -37,6 +39,64 @@ def _tokenizer_of(processor):
     goes through here, so a clone cannot resolve differently from the original.
     """
     return processor.tokenizer if hasattr(processor, "tokenizer") else processor
+
+
+def _close_video_decoder(video):
+    if isinstance(video, VideoDecoderWrapper):
+        # One failed close must not leak the rest or hide the request's error.
+        try:
+            video.close()
+        except Exception:
+            logger.warning("Failed to close a video decoder", exc_info=True)
+
+
+async def _wait_for_media_loads(
+    group: List[concurrent.futures.Future],
+    prompt: Optional[concurrent.futures.Future] = None,
+) -> None:
+    if prompt is None:
+        await wait_for_all(group)
+        return
+    if prompt.done():
+        prompt.result()
+        await wait_for_all(group)
+        return
+    if any(not f.done() for f in group) and not any(
+        f.done() and not f.cancelled() and f.exception() is not None for f in group
+    ):
+        # Let prompt encoding overlap preprocessing, but wake media waits if it fails.
+        abort = concurrent.futures.Future()
+        remaining = len(group)
+        lock = threading.Lock()
+
+        def on_media_done(_future):
+            nonlocal remaining
+            with lock:
+                remaining -= 1
+                done = remaining == 0
+            if done:
+                try:
+                    abort.set_result(None)
+                except concurrent.futures.InvalidStateError:
+                    pass
+
+        def on_prompt_done(future):
+            if not future.cancelled() and future.exception() is not None:
+                try:
+                    abort.set_exception(RuntimeError())
+                except concurrent.futures.InvalidStateError:
+                    pass
+
+        for future in group:
+            future.add_done_callback(on_media_done)
+        prompt.add_done_callback(on_prompt_done)
+        try:
+            await wait_for_all([*group, abort])
+        finally:
+            if not abort.cancel() and not abort.cancelled():
+                abort.exception()
+    if prompt.done():
+        prompt.result()
 
 
 class _FastProcessorCudaPools:
@@ -162,6 +222,7 @@ class MultimodalProcessorMixin:
     supports_mm_processor_concurrency = True
     # Model dtype that image and video pixel values are cast to before transport.
     _pixel_values_dtype: Optional[torch.dtype] = None
+    _tokenizer_auto_adds_specials: bool = False
     video_preprocessing_device = None
     precompute_hash_before_cpu_transfer = False
     keep_mm_features_on_device = False
@@ -226,6 +287,17 @@ class MultimodalProcessorMixin:
                 self.mm_io_worker_num,
                 io_worker_source,
             )
+        # frame sampling and resizing for one video at a time, off the event loop: a
+        # video already decodes on many decoders in parallel, and a second video
+        # decoding at the same time slows both down
+        self.video_preprocess_executor = MediaThreadPool(
+            max_workers=1,
+            thread_name_prefix="sglang-mm-video",
+            initializer=self._worker_thread_initializer(),
+            prepare_task=self._worker_task_setup(),
+        )
+        # 0 selects `_auto_mm_decode_slots`
+        self.requested_mm_decode_slots = processor_config.mm_decode_slots
         requested_mm_processor_worker_num = processor_config.mm_processor_worker_num
         self.mm_processor_worker_num = (
             requested_mm_processor_worker_num
@@ -271,6 +343,7 @@ class MultimodalProcessorMixin:
     def shutdown(self) -> None:
         """Stop every processor-side executor."""
         self.io_executor.shutdown(wait=False, cancel_futures=True)
+        self.video_preprocess_executor.shutdown(wait=False, cancel_futures=True)
         if self.mm_processor_executor is not None:
             self.mm_processor_executor.shutdown()
 
@@ -278,22 +351,69 @@ class MultimodalProcessorMixin:
         """Worker count when none is requested; serving overrides this."""
         return 1
 
+    def _init_media_decode_slots(self) -> None:
+        """Bound the requests whose decoded media are held at once, decoding or
+        waiting for the processor. A holder drops its decoded media before releasing.
+
+        For processors that decode media off the event loop, once the processor
+        workers and the feature transport are settled.
+        """
+        slots = self.requested_mm_decode_slots or self._auto_mm_decode_slots()
+        logger.info(
+            "Multimodal decode slots: %d (%s).",
+            slots,
+            "--mm-decode-slots" if self.requested_mm_decode_slots else "auto",
+        )
+        self.media_decode_slots = asyncio.Semaphore(slots)
+
+    @asynccontextmanager
+    async def _hold_decode_slot(self, base_output) -> AsyncIterator[None]:
+        """Hold a decode slot while ``base_output``'s videos are decoded and processed.
+
+        The videos are dropped before the slot is released, on cancellation too.
+        """
+        async with self.media_decode_slots:
+            try:
+                yield
+            finally:
+                base_output.videos = None
+
+    def _auto_mm_decode_slots(self) -> int:
+        # One per processor worker. While a worker's GPU temporaries sit in a
+        # pool of their own, one more request can decode beside them.
+        return self.mm_processor_worker_num + int(
+            self._releases_fast_processor_cuda_pool(self._video_processor_device())
+        )
+
+    def _video_processor_device(self) -> Optional[str]:
+        """The device a video request's processor call runs on; serving overrides this."""
+        return None
+
+    def _releases_fast_processor_cuda_pool(self, device: Optional[str]) -> bool:
+        return (
+            device is not None
+            and torch.device(device).type == "cuda"
+            and self._features_go_to_host
+        )
+
     async def _run_mm_processor(self, function, **kwargs):
         # The function always gets a processor: a worker's clone, or the original inline.
         if self.mm_processor_executor is None:
             return function(processor=self._processor, **kwargs)
         return await self.mm_processor_executor.run(function, **kwargs)
 
+    @property
+    def _features_go_to_host(self) -> bool:
+        """Whether preprocessed features move to the host as soon as they are made."""
+        return (
+            not self.keep_mm_features_on_device
+            and not self.precompute_hash_before_cpu_transfer
+        )
+
     @contextmanager
     def _temporary_fast_processor_cuda_pool(self, device: Optional[str]):
         """Keep fast-processor CUDA temporaries in a pool that is freed when idle."""
-        can_release = (
-            device is not None
-            and torch.device(device).type == "cuda"
-            and not self.keep_mm_features_on_device
-            and not self.precompute_hash_before_cpu_transfer
-        )
-        if not can_release:
+        if not self._releases_fast_processor_cuda_pool(device):
             yield
             return
 
@@ -314,18 +434,16 @@ class MultimodalProcessorMixin:
         for key in ("pixel_values", "pixel_values_videos"):
             if key in result:
                 result[key] = self._cast_pixel_values(result[key])
-        # Deferred: the hash is computed on the GPU tensor first, and
-        # _precompute_hashes_before_cpu_transfer moves it down afterwards.
-        if (
-            not self.keep_mm_features_on_device
-            and not self.precompute_hash_before_cpu_transfer
-        ):
-            # move feature tensors to cpu
-            for feature_name in self.FEATURE_NAMES:
-                if feature_name in result and isinstance(
-                    result[feature_name], torch.Tensor
-                ):
-                    result[feature_name] = copy_to_host(result[feature_name])
+
+        if self.keep_mm_features_on_device:
+            return
+
+        for name, value in result.items():
+            # Features are hashed on the GPU first;
+            # _precompute_hashes_before_cpu_transfer copies them afterwards.
+            if name in self.FEATURE_NAMES and not self._features_go_to_host:
+                continue
+            result[name] = move_feature_to_cpu(value)
 
     @classmethod
     def _load_single_item(
@@ -533,6 +651,7 @@ class MultimodalProcessorMixin:
         discard_alpha_channel: bool,
         video_decode_device: Optional[str] = None,
         gpu_image_decode: Optional[GPUImageDecodeMode] = None,
+        prompt: Optional[concurrent.futures.Future] = None,
     ) -> Tuple[List[Any], List[Any], List[Any]]:
         futures: List[Tuple[Modality, int, concurrent.futures.Future]] = []
 
@@ -560,8 +679,46 @@ class MultimodalProcessorMixin:
         videos: List[Any] = [None] * len(video_data) if video_data else []
         audios: List[Any] = [None] * len(audio_data) if audio_data else []
 
+        try:
+            await self._collect_loaded_media(futures, images, videos, audios, prompt)
+        except BaseException:
+            # No caller takes ownership on failure. Drop queued loads and
+            # reclaim even decoders that finish after cancellation.
+            for _, _, future in futures:
+                future.cancel()
+            # A second cancellation must not cancel the wrappers while the
+            # underlying workers still own their decoders.
+            pending = {
+                asyncio.wrap_future(f)
+                for modality, _, f in futures
+                if modality == Modality.VIDEO and not f.done()
+            }
+            while pending:
+                try:
+                    done, pending = await asyncio.wait(pending)
+                except asyncio.CancelledError:
+                    # A disconnect can cancel every wait, even after completion.
+                    done = {job for job in pending if job.done()}
+                    pending -= done
+                for job in done:
+                    if not job.cancelled():
+                        job.exception()
+            for modality, _, future in futures:
+                if (
+                    modality == Modality.VIDEO
+                    and not future.cancelled()
+                    and future.exception() is None
+                ):
+                    _close_video_decoder(future.result())
+            # The original error's traceback retains this frame.
+            futures = future = pending = done = job = None
+            raise
+        return images, videos, audios
+
+    @staticmethod
+    async def _collect_loaded_media(futures, images, videos, audios, prompt=None):
         group = [future for _, _, future in futures]
-        await wait_for_all(group)
+        await _wait_for_media_loads(group, prompt)
         for modality, idx, future in futures:
             try:
                 result = await worker_result(future, group)
@@ -599,4 +756,3 @@ class MultimodalProcessorMixin:
             len(videos),
             len(audios),
         )
-        return images, videos, audios

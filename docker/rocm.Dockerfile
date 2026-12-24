@@ -73,7 +73,7 @@ ENV BUILD_TRITON="0"
 ENV BUILD_LLVM="0"
 ENV BUILD_AITER_ALL="1"
 ENV BUILD_MOONCAKE="1"
-ENV AITER_COMMIT_DEFAULT="09497204a230a265b419f27965563ed5325c9562"
+ENV AITER_COMMIT_DEFAULT="620fdaac5906eefd2f3f97294495d72708825673"
 
 # ===============================
 # Base image 942 with rocm720 and args
@@ -97,7 +97,7 @@ ENV BUILD_TRITON="1"
 ENV BUILD_LLVM="0"
 ENV BUILD_AITER_ALL="1"
 ENV BUILD_MOONCAKE="1"
-ENV AITER_COMMIT_DEFAULT="09497204a230a265b419f27965563ed5325c9562"
+ENV AITER_COMMIT_DEFAULT="620fdaac5906eefd2f3f97294495d72708825673"
 # Pin the ROCm torch stack for every pip invocation in this flavor. The file is
 # filled in after the torch 2.11 upgrade below; it must already exist (empty is
 # valid) because pip reads PIP_CONSTRAINT from the first pip call onwards.
@@ -121,7 +121,7 @@ ENV BUILD_TRITON="0"
 ENV BUILD_LLVM="0"
 ENV BUILD_AITER_ALL="1"
 ENV BUILD_MOONCAKE="1"
-ENV AITER_COMMIT_DEFAULT="09497204a230a265b419f27965563ed5325c9562"
+ENV AITER_COMMIT_DEFAULT="620fdaac5906eefd2f3f97294495d72708825673"
 
 # ===============================
 # Base image 950 with rocm720 and args
@@ -145,7 +145,7 @@ ENV BUILD_TRITON="1"
 ENV BUILD_LLVM="0"
 ENV BUILD_AITER_ALL="1"
 ENV BUILD_MOONCAKE="1"
-ENV AITER_COMMIT_DEFAULT="09497204a230a265b419f27965563ed5325c9562"
+ENV AITER_COMMIT_DEFAULT="620fdaac5906eefd2f3f97294495d72708825673"
 # Pin the ROCm torch stack for every pip invocation in this flavor. The file is
 # filled in after the torch 2.11 upgrade below; it must already exist (empty is
 # valid) because pip reads PIP_CONSTRAINT from the first pip call onwards.
@@ -335,7 +335,7 @@ ENV BUILD_TRITON="0"
 ENV BUILD_LLVM="0"
 ENV BUILD_AITER_ALL="1"
 ENV BUILD_MOONCAKE="1"
-ENV AITER_COMMIT_DEFAULT="09497204a230a265b419f27965563ed5325c9562"
+ENV AITER_COMMIT_DEFAULT="620fdaac5906eefd2f3f97294495d72708825673"
 # Same reasoning as the rocm724 stages: keep pip from resolving the image's
 # ROCm torch away to a PyPI CUDA build. Populated after the stack is in place.
 ENV PIP_CONSTRAINT="/etc/sglang/constraints/torch-rocm.txt"
@@ -354,7 +354,7 @@ ENV TRITON_COMMIT_DEFAULT="b7ddcf86c095de79527ba3098503e73158bb94bd"
 ENV BUILD_LLVM="0"
 ENV BUILD_AITER_ALL="1"
 ENV BUILD_MOONCAKE="1"
-ENV AITER_COMMIT_DEFAULT="09497204a230a265b419f27965563ed5325c9562"
+ENV AITER_COMMIT_DEFAULT="620fdaac5906eefd2f3f97294495d72708825673"
 ENV PIP_CONSTRAINT="/etc/sglang/constraints/torch-rocm.txt"
 RUN mkdir -p /etc/sglang/constraints && : > /etc/sglang/constraints/torch-rocm.txt
 
@@ -371,7 +371,7 @@ ENV BUILD_TRITON="1"
 ENV BUILD_LLVM="0"
 ENV BUILD_AITER_ALL="1"
 ENV BUILD_MOONCAKE="1"
-# gfx1250 is promoted to its own AITER pin here, ahead of the gfx942/gfx950
+# gfx1250 keeps its own AITER pin here, separate from the gfx942/gfx950
 # shared pin. Validated by a manual gfx1250 AITER Scout A/B (no automated gfx1250
 # Scout) against the previous pin 58b435276: gpt-oss-120B TP1, Kimi-K2 TP8,
 # Flux.2 and Wan2.2 all NO_NEW_REGRESSION. This pin closes the remaining
@@ -1424,8 +1424,6 @@ RUN if [ "${BUILD_UTLX}" = "1" ]; then \
 # -----------------------
 # Performance environment variable.
 
-# Skip CuDNN compatibility check - not applicable for ROCm (uses MIOpen instead)
-ENV SGLANG_DISABLE_CUDNN_CHECK=1
 ENV HIP_FORCE_DEV_KERNARG=1
 ENV HSA_NO_SCRATCH_RECLAIM=1
 ENV SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1

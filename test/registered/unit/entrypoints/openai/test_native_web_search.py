@@ -125,7 +125,7 @@ class TestSearchPayloads(unittest.TestCase):
             with self.subTest(domains=domains, excluded=excluded):
                 self.assertEqual(resolve_domain_filters(domains, excluded), expected)
 
-    def test_each_backend_spells_the_resolved_filters_its_own_way(self):
+    def test_epochal_sends_both_resolved_filters(self):
         epochal = EpochalClient("k")._search_payload(
             "sglang",
             domains=["example.com"],
@@ -133,19 +133,6 @@ class TestSearchPayloads(unittest.TestCase):
         )
         self.assertEqual(epochal["domains"], ["example.com"])
         self.assertEqual(epochal["exclude_domains"], ["sub.example.com"])
-
-        # Exa rejects a payload carrying includeDomains and excludeDomains.
-        exa = ExaClient("exa-secret")
-        allowed = exa._search_payload(
-            "sglang", domains=["example.com"], exclude_domains=["sub.example.com"]
-        )
-        self.assertEqual(allowed["includeDomains"], ["example.com"])
-        self.assertNotIn("excludeDomains", allowed)
-        blocked = exa._search_payload("sglang", exclude_domains=["spam.example"])
-        self.assertEqual(blocked["excludeDomains"], ["spam.example"])
-        self.assertNotIn("includeDomains", blocked)
-        self.assertIsNone(exa._search_payload("sglang", domains=["   "]))
-        self.assertEqual(exa._headers()[EXA_INTEGRATION_HEADER], EXA_INTEGRATION_NAME)
 
     def test_a_coordinate_that_is_not_a_finite_number_falls_back_to_the_country(self):
         """Non-numeric, boolean, non-finite and out-of-range coordinates drop out
@@ -298,6 +285,9 @@ class TestEpochalOverHttp(unittest.IsolatedAsyncioTestCase):
         seen_payloads: list[dict] = []
 
         async def handle_exa_search(request: web.Request):
+            self.assertEqual(
+                request.headers[EXA_INTEGRATION_HEADER], EXA_INTEGRATION_NAME
+            )
             seen_payloads.append(await request.json())
             return web.json_response(
                 {
@@ -319,6 +309,13 @@ class TestEpochalOverHttp(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(seen_payloads[0]["includeDomains"], ["example.com"])
         self.assertNotIn("excludeDomains", seen_payloads[0])
+        await client.search("sglang", exclude_domains=["spam.example"])
+        self.assertEqual(seen_payloads[1]["excludeDomains"], ["spam.example"])
+        self.assertNotIn("includeDomains", seen_payloads[1])
+        self.assertEqual(
+            await client.search("sglang", domains=["   "]), {"results": []}
+        )
+        self.assertEqual(len(seen_payloads), 2)
         self.assertEqual(
             [item["url"] for item in data["results"]], ["https://example.com/keep"]
         )
