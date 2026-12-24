@@ -9,6 +9,7 @@ import torch
 
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.mem_cache.base_prefix_cache import EvictParams
+from sglang.srt.mem_cache.prefill_match import PrefixMatchMode
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kits.unified_radix_cache.config import CacheConfig
@@ -44,7 +45,9 @@ class TestArrivalMatchEviction(UnifiedRadixCacheFixtures, CustomTestCase):
         )
         scheduler = SimpleNamespace(
             tree_cache=cache,
-            _prefetch_kvcache=lambda r: r.init_next_round_input(cache, cow_mamba=False),
+            _prefetch_kvcache=lambda r: r.init_next_round_input(
+                cache, match_mode=PrefixMatchMode.PROBE
+            ),
         )
         # The request stays out of the enqueue path while its grammar is pending.
         if match_on_arrival:
