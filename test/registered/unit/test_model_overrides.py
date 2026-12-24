@@ -3516,5 +3516,47 @@ class TestJinaOCRDtypeGuard(CustomTestCase):
             declare(attn_dp_size=2)
 
 
+class TestHybridSWABackendDisable(CustomTestCase):
+    def test_listed_hybrid_swa_disables_backends_without_slot_translation(self):
+        from sglang.srt.arg_groups.overrides import _hybrid_swa_memory_backend_disable
+
+        mc = SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=["Gemma4ForCausalLM"]),
+            hf_text_config=SimpleNamespace(sliding_window=512),
+        )
+        with patch("sglang.srt.arg_groups.overrides.model_config_of", return_value=mc):
+            for backend in ("torch_native", "flex_attention", "wave"):
+                for kw in (
+                    {"attention_backend": backend},
+                    {
+                        "prefill_attention_backend": "fa3",
+                        "decode_attention_backend": backend,
+                    },
+                ):
+                    with self.subTest(backend=backend, **kw):
+                        view = SimpleNamespace(
+                            disable_hybrid_swa_memory=False,
+                            attention_backend=kw.get("attention_backend"),
+                            prefill_attention_backend=kw.get(
+                                "prefill_attention_backend"
+                            ),
+                            decode_attention_backend=kw.get("decode_attention_backend"),
+                        )
+                        self.assertEqual(
+                            _hybrid_swa_memory_backend_disable(view),
+                            {"disable_hybrid_swa_memory": True},
+                        )
+
+            for backend in ("fa3", "triton", "flashinfer", "trtllm_mha", "aiter"):
+                with self.subTest(supported_backend=backend):
+                    view = SimpleNamespace(
+                        disable_hybrid_swa_memory=False,
+                        attention_backend=backend,
+                        prefill_attention_backend=None,
+                        decode_attention_backend=None,
+                    )
+                    self.assertEqual(_hybrid_swa_memory_backend_disable(view), {})
+
+
 if __name__ == "__main__":
     unittest.main()
