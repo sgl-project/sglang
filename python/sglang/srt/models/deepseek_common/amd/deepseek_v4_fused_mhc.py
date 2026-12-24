@@ -28,6 +28,9 @@ _is_hip = is_hip()
 _is_gfx95_supported = is_gfx95_supported()
 _is_gfx942_supported = is_gfx942_supported()
 _is_gfx1250_supported = is_gfx1250_supported()
+# gfx942 opt-in: the fused mHC boundary with its reduce + sinkhorn hosted by the next
+# bf16 RMSNorm (norm_with_pending_sinkhorn), as gfx950's norm launches host it.
+GFX942_MHC_BOUNDARY = _is_gfx942_supported and envs.SGLANG_HIP_GFX942_MHC_BOUNDARY.get()
 
 if _is_hip:
     from sglang.kernels.ops.communication.all_reduce_mhc_hip import (
@@ -35,6 +38,7 @@ if _is_hip:
     )
     from sglang.kernels.ops.layernorm.mhc_boundary_hip import (
         hc_boundary_fused_deferred,
+        rmsnorm_with_sinkhorn,
     )
 if _is_gfx95_supported:
     from sglang.kernels.ops.quantization.mxfp8_amd_gfx95 import (
@@ -732,9 +736,34 @@ def apply_moe_mhc(x: torch.Tensor, state: MhcPostOperands) -> torch.Tensor:
 
 def _gfx95_dense_post_attention_norm(layer, x: torch.Tensor, coefficients):
     """layer.post_attention_layernorm(x) hosting the pending reduce + sinkhorn where
-    the gfx950 norm kernel is available; the module norm plus a standalone reduce +
+    the gfx950 norm kernel is available, or the plain bf16 norm launch on gfx942 with
+    SGLANG_HIP_GFX942_MHC_BOUNDARY; the module norm plus a standalone reduce +
     sinkhorn elsewhere."""
     if _is_gfx95_supported:
         return post_attention_norm(layer, x, coefficients)
+    if GFX942_MHC_BOUNDARY:
+        return norm_with_pending_sinkhorn(
+            layer.post_attention_layernorm, x, coefficients
+        )
     coefficients.materialize()
     return layer.post_attention_layernorm(x)
+
+
+def norm_with_pending_sinkhorn(
+    norm, x: torch.Tensor, coefficients: "HcCoefficients"
+) -> torch.Tensor:
+    """gfx942: norm(x) with the boundary's pending reduce + sinkhorn in the same launch
+    when norm is the plain bf16 RMSNorm that launch computes; otherwise the module norm
+    after a standalone reduce + sinkhorn."""
+    if (
+        x.dim() == 2
+        and norm.weight.dtype == x.dtype
+        and not norm.cast_x_before_out_mul
+        and norm.variance_size_override is None
+    ):
+        _, out = rmsnorm_with_sinkhorn(
+            x, norm.weight, norm.variance_epsilon, coefficients, fake_quant=False
+        )
+        return out
+    coefficients.materialize()
+    return norm(x)

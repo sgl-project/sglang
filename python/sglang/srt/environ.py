@@ -1323,6 +1323,10 @@ class Envs:
     # aiter FlyDSL Mega-mHC launch, for row counts up to MAX_ROWS.
     SGLANG_HIP_DSV41_MEGA_MHC = EnvBool(False)
     SGLANG_HIP_DSV41_MEGA_MHC_MAX_ROWS = EnvInt(2048)
+    # gfx942 DeepSeek-V4.1: take the fused mHC boundary (the Triton hc_post + pre-collapse +
+    # mixing-stats launch of the gfx950 route) instead of AITER's mhc_fused_post_pre, with
+    # the pending reduce + sinkhorn hosted by the next bf16 RMSNorm launch.
+    SGLANG_HIP_GFX942_MHC_BOUNDARY = EnvBool(False)
     # The gfx950 TP4 JIT quick all-reduce (quick_all_reduce_hip) runs an INT4 request below this
     # many MiB in INT8, which is as fast at decode sizes with about 1/16 of INT4's error; 0 runs
     # INT4 at every size.

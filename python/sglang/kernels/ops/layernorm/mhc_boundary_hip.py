@@ -29,13 +29,13 @@ _HC_BOUNDARY_BLOCK_K = 64
 _HC_BOUNDARY_NUM_WARPS = 2
 _HC_BOUNDARY_NUM_STAGES = 1
 # From this many rows a 32-row tile is faster (MI355X). Both tiles compile with FMA contraction off: that keeps
-# them bitwise each other and the gfx950 kernel (-ffp-contract=off).
+# them bitwise each other and the gfx950 kernel (-ffp-contract=off). No kpack: Triton forces it to 1 on gfx950,
+# and on gfx942 kpack=2 reorders the fp32 MFMA accumulation, so the tiles' mixing partials would differ there.
 _HC_BOUNDARY_WIDE_MIN_M = 96
 _HC_BOUNDARY_WIDE = dict(
     BLOCK_M=32,
     num_warps=4,
     num_stages=2,
-    kpack=2,
     matrix_instr_nonkdim=16,
     enable_fp_fusion=False,
 )
