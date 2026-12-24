@@ -2814,6 +2814,21 @@ class CancellationRetirementReq(BaseReq, kw_only=True):
     # HTTP callers leave this unset and use rid as the generation target.
     target_rid: Optional[str] = None
 
+    @property
+    def generation_rid(self) -> Optional[str]:
+        return self.rid if self.target_rid is None else self.target_rid
+
+    def matches_generation(self, rid: str, instance_id: Optional[str]) -> bool:
+        # Rust uses its unique internal generation RID as the instance ID.
+        # The control RID routes the reply and must never select a generation.
+        if instance_id is None and self.target_rid is not None:
+            instance_id = rid
+        return (
+            bool(self.request_instance_id)
+            and rid == self.generation_rid
+            and instance_id == self.request_instance_id
+        )
+
 
 class CancellationRetirementOutput(BaseReq, kw_only=True):
     cancellation_id: str

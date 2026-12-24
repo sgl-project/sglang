@@ -1189,11 +1189,16 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         )
         # Request states
         self.rid_to_state: Dict[str, ReqState] = {}
-        self._health_check_rids = HealthCheckRids()
+        self._cancel_retirement_registry = (
+            CancellationRetirementRegistry()
+            if self.enable_cancel_retirement_receipts
+            else None
+        )
         # Enqueue and abort-mark ownership stay empty until the opt-in is used.
         self._cancel_retirement_enqueues: Dict[str, ReqState] = {}
         self._cancel_retirement_abort_marks: Dict[str, ReqState] = {}
         self._cancel_retirement_wait_instance_ids: Dict[str, str] = {}
+        self._health_check_rids = HealthCheckRids()
         # Used with a single tokenizer worker; with several, the router's table.
         self.pending_aborts = PendingAbortTable()
         self.encoder_dispatch_ready: Dict[str, threading.Event] = {}
@@ -3121,6 +3126,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             if not fut.done():
                 fut.set_result(True)
 
+    def _cancel_predispatch_waiters(self, rids: set[str]) -> None:
+        if not rids:
+            return
+        if self.shm_feature_writer is not None:
+            self.shm_feature_writer.budget.cancel_waiters(rids)
+        self._cancel_predecessor_waiters(rids)
+
     def _cancel_predecessor_waiters(self, rids: set[str]) -> None:
         if self._predecessor_waiters is None or not rids:
             return
@@ -4450,11 +4462,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # multi-tokenizer mode. Per-request ownership remains a live check.
         if reason := self._cancel_retirement_static_support_error:
             return response("unsupported", reason)
-        registry = getattr(self, "_cancel_retirement_registry", None)
-        if registry is None:
-            registry = self._cancel_retirement_registry = (
-                CancellationRetirementRegistry()
-            )
+        registry = self._cancel_retirement_registry
+        assert registry is not None
         receipt = registry.lookup(cancellation_id, rid)
         if receipt is None:
             state = self.rid_to_state.get(rid)
@@ -4487,6 +4496,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 # the scheduler. An in-flight send instead falls through to the
                 # scheduler-confirmation path below.
                 self._mark_abort_sent_and_observe(state)
+                self._cancel_predispatch_waiters({rid})
                 registry.resolve(
                     CancellationRetirementOutput(
                         rid=rid,
@@ -4594,10 +4604,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             self._cancel_retirement_abort_marks.pop(cancellation_id, None)
 
     def _handle_cancel_retirement_output(self, recv_obj: CancellationRetirementOutput):
-        marks = getattr(self, "_cancel_retirement_abort_marks", None)
-        marked_state = (
-            marks.get(recv_obj.cancellation_id) if marks is not None else None
-        )
+        marked_state = self._cancel_retirement_abort_marks.get(recv_obj.cancellation_id)
         if marked_state is not None and (
             marked_state.request_instance_id != recv_obj.request_instance_id
             or marked_state.obj.rid != recv_obj.rid
@@ -4614,7 +4621,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             self._release_cancel_retirement_wait(
                 recv_obj.cancellation_id, recv_obj.request_instance_id
             )
-        registry = getattr(self, "_cancel_retirement_registry", None)
+        registry = self._cancel_retirement_registry
         if registry is not None:
             registry.resolve(recv_obj)
 
@@ -4671,14 +4678,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 if not pending.dispatched and not pending.waiting_at_pause_gate:
                     pending.abort_sent = True
                     aborted_rids.add(pending_rid)
-            if self.shm_feature_writer is not None and aborted_rids:
-                self.shm_feature_writer.budget.cancel_waiters(aborted_rids)
-            if aborted_rids:
-                self._cancel_predecessor_waiters(aborted_rids)
+            self._cancel_predispatch_waiters(aborted_rids)
         elif state is not None and not state.dispatched:
-            if self.shm_feature_writer is not None:
-                self.shm_feature_writer.budget.cancel_waiters({rid})
-            self._cancel_predecessor_waiters({rid})
+            self._cancel_predispatch_waiters({rid})
         if self.enable_metrics and (
             state is None
             or abort_all
@@ -4772,9 +4774,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     aborted_rids.add(pending_rid)
         if not aborted_rids:
             return
-        if self.shm_feature_writer is not None:
-            self.shm_feature_writer.budget.cancel_waiters(aborted_rids)
-        self._cancel_predecessor_waiters(aborted_rids)
+        self._cancel_predispatch_waiters(aborted_rids)
         if not obj.abort_all and self.tokenizer_ipc_name is not None:
             self._dispatch_to_scheduler(AbortConsumedReq(rids=sorted(aborted_rids)))
 

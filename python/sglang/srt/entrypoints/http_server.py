@@ -160,6 +160,7 @@ from sglang.srt.entrypoints.warmup import execute_warmups
 from sglang.srt.environ import envs
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.lora.lora_registry import LoRARef
+from sglang.srt.managers.cancellation_retirement import CancellationReceiptCapacityError
 from sglang.srt.managers.detokenizer_manager import run_detokenizer_process
 from sglang.srt.managers.io_struct import (
     AbortRequestHttpInput,
@@ -1821,19 +1822,23 @@ async def abort_request(
                 cancellation_id=obj.cancellation_id,
                 timeout_seconds=obj.timeout_seconds,
             )
-            return ORJSONResponse(
-                result,
-                status_code={
-                    "retired": 200,
-                    "pending": 202,
-                    "unknown": 409,
-                    "unsupported": 422,
-                }[result["status"]],
-            )
+            status_code = {
+                "retired": 200,
+                "pending": 202,
+                "unknown": 409,
+                "unsupported": 422,
+            }[result["status"]]
+            if result["status"] == "unknown" and result["reason"] == "receipt_capacity":
+                status_code = HTTPStatus.TOO_MANY_REQUESTS
+            return ORJSONResponse(result, status_code=status_code)
         _global_state.tokenizer_manager.abort_request(
             rid=obj.rid, abort_all=obj.abort_all
         )
         return Response(status_code=200)
+    except CancellationReceiptCapacityError as e:
+        return ORJSONResponse(
+            {"error": {"message": str(e)}}, status_code=HTTPStatus.TOO_MANY_REQUESTS
+        )
     except Exception as e:
         return _create_error_response(e)
 

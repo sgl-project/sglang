@@ -8,6 +8,13 @@ from dataclasses import dataclass
 
 from sglang.srt.managers.io_struct import CancellationRetirementOutput
 
+CANCELLATION_RETIREMENT_MAX_ENTRIES = 256
+CANCELLATION_RETIREMENT_TTL_S = 300.0
+
+
+class CancellationReceiptCapacityError(ValueError):
+    """The local registry cannot admit a new cancellation operation yet."""
+
 
 @dataclass
 class _Receipt:
@@ -24,7 +31,11 @@ class CancellationRetirementRegistry:
     cannot establish retirement; they leave an explicit unknown result.
     """
 
-    def __init__(self, capacity: int = 256, ttl_seconds: float = 300.0):
+    def __init__(
+        self,
+        capacity: int = CANCELLATION_RETIREMENT_MAX_ENTRIES,
+        ttl_seconds: float = CANCELLATION_RETIREMENT_TTL_S,
+    ):
         self.capacity = capacity
         self.ttl_seconds = ttl_seconds
         self._receipts: dict[str, _Receipt] = {}
@@ -60,7 +71,9 @@ class CancellationRetirementRegistry:
         self._expire()
         # Completed results still bind the cancellation ID until expiry.
         if len(self._receipts) >= self.capacity:
-            raise ValueError("Cancellation receipt capacity reached; retry later")
+            raise CancellationReceiptCapacityError(
+                "Cancellation receipt capacity reached; retry later"
+            )
         receipt = _Receipt(
             rid,
             instance_id,
