@@ -22,6 +22,7 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
 )
 from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
+from sglang.srt.mem_cache.pool_host.base import host_memory_budget_scope
 from sglang.srt.mem_cache.pool_host.unified import UnifiedPageEnvelopeHostPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.cache_action import BackupKV
@@ -53,6 +54,12 @@ from sglang.test.unified_allocator_fixtures import (
 )
 
 register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+
+
+def setUpModule():
+    # Concurrent CI workers can leave less RAM than the 10 GiB HiCache reserve;
+    # these test pools need only megabytes.
+    unittest.enterModuleContext(host_memory_budget_scope(8 << 30))
 
 
 class _FencedController(InstantWriteBackController):

@@ -27,6 +27,7 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolName,
 )
 from sglang.srt.mem_cache.l2_transfer import TransferCompletion
+from sglang.srt.mem_cache.pool_host.base import host_memory_budget_scope
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.runtime_context import get_parallel
@@ -41,6 +42,13 @@ from sglang.test.kits.unified_radix_cache.fixtures import (
 from sglang.test.test_utils import fork_ranks
 
 register_cpu_ci(est_time=43, suite="base-a-test-cpu")
+
+
+def setUpModule():
+    # Concurrent CI workers can leave less RAM than the 10 GiB HiCache reserve;
+    # these test pools need only megabytes.
+    unittest.enterModuleContext(host_memory_budget_scope(8 << 30))
+
 
 # Three write batches (128, 128, 44 pages); the failing one is the second.
 _PAGES = 2 * STORAGE_BATCH_SIZE + 44
