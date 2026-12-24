@@ -41,6 +41,7 @@ from sglang.kernels.ops.layernorm.hy4_ihc_single_pass import (
     hy4_ihc_single_pass_supported,
     prepare_hy4_ihc_single_pass,
 )
+from sglang.srt.arg_groups.engram_config import EngramPlacement, EngramReplication
 from sglang.srt.configs.hy_v4_flash import (
     INDEXPOOL_RING_SIZE,
     SLIDING_ATTENTION,
@@ -52,7 +53,7 @@ from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.environ import envs
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
-from sglang.srt.layers.engram import EngramHasher
+from sglang.srt.layers.engram import EngramHasher, _HostTable
 from sglang.srt.layers.layer_boundary import get_attn_tp_context
 from sglang.srt.layers.layer_boundary.adapters.attention import AttentionInputs
 from sglang.srt.layers.layernorm import RMSNorm
@@ -111,6 +112,7 @@ from sglang.srt.runtime_context import (
     should_skip_vision_tower,
 )
 from sglang.srt.utils import BumpAllocator
+from sglang.srt.utils.device import tensor_from_pointer
 
 logger = logging.getLogger(__name__)
 
@@ -1155,7 +1157,7 @@ class FlashEngramHasher(EngramHasher):
 
 
 class FlashEngramEmbedding(nn.Module):
-    def __init__(self, sizes, dim: int, fp8: bool):
+    def __init__(self, sizes, dim: int, fp8: bool, *, name: str):
         super().__init__()
         tp, rank = get_parallel().tp_size, get_parallel().tp_rank
         self.head_start, self.head_end = _engram_head_range(sizes, tp, rank)
@@ -1172,15 +1174,55 @@ class FlashEngramEmbedding(nn.Module):
         self.weight_scale_inv = nn.Parameter(
             torch.empty(0, dtype=torch.bfloat16), requires_grad=False
         )
+        config = get_exec().offload.engram_config
+        self.host_placement = (
+            config is not None and config.placement == EngramPlacement.CPU
+        )
+        self.name = name
+        self._host_tables: dict[str, _HostTable] = {}
 
     def load(self, leaf: str, value: torch.Tensor) -> None:
         if value.shape[0] != self.num_embeddings:
             raise ValueError(f"Invalid Engram table rows: {tuple(value.shape)}")
         param = getattr(self, leaf)
-        param.data = torch.empty(
-            (self.rows, *value.shape[1:]), dtype=value.dtype, device=param.device
+        rows = value[self.vocab_start : self.vocab_end]
+        if self.host_placement:
+            param.data = self._load_to_host(leaf, param, rows)
+            return
+        param.data = torch.empty(rows.shape, dtype=value.dtype, device=param.device)
+        param.data.copy_(rows)
+
+    def _load_to_host(
+        self, leaf: str, param: nn.Parameter, rows: torch.Tensor
+    ) -> torch.Tensor:
+        nbytes = rows.numel() * rows.element_size()
+        table = self._host_tables.get(leaf)
+        if table is None:
+            table = _HostTable(
+                EngramReplication.NONE,
+                nbytes,
+                f"sglang_hy4_engram_{self.name}_{leaf}",
+                get_parallel().tp_group,
+            )
+            self._host_tables[leaf] = table
+        # CUDA graphs keep the mapped address, so a reload must fit the mapping.
+        elif param.shape != rows.shape or param.dtype != rows.dtype:
+            raise ValueError(
+                f"Engram {self.name}.{leaf}: a reload cannot change the table layout"
+            )
+        table.bytes.view(rows.dtype).view(rows.shape).copy_(rows)
+        table.dirty = True
+        return tensor_from_pointer(
+            table.device_ptr,
+            nbytes,
+            shape=tuple(rows.shape),
+            dtype=rows.dtype,
+            device_id=torch.cuda.current_device(),
         )
-        param.data.copy_(value[self.vocab_start : self.vocab_end])
+
+    def finish_load(self) -> None:
+        for leaf, table in self._host_tables.items():
+            table.finish_load(f"{self.name}.{leaf}")
 
     def forward(self, hashes: torch.Tensor) -> torch.Tensor:
         local = hashes[:, self.head_start : self.head_end].to(torch.int64)
@@ -1204,7 +1246,10 @@ class FlashEngram(nn.Module):
         self.head_dim = config.engram_n_embed_per_ngram // heads
         self.hidden_size, self.hc_mult = config.hidden_size, config.hc_mult
         self.multi_head_embedding = FlashEngramEmbedding(
-            sizes, self.head_dim, config.engram_fp8_embedding
+            sizes,
+            self.head_dim,
+            config.engram_fp8_embedding,
+            name=f"layer{layer_number}",
         )
         local = (
             self.multi_head_embedding.head_end - self.multi_head_embedding.head_start
@@ -2124,6 +2169,8 @@ class HYV4FlashForConditionalGeneration(
         for module in model.modules():
             if isinstance(module, (FlashIndexPool, FlashEngram)):
                 module.refresh_derived_weights()
+            if isinstance(module, FlashEngramEmbedding):
+                module.finish_load()
         if self.visual is not None:
             self.visual.load_weights(vision_weights)
         if self.dfly is not None:
