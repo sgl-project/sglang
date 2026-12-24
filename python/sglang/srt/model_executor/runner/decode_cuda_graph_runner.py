@@ -1305,6 +1305,22 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
 
         return forward_batch, attn_backend, pp_proxy_tensors
 
+    def served_replay_batch(self, bs: int):
+        """The capture batch at ``bs`` carrying the DP metadata a served batch
+        gets from the scheduler's MLP sync, with every DP rank at ``bs``.
+
+        Capture sizes the gathered buffers for the DP capacity; replay
+        (``can_run_graph`` / ``load_batch``) reads the live per-rank request
+        counts instead. Returns (forward_batch, pp_proxy_tensors)."""
+        forward_batch, _, pp_proxy_tensors = self.capture_prepare(bs)
+        if forward_batch.global_num_tokens_cpu is not None:
+            num_ranks = self.num_dp_ranks if self.require_mlp_tp_gather else 1
+            num_tokens = bs * self.captured_req_width
+            forward_batch.original_global_num_tokens_cpu = [bs] * num_ranks
+            forward_batch.global_num_tokens_cpu = [num_tokens] * num_ranks
+            forward_batch.global_num_tokens_for_logprob_cpu = [num_tokens] * num_ranks
+        return forward_batch, pp_proxy_tensors
+
     def capture(self) -> None:
         # Foundry: SAVE archives the graphs this loop captures, LOAD restores them.
         with (
@@ -1721,7 +1737,6 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 padded_tokens = self.bs * self.captured_req_width
                 slot.buffer[: self.raw_num_token].copy_(source)
                 slot.reset_padding(self.raw_num_token, padded_tokens)
-                self.buffers.input_ids[self.raw_num_token : padded_tokens].zero_()
             # Pre-planned (plan-stream load_batch already ran).
             # In speculative decoding, these two fields are still needed.
             graph_size_key = (
@@ -1845,8 +1860,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             and forward_batch.input_embeds is not None
         ):
             buffers.input_embeds[:raw_num_token].copy_(forward_batch.input_embeds)
-        # Padded tokens aren't read, so skip zeroing. Ragged input_ids arrive
-        # from the planner already padded to the tier, invalid slots zeroed.
+        # Ragged input_ids arrive from the planner already padded to the tier,
+        # invalid slots zeroed.
         self._set_dp_real_num_tokens(raw_num_token)
         self._set_dp_real_rows(forward_batch)
         if self.enable_two_batch_overlap:
@@ -2094,8 +2109,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             )
 
     def _resolve_skips_prefilled_inputs(self) -> bool:
-        """The DSpark target verify runner, whose verify batches are pre-planned by
-        prepare_for_verify and then replayed from the same tensors."""
+        """Enable input reuse for the idle DP rank's dummy DSpark target verify.
+
+        Only idle participation preloads the graph inputs in prepare_for_verify.
+        Regular verify batches defer metadata initialization until the forward pass.
+        """
         return (
             envs.SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS.get()
             and not self.model_runner.is_draft_worker
