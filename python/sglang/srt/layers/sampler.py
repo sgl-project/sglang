@@ -282,7 +282,18 @@ class Sampler(nn.Module):
                     )
                 )
             else:
-                # Standard path: do softmax and sample from probs.
+                # Softmax can round distinct logits to a tie, and top-k need
+                # not break ties like the all-greedy argmax. Save its choice
+                # before the in-place softmax overwrites the logits.
+                greedy_ids = None
+                if sampling_info.facts.any_greedy:
+                    # On CPU, the reduction returning both values and indices
+                    # is faster than argmax and uses the same first-index tie break.
+                    greedy_ids = (
+                        logits.max(dim=-1).indices
+                        if logits.is_cpu
+                        else sampler_argmax(logits)
+                    )
                 need_log_softmax = (
                     return_logprob
                     and logprobs_via_logsoftmax_kernel is None
@@ -315,6 +326,21 @@ class Sampler(nn.Module):
                     # Temperature fused; the probs overwrite the logits in place.
                     sampler_softmax(logits, sampling_info.temperatures, out=logits)
                 probs = logits
+
+                if greedy_ids is not None:
+                    # Keep logprobs unfiltered, but give sampling and support
+                    # capture the same single-token distribution on greedy rows.
+                    greedy = sampling_info.top_ks == 1
+                    if probs.is_cpu:
+                        rows = torch.where(greedy)[0]
+                        probs.index_fill_(0, rows, 0)
+                        probs[rows, greedy_ids[rows]] = 1
+                    else:
+                        # Keep the device path free of data-dependent shapes.
+                        indices = greedy_ids.view(-1, 1)
+                        mask = greedy.view(-1, 1)
+                        weights = torch.where(mask, 1.0, probs.gather(1, indices))
+                        probs.masked_fill_(mask, 0).scatter_(1, indices, weights)
 
                 batch_next_token_ids, sampling_mask_capture = self._sample_from_probs(
                     probs,
