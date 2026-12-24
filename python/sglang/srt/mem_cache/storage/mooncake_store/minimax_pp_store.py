@@ -98,6 +98,7 @@ class StoreObserver:
         latest = sample.images[-1] if sample.images else 0
         usable = max((end for end in sample.images if end <= target), default=0)
         earlier = max(0, usable - frozen)
+        selected_earlier = latest > target and usable == frozen > sample.safe
         # No image means the target probe stopped at safe. Beyond that we
         # cannot distinguish a resident prefix from a miss without another RPC.
         upper = (
@@ -114,6 +115,8 @@ class StoreObserver:
             clipped=max(0, target - frozen),
             earlier=int(earlier > 0),
             earlier_tokens=earlier,
+            selected_earlier=int(selected_earlier),
+            selected_tokens=frozen - sample.safe if selected_earlier else 0,
         )
         if (self.totals["boundary"]["calls"] - 1) % self.every == 0:
             logger.info(

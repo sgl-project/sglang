@@ -4383,33 +4383,45 @@ class Scheduler(
         # PP0 probes the store and publishes the boundary with the request; later
         # stages match within it. True when the request awaits the batched probe.
         cache_linker = self.tree_cache.linker.cache_linker
+        earlier = None
         if getattr(cache_linker, "m31_ring", False):
             from sglang.srt.mem_cache.storage.mooncake_store.minimax_draft_state import (
+                PAGE,
                 choose_boundary,
                 rebuild_at,
             )
 
+            select_earlier = getattr(cache_linker, "m31_select_earlier_draft", False)
             if get_parallel().pp_rank == 0:
                 cap = choose_boundary(
                     req,
                     cache_linker._m31_pp_stores.probe_draft,
                     observe=getattr(cache_linker, "m31_observer", None) is not None,
+                    select_earlier=select_earlier,
                 )
                 recv_req.m31_draft_prefix_cap = cap
             else:
                 cap = recv_req.m31_draft_prefix_cap
                 if cap is None:
                     raise RuntimeError("Missing PP0 draft checkpoint boundary")
-                if cap > rebuild_at(len(req.origin_input_ids)) and (
-                    recv_req.external_cache_hit_length == cap
-                ):
+                safe = rebuild_at(len(req.origin_input_ids))
+                published = recv_req.external_cache_hit_length or 0
+                if cap > safe and published == cap:
                     req.m31_draft_restore_tokens = cap
+                elif safe < published < cap:
+                    # PP0 publishes a hit above safe only with a matching
+                    # snapshot. The wire cap remains the original lookup cap.
+                    if not select_earlier or published % PAGE:
+                        raise RuntimeError("Inconsistent PP0 draft checkpoint selection")
+                    earlier = published
             req.m31_draft_prefix_cap = cap
         if get_parallel().pp_rank != 0:
             req.external_cache_hit_length = recv_req.external_cache_hit_length
             req.external_cache_store_start = recv_req.external_cache_store_start
             # Matching mutates the tree, so every stage replays PP0's arrival match.
             req.init_next_round_input(self.tree_cache, cow_mamba=False)
+            if earlier is not None:
+                req.m31_draft_prefix_cap = earlier
             self._finalize_m31_boundary(req)
             return False
         if batch_ingress:
@@ -4454,6 +4466,17 @@ class Scheduler(
         if sample is not None:
             # The finalizer may discard a target hit between two draft images.
             sample.target = req.external_cache_hit_length or 0
+        images = getattr(req, "_m31_earlier_images", None)
+        if images is not None:
+            req._m31_earlier_images = None
+            # PP0 leased these images in the same probe as the newest one.
+            # Only the contiguous all-stage target prefix can back an image.
+            target = req.external_cache_hit_length or 0
+            if target < req.m31_draft_prefix_cap:
+                for end in reversed(images):
+                    if end <= target:
+                        req.m31_draft_prefix_cap = req.external_cache_hit_length = end
+                        break
         Scheduler._finalize_m31_boundary(req)
         recv_req.external_cache_hit_length = req.external_cache_hit_length
         recv_req.external_cache_store_start = req.external_cache_store_start

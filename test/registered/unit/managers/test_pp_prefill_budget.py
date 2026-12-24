@@ -189,7 +189,16 @@ class TestPPPrefillBudget(unittest.TestCase):
 
 
 class TestDraftBoundaryObservation(unittest.TestCase):
-    def _arrival(self, images, target, *, observe=True, start=4096, admitted=None):
+    def _arrival(
+        self,
+        images,
+        target,
+        *,
+        observe=True,
+        start=4096,
+        admitted=None,
+        select_earlier=False,
+    ):
         import sglang.srt.managers.scheduler as sched
         from sglang.srt.mem_cache.storage.mooncake_store.minimax_draft_state import (
             state_keys,
@@ -215,6 +224,7 @@ class TestDraftBoundaryObservation(unittest.TestCase):
         linker = SimpleNamespace(
             m31_ring=True,
             m31_observer=observer,
+            m31_select_earlier_draft=select_earlier,
             _m31_pp_stores=SimpleNamespace(probe_draft=probe),
         )
         scheduler = sched.Scheduler.__new__(sched.Scheduler)
@@ -234,6 +244,38 @@ class TestDraftBoundaryObservation(unittest.TestCase):
         probe.assert_called_once()
         req.init_next_round_input.assert_called_once()
         self.assertFalse(hasattr(wire, "_m31_boundary_sample"))
+        self.assertIsNone(getattr(req, "_m31_earlier_images", None))
+        if select_earlier:
+            from sglang.srt.managers.req import Req
+
+            # Every rank replays the original arrival lookup cap before using
+            # PP0's exact selected boundary. Peers must never probe the Store.
+            for rank in (1, 2, 3):
+                peer = SimpleNamespace(
+                    origin_input_ids=req.origin_input_ids,
+                    m31_draft_restore_tokens=0,
+                )
+                replayed = []
+                peer.init_next_round_input = lambda *a, **kw: replayed.append(
+                    peer.m31_draft_prefix_cap
+                )
+                with patch.object(
+                    sched, "get_parallel", return_value=SimpleNamespace(pp_rank=rank)
+                ):
+                    scheduler._bind_pp_linker_arrival(peer, wire, batch_ingress=False)
+                self.assertEqual(replayed, [wire.m31_draft_prefix_cap])
+                self.assertEqual(peer.m31_draft_prefix_cap, req.m31_draft_prefix_cap)
+                self.assertEqual(
+                    peer.m31_draft_restore_tokens, req.m31_draft_restore_tokens
+                )
+                self.assertEqual(
+                    peer.external_cache_hit_length, req.external_cache_hit_length
+                )
+                self.assertEqual(
+                    Req.pp_linker_owed_verdict_end(peer),
+                    Req.pp_linker_owed_verdict_end(req),
+                )
+            probe.assert_called_once()
         if observer is None:
             req._compute_max_prefix_len.assert_not_called()
             self.assertFalse(hasattr(req, "_m31_boundary_sample"))
@@ -263,6 +305,40 @@ class TestDraftBoundaryObservation(unittest.TestCase):
                 self.assertEqual(stats["boundary"]["absent_cap_upper"], upper)
                 self.assertEqual(stats["boundary"]["clipped"], 0)
                 self.assertEqual(stats["boundary"]["earlier_tokens"], 0)
+
+    def test_selects_latest_common_checkpoint_with_or_without_telemetry(self):
+        images = [6400, 7680, 9216]
+        for target, expected in (
+            (8192, 7680),
+            (7680, 7680),
+            (7552, 6400),
+            (6400, 6400),
+        ):
+            with self.subTest(target=target):
+                wire, stats = self._arrival(images, target, select_earlier=True)
+                no_stats, _ = self._arrival(
+                    images, target, observe=False, select_earlier=True
+                )
+                self.assertEqual(wire, no_stats)
+                self.assertEqual(wire.m31_draft_prefix_cap, 9216)
+                self.assertEqual(wire.external_cache_hit_length, expected)
+                self.assertEqual(stats["admit"]["checkpoint"], 1)
+                self.assertEqual(stats["boundary"]["earlier_tokens"], 0)
+                self.assertEqual(stats["boundary"]["selected_tokens"], expected - 5248)
+
+    def test_preserves_latest_or_exact_rebuild_when_no_earlier_image_fits(self):
+        for images, target in (
+            ([], 8192),
+            ([9216], 8192),
+            ([6400, 9216], 6144),
+            ([6400, 9216], 4992),
+            ([6400, 9216], 9216),
+        ):
+            with self.subTest(images=images, target=target):
+                original, _ = self._arrival(images, target)
+                wire, stats = self._arrival(images, target, select_earlier=True)
+                self.assertEqual(wire, original)
+                self.assertEqual(stats["boundary"]["selected_earlier"], 0)
 
     def test_exact_checkpoint_and_unusable_images_have_no_earlier_credit(self):
         for images, target in (([8192], 8192), ([9216], 8192), ([6400], 6144)):

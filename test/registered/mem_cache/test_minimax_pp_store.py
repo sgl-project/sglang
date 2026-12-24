@@ -137,6 +137,31 @@ class TestDraftOverlap(unittest.TestCase):
         self.assertIsNone(self.snap.pending_read)
         self.snap._copy.assert_not_called()
 
+    def test_earlier_checkpoint_exact_read_and_expired_lease(self):
+        self.req.m31_draft_restore_tokens = 7680
+        self.snap.prefetch([self.req], [7680])
+        self.assertTrue(self.snap.restore(self.req, 7680))
+        self.assertEqual(self.get.call_args.args[0], state.state_keys(self.req, [7680]))
+        self.snap._copy.assert_called_once_with(
+            self.snap.lanes[-1], 3, 7680, restore=True
+        )
+        self.assertEqual(self.req.m31_draft_initialized_from, 7680 - state.WINDOW)
+        self.snap._copy.reset_mock()
+        self.req.m31_draft_initialized_from = None
+        self.get.return_value = [-1]
+        with self.assertLogs(state.logger, "WARNING"):
+            self.snap.prefetch([self.req], [7680])
+            self.assertFalse(self.snap.restore(self.req, 7680))
+        self.snap._copy.assert_not_called()
+
+    def test_earlier_checkpoint_rejects_unverified_mid_window(self):
+        self.req.m31_draft_restore_tokens = 7680
+        self.assertFalse(self.snap.restore(self.req, 7552))
+        self.req.m31_draft_initialized_from = None
+        self.assertTrue(self.snap.restore(self.req, state.rebuild_at(8300)))
+        self.snap._copy.assert_not_called()
+        self.get.assert_not_called()
+
     def test_only_exact_approved_prefix_starts_a_read(self):
         self.snap.prefetch([self.req], [8064])
         self.assertIsNone(self.snap.pending_read)
@@ -314,6 +339,19 @@ class TestStageStores(unittest.TestCase):
         req.extra_key = "tenant-a"
         req.origin_input_ids[9215] = 17
         self.assertNotIn(key, state.state_keys(req, [9216]))
+
+    def test_earlier_images_require_a_full_clean_probe(self):
+        req = SimpleNamespace(
+            origin_input_ids=range(9501),
+            extra_key="tenant-a",
+            positional_embed_overrides=None,
+            multimodal_inputs=None,
+        )
+        for tail in ([], [1, 1], [1, -1, 1] + [0] * 30):
+            with self.subTest(count=len(tail)):
+                cap = state.choose_boundary(req, lambda _: tail, select_earlier=True)
+                self.assertEqual(cap, state.choose_boundary(req, lambda _: tail))
+                self.assertFalse(hasattr(req, "_m31_earlier_images"))
 
     def test_routes(self):
         for stage in range(4):

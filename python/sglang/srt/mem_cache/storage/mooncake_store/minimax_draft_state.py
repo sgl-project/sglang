@@ -54,7 +54,7 @@ class DraftBoundarySample:
     target: int | None = None
 
 
-def choose_boundary(req, probe, *, observe=False):
+def choose_boundary(req, probe, *, observe=False, select_earlier=False):
     n = len(req.origin_input_ids)
     safe = rebuild_at(n)
     if req.positional_embed_overrides is not None or req.multimodal_inputs is not None:
@@ -72,14 +72,16 @@ def choose_boundary(req, probe, *, observe=False):
     except Exception:
         logger.exception("M3.1 draft state probe failed, rebuilding tail")
         return safe
-    if observe and all(ok in (0, 1) for ok in found):
+    if (observe or select_earlier) and all(ok in (0, 1) for ok in found):
         # Before the scheduler installs the draft cap. Keep only the at-most
         # 33 page boundaries that were already probed, never the token IDs.
-        req._m31_boundary_sample = DraftBoundarySample(
-            req._compute_max_prefix_len(n) // PAGE * PAGE,
-            safe,
-            tuple(end for end, ok in zip(ends, found) if ok == 1),
-        )
+        images = tuple(end for end, ok in zip(ends, found) if ok == 1)
+        if select_earlier and len(images) > 1:
+            req._m31_earlier_images = images[:-1]
+        if observe:
+            req._m31_boundary_sample = DraftBoundarySample(
+                req._compute_max_prefix_len(n) // PAGE * PAGE, safe, images
+            )
     return best
 
 

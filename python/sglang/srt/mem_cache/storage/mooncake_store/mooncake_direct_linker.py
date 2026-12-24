@@ -198,8 +198,16 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         )
         self.m31_pipeline_get = extra_config.pop("m31_pipeline_get", False)
         self.m31_prefetch_draft = extra_config.pop("m31_prefetch_draft", False)
+        self.m31_select_earlier_draft = extra_config.pop(
+            "m31_select_earlier_draft", False
+        )
         timing = extra_config.pop("m31_pp_timing", False)
-        flags = (self.m31_pipeline_get, self.m31_prefetch_draft, timing)
+        flags = (
+            self.m31_pipeline_get,
+            self.m31_prefetch_draft,
+            self.m31_select_earlier_draft,
+            timing,
+        )
         if not all(isinstance(flag, bool) for flag in flags):
             raise ValueError("MiniMax PP linker options must be JSON booleans")
         if any(flags) and (stage_pools is None or self.load_mode != "layer_wise"):
@@ -299,6 +307,8 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             self.m31_ring = get_spec().speculative_dflash_draft_kv_ring
             if self.m31_prefetch_draft and not self.m31_ring:
                 raise ValueError("Draft snapshot prefetch requires the DSpark ring")
+            if self.m31_select_earlier_draft and not self.m31_ring:
+                raise ValueError("Earlier draft selection requires the DSpark ring")
         if stage_pools is not None and self.pp_rank == 0:
             self._m31_pp_stores = PipelineStores(
                 self.storage, stage_pools, self.pp_stage_suffixes,
