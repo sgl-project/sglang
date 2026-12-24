@@ -18,6 +18,53 @@ L = 8  # tokens per verify step
 
 
 class TestDFlashDraftVerifyMetadata(CustomTestCase):
+    def test_window_only_metadata(self):
+        # MiniMax DSpark packs only the last 4095 prefix tokens. The full
+        # prefix lengths still index the masks and include empty prompts.
+        seq = torch.tensor(
+            [0, 1, 4094, 4095, 4096, 8193], device=DEV, dtype=torch.int32
+        )
+        bs = seq.numel()
+        slots = torch.arange(bs * 8193, dtype=torch.int32, device=DEV).view(bs, -1)
+        ids = torch.arange(bs - 1, -1, -1, device=DEV)
+        qo = torch.empty(bs + 1, dtype=torch.int64, device=DEV)
+        full = torch.empty(bs + 1, dtype=torch.int32, device=DEV)
+        mask = torch.empty_like(qo)
+        offsets = torch.empty_like(seq)
+        indptr = torch.empty_like(full)
+        indices = torch.full((bs * 4095,), -1, dtype=torch.int64, device=DEV)
+        lens = seq.clamp(max=4095)
+
+        def prefix(x):
+            return torch.nn.functional.pad(x.long().cumsum(0), (1, 0))
+
+        for length in (3, 7):
+            fill_draft_verify_metadata(
+                bs=bs,
+                seq_lens=seq,
+                req_pool_indices=ids,
+                req_to_token=slots,
+                num_tokens_per_req=length,
+                qo_indptr=qo,
+                kv_indptr=full,
+                kv_indices=None,
+                mask_indptr=mask,
+                window_size=4095,
+                window_kv_indptr=indptr,
+                window_kv_indices=indices,
+                window_kv_offsets=offsets,
+            )
+            expected = torch.cat(
+                [slots[ids[b], seq[b] - lens[b] : seq[b]] for b in range(bs)]
+            )
+            torch.testing.assert_close(qo, torch.arange(bs + 1, device=DEV) * length)
+            torch.testing.assert_close(full.long(), prefix(seq))
+            torch.testing.assert_close(mask, prefix((seq + length) * length))
+            torch.testing.assert_close(indptr.long(), prefix(lens))
+            torch.testing.assert_close(offsets, seq - lens)
+            torch.testing.assert_close(indices[: expected.numel()], expected.long())
+            self.assertEqual(indices[expected.numel()].item(), -1)
+
     def test_matches_reference(self):
         torch.manual_seed(0)
         r2t = torch.randint(0, 10**6, (70, 9000), device=DEV, dtype=torch.int32)

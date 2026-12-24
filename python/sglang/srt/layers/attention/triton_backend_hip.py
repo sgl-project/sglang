@@ -19,6 +19,7 @@ from sglang.srt.configs.inkling2 import INKLING2_ARCHS
 from sglang.srt.configs.model_config import is_dspark_draft
 from sglang.srt.configs.model_execution import target_model_quantization
 from sglang.srt.layers.radix_attention import AttentionType
+from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, MHATokenToKVPool
 from sglang.srt.utils import is_gfx95_supported
 
@@ -61,6 +62,85 @@ def init_m31_draft(backend, hf_config) -> None:
         and backend.sliding_window_size is not None
         and backend.sliding_window_size > 0
         and _windows_every_layer(hf_config)
+    )
+
+
+def use_tp4_fp8_draft(backend, model_runner) -> bool:
+    if not (
+        backend.verify_reads_window_kv_only
+        and backend._use_dflash_draft_verify
+        and backend.use_verify_shared_kv
+        and not backend.enable_deterministic
+        and backend.dcp_size == 1
+        and backend.token_to_kv_pool.dtype == torch.float8_e4m3fn
+        and backend.window_lengths == {IdSpaceKind.FULL.value: 4095}
+    ):
+        return False
+    from sglang.srt.kernel_plugins.amd.minimax_m31 import tp4_enabled
+
+    return tp4_enabled(model_runner.server_args)
+
+
+def can_fill_tp4_window(backend, bs, lengths, rows, draft_rows) -> bool:
+    if not (
+        1 <= bs <= 128
+        and draft_rows in (3, 7)
+        and backend.token_to_kv_pool.layer_router.sub_pool(IdSpaceKind.SLIDING_WINDOW)
+        is None
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        return False
+
+    table = backend.req_to_token
+    if (
+        table.ndim != 2
+        or table.stride(1) != 1
+        or table.dtype not in (torch.int32, torch.int64)
+        or table.data_ptr() != backend.runner_ids.req_to_token.data_ptr()
+        or any(
+            x.shape != (bs,)
+            or not x.is_contiguous()
+            or x.device != table.device
+            or x.dtype not in (torch.int32, torch.int64)
+            for x in (rows, lengths)
+        )
+    ):
+        return False
+
+    name = IdSpaceKind.FULL.value
+    return all(
+        x.ndim == 1
+        and x.numel() >= size
+        and x.is_contiguous()
+        and x.dtype == dtype
+        and x.device == table.device
+        for x, size, dtype in (
+            (backend.qo_indptr, bs + 1, torch.int64),
+            (backend.kv_indptr, bs + 1, torch.int32),
+            (backend.mask_indptr, bs + 1, torch.int64),
+            (backend.window_kv_indptr[name], bs + 1, torch.int32),
+            (backend.cuda_graph_window_kv_offsets[name], bs, torch.int32),
+            (backend.cuda_graph_window_kv_indices[name], bs * 4095, torch.int64),
+        )
+    )
+
+
+def defer_tp4_draft_store(backend, layer, forward_batch, k, v) -> bool:
+    # DSpark commits accepted tokens separately. The window combine consumes
+    # these live rows directly and reproduces the unit-scale E4M3 rounding.
+    return (
+        forward_batch.forward_mode.is_target_verify()
+        and not forward_batch.mha_one_shot
+        and layer.attn_type == AttentionType.ENCODER_ONLY
+        and layer.sliding_window_size == 4095
+        and not layer.window_anchor_at_start
+        and layer.k_scale_float == layer.v_scale_float == 1.0
+        and layer.tp_q_head_num == 16
+        and layer.tp_k_head_num == layer.tp_v_head_num == 1
+        and layer.qk_head_dim == layer.v_head_dim == 128
+        and k.dtype == v.dtype == torch.bfloat16
+        and backend.forward_metadata.max_extend_len in (3, 7)
+        and backend.forward_metadata.custom_mask is None
     )
 
 

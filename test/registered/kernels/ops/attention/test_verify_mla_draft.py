@@ -1,10 +1,11 @@
-"""The gfx950 monokernel's DFLASH MLA draft verify against extend_attention_fwd."""
+"""gfx950 draft verification for DFLASH MLA and DSpark sliding windows."""
 
 import unittest
 
 import torch
 
 from sglang.kernels.ops.attention.extend_attention import extend_attention_fwd
+from sglang.kernels.ops.attention.verify_mla import verify_shared_kv_fwd
 from sglang.kernels.ops.attention.verify_mla_draft import verify_mla_draft_fwd
 from sglang.srt.utils import is_gfx95_supported, is_hip
 from sglang.test.ci.ci_register import register_amd_ci
@@ -44,6 +45,48 @@ class TestDraftVerifyMLA(CustomTestCase):
         expected = torch.empty_like(actual)
         extend_attention_fwd(q, k, v, expected, *cache, *mask, **opts)
         torch.testing.assert_close(actual, expected, atol=8e-2, rtol=2e-2)
+
+    def test_draft_fp8_window(self):
+        # Uniform attention, one cached value and seven live values. The
+        # bfloat16 value 1.046875 rounds to 1 after an E4M3 cache round trip.
+        q = torch.zeros((7, 16, 128), device="cuda", dtype=torch.bfloat16)
+        k = torch.zeros((7, 1, 128), device="cuda", dtype=torch.bfloat16)
+        v = torch.full_like(k, 1.046875)
+        keys = k[:1].to(torch.float8_e4m3fn)
+        values = v[:1].to(torch.float8_e4m3fn)
+        indices = torch.zeros(1, dtype=torch.int64, device="cuda")
+        kv = torch.tensor([0, 1], dtype=torch.int32, device="cuda")
+        # The mono plugin requires int64 query offsets. int32 exercises
+        # the Triton fallback even when mono is installed.
+        for dtype in (torch.int32, torch.int64):
+            qo = torch.tensor([0, 7], dtype=dtype, device="cuda")
+            for fp8 in (False, True):
+                out = torch.empty_like(q)
+                self.assertTrue(
+                    verify_shared_kv_fwd(
+                        q,
+                        k,
+                        v,
+                        out,
+                        keys,
+                        values,
+                        qo,
+                        kv,
+                        indices,
+                        None,
+                        False,
+                        None,
+                        7,
+                        1.0,
+                        1.0,
+                        allow_sliding_window=True,
+                        sliding_window_size=4095,
+                        fp8_draft=fp8,
+                    )
+                )
+                value = 1.0 if fp8 else 1.046875
+                expected = torch.full_like(q, (1.0 + 7 * value) / 8)
+                torch.testing.assert_close(out, expected, atol=0, rtol=0)
 
 
 if __name__ == "__main__":

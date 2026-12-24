@@ -206,6 +206,7 @@ class TritonAttnBackend(AttentionBackend):
 
     # Set for gfx950 draft workers by triton_draft_hip.init_draft_backend.
     draft_bf16_dot: bool = False
+    _tp4_fp8_draft: bool = False
     # Set for the monokernel's DFLASH MLA draft by triton_draft_hip.init_draft_backend.
     verify_mla_draft_fwd: Optional[Callable[..., bool]] = None
     runs_decode: bool = True
@@ -435,6 +436,7 @@ class TritonAttnBackend(AttentionBackend):
         self.decode_split_min_tokens = 0
         if _is_hip:
             _hip.init_inkling2_state(self, model_runner, max_bs)
+            self._tp4_fp8_draft = _hip.use_tp4_fp8_draft(self, model_runner)
 
         assert not (
             model_runner.sliding_window_size is not None
@@ -865,7 +867,6 @@ class TritonAttnBackend(AttentionBackend):
         windows = self.window_lengths
         if (
             self._use_dflash_draft_verify
-            and not self.verify_reads_window_kv_only
             and (spec_info is None or spec_info.custom_mask is None)
             and not self.runner_ids.reads_are_translated
             and not isinstance(self.token_to_kv_pool, BaseSWAKVPool)
@@ -873,6 +874,15 @@ class TritonAttnBackend(AttentionBackend):
             and self.dcp_size == 1
             and seq_lens.shape[0] == bs
             and bs <= 1024
+            and (
+                not self.verify_reads_window_kv_only
+                or (
+                    self._tp4_fp8_draft
+                    and _hip.can_fill_tp4_window(
+                        self, bs, seq_lens, req_pool_indices, num_tokens_per_req
+                    )
+                )
+            )
         ):
             from sglang.kernels.ops.attention.dflash_draft_verify_metadata import (
                 fill_draft_verify_metadata,
@@ -888,7 +898,9 @@ class TritonAttnBackend(AttentionBackend):
                 num_tokens_per_req=num_tokens_per_req,
                 qo_indptr=self.qo_indptr,
                 kv_indptr=self.kv_indptr,
-                kv_indices=self.cuda_graph_kv_indices,
+                kv_indices=None
+                if self.verify_reads_window_kv_only
+                else self.cuda_graph_kv_indices,
                 mask_indptr=self.mask_indptr,
                 window_size=windows[name] if swa else None,
                 window_kv_indptr=self.window_kv_indptr[name] if swa else None,
@@ -1985,6 +1997,7 @@ class TritonAttnBackend(AttentionBackend):
             else None
         )
 
+        deferred_loc = None
         if k is None and v is None:
             cache_loc = forward_batch.out_cache_loc
             sub_pool = self.kv_layers.route(layer.layer_id).sub_pool
@@ -2020,6 +2033,12 @@ class TritonAttnBackend(AttentionBackend):
                         k_scaled,
                         v,
                     )
+                elif (
+                    self._tp4_fp8_draft
+                    and score_mod is None
+                    and _hip.defer_tp4_draft_store(self, layer, forward_batch, k, v)
+                ):
+                    deferred_loc = loc_info
                 else:
                     keep = self.is_gfx950_m31_draft and _hip.stores_kv_as_given(self, k)
                     self._set_kv_buffer(
@@ -2231,6 +2250,8 @@ class TritonAttnBackend(AttentionBackend):
             verify_options = {"bf16_dot": self.draft_bf16_dot}
         elif self.use_verify_shared_kv:
             verify_fwd = self.verify_shared_kv_fwd
+            if self._tp4_fp8_draft:
+                verify_options = {"fp8_draft": True}
         elif self.use_verify_splitkv:
             verify_fwd = self.verify_splitkv_fwd
         else:
@@ -2268,6 +2289,18 @@ class TritonAttnBackend(AttentionBackend):
         ):
             return o
 
+        if deferred_loc is not None:
+            # Grouped verification declined. Restore the normal cache write
+            # before the general extend path can observe the destination.
+            self._set_kv_buffer(
+                forward_batch,
+                layer,
+                deferred_loc,
+                k.clone(),
+                v.clone(),
+                layer.k_scale,
+                layer.v_scale,
+            )
         if _is_hip and _hip.takes_rel_extend(self, rel_bias, sinks, layer):
             o = _hip.forward_rel_extend(
                 self,
