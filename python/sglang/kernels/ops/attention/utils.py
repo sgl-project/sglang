@@ -137,8 +137,8 @@ def mla_quantize_for_fp8_no_rope(
         kv_lora_rank + qk_rope_head_dim,
         dtype=attn_dtype,
     )
-    q_out[..., :kv_lora_rank] = q_nope.to(attn_dtype)
-    q_out[..., kv_lora_rank:] = q_rope.to(attn_dtype)
+    q_out[..., :kv_lora_rank].copy_(q_nope)
+    q_out[..., kv_lora_rank:].copy_(q_rope)
     return q_out, k_nope.to(attn_dtype), k_rope.to(attn_dtype)
 
 

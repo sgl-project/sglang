@@ -285,7 +285,36 @@ class MRotaryEmbedding(RotaryEmbedding):
         key: torch.Tensor,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         assert self.mrope_section
+        if query.shape[0] == 0:
+            return query, key
         self._match_cos_sin_cache_dtype(query)
+        # triton_mrope_fused expects 2-D [3, num_tokens] positions with unit
+        # token stride and 2-D [num_tokens, num_heads * head_size] Q/K rows
+        # with unit last-dim stride; direct TRITON callers may pass 1-D
+        # positions and MLA callers pass 3-D [N, H, D] views.
+        if positions.ndim == 1:
+            positions = positions.unsqueeze(0).expand(3, -1)
+        elif positions.ndim != 2 or positions.shape[0] != 3:
+            raise ValueError(
+                "Expected positions with shape [num_tokens] or [3, num_tokens], "
+                f"got {tuple(positions.shape)}"
+            )
+        if positions.shape[1] < query.shape[0]:
+            raise ValueError(
+                f"Expected at least {query.shape[0]} positions, got {positions.shape[1]}"
+            )
+        if positions.stride(-1) != 1:
+            positions = positions.contiguous()
+        query_shape = query.shape
+        key_shape = key.shape
+        if query.ndim == 3:
+            query = query.reshape(query_shape[0], -1)
+        if query.stride(-1) != 1:
+            query = query.contiguous()
+        if key.ndim == 3:
+            key = key.reshape(key_shape[0], -1)
+        if key.stride(-1) != 1:
+            key = key.contiguous()
         triton_mrope_fused(
             query,
             key,
@@ -299,6 +328,10 @@ class MRotaryEmbedding(RotaryEmbedding):
             self.is_neox_style,
             self._legacy_axis_map,
         )
+        if query.shape != query_shape:
+            query = query.view(query_shape)
+        if key.shape != key_shape:
+            key = key.view(key_shape)
         return query, key
 
     def forward_npu(
@@ -685,3 +718,19 @@ class Ernie4_5_VLRotaryEmbedding(MRotaryEmbedding):
                 return query, key
             return self.forward_native(positions, query, key)
         return self.forward_cuda(positions, query, key)
+
+
+def is_mrope_rotary_emb(rotary_emb: Optional[torch.nn.Module]) -> bool:
+    """Return True for multimodal M-RoPE modules, including adapters wrapping one."""
+    if rotary_emb is None:
+        return False
+    if (
+        isinstance(rotary_emb, MRotaryEmbedding)
+        or getattr(rotary_emb, "mrope_section", None) is not None
+    ):
+        return True
+    wrapped = getattr(rotary_emb, "mrope", None)
+    return wrapped is not None and (
+        isinstance(wrapped, MRotaryEmbedding)
+        or getattr(wrapped, "mrope_section", None) is not None
+    )
