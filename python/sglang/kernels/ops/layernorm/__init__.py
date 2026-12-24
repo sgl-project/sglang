@@ -130,3 +130,5 @@ register_op(
     spec.CUDA_ONLY,
     module="ergo_norm_residual",
 )
+
+register_op("layernorm.int_exact_rmsnorm", KernelBackend.TRITON, spec.HIP_ONLY)

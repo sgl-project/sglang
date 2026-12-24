@@ -2075,6 +2075,21 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         token_type_ids: Optional[List[int]] = None,
     ) -> None:
         """Validates the input and requested token counts against the request length limits."""
+        if (
+            isinstance(obj, GenerateReqInput)
+            and get_model().quantization == "int_exact"
+        ):
+            from sglang.srt.layers.quantization.int_exact import request_problem
+
+            problem = request_problem(
+                obj.return_sampling_mask,
+                obj.sampling_params,
+                watermark=obj.watermark,
+                top_logprobs_num=obj.top_logprobs_num,
+                token_ids_logprob=obj.token_ids_logprob,
+            )
+            if problem is not None:
+                raise ValueError(f"--quantization int_exact does not support {problem}")
         if get_exec().features.enable_encoder_swa_bounded_replay:
             if obj.image_data is not None and not get_platform().is_cuda:
                 raise ValueError(

@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, NamedTuple, Optional, Sequence
 import numpy as np
 import torch
 
-from sglang.srt.runtime_context import get_exec, get_spec
+from sglang.srt.runtime_context import get_exec, get_spec, published_quantization
 from sglang.srt.sampling.logit_bias import LogitBiasRows, LogitBiasStore
 from sglang.srt.sampling.penalties import PenaltyRows, PenaltyStatePool
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
@@ -150,6 +150,8 @@ class SamplingParamsTable:
 class SamplingParamsPool:
     def __init__(self, num_rows: int, vocab_size: int, device):
         self.table = SamplingParamsTable(num_rows, device)
+        # Launch-fixed: deterministic inference or int_exact seeds every row.
+        self.seeds_every_row = _deterministic()
         self.logit_bias_store = LogitBiasStore(num_rows, device)
         # The pool the table's penalty indices point into.
         self.penalty_state_pool = PenaltyStatePool(vocab_size, device)
@@ -207,8 +209,7 @@ class SamplingParamsPool:
         host_values[self.table.TOP_K] = top_ks
         host_floats[self.table.MIN_P] = [p.min_p for p in params]
         host_values[self.table.PENALTY_INDEX] = penalty_indices
-        deterministic = _deterministic()
-        seeds = np.array([_seed(r, deterministic) for r in reqs], dtype=np.int64)
+        seeds = np.array([_seed(r, self.seeds_every_row) for r in reqs], dtype=np.int64)
         host_values[self.table.SEED_LO : self.table.SEED_HI + 1] = (
             seeds.view(np.int32).reshape(-1, 2).T
         )
@@ -235,7 +236,9 @@ class SamplingParamsPool:
         values = self.table.values.index_select(1, req_pool_indices)
         floats = values.view(torch.float32)
         seeds = None
-        if _deterministic() or _any_row_with_seed(self.has_seed_host[slots], top_ks):
+        if self.seeds_every_row or _any_row_with_seed(
+            self.has_seed_host[slots], top_ks
+        ):
             seeds = _join_seed_halves(
                 values[self.table.SEED_LO], values[self.table.SEED_HI]
             )
@@ -272,7 +275,11 @@ def _join_seed_halves(lo: torch.Tensor, hi: torch.Tensor) -> torch.Tensor:
 
 
 def _deterministic() -> bool:
-    return get_exec().deterministic.enable_deterministic_inference
+    # int_exact always seeds a request (its sampler draws from (seed, position)).
+    return (
+        get_exec().deterministic.enable_deterministic_inference
+        or published_quantization() == "int_exact"
+    )
 
 
 def _seed(req: Req, deterministic: bool) -> int:

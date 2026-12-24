@@ -208,6 +208,10 @@ for _op in ("sampling.gather_logit_bias", "sampling.add_logit_bias"):
     register_op(_op, KernelBackend.TRITON, spec.CUDA_OR_HIP, module="logit_bias")
 del _op
 
+for _fn in ("int_exact_sample", "int_exact_log_softmax", "int_exact_argmax"):
+    register_op(f"sampling.{_fn}", KernelBackend.TORCH, module="int_exact_sampling")
+del _fn
+
 register_op(
     "sampling.top_k_renorm_prob_torch",
     KernelBackend.TORCH,

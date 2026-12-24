@@ -28,6 +28,10 @@ from sglang.srt.batch_invariant_ops import (
     rms_norm_batch_invariant,
 )
 from sglang.srt.environ import envs
+from sglang.srt.layers.utils.int_exact_mode import (
+    is_int_exact,
+    refuse_without_exact_form,
+)
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     Phase,
@@ -454,6 +458,8 @@ class RMSNorm(BaseFusedOp):
 
     # The projection that consumes this norm's output; see fuse_input_quant().
     _quant_linear: Optional[nn.Module] = None
+    # Set when quantization="int_exact" routes forward to the exact norm.
+    int_exact: bool = False
 
     def __init__(
         self,
@@ -506,6 +512,15 @@ class RMSNorm(BaseFusedOp):
             self._forward_method = self.forward_aiter
         if force_native:
             self._forward_method = self.forward_native
+        self._maybe_use_int_exact()
+
+    def _maybe_use_int_exact(self) -> None:
+        if not is_int_exact():
+            return
+        from sglang.srt.layers.quantization import int_exact
+
+        int_exact.check_rmsnorm(self)
+        int_exact.pin_exact_forward(self, int_exact.rmsnorm_forward)
 
     def _batch_invariant_add_rms_norm(
         self,
@@ -1184,6 +1199,7 @@ class LayerNorm(BaseFusedOp):
         dtype: torch.dtype = torch.float32,
     ) -> None:
         super().__init__()
+        refuse_without_exact_form(self)
         self.hidden_size = hidden_size
         self.variance_epsilon = eps
         self.elementwise_affine = elementwise_affine
@@ -1291,6 +1307,7 @@ class GemmaRMSNorm(BaseFusedOp):
         eps: float = 1e-6,
     ) -> None:
         super().__init__()
+        refuse_without_exact_form(self)
         self.weight = nn.Parameter(torch.zeros(hidden_size))
         self.variance_epsilon = eps
         self.register_buffer(
@@ -1563,6 +1580,7 @@ class GemmaRMSNorm(BaseFusedOp):
 class Gemma3RMSNorm(BaseFusedOp):
     def __init__(self, dim: int, eps: float = 1e-6):
         super().__init__()
+        refuse_without_exact_form(self)
         self.eps = eps
         self.weight = nn.Parameter(torch.zeros(dim))
         # Re-dispatch
@@ -1691,6 +1709,7 @@ class Gemma4RMSNorm(BaseFusedOp):
         with_scale: bool = True,
     ):
         super().__init__()
+        refuse_without_exact_form(self)
         self.with_scale = with_scale
 
         if self.with_scale:

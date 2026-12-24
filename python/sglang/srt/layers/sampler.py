@@ -24,6 +24,7 @@ from sglang.srt.layers.logprob_processor import (
     OutputLogprobProcessor,
 )
 from sglang.srt.layers.sampling_renorm import request_top_p_renorm
+from sglang.srt.layers.utils.int_exact_mode import is_int_exact
 from sglang.srt.runtime_context import (
     get_device,
     get_exec,
@@ -147,6 +148,8 @@ class Sampler(nn.Module):
         self.sampling_mask_max_tokens = get_exec().features.sampling_mask_max_tokens
 
         self.output_logprob_processor = OutputLogprobProcessor()
+        # quantization="int_exact": the device-independent sampler and log-softmax.
+        self.int_exact = is_int_exact()
 
     def forward(
         self,
@@ -175,6 +178,27 @@ class Sampler(nn.Module):
                 to get the unique seed for each position.
             logprob_logits: Optional pre-watermark logits for returned log probabilities.
         """
+        if self.int_exact:
+            if (
+                logprob_logits is not None
+                or sampling_info.sampling_mask_batch_indices is not None
+            ):
+                # Refused at startup and per request; a batch that still reaches here
+                # would run every row on the float sampler.
+                raise NotImplementedError(
+                    "int_exact: watermark logits or sampling masks reached the sampler"
+                )
+            from sglang.srt.layers.quantization import int_exact
+
+            return int_exact.sampler_forward(
+                self,
+                logits_output,
+                sampling_info,
+                return_logprob,
+                top_logprobs_nums,
+                token_ids_logprobs,
+                positions,
+            )
         logits = logits_output.next_token_logits
         _trace_e2e_sampler(
             "forward_enter",
