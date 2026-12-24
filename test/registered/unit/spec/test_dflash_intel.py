@@ -29,6 +29,7 @@ from sglang.srt.speculative.dflash_candidate_topk import candidate_topk
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.draft_worker_common import (
     resolve_draft_worker_attention_backend,
+    select_draft_worker_attention_backend,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, published_topology
@@ -208,6 +209,51 @@ class TestDFlashCpuArgs(CustomTestCase):
             ):
                 with self.assertRaisesRegex(ValueError, "Intel AMX"):
                     resolve_draft_worker_attention_backend(algo_label="DFLASH")
+
+    def test_select_draft_worker_attention_backend_compat_and_cpu_amx(self):
+        """select_draft_worker_attention_backend preserves the 5-arg API and CPU/AMX rules."""
+        self.assertEqual(
+            select_draft_worker_attention_backend(
+                draft_backend=None,
+                fallback_backend=None,
+                algo_label=None,
+                is_xpu=False,
+                is_hip=True,
+            ),
+            "triton",
+        )
+        self.assertEqual(
+            select_draft_worker_attention_backend(
+                draft_backend="intel_amx",
+                fallback_backend=None,
+                algo_label="DFLASH",
+                is_xpu=False,
+                is_hip=True,
+            ),
+            "triton",
+        )
+        self.assertEqual(
+            select_draft_worker_attention_backend(
+                draft_backend=None,
+                fallback_backend="torch_native",
+                algo_label="DFLASH",
+                is_xpu=False,
+                is_hip=False,
+                is_cpu=True,
+                has_amx=True,
+            ),
+            "intel_amx",
+        )
+        with self.assertRaisesRegex(ValueError, "Intel AMX"):
+            select_draft_worker_attention_backend(
+                draft_backend="intel_amx",
+                fallback_backend=None,
+                algo_label="DFLASH",
+                is_xpu=False,
+                is_hip=False,
+                is_cpu=True,
+                has_amx=False,
+            )
 
 
 class TestIntelAMXDFlashVerify(CustomTestCase):

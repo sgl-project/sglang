@@ -36,6 +36,52 @@ class DraftWorkerBundle(msgspec.Struct, frozen=True):
     resolved_attention_backend: str
 
 
+def select_draft_worker_attention_backend(
+    *,
+    draft_backend: Optional[str],
+    fallback_backend: Optional[str],
+    algo_label: Optional[str] = None,
+    is_xpu: bool,
+    is_hip: bool,
+    is_cpu: bool = False,
+    has_amx: bool = False,
+) -> str:
+    def _platform_fallback() -> str:
+        # FlashInfer is CUDA-only; fall back to triton on XPU and ROCm,
+        # and to intel_amx on AMX-capable CPU.
+        if is_cpu:
+            if has_amx:
+                return "intel_amx"
+            raise ValueError(
+                "Draft worker on CPU requires Intel AMX support "
+                "(intel_amx attention backend)."
+            )
+        if is_xpu or is_hip:
+            return "triton"
+        return "flashinfer"
+
+    selected = draft_backend if draft_backend is not None else fallback_backend
+    if selected is None:
+        return _platform_fallback()
+    if algo_label == "DFLASH" and selected in DFLASH_MLA_ONLY_DRAFT_BACKENDS:
+        return selected
+    if selected not in DRAFT_ATTENTION_BACKEND_CHOICES or (
+        selected == "intel_amx" and not has_amx
+    ):
+        fallback = _platform_fallback()
+        if algo_label is not None:
+            logger.warning(
+                "%s draft worker only supports attention_backend in %s for now, "
+                "but got %r. Falling back to '%s'.",
+                algo_label,
+                DRAFT_ATTENTION_BACKEND_CHOICES,
+                selected,
+                fallback,
+            )
+        return fallback
+    return selected
+
+
 def resolve_draft_worker_attention_backend(*, algo_label: Optional[str] = None) -> str:
     """The attention backend `build_draft_tp_worker` gives a draft worker when
     the caller names none, from the published leaves.
@@ -46,42 +92,24 @@ def resolve_draft_worker_attention_backend(*, algo_label: Optional[str] = None) 
     back to the platform default, with a warning when ``algo_label`` names the
     caller.
     """
-
-    def _platform_fallback() -> str:
-        # FlashInfer is CUDA-only; fall back to triton on XPU and ROCm.
-        if is_cpu():
-            if cpu_has_amx_support():
-                return "intel_amx"
-            raise ValueError(
-                "Draft worker on CPU requires Intel AMX support "
-                "(intel_amx attention backend)."
-            )
-        if get_platform().is_xpu or torch.version.hip:
-            return "triton"
-        return "flashinfer"
-
     draft_backend = get_spec().speculative_draft_attention_backend
+    prefill_backend = None
     if draft_backend is None:
-        draft_backend, _ = attention_backends()
-    if draft_backend is None:
-        return _platform_fallback()
-    if algo_label == "DFLASH" and draft_backend in DFLASH_MLA_ONLY_DRAFT_BACKENDS:
-        return draft_backend
-    if draft_backend not in DRAFT_ATTENTION_BACKEND_CHOICES or (
-        draft_backend == "intel_amx" and not cpu_has_amx_support()
-    ):
-        fallback = _platform_fallback()
-        if algo_label is not None:
-            logger.warning(
-                "%s draft worker only supports attention_backend in %s for now, "
-                "but got %r. Falling back to '%s'.",
-                algo_label,
-                DRAFT_ATTENTION_BACKEND_CHOICES,
-                draft_backend,
-                fallback,
-            )
-        return fallback
-    return draft_backend
+        prefill_backend, _ = attention_backends()
+    selected = draft_backend if draft_backend is not None else prefill_backend
+    is_cpu_platform = is_cpu()
+    has_amx = (
+        cpu_has_amx_support() if (is_cpu_platform or selected == "intel_amx") else False
+    )
+    return select_draft_worker_attention_backend(
+        draft_backend=draft_backend,
+        fallback_backend=prefill_backend,
+        algo_label=algo_label,
+        is_xpu=get_platform().is_xpu,
+        is_hip=bool(torch.version.hip),
+        is_cpu=is_cpu_platform,
+        has_amx=has_amx,
+    )
 
 
 def build_draft_tp_worker(
