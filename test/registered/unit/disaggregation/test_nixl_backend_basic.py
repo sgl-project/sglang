@@ -938,6 +938,69 @@ class TestNixlTransferWorker(CustomTestCase):
         self.assertNotIn(room, mgr.transfer_infos)
         self.assertNotIn(room, mgr._staging_outstanding)
 
+    def test_deferred_second_peer_does_not_replay_completed_writes(self):
+        room = 28
+        mgr = self._make_staging_manager(room)
+        base_peer = mgr.decode_kv_args_table["agent"]
+        mgr.transfer_infos[room] = {}
+        mgr.decode_kv_args_table = {}
+        for i in range(2):
+            name = f"agent-{i}"
+            mgr.transfer_infos[room][name] = _transfer_info(
+                room, name, port=5555 + i, kv_index=100 + i, required=2
+            )
+            peer = SimpleNamespace(**vars(base_peer))
+            peer.decode_tp_size = 2
+            peer.decode_tp_rank = i
+            peer.staging_base_ptr = 0x8000
+            peer.dst_state_data_ptrs = [[0]]
+            peer.dst_state_item_lens = [[4]]
+            peer.dst_state_dim_per_tensor = [[1]]
+            peer.dst_state_layer_ids = [[0]]
+            mgr.decode_kv_args_table[name] = peer
+
+        mgr.maybe_send_extra = MagicMock(
+            side_effect=lambda peer, *args, **kwargs: [f"state-{peer}"]
+        )
+        chunk = self._make_chunk(room, [1], is_last_chunk=True)
+        chunk.state_indices = [[0]]
+        attempts = []
+        deferred_once = False
+
+        def stage(_strategy, kv_chunk, _indices, req, _info, queue):
+            nonlocal deferred_once
+            attempts.append(req.agent_name)
+            if req.agent_name == "agent-1" and not deferred_once:
+                deferred_once = True
+                queue.put(kv_chunk)
+                return None, True, 0
+            return [f"kv-{req.agent_name}"], False, 0
+
+        mgr._do_staging_transfer = stage
+        self._run_staging_worker(mgr, [chunk])
+
+        self.assertEqual(attempts, ["agent-0", "agent-1", "agent-1"])
+        self.assertEqual(
+            [c.kwargs["writer_id"] for c in mgr.send_chunk_ready.call_args_list],
+            ["agent-0", "agent-1"],
+        )
+        self.assertEqual(
+            [c.args[0] for c in mgr.maybe_send_extra.call_args_list],
+            ["agent-0", "agent-1"],
+        )
+        self.assertEqual(
+            [c.args[0] for c in mgr.send_aux.call_args_list],
+            ["agent-0", "agent-1"],
+        )
+        mgr.send_kv_status_message.assert_called_once()
+        result = mgr.send_kv_status_message.call_args.kwargs
+        self.assertEqual(result["status"], KVPoll.Success)
+        self.assertCountEqual(
+            result["targets"], [("127.0.0.1", 5555), ("127.0.0.1", 5556)]
+        )
+        self.assertNotIn(room, mgr.transfer_infos)
+        self.assertNotIn(room, mgr._staging_outstanding)
+
     def test_early_send_wait_event_is_synchronized_before_the_staging_gather(self):
         """With staging on, the wait precedes the staging strategy build.
 

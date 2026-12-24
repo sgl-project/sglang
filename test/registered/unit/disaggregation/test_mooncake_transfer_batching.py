@@ -1000,6 +1000,7 @@ class TestMooncakeEarlySend(CustomTestCase):
         queue.put(None)
         req = SimpleNamespace(
             is_dummy=False,
+            required_dst_info_num=1,
             endpoint="127.0.0.1",
             dst_port=80,
             mooncake_session_id="peer",

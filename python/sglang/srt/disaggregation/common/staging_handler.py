@@ -146,8 +146,8 @@ class DecodeStagingHandler:
         # before unregister runs, but release_room still needs it.
         self._room_to_receiver: dict = {}
         self._wm_subscribers: dict = {}
-        # room -> chunk_idx -> [(page_start, num_pages, writer_id)] fan-in
-        # arrivals; handler-owned so room teardown can purge them.
+        # room -> chunk -> source ranks. None marks completed fan-in until
+        # teardown, including while a deferred scatter is still queued.
         self._writer_counts: dict = {}
         self._staging_lifecycle = threading.Condition()
         self._room_tokens: dict[int, object] = {}
@@ -432,7 +432,7 @@ class DecodeStagingHandler:
         chunk_idx: int,
         page_start: int,
         num_pages: int,
-        writer_id: str,
+        prefill_rank: Optional[int],
     ) -> bool:
         """Fan in all writers, then submit or queue a complete chunk."""
         submit_now = False
@@ -450,7 +450,21 @@ class DecodeStagingHandler:
                 return False
             room_counts = self._writer_counts.setdefault(room, {})
             arrivals = room_counts.setdefault(chunk_idx, [])
-            arrivals.append((page_start, num_pages, writer_id))
+            # Older frames have no source rank. Preserve counting for those
+            # frames, as their destination key cannot distinguish writers.
+            if arrivals is None or (
+                prefill_rank is not None and prefill_rank in arrivals
+            ):
+                logger.warning(
+                    "Ignoring duplicate staging CHUNK_READY for room=%s "
+                    "chunk=%d prefill_rank=%s (completed=%s)",
+                    room,
+                    chunk_idx,
+                    prefill_rank,
+                    arrivals is None,
+                )
+                return False
+            arrivals.append(prefill_rank)
             num_writers = self.num_writers_for(receiver)
             if len(arrivals) < num_writers:
                 return False
@@ -460,7 +474,7 @@ class DecodeStagingHandler:
                 )
             else:
                 submit_now = True
-            del room_counts[chunk_idx]
+            room_counts[chunk_idx] = None
 
         if submit_now:
             self.submit_chunk_scatter(

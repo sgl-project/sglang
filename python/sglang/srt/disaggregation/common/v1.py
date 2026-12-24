@@ -217,7 +217,7 @@ def staging_to_decode(body):
     """A versioned CHUNK_READY or STAGING_REQ as its handler takes it; any other
     body is returned unchanged."""
     if isinstance(body, WireChunkReady):
-        # The fan-in only counts writers, so the legacy writer key is unused.
+        # Fan-in uses the source rank. Only legacy frames carry a destination key.
         return ChunkReady(
             room=body.room,
             chunk_idx=body.chunk_idx,

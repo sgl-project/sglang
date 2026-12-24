@@ -1653,7 +1653,7 @@ class CommonKVManager(BaseKVManager):
             chunk.chunk_idx,
             chunk.page_start,
             chunk.num_pages,
-            chunk.writer_id,
+            chunk.prefill_rank,
         )
 
     def conclude_transfer(

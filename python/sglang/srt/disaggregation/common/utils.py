@@ -3,7 +3,7 @@ import dataclasses
 import struct
 import threading
 from collections import deque
-from typing import List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, List, Optional, Tuple, Union
 
 import numpy as np
 import numpy.typing as npt
@@ -12,6 +12,9 @@ from sglang.srt.observability.trace import (
     TraceNullContext,
     TraceReqContext,
 )
+
+if TYPE_CHECKING:
+    from sglang.srt.disaggregation.common.peer import Peer
 
 
 @dataclasses.dataclass
@@ -41,6 +44,10 @@ class TransferKVChunk:
     # Built before transfer info arrived assuming decode_prefix_len == 0;
     # dropped if decode later reports a non-zero cached prefix.
     speculative_zero_prefix: bool = False
+    # A later peer can defer this chunk after earlier peers consumed their slots.
+    # Track completed peers across re-enqueues (Peer registrations for Mooncake,
+    # agent names for NIXL).
+    staging_sent: Optional[set[Union["Peer", str]]] = None
 
 
 def bind_thread_to_device(gpu_id: int) -> None:
