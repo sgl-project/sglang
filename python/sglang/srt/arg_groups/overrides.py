@@ -767,7 +767,8 @@ def _learnable_sink_dsa_backends(
     # only sink backend that reads FP8 KV; flashmla_sparse and Triton read bf16.
     trtllm_only = dcp or fp8_kv
     # FlashMLA ships no SM12x kernels, so on SM120/SM121 only the Triton
-    # sparse-MLA backends serve the sink.
+    # sparse-MLA backends serve the sink. Prefill defaults to the triton decode
+    # kernel, as decode and verify do; triton_sparse_mla stays selectable.
     sm12x = not get_platform().is_hip and capability[0] == 12
     # The first allowed backend of each field is its default.
     if trtllm_only:
@@ -782,7 +783,7 @@ def _learnable_sink_dsa_backends(
         }
     elif sm12x:
         allowed_by_field = {
-            "dsa_prefill_backend": ("triton_sparse_mla",),
+            "dsa_prefill_backend": ("triton", "triton_sparse_mla"),
             "dsa_decode_backend": ("triton",),
         }
     else:

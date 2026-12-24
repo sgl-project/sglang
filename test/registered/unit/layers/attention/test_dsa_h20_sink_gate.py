@@ -171,7 +171,7 @@ def test_learnable_sink_cli_backends_and_dfly_guard():
     # FlashMLA has no SM12x kernels: SM120/SM121 default to the Triton backends
     # and refuse flashmla_sparse. ROCm devices reporting major 12 are unaffected.
     triton_defaults = {
-        "dsa_prefill_backend": "triton_sparse_mla",
+        "dsa_prefill_backend": "triton",
         "dsa_decode_backend": "triton",
     }
     assert resolve(cap=(12, 0)) == triton_defaults
