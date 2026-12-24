@@ -150,16 +150,29 @@ unset ASCEND_LAUNCH_BLOCKING
 
 # SGLANG_USE_IMAGE=true keeps importing sglang from the image's site-packages
 # (release data runs against the published image). The checkout's test helpers
-# still have to be visible on top of whatever the image bundled, so they are
-# copied into site-packages before anything imports them.
+# and benchmark scripts still have to be visible on top of whatever the image
+# bundled, so they are copied into site-packages before anything imports them.
 # Every other caller keeps the community behavior and imports the checked-out
 # sglang, so the pod tests the commit under test.
 if [ "${SGLANG_USE_IMAGE:-}" = "true" ] || [ "${SGLANG_USE_IMAGE:-}" = "True" ]; then
     IMAGE_SGLANG_PKG="$(python -c 'import sglang, os; print(os.path.dirname(sglang.__file__))')"
-    if [ -d "${IMAGE_SGLANG_PKG}/test" ] && [ -d "${sglang_source_path}/python/sglang/test" ]; then
-        echo "Syncing PR sglang/test → ${IMAGE_SGLANG_PKG}/test"
-        cp -r "${sglang_source_path}/python/sglang/test/"* "${IMAGE_SGLANG_PKG}/test/"
-    fi
+    for subdir in test benchmark; do
+        src_dir="${sglang_source_path}/python/sglang/${subdir}"
+        if [ -d "${src_dir}" ]; then
+            echo "Syncing PR sglang/${subdir} → ${IMAGE_SGLANG_PKG}/${subdir}"
+            mkdir -p "${IMAGE_SGLANG_PKG}/${subdir}"
+            cp -r "${src_dir}/." "${IMAGE_SGLANG_PKG}/${subdir}/"
+        fi
+    done
+    python - <<'PY'
+import sglang
+import sglang.test
+import sglang.benchmark
+
+print("sglang:", sglang.__file__)
+print("test:", sglang.test.__file__)
+print("benchmark:", sglang.benchmark.__file__)
+PY
 else
     export PYTHONPATH="${sglang_source_path}/python${PYTHONPATH:+:${PYTHONPATH}}"
 fi

@@ -469,11 +469,6 @@ def answered_by_prefill(
     return True
 
 
-def pre_alloc_fill_len(req: Req) -> int:
-    """The last output id is the pending decode input, so its KV is not written."""
-    return len(req.origin_input_ids) + max(len(req.output_ids) - 1, 0)
-
-
 def _apply_metadata_gate(polls, decode_reqs, metadata_buffers) -> None:
     """Downgrade Success → Transferring for requests whose metadata hasn't landed.
 
@@ -2340,10 +2335,12 @@ def is_unadmitted_reject(req: Req) -> bool:
     `is_rebootstrap` parameters as well, since they state the caller's intent
     rather than inferring it.
     """
+    # Transport utilities are also imported by processes without a KV cache.
+    from sglang.srt.mem_cache.common import holds_kv_resources
+
     return is_aborted(req) and not (
         req.is_retracted
-        or req.kv.holds_kv
-        or req.kv.holds_mamba
+        or holds_kv_resources(req)
         or req.metadata_buffer_index >= 0
         or req.kv.retraction_backup is not None
     )
