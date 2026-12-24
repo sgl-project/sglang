@@ -142,6 +142,7 @@ def _rename_hyphenated_identifiers(text: str) -> Tuple[str, bool, str]:
 
     return "".join(out), changed, marker
 
+
 def _restore_hyphenated_identifier(name: str, marker: str) -> str:
     """Restore the private marker introduced by _rename_hyphenated_identifiers."""
     return name.replace(marker, "-")
