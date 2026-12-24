@@ -5,6 +5,7 @@ import traceback
 
 import torch
 
+from sglang.srt.multimodal.media_budget import cpu_only_media_tasks, worker_result
 from sglang.srt.multimodal.media_io import ImageData, VideoData
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.multimodal_processor_mixin import (
@@ -36,7 +37,10 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
         return type(
             f"{cls.__name__}[{strategy_class.__name__}]",
             (cls,),
-            {"strategy_class": strategy_class},
+            {
+                "strategy_class": strategy_class,
+                "smart_rgb_conversion": strategy_class.smart_rgb_conversion,
+            },
         )
 
     def __init__(
@@ -85,6 +89,7 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
         audio_data=None,
         *,
         input_ids,
+        tokenize_prompt=None,
         mm_token_expansion_start_len=0,
         video_metadata=None,
         image_device=None,
@@ -98,6 +103,8 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
         Args:
             image_data, video_data, audio_data: Raw media sources, or None.
             input_ids: The caller's IDs, one placeholder token per media.
+            tokenize_prompt: When input_ids is None, encode the raw serving
+                prompt on an IO worker while preparing the media.
             mm_token_expansion_start_len: Length of an already expanded prefix.
             video_metadata: Per-video frame metadata, in video order.
             image_device, video_device: Preprocessing devices; None keeps defaults.
@@ -105,9 +112,10 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
             gpu_image_decode: Image decode mode; None keeps the class default.
             compute_mrope_positions: Also return M-RoPE positions; off for trainers
                 such as Megatron Bridge that compute them themselves.
-            package_output: Runs on the BatchFeature in the same worker task,
-                concurrently with other requests; it may read only state fixed at
-                construction and the worker's own `processor` clone.
+            package_output: Packages the BatchFeature before adding trainer-only
+                fields. Runs in the same worker task, concurrently with other
+                requests, and may read only state fixed at construction and the
+                worker's own `processor` clone.
 
         Returns:
             The BatchFeature with `mm_modalities` and `mm_spans`, or what
@@ -115,9 +123,38 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
         """
         sources = (image_data, video_data, audio_data)
         self._check_media_sources(*sources)
-        media_items, item_features = await self._prepare_media(
-            sources, video_metadata, image_device, video_device, gpu_image_decode
-        )
+        prompt = running = None
+        if input_ids is None:
+            with cpu_only_media_tasks():
+                prompt = self.io_executor.submit(tokenize_prompt)
+        try:
+            media_items, item_features = await self._prepare_media(
+                sources,
+                video_metadata,
+                image_device,
+                video_device,
+                gpu_image_decode,
+                prompt,
+            )
+            if prompt is not None:
+                input_ids = await worker_result(prompt)
+        except BaseException:
+            if prompt is not None and not prompt.cancel():
+                if not prompt.done():
+                    # A running tokenizer still owns the input and its worker clone.
+                    running = asyncio.wrap_future(prompt)
+                    while not running.done():
+                        try:
+                            await asyncio.wait((running,))
+                        except asyncio.CancelledError:
+                            continue
+                    if not running.cancelled():
+                        running.exception()
+                elif not prompt.cancelled():
+                    prompt.exception()
+            raise
+        finally:
+            prompt = running = None
         return await self._run_mm_processor(
             self._build_output,
             media_items=media_items,
@@ -129,14 +166,22 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
         )
 
     async def _prepare_media(
-        self, sources, video_metadata, image_device, video_device, gpu_image_decode
+        self,
+        sources,
+        video_metadata,
+        image_device,
+        video_device,
+        gpu_image_decode,
+        prompt=None,
     ):
+        load_kwargs = {} if prompt is None else {"prompt": prompt}
         loaded = await self._load_media_lists(
             *sources,
             audio_sample_rate=self.strategy.audio_sample_rate,
             discard_alpha_channel=self.strategy.discard_alpha_channel,
             video_decode_device=video_device,
             gpu_image_decode=gpu_image_decode,
+            **load_kwargs,
         )
         try:
             request_options = dict(image_device=image_device, video_device=video_device)
@@ -285,4 +330,11 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
             if mrope_positions is not None:
                 output["mrope_positions"] = mrope_positions
                 output["mrope_position_delta"] = mrope_position_delta
-        return output if package_output is None else package_output(output)
+        if package_output is not None:
+            return package_output(output)
+        if self.strategy.trainer_mm_token_type_ids:
+            output["mm_token_type_ids"] = torch.tensor(
+                processor.create_mm_token_type_ids([expanded_input_ids]),
+                dtype=torch.long,
+            )
+        return output
