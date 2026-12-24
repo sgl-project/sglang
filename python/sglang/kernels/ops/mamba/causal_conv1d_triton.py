@@ -40,6 +40,7 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
     query_start_loc_ptr,
     o_ptr,  # (dim, seqlen) - actually pointing to x_ptr
     block_table_ptr,  # (num_blocks, 2) int32 (seq, chunk) rows; USE_BLOCK_TABLE only
+    src_start_loc_ptr,  # (batch,) int32 source token start per seq; HAS_SRC_START_LOC only
     # Matrix dimensions
     dim: tl.constexpr,
     total_tokens: tl.int32,  # cu_seqlen
@@ -73,6 +74,8 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
     BLOCK_N: tl.constexpr,
     USE_BLOCK_TABLE: tl.constexpr = False,
     OUTPUT_SPLIT_SIZE: tl.constexpr = 0,
+    UPDATE_CONV_STATE: tl.constexpr = True,
+    HAS_SRC_START_LOC: tl.constexpr = False,
 ):
     conv_states_ptr = initial_states_ptr
     conv_state_indices_ptr = cache_indices_ptr
@@ -115,10 +118,15 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
     if segment_len <= 0:
         return
 
+    if HAS_SRC_START_LOC:
+        src_sequence_start_index = tl.load(src_start_loc_ptr + idx_seq)
+    else:
+        src_sequence_start_index = sequence_start_index
+
     # base of the sequence
     x_base = (
         x_ptr
-        + sequence_start_index.to(tl.int64) * stride_x_token
+        + src_sequence_start_index.to(tl.int64) * stride_x_token
         + idx_feats * stride_x_dim
     )  # [BLOCK_N,]
 
@@ -196,111 +204,112 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
 
         # STEP 2:
         # here prepare data for updating conv_state
-        if (
-            state_len <= seqlen
-        ):  # SMALL_CACHE=True (only move part of 'x' into conv_state cache)
-            # just read from 'x'
-            # copy 'x' data to conv_state
-            # load only 'x' data (and set 0 before 'x' if seqlen < state_len)
-            idx_tokens_last = (seqlen - state_len) + tl.arange(
-                0, NP2_STATELEN
-            )  # [BLOCK_M]
-            x_ptrs = (
-                x_ptr
-                + (
-                    (sequence_start_index + idx_tokens_last).to(tl.int64)
-                    * stride_x_token
-                )[:, None]
-                + (idx_feats * stride_x_dim)[None, :]
-            )  # [BLOCK_M,BLOCK_N,]
-            mask_x = (
-                (idx_tokens_last >= 0)[:, None]
-                & (idx_tokens_last < seqlen)[:, None]
-                & (idx_feats < dim)[None, :]
-            )  # token-index  # token-index  # feature-index
-            loaded_x = tl.load(x_ptrs, mask_x, 0.0)
-            new_conv_state = tl.load(x_ptrs, mask_x, 0.0)
-            idx_tokens_conv = tl.arange(0, NP2_STATELEN)  # [BLOCK_M]
-            conv_states_ptrs_target = (
-                conv_states_base[None, :]
-                + (idx_tokens_conv * stride_conv_state_tok)[:, None]
-            )
-
-            mask = (idx_tokens_conv < state_len)[:, None] & (idx_feats < dim)[None, :]
-            tl.debug_barrier()  #  NOTE: use this due to bug in Triton compiler
-            tl.store(conv_states_ptrs_target, new_conv_state, mask)
-
-        else:
-            if load_init_state:
-                # update conv_state by shifting left, i.e. take last few cols from conv_state + cols from 'x'
-                idx_tokens_conv = tl.arange(0, NP2_STATELEN)  # [BLOCK_M]
-
-                conv_states_ptrs_source = (
-                    conv_states_ptr
-                    + (conv_state_batch_coord * stride_conv_state_seq)
-                    + (idx_feats * stride_conv_state_dim)[None, :]
-                    + ((idx_tokens_conv + seqlen) * stride_conv_state_tok)[:, None]
-                )  # [BLOCK_M, BLOCK_N]
-                mask = (
-                    (conv_state_batch_coord < num_cache_lines)
-                    & ((idx_tokens_conv + seqlen) < state_len)[:, None]
-                    & (idx_feats < dim)[None, :]
-                )
-                conv_state = tl.load(conv_states_ptrs_source, mask, other=0.0)
-
-                VAL = state_len - seqlen
-
+        if UPDATE_CONV_STATE:
+            if (
+                state_len <= seqlen
+            ):  # SMALL_CACHE=True (only move part of 'x' into conv_state cache)
+                # just read from 'x'
+                # copy 'x' data to conv_state
+                # load only 'x' data (and set 0 before 'x' if seqlen < state_len)
+                idx_tokens_last = (seqlen - state_len) + tl.arange(
+                    0, NP2_STATELEN
+                )  # [BLOCK_M]
                 x_ptrs = (
-                    x_base[None, :]
-                    + ((idx_tokens_conv - VAL) * stride_x_token)[:, None]
-                )  # [BLOCK_M, BLOCK_N]
-
+                    x_ptr
+                    + (
+                        (src_sequence_start_index + idx_tokens_last).to(tl.int64)
+                        * stride_x_token
+                    )[:, None]
+                    + (idx_feats * stride_x_dim)[None, :]
+                )  # [BLOCK_M,BLOCK_N,]
                 mask_x = (
-                    (idx_tokens_conv - VAL >= 0)[:, None]
-                    & (idx_tokens_conv - VAL < seqlen)[:, None]
+                    (idx_tokens_last >= 0)[:, None]
+                    & (idx_tokens_last < seqlen)[:, None]
                     & (idx_feats < dim)[None, :]
                 )  # token-index  # token-index  # feature-index
                 loaded_x = tl.load(x_ptrs, mask_x, 0.0)
-
-                tl.debug_barrier()  # need this due to the bug in tl.where not enforcing this when data is the result of another tl.load
-                new_conv_state = tl.where(
-                    mask, conv_state, loaded_x
-                )  # BUG in 'tl.where'  which requires a barrier before this
-                conv_states_ptrs_target = (
-                    conv_states_base
-                    + (idx_tokens_conv * stride_conv_state_tok)[:, None]
-                )  # [BLOCK_M, BLOCK_N]
-                mask = (idx_tokens_conv < state_len)[:, None] & (idx_feats < dim)[
-                    None, :
-                ]
-                tl.store(conv_states_ptrs_target, new_conv_state, mask)
-            else:  # load_init_state == False
-                # update conv_state by shifting left, BUT
-                # set cols prior to 'x' as zeros + cols from 'x'
-                idx_tokens_conv = tl.arange(0, NP2_STATELEN)  # [BLOCK_M]
-
-                VAL = state_len - seqlen
-
-                x_ptrs = (
-                    x_base[None, :]
-                    + ((idx_tokens_conv - VAL) * stride_x_token)[:, None]
-                )  # [BLOCK_M, BLOCK_N]
-
-                mask_x = (
-                    (idx_tokens_conv - VAL >= 0)[:, None]
-                    & (idx_tokens_conv - VAL < seqlen)[:, None]
-                    & (idx_feats < dim)[None, :]
-                )  # token-index  # token-index  # feature-index
                 new_conv_state = tl.load(x_ptrs, mask_x, 0.0)
-
+                idx_tokens_conv = tl.arange(0, NP2_STATELEN)  # [BLOCK_M]
                 conv_states_ptrs_target = (
-                    conv_states_base
+                    conv_states_base[None, :]
                     + (idx_tokens_conv * stride_conv_state_tok)[:, None]
-                )  # [BLOCK_M, BLOCK_N]
-                mask = (idx_tokens_conv < state_len)[:, None] & (idx_feats < dim)[
-                    None, :
-                ]
+                )
+
+                mask = (idx_tokens_conv < state_len)[:, None] & (idx_feats < dim)[None, :]
+                tl.debug_barrier()  #  NOTE: use this due to bug in Triton compiler
                 tl.store(conv_states_ptrs_target, new_conv_state, mask)
+
+            else:
+                if load_init_state:
+                    # update conv_state by shifting left, i.e. take last few cols from conv_state + cols from 'x'
+                    idx_tokens_conv = tl.arange(0, NP2_STATELEN)  # [BLOCK_M]
+
+                    conv_states_ptrs_source = (
+                        conv_states_ptr
+                        + (conv_state_batch_coord * stride_conv_state_seq)
+                        + (idx_feats * stride_conv_state_dim)[None, :]
+                        + ((idx_tokens_conv + seqlen) * stride_conv_state_tok)[:, None]
+                    )  # [BLOCK_M, BLOCK_N]
+                    mask = (
+                        (conv_state_batch_coord < num_cache_lines)
+                        & ((idx_tokens_conv + seqlen) < state_len)[:, None]
+                        & (idx_feats < dim)[None, :]
+                    )
+                    conv_state = tl.load(conv_states_ptrs_source, mask, other=0.0)
+
+                    VAL = state_len - seqlen
+
+                    x_ptrs = (
+                        x_base[None, :]
+                        + ((idx_tokens_conv - VAL) * stride_x_token)[:, None]
+                    )  # [BLOCK_M, BLOCK_N]
+
+                    mask_x = (
+                        (idx_tokens_conv - VAL >= 0)[:, None]
+                        & (idx_tokens_conv - VAL < seqlen)[:, None]
+                        & (idx_feats < dim)[None, :]
+                    )  # token-index  # token-index  # feature-index
+                    loaded_x = tl.load(x_ptrs, mask_x, 0.0)
+
+                    tl.debug_barrier()  # need this due to the bug in tl.where not enforcing this when data is the result of another tl.load
+                    new_conv_state = tl.where(
+                        mask, conv_state, loaded_x
+                    )  # BUG in 'tl.where'  which requires a barrier before this
+                    conv_states_ptrs_target = (
+                        conv_states_base
+                        + (idx_tokens_conv * stride_conv_state_tok)[:, None]
+                    )  # [BLOCK_M, BLOCK_N]
+                    mask = (idx_tokens_conv < state_len)[:, None] & (idx_feats < dim)[
+                        None, :
+                    ]
+                    tl.store(conv_states_ptrs_target, new_conv_state, mask)
+                else:  # load_init_state == False
+                    # update conv_state by shifting left, BUT
+                    # set cols prior to 'x' as zeros + cols from 'x'
+                    idx_tokens_conv = tl.arange(0, NP2_STATELEN)  # [BLOCK_M]
+
+                    VAL = state_len - seqlen
+
+                    x_ptrs = (
+                        x_base[None, :]
+                        + ((idx_tokens_conv - VAL) * stride_x_token)[:, None]
+                    )  # [BLOCK_M, BLOCK_N]
+
+                    mask_x = (
+                        (idx_tokens_conv - VAL >= 0)[:, None]
+                        & (idx_tokens_conv - VAL < seqlen)[:, None]
+                        & (idx_feats < dim)[None, :]
+                    )  # token-index  # token-index  # feature-index
+                    new_conv_state = tl.load(x_ptrs, mask_x, 0.0)
+
+                    conv_states_ptrs_target = (
+                        conv_states_base
+                        + (idx_tokens_conv * stride_conv_state_tok)[:, None]
+                    )  # [BLOCK_M, BLOCK_N]
+                    mask = (idx_tokens_conv < state_len)[:, None] & (idx_feats < dim)[
+                        None, :
+                    ]
+                    tl.store(conv_states_ptrs_target, new_conv_state, mask)
 
     else:  # chunk_offset > 0
         # read prior-token data from `x`
@@ -460,14 +469,24 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
             tl.store(o_ptrs, acc, mask=mask_x_1d)
 
 
-def _token_major_conv_operands(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def _token_major_conv_operands(
+    x: torch.Tensor, out_num_tokens: Optional[int] = None
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Contiguous ``(tokens, dim)`` input and output buffers for a channel-last ``x``.
 
     A compiled graph may copy a view operand into a contiguous buffer while the kernel
     keeps the strides read at trace time; contiguous operands keep the two in agreement.
     """
     x_tokens = x.t().contiguous()
-    return x_tokens, torch.empty_like(x_tokens)
+    if out_num_tokens is not None and out_num_tokens != x_tokens.shape[0]:
+        out_tokens = torch.empty(
+            (out_num_tokens, x_tokens.shape[1]),
+            dtype=x_tokens.dtype,
+            device=x_tokens.device,
+        )
+    else:
+        out_tokens = torch.empty_like(x_tokens)
+    return x_tokens, out_tokens
 
 
 def _is_dense(t: torch.Tensor) -> bool:
@@ -512,6 +531,9 @@ def _causal_conv1d_fn_triton(
     validate_data=False,
     block_table: Optional[torch.Tensor] = None,
     output_split_size: int = 0,
+    inplace_update: bool = True,
+    src_start_loc: Optional[torch.Tensor] = None,
+    out_num_tokens: Optional[int] = None,
     **kwargs,
 ):
     """support varlen + continuous batching when x is 2D tensor
@@ -567,23 +589,33 @@ def _causal_conv1d_fn_triton(
     compiling = torch.compiler.is_compiling()
     o_ptr = None
     if compiling and x.stride(0) == 1:
-        x_ptr, o_ptr = _token_major_conv_operands(x)
+        x_ptr, o_ptr = _token_major_conv_operands(x, out_num_tokens=out_num_tokens)
         x = x_ptr.t()
     else:
         x_ptr = x
 
     is_channel_last = (x.stride(0) == 1) & (x.stride(1) > 1)
     dim, cu_seqlen = x.shape
+    out_tokens = out_num_tokens if out_num_tokens is not None else cu_seqlen
     if output_split_size:
         if output_split_size < 0 or dim % output_split_size:
             raise ValueError("output_split_size must be positive and divide dim")
         out = o_ptr = torch.empty(
-            (dim // output_split_size, cu_seqlen, output_split_size),
+            (dim // output_split_size, out_tokens, output_split_size),
             dtype=x.dtype,
             device=x.device,
         )
     elif o_ptr is not None:
         out = o_ptr.t()
+    elif out_tokens != cu_seqlen:
+        if is_channel_last:
+            out = o_ptr = torch.empty(
+                (out_tokens, dim), dtype=x.dtype, device=x.device
+            ).transpose(0, 1)
+        else:
+            out = o_ptr = torch.empty(
+                (dim, out_tokens), dtype=x.dtype, device=x.device
+            )
     else:
         out = o_ptr = torch.empty_like(x)
     _, width = weight.shape
@@ -677,9 +709,10 @@ def _causal_conv1d_fn_triton(
         query_start_loc,
         o_ptr,
         block_table,
+        src_start_loc,
         # Matrix dimensions
         dim,
-        cu_seqlen,
+        out_tokens,
         num_cache_lines,
         # stride
         stride_x_seq,
@@ -709,6 +742,8 @@ def _causal_conv1d_fn_triton(
         BLOCK_N=256,
         USE_BLOCK_TABLE=block_table is not None,
         OUTPUT_SPLIT_SIZE=output_split_size,
+        UPDATE_CONV_STATE=inplace_update,
+        HAS_SRC_START_LOC=src_start_loc is not None,
         num_stages=2,
         num_warps=2,
     )
@@ -841,6 +876,8 @@ class CausalConv1dOp(BaseFusedOp):
         if (
             block_table is None
             and not output_split_size
+            and kwargs.get("inplace_update", True)
+            and kwargs.get("src_start_loc") is None
             and (conv_states is None or conv_states.is_contiguous())
             and _flydsl_beats_triton(x)
             and not is_batch_invariant_mode_enabled()
