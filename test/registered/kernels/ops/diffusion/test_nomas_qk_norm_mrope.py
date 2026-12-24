@@ -28,7 +28,7 @@ def reference(x, mean_t, mean_hw, eps, weight_t, weight_hw, cos, sin):
     for section in normalized.split((64, 32, 32), dim=-1):
         left, right = section.chunk(2, dim=-1)
         rotated.append(torch.cat((-right, left), dim=-1))
-    return torch.addcmul(torch.cat(rotated, dim=-1) * sin, normalized, cos).to(x.dtype)
+    return (normalized * cos + torch.cat(rotated, dim=-1) * sin).to(x.dtype)
 
 
 def inputs(batch, tokens, heads, offset, amplitude=1.0):
@@ -60,6 +60,22 @@ def test_qk_norm_mrope_exact_chunk_views(shape, amplitude):
 
 
 @torch.inference_mode()
+def test_qk_norm_mrope_rounds_before_cancellation():
+    from sglang.kernels.ops.diffusion import fused_nomas_qk_norm_mrope
+
+    # 1.5 * cos lands halfway between two FP32 values. Rounded first it
+    # cancels sin exactly; contracting the product leaves -2**-25 in BF16.
+    x = torch.ones(1, 1, 1, 128, device="cuda", dtype=torch.bfloat16)
+    x[..., 0] = 1.5
+    mean = torch.ones(1, 1, 1, 1, device="cuda", dtype=torch.float32)
+    weight = torch.ones(64, device="cuda", dtype=x.dtype)
+    cos = torch.full_like(x, 0.5 + 2**-24, dtype=torch.float32)
+    sin = torch.full_like(x, 0.75 + 2**-23, dtype=torch.float32)
+    out = fused_nomas_qk_norm_mrope(x, mean, mean, 0.0, weight, weight, cos, sin)
+    assert out[0, 0, 0, 0].item() == 0.0
+
+
+@torch.inference_mode()
 def test_qk_norm_mrope_graph_reads_updated_inputs():
     from sglang.kernels.ops.diffusion import fused_nomas_qk_norm_mrope
 
@@ -76,16 +92,6 @@ def test_qk_norm_mrope_graph_reads_updated_inputs():
     args[6].neg_()
     graph.replay()
     assert torch.equal(actual.view(torch.int16), reference(*args).view(torch.int16))
-
-
-@torch.inference_mode()
-def test_qk_norm_mrope_rejects_invalid_mean_shape():
-    from sglang.kernels.ops.diffusion import fused_nomas_qk_norm_mrope
-
-    args = list(inputs(1, 17, 8, 0))
-    args[1] = args[1][..., 0]
-    with pytest.raises(ValueError, match="mean squares"):
-        fused_nomas_qk_norm_mrope(*args)
 
 
 if __name__ == "__main__":

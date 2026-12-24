@@ -12,10 +12,105 @@
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch.nn import Conv1d, ConvTranspose1d, Parameter
 from torch.nn.utils.parametrizations import weight_norm
 
+from sglang.kernels.ops.diffusion import BitExactFusionGate, conv1d_fp64acc
+from sglang.multimodal_gen.runtime.layers.custom_op import CustomOp
 from sglang.multimodal_gen.runtime.models.vaes.alias_free import Activation1d
+from sglang.multimodal_gen.runtime.platforms import current_platform
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+
+logger = init_logger(__name__)
+
+# MIOpen runs the dilated FP32 convs (dilation 3 and 5) on its FP64-accumulating
+# naive solver at 4-5 ms a call; the Triton replica of its order is verified per
+# shape. Undilated ones take a faster FP32 solver and stay on MIOpen.
+_MIOPEN_NAIVE_CONV1D = BitExactFusionGate(
+    "BigVGAN dilated conv1d in MIOpen naive order", per_signature=True
+)
+
+
+def _conv1d(conv: Conv1d, x: torch.Tensor) -> torch.Tensor:
+    if not (
+        current_platform.is_rocm()
+        and x.is_cuda
+        and x.dtype == torch.float32
+        and conv.dilation[0] > 1
+    ):
+        return conv(x)
+    sig = (tuple(x.shape), tuple(conv.weight.shape), conv.padding, conv.dilation)
+    if not _MIOPEN_NAIVE_CONV1D.can_attempt(sig):
+        return conv(x)
+
+    def fused():
+        out = conv1d_fp64acc(
+            x,
+            conv.weight,
+            stride=conv.stride[0],
+            padding=conv.padding[0],
+            dilation=conv.dilation[0],
+            groups=conv.groups,
+        )
+        return out if conv.bias is None else out + conv.bias[:, None]
+
+    return _MIOPEN_NAIVE_CONV1D.run(fused, lambda: conv(x), sig=sig, logger=logger)
+
+
+class CustomConvTranspose1d(ConvTranspose1d, CustomOp):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._forward_method = self.dispatch_forward()
+
+    def forward(self, x, output_size=None):
+        return CustomOp.forward(self, x, output_size=output_size)
+
+    def forward_native(self, x, output_size=None):
+        return super().forward(x, output_size=output_size)
+
+    def forward_cuda(self, x, output_size=None):
+        return self.forward_native(x, output_size=output_size)
+
+    def forward_npu(self, x, output_size=None):
+        if (
+            x.dtype == torch.float32
+            and x.ndim == 3
+            and self.groups == 1
+            and self.dilation == (1,)
+            and self.output_padding == (0,)
+            and output_size is None
+        ):
+            weight = self.weight
+            if weight.dtype == x.dtype:
+                return self._forward_polyphase(x, weight)
+
+        return self.forward_native(x, output_size=output_size)
+
+    def _forward_polyphase(self, x, weight):
+        batch, _, length = x.shape
+        kernel_size = weight.shape[-1]
+        stride, padding = self.stride[0], self.padding[0]
+        if kernel_size % stride:
+            weight = F.pad(weight, (0, -kernel_size % stride))
+        taps = weight.shape[-1] // stride
+        phase_weight = (
+            weight.reshape(self.in_channels, self.out_channels, taps, stride)
+            .permute(1, 3, 0, 2)
+            .flip(-1)
+            .reshape(self.out_channels * stride, self.in_channels, taps)
+        )
+        out = F.conv1d(x, phase_weight, padding=taps - 1)
+        out = (
+            out.reshape(batch, self.out_channels, stride, -1)
+            .transpose(2, 3)
+            .reshape(batch, self.out_channels, -1)
+        )
+        output_length = (length - 1) * stride - 2 * padding + kernel_size
+        out = out[..., padding : padding + output_length]
+        if self.bias is not None:
+            out = out + self.bias.reshape(1, -1, 1)
+        return out
 
 
 def get_padding(kernel_size, dilation=1):
@@ -147,9 +242,9 @@ class AMPBlock1(torch.nn.Module):
             a1 = next(activation_iter)
             a2 = next(activation_iter)
             xt = a1(x)
-            xt = c1(xt)
+            xt = _conv1d(c1, xt)
             xt = a2(xt)
-            xt = c2(xt)
+            xt = _conv1d(c2, xt)
             x = xt.add_(x)
 
         return x
@@ -190,7 +285,7 @@ class BigVGAN(torch.nn.Module):
                 nn.ModuleList(
                     [
                         weight_norm(
-                            ConvTranspose1d(
+                            CustomConvTranspose1d(
                                 h.upsample_initial_channel // (2**i),
                                 h.upsample_initial_channel // (2 ** (i + 1)),
                                 k,

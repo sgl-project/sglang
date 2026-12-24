@@ -11,6 +11,7 @@ from typing import Optional
 import torch
 import triton
 import triton.language as tl
+from torch.fx.experimental.symbolic_shapes import guard_or_false
 from triton.language.extra import libdevice
 
 from sglang.kernels.ops.attention.fla.chunk_delta_h import chunk_gated_delta_rule_fwd_h
@@ -43,6 +44,30 @@ BS_LIST = [32, 64] if check_shared_mem() else [16, 32]
 # Convert natural-log gates to log2 space before the exp2-based chunk kernels.
 # log2(e) rounded to fp32, matching flash-linear-attention.
 RCP_LN2 = 1.4426950216293335
+
+
+def _compiled_chunk_index_capacity(
+    num_tokens: int, cu_seqlens: torch.Tensor, chunk_size: int
+) -> int | None:
+    if not torch.compiler.is_compiling():
+        return None
+    chunks_for_tokens = (num_tokens + chunk_size - 1) // chunk_size
+    return chunks_for_tokens + cu_seqlens.shape[0] - 1
+
+
+def _prepare_kda_chunk_indices(
+    cu_seqlens: torch.Tensor, chunk_size: int, num_tokens: int
+) -> torch.Tensor:
+    """Eager calls take the same arguments as the other FLA callers, so they share
+    one cached table per forward."""
+    capacity = _compiled_chunk_index_capacity(num_tokens, cu_seqlens, chunk_size)
+    if capacity is None:
+        return prepare_chunk_indices(cu_seqlens, chunk_size)
+    return prepare_chunk_indices(cu_seqlens, chunk_size, capacity)
+
+
+def _is_small_kda_grid(num_ctas: int) -> bool:
+    return guard_or_false(num_ctas <= 256)
 
 
 def cdiv(a: int, b: int) -> int:
@@ -95,7 +120,7 @@ def fused_recurrent_kda_fwd(
     # else:
     #     stride_indices_seq, stride_indices_tok = ssm_state_indices.stride()
 
-    grid = (NK, NV, N * HV)
+    grid = (N * HV, NV, NK)
     fused_recurrent_gated_delta_rule_fwd_kernel[grid](
         q=q,
         k=k,
@@ -658,7 +683,7 @@ def recompute_w_u_fwd(
     BT = A.shape[-1]
 
     if chunk_indices is None and cu_seqlens is not None:
-        chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
+        chunk_indices = _prepare_kda_chunk_indices(cu_seqlens, BT, T)
     NT = cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
 
     w = torch.empty_like(k)
@@ -809,7 +834,7 @@ def chunk_gla_fwd_o_gk(
     BT = chunk_size
 
     if chunk_indices is None and cu_seqlens is not None:
-        chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
+        chunk_indices = _prepare_kda_chunk_indices(cu_seqlens, BT, T)
     NT = cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
 
     def grid(meta):
@@ -884,7 +909,11 @@ def kda_gate_chunk_cumsum_vector_kernel(
     IS_VARLEN: tl.constexpr,
     USE_LOWER_BOUND: tl.constexpr,
 ):
-    i_s, i_t, i_bh = tl.program_id(0), tl.program_id(1).to(tl.int64), tl.program_id(2)
+    i_s, i_t, i_bh = (
+        tl.program_id(0),
+        tl.program_id(1).to(tl.int64),
+        tl.program_id(2).to(tl.int64),
+    )
     i_b, i_h = i_bh // H, i_bh % H
     if IS_VARLEN:
         i_n, i_t = (
@@ -892,8 +921,8 @@ def kda_gate_chunk_cumsum_vector_kernel(
             tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64),
         )
         bos, eos = (
-            tl.load(cu_seqlens + i_n).to(tl.int32),
-            tl.load(cu_seqlens + i_n + 1).to(tl.int32),
+            tl.load(cu_seqlens + i_n).to(tl.int64),
+            tl.load(cu_seqlens + i_n + 1).to(tl.int64),
         )
         T = eos - bos
     else:
@@ -996,7 +1025,7 @@ def kda_gate_chunk_cumsum(
     B, T, H, S = g.shape
     BT = chunk_size
     if chunk_indices is None and cu_seqlens is not None:
-        chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
+        chunk_indices = _prepare_kda_chunk_indices(cu_seqlens, BT, T)
     NT = cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
     assert chunk_size == 2 ** (chunk_size.bit_length() - 1), (
         "chunk_size must be a power of 2"
@@ -1007,6 +1036,8 @@ def kda_gate_chunk_cumsum(
         assert beta.shape == (B, T, H)
         assert beta.device == g.device
         beta_out = torch.empty((B, T, H), dtype=torch.float32, device=beta.device)
+        if torch.compiler.is_compiling():
+            beta = beta.contiguous()
         beta_strides = beta.stride()
         if cu_seqlens is not None:
             beta_strides = (0, beta_strides[1], beta_strides[2])
@@ -1067,7 +1098,7 @@ def chunk_kda_fwd(
     # CUDA-graph caller passes padded chunk_indices / chunk_offsets it rebuilds
     # before every replay (kda_prefill_graph.py).
     if chunk_indices is None and cu_seqlens is not None:
-        chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)
+        chunk_indices = _prepare_kda_chunk_indices(cu_seqlens, chunk_size, q.shape[1])
 
     if A_log is not None:
         # Fused: gate activation + chunk-local cumsum in one kernel.
@@ -1113,7 +1144,7 @@ def chunk_kda_fwd(
     )
     _H_pr = q.shape[-2]
     _B = q.shape[0]
-    _small_grid = _B * _NT_pr * _H_pr <= 256
+    _small_grid = _is_small_kda_grid(_B * _NT_pr * _H_pr)
     w, u, _, kg, Aqk, _ = chunk_kda_fwd_intra(
         q=q,
         k=k,
@@ -1142,6 +1173,7 @@ def chunk_kda_fwd(
         track_state=track_state,
         track_chunk_idx=track_chunk_idx,
         chunk_offsets=chunk_offsets,
+        **({"inplace_v_new": True} if not is_intel else {}),
     )
     del w, u, kg
 

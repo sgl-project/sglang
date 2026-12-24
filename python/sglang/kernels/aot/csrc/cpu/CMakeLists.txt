@@ -95,25 +95,18 @@ set(SGLANG_CPU_X86_ONLY_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/gemm_int4.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/gemm_int8.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/moe.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/moe_fp4.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/moe_fp8.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/moe_int4.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/moe_int8.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/qkv_proj.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/quant_fp8.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/mamba/conv.cpp
 )
 
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
     add_compile_definitions(SGLANG_CPU_ARM64_SKIP_X86_ONLY_OPS)
     list(REMOVE_ITEM SOURCES ${SGLANG_CPU_X86_ONLY_SOURCES})
-endif()
-
-if(NOT DEFINED ENV{SGLANG_CPU_FP8_CVT_FTZ})
-    set(ENV{SGLANG_CPU_FP8_CVT_FTZ} "1")
-endif()
-
-if("$ENV{SGLANG_CPU_FP8_CVT_FTZ}" STREQUAL "1")
-    message(STATUS "Enabling macro: SGLANG_CPU_FP8_CVT_FTZ")
-    add_compile_definitions(SGLANG_CPU_FP8_CVT_FTZ)
 endif()
 
 if(MY_ARCH_DIR STREQUAL "x86_64")
@@ -123,11 +116,35 @@ if(MY_ARCH_DIR STREQUAL "x86_64")
         -march=x86-64-v4
         -mavx512bf16
         -mavx512vnni
+        -mavx512vbmi
         -mamx-tile
         -mamx-bf16
         -mamx-int8
         -fopenmp
     )
+
+    include(CheckCXXSourceCompiles)
+    include(CMakePushCheckState)
+    cmake_push_check_state(RESET)
+    set(CMAKE_REQUIRED_FLAGS "-march=x86-64-v4")
+    check_cxx_source_compiles("
+        #include <immintrin.h>
+        __attribute__((target(\"avx10.2\"))) int convert(int value) {
+            return _mm_cvtsi128_si32(_mm256_cvtph_hf8(_mm256_castsi256_ph(_mm256_set1_epi16(value))));
+        }
+        __attribute__((target(\"amx-fp8\"))) void dot() {
+            _tile_dphf8ps(0, 1, 2);
+        }
+        int main(int argc, char**) {
+            return __builtin_cpu_supports(\"avx10.2\") && __builtin_cpu_supports(\"amx-fp8\") ? convert(argc) : 0;
+        }
+    " SGLANG_CXX_AMX_FP8_FOUND)
+    cmake_pop_check_state()
+
+    if(SGLANG_CXX_AMX_FP8_FOUND)
+        message(STATUS "AMX-FP8 toolchain support detected: enabling runtime AMX-FP8 platform check")
+        add_compile_definitions(CPU_CAPABILITY_AMX_FP8)
+    endif()
 else()
     add_compile_options(
         -O3

@@ -5,7 +5,7 @@ import hashlib
 import pathlib
 import re
 
-SUPPORTED_CUDA_VERSIONS = ("130", "134")
+SUPPORTED_CUDA_VERSIONS = ("134",)
 SUPPORTED_PACKAGES = ("sgl-deep-ep", "sgl-deep-ep-v25")
 ANCHOR_PATTERN = re.compile(r'^<a href="[^"]+">(?P<filename>[^<]+)</a><br>$')
 

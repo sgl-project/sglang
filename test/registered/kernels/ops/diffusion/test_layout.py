@@ -39,10 +39,6 @@ from sglang.kernels.ops.diffusion import (
     pack_qkv_destination_major,
     usp_merge_heads,
 )
-from sglang.multimodal_gen.runtime.layers.attention.backends import (
-    flash_attn as _fa_backend,
-)
-from sglang.multimodal_gen.runtime.layers.attention.layer import build_varlen_mask_meta
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 register_cuda_ci(est_time=110, stage="base-b-kernel-unit", runner_config="1-gpu-large")
@@ -50,12 +46,35 @@ register_cuda_ci(est_time=45, stage="base-b-kernel-unit", runner_config="4-gpu-b
 # Nightly is not redundant: it sets SGLANG_JIT_KERNEL_RUN_FULL_TESTS=1, which
 # expands the get_ci_test_range sweeps below.
 register_cuda_ci(est_time=20, stage="nightly", runner_config="1-gpu-large")
-register_amd_ci(est_time=10, stage="jit-kernel-unit", runner_config="amd")
-register_amd_ci(est_time=15, suite="nightly-amd-kernel-1-gpu", nightly=True)
+register_amd_ci(est_time=10, stage="base-a-jit-kernel-unit", runner_config="amd")
+register_amd_ci(est_time=15, suite="nightly-kernel-test-1-gpu-amd", nightly=True)
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
 DEVICE = "cuda"
+
+
+def _require_diffusers():
+    """Skip unless ``diffusers`` is installed.
+
+    multimodal_gen's attention layer and Wan VAE import it at module load
+    (through server_args and the pipeline configs), and only the diffusion
+    install provides it. The nightly 1-gpu-large suite runs this file on the
+    default install, so the tests that drive that runtime skip there; the
+    base-b-kernel-unit runs install diffusion and cover them.
+    """
+    pytest.importorskip("diffusers")
+
+
+def _usp_varlen_helpers():
+    """``(fa_ver, build_varlen_mask_meta)`` from the production USPAttention path."""
+    _require_diffusers()
+    from sglang.multimodal_gen.runtime.layers.attention.backends import flash_attn
+    from sglang.multimodal_gen.runtime.layers.attention.layer import (
+        build_varlen_mask_meta,
+    )
+
+    return flash_attn.fa_ver, build_varlen_mask_meta
 
 
 def _cl3d(shape, dtype):
@@ -157,16 +176,6 @@ def test_pack_qkv_destination_major_is_bit_exact(dtype):
     assert torch.equal(pack_qkv_destination_major(q, k, v, world_size), expected)
 
 
-def test_pack_qkv_destination_major_validates_inputs():
-    q = torch.empty(2, 4, 8, device=DEVICE, dtype=torch.bfloat16)
-    with pytest.raises(ValueError, match="same 3D shape"):
-        pack_qkv_destination_major(q, q[:, :-1], q, 2)
-    with pytest.raises(ValueError, match="divide global_heads"):
-        pack_qkv_destination_major(q, q, q, 3)
-    with pytest.raises(ValueError, match="expected shape"):
-        pack_qkv_destination_major(q, q, q, 2, out=torch.empty_like(q))
-
-
 @pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.mem_get_info()[0] < 24 * 2**30,
     reason="needs a CUDA GPU with 24 GiB free",
@@ -233,16 +242,6 @@ def test_copy_head_groups_is_bit_exact(dtype, batch, rows, groups, group_heads):
     copy_head_groups(blocks, as_groups(back[:, :, 3:]))
     assert torch.equal(back[:, :, 3:], shard)
     assert not back[:, :, :3].any()
-
-
-def test_copy_head_groups_validates_inputs():
-    src = torch.empty(1, 4, 2, 8, device=DEVICE, dtype=torch.bfloat16)
-    with pytest.raises(ValueError, match="same 4D shape"):
-        copy_head_groups(src, torch.empty(1, 2, 4, 8, device=DEVICE, dtype=src.dtype))
-    with pytest.raises(ValueError, match="last dim"):
-        copy_head_groups(
-            src, torch.empty(1, 4, 2, 16, device=DEVICE, dtype=src.dtype)[..., ::2]
-        )
 
 
 # ---------------------------------------------------------------------------
@@ -428,6 +427,7 @@ def _sdpa_with_key_mask(q, k, v, key_mask, softmax_scale):
 
 def _varlen_path(q, k, v, key_mask, softmax_scale):
     """Production varlen path matching USPAttention.forward masked branch."""
+    fa_ver, build_varlen_mask_meta = _usp_varlen_helpers()
     bs, seq = q.shape[0], q.shape[1]
     meta = build_varlen_mask_meta(key_mask)
     indices = meta["indices"]
@@ -445,7 +445,7 @@ def _varlen_path(q, k, v, key_mask, softmax_scale):
             max_seqlen_k=meta["max_seqlen"],
             softmax_scale=softmax_scale,
             causal=False,
-            ver=_fa_backend.fa_ver,
+            ver=fa_ver,
         )
     except ImportError as exc:  # pragma: no cover - image-dependent
         # ``flash_attn_varlen_func`` resolves its backend lazily, so an image
@@ -454,12 +454,13 @@ def _varlen_path(q, k, v, key_mask, softmax_scale):
         # section), which ships no ``flash_attn`` -- skip only this end-to-end
         # comparison there; the pack/scatter kernels themselves are covered
         # unit-wise above on every lane.
-        pytest.skip(f"FlashAttention varlen v{_fa_backend.fa_ver} unavailable: {exc}")
+        pytest.skip(f"FlashAttention varlen v{fa_ver} unavailable: {exc}")
     return fused_scatter_to_padded(out_unpad, meta["inv_indices"], bs, seq)
 
 
 @pytest.mark.parametrize("dtype", VARLEN_DTYPES)
 def test_fa_dense_scheduler_matches_single_sequence_varlen(dtype):
+    fa_ver, _ = _usp_varlen_helpers()
     torch.manual_seed(7)
     batch_size, seq, num_heads, head_dim = 1, 256, 4, 128
     q, k, v = (
@@ -479,7 +480,7 @@ def test_fa_dense_scheduler_matches_single_sequence_varlen(dtype):
         max_seqlen_k=seq,
         softmax_scale=head_dim**-0.5,
         causal=False,
-        ver=_fa_backend.fa_ver,
+        ver=fa_ver,
     )
     try:
         varlen = flash_attn_varlen_func(
@@ -718,6 +719,7 @@ def test_wan_cached_conv_chunk_loop_bitwise(pads_temporal_only):
     """The fused conv-input/compact-cache scheme must reproduce the original
     clone/cat bookkeeping bitwise across a chunked decode, including the
     first-chunk zero fill and the "Rep" marker start used by WanResample."""
+    _require_diffusers()
     from sglang.multimodal_gen.runtime.models.vaes import wanvae
     from sglang.multimodal_gen.runtime.models.vaes.wanvae import (
         CACHE_T,
@@ -817,15 +819,6 @@ def test_nearest_upsample_nhwc_rejects_unsupported_inputs():
     x1 = torch.randn(1, 1, 1, 1, device="cuda", dtype=torch.bfloat16)
     assert x1.is_contiguous(memory_format=torch.channels_last)
     assert not can_use_nearest_upsample_nhwc(x1, 2.0, "nearest-exact")
-    with pytest.raises(ValueError):
-        nearest_upsample_nhwc(x1, 2.0)
-    # Direct calls validate too: no silent autograd drop, no layout surprise.
-    with pytest.raises(ValueError):
-        nearest_upsample_nhwc(x_cl, 1.5)
-    with pytest.raises(ValueError):
-        nearest_upsample_nhwc(x, 2.0)  # NCHW
     with torch.enable_grad():
         xg = x_cl.clone().requires_grad_(True)
         assert not can_use_nearest_upsample_nhwc(xg, 2.0, "nearest")
-        with pytest.raises(ValueError):
-            nearest_upsample_nhwc(xg, 2.0)

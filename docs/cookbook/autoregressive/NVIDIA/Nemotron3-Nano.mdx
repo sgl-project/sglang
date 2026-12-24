@@ -2,9 +2,14 @@
 title: Nemotron3-Nano
 metatags:
     description: "Deploy NVIDIA Nemotron3-Nano 30B hybrid LLM with SGLang - MoE, Mamba2, and attention layers with BF16/FP8 precision options."
+modalities: [text]
+capabilities: [moe, reasoning, tool-calling]
 ---
 
-import { Nemotron3NanoDeployment } from '/src/snippets/autoregressive/nemotron3-nano-deployment.jsx';
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=reasoning">Reasoning</a><a href="/cookbook/browse/by-modality?tag=tool-calling">Tool Calling</a></div>
+
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config } from "/src/snippets/configs/nvidia/nemotron3-nano.jsx";
 
 ## 1. Model Introduction
 
@@ -35,7 +40,7 @@ The Nemotron3-Nano series offers models in various sizes and architectures, opti
 
 **Interactive Command Generator**: select hardware, model variant, and common knobs to generate a launch command.
 
-<Nemotron3NanoDeployment />
+<Deployment config={config} />
 
 ### 3.2 Configuration Tips
 
@@ -223,7 +228,7 @@ python3 -m sglang.launch_server \
 - Benchmark Command:
 
 ```shell Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --host 127.0.0.1 \
   --port 30000 \
@@ -292,7 +297,7 @@ python3 -m sglang.launch_server \
 - Benchmark Command:
 
 ```shell Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --host 127.0.0.1 \
   --port 30000 \

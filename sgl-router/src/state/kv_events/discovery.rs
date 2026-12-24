@@ -19,6 +19,7 @@
 //!   the error and skips subscription, but the worker remains in the
 //!   broader router registry. Future re-discovery may retry.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
@@ -28,18 +29,35 @@ use url::Url;
 
 use crate::workers::introspect::{resolve_event_config, KvEventsBlock};
 
+/// Concrete, dialable ZMQ endpoints advertised for a single DP rank.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RankEndpoints {
+    pub endpoint: Option<String>,
+    pub replay_endpoint: Option<String>,
+    pub load_endpoint: Option<String>,
+}
+
+/// Format `tcp://{host}:{port}`, bracketing bare IPv6 literals.
+pub(crate) fn format_tcp_endpoint(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("tcp://[{host}]:{port}")
+    } else {
+        format!("tcp://{host}:{port}")
+    }
+}
+
 /// Per-worker KV-event publisher configuration, resolved to something the
-/// gateway can directly use to open ZMQ SUB sockets.
+/// router can directly use to open ZMQ SUB sockets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventConfig {
-    /// The host the gateway should connect to. If the worker reports a
+    /// The host the router should connect to. If the worker reports a
     /// wildcard bind host (`*`, `0.0.0.0`, `::`) this is replaced by the
     /// host parsed out of the worker URL; otherwise the explicit
     /// `endpoint_host` is kept verbatim.
     pub host: String,
     /// Base port for rank 0. Per-rank port = `port_base + dp_rank`.
     pub port_base: u16,
-    /// ZMQ topic prefix the gateway should SUBSCRIBE to.
+    /// ZMQ topic prefix the router should SUBSCRIBE to.
     pub topic: String,
     /// Base port of the worker's dedicated load-snapshot socket range
     /// (per-rank load port = `load_port_base + dp_rank`). `None` when the
@@ -57,7 +75,7 @@ pub struct EventConfig {
     /// miscompute since [`super::hash::compute_block_hashes`] is keyed
     /// on the caller's value, not on this one.
     pub block_size: u32,
-    /// Number of attention-DP ranks publishing. The gateway opens this
+    /// Number of attention-DP ranks publishing. The router opens this
     /// many SUB connections (one per rank), skipping any rank whose
     /// `port_base + dp_rank` overflows `u16`.
     pub dp_size: u32,
@@ -69,11 +87,80 @@ pub struct EventConfig {
     /// match the worker's stored hashes — otherwise cache-aware routing
     /// silently never matches and degrades to min-load.
     pub is_bigram: bool,
+    /// Authoritative per-rank concrete endpoints for multi-node engines
+    /// (`kv_events.rank_endpoints`). `None` falls back to the scalar
+    /// `host` + `*_port_base + dp_rank` derivation; `Some` (including an
+    /// empty table) is authoritative and never reconstructed from scalars.
+    pub rank_endpoints: Option<BTreeMap<u32, RankEndpoints>>,
+}
+
+impl EventConfig {
+    /// Whether this worker advertises a complete, dialable load stream.
+    /// Gates both the load subscriber and the load-rank bookkeeping, so a
+    /// worker can never be expected to report load on a stream nothing
+    /// opened.
+    pub fn has_load_stream(&self) -> bool {
+        self.load_topic.is_some()
+            && match &self.rank_endpoints {
+                Some(ranks) => ranks
+                    .iter()
+                    .any(|(&r, ep)| r < self.dp_size && ep.load_endpoint.is_some()),
+                None => self.load_port_base.is_some(),
+            }
+    }
+
+    fn resolve_endpoint(
+        &self,
+        dp_rank: u32,
+        port_base: Option<u16>,
+        pick: impl FnOnce(&RankEndpoints) -> &Option<String>,
+    ) -> Option<String> {
+        if dp_rank >= self.dp_size {
+            return None;
+        }
+        match &self.rank_endpoints {
+            Some(ranks) => ranks.get(&dp_rank).and_then(|r| pick(r).clone()),
+            None => {
+                let port = u16::try_from(u32::from(port_base?).saturating_add(dp_rank)).ok()?;
+                Some(format_tcp_endpoint(&self.host, port))
+            }
+        }
+    }
+
+    /// Concrete ZMQ KV-event SUB endpoint for `dp_rank`, if dialable.
+    pub fn kv_endpoint(&self, dp_rank: u32) -> Option<String> {
+        self.resolve_endpoint(dp_rank, Some(self.port_base), |r| &r.endpoint)
+    }
+
+    /// Concrete ZMQ load-snapshot SUB endpoint for `dp_rank`, if dialable.
+    pub fn load_endpoint(&self, dp_rank: u32) -> Option<String> {
+        self.load_topic.as_ref()?;
+        self.resolve_endpoint(dp_rank, self.load_port_base, |r| &r.load_endpoint)
+    }
+
+    /// Concrete ZMQ replay ROUTER endpoint for `dp_rank`, if advertised.
+    pub fn replay_endpoint(&self, dp_rank: u32) -> Option<String> {
+        self.resolve_endpoint(dp_rank, self.replay_port_base, |r| &r.replay_endpoint)
+    }
+
+    /// Dialable KV ranks in ascending order.
+    pub(crate) fn kv_ranks(&self) -> Vec<u32> {
+        (0..self.dp_size)
+            .filter(|&r| self.kv_endpoint(r).is_some())
+            .collect()
+    }
+
+    /// Dialable load ranks in ascending order.
+    pub(crate) fn load_ranks(&self) -> Vec<u32> {
+        (0..self.dp_size)
+            .filter(|&r| self.load_endpoint(r).is_some())
+            .collect()
+    }
 }
 
 /// Default timeout for the `/server_info` introspection request. The
-/// worker is on the same network as the gateway in production; 2 seconds
-/// is generous and still bounds gateway-startup latency.
+/// worker is on the same network as the router in production; 2 seconds
+/// is generous and still bounds router-startup latency.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Bounded retry for transient `/server_info` failures. A worker that just
@@ -98,6 +185,17 @@ pub async fn fetch_event_config(
     worker_url: &str,
     client: &reqwest::Client,
 ) -> Result<Option<EventConfig>> {
+    Ok(fetch_event_config_with_mode(worker_url, client)
+        .await?
+        .map(|(cfg, _)| cfg))
+}
+
+/// Like [`fetch_event_config`], also reporting whether `/server_info` declared
+/// `disaggregation_mode = "decode"`.
+pub(super) async fn fetch_event_config_with_mode(
+    worker_url: &str,
+    client: &reqwest::Client,
+) -> Result<Option<(EventConfig, bool)>> {
     let parsed =
         Url::parse(worker_url).map_err(|e| anyhow!("invalid worker_url {worker_url}: {e}"))?;
     if parsed.host_str().is_none() {
@@ -112,6 +210,10 @@ pub async fn fetch_event_config(
     // token bigrams, except on hybrid (Mamba/linear-attention) models.
     let is_bigram = classify_bigram(body.speculative_algorithm.as_deref(), worker_url)
         && !body.uses_mamba_radix_cache;
+    let is_decode = body
+        .disaggregation_mode
+        .as_deref()
+        .is_some_and(|m| m.eq_ignore_ascii_case("decode"));
 
     let block = match body.kv_events {
         Some(b) => b,
@@ -124,7 +226,10 @@ pub async fn fetch_event_config(
         }
     };
 
-    Ok(Some(resolve_event_config(block, worker_url, is_bigram)))
+    Ok(Some((
+        resolve_event_config(block, worker_url, is_bigram),
+        is_decode,
+    )))
 }
 
 /// Issue the `/server_info` request with bounded retry on transient errors
@@ -201,11 +306,19 @@ struct ServerInfoResponse {
     /// under EAGLE.
     #[serde(default)]
     uses_mamba_radix_cache: bool,
+    /// PD role reported by SGLang (`"prefill"`, `"decode"`, `"null"`).
+    #[serde(default)]
+    disaggregation_mode: Option<String>,
 }
 
 /// Whether a worker's `/server_info` `speculative_algorithm` means it hashes KV
 /// blocks over token bigrams. Recognizes the engine's `is_eagle()` set
 /// (`EAGLE`, `EAGLE3`, `FROZEN_KV_MTP`, case-insensitive).
+///
+/// This is only the initial guess. Hybrid-SSM models (Mamba/KDA layers) keep
+/// unigram keys even under EAGLE/MTP, so the index overrides it with the mode
+/// observed in the worker's `BlockStored` events
+/// ([`super::BlockSizeOracle::observe_bigram`]).
 ///
 /// An *unrecognized* value that looks EAGLE-family (contains `EAGLE` or `MTP`)
 /// is logged loudly and treated as non-bigram — it most likely means a new
@@ -275,7 +388,7 @@ mod tests {
             .unwrap()
     }
 
-    /// Happy path: worker advertises a ZMQ publisher; gateway substitutes
+    /// Happy path: worker advertises a ZMQ publisher; router substitutes
     /// `*` with the worker host.
     #[tokio::test]
     async fn fetch_returns_event_config_when_block_present() {
@@ -305,6 +418,7 @@ mod tests {
                 block_size: 64,
                 dp_size: 2,
                 is_bigram: false,
+                rank_endpoints: None,
             })
         );
     }
@@ -345,7 +459,7 @@ mod tests {
         }
     }
 
-    /// Worker reports a specific bind host (not wildcard): gateway must
+    /// Worker reports a specific bind host (not wildcard): router must
     /// honour it instead of overwriting from the URL.
     #[tokio::test]
     async fn fetch_keeps_explicit_bind_host() {

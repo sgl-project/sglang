@@ -8,16 +8,17 @@ from sglang.kernels.ops.sampling.textseal_selector import (
     force_watermark_tokens_triton,
     prepare_watermark_contexts_triton,
 )
-from sglang.srt.sampling.watermarking.core import (
-    WatermarkState,
-    _hash_contexts,
+from sglang.srt.sampling.watermarking.gumbel.algorithm import (
     _truncate_probabilities,
     _watermark_hash32_torch,
+    hash_contexts,
     select_watermark_tokens_torch,
 )
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.srt.sampling.watermarking.gumbel.state import WatermarkState
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 register_cuda_ci(est_time=15, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_amd_ci(est_time=25, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 
 def test_hash_near_uint32_max_does_not_override_probability():
@@ -140,6 +141,17 @@ def test_fused_force_matches_torch_truncation(dtype, vocab_size, dual_key):
     assert torch.equal(actual_logits, expected_logits)
 
 
+def _assert_finite_top_k_matches_sort(logits, inputs, *, max_top_k, **kwargs):
+    sort_logits = logits.clone()
+    sort_selected = force_watermark_tokens_triton(sort_logits, *inputs, **kwargs)
+    fast_logits = logits.clone()
+    fast_selected = force_watermark_tokens_triton(
+        fast_logits, *inputs, max_top_k=max_top_k, **kwargs
+    )
+    assert torch.equal(fast_selected, sort_selected)
+    assert torch.equal(fast_logits, sort_logits)
+
+
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("max_probability", [0.7, 1.0])
 def test_finite_top_k_fast_path_matches_sort_with_ties(dtype, max_probability):
@@ -165,34 +177,10 @@ def test_finite_top_k_fast_path_matches_sort_with_ties(dtype, max_probability):
     )
     eligible = torch.ones(4, dtype=torch.bool, device="cuda")
 
-    sort_logits = logits.clone()
-    sort_selected = force_watermark_tokens_triton(
-        sort_logits,
-        context_hashes,
-        eligible,
-        temperatures,
-        top_ks,
-        top_ps,
-        min_ps,
-        keys,
-        max_probability=max_probability,
+    inputs = (context_hashes, eligible, temperatures, top_ks, top_ps, min_ps, keys)
+    _assert_finite_top_k_matches_sort(
+        logits, inputs, max_top_k=64, max_probability=max_probability
     )
-    fast_logits = logits.clone()
-    fast_selected = force_watermark_tokens_triton(
-        fast_logits,
-        context_hashes,
-        eligible,
-        temperatures,
-        top_ks,
-        top_ps,
-        min_ps,
-        keys,
-        max_top_k=64,
-        max_probability=max_probability,
-    )
-
-    assert torch.equal(fast_selected, sort_selected)
-    assert torch.equal(fast_logits, sort_logits)
 
     keys_b = torch.tensor(
         [1, -1, 0x1111222233334444, -(2**63)], dtype=torch.int64, device="cuda"
@@ -202,38 +190,12 @@ def test_finite_top_k_fast_path_matches_sort_with_ties(dtype, max_probability):
         dtype=torch.int64,
         device="cuda",
     )
-    dual_sort_logits = logits.clone()
-    dual_sort_selected = force_watermark_tokens_triton(
-        dual_sort_logits,
-        context_hashes,
-        eligible,
-        temperatures,
-        top_ks,
-        top_ps,
-        min_ps,
-        keys,
-        keys_b,
-        mixing_thresholds,
-        max_probability=max_probability,
-    )
-    dual_fast_logits = logits.clone()
-    dual_fast_selected = force_watermark_tokens_triton(
-        dual_fast_logits,
-        context_hashes,
-        eligible,
-        temperatures,
-        top_ks,
-        top_ps,
-        min_ps,
-        keys,
-        keys_b,
-        mixing_thresholds,
+    _assert_finite_top_k_matches_sort(
+        logits,
+        (*inputs, keys_b, mixing_thresholds),
         max_top_k=64,
         max_probability=max_probability,
     )
-
-    assert torch.equal(dual_fast_selected, dual_sort_selected)
-    assert torch.equal(dual_fast_logits, dual_sort_logits)
 
 
 @pytest.mark.parametrize("max_top_k", [8191, 8192])
@@ -254,32 +216,8 @@ def test_finite_top_k_boundary_matches_sort_with_ties(max_top_k):
     assert can_use_finite_topk_watermark(max_top_k, vocab_size)
     assert not can_use_finite_topk_watermark(8193, 8194)
 
-    sort_logits = logits.clone()
-    sort_selected = force_watermark_tokens_triton(
-        sort_logits,
-        context_hashes,
-        eligible,
-        temperatures,
-        top_ks,
-        top_ps,
-        min_ps,
-        keys,
-    )
-    fast_logits = logits.clone()
-    fast_selected = force_watermark_tokens_triton(
-        fast_logits,
-        context_hashes,
-        eligible,
-        temperatures,
-        top_ks,
-        top_ps,
-        min_ps,
-        keys,
-        max_top_k=max_top_k,
-    )
-
-    assert torch.equal(fast_selected, sort_selected)
-    assert torch.equal(fast_logits, sort_logits)
+    inputs = (context_hashes, eligible, temperatures, top_ks, top_ps, min_ps, keys)
+    _assert_finite_top_k_matches_sort(logits, inputs, max_top_k=max_top_k)
 
 
 def test_fused_context_state_matches_torch():
@@ -288,14 +226,12 @@ def test_fused_context_state_matches_torch():
         max_num_reqs=8,
         context_window=4,
         max_contexts_per_req=max_contexts,
-        key="0123456789abcdef",
         device="cuda",
     )
     actual = WatermarkState(
         max_num_reqs=8,
         context_window=4,
         max_contexts_per_req=max_contexts,
-        key="0123456789abcdef",
         device="cuda",
     )
     req_pool_indices = torch.tensor([1, 3, 5, 7], dtype=torch.int32, device="cuda")
@@ -323,7 +259,7 @@ def test_fused_context_state_matches_torch():
     contexts, context_lengths = reference.contexts_tail(
         req_pool_indices, context_windows
     )
-    expected_hashes = _hash_contexts(contexts, context_lengths)
+    expected_hashes = hash_contexts(contexts, context_lengths)
     reference.watermarked_context_hashes[req_pool_indices[1], 0] = expected_hashes[
         1
     ].to(torch.int32)

@@ -7,7 +7,10 @@ from typing import Any, Literal, Optional
 
 from fastapi import HTTPException
 
-from sglang.srt.entrypoints.openai.chat_encoding_adapters import reported_prompt_tokens
+from sglang.srt.entrypoints.openai.chat_encoding_adapters import (
+    OpenAIChatWire,
+    reported_prompt_tokens,
+)
 from sglang.srt.entrypoints.openai.kimi_token_provenance import (
     KimiTokenProvenance,
     token_byte_decoder,
@@ -40,13 +43,33 @@ def _wants_internal_content(request: ChatCompletionRequest) -> bool:
     )
 
 
+class _KimiK3StreamWire(OpenAIChatWire):
+    serialization_context = STREAM_DELTA_CONTEXT
+    omit_null_delta = True
+
+    def check_abort(
+        self, finish_reason: dict[str, Any], *, stream_started: bool
+    ) -> None:
+        code = finish_reason["status_code"]
+        if not stream_started and code < 500:
+            raise HTTPException(
+                status_code=code.value,
+                detail=finish_reason.get("message", "Generation aborted."),
+            )
+
+
+_KIMI_MESSAGES_WIRE = _KimiK3StreamWire()
+
+
 class KimiK3ChatWire:
     def __init__(self, *, tokenizer: Any):
         self._tokenizer = tokenizer
 
     def new_response(
         self, request: ChatCompletionRequest, *, created: int
-    ) -> KimiK3WireResponse:
+    ) -> _KimiK3StreamWire:
+        if request.stream and request._is_anthropic_messages:
+            return _KIMI_MESSAGES_WIRE
         return KimiK3WireResponse(
             created=created,
             tokenizer=self._tokenizer if _wants_internal_content(request) else None,
@@ -70,9 +93,7 @@ class KimiK3ChatWire:
         return {"error": error.model_dump()}
 
 
-class KimiK3WireResponse:
-    serialization_context = STREAM_DELTA_CONTEXT
-    omit_null_delta = True
+class KimiK3WireResponse(_KimiK3StreamWire):
     # Top-level usage only in the final choices=[] summary.
     continuous_usage = False
     # A first tool-call chunk carrying arguments is an anti-pattern clients
@@ -140,15 +161,16 @@ class KimiK3WireResponse:
     def headers(self) -> dict[str, str]:
         return self._headers or {}
 
-    def check_abort(
-        self, finish_reason: dict[str, Any], *, stream_started: bool
-    ) -> None:
-        code = finish_reason["status_code"]
-        if not stream_started and code < 500:
-            raise HTTPException(
-                status_code=code.value,
-                detail=finish_reason.get("message", "Generation aborted."),
-            )
+    def usage_headers(self, usage: Optional[UsageInfo]) -> dict[str, str]:
+        """The accumulated counts, which a multi-turn body reports as its own;
+        its first turn's prefill is only part of what the answer cost."""
+        if usage is None:
+            return self.headers()
+        details = usage.prompt_tokens_details
+        return self._headers_for(
+            prompt=usage.prompt_tokens or 0,
+            cached=details.cached_tokens if details is not None else 0,
+        )
 
     def observe(self, index: int, content: dict[str, Any]) -> None:
         if self._headers is None:
@@ -206,11 +228,16 @@ class KimiK3WireResponse:
     def _usage_headers(self, meta_info: dict[str, Any]) -> dict[str, str]:
         """Prompt-side counts are fixed after prefill, so the first event's
         agree with the final usage even when the stream drops before it."""
+        return self._headers_for(
+            prompt=reported_prompt_tokens(meta_info, GENERATION_STUB_TOKENS),
+            cached=meta_info.get("cached_tokens", 0) or 0,
+        )
+
+    @staticmethod
+    def _headers_for(*, prompt: int, cached: int) -> dict[str, str]:
         prefix = envs.SGLANG_USAGE_HEADER_PREFIX.get()
         if not prefix:
             return {}
-        prompt = reported_prompt_tokens(meta_info, GENERATION_STUB_TOKENS)
-        cached = meta_info.get("cached_tokens", 0) or 0
         return {
             f"{prefix}-Prompt-Tokens": str(prompt),
             f"{prefix}-Cached-Tokens": str(cached),

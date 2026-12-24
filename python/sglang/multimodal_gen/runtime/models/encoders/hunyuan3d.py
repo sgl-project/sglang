@@ -12,7 +12,7 @@ from transformers import (
 )
 
 from sglang.multimodal_gen.runtime.cache.conditioning import ConditioningEncoderMixin
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
 

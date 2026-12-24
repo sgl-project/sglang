@@ -2,7 +2,6 @@ import glob
 import os
 import pickle
 import tempfile
-import time
 import unittest
 
 import requests
@@ -10,6 +9,7 @@ import requests
 from sglang.srt.environ import envs
 from sglang.srt.utils import kill_process_tree
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
+from sglang.test.eventually import eventually
 from sglang.test.test_utils import (
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
     DEFAULT_URL_FOR_TEST,
@@ -18,7 +18,7 @@ from sglang.test.test_utils import (
 )
 
 register_cuda_ci(est_time=70, stage="nightly", runner_config="1-gpu-large")
-register_amd_ci(est_time=40, suite="nightly-amd-1-gpu", nightly=True)
+register_amd_ci(est_time=40, suite="nightly-test-1-gpu-amd", nightly=True)
 
 
 class TestCrashDump(CustomTestCase):
@@ -69,24 +69,24 @@ class TestCrashDump(CustomTestCase):
                 # Connection error expected after crash
                 pass
 
-        # Wait for crash dump to be written
-        time.sleep(5)
-
-        # Find the crash dump file
         dump_pattern = os.path.join(self.crash_dump_folder, "*", "crash_dump_*.pkl")
-        dump_files = glob.glob(dump_pattern)
 
-        # Check that a dump file was created
-        self.assertTrue(
-            len(dump_files) > 0,
-            f"No crash dump file found in {self.crash_dump_folder}. "
-            f"Pattern: {dump_pattern}",
+        # The dump is written asynchronously after the crash; a file that is
+        # still being written fails to unpickle, so retry that too.
+        @eventually(
+            timeout=60, exceptions=(AssertionError, EOFError, pickle.UnpicklingError)
         )
+        def _load_dump():
+            dump_files = glob.glob(dump_pattern)
+            self.assertTrue(
+                len(dump_files) > 0,
+                f"No crash dump file found in {self.crash_dump_folder}. "
+                f"Pattern: {dump_pattern}",
+            )
+            with open(dump_files[0], "rb") as f:
+                return pickle.load(f)
 
-        # Read the dump file and verify contents
-        dump_file = dump_files[0]
-        with open(dump_file, "rb") as f:
-            dump_data = pickle.load(f)
+        dump_data = _load_dump()
 
         # Verify the dump structure
         self.assertIn("server_args", dump_data)

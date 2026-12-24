@@ -48,13 +48,13 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_ulysses_parallel_rank,
     get_ulysses_parallel_world_size,
 )
+from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
+    _usp_input_all_to_all,
+    _usp_output_all_to_all,
+)
 from sglang.multimodal_gen.runtime.layers.linear import ReplicatedLinear
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
     QuantizationConfig,
-)
-from sglang.multimodal_gen.runtime.layers.usp import (
-    _usp_input_all_to_all,
-    _usp_output_all_to_all,
 )
 from sglang.multimodal_gen.runtime.models.dits.cosmos3_simulation.multiview_attention import (
     padded_multiview_flex_attention,
@@ -547,7 +547,6 @@ class Cosmos3MultiviewTransformer(Cosmos3OmniTransformer):
                 f"Expected {multiview_layout.num_views} rig view IDs, got {rig_view_ids.numel()}."
             )
 
-        self._ensure_cache_dicts()
         if (
             cache_key not in self.cached_kv
             or cache_key not in self.cached_gen_rope_inputs

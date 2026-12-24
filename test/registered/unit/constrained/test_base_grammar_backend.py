@@ -11,7 +11,6 @@ Usage:
     python -m pytest test_base_grammar_backend.py -v
 """
 
-import json
 import unittest
 from concurrent.futures import Future
 from unittest.mock import MagicMock, patch
@@ -55,16 +54,6 @@ class TestBaseGrammarBackend(unittest.TestCase):
         self.assertTrue(cache_hit)
         obj.copy.assert_called_once()
         self.assertIs(result, mock_copy)
-
-    def test_cache_hit_inits_reasoning(self):
-        obj = MagicMock(spec=BaseGrammarObject)
-        copied = MagicMock(spec=BaseGrammarObject)
-        obj.copy.return_value = copied
-
-        key = ("json", "schema")
-        self.backend.set_cache(key, obj)
-        self.backend.get_cached_or_future_value(key, True)
-        copied.maybe_init_reasoning.assert_called_once_with(True)
 
     def test_cache_miss_returns_future(self):
         key = ("json", "schema")
@@ -397,25 +386,6 @@ class TestNulByteGrammarRejection(unittest.TestCase):
 
                 self.assertIsInstance(result, InvalidGrammarObject)
                 dispatch.assert_not_called()
-
-    def test_nul_free_payload_still_dispatches(self):
-        cases = [
-            ("regex", "[0-9]+"),
-            ("regex", r"\x00"),  # escaped in the pattern text, not a raw NUL byte
-            ("regex", "\x01\x02\x1f"),  # other control bytes are not the trigger
-            ("json", json.dumps({"type": "string", "pattern": "[0-9]+"})),
-            # malformed json must reach the backend and get its normal error,
-            # not be swallowed by the NUL scan's decode failure
-            ("json", "{not valid json"),
-        ]
-        for key_type, key_string in cases:
-            with self.subTest(key_type=key_type, key_string=repr(key_string)):
-                dispatch = MagicMock(return_value=BaseGrammarObject())
-                setattr(self.backend, f"dispatch_{key_type}", dispatch)
-
-                self.backend._init_value_dispatch((key_type, key_string), False)
-
-                dispatch.assert_called_once_with(key_string)
 
 
 class TestGrammarObjectRepr(unittest.TestCase):

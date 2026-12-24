@@ -35,8 +35,8 @@ production code, which moves to `python/sglang/test/`; code an open PR is about 
 (#48366 left the gfx950 kernels that #46693 wired two days later); a predicate true for
 every in-tree value but not for plugin registrations (#27977 kept plugins with
 `supports_overlap=False` running, with a warning); `from sgl_kernel import X` under an XPU
-branch, which `sgl-kernel-xpu` serves (#32114, #48789). A `mock.patch` target or a test that
-sets the dead field by hand to reach its branch goes with it (#33888, #47249).
+branch, which the `sglang-kernel-xpu` wheel serves (#32114, #48789). A `mock.patch` target
+or a test that sets the dead field by hand to reach its branch goes with it (#33888, #47249).
 Traps: a deletion updates importers on rarely run paths too (#23019 deleted a module that
 `fused_moe_native.py` still imported, breaking the `torch.compile` MoE path until #24069);
 after deleting an AOT op, rebuild from a clean tree, or a stale binding object fails at
@@ -141,15 +141,14 @@ Examples: #43898, #32114 / #49171.
 ## B. Is there one implementation?
 
 **B1. Two implementations are merged only after their outputs are shown identical; "same math" is not evidence.**
-A dedup that claims no behavior change is checked bit for bit, base vs branch: `torch.equal`
-on dumped outputs over every case (#48366: 88 tensors on H200, 112 on GB300), including fully
-masked rows (#44690: 720 cases on two architectures); identical generated AMDGCN when the
-hardware is missing (#48366). Re-run the check after each commit of a series, and force the
-merged path end to end when the default config skips it (#23019: diff 0.0 over 11 shapes,
-with a size that covers the deleted chunk loop). A fork that is not bit-exact stays, with a
-one-line comment saying why. A consolidation onto a different kernel states its bar
-instead: #29771 was within 1e-7 of a reference in fp32, MMLU identical, GSM8K within 2 of
-1,319, with a bit-identical token hash and a counter proving the new branch ran.
+Follow the [byte comparison](SKILL.md#evidence-by-change-type) on dumped outputs
+(#48366, #44690). Include fully masked rows and force skipped paths, e.g. a size
+that exercises a removed chunk loop (#23019). Report identical generated AMDGCN
+separately from device results when hardware is missing. Recheck after each commit.
+Keep a fork if outputs differ and document why. For a change to a different
+kernel, state the accepted tolerance. #29771 was within 1e-7 in fp32, MMLU
+identical, GSM8K within 2 of 1,319, with a bit-identical token hash and a
+counter proving the new branch ran.
 Spot: near-identical norm, RoPE, quant or router helpers in per-model files; a unified entry
 point that drops a parameter some caller passed (`positions`, `interleaved`) or changes an
 intermediate dtype; a rewrite that moves a load above `PDLWaitPrimary` or across a stream
@@ -162,6 +161,12 @@ loaded a row before the PDL wait, lost about 5 GSM8K points in a nightly-only B2
 reverted (#47994), and re-landed with the load after the wait and a 20-run repro (#48174).
 Bit-exact is relative to the live reference: a library version that picks another kernel
 moves it (#34412).
+
+**Triton autotuning.** Even moving source lines can invalidate the cache and
+trigger a different tile choice. Compare ordered configs, keys, pruning, input
+restoration, launch arguments and actual winners with fresh and warm caches.
+A Mamba experiment during #58757 changed BF16 results by up to 0.0078125.
+The original definitions stayed in place.
 Examples: #44690, #48366, #23019, #29771, #18164 / #18929 / #33555, #47784 / #47994 / #48174, #48946.
 
 **B2. Diverged v1/v2 copies converge by building the unified path, switching the default, then deleting the legacy copy once nothing reaches it.**
@@ -231,7 +236,14 @@ lost five Triton kernels until #36654). List every platform and compare the sele
 implementation before and after.
 Proof: mocked-platform tests over the whole dispatch ladder and an old-vs-new differential
 over every class (#33205).
-Examples: #33205, #35114 / #36654, #45389.
+For staged MoE dispatch/combine (#58453), trace state transitions, hook order
+and backend-specific arguments, including failure and cleanup at each stage.
+For W4A16 (#58757), GPTQ and AWQ could share the tuning table and fallback
+while keeping their own gfx115 probes, group-size short circuits, layouts,
+padding and zero points. Probe both sides of each bucket boundary, table hits
+and misses. Compare gate calls, grid and exact launch kwargs (including omitted
+`num_stages`), then check eager output and graph replay on hardware.
+Examples: #33205, #35114 / #36654, #45389, #58453, #58757.
 
 **B6. Merging two paths makes their feature combinations reachable: test the cross product, and turn every invariant that held only because code was absent into a guard.**
 When one copy had a fast path and the other a hook, consumer or platform the fast path never
@@ -251,7 +263,11 @@ Examples: #23019 / #31608, #8515 / #8630, #35114 / #36654.
 
 ## C. Is the configuration surface minimal?
 
-**C1. An env var whose right value is a function of the GPU is deleted and the read site decides from the hardware; so is a kill switch of a default-on, architecture-gated path, and any var nothing reads.**
+**C1. Separate hardware detection and unread descriptors from live overrides.**
+For behavior-preserving work, consolidate repeated parsing and defaults first
+(#58086). Keep working switches even when the default follows the hardware.
+Use the [environment checks](../env-var-conventions/SKILL.md#verify-a-refactor)
+before classifying a name as unused.
 #48399 deleted 41 (9 selectors, 28 kill switches, 3 unread, 1 diffusion gate) and dispatches
 on `sglang.kernels.arch.current_arch()`: `SGLANG_DEEPGEMM_ON_H20` became `arch.is_sm(9, 0) and
 arch.num_sms == 78`, and a third-party var every gfx1250 recipe set is now set at startup
@@ -301,11 +317,13 @@ Examples: #34492, #24884 / #25317 / #25406, #48399.
 `arg_groups/argparse_actions.py` documents five shapes: `DeprecatedAction`
 (`error_message=` stops the launch), `DeprecatedStoreTrueAction`,
 `DeprecatedStoreConstAction` and `DeprecatedAliasStoreAction` (`new_flag=`), and
-`DeprecatedChoiceToFlagAction` (`flags={value: (dest, new_flag)}`). Choice values are aliased
-in `handle_deprecated_args` and stay in `choices`: `tokenspeed_mla` becomes `cutedsl_mla` and
-also forces the FP8 KV, prefill backend and verify mode the old backend implied (#44803).
-`--dp-size N --enable-dp-attention` becomes `attn_dp_size=N, dp_size=1`, and passing both
-spellings raises (#41818). #5005 mapped a flag to a choice value that was already the
+`DeprecatedChoiceToFlagAction` (`flags={value: (dest, new_flag)}`). While deprecated, choice
+values were aliased in `handle_deprecated_args` and stayed in `choices`: `tokenspeed_mla`
+became `cutedsl_mla` and also forced the FP8 KV, prefill backend and verify mode the old
+backend implied (#44803). `--dp-size N --enable-dp-attention` became `attn_dp_size=N,
+dp_size=1`, and passing both spellings raised (#41818). Once removed, a flag stays registered
+in `server_args.REMOVED_FLAGS` (a `DeprecatedAction` with `error_message=`), and a choice value
+moves to `choices.REMOVED_CHOICES`; both stop the launch naming the replacement. #5005 mapped a flag to a choice value that was already the
 default, so every MLA model switched backend; reverted (#5048), re-landed with an MLA-aware
 default (#5052).
 Spot: entries deleted from `choices`; an `add_argument` removed with no deprecation action;
@@ -329,7 +347,8 @@ Spot: `*WithAlias(`, `deprecated_name=`, `_DEPRECATED_ENVS`, `Deprecated*Action`
 `FutureWarning` shims, dated `TODO: remove ... after <date>`. The warning must be visible
 (`logger.warning`, `UserWarning`, `FutureWarning`): `DeprecationWarning` from library code is
 filtered by default. An env var replaced by a flag keeps a `_DEPRECATED_ENVS` note naming
-the flag (#35060).
+the flag (#35060). Once removed, an env var moves to `environ.REMOVED_ENVS`, which stops
+server startup while it is still set.
 Not this pattern: internal names need no alias; #25821's internal re-export shims only
 became cleanup work for #40795 and #47990. A path a pinned out-of-tree plugin imports is
 user-facing (#46625). External protocol surfaces are a separate decision. The repo has no
@@ -338,9 +357,9 @@ follows.
 Examples: #40795, #13273, #38375, #47990, #29108, #13607 / #14533.
 
 **C6. A deprecated spelling is translated once, at one seam before any reader, and a test pins that it resolves to exactly the new configuration through every entry point.**
-`handle_deprecated_dp_attention` runs before any handler reads the DP layout, and a test
-checks the old spelling resolves like `--attn-dp-size`, the single warning and the rejected
-combinations (#41818). The `tokenspeed_mla` alias resolves in one place, so downstream
+`handle_deprecated_dp_attention` ran before any handler read the DP layout, and a test
+checked the old spelling resolved like `--attn-dp-size`, the single warning and the rejected
+combinations (#41818). The `tokenspeed_mla` alias resolved in one place, so downstream
 overrides lost their branch for it (#44803). #35060 folded four env deprecation mechanisms
 into `_DEPRECATED_ENVS` with `transform=`, and found an old mapping that copied a `DISABLE`
 value into an `ENABLE` name without inverting it. #45389 found a `--config` YAML rejected the
@@ -361,6 +380,9 @@ Examples: #41818, #44803, #35060, #45389, #38375.
 CuTe DSL GDN/KDA prefill became `major == 10` (#45112), the DeepSeek-V4.1 indexer `is_sm(10)`
 and MSA-v1 `is_sm100` (#48399). `not DEEPGEMM_BLACKWELL` meant "Hopper" and let SM120 into
 SM90 DeepGEMM kernels (#48399: `is_sm(9)`). `== 120` missed SM121 (#18750).
+Retain exact SM120 gates when the implementation only supports that minor
+(#58782). Match the [registered range](../kernel-organization/SKILL.md#register-the-public-entry-point)
+to the runtime check.
 `torch.cuda.is_available()` is true on ROCm, where gfx950 reports (9, 5): NVIDIA checks
 misfired (#28486) and PDL ran on gfx942 (#48366). A `"gfx95"` substring test admitted any
 gfx95x (#48399: `gcn_arch == "gfx950"`).
@@ -531,6 +553,13 @@ objects the child replaces or never reads; a subclass chosen per layer only to c
 selection; an override whose body equals the parent's.
 Not this pattern: a subclass that overrides one method is reuse; remove it only on A2
 grounds. A wrapper forwarding through `__getattr__` is not a substitute for inheritance (F5).
+Check identity before sharing identical `forward` methods or property getters.
+`srt/debug_utils/source_patcher/code_patcher.py` mutates `__code__` in place and
+`srt/compilation/compile.py` uses code objects for Dynamo invalidation. Inspect
+the descriptors with `inspect.getattr_static` (and `.fget` for properties).
+Patch and restore one class, check a sibling throughout and compare recompiles
+when both run. A prototype for #58757 leaked patches and caused recompilation.
+Keep separate entry points when callers depend on that isolation.
 Examples: #41442, #42963, #48119, #28808.
 
 **F3. Rename only to fix meaning, in one sweep including tests and docs; never for taste in hot files.**
@@ -619,11 +648,12 @@ copies went later (#19241, #19379). Two single-PR moves were reverted: #16879 de
 kernel that ROCm had registered four days earlier (re-landed keeping the AOT copy, #17658);
 #19437 left callers passing a dropped argument and JIT ops outside `register_custom_op`
 (#20012 fixed both).
-Spot: one PR that deletes under `sgl-kernel/csrc` or `common_extension*.cc` and adds the JIT
-twin; `common_extension_rocm.cc`, `setup_rocm.py` or an AMD workflow step naming the kernel;
+Spot: one PR that deletes code under `python/sglang/kernels/aot/csrc/` (including
+`common_extension*.cc`) and adds the JIT twin; `common_extension_rocm.cc`, `setup_rocm.py`
+or an AMD workflow step naming the kernel;
 `try: import <jit module> except: fallback` (the JIT import never fails, compilation is lazy);
 wrapper arity changes.
-Not this pattern: the `sgl_kernel` wheel's Python API may forward to the new implementation
+Not this pattern: the `sglang-kernel` wheel's Python API may forward to the new implementation
 for a release (#19437).
 Trap: deleting the AOT copy deletes the bitwise reference too; keep a torch reference in the
 JIT test (#18067).
@@ -742,7 +772,18 @@ pre-existing against the base SHA (#25663), and failing test ids are compared ba
 (#48366).
 Spot: result tables with no SHA; "verified" before a force-push or main merge; an A/B whose
 base is a topic branch.
-Examples: #36228, #33224, #42245, #25663, #48366.
+
+A clean Git merge can break imports. #58344 added an old-style registration
+after #58453 changed the group's imports. #58782 restored `import sglang.kernels`.
+Check the proposed merge commit or compute `tree=$(git merge-tree --write-tree "$base" "$head")`
+and require success before using the tree. Run `git diff --check "$base" "$tree"`.
+In a checkout or extracted copy of that tree, check touched Python modules with
+`ruff check --select F821` and rerun affected tests. For registry edits, start a
+fresh process with `PYTHONPATH="$PWD/python" python3 -c 'import sglang.kernels'`,
+run `test/registered/unit/kernels/test_kernels_namespace.py` and compare the
+[registry snapshots](../kernel-organization/SKILL.md#compare-registry-changes-on-cpu)
+against the updated base. Record the tree ID and identify older results.
+Examples: #36228, #33224, #42245, #25663, #48366, #58782.
 
 ---
 
@@ -752,22 +793,23 @@ A cleanup must not fight these. Leave their dual paths, gates and half-moved cod
 unless the change is part of the tracked series. Several trackers were closed by the
 inactivity bot with work left (G9); treat them as stalled, with their rules still binding.
 
-- Weight loader v2: `SGLANG_ENABLE_WEIGHT_LOADER_V2` (default off) and the dual paths in
-  `llama.py` / `qwen2.py` are a migration gate. Only the first step landed (#28671); RFC
-  #24703 is open again, the revival #42069 is idle, and #47170 also redesigns loading.
+- Weight loader v2: `llama.py` and `qwen2.py` keep the legacy loader as the default and
+  opt into v2 with `SGLANG_ENABLE_WEIGHT_LOADER_V2`. Check the migration plan (#31051)
+  and its legacy/v2 equivalence criteria before consolidating either path.
 - RuntimeContext (#30696, open): new code reads `get_<namespace>()`; `ServerArgs.override` /
   `derive` must not come back (#33490, #33887, #36255). Per-role publishing is not done.
 - mem_cache: `pool/` has not started (#35647 open; RFC #25371 bot-closed, its rules stand:
   `[mem_cache][N/N]` titles, no shims, mechanical-refactor-verify).
 - Radix cache (#20415): Rust is the default TreeCore since #39627, with a central fallback to
   the Python core (keep it). Removing `RadixCache` and its subclasses is still pending.
-- PD transfer (#34510): transport steps are open (#46460, #46614); wire changes wait for a
-  version frame. Do not hand-dedup the `conn.py` files.
+- PD transfer: Mooncake, NIXL and Mori each have a backend `transport.py`. Follow the
+  shared-protocol plan (#34510) when consolidating their `conn.py` files. Changes to
+  the wire frames require a version frame and a window in which both formats can be read.
 - Quantization layout (#38004, bot-closed after step 1, #37552): no drive-by splits of the
   large method files; a split restarts the series with the RFC author.
 - MoE runners (#8715, bot-closed): backend code inside quantization `apply()` is meant to move
   into `moe_runner/<backend>.py`; several methods have not moved.
 - NPU (#46487), platform capabilities and the `is_cuda_alike` audit (#42173),
   parallelism-independent model code (#47170), the Rust frontend (#23206, #45816, #40920).
-- Monokernels (#43949): `--monokernel-backend` is a deprecated alias of the per-vendor flags
-  (#45389); keep the alias.
+- Monokernels (#43949): `--monokernel-backend` was a deprecated alias of the per-vendor flags
+  (#45389), removed in SGLang 1.0.

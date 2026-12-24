@@ -1,6 +1,7 @@
 import logging
 from typing import Optional
 
+from sglang.srt.configs.model_config import get_dsa_index_kpool, is_deepseek_dsa
 from sglang.srt.layers.attention.qsa.config import QSAProfile
 from sglang.srt.runtime_context import attention_backends, get_spec
 from sglang.srt.utils.device import (
@@ -95,6 +96,7 @@ class DraftBackendFactory:
         _assert_draft_needs_no_conv_sidecar(self.draft_model_runner)
 
         backend_map = {
+            "mlu": self._create_mlu_decode_backend,
             "flashinfer": self._create_flashinfer_decode_backend,
             "triton": self._create_triton_decode_backend,
             "intel_amx": self._create_intel_amx_decode_backend,
@@ -106,7 +108,6 @@ class DraftBackendFactory:
             "trtllm_mla": self._create_trtllm_mla_decode_backend,
             "cutedsl_mla": self._create_cutedsl_mla_decode_backend,
             "dsa": self._create_dsa_decode_backend,
-            "nsa": self._create_dsa_decode_backend,  # Deprecated alias for "dsa"
             "ascend": self._create_ascend_decode_backend,
             "fa4": self._create_fa4_decode_backend,
             "dsv4": self._create_dsv4_decode_backend,
@@ -125,6 +126,7 @@ class DraftBackendFactory:
             return self._create_qwen_qsa_draft_extend_backend()
 
         backend_map = {
+            "mlu": self._create_mlu_prefill_backend,
             "flashinfer": self._create_flashinfer_prefill_backend,
             "triton": self._create_triton_prefill_backend,
             "intel_amx": self._create_intel_amx_prefill_backend,
@@ -137,7 +139,6 @@ class DraftBackendFactory:
             # cute-dsl MLA only supports decode; draft-extend falls back to trtllm-gen.
             "cutedsl_mla": self._create_trtllm_mla_prefill_backend,
             "dsa": self._create_dsa_prefill_backend,
-            "nsa": self._create_dsa_prefill_backend,  # Deprecated alias for "dsa"
             "ascend": self._create_ascend_prefill_backend,
             "fa4": self._create_fa4_prefill_backend,
             "dsv4": self._create_dsv4_prefill_backend,
@@ -167,6 +168,20 @@ class DraftBackendFactory:
             )
             wrapped.decode_attention_backend_str = backend.decode_attention_backend_str
         return wrapped
+
+    def _create_mlu_decode_backend(self):
+        from sglang.srt.hardware_backend.mlu.attention.multi_step_backend import (
+            MLUMultiStepDraftBackend,
+        )
+
+        return "mlu", MLUMultiStepDraftBackend(
+            self.draft_model_runner, self.topk, self.speculative_num_steps
+        )
+
+    def _create_mlu_prefill_backend(self):
+        from sglang.srt.layers.attention.attention_registry import ATTENTION_BACKENDS
+
+        return ("mlu", ATTENTION_BACKENDS["mlu"](self.draft_model_runner))
 
     @staticmethod
     def _stamp_qsa(backend) -> None:
@@ -401,15 +416,19 @@ class DraftBackendFactory:
         )
 
     def _create_ascend_decode_backend(self):
-        from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
-            AscendAttnMultiStepDraftBackend,
-        )
+        config = self.draft_model_runner.model_config.hf_config
+        if is_deepseek_dsa(config) and get_dsa_index_kpool(config) > 1:
+            from sglang.srt.hardware_backend.npu.attention.ascend_dsa_backend import (
+                AscendDSAAttnMultiStepDraftBackend as backend_cls,
+            )
+        else:
+            from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
+                AscendAttnMultiStepDraftBackend as backend_cls,
+            )
 
         return (
             "ascend",
-            AscendAttnMultiStepDraftBackend(
-                self.draft_model_runner, self.topk, self.speculative_num_steps
-            ),
+            backend_cls(self.draft_model_runner, self.topk, self.speculative_num_steps),
         )
 
     def _create_dsv4_decode_backend(self):
@@ -551,11 +570,12 @@ class DraftBackendFactory:
         )
 
     def _create_ascend_prefill_backend(self):
-        from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
-            AscendAttnBackend,
+        from sglang.srt.layers.attention.attention_registry import (
+            ATTENTION_BACKENDS,
         )
 
-        return ("ascend", AscendAttnBackend(self.draft_model_runner))
+        # Reuse the registered factory to select KPool metadata for draft extend.
+        return ("ascend", ATTENTION_BACKENDS["ascend"](self.draft_model_runner))
 
     def _create_flashmla_prefill_backend(self):
         if is_sail():

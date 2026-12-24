@@ -42,9 +42,6 @@ class DeviceTimer:
         finally:
             self._observer = None
 
-    def add_reporter(self, reporter: Callable):
-        self._reporters.append(reporter)
-
     def is_active(self) -> bool:
         """Observe whether any timed interval has started but not completed.
 
@@ -89,35 +86,6 @@ class DeviceTimer:
                 # Observers can retain intervals; break the back-reference first.
                 observer, interval.observer = interval.observer, None
                 observer.on_interval_ready(interval)
-
-
-class GapTimer(DeviceTimer):
-    """Measures GPU idle gaps between consecutive uses of a stream.
-
-    Where DeviceTimer.wrap() measures the duration *inside* a block,
-    GapTimer.wrap() measures the time *between* consecutive blocks
-    (gap = next_block_start - last_block_end).
-    """
-
-    def __init__(self, reporter: Callable):
-        super().__init__(reporter)
-        self._pending: Optional[_TimingInterval] = None
-
-    @contextmanager
-    def wrap(self, metadata: Dict):
-        if self._pending is not None:
-            self._pending.end(metadata=metadata)
-            self._intervals.append(self._pending)
-            self._pending = None
-            self._report()
-        try:
-            yield
-        finally:
-            self._pending = _TimingInterval.create()
-
-    def cancel(self):
-        """Discard a pending gap (e.g. server went idle)."""
-        self._pending = None
 
 
 @dataclass

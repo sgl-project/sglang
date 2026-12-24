@@ -49,7 +49,12 @@ except ImportError:
     _is_fp8_fnuz = False
 
 register_cuda_ci(est_time=24, stage="base-b-kernel-unit", runner_config="1-gpu-small")
-register_amd_ci(est_time=24, suite="nightly-amd-kernel-1-gpu", nightly=True)
+register_amd_ci(
+    est_time=24,
+    stage="base-a-jit-kernel-unit",
+    runner_config="amd",
+    disabled="every case skips on HIP; the fused store kernel is CUDA-only",
+)
 
 PAGE_SIZE = 64
 HEAD_DIM = 128
@@ -84,6 +89,13 @@ def _make_buffer(num_pages: int, page_size: int = PAGE_SIZE) -> torch.Tensor:
         dtype=torch.uint8,
         device="cuda",
     )
+
+
+def _store_and_gather(key, loc, num_pages):
+    buf = _make_buffer(num_pages)
+    fused_store_index_k_cache(key, buf, loc, page_size=PAGE_SIZE)
+    torch.cuda.synchronize()
+    return _gather_tokens(buf, loc)
 
 
 def _read_token_from_buffer(
@@ -264,11 +276,7 @@ def test_fused_kernel_matches_own_algorithm(num_tokens: int, base_index: int):
     ref_buf = _reference_quantize_and_store(key, loc, num_pages)
 
     # Fused kernel
-    out_buf = _make_buffer(num_pages)
-    fused_store_index_k_cache(key, out_buf, loc, page_size=PAGE_SIZE)
-    torch.cuda.synchronize()
-
-    out_f, out_s = _gather_tokens(out_buf, loc)
+    out_f, out_s = _store_and_gather(key, loc, num_pages)
     ref_f, ref_s = _gather_tokens(ref_buf, loc)
 
     # 1) Scales must match tightly (same f32 formula, no rounding ambiguity)
@@ -320,11 +328,7 @@ def test_fused_kernel_vs_act_quant_semantic(scale_fmt: Optional[str]):
     if ref_buf is None:
         pytest.skip("act_quant not available")
 
-    out_buf = _make_buffer(num_pages)
-    fused_store_index_k_cache(key, out_buf, loc, page_size=PAGE_SIZE)
-    torch.cuda.synchronize()
-
-    out_f, out_s = _gather_tokens(out_buf, loc)
+    out_f, out_s = _store_and_gather(key, loc, num_pages)
     ref_f, ref_s = _gather_tokens(ref_buf, loc)
 
     out_deq = out_f * out_s.unsqueeze(-1)
@@ -380,11 +384,7 @@ def test_roundtrip_reconstruction(num_tokens: int):
     loc = torch.arange(num_tokens, device=device, dtype=torch.int64)
     num_pages = _num_pages(loc, PAGE_SIZE)
 
-    buf = _make_buffer(num_pages)
-    fused_store_index_k_cache(key, buf, loc, page_size=PAGE_SIZE)
-    torch.cuda.synchronize()
-
-    fp8_f32, scales = _gather_tokens(buf, loc)
+    fp8_f32, scales = _store_and_gather(key, loc, num_pages)
     reconstructed = fp8_f32 * scales.unsqueeze(-1)
     original = key.float()
 
@@ -406,11 +406,7 @@ def test_single_token():
     key = torch.randn((1, HEAD_DIM), device=device, dtype=torch.bfloat16)
     loc = torch.tensor([0], device=device, dtype=torch.int64)
 
-    buf = _make_buffer(1)
-    fused_store_index_k_cache(key, buf, loc, page_size=PAGE_SIZE)
-    torch.cuda.synchronize()
-
-    fp8_f32, scales = _gather_tokens(buf, loc)
+    fp8_f32, scales = _store_and_gather(key, loc, 1)
     reconstructed = fp8_f32 * scales.unsqueeze(-1)
     torch.testing.assert_close(reconstructed, key.float(), rtol=0.15, atol=5e-2)
 
@@ -423,11 +419,7 @@ def test_zero_input():
     key = torch.zeros((4, HEAD_DIM), device=device, dtype=torch.bfloat16)
     loc = torch.arange(4, device=device, dtype=torch.int64)
 
-    buf = _make_buffer(1)
-    fused_store_index_k_cache(key, buf, loc, page_size=PAGE_SIZE)
-    torch.cuda.synchronize()
-
-    fp8_f32, scales = _gather_tokens(buf, loc)
+    fp8_f32, scales = _store_and_gather(key, loc, 1)
 
     expected_scale = 1e-4 / FP8_E4M3_MAX
     torch.testing.assert_close(

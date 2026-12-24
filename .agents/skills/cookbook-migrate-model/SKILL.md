@@ -1,6 +1,6 @@
 ---
 name: cookbook-migrate-model
-description: Migrate a legacy-template SGLang cookbook page (monolithic per-model generator under docs/src/snippets/autoregressive/) onto the config-driven template (shared _deployment.jsx / _playground.jsx engines + per-model config). Use when asked to migrate, convert, or port an existing cookbook page — NOT for brand-new models (use cookbook-add-model for those). Run with /cookbook-migrate-model <Model page name, e.g. GLM-5.1>.
+description: Migrate a legacy SGLang cookbook page (a wrapped-legacy config under docs/src/snippets/configs/<vendor>/ that keeps the page's original command generator behind `resolveCommand`, with `cells: []`) onto the config-driven template (shared _deployment.jsx / _playground.jsx engines + per-model config). Use when asked to migrate, convert, or port an existing cookbook page — NOT for brand-new models (use cookbook-add-model for those). Run with /cookbook-migrate-model <Model page name, e.g. GLM-5.1>.
 ---
 
 # Cookbook Migrate Model
@@ -9,6 +9,16 @@ Convert one legacy cookbook page to the config-driven format, faithfully. The
 legacy page — its generator widget and its measured benchmark blocks — is the
 **single source of truth**. You are transcribing it into the new data model,
 not improving it.
+
+**What a legacy page looks like now.** The per-model picker components under
+`docs/src/snippets/autoregressive/` are gone. Each legacy page renders the
+shared `<Deployment />` engine from a **wrapped-legacy config** at
+`docs/src/snippets/configs/<vendor>/<slug>.jsx`: an IIFE (header comment
+`// Migrated from legacy <slug>-deployment.jsx`) that holds the original
+`options` and `generateCommand(values)` verbatim, adapts them to `matchDims`,
+and returns `cells: []` plus `resolveCommand`. Such a page has no cell matrix,
+no verified badge, no benchmark card and no Playground. Migrating it means
+rewriting that config **in place** into the cell-based literal.
 
 Reuses the `cookbook-add-model` skill's assets (read them on demand):
 - `../cookbook-add-model/templates/config.jsx.tmpl`, `page.mdx.tmpl`, `benchmarks.jsx.tmpl`
@@ -93,7 +103,8 @@ your dispatch prompt, or ask for it.
 ## Workflow (one model = one PR)
 
 ### 1. Inventory the legacy assets
-- Read the legacy generator (`docs/src/snippets/autoregressive/<slug>-deployment.jsx`)
+- Read the legacy generator — the `options` and `generateCommand` inside the
+  wrapped-legacy config `docs/src/snippets/configs/<vendor>/<slug>.jsx` —
   end-to-end: every option dimension (radio vs checkbox vs dynamic), every
   gate/SUPPORT matrix, the full emitted command per reachable combo (env
   prefixes, `# Error` pseudo-commands included).
@@ -150,16 +161,30 @@ toggle → low-latency / high-throughput"; "xeon: (none) → balanced"), with a
 one-line rationale each; don't enumerate 60 identical rows. The table is what
 hardware owners sign off on at review.
 
+The ids you choose here (hardware, dims, options) and the page path are also
+the keys of the page's recipe ratings (`ratingKey` in `_deployment.jsx`). A
+migration that renames an id on a page already collecting ratings resets those
+recipes to zero, so prefer keeping the live page's ids, and list any renamed
+id in the PR body. Every wrapped-legacy page already collects ratings under
+its legacy dimension ids (`quantization=…`, a multi-select `strategy=dp,tp`,
+…), and those do not survive the move to the five cell dimensions: expect the
+page's ratings to restart, and say so in the PR body rather than leaving it
+to be discovered. Keep `hw` ids and `pickerId` unchanged. The same ids tag the page's community notes when it has a
+`## Community notes` section (`<CommunityNotes />`): keep that section at the
+end of the migrated page and keep the page path, or its notes are orphaned.
+
 ### 3. Generate the config (codegen, then audit)
 - For >~30 cells, port the legacy `generateCommand()` into a throwaway Node
   script that enumerates combos and emits the `cells:[...]` literal (output
   must stay a pure literal — Mintlify forbids runtime spreads/calls). Apply the
   verified-cell override in the script. See the pilot scripts embedded in the
   worked example of dimension-mapping.md §5.
-- **Independent equivalence audit (required):** extract the ORIGINAL generator
-  from git (`git show main:<path>` — NOT `HEAD:`, the migration branch deletes
-  the file, see dimension-mapping.md §5 item 7), stub React hooks, run it for
-  every combo, and diff token-by-token against the new cells. Expected deltas
+- **Independent equivalence audit (required):** load the ORIGINAL
+  wrapped-legacy config from git (`git show main:<path>` — NOT `HEAD:`, the
+  migration branch rewrites the file in place, see dimension-mapping.md §5
+  item 7), call its `config.resolveCommand(sel)` for every combo (the selection
+  keys the hardware as `hw`; no React stubs are needed), and diff
+  token-by-token against the new cells. Expected deltas
   only: the appended `--host {{HOST_IP}}`/`--port {{PORT}}`, the
   engine-injected multi-node trio, the §2 alias rewrites (the entrypoint
   rewrite doesn't appear in cell tokens — cells hold flags only; the audit
@@ -190,7 +215,8 @@ entirely, but keep `benchmarkCommands` so ⚡Reproduce still guides users.
 ### 5. Rewrite the MDX
 From `page.mdx.tmpl`: keep the original `title` (nav identity), write a fresh
 SEO `description` (top-level — delete any legacy `metatags.description`), **no
-`tag: NEW`** (a migration is not a launch), **no `mode:`**. Install accordion
+`tag: NEW`** (a migration is not a launch), **no `mode:`**; keep the page's
+`modalities` / `use_cases` tags. Install accordion
 carries the legacy install content + pinned images. Keep the template's
 DSv4-style strategy bullets — serving semantics first (single-user chat /
 typical multi-user / batch throughput), trimmed to the strategies the page
@@ -204,11 +230,17 @@ collapsible (required, DeepSeek-V4 pattern): code in an
 `<Accordion title="… (Python)">`, output in a following
 `<Accordion title="Example Output">`; legacy pages kept them inline.
 
-### 6. Delete the legacy generator
-Remove `docs/src/snippets/autoregressive/<slug>-deployment.jsx` and its
-import. `grep -rn "<slug>-deployment" docs/` must return nothing (config
-provenance comments must not name the deleted path). Site wiring needs **no
-changes**: docs.json path/title unchanged, vendor card + logo already exist.
+### 6. Retire the wrapped generator
+The new literal replaces the wrapped-legacy config in the same file, so nothing
+of the wrapper survives: no `resolveCommand`, `generateCommand`, legacy
+`options`, inlined `HW_CATALOG` or adapter helpers, and no
+`// Migrated from legacy …` header. `grep -n "resolveCommand\|generateCommand\|Migrated from legacy" <config>`
+must return nothing. The MDX already imports `Deployment` and this config;
+add the `Playground` import (and the benchmarks import when the page has
+measured data). Site wiring needs **no changes**: docs.json path/title
+unchanged, vendor card + logo already exist. A page that renders two pickers
+keeps each config's `pickerId` (part of the rating key) and `syncHash`
+setting (only one picker per page may own the URL hash).
 
 ### 7. Validate
 - `grep -rn '__[A-Z_]*__'` on the new files (no template tokens).

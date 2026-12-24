@@ -5,15 +5,46 @@
 //! [`MmFamilyProcessor`] (see `pipeline.rs`). Families produce data; they
 //! cannot alter orchestration.
 
+use std::sync::OnceLock;
+
 use crate::common::{self, fetch, par, token_layout};
 use crate::pipeline::{DecodedMedia, MmFamilyProcessor, PositionOutput, ProcessedItem};
 
-/// Per-request media byte bound. Every source consumes this aggregate budget;
-/// [`fetch::MAX_FETCH_BYTES`] additionally caps each remote I/O stream. There
-/// is deliberately no item-count bound: like the Python frontend, a request
-/// may carry any number of items within the byte budget (per-modality counts
-/// are the server's `--limit-mm-data-per-request`).
-pub const MAX_REQUEST_BYTES: u64 = 1280 << 20;
+/// Per-request media byte bound when `SGLANG_MM_RS_MAX_REQUEST_MB` is unset.
+/// Every source consumes this aggregate budget; [`fetch::MAX_FETCH_BYTES`]
+/// additionally caps each remote I/O stream. There is deliberately no
+/// item-count bound: like the Python frontend, a request may carry any number
+/// of items within the byte budget (per-modality counts are the server's
+/// `--limit-mm-data-per-request`).
+pub const DEFAULT_MAX_REQUEST_BYTES: u64 = 1280 << 20;
+
+/// The per-request media byte bound: [`DEFAULT_MAX_REQUEST_BYTES`] unless
+/// `SGLANG_MM_RS_MAX_REQUEST_MB` sets it in MiB, read once per process; `0`
+/// removes it, as the Python frontend bounds each payload but not a request's
+/// total. A value that is not a whole number of MiB is an error, never the
+/// default: `sglang-server` stops at startup on it (`ServerArgs::validate`).
+pub fn max_request_bytes() -> Result<u64, String> {
+    static BYTES: OnceLock<Result<u64, String>> = OnceLock::new();
+    BYTES
+        .get_or_init(|| max_request_bytes_from(std::env::var(MAX_REQUEST_MB_ENV).ok().as_deref()))
+        .clone()
+}
+
+const MAX_REQUEST_MB_ENV: &str = "SGLANG_MM_RS_MAX_REQUEST_MB";
+
+fn max_request_bytes_from(value: Option<&str>) -> Result<u64, String> {
+    // Empty reads as unset, as for every `EnvInt` on the Python side.
+    let Some(mb) = value.map(str::trim).filter(|mb| !mb.is_empty()) else {
+        return Ok(DEFAULT_MAX_REQUEST_BYTES);
+    };
+    match mb.parse::<u64>() {
+        Ok(0) => Ok(u64::MAX),
+        Ok(mb) => Ok(mb.saturating_mul(1 << 20)),
+        Err(_) => Err(format!(
+            "{MAX_REQUEST_MB_ENV}={mb:?} is not a whole number of MiB (0 removes the total)"
+        )),
+    }
+}
 
 /// One raw image source from the request.
 #[derive(Debug)]
@@ -54,30 +85,19 @@ pub struct Output {
     pub positions: PositionOutput,
 }
 
-/// Resolve one image source to raw encoded bytes, borrowing when the request
-/// already carries them.
-fn resolve(source: &ImageSource) -> Result<std::borrow::Cow<'_, [u8]>, String> {
-    match source {
-        ImageSource::String(source) => Ok(fetch::fetch_bytes(source)?.into()),
-        ImageSource::Bytes(bytes) => Ok(bytes.as_slice().into()),
-    }
-}
-
-fn add_media_bytes(total: u64, next: usize) -> Result<u64, String> {
-    let total = total.saturating_add(next as u64);
-    if total > MAX_REQUEST_BYTES {
-        return Err(format!(
-            "multimodal request exceeds {MAX_REQUEST_BYTES} total media bytes"
-        ));
-    }
-    Ok(total)
-}
-
 /// Run one request through the pipeline. Any `Err` rejects the request back
 /// to the client — including inputs merely outside the pipeline's scope
 /// (video/audio, precomputed features, undecodable images), since there is
 /// no Python fallback path.
 pub fn process(family: &dyn MmFamilyProcessor, input: MmInput) -> Result<Output, String> {
+    process_with_policy(family, input, &fetch::MediaPolicy::default())
+}
+
+pub fn process_with_policy(
+    family: &dyn MmFamilyProcessor,
+    input: MmInput,
+    policy: &fetch::MediaPolicy,
+) -> Result<Output, String> {
     if input.input_ids.is_empty() {
         return Err("multimodal request without input_ids".into());
     }
@@ -90,10 +110,15 @@ pub fn process(family: &dyn MmFamilyProcessor, input: MmInput) -> Result<Output,
     // server) must resolve I/O-backed string sources — URLs and file paths —
     // on their own I/O layer and pass `Bytes`.
     let mut fetched: Vec<std::borrow::Cow<'_, [u8]>> = Vec::with_capacity(input.images.len());
-    let mut total: u64 = 0;
+    let budget = fetch::ByteBudget::new(max_request_bytes()?);
     for source in &input.images {
-        let bytes = resolve(source)?;
-        total = add_media_bytes(total, bytes.len())?;
+        let bytes = match source {
+            ImageSource::String(s) => fetch::fetch_with_policy(s, &budget, policy)?.into(),
+            ImageSource::Bytes(b) => {
+                budget.charge_existing(b.len(), "encoded image")?;
+                b.as_slice().into()
+            }
+        };
         fetched.push(bytes);
     }
     let processed: Vec<(ProcessedItem, u64)> =
@@ -206,7 +231,11 @@ mod tests {
                 ImageSource::String(path.display().to_string()),
             ],
         };
-        let out = process(family.as_ref(), input).unwrap();
+        let policy = fetch::MediaPolicy {
+            domains: vec!["127.0.0.1".into()],
+            ..Default::default()
+        };
+        let out = process_with_policy(family.as_ref(), input, &policy).unwrap();
         server.join().unwrap();
         std::fs::remove_dir_all(&dir).ok();
 
@@ -231,9 +260,25 @@ mod tests {
         assert_eq!(out.items.len(), n);
         assert_eq!(out.input_ids.len(), 4 * n);
 
-        let err = add_media_bytes(MAX_REQUEST_BYTES / 2, (MAX_REQUEST_BYTES / 2 + 1) as usize)
-            .unwrap_err();
-        assert!(err.contains("total media bytes"), "{err}");
+        let budget = fetch::ByteBudget::new(DEFAULT_MAX_REQUEST_BYTES);
+        budget
+            .charge_existing((DEFAULT_MAX_REQUEST_BYTES / 2) as usize, "image")
+            .unwrap();
+        assert!(
+            budget
+                .charge_existing((DEFAULT_MAX_REQUEST_BYTES / 2 + 1) as usize, "image")
+                .is_err()
+        );
+    }
+
+    /// Values Python's `int()` accepts but that are not a MiB count are
+    /// errors, not a silent fallback to the default.
+    #[test]
+    fn request_bound_env_rejects_values_that_are_not_mib() {
+        for value in ["-1", "1_280", "1.5", "lots"] {
+            let error = max_request_bytes_from(Some(value)).unwrap_err();
+            assert!(error.contains("SGLANG_MM_RS_MAX_REQUEST_MB"), "{error}");
+        }
     }
 
     #[test]

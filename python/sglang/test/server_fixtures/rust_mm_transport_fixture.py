@@ -32,6 +32,7 @@ import io
 import os
 import subprocess
 import unittest
+from pathlib import Path
 
 import numpy as np
 import requests
@@ -47,7 +48,7 @@ from sglang.test.test_utils import (
     terminate_and_kill_process_tree,
 )
 
-IMAGE_URL = "https://raw.githubusercontent.com/sgl-project/sgl-test-files/refs/heads/main/images/man_ironing_on_back_of_suv.png"
+IMAGE_PATH = Path(__file__).resolve().parents[4] / "examples/assets/example_image.png"
 IMAGE_KEYWORDS = ("iron", "man", "taxi", "cab", "car", "suv", "street")
 VISION_BLOCK = "<|vision_start|><|image_pad|><|vision_end|>"
 
@@ -105,6 +106,9 @@ class RustMmTransportServerBase(CustomTestCase):
             raise unittest.SkipTest(
                 "sglang-server rust extension not installed (e.g. AMD suite)"
             )
+        # The checked-in photo contains JPEG bytes despite its .png suffix.
+        encoded_image = base64.b64encode(IMAGE_PATH.read_bytes()).decode("ascii")
+        cls.photo_data_url = f"data:image/jpeg;base64,{encoded_image}"
         cls.peer_procs = []
         cls.process = None
 
@@ -208,7 +212,7 @@ class RustMmTransportServerBase(CustomTestCase):
     def test_image_request_answers(self):
         text = self.generate(
             prompt=chat_prompt("Describe this image in one sentence."),
-            image_data=[IMAGE_URL],
+            image_data=[self.photo_data_url],
         )
         self.assertTrue(any(w in text for w in IMAGE_KEYWORDS), text)
 
@@ -218,7 +222,7 @@ class RustMmTransportServerBase(CustomTestCase):
         before = self.transport_stats()
         text = self.generate(
             prompt=chat_prompt("What color is the second image?", image_count=2),
-            image_data=[IMAGE_URL, solid_image_data_url("PNG")],
+            image_data=[self.photo_data_url, solid_image_data_url("PNG")],
         )
         self.assertIn("red", text)
         after = self.transport_stats()

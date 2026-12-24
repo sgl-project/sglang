@@ -22,6 +22,7 @@ For maintained direct-run and serving examples, see
 Start a server with any example config:
 
 ```bash
+export SGLANG_ADMIN_API_KEY=<key>
 python3 -m sglang_simulator.simulation.sglang.launch_server \
   --model-path /path/to/model \
   --sim-config-path examples/sim_configs/aisimulate_sol.json \
@@ -33,7 +34,7 @@ measured:
 
 ```bash
 cd /path/to/sglang
-python3 benchmark/simulator/bench_serving.py \
+python3 benchmark/simulator/server_traffic.py \
   --simulator-mode=offline \
   --backend=sglang \
   --base-url=http://127.0.0.1:30000 \

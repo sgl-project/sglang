@@ -12,6 +12,7 @@ import torch.nn.functional as F
 from torch import nn
 
 import sglang.srt.managers.mm_utils as mm_utils
+from sglang.srt.layers import layernorm_sp
 from sglang.srt.layers.linear import (
     ReplicatedLinear,
     RowParallelLinear,
@@ -28,6 +29,9 @@ from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.runner_utils.prefill_graph import (
+    is_in_full_prefill_graph,
+)
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.muse_spark import MuseSparkTextForCausalLM
 from sglang.srt.multimodal.encoder_preprocessing import EncoderMediaProcessorConfig
@@ -36,7 +40,7 @@ from sglang.srt.multimodal.mm_utils import (
     get_dp_encoder_lb_assignment,
 )
 from sglang.srt.multimodal.modality import Modality
-from sglang.srt.runtime_context import get_disagg, get_mm, get_parallel
+from sglang.srt.runtime_context import get_disagg, get_forward, get_mm, get_parallel
 from sglang.srt.utils import is_cpu
 
 logger = logging.getLogger(__name__)
@@ -120,6 +124,29 @@ class _RMSNormWithoutScale(nn.Module):
         return F.rms_norm(value, (value.shape[-1],), None, self.eps)
 
 
+def _sp_embed_rows(lm, ids: torch.Tensor) -> torch.Tensor:
+    """Embeddings with only this rank's SP rows filled (the SP body reads no others)."""
+    g = get_parallel().tp_group
+    r = -(-ids.shape[0] // g.world_size)
+    e, p = lm.embed_tokens, F.pad(ids, (0, r * g.world_size - ids.shape[0]), value=-1)
+    if (b := getattr(lm, "sp_buffers", None)) and (
+        x := b.push_embed(
+            p.long(),
+            e.weight,
+            e.shard_indices.org_vocab_start_index,
+            e.shard_indices.org_vocab_end_index,
+        )
+    ) is not None:
+        out = x.new_empty((p.shape[0], x.shape[1]))
+        out[g.rank_in_group * r :][:r] = lm.embed_norm(x)
+        return out[: ids.shape[0]]
+    partial = e._embed_local_shard(p)
+    out = partial.new_empty(partial.shape)
+    g.reduce_scatter_tensor(shard := out[g.rank_in_group * r :][:r], partial)
+    shard.copy_(lm.embed_norm(shard))
+    return out[: ids.shape[0]]
+
+
 class _NormalizedEmbedding(nn.Module):
     def __init__(self, embedding: nn.Module, norm: nn.Module) -> None:
         super().__init__()
@@ -179,17 +206,17 @@ class MuseSparkForConditionalGeneration(MuseSparkTextForCausalLM):
             )
         if self.language_only:
             return
-        self.use_data_parallel_encoder = get_mm().mm_enable_dp_encoder
+        self.use_data_parallel = get_mm().mm_enable_dp_encoder
         self.model.vision_tower = NaViT(
             config.vision_config,
             prefix=add_prefix("model.vision_tower", prefix),
-            use_data_parallel=self.use_data_parallel_encoder,
+            use_data_parallel=self.use_data_parallel,
         )
         if config.out_hidden_size != self.model.vision_tower.output_size:
             raise ValueError("out_hidden_size must match the merged vision hidden size")
         if config.projector_hidden_act != "gelu":
             raise ValueError("Muse vision projector supports gelu only")
-        if self.use_data_parallel_encoder or (
+        if self.use_data_parallel or (
             # CPU cannot pad the checkpoint-fixed rowwise input dimension.
             is_cpu() and config.projector_hidden_size % get_parallel().tp_size
         ):
@@ -202,7 +229,7 @@ class MuseSparkForConditionalGeneration(MuseSparkTextForCausalLM):
             config.out_hidden_size,
             config.projector_hidden_size,
             add_prefix("model.vision_adapter", prefix),
-            use_data_parallel=self.use_data_parallel_encoder
+            use_data_parallel=self.use_data_parallel
             or (
                 is_cpu() and config.projector_hidden_size % get_parallel().tp_size != 0
             ),
@@ -263,6 +290,14 @@ class MuseSparkForConditionalGeneration(MuseSparkTextForCausalLM):
                 positions=positions,
             )
 
+        if (
+            input_embeds is None
+            and layernorm_sp.runs_sp(forward_batch.forward_mode, input_ids.shape[0])
+            and self.model.language_model.embed_tokens.tp_size > 1
+            and not is_in_full_prefill_graph()
+            and self.model.language_model.hopper_kernels
+        ):
+            input_embeds = _sp_embed_rows(self.model.language_model, input_ids)
         if input_embeds is None:
             # Breakable prefill graphs capture the multimodal model's inner
             # transformer against a stable input_embeds buffer.  The eager
@@ -285,9 +320,11 @@ class MuseSparkForConditionalGeneration(MuseSparkTextForCausalLM):
         inputs = [
             value.to(device=parameter.device, dtype=parameter.dtype) for value in inputs
         ]
-        output, _ = self.model.vision_projection(
-            self.model.vision_adapter(self.model.vision_tower(inputs))
-        )
+        # Vision inputs are replicated token rows, independent of language-model SP.
+        with get_forward().scoped(sp_active=False):
+            output, _ = self.model.vision_projection(
+                self.model.vision_adapter(self.model.vision_tower(inputs))
+            )
         if self.perception_emb_norm is not None:
             output = self.perception_emb_norm(output)
         return output
@@ -299,7 +336,7 @@ class MuseSparkForConditionalGeneration(MuseSparkTextForCausalLM):
             if value.ndim not in (3, 4):
                 raise ValueError(f"unexpected image shape {tuple(value.shape)}")
             images.append(value)
-        if self.use_data_parallel_encoder:
+        if self.use_data_parallel:
             navit = self.model.vision_tower
             costs, tokens = [], []
             for v in images:
@@ -337,7 +374,7 @@ class MuseSparkForConditionalGeneration(MuseSparkTextForCausalLM):
             if value.ndim != 4:
                 raise ValueError(f"unexpected video shape {tuple(value.shape)}")
             videos.append(value)
-        if self.use_data_parallel_encoder:
+        if self.use_data_parallel:
             navit = self.model.vision_tower
             costs = [
                 (v.shape[0] // navit.patch_temporal)
@@ -388,7 +425,7 @@ class MuseSparkForConditionalGeneration(MuseSparkTextForCausalLM):
                 output = self.model.language_model.embed_norm(output)
             return output
 
-        if self.use_data_parallel_encoder:
+        if self.use_data_parallel:
             patch = self.model.audio_tower.patch_size
             costs = [w.numel() for w in waveforms]
             tokens = [-(-w.numel() // patch) for w in waveforms]

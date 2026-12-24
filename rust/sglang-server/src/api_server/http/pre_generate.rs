@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use axum::http::Extensions;
 use axum::{Extension, Router};
 
+use super::multimodal_processing::MultimodalProcessing;
 use crate::HttpLayer;
 use crate::api_server::handlers::{Aborted, CoreHandle, PendingGeneration};
 
@@ -27,9 +28,17 @@ impl HeldGeneration {
 }
 
 /// Wrap `app` in `layer`, giving the layer's middleware what
-/// [`abortable_before_generate`] needs.
-pub(super) fn apply(app: Router, layer: &HttpLayer, core: CoreHandle) -> Router {
-    layer(app).layer(Extension(PreGenerateCore(core)))
+/// [`abortable_before_generate`] needs, and its routes the server's
+/// [`MultimodalProcessing`].
+pub(super) fn apply(
+    app: Router,
+    layer: &HttpLayer,
+    core: CoreHandle,
+    processing: MultimodalProcessing,
+) -> Router {
+    layer(app)
+        .layer(Extension(PreGenerateCore(core)))
+        .layer(Extension(processing))
 }
 
 /// Run `work`, part of a single `/generate` request's work that an
@@ -64,11 +73,9 @@ pub async fn abortable_before_generate<T>(
 }
 
 /// The app [`abortable_before_generate`] needs, for tests of an
-/// [`HttpLayer`] outside a running server, and the capture of what it logs.
+/// [`HttpLayer`] outside a running server.
 #[cfg(feature = "test-support")]
 pub mod test_support {
-    pub use crate::utils::logging::{CapturedLogs, capture_logs};
-
     use super::*;
     use crate::api_server::handlers::{AbortEnding, CoreConfig, CoreMetadata};
     use crate::tokenizer_manager::wiring::{AbortSource, TmEvent};
@@ -100,6 +107,7 @@ pub mod test_support {
             CoreConfig {
                 response_capacity: 1,
                 response_activity: Default::default(),
+                thread_panics: Default::default(),
                 startup_ready: true,
                 is_disaggregation: false,
                 mm_limits: Vec::new(),
@@ -177,6 +185,7 @@ mod tests {
             CoreConfig {
                 response_capacity: 8,
                 response_activity: Default::default(),
+                thread_panics: Default::default(),
                 startup_ready: true,
                 is_disaggregation: false,
                 mm_limits: Vec::new(),
@@ -195,6 +204,7 @@ mod tests {
             server_args,
             chat_formatter: None,
             generate_hook: None,
+            generate_body_hook: None,
             openai_chat: None,
         });
         let (started_tx, started) = flume::unbounded();
@@ -233,9 +243,10 @@ mod tests {
                 },
             ))
         });
+        let processing = MultimodalProcessing(state.clone());
         let app = native_api::routes().merge(info::routes()).with_state(state);
         Server {
-            app: apply(app, &layer, core.clone()),
+            app: apply(app, &layer, core.clone(), processing),
             core,
             intake_rx,
             abort_rx,

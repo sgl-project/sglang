@@ -371,7 +371,7 @@ async fn profile(http: &reqwest::Client, base_url: &str, headers: &HeaderMap, ac
 /// Re-tokenize the generated texts, batched so the tokenizer's own
 /// parallelism applies. `--disable-retokenize` reports zeros instead.
 fn retokenize(
-    tokenizer: Option<&tokenizers::Tokenizer>,
+    tokenizer: Option<&tokenizers::pipeline::Tokenizer>,
     outputs: &[RequestOutput],
     args: &Args,
 ) -> Result<Vec<usize>> {

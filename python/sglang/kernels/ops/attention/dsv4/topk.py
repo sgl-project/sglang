@@ -20,18 +20,11 @@ from .utils import make_name
 
 
 @cache_once
-def _jit_topk_v1_module():
-    args = make_cpp_args(is_arch_support_pdl())
-    return load_jit(
-        make_name("topk_v1"),
-        *args,
-        cuda_files=["deepseek_v4/topk_v1.cuh"],
-        cuda_wrappers=[("topk_transform", f"TopKKernel<{args}>::transform")],
-    )
-
-
-@cache_once
-def _jit_topk_v2_module(deterministic: bool = False, bf16_scores: bool = False):
+def _jit_topk_v2_module(
+    deterministic: bool = False,
+    bf16_scores: bool = False,
+    trigger_at_entry: bool = False,
+):
     from sglang.kernels.jit.utils.occupancy import (
         NoSchedulableClustersError,
         get_max_active_clusters,
@@ -44,6 +37,8 @@ def _jit_topk_v2_module(deterministic: bool = False, bf16_scores: bool = False):
     extra_cuda_cflags = [f"-DSGL_TOPK_MODE={mode}"]
     if bf16_scores:
         extra_cuda_cflags.append("-DSGL_TOPK_SCORE_BF16")
+    if trigger_at_entry:
+        extra_cuda_cflags.append("-DSGL_TOPK_TRIGGER_AT_ENTRY")
     arch = current_arch()
     # on CUDA, ptxas schedules kernels in parallel to speed up compilation
     if arch.cuda is not None:
@@ -76,7 +71,9 @@ def _jit_topk_v2_module(deterministic: bool = False, bf16_scores: bool = False):
     return load_jit(
         make_name("topk_v2"),
         *args,
-        f"mode{mode}" + ("_bf16" if bf16_scores else ""),
+        f"mode{mode}"
+        + ("_bf16" if bf16_scores else "")
+        + ("_entry" if trigger_at_entry else ""),
         extra_cuda_cflags=extra_cuda_cflags,
         cuda_files=["deepseek_v4/topk_v2.cuh"],
         cuda_wrappers=wrappers,
@@ -117,7 +114,7 @@ def topk_transform_bf16_small(
     )
 
 
-def topk_transform_paged(
+def topk_transform_paged_aot(
     scores: torch.Tensor,
     seq_lens: torch.Tensor,
     page_tables: torch.Tensor,
@@ -125,6 +122,9 @@ def topk_transform_paged(
     page_size: int,
     out_raw_indices: Optional[torch.Tensor] = None,
 ) -> None:
+    """The ROCm / XPU AOT paged top-k (top-k <= 1024), for those platforms with
+    SGLANG_OPT_USE_TOPK_V2 off. CUDA has no such kernel: use
+    :func:`topk_transform_paged_v2`."""
     if is_hip_runtime():
         torch.ops.sgl_kernel.deepseek_v4_topk_transform_512(
             scores, seq_lens, page_tables, out_page_indices, page_size, out_raw_indices
@@ -134,10 +134,7 @@ def topk_transform_paged(
             scores, seq_lens, page_tables, out_page_indices, page_size, out_raw_indices
         )
     else:
-        module = _jit_topk_v1_module()
-        module.topk_transform(
-            scores, seq_lens, page_tables, out_page_indices, page_size, out_raw_indices
-        )
+        raise RuntimeError("CUDA paged top-k runs topk_transform_paged_v2")
 
 
 # metadata is (batch+1, 2) int32: row 0 = {cluster_threshold, num_cluster_items};
@@ -334,6 +331,7 @@ def topk_transform_paged_v2(
     out_raw_indices: Optional[torch.Tensor] = None,
     *,
     deterministic: bool = False,
+    trigger_at_entry: bool = False,
 ) -> None:
     """Fused top-k + optional page-table transform (DeepSeek-V4 top-k v2 kernel).
 
@@ -361,10 +359,15 @@ def topk_transform_paged_v2(
     (``SGLANG_TOPK_V2_MODE``): then the smallest indices do (the merge of the
     DSA decode context-parallel top-k relies on it). The same holds for
     the candidates and packed entry points.
+
+    ``trigger_at_entry`` builds a separate module whose kernels release their PDL
+    dependents at entry instead of after the selection: only for a dependent
+    that reads nothing this call writes before its own PDL wait (the Kimi K3.1
+    megakernel's MLA query, which co-runs with the selection).
     """
     if is_xpu():
         if out_raw_indices is not None:
-            topk_transform_paged(
+            topk_transform_paged_aot(
                 scores,
                 seq_lens,
                 page_tables,
@@ -382,7 +385,7 @@ def topk_transform_paged_v2(
             metadata,
         )
         return
-    module = _jit_topk_v2_module(deterministic)
+    module = _jit_topk_v2_module(deterministic, trigger_at_entry=trigger_at_entry)
     module.topk_transform_paged(
         scores,
         seq_lens,

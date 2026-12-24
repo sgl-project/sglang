@@ -105,6 +105,38 @@ class ImageTransform(object):
         return x
 
 
+def init_vl2_tokenizer(processor, tokenizer, pad_token: str, image_token: str) -> None:
+    processor.tokenizer = tokenizer
+    # Batch inference requires left padding.
+    processor.tokenizer.padding_side = "left"
+
+    # add the pad_token as special token to use 'tokenizer.pad_token' and 'tokenizer.pad_token_id'
+    if tokenizer.pad_token is None:
+        processor.tokenizer.add_special_tokens({"pad_token": pad_token})
+
+    # add image token
+    image_token_id = processor.tokenizer.vocab.get(image_token)
+    if image_token_id is None:
+        special_tokens = [image_token]
+        special_tokens_dict = {"additional_special_tokens": special_tokens}
+        processor.tokenizer.add_special_tokens(special_tokens_dict)
+    processor.image_token_id = processor.tokenizer.vocab.get(image_token)
+
+    # add five special tokens for grounding-related tasks
+    # <|ref|>, <|/ref|>, <|det|>, <|/det|>, <|grounding|>
+    special_tokens = ["<|ref|>", "<|/ref|>", "<|det|>", "<|/det|>", "<|grounding|>"]
+    special_tokens_dict = {"additional_special_tokens": special_tokens}
+    processor.tokenizer.add_special_tokens(special_tokens_dict)
+
+    # add special tokens for SFT data
+    special_tokens = ["<|User|>", "<|Assistant|>"]
+    special_tokens_dict = {"additional_special_tokens": special_tokens}
+    processor.tokenizer.add_special_tokens(special_tokens_dict)
+
+    processor.image_token = image_token
+    processor.pad_token = pad_token
+
+
 class DeepseekVLV2Processor(ProcessorMixin):
     tokenizer_class = ("LlamaTokenizer", "LlamaTokenizerFast")
     attributes = ["tokenizer"]
@@ -138,35 +170,7 @@ class DeepseekVLV2Processor(ProcessorMixin):
         self.image_transform = ImageTransform(
             mean=image_mean, std=image_std, normalize=normalize
         )
-        self.tokenizer = tokenizer
-        # must set this，padding side with make a difference in batch inference
-        self.tokenizer.padding_side = "left"
-
-        # add the pad_token as special token to use 'tokenizer.pad_token' and 'tokenizer.pad_token_id'
-        if tokenizer.pad_token is None:
-            self.tokenizer.add_special_tokens({"pad_token": pad_token})
-
-        # add image token
-        image_token_id = self.tokenizer.vocab.get(image_token)
-        if image_token_id is None:
-            special_tokens = [image_token]
-            special_tokens_dict = {"additional_special_tokens": special_tokens}
-            self.tokenizer.add_special_tokens(special_tokens_dict)
-        self.image_token_id = self.tokenizer.vocab.get(image_token)
-
-        # add five special tokens for grounding-related tasks
-        # <|ref|>, <|/ref|>, <|det|>, <|/det|>, <|grounding|>
-        special_tokens = ["<|ref|>", "<|/ref|>", "<|det|>", "<|/det|>", "<|grounding|>"]
-        special_tokens_dict = {"additional_special_tokens": special_tokens}
-        self.tokenizer.add_special_tokens(special_tokens_dict)
-
-        # add special tokens for SFT data
-        special_tokens = ["<|User|>", "<|Assistant|>"]
-        special_tokens_dict = {"additional_special_tokens": special_tokens}
-        self.tokenizer.add_special_tokens(special_tokens_dict)
-
-        self.image_token = image_token
-        self.pad_token = pad_token
+        init_vl2_tokenizer(self, tokenizer, pad_token, image_token)
         self.add_special_token = add_special_token
         self.sft_format = sft_format
         self.mask_prompt = mask_prompt
@@ -177,7 +181,7 @@ class DeepseekVLV2Processor(ProcessorMixin):
             **kwargs,
         )
 
-    def format_messages_v2(self, messages, pil_images, max_req_input_len=-1):
+    def format_messages_v2(self, messages, pil_images):
         """play the role of format_messages_v2 and get_images_info in the last version"""
         tokenized_data = []
         masked_tokenized_data = []  # labels
@@ -193,7 +197,6 @@ class DeepseekVLV2Processor(ProcessorMixin):
             bos=True,
             eos=True,
             cropping=len(pil_images) <= 2,
-            max_req_input_len=max_req_input_len,
         )
 
         image_index = image_token_cnt
@@ -251,7 +254,6 @@ class DeepseekVLV2Processor(ProcessorMixin):
         apply_sft_format: bool = False,
         inference_mode: bool = True,
         system_prompt: str = "",
-        max_req_input_len: int = -1,
         **kwargs,
     ):
         """
@@ -285,7 +287,7 @@ class DeepseekVLV2Processor(ProcessorMixin):
             images_list,
             images_seq_mask,
             images_spatial_crop,
-        ) = self.format_messages_v2(conversations, images, max_req_input_len)
+        ) = self.format_messages_v2(conversations, images)
 
         assert (
             len(tokenized_str) == len(images_seq_mask) == len(masked_tokenized_str)
@@ -340,7 +342,6 @@ class DeepseekVLV2Processor(ProcessorMixin):
         apply_sft_format: bool = False,
         inference_mode: bool = True,
         system_prompt: str = "",
-        max_req_input_len: int = -1,
         **kwargs,
     ):
         prepare = self.process_one(
@@ -350,7 +351,6 @@ class DeepseekVLV2Processor(ProcessorMixin):
             apply_sft_format=apply_sft_format,
             inference_mode=inference_mode,
             system_prompt=system_prompt,
-            max_req_input_len=max_req_input_len,
         )
 
         return prepare
@@ -362,7 +362,6 @@ class DeepseekVLV2Processor(ProcessorMixin):
         bos: bool = True,
         eos: bool = True,
         cropping: bool = True,
-        max_req_input_len: int = -1,
     ):
         """Tokenize text with <image> tags."""
         images_list, images_seq_mask, images_spatial_crop = [], [], []
@@ -435,12 +434,6 @@ class DeepseekVLV2Processor(ProcessorMixin):
 
         """process the last text split"""
         tokenized_sep = self.encode(text_splits[-1], bos=False, eos=False)
-        # deal with video, limit with request len
-        if max_req_input_len > -1:
-            if max_req_input_len < len(tokenized_sep) + len(tokenized_str) - 1:
-                rest = max_req_input_len - len(tokenized_sep) - 1 - 1024
-                tokenized_str = tokenized_str[:rest]
-                images_seq_mask = images_seq_mask[:rest]
         tokenized_str += tokenized_sep
         images_seq_mask += [False] * len(tokenized_sep)
 

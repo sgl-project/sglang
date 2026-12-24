@@ -429,9 +429,7 @@ class UNetUp(nn.Module):
         return x
 
 
-def _make_rope(
-    config: PretrainedConfig, head_dim: int, rope_theta, rope_scaling, max_position
-):
+def _make_rope(head_dim: int, rope_theta, rope_scaling, max_position):
     if rope_scaling is not None:
         rope_scaling = dict(rope_scaling)
         rope_scaling["rope_type"] = "default"
@@ -612,7 +610,7 @@ class HunYuanAttention(nn.Module):
         )
 
         self.rotary_emb = _make_rope(
-            config, self.head_dim, rope_theta, rope_scaling, max_position_embeddings
+            self.head_dim, rope_theta, rope_scaling, max_position_embeddings
         )
         self.attn = LocalAttention(
             num_heads=self.num_heads,

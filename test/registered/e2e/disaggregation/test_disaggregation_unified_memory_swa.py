@@ -29,13 +29,15 @@ from sglang.test.server_fixtures.disaggregation_fixture import (
 )
 from sglang.test.test_utils import DEFAULT_MODEL_NAME_FOR_TEST_MXFP4_WITH_MOE
 
-register_cuda_ci(est_time=109, stage="extra-a", runner_config="2-gpu-large")
+register_cuda_ci(est_time=353, stage="extra-a", runner_config="2-gpu-large")
 
 UNIFIED_SWA_ARGS = [
     "--skip-tokenizer-init",
     "--random-seed",
     "1",
     "--enable-unified-memory",
+    "--moe-runner-backend",
+    "flashinfer_mxfp4",
     # gpt-oss uses attention sinks, which flashinfer does not support; triton
     # reads both sub-pools' per-layer views.
     "--attention-backend",

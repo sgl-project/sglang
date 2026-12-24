@@ -20,7 +20,7 @@ from sglang.srt.lora.moe.plan import SelectedPlan, _build_plan, _load_plans, _ti
 from sglang.srt.lora.moe.quant_info import MoeLoraBf16QuantInfo
 from sglang.srt.lora.utils import Phase
 from sglang.srt.runtime_context import get_context
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kernels.moe_lora import (
     cutedsl_ready,
     make_token_lora_mapping,
@@ -32,6 +32,7 @@ register_cuda_ci(est_time=25, stage="base-b-kernel-unit", runner_config="1-gpu-l
 # The test runs on one GPU: 4-gpu-b200 is the kernel lane's only SM100 pool, so
 # its four GPUs are allocation granularity, not multi-GPU coverage.
 register_cuda_ci(est_time=35, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
+register_amd_ci(est_time=10, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 _GB300 = "sm100"
 _H200 = "sm90"
@@ -70,14 +71,14 @@ class _DomainStub(ContiguousRowDomainProvider):
     """A row domain with a contract but no GEMM engine. Only ``prepare`` runs."""
 
     contract = MoeBaseProviderContract(
-        key="contiguous_stub",
-        quant_info_cls=MoeLoraBf16QuantInfo,
-        gate_first=True,
-        interleaved=False,
-        gate_up_output_dtype=torch.bfloat16,
-        lora_delta_dtype=torch.bfloat16,
-        lora_activation_dtype=torch.bfloat16,
+        key="contiguous_stub", quant_info_cls=MoeLoraBf16QuantInfo
     )
+
+    def _token_width_for(self, max_expert_rows, expected_m):
+        return None
+
+    def _schedules(self, counts, token_width, prefix, workspace, **rows):
+        return {}
 
 
 _TOP_K = 2
@@ -146,7 +147,7 @@ def test_contiguous_dispatch_metadata_contract(
         intermediate_size=_INTERMEDIATE,
         hidden_size=_HIDDEN,
     )
-    provider = _DomainStub(quant_info, m_alignment=alignment)
+    provider = type("Stub", (_DomainStub,), {"M_ALIGNMENT": alignment})(quant_info)
     ws = provider.prepare(hidden_states, topk_ids, top_k, None)
 
     ids = topk_ids.view(-1).cpu()
@@ -386,57 +387,35 @@ def test_cutedsl_matches_triton_in_eager_and_cuda_graph(
     output = captured.hidden_states
     output_ptr = output.data_ptr()
 
-    graph.replay()
-    torch.cuda.synchronize(device)
-    triton.workspace.routes.clear()
-    torch.testing.assert_close(
-        output,
-        _run_once(triton, gpu, token_lora_mapping).hidden_states,
-        **_ORACLE_TOLERANCE,
-        msg="initial routing replay",
-    )
+    def check_replay(message, *, check_pointer=True):
+        graph.replay()
+        torch.cuda.synchronize(device)
+        if check_pointer:
+            assert output.data_ptr() == output_ptr
+        triton.workspace.routes.clear()
+        torch.testing.assert_close(
+            output,
+            _run_once(triton, gpu, token_lora_mapping).hidden_states,
+            **_ORACLE_TOLERANCE,
+            msg=message,
+        )
+
+    check_replay("initial routing replay", check_pointer=False)
 
     original_ids = gpu["topk_ids"].clone()
     mutated = torch.where(
         original_ids >= 0, (original_ids + 3) % num_experts, original_ids
     ).to(torch.int32)
     gpu["topk_ids"].copy_(mutated)
-    graph.replay()
-    torch.cuda.synchronize(device)
-    assert output.data_ptr() == output_ptr
-    triton.workspace.routes.clear()
-    torch.testing.assert_close(
-        output,
-        _run_once(triton, gpu, token_lora_mapping).hidden_states,
-        **_ORACLE_TOLERANCE,
-        msg="mutated routing replay",
-    )
+    check_replay("mutated routing replay")
 
     token_lora_mapping.copy_(
         torch.arange(num_tokens, dtype=torch.int32, device=device) % _SLOTS
     )
-    graph.replay()
-    torch.cuda.synchronize(device)
-    assert output.data_ptr() == output_ptr
-    triton.workspace.routes.clear()
-    torch.testing.assert_close(
-        output,
-        _run_once(triton, gpu, token_lora_mapping).hidden_states,
-        **_ORACLE_TOLERANCE,
-        msg="reassigned active adapters replay",
-    )
+    check_replay("reassigned active adapters replay")
 
     token_lora_mapping.fill_(-1)
-    graph.replay()
-    torch.cuda.synchronize(device)
-    assert output.data_ptr() == output_ptr
-    triton.workspace.routes.clear()
-    torch.testing.assert_close(
-        output,
-        _run_once(triton, gpu, token_lora_mapping).hidden_states,
-        **_ORACLE_TOLERANCE,
-        msg="base-only replay",
-    )
+    check_replay("base-only replay")
 
 
 if __name__ == "__main__":

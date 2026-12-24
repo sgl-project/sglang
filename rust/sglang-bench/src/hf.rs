@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use tokenizers::Tokenizer;
+use tokenizers::pipeline::Tokenizer;
 
 pub const SHAREGPT_REPO: &str = "anon8231489123/ShareGPT_Vicuna_unfiltered";
 pub const SHAREGPT_FILE: &str = "ShareGPT_V3_unfiltered_cleaned_split.json";
@@ -23,7 +23,16 @@ pub async fn resolve_tokenizer(http: &reqwest::Client, source: &str) -> Result<P
 
 /// Load a tokenizer from an already-resolved path.
 pub fn load_tokenizer(path: &Path) -> Result<Tokenizer> {
-    Tokenizer::from_file(path)
+    let raw =
+        std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
+    let mut config: serde_json::Value =
+        serde_json::from_str(&raw).with_context(|| format!("cannot parse {}", path.display()))?;
+    tokenizers::canonicalize_value(&mut config)
+        .map_err(|error| anyhow::anyhow!("{}: {error}", path.display()))
+        .context("tokenizer.json failed to canonicalize")?;
+    let canonical = serde_json::to_string(&config)
+        .with_context(|| format!("cannot serialize {}", path.display()))?;
+    tokenizers::from_json(&canonical)
         .map_err(|error| anyhow::anyhow!("{}: {error}", path.display()))
         .context("tokenizer.json failed to load")
 }

@@ -30,7 +30,7 @@ import uuid
 from typing import TYPE_CHECKING, AsyncGenerator, List, Optional, Union
 
 from fastapi import Request, WebSocket
-from fastapi.responses import ORJSONResponse, Response, StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 
 from sglang.srt.entrypoints.openai.audio_chunking import split_audio_energy_aware
 from sglang.srt.entrypoints.openai.protocol import (
@@ -56,6 +56,7 @@ from sglang.srt.entrypoints.openai.streaming_asr import (
 from sglang.srt.entrypoints.openai.transcription_adapters import resolve_adapter
 from sglang.srt.managers.io_struct import GenerateReqInput
 from sglang.srt.runtime_context import get_serving
+from sglang.srt.utils.json_response import ORJSONResponse
 
 if TYPE_CHECKING:
     from sglang.srt.managers.tokenizer_manager import TokenizerManager
@@ -97,7 +98,7 @@ class OpenAIServingTranscription(OpenAIServingBase):
         else:
             sampling_params = self._adapter.build_sampling_params(request)
         adapted_request = GenerateReqInput(
-            text="",  # Empty text — the multimodal processor sets proper decoder/prompt tokens
+            text=self._adapter.build_prompt(request, self.tokenizer_manager.tokenizer),
             audio_data=request.audio_data,
             sampling_params=sampling_params,
             stream=request.stream,
@@ -336,7 +337,7 @@ class OpenAIServingTranscription(OpenAIServingBase):
         sampling_params = adapted_request.sampling_params
         assert isinstance(sampling_params, dict)
         chunk_request = GenerateReqInput(
-            text="",
+            text=adapted_request.text,
             audio_data=chunk_audio,
             sampling_params=dict(sampling_params),
             stream=stream,
@@ -755,6 +756,7 @@ class OpenAIServingTranscription(OpenAIServingBase):
                     is_last=is_last,
                     raw_request=raw_request,
                     routing_key=self.extract_routing_key(raw_request),
+                    rendered_text=adapted_request.text,
                 )
 
                 if delta:
@@ -804,6 +806,5 @@ class OpenAIServingTranscription(OpenAIServingBase):
             websocket,
             tokenizer_manager=self.tokenizer_manager,
             adapter=self._adapter,
-            server_args=self.tokenizer_manager.server_args,
             session_semaphore=self._session_semaphore,
         )

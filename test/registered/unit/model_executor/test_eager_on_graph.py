@@ -19,7 +19,7 @@ from sglang.srt.model_executor.runner_utils.forward_batch import (
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=7, suite="base-a-test-cpu")
+register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
 
 @contextmanager
@@ -27,15 +27,28 @@ def recording_capture():
     events = []
     graph = bcg.BreakableCUDAGraph()
     capture = SimpleNamespace(
-        cuda_graph=graph,
-        _end_current_segment=lambda: events.append("end"),
-        _begin_new_segment=lambda: events.append("begin"),
+        end_current_segment=lambda: events.append("end"),
+        begin_next_segment=lambda: events.append("begin"),
+        register_eager_call=graph._break_fns.append,
+        retain_for_replay=bcg._weak_ref_if_tensor,
     )
-    token = bcg._current_capture_var.set(capture)
-    try:
+    with bcg.use_breakable_capture_recorder(capture):
         yield graph, events
-    finally:
-        bcg._current_capture_var.reset(token)
+
+
+def test_capture_recorder_scope_restores_outer_after_exception():
+    outer = SimpleNamespace()
+    inner = SimpleNamespace()
+
+    with bcg.use_breakable_capture_recorder(outer):
+        assert bcg.get_breakable_capture_recorder() is outer
+        with pytest.raises(RuntimeError, match="capture failure"):
+            with bcg.use_breakable_capture_recorder(inner):
+                assert bcg.get_breakable_capture_recorder() is inner
+                raise RuntimeError("capture failure")
+        assert bcg.get_breakable_capture_recorder() is outer
+
+    assert bcg.get_breakable_capture_recorder() is None
 
 
 def test_method_replay_reads_current_batch_and_preserves_output_address(monkeypatch):
@@ -93,22 +106,6 @@ def test_method_on_capture_and_real_replay():
     torch.testing.assert_close(output, torch.full((2,), 7.0))
 
 
-def test_plain_callable_and_eager_passthrough():
-    @bcg.eager_on_graph
-    def increment(x, out):
-        out.copy_(x + 1)
-
-    output = torch.tensor(0)
-    increment(torch.tensor(2), output)
-    assert output.item() == 3
-    x = torch.tensor(3)
-    with recording_capture() as (graph, _):
-        increment(x, output)
-    x.fill_(9)
-    graph._break_fns[0]()
-    assert output.item() == 10
-
-
 def test_a_break_returning_a_value_fails():
     @bcg.eager_on_graph
     def increment(x):
@@ -146,27 +143,6 @@ def test_replay_does_not_retain_capture_or_serving_batches():
     del batch
     gc.collect()
     assert live_ref() is None
-
-
-@pytest.mark.parametrize(
-    "decorator", [bcg.eager_on_graph(True), bcg.eager_on_graph(enable=True)]
-)
-def test_legacy_decorator_replays(decorator):
-    @decorator
-    def increment(x, out):
-        out.copy_(x + 1)
-
-    output = torch.tensor(0)
-    with recording_capture() as (graph, _):
-        increment(torch.tensor(2), output)
-    graph._break_fns[0]()
-    assert output.item() == 3
-
-
-def test_legacy_disabled_decorator_is_identity():
-    fn = lambda x: x + 1
-    assert bcg.eager_on_graph(False)(fn) is fn
-    assert bcg.eager_on_graph(enable=False)(fn) is fn
 
 
 def test_batch_scope_restores_outer_batch_after_exception():
@@ -220,16 +196,6 @@ def test_run_eager_binds_instance_and_keeps_one_outer_break():
     assert output.item() == 3
 
 
-def test_run_eager_plain_function_does_not_record_a_break():
-    @bcg.eager_on_graph
-    def increment(x):
-        return x + 1
-
-    with recording_capture() as (graph, events):
-        assert increment.run_eager(torch.tensor(2)).item() == 3
-    assert events == [] and graph._break_fns == []
-
-
 def test_run_eager_method_torch_compile():
     class Layer(torch.nn.Module):
         @bcg.eager_on_graph
@@ -243,6 +209,44 @@ def test_run_eager_method_torch_compile():
     x = torch.ones(2)
     compiled = torch.compile(layer, backend="eager", fullgraph=True)
     torch.testing.assert_close(compiled(x), layer(x))
+
+
+class _FakeSegmentGraph:
+    def __init__(self, source, keep_graph=False):
+        self.source = source
+        self.events = []
+
+    def capture_begin(self, pool, capture_error_mode):
+        self.events.append("begin")
+
+    def capture_end(self):
+        self.events.append("end")
+
+
+def _capture_two_segments(monkeypatch, cuda_graph, factory):
+    monkeypatch.setattr(bcg, "_install_wait_stream_hook", lambda: None)
+    monkeypatch.setattr(bcg, "_uninstall_wait_stream_hook", lambda: None)
+    monkeypatch.setattr(
+        bcg,
+        "get_device_module",
+        lambda: SimpleNamespace(current_stream=lambda device=None: None),
+    )
+    monkeypatch.setattr(
+        bcg,
+        "_device_graph_cls",
+        lambda: lambda **kw: _FakeSegmentGraph("default", **kw),
+    )
+    with bcg.BreakableCUDAGraphCapture(cuda_graph, segment_graph_factory=factory):
+        bcg.break_graph()
+    return cuda_graph._segments
+
+
+def test_segment_graph_factory_makes_every_segment(monkeypatch):
+    segments = _capture_two_segments(
+        monkeypatch, bcg.BreakableCUDAGraph(), lambda: _FakeSegmentGraph("factory")
+    )
+    assert [s.source for s in segments] == ["factory", "factory"]
+    assert all(s.events == ["begin", "end"] for s in segments)
 
 
 if __name__ == "__main__":

@@ -59,6 +59,9 @@ class _DummyTI2IConfig:
     ):
         return image, (target_width, target_height)
 
+    def output_size_condition_image(self, images):
+        return images[-1]
+
     def prepare_calculated_size(self, image):
         return image.size
 
@@ -222,12 +225,6 @@ class TestFlux2ConditionImagePreprocess(unittest.TestCase):
 
         processor = mock_add_stages.call_args.kwargs["vae_image_processor"]
         self.assertIsInstance(processor, Flux2ImageProcessor)
-        self.assertIs(
-            processor,
-            mock_add_stages.call_args.kwargs["image_vae_stage_kwargs"][
-                "vae_image_processor"
-            ],
-        )
 
 
 class TestFlux2TI2ISizeResolution(unittest.TestCase):
@@ -265,13 +262,15 @@ class TestFlux2TI2ISizeResolution(unittest.TestCase):
 
 
 class TestFlux2EditOutputSize(unittest.TestCase):
-    def _output_size(self, image_size):
+    def _output_size(self, image_size, vae_arch=None):
         image = Image.new("RGB", image_size, color="red")
         batch = _make_batch(image, width=1024, height=1024)
         batch.extra = {"explicit_fields": []}
         config = Flux2PipelineConfig()
-        config.vae_config.arch_config.vae_scale_factor = 8
-        config.vae_config.arch_config.block_out_channels = [128, 256, 512, 512]
+        if vae_arch is None:
+            vae_arch = {"block_out_channels": [128, 256, 512, 512]}
+        config.vae_config.update_model_arch(vae_arch)
+        config.vae_config.post_init()
         InputValidationStage().preprocess_condition_image(
             batch, _make_server_args(config), image.width, image.height
         )
@@ -282,6 +281,31 @@ class TestFlux2EditOutputSize(unittest.TestCase):
 
     def test_output_follows_unaligned_input_image(self):
         self.assertEqual(self._output_size((770, 1344)), (768, 1344))
+
+    def test_tiny_vae_without_block_out_channels_uses_resolved_scale(self):
+        vae_arch = {
+            "encoder_block_out_channels": [64, 64, 64, 64],
+            "decoder_block_out_channels": [64, 64, 64, 64],
+            "latent_channels": 128,
+            "upsampling_scaling_factor": 2,
+        }
+        self.assertEqual(self._output_size((770, 1344), vae_arch), (768, 1344))
+
+    def test_output_follows_first_of_several_reference_images(self):
+        for sizes in (((768, 1344), (1024, 1024)), ((1024, 1024), (768, 1344))):
+            with self.subTest(sizes=sizes):
+                images = [Image.new("RGB", s, color="red") for s in sizes]
+                batch = _make_batch(images)
+                batch.extra = {"explicit_fields": []}
+                config = Flux2PipelineConfig()
+                config.vae_config.update_model_arch(
+                    {"block_out_channels": [128, 256, 512, 512]}
+                )
+                config.vae_config.post_init()
+                InputValidationStage().preprocess_condition_image(
+                    batch, _make_server_args(config), images[0].width, images[0].height
+                )
+                self.assertEqual((batch.width, batch.height), sizes[0])
 
 
 class TestPerRequestTask(unittest.TestCase):

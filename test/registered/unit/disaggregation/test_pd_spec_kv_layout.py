@@ -1,6 +1,6 @@
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=4, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 import asyncio
 import dataclasses
@@ -16,6 +16,7 @@ from sglang.srt.disaggregation.common.conn import (
     CommonKVManager,
     PrefillServerInfo,
 )
+from sglang.srt.disaggregation.common.negotiation import negotiate_versions
 from sglang.srt.disaggregation.utils import get_spec_kv_layout
 from sglang.test.test_utils import CustomTestCase, published_topology
 
@@ -43,7 +44,9 @@ def layout(algorithm, *, num_draft_entries=6, num_draft_tokens=5, block_size_fla
 def decode_manager(spec_kv_layout):
     manager = CommonKVManager.__new__(CommonKVManager)
     manager.prefill_info_table = {}
-    manager.kv_args = SimpleNamespace(page_size=PAGE, engine_rank=0)
+    manager.kv_args = SimpleNamespace(
+        page_size=PAGE, engine_rank=0, watermark_policy=None
+    )
     manager.kv_cache_dtype_str = "bf16"
     manager.kv_layout = None
     manager.dsv41_spec_layout = None
@@ -146,6 +149,19 @@ class TestSpecKVLayout(CustomTestCase):
                         )
                     self.assertNotIn("spec_kv_layout", get.call_args.args[0])
 
+    def test_decode_discovers_only_compatible_watermark_peers(self):
+        for local, remote in (("x", "x"), ("x", None), (None, "x"), ("x", "y")):
+            manager = decode_manager({})
+            manager.kv_args.watermark_policy = local
+            with patch(
+                "sglang.srt.disaggregation.common.conn.requests.get",
+                return_value=prefill_info(None, watermark_policy=remote),
+            ):
+                self.assertEqual(
+                    manager.try_ensure_parallel_info("peer"), local == remote
+                )
+                self.assertEqual("peer" in manager.prefill_info_table, local == remote)
+
     def test_decode_ignores_fields_it_does_not_know(self):
         manager = decode_manager({})
         with patch(
@@ -194,6 +210,12 @@ class TestSpecKVLayoutBootstrap(CustomTestCase):
                 self.assertEqual(payload.get("spec_kv_layout"), expected)
                 self.assertEqual("spec_kv_layout" in payload, expected is not None)
 
+    def test_a_retried_registration_counts_once(self):
+        server = bootstrap_server()
+        for _ in range(2):
+            self.assertEqual(register(server, self.row).status, 200)
+        self.assertFalse(server._is_ready())
+
     def test_known_layouts_must_agree_across_ranks(self):
         server = bootstrap_server()
         self.assertEqual(register(server, self.row, spec_kv_layout=DSPARK).status, 200)
@@ -203,6 +225,30 @@ class TestSpecKVLayoutBootstrap(CustomTestCase):
             400,
         )
         self.assertEqual(route(server)[0], 503)
+
+
+class TestVersionNegotiation(CustomTestCase):
+    def test_decode_picks_the_highest_common_version_pair(self):
+        v0_v1 = {0: (0, 0), 1: (1, 2)}
+        cases = {
+            "prefill predates negotiation": (v0_v1, None, (0, 0)),
+            "highest common Header Ver and Transport Ver": (
+                v0_v1,
+                {0: (0, 0), 1: (1, 1)},
+                (1, 1),
+            ),
+            "Header Ver whose transport ranges are disjoint is skipped": (
+                {0: (0, 0), 1: (2, 2)},
+                {0: (0, 0), 1: (1, 1)},
+                (0, 0),
+            ),
+            "no common Header Ver": ({1: (1, 1)}, {0: (0, 0)}, None),
+        }
+        for name, (local, remote, expected) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(
+                    negotiate_versions(local=local, remote=remote), expected
+                )
 
 
 if __name__ == "__main__":

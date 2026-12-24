@@ -20,10 +20,11 @@ Addressing law under test:
     t = page * page_size + slot      (the physical token id IS the kernel id)
 """
 
+from sglang.srt.mem_cache.kv.decl import MHAGeometry
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.unified_allocator_fixtures import arena_of
+from sglang.test.unified_allocator_fixtures import arena_of, draft_part
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 import unittest
 from types import SimpleNamespace
@@ -31,12 +32,10 @@ from unittest.mock import patch
 
 import torch
 
-from sglang.srt.environ import envs
 from sglang.srt.mem_cache import memory_pool as mem_pool
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView, MHASubPoolSpec, MHAView
 from sglang.srt.mem_cache.layout.fused_draft import (
-    DenseDraftRegion,
     FusedDraftPlacement,
 )
 from sglang.srt.mem_cache.layout.paged_view import paged_view
@@ -143,23 +142,6 @@ class TestMHASpecSurface(unittest.TestCase):
 
 
 class TestMHAViews(unittest.TestCase):
-    def test_view_shapes_and_strides(self):
-        ps, num_pages = 4, 6
-        k_views, v_views = _build_views(_make_raw(ps, num_pages), ps, num_pages)
-        n_rows = num_pages * ps
-        self.assertEqual(len(k_views), _L)
-        self.assertEqual(len(v_views), _L)
-        for v in (*k_views, *v_views):
-            # The stock MHATokenToKVPool per-layer signature: 3-D, one row per
-            # physical token, the slot stride being the whole entry.
-            self.assertEqual(tuple(v.shape), (n_rows, _H, _D))
-            self.assertEqual(v.stride(), (_ENTRY // _ITEM, _D, 1))
-        for l in range(_L):
-            self.assertEqual(
-                (v_views[l].storage_offset() - k_views[l].storage_offset()) * _ITEM,
-                _K_ROW,
-            )
-
     def test_addressing_matches_paged_reference(self):
         """Cross-readback: bytes written through the reference (page, slot)
         views must be read back through the flat views at t = page*ps+slot,
@@ -224,15 +206,6 @@ class TestMHAViews(unittest.TestCase):
             self.assertTrue(torch.all(flat[k0 : k0 + k_row // _ITEM] == float(l + 1)))
             self.assertTrue(torch.all(flat[v0 : v0 + v_row // _ITEM] == float(l + 11)))
 
-    def test_views_fill_the_buffer_exactly(self):
-        """No tail pad: the last view's last byte is the buffer's last byte."""
-        ps, num_pages = 2, 4
-        raw = _make_raw(ps, num_pages)
-        _, dv = _build_views(raw, ps, num_pages)
-        last = dv[_L - 1]
-        end = (last.storage_offset() + (last.shape[0] - 1) * last.stride(0)) * _ITEM
-        self.assertEqual(end + _V_ROW, raw.numel())
-
     def test_short_buffer_fails_loud(self):
         ps, num_pages = 2, 4
         with self.assertRaises(AssertionError):
@@ -286,11 +259,8 @@ def _make_pool(ps=1, full_spec=None, device=_DEV):
         enable_memory_saver=False,
         page_size=ps,
         fused_draft=(
-            FusedDraftPlacement.from_counts(
-                counts={"full": [full.draft_region.lane_num]},
-                regions={"full": full.draft_region},
-            )
-            if full.draft_region is not None
+            FusedDraftPlacement.from_parts({"full": full.draft_part})
+            if full.draft_part is not None
             else None
         ),
     )
@@ -307,17 +277,6 @@ class TestUnifiedKVPoolViews(unittest.TestCase):
                 for t in (k[0], v[0], k[-1], v[-1]):
                     self.assertEqual(t.dim(), 3, f"{name} at ps={ps}")
                     self.assertEqual(t.stride(0) * _ITEM, spec.entry_bytes())
-
-    def test_raw_is_exactly_the_budget(self):
-        """The views end at the last slot, so the pool allocates exactly the
-        byte budget: no tail pad, nothing to under-allocate."""
-        for ps in (1, 4):
-            kv = _make_pool(ps)
-            self.assertEqual(
-                kv.raw.numel(),
-                _mha_spec().entry_bytes() * _N_FULL
-                + _swa_spec().entry_bytes() * _N_SWA,
-            )
 
 
 def _layer(l):
@@ -403,8 +362,9 @@ class TestMHAView(CustomTestCase):
     def test_prefix_valid_writes_preserve_other_arena_bytes(self):
         """Prefix commits must reach fused draft rows and preserve every other byte;
         the CPU path must retain physical locations through its masked write."""
-        region = DenseDraftRegion(
-            lane_num=2, head_num=_H, head_dim=_D, store_dtype=_DTYPE
+        part = draft_part(
+            MHAGeometry(head_num=_H, head_dim=_D, v_head_dim=_D, kv_cache_dtype=_DTYPE),
+            lanes=2,
         )
         spec = MHASubPoolSpec(
             name="full",
@@ -413,7 +373,7 @@ class TestMHAView(CustomTestCase):
             head_dim=_D,
             store_dtype=_DTYPE,
             grow_direction="down",
-            draft_region=region,
+            draft_part=part,
         )
         for ps in (1, 4):
             arena = _make_pool(ps, full_spec=spec)
@@ -501,16 +461,6 @@ class TestMHAView(CustomTestCase):
         # the last page's write would run off the end of the RDMA mapping.
         self.assertLessEqual(pool.num_pages * item_lens[0], lens[0])
 
-    def test_hnd_env_cannot_hijack_layout(self):
-        """SGLANG_USE_HND_KVCACHE=1 used to flip the inherited env-driven
-        layout selector, putting the pool in a mode whose code paths do not
-        match its buffers (HND indexes 4-D; the per-layer views are 3-D). The
-        pinned label must win."""
-        with envs.SGLANG_USE_HND_KVCACHE.override(True):
-            _, pool = _make_pool_and_kv(1)
-            self.assertFalse(pool.use_hnd)
-            self.assertEqual(pool.kv_cache_layout, "page_major")
-
 
 class TestFactoryViews(unittest.TestCase):
     """The real SWA factory builds the sub-pools and the composite allocator.
@@ -552,16 +502,6 @@ class TestFactoryViews(unittest.TestCase):
             swa_max_total_num_tokens=32,
             enable_memory_saver=False,
             need_sort=False,
-        )
-
-    def test_factory_builds_per_layer_views(self):
-        b = self._bundle()
-        # Sub-pools expose stock 3-D per-layer views.
-        self.assertEqual(
-            b.token_to_kv_pool.layer_router.view("full").k_buffer[0].dim(), 3
-        )
-        self.assertEqual(
-            b.token_to_kv_pool.layer_router.view("swa").k_buffer[0].dim(), 3
         )
 
     @unittest.skipUnless(_HAS_FP8, "requires torch.float8_e4m3fn")

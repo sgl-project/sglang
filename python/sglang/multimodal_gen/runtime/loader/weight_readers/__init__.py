@@ -5,6 +5,9 @@ from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.runtime.loader.weight_readers.base import (
     WeightReader,
 )
+from sglang.multimodal_gen.runtime.loader.weight_readers.parallel_safetensors import (
+    ParallelSafetensorsReader,
+)
 from sglang.multimodal_gen.runtime.loader.weight_readers.runai_streamer import (
     RunaiStreamerReader,
 )
@@ -16,7 +19,11 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 logger = init_logger(__name__)
 
 # The fallback is last and always available, so selection cannot come up empty.
-_READERS: tuple[type, ...] = (RunaiStreamerReader, SafetensorsMmapReader)
+_READERS: tuple[type, ...] = (
+    ParallelSafetensorsReader,
+    RunaiStreamerReader,
+    SafetensorsMmapReader,
+)
 FALLBACK_READER = SafetensorsMmapReader
 
 
@@ -43,6 +50,8 @@ def select_weight_reader(
                 f"unknown weight reader {requested!r}; "
                 f"available: {available_reader_names()}"
             )
+    elif envs.SGLANG_DIFFUSION_PARALLEL_SAFETENSORS:
+        chosen = ParallelSafetensorsReader
     elif envs.SGLANG_USE_RUNAI_MODEL_STREAMER and RunaiStreamerReader.is_available():
         chosen = RunaiStreamerReader
     else:
@@ -67,6 +76,7 @@ def select_weight_reader(
 
 __all__ = [
     "FALLBACK_READER",
+    "ParallelSafetensorsReader",
     "RunaiStreamerReader",
     "SafetensorsMmapReader",
     "WeightReader",

@@ -281,26 +281,13 @@ def gemma_qkv_rmsnorm(
 
     if M <= 256 or (M == 512 and is_sm100_supported()):
         total_heads = num_q_heads + (2 * num_kv_heads if has_kv else 0)
-        _gemma_qkv_rmsnorm_kernel[(M, total_heads)](
-            q,
-            k if has_kv else q,
-            v if has_kv else q,
-            q_weight,
-            k_weight if has_kv else q_weight,
-            q.stride(0),
-            k.stride(0) if has_kv else 0,
-            v.stride(0) if has_kv else 0,
-            NUM_Q_HEADS=num_q_heads,
-            NUM_KV_HEADS=num_kv_heads if has_kv else 0,
-            HEAD_DIM=head_dim,
-            eps=eps,
-            HAS_KV=has_kv,
-            BY_HEAD=True,
-            BLOCK=BLOCK,
-        )
-        return
+        grid = (M, total_heads)
+        by_head = True
+    else:
+        grid = (M,)
+        by_head = False
 
-    _gemma_qkv_rmsnorm_kernel[(M,)](
+    _gemma_qkv_rmsnorm_kernel[grid](
         q,
         k if has_kv else q,
         v if has_kv else q,
@@ -314,7 +301,7 @@ def gemma_qkv_rmsnorm(
         HEAD_DIM=head_dim,
         eps=eps,
         HAS_KV=has_kv,
-        BY_HEAD=False,
+        BY_HEAD=by_head,
         BLOCK=BLOCK,
     )
 

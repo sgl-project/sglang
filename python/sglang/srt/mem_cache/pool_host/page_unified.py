@@ -36,9 +36,12 @@ L3, and neither side has to ask which.
 
 from __future__ import annotations
 
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import msgspec
+
+if TYPE_CHECKING:
+    from sglang.srt.mem_cache.device_pool_info import MHABufferInfo, MLABufferInfo
 
 # Byte order identity, recorded in the L3 namespace digest. Bump when the axis
 # order changes, so old objects miss instead of deserializing permuted.
@@ -167,6 +170,7 @@ def resolve_kv_host_geometry(
     use_mla: bool,
     draft_layer_num: int = 0,
     override_kv_cache_dim: int | None = None,
+    buffer_info: MHABufferInfo | MLABufferInfo | None = None,
 ) -> KVHostGeometry:
     """Resolve physical host/staging dimensions, independent of capacity and keys.
 
@@ -178,12 +182,19 @@ def resolve_kv_host_geometry(
         target_layer_num = (
             target_layer_num + kv_pool.layer_shard_size - 1
         ) // kv_pool.layer_shard_size
+    elif use_mla and buffer_info is not None:
+        # Shared-KV elision leaves fewer MLA slots than model layers.
+        target_layer_num = len(buffer_info.layer_indices)
     if layout != "page_unified":
         return KVHostGeometry(target_layer_num, None)
 
     from sglang.srt.mem_cache.hicache_key_scheme import resolve_head_group_num
 
-    info = kv_pool.get_device_pool_infos()[0].buffer_info
+    info = (
+        kv_pool.get_device_pool_infos()[0].buffer_info
+        if buffer_info is None
+        else buffer_info
+    )
     return KVHostGeometry(
         target_layer_num,
         PageUnifiedLayout(

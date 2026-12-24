@@ -10,12 +10,13 @@ import unittest
 from unittest.mock import patch
 
 import torch
+from triton import knobs
 
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
 E, TOPK, HIDDEN, INTER, BLOCK = 256, 8, 2048, 512, [128, 128]
 CASES = ((1, 16), (32, 16), (300, 32), (2048, 64))  # (num_tokens, BLOCK_SIZE_M)
@@ -125,6 +126,19 @@ class TestMoeTmaDownPaddingRows(CustomTestCase):
                         self.assertFalse(tma.isnan().any())
                         self.assertGreater(ref.abs().max().item(), 0.1)
                         self.assertTrue(torch.equal(tma, ref))
+
+    def test_bf16_tma_down_passes_device_asserts(self):
+        """Debug builds compile the kernel's device asserts; the unquantized TMA
+        down GEMM must satisfy them."""
+        with (
+            patch.object(knobs.runtime, "debug", True),
+            get_context().override_server_args(enable_deterministic_inference=False),
+            get_parallel().override(tp_group=None),
+        ):
+            tma = self._layer(32, 16, down_tma=True, fp8=False)
+            torch.cuda.synchronize()
+            ref = self._layer(32, 16, down_tma=False, fp8=False)
+        self.assertTrue(torch.equal(tma, ref))
 
 
 @unittest.skipUnless(

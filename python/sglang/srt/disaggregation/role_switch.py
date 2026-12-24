@@ -10,7 +10,7 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Callable, Optional, Tuple
 
-from sglang.srt.disaggregation.common.conn import CommonKVReceiver
+from sglang.srt.disaggregation.common.conn import CommonKVManager, CommonKVReceiver
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.io_struct import PdRoleSwitchReqInput, PdRoleSwitchReqOutput
 from sglang.srt.managers.scheduler_components.request_list import (
@@ -141,9 +141,9 @@ def handle_pd_role_switch(
         # is no in-place rollback.
         try:
             teardown_disaggregation(scheduler)
+            scheduler.gc_controller.on_cache_reset()
             get_context().override("role_switch.flip", disaggregation_mode=new_role)
             scheduler.init_disaggregation()
-            scheduler._sync_disaggregation_mode_to_subcomponents()
         except Exception as e:
             scheduler._pd_role_switch_unhealthy = True
             logger.critical(
@@ -260,6 +260,9 @@ def teardown_disaggregation(scheduler: Scheduler) -> None:
             km = getattr(q, "kv_manager", None)
             if km is not None:
                 km.teardown()
+                if isinstance(km, CommonKVManager):
+                    # decode engines must drop its endpoints: a failure fails the switch
+                    km.deregister_from_bootstrap()
             scheduler.disagg_prefill_bootstrap_queue = None
     elif mode == DisaggregationMode.DECODE:
         q = getattr(scheduler, "disagg_decode_prealloc_queue", None)

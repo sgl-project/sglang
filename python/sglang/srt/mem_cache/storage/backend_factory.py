@@ -3,16 +3,13 @@
 
 import importlib
 import logging
-from typing import TYPE_CHECKING, Any, Dict
+from typing import Any, Dict
 
 from sglang.srt.mem_cache.hicache_storage import (
     HiCacheStorage,
     HiCacheStorageConfig,
     _maybe_wrap_hicache_storage_failure_injector,
 )
-
-if TYPE_CHECKING:
-    pass
 
 logger = logging.getLogger(__name__)
 
@@ -177,23 +174,22 @@ class StorageBackendFactory:
         storage_config: HiCacheStorageConfig,
         mem_pool_host: Any,
     ) -> HiCacheStorage:
-        """Create built-in backend with original initialization logic."""
-        if backend_name in ("file", "sim"):
+        if backend_name in ("file", "sim", "nixl", "tensorcast"):
             return backend_class(storage_config)
-        elif backend_name == "fast_file":
+        if backend_name in (
+            "fast_file",
+            "mooncake",
+            "kvcr",
+            "npu_memcache",
+            "aibrix",
+            "eic",
+            "simm",
+            "mori",
+            "shm",
+            "seaweedfs",
+        ):
             return backend_class(storage_config, mem_pool_host)
-        elif backend_name == "nixl":
-            return backend_class(storage_config)
-        elif backend_name == "mooncake":
-            backend = backend_class(storage_config, mem_pool_host)
-            return backend
-        elif backend_name == "npu_memcache":
-            backend = backend_class(storage_config, mem_pool_host)
-            return backend
-        elif backend_name == "aibrix":
-            backend = backend_class(storage_config, mem_pool_host)
-            return backend
-        elif backend_name == "hf3fs":
+        if backend_name == "hf3fs":
             # Calculate bytes_per_page based on memory pool layout
             if mem_pool_host.layout in ["page_first", "page_first_direct"]:
                 bytes_per_page = (
@@ -210,101 +206,31 @@ class StorageBackendFactory:
                     "layouts: page_first, page_first_direct, layer_first."
                 )
 
-            dtype = mem_pool_host.dtype
-            return backend_class.from_env_config(bytes_per_page, dtype, storage_config)
-        elif backend_name == "eic":
-            return backend_class(storage_config, mem_pool_host)
-        elif backend_name == "simm":
-            return backend_class(storage_config, mem_pool_host)
-        elif backend_name == "mori":
-            return backend_class(storage_config, mem_pool_host)
-        elif backend_name == "shm":
-            return backend_class(storage_config, mem_pool_host)
-        elif backend_name == "seaweedfs":
-            return backend_class(storage_config, mem_pool_host)
-        elif backend_name == "tensorcast":
-            return backend_class(storage_config)
-        else:
-            raise ValueError(f"Unknown built-in backend: {backend_name}")
+            return backend_class.from_env_config(
+                bytes_per_page, mem_pool_host.dtype, storage_config
+            )
+        raise ValueError(f"Unknown built-in backend: {backend_name}")
 
 
-# Register built-in storage backends
-StorageBackendFactory.register_backend(
-    "file", "sglang.srt.mem_cache.hicache_storage", "HiCacheFile"
-)
-
-StorageBackendFactory.register_backend(
-    "fast_file",
-    "sglang.srt.mem_cache.storage.fast_file.fast_file_store",
-    "HiCacheFastFile",
-)
-
-StorageBackendFactory.register_backend(
-    "sim", "sglang.srt.mem_cache.storage.sim_storage", "SimHiCacheStorage"
-)
-
-StorageBackendFactory.register_backend(
-    "nixl",
-    "sglang.srt.mem_cache.storage.nixl.hicache_nixl",
-    "HiCacheNixl",
-)
-
-StorageBackendFactory.register_backend(
-    "mooncake",
-    "sglang.srt.mem_cache.storage.mooncake_store.mooncake_store",
-    "MooncakeStore",
-)
-
-StorageBackendFactory.register_backend(
-    "npu_memcache",
-    "sglang.srt.mem_cache.storage.npu_memcache.npu_memcache_store",
-    "NpuMemcacheStore",
-)
-
-StorageBackendFactory.register_backend(
-    "hf3fs",
-    "sglang.srt.mem_cache.storage.hf3fs.storage_hf3fs",
-    "HiCacheHF3FS",
-)
-
-StorageBackendFactory.register_backend(
-    "aibrix",
-    "sglang.srt.mem_cache.storage.aibrix_kvcache.aibrix_kvcache_storage",
-    "AibrixKVCacheStorage",
-)
-
-StorageBackendFactory.register_backend(
-    "eic",
-    "sglang.srt.mem_cache.storage.eic.eic_storage",
-    "EICStorage",
-)
-
-StorageBackendFactory.register_backend(
-    "simm",
-    "sglang.srt.mem_cache.storage.simm.hicache_simm",
-    "HiCacheSiMM",
-)
-
-StorageBackendFactory.register_backend(
-    "mori",
-    "sglang.srt.mem_cache.storage.umbp.umbp_store",
-    "UMBPStore",
-)
-
-StorageBackendFactory.register_backend(
-    "shm",
-    "sglang.srt.mem_cache.storage.shm",
-    "HiCacheShm",
-)
-
-StorageBackendFactory.register_backend(
-    "tensorcast",
-    "sglang.srt.mem_cache.storage.tensorcast_store.tensorcast_store",
-    "TensorcastStore",
-)
-
-StorageBackendFactory.register_backend(
-    "seaweedfs",
-    "sglang.srt.mem_cache.storage.seaweedfs.seaweedfs_store",
-    "SeaweedFSStore",
-)
+# Keep registration lazy so optional storage dependencies are only loaded on use.
+for _name, _module, _cls in (
+    ("file", "hicache_storage", "HiCacheFile"),
+    ("fast_file", "storage.fast_file.fast_file_store", "HiCacheFastFile"),
+    ("sim", "storage.sim_storage", "SimHiCacheStorage"),
+    ("nixl", "storage.nixl.hicache_nixl", "HiCacheNixl"),
+    ("mooncake", "storage.mooncake_store.mooncake_store", "MooncakeStore"),
+    ("kvcr", "storage.kvcr.kvcr_store", "KVCRStore"),
+    ("npu_memcache", "storage.npu_memcache.npu_memcache_store", "NpuMemcacheStore"),
+    ("hf3fs", "storage.hf3fs.storage_hf3fs", "HiCacheHF3FS"),
+    ("aibrix", "storage.aibrix_kvcache.aibrix_kvcache_storage", "AibrixKVCacheStorage"),
+    ("eic", "storage.eic.eic_storage", "EICStorage"),
+    ("simm", "storage.simm.hicache_simm", "HiCacheSiMM"),
+    ("mori", "storage.umbp.umbp_store", "UMBPStore"),
+    ("shm", "storage.shm", "HiCacheShm"),
+    ("tensorcast", "storage.tensorcast_store.tensorcast_store", "TensorcastStore"),
+    ("seaweedfs", "storage.seaweedfs.seaweedfs_store", "SeaweedFSStore"),
+):
+    StorageBackendFactory.register_backend(
+        _name, f"sglang.srt.mem_cache.{_module}", _cls
+    )
+del _name, _module, _cls

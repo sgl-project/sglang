@@ -10,6 +10,7 @@ import numpy as np
 from PIL import Image
 
 from sglang.multimodal_gen.configs.sample.cosmos3 import Cosmos3SamplingParams
+from sglang.multimodal_gen.runtime.entrypoints.local_media import admit_media
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 
 
@@ -169,7 +170,7 @@ def build_cosmos3_action_sampling_params(
         )
 
     images = _images_from_observation(observation)
-    video_path = options.get("video_path") or observation.get("video")
+    video_path = admit_media(options.get("video_path") or observation.get("video"))
     if action_mode == "policy" and not images:
         raise ValueError("Cosmos3 policy input requires an observation image")
     if action_mode == "inverse_dynamics" and video_path is None:
@@ -201,6 +202,9 @@ def build_cosmos3_action_sampling_params(
     prompt = _action_prompt(prompt, batch_size)
     sampling_kwargs = {
         "request_id": payload.get("request_id") or payload.get("id"),
+        "allow_dynamic_batching": (payload.get("runtime") or {}).get(
+            "allow_dynamic_batching"
+        ),
         "prompt": prompt,
         "image_path": image_path,
         "video_path": video_path,

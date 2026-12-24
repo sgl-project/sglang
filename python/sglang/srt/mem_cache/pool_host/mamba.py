@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import logging
-import os
 import threading
 from typing import Optional, Sequence
 
@@ -28,9 +27,6 @@ _is_npu = is_npu()
 _is_xpu = is_xpu()
 # XPU ops only when no CUDA/ROCm backend is present, matching the imports below.
 _use_xpu_mamba_ops = _is_xpu and not (_is_cuda or _is_hip)
-transfer_state_per_layer_direct_pf_lf = None
-transfer_state_all_layer_direct_lf_pf = None
-transfer_mamba_state = None
 if _is_cuda or _is_hip:
     from sgl_kernel.kvcacheio import (
         transfer_kv_all_layer_direct_lf_pf,
@@ -49,19 +45,10 @@ elif _is_xpu:
         transfer_kv_per_layer_direct_pf_lf,
     )
 if _is_npu:
-    from sgl_kernel_npu.kvcacheio import TransferDirection
-
-    try:
-        from sgl_kernel_npu.kvcacheio import transfer_mamba_state
-    except ImportError:
-        transfer_mamba_state = None
-    try:
-        from sgl_kernel_npu.kvcacheio import (
-            transfer_state_all_layer_direct_lf_pf,
-            transfer_state_per_layer_direct_pf_lf,
-        )
-    except ImportError:
-        pass
+    from sgl_kernel_npu.operators.data_move import (
+        transfer_kv_all_layer_direct_lf_pf,
+        transfer_kv_per_layer_direct_pf_lf,
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -69,19 +56,6 @@ logger = logging.getLogger(__name__)
 # Caps the XPU slot-stacking buffer at ~1% of a 24 GB Arc Pro B60, inside the
 # device headroom mem-fraction-static leaves; arbitrary, not measured.
 _XPU_STACK_CHUNK_BYTES = 256 << 20
-
-_NPU_HICACHE_MAMBA_IO_ENV = "SGLANG_NPU_HICACHE_MAMBA_IO"
-_NPU_HICACHE_MAMBA_IO_MODES = {"sync", "async"}
-
-
-def _npu_hicache_mamba_io_mode() -> str:
-    mode = os.getenv(_NPU_HICACHE_MAMBA_IO_ENV, "sync").strip().lower()
-    if mode not in _NPU_HICACHE_MAMBA_IO_MODES:
-        raise ValueError(
-            f"{_NPU_HICACHE_MAMBA_IO_ENV} must be one of "
-            f"{sorted(_NPU_HICACHE_MAMBA_IO_MODES)}, got {mode!r}."
-        )
-    return mode
 
 
 class MambaPoolHost(HostKVCache):
@@ -106,6 +80,8 @@ class MambaPoolHost(HostKVCache):
     # skip __init__, still read an empty pair rather than raising.
     slot_state_device_tensors: tuple = ()
     slot_state_buffers: tuple = ()
+    # Per side state: its device pointer for the Mamba transfer kernel, or None (blocking copy).
+    slot_state_device_ptrs: tuple = ()
 
     def __init__(
         self,
@@ -209,6 +185,11 @@ class MambaPoolHost(HostKVCache):
             self.allocator,
             self._buffer_device,
         )
+        from sglang.srt.mem_cache.pool_host.rocm_budget import clamp_mamba_pool
+
+        allocation_bytes, available_bytes = clamp_mamba_pool(
+            self, host_size, allocation_bytes, available_bytes
+        )
         if allocation_bytes > available_bytes:
             raise ValueError(
                 f"Not enough host memory available. Requesting "
@@ -238,35 +219,10 @@ class MambaPoolHost(HostKVCache):
         ]
 
         self.kv_buffer = self.init_kv_buffer()
-        self._configure_npu_mamba_io()
+        self._init_slot_state_device_ptrs()
         self._init_write_back_staging_buffers()
         self.lock = threading.RLock()
         self.clear()
-
-    def _configure_npu_mamba_io(self) -> None:
-        mode = _npu_hicache_mamba_io_mode()
-        if mode == "sync":
-            logger.info("NPU HiCache Mamba state transfer mode: sync torch fallback.")
-            return
-
-        required_ops = (
-            transfer_state_per_layer_direct_pf_lf,
-            transfer_state_all_layer_direct_lf_pf,
-        )
-        required_torch_ops = (
-            "transfer_state_per_layer_direct_pf_lf",
-            "transfer_state_all_layer_direct_lf_pf",
-        )
-        if any(op is None for op in required_ops) or any(
-            not hasattr(torch.ops.npu, op_name) for op_name in required_torch_ops
-        ):
-            raise RuntimeError(
-                "NPU HiCache Mamba async state transfer requires "
-                "the per-layer PF->LF and all-layer LF->PF direct operators "
-                "from sgl-kernel-npu."
-            )
-
-        logger.info("NPU HiCache Mamba state transfer mode: native async.")
 
     def init_kv_buffer(self):
         _host_alloc = ALLOC_MEMORY_FUNCS[self._buffer_device.type]
@@ -396,9 +352,6 @@ class MambaPoolHost(HostKVCache):
 
     @synchronized
     def clear(self):
-        self.mem_state = torch.zeros(
-            (self.size,), dtype=torch.uint8, device=self.device
-        )
         self.free_slots = torch.arange(self.size, dtype=torch.int64)
         self.release_slots = []
         self.num_release_slots = 0
@@ -535,21 +488,22 @@ class MambaPoolHost(HostKVCache):
                 page_size=1,
             )
         elif io_backend == "kernel_ascend":
-            if _npu_hicache_mamba_io_mode() == "async":
-                transfer_state_per_layer_direct_pf_lf(
-                    src=src,
-                    dst=dst,
-                    src_indices=src_indices,
-                    dst_indices=dst_indices,
-                    layer_id=layer_id,
-                )
-            else:
-                host_indices = src_indices.to(dtype=torch.int64, device=src.device)
-                device_indices = dst_indices.to(dtype=torch.int64, device=dst.device)
-                values = (
-                    src.select(1, layer_id).index_select(0, host_indices).select(1, 0)
-                )
-                dst.index_copy_(0, device_indices, values.to(device=dst.device))
+            # Keep the indices host-resident: the AIV backend validates them
+            # on the CPU without an NPU-to-CPU sync and uploads them with the
+            # submission. auto selects the fused AIV kernel (the host pool is
+            # DVA-registered via the npu_host_memory backend and each batch
+            # writes a destination slot at most once); aclrt remains an
+            # explicit fallback.
+            src_indices = src_indices.to(dtype=torch.int64)
+            dst_indices = dst_indices.to(dtype=torch.int64)
+            transfer_kv_per_layer_direct_pf_lf(
+                src=src,
+                dst=dst,
+                src_indices=src_indices,
+                dst_indices=dst_indices,
+                layer_id=layer_id,
+                impl="auto",
+            )
         else:
             raise ValueError(f"Unsupported io_backend: {io_backend}")
 
@@ -668,48 +622,27 @@ class MambaPoolHost(HostKVCache):
                 page_size=1,
             )
         elif io_backend == "kernel_ascend":
-            if not isinstance(src_layers, torch.Tensor):
-                # Packed drafts live in separate allocations; the NPU bulk
-                # kernels require a single contiguous layer-first tensor.
-                host_indices = dst_indices.to(dtype=torch.int64, device=dst.device)
-                for layer_id, src in enumerate(src_layers):
-                    device_indices = src_indices.to(
-                        dtype=torch.int64, device=src.device
-                    )
-                    values = src.index_select(0, device_indices).to(device=dst.device)
-                    dst[:, layer_id, 0].index_copy_(0, host_indices, values)
-            elif _npu_hicache_mamba_io_mode() == "async":
-                transfer_state_all_layer_direct_lf_pf(
-                    device_states=[src_layers],
-                    host_states=[dst],
-                    device_indices=src_indices,
-                    host_indices=dst_indices,
-                )
-            elif transfer_mamba_state is not None:
-                # NPU: mirror the load path — the dedicated kernel transfers all
-                # layers at once via a single 2D strided copy
-                # (device layer-first -> host page-first).
-                transfer_mamba_state(
-                    device_buf=src_layers,
-                    host_buf=dst,
-                    device_indices=src_indices,
-                    host_indices=dst_indices,
-                    direction=TransferDirection.D2H,
-                )
+            if isinstance(src_layers, torch.Tensor):
+                device_states, host_states = [src_layers], [dst]
             else:
-                # Per-layer fallback when the dedicated kernel is unavailable.
-                device_indices = src_indices.to(
-                    dtype=torch.int64, device=src_layers.device
-                )
-                host_indices = dst_indices.to(dtype=torch.int64, device=dst.device)
-                values = (
-                    src_layers.index_select(1, device_indices)
-                    .movedim(0, 1)
-                    .unsqueeze(2)
-                    .contiguous()
-                    .to(device=dst.device)
-                )
-                dst.index_copy_(0, host_indices, values)
+                # One component per layer; the AIV backend splits component
+                # lists larger than its per-submission limit across
+                # consecutive submissions.
+                device_states = [layer.unsqueeze(0) for layer in src_layers]
+                host_states = [dst.narrow(1, i, 1) for i in range(len(src_layers))]
+            # Keep the indices host-resident: the AIV backend validates them
+            # on the CPU without an NPU-to-CPU sync and uploads them with the
+            # submission. auto selects the fused AIV kernel; aclrt remains an
+            # explicit fallback.
+            src_indices = src_indices.to(dtype=torch.int64)
+            dst_indices = dst_indices.to(dtype=torch.int64)
+            transfer_kv_all_layer_direct_lf_pf(
+                device_states=device_states,
+                host_states=host_states,
+                device_indices=src_indices,
+                host_indices=dst_indices,
+                impl="auto",
+            )
         else:
             raise ValueError(f"Unsupported io_backend: {io_backend}")
 
@@ -738,55 +671,30 @@ class MambaPoolHost(HostKVCache):
         # before that layer's completion event, which is what every reader of a
         # restored slot waits on.
         if layer_id == 0:
-            self._transfer_slot_states(host_indices, device_indices, to_device=True)
-        if (
-            io_backend == "kernel_ascend"
-            and transfer_mamba_state is not None
-            and not self.mtp_draft_buffer_infos
-        ):
-            # NPU: transfer all layers at once via dedicated kernel.
-            # layer_id == 0 covers every layer, so later calls must skip.
-            if layer_id == 0:
-                # no ssm state on conv-only models: a 0-size batched
-                # transfer errors, same guard as the per-layer path below
-                if self.temporal_state_elem_size > 0:
-                    transfer_mamba_state(
-                        device_buf=self.buffer_info.temporal,
-                        host_buf=self.temporal_buffer,
-                        device_indices=device_indices,
-                        host_indices=host_indices,
-                        direction=TransferDirection.H2D,
-                    )
-                for conv_idx in range(len(self.conv_state_shapes)):
-                    transfer_mamba_state(
-                        device_buf=self.buffer_info.conv[conv_idx],
-                        host_buf=self.conv_buffer[conv_idx],
-                        device_indices=device_indices,
-                        host_indices=host_indices,
-                        direction=TransferDirection.H2D,
-                    )
-        else:
-            # no ssm state on conv-only models: nothing to transfer
-            if self.temporal_state_elem_size > 0:
-                self._copy_tensor_pf_lf(
-                    src=self.temporal_buffer,
-                    dst=temporal_layers[layer_id],
-                    src_indices=host_indices,
-                    dst_indices=device_indices,
-                    layer_id=layer_id,
-                    num_layers=self.num_mamba_layers,
-                    io_backend=io_backend,
-                )
-            for conv_idx in range(len(self.conv_state_shapes)):
-                self._copy_tensor_pf_lf(
-                    src=self.conv_buffer[conv_idx],
-                    dst=conv_layers[conv_idx][layer_id],
-                    src_indices=host_indices,
-                    dst_indices=device_indices,
-                    layer_id=layer_id,
-                    num_layers=self.num_mamba_layers,
-                    io_backend=io_backend,
-                )
+            self._transfer_slot_states(
+                host_indices, device_indices, to_device=True, io_backend=io_backend
+            )
+        # no ssm state on conv-only models: nothing to transfer
+        if self.temporal_state_elem_size > 0:
+            self._copy_tensor_pf_lf(
+                src=self.temporal_buffer,
+                dst=temporal_layers[layer_id],
+                src_indices=host_indices,
+                dst_indices=device_indices,
+                layer_id=layer_id,
+                num_layers=self.num_mamba_layers,
+                io_backend=io_backend,
+            )
+        for conv_idx in range(len(self.conv_state_shapes)):
+            self._copy_tensor_pf_lf(
+                src=self.conv_buffer[conv_idx],
+                dst=conv_layers[conv_idx][layer_id],
+                src_indices=host_indices,
+                dst_indices=device_indices,
+                layer_id=layer_id,
+                num_layers=self.num_mamba_layers,
+                io_backend=io_backend,
+            )
 
     def backup_from_device_all_layer(
         self, device_pool, host_indices, device_indices, io_backend="kernel"
@@ -831,18 +739,69 @@ class MambaPoolHost(HostKVCache):
                 can_use_jit=self._conv_can_use_jit[conv_idx],
                 src_ptrs=self.conv_device_ptrs[conv_idx],
             )
-        self._transfer_slot_states(host_indices, device_indices, to_device=False)
+        self._transfer_slot_states(
+            host_indices, device_indices, to_device=False, io_backend=io_backend
+        )
 
-    def _transfer_slot_states(self, host_indices, device_indices, *, to_device):
+    def _init_slot_state_device_ptrs(self):
+        self.slot_state_device_ptrs = [
+            (
+                torch.tensor(
+                    [state.data_ptr()], dtype=torch.uint64, device=state.device
+                )
+                if self._slot_rows_fit_kernel(state, host_buf)
+                else None
+            )
+            for state, host_buf in zip(
+                self.slot_state_device_tensors, self.slot_state_buffers
+            )
+        ]
+
+    def _transfer_slot_states(
+        self, host_indices, device_indices, *, to_device, io_backend="kernel"
+    ):
         """Copy the registered side-state rows for these slots, one leg or the
-        other. Blocking copies: the rows are a few hundred KB per checkpoint and
-        correctness of the ordering against the completion event matters more
-        than the microseconds."""
+        other. With the kernel backend, rows the Mamba transfer kernel can move are
+        copied on the current stream, ahead of the completion event that the
+        conv/temporal rows of the same slots ride on; any other side state or
+        backend takes a blocking copy."""
         if not self.slot_state_device_tensors:
             return
-        for state, host_buf in zip(
-            self.slot_state_device_tensors, self.slot_state_buffers
+        kernel_indices = None
+        for state, host_buf, state_ptr in zip(
+            self.slot_state_device_tensors,
+            self.slot_state_buffers,
+            self.slot_state_device_ptrs or [None] * len(self.slot_state_buffers),
         ):
+            if state_ptr is not None and io_backend == "kernel":
+                if kernel_indices is None:
+                    kernel_indices = [
+                        self._kernel_slot_indices(indices, state.device)
+                        for indices in (device_indices, host_indices)
+                    ]
+                dev_idx, host_idx = kernel_indices
+                row_bytes = state.stride(0) * state.element_size()
+                if to_device:
+                    transfer_kv_mamba_pf_lf(
+                        src=host_buf,
+                        dst=state,
+                        src_indices=host_idx,
+                        dst_indices=dev_idx,
+                        layer_id=0,
+                        item_size=row_bytes,
+                        src_layout_dim=row_bytes,
+                    )
+                else:
+                    transfer_kv_mamba_lf_pf(
+                        src_ptrs=state_ptr,
+                        dst=host_buf,
+                        src_indices=dev_idx,
+                        dst_indices=host_idx,
+                        item_size=row_bytes,
+                        dst_layout_dim=row_bytes,
+                        num_layers=1,
+                    )
+                continue
             dev_idx = device_indices.reshape(-1).to(
                 device=state.device, dtype=torch.long
             )
@@ -855,6 +814,33 @@ class MambaPoolHost(HostKVCache):
             else:
                 values = state.index_select(0, dev_idx)
                 host_buf.index_copy_(0, host_idx, values.to(host_buf.device))
+
+    @staticmethod
+    def _slot_rows_fit_kernel(state: torch.Tensor, host_buf: torch.Tensor) -> bool:
+        # The kernel moves whole 16-byte words between contiguous rows; the host
+        # buffer must be pinned so the device can address it.
+        row_bytes = state.stride(0) * state.element_size()
+        return (
+            _is_cuda
+            and state.is_cuda
+            and state.is_contiguous()
+            and host_buf.is_contiguous()
+            and host_buf.is_pinned()
+            and host_buf.dtype == state.dtype
+            and host_buf.shape[1:] == state.shape[1:]
+            and row_bytes > 0
+            and row_bytes % 16 == 0
+            and state.data_ptr() % 16 == 0
+            and host_buf.data_ptr() % 16 == 0
+        )
+
+    @staticmethod
+    def _kernel_slot_indices(indices: torch.Tensor, device) -> torch.Tensor:
+        indices = indices.reshape(-1).to(dtype=torch.int64)
+        if indices.device.type == "cpu":
+            # A pageable H2D copy can wait on the stream's queued work; pinned does not.
+            indices = indices.pin_memory()
+        return indices.to(device=device, non_blocking=True)
 
     def get_data_page(self, index, flat: bool = True) -> torch.Tensor:
         data_page = torch.cat(

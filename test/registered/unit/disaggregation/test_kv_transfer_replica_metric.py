@@ -12,15 +12,16 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from sglang.srt.disaggregation.base.conn import KVTransferMetric
+from sglang.srt.disaggregation.base.conn import KVTransferMetric, StateType
 from sglang.srt.disaggregation.common.conn import CommonKVManager, CommonKVSender
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 KV_ITEM_LENS_SUM = 100
-STATE_ITEM_LENS_SUM = 7
+# Two state components with different per-index sizes (7 and 2 bytes).
+STATE_ITEM_LENS = [[3, 4], [2]]
 
 
 def _room(fan_out):
@@ -40,7 +41,9 @@ def _make_kv_mgr(is_mla_backend):
     mgr = CommonKVManager.__new__(CommonKVManager)
     mgr.is_mla_backend = is_mla_backend
     mgr.kv_item_lens_sum = KV_ITEM_LENS_SUM
-    mgr.state_item_lens_sum = STATE_ITEM_LENS_SUM
+    mgr.kv_args = SimpleNamespace(
+        state_item_lens=STATE_ITEM_LENS, state_types=[StateType.SWA, StateType.MAMBA]
+    )
     mgr._kv_replica_factor = None if is_mla_backend else 1
     return mgr
 
@@ -64,12 +67,27 @@ def _make_sender(kv_mgr):
     sender = _ConcreteKVSender.__new__(_ConcreteKVSender)
     sender._transfer_metric = KVTransferMetric()
     sender._transfer_num_kv_indices = 0
-    sender._transfer_num_state_indices = 0
+    sender._transfer_state_bytes = 0
     sender.kv_mgr = kv_mgr
     return sender
 
 
 class TestKVTransferReplicaMetric(CustomTestCase):
+    def test_dsa_tail_counts_only_live_slots(self):
+        """The tail descriptor can cover two segments of one request row."""
+        mgr = _make_kv_mgr(is_mla_backend=True)
+        mgr.resolve_kv_replica_factor(_room(2))
+        mgr.kv_args.state_types = [StateType.DSA, StateType.DSA_TAIL]
+        mgr.kv_args.state_item_lens = [[256], [96, 0, 96]]
+        for tail, live in (([], 0), ([1, 0, 1, 0, 0, 6], 1), ([1, 4, 2, 0, 1, 6], 3)):
+            with self.subTest(tail=tail):
+                sender = _make_sender(mgr)
+                sender._record_transfer_indices([], [[4, 5], tail])
+                self.assertEqual(
+                    sender.get_transfer_metric().transfer_total_bytes,
+                    (2 * 256 + live * 32) * 2,
+                )
+
     def test_mla_scales_kv_and_state_bytes_by_fan_out(self):
         # CP rank 0 replicates to 4 decode TP ranks; both kv and state scale.
         mgr = _make_kv_mgr(is_mla_backend=True)
@@ -79,9 +97,10 @@ class TestKVTransferReplicaMetric(CustomTestCase):
         self.assertEqual(mgr._kv_replica_factor, 4)
 
         sender._record_transfer_indices(
-            np.arange(8, dtype=np.int32), [np.arange(5, dtype=np.int32)]
+            np.arange(8, dtype=np.int32),
+            [np.arange(5, dtype=np.int32), np.arange(1, dtype=np.int32)],
         )
-        expected = (8 * KV_ITEM_LENS_SUM + 5 * STATE_ITEM_LENS_SUM) * 4
+        expected = (8 * KV_ITEM_LENS_SUM + 5 * 7 + 1 * 2) * 4
         self.assertEqual(sender.get_transfer_metric().transfer_total_bytes, expected)
 
 

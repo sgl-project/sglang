@@ -55,6 +55,16 @@ def _make_df(rows: list[dict]) -> pl.DataFrame:
     return df
 
 
+def _dump_row(filename: str, name: str, *, step: int = 0, dump_index: int = 0):
+    return {
+        "filename": filename,
+        "name": name,
+        "step": step,
+        "rank": 0,
+        "dump_index": dump_index,
+    }
+
+
 class TestRenderPolarsAsText:
     def test_renders_table(self) -> None:
         df = pl.DataFrame({"col_a": [1, 2], "col_b": ["x", "y"]})
@@ -87,17 +97,7 @@ class TestCollectRankInfo:
             value=torch.tensor([1, 2, 3]),
             meta={"sglang_parallel_info": sglang_info},
         )
-        df = _make_df(
-            [
-                {
-                    "filename": filename,
-                    "name": "input_ids",
-                    "step": 0,
-                    "rank": 0,
-                    "dump_index": 0,
-                }
-            ]
-        )
+        df = _make_df([_dump_row(filename, "input_ids")])
 
         rows: Optional[list[dict[str, Any]]] = _collect_rank_info(df, dump_dir=tmp_path)
 
@@ -108,17 +108,7 @@ class TestCollectRankInfo:
         assert rows[0]["pp"] == "0/1"
 
     def test_returns_none_when_no_input_ids(self, tmp_path: Path) -> None:
-        df = _make_df(
-            [
-                {
-                    "filename": "f.pt",
-                    "name": "some_other",
-                    "step": 0,
-                    "rank": 0,
-                    "dump_index": 0,
-                }
-            ]
-        )
+        df = _make_df([_dump_row("f.pt", "some_other")])
         result = _collect_rank_info(df, dump_dir=tmp_path)
         assert result is None
 
@@ -144,20 +134,8 @@ class TestCollectRankInfo:
         )
         df = _make_df(
             [
-                {
-                    "filename": f1,
-                    "name": "input_ids",
-                    "step": 0,
-                    "rank": 0,
-                    "dump_index": 0,
-                },
-                {
-                    "filename": f2,
-                    "name": "input_ids",
-                    "step": 1,
-                    "rank": 0,
-                    "dump_index": 1,
-                },
+                _dump_row(f1, "input_ids"),
+                _dump_row(f2, "input_ids", step=1, dump_index=1),
             ]
         )
 
@@ -189,20 +167,8 @@ class TestCollectInputIdsAndPositions:
         )
         df = _make_df(
             [
-                {
-                    "filename": f_ids,
-                    "name": "input_ids",
-                    "step": 0,
-                    "rank": 0,
-                    "dump_index": 0,
-                },
-                {
-                    "filename": f_pos,
-                    "name": "positions",
-                    "step": 0,
-                    "rank": 0,
-                    "dump_index": 1,
-                },
+                _dump_row(f_ids, "input_ids"),
+                _dump_row(f_pos, "positions", step=0, dump_index=1),
             ]
         )
 
@@ -217,17 +183,7 @@ class TestCollectInputIdsAndPositions:
         assert "0" in rows[0]["positions"]
 
     def test_returns_none_when_empty(self, tmp_path: Path) -> None:
-        df = _make_df(
-            [
-                {
-                    "filename": "f.pt",
-                    "name": "weight",
-                    "step": 0,
-                    "rank": 0,
-                    "dump_index": 0,
-                }
-            ]
-        )
+        df = _make_df([_dump_row("f.pt", "weight")])
         result = _collect_input_ids_and_positions(df, dump_dir=tmp_path)
         assert result is None
 
@@ -241,17 +197,7 @@ class TestCollectInputIdsAndPositions:
             value=torch.tensor([1, 2]),
             meta={},
         )
-        df = _make_df(
-            [
-                {
-                    "filename": f_ids,
-                    "name": "input_ids",
-                    "step": 0,
-                    "rank": 0,
-                    "dump_index": 0,
-                }
-            ]
-        )
+        df = _make_df([_dump_row(f_ids, "input_ids")])
 
         class _MockTokenizer:
             def decode(self, ids: list[int], skip_special_tokens: bool = False) -> str:

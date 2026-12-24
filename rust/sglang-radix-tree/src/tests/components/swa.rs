@@ -1135,17 +1135,18 @@ fn insert_overlap_can_preserve_unlocked_full_ids() {
             ..Default::default()
         };
         let mut actions = Vec::new();
-        let consumed_from = swa_component(8).update_component_on_insert_overlap(
-            &mut tc,
-            leaf,
-            4,
-            0,
-            params.value.shallow_clone(),
-            &params,
-            true,
-            &mut result,
-            &mut actions,
-        );
+        let consumed_from = swa_component(8)
+            .preserving_full_ids()
+            .update_component_on_insert_overlap(
+                &mut tc,
+                leaf,
+                4,
+                0,
+                params.value.shallow_clone(),
+                &params,
+                &mut result,
+                &mut actions,
+            );
         assert_eq!(consumed_from, window_start);
         assert_eq!(tc.arena.node(leaf).id, original_id);
         assert_eq!(tc.arena.node(leaf).device_lock_ref(FULL), 0);
@@ -1594,7 +1595,7 @@ fn freed_full_ids(actions: &CacheActions) -> Vec<i64> {
     for action in actions {
         let any = action.as_any();
         let tensors: Vec<&Tensor> = if let Some(a) = any.downcast_ref::<FreeDeviceKV>() {
-            a.indices.iter().collect()
+            a.indices.iter().map(|free| &free.value).collect()
         } else if let Some(a) = any.downcast_ref::<FreeDeviceKVFullOnly>() {
             a.indices.iter().collect()
         } else if let Some(a) = any.downcast_ref::<RecoverSwaWithLockedFull>() {
@@ -4605,7 +4606,7 @@ fn set_full_host(tc: &mut UnifiedTreeCore<Vec<i64>>, node: NodeIdx_) {
 
 fn host_drive_state() -> (
     HashMap<ComponentType, usize>,
-    HashMap<ComponentType, Vec<Tensor>>,
+    DeviceFrees,
     HashMap<ComponentType, Vec<Tensor>>,
 ) {
     (
@@ -7142,4 +7143,158 @@ fn joint_lru_pending_swa_backup_on_a_full_leaf_strips_only_swa() {
         assert!(!tc.component_state(SWA).is_evict_device_ongoing);
         tc.sanity_check(&[], &[]);
     }
+}
+
+fn swa_write_back_core(window: usize, page_size: usize) -> UnifiedTreeCore<Vec<i64>> {
+    UnifiedTreeCore::new(
+        CacheInitParams {
+            page_size,
+            enable_hicache: true,
+            is_write_back: true,
+            has_swa_host_pool: true,
+            ..swa_params_with_window(window)
+        },
+        vec![FULL, SWA],
+    )
+}
+
+// A one-token leaf whose Full KV is on host and whose SWA row is device-only.
+fn host_backed_leaf_with_device_only_row(
+    tc: &mut UnifiedTreeCore<Vec<i64>>,
+    token: i64,
+) -> (NodeIdx_, NodeId) {
+    tc.insert(&insert_params_swa(&vec![token], &[10 * token], 0, 0));
+    let leaf = child_of(tc, tc.arena.root(), &[token]);
+    store_swa_device(tc, leaf);
+    let id = tc.arena.node(leaf).id;
+    tc.commit_backup(id, Tensor::from_slice(&[1000 + 10 * token]), HashMap::new())
+        .unwrap();
+    tc.mark_write_through_pending(vec![id], id).unwrap();
+    tc.finish_write_through(vec![id], id).unwrap();
+    assert!(tc.needs_incremental_component_backup(id).unwrap());
+    (leaf, id)
+}
+
+// Commit the leaf's copy from a spec built before its host allocation.
+fn commit_leaf_copy(
+    tc: &mut UnifiedTreeCore<Vec<i64>>,
+    id: NodeId,
+    spec: (Tensor, HashMap<ComponentType, Vec<PoolTransfer>>),
+    queued: bool,
+) -> Vec<NodeId> {
+    let (full, mut transfers) = spec;
+    for transfer in transfers.values_mut().flatten() {
+        transfer.host_indices = Some(transfer.device_indices.as_ref().unwrap() + 1000);
+    }
+    tc.commit_backup(id, full + 2000, transfers).unwrap();
+    let published = tc.mark_write_through_pending(vec![id], id).unwrap();
+    if queued {
+        tc.mark_write_back_queued(id, published.clone()).unwrap();
+    }
+    published
+}
+
+#[test]
+fn incremental_backup_keeps_its_leafs_host_kv_under_reclaim() {
+    // The SWA row copy asks host eviction for room before it is queued.
+    let mut tc = swa_write_back_core(/* window = */ 1, /* page_size = */ 1);
+    let (leaf, id) = host_backed_leaf_with_device_only_row(&mut tc, 1);
+    tc.evict_device_start(FULL, 1);
+    let (backup, _) = tc
+        .evict_device_leaf(id, /* is_write_back = */ true)
+        .unwrap();
+    assert!(backup.is_some());
+    let spec = tc.build_backup_spec(id).unwrap();
+    assert_eq!(spec.0.numel(), 0);
+    let reclaimed = tc.drive_host_eviction(FULL, 1);
+    let published = commit_leaf_copy(&mut tc, id, spec, /* queued = */ false);
+    tc.finish_write_through(published, id).unwrap();
+    tc.demote(id).unwrap();
+    tc.evict_device_end(FULL);
+    assert_eq!(reclaimed.tracker[&FULL], 0);
+    assert!(reclaimed.host_frees.is_empty());
+    assert!(tc.arena.node(leaf).backuped());
+
+    // The next request for the token finds its KV and SWA row on host.
+    let matched = tc.match_prefix(&match_params(&vec![1]));
+    assert_eq!(matched.host_hit_length, 1);
+    assert_eq!(matched.swa_host_hit_length, 1);
+    tc.sanity_check(&[], &[]);
+}
+
+#[test]
+fn batched_incremental_backup_spares_only_its_own_leaf() {
+    let mut tc = swa_write_back_core(/* window = */ 1, /* page_size = */ 1);
+    let leaves = [1i64, 2].map(|token| host_backed_leaf_with_device_only_row(&mut tc, token));
+    tc.evict_device_start(FULL, 2);
+    let mut queued = Vec::new();
+    for (i, &(_, id)) in leaves.iter().enumerate() {
+        let (backup, _) = tc
+            .evict_device_leaf(id, /* is_write_back = */ true)
+            .unwrap();
+        assert!(backup.is_some());
+        let spec = tc.build_backup_spec(id).unwrap();
+        let reclaimed = tc.drive_host_eviction(FULL, 1);
+        if i == 0 {
+            // The first copy's room comes from the other leaf's host KV, not its own.
+            assert_eq!(reclaimed.tracker[&FULL], 1);
+            assert_eq!(
+                leaves.map(|(leaf, _)| tc.arena.node(leaf).backuped()),
+                [true, false]
+            );
+        }
+        queued.push((id, commit_leaf_copy(&mut tc, id, spec, /* queued = */ true)));
+    }
+    for (id, published) in queued {
+        tc.finish_write_through(published, id).unwrap();
+    }
+    for (_, id) in leaves {
+        tc.demote(id).unwrap();
+    }
+    tc.evict_device_end(FULL);
+    for token in [1, 2] {
+        let matched = tc.match_prefix(&match_params(&vec![token]));
+        assert_eq!(
+            (matched.host_hit_length, matched.swa_host_hit_length),
+            (1, 1)
+        );
+    }
+    tc.sanity_check(&[], &[]);
+}
+
+#[test]
+fn a_walk_that_ends_before_the_demote_stops_sparing_the_leaf() {
+    let mut tc = swa_write_back_core(/* window = */ 1, /* page_size = */ 1);
+    let (leaf, id) = host_backed_leaf_with_device_only_row(&mut tc, 1);
+    tc.evict_device_start(FULL, 1);
+    let (backup, _) = tc
+        .evict_device_leaf(id, /* is_write_back = */ true)
+        .unwrap();
+    assert!(backup.is_some());
+    tc.evict_device_end(FULL);
+
+    let reclaimed = tc.drive_host_eviction(FULL, 1);
+    assert_eq!(reclaimed.tracker[&FULL], 1);
+    assert!(!tc.arena.node(leaf).backuped());
+    tc.sanity_check(&[], &[]);
+}
+
+#[test]
+fn reset_during_ongoing_backup_does_not_spare_reused_slot() {
+    let mut tc = swa_write_back_core(/* window = */ 1, /* page_size = */ 1);
+    let (old_slot, old) = host_backed_leaf_with_device_only_row(&mut tc, 1);
+    tc.evict_device_start(FULL, 1);
+    let (backup, _) = tc
+        .evict_device_leaf(old, /* is_write_back = */ true)
+        .unwrap();
+    assert!(backup.is_some());
+    tc.reset();
+
+    // A new leaf in the same arena slot stays reclaimable.
+    let (new_slot, new) = host_backed_leaf_with_device_only_row(&mut tc, 2);
+    assert_eq!(new_slot, old_slot);
+    assert_ne!(new, old);
+    let reclaimed = tc.drive_host_eviction(FULL, 1);
+    assert_eq!(reclaimed.tracker[&FULL], 1);
+    assert!(!tc.node_backuped(new).unwrap());
 }

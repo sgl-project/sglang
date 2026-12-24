@@ -12,11 +12,11 @@ into one of three equivalent executions:
 * ``sdpa``: a bounded dense mask, the CPU and test reference.
 """
 
-from functools import lru_cache
-
 import torch
 from msgspec import Struct, field
 from torch.nn import functional as F
+
+from sglang.multimodal_gen.runtime.layers import nomas_ops
 
 
 class NomasCache(Struct):
@@ -170,25 +170,6 @@ class NomasCache(Struct):
         self.failed = False
 
 
-@lru_cache(maxsize=1)
-def _flex_kernel():
-    from torch.nn.attention.flex_attention import flex_attention
-
-    # Never allow an eager quadratic-memory fallback after graph specialization.
-    return torch.compile(flex_attention, dynamic=True, fullgraph=True)
-
-
-@lru_cache(maxsize=1)
-def _block_mask_builder():
-    from torch.nn.attention.flex_attention import create_block_mask
-
-    # Eager create_block_mask materializes a Q_LEN x KV_LEN boolean tensor.
-    # Compile the reduction so that only block-level metadata is materialized.
-    # History length grows on every segment. Keep it symbolic; fullgraph also
-    # prevents a graph break from silently executing the dense eager builder.
-    return torch.compile(create_block_mask, dynamic=True, fullgraph=True)
-
-
 class NomasAttentionPlan:
     def __init__(
         self,
@@ -297,7 +278,7 @@ class NomasAttentionPlan:
                 raise ValueError(
                     "FlexAttention requires CUDA; use sdpa for the CPU reference"
                 )
-            self.mask = _block_mask_builder()(
+            self.mask = nomas_ops.compiled_block_mask()(
                 mask_mod, 1, None, n, key_valid.numel(), device=str(device)
             )
         else:
@@ -364,7 +345,7 @@ class NomasAttentionPlan:
             v = torch.cat((layer_cache["v"][:, :history_length], v), 1)
         q, k, v = (x.transpose(1, 2) for x in (q, k, v))
         if self.backend == "flex":
-            result = _flex_kernel()(q, k, v, block_mask=self.mask)
+            result = nomas_ops.compiled_flex_attention()(q, k, v, block_mask=self.mask)
         else:
             result = F.scaled_dot_product_attention(q, k, v, attn_mask=self.mask)
         return result.transpose(1, 2) * self.query_valid[:, :, None, None]
@@ -430,3 +411,21 @@ class NomasAttentionPlan:
         # Padded text queries see nothing; x * 0 here matches the masked backends.
         out[self.compact_tokens :].mul_(0)
         return out[None]
+
+
+class NomasSegmentContext(Struct, frozen=True):
+    """Request-local metadata shared by the Euler steps of one segment."""
+
+    attention: NomasAttentionPlan
+    rope: tuple[torch.Tensor, torch.Tensor]
+    shape: tuple[int, int, int]
+    history_length: int
+    frame_offset: int
+
+    def validate(self, shape: tuple[int, int, int], cache: NomasCache) -> None:
+        if (
+            self.shape != shape
+            or self.history_length != cache.valid_length
+            or self.frame_offset != cache.frame_offset
+        ):
+            raise ValueError("stale Nomas segment context; rebuild after cache changes")

@@ -10,12 +10,12 @@ from sglang.test.ci.ci_register import register_xpu_ci
 from sglang.test.test_utils import (
     DEFAULT_MODEL_NAME_FOR_TEST_FP8_WITH_MOE,
     CustomTestCase,
-    run_bench_serving,
+    run_bench_server_traffic,
 )
 
 register_xpu_ci(
     est_time=600,
-    suite="nightly-xpu-kernel-main-1-gpu",
+    suite="nightly-kernel-main-test-1-gpu-xpu",
     nightly=True,
     disabled=(
         "XPU fused MoE has no fp8-w8a8 kernel: sgl_kernel/moe.py:505 asserts "
@@ -45,7 +45,7 @@ def triton_attention_benchmark(extra_args=None, mem_fraction_static="0.84"):
             full_args = common_args + (extra_args or [])
 
             model = test_func(self)
-            res = run_bench_serving(
+            res = run_bench_server_traffic(
                 model,
                 256,
                 float("inf"),

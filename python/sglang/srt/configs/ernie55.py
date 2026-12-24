@@ -76,6 +76,21 @@ _REQUIRED_CHECKPOINT_VALUES = {
 }
 
 
+# The SiTU constants DeepGEMM's MegaMoE kernel computes with.
+MEGA_MOE_SITU_BETAS = (4.0, 25.0)
+
+
+def check_mega_moe_situ_betas(config) -> None:
+    betas = (config.activation_situ_beta, config.activation_situ_linear_beta)
+    if betas != MEGA_MOE_SITU_BETAS:
+        # The routed experts would run the kernel's constants while the shared
+        # expert runs the checkpoint's.
+        raise ValueError(
+            "--moe-a2a-backend megamoe bakes SiTU beta/linear_beta "
+            f"{MEGA_MOE_SITU_BETAS}; this checkpoint uses {betas}"
+        )
+
+
 def to_dspark_draft_config(hf_config) -> None:
     """Reshape a target config, in place, into the DSpark draft's it bundles."""
     from sglang.srt.speculative.dspark_components.dspark_config import (

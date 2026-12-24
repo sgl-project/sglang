@@ -51,7 +51,7 @@ export const config = {
   },
 
   benchmarkCommands: {
-    speed: `python3 -m sglang.benchmark.serving \\
+    speed: `python3 -m sglang.benchmark.server_traffic \\
   --backend sglang-oai-chat \\
   --host {{CURL_HOST}} --port {{CURL_PORT}} \\
   --model {{MODEL_NAME}} \\

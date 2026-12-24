@@ -21,7 +21,7 @@ from sglang.test.test_utils import (
     terminate_and_kill_process_tree,
 )
 
-register_cuda_ci(est_time=679, stage="extra-b", runner_config="4-gpu-h100")
+register_cuda_ci(est_time=740, stage="extra-b", runner_config="4-gpu-h100")
 
 MAMBA_MODEL = "Qwen/Qwen3-Next-80B-A3B-Instruct-FP8"
 MAMBA_CHUNK_SIZE = 64
@@ -80,6 +80,8 @@ class TestUnifiedMambaRadixCache(UnifiedRadixTreeTestMixin, CustomTestCase):
 class TestUnifiedMambaHiCache(UnifiedRadixTreeTestMixin, CustomTestCase):
     """Mamba hybrid + HiCache L2 + UnifiedRadixCache."""
 
+    # Leave room for the few-shot prompt in the deliberately small KV pool.
+    gsm8k_max_new_tokens = 9000
     kl_threshold = 0.005
     prefill_cache_assert = staticmethod(
         make_mamba_prefill_assert(chunk_size=MAMBA_CHUNK_SIZE)

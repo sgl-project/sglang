@@ -30,13 +30,16 @@ from xgrammar.structural_tag import (
 
 from sglang.srt.entrypoints.openai.protocol import Tool, ToolChoice
 from sglang.srt.environ import envs
-from sglang.srt.function_call.base_format_detector import BaseFormatDetector
+from sglang.srt.function_call.base_format_detector import InvokeFormatDetector
 from sglang.srt.function_call.core_types import (
     StreamingParseResult,
     ToolCallItem,
     _GetInfoFunc,
 )
-from sglang.srt.function_call.utils import get_schema_properties
+from sglang.srt.function_call.utils import (
+    extract_types_from_schema,
+    get_schema_properties,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -78,53 +81,6 @@ def resolve_local_refs(schema: Any, root: Any, seen: tuple = ()) -> Any:
 # A string parameter whose whole value is one of these converts to null.
 NULL_WORDS = ("null", "none", "nil")
 STRING_TYPES = {"string", "str", "text"}
-
-
-def extract_types_from_schema(schema: Any) -> list[str]:
-    if schema is None:
-        return ["string"]
-
-    if not isinstance(schema, dict):
-        return ["string"]
-
-    types: set[str] = set()
-
-    if "type" in schema:
-        type_value = schema["type"]
-        if isinstance(type_value, str):
-            types.add(type_value)
-        elif isinstance(type_value, list):
-            for t in type_value:
-                if isinstance(t, str):
-                    types.add(t)
-
-    if "enum" in schema and isinstance(schema["enum"], list) and schema["enum"]:
-        for value in schema["enum"]:
-            if value is None:
-                types.add("null")
-            elif isinstance(value, bool):
-                types.add("boolean")
-            elif isinstance(value, int):
-                types.add("integer")
-            elif isinstance(value, float):
-                types.add("number")
-            elif isinstance(value, str):
-                types.add("string")
-            elif isinstance(value, list):
-                types.add("array")
-            elif isinstance(value, dict):
-                types.add("object")
-
-    for choice_field in ("anyOf", "oneOf", "allOf"):
-        if choice_field in schema and isinstance(schema[choice_field], list):
-            for choice in schema[choice_field]:
-                extracted = extract_types_from_schema(choice)
-                types.update(extracted)
-
-    if not types:
-        return ["string"]
-
-    return list(types)
 
 
 def convert_param_value_with_types(value: str, param_types: list[str]) -> Any:
@@ -209,7 +165,7 @@ def _json_string_body(text: str) -> str:
     return encode_basestring(text)[1:-1]
 
 
-class Ernie5_5Detector(BaseFormatDetector):
+class Ernie5_5Detector(InvokeFormatDetector):
     """ERNIE 5.5 Flash tool-call format:
 
     <ernie:tool_call>
@@ -224,12 +180,6 @@ class Ernie5_5Detector(BaseFormatDetector):
         super().__init__()
         self.tool_call_start_token: str = "<ernie:tool_call>"
         self.tool_call_end_token: str = "</ernie:tool_call>"
-        self.tool_call_function_regex = re.compile(
-            r"<invoke name=\"(.*?)</invoke>|<invoke name=\"(.*)$", re.DOTALL
-        )
-        self.tool_call_parameter_regex = re.compile(
-            r"<parameter name=\"(.*?)</parameter>|<parameter name=\"(.*?)$", re.DOTALL
-        )
         # A parameter value ends at whichever comes first,
         # tolerating a missing </parameter> or </invoke> like the non-streaming parse.
         self._value_ends = (_PARAM_END, _FUNCTION_END, self.tool_call_end_token)
@@ -463,31 +413,6 @@ class Ernie5_5Detector(BaseFormatDetector):
             cursor = e + len(self.tool_call_end_token)
             calls.extend(self._parse_block(block, tools))
         return "".join(normal_parts), calls
-
-    def _parse_block(self, block: str, tools: List[Tool]) -> List[ToolCallItem]:
-        res: List[ToolCallItem] = []
-        for m in self.tool_call_function_regex.findall(block):
-            txt = m[0] if m[0] else m[1]
-            if '">' not in txt:
-                continue
-            idx = txt.index('">')
-            fname = txt[:idx].strip()
-            body = txt[idx + 2 :]
-            params: Dict[str, Any] = {}
-            for pm in self.tool_call_parameter_regex.findall(body):
-                ptxt = pm[0] if pm[0] else pm[1]
-                if '">' not in ptxt:
-                    continue
-                pidx = ptxt.index('">')
-                pname = ptxt[:pidx].strip()
-                pval = ptxt[pidx + 2 :].lstrip("\n").rstrip("\n")
-                params[pname] = self._parse_parameter(fname, pname, pval, tools)
-            raw = {"name": fname, "arguments": params}
-            try:
-                res.extend(self.parse_base_json(raw, tools))
-            except Exception:
-                logger.warning("invalid tool call for %s dropped", fname)
-        return res
 
     def supports_structural_tag(self) -> bool:
         # required / named tool_choice is constrained by the native tag below,

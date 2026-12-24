@@ -10,7 +10,7 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
 NUM_TOKENS_PER_REQ = 4
 
@@ -21,7 +21,7 @@ def _verify_spec_info():
     )
 
 
-def _sync(forward_mode, num_reqs, global_num_tokens):
+def _sync(forward_mode, num_reqs, global_num_tokens, *, is_cpu=True):
     """Run prepare_mlp_sync_batch for one rank of a hybrid-SSM model in a DP
     step padded to MAX_LEN with an extend-mode batch somewhere in the group."""
     num_tokens = num_reqs * NUM_TOKENS_PER_REQ
@@ -57,7 +57,7 @@ def _sync(forward_mode, num_reqs, global_num_tokens):
             dp_slot_in=lambda per_rank: 0,
             set_dp_buffer_len_from_batch=lambda *args: None,
             set_is_extend_in_batch=lambda *args: None,
-            _is_cpu=True,
+            _is_cpu=is_cpu,
         ),
         patch.object(
             fbi, "mambaish_config", lambda model_config: object(), create=True
@@ -84,6 +84,17 @@ class TestMlpSyncHybridTargetVerify(CustomTestCase):
         self.assertEqual(batch.forward_mode, ForwardMode.TARGET_VERIFY)
         self.assertEqual(batch.batch_size, 2)
         self.assertIsNone(batch.extend_seq_lens)
+
+    def test_host_token_counts_are_unpinned_on_accelerator_platform(self):
+        # The runner uses CPU bookkeeping even though the platform isn't CPU.
+        batch = _sync(
+            ForwardMode.TARGET_VERIFY,
+            num_reqs=2,
+            global_num_tokens=[8, 0],
+            is_cpu=False,
+        )
+        self.assertFalse(batch.use_pin_memory)
+        self.assertEqual(batch.global_num_tokens_gpu.tolist(), [8, 8])
 
     def test_idle_rank_joins_as_verify_batch(self):
         """An idle rank in the same verify step runs as a verify batch of the

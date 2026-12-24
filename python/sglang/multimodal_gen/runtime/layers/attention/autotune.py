@@ -20,50 +20,15 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend i
 )
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.srt.layers.attention.measured_choice import choose_fastest, time_round
 
 logger = init_logger(__name__)
 
 # Backends only separate on the calls that carry the runtime; tuning on a short
 # text or audio stream picks the wrong winner for the long video one.
 _MIN_TUNE_NUMEL = 4 << 20
-# A candidate has to beat the incumbent by more than the spread of these timings.
-_MIN_RELATIVE_GAIN = 0.02
-_WARMUP_ITERS = 3
-_TIMED_ITERS = 8
-# A backend that disagrees this much is not computing the same attention,
-# whatever its timing says.
-_MAX_OUTPUT_DEVIATION = 0.05
 
 _reported = False
-
-
-def _timed(impl: AttentionImpl, args, kwargs) -> float:
-    for _ in range(_WARMUP_ITERS):
-        impl.forward(*args, **kwargs)
-    torch.cuda.synchronize()
-    start, end = torch.cuda.Event(True), torch.cuda.Event(True)
-    start.record()
-    for _ in range(_TIMED_ITERS):
-        impl.forward(*args, **kwargs)
-    end.record()
-    torch.cuda.synchronize()
-    return start.elapsed_time(end) / _TIMED_ITERS
-
-
-def _leading_tensor(out):
-    return out[0] if isinstance(out, (tuple, list)) else out
-
-
-def _agrees(candidate_out, reference_out) -> bool:
-    got, want = _leading_tensor(candidate_out), _leading_tensor(reference_out)
-    if not (isinstance(got, torch.Tensor) and isinstance(want, torch.Tensor)):
-        return False
-    if got.shape != want.shape:
-        return False
-    scale = want.float().abs().max().clamp_min(1e-3)
-    return bool(
-        ((got.float() - want.float()).abs().max() / scale) <= _MAX_OUTPUT_DEVIATION
-    )
 
 
 def _candidates(layer) -> list[tuple[str, AttentionImpl, AttentionBackendEnum]]:
@@ -110,46 +75,37 @@ def _choose(layer, args, kwargs) -> tuple[AttentionImpl, AttentionBackendEnum] |
     """The fastest candidate that agrees with the incumbent, or None to keep it."""
     global _reported
 
-    incumbent = layer.attn_impl
-    reference = incumbent.forward(*args, **kwargs)
     incumbent_label = f"{layer.backend.name.lower()} (current)"
-    timings: dict[str, tuple[float, AttentionImpl | None, AttentionBackendEnum]] = {
-        incumbent_label: (_timed(incumbent, args, kwargs), None, layer.backend)
-    }
-
+    impls = {incumbent_label: (layer.attn_impl, layer.backend)}
     for label, candidate, enum in _candidates(layer):
-        try:
-            output = candidate.forward(*args, **kwargs)
-        except Exception as exc:
-            logger.debug("attention autotune: %s failed (%s)", label, exc)
-            continue
-        if not _agrees(output, reference):
-            logger.debug(
-                "attention autotune: %s disagrees with %s", label, incumbent_label
-            )
-            continue
-        timings[label] = (_timed(candidate, args, kwargs), candidate, enum)
-
-    incumbent_ms = timings[incumbent_label][0]
-    best_label = min(timings, key=lambda label: timings[label][0])
-    best_ms = timings[best_label][0]
+        impls[label] = (candidate, enum)
+    measurement = choose_fastest(
+        incumbent=incumbent_label,
+        runs={
+            label: (lambda impl=impl: impl.forward(*args, **kwargs))
+            for label, (impl, _) in impls.items()
+        },
+        timer=time_round,
+    )
+    for label, reason in measurement.rejected.items():
+        logger.debug("attention autotune: %s %s", label, reason)
 
     say = logger.debug if _reported else logger.info
     _reported = True
-    report = ", ".join(f"{label} {ms:.3f}ms" for label, (ms, *_) in timings.items())
-    if best_label == incumbent_label or best_ms > incumbent_ms * (
-        1 - _MIN_RELATIVE_GAIN
-    ):
-        say("attention autotune: keeping %s (%s)", incumbent_label, report)
+    if measurement.winner == incumbent_label:
+        say(
+            "attention autotune: keeping %s (%s)",
+            incumbent_label,
+            measurement.report(),
+        )
         return None
     say(
-        "attention autotune: %s -> %s, %.1f%% faster (%s)",
+        "attention autotune: %s -> %s (%s)",
         incumbent_label,
-        best_label,
-        100 * (1 - best_ms / incumbent_ms),
-        report,
+        measurement.winner,
+        measurement.report(),
     )
-    return timings[best_label][1], timings[best_label][2]
+    return impls[measurement.winner]
 
 
 def install(layer) -> None:

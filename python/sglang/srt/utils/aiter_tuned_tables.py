@@ -294,9 +294,9 @@ def install_aiter_tuned_tables() -> Optional[dict]:
     if _report is not None:
         return _report
     from sglang.srt.environ import envs
-    from sglang.srt.utils.device import is_hip
+    from sglang.srt.utils.aiter import use_aiter
 
-    if not (is_hip() and envs.SGLANG_USE_AITER.get()):
+    if not use_aiter():
         return None
     if not envs.SGLANG_AITER_INTREE_GEMM_TUNE.get():
         return None

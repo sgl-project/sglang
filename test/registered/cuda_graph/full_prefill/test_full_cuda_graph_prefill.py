@@ -21,7 +21,7 @@ import requests
 
 from sglang.srt.utils import get_device_sm, kill_process_tree
 from sglang.test.ci.ci_register import register_cuda_ci
-from sglang.test.mock_model.utils import run_mock_model_bench_serving
+from sglang.test.mock_model.utils import run_mock_model_bench_server_traffic
 from sglang.test.run_eval import run_eval
 from sglang.test.server_fixtures.spec_eagle_fixture import Eagle3Base
 from sglang.test.test_utils import (
@@ -86,7 +86,7 @@ class TestFullCudaGraphPrefill(CustomTestCase):
 
 class TestFullCudaGraphPipelineParallel(CustomTestCase):
     def test_pp_replays_full_prefill_cuda_graph(self) -> None:
-        result = run_mock_model_bench_serving(
+        result = run_mock_model_bench_server_traffic(
             extra_server_args=[
                 "--pp-size",
                 "2",
@@ -132,7 +132,13 @@ class TestFullCudaGraphPrefillWithEagle3(Eagle3Base):
             "The capital of France is Paris. Write a concise paragraph about "
             "its history, architecture, food, and culture."
         )
-        input_ids = self.tokenizer.encode(prompt)[:16]
+        tokenized = requests.post(
+            self.base_url + "/tokenize",
+            json={"model": self.model, "prompt": prompt, "add_special_tokens": True},
+            timeout=30,
+        )
+        tokenized.raise_for_status()
+        input_ids = tokenized.json()["tokens"][:16]
         self.assertEqual(len(input_ids), 16)
         graph_count = _prefill_graph_count(self.base_url)
 

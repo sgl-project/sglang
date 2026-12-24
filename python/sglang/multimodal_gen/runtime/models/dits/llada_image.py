@@ -36,6 +36,9 @@ from sglang.multimodal_gen.runtime.distributed import (
 )
 from sglang.multimodal_gen.runtime.layers.activation import SiluAndMul
 from sglang.multimodal_gen.runtime.layers.attention import USPAttention
+from sglang.multimodal_gen.runtime.layers.layernorm import (
+    BoundRMSNormNoWeight,
+)
 from sglang.multimodal_gen.runtime.layers.layernorm import RMSNorm as SGLangRMSNorm
 from sglang.multimodal_gen.runtime.layers.layernorm import (
     apply_qk_norm_with_optional_rope,
@@ -50,7 +53,12 @@ from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config impor
 from sglang.multimodal_gen.runtime.layers.rotary_embedding import (
     apply_flashinfer_rope_qk_inplace,
 )
-from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
+from sglang.multimodal_gen.runtime.platforms import (
+    AttentionBackendEnum,
+    current_platform,
+)
+
+_is_npu = current_platform.is_npu()
 
 ADALN_EMBED_DIM = 256
 
@@ -77,6 +85,17 @@ class LLaDAImageRMSNorm(SGLangRMSNorm):
     def __init__(self, hidden_size: int, eps: float):
         super().__init__(hidden_size, eps=eps, cast_x_before_out_mul=True)
         self.weight.missing_param_init = "ones"
+
+
+def affine_free_rms_norm(
+    dim: int, eps: float, elementwise_affine: bool = False
+) -> nn.Module:
+    """NPU reuses the no-weight RMS op; other backends keep diffusers RMSNorm."""
+
+    if _is_npu:
+        return BoundRMSNormNoWeight(eps=eps)
+
+    return RMSNorm(dim, eps=eps, elementwise_affine=elementwise_affine)
 
 
 @dataclass
@@ -147,7 +166,17 @@ class LLaDAImageRopeEmbedder(nn.Module):
 
         frequencies = []
         for axis, axis_frequencies in enumerate(self.freqs_cis):
-            frequencies.append(axis_frequencies[position_ids[:, axis]])
+            if _is_npu:
+                # NPU's advanced-indexing kernel does not support complex64, so
+                # gather the real and imaginary parts separately.
+                idx = position_ids[:, axis]
+                frequencies.append(
+                    torch.complex(
+                        axis_frequencies.real[idx], axis_frequencies.imag[idx]
+                    )
+                )
+            else:
+                frequencies.append(axis_frequencies[position_ids[:, axis]])
         return torch.cat(frequencies, dim=-1)
 
 
@@ -181,6 +210,7 @@ class LLaDAImageAttention(nn.Module):
         )
         self.sgl_attention = USPAttention(
             num_heads=self.local_heads,
+            global_num_heads=self.heads,
             head_size=self.head_dim,
             causal=False,
             supported_attention_backends=LLADA_IMAGE_ATTENTION_BACKENDS,
@@ -479,7 +509,9 @@ class _LLaDAImageTransformer2DModel(ModelMixin, ConfigMixin):
 
         def feature_embedder(feature_dim: int) -> nn.Sequential:
             return nn.Sequential(
-                RMSNorm(feature_dim, eps=norm_eps, elementwise_affine=False),
+                affine_free_rms_norm(
+                    feature_dim, eps=norm_eps, elementwise_affine=False
+                ),
                 nn.Linear(feature_dim, dim, bias=True),
             )
 
@@ -1006,9 +1038,14 @@ class LLaDAImageQueryAttention(nn.Module):
                 biases,
             )
         )
-        hidden_states = dispatch_attention_fn(
-            query, key, value, attn_mask=attention_mask[:, None, None, :]
-        )
+
+        attn_mask = attention_mask[:, None, None, :]
+
+        if _is_npu:
+            # NPU fused SDPA requires a contiguous mask
+            attn_mask = attn_mask.expand(-1, -1, query.shape[1], -1).contiguous()
+
+        hidden_states = dispatch_attention_fn(query, key, value, attn_mask=attn_mask)
         return self.out_proj(hidden_states.flatten(2, 3))
 
 
@@ -1091,8 +1128,12 @@ class LLaDAImageTextProjectionAttention(nn.Module):
         self.v_proj = nn.Linear(hidden_size, hidden_size, bias=True)
         self.q_proj = nn.Linear(hidden_size, hidden_size, bias=True)
         self.out_proj = nn.Linear(hidden_size, hidden_size, bias=True)
-        self.q_norm = RMSNorm(self.head_dim, eps=norm_eps, elementwise_affine=False)
-        self.k_norm = RMSNorm(self.head_dim, eps=norm_eps, elementwise_affine=False)
+        self.q_norm = affine_free_rms_norm(
+            self.head_dim, eps=norm_eps, elementwise_affine=False
+        )
+        self.k_norm = affine_free_rms_norm(
+            self.head_dim, eps=norm_eps, elementwise_affine=False
+        )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         heads = (self.heads, self.head_dim)
@@ -1126,9 +1167,13 @@ class LLaDAImageTextProjectionBlock(nn.Module):
         self.self_attn = LLaDAImageTextProjectionAttention(
             hidden_size, num_attention_heads, norm_eps
         )
-        self.layer_norm1 = RMSNorm(hidden_size, eps=norm_eps, elementwise_affine=False)
+        self.layer_norm1 = affine_free_rms_norm(
+            hidden_size, eps=norm_eps, elementwise_affine=False
+        )
         self.mlp = LLaDAImageMLP(hidden_size, intermediate_size, approximate="tanh")
-        self.layer_norm2 = RMSNorm(hidden_size, eps=norm_eps, elementwise_affine=False)
+        self.layer_norm2 = affine_free_rms_norm(
+            hidden_size, eps=norm_eps, elementwise_affine=False
+        )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         hidden_states = hidden_states + self.self_attn(self.layer_norm1(hidden_states))
@@ -1376,6 +1421,29 @@ class LLaDAImageSigVQModel(ModelMixin, ConfigMixin):
         return self.prior_projector(self.prior_token_embedding(token_ids))
 
 
+def _require_supported_quantization(hf_config: dict, quant_config) -> None:
+    from sglang.multimodal_gen.runtime.layers.quantization.fp8 import Fp8Config
+    from sglang.multimodal_gen.runtime.loader.component_loaders.component_loader import (
+        ComponentCheckpointUnsupportedError,
+    )
+
+    if quant_config is None and "quantization_config" not in hf_config:
+        return
+    if not (
+        isinstance(quant_config, Fp8Config)
+        and quant_config.is_checkpoint_fp8_serialized
+        and quant_config.activation_scheme == "dynamic"
+        and list(quant_config.weight_block_size or ()) == [128, 128]
+    ):
+        declared = hf_config.get("quantization_config") or type(quant_config).__name__
+        raise ComponentCheckpointUnsupportedError(
+            "LLaDA-Image serves its BF16 checkpoints and the FP8 checkpoint "
+            "inclusionAI/LLaDA-Image-Turbo-FP8, whose transformer stores FP8 "
+            "weights in 128x128 blocks with dynamic activation scales. This "
+            f"transformer declares {declared}."
+        )
+
+
 class LLaDAImageTransformer2DModel(_LLaDAImageTransformer2DModel):
     """SGLang diffusion adapter that preserves the converted checkpoint layout."""
 
@@ -1389,16 +1457,13 @@ class LLaDAImageTransformer2DModel(_LLaDAImageTransformer2DModel):
     reverse_param_names_mapping: ClassVar[dict] = {}
 
     def __init__(self, config, hf_config: dict, quant_config=None):
-        if quant_config is not None or "quantization_config" in hf_config:
-            raise ValueError(
-                "LLaDA-Image serves only the BF16 checkpoints, such as "
-                "inclusionAI/LLaDA-Image, and this transformer is quantized"
-            )
+        _require_supported_quantization(hf_config, quant_config)
         init_kwargs = {
-            key: value for key, value in hf_config.items() if not key.startswith("_")
+            key: value
+            for key, value in hf_config.items()
+            if not key.startswith("_") and key != "quantization_config"
         }
         super().__init__(quant_config=quant_config, **init_kwargs)
-        self.sgl_config = config
         self.hidden_size = int(self.config.dim)
         self.num_attention_heads = int(self.config.n_heads)
         self.num_channels_latents = int(self.config.in_channels)

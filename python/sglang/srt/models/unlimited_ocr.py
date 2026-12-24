@@ -5,10 +5,11 @@ from array import array
 from typing import Iterable, List, Optional, Set, Tuple, TypeAlias, Union
 
 import torch
-from torch import Tensor, nn
+from torch import nn
 
 from sglang.srt.configs.unlimited_ocr import UnlimitedVLConfig
 from sglang.srt.layers.quantization import QuantizationConfig
+from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.managers.mm_utils import (
     general_mm_embed_routine,
     pad_mm_tokens,
@@ -19,12 +20,11 @@ from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.deepseek import DeepseekForCausalLM
 from sglang.srt.models.deepseek_ocr import (
     MlpProjector,
+    _process_ocr_amx_weights,
     build_clip_l,
     build_sam_vit_b,
     clear_sam_rel_pos_cache,
-    merge_multimodal_embeddings,
 )
-from sglang.srt.models.transformers import maybe_prefix
 from sglang.srt.utils import cpu_has_amx_support, is_cpu
 
 _is_cpu_amx_available = cpu_has_amx_support()
@@ -36,8 +36,6 @@ NestedTensors: TypeAlias = Union[
     "torch.Tensor",
     tuple["torch.Tensor", ...],
 ]
-
-MultiModalEmbeddings: TypeAlias = list[Tensor] | Tensor | tuple[Tensor, ...]
 
 logger = logging.getLogger(__name__)
 
@@ -88,13 +86,11 @@ class UnlimitedOCRForCausalLM(nn.Module):
             downsample_ratio=self.projector_config.downsample_ratio,
         )
 
-        self.image_token_id = None
-
     def _build_language_model(self, config, quant_config, prefix):
         return DeepseekForCausalLM(
             config=config.text_config,
             quant_config=quant_config,
-            prefix=maybe_prefix(prefix, "language"),
+            prefix=add_prefix("language", prefix),
         )
 
     def get_attention_sliding_window_size(self) -> Optional[int]:
@@ -168,39 +164,6 @@ class UnlimitedOCRForCausalLM(nn.Module):
                 values.append(bool(value))
         return values
 
-    def _parse_and_validate_image_input(self, **kwargs: object):
-        """Parse and validate pixel values, spatial crops, and image crops."""
-        pixel_values = kwargs.pop("pixel_values", None)
-        images_spatial_crop = kwargs.pop("images_spatial_crop", None)
-        images_crop = kwargs.pop("images_crop", None)
-        has_images = kwargs.pop("has_images", None)
-
-        if pixel_values is None:
-            return None
-        if has_images is not None:
-            if not has_images:
-                return None
-        elif torch.sum(pixel_values).item() == 0:
-            return None
-
-        if pixel_values is not None:
-            if not isinstance(pixel_values, (torch.Tensor, list)):
-                raise ValueError(
-                    f"Incorrect type of pixel values. Got type: {type(pixel_values)}"
-                )
-            if not isinstance(images_spatial_crop, (torch.Tensor, list)):
-                raise ValueError(
-                    "Incorrect type of image sizes. "
-                    f"Got type: {type(images_spatial_crop)}"
-                )
-            if not isinstance(images_crop, (torch.Tensor, list)):
-                raise ValueError(
-                    f"Incorrect type of image crop. Got type: {type(images_crop)}"
-                )
-            return [pixel_values, images_crop, images_spatial_crop]
-
-        raise AssertionError("This line should be unreachable.")
-
     def _pixel_values_to_embedding(
         self,
         pixel_values: torch.Tensor,
@@ -270,6 +233,13 @@ class UnlimitedOCRForCausalLM(nn.Module):
 
     def _process_image_input(self, mm_items: List[MultimodalDataItem]) -> torch.Tensor:
         """Process multimodal data items into concatenated vision features."""
+        if len(mm_items) > 1 and (
+            len({item.feature.shape for item in mm_items}) > 1
+            or len({item.images_crop.shape for item in mm_items}) > 1
+        ):
+            return torch.cat(
+                [self._process_image_input([item]) for item in mm_items], dim=0
+            )
         target_dtype = self.vision_model.dtype
         has_local_crops = self._collect_mm_flag(mm_items, "has_local_crops")
         pixel_values = torch.stack([item.feature for item in mm_items], dim=0).type(
@@ -305,33 +275,6 @@ class UnlimitedOCRForCausalLM(nn.Module):
         )
         vision_features = torch.cat(vision_feature_lists, dim=0).type(target_dtype)
         return vision_features
-
-    def get_language_model(self) -> torch.nn.Module:
-        """Return the underlying language model."""
-        return self.model
-
-    def get_multimodal_embeddings(
-        self, **kwargs: object
-    ) -> Optional[MultiModalEmbeddings]:
-        """Compute multimodal embeddings from image inputs, if present."""
-        image_input = self._parse_and_validate_image_input(**kwargs)
-        if image_input is None:
-            return None
-        vision_embeddings = self._process_image_input(image_input)
-        return vision_embeddings
-
-    def get_input_embeddings(
-        self,
-        input_ids: torch.Tensor,
-        multimodal_embeddings: Optional[MultiModalEmbeddings] = None,
-    ) -> torch.Tensor:
-        """Get text embeddings and merge in multimodal embeddings if provided."""
-        inputs_embeds = self.model.get_input_embeddings(input_ids)
-        if multimodal_embeddings is not None:
-            inputs_embeds = merge_multimodal_embeddings(
-                input_ids, inputs_embeds, multimodal_embeddings, self.image_token_id
-            )
-        return inputs_embeds
 
     def pad_input_ids(self, input_ids: array, mm_inputs: MultimodalInputs) -> array:
         """Pad input token IDs with multimodal placeholder tokens."""
@@ -429,32 +372,7 @@ class UnlimitedOCRForCausalLM(nn.Module):
     def post_load_weights(self):
         """Apply post-loading weight transformations (e.g., AMX repacking on CPU)."""
         if _is_cpu and _is_cpu_amx_available:
-            from sglang.srt.layers.amx_utils import _amx_process_weight_after_loading
-
-            layer_ids = int(self.config.num_hidden_layers)
-            first_k_dense_replace_id = (
-                self.config.first_k_dense_replace
-                if hasattr(self.config, "first_k_dense_replace")
-                else -1
-            )
-            moe_layer_freq_id = (
-                self.config.moe_layer_freq
-                if hasattr(self.config, "moe_layer_freq")
-                else 1
-            )
-            for layer_id in range(0, layer_ids):
-                if (
-                    layer_id >= first_k_dense_replace_id
-                    and layer_id % moe_layer_freq_id == 0
-                ):
-                    if (
-                        hasattr(self.model, "model")
-                        and hasattr(self.model.model, "layers")
-                        and hasattr(self.model.model.layers[layer_id], "mlp")
-                    ):
-                        self_moe = self.model.model.layers[layer_id].mlp
-                        if hasattr(self_moe, "w1") and hasattr(self_moe, "w2"):
-                            _amx_process_weight_after_loading(self_moe, ["w1", "w2"])
+            _process_ocr_amx_weights(self)
 
 
 EntryClass = [UnlimitedOCRForCausalLM]

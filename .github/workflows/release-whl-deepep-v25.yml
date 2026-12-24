@@ -18,10 +18,9 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  TORCH_VERSION: "2.14.1"
-  # PyTorch's CUDA build; the extension only needs CUDA 13. The wheels are built with the
-  # CUDA 13.4 toolkit; DeepEP 2.5 needs CUDA 13.1+ for the build and for runtime JIT.
-  TORCH_CUDA_TAG: "cu130"
+  # Built with the CUDA 13.4 toolkit (DeepEP 2.5 needs CUDA 13.1+ for the build and for
+  # runtime JIT) against this torch from https://download.pytorch.org/whl/cu134.
+  TORCH_VERSION: "2.15.0"
   RELEASE_TAG: sgl-deep-ep-v25-v${{ inputs.version }}
 
 jobs:

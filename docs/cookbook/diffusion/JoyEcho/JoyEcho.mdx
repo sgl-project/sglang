@@ -3,11 +3,13 @@ title: JoyAI-Echo
 description: Run JoyAI-Echo multi-shot audio–video generation with SGLang Diffusion.
 metatags:
     description: "Deploy and use JoyAI-Echo long-form audio–video generation with SGLang Diffusion, including single-shot and multi-shot memory-bank workflows."
+modalities: [video, audio]
+use_cases: [video-generation]
+capabilities: [t2v]
+highlights: ["multi-shot", "minute-scale", "memory bank", "8-step"]
 ---
 
-import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
-
-<DiffusionModelTags tags={["video + audio", "multi-shot", "minute-scale", "memory bank", "8-step"]} />
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#video">Video</a><a href="/cookbook/browse/by-modality#audio">Audio</a><a href="/cookbook/browse/by-modality?tag=t2v">T2V</a><span>multi-shot</span><span>minute-scale</span><span>memory bank</span><span>8-step</span></div>
 
 import { Deployment } from '/src/snippets/_deployment.jsx';
 import { config } from '/src/snippets/configs/JoyAI/joyecho.jsx';
@@ -107,6 +109,8 @@ JoyEcho SP currently targets **Ulysses-only** parallelism (`ulysses_degree=2`, `
 | Steps | 8 |
 | Guidance scale | 1.0 |
 | Seed | 12345 |
+
+Choose `8k + 1` frames to get the requested duration. For example, `--num-frames 128` rounds down to 121 frames. Both video and audio use the adjusted count.
 
 ### 4.2 Single-shot text-to-video
 
@@ -222,18 +226,18 @@ CUDA_VISIBLE_DEVICES=0,1 sglang generate \
   --save-output --perf-dump-path joy_echo_h200.json.perf
 ```
 
-For BCG, add `--enable-breakable-cuda-graph --warmup-resolutions 640x384 --warmup-num-frames 33`. Check for successful `[Diffusion BCG] captured` logs and absence of request signature misses. Keep the same model ID, resolution, frame count and quality as warmup.
+For BCG, add `--enable-breakable-cuda-graph --warmup-resolutions 640x384 --warmup-num-frames 33 --warmup-sampling-params '{"quality": "exact"}'`. Check for successful `[Diffusion BCG] captured` logs and absence of request signature misses. Keep the same model ID, resolution, frame count and quality as warmup.
 
 Two fresh-process saved requests per configuration, after request warmup:
 
-| Lossless mode | Auto residency E2E | All resident E2E | Reduction | Peak reserved per rank, auto → resident |
+| Exact mode | Auto residency E2E | All resident E2E | Reduction | Peak reserved per rank, auto → resident |
 | --- | ---: | ---: | ---: | ---: |
 | Eager | 2.563 s | 2.366 s | 7.65% | 46.43 → 69.32 GiB |
 | BCG | 1.229 s | 1.058 s | 13.88% | 48.77–48.88 → 69.32 GiB |
 
-Loading, warmup and profiling are excluded from these timings. The paired eager profiles remove 71 pinned host-to-device copies (13.07 GB, 278.86 ms on the profiled rank), with the same 77,045 kernel launches. All eight lossless outputs have pixel-identical video frames; audio differences are comparable to baseline repeat variability. These results cover this compact single-shot workload, rather than the default 121-frame or multi-shot memory-bank workload.
+Loading, warmup and profiling are excluded from these timings. The paired eager profiles remove 71 pinned host-to-device copies (13.07 GB, 278.86 ms on the profiled rank), with the same 77,045 kernel launches. All eight exact-quality outputs have pixel-identical video frames; audio differences are comparable to baseline repeat variability. These results cover this compact single-shot workload, rather than the default 121-frame or multi-shot memory-bank workload.
 
-Use `quality=lossless` for this recipe. High-mode output did not pass the separate quality comparison, and high + BCG is rejected by the runtime. If a larger request exceeds available memory, return to auto residency or keep only selected components resident.
+Use `quality=exact` for this recipe. High-mode output did not pass the separate quality comparison. The BCG configuration above warms only `exact`; requests at other quality levels run eagerly with this configuration. If a larger request exceeds available memory, return to auto residency or keep only selected components resident.
 
 ## 5. Practical Tips
 

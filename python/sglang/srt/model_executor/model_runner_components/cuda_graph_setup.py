@@ -5,7 +5,8 @@ import hashlib
 import logging
 import time
 from collections import defaultdict
-from typing import TYPE_CHECKING, Any, Optional
+from collections.abc import Collection
+from typing import TYPE_CHECKING, Any, Iterable, Optional, Protocol, runtime_checkable
 
 import msgspec
 import torch
@@ -36,6 +37,8 @@ from sglang.srt.model_executor.graph_memory_usage import (
 from sglang.srt.model_executor.graph_shared_output import GraphSharedOutput
 from sglang.srt.model_executor.hook_manager import register_forward_hooks
 from sglang.srt.model_executor.runner import (
+    BaseCudaGraphRunner,
+    BaseRunner,
     EagerRunner,
     PrefillCudaGraphRunner,
     get_batch_sizes_to_capture,
@@ -52,13 +55,11 @@ from sglang.srt.runtime_context import (
     get_observability,
     get_parallel,
     get_schedule,
-    get_spec,
 )
 from sglang.srt.utils import get_available_gpu_memory, log_info_on_rank0
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
-    from sglang.srt.model_executor.runner.base_runner import BaseRunner
 
 logger = logging.getLogger(__name__)
 _deep_gemm_layout_memory_budget_initialized = False
@@ -96,20 +97,33 @@ def has_standard_gqa_for_all_local_layers(
     return attention_layer_count >= end_layer - start_layer
 
 
+# Matches models that list the layer indices with neither attention nor MoE
+# (dense MLP-only layers), so the hybrid prefill graph check does not treat
+# them as missing handlers.
+@runtime_checkable
+class _DeclaresDenseGraphLayers(Protocol):
+    hybrid_prefill_graph_dense_layers: frozenset[int]
+
+
 def has_hybrid_graph_handlers(
     *,
     attention_layers: list[Any],
     moe_layers: list[Any],
     start_layer: int,
     end_layer: int,
+    dense_layers: Collection[int] = (),
 ) -> bool:
-    """Accept pure MoE layers while rejecting gaps in the local decoder range."""
+    """Accept pure MoE layers while rejecting gaps in the local decoder range.
+    ``dense_layers`` are layer ids the model declares as plain MLP blocks, which
+    have nothing to hand to the graph."""
     return (
         0 <= start_layer < end_layer
         and end_layer <= len(attention_layers)
         and end_layer <= len(moe_layers)
         and all(
-            attention_layers[i] is not None or moe_layers[i] is not None
+            attention_layers[i] is not None
+            or moe_layers[i] is not None
+            or i in dense_layers
             for i in range(start_layer, end_layer)
         )
     )
@@ -294,8 +308,27 @@ def sync_elastic_cuda_graph_config(
         )
 
 
+def _uses_deep_gemm_moe_runner(
+    moe_runner_backend: str, moe_a2a_backend: str, quantization: Optional[str]
+) -> bool:
+    """Whether a model with these MoE choices and quantization runs DeepGEMM."""
+    if moe_runner_backend == "deep_gemm":
+        return True
+    if moe_runner_backend != "auto" or quantization not in ("fp8", "mxfp8"):
+        return False
+    from sglang.srt.layers.moe.utils import MoeA2ABackend, MoeRunnerBackend
+    from sglang.srt.layers.quantization.fp8 import Fp8MoEMethod
+
+    return Fp8MoEMethod.is_deepgemm_moe_runner_backend_enabled(
+        MoeRunnerBackend(moe_runner_backend), MoeA2ABackend(moe_a2a_backend)
+    )
+
+
 def refresh_deep_gemm_layout_memory_budget(
-    model_runner: ModelRunner, *, only_if_initialized: bool = False
+    model_runner: ModelRunner,
+    *,
+    only_if_initialized: bool = False,
+    joined: bool = False,
 ) -> None:
     """Set the all-rank budget before capture, then refresh after startup."""
     global _deep_gemm_layout_memory_budget_initialized
@@ -315,32 +348,43 @@ def refresh_deep_gemm_layout_memory_budget(
         # already used a world-wide collective, so this guard is rank-uniform
         # and also covers a draft-only DeepGEMM backend outside draft context.
     else:
+        from sglang.srt.configs.model_execution import (
+            ModelRole,
+            draft_moe_backend_names,
+            model_execution_config,
+        )
+        from sglang.srt.runtime_context import model_execution_configs_installed
+
         if model_runner.is_draft_worker:
-            moe_runner_backend = (
-                get_spec().speculative_moe_runner_backend
-                or get_exec().moe.moe_runner_backend
-            )
-            moe_a2a_backend = (
-                get_spec().speculative_moe_a2a_backend or get_exec().moe.moe_a2a_backend
+            if (
+                _deep_gemm_layout_memory_budget_initialized
+                or model_execution_configs_installed()
+            ):
+                # A draft may live on the last pipeline stage only, so it never
+                # reduces over WORLD itself; the target and the scheduler set
+                # and refresh the shared budget with every rank.
+                return
+            uses_deep_gemm_moe_runner = _uses_deep_gemm_moe_runner(
+                *draft_moe_backend_names(), model_runner.model_config.quantization
             )
         else:
-            moe_runner_backend = get_exec().moe.moe_runner_backend
-            moe_a2a_backend = get_exec().moe.moe_a2a_backend
-
-        uses_deep_gemm_moe_runner = moe_runner_backend == "deep_gemm"
-        if moe_runner_backend == "auto" and model_runner.model_config.quantization in (
-            "fp8",
-            "mxfp8",
-        ):
-            from sglang.srt.layers.moe.utils import MoeA2ABackend, MoeRunnerBackend
-            from sglang.srt.layers.quantization.fp8 import Fp8MoEMethod
-
-            uses_deep_gemm_moe_runner = (
-                Fp8MoEMethod.is_deepgemm_moe_runner_backend_enabled(
-                    MoeRunnerBackend(moe_runner_backend),
-                    MoeA2ABackend(moe_a2a_backend),
-                )
+            uses_deep_gemm_moe_runner = _uses_deep_gemm_moe_runner(
+                get_exec().moe.moe_runner_backend,
+                get_exec().moe.moe_a2a_backend,
+                model_runner.model_config.quantization,
             )
+            draft = model_execution_config(ModelRole.DRAFT)
+            if (
+                not uses_deep_gemm_moe_runner
+                and draft is not None
+                and draft.moe_backends is not None
+            ):
+                # Every rank resolved the draft, so this decision is rank-uniform.
+                uses_deep_gemm_moe_runner = _uses_deep_gemm_moe_runner(
+                    draft.moe_backends.runner_backend.value,
+                    draft.moe_backends.a2a_backend.value,
+                    draft.quantization,
+                )
         if not uses_deep_gemm_moe_runner:
             return
 
@@ -349,14 +393,16 @@ def refresh_deep_gemm_layout_memory_budget(
     )
 
     world_group = get_parallel().world_group
+    # No WORLD peers to all_reduce with until joined.
+    solo_join = get_exec().moe.is_ep_offset_joiner and not joined
     available_memory_gb = get_available_gpu_memory(
         model_runner.device,
         model_runner.gpu_id,
-        distributed=get_parallel().launch_world_size > 1,
+        distributed=not solo_join and get_parallel().launch_world_size > 1,
         cpu_group=world_group.cpu_group,
     )
     budget_bytes = set_masked_standard_layout_memory_budget(
-        int(available_memory_gb * (1 << 30))
+        int(available_memory_gb * (1 << 30)), all_rank=not solo_join
     )
     _deep_gemm_layout_memory_budget_initialized = True
     logger.info(
@@ -370,7 +416,7 @@ def recapture_elastic_cuda_graph(
     *,
     model_runner: ModelRunner,
 ) -> GraphCapture:
-    refresh_deep_gemm_layout_memory_budget(model_runner)
+    refresh_deep_gemm_layout_memory_budget(model_runner, joined=True)
     # Warmup may communicate, so every rank repeats it after the rendezvous.
     model_runner._kernel_warmed_up = False
     capture = capture_decode_graph(model_runner=model_runner)
@@ -382,13 +428,46 @@ def recapture_elastic_cuda_graph(
     return capture
 
 
-def drop_elastic_cuda_graph_state(
+def release_decode_cuda_graph(
     *, decode_runner: Optional[BaseRunner], eager_runner: EagerRunner
 ) -> None:
+    """Free a decode runner's captured graphs before it is replaced; the runner
+    and its backend reference each other, so dropping it alone leaves them to
+    the cyclic GC, which never frees them once the heap is frozen."""
     current_platform.synchronize()
     if decode_runner is not None and decode_runner is not eager_runner:
         decode_runner.backend.cleanup()
         current_platform.synchronize()
+
+
+def release_graph_runners(*, runners: Iterable[Optional[BaseRunner]]) -> int:
+    """Free the captured graphs of every graph runner in ``runners``, once each,
+    and return how many were freed. Eager and CPU runners hold none; anything
+    else is reported, not skipped silently."""
+    graph_runners: dict[int, BaseCudaGraphRunner] = {}
+    for runner in runners:
+        if isinstance(runner, BaseCudaGraphRunner):
+            graph_runners[id(runner)] = runner
+        elif runner is not None and not isinstance(
+            runner, (BaseRunner, CPUGraphRunner)
+        ):
+            logger.warning(
+                "Not releasing graphs held by %s: not a graph runner",
+                type(runner).__name__,
+            )
+    if not graph_runners:
+        return 0
+    current_platform.synchronize()
+    for runner in graph_runners.values():
+        runner.backend.cleanup()
+    current_platform.synchronize()
+    return len(graph_runners)
+
+
+def drop_elastic_cuda_graph_state(
+    *, decode_runner: Optional[BaseRunner], eager_runner: EagerRunner
+) -> None:
+    release_decode_cuda_graph(decode_runner=decode_runner, eager_runner=eager_runner)
     set_global_graph_memory_pool(None)
     gc.collect()
     current_platform.empty_cache()
@@ -646,7 +725,7 @@ def capture_prefill_graph(
             context_length,
             model_runner.req_to_token_pool.size,
         )
-        return eager_runner
+        return result(eager_runner)
 
     # Collect attention layers and moe layers from the model. Keep a VLM
     # wrapper that exposes ``language_model`` unchanged: assigning it to
@@ -696,14 +775,27 @@ def capture_prefill_graph(
             moe_layers=model_runner.moe_layers,
             start_layer=model_runner.layer_info.start_layer,
             end_layer=model_runner.layer_info.end_layer,
+            dense_layers=(
+                layer_model.hybrid_prefill_graph_dense_layers
+                if isinstance(layer_model, _DeclaresDenseGraphLayers)
+                else ()
+            ),
         )
+    )
+    # A decoder may own fewer attention layers than the runner's layer range,
+    # e.g. looped passes that share KV cache layers but keep per-visit states.
+    attention_start_layer = getattr(
+        layer_model, "start_layer", model_runner.layer_info.start_layer
+    )
+    attention_end_layer = getattr(
+        layer_model, "end_layer", model_runner.layer_info.end_layer
     )
     if not supports_hybrid_graph and not has_standard_gqa_for_all_local_layers(
         attention_layer_count=sum(
             layer is not None for layer in model_runner.attention_layers
         ),
-        start_layer=model_runner.layer_info.start_layer,
-        end_layer=model_runner.layer_info.end_layer,
+        start_layer=attention_start_layer,
+        end_layer=attention_end_layer,
     ):
         # TODO(yuwei): support Non-Standard GQA
         log_info_on_rank0(
@@ -738,6 +830,12 @@ def capture_decode_graph(
     *, model_runner: ModelRunner, prefill_runner: Optional[BaseRunner] = None
 ) -> GraphCapture:
     """Capture device graphs."""
+    if get_exec().moe.enable_paged_experts and not model_runner.is_draft_worker:
+        from sglang.srt.layers.moe.paged_experts.precopy import install
+
+        # The paged executors are final (sizing ran with the memory pool): link the
+        # pre-copies before any decode capture.
+        install(model_runner.model)
     if model_runner.is_draft_worker:
         memory_phase = "draft_decode"
     elif model_runner.spec_algorithm.is_speculative():
@@ -801,7 +899,6 @@ def capture_decode_graph(
         {
             "cuda": "CUDA graph",
             "musa": "CUDA graph",
-            "cpu": "CPU graph",
             "npu": "NPU graph",
             "xpu": "XPU graph",
         },
@@ -830,7 +927,6 @@ def capture_decode_graph(
         graph_runners = defaultdict(
             model_runner._decode_cuda_graph_runner_cls,
             {
-                "cpu": CPUGraphRunner,
                 "xpu": XPUGraphRunner,
             },
         )

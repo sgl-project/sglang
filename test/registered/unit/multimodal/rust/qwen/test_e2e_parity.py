@@ -10,13 +10,13 @@ is reproduced exactly.
 
 import asyncio
 import base64
-import hashlib
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
+import blake3
 import msgspec
 import numpy as np
 
@@ -32,7 +32,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from _fixtures import make_processor, snapshot  # noqa: E402
 from _mm_rust_utils import PROCESSOR_CONFIGS, image_bytes, load_core  # noqa: E402
 
-register_cpu_ci(est_time=15, suite="base-a-test-cpu")
+register_cpu_ci(est_time=13, suite="base-a-test-cpu")
 
 CORE = load_core()
 DRIVER = getattr(getattr(CORE, "qwen_vl", None), "process_mm", None)
@@ -123,11 +123,11 @@ class TestQwenE2eParity(CustomTestCase):
                     {"image_grid_thw": list(grids[index])},
                 )
             )
-            digest = hashlib.sha256(b"sglang-rust-mm-output-v1")
+            digest = blake3.blake3(b"sglang-rust-mm-output-v2")
             digest.update(len(metadata).to_bytes(8, "big"))
             digest.update(metadata)
             digest.update(feature.nbytes.to_bytes(8, "big"))
-            digest.update(memoryview(feature).cast("B"))
+            digest.update(blake3.blake3(memoryview(feature).cast("B")).digest())
             meta["items"][index]["identity"] = list(digest.digest())
             row += n
         buffers["mm.meta"] = np.frombuffer(msgspec.msgpack.encode(meta), dtype=np.uint8)
@@ -180,7 +180,7 @@ class TestQwenE2eParity(CustomTestCase):
 
 
 class TestQwenE2eParityPil(TestQwenE2eParity):
-    """The PIL backend (`--disable-fast-image-processor`): the same parity
+    """The PIL backend (`--image-processor-backend pil`): the same parity
     suite, plus the transport-invariance check — a property of the native path
     alone, so running it under one backend is enough."""
 

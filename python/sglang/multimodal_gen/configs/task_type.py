@@ -2,6 +2,7 @@
 """Shared task and output types for pipeline capabilities and requests."""
 
 from enum import Enum, auto
+from typing import Optional
 
 
 class DataType(Enum):
@@ -26,6 +27,7 @@ class ModelTaskType(Enum):
     I2V = auto()  # Image to Video
     T2V = auto()  # Text to Video
     TI2V = auto()  # Text and Image to Video
+    S2V = auto()  # Speech and Image to Video
 
     T2I = auto()  # Text to Image
     I2I = auto()  # Image to Image
@@ -75,6 +77,9 @@ class ModelTaskType(Enum):
             or self == ModelTaskType.TI2V
             or self == ModelTaskType.V2V
             or self == ModelTaskType.F2V
+            # Omitting S2V skipped _adjust_visual_fields when served, costing the
+            # output extension, sequence-shard resolution and resolution checks.
+            or self == ModelTaskType.S2V
         )
 
     def is_visual_gen(self) -> bool:
@@ -85,6 +90,7 @@ class ModelTaskType(Enum):
             self == ModelTaskType.I2V
             or self == ModelTaskType.I2I
             or self == ModelTaskType.I2M
+            or self == ModelTaskType.S2V
         )
 
     def accepts_image_input(self) -> bool:
@@ -95,7 +101,14 @@ class ModelTaskType(Enum):
             or self == ModelTaskType.TI2V
             or self == ModelTaskType.I2M
             or self == ModelTaskType.VLA_ACTION
+            or self == ModelTaskType.S2V
         )
+
+    def requires_audio_input(self) -> bool:
+        return self == ModelTaskType.S2V
+
+    def accepts_audio_input(self) -> bool:
+        return self == ModelTaskType.S2V
 
     def data_type(self) -> DataType:
         if self.is_action_gen():
@@ -112,3 +125,28 @@ def get_request_task_type(batch, pipeline_config) -> ModelTaskType:
     return ModelTaskType.parse(
         getattr(batch, "task_type", None) or pipeline_config.task_type
     )
+
+
+# Image-conditioned video pipelines (SVD has no "ImageToVideo" in its name).
+_DIFFUSERS_I2V_INDICATORS = (
+    "imagetovideo",
+    "image2video",
+    "i2v",
+    "stablevideodiffusion",
+)
+# No bare "hunyuan": HunyuanDiT / HunyuanImage are image pipelines.
+_DIFFUSERS_T2V_INDICATORS = ("video", "animat", "wan")
+
+
+def infer_task_type_from_diffusers_class_name(
+    class_name: str,
+) -> Optional[ModelTaskType]:
+    """Map a diffusers pipeline ``_class_name`` to a task type, or None if unknown."""
+    name = class_name.lower()
+    if any(ind in name for ind in _DIFFUSERS_I2V_INDICATORS):
+        return ModelTaskType.I2V
+    if any(ind in name for ind in _DIFFUSERS_T2V_INDICATORS):
+        return ModelTaskType.T2V
+    if "img2img" in name or "imagetoimage" in name:
+        return ModelTaskType.I2I
+    return None

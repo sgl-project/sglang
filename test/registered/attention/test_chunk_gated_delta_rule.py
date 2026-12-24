@@ -1,11 +1,24 @@
 import unittest
+from unittest.mock import patch
 
 import torch
 
-from sglang.kernels.ops.attention.fla.chunk import chunk_gated_delta_rule
+from sglang.kernels.ops.attention.fla import chunk as chunk_mod
+from sglang.kernels.ops.attention.fla import chunk_o, kda
+from sglang.kernels.ops.attention.fla.chunk import (
+    CHUNK_SIZE,
+    chunk_gated_delta_rule,
+    chunk_gated_delta_rule_fwd_h,
+)
+from sglang.kernels.ops.attention.fla.chunk_delta_h import (
+    chunk_gated_delta_rule_fwd_h as triton_chunk_gated_delta_rule_fwd_h,
+)
+from sglang.kernels.ops.attention.fla.chunk_intra import chunk_kda_fwd_intra
+from sglang.kernels.ops.attention.fla.cumsum import chunk_local_cumsum
 from sglang.kernels.ops.attention.fla.fused_recurrent import (
     fused_recurrent_gated_delta_rule,
 )
+from sglang.kernels.ops.attention.fla.index import prepare_chunk_indices
 from sglang.srt.utils import get_device, is_hip
 from sglang.test.ci.ci_register import (
     register_amd_ci,
@@ -13,9 +26,9 @@ from sglang.test.ci.ci_register import (
     register_xpu_ci,
 )
 
-register_cuda_ci(est_time=7, stage="base-b", runner_config="1-gpu-small")
-register_amd_ci(est_time=11, stage="stage-b", runner_config="1-gpu-large-amd")
-register_xpu_ci(est_time=900, suite="stage-b-test-1-gpu-xpu")
+register_cuda_ci(est_time=9, stage="base-b", runner_config="1-gpu-small")
+register_amd_ci(est_time=14, stage="base-b", runner_config="1-gpu-large-amd")
+register_xpu_ci(est_time=930, suite="extra-test-1-gpu-xpu")
 
 
 @unittest.skipIf(
@@ -73,6 +86,87 @@ class TestChunkGatedDeltaRule(unittest.TestCase):
             use_qk_l2norm_in_kernel=True,
         )
         return o, pool
+
+    def test_resume_from_track_snapshot_matches_full_prefill(self):
+        """Resuming a prefill from the fp32 track snapshot must give bitwise the same
+        output and final state as one prefill over the whole sequence; resuming from the
+        per-chunk state h (rounded to bf16) does not, which made prefix-cache hits on
+        hybrid GDN models change their decode results."""
+        device = get_device()
+        Hk, Hv, K, V, L = 16, 48, 128, 128, 128
+        torch.manual_seed(0)
+        q = torch.randn(1, L, Hk, K, dtype=torch.bfloat16, device=device)
+        k = torch.randn(1, L, Hk, K, dtype=torch.bfloat16, device=device)
+        v = torch.randn(1, L, Hv, V, dtype=torch.bfloat16, device=device)
+        g = -torch.rand(1, L, Hv, dtype=torch.float32, device=device) * 0.5
+        beta = torch.rand(1, L, Hv, dtype=torch.bfloat16, device=device)
+        idx = torch.zeros(1, dtype=torch.int32, device=device)
+
+        def run(lo, state, **track):
+            cu_seqlens = torch.tensor([0, L - lo], dtype=torch.long, device=device)
+            o, _, h = chunk_gated_delta_rule(
+                *(t[:, lo:] for t in (q, k, v, g, beta)),
+                initial_state=state,
+                initial_state_indices=idx,
+                cu_seqlens=cu_seqlens,
+                head_first=False,
+                use_qk_l2norm_in_kernel=True,
+                **track,
+            )
+            return o, h
+
+        full_state = torch.zeros(1, Hv, V, K, dtype=torch.float32, device=device)
+        snapshot = torch.empty_like(full_state)
+        o_full, h_full = run(
+            0,
+            full_state,
+            track_state=snapshot,
+            track_chunk_idx=torch.ones(1, dtype=torch.int32, device=device),
+        )
+        resumed_state = snapshot.clone()
+        o_resumed, _ = run(64, resumed_state)
+        self.assertTrue(torch.equal(o_resumed, o_full[:, 64:]))
+        self.assertTrue(torch.equal(resumed_state, full_state))
+
+        rounded_state = h_full[0, 1].float().unsqueeze(0).contiguous()
+        run(64, rounded_state)
+        self.assertFalse(torch.equal(rounded_state, full_state))
+
+    @patch.object(chunk_o, "is_batch_invariant_mode_enabled", lambda: True)
+    def test_short_sequence_output_independent_of_batchmates(self):
+        """In batch-invariant mode a short sequence must give bitwise the same output
+        alone and packed with other sequences: the output kernel's tile must not shrink
+        with the batch's total length (it did, which made deterministic inference
+        batch-variant)."""
+        device = get_device()
+        Hk, Hv, K, V = 16, 48, 128, 128
+        for L in range(10, 17):
+            for seed in range(6):
+                torch.manual_seed(seed * 1000 + L)
+                q = torch.randn(1, L, Hk, K, dtype=torch.bfloat16, device=device)
+                k = torch.randn(1, L, Hk, K, dtype=torch.bfloat16, device=device)
+                v = torch.randn(1, L, Hv, V, dtype=torch.bfloat16, device=device)
+                g = -torch.rand(1, L, Hv, dtype=torch.float32, device=device) * 0.5
+                beta = torch.rand(1, L, Hv, dtype=torch.bfloat16, device=device)
+                outs = []
+                for n in (1, 2):
+                    cu_seqlens = torch.arange(
+                        0, (n + 1) * L, L, dtype=torch.long, device=device
+                    )
+                    o = chunk_gated_delta_rule(
+                        *(torch.cat([t] * n, dim=1) for t in (q, k, v, g, beta)),
+                        initial_state=torch.zeros(
+                            n, Hv, V, K, dtype=torch.float32, device=device
+                        ),
+                        initial_state_indices=torch.arange(
+                            n, dtype=torch.int32, device=device
+                        ),
+                        cu_seqlens=cu_seqlens,
+                        head_first=False,
+                        use_qk_l2norm_in_kernel=True,
+                    )[0]
+                    outs.append(o[:, :L])
+                self.assertTrue(torch.equal(outs[0], outs[1]), f"L={L} seed={seed}")
 
     def _check_shape(
         self, B, T_per_seq, H, K, V, pool_size, sequential_indices=False, seed=42
@@ -423,6 +517,271 @@ class TestChunkGatedDeltaRule(unittest.TestCase):
                     torch.equal(pool[untouched], pool_init[untouched]),
                     f"{label}: padded rows wrote into the state pool",
                 )
+
+    # ------------------------------------------------------------------
+    # Long packed prefills (chunk-state offsets beyond the int32 range)
+    # ------------------------------------------------------------------
+
+    def test_chunk_state_slot_beyond_int32_offset(self):
+        """A sequence whose chunk-state offset exceeds int32 must fill its own slots.
+
+        Chunk states are addressed by chunk_offsets[i] * H * V * K elements.
+        Computed in int32, that product wraps once it passes 2**31: between
+        2**31 and 2**32 the sequence writes before the buffer, and at 2**32 it
+        lands on slot 0, over the first sequence's chunk states. The test sits
+        exactly at 2**32 so the bug shows up as a failed comparison rather
+        than an illegal memory access.
+
+        Two sequences with identical inputs and identical initial states must
+        produce identical chunk states, whatever offset they sit at.
+        """
+        device = get_device()
+        dtype = torch.bfloat16
+        Hg = H = 32
+        K = V = 128
+        T_per_seq = 2 * CHUNK_SIZE
+        nt_seq = T_per_seq // CHUNK_SIZE
+        # First chunk slot whose element offset lands on a multiple of 2**32.
+        overflow_slot = 2**32 // (H * V * K)
+        num_chunks = overflow_slot + nt_seq
+        torch.manual_seed(0)
+
+        k_seq = torch.randn(1, T_per_seq, Hg, K, dtype=dtype, device=device)
+        w_seq = 0.1 * torch.randn(1, T_per_seq, H, K, dtype=dtype, device=device)
+        u_seq = torch.randn(1, T_per_seq, H, V, dtype=dtype, device=device)
+        # g enters this kernel already cumulatively summed within each chunk.
+        g_seq = (
+            torch.nn.functional.logsigmoid(
+                torch.randn(1, T_per_seq, H, dtype=torch.float32, device=device) + 4.0
+            )
+            .view(1, nt_seq, CHUNK_SIZE, H)
+            .cumsum(dim=2)
+            .view(1, T_per_seq, H)
+        )
+        k = torch.cat([k_seq, k_seq], dim=1)
+        w = torch.cat([w_seq, w_seq], dim=1)
+        u = torch.cat([u_seq, u_seq], dim=1)
+        g = torch.cat([g_seq, g_seq], dim=1)
+
+        state = torch.randn(1, H, V, K, dtype=torch.float32, device=device) * 0.1
+        pool = state.repeat(2, 1, 1, 1)
+        state_indices = torch.tensor([0, 1], dtype=torch.int32, device=device)
+        cu_seqlens = torch.tensor(
+            [0, T_per_seq, 2 * T_per_seq], dtype=torch.long, device=device
+        )
+        # The second sequence sits behind the chunks of earlier, already
+        # scheduled sequences; only their slots are reserved here, not their
+        # tokens, which keeps the test to one chunk-state buffer.
+        chunk_offsets = cu_seqlens.new_tensor([0, overflow_slot])
+        # chunk_indices never reaches the kernel; its length sizes that buffer.
+        chunk_indices = cu_seqlens.new_zeros(num_chunks, 2)
+
+        buffer_bytes = num_chunks * H * V * K * dtype.itemsize
+        free_bytes, _ = getattr(torch, device).mem_get_info()
+        if free_bytes < buffer_bytes + 2**30:
+            self.skipTest(
+                f"needs {buffer_bytes / 2**30 + 1:.1f} GiB of free device memory"
+            )
+
+        # Poison the block the buffer is about to be carved out of, so an
+        # unwritten slot cannot pass for a correctly written one. This relies
+        # on the caching allocator handing the same-sized block back.
+        poison = torch.empty(num_chunks * H * V * K, dtype=dtype, device=device)
+        poison.fill_(float("nan"))
+        del poison
+        h, _ = chunk_gated_delta_rule_fwd_h(
+            k=k,
+            w=w,
+            u=u,
+            g=g,
+            initial_state=pool,
+            initial_state_indices=state_indices,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+            chunk_offsets=chunk_offsets,
+        )
+        same = torch.equal(h[0, overflow_slot : overflow_slot + nt_seq], h[0, :nt_seq])
+        del h
+        getattr(torch, device).empty_cache()
+
+        self.assertTrue(
+            same,
+            "chunk states of the sequence past the int32 offset were written "
+            "somewhere other than its own slots",
+        )
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_inplace_v_new_parity_and_guards(self):
+        device, dtype = "cuda", torch.bfloat16
+        torch.manual_seed(7)
+        for cu_seqlens, shape in (
+            (None, (2, 128, 4, 64, 64)),
+            (
+                torch.tensor([0, 70, 128, 128], dtype=torch.long, device=device),
+                (1, 128, 4, 64, 64),
+            ),
+        ):
+            B, T, H, K, V = shape
+            N = B if cu_seqlens is None else len(cu_seqlens) - 1
+            k = torch.randn(B, T, H, K, dtype=dtype, device=device)
+            w = 0.1 * torch.randn(B, T, H, K, dtype=dtype, device=device)
+            u = torch.randn(B, T, H, V, dtype=dtype, device=device)
+            g = -torch.rand(B, T, H, dtype=torch.float32, device=device) * 0.2
+            s0 = torch.randn(N, H, V, K, dtype=torch.float32, device=device) * 0.1
+            idx = torch.arange(N, dtype=torch.int32, device=device)
+            s_ref, s_opt = s0.clone(), s0.clone()
+            h_ref, v_ref = triton_chunk_gated_delta_rule_fwd_h(
+                k=k,
+                w=w,
+                u=u,
+                g=g,
+                initial_state=s_ref,
+                initial_state_indices=idx,
+                cu_seqlens=cu_seqlens,
+                inplace_v_new=False,
+            )
+            u_in = u.clone()
+            h_opt, v_opt = triton_chunk_gated_delta_rule_fwd_h(
+                k=k,
+                w=w,
+                u=u_in,
+                g=g,
+                initial_state=s_opt,
+                initial_state_indices=idx,
+                cu_seqlens=cu_seqlens,
+                inplace_v_new=True,
+            )
+            self.assertEqual(v_opt.data_ptr(), u_in.data_ptr())
+            self.assertTrue(torch.equal(h_opt, h_ref))
+            self.assertTrue(torch.equal(v_opt, v_ref))
+            self.assertTrue(torch.equal(s_opt, s_ref))
+
+            u_nc = u.transpose(1, 2).contiguous().transpose(1, 2)
+            u_nc_orig = u_nc.clone()
+            _, v_nc = triton_chunk_gated_delta_rule_fwd_h(
+                k=k,
+                w=w,
+                u=u_nc,
+                g=g,
+                initial_state=s0.clone(),
+                initial_state_indices=idx,
+                cu_seqlens=cu_seqlens,
+                inplace_v_new=True,
+            )
+            self.assertNotEqual(v_nc.data_ptr(), u_nc.data_ptr())
+            self.assertTrue(torch.equal(u_nc, u_nc_orig))
+
+            u_grad = u.clone().requires_grad_(True)
+            _, v_grad = triton_chunk_gated_delta_rule_fwd_h(
+                k=k,
+                w=w,
+                u=u_grad,
+                g=g,
+                initial_state=s0.clone(),
+                initial_state_indices=idx,
+                cu_seqlens=cu_seqlens,
+                inplace_v_new=True,
+            )
+            self.assertNotEqual(v_grad.data_ptr(), u_grad.data_ptr())
+            self.assertTrue(torch.equal(v_grad, v_ref))
+            self.assertTrue(torch.equal(u_grad.detach(), u))
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_gdn_and_kda_release_intermediates_parity_and_hbm(self):
+        device, dtype = "cuda", torch.bfloat16
+        T, H, K, V = 2048, 16, 128, 128
+        cu = torch.tensor([0, 1024, T], dtype=torch.long, device=device)
+        idx = torch.arange(2, dtype=torch.int32, device=device)
+        torch.manual_seed(11)
+        q = torch.randn(1, T, H, K, dtype=dtype, device=device)
+        k = torch.nn.functional.normalize(
+            torch.randn(1, T, H, K, dtype=torch.float32, device=device), dim=-1
+        ).to(dtype)
+        v = torch.randn(1, T, H, V, dtype=dtype, device=device) * 0.1
+        g = torch.nn.functional.logsigmoid(
+            torch.randn(1, T, H, dtype=dtype, device=device)
+        )
+        beta = torch.sigmoid(torch.randn(1, T, H, dtype=dtype, device=device))
+        s0 = torch.randn(2, H, V, K, dtype=torch.float32, device=device) * 0.05
+        scale = K**-0.5
+
+        def measure_peak(fn):
+            torch.cuda.synchronize()
+            torch.cuda.reset_peak_memory_stats()
+            before = torch.cuda.memory_allocated()
+            out = fn()
+            torch.cuda.synchronize()
+            return torch.cuda.max_memory_allocated() - before, out
+
+        orig_gdn_fwd_h = chunk_mod.chunk_gated_delta_rule_fwd_h
+        chunk_gated_delta_rule(q, k, v, g, beta, scale, s0.clone(), idx, cu_seqlens=cu)
+
+        s_ref, s_opt = s0.clone(), s0.clone()
+        with patch.object(
+            chunk_mod,
+            "chunk_gated_delta_rule_fwd_h",
+            lambda *a, **kw: orig_gdn_fwd_h(*a, **{**kw, "inplace_v_new": False}),
+        ):
+            peak_ref, (o_ref, _, _) = measure_peak(
+                lambda: chunk_gated_delta_rule(
+                    q, k, v, g, beta, scale, s_ref, idx, cu_seqlens=cu
+                )
+            )
+        peak_opt, (o_opt, _, _) = measure_peak(
+            lambda: chunk_gated_delta_rule(
+                q, k, v, g, beta, scale, s_opt, idx, cu_seqlens=cu
+            )
+        )
+        self.assertTrue(torch.equal(o_opt, o_ref))
+        self.assertTrue(torch.equal(s_opt, s_ref))
+        self.assertLess(peak_opt, peak_ref)
+
+        gk = -torch.rand(1, T, H, K, dtype=dtype, device=device) * 0.5
+        ci = prepare_chunk_indices(cu, 64)
+        gk_cs = chunk_local_cumsum(
+            gk, chunk_size=64, scale=kda.RCP_LN2, cu_seqlens=cu, chunk_indices=ci
+        )
+        for fuse in (False, True):
+            _, u_intra, _, _, _, _ = chunk_kda_fwd_intra(
+                q=q,
+                k=k,
+                v=v,
+                gk=gk_cs,
+                beta=beta,
+                scale=scale,
+                cu_seqlens=cu,
+                chunk_size=64,
+                chunk_indices=ci,
+                safe_gate=False,
+                fuse_diagonal=fuse,
+                fuse_recompute=fuse,
+            )
+            self.assertNotEqual(u_intra.data_ptr(), v.data_ptr())
+
+        orig_fwd_h = kda.chunk_gated_delta_rule_fwd_h
+        s_kda_ref, s_kda_opt = s0.clone(), s0.clone()
+        v_kda_ref, v_kda_opt = v.clone(), v.clone()
+        kda.chunk_kda_fwd(
+            q, k, v.clone(), gk, beta, scale, s0.clone(), idx, cu_seqlens=cu
+        )
+        with patch.object(
+            kda,
+            "chunk_gated_delta_rule_fwd_h",
+            lambda *a, **kw: orig_fwd_h(*a, **{**kw, "inplace_v_new": False}),
+        ):
+            peak_kda_ref, o_kda_ref = measure_peak(
+                lambda: kda.chunk_kda_fwd(
+                    q, k, v_kda_ref, gk, beta, scale, s_kda_ref, idx, cu_seqlens=cu
+                )
+            )
+        peak_kda_opt, o_kda_opt = measure_peak(
+            lambda: kda.chunk_kda_fwd(
+                q, k, v_kda_opt, gk, beta, scale, s_kda_opt, idx, cu_seqlens=cu
+            )
+        )
+        self.assertTrue(torch.equal(o_kda_opt, o_kda_ref))
+        self.assertTrue(torch.equal(s_kda_opt, s_kda_ref))
+        self.assertLess(peak_kda_opt, peak_kda_ref)
 
 
 if __name__ == "__main__":

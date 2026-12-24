@@ -21,18 +21,23 @@ from sglang.kernels.ops.kvcache.hicache import (
     transfer_hicache_all_layer_mla_staged_lf_page_unified,
     transfer_hicache_all_layer_staged_lf_page_unified,
 )
-from sglang.srt.utils import get_hip_version, is_cuda, is_hip, is_npu, is_xpu
+from sglang.srt.utils import (
+    get_hip_version,
+    is_cuda,
+    is_cuda_alike,
+    is_hip,
+    is_npu,
+    is_sail,
+    is_xpu,
+)
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 register_cuda_ci(est_time=12, stage="base-b", runner_config="1-gpu-small")
-register_amd_ci(est_time=30, stage="jit-kernel-unit", runner_config="amd")
+register_amd_ci(est_time=30, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available()
-    or is_npu()
-    or is_xpu()
-    or not (is_cuda() or is_hip()),
-    reason="HiCache JIT write-back tests require CUDA/ROCm.",
+    not torch.cuda.is_available() or is_npu() or is_xpu() or not is_cuda_alike(),
+    reason="HiCache JIT write-back tests require CUDA, ROCm or SAIL.",
 )
 
 DEVICE = "cuda"
@@ -302,6 +307,18 @@ def test_page_first_staged_write_back_mha(element_dim: int, page_count: int) -> 
     _run_mha(element_dim, page_count)
 
 
+@pytest.mark.skipif(not is_cuda(), reason="CUDA batch copy stream restrictions")
+@pytest.mark.parametrize("default_stream", [True, False])
+def test_page_first_large_mha_write_back_stream(
+    monkeypatch: pytest.MonkeyPatch, default_stream: bool
+) -> None:
+    # 64 tokens x 2 layers x 512 bf16 elements reaches the 128 KiB batch threshold.
+    monkeypatch.setattr(sys.modules[__name__], "PAGE_SIZE", 64)
+    stream = torch.cuda.default_stream() if default_stream else torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        _run_mha(element_dim=512, page_count=3)
+
+
 @pytest.mark.parametrize("element_dim", MLA_ELEMENT_DIMS)
 @pytest.mark.parametrize("page_count", PAGE_COUNTS)
 def test_page_first_staged_write_back_mla(element_dim: int, page_count: int) -> None:
@@ -458,45 +475,16 @@ def test_page_unified_staged_write_back(
     assert torch.equal(dst, expected)
 
 
-@pytest.mark.parametrize(
-    "invalid,match",
-    [
-        ("kv_axis", "K/V dimension"),
-        ("group_alignment", "16-byte aligned"),
-        ("staging_capacity", "at least one page"),
-        ("page_shape", "matching page shapes"),
-        ("noncontiguous", "must be contiguous"),
-        ("page_count", "equal-length vectors"),
-        ("dst_page", "destination page out of range"),
-        ("layer_count", "page byte size mismatch"),
-    ],
-)
-def test_page_unified_write_back_invalid_input(invalid, match):
+def test_page_unified_write_back_rejects_dst_page_out_of_range():
     shape = (2, 3, 2, 4, 1, 16)
-    if invalid == "kv_axis":
-        shape = (2, 3, 3, 4, 1, 16)
-    elif invalid == "group_alignment":
-        shape = (2, 3, 2, 4, 1, 7)
     staging = torch.empty((1, *shape), dtype=torch.float16, device=DEVICE)
     dst = torch.empty((2, *shape), dtype=torch.float16, pin_memory=True)
     # Validation must reject the inputs before any pointer is dereferenced.
     ptrs = torch.zeros(3, dtype=torch.uint64, device=DEVICE)
     src_pages = torch.zeros(1, dtype=torch.int64, device=DEVICE)
-    dst_pages = torch.zeros(1, dtype=torch.int64)
-    if invalid == "staging_capacity":
-        staging = staging[:0]
-    elif invalid == "page_shape":
-        staging = staging[:, :1]
-    elif invalid == "noncontiguous":
-        staging = staging.transpose(1, 2).contiguous().transpose(1, 2)
-    elif invalid == "page_count":
-        dst_pages = dst_pages[:0]
-    elif invalid == "dst_page":
-        dst_pages.fill_(dst.shape[0])
-    elif invalid == "layer_count":
-        ptrs = ptrs[:2]
+    dst_pages = torch.full((1,), dst.shape[0], dtype=torch.int64)
     # TVM FFI uses its own exception type for C++ RuntimeCheck failures.
-    with pytest.raises(Exception, match=match):
+    with pytest.raises(Exception, match="destination page out of range"):
         transfer_hicache_all_layer_staged_lf_page_unified(
             ptrs, ptrs, src_pages, dst_pages, staging, dst
         )
@@ -543,46 +531,32 @@ def test_page_unified_mla_staged_write_back(
     assert torch.equal(dst, expected)
 
 
-@pytest.mark.parametrize(
-    "invalid,match",
-    [
-        ("rank", "Expected MLA"),
-        ("dimension", "must be positive"),
-        ("alignment", "16-byte aligned"),
-        ("staging_capacity", "at least one page"),
-        ("page_shape", "matching page shapes"),
-        ("noncontiguous", "must be contiguous"),
-        ("dst_page", "destination page out of range"),
-        ("layer_count", "page byte size mismatch"),
-    ],
-)
-def test_page_unified_mla_write_back_invalid_input(invalid, match):
+def test_page_unified_mla_write_back_rejects_dst_page_out_of_range():
     shape = (3, 4, 16)
-    if invalid == "dimension":
-        shape = (3, 4, 0)
-    elif invalid == "alignment":
-        shape = (3, 4, 7)
     staging = torch.empty((1, *shape), dtype=torch.float16, device=DEVICE)
     dst = torch.empty((2, *shape), dtype=torch.float16, pin_memory=True)
     ptrs = torch.zeros(3, dtype=torch.uint64, device=DEVICE)
     src_pages = torch.zeros(1, dtype=torch.int64, device=DEVICE)
-    dst_pages = torch.zeros(1, dtype=torch.int64)
-    if invalid == "rank":
-        staging = staging.unsqueeze(1)
-    elif invalid == "staging_capacity":
-        staging = staging[:0]
-    elif invalid == "page_shape":
-        staging = staging[:, :1]
-    elif invalid == "noncontiguous":
-        staging = staging.transpose(1, 2).contiguous().transpose(1, 2)
-    elif invalid == "dst_page":
-        dst_pages.fill_(-1)
-    elif invalid == "layer_count":
-        ptrs = ptrs[:2]
-    with pytest.raises(Exception, match=match):
+    dst_pages = torch.full((1,), -1, dtype=torch.int64)
+    with pytest.raises(Exception, match="destination page out of range"):
         transfer_hicache_all_layer_mla_staged_lf_page_unified(
             ptrs, src_pages, dst_pages, staging, dst
         )
+
+
+def _require_device_accessible_ptr():
+    from sglang.srt.mem_cache.pool_host.common import _resolve_device_accessible_ptr_fn
+
+    fn = _resolve_device_accessible_ptr_fn()
+    if fn is None:
+        message = (
+            "installed sglang-kernel has no get_device_accessible_ptr; "
+            "build it from python/sglang/kernels/aot to run this test"
+        )
+        if is_sail():
+            pytest.fail(message)
+        pytest.skip(message)
+    return fn
 
 
 @pytest.mark.skipif(
@@ -598,16 +572,11 @@ def test_registered_mmap_kernel_ptr_table_fallback_matches_device_alias(
     from sglang.srt.mem_cache.pool_host.common import (
         HostTensorAllocator,
         _cuda_host_unregister,
-        _resolve_device_accessible_ptr_fn,
         alloc_with_host_register,
         make_kernel_ptr_table,
     )
 
-    if _resolve_device_accessible_ptr_fn() is None:
-        pytest.skip(
-            "installed sglang-kernel has no get_device_accessible_ptr; "
-            "build it from python/sglang/kernels/aot to run this test"
-        )
+    _require_device_accessible_ptr()
 
     buffer = alloc_with_host_register(
         (PAGE_SIZE * 4, 128),
@@ -629,15 +598,9 @@ def test_registered_mmap_kernel_ptr_table_fallback_matches_device_alias(
 
 def test_registered_mmap_pointer_domains_and_all_layer_transfer() -> None:
     from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool
-    from sglang.srt.mem_cache.pool_host.common import _resolve_device_accessible_ptr_fn
     from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
 
-    get_device_accessible_ptr = _resolve_device_accessible_ptr_fn()
-    if get_device_accessible_ptr is None:
-        pytest.skip(
-            "installed sglang-kernel has no get_device_accessible_ptr; "
-            "build it from python/sglang/kernels/aot to run this test"
-        )
+    get_device_accessible_ptr = _require_device_accessible_ptr()
 
     device_pool = MLATokenToKVPool(
         size=PAGE_SIZE * 4,

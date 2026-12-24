@@ -6,32 +6,36 @@ sync and can be captured in a CUDA graph. All index tensors are int32 on the GPU
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
-
 import torch
 
 from sglang.kernels.jit.utils import cache_once, load_jit
 
-if TYPE_CHECKING:
-    from tvm_ffi.module import Module
-
 
 @cache_once
-def _jit_module() -> Module:
-    return load_jit(
-        "paged_experts",
-        cuda_files=["moe/paged_experts.cuh"],
-        cuda_wrappers=[
-            ("paged_experts_decide", "paged_experts_decide"),
-            ("paged_experts_gather", "paged_experts_gather"),
-            ("paged_experts_rows_to_slots", "paged_experts_rows_to_slots"),
-            ("paged_experts_tiered_plan", "paged_experts_tiered_plan"),
-            ("paged_experts_await_rows", "paged_experts_await_rows"),
-            (
-                "paged_experts_host_device_pointer",
-                "paged_experts_host_device_pointer",
-            ),
-        ],
+def _backend(device_type: str):
+    if device_type == "cuda":
+        return load_jit(
+            "paged_experts",
+            cuda_files=["moe/paged_experts.cuh"],
+            cuda_wrappers=[
+                ("paged_experts_decide", "paged_experts_decide"),
+                ("paged_experts_gather", "paged_experts_gather"),
+                ("paged_experts_rows_to_slots", "paged_experts_rows_to_slots"),
+                ("paged_experts_tiered_plan", "paged_experts_tiered_plan"),
+                ("paged_experts_await_rows", "paged_experts_await_rows"),
+                ("paged_experts_precopy_plan", "paged_experts_precopy_plan"),
+                (
+                    "paged_experts_host_device_pointer",
+                    "paged_experts_host_device_pointer",
+                ),
+            ],
+        )
+    if device_type == "npu":
+        from sglang.kernels.ops.moe import paged_experts_npu
+
+        return paged_experts_npu
+    raise NotImplementedError(
+        f"Paged-experts kernels support 'cuda' and 'npu', got {device_type!r}"
     )
 
 
@@ -47,6 +51,7 @@ def paged_experts_decide(
     count: torch.Tensor,
     run_ids: torch.Tensor,
     run_w: torch.Tensor,
+    host_ids: bool = False,
 ) -> None:
     """Make every expert in ``topk`` (``[T]`` routed ids, negative = padding, ``T <= K``) resident.
 
@@ -57,8 +62,11 @@ def paged_experts_decide(
     ``run_ids`` ``[T]`` int32, the slot holding each entry's expert, and ``run_w`` ``[T]``
     float32, its weight from ``topk_weights`` ``[T]`` float32; padding entries (id outside
     ``[0, E)``) get slot 0 and weight 0.
+
+    With ``host_ids`` (fused host copy) the plan is for the MoE kernel, not for a copy before
+    it: an entry whose expert is paged in gets ``K + expert`` in ``run_ids``.
     """
-    _jit_module().paged_experts_decide(
+    _backend(topk.device.type).paged_experts_decide(
         topk,
         topk_weights,
         step,
@@ -70,6 +78,7 @@ def paged_experts_decide(
         count,
         run_ids,
         run_w,
+        int(host_ids),
     )
 
 
@@ -80,15 +89,65 @@ def paged_experts_gather(
     src: torch.Tensor,
     dst: torch.Tensor,
     count: torch.Tensor,
+    blocks: int = 256,
 ) -> None:
     """Copy experts ``src[i]`` into slots ``dst[i]`` for ``i < count[0]``, for every paged tensor.
 
     ``hosts``/``gpus``/``row_bytes`` are int64 GPU tensors with one entry per paged tensor: the UVA
     device pointer of its pinned host store (``paged_experts_host_device_pointer``), the address of
     its GPU table, and its size per expert in bytes, even. Rows are copied in 16-byte loads when
-    their size allows, else in 4- or 2-byte loads.
+    their size allows, else in 4- or 2-byte loads, by ``blocks`` blocks of 256 threads (fewer leave
+    the SMs to a kernel running beside the copy).
     """
-    _jit_module().paged_experts_gather(hosts, gpus, row_bytes, src, dst, count)
+    _backend(hosts.device.type).paged_experts_gather(
+        hosts, gpus, row_bytes, src, dst, count, int(blocks)
+    )
+
+
+def paged_experts_precopy_plan(
+    logits: torch.Tensor,
+    top_k: int,
+    margin: float,
+    max_copies: int,
+    step: torch.Tensor,
+    slot_expert: torch.Tensor,
+    expert_slot: torch.Tensor,
+    slot_lastuse: torch.Tensor,
+    src: torch.Tensor,
+    dst: torch.Tensor,
+    count: torch.Tensor,
+    last: torch.Tensor,
+    last_stamp: torch.Tensor,
+    counts: torch.Tensor,
+) -> None:
+    """Plan the pre-copy into a layer from its predicted routing (one block, ``E <= 1024``).
+
+    ``logits`` ``[E]`` bfloat16: the layer's softmax router on the previous layer's input. Its top
+    ``top_k + 1``, each one's margin in softmax probability over the ``(top_k + 1)``-th; best first, each predicted expert whose margin
+    beats ``margin`` and that is in none of the layer's slots, at most ``max_copies``, gets the least
+    recently used slot holding no predicted expert. The layer's residency (``step``, ``slot_expert``,
+    ``expert_slot``, ``slot_lastuse``, as ``paged_experts_decide``) moves in place, the slot stamped
+    with ``step`` as it is; the copy plan goes to ``src``/``dst`` ``[K]`` and ``count`` ``[1]`` for
+    ``paged_experts_gather``. ``last`` ``[K]`` / ``last_stamp`` ``[1]`` hold the previous plan, tallied
+    into ``counts`` ``[4]`` int32 (planned, used, wasted, below the margin or resident) before this
+    one.
+    """
+    _backend(logits.device.type).paged_experts_precopy_plan(
+        logits,
+        int(top_k),
+        float(margin),
+        int(max_copies),
+        step,
+        slot_expert,
+        expert_slot,
+        slot_lastuse,
+        src,
+        dst,
+        count,
+        last,
+        last_stamp,
+        counts,
+    )
 
 
 def paged_experts_rows_to_slots(
@@ -102,7 +161,7 @@ def paged_experts_rows_to_slots(
     """Copy host row ``rows[i]`` into GPU slot ``slots[i]`` for ``i < count[0]``, for every
     paged tensor, one way: the row keeps its expert (inclusive host rows). Entries with a
     negative ``rows`` are skipped. Arguments as for ``paged_experts_gather``."""
-    _jit_module().paged_experts_rows_to_slots(
+    _backend(hosts.device.type).paged_experts_rows_to_slots(
         hosts, gpus, row_bytes, rows, slots, count
     )
 
@@ -131,7 +190,7 @@ def paged_experts_tiered_plan(
     With ``publish_row_address`` (pinned host memory, UVA) the same kernel then writes the
     layer's state row (``row_len`` int32 from ``doorbell``'s first entry: doorbell, maps, the
     clock last) there and the new clock to ``publish_flag_address``, after the row."""
-    _jit_module().paged_experts_tiered_plan(
+    _backend(src.device.type).paged_experts_tiered_plan(
         src,
         dst,
         count,
@@ -163,11 +222,21 @@ def paged_experts_await_rows(
     ``paged_experts_rows_to_slots``), its maps to ``maps``, clear the missing flags and write the
     ticket to ``ack_address``. Without a reply within ``timeout_ns`` the plan is empty and the
     flags stay."""
-    _jit_module().paged_experts_await_rows(
+    _backend(doorbell.device.type).paged_experts_await_rows(
         doorbell, maps, clock, reply_address, ack_address, plan, timeout_ns
     )
 
 
 def paged_experts_host_device_pointer(pinned: torch.Tensor) -> int:
-    """The address under which the GPU reads the pinned host tensor ``pinned``."""
-    return int(_jit_module().paged_experts_host_device_pointer(pinned))
+    """The address under which the GPU/NPU reads the pinned host tensor ``pinned``."""
+    accelerator = getattr(torch, "accelerator", None)
+    device = (
+        accelerator.current_accelerator(check_available=True)
+        if accelerator is not None
+        else None
+    )
+    if device is None:
+        raise RuntimeError(
+            "No available accelerator for paged_experts_host_device_pointer"
+        )
+    return int(_backend(device.type).paged_experts_host_device_pointer(pinned))
