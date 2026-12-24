@@ -17,7 +17,7 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 _CPU = types.SimpleNamespace(device=torch.device("cpu"))
 
 
-def _mrope_positions(*, positions, mm_inputs, verify_lens=None):
+def _mrope_positions(*, positions, mm_inputs, verify_lens=None, seq_positions=None):
     layout = (
         None
         if verify_lens is None
@@ -37,7 +37,9 @@ def _mrope_positions(*, positions, mm_inputs, verify_lens=None):
         multimodal_inputs=mm_inputs,
         spec_info=types.SimpleNamespace(positions=positions),
     )
-    ForwardBatch.compute_spec_mrope_positions(forward_batch, _CPU, batch)
+    ForwardBatch.compute_spec_mrope_positions(
+        forward_batch, _CPU, batch, seq_positions=seq_positions
+    )
     return forward_batch.mrope_positions
 
 
@@ -63,6 +65,18 @@ def test_multimodal_ragged_verify_adds_each_requests_delta():
     )
     expected = torch.tensor([6, 7, 20, 39, 40, 41, 0, 0])
     assert (mrope == expected).all()
+
+
+def test_ragged_verify_with_explicit_positions():
+    """The third token still takes the first request's mRoPE delta."""
+    positions = torch.tensor([9, 10, 11, 19])
+    mrope = _mrope_positions(
+        positions=positions,
+        mm_inputs=[_image(-4), _image(9)],
+        verify_lens=[3, 1],
+        seq_positions=positions + 1,
+    )
+    assert (mrope == torch.tensor([6, 7, 8, 29])).all()
 
 
 if __name__ == "__main__":
