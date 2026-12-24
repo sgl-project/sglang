@@ -4,7 +4,7 @@ import json
 
 from sglang.srt.function_call.llama32_detector import Llama32Detector
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.function_call_fixtures import weather_and_search_tools
+from sglang.test.function_call_fixtures import function_tool, weather_and_search_tools
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(2, "base-a-test-cpu")
@@ -66,7 +66,7 @@ class TestLlama32Detector(CustomTestCase):
 
     def test_trailing_text_without_separator_preserves_first_character(self):
         """Keep trailing text even when it starts with JSON or names a tool."""
-        self.tools.append(Tool(function=Function(name="get_time")))
+        self.tools.append(function_tool(name="get_time"))
         json_call = '{"name":"search","arguments":{"query":"x"}}'
         tagged_call = "<|python_tag|>" + json_call
         python_call = "{'name': 'search', 'arguments': {'query': 'x'}}"
@@ -158,7 +158,7 @@ class TestLlama32Detector(CustomTestCase):
             {"type": "object", "additionalProperties": False},
         ):
             with self.subTest(parameters=parameters):
-                tool = Tool(function=Function(name="get_time", parameters=parameters))
+                tool = function_tool(name="get_time", parameters=parameters)
                 result = self.detector.detect_and_parse(
                     first + second, self.tools + [tool]
                 )
@@ -176,7 +176,7 @@ class TestLlama32Detector(CustomTestCase):
             {**empty, "$ref": "#/$defs/TimeOptions"},
         ):
             with self.subTest(parameters=parameters):
-                tool = Tool(function=Function(name="get_time", parameters=parameters))
+                tool = function_tool(name="get_time", parameters=parameters)
                 result = self.detector.detect_and_parse(
                     first + second, self.tools + [tool]
                 )
