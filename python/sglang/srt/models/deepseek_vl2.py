@@ -188,8 +188,7 @@ class DeepseekVL2ForCausalLM(nn.Module):
         super().__init__()
 
         # ----------- vision encoder ------------
-        vision_config = config.vision_config
-        self.vision = self._init_vision_module(vision_config, quant_config)
+        self.vision = self._init_vision_module()
 
         # ----------- vl projector ------------
         projector_config = config.projector_config
@@ -219,9 +218,7 @@ class DeepseekVL2ForCausalLM(nn.Module):
             # deepseek-vl2-tiny forbids mla
             self.language_model = DeepseekForCausalLM(language_config)
 
-    def _init_vision_module(
-        self, vision_config, quant_config: Optional[QuantizationConfig]
-    ) -> nn.Module:
+    def _init_vision_module(self) -> nn.Module:
         # TODO: refactor vision model through timm wrapper from transformers
         try:
             import timm
