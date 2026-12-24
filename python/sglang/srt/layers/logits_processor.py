@@ -1609,8 +1609,19 @@ class LogitsProcessor(nn.Module):
         if (
             self.defer_verify_gather
             and logits_metadata.forward_mode.is_target_verify()
-            and self._can_defer_plain_gather(
-                logits, local_hidden_states, lm_head, logits_metadata
+            and (
+                self._can_defer_plain_gather(
+                    logits, local_hidden_states, lm_head, logits_metadata
+                )
+                # A quantized LM head may return half precision; the shard keeps it,
+                # so that finish_deferred_gather sends no more than this gather.
+                or self._can_gather_softcap_fused(
+                    logits,
+                    local_hidden_states,
+                    lm_head,
+                    logits_metadata,
+                    dtypes=(torch.bfloat16, torch.float16),
+                )
             )
         ):
             return logits
@@ -1651,7 +1662,7 @@ class LogitsProcessor(nn.Module):
     def _finish_logits(
         self,
         logits: torch.Tensor,
-        logits_metadata: LogitsMetadata,
+        logits_metadata: Optional[LogitsMetadata],
         use_logits_buffer: bool,
     ) -> torch.Tensor:
         """Crop, cast to FP32 and softcap full-vocab logits."""
@@ -1683,6 +1694,7 @@ class LogitsProcessor(nn.Module):
         local_hidden_states: torch.Tensor,
         lm_head: VocabParallelEmbedding,
         logits_metadata: LogitsMetadata,
+        dtypes: Tuple[torch.dtype, ...] = (torch.float32,),
     ) -> bool:
         return (
             self.do_tensor_parallel_all_gather
@@ -1691,7 +1703,7 @@ class LogitsProcessor(nn.Module):
             and bool(self.final_logit_softcapping)
             and logits.is_cuda
             and not (_is_npu or _is_cpu)
-            and logits.dtype == torch.float32
+            and logits.dtype in dtypes
             and logits.dim() == 2
             and logits.is_contiguous()
             and not self._can_use_tp_lm_head_all_to_all(
@@ -1726,8 +1738,12 @@ class LogitsProcessor(nn.Module):
         return self.defer_verify_gather and logits.shape[-1] < self.vocab_size
 
     def finish_deferred_gather(self, logits: torch.Tensor) -> torch.Tensor:
-        if self.final_logit_softcapping:
+        if self.final_logit_softcapping and logits.dtype == torch.float32:
             return self._gather_softcap_fused(logits, None, use_buffer=False)
+        if self.final_logit_softcapping:
+            return self._finish_logits(
+                self._logits_gatherer(logits), None, use_logits_buffer=False
+            )
         # The undeferred gather; its symmetric buffer is sized by the first eager
         # full-width call (the prefill logits).
         return self._mask_invalid_vocab_columns(

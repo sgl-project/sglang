@@ -130,6 +130,7 @@ class DFlashSparseVerify:
         """The top-k of the full softcapped rows, from this rank's vocab shard, with
         the values outside a row's top-p nucleus at -inf."""
         num_rows, shard_width = logits_shard.shape
+        logits_shard = logits_shard.float()
         need_top_p = sampling_info.facts.need_top_p
         local = pack_shard_topk(
             logits_shard,

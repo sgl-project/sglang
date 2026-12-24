@@ -361,5 +361,43 @@ def test_top_p_matches_the_dense_verify(monkeypatch, world, top_ks, top_ps, temp
     assert accepts >= 11
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_verify_defers_the_vocab_shard_in_the_lm_head_dtype(dtype):
+    """A quantized LM head returns bf16. Its shard is deferred like an fp32 one, and
+    the finished gather has the bits of the undeferred one."""
+    from sglang.srt.layers.logits_processor import LogitsMetadata, LogitsProcessor
+    from sglang.srt.model_executor.forward_mode import ForwardMode
+    from sglang.test.test_utils import published_topology
+
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    shards = (torch.randn(2, 6, 128, device="cuda", generator=gen) * 20).to(dtype)
+
+    class Group:
+        world_size, rank_in_group = 2, 0
+
+        def all_gather_into_tensor(self, output, input):
+            output.copy_(shards.reshape_as(output))
+
+    with published_topology():
+        lp = LogitsProcessor(SimpleNamespace(vocab_size=256))
+        lp.do_tensor_parallel_all_gather = True
+        lp.final_logit_softcapping = SOFTCAP
+        lp._logits_gatherer = lambda shard: torch.cat(tuple(shards), dim=-1)
+        lp._compute_lm_head = lambda *args, **kwargs: shards[0]
+        meta = LogitsMetadata(forward_mode=ForwardMode.TARGET_VERIFY)
+        hidden = torch.zeros(6, 4, device="cuda")
+        with mock.patch(
+            "sglang.srt.layers.logits_processor.get_parallel",
+            return_value=SimpleNamespace(tp_group=Group()),
+        ):
+            want = lp._get_logits(hidden, None, meta)
+            lp.defer_verify_gather = True
+            shard = lp._get_logits(hidden, None, meta)
+            got = lp.finish_deferred_gather(shard)
+    assert shard.dtype == dtype and shard.data_ptr() == shards.data_ptr()
+    assert want.dtype == torch.float32 and want.shape == (6, 256)
+    assert torch.equal(got, want)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
