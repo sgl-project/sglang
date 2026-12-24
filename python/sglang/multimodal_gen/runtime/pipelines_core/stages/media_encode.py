@@ -163,7 +163,7 @@ class MediaEncodeStreamSession:
         self._state_lock = threading.Lock()
         self._consumer_thread: threading.Thread | None = None
         self._encoder: Any = None
-        self._encoder_aborted = False
+        self._completed = False
         self._nvenc_started = False
         self._encoded_frames = 0
         self._encode_duration_s = 0.0
@@ -206,17 +206,25 @@ class MediaEncodeStreamSession:
         if thread is not None and thread is not threading.current_thread():
             thread.join()
 
-    def _abort_encoder_once(self) -> None:
-        with self._state_lock:
-            if self._encoder_aborted or self._encoder is None:
-                return
-            self._encoder_aborted = True
-            encoder = self._encoder
-            self._encoder = None
+    @staticmethod
+    def _safe_abort_encoder(encoder: Any) -> None:
         try:
             encoder.abort()
         except Exception:
             logger.debug("Ignoring encoder abort error", exc_info=True)
+
+    def _pop_live_encoder(self, *, mark_aborted: bool = False) -> Any:
+        with self._state_lock:
+            if mark_aborted:
+                self._aborted = True
+            encoder = self._encoder
+            self._encoder = None
+        return encoder
+
+    def _abort_live_encoder(self, *, mark_aborted: bool = False) -> None:
+        encoder = self._pop_live_encoder(mark_aborted=mark_aborted)
+        if encoder is not None:
+            self._safe_abort_encoder(encoder)
 
     def _log_failure_once(self, exc: BaseException | None = None) -> None:
         with self._state_lock:
@@ -328,6 +336,25 @@ class MediaEncodeStreamSession:
 
     __call__ = push
 
+    def _acquire_encoder(self, chunk: torch.Tensor) -> Any:
+        """Return the active encoder, opening it lazily unless already aborted."""
+        with self._state_lock:
+            if self._aborted:
+                return None
+            if self._encoder is not None:
+                return self._encoder
+        opened = self.open_encoder(chunk)
+        if opened is None:
+            raise _StreamEncoderUnavailableError(
+                f"No streaming encoder available for {self.save_file_path}"
+            )
+        with self._state_lock:
+            if not self._aborted:
+                self._encoder = opened
+                return opened
+        self._safe_abort_encoder(opened)
+        return None
+
     def _consume_loop(self) -> None:
         started_at: float | None = None
         consumer_stream = None
@@ -336,16 +363,9 @@ class MediaEncodeStreamSession:
             for chunk, ready_event in self._channel.iter_chunks():
                 if started_at is None:
                     started_at = time.perf_counter()
-                if self._encoder is None:
-                    encoder = self.open_encoder(chunk)
-                    if encoder is None:
-                        raise _StreamEncoderUnavailableError(
-                            f"No streaming encoder available for {self.save_file_path}"
-                        )
-                    with self._state_lock:
-                        self._encoder = encoder
-                        if self._aborted:
-                            break
+                encoder = self._acquire_encoder(chunk)
+                if encoder is None:
+                    break
 
                 if (
                     ready_event is not None
@@ -359,47 +379,54 @@ class MediaEncodeStreamSession:
                         consumer_stream.wait_event(ready_event)
                         chunk.record_stream(consumer_stream)
                         with torch.cuda.stream(consumer_stream):
-                            self._encoder.write(chunk)
+                            encoder.write(chunk)
                 else:
-                    self._encoder.write(chunk)
+                    encoder.write(chunk)
 
                 self._encoded_frames += int(chunk.shape[1])
-                del chunk, ready_event
+                del chunk, ready_event, encoder
 
-            if self._aborted:
-                self._abort_encoder_once()
+            with self._state_lock:
+                encoder = None if self._aborted else self._encoder
+            if encoder is None:
                 return
 
-            if self._encoder is not None:
-                if consumer_stream is not None and stream_device is not None:
-                    with torch.cuda.device(stream_device):
-                        consumer_stream.synchronize()
-                self._encoder.close()
-                if self._nvenc_started and self._audio is not None:
-                    _mux_audio_into_mp4(
-                        save_file_path=self.save_file_path,
-                        audio=self._audio,
-                        frames=range(self._encoded_frames),
-                        fps=self._batch.fps,
-                        audio_sample_rate=self._audio_sample_rate,
-                    )
-                if started_at is not None:
-                    self._encode_duration_s = time.perf_counter() - started_at
+            if consumer_stream is not None and stream_device is not None:
+                with torch.cuda.device(stream_device):
+                    consumer_stream.synchronize()
+            encoder.close()
+            if self._nvenc_started and self._audio is not None:
+                _mux_audio_into_mp4(
+                    save_file_path=self.save_file_path,
+                    audio=self._audio,
+                    frames=range(self._encoded_frames),
+                    fps=self._batch.fps,
+                    audio_sample_rate=self._audio_sample_rate,
+                )
+            with self._state_lock:
+                self._encoder = None
+                if not self._aborted:
+                    self._completed = True
+            if started_at is not None:
+                self._encode_duration_s = time.perf_counter() - started_at
         except StageChannelCancelledError:
-            self._abort_encoder_once()
+            self._abort_live_encoder()
         except _StreamEncoderUnavailableError as exc:
             self._mark_failed()
             self._channel.fail(detach_error(exc))
-            self._abort_encoder_once()
+            self._abort_live_encoder()
         except BaseException as exc:
-            self._record_failure(exc)
-            self._abort_encoder_once()
+            with self._state_lock:
+                aborted = self._aborted
+            if not aborted:
+                self._record_failure(exc)
+            self._abort_live_encoder()
 
     def finish(self) -> list[str] | None:
         """Close the channel, drain the consumer, and return saved path or None."""
         self._channel.close()
         self._join_consumer()
-        if self._failed or self._aborted or self._encoder is None:
+        if self._failed or self._aborted or not self._completed:
             return None
         if self._record_metrics and self._encode_duration_s > 0.0:
             record_async_stage_metrics(
@@ -412,10 +439,11 @@ class MediaEncodeStreamSession:
 
     def abort(self) -> None:
         """Cancel the channel, abort any active encoder, and join the consumer thread."""
-        with self._state_lock:
-            self._aborted = True
+        encoder = self._pop_live_encoder(mark_aborted=True)
         self._channel.cancel("MediaEncodeStreamSession aborted")
-        self._abort_encoder_once()
+        if encoder is not None:
+            self._safe_abort_encoder(encoder)
+            del encoder
         self._join_consumer()
 
 

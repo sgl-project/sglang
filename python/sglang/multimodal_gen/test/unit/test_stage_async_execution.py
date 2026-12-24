@@ -11,6 +11,7 @@ import time
 import weakref
 from contextlib import contextmanager
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock, patch
 
 import pytest
@@ -610,6 +611,175 @@ def test_stream_session_explicit_abort_teardown(tmp_path):
     assert session.channel.queued_bytes == 0
     assert not session._consumer_thread.is_alive()
     assert session.finish() is None
+
+
+def test_stream_session_abort_after_dequeue_opens_no_replacement_encoder(tmp_path):
+    """Abort after dequeuing chunk 2 must never open a replacement encoder."""
+    stage = MediaEncodeStage()
+    req = _make_req()
+    chunk1_written = threading.Event()
+    chunk2_dequeued = threading.Event()
+    allow_chunk2_yield = threading.Event()
+    enc1_aborted = threading.Event()
+    open_count = 0
+    abort_counts: list[int] = []
+    encoder_refs: list[weakref.ReferenceType[Any]] = []
+
+    class _TrackedEncoder:
+        def __init__(self, idx: int) -> None:
+            self.idx = idx
+            abort_counts.append(0)
+
+        def write(self, chunk: torch.Tensor) -> None:
+            if self.idx == 0:
+                chunk1_written.set()
+
+        def close(self) -> None:
+            raise AssertionError("close must not be called on abort")
+
+        def abort(self) -> None:
+            abort_counts[self.idx] += 1
+            if self.idx == 0:
+                enc1_aborted.set()
+
+    def factory(path, frames, kwargs):
+        nonlocal open_count
+        enc = _TrackedEncoder(open_count)
+        open_count += 1
+        encoder_refs.append(weakref.ref(enc))
+        return enc
+
+    with _gc_disabled():
+        session = stage.open_stream_session(
+            str(tmp_path / "abort_after_dequeue.mp4"),
+            req,
+            max_bytes=4096,
+            encoder_factory=factory,
+        )
+        session_ref = weakref.ref(session)
+        orig_iter = session._channel.iter_chunks
+
+        def paused_iter(_orig=orig_iter):
+            for idx, item in enumerate(_orig()):
+                if idx == 1:
+                    chunk2_dequeued.set()
+                    assert allow_chunk2_yield.wait(timeout=5.0)
+                yield item
+
+        session._channel.iter_chunks = paused_iter
+        del orig_iter, paused_iter
+
+        c1 = torch.zeros((1, 3, 1, 4, 4))
+        c1_ref = weakref.ref(c1)
+        session.push(c1)
+        del c1
+        assert chunk1_written.wait(timeout=5.0)
+
+        c2 = torch.ones((1, 3, 1, 4, 4))
+        c2_ref = weakref.ref(c2)
+        session.push(c2)
+        del c2
+        assert chunk2_dequeued.wait(timeout=5.0)
+
+        abort_thread = threading.Thread(target=session.abort)
+        abort_thread.start()
+        try:
+            assert enc1_aborted.wait(timeout=5.0)
+            allow_chunk2_yield.set()
+        finally:
+            abort_thread.join(timeout=5.0)
+        del abort_thread
+
+        assert open_count == 1
+        assert abort_counts == [1]
+        assert session._encoder is None
+        assert not session._consumer_thread.is_alive()
+        assert session.finish() is None
+        assert c1_ref() is None
+        assert c2_ref() is None
+        assert encoder_refs[0]() is None
+
+        # Remove the test-local instance override before checking session refcount.
+        del session._channel.iter_chunks, session
+        assert session_ref() is None
+
+
+def test_stream_session_abort_mid_open_aborts_and_releases_encoder(tmp_path):
+    """Abort firing while open_encoder() is in flight must immediately abort it."""
+    stage = MediaEncodeStage()
+    req = _make_req()
+    in_open = threading.Event()
+    abort_cancelled = threading.Event()
+    allow_open_return = threading.Event()
+    open_count = 0
+    write_count = 0
+    abort_count = 0
+    encoder_refs: list[weakref.ReferenceType[Any]] = []
+
+    class _SlowOpenEncoder:
+        def write(self, chunk: torch.Tensor) -> None:
+            nonlocal write_count
+            write_count += 1
+
+        def close(self) -> None:
+            raise AssertionError("close must not be called on abort")
+
+        def abort(self) -> None:
+            nonlocal abort_count
+            abort_count += 1
+
+    def factory(path, frames, kwargs):
+        nonlocal open_count
+        open_count += 1
+        enc = _SlowOpenEncoder()
+        encoder_refs.append(weakref.ref(enc))
+        in_open.set()
+        assert allow_open_return.wait(timeout=5.0)
+        return enc
+
+    with _gc_disabled():
+        session = stage.open_stream_session(
+            str(tmp_path / "abort_mid_open.mp4"),
+            req,
+            max_bytes=4096,
+            encoder_factory=factory,
+        )
+        session_ref = weakref.ref(session)
+        orig_cancel = session._channel.cancel
+
+        def tracked_cancel(reason: str = "cancelled", _orig=orig_cancel) -> None:
+            _orig(reason)
+            abort_cancelled.set()
+
+        session._channel.cancel = tracked_cancel
+        del orig_cancel, tracked_cancel
+
+        c1 = torch.zeros((1, 3, 1, 4, 4))
+        c1_ref = weakref.ref(c1)
+        session.push(c1)
+        del c1
+        assert in_open.wait(timeout=5.0)
+
+        abort_thread = threading.Thread(target=session.abort)
+        abort_thread.start()
+        try:
+            assert abort_cancelled.wait(timeout=5.0)
+            allow_open_return.set()
+        finally:
+            abort_thread.join(timeout=5.0)
+        del abort_thread
+
+        assert open_count == 1
+        assert write_count == 0
+        assert abort_count == 1
+        assert session._encoder is None
+        assert not session._consumer_thread.is_alive()
+        assert session.finish() is None
+        assert c1_ref() is None
+        assert encoder_refs[0]() is None
+
+        del session._channel.cancel, session
+        assert session_ref() is None
 
 
 # ---------------------------------------------------------------------------
