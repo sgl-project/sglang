@@ -112,6 +112,11 @@ class AscendKVManager(MooncakeKVManager):
         layers_current_pp_stage = len(src_kv_ptrs)
         return src_kv_ptrs, sliced_dst_kv_ptrs, layers_current_pp_stage
 
+    def _slices_draft_heads(self, dst_attn_tp_size: Optional[int]) -> bool:
+        # send_kvcache below copies draft pages whole, so a head-sharded draft
+        # at another attention TP stays rejected at registration.
+        return False
+
     def send_kvcache(
         self,
         mooncake_session_id: str,

@@ -2826,12 +2826,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 self.attn_tp_size // info.dst_attn_tp_size
             )
             if sub_rank != 0:
-                # The target is replicated, but appended MHA draft entries
-                # carry a distinct head shard on every source rank.
-                skip_kv = not (
-                    self.kv_args.num_draft_entries > 0
-                    and self.kv_args.draft_total_kv_head_num > 0
-                )
+                # The target is replicated, but an appended MHA draft that
+                # send_kvcache head-slices has a distinct shard on every rank.
+                skip_kv = not self._slices_draft_heads(info.dst_attn_tp_size)
                 # Hybrid-MLA KV is replicated across these source ranks, but
                 # TP-sharded state needs every rank for the aggregation path.
 

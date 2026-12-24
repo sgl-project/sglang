@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import numpy as np
 import torch
 
+from sglang.srt.disaggregation.ascend.conn import AscendKVManager
 from sglang.srt.disaggregation.base.conn import KVArgs, StateType
 from sglang.srt.disaggregation.common.conn import CommonKVManager
 from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
@@ -622,6 +623,34 @@ class TestHybridDraftHeterogeneousTp(CustomTestCase):
                     self.assertIsNone(reason)
                 else:
                     self.assertIn(rejection, reason)
+
+    def test_ascend_whole_page_draft_copy_keeps_tp_mismatch_rejection(self):
+        publish(ServerArgs(model_path="dummy"), role="tokenizer")
+        self.addCleanup(reset_context)
+        manager = _tp2_hybrid_sender(hybrid=True)
+        manager._slices_draft_heads = AscendKVManager._slices_draft_heads.__get__(
+            manager
+        )
+        info = SimpleNamespace(
+            mooncake_session_id="session",
+            requires_dcp_relayout=False,
+            dst_attn_tp_size=8,
+            dst_kv_ptrs=_DECODE_TP8_PTRS,
+            dst_kv_item_lens=[64] * 4,
+            dst_kv_layer_ids=_HYBRID_LAYER_IDS,
+        )
+        reason = MooncakeKVManager._kv_layout_mismatch(manager, info)
+        self.assertIn("item length mismatch", reason)
+        # TP-down ranks other than sub-rank 0 still send nothing.
+        manager.attn_tp_size = 8
+        manager.kv_args.engine_rank = 1
+        manager._should_skip_cp_replicated_state_transfer = lambda: False
+        self.assertEqual(
+            MooncakeKVManager._get_dsa_cache_transfer_skip_flags(
+                manager, SimpleNamespace(dst_attn_tp_size=2)
+            ),
+            (True, False),
+        )
 
 
 class TestMambaSlotTransfer(CustomTestCase):
