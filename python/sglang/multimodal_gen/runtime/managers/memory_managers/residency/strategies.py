@@ -19,7 +19,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
     module_weight_bytes,
     physical_host_memory_available_bytes,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.use_dtype_copies import (
@@ -526,6 +526,16 @@ class ComponentOffloadStrategy(ComponentResidencyStrategy):
         if restore_weight_snapshot(module):
             module.__dict__.pop(_PARTIAL_MOVE_ATTR, None)
             self._ready_events.pop(use.component_name, None)
+            # Reclaim fragmented weight-sized caching-allocator blocks released
+            # by restoring the CPU snapshot (which already synced the device) so
+            # subsequent stages can allocate large contiguous activation buffers.
+            if (
+                current_platform.is_cuda()
+                and torch.cuda.is_available()
+                and torch.cuda.memory_reserved() - torch.cuda.memory_allocated()
+                >= 1024**3
+            ):
+                _empty_device_cache()
             return
         # a failed H2D may leave children on device while the first parameter is on CPU
         if any(

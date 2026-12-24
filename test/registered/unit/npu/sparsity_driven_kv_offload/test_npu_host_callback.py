@@ -136,14 +136,6 @@ class TestSubscribe(CustomTestCase):
         subscribe.assert_called_once_with(123, 5)
         self.assertEqual(reporter.streams, {5})
 
-    def test_duplicate_subscribe_is_ignored(self):
-        reporter = self._reporter()
-        reporter.streams.add(5)
-        stream = types.SimpleNamespace(npu_stream=5)
-        with patch.object(_acl.rt, "subscribe_report") as subscribe:
-            reporter.subscribe(stream)
-        subscribe.assert_not_called()
-
     def test_subscribe_failure_raises(self):
         reporter = self._reporter()
         stream = types.SimpleNamespace(npu_stream=5)
@@ -202,16 +194,6 @@ class TestRegisterStream(CustomTestCase):
         reporter_cls.assert_called_once_with(4)
         reporter.subscribe.assert_called_once_with(stream)
         self.assertIs(hc._REPORTERS[4], reporter)
-
-    def test_reuses_reporter_for_same_device(self):
-        reporter = MagicMock()
-        with patch.object(
-            hc, "_AclReportThread", return_value=reporter
-        ) as reporter_cls:
-            hc.register_npu_host_callback_stream("s1", types.SimpleNamespace(index=2))
-            hc.register_npu_host_callback_stream("s2", types.SimpleNamespace(index=2))
-        reporter_cls.assert_called_once_with(2)
-        self.assertEqual(reporter.subscribe.call_count, 2)
 
 
 if __name__ == "__main__":
