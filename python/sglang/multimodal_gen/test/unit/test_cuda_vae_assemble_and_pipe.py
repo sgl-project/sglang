@@ -357,21 +357,23 @@ def test_cuda_video_encoder_enlarges_ffmpeg_stdin_pipe_to_1mib(monkeypatch):
             except ImportError:
                 stubs[mod_name] = types.ModuleType(mod_name)
     with mock.patch.dict(sys.modules, stubs):
-        entry_utils = importlib.import_module(
-            "sglang.multimodal_gen.runtime.entrypoints.utils"
+        video_encoder = importlib.import_module(
+            "sglang.multimodal_gen.runtime.postprocess.video.encoder"
         )
-        assert entry_utils._FFMPEG_STDIN_PIPE_BYTES == 1 << 20
+        assert video_encoder._FFMPEG_STDIN_PIPE_BYTES == 1 << 20
 
         recorded_fcntl: list[tuple[int, int, int]] = []
         fake_stdin = types.SimpleNamespace(fileno=lambda: 42)
         fake_proc = types.SimpleNamespace(stdin=fake_stdin)
 
-        enc = entry_utils.CudaVideoEncoder.__new__(entry_utils.CudaVideoEncoder)
+        enc = video_encoder.CudaVideoEncoder.__new__(video_encoder.CudaVideoEncoder)
         enc._command = ["ffmpeg"]
         enc._stderr = None
 
         with (
-            mock.patch.object(entry_utils.subprocess, "Popen", return_value=fake_proc),
+            mock.patch.object(
+                video_encoder.subprocess, "Popen", return_value=fake_proc
+            ),
             mock.patch.object(
                 fcntl,
                 "F_SETPIPE_SZ",
@@ -390,7 +392,9 @@ def test_cuda_video_encoder_enlarges_ffmpeg_stdin_pipe_to_1mib(monkeypatch):
 
         # OSError (e.g. lowered fs.pipe-max-size) must warn and degrade gracefully.
         with (
-            mock.patch.object(entry_utils.subprocess, "Popen", return_value=fake_proc),
+            mock.patch.object(
+                video_encoder.subprocess, "Popen", return_value=fake_proc
+            ),
             mock.patch.object(fcntl, "F_SETPIPE_SZ", 1031, create=True),
             mock.patch.object(
                 fcntl, "fcntl", side_effect=OSError(errno.EPERM, "pipe-max-size")
