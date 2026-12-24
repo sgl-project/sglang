@@ -154,14 +154,30 @@ BLAKE3 digests. Mismatches identify the affected categories.
   `_process_local_fields` keeps its layout and aliases. Reader scratch must
   start zeroed and must not overlap fetched storage.
 
-This initial contract assumes trusted, identical model code. It supports
-ordinary modules, dense tensors, plain parameters, simple containers,
-dictionary-backed dataclasses and a small set of unquantized helpers.
-Active hooks, opaque handles, slots and custom tensor classes refuse the
-snapshot. Differences in process-specific attributes can also cause a
-rejection. Use separate raw-versus-installed inference checks in CI for
-behavior outside the observed graph. Transport checks still own mapping
-permissions and provenance.
+The Python fingerprint assumes trusted, identical code in both processes.
+It preserves instance field order because a forward pass can iterate
+`vars(self)`. Supported helpers include enums, ranges, named tuples,
+`msgspec.Struct` records, partial functions, dictionary-backed dataclasses
+and the explicit helper types in `validator.py`. Function references include
+their identity in that build, defaults and captured state. Validation never
+calls a model function to discover its value.
+
+Transformers can set `_is_hf_initialized` on modules during ordinary
+construction and leave it absent on meta. The exporter replays the owner's
+boolean marker even if it predates checkpoint loading. The validator still
+compares it as an ordinary field.
+
+Communication groups are compared by logical name, ranks, rank within
+the group, world size and device kind. Each process constructs its own
+communicator handles. CUDA streams must be local and match priority and
+default-stream status. Locks must be unlocked. These objects still participate
+in reference tracking. Active hooks, unknown native objects and unsupported
+tensor types refuse the snapshot.
+
+The validator cannot infer whether a declared scratch field is actually
+written before use. Check those declarations and compare raw and installed
+inference outputs in CI. Transport checks own mapping permissions and
+provenance. A matching digest alone cannot prove zero-copy sharing.
 
 ## Coordinating weight loads (Part C)
 

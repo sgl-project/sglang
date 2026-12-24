@@ -12,9 +12,13 @@ after post-processing/installation and before inference or runtime binding.
 
 from __future__ import annotations
 
+import sys
+from _thread import LockType
 from collections import OrderedDict, defaultdict
 from dataclasses import is_dataclass
-from types import MethodType, SimpleNamespace
+from enum import Enum
+from functools import partial
+from types import FunctionType, MethodType, SimpleNamespace
 
 import blake3
 import msgspec
@@ -23,12 +27,29 @@ from torch import nn
 
 from sglang.srt.weight_cache.schema import LoadSpec
 
-_HEADER = b"SGV\x01"
+_HEADER = b"SGV\x02"
 _PARTS = ("Python state", "tensor layout", "storage bytes")
 _SIZE = 32
 # These helpers only hold ordinary Python fields. Other native/opaque holders
 # need an explicit policy before publication.
+_GROUP = "sglang.srt.distributed.parallel_state.GroupCoordinator"
+_GATHERER = (
+    "sglang.srt.distributed.device_communicators.triton_symm_mem_ag.MultimemAllGatherer"
+)
 _PLAIN_HOLDERS = {
+    _GATHERER,
+    "sglang.srt.layers.dual_gemm.DualGemm",
+    "sglang.srt.layers.layer_boundary.construction.StagePlan",
+    "sglang.srt.layers.layer_boundary.residual.add_norm.PlainAdd",
+    "sglang.srt.layers.layer_boundary.stage.StageBoundary",
+    "sglang.srt.layers.logprob_processor.InputLogprobProcessor",
+    "sglang.srt.layers.moe.moe_runner.runner.MoeRunner",
+    "sglang.srt.layers.moe.moe_runner.triton.TritonRunnerCore",
+    "sglang.srt.layers.moe.token_dispatcher.standard.StandardDispatcher",
+    "sglang.srt.layers.quantization.fp8_activation.DenseSiluAndMulQuant",
+    "sglang.srt.multimodal.vision_geometry_cache.BoundedVisionGeometryCache",
+    "sglang.srt.multimodal.vit_cuda_graph_runner.ViTCudaGraphRunner",
+    "sglang.srt.utils.common.LazyValue",
     "sglang.srt.layers.quantization.unquant.UnquantizedLinearMethod",
     "sglang.srt.layers.quantization.unquant.UnquantizedEmbeddingMethod",
 }
@@ -131,9 +152,30 @@ class _Walk:
         if cls in (torch.dtype, torch.device, torch.layout):
             self.emit(cls.__name__, str(obj))
             return
-        if cls in (tuple, torch.Size):
+        if isinstance(obj, Enum):
+            self.emit("enum", cls.__module__, cls.__qualname__, obj.name)
+            return
+        if obj is torch.nn.functional.gelu:
+            # Transformers' GELUTanh binds "approximate" via functools.partial.
+            self.emit("builtin", "torch.nn.functional.gelu")
+            return
+        if cls is type and issubclass(obj, nn.Module):
+            # Packed weight loaders can close over their defining module class.
+            module = sys.modules.get(obj.__module__)
+            if module is None or vars(module).get(obj.__name__) is not obj:
+                raise ValidationError(f"{path}: unsupported dynamic class")
+            self.emit("module_class", obj.__module__, obj.__qualname__)
+            return
+        if cls is range:
+            self.emit("range", obj.start, obj.stop, obj.step)
+            return
+        if cls in (tuple, torch.Size) or (
+            issubclass(cls, tuple)
+            and hasattr(cls, "_fields")
+            and not hasattr(obj, "__dict__")
+        ):
             # Immutable tuples can be interned differently across processes.
-            self.emit(cls.__name__, len(obj))
+            self.emit("tuple", cls.__module__, cls.__qualname__, len(obj))
             for i, value in enumerate(obj):
                 self.visit(value, f"{path}[{i}]", depth + 1)
             return
@@ -156,10 +198,33 @@ class _Walk:
                 self.visit(key, f"{path}.key[{i}]", depth + 1)
                 self.visit(value, f"{path}[{i}]", depth + 1)
             return
-        if cls in (set, frozenset) and all(type(v) is str for v in obj):
-            self.emit("names", sorted(obj))
+        if cls in (set, frozenset) and (
+            all(type(v) is str for v in obj) or all(type(v) is int for v in obj)
+        ):
+            self.emit("set", sorted(obj))
             return
 
+        if cls in (set, frozenset) and all(isinstance(v, Enum) for v in obj):
+            self.emit(
+                "enum_set",
+                sorted((type(v).__module__, type(v).__qualname__, v.name) for v in obj),
+            )
+            return
+        if isinstance(obj, msgspec.Struct):
+            self.emit("fields", len(cls.__struct_fields__))
+            for name in cls.__struct_fields__:
+                self.emit("field", name)
+                self.visit(getattr(obj, name), f"{path}.{name}", depth + 1)
+            if getattr(obj, "__dict__", None):
+                raise ValidationError(f"{path}: unexpected struct attributes")
+            return
+        if cls is partial:
+            for key in ("func", "args", "keywords", "__dict__"):
+                self.visit(getattr(obj, key), f"{path}.{key}", depth + 1)
+            return
+        if cls is FunctionType:
+            self._function(obj, path, depth)
+            return
         if cls is MethodType:
             # A weight_loader must be the actual class method bound to this
             # receiver. Its Python address varies between processes.
@@ -172,6 +237,29 @@ class _Walk:
             self.visit(receiver, f"{path}.__self__", depth + 1)
             return
 
+        kind = f"{cls.__module__}.{cls.__qualname__}"
+        if kind == _GROUP:
+            # Communicators are rebuilt per process. Bind the logical group,
+            # excluding its monotonically assigned local instance number.
+            self.emit(
+                "group",
+                obj.unique_name.rsplit(":", 1)[0],
+                obj.ranks,
+                obj.rank,
+                obj.rank_in_group,
+                obj.world_size,
+                obj.device.type,
+            )
+            return
+        if cls is torch.cuda.Stream:
+            if obj.device.index != torch.cuda.current_device():
+                raise ValidationError(f"{path}: nonlocal stream")
+            self.emit("stream", obj.priority, obj == torch.cuda.default_stream())
+            return
+        if cls is LockType:
+            if obj.locked():
+                raise ValidationError(f"{path}: lock held during snapshot")
+            return
         if cls in (torch.Tensor, nn.Parameter):
             self.emit("tensor", len(self.tensors))
             self.tensors.append((path, obj))
@@ -180,7 +268,7 @@ class _Walk:
             isinstance(obj, nn.Module)
             or cls is SimpleNamespace
             or is_dataclass(obj)
-            or f"{cls.__module__}.{cls.__qualname__}" in _PLAIN_HOLDERS
+            or kind in _PLAIN_HOLDERS
         ) or isinstance(obj, type):
             raise ValidationError(f"{path}: unsupported {cls.__qualname__}")
         if any(vars(base).get("__slots__") for base in cls.__mro__):
@@ -192,7 +280,8 @@ class _Walk:
             for registry in ("_parameters", "_buffers"):
                 self.registered.update(id(t) for t in fields[registry].values())
         self.emit("fields", len(fields))
-        for name, value in sorted(fields.items()):
+        # Forward code can iterate vars(self). Sorting would hide reordering.
+        for name, value in fields.items():
             where = f"{path}.{name}"
             if (
                 isinstance(obj, nn.Module)
@@ -206,7 +295,28 @@ class _Walk:
                     raise ValidationError(f"{where}: expected a scratch tensor")
                 self.local.add(id(value))
             self.emit("field", name)
-            self.visit(value, where, depth + 1)
+            if kind == _GATHERER and name == "_state" and value is cls._UNINIT:
+                self.emit("uninitialized")
+            else:
+                self.visit(value, where, depth + 1)
+
+    def _function(self, fn, path, depth):
+        # Resolve code by identity in the trusted common build. Preserve
+        # defaults, bound configuration and closure references, never call it.
+        if not fn.__module__ or (
+            ("<locals>" in fn.__qualname__ or fn.__name__ == "<lambda>")
+            and not fn.__module__.startswith("sglang.srt.")
+        ):
+            raise ValidationError(f"{path}: unsupported dynamic function")
+        self.emit(
+            "function", fn.__module__, fn.__qualname__, fn.__code__.co_firstlineno
+        )
+        for key in ("__defaults__", "__kwdefaults__", "__dict__"):
+            self.visit(getattr(fn, key), f"{path}.{key}", depth + 1)
+        for name, cell in zip(
+            fn.__code__.co_freevars, fn.__closure__ or (), strict=True
+        ):
+            self.visit(cell.cell_contents, f"{path}.{name}", depth + 1)
 
 
 def _groups(tensors):

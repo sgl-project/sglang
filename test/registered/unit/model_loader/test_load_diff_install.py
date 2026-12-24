@@ -308,6 +308,18 @@ class TestProcessLocal(CustomTestCase):
 
 
 class TestRoundTrip(CustomTestCase):
+    def test_initialization_marker_missing_on_meta(self):
+        owner = Toy()
+        owner._is_hf_initialized = owner.embed._is_hf_initialized = True
+        constructed = load_diff.record_construction(owner)
+        load(owner)
+        out = export_of(owner, constructed)
+        model = reader()
+        self.assertFalse(hasattr(model.embed, "_is_hf_initialized"))
+        install(model, out.manifest, out.storages)
+        self.assertIs(model._is_hf_initialized, True)
+        self.assertIs(model.embed._is_hf_initialized, True)
+
     def test_reader_holds_what_the_owner_loaded(self):
         owner, out = export()
         model = reader()

@@ -127,7 +127,13 @@ class TestFinalState(CustomTestCase):
     def test_format_and_length(self):
         data = validator.attest(model=nn.Module(), spec=SPEC)
         self.assertEqual(len(data), 100)
-        for invalid in (b"", data[:-1], data + b"x", b"SGV\\xff" + data[4:]):
+        for invalid in (
+            b"",
+            b"SGV\x01" + data[4:],
+            data[:-1],
+            data + b"x",
+            b"SGV\\xff" + data[4:],
+        ):
             with self.assertRaises(validator.ValidationError):
                 validator.check_format(attestation=invalid)
 
@@ -282,6 +288,187 @@ class TestFinalState(CustomTestCase):
         m.register_forward_hook(lambda *args: None, prepend=True)
         with self.assertRaisesRegex(validator.ValidationError, "active hooks"):
             validator.attest(model=m, spec=SPEC)
+
+
+def _affine(scale, x, *, bias):
+    return scale * x + bias
+
+
+class _OrderedOps(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.op_add = 1
+        self.op_mul = 2
+
+    def forward(self, x):
+        for name, value in vars(self).items():
+            if name == "op_add":
+                x += value
+            elif name == "op_mul":
+                x *= value
+        return x
+
+
+class TestValidatorMembers(CustomTestCase):
+    def check(self, owner, reader):
+        expected = validator.attest(model=owner, spec=SPEC)
+        validator.validate(model=reader, spec=SPEC, storages={}, attestation=expected)
+
+    def test_instance_field_order(self):
+        owner, reader = _OrderedOps(), _OrderedOps()
+        self.check(owner, reader)
+        owner.op_add = vars(owner).pop("op_add")
+        self.assertEqual(owner(1), 3)
+        self.assertEqual(reader(1), 4)
+        with self.assertRaisesRegex(validator.ValidationError, "Python state"):
+            self.check(owner, reader)
+
+    def test_enum_members(self):
+        from enum import Enum, IntEnum
+
+        class Mode(Enum):
+            FIRST = 1
+            SECOND = 2
+
+        class Level(IntEnum):
+            LOW = 1
+            HIGH = 2
+
+        for value, changed in (
+            (Mode.FIRST, Mode.SECOND),
+            (Level.LOW, Level.HIGH),
+            (Level.LOW, 1),
+        ):
+            with self.subTest(value=value, changed=changed):
+                owner, reader = nn.Module(), nn.Module()
+                owner.mode = reader.mode = value
+                self.check(owner, reader)
+                reader.mode = changed
+                with self.assertRaisesRegex(validator.ValidationError, "Python state"):
+                    self.check(owner, reader)
+
+    def test_range_members(self):
+        owner, reader = nn.Module(), nn.Module()
+        owner.layers = range(1, 8, 2)
+        reader.layers = range(1, 8, 2)
+        self.check(owner, reader)
+        for changed in (range(0, 8, 2), range(1, 9, 2), range(1, 8, 3)):
+            with self.subTest(changed=changed):
+                reader.layers = changed
+                with self.assertRaisesRegex(validator.ValidationError, "Python state"):
+                    self.check(owner, reader)
+
+    def test_partial_arguments(self):
+        from functools import partial
+
+        owner, reader = nn.Module(), nn.Module()
+        owner.transform = partial(_affine, 2, bias=1)
+        reader.transform = partial(_affine, 2, bias=1)
+        self.check(owner, reader)
+        for scale, bias in ((3, 1), (2, 0)):
+            with self.subTest(scale=scale, bias=bias):
+                reader.transform = partial(_affine, scale, bias=bias)
+                with self.assertRaisesRegex(validator.ValidationError, "Python state"):
+                    self.check(owner, reader)
+
+    def test_activation_and_module_class(self):
+        from functools import partial
+
+        a, b = nn.Module(), nn.Module()
+        for model in (a, b):
+            model.activation = partial(torch.nn.functional.gelu, approximate="tanh")
+            model.loader_class = nn.Linear
+        self.check(a, b)
+        b.loader_class = nn.Embedding
+        with self.assertRaisesRegex(validator.ValidationError, "Python state"):
+            self.check(a, b)
+        b.loader_class = nn.Linear
+        b.activation.keywords["approximate"] = "none"
+        with self.assertRaisesRegex(validator.ValidationError, "Python state"):
+            self.check(a, b)
+
+    def test_closure_captured_scalar(self):
+        scale = 2
+
+        def transform(x):
+            return scale * x
+
+        model = nn.Module()
+        model.transform = transform
+        # SGLang uses closures in its stage plans. Capture their state without
+        # evaluating the callable. Unknown dynamic functions still fail closed.
+        with self.assertRaisesRegex(validator.ValidationError, "model.transform"):
+            validator.attest(model=model, spec=SPEC)
+        transform.__module__ = "sglang.srt.example"
+        expected = validator.attest(model=model, spec=SPEC)
+        validator.validate(model=model, spec=SPEC, storages={}, attestation=expected)
+        scale = 3
+        with self.assertRaisesRegex(validator.ValidationError, "Python state"):
+            validator.validate(
+                model=model, spec=SPEC, storages={}, attestation=expected
+            )
+
+    def test_unknown_native_member_refused(self):
+        from io import BytesIO
+
+        model = nn.Module()
+        # The stream contents are invisible to vars().
+        model.stream = BytesIO(b"hidden state")
+        with self.assertRaisesRegex(validator.ValidationError, "model.stream"):
+            validator.attest(model=model, spec=SPEC)
+
+    def test_struct_and_set_fields(self):
+        from enum import Enum
+
+        class Axis(Enum):
+            TP = 1
+            DP = 2
+
+        class Layout(msgspec.Struct, frozen=True):
+            axes: frozenset
+            name: str
+
+        a, b = nn.Module(), nn.Module()
+        a.plan = Layout(frozenset([Axis.TP, Axis.DP]), "layer")
+        b.plan = Layout(frozenset([Axis.DP, Axis.TP]), "layer")
+        self.check(a, b)
+        b.plan = Layout(frozenset([Axis.TP]), "layer")
+        with self.assertRaisesRegex(validator.ValidationError, "Python state"):
+            self.check(a, b)
+
+    def test_group_logical_identity(self):
+        class Group:
+            def __init__(self, name):
+                self.unique_name = name
+                self.ranks = [1, 3]
+                self.rank = 1
+                self.rank_in_group = 0
+                self.world_size = 2
+                self.device = torch.device("cuda")
+                self.device_group = object()
+
+        a, b = nn.Module(), nn.Module()
+        a.group = Group("tp:0")
+        b.group = Group("tp:5")
+        kind = f"{Group.__module__}.{Group.__qualname__}"
+        with mock.patch.object(validator, "_GROUP", kind):
+            self.check(a, b)
+            b.group.unique_name = "pp:5"
+            with self.assertRaisesRegex(validator.ValidationError, "Python state"):
+                self.check(a, b)
+            b.group.unique_name = "tp:5"
+            b.group.ranks = [1, 2]
+            with self.assertRaisesRegex(validator.ValidationError, "Python state"):
+                self.check(a, b)
+
+    def test_lock_must_be_quiescent(self):
+        import threading
+
+        a, b = nn.Module(), nn.Module()
+        a.guard, b.guard = threading.Lock(), threading.Lock()
+        self.check(a, b)
+        with b.guard, self.assertRaisesRegex(validator.ValidationError, "lock held"):
+            self.check(a, b)
 
 
 if __name__ == "__main__":
