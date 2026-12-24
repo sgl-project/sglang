@@ -1101,7 +1101,6 @@ class CPUGraphRunner:
     model_is_mrope: bool = False
     is_generation: bool = True
     capture_num_tokens: list = []
-    prefill_max_seq_len: Optional[int] = None
     prefill_graphs: dict = {}
     prefill_graphs_bs1: dict = {}
     prefill_dynamic_graph: Optional[Callable] = None
@@ -1313,6 +1312,7 @@ class CPUGraphRunner:
                 "(unsupported in v1).",
             )
         # num_tokens bucket -> compiled callable (bs dynamic inside).
+        self.prefill_max_seq_len: Optional[int] = None
         self.prefill_graphs: dict = {}
         self.prefill_graphs_bs1: dict = {}
         # Single fallback callable (num_tokens *and* bs both dynamic), used for
@@ -1329,27 +1329,28 @@ class CPUGraphRunner:
         if self.capture_num_tokens:
             self.prefill_max_num_tokens = self.capture_num_tokens[-1]
             req_to_token_pool = model_runner.req_to_token_pool
+            assert req_to_token_pool is not None
             self.prefill_max_bs = req_to_token_pool.size
+            capture_max_seq_len = model_runner.model_config.context_len
             if prefill_config.max_seq_len is not None:
-                self.prefill_max_seq_len = min(
-                    prefill_config.max_seq_len, model_runner.model_config.context_len
+                capture_max_seq_len = min(
+                    capture_max_seq_len, prefill_config.max_seq_len
                 )
-                max_capture_tokens = self.prefill_max_bs * self.prefill_max_seq_len
-                if self.prefill_max_num_tokens > max_capture_tokens:
-                    raise ValueError(
-                        f"CPU prefill graph bucket {self.prefill_max_num_tokens} exceeds "
-                        f"the capture capacity of {max_capture_tokens} tokens "
-                        f"({self.prefill_max_bs} requests, max_seq_len={self.prefill_max_seq_len})."
-                    )
+                self.prefill_max_seq_len = capture_max_seq_len
+            self.prefill_capture_max_seq_len = capture_max_seq_len
+            max_capture_tokens = self.prefill_max_bs * capture_max_seq_len
+            if self.prefill_max_num_tokens > max_capture_tokens:
+                raise ValueError(
+                    f"CPU prefill graph bucket {self.prefill_max_num_tokens} exceeds "
+                    f"the capture capacity of {max_capture_tokens} tokens "
+                    f"({self.prefill_max_bs} requests, max_seq_len={capture_max_seq_len})."
+                )
             # bs values used to warm up every bucket / the dynamic fallback so
             # the request axis is established as a symbolic range before
             # serving starts (design notes doc, section 9.4). Two
             # well-separated values (>=2) force torch.compile to generate a
             # symbolic shape graph immediately without specializing on size 1.
-            start_bs = 2 if self.prefill_max_bs >= 2 else 1
-            self.prefill_warmup_bs_values = list(
-                dict.fromkeys([start_bs, min(4, self.prefill_max_bs), 1])
-            )
+            self.prefill_warmup_bs_values = (2, min(4, self.prefill_max_bs))
 
         # Capture
         try:
@@ -2059,15 +2060,16 @@ class CPUGraphRunner:
         track / multimodal / pp_proxy support (v1 scope, see class docstring).
         """
         assert bs <= num_tokens, f"{bs=} must be <= {num_tokens=}"
-        if self.prefill_max_seq_len is None:
-            base, remainder = divmod(num_tokens, bs)
+        base, remainder = divmod(num_tokens, bs)
+        max_seq_len = self.prefill_capture_max_seq_len
+        if self.prefill_max_seq_len is None and base + remainder <= max_seq_len:
             lens_cpu = [base] * bs
             lens_cpu[-1] += remainder
         else:
             lens_cpu = [1] * bs
             remaining_tokens = num_tokens - bs
             for request_index in range(bs):
-                extra_tokens = min(remaining_tokens, self.prefill_max_seq_len - 1)
+                extra_tokens = min(remaining_tokens, max_seq_len - 1)
                 lens_cpu[request_index] += extra_tokens
                 remaining_tokens -= extra_tokens
             assert remaining_tokens == 0
@@ -2245,12 +2247,15 @@ class CPUGraphRunner:
     ) -> None:
         warmup_kwargs = {} if self.is_generation else {"get_embedding": True}
         warmup_bs_values = warmup_bs_values or self.prefill_warmup_bs_values
-        if mark_request_axis_dynamic and self.prefill_max_seq_len is not None:
-            min_bs = ceil_div(num_tokens, self.prefill_max_seq_len)
+        if mark_request_axis_dynamic:
+            if num_tokens < 2:
+                return
+            min_bs = ceil_div(num_tokens, self.prefill_capture_max_seq_len)
             shift = max(0, min_bs - min(warmup_bs_values))
             warmup_bs_values = list(
                 dict.fromkeys(
-                    min(bs + shift, self.prefill_max_bs) for bs in warmup_bs_values
+                    min(bs + shift, self.prefill_max_bs, num_tokens)
+                    for bs in warmup_bs_values
                 )
             )
         for bs in warmup_bs_values:
@@ -2282,14 +2287,10 @@ class CPUGraphRunner:
                 else None
             ),
         ) as forward:
-            dynamic_warmup_bs = [
-                bs for bs in self.prefill_warmup_bs_values if bs >= 2
-            ] or [1]
             self._warmup_prefill_callable(
                 forward,
                 num_tokens,
                 mark_token_axis_dynamic=False,
-                warmup_bs_values=dynamic_warmup_bs,
             )
         return forward
 
@@ -2380,21 +2381,15 @@ class CPUGraphRunner:
             for num_tokens in sorted(
                 {self.prefill_max_num_tokens, max(self.prefill_max_num_tokens // 2, 1)}
             ):
-                dynamic_warmup_bs = [
-                    bs for bs in self.prefill_warmup_bs_values if bs >= 2
-                ] or [1]
                 self._warmup_prefill_callable(
                     forward,
                     num_tokens,
                     mark_token_axis_dynamic=True,
-                    warmup_bs_values=dynamic_warmup_bs,
                 )
         return forward
 
     def _compile_prefill_dynamic_batch_one(self) -> Callable:
-        num_tokens = self.prefill_max_num_tokens
-        if self.prefill_max_seq_len is not None:
-            num_tokens = min(num_tokens, self.prefill_max_seq_len)
+        num_tokens = min(self.prefill_max_num_tokens, self.prefill_capture_max_seq_len)
         with patch_model(
             self._prefill_graph_model,
             self.enable_torch_compile,
@@ -2473,10 +2468,7 @@ class CPUGraphRunner:
                 self.prefill_graphs[num_tokens] = self._compile_prefill_bucket(
                     num_tokens
                 )
-            if (
-                self.prefill_max_seq_len is None
-                or num_tokens <= self.prefill_max_seq_len
-            ):
+            if num_tokens <= self.prefill_capture_max_seq_len:
                 self.prefill_graphs_bs1[num_tokens] = self._compile_prefill_bucket_bs1(
                     num_tokens
                 )
@@ -2543,12 +2535,16 @@ class CPUGraphRunner:
         if raw_num_tokens in self.prefill_graphs:
             return True
         return (
-            self._get_prefill_padding_bucket(raw_num_tokens) is not None
+            self._get_prefill_padding_bucket(raw_num_tokens) in self.prefill_graphs
             or self.prefill_dynamic_graph is not None
         )
 
     def _get_prefill_padding_bucket(self, raw_num_tokens: int) -> Optional[int]:
-        if self.disable_padding or raw_num_tokens > self.prefill_max_num_tokens:
+        if (
+            self.disable_padding
+            or not self.is_generation
+            or raw_num_tokens > self.prefill_max_num_tokens
+        ):
             return None
 
         idx = bisect.bisect_left(self.capture_num_tokens, raw_num_tokens)
