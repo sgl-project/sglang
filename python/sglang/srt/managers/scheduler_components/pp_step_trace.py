@@ -15,13 +15,25 @@ from collections import deque
 import torch
 
 
+# Per sender thread: seconds launching packs, waiting for them, planning and writing, then batches and bytes.
+SEND = threading.local()
+
+
+def send_stats() -> list:
+    if not hasattr(SEND, "stats"):
+        SEND.stats = [0.0, 0.0, 0.0, 0.0, 0, 0]
+    return SEND.stats
+
+
 class PPStepTrace:
+    current = None
     MARKS = ("start", "window", "ingest", "boot", "admit", "proxy", "launch", "sent", "end")
 
     @classmethod
     def create(cls, pp_rank: int):
         path = os.environ.get("SGLANG_M31_STEP_TRACE_DIR")
-        return cls(path, pp_rank) if path else None
+        cls.current = cls(path, pp_rank) if path else None
+        return cls.current
 
     def __init__(self, path: str, pp_rank: int):
         os.makedirs(path, exist_ok=True)

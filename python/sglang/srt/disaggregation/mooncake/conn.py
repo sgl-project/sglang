@@ -81,6 +81,10 @@ from sglang.srt.disaggregation.mooncake.buffers import (
     copy_ranges,
 )
 from sglang.srt.disaggregation.mooncake.page_row_packer import PageRowPacker
+from sglang.srt.managers.scheduler_components.pp_step_trace import (
+    PPStepTrace,
+    send_stats,
+)
 from sglang.srt.disaggregation.mooncake.peer_info import (
     KVArgsRegisterInfo,
     TransferInfo,
@@ -3842,6 +3846,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 # _stopped alone can never wake a parked worker during a role switch.
                 if kv_chunk is None:
                     break
+                trace_deq = time.monotonic()
                 if self.enable_trace:
                     kv_chunk.trace_ctx.rebuild_thread_context()
                     kv_chunk.trace_ctx.trace_slice_start(
@@ -3907,6 +3912,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 )
                 polls = []
                 dst_ranks_infos = []
+                trace_ready = time.monotonic()
+                send_stats()[:] = [0.0, 0.0, 0.0, 0.0, 0, 0]
                 # When staging transfer is not yet ready (watermark/allocation pending),
                 # the chunk is re-enqueued and we break out of the req loop to retry later.
                 staging_deferred = False
@@ -4298,6 +4305,19 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 if staging_deferred:
                     continue
 
+                if PPStepTrace.current is not None:
+                    PPStepTrace.current.note(
+                        "pd",
+                        w=worker_index,
+                        room=kv_chunk.room,
+                        n=len(kv_chunk.prefill_kv_indices),
+                        last=int(kv_chunk.is_last_chunk),
+                        m=[
+                            round(x, 5)
+                            for x in (kv_chunk.trace_enq, trace_deq, trace_ready)
+                        ],
+                        s=[round(x, 5) for x in send_stats()],
+                    )
                 # A room started anew since this chunk was counted no longer
                 # counts it: the decrement and the report find nothing.
                 self._add_staging_outstanding(kv_chunk.room, -1, if_counted=True)
@@ -4748,6 +4768,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 int(session.rsplit(":", 1)[1]) for session in dst_infos
             )
             shard_idx = session_port_sum % len(self.transfer_queues)
+        kv_chunk.trace_enq = time.monotonic()
         self.transfer_queues[shard_idx].put(kv_chunk)
 
     def get_session_id(self):

@@ -10,6 +10,7 @@ take the same route as rows of a single cut.
 
 from __future__ import annotations
 
+import time
 from typing import Callable, List, Sequence, Tuple
 
 import numpy as np
@@ -17,6 +18,7 @@ import numpy.typing as npt
 import torch
 
 from sglang.srt.disaggregation.common.head_slice_layout import HeadSliceSegment
+from sglang.srt.managers.scheduler_components.pp_step_trace import send_stats
 from sglang.srt.disaggregation.mooncake.tp_up_gather import (
     STATE_SCRATCH_MIN_BYTES,
     GatherScratchPool,
@@ -93,11 +95,18 @@ class PageRowPacker:
         step = self._batch_bytes // _page_bytes(groups)
         for start in range(0, len(src_pages), step):
             scratch = self._scratch.get(self._batch_bytes)
+            stats = send_stats()
             self._pack(scratch, src_pages[start : start + step], groups)
+            t0 = time.monotonic()
             writes = self._plan(
                 scratch.get_ptr(), dst_pages[start : start + step], groups
             )
+            t1 = time.monotonic()
             ret = self._scratch.send(session_id, scratch, writes, write)
+            stats[2] += t1 - t0
+            stats[3] += time.monotonic() - t1
+            stats[4] += 1
+            stats[5] += int(writes[2].sum())
             if ret != 0:
                 return ret
         return 0
@@ -106,6 +115,7 @@ class PageRowPacker:
         self, scratch, pages: npt.NDArray, groups: Sequence[Sequence[dict]]
     ) -> None:
         """One layer-major ``[layer, page, decode row]`` block per group."""
+        t0 = time.monotonic()
         stream = scratch.get_gather_stream()
         with torch.cuda.device(scratch.device), torch.cuda.stream(stream):
             index = torch.from_numpy(pages).to(scratch.device, non_blocking=True)
@@ -124,7 +134,11 @@ class PageRowPacker:
                     packed.narrow(2, cut.dst_offset // _WORD_BYTES, width).copy_(
                         rows.index_select(1, index)
                     )
+        t1 = time.monotonic()
         stream.synchronize()
+        stats = send_stats()
+        stats[0] += t1 - t0
+        stats[1] += time.monotonic() - t1
 
     @staticmethod
     def _plan(
