@@ -146,6 +146,7 @@ class HcSubLayer(NamedTuple):
     norm: RMSNorm
     tf32_parts: Optional[Any] = None
     bf16_parts: Optional[Any] = None
+    sm103_packed: Optional[torch.Tensor] = None
 
 
 # ---------------------------------------------------------------------------
@@ -338,11 +339,8 @@ def use_stats_stream(cfg: HcConfig, forward_batch: ForwardBatch, x: torch.Tensor
     decode_like = forward_batch.forward_mode.is_decode() or (
         forward_batch.forward_mode.is_target_verify() and x.shape[0] > 0
     )
-    return decode_like and (
-        not get_platform().is_sm90
-        or x.shape[0] == 1
-        or (forward_batch.forward_mode.is_decode() and 1 < x.shape[0] <= 64)
-    )
+    # Only small Hopper batches leave enough idle SMs to overlap the stats.
+    return decode_like and (not get_platform().is_sm90 or 0 < x.shape[0] <= 128)
 
 
 def mix_stats(
@@ -389,9 +387,14 @@ def _mix_stats_impl(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
 
     parts = bf16_parts = None
     hopper_medium = get_platform().is_sm90 and 32 <= x_flat.shape[0] < 4096
+    min_bf16_rows = (
+        16
+        if get_platform().device_sm == 103 and envs.SGLANG_ENABLE_SM103_MHC_MIX.get()
+        else 32
+    )
     if (
         x.is_cuda
-        and x_flat.shape[0] >= 32
+        and x_flat.shape[0] >= min_bf16_rows
         and x_flat.is_contiguous()
         and (
             get_platform().is_sm100 or get_platform().is_sm90 or get_platform().is_sm120
@@ -435,6 +438,7 @@ def _mix_stats_impl(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
                 cfg.rms_eps,
                 cfg.eps,
                 decode_grid=bf16_decode_grid,
+                sm103_packed=hc.sm103_packed,
             )
         elif parts is not None:
             from sglang.kernels.ops.layernorm.mhc import (
@@ -832,7 +836,7 @@ def _can_use_decode_post_combine(cfg: HcConfig, rows: int) -> bool:
     return (
         0 < rows <= DECODE_POST_COMBINE_MAX_ROWS
         # SM80 runs the kernel with one CTA per row (no clusters).
-        and (get_platform().is_blackwell or get_platform().device_sm == 80)
+        and (get_platform().is_blackwell or get_platform().device_sm in (80, 90))
         and cfg.pre_from_prev
         and cfg.mult == 4
         and cfg.hidden == 5120

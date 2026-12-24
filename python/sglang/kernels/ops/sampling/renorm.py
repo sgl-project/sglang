@@ -14,6 +14,11 @@ if _platform.has_flashinfer:
     # this module.
     top_k_renorm_prob = LazyImport("flashinfer.sampling", "top_k_renorm_probs")
     top_p_renorm_prob = LazyImport("flashinfer.sampling", "top_p_renorm_probs")
+elif _platform.is_mlu:
+    from sglang.srt.hardware_backend.mlu.sampling.renorm import (
+        top_k_renorm_prob,
+        top_p_renorm_prob,
+    )
 elif _platform.is_npu:
     try:
         from sgl_kernel_npu.operators.sample import top_k_renorm_prob, top_p_renorm_prob
