@@ -547,6 +547,19 @@ class TestNpuMlaLayerMetadata(CustomTestCase):
             num_hidden_layers=8,
         )
 
+    def test_compact_indexer_pairs_as_state_separately_from_token_kv(self):
+        pool = _npu_mla_pool(
+            2, 3, fp8=True, indexer_layer_ids=(2, 4), indexer_scale=True
+        )
+        self.assertEqual(self._ids(pool), [2, 3, 4])
+        ids = pool.get_state_layer_ids()
+        self.assertEqual(ids, [2, 4, 2, 4])
+        peer = [0, 2, 4, 0, 2, 4]
+        self.assertEqual(
+            build_transfer_entry_pairs(ids, peer, len(ids), len(peer)),
+            [(0, 1), (1, 2), (2, 4), (3, 5)],
+        )
+
     def test_owner_ids_follow_registered_groups(self):
         layers, index_layers = [4, 5, 6, 7], [4, 6]
         cases = [
