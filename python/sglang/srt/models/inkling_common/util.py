@@ -98,6 +98,8 @@ class FusedMoELoadingMixin(abc.ABC):
         helper.moe_runner_config = moe_runner_config
         helper.moe_tp_rank = moe_tp_rank
         helper.moe_tp_size = moe_tp_size
+        # weight_loader_fused reads this; the helper never splits experts across EP ranks.
+        helper.moe_ep_size = 1
         helper.use_presharded_weights = False
         helper.use_flashinfer_trtllm_moe = False
         # Keep this parameterless loading helper out of the module tree so
