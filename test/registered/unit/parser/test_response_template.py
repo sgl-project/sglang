@@ -397,6 +397,8 @@ class TestResponseTemplateAdapters(CustomTestCase):
         tokenizer = SimpleNamespace(
             get_added_vocab=lambda: vocab,
             encode=lambda text, **_: [vocab[text]] if text in vocab else [],
+            convert_tokens_to_ids=lambda token: vocab.get(token),
+            unk_token_id=None,
         )
         template = copy.deepcopy(REASONING_CONTENT_JOIN_TEMPLATE)
         field = template["fields"]["reasoning_content"]

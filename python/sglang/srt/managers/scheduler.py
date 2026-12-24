@@ -1195,20 +1195,12 @@ class Scheduler(
             if selectable_tokens:
                 selectable_sequences = []
                 for end_token in selectable_tokens:
-                    # Same native-id preference as get_think_end_token_ids: a
-                    # marker that is one vocabulary entry must resolve to its
-                    # id, not to the ordinary-token spelling encode() returns
-                    # under split_special_tokens.
-                    convert_tokens_to_ids = getattr(
-                        self.tokenizer, "convert_tokens_to_ids", None
-                    )
-                    native_id = (
-                        convert_tokens_to_ids(end_token)
-                        if callable(convert_tokens_to_ids)
-                        else None
-                    )
-                    unk = getattr(self.tokenizer, "unk_token_id", None)
-                    if native_id is not None and (unk is None or native_id != unk):
+                    # Native id avoids encode() splitting special tokens.
+                    native_id = self.tokenizer.convert_tokens_to_ids(end_token)
+                    if (
+                        native_id is not None
+                        and native_id != self.tokenizer.unk_token_id
+                    ):
                         token_ids = [native_id]
                     else:
                         token_ids = self.tokenizer.encode(

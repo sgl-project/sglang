@@ -138,18 +138,9 @@ class BaseReasoningFormatDetector:
         return self._in_reasoning
 
     def get_think_end_token_ids(self, tokenizer: PreTrainedTokenizerBase) -> List[int]:
-        # A marker that is a single vocabulary entry must resolve to that id:
-        # tokenizer.encode splits special tokens into ordinary ids under
-        # split_special_tokens, and the model emits the native id, so the
-        # grammar gate would wait for a sequence that never arrives.
-        convert_tokens_to_ids = getattr(tokenizer, "convert_tokens_to_ids", None)
-        native_id = (
-            convert_tokens_to_ids(self.think_end_token)
-            if callable(convert_tokens_to_ids)
-            else None
-        )
-        unk = getattr(tokenizer, "unk_token_id", None)
-        if native_id is not None and (unk is None or native_id != unk):
+        # Prefer a single native vocabulary id; encode() splits special tokens.
+        native_id = tokenizer.convert_tokens_to_ids(self.think_end_token)
+        if native_id is not None and native_id != tokenizer.unk_token_id:
             return [native_id]
         return tokenizer.encode(self.think_end_token, add_special_tokens=False)
 
