@@ -326,7 +326,6 @@ def _prepare_ple_batch(
     if mode.is_idle():
         return None
     is_decode = mode.is_decode()
-    use_decode_fast_path = is_decode and envs.SGLANG_ENABLE_QWEN4_PLE_FUSION.get()
 
     if input_ids.dim() > 1:
         input_ids = input_ids.reshape(-1)
@@ -434,7 +433,7 @@ def _prepare_ple_batch(
     ngram_context = None
     if ngram_size is not None:
         assert ngram_eos_token_id is not None
-        if use_decode_fast_path:
+        if is_decode:
             # One token per decode row:
             # this view is the padded tensor the general path would materialize.
             padded = tokens.unsqueeze(1)
@@ -462,7 +461,7 @@ def _prepare_ple_batch(
 
     return _PLEBatch(
         mode=mode,
-        use_decode_fast_path=use_decode_fast_path,
+        use_decode_fast_path=is_decode,
         physical_tokens=physical_tokens,
         processed_tokens=processed_tokens,
         lengths=lengths,
@@ -628,8 +627,7 @@ def _use_qwen4_varlen_prefill(
     dilation: int,
 ) -> bool:
     if (
-        not envs.SGLANG_ENABLE_QWEN4_PLE_FUSION.get()
-        or not is_cuda()
+        not is_cuda()
         or mode
         not in (
             ForwardMode.EXTEND,
@@ -753,7 +751,6 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         )
         self.head_dim_per_ngram = self.ngram_embed_dim // self.ngram_heads
         self.eos_token_id = int(config.eos_token_id)
-        self.enable_ple_fusion = envs.SGLANG_ENABLE_QWEN4_PLE_FUSION.get()
 
         self.register_buffer(
             "layer_multipliers",
@@ -926,7 +923,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         self, contexts: torch.Tensor, *, decode_sized: bool = False
     ) -> torch.Tensor:
         contexts = contexts.to(torch.long)
-        if self.enable_ple_fusion and decode_sized:
+        if decode_sized:
             from sglang.kernels.ops.embeddings.qwen4_ngram import (
                 can_fuse_qwen4_ngram_hash,
                 fused_qwen4_ngram_hash,
@@ -1672,8 +1669,7 @@ class Qwen4ExpPLELayer(nn.Module):
         )
 
         fused_gate_reduce = (
-            self.ple_embedding.enable_ple_fusion
-            and batch.mode.is_target_verify()
+            batch.mode.is_target_verify()
             and can_fuse_qwen4_gate_reduce(key_normed, query_normed, value)
         )
         if fused_gate_reduce:
@@ -1698,11 +1694,7 @@ class Qwen4ExpPLELayer(nn.Module):
         gated_value_normed = self._apply_ple_norm(self.norm_conv, gated_value)
         gated_value = gated_value.flatten(-2)
         gated_value_normed = gated_value_normed.flatten(-2)
-        if (
-            not _is_npu
-            and self.ple_embedding.enable_ple_fusion
-            and batch.mode.is_target_verify()
-        ):
+        if not _is_npu and batch.mode.is_target_verify():
             from sglang.kernels.ops.mamba.qwen4_short_conv import (
                 can_fuse_qwen4_verify_conv,
                 fused_qwen4_verify_conv,
