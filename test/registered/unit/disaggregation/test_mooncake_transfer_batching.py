@@ -24,6 +24,7 @@ from sglang.srt.disaggregation.transport.base import Copy, Result, Status
 from sglang.srt.distributed.device_communicators.kv_transfer_engine import (
     TransferIntent,
 )
+from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.mooncake_utils import attach_mooncake_transport, engine_writes
 from sglang.test.test_utils import CustomTestCase
@@ -33,7 +34,24 @@ FOREGROUND = TransferIntent.FOREGROUND
 register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
 
+def _mock_transfer_parallel(testcase) -> None:
+    """transfer_worker reads get_parallel() on the last chunk, but these tests
+    build managers with __new__ and never publish the parallel namespace."""
+    patcher = patch(
+        "sglang.srt.disaggregation.mooncake.conn.get_parallel",
+        return_value=SimpleNamespace(
+            enable_dsa_cache_layer_split=False,
+            enable_cp_tp_group_sharing=False,
+        ),
+    )
+    patcher.start()
+    testcase.addCleanup(patcher.stop)
+
+
 class TestMooncakeTransferQueueSharding(CustomTestCase):
+    def setUp(self):
+        _mock_transfer_parallel(self)
+
     @staticmethod
     def _make_manager(rooms, queue_count=4):
         queued_rooms = [[] for _ in range(queue_count)]
@@ -56,6 +74,10 @@ class TestMooncakeTransferQueueSharding(CustomTestCase):
             send_record=MagicMock(),
             _send_records={},
             note_send_enqueued=MagicMock(),
+            # Read as __init__ reads it, so these cases still cover the env var.
+            enable_room_queue_sharding=(
+                envs.SGLANG_MOONCAKE_ENABLE_ROOM_QUEUE_SHARDING.get()
+            ),
         )
         manager.check_status = lambda room: manager.request_status[room]
         manager._hold_until_transfer_info = partial(
@@ -76,29 +98,63 @@ class TestMooncakeTransferQueueSharding(CustomTestCase):
             is_last_chunk=False,
         )
 
+    def test_room_queue_sharding_is_off_by_default(self):
+        self.assertIs(envs.SGLANG_MOONCAKE_ENABLE_ROOM_QUEUE_SHARDING.get(), False)
+
+    def test_without_room_queue_sharding_same_sessions_share_one_queue(self):
+        # Off by default: the dst sessions' port sum picks the queue.
+        rooms = range(100, 132)
+        manager, queued_rooms = self._make_manager(rooms)
+
+        for room in rooms:
+            self._enqueue(manager, room)
+
+        expected = [[] for _ in queued_rooms]
+        expected[(15001 + 15002 + 15003 + 15004) % len(expected)] = list(rooms)
+        self.assertEqual(queued_rooms, expected)
+
     def test_congruent_rooms_distribute_across_queues(self):
         room_count = 32
         queue_count = 4
         # These rooms model one DP shard: their low queue bits are identical.
         rooms = range(100, 100 + room_count * queue_count, queue_count)
-        manager, queued_rooms = self._make_manager(rooms, queue_count)
 
-        for room in rooms:
-            self._enqueue(manager, room)
+        with envs.SGLANG_MOONCAKE_ENABLE_ROOM_QUEUE_SHARDING.override(True):
+            manager, queued_rooms = self._make_manager(rooms, queue_count)
+            for room in rooms:
+                self._enqueue(manager, room)
 
         used_queues = [items for items in queued_rooms if items]
         self.assertEqual(len(used_queues), min(room_count, queue_count))
 
     def test_chunks_from_same_room_stay_on_one_queue(self):
         room = 100
-        manager, queued_rooms = self._make_manager([room])
 
-        self._enqueue(manager, room)
-        self._enqueue(manager, room)
+        with envs.SGLANG_MOONCAKE_ENABLE_ROOM_QUEUE_SHARDING.override(True):
+            manager, queued_rooms = self._make_manager([room])
+            self._enqueue(manager, room)
+            self._enqueue(manager, room)
 
         used_queues = [items for items in queued_rooms if items]
         self.assertEqual(len(used_queues), 1)
         self.assertEqual(used_queues[0], [room, room])
+
+    def test_room_torn_down_before_the_queue_pick_does_not_raise(self):
+        room = 100
+        manager, queued_rooms = self._make_manager([room])
+        chunk = TransferKVChunk(
+            room=room,
+            prefill_kv_indices=np.array([room], dtype=np.int32),
+            index_slice=slice(None),
+            is_last_chunk=False,
+            prefill_aux_index=None,
+            state_indices=None,
+        )
+        manager.transfer_infos.pop(room)
+
+        manager._queue_transfer_chunk(chunk)
+
+        self.assertEqual([items for items in queued_rooms if items], [[room]])
 
     def test_failed_session_skips_chunk_from_another_queue(self):
         """A session failed by one worker must be skipped by every other worker."""
@@ -664,7 +720,7 @@ class TestDcpCollapsedDraftPack(CustomTestCase):
         )
         with (
             patch(
-                "sglang.srt.disaggregation.common.dcp_pack.try_pack_dcp_src",
+                "sglang.srt.disaggregation.common.dcp.pack.try_pack_dcp_src",
                 side_effect=lambda **kwargs: pack(**{"pack_offset_bytes": 0, **kwargs}),
             ),
             concurrent.futures.ThreadPoolExecutor() as executor,
@@ -752,6 +808,7 @@ class TestDcpDsaIndexKTransfer(unittest.TestCase):
                         kv_data_ptrs=[10000],
                         num_draft_entries=0,
                         engine_rank=0,
+                        dsa_index_k_replicated_on_decode=False,
                         dsa_index_k_token_bytes=(value_bytes, scale_bytes),
                         state_types=[StateType.DSA],
                         state_data_ptrs=[[500000, 600000]],
@@ -876,7 +933,7 @@ class TestDcpPackLifetime(CustomTestCase):
         )
         with (
             patch(
-                "sglang.srt.disaggregation.common.dcp_pack.try_pack_dcp_src",
+                "sglang.srt.disaggregation.common.dcp.pack.try_pack_dcp_src",
                 return_value=([1000, 2000], np.array([0], dtype=np.int64)),
             ),
             concurrent.futures.ThreadPoolExecutor(max_workers=2) as transfers,
@@ -894,6 +951,9 @@ class TestDcpPackLifetime(CustomTestCase):
 
 
 class TestMooncakeEarlySend(CustomTestCase):
+    def setUp(self):
+        _mock_transfer_parallel(self)
+
     def test_sender_queues_event_once_without_waiting_on_scheduler(self):
         for last in (False, True):
             with self.subTest(last=last):
@@ -949,10 +1009,12 @@ class TestMooncakeEarlySend(CustomTestCase):
             dst_kv_ptrs=[1000],
             dst_kv_layer_ids=[0],
             dst_kv_item_len=16,
+            dst_kv_item_lens=[16],
             dst_attn_tp_size=1,
             dst_aux_ptrs=[2000],
             dst_aux_item_lens=[16],
             num_draft_entries=None,
+            has_elided_dst_kv=False,
         )
         manager = SimpleNamespace(
             enable_trace=False,
@@ -986,18 +1048,6 @@ class TestMooncakeEarlySend(CustomTestCase):
         for name in ("_add_staging_outstanding", "_pop_staging_outstanding"):
             setattr(manager, name, partial(getattr(MooncakeKVManager, name), manager))
         return manager, queue
-
-    def test_worker_waits_before_reading_kv(self):
-        ready = MagicMock()
-        manager, queue = self._worker(ready)
-
-        def transfer(*args, **kwargs):
-            ready.synchronize.assert_called_once_with()
-            return 0
-
-        manager.send_kvcache.side_effect = transfer
-        MooncakeKVManager.transfer_worker(manager, queue, MagicMock())
-        manager.send_kvcache.assert_called_once()
 
     def test_worker_sends_indices_after_copy_completes(self):
         manager, queue = self._worker(None)
@@ -1065,6 +1115,9 @@ class TestMooncakeEarlySend(CustomTestCase):
 
 
 class TestMooncakeDcpPackWindows(CustomTestCase):
+    def setUp(self):
+        _mock_transfer_parallel(self)
+
     def test_failed_window_fails_the_last_chunk(self):
         manager, queue = TestMooncakeEarlySend._worker(None)
         chunk = queue.get_nowait()

@@ -136,7 +136,8 @@ def load_topk_ids(topk_ids_dir, i: int):
     dense_layers = model_config["dense_layers"]
     moe_layers = num_layers - dense_layers
     return torch.load(
-        f"{topk_ids_dir}/topk_ids_layer{i % moe_layers + dense_layers}_idx{i // moe_layers}.pt"
+        f"{topk_ids_dir}/topk_ids_layer{i % moe_layers + dense_layers}_idx{i // moe_layers}.pt",
+        weights_only=True,
     )
 
 
