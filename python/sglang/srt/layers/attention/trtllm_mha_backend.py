@@ -86,7 +86,11 @@ from sglang.srt.runtime_context import (
     max_speculative_num_draft_tokens,
 )
 from sglang.srt.speculative.ragged_verify import build_ragged_target_verify_geometry
-from sglang.srt.utils import is_flashinfer_available, print_info_once
+from sglang.srt.utils import (
+    is_device_stream_capturing,
+    is_flashinfer_available,
+    print_info_once,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -123,6 +127,29 @@ def _native_fp4_decode_output_capacity(
     """Maximum FP8 output rows for eager/graph decode and target verify."""
     request_capacity = max(max_running_requests, max_cuda_graph_bs or 0)
     return request_capacity * max(1, max_draft_tokens or 1)
+
+
+def _fits_dcp_graph_buffer(
+    buffer: Optional[torch.Tensor],
+    num_rows: int,
+    row_shape: tuple[int, ...],
+    device: torch.device,
+) -> bool:
+    """Whether a DCP CUDA Graph buffer can hold this forward's rows.
+
+    Eager forwards above the capture cap use fresh tensors instead; a capture
+    is sized to fit, so an overflow there is a bug.
+    """
+    if buffer is None:
+        return False
+    if num_rows <= buffer.shape[0] and tuple(row_shape) == tuple(buffer.shape[1:]):
+        return True
+    if is_device_stream_capturing(device):
+        raise RuntimeError(
+            "DCP forward exceeds the preallocated CUDA Graph buffer: got "
+            f"{num_rows} rows of {tuple(row_shape)}, capacity {tuple(buffer.shape)}"
+        )
+    return False
 
 
 def _native_fp4_prefill_output_capacity(
@@ -2108,20 +2135,14 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
     def _all_gather_dcp_spec_q(self, query: torch.Tensor) -> torch.Tensor:
         """Gather DCP query heads into a CUDA-Graph-stable Cake input."""
         query = query.contiguous()
-        if self.dcp_cuda_graph_q_buffer is None:
-            return self.dcp_group.all_gather(query, dim=1).contiguous()
-
         num_rows, num_local_heads, head_dim = query.shape
-        if (
-            num_rows > self.dcp_cuda_graph_q_buffer.shape[0]
-            or num_local_heads != self.num_q_heads
-            or head_dim != self.head_dim
+        if not _fits_dcp_graph_buffer(
+            self.dcp_cuda_graph_q_buffer,
+            num_rows,
+            (num_local_heads * self.dcp_size, head_dim),
+            query.device,
         ):
-            raise RuntimeError(
-                "DCP speculative query exceeds the preallocated CUDA Graph buffer: "
-                f"got {tuple(query.shape)}, capacity "
-                f"{tuple(self.dcp_cuda_graph_q_buffer.shape)}"
-            )
+            return self.dcp_group.all_gather(query, dim=1).contiguous()
 
         gathered = self.dcp_cuda_graph_q_gather_buffer[: num_rows * self.dcp_size]
         self.dcp_group.all_gather_into_tensor(gathered, query)
@@ -2196,8 +2217,13 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 )
             if self.dcp_size > 1:
                 kwargs["return_lse"] = True
-                if self.dcp_cuda_graph_out_buffer is not None:
-                    num_rows = group_query.shape[0]
+                num_rows = group_query.shape[0]
+                if _fits_dcp_graph_buffer(
+                    self.dcp_cuda_graph_out_buffer,
+                    num_rows,
+                    group_query.shape[1:],
+                    group_query.device,
+                ):
                     group_out = self.dcp_cuda_graph_out_buffer[:num_rows]
                     kwargs["lse"] = self.dcp_cuda_graph_lse_buffer[:num_rows]
 

@@ -835,6 +835,109 @@ def test_dcp_spec_q_gather_reuses_graph_stable_buffer():
     )
 
 
+@pytest.mark.parametrize("capturing", [False, True])
+def test_dcp_spec_q_gather_overflow_falls_back_unless_capturing(monkeypatch, capturing):
+    monkeypatch.setattr(
+        trtllm_mha_backend, "is_device_stream_capturing", lambda _device: capturing
+    )
+
+    class FakeGroup:
+        def all_gather(self, query, dim):
+            return torch.cat([query + rank * 100 for rank in range(4)], dim=dim)
+
+    backend = SimpleNamespace(
+        dcp_size=4,
+        dcp_group=FakeGroup(),
+        dcp_cuda_graph_q_gather_buffer=torch.empty(1 * 4, 2, 3),
+        dcp_cuda_graph_q_buffer=torch.empty(1, 8, 3),
+    )
+    gather = TRTLLMHAAttnBackend._all_gather_dcp_spec_q
+    query = torch.arange(2 * 2 * 3, dtype=torch.float32).view(2, 2, 3)
+
+    if capturing:
+        with pytest.raises(RuntimeError, match="CUDA Graph buffer"):
+            gather(backend, query)
+        return
+    torch.testing.assert_close(
+        gather(backend, query),
+        torch.cat([query + rank * 100 for rank in range(4)], dim=1),
+    )
+
+
+@pytest.mark.parametrize("num_rows, capturing", [(4, False), (6, False), (6, True)])
+def test_dcp_decode_uses_graph_out_buffers_only_when_rows_fit(
+    make_xqa_backend, monkeypatch, num_rows, capturing
+):
+    monkeypatch.setattr(
+        trtllm_mha_backend,
+        "get_parallel",
+        lambda: SimpleNamespace(
+            attn_tp_size=1,
+            attn_dcp_size=4,
+            attn_dcp_rank=1,
+            dcp_group=SimpleNamespace(world_size=4),
+        ),
+    )
+    monkeypatch.setattr(
+        trtllm_mha_backend, "is_device_stream_capturing", lambda _device: capturing
+    )
+    backend = make_xqa_backend(None, is_xqa=False)
+    num_heads, head_dim, graph_rows = 16, 256, 4
+    backend.dcp_cuda_graph_out_buffer = torch.empty(
+        graph_rows, num_heads, head_dim, dtype=torch.bfloat16
+    )
+    backend.dcp_cuda_graph_lse_buffer = torch.empty(graph_rows, num_heads)
+    kernel_calls = []
+
+    def fake_decode(**kwargs):
+        kernel_calls.append(kwargs)
+        query, out = kwargs["query"], kwargs["out"]
+        assert out is None or out.shape == query.shape
+        return (
+            torch.zeros_like(query) if out is None else out,
+            torch.zeros(query.shape[:2], dtype=torch.float32),
+        )
+
+    monkeypatch.setattr(
+        trtllm_mha_backend,
+        "flashinfer",
+        SimpleNamespace(
+            decode=SimpleNamespace(trtllm_batch_decode_with_kv_cache=fake_decode)
+        ),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        trtllm_mha_backend,
+        "cp_lse_ag_out_rs_mha",
+        lambda out, lse, group, **kwargs: out[:, : out.shape[1] // group.world_size],
+    )
+
+    def decode():
+        return backend._run_fixed_q_len_decode(
+            torch.zeros(num_rows, num_heads, head_dim, dtype=torch.bfloat16),
+            (torch.empty(0), torch.empty(0)),
+            torch.zeros(num_rows, 1, dtype=torch.int32),
+            torch.full((num_rows,), 257, dtype=torch.int32),
+            bmm1_scale=0.125,
+            bmm2_scale=1.0,
+            window_left=-1,
+            sinks=None,
+        )
+
+    if capturing:
+        with pytest.raises(RuntimeError, match="CUDA Graph buffer"):
+            decode()
+        return
+    assert decode().shape == (num_rows, num_heads // 4, head_dim)
+    (call,) = kernel_calls
+    if num_rows <= graph_rows:
+        assert call["out"].data_ptr() == backend.dcp_cuda_graph_out_buffer.data_ptr()
+        assert call["lse"].data_ptr() == backend.dcp_cuda_graph_lse_buffer.data_ptr()
+    else:
+        assert call["out"] is None and "lse" not in call
+        assert call["out_dtype"] == torch.bfloat16
+
+
 def _translate_through_a_moving_page_map(backend):
     """Give the backend a translating pool whose virtual->physical page map the
     test rewrites before every replay, so a page-table column the refill missed
