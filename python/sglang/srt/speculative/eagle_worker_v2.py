@@ -1624,6 +1624,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
     _post_verify_graphs: Optional[EaglePostVerifyGraphs] = None
     _simulated_acc_len_rng: Optional[torch.Generator] = None
     _speculative_runtime_hooks = STOCK_SPECULATIVE_RUNTIME_HOOKS
+    _zero_step_draft_extend_skipped: bool = False
 
     @property
     def draft_parallel_layout(self):
@@ -1817,45 +1818,73 @@ class EAGLEWorkerV2(BaseSpecWorker):
                     capture_hidden_mode=capture_mode,
                     vocab_size=self.draft_worker.draft_probs_vocab_size,
                 )
-            if batch.spec_info is not None and batch.spec_info.is_verify_input():
-                # PP+spec: the scheduler pre-built this round's verify input
-                # from relayed per-req chains — it must match what earlier
-                # stages already ran, so do not re-draft here.
-                verify_input = batch.spec_info
-            elif self.speculative_num_steps == 0:
-                # Drafting disabled (high batch size). _draft_extend below still
-                # runs, keeping draft KV warm for when the batch shrinks.
-                verify_input = self._build_trivial_verify_input(batch)
-            else:
-                with (
-                    draft_tp_context(self.draft_worker.parallel_layout),
-                    draft_model_scope(),
-                    spec_stage_span("draft"),
-                ):
-                    verify_input: EagleVerifyInput = self.draft_worker.draft(batch)
-            assert verify_input.is_verify_input()
-            batch.spec_info = verify_input
-            batch_output = self.verify(batch, pp_proxy_tensors=pp_proxy_tensors)
-            # Publish before draft_extend so the fence is at verify-end.
-            if on_publish is not None:
-                on_publish(batch_output.new_seq_lens)
+            resume_steps = None
             if (
-                self.speculative_num_steps == 0
-                and envs.SGLANG_SPEC_SKIP_ZERO_STEP_DRAFT_EXTEND.get()
+                self._zero_step_draft_extend_skipped
+                and self.speculative_num_steps > 0
+                and not batch.forward_mode.is_idle()
+                and not batch.spec_info.is_verify_input()
+                and get_parallel().pp_size == 1
+                and self.adaptive_controller is not None
+                and self.adaptive_controller.has_state(0)
             ):
-                self._stub_skipped_draft_extend(batch, batch_output)
-            else:
-                with (
-                    draft_tp_context(self.draft_worker.parallel_layout),
-                    draft_model_scope(),
-                    spec_stage_span("draft_extend"),
+                # Previous steps=0 round skipped draft_extend and filled
+                # next_draft_input with zeroed stubs. Run one plain-decode
+                # warm-up round at steps=0 with real draft_extend before
+                # resuming speculative drafting so we never draft from
+                # zeroed tokens/hidden states or poison adaptive EMA.
+                resume_steps = self.speculative_num_steps
+                self.adaptive_controller.activate_step(0)
+            try:
+                if batch.spec_info is not None and batch.spec_info.is_verify_input():
+                    # PP+spec: the scheduler pre-built this round's verify input
+                    # from relayed per-req chains — it must match what earlier
+                    # stages already ran, so do not re-draft here.
+                    verify_input = batch.spec_info
+                elif self.speculative_num_steps == 0:
+                    # Drafting disabled (high batch size). _draft_extend below still
+                    # runs, keeping draft KV warm for when the batch shrinks.
+                    verify_input = self._build_trivial_verify_input(batch)
+                else:
+                    with (
+                        draft_tp_context(self.draft_worker.parallel_layout),
+                        draft_model_scope(),
+                        spec_stage_span("draft"),
+                    ):
+                        verify_input: EagleVerifyInput = self.draft_worker.draft(batch)
+                assert verify_input.is_verify_input()
+                batch.spec_info = verify_input
+                batch_output = self.verify(batch, pp_proxy_tensors=pp_proxy_tensors)
+                if resume_steps is not None:
+                    batch_output.skip_adaptive_feedback = True
+                # Publish before draft_extend so the fence is at verify-end.
+                if on_publish is not None:
+                    on_publish(batch_output.new_seq_lens)
+                if (
+                    self.speculative_num_steps == 0
+                    and resume_steps is None
+                    and envs.SGLANG_SPEC_SKIP_ZERO_STEP_DRAFT_EXTEND.get()
                 ):
-                    self.draft_worker._draft_extend_for_decode(
-                        batch, batch_output, iteration_ids=verify_input.iteration_ids
-                    )
-            if self._post_verify_graphs is not None:
-                # The mamba state commit may still run on a side stream.
-                self._post_verify_graphs.join()
+                    self._stub_skipped_draft_extend(batch, batch_output)
+                    if not batch.forward_mode.is_idle():
+                        self._zero_step_draft_extend_skipped = True
+                else:
+                    with (
+                        draft_tp_context(self.draft_worker.parallel_layout),
+                        draft_model_scope(),
+                        spec_stage_span("draft_extend"),
+                    ):
+                        self.draft_worker._draft_extend_for_decode(
+                            batch, batch_output, iteration_ids=verify_input.iteration_ids
+                        )
+                    if not batch.forward_mode.is_idle():
+                        self._zero_step_draft_extend_skipped = False
+                if self._post_verify_graphs is not None:
+                    # The mamba state commit may still run on a side stream.
+                    self._post_verify_graphs.join()
+            finally:
+                if resume_steps is not None:
+                    self.adaptive_controller.activate_step(resume_steps)
 
             if (
                 get_parallel().pp_size > 1
@@ -2091,8 +2120,11 @@ class EAGLEWorkerV2(BaseSpecWorker):
         ``verify`` already set ``bonus_tokens`` (the only field the next steps=0
         verify reads). The overlap FutureMap still stashes topk_p/topk_index/
         hidden_states, so provide zeroed tensors of the right shape. They are never
-        consumed while at steps=0; an upshift to steps>0 would draft from this stale
-        state (cold recovery), which is the documented cost of this experimental flag.
+        consumed while at steps=0; when upshifting back to steps>0,
+        ``forward_batch_generation`` runs a single warm catch-up round (steps=0
+        verify + real ``_draft_extend_for_decode``) to refresh ``next_draft_input``
+        before resuming drafting (intermediate draft KV positions from skipped
+        steps=0 rounds remain unwritten).
         """
         next_draft_input: EagleDraftInput = batch_output.next_draft_input
         bs = batch.seq_lens.shape[0]

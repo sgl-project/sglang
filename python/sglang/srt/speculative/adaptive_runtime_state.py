@@ -119,10 +119,15 @@ class AdaptiveController:
         # Start on the initial step.
         self._activate(self.worker.speculative_num_steps)
 
+    def has_state(self, speculative_num_steps: int) -> bool:
+        return speculative_num_steps in self._states
+
+    def activate_step(self, speculative_num_steps: int) -> None:
+        if speculative_num_steps != self.worker.speculative_num_steps:
+            self._activate(speculative_num_steps)
+
     def activate_step_by_batch(self, batch_size: int) -> None:
-        target = self.params.get_steps_for_batch(batch_size)
-        if target != self.worker.speculative_num_steps:
-            self._activate(target)
+        self.activate_step(self.params.get_steps_for_batch(batch_size))
 
     def on_verify_complete(
         self, num_correct_drafts_per_req: list[int], batch_size: int

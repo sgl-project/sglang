@@ -88,6 +88,24 @@ class TestAdaptiveController(unittest.TestCase):
         ):
             controller.activate_step_by_batch(batch_size=8)
 
+    def test_has_state_and_activate_step(self):
+        worker = _FakeWorker(initial_steps=3)
+        controller = AdaptiveController(worker, _FakePolicy())
+        controller.init_states()
+
+        self.assertTrue(controller.has_state(1))
+        self.assertTrue(controller.has_state(3))
+        self.assertFalse(controller.has_state(0))
+
+        controller.activate_step(1)
+        controller.activate_step(1)
+        self.assertEqual(worker.applied_steps, [3, 1])
+
+        with self.assertRaisesRegex(
+            ValueError, "Missing adaptive runtime state for steps=0"
+        ):
+            controller.activate_step(0)
+
 
 if __name__ == "__main__":
     unittest.main()

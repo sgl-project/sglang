@@ -7,12 +7,23 @@ slow path (`organize_draft_results`) for num_steps in {1, 2, 3, 4}.
 """
 
 import unittest
+from contextlib import nullcontext
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import torch
 
+from sglang.srt.managers.scheduler_components.batch_result_processor import (
+    SchedulerBatchResultProcessor,
+)
+from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context
+from sglang.srt.speculative import eagle_worker_v2 as eagle_mod
+from sglang.srt.speculative.adaptive_runtime_state import (
+    AdaptiveController,
+    SpecRuntimeState,
+)
 from sglang.srt.speculative.eagle_info import EagleDraftInput, EagleVerifyInput
 from sglang.srt.speculative.eagle_utils import organize_draft_results
 from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker, EAGLEWorkerV2
@@ -203,6 +214,208 @@ class TestEagleWorkerV2BackendFallback(CustomTestCase):
             self.assertIs(dw.draft_runner.attn_backend, candidate_backend)
 
         self.assertIs(dw.draft_runner.attn_backend, initial_backend)
+
+
+class _WarmCatchUpFakePolicy:
+    candidate_steps = [0, 3]
+
+    def __init__(self, target_step: int = 0):
+        self.target_step = target_step
+
+    def set_cuda_graph_bs(self, cuda_graph_bs):
+        pass
+
+    def get_steps_for_batch(self, batch_size: int) -> int:
+        return self.target_step
+
+    def on_verify_complete(self, num_correct_drafts_per_req, batch_size):
+        return None
+
+    def cuda_graph_bs_for_step(self, step: int):
+        return None
+
+
+def _make_stub_runtime_state(steps: int) -> SpecRuntimeState:
+    return SpecRuntimeState(
+        speculative_num_steps=steps,
+        speculative_num_draft_tokens=steps + 1,
+        draft_attn_backend=None,
+        cuda_graph_runner=None,
+        target_attn_backend=None,
+        target_graph_runner=None,
+        draft_extend_attn_backend=None,
+        cuda_graph_runner_for_draft_extend=None,
+    )
+
+
+class TestZeroStepWarmCatchUp(CustomTestCase):
+    def _make_worker(self, initial_steps: int = 0):
+        worker = object.__new__(eagle_mod.EAGLEWorkerV2)
+        worker.device = DEVICE
+        worker.topk = 1
+        worker.speculative_num_steps = initial_steps
+        worker.speculative_num_draft_tokens = initial_steps + 1
+        worker._post_verify_graphs = None
+        worker._zero_step_draft_extend_skipped = False
+        worker._wait_for_fused_hicache_load = Mock()
+        worker.step_history = []
+
+        policy = _WarmCatchUpFakePolicy(target_step=initial_steps)
+        controller = AdaptiveController(worker, policy)
+        controller.register(_make_stub_runtime_state(0))
+        controller.register(_make_stub_runtime_state(3))
+        worker.adaptive_controller = controller
+
+        def _apply_state(state: SpecRuntimeState) -> None:
+            worker.speculative_num_steps = state.speculative_num_steps
+            worker.speculative_num_draft_tokens = state.speculative_num_draft_tokens
+            worker.step_history.append(state.speculative_num_steps)
+
+        worker.apply_runtime_state = _apply_state
+
+        verify_input_mock = SimpleNamespace(
+            is_verify_input=lambda: True, iteration_ids=None
+        )
+        worker._draft_worker = SimpleNamespace(
+            parallel_layout=SimpleNamespace(tp_group=None),
+            draft_runner=SimpleNamespace(),
+            draft=Mock(return_value=verify_input_mock),
+            _draft_extend_for_decode=Mock(),
+        )
+        worker._build_trivial_verify_input = Mock(return_value=verify_input_mock)
+        worker._stub_skipped_draft_extend = Mock()
+
+        def _verify(batch, pp_proxy_tensors=None):
+            return GenerationBatchResult(
+                new_seq_lens=batch.seq_lens + 1,
+                next_draft_input=EagleDraftInput(
+                    bonus_tokens=torch.zeros(
+                        batch.seq_lens.shape[0], dtype=torch.int32, device=DEVICE
+                    )
+                ),
+            )
+
+        worker.verify = Mock(side_effect=_verify)
+        return worker, policy
+
+    def _make_batch(self, forward_mode: ForwardMode = ForwardMode.DECODE):
+        return SimpleNamespace(
+            forward_mode=forward_mode,
+            is_extend_in_batch=False,
+            seq_lens=torch.tensor([5, 6], dtype=torch.int64, device=DEVICE),
+            spec_info=EagleDraftInput(
+                bonus_tokens=torch.tensor([1, 2], dtype=torch.int32, device=DEVICE)
+            ),
+        )
+
+    def _patch_env(self, skip_zero_step: bool = True):
+        return (
+            patch.object(
+                eagle_mod.envs.SGLANG_SPEC_SKIP_ZERO_STEP_DRAFT_EXTEND,
+                "get",
+                return_value=skip_zero_step,
+            ),
+            patch.object(
+                eagle_mod, "get_parallel", return_value=SimpleNamespace(pp_size=1)
+            ),
+            patch.object(eagle_mod, "draft_tp_context", return_value=nullcontext()),
+            patch.object(eagle_mod, "draft_model_scope", return_value=nullcontext()),
+            patch.object(eagle_mod, "spec_stage_span", return_value=nullcontext()),
+        )
+
+    def test_upshift_after_skipped_zero_step_runs_single_warm_catchup_round(self):
+        worker, policy = self._make_worker(initial_steps=0)
+        p1, p2, p3, p4, p5 = self._patch_env(skip_zero_step=True)
+        with p1, p2, p3, p4, p5:
+            # Round 1: steps=0 skips draft_extend and marks state stale.
+            res1 = worker.forward_batch_generation(self._make_batch())
+            self.assertFalse(res1.skip_adaptive_feedback)
+            self.assertTrue(worker._zero_step_draft_extend_skipped)
+            worker._stub_skipped_draft_extend.assert_called_once()
+            worker._draft_worker._draft_extend_for_decode.assert_not_called()
+            worker._draft_worker.draft.assert_not_called()
+
+            # Round 2: upshift to steps=3 runs 1 plain-decode warm catch-up round.
+            worker._stub_skipped_draft_extend.reset_mock()
+            worker._build_trivial_verify_input.reset_mock()
+            policy.target_step = 3
+            worker.step_history.clear()
+            res2 = worker.forward_batch_generation(self._make_batch())
+            self.assertTrue(res2.skip_adaptive_feedback)
+            self.assertFalse(worker._zero_step_draft_extend_skipped)
+            self.assertEqual(worker.speculative_num_steps, 3)
+            self.assertEqual(worker.step_history, [3, 0, 3])
+            worker._draft_worker.draft.assert_not_called()
+            worker._build_trivial_verify_input.assert_called_once()
+            worker._stub_skipped_draft_extend.assert_not_called()
+            worker._draft_worker._draft_extend_for_decode.assert_called_once()
+
+            # Round 3: normal speculative drafting resumes at steps=3.
+            worker._draft_worker._draft_extend_for_decode.reset_mock()
+            res3 = worker.forward_batch_generation(self._make_batch())
+            self.assertFalse(res3.skip_adaptive_feedback)
+            self.assertFalse(worker._zero_step_draft_extend_skipped)
+            worker._draft_worker.draft.assert_called_once()
+            worker._draft_worker._draft_extend_for_decode.assert_called_once()
+
+    def test_warm_catchup_restores_resume_step_on_exception(self):
+        worker, policy = self._make_worker(initial_steps=0)
+        worker._zero_step_draft_extend_skipped = True
+        policy.target_step = 3
+        worker.verify = Mock(side_effect=RuntimeError("verify boom"))
+
+        p1, p2, p3, p4, p5 = self._patch_env(skip_zero_step=True)
+        with p1, p2, p3, p4, p5, self.assertRaisesRegex(RuntimeError, "verify boom"):
+            worker.forward_batch_generation(self._make_batch())
+
+        self.assertEqual(worker.speculative_num_steps, 3)
+        self.assertTrue(worker._zero_step_draft_extend_skipped)
+
+    def test_idle_batch_does_not_trigger_warm_catchup_or_clear_stale_flag(self):
+        worker, policy = self._make_worker(initial_steps=3)
+        worker._zero_step_draft_extend_skipped = True
+        policy.target_step = 3
+
+        p1, p2, p3, p4, p5 = self._patch_env(skip_zero_step=True)
+        with p1, p2, p3, p4, p5:
+            worker.forward_batch_generation(self._make_batch(ForwardMode.IDLE))
+
+        self.assertTrue(worker._zero_step_draft_extend_skipped)
+        worker._draft_worker.draft.assert_called_once()
+
+    def test_settle_spec_v2_verify_skips_adaptive_feedback_on_warm_catchup(self):
+        processor = object.__new__(SchedulerBatchResultProcessor)
+        object.__setattr__(
+            processor, "model_worker", SimpleNamespace(on_verify_complete_cpu=Mock())
+        )
+        object.__setattr__(
+            processor,
+            "metrics_reporter",
+            SimpleNamespace(snapshot_spec_decode_metrics=Mock()),
+        )
+        batch = SimpleNamespace(reqs=[])
+
+        res_skip = GenerationBatchResult(skip_adaptive_feedback=True)
+        res_skip.output_emitted = True
+        res_skip.accept_lens_cpu = [1]
+        res_skip.num_non_draft_tokens_per_req = 1
+        res_skip.block_accept_lens = None
+        res_skip.cap_lens = None
+
+        processor._settle_spec_v2_verify(res_skip, batch, [], [])
+        processor.model_worker.on_verify_complete_cpu.assert_not_called()
+
+        res_normal = GenerationBatchResult(skip_adaptive_feedback=False)
+        res_normal.output_emitted = True
+        res_normal.accept_lens_cpu = [3]
+        res_normal.num_non_draft_tokens_per_req = 1
+        res_normal.block_accept_lens = None
+        res_normal.cap_lens = None
+
+        processor._settle_spec_v2_verify(res_normal, batch, [], [])
+        processor.model_worker.on_verify_complete_cpu.assert_called_once_with(
+            [2], batch_size=0
+        )
 
 
 if __name__ == "__main__":

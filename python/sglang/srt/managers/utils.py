@@ -158,6 +158,7 @@ class GenerationBatchResult:
     # The step's launch record, for the unified pool's processing.
     forward_launch: Optional[ForwardLaunch] = None
     speculative_num_draft_tokens: Optional[int] = None
+    skip_adaptive_feedback: bool = False
     # Padded row width in flattened speculative output. Existing algorithms
     # default to speculative_num_draft_tokens; linear UNO emits F + 1 columns.
     speculative_output_stride: Optional[int] = None
