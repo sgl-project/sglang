@@ -5,13 +5,13 @@ from typing import Callable, List, Optional
 
 import torch
 
-from sglang.kernels.ops.sampling import argmax as sampling_argmax
 from sglang.kernels.ops.speculative.topk1 import (
     draft_topk1_argmax_only,
     draft_topk1_postprocess,
 )
 from sglang.srt.configs.model_config import get_dsa_mtp_topk_width
 from sglang.srt.configs.model_execution import draft_model_scope
+from sglang.srt.disaggregation.utils import metadata_buffer_device
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.speculative_runtime import (
     STOCK_SPECULATIVE_RUNTIME_HOOKS,
@@ -32,7 +32,7 @@ from sglang.srt.layers.attention.trtllm_mla_backend import (
 )
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.tp_worker import TpModelWorker
-from sglang.srt.managers.utils import GenerationBatchResult
+from sglang.srt.managers.utils import GenerationBatchResult, PrefillDraftHostRows
 from sglang.srt.mem_cache.kv.alloc.iteration_ids import Cols, IterationIds
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
@@ -80,6 +80,7 @@ from sglang.srt.speculative.eagle_draft_cuda_graph_runner import (
     EAGLEDraftCudaGraphRunner,
 )
 from sglang.srt.speculative.eagle_draft_extend_cuda_graph_runner import (
+    DraftExtendLogitsOutput,
     EAGLEDraftExtendCudaGraphRunner,
 )
 from sglang.srt.speculative.eagle_info import (
@@ -110,6 +111,7 @@ from sglang.srt.speculative.pp_draft_embedding import resolve_draft_embed_and_he
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import (
     draft_pp_context,
+    draft_top1_proposal,
     draft_tp_context,
     get_plan_stream,
     load_token_map,
@@ -133,8 +135,10 @@ from sglang.srt.utils.device import (
     is_cpu,
     is_cuda,
     is_hip,
+    is_mlu,
     is_musa,
     is_npu,
+    is_pin_memory_available,
     is_xpu,
 )
 from sglang.srt.utils.log_utils import log_info_on_rank0
@@ -144,14 +148,11 @@ _is_npu = is_npu()
 _is_cuda = is_cuda()
 _is_musa = is_musa()
 _is_hip = is_hip()
+_is_mlu = is_mlu()
 _is_xpu = is_xpu()
 
 
 logger = logging.getLogger(__name__)
-
-# Draft top-1 logits of at least this many entries take the sampler's split-row argmax;
-# below it torch.argmax's GPU time is within the JIT call's extra host time.
-_DRAFT_TOP1_SPLIT_ARGMAX_MIN_LOGITS = 1 << 23
 
 
 def _select_spec_graph_runner_cls(
@@ -572,12 +573,21 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         # The expansion emits token_topk + ratio - 1 columns (top-k blocks
         # plus the uncompressed tail of the capture position).
         expanded_width = pool.qsa_token_topk + pool.qsa_compress_ratio - 1
-        state = QSAMTPSharedSparseIndices(
+        state_cls = QSAMTPSharedSparseIndices
+        state_kwargs = {}
+        if _is_npu and self.draft_extend_attn_backend.use_npu_qsa_block_path:
+            from sglang.srt.hardware_backend.npu.attention.qsa import DraftBlockIndices
+
+            # [NPU QSA block path] Save draft-extend block IDs for later draft steps.
+            state_cls = DraftBlockIndices
+            state_kwargs["compress_ratio"] = pool.qsa_compress_ratio
+        state = state_cls(
             layer_ids=layer_ids,
             num_requests=self.draft_runner.req_to_token_pool.req_to_token.shape[0],
             token_topk=expanded_width,
             tail_width=get_spec().speculative_num_steps + 1,
             device=self.draft_runner.device,
+            **state_kwargs,
         )
         for backend in (self.draft_attn_backend, self.draft_extend_attn_backend):
             backend.set_mtp_shared_sparse_indices(state)
@@ -602,6 +612,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             "npu": EAGLEDraftCudaGraphRunner,
             "cuda": EAGLEDraftCudaGraphRunner,
             "musa": EAGLEDraftCudaGraphRunner,
+            "mlu": EAGLEDraftCudaGraphRunner,
         }
         # Capture draft
         decode_backend = get_exec().graph.cuda_graph_config.decode.backend
@@ -654,6 +665,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             "npu": EAGLEDraftExtendCudaGraphRunner,
             "cuda": EAGLEDraftExtendCudaGraphRunner,
             "musa": EAGLEDraftCudaGraphRunner,
+            "mlu": EAGLEDraftExtendCudaGraphRunner,
         }
         supports_hip_draft_extend_graph = False
         if _is_hip:
@@ -702,6 +714,12 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             FlashInferAttnBackend,
             QwenSparseAttnBackend,
         ]
+        if _is_mlu:
+            from sglang.srt.hardware_backend.mlu.attention.base_backend import (
+                MLUAttentionBackend,
+            )
+
+            graph_supported_backend_types.append(MLUAttentionBackend)
         if _is_cuda or _is_musa:
             # DSA is CUDA-only; import lazily so non-CUDA builds don't pull in
             # deep_gemm and the rest of the sparse-attention stack at import time.
@@ -733,8 +751,8 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             self.draft_extend_attn_backend,
             tuple(graph_supported_backend_types),
         )
-        supports_cuda_draft_extend_graph = (
-            _is_cuda or _is_musa
+        supports_builtin_draft_extend_graph = (
+            _is_cuda or _is_musa or _is_mlu
         ) and graph_supported_backend
         extend_runner_cls = _select_spec_graph_runner_cls(
             builtin_runner_cls=lambda: (
@@ -742,7 +760,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 if (
                     _is_npu
                     or _is_xpu
-                    or supports_cuda_draft_extend_graph
+                    or supports_builtin_draft_extend_graph
                     or supports_hip_draft_extend_graph
                 )
                 else None
@@ -872,6 +890,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             num_draft_tokens=self.speculative_num_draft_tokens,
             tree_mask_mode=self.tree_mask_mode,
             device=self.device,
+            skip_cache_loc=_is_mlu and iteration_ids is not None,
         )
         if iteration_ids is not None:
             # Verify and draft extend write the window the draft planned.
@@ -1367,7 +1386,21 @@ class EagleDraftWorker(EagleDraftWorkerBase):
 
         # Assemble the next-iter draft spec_info from the extend output.
         use_rejection_sampling = get_spec().speculative_use_rejection_sampling
-        if use_rejection_sampling:
+        if (
+            use_rejection_sampling
+            and logits_output.next_token_logits.device.type == "mlu"
+        ):
+            from sglang.srt.hardware_backend.mlu.speculative.sampling import (
+                sample_draft_proposal as mlu_sample_draft_proposal,
+            )
+
+            probs, topk_p, topk_index = mlu_sample_draft_proposal(
+                logits_output.next_token_logits,
+                batch.sampling_info,
+                batch.seq_lens,
+                fused=self.use_fused_draft_sample,
+            )
+        elif use_rejection_sampling:
             probs, topk_p, topk_index = sample_draft_proposal(
                 logits_output.next_token_logits,
                 batch.sampling_info.temperatures,
@@ -1532,10 +1565,21 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             f"draft_extend_for_decode (cuda_graph={can_run_decode_cuda_graph})",
         )
 
+        # The replay may also have computed the top-1 proposal and the seed rows
+        # (EAGLEDraftExtendCudaGraphRunner.captures_top1); graph-owned, the overlap
+        # scheduler copies them right after the forward.
+        top1_from_graph = (
+            can_run_decode_cuda_graph
+            and isinstance(draft_logits_output, DraftExtendLogitsOutput)
+            and draft_logits_output.topk_index is not None
+        )
+
         # Gather the per-request last-position indexer top-k as the next loop's
         # seed (select_index already picks the last accepted position per req).
         dsa_seed_topk_indices = None
-        if self.seed_dsa_topk_from_draft_extend:
+        if self.seed_dsa_topk_from_draft_extend and top1_from_graph:
+            dsa_seed_topk_indices = draft_logits_output.dsa_seed_topk
+        elif self.seed_dsa_topk_from_draft_extend:
             if can_run_decode_cuda_graph:
                 dsa_extend_topk_capture = self.cuda_graph_runner_for_draft_extend.buffers.dsa_seed_topk_capture
             else:
@@ -1558,6 +1602,17 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         # unchanged selected-row stock sampler.
         def stock_extend_tokens():
             if get_spec().speculative_use_rejection_sampling:
+                if draft_logits_output.next_token_logits.device.type == "mlu":
+                    from sglang.srt.hardware_backend.mlu.speculative.sampling import (
+                        sample_draft_proposal as mlu_sample_draft_proposal,
+                    )
+
+                    return mlu_sample_draft_proposal(
+                        draft_logits_output.next_token_logits,
+                        batch.sampling_info,
+                        batch_result.new_seq_lens,
+                        fused=self.use_fused_draft_sample,
+                    )
                 return sample_draft_proposal(
                     draft_logits_output.next_token_logits,
                     batch.sampling_info.temperatures,
@@ -1573,14 +1628,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             elif self.topk == 1:
                 # Gated to CUDA: see #26358 — ROCm's argmax tie-break corrupts
                 # MTP draft selection on FP8 logits.
-                logits = draft_logits_output.next_token_logits
-                if _is_cuda and logits.numel() >= _DRAFT_TOP1_SPLIT_ARGMAX_MIN_LOGITS:
-                    # Same token as torch.argmax for finite logits (ties: lowest index);
-                    # a row with NaN differs (torch.argmax returns the NaN).
-                    ret_topk_index = sampling_argmax(logits).unsqueeze(-1)
-                else:
-                    ret_topk_index = torch.argmax(logits, dim=-1, keepdim=True)
-                ret_topk_p = torch.ones_like(ret_topk_index, dtype=torch.float32)
+                ret_topk_p, ret_topk_index = draft_top1_proposal(
+                    draft_logits_output.next_token_logits
+                )
             else:
                 probs = renorm_draft_probs(
                     draft_logits_output.next_token_logits,
@@ -1590,12 +1640,21 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 ret_topk_p, ret_topk_index = fast_topk(probs, self.topk, dim=-1)
             return None, ret_topk_p, ret_topk_index
 
-        ret_draft_probs, ret_topk_p, ret_topk_index = self.draft_runtime.extend_tokens(
-            runner=self.cuda_graph_runner_for_draft_extend,
-            batch=batch,
-            stock=stock_extend_tokens,
-            active=can_run_decode_cuda_graph,
-        )
+        if top1_from_graph:
+            ret_draft_probs, ret_topk_p, ret_topk_index = (
+                None,
+                draft_logits_output.topk_p,
+                draft_logits_output.topk_index,
+            )
+        else:
+            ret_draft_probs, ret_topk_p, ret_topk_index = (
+                self.draft_runtime.extend_tokens(
+                    runner=self.cuda_graph_runner_for_draft_extend,
+                    batch=batch,
+                    stock=stock_extend_tokens,
+                    active=can_run_decode_cuda_graph,
+                )
+            )
         ret_hidden_states = draft_logits_output.hidden_states
 
         # Construct the return values
@@ -1624,6 +1683,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
     _post_verify_graphs: Optional[EaglePostVerifyGraphs] = None
     _simulated_acc_len_rng: Optional[torch.Generator] = None
     _speculative_runtime_hooks = STOCK_SPECULATIVE_RUNTIME_HOOKS
+    _async_copy_disagg_draft_to_cpu: bool = False
 
     @property
     def draft_parallel_layout(self):
@@ -1658,6 +1718,9 @@ class EAGLEWorkerV2(BaseSpecWorker):
         self.enable_dp_spec_prefill_coordination = (
             envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.get()
         )
+        self._async_copy_disagg_draft_to_cpu = (
+            self._should_async_copy_disagg_draft_to_cpu()
+        )
 
         # Only the last PP stage runs the draft; other EAGLEWorkerV2 instances
         # return proxies so scheduler dispatch remains rank-uniform.
@@ -1685,6 +1748,15 @@ class EAGLEWorkerV2(BaseSpecWorker):
             )
 
         self.plan_stream, self.plan_stream_ctx = get_plan_stream(self.device)
+
+    def _should_async_copy_disagg_draft_to_cpu(self) -> bool:
+        return (
+            get_disagg().disaggregation_mode == "prefill"
+            and self.speculative_algorithm.is_eagle()
+            and get_parallel().pp_size == 1
+            and is_pin_memory_available(self.device)
+            and metadata_buffer_device() == "cpu"
+        )
 
     @property
     def last_shared_read_runner(self):
@@ -1768,6 +1840,14 @@ class EAGLEWorkerV2(BaseSpecWorker):
                     else get_exec().graph.cuda_graph_bs_decode
                 ),
             )
+
+    def cuda_graph_runners(self) -> list:
+        runners = super().cuda_graph_runners()
+        if self.adaptive_controller is not None:
+            # Every step state keeps its own draft, verify and draft-extend
+            # runners; the workers hold only the active state's.
+            runners += self.adaptive_controller.cuda_graph_runners()
+        return runners
 
     def forward_batch_generation(
         self,
@@ -1950,7 +2030,13 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 batch_output.logits_output.mm_input_embeds,
                 iteration_ids=iteration_ids,
             )
-            return batch_output
+        if self._async_copy_disagg_draft_to_cpu and any(
+            req is not batch.chunked_req for req in batch.reqs
+        ):
+            batch_output.prefill_draft_host = PrefillDraftHostRows.from_draft_input(
+                batch_output.next_draft_input
+            )
+        return batch_output
 
     def _forward_dp_spec_prefill_coordination(
         self, batch, plan, on_publish, pp_proxy_tensors
@@ -1974,6 +2060,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 batch.tree_cache,
                 batch.model_config,
                 batch.spec_algorithm,
+                device=self.device,
             )
             draft_batch.prepare_for_idle()
             draft_batch.global_num_tokens = batch.global_num_tokens

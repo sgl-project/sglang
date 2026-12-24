@@ -12,7 +12,7 @@ from torch.nn.attention.flex_attention import (
     flex_attention,
 )
 
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
 
@@ -505,6 +505,7 @@ class CausalWanTransformerBlock(nn.Module):
 
 
 class CausalWanTransformer3DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
+    block_cls = CausalWanTransformerBlock
     _fsdp_shard_conditions = [is_block]
     _compile_conditions = [is_block]
     param_names_mapping = WanVideoConfig().param_names_mapping
@@ -549,7 +550,7 @@ class CausalWanTransformer3DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
         # 3. Transformer blocks
         self.blocks = nn.ModuleList(
             [
-                CausalWanTransformerBlock(
+                self.block_cls(
                     inner_dim,
                     config.ffn_dim,
                     config.num_attention_heads,
