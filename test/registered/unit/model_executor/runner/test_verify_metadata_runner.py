@@ -75,23 +75,24 @@ def _dsv4_variants():
 
 
 def _verify(registry=None, variants=None, checkpoint_ids=None):
-    def glue_key(bs, actual_mode, variant):
-        return (bs, actual_mode) + runner.glue_key_suffix(variant)
-
     verify = SimpleNamespace(
+        device="cpu",
         capture_bs=[1, 2, 4],
         captured_req_width=WIDTH,
         attention_graph_variants=_dsv4_variants() if variants is None else variants,
+        attn_backend=SimpleNamespace(use_verify_metadata_prepared_ahead=lambda: None),
         buffer_registry=registry,
-        _glue_key=glue_key,
         _attention_varies_at=lambda bs: True,
         _verify_checkpoint_ids=checkpoint_ids,
     )
-    runner = VerifyMetadataRunner.__new__(VerifyMetadataRunner)
-    runner.__dict__.update(
-        _verify=verify,
-        _glue=SimpleNamespace(is_captured=lambda key: key[0] != 4),
-        _prepared=None,
+    glue = SimpleNamespace(is_captured=lambda key: key[0] != 4)
+    with (
+        patch("torch.cuda.Stream", return_value=SimpleNamespace()),
+        patch("torch.cuda.Event", return_value=SimpleNamespace()),
+    ):
+        runner = VerifyMetadataRunner(verify, glue)
+    verify._glue_key = lambda bs, actual_mode, variant: (
+        (bs, actual_mode) + runner.glue_key_suffix(variant)
     )
     return runner
 

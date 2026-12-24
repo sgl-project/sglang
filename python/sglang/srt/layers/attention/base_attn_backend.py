@@ -202,6 +202,7 @@ class AttentionBackend(ABC):
         """Called once, before capture, by a target verify runner whose metadata is
         prepared beside the draft graph (verify_metadata_runner.py). A backend whose
         verify metadata is all built out of the graph has nothing to change."""
+
     def glue_draft_metadata(self) -> str:
         """Empty if the draft prep may be captured into the metadata glue graph (host
         inputs constant per replay key), else the reason it may not."""

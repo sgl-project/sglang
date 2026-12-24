@@ -456,12 +456,11 @@ class TestSubclassSeams(CustomTestCase):
 
 
 class TestTargetVerifyGlueGating(CustomTestCase):
-    """DSpark target verify glues behind its switch, DFlash by default; either way
-    only when the backend declares its prep capturable."""
+    """DFlash target verify glues by default only when the backend declares its prep
+    capturable."""
 
     def _runner(self, *, dflash, dspark=False, draft=False, capturable=(True, "")):
-        r = DecodeCudaGraphRunner.__new__(DecodeCudaGraphRunner)
-        r.__dict__.update(
+        return SimpleNamespace(
             model_runner=SimpleNamespace(
                 is_draft_worker=draft,
                 spec_algorithm=SimpleNamespace(
@@ -473,16 +472,19 @@ class TestTargetVerifyGlueGating(CustomTestCase):
                 can_run_metadata_preparation_under_graph=lambda: capturable
             ),
         )
-        return r
 
     def test_dflash_glues_without_a_switch_when_the_backend_declares_it(self):
-        self.assertTrue(self._runner(dflash=True)._glues_target_verify_metadata())
+        self.assertTrue(
+            DecodeCudaGraphRunner._glues_target_verify_metadata(
+                self._runner(dflash=True)
+            )
+        )
         for r in (
             self._runner(dflash=True, draft=True),
             self._runner(dflash=True, capturable=(False, "tree verify")),
             self._runner(dflash=False),
         ):
-            self.assertFalse(r._glues_target_verify_metadata())
+            self.assertFalse(DecodeCudaGraphRunner._glues_target_verify_metadata(r))
 
     def test_padded_metadata_prep_under_graph_opt_in_by_backend(self):
         from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
