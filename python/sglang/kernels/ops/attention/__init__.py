@@ -632,3 +632,10 @@ register_op(
     KernelBackend.JIT,
     frozenset({CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 0))}),
 )
+
+register_op(
+    "attention.clover_local_memory_triton",
+    KernelBackend.TRITON,
+    spec.CUDA_SM9X_SM10X,
+    module="clover_gdn_triton",
+)
