@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import math
+import re
 import string
 from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Tuple
 
@@ -322,11 +323,15 @@ class OpenAIServingDecisions(OpenAIServingBase):
         chat_template_kwargs: Dict[str, Any],
         images: List[ChatCompletionMessageContentImageURL],
         system: Optional[str] = None,
+        assets: List[ChatCompletionMessageContentImageURL] = (),
     ) -> EncodedQuestion:
+        """``images`` go ahead of the text, ``assets`` where content holds their marks."""
         tokenizer = self.tokenizer_manager.tokenizer
         image_data = []
         message_content = content
-        if images:
+        parts = content_parts(content, assets)
+        image_count = len(images) + sum(part["type"] == "image_url" for part in parts)
+        if image_count:
             message = process_content_for_template_format(
                 {
                     "role": "user",
@@ -335,7 +340,7 @@ class OpenAIServingDecisions(OpenAIServingBase):
                             {"type": "image_url", "image_url": image.model_dump()}
                             for image in images
                         ),
-                        {"type": "text", "text": content},
+                        *parts,
                     ],
                 },
                 self.template_manager.jinja_template_content_format,
@@ -348,7 +353,7 @@ class OpenAIServingDecisions(OpenAIServingBase):
         prompt = self._apply_chat_template(
             message_content, chat_template_kwargs, system
         )
-        if images:
+        if image_count:
             # Image marker metadata is an optional native processor capability.
             tokens = getattr(self.tokenizer_manager.mm_processor, "mm_tokens", None)
             if tokens is None or tokens.image_token_regex is None:
@@ -358,7 +363,7 @@ class OpenAIServingDecisions(OpenAIServingBase):
                     "the input and questions must not contain multimodal marker "
                     "text when images are attached"
                 )
-            if sum(1 for _ in tokens.image_token_regex.finditer(prompt)) != len(images):
+            if sum(1 for _ in tokens.image_token_regex.finditer(prompt)) != image_count:
                 raise ValueError(
                     "the chat template must preserve one complete marker per image"
                 )
@@ -526,6 +531,28 @@ class OpenAIServingDecisions(OpenAIServingBase):
             ),
         )
         return ORJSONResponse(content=response.model_dump(exclude_none=True))
+
+
+# Stands in for an asset in text until the prompt is built. Private-use code
+# points, which json.dumps(ensure_ascii=False) keeps as they are.
+ASSET_OPEN, ASSET_CLOSE = "\ue000", "\ue001"
+_ASSET_MARK = re.compile(f"{ASSET_OPEN}(\\d+){ASSET_CLOSE}")
+
+
+def content_parts(
+    content: str, assets: List[ChatCompletionMessageContentImageURL]
+) -> List[Dict[str, Any]]:
+    """Message parts of content, each asset mark replaced by that asset's image."""
+    parts = []
+    # With the capture group, odd pieces are asset indices.
+    for i, piece in enumerate(_ASSET_MARK.split(content) if assets else [content]):
+        if i % 2:
+            parts.append(
+                {"type": "image_url", "image_url": assets[int(piece)].model_dump()}
+            )
+        elif piece:
+            parts.append({"type": "text", "text": piece})
+    return parts
 
 
 def render_text(value: Optional[DecisionText]) -> str:
