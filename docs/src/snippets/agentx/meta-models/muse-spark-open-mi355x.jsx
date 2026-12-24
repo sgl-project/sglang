@@ -45,8 +45,8 @@ export const agentxMi355x = {
         sha: "4a971869fae82f92c2a43466a45a3f41f3a4de21",
         recipe: "inferencex-e2e/benchmarks/single_node/srt-slurm-recipes/musespark/sglang/mi355x-fp4-mtp/agentic.yaml",
         pr: "5974",
-        run: null,
-        status: "in-progress",
+        run: "51356049571",
+        status: "verified",
         goldenAL: "4.05",
       },
       points: [
@@ -202,8 +202,8 @@ export const agentxMi355x = {
         sha: "4a971869fae82f92c2a43466a45a3f41f3a4de21",
         recipe: "inferencex-e2e/benchmarks/single_node/srt-slurm-recipes/musespark/sglang/mi355x-fp4-mtp/agentic.yaml",
         pr: "5974",
-        run: null,
-        status: "in-progress",
+        run: "51356049571",
+        status: "verified",
         goldenAL: "4.05",
       },
       points: [
