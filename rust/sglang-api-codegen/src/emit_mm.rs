@@ -45,16 +45,17 @@ Digest = Annotated[list[Octet], msgspec.Meta(min_length=32, max_length=32)]
     for m in file.messages() {
         let name = m.name();
         let fields: Vec<_> = m.fields().map(|f| {
-            use Cardinality::{Optional, Repeated, Required};
+            use Cardinality::{Optional, Repeated};
             let (r, p) = match (f.cardinality(), f.kind()) {
-                (Required, Kind::Uint32) => ("u32", "UInt32"),
-                (Required, Kind::Uint64) => ("u64", "UInt64"),
-                (Required, Kind::Bytes) => ("[u8; 32]", "Digest"),
-                (Optional, Kind::Int64) if f.containing_oneof().is_some() => ("i64", "Int64"),
-                (Optional, Kind::Int64) => ("Option<i64>", "Int64 | None = None"),
+                (Optional, Kind::Uint32) => ("u32", "UInt32"),
+                (Optional, Kind::Uint64) => ("u64", "UInt64"),
+                (Optional, Kind::Bytes) => ("[u8; 32]", "Digest"),
+                (Optional, Kind::Int64) if f.field_descriptor_proto().proto3_optional() =>
+                    ("Option<i64>", "Int64 | None = None"),
+                (Optional, Kind::Int64) => ("i64", "Int64"),
                 (Repeated, Kind::Int64) => ("Vec<i64>", "list[Int64]"),
                 (Repeated, Kind::String) => ("Vec<&'a str>", "list[str] = []"),
-                (Required, Kind::Enum(e)) if e.name() == "MmModality" => ("MmModality", "MmModality"),
+                (Optional, Kind::Enum(e)) if e.name() == "MmModality" => ("MmModality", "MmModality"),
                 (Optional, Kind::Message(t)) if t.name() == "MmInts" => ("MmInts", "MmInts"),
                 (Repeated, Kind::Message(t)) if t.name() == "MmSpan" => ("&'a [MmSpan]", "list[MmSpan]"),
                 (Repeated, Kind::Message(t)) if t.name() == "MmItemMeta" => ("Vec<MmItemMeta<'a>>", "list[MmItemMeta]"),

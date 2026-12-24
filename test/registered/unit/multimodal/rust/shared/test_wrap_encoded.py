@@ -58,6 +58,15 @@ class TestMetadataContract(CustomTestCase):
         self.assertEqual(item.offsets, [(1, 4)])
         self.assertEqual(item.feature.data_ptr(), features.ctypes.data)
 
+    def test_optional_scalars_preserve_zero_and_absence(self):
+        meta = {"items": [], "token_ids": {"im_token_id": 0}}
+        result = RustMmProcessor.wrap_encoded(
+            None, {"mm.meta": msgspec.msgpack.encode(meta)}
+        )
+        self.assertEqual(result.im_token_id, 0)
+        self.assertIsNone(result.video_token_id)
+        self.assertIsNone(result.mrope_position_delta)
+
     def test_invalid_metadata_fails_before_buffer_access(self):
         for update in (
             {"identity": [1]},

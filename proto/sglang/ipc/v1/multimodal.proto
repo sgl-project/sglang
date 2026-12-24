@@ -1,7 +1,8 @@
 // Schema for the named MessagePack map in the Rust worker's mm.meta buffer.
 // Tensor storage stays in mm.feature.*, mm.aux.* and mm.mrope. This contract
 // uses field names on the wire. Field numbers are reserved for schema evolution.
-syntax = "proto2";
+// mm.meta requires plain scalars and accepts absent or nil optional scalars
+syntax = "proto3";
 
 package sglang.ipc.v1;
 
@@ -23,8 +24,8 @@ message MmTokenIds {
 
 // Inclusive [start, end] pairs and untagged scalar or vector attributes.
 message MmSpan {
-  required uint32 start = 1;
-  required uint32 end = 2;
+  uint32 start = 1;
+  uint32 end = 2;
 }
 
 message MmInts {
@@ -39,10 +40,10 @@ message MmMetaValue {
 }
 
 message MmItemMeta {
-  required MmModality modality = 1;
-  required uint64 hash = 2;
+  MmModality modality = 1;
+  uint64 hash = 2;
   // The existing digest is a MessagePack array of 32 octets.
-  required bytes identity = 3;
+  bytes identity = 3;
   repeated MmSpan offsets = 4;
   map<string, MmMetaValue> model_specific_data = 5;
   repeated string auxiliary_tensor_names = 6;
@@ -50,6 +51,6 @@ message MmItemMeta {
 
 message MmMeta {
   repeated MmItemMeta items = 1;
-  optional MmTokenIds token_ids = 2;
+  MmTokenIds token_ids = 2;
   optional int64 mrope_delta = 3;
 }
