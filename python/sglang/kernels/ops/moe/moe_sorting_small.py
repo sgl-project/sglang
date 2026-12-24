@@ -813,6 +813,17 @@ def apply_aiter_small_moe_sort_patch() -> bool:
     except (ImportError, AttributeError) as exc:
         logger.info("aiter small-batch MoE sorting patch not applied: %s", exc)
         return False
+
+    # Newer aiter defines the sort in aiter.moev2.segments.sort and calls it
+    # through THAT module's globals; aiter/fused_moe.py only re-exports the
+    # name, so rebinding the re-export alone is a silent no-op.
+    sort_owners = [fm]
+    try:
+        import aiter.moev2.segments.sort as aiter_sort
+    except ImportError:
+        aiter_sort = None  # older aiter: fused_moe owns the definition
+    if aiter_sort is not None and aiter_sort is not fm:
+        sort_owners.append(aiter_sort)
     # the wrappers below name aiter's leading parameters; a reordered aiter stays unpatched
     if not (
         _leads_with(orig_sorting_impl, _SORT_PARAMS)
@@ -1098,8 +1109,30 @@ def apply_aiter_small_moe_sort_patch() -> bool:
             return pre
         return orig_mx_quant(input, sorted_ids, *args, **kwargs)
 
+    # Patch the sort FIRST and confirm it reached a live binding. Only then
+    # rewrite the remaining entry points, so a failed sort patch never leaves
+    # fused_moe/quant half-rewritten while reporting "not applied".
+    for _owner in sort_owners:
+        if getattr(_owner, "_moe_sorting_impl", None) is orig_sorting_impl:
+            _owner._moe_sorting_impl = sorting_impl_wrapper
+
+    # The module aiter actually calls. When the moev2 layout is present it is
+    # aiter.moev2.segments.sort; patching only the fused_moe alias is the
+    # silent no-op this check exists to catch.
+    _live_owner = aiter_sort if aiter_sort is not None else fm
+    if getattr(_live_owner, "_moe_sorting_impl", None) is not sorting_impl_wrapper:
+        for _owner in sort_owners:  # roll back: leave aiter untouched
+            if getattr(_owner, "_moe_sorting_impl", None) is sorting_impl_wrapper:
+                _owner._moe_sorting_impl = orig_sorting_impl
+        logger.warning(
+            "aiter small-batch MoE sorting patch did NOT take effect: %s still "
+            "calls aiter's own _moe_sorting_impl. Sorting is left unpatched; a "
+            "pending MoE output addend will be added by the caller instead.",
+            _live_owner.__name__,
+        )
+        return False
+
     fm.fused_moe = fused_moe_wrapper
-    fm._moe_sorting_impl = sorting_impl_wrapper
     fm.fused_dynamic_mxfp8_quant_moe_sort = mx_quant_wrapper
     if orig_fp4_quant is not None:
 
@@ -1112,5 +1145,8 @@ def apply_aiter_small_moe_sort_patch() -> bool:
             return orig_fp4_quant(input, sorted_ids, *args, **kwargs)
 
         fm.fused_dynamic_mxfp4_quant_moe_sort = fp4_quant_wrapper
-    logger.info("aiter small-batch MoE sorting patch applied")
+    logger.info(
+        "aiter small-batch MoE sorting patch applied on %s",
+        [_o.__name__ for _o in sort_owners],
+    )
     return True
