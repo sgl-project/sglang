@@ -1565,6 +1565,61 @@ class TestDeepSeekV3Detector(unittest.TestCase):
         )
 
 
+class TestDeepSeekV31EndMarkerInArguments(CustomTestCase):
+    """A string argument quoting <｜tool▁call▁end｜> must not end the call:
+    one-shot parsing keeps the call, and streaming sends each call's arguments
+    once and intact, without truncation or per-chunk resends."""
+
+    def setUp(self):
+        self.tools = _city_tools()
+        self.city = "see <｜tool▁call▁end｜> here"
+        first = json.dumps({"city": self.city}, ensure_ascii=False)
+        second = '{"city": "Tokyo"}'
+        # Structural markers arrive whole (single special tokens); argument
+        # text arrives per character, as ordinary tokens would.
+        self.chunks = (
+            ["<｜tool▁calls▁begin｜>", "<｜tool▁call▁begin｜>get_weather<｜tool▁sep｜>"]
+            + list(first)
+            + [
+                "<｜tool▁call▁end｜>",
+                "<｜tool▁call▁begin｜>get_tourist_attractions<｜tool▁sep｜>",
+            ]
+            + list(second)
+            + ["<｜tool▁call▁end｜>", "<｜tool▁calls▁end｜>"]
+        )
+        self.expected = [
+            ("get_weather", {"city": self.city}),
+            ("get_tourist_attractions", {"city": "Tokyo"}),
+        ]
+
+    def test_one_shot_keeps_calls_quoting_the_end_marker(self):
+        result = DeepSeekV31Detector().detect_and_parse(
+            "".join(self.chunks), self.tools
+        )
+        self.assertEqual(result.normal_text, "")
+        self.assertEqual(
+            [(c.name, json.loads(c.parameters)) for c in result.calls],
+            self.expected,
+        )
+
+    def test_streaming_sends_arguments_once_and_intact(self):
+        detector = DeepSeekV31Detector()
+        names, streamed = [], {}
+        for chunk in self.chunks:
+            for call in detector.parse_streaming_increment(chunk, self.tools).calls:
+                if call.name:
+                    names.append(call.name)
+                streamed[call.tool_index] = streamed.get(call.tool_index, "") + (
+                    call.parameters or ""
+                )
+        self.assertEqual(names, [name for name, _ in self.expected])
+        self.assertEqual(
+            [json.loads(streamed[i]) for i in sorted(streamed)],
+            [args for _, args in self.expected],
+        )
+        self.assertEqual(streamed[0].count('{"city"'), 1)
+
+
 def _check_structural_tags(case, named_tool, *, check_dsml=False):
     def check(thinking_mode, **kwargs):
         tag = case.detector.get_structural_tag(
